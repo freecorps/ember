@@ -7,7 +7,7 @@ import { app, HEAD, root } from "./migrate-app.ts";
 import { ADD, BOXES, boxes, check, convertsHere, INDEX, input, K, lend, MAYBE, PRE, TRIGGER, used, type Files } from "./migrate-states-app.ts";
 
 /** `true`: it converts. */
-const CASES: Record<string, Record<string, readonly [source: string, files?: Files, imports?: string, converts?: true]>> = {
+const CASES: Record<string, Record<string, readonly [source: string, files?: Files, imports?: string, converts?: true | undefined]>> = {
   "a file that is not converted": {
     "a parameter of no type": [used(`note(ctx, "n");`), { "../shared/note.ts": `export const note = (ctx: any, by: string): void => { ctx.touched?.add(by); };\n` }, `import { note } from "../shared/note";\n`],
     "a parameter with a type": [used(`note(ctx, "n");`), { "../shared/note.ts": `export const note = (ctx: { touched?: Set<string> }, by: string): void => { ctx.touched?.add(by); };\n` }, `import { note } from "../shared/note";\n`],
@@ -101,6 +101,78 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
     "spread after it": [used(`put({ ...ctx, ...mine() });`, "const mine = (): any => ({ touched: new Set([\"mine\"]) });\nconst put = (ctx: LoanCtx): void => { ctx.touched.add(\"x\"); };")],
     "assigned after it": [used(`put(Object.assign({}, ctx, mine()));`, "const mine = (): any => ({ touched: new Set([\"mine\"]) });\nconst put = (ctx: LoanCtx): void => { ctx.touched.add(\"x\"); };")],
     "with other members": [used(`put({ ...ctx, more: 1, ...{ other: 2 } });`, "const put = (ctx: LoanCtx & { more: number; other: number }): void => { ctx.touched.add(\"x\" + ctx.more + ctx.other); };"), {}, "", true],
+  },
+  "a function of the app that the package has": {
+    ...Object.fromEntries(
+      [
+        ["a statement", "onEvent(EV);"],
+        ["in a constant", "const stop = onEvent(EV);"],
+        ["exported", "export const off = onEvent(EV);"],
+        ["returned", "const on = () => { return onEvent(EV); };\non();"],
+        ["in an argument", "const id = (x: any) => x;\nid(onEvent(EV));"],
+        ["by a name", "const hooks = { fn: EV };\nconst stop = onEvent(hooks.fn);"],
+        ["by a name of any type", "const fn: any = EV;\nconst stop = onEvent(fn);"],
+        ["put on it", "(limiter as any).hooks.push(EV);\nconst emit2 = (c: any) => { limiter.limit(c, \"x\"); };"],
+      ].map(([name, pre]) => [`given ${name}`, [used(/limiter/.test(pre!) ? "emit2(ctx);" : "emit(ctx);", pre!.replace("EV", `(c: any) => { c[K]?.add("p"); }`)), BOXES, boxes("emit, onEvent, limiter")] as const]),
+    ),
+    "on the `ctx` itself": [lend(input({ ctx: "triggers.wrapDB({ ...ctx, touched, put })" }), `${TRIGGER}\n${INDEX}\n${K}\nconst put = (c: any): void => { c[K]?.add("p"); };`, "callPut(ctx);"), BOXES, boxes("callPut")],
+    "on the `ctx`, inside an object": [lend(input({ ctx: "triggers.wrapDB({ ...ctx, touched, put })" }), `${TRIGGER}\n${INDEX}\n${K}\nconst put = (c: any): void => { c[K]?.add("p"); };`, "const o = { ctx }; callIn(o);"), BOXES, boxes("callIn")],
+    "on a copy, not known": [used("callPut({ ...ctx, put: pick() });", `const put = (c: any): void => { c[K]?.add("p"); };\nconst pick = (): any => put;`), BOXES, boxes("callPut")],
+    "put on the `ctx`": [used("(ctx as any).put = put; callPut(ctx);", `const put = (c: any): void => { c[K]?.add("p"); };`), BOXES, boxes("callPut")],
+    "in the options, afterwards": [used(`own.limit(ctx, "x");`, `const options: { rate: number } = { rate: 1 };\n(options as any).onLimit = (c: any): void => { c[K]?.add("p"); };\nconst own = new Limiter({}, options);`), BOXES, boxes("Limiter")],
+    "none, and the `ctx` holds a `Set`": [used("callIn({ ctx });"), BOXES, boxes("callIn"), true],
+  },
+  "what a package may ask for": {
+    "the key, by its name": [used(`mark(ctx, "x");`), BOXES, boxes("mark")],
+    "any key": [used(`markAny(ctx, "x");`), BOXES, boxes("markAny")],
+    "an object to put it in": [used(`const out: any = {}; fill(ctx, out); out.c[K]?.add("x");`), BOXES, boxes("fill")],
+    "an object of the package": [used(`limiter.limit(ctx, "x");`, `const use = (l: any) => { l.on((c: any) => { c[K]?.add("p"); }); };\nuse(limiter);`), BOXES, boxes("limiter")],
+    "an object that holds one": [used(`deps.own.limit(ctx, "x");`, `const deps = { own: new Limiter({}) };\ndeps.own.on((c: any) => { c[K]?.add("p"); });`), BOXES, boxes("Limiter")],
+  },
+  "a callback of the package": Object.fromEntries(
+    (
+      [
+        ["reads members of a document", "(doc: any) => doc._creationTime", true],
+        ["makes a list of them", "(doc: any) => [doc.body, -doc._creationTime, `${doc.kind}`]", true],
+        ["calls the language's methods", "(doc: any) => String(doc.body).toLowerCase().slice(0, 3)", true],
+        ["chooses", "({ body, kind = \"a\" }: any) => (body === \"x\" ? null : Math.max(1, kind.length))", true],
+        ["calls a function that does", "(doc: any) => bodyOf(doc)", true],
+        ["is a function that does", "bodyOf", true],
+        ["has a type", "(doc: { body: string }) => doc.body.length", true],
+        ["reads the key", "(doc: any) => { doc.touched?.add(\"p\"); return 1; }"],
+        ["reads it deeper", "(doc: any) => { doc.a?.b?.touched?.add(\"p\"); return 1; }"],
+        ["takes it out", "({ touched }: any) => { touched?.add(\"p\"); return 1; }"],
+        ["reads a computed key", "(doc: any) => { doc[K]?.add(\"p\"); return 1; }"],
+        ["lists its members", "(doc: any) => { for (const x of Object.values(doc)) (x as any)?.add?.(\"p\"); return 1; }"],
+        ["asks for each", "(doc: any) => { for (const x in doc) doc[x]?.add?.(\"p\"); return 1; }"],
+        ["reads `this`", "function (this: any, doc: any) { this?.a; return 1; }"],
+        ["reads `arguments`", "function (doc: any) { arguments[0][K]?.add(\"p\"); return 1; }"],
+        ["calls a function that reads it", "(doc: any) => { put(doc); return 1; }"],
+        ["calls what is not known", "(doc: any) => { TOOLS.get(\"put\")!(doc); return 1; }"],
+        ["keeps it outside", "(doc: any) => { last = doc; return 1; }"],
+        ["keeps it in another name of what is outside", "(doc: any) => { const s: any = store; s.kept = doc; return 1; }"],
+        ["keeps it in what is found outside", "(doc: any) => { const s: any = stores.get(\"a\"); s.kept = doc; return 1; }"],
+        ["keeps it in a list", "(doc: any) => { all.push(doc); return 1; }"],
+      ] as Array<[string, string, true?]>
+    ).map(([name, fn, same]) => [
+      name,
+      [used(`tree.leak(ctx, { a: 1 } as any);`.replace("leak", same ? "insert" : "leak"), `const bodyOf = (doc: any) => doc.body?.length ?? 0;\nconst put = (c: any): void => { c[K]?.add("p"); };\nconst TOOLS = new Map([["put", put]]);\nlet last: any;\nconst all: any[] = [];\nconst store: any = {};\nconst stores = new Map([["a", store]]);\nconst tree = new Tree({}, { sortKey: ${fn} });`).replace("{ a: 1 } as any", same ? `{ body: "x", kind: "b", _creationTime: 1 }` : `"x"`), BOXES, boxes("Tree"), same],
+    ]),
+  ),
+  "something made from it": {
+    "a getter of it": [used("put(box.mine);".replace("box", "{ c: ctx, get mine() { return (this as any).c; } }"), `const put = (c: any): void => { c[K]?.add("x"); };`)],
+    "a getter, in a constant": [used("const o = { c: ctx, get mine(): any { return this.c; } }; put(o.mine);", `const put = (c: any): void => { c[K]?.add("x"); };`)],
+    "a setter": [used("const o = { c: ctx, set go(by: string) { put(this.c, by); } }; o.go = \"x\";", `const put = (c: any, by: string): void => { c[K]?.add(by); };`)],
+    "a getter of a prototype": [used("const o: any = { __proto__: { get mine(): any { return (this as any).c; } }, c: ctx }; put(o.mine);", `const put = (c: any): void => { c[K]?.add("x"); };`)],
+    "what a generator answers": [used("put(each(ctx).next().value);", `function* each(c: any): any { return c; }\nconst put = (c: any): void => { c[K]?.add("x"); };`)],
+    "what a function that calls itself wraps": [used("put(wrap(ctx, 2).c.c);", `const wrap = (c: any, n: number): any => (n ? { c: wrap(c, n - 1) } : c);\nconst put = (c: any): void => { c[K]?.add("x"); };`)],
+    "what a function that calls itself gives back": [used("put(same(ctx, 2));", "const same = (c: LoanCtx, n: number): LoanCtx => (n ? same(c, n - 1) : c);\nconst put = (c: LoanCtx): void => { c.touched.add(\"x\"); };"), {}, "", true],
+    "a function that calls itself, and answers none": [used("walk(ctx, 2);", "const walk = (c: LoanCtx, n: number): number => { c.touched.add(\"w\" + n); return n ? walk(c, n - 1) + 1 : 0; };"), {}, "", true],
+  },
+  "a method of the `ctx`, beside a function that reads `this`": {
+    "one the builder put there": [lend(input({ ctx: "triggers.wrapDB({ ...ctx, touched, now: () => 1 })" }), `${TRIGGER}\n${INDEX}\nfunction other(this: any) { return this?.a; }`, "ctx.now(); void other;"), {}, "", true],
+    "one that takes the `ctx`": [lend(input({ ctx: "triggers.wrapDB({ ...ctx, touched, put })" }), `${TRIGGER}\n${INDEX}\nfunction other(this: any) { return this?.a; }\nconst put = (c: any, by: string): void => { c.db; void by; };`, "ctx.put(ctx, \"x\"); void other;"), {}, "", true],
+    "one that reads `this`": [lend(input({ ctx: "triggers.wrapDB({ ...ctx, touched, put })" }), `${TRIGGER}\n${INDEX}\n${K}\nfunction put(this: any) { this[K].add("x"); }`, "ctx.put();")],
   },
 };
 describe.each(Object.entries(CASES))("%s", (_, cases) => {

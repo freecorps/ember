@@ -85,6 +85,15 @@ export const onEvent = (fn) => { kept.push(fn); };
 export const emit = (ctx) => { for (const fn of kept) fn(ctx); };
 export const names = (x) => Object.keys(x);
 export const has = (x, k) => k in x;
+export const callPut = (c) => { c.put?.(c); };
+export const callIn = (o) => { o.ctx.put?.(o.ctx); };
+export const mark = (c, by) => { c.touched?.add(by); };
+export const markAny = (c, by) => { c.touched?.add(by); };
+export const fill = (c, out) => { out.c = c; };
+export const limiter = { hooks: [], on(fn) { this.hooks.push(fn); }, limit(c, name) { for (const fn of this.hooks) fn(c); return { ok: true }; } };
+export const define = (base, def) => base(def);
+export class Tree { constructor(c, o) { this.o = o; } insert(ctx, doc) { this.o.sortKey(doc); return null; } leak(ctx, doc) { this.o.sortKey(ctx); } }
+export class Pool { constructor(c, o) { this.o = o; } }
 export class Limiter { constructor(c, o = {}) { this.o = o; this.hooks = []; } on(fn) { this.hooks.push(fn); } limit(ctx, name) { this.o.onLimit?.(ctx); for (const fn of this.hooks) fn(ctx); return { ok: !!ctx.db }; } self(ctx) { return { ok: true, held: ctx }; } }
 `,
   "../node_modules/boxes/index.d.ts": `export interface AnyCtx { db: unknown }
@@ -98,6 +107,15 @@ export declare function onEvent(fn: (ctx: AnyCtx) => void): void;
 export declare function emit(ctx: AnyCtx): void;
 export declare function names(x: AnyCtx | object): string[];
 export declare function has(x: any, k: string): boolean;
+export declare function callPut(c: AnyCtx): void;
+export declare function callIn(o: { ctx: AnyCtx }): void;
+export declare function mark(c: { db: unknown; touched?: Set<string> }, by: string): void;
+export declare function markAny(c: { db: unknown; [key: string]: unknown }, by: string): void;
+export declare function fill(c: AnyCtx, out: object): void;
+export declare const limiter: { on(fn: (ctx: AnyCtx) => void): void; limit(ctx: AnyCtx, name: string): { ok: boolean } };
+export declare function define<T>(base: T, def: any): any;
+export declare class Tree { constructor(component: unknown, o: { sortKey: (doc: any) => any }); insert(ctx: AnyCtx, doc: any): null; leak(ctx: AnyCtx, doc: any): void; }
+export declare class Pool { constructor(component: unknown, o: { onComplete: (ctx: any, job: { id: string }) => any }); }
 export declare class Limiter { constructor(component: unknown, o?: { rate?: number; onLimit?: (ctx: AnyCtx) => void }); on(fn: (ctx: AnyCtx) => void): void; limit(ctx: AnyCtx, name: string): { ok: boolean }; self(ctx: AnyCtx): { ok: boolean; held: unknown }; }
 `,
 };
