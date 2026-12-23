@@ -566,6 +566,7 @@ describe("which error is seen", () => {
 async function guard(ctx: QueryCtx) { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); return true; }
 async function one(ctx: QueryCtx, k: number) { for (let i = 0; i < k; i++) await ctx.db.query("docs").first(); throw new Error(k === 1 ? "denied" : "missing"); }
 async function fine(ctx: QueryCtx) { return (await ctx.db.query("docs").collect()).length; }
+async function subject(ctx: QueryCtx) { await ctx.db.query("docs").first(); await ctx.db.query("audit").first(); const who = await ctx.auth.getUserIdentity(); return who!.subject; }
 const told = (e: Error) => (e.message === "denied" ? "denied" : "public");
 `;
   const IS = 'return (e as Error).message === "denied" ? "denied" : "public";';
@@ -574,14 +575,17 @@ const told = (e: Error) => (e.message === "denied" ? "denied" : "public");
     "K4: two items of a list": `try { await Promise.all([3, 1].map((k) => one(ctx, k))); } catch (e) { ${IS} }`,
     "an error that is handed on": "try { await Promise.all([row(ctx), guard(ctx)]); } catch (e) { throw new Error((e as Error).message); }",
     "a `.catch()`": "return await Promise.all([row(ctx), guard(ctx)]).then(() => \"public\").catch((e) => told(e));",
+    "one that fails with no `throw`": `try { await Promise.all([subject(ctx), guard(ctx)]); } catch (e) { ${IS} }`,
+    "the same, with a `.catch()`": 'return await Promise.all([subject(ctx), guard(ctx)]).then(() => "public").catch(told);',
+    "one that is not known to fail": `try { await Promise.all([guard(ctx), fine(ctx)]); } catch (e) { ${IS} }`,
     "a `.catch()` of a function by its name": 'return await Promise.all([row(ctx), guard(ctx)]).then(() => "public").catch(told);',
   };
   const NOTHING: Record<string, string> = {
+    "one that only asks who calls": `try { await Promise.all([ctx.auth.getUserIdentity(), guard(ctx)]); } catch (e) { ${IS} }`,
     "no `catch`": "await Promise.all([row(ctx), guard(ctx)]);",
     "a `catch` that does not look at it": 'try { await Promise.all([row(ctx), guard(ctx)]); } catch { return "failed"; }',
     "the same, that has a name for it": 'try { await Promise.all([row(ctx), guard(ctx)]); } catch (e) { return "failed"; }',
     "a `finally`": "try { await Promise.all([row(ctx), guard(ctx)]); } finally { void 0; }",
-    "one that may fail": `try { await Promise.all([guard(ctx), fine(ctx)]); } catch (e) { ${IS} }`,
   };
   it("converts, and names the two where a `catch` of the function looks at it", async () => {
     const all = { ...REVIEW, ...NOTHING };
