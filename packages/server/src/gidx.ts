@@ -11,6 +11,7 @@
 // shard's version: it must have grown with every commit, and it must be the version of the state the call reads.
 
 import { compareBytes, encodeKey } from "@freecorps/ember-values";
+import { wellFormed } from "./directory.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import type { GlobalIndexClaimant } from "./global-index.ts";
 import { murmur3x86_32 } from "./hash.ts";
@@ -21,6 +22,10 @@ import type { Doc, RowChange } from "./types.ts";
 
 /** Pairs per batch, and rows per page of a resend. */
 export const GIDX_BATCH = 500;
+/** Both end at this many bytes of keys, too: a key may be as long as a row, and the shard has 128 MB. */
+export const GIDX_BYTES = 1 << 20;
+/** Rows whose keys are in memory at once, whatever their length. */
+const GIDX_ROWS = 20;
 /** Ids of one claimant, and claimants looked at per page of a lookup. */
 export const GIDX_IDS = 5;
 export const GIDX_PAGE = 100;
@@ -46,9 +51,10 @@ export type GidxMessage = { shard: string } & (GidxCall extends infer C ? (C ext
 
 /**
  * A bucket's answer. `behind`: the batch is not of the source's current epoch, or older than its mark. `unknown`: no such
- * source. `held`: an opening that names the wrong nonce to replace; `nonce` is the right one (null: it has none).
+ * source. `held`: an opening that names the wrong nonce to replace; `nonce` is the right one (null: it has none). `old`: the
+ * index was removed since the caller's build; the shard calls `failed`, and the lane waits for a newer version of it.
  */
-export type GidxReply = { ok: true; ep: number } | { ok: false; why: "behind" | "unknown" } | { ok: false; why: "held"; nonce: string | null };
+export type GidxReply = { ok: true; ep: number } | { ok: false; why: "behind" | "unknown" } | { ok: false; why: "old" } | { ok: false; why: "held"; nonce: string | null };
 
 /** A global index as the shard's side needs it. */
 export type GidxIndex = {
@@ -66,11 +72,19 @@ export function globalIndexesOf(manifest: SchemaManifest): GidxIndex[] {
   );
 }
 
+/**
+ * The key of an index's values, for a lookup too. SQLite keeps U+FFFD in the place of a lone surrogate, so a key has it as
+ * well: the document that was written and the row that is read have the same one.
+ */
+export function gidxKeyOf(values: readonly unknown[]): Uint8Array {
+  return encodeKey(values.map((x) => (typeof x === "string" ? wellFormed(x) : x)));
+}
+
 /** A document's key in the index, or null when a field is missing (no entry; `null` is a value). */
 export function gidxKey(fields: readonly string[], doc: Doc | null | undefined): Uint8Array | null {
   if (!doc) return null;
   const values = fields.map((f) => fieldOf(doc, f));
-  return values.includes(undefined) ? null : encodeKey(values);
+  return values.includes(undefined) ? null : gidxKeyOf(values);
 }
 
 /** The `fmt` byte of the route key (catalog.md §3): frozen for this encoding of keys. */
@@ -121,14 +135,20 @@ export const GIDX_SOURCE_DDL: readonly string[] = [
   // `more`: what the bucket was last told. `owed`: the bucket lost what this lane had sent, so the lane needs a resend.
   `CREATE TABLE IF NOT EXISTS _ember_gidx_lanes (index_id TEXT NOT NULL, b INTEGER NOT NULL, ep INTEGER NOT NULL, nonce TEXT NOT NULL, more INTEGER NOT NULL DEFAULT 0,
     owed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY (index_id, b)) WITHOUT ROWID`,
+  // What `work` and the resend look for. A lane at rest is in none of them, and there may be 4096 lanes per index.
+  "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_closed ON _ember_gidx_lanes (index_id, next_at) WHERE ep = 0",
+  "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_more ON _ember_gidx_lanes (index_id, next_at) WHERE more = 1",
+  "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_owed ON _ember_gidx_lanes (index_id, b) WHERE owed = 1",
   // `epoch`: the engine's, to which the lanes belong. `build`: the one the last finished resend covered; 0 = one is owed.
-  `CREATE TABLE IF NOT EXISTS _ember_gidx_state (index_id TEXT PRIMARY KEY, epoch TEXT NOT NULL, build INTEGER NOT NULL) WITHOUT ROWID`,
+  // `since`: the env's build when the lanes were last forgotten, so that every lane is newer.
+  `CREATE TABLE IF NOT EXISTS _ember_gidx_state (index_id TEXT PRIMARY KEY, epoch TEXT NOT NULL, build INTEGER NOT NULL, since INTEGER NOT NULL) WITHOUT ROWID`,
   // The one resend in progress (`b` null: of every bucket; `cursor`: the last row done), or, with no index, the
   // buckets in which a broken history still has to open every index (`open`, a bit each).
   `CREATE TABLE IF NOT EXISTS _ember_gidx_job (one INTEGER PRIMARY KEY CHECK (one = 1), index_id TEXT, b INTEGER, build INTEGER NOT NULL, cursor INTEGER, open BLOB)`,
 ];
 
-type Lane = { ep: number; nonce: string; more: boolean; owed: boolean; attempts: number };
+type Lane = { ep: number; nonce: string; more: boolean; owed: boolean; attempts: number; nextAt: number };
+type IndexState = { epoch: string; build: number; since: number };
 type Job = { index: string | null; b: number | null; build: number; cursor: number | null; open: Uint8Array | null };
 type Bound = GidxIndex & { layout: Layout; select: string };
 
@@ -139,7 +159,10 @@ export type GidxSourceOptions = {
   manifest: SchemaManifest;
   /** The layout's N. */
   buckets: number;
-  /** The build of an index in the env (`EMBER_GIDX`). Missing or 0 counts as 1: a resend can always be owed. */
+  /**
+   * The build of an index in the env (`EMBER_GIDX`). 0: the buckets have not been told of it, so its pairs wait and nothing
+   * is sent. Without the function every index has build 1.
+   */
   buildOf?: (index: string) => number;
   nonce?: () => string;
 };
@@ -200,12 +223,12 @@ export class GidxSource {
   }
 
   private target(index: string): number {
-    return Math.max(1, this.o.buildOf?.(index) ?? 1);
+    return this.byId.has(index) ? (this.o.buildOf?.(index) ?? 1) : 0;
   }
 
-  private states(): Map<string, { epoch: string; build: number }> {
+  private states(): Map<string, IndexState> {
     if (!this.hasTables()) return new Map();
-    return new Map(this.exec("SELECT * FROM _ember_gidx_state").map((r) => [r.index_id as string, { epoch: r.epoch as string, build: Number(r.build) }]));
+    return new Map(this.exec("SELECT * FROM _ember_gidx_state").map((r) => [r.index_id as string, { epoch: r.epoch as string, build: Number(r.build), since: Number(r.since) }]));
   }
 
   // ---- history (§3.6, §3.7)
@@ -225,7 +248,7 @@ export class GidxSource {
       this.exec("DELETE FROM _ember_gidx_job WHERE index_id = ?", index);
       if (!mine) continue;
       const empty = this.exec(`SELECT 1 AS x FROM ${q(mine.table)} LIMIT 1`).length === 0;
-      this.exec("INSERT INTO _ember_gidx_state (index_id, epoch, build) VALUES (?, ?, ?)", index, epoch, empty ? this.target(index) : 0);
+      this.exec("INSERT INTO _ember_gidx_state (index_id, epoch, build, since) VALUES (?, ?, ?, ?)", index, epoch, empty ? this.target(index) : 0, this.target(index));
     }
     this.reset();
   }
@@ -247,7 +270,7 @@ export class GidxSource {
   broken(epoch: string): void {
     this.ensure();
     this.exec("DELETE FROM _ember_gidx_lanes");
-    this.exec("UPDATE _ember_gidx_state SET epoch = ?, build = 0", epoch);
+    for (const index of this.states().keys()) this.exec("UPDATE _ember_gidx_state SET epoch = ?, build = 0, since = ? WHERE index_id = ?", epoch, this.target(index), index);
     const open = new Uint8Array(Math.ceil(this.o.buckets / 8));
     for (let b = 0; b < this.o.buckets; b++) open[b >> 3]! |= 1 << (b & 7);
     this.exec("INSERT OR REPLACE INTO _ember_gidx_job (one, index_id, b, build, cursor, open) VALUES (1, NULL, NULL, 0, NULL, ?)", open);
@@ -287,7 +310,7 @@ export class GidxSource {
 
   private lane(index: string, b: number): Lane | undefined {
     const r = this.exec("SELECT * FROM _ember_gidx_lanes WHERE index_id = ? AND b = ?", index, b)[0];
-    return r && { ep: Number(r.ep), nonce: r.nonce as string, more: r.more === 1, owed: r.owed === 1, attempts: Number(r.attempts) };
+    return r && { ep: Number(r.ep), nonce: r.nonce as string, more: r.more === 1, owed: r.owed === 1, attempts: Number(r.attempts), nextAt: Number(r.next_at) };
   }
 
   private job(): Job | undefined {
@@ -303,27 +326,43 @@ export class GidxSource {
     return (this.states().get(index)?.build ?? 0) < this.target(index);
   }
 
-  /** The lanes with something to send, those to be opened first: no resend's page matters before a bucket knows of it. */
-  work(): GidxWork[] {
+  /**
+   * The lanes with something to send and no call in flight, those to be opened first: no resend's page matters before a
+   * bucket knows of it. It ends once it has `limit` lanes whose time has come by `now`; with fewer it has seen all.
+   */
+  work(now = Infinity, limit = Infinity): GidxWork[] {
     if (!this.hasTables()) return [];
     const job = this.job();
+    const states = this.states();
     const lanes = new Map<string, GidxWork>();
-    const rows = new Map(this.exec("SELECT * FROM _ember_gidx_lanes").map((r) => [laneKey(r.index_id as string, Number(r.b)), r]));
-    const add = (index: string, b: number) => {
+    let due = 0;
+    const add = (index: string, b: number, nextAt: number) => {
       const k = laneKey(index, b);
-      if (this.byId.has(index)) lanes.set(k, { index, b, nextAt: Number(rows.get(k)?.next_at ?? 0) });
+      if (!this.target(index) || lanes.has(k) || this.inFlight.has(k)) return;
+      lanes.set(k, { index, b, nextAt });
+      if (nextAt <= now) due++;
     };
-    for (const r of rows.values()) if (r.ep === 0) add(r.index_id as string, Number(r.b));
-    for (const k of this.page?.lanes.keys() ?? []) add(k.split("/")[0]!, Number(k.split("/")[1]));
+    // The soonest of each index, and one more for each that a call in flight takes out.
+    const most = limit === Infinity ? -1 : limit + this.inFlight.size + 1;
+    const some = (where: string, index: string) => this.exec(`SELECT b, next_at FROM _ember_gidx_lanes WHERE index_id = ? AND ${where} ORDER BY next_at LIMIT ?`, index, most);
+    for (const { id } of this.indexes) if (due < limit) for (const r of some("ep = 0", id)) add(id, Number(r.b), Number(r.next_at));
+    for (const k of this.page?.lanes.keys() ?? []) {
+      if (due >= limit) break;
+      const [index, b] = [k.split("/")[0]!, Number(k.split("/")[1])];
+      add(index, b, this.lane(index, b)?.nextAt ?? 0);
+    }
     // One step per lane of the outbox, not one per row.
-    for (let at: [number, string] = [-1, ""]; ; ) {
+    for (let at: [number, string] = [-1, ""]; due < limit; ) {
       const r = this.exec("SELECT b, index_id FROM _ember_gidx_out WHERE (b, index_id) > (?, ?) ORDER BY b, index_id LIMIT 1", ...at)[0];
       if (!r) break;
       at = [Number(r.b), r.index_id as string];
-      add(at[1], at[0]);
+      add(at[1], at[0], this.lane(at[1], at[0])?.nextAt ?? 0);
     }
     // The bucket was told `more`, and that is over: it has to hear so.
-    for (const r of rows.values()) if (r.more === 1 && !this.resending(r.index_id as string, Number(r.b), r.owed === 1, job)) add(r.index_id as string, Number(r.b));
+    for (const { id } of this.indexes) {
+      if (due >= limit || (states.get(id)?.build ?? 0) < this.target(id) || (job?.index === id && job.b === null)) continue;
+      for (const r of some("more = 1 AND owed = 0", id)) if (job?.index !== id || job.b !== Number(r.b)) add(id, Number(r.b), Number(r.next_at));
+    }
     return [...lanes.values()];
   }
 
@@ -335,12 +374,19 @@ export class GidxSource {
     const k = laneKey(index, b);
     if (!this.hasTables() || this.inFlight.has(k)) return null;
     const mine = this.byId.get(index);
-    if (!mine) return null;
+    if (!mine || !this.target(index)) return null;
     const lane = this.lane(index, b);
     const page = this.page?.lanes.get(k) ?? [];
-    const waiting = this.exec("SELECT key, id FROM _ember_gidx_out WHERE b = ? AND index_id = ? ORDER BY key, id LIMIT ?", b, index, GIDX_BATCH - page.length + 1);
-    const rest = waiting.length > GIDX_BATCH - page.length;
-    if (rest) waiting.pop();
+    // The lengths first: SQLite answers them without reading the keys.
+    const room = GIDX_BATCH - page.length;
+    const lengths = this.exec("SELECT LENGTH(key) AS n FROM _ember_gidx_out WHERE b = ? AND index_id = ? ORDER BY key, id LIMIT ?", b, index, room + 1).map((r) => Number(r.n));
+    let take = 0;
+    for (let bytes = page.reduce((n, p) => n + p.key.length, 0); take < Math.min(room, lengths.length); take++) {
+      bytes += lengths[take]!;
+      if (bytes > GIDX_BYTES && take + page.length > 0) break;
+    }
+    const rest = lengths.length > take;
+    const waiting = take ? this.exec("SELECT key, id FROM _ember_gidx_out WHERE b = ? AND index_id = ? ORDER BY key, id LIMIT ?", b, index, take) : [];
     const more = rest || this.resending(index, b, lane?.owed ?? false, this.job());
     if (!page.length && !waiting.length && lane?.ep !== 0 && (!lane?.more || more)) return null;
     const pairs = this.look(mine, [...page, ...waiting.map((r) => ({ key: r.key as Uint8Array, id: r.id as string }))]);
@@ -360,16 +406,21 @@ export class GidxSource {
   private look(i: Bound, pairs: readonly GidxPair[]): GidxCall["pairs"] {
     let storage = this.storages.get(i.table);
     if (!storage) this.storages.set(i.table, (storage = readStorage(this.exec, i.table)));
-    const rows = selectByIds(this.exec, i.table, storage, pairs.map((p) => p.id), i.select);
-    const keys = new Map([...rows].map(([id, r]) => [id, gidxKey(i.fields, decodeRow(i.layout, r))]));
-    return pairs.map((p) => {
-      const now = keys.get(p.id);
-      return { ...p, present: !!now && compareBytes(now, p.key) === 0 };
-    });
+    const out: GidxCall["pairs"] = [];
+    while (out.length < pairs.length) {
+      const part = pairs.slice(out.length, out.length + GIDX_ROWS);
+      const rows = selectByIds(this.exec, i.table, storage, part.map((p) => p.id), i.select);
+      const keys = new Map([...rows].map(([id, r]) => [id, gidxKey(i.fields, decodeRow(i.layout, r))]));
+      for (const p of part) {
+        const now = keys.get(p.id);
+        out.push({ ...p, present: !!now && compareBytes(now, p.key) === 0 });
+      }
+    }
+    return out;
   }
 
   /** The bucket's answer to `call`. `epoch`: the engine's, for a bucket that says this shard went back. */
-  answer(call: GidxCall, reply: GidxReply, epoch: string): void {
+  answer(call: GidxCall, reply: Exclude<GidxReply, { why: "old" }>, epoch: string): void {
     const { index, b } = call;
     const k = laneKey(index, b);
     const mine = this.inFlight.get(k);
@@ -451,25 +502,41 @@ export class GidxSource {
     if (!this.hasTables() || this.page) return false;
     let job = this.job();
     if (job?.open) return false;
+    if (job && !this.target(job.index!)) {
+      // This version does not send the index: its resend starts again with the build that comes.
+      this.exec("DELETE FROM _ember_gidx_job");
+      job = undefined;
+    }
     if (!job) {
       job = this.nextJob();
       if (!job) return false;
     }
     const i = this.byId.get(job.index!)!;
-    const after = job.cursor === null ? "" : `WHERE "_rowid" > ${job.cursor}`;
-    const rows = this.exec(`SELECT "_rowid" AS "__rowid", ${i.select} FROM ${q(i.table)} ${after} ORDER BY "_rowid" LIMIT ${GIDX_BATCH}`);
     const lanes = new Map<string, GidxPair[]>();
-    for (const r of rows) {
-      const key = gidxKey(i.fields, decodeRow(i.layout, r));
-      const b = key && gidxBucketOf(i.id, key, this.o.buckets);
-      if (b === null || (job.b !== null && job.b !== b)) continue;
-      const k = laneKey(i.id, b);
-      const pairs = lanes.get(k);
-      if (pairs) pairs.push({ key: key!, id: r._id as string });
-      else lanes.set(k, [{ key: key!, id: r._id as string }]);
+    let end = job.cursor;
+    let last = false;
+    let bytes = 0;
+    for (let rows = 0; !last && rows < GIDX_BATCH && bytes < GIDX_BYTES; rows += GIDX_ROWS) {
+      const some = this.exec(`SELECT "_rowid" AS "__rowid", ${i.select} FROM ${q(i.table)} ${end === null ? "" : `WHERE "_rowid" > ${end}`} ORDER BY "_rowid" LIMIT ${GIDX_ROWS}`);
+      last = some.length < GIDX_ROWS;
+      for (const r of some) {
+        if (bytes >= GIDX_BYTES) {
+          last = false;
+          break;
+        }
+        end = Number(r.__rowid);
+        const key = gidxKey(i.fields, decodeRow(i.layout, r));
+        const b = key && gidxBucketOf(i.id, key, this.o.buckets);
+        if (b === null || (job.b !== null && job.b !== b)) continue;
+        bytes += key!.length;
+        const k = laneKey(i.id, b);
+        const pairs = lanes.get(k);
+        if (pairs) pairs.push({ key: key!, id: r._id as string });
+        else lanes.set(k, [{ key: key!, id: r._id as string }]);
+      }
     }
     // A call in flight was read before this page: the lane's next one takes it.
-    this.page = { lanes, end: rows.length ? Number(rows[rows.length - 1]!.__rowid) : null, last: rows.length < GIDX_BATCH };
+    this.page = { lanes, end, last };
     this.endPage();
     return true;
   }
@@ -481,10 +548,15 @@ export class GidxSource {
     if (index !== undefined) {
       const build = this.target(index);
       this.exec("INSERT INTO _ember_gidx_job (one, index_id, b, build) VALUES (1, ?, NULL, ?)", index, build);
-      // A new epoch in each bucket, so that what this resend does not say again becomes void.
-      this.exec("UPDATE _ember_gidx_lanes SET ep = 0 WHERE index_id = ? AND ep > 0", index);
       this.exec("UPDATE _ember_gidx_lanes SET owed = 0 WHERE index_id = ? AND owed = 1", index);
-      for (const [k, { call }] of this.inFlight) if (call.index === index && call.kind === "batch") this.inFlight.delete(k);
+      // A new epoch in each bucket, so that what this resend does not say again becomes void. Not when every lane is
+      // newer than what the resend is for (a broken history): each has told its bucket `more` since it was opened, for
+      // this build, and nothing else.
+      const state = states.get(index);
+      if (state?.build !== 0 || state.since !== build) {
+        this.exec("UPDATE _ember_gidx_lanes SET ep = 0 WHERE index_id = ? AND ep > 0", index);
+        for (const [k, { call }] of this.inFlight) if (call.index === index && call.kind === "batch") this.inFlight.delete(k);
+      }
       return this.job();
     }
     const lane = this.exec("SELECT index_id, b FROM _ember_gidx_lanes WHERE owed = 1 ORDER BY index_id, b LIMIT 1")[0];
@@ -510,37 +582,42 @@ export class GidxSource {
 
   /**
    * Per index: the build this shard is done with (0: something is owed). The walk of a build asks this. `ready` makes
-   * every source void that was not heard since the build began, so a lane still to be opened is not done either.
+   * every source void that was not heard since the build began, so a lane still to be opened is not done either, nor is a
+   * bucket.
    */
   builds(): Map<string, number> {
     const states = this.states();
-    const closed = new Set(this.hasTables() ? this.exec("SELECT DISTINCT index_id AS i FROM _ember_gidx_lanes WHERE ep = 0").map((r) => r.i as string) : []);
-    return new Map(this.indexes.map((i) => [i.id, closed.has(i.id) ? 0 : (states.get(i.id)?.build ?? 0)]));
+    const reopening = !!this.job()?.open;
+    const closed = (index: string) => reopening || (this.hasTables() && this.exec("SELECT 1 AS x FROM _ember_gidx_lanes WHERE index_id = ? AND ep = 0 LIMIT 1", index).length > 0);
+    return new Map(this.indexes.map((i) => [i.id, closed(i.id) ? 0 : (states.get(i.id)?.build ?? 0)]));
   }
 }
 
 // ------------------------------------------------------------------------------------------------ the index bucket
+
+/** How the nonce of a forgotten source begins. A shard's begins with a hex digit, and `-` sorts before all of them. */
+const FORGOTTEN = "-";
+const IS_FORGOTTEN = "nonce < '0'";
 
 export const GIDX_BUCKET_DDL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS _ember_gidx (ix INTEGER NOT NULL, dk BLOB NOT NULL, src INTEGER NOT NULL, id TEXT NOT NULL, ep INTEGER NOT NULL, PRIMARY KEY (ix, dk, src, id)) WITHOUT ROWID`,
   // A source is a lane as the bucket sees it. AUTOINCREMENT: a number never names a second tenant, not even in an entry
   // that is still to be swept. `ver`: the mark. `floor`: entries of earlier epochs are void. `nonce` "-…": forgotten.
   `CREATE TABLE IF NOT EXISTS _ember_gidx_sources (src INTEGER PRIMARY KEY AUTOINCREMENT, shard TEXT NOT NULL, ix INTEGER NOT NULL, ep INTEGER NOT NULL, nonce TEXT NOT NULL,
-    ver INTEGER NOT NULL, more INTEGER NOT NULL, floor INTEGER NOT NULL, build INTEGER NOT NULL, UNIQUE (shard, ix))`,
-  "CREATE INDEX IF NOT EXISTS _ember_gidx_sources_more ON _ember_gidx_sources(ix) WHERE more = 1",
-  // `build`: the highest heard of. `ready`: the last one of which every shard is known to be done. `inc`: changes when
-  // the bucket loses its data or `ready` is taken back, so that a late `ready` finds another one.
-  "CREATE TABLE IF NOT EXISTS _ember_gidx_indexes (ix INTEGER PRIMARY KEY AUTOINCREMENT, index_id TEXT NOT NULL UNIQUE, inc TEXT NOT NULL, build INTEGER NOT NULL, ready INTEGER NOT NULL, secret TEXT)",
+    ver INTEGER NOT NULL, more INTEGER NOT NULL, floor INTEGER NOT NULL, build INTEGER NOT NULL, UNIQUE (ix, shard))`,
+  "CREATE INDEX IF NOT EXISTS _ember_gidx_sources_more ON _ember_gidx_sources (ix, build) WHERE more = 1",
+  `CREATE INDEX IF NOT EXISTS _ember_gidx_sources_gone ON _ember_gidx_sources (src) WHERE ${IS_FORGOTTEN}`,
+  // `index_id` null: removed, and `drop` deletes what this row had. `build`: the highest heard of. `ready`: the last one
+  // of which every shard is known to be done. `inc`: changes when the bucket loses its data or `ready` is taken back, so
+  // that a late `ready` finds another one. `since`: a call for an earlier build is from before the index was removed.
+  "CREATE TABLE IF NOT EXISTS _ember_gidx_indexes (ix INTEGER PRIMARY KEY AUTOINCREMENT, index_id TEXT UNIQUE, inc TEXT NOT NULL, build INTEGER NOT NULL, ready INTEGER NOT NULL, secret TEXT, since INTEGER NOT NULL)",
 ];
 
 type Source = { src: number; ep: number; nonce: string; ver: number; more: boolean; floor: number };
-type IndexRow = { ix: number; inc: string; build: number; ready: number; secret: string | null };
+type IndexRow = { ix: number; inc: string; build: number; ready: number; secret: string | null; since: number };
 
 /** What a lookup asks a bucket. `build` and `check`: what the asking version and its secret expect. */
 export type GidxLookup = { index: string; dk: Uint8Array; build: number; check: string; cursor?: string | null };
-
-/** How the nonce of a forgotten source begins: no shard ever makes one that does. */
-const FORGOTTEN = "-";
 
 /** An index bucket's side. The caller creates the tables (`GIDX_BUCKET_DDL`) when the object takes its role. */
 export class GidxBucket {
@@ -553,13 +630,13 @@ export class GidxBucket {
 
   private index(id: string): IndexRow | undefined {
     const r = this.exec("SELECT * FROM _ember_gidx_indexes WHERE index_id = ?", id)[0];
-    return r && { ix: Number(r.ix), inc: r.inc as string, build: Number(r.build), ready: Number(r.ready), secret: r.secret as string | null };
+    return r && { ix: Number(r.ix), inc: r.inc as string, build: Number(r.build), ready: Number(r.ready), secret: r.secret as string | null, since: Number(r.since) };
   }
 
   /** The index's row, which now knows of `build`. */
   private heard(id: string, build: number): IndexRow {
     const row = this.index(id);
-    if (!row) this.exec("INSERT INTO _ember_gidx_indexes (index_id, inc, build, ready) VALUES (?, ?, ?, 0)", id, this.nonce(), build);
+    if (!row) this.exec("INSERT INTO _ember_gidx_indexes (index_id, inc, build, ready, since) VALUES (?, ?, ?, 0, 0)", id, this.nonce(), build);
     else if (build > row.build) this.exec("UPDATE _ember_gidx_indexes SET build = ? WHERE ix = ?", build, row.ix);
     else return row;
     return this.index(id)!;
@@ -572,6 +649,7 @@ export class GidxBucket {
 
   /** A shard's call (§3.3 step 4), all or nothing in the caller's transaction. */
   receive(m: GidxMessage): GidxReply {
+    if (m.build < (this.index(m.index)?.since ?? 0)) return { ok: false, why: "old" };
     let s: Omit<Source, "src"> & { src?: number } | undefined = this.source(m.shard, m.index);
     if (m.kind === "batch") {
       if (!s) return { ok: false, why: "unknown" };
@@ -583,12 +661,15 @@ export class GidxBucket {
     }
     if (s && m.v < s.ver) return { ok: false, why: "behind" };
     const { ix, build } = this.heard(m.index, m.build);
-    s ??= { ep: 1, nonce: m.nonce, ver: -1, more: true, floor: 0 };
+    // A new source begins at the epoch of its number, which no source ever had: a late opening of a lane that the bucket
+    // has forgotten since must not find the lane's own `(nonce, ep)` again, or the lane would go on as if nothing happened.
+    const next = s ? 0 : 1 + Number(this.exec("SELECT COALESCE(MAX(seq), 0) AS n FROM sqlite_sequence WHERE name = '_ember_gidx_sources'")[0]!.n);
+    s ??= { ep: next, nonce: m.nonce, ver: -1, more: true, floor: 0 };
     // At the mark's own version `more` only goes off: another call of that version may be a late one.
     const more = m.more && (m.v > s.ver || s.more);
     const row = [s.ep, s.nonce, m.v, flag(more), more ? s.floor : s.ep, build];
-    let { src } = s;
-    if (src === undefined) src = Number(this.exec("INSERT INTO _ember_gidx_sources (ep, nonce, ver, more, floor, build, shard, ix) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING src", ...row, m.shard, ix)[0]!.src);
+    const src = s.src ?? next;
+    if (s.src === undefined) this.exec("INSERT INTO _ember_gidx_sources (ep, nonce, ver, more, floor, build, shard, ix, src) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ...row, m.shard, ix, src);
     else this.exec("UPDATE _ember_gidx_sources SET ep = ?, nonce = ?, ver = ?, more = ?, floor = ?, build = ? WHERE src = ?", ...row, src);
     for (const p of m.pairs) {
       if (p.present) this.exec("INSERT INTO _ember_gidx (ix, dk, src, id, ep) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET ep = excluded.ep WHERE ep <> excluded.ep", ix, p.dk, src, p.id, s.ep);
@@ -614,29 +695,38 @@ export class GidxBucket {
         break;
       }
       after = Number(r.src);
-      const s = this.exec("SELECT shard, floor FROM _ember_gidx_sources WHERE src = ? AND build >= ?", after, ix.ready)[0];
+      const s = this.exec(`SELECT shard, floor FROM _ember_gidx_sources WHERE src = ? AND build >= ? AND NOT (${IS_FORGOTTEN})`, after, ix.ready)[0];
       if (!s) continue;
       const ids = this.exec("SELECT id FROM _ember_gidx WHERE ix = ? AND dk = ? AND src = ? AND ep >= ? ORDER BY id LIMIT ?", ix.ix, l.dk, after, s.floor!, GIDX_IDS + 1).map((x) => x.id as string);
       if (ids.length) claimants.push({ shard: s.shard as string, ids: ids.slice(0, GIDX_IDS) as GlobalIndexClaimant["ids"], more: ids.length > GIDX_IDS });
     }
-    const complete = ix.ready >= Math.max(1, l.build) && ix.secret === l.check && this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND more = 1 AND build >= ? LIMIT 1", ix.ix, ix.ready).length === 0;
+    const complete = l.build > 0 && ix.ready >= l.build && ix.secret === l.check && this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND more = 1 AND build >= ? LIMIT 1", ix.ix, ix.ready).length === 0;
     return { claimants, cursor: next === null ? null : String(next), complete };
   }
 
   // ---- builds (§3.7)
 
   /**
-   * `build` begins: what `ready` has to bring back. Before a shard can learn of it (the CLI deploys after): a bucket that
-   * lost what a shard had sent for this build must have another `inc` by then.
+   * `build` begins. `inc`: what `ready` has to bring back. Before a shard can learn of the build (the CLI deploys after): a
+   * bucket that lost what a shard had sent for it must have another `inc` by then.
+   *
+   * `since`: the number after the last removal of the index, which the registry keeps (0: there was none). A version
+   * without the index told nobody of its writes, so from here on nothing that was sent before it counts.
+   *
+   * `least`: if it is above `build`, the registry went back or another deploy removed the index meanwhile. The CLI then
+   * starts again with a number that is not below it.
    */
-  announce(index: string, build: number): string {
-    return this.heard(index, build).inc;
+  announce(index: string, build: number, since = 0): { inc: string; least: number } {
+    const row = this.heard(index, build);
+    if (since > row.since) this.exec("UPDATE _ember_gidx_indexes SET since = ?, ready = 0, inc = ? WHERE ix = ?", since, this.nonce(), row.ix);
+    const now = this.index(index)!;
+    return { inc: now.inc, least: Math.max(now.build, now.since) };
   }
 
   /** Every shard is done with `build`. False: this bucket lost its data, or `ready` was taken back, since `announce`. */
   ready(index: string, build: number, inc: string, check: string): boolean {
     const row = this.index(index);
-    if (!row || row.inc !== inc) return false;
+    if (!row || row.inc !== inc || build < row.since) return false;
     if (build >= row.ready) this.exec("UPDATE _ember_gidx_indexes SET ready = ?, secret = ? WHERE ix = ?", build, check, row.ix);
     return true;
   }
@@ -646,15 +736,25 @@ export class GidxBucket {
     this.exec("UPDATE _ember_gidx_indexes SET ready = 0, inc = ? WHERE index_id = ?", this.nonce(), index);
   }
 
-  /** Removes the index, `limit` entries per call. True once it is gone, or when it is wanted again: a later build came. */
-  drop(index: string, upTo: number, limit: number): boolean {
+  /**
+   * The removal with the number `upTo`: from now on the bucket has nothing of the index and takes nothing of a build up to
+   * that number, and `drop` deletes what it had. False: it is wanted again, a later build came.
+   */
+  remove(index: string, upTo: number): boolean {
     const row = this.index(index);
-    if (!row || row.build > upTo) return true;
-    if (row.ready) this.withdraw(index);
-    this.exec("DELETE FROM _ember_gidx WHERE ix = ? AND (dk, src, id) IN (SELECT dk, src, id FROM _ember_gidx WHERE ix = ? LIMIT ?)", row.ix, row.ix, limit);
-    if (this.exec("SELECT 1 AS x FROM _ember_gidx WHERE ix = ? LIMIT 1", row.ix).length) return false;
-    this.exec("DELETE FROM _ember_gidx_sources WHERE ix = ?", row.ix);
-    this.exec("DELETE FROM _ember_gidx_indexes WHERE ix = ?", row.ix);
+    if (row && Math.max(row.build, row.since) > upTo) return row.build <= upTo;
+    if (row) this.exec("UPDATE _ember_gidx_indexes SET index_id = NULL WHERE ix = ?", row.ix);
+    this.exec("INSERT INTO _ember_gidx_indexes (index_id, inc, build, ready, since) VALUES (?, ?, 0, 0, ?)", index, this.nonce(), upTo + 1);
+    return true;
+  }
+
+  /** Deletes `limit` rows of what was removed. False: nothing is left. */
+  drop(limit: number): boolean {
+    const ix = this.exec("SELECT ix FROM _ember_gidx_indexes WHERE index_id IS NULL LIMIT 1")[0]?.ix;
+    if (ix === undefined) return false;
+    if (this.exec("DELETE FROM _ember_gidx WHERE ix = ? AND (dk, src, id) IN (SELECT dk, src, id FROM _ember_gidx WHERE ix = ? LIMIT ?) RETURNING 1 AS x", ix, ix, limit).length) return true;
+    if (this.exec("DELETE FROM _ember_gidx_sources WHERE src IN (SELECT src FROM _ember_gidx_sources WHERE ix = ? LIMIT ?) RETURNING 1 AS x", ix, limit).length) return true;
+    this.exec("DELETE FROM _ember_gidx_indexes WHERE ix = ?", ix);
     return true;
   }
 
@@ -662,7 +762,7 @@ export class GidxBucket {
 
   /** Ends `shard`'s epochs from this side: its entries are void at once, and `sweep` deletes them and its name. */
   forget(shard: string): boolean {
-    return this.exec("UPDATE _ember_gidx_sources SET ep = ep + 1, nonce = ?, floor = ep + 1, more = 0 WHERE shard = ? RETURNING src", FORGOTTEN + this.nonce(), shard).length > 0;
+    return this.exec("UPDATE _ember_gidx_sources SET ep = ep + 1, nonce = ?, floor = ep + 1, more = 0 WHERE shard = ? AND ix IN (SELECT ix FROM _ember_gidx_indexes) RETURNING src", FORGOTTEN + this.nonce(), shard).length > 0;
   }
 
   /**
@@ -673,7 +773,7 @@ export class GidxBucket {
   sweep(cursor: string | null, limit: number): string | null {
     type At = { ix: number; dk: string; src: number; id: string; gone: number[] };
     const hex = (x: Uint8Array) => [...x].map((y) => y.toString(16).padStart(2, "0")).join("");
-    const at: At = cursor ? (JSON.parse(cursor) as At) : { ix: 0, dk: "", src: 0, id: "", gone: this.exec("SELECT src FROM _ember_gidx_sources WHERE nonce GLOB ?", FORGOTTEN + "*").map((r) => Number(r.src)) };
+    const at: At = cursor ? (JSON.parse(cursor) as At) : { ix: 0, dk: "", src: 0, id: "", gone: this.exec(`SELECT src FROM _ember_gidx_sources WHERE ${IS_FORGOTTEN}`).map((r) => Number(r.src)) };
     const rows = this.exec(
       `SELECT e.*, s.src IS NULL OR e.ep < s.floor OR s.build < i.ready AS void FROM _ember_gidx e
         LEFT JOIN _ember_gidx_sources s ON s.src = e.src LEFT JOIN _ember_gidx_indexes i ON i.ix = e.ix
@@ -683,7 +783,7 @@ export class GidxBucket {
     for (const r of rows) if (r.void === 1) this.exec("DELETE FROM _ember_gidx WHERE ix = ? AND dk = ? AND src = ? AND id = ?", r.ix!, r.dk!, r.src!, r.id!);
     const last = rows[limit - 1];
     if (last) return JSON.stringify({ ...at, ix: Number(last.ix), dk: hex(last.dk as Uint8Array), src: Number(last.src), id: last.id as string });
-    for (const src of at.gone) this.exec("DELETE FROM _ember_gidx_sources WHERE src = ? AND nonce GLOB ?", src, FORGOTTEN + "*");
+    for (const src of at.gone) this.exec(`DELETE FROM _ember_gidx_sources WHERE src = ? AND ${IS_FORGOTTEN}`, src);
     return null;
   }
 }

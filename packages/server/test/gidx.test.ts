@@ -3,7 +3,7 @@
 // packages/runtime/test/gidx-model.
 import { encodeKey } from "@freecorps/ember-values";
 import { afterEach, describe, expect, test } from "vitest";
-import { GIDX_BATCH, gidxBucketOf, gidxDigests, gidxKey, type Doc, type GidxCall, type GidxMessage } from "../src/index.ts";
+import { GIDX_BATCH, GIDX_BYTES, gidxBucketOf, gidxDigests, gidxKey, gidxKeyOf, type Doc, type GidxCall, type GidxMessage } from "../src/index.ts";
 import { BY_K, BY_N_K, digest, INDEXES, World, type Sent, type Snapshot } from "./gidx-world.ts";
 
 let world: World | undefined;
@@ -13,7 +13,7 @@ afterEach(() => {
   world = undefined;
 });
 
-const keyOf = (index: string, ...values: unknown[]) => ({ key: encodeKey(values), dk: digest(index, encodeKey(values)) });
+const keyOf = (index: string, ...values: unknown[]) => ({ key: gidxKeyOf(values), dk: digest(index, gidxKeyOf(values)) });
 const look = (w: World, index: string, values: unknown[], o: { build?: number; check?: string; cursor?: string | null } = {}) => {
   const { key, dk } = keyOf(index, ...values);
   return w.bucket(gidxBucketOf(index, key, w.n)).lookup({ index, dk, build: w.builds.get(index)!, check: "secret", ...o });
@@ -44,6 +44,18 @@ describe("keys", () => {
       ]
     `);
     expect((await gidxDigests("another")).check).not.toBe(d.check);
+  });
+
+  test("a lone surrogate is the character SQLite keeps for it, in the change, in the row and in the lookup", () => {
+    const w = open(2, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    const [id] = s.insert({ k: "a\ud800", n: 1 }) as [string];
+    w.drain();
+    w.build();
+    expect(look(w, BY_K, ["a\ud800"])).toEqual({ claimants: [{ shard: s.name, ids: [id], more: false }], cursor: null, complete: true });
+    s.run("del", { id });
+    w.drain();
+    expect(w.valid(BY_K)).toEqual([]);
   });
 });
 
@@ -107,8 +119,9 @@ describe("from a commit to the bucket", () => {
     w.build();
     expect([w.receive(opening), w.receive(batch), w.valid(BY_K)]).toEqual([{ ok: false, why: "held", nonce: expect.any(String) }, { ok: false, why: "behind" }, []]);
     // At the mark's own version, one that says `more` does not turn it on again.
-    const same = { ...batch.msg, ep: 2, nonce: s.driver.exec("SELECT nonce FROM _ember_gidx_lanes WHERE index_id = ?", BY_K).rows[0]!.nonce as string, v: s.version, more: true, pairs: [] } as GidxMessage;
-    expect(w.bucket(0).receive(same)).toEqual({ ok: true, ep: 2 });
+    const lane = s.driver.exec("SELECT ep, nonce FROM _ember_gidx_lanes WHERE index_id = ?", BY_K).rows[0] as { ep: number; nonce: string };
+    const same = { ...batch.msg, ...lane, v: s.version, more: true, pairs: [] } as GidxMessage;
+    expect(w.bucket(0).receive(same)).toEqual({ ok: true, ep: lane.ep });
     expect(look(w, BY_K, ["a"]).complete).toBe(true);
   });
 
@@ -124,6 +137,36 @@ describe("from a commit to the bucket", () => {
     expect([w.receive(lost), w.receive(again)]).toEqual([{ ok: true, ep: 1 }, { ok: true, ep: 1 }]);
     w.answer(again, { ok: true, ep: 1 });
     expect(s.driver.exec("SELECT attempts, next_at, last_error FROM _ember_gidx_lanes").rows).toEqual([{ attempts: 0, next_at: 0, last_error: null }]);
+  });
+
+  test("a batch and a resend's page end at 1 MiB of keys, too; a key that is longer goes alone", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    const long = (i: number, size: number) => `${i}`.padEnd(size, "x");
+    const bytes = (c: GidxCall) => c.pairs.reduce((n, p) => n + p.key.length, 0);
+    s.insert(...Array.from({ length: 12 }, (_, i) => ({ k: long(i, 200_000), n: 1 })), { k: long(99, GIDX_BYTES + 1), n: 1 });
+    for (const resend of [false, true]) {
+      if (resend) w.start(BY_K);
+      const calls = w.drain().filter((c) => c.index === BY_K);
+      expect(calls.map((c) => [c.pairs.length, bytes(c) <= GIDX_BYTES || c.pairs.length === 1]), String(resend)).toEqual(resend ? [[6, false], [6, false], [1, true], [0, true]] : [[5, true], [5, true], [1, true], [1, true], [1, true]]);
+      expect(calls.every((c) => bytes(c) < 3 * GIDX_BYTES)).toBe(true);
+      for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
+    }
+  });
+
+  test("`work` ends at its limit, those to be opened first, and leaves out what is in flight", () => {
+    const w = open(16, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert(...Array.from({ length: 200 }, (_, i) => ({ k: `k${i}`, n: i })));
+    expect(s.source.work()).toHaveLength(32);
+    expect(s.source.work(0, 5)).toHaveLength(5);
+    const five = s.source.work(0, 5).map((x) => w.send(s, x.index, x.b)!);
+    const next = s.source.work(0, 5);
+    expect([next.length, next.filter((x) => five.some((f) => f.call.index === x.index && f.call.b === x.b))]).toEqual([5, []]);
+    for (const f of five) s.source.failed(f.call, "Unavailable", 60_000);
+    // Those that wait do not count for the limit.
+    expect(s.source.work(0, 100).filter((x) => x.nextAt === 0)).toHaveLength(27);
+    expect(s.source.work(60_000, 5).every((x) => x.nextAt === 60_000)).toBe(true);
   });
 
   test("the answer to a call from before the resend's page does not count for the page", () => {
@@ -169,6 +212,8 @@ describe("a broken history", () => {
     s.restore(bare);
     s.driver.transaction(() => s.source.migrated([BY_K, BY_N_K], s.epoch));
     expect(s.source.toReopen()).toEqual([0, 1]);
+    // The table is empty, and still the shard is not done with any build before the buckets heard.
+    expect([...s.source.builds().values()]).toEqual([0, 0]);
     w.drain();
     expect([w.valid(BY_K), w.valid(BY_N_K)]).toEqual([[], []]);
   });
@@ -197,19 +242,23 @@ describe("a broken history", () => {
     w.drain();
     s.restore(s.snapshot());
     s.source.reopen(0);
-    let pages = 0;
-    while (s.source.resend()) {
-      pages++;
+    const opened: string[] = [];
+    const pages = World.until(() => {
+      if (!s.source.resend()) return false;
       for (const x of s.source.work()) {
         const sent = w.send(s, x.index, x.b);
+        if (sent?.call.kind === "open") opened.push(x.index);
         if (sent) w.answer(sent, w.receive(sent));
       }
       expect(s.source.checkEpoch(s.epoch)).toBe(false);
       s.boot();
-    }
+      return true;
+    });
     // 1,500 rows are three full pages and an empty one, for each index. The first is read twice: the bucket named the
     // nonce it holds, and the shard started again before it could use it.
     expect(pages).toBe(9);
+    // Opened once in the bucket, not once more by the resend's start.
+    expect(opened.sort()).toEqual([BY_K, BY_K, BY_N_K, BY_N_K].sort());
     w.drain();
     expect(w.valid(BY_K)).toEqual(w.truth(BY_K));
   });
@@ -283,7 +332,7 @@ describe("builds, removal and erasure", () => {
     for (const i of INDEXES) w.builds.set(i.id, 2);
     s.boot();
     // No row is left, so each resend is over at once; the bucket has not heard of the build yet.
-    while (s.source.resend());
+    World.until(() => s.source.resend());
     expect([...s.source.builds().values()]).toEqual([0, 0]);
     w.drain();
     expect([...s.source.builds().values()]).toEqual([2, 2]);
@@ -296,15 +345,35 @@ describe("builds, removal and erasure", () => {
     expect(w.bucket(0).receive({ ...opening, pairs: [], was: null })).toEqual({ ok: true, ep: 1 });
   });
 
+  test("an index that the env gives no build waits: nothing is sent, and no lookup is complete", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert(...Array.from({ length: GIDX_BATCH + 1 }, (_, i) => ({ k: `k${i}`, n: 1 })));
+    w.builds.set(BY_K, 2);
+    s.boot();
+    expect(s.source.resend()).toBe(true);
+    // The version before it does not send the index, and its resend in progress does not hold back the other index's.
+    w.builds.set(BY_K, 0);
+    w.builds.set(BY_N_K, 2);
+    s.boot();
+    expect(w.send(s, BY_K, 0)).toBeNull();
+    const of = (calls: GidxCall[]) => new Set(calls.map((c) => c.index));
+    expect([of(w.drain()), s.source.builds().get(BY_K)]).toEqual([new Set([BY_N_K]), 1]);
+    expect(s.source.builds().get(BY_N_K)).toBe(2);
+    expect(look(w, BY_K, ["k0"]).complete).toBe(false);
+    w.build();
+    expect([w.valid(BY_K), look(w, BY_K, ["k0"]).complete, look(w, BY_K, ["k0"], { build: 0 }).complete]).toEqual([w.truth(BY_K), true, false]);
+  });
+
   test("`ready` is refused after the bucket lost its data or it was taken back; a source that was not heard since is void", () => {
     const w = open(1, 2);
     const [s, idle] = w.shards as [World["shards"][0], World["shards"][0]];
     for (const x of w.shards) x.insert({ k: "a", n: 1 });
     w.drain();
-    const inc = w.bucket(0).announce(BY_K, 2);
+    const { inc } = w.bucket(0).announce(BY_K, 2);
     w.bucket(0).withdraw(BY_K);
     expect(w.bucket(0).ready(BY_K, 2, inc, "secret")).toBe(false);
-    const again = w.bucket(0).announce(BY_K, 2);
+    const { inc: again } = w.bucket(0).announce(BY_K, 2);
     // `idle` did not call since: the CLI says it is done, with no row here.
     s.insert({ k: "b", n: 1 });
     w.drain([s]);
@@ -315,17 +384,101 @@ describe("builds, removal and erasure", () => {
     expect(w.bucket(0).ready(BY_K, 2, again, "secret")).toBe(false);
   });
 
-  test("a drop goes in pages, takes nothing of the other index, and stops when a later build came", () => {
-    const w = open(1, 1);
-    const [s] = w.shards as [World["shards"][0]];
-    s.insert(...Array.from({ length: 5 }, (_, i) => ({ k: `k${i}`, n: 1 })));
+  test("a removed index is gone at once and deleted in pages, sources too; the other one keeps its own", () => {
+    const w = open(1, 3);
+    for (const s of w.shards) s.insert(...Array.from({ length: 2 }, (_, i) => ({ k: `k${i}`, n: 1 })));
     w.drain();
     w.build();
-    expect([w.bucket(0).drop(BY_K, 2, 3), look(w, BY_K, ["k0"]).complete, w.valid(BY_K).length]).toEqual([false, false, 2]);
-    w.bucket(0).announce(BY_K, 3);
-    expect([w.bucket(0).drop(BY_K, 2, 3), w.valid(BY_K).length]).toEqual([true, 2]);
-    expect([w.bucket(0).drop(BY_K, 3, 3), w.valid(BY_K).length, w.valid(BY_N_K).length]).toEqual([true, 0, 5]);
+    const count = (t: string) => Number(w.buckets[0]!.driver.exec(`SELECT count(*) AS n FROM _ember_gidx${t}`).rows[0]!.n);
+    expect([w.bucket(0).drop(4), w.bucket(0).remove(BY_K, 3)]).toEqual([false, true]);
     expect(look(w, BY_K, ["k0"])).toEqual({ claimants: [], cursor: null, complete: false });
+    const left: number[][] = [];
+    World.until(() => w.bucket(0).drop(4) && left.push([count(""), count("_sources"), count("_indexes")]));
+    expect(left).toEqual([[8, 6, 3], [6, 6, 3], [6, 3, 3], [6, 3, 2]]);
+    expect([w.valid(BY_N_K), look(w, BY_N_K, [1, "k0"]).complete]).toEqual([w.truth(BY_N_K), true]);
+  });
+
+  test("two deploys at once: a build that is numbered before a removal is not `ready` after it, and one numbered later stays", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert({ k: "a", n: 1 });
+    w.drain();
+    const first = w.start(BY_K);
+    w.drain();
+    // The other deploy's removal has the number 3, and the pages of its drop go on during the walk's end.
+    expect(w.bucket(0).remove(BY_K, 3)).toBe(true);
+    expect(w.bucket(0).drop(1)).toBe(true);
+    expect([w.bucket(0).ready(BY_K, first.build, first.incs[0]!, "secret"), look(w, BY_K, ["a"]).complete]).toEqual([false, false]);
+    // What the first build's shards still send is refused, and a build must have a number after the removal's.
+    s.insert({ k: "b", n: 1 });
+    const late = w.send(s, BY_K, 0)!;
+    expect([w.receive(late), w.bucket(0).announce(BY_K, 3).least]).toEqual([{ ok: false, why: "old" }, 4]);
+    s.source.failed(late.call, "old", 0);
+    w.removed.set(BY_K, 3);
+    w.build();
+    expect(w.bucket(0).remove(BY_K, 3)).toBe(false);
+    World.until(() => w.bucket(0).drop(1));
+    expect([w.valid(BY_K), look(w, BY_K, ["a"]).complete]).toEqual([w.truth(BY_K), true]);
+  });
+
+  test("a registry that went back learns the highest number from a bucket", () => {
+    const w = open(1, 1);
+    w.bucket(0).announce(BY_K, 7);
+    expect([w.bucket(0).announce(BY_K, 5).least, w.bucket(0).announce(BY_K, 8).least, w.bucket(0).announce(BY_K, 9, 10).least]).toEqual([7, 8, 10]);
+  });
+
+  test("nothing from before a removal counts once the index is back, also in a bucket that lost its data", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    const [id] = s.insert({ k: "a", n: 1 }) as [string];
+    const opening = w.send(s, BY_K, 0)!;
+    w.answer(opening, w.receive(opening));
+    s.run("patch", { id, f: { note: "x", k: "b" } });
+    const batch = w.send(s, BY_K, 0)!;
+    w.answer(batch, w.receive(batch));
+    for (const wiped of [false, true]) {
+      // The version without the index: no pair is written, and the last row goes. Then the index is back.
+      w.bucket(0).withdraw(BY_K);
+      s.driver.exec("DELETE FROM rows");
+      s.driver.transaction(() => s.source.migrated([BY_K], s.epoch));
+      w.removed.set(BY_K, w.builds.get(BY_K)! + 1);
+      if (wiped) w.empty(0);
+      w.build();
+      expect([w.receive(opening), w.receive(batch)]).toEqual([{ ok: false, why: "old" }, { ok: false, why: "old" }]);
+      expect(look(w, BY_K, ["a"])).toEqual({ claimants: [], cursor: null, complete: true });
+      expect(look(w, BY_K, ["b"])).toEqual({ claimants: [], cursor: null, complete: true });
+    }
+  });
+
+  test("an index that comes back starts anew in the shard: its lanes are gone, and it is not done while it has rows", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert({ k: "a", n: 1 });
+    w.drain();
+    const lanes = () => s.driver.exec("SELECT index_id FROM _ember_gidx_lanes").rows.map((r) => r.index_id);
+    expect(lanes().sort()).toEqual([BY_K, BY_N_K].sort());
+    s.driver.transaction(() => s.source.migrated([BY_K], s.epoch));
+    expect([lanes(), s.source.builds().get(BY_K), s.source.builds().get(BY_N_K)]).toEqual([[BY_N_K], 0, 1]);
+    w.empty(0);
+    w.drain();
+    expect(w.valid(BY_K)).toEqual(w.truth(BY_K));
+  });
+
+  test("two buckets that lost their data are each resent", () => {
+    const w = open(2, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert(...Array.from({ length: 12 }, (_, i) => ({ k: `k${i}`, n: i })));
+    w.drain();
+    for (const b of [0, 1]) w.empty(b);
+    // One change in each finds it out, before the first resend starts.
+    s.insert(...Array.from({ length: 12 }, (_, i) => ({ k: `l${i}`, n: i })));
+    for (const x of s.source.work()) {
+      const sent = w.send(s, x.index, x.b)!;
+      w.answer(sent, w.receive(sent));
+    }
+    expect(s.driver.exec("SELECT sum(owed) AS n FROM _ember_gidx_lanes").rows[0]!.n).toBe(4);
+    w.drain();
+    for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
   });
 
   test("a forgotten shard is void at once, and the sweep takes its entries and its name; if it writes again it sends all", () => {
@@ -337,9 +490,7 @@ describe("builds, removal and erasure", () => {
     expect([w.bucket(0).forget(s.name), w.bucket(0).forget("t:none")]).toEqual([true, false]);
     expect(w.valid(BY_K)).toEqual(w.truth(BY_K, [other]));
     const count = (t: string) => Number(w.buckets[0]!.driver.exec(`SELECT count(*) AS n FROM ${t}`).rows[0]!.n);
-    let turns = 0;
-    for (let c: string | null = null; turns === 0 || c; turns++) c = w.bucket(0).sweep(c, 3);
-    expect([turns, count("_ember_gidx"), count("_ember_gidx_sources")]).toEqual([6, 8, 2]);
+    expect([w.sweep(0, 3), count("_ember_gidx"), count("_ember_gidx_sources")]).toEqual([6, 8, 2]);
     s.insert({ k: "back", n: 1 });
     w.drain();
     for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
@@ -348,6 +499,40 @@ describe("builds, removal and erasure", () => {
     s.insert({ k: "again", n: 1 });
     w.drain();
     for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
+  });
+
+  test("a sweep that ends after the shard wrote again leaves its source", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert(...Array.from({ length: 4 }, (_, i) => ({ k: `k${i}`, n: 1 })));
+    w.drain();
+    w.build();
+    w.bucket(0).forget(s.name);
+    const cursor = w.bucket(0).sweep(null, 1);
+    s.insert({ k: "again", n: 1 });
+    w.drain();
+    let c = cursor;
+    World.until(() => (c = w.bucket(0).sweep(c, 1)));
+    for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
+    expect(look(w, BY_K, ["again"])).toMatchObject({ claimants: [{ shard: s.name }], complete: true });
+  });
+
+  test("a first opening that comes after `forget` and its sweep does not pass for the lane", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert({ k: "a", n: 1 });
+    const opening = w.send(s, BY_K, 0)!;
+    w.answer(opening, w.receive(opening));
+    s.insert({ k: "b", n: 1 });
+    w.drain();
+    for (const i of INDEXES) expect(w.bucket(0).ready(i.id, 1, w.bucket(0).announce(i.id, 1).inc, "secret")).toBe(true);
+    w.bucket(0).forget(s.name);
+    w.sweep(0, 10);
+    expect(w.receive(opening).ok).toBe(true);
+    // With the lane's own nonce and epoch in the bucket, this one would be accepted, and `b` would be missing for good.
+    s.insert({ k: "c", n: 1 });
+    w.drain();
+    expect([w.valid(BY_K), look(w, BY_K, ["b"]).complete]).toEqual([w.truth(BY_K), true]);
   });
 
   test("a lookup has one claimant per shard with 5 ids, and pages of 100 shards; a page may be empty and go on", () => {
@@ -360,7 +545,7 @@ describe("builds, removal and erasure", () => {
     // The first 150 of them stop counting.
     for (let i = 0; i < 150; i++) w.bucket(0).forget(`o:${i}`);
     const pages = [look(w, BY_K, ["a"])];
-    while (pages.at(-1)!.cursor) pages.push(look(w, BY_K, ["a"], { cursor: pages.at(-1)!.cursor }));
+    World.until(() => pages.at(-1)!.cursor && pages.push(look(w, BY_K, ["a"], { cursor: pages.at(-1)!.cursor })));
     expect(pages.map((p) => p.claimants.length)).toEqual([1, 49, 6]);
     expect(pages[0]!.claimants[0]).toMatchObject({ shard: s.name, more: true });
     expect(pages[0]!.claimants[0]!.ids).toHaveLength(5);
@@ -464,11 +649,7 @@ describe("random histories", () => {
         for (const i of INDEXES) forgotten.add(`${s.name}/${i.id}/${b}`);
       }],
       [1, () => {
-        const { id } = pick(INDEXES);
-        const build = w.builds.get(id)! + 1;
-        w.builds.set(id, build);
-        walk = { id, build, incs: w.buckets.map((x) => x.bucket.announce(id, build)) };
-        for (const s of w.shards) s.boot();
+        walk = w.start(pick(INDEXES).id);
       }],
       [4, () => {
         if (!walk || w.shards.some((s) => s.source.builds().get(walk!.id)! < walk!.build)) return;
@@ -515,7 +696,7 @@ describe("random histories", () => {
     w.close();
     world = undefined;
   }
-  test("complete never hides a row; once all is sent, the entries are the rows' keys", { timeout: 60_000 }, () => {
-    for (let seed = 1; seed <= 150; seed++) run(seed);
+  test.each([0, 1, 2, 3, 4])("complete never hides a row; once all is sent, the entries are the rows' keys (%i)", { timeout: 60_000 }, (part) => {
+    for (let n = 1; n <= 30; n++) run(30 * part + n);
   });
 });

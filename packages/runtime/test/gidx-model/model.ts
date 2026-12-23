@@ -30,10 +30,15 @@ export const BUGS = {
   "complete-ignores-open-resend": "a call does not say `more` while a resend is owed or running",
   "complete-counts-void": "`complete` also looks at sources that are void",
   "announce-after-the-deploy": "shards can be done with a build that its buckets have not heard of",
-  "drop-up-to-the-live-build": "a drop does not count the builds that were announced and never deployed",
+  "removal-up-to-the-live-build": "a removal has the live build's number, not one after every build that was announced",
   "number-given-twice": "a build takes a number that shards may be done with, as from a registry that went back",
   "ready-after-wipe": "`ready` is accepted by a bucket that lost its data since the build was announced",
-  "drop-without-build": "a page of a drop does not look whether the index is wanted again",
+  "remove-without-build": "a bucket removes an index without looking whether it is wanted again",
+  "removal-keeps-inc": "a removal does not change `inc`, so that a `ready` from before it is accepted",
+  "removal-unseen": "a deploy that has the index does not see that another one has removed it meanwhile",
+  "old-calls-count": "a bucket takes a call that names a build from before the index was removed",
+  "epochs-start-at-one": "every new source starts at epoch 1, as one that was forgotten did",
+  "resend-keeps-epochs": "a resend for a new build does not open the lanes anew",
   "job-widened-keeps-cursor": "a resend that ends takes the shard's build of now, not the one it began with",
   "restore-known-buckets-only": "after a restore, only the buckets the restored shard remembers are opened",
 } as const;
@@ -46,12 +51,15 @@ export type Job = {
   indexes: number;
   rows: number;
   keys: number;
-  /** `settled`: the index is ready, the shards are empty. `added`: rows are there, and the index's first build started. */
-  start: "settled" | "added";
+  /**
+   * `settled`: the index is ready, the shards are empty. `added`: rows are there, and the index's first build starts.
+   * `bookmarked`: settled, with row 0 delivered, and a bookmark of that.
+   */
+  start: "settled" | "added" | "bookmarked";
   /** How often each of these can happen in a run. */
   budget: Partial<Record<Fault, number>>;
 };
-const FAULTS = ["mutate", "crash", "fail", "late", "snap", "restore", "lose", "wipe", "build", "rollback", "forget", "remove", "abort"] as const;
+const FAULTS = ["mutate", "crash", "fail", "late", "snap", "restore", "lose", "wipe", "build", "rollback", "forget", "remove", "abort", "race"] as const;
 export type Fault = (typeof FAULTS)[number];
 
 type Pair = [row: number, key: number, present: number];
@@ -59,39 +67,48 @@ type Msg = { s: number; i: number; b: number; open: number; ep: number; nonce: n
 type Lane = { ep: number; nonce: number; more: number; owed: number };
 /** `i` -1: the buckets of `open` (a bit each) are still to be opened. `b` -1: a resend to every bucket. */
 type Resend = { i: number; b: number; build: number; cur: number; open: number };
-/** What a restore brings back. `out`: the version, 0 for none. `st`: the build done, 0 = owed. */
-type Durable = { v: number; row: number[]; out: number[]; lanes: Array<Lane | null>; st: number[]; job: Resend | null };
+/**
+ * What a restore brings back. `out`: the version, 0 for none. `st`: the build done, 0 = owed. `since`: the env's build when
+ * the lanes were last forgotten. `has`: whether the schema it was migrated to has the index.
+ */
+type Durable = { v: number; row: number[]; out: number[]; lanes: Array<Lane | null>; st: number[]; since: number[]; has: number[]; job: Resend | null };
 type Source = Durable & {
+  /** The version that it runs: its build per index (0: held back), and whether it has the index. */
   env: number[];
+  on: number[];
   snap: Durable | null;
   /** In memory: openings under way (`[nonce, was]`), calls in flight, the page's pairs per lane. */
   opening: Array<[number, number] | null>;
   fly: Array<Msg | null>;
   page: Array<Pair[] | null> | null;
-  /** For the invariants. `brk`: lanes whose bucket has not heard that the history broke. `lost`: writes went missing. */
+  /** For the invariants. `brk`: lanes whose bucket has not heard that the history broke. `lost`: writes went missing, and
+   * the last number given to the index by then, plus 1 (0: nothing is lost). A later build repairs it. */
   brk: number[];
-  lost: number;
+  lost: number[];
 };
-/** `gone`: forgotten, to be swept. `past`: from before the index was last removed (for the invariants only). */
-type Held = { ep: number; nonce: number; ver: number; more: number; floor: number; build: number; gone: number; past: number };
-type Bucket = { ix: Array<{ inc: number; build: number; ready: number } | null>; src: Array<Held | null>; ent: number[] };
+/** `gone`: forgotten, to be swept. */
+type Held = { ep: number; nonce: number; ver: number; more: number; floor: number; build: number; gone: number };
+/** `seq`: the last number of a source, by lane: the code has one for all, and a lane's own is where numbers are closest. */
+type Bucket = { ix: Array<{ inc: number; build: number; ready: number; since: number } | null>; src: Array<Held | null>; seq: number[]; ent: number[] };
 export type State = {
   src: Source[];
   buc: Bucket[];
   late: Msg[];
   /** Per index: the build wanted; whether the schema has it; whether an operator has to start a build. */
   target: number[];
-  /** Per index: the last number the registry gave: to a build, also one whose deploy failed, or to a removal. */
+  /** Per index: the last number the registry gave: to a build, also one whose deploy failed, or to a removal (`cut`). */
   top: number[];
+  cut: number[];
   on: number[];
   need: number[];
   walk: Array<{ build: number; inc: number[]; done: number; sent: number } | null>;
-  /** Drops under way: per bucket and index, up to which build (0: none). */
+  /** Removals that a bucket was not told of yet: per bucket and index, the number (0: none). */
   drop: number[];
-  /** What an operator told a bucket to forget: 1 until the shard calls it again, 2 until the shard's rule ran. */
+  /**
+   * Per bucket and source as `src`: an operator told the bucket to forget it, and no call of the shard was accepted since.
+   * 2: a late first opening has made a source of it, which nobody takes back until then (the limit of §3.8).
+   */
   forgot: number[];
-  /** For the invariants: a drop ended with the index still there, and no version that keeps it. */
-  kept: number;
   left: number[];
   fresh: number;
 };
@@ -142,48 +159,66 @@ export class GidxModel implements Model<State> {
       out: zeros(indexes * rows * keys),
       lanes: nulls(indexes * buckets),
       st: Array.from({ length: indexes }, () => (added ? 0 : 1)),
+      since: Array.from({ length: indexes }, () => (added ? 0 : 1)),
+      has: Array.from({ length: indexes }, () => 1),
       job: null,
-      env: Array.from({ length: indexes }, () => 1),
+      env: Array.from({ length: indexes }, () => (added ? 0 : 1)),
+      on: Array.from({ length: indexes }, () => 1),
       snap: null,
       opening: nulls(indexes * buckets),
       fly: nulls(indexes * buckets),
       page: null,
       brk: zeros(indexes * buckets),
-      lost: 0,
+      lost: zeros(indexes),
     });
     let fresh = 1;
     const bucket = (): Bucket => ({
-      ix: Array.from({ length: indexes }, () => (added ? null : { inc: fresh++, build: 1, ready: 1 })),
+      ix: Array.from({ length: indexes }, () => (added ? null : { inc: fresh++, build: 1, ready: 1, since: 0 })),
       src: nulls(indexes * sources),
+      seq: zeros(indexes * sources),
       ent: zeros(indexes * sources * rows * keys),
     });
     const s: State = {
       src: Array.from({ length: sources }, source),
       buc: Array.from({ length: buckets }, bucket),
       late: [],
-      target: Array.from({ length: indexes }, () => 1),
-      top: Array.from({ length: indexes }, () => 1),
+      target: Array.from({ length: indexes }, () => (added ? 0 : 1)),
+      top: Array.from({ length: indexes }, () => (added ? 0 : 1)),
+      cut: zeros(indexes),
       on: Array.from({ length: indexes }, () => 1),
-      need: Array.from({ length: indexes }, () => 0),
+      // The first version holds the index back, since its buckets have not heard of it: the build follows.
+      need: Array.from({ length: indexes }, () => (added ? 1 : 0)),
       walk: nulls(indexes),
       drop: zeros(buckets * indexes),
-      forgot: zeros(buckets * sources),
-      kept: 0,
+      forgot: zeros(buckets * indexes * sources),
       left: FAULTS.map((f) => budget[f] ?? 0),
       fresh: 0,
     };
     s.fresh = fresh;
-    if (added) for (let i = 0; i < indexes; i++) if (this.has("announce-after-the-deploy")) s.need[i] = 2;
-    else this.announce(s, i);
+    if (start === "bookmarked")
+      s.src.forEach((x, at) => {
+        [x.v, x.row[0]] = [1, 1];
+        for (let i = 0; i < indexes; i++) {
+          const y = s.buc[this.bucketOf(i, 1)]!;
+          const nonce = s.fresh++;
+          x.lanes[this.lane(i, this.bucketOf(i, 1))] = { ep: 1, nonce, more: 0, owed: 0 };
+          y.src[this.held(i, at)] = { ep: 1, nonce, ver: 1, more: 0, floor: 1, build: 1, gone: 0 };
+          y.seq[this.held(i, at)] = 1;
+          y.ent[this.entry(i, at, 0, 1)] = 1;
+        }
+        x.snap = durable(x);
+      });
     return [s];
   }
 
   /** Each bucket hears of the build before any shard can (the deploy comes after), and says its `inc`. */
-  private announce(st: State, i: number) {
+  private announce(st: State, i: number, cut = st.cut[i]!) {
     const build = st.target[i]!;
+    const since = cut && !this.has("old-calls-count") ? cut + 1 : 0;
     const inc = st.buc.map((y) => {
-      const ix = (y.ix[i] ??= { inc: st.fresh++, build: 0, ready: 0 });
+      const ix = (y.ix[i] ??= { inc: st.fresh++, build: 0, ready: 0, since: 0 });
       ix.build = Math.max(ix.build, build);
+      if (since > ix.since) Object.assign(ix, { since, ready: 0, inc: st.fresh++ });
       return ix.inc;
     });
     st.walk[i] = { build, inc, done: 0, sent: 0 };
@@ -196,9 +231,25 @@ export class GidxModel implements Model<State> {
     x.fly.fill(null);
     x.page = null;
   }
+  /** The isolate starts, and its version migrates the shard to its schema (`migrated`). */
   private boot(x: Source) {
     this.crash(x);
     if (this.has("boot-drops-job")) x.job = null;
+    for (let i = 0; i < this.j.indexes; i++) {
+      if (x.has[i] === x.on[i]) continue;
+      x.has[i] = x.on[i]!;
+      const empty = !x.row.some((k) => k);
+      x.st[i] = x.on[i] && empty ? x.env[i]! : 0;
+      x.since[i] = x.on[i] ? x.env[i]! : 0;
+      x.lost[i] = 0;
+      if (x.job?.i === i) x.job = null;
+      for (let b = 0; b < this.j.buckets; b++) {
+        x.lanes[this.lane(i, b)] = null;
+        // What a restore still has to open stays open.
+        x.brk[this.lane(i, b)] = x.on[i] && x.job && x.job.open & (1 << b) ? 1 : 0;
+      }
+      for (let r = 0; r < this.j.rows; r++) for (let k = 1; k <= this.j.keys; k++) x.out[this.pair(i, r, k)] = 0;
+    }
   }
   /** §3.6's rule. */
   private broken(st: State, s: number) {
@@ -206,6 +257,7 @@ export class GidxModel implements Model<State> {
     const known = x.lanes.map((l) => l !== null);
     x.lanes.fill(null);
     x.st.fill(0);
+    x.since = x.has.map((h, i) => (h ? x.env[i]! : 0));
     let open = (1 << this.j.buckets) - 1;
     if (this.has("restore-known-buckets-only")) {
       open = 0;
@@ -214,8 +266,7 @@ export class GidxModel implements Model<State> {
     x.job = open ? { i: -1, b: -1, build: 0, cur: 0, open } : null;
     this.crash(x);
     x.brk.fill(1);
-    x.lost = 0;
-    for (let b = 0; b < this.j.buckets; b++) st.forgot[b * this.j.sources + s] = 0;
+    x.lost.fill(0);
   }
   private resending(x: Source, i: number, b: number, owed: number): boolean {
     return owed === 1 || (x.job !== null && x.job.i === i && (x.job.b === -1 || x.job.b === b)) || x.st[i]! < x.env[i]!;
@@ -229,7 +280,8 @@ export class GidxModel implements Model<State> {
   private call(st: State, s: number, i: number, b: number, look = false): Msg | null {
     const x = st.src[s]!;
     const l = this.lane(i, b);
-    if (!st.on[i] || x.fly[l]) return null;
+    // A bucket that has refused this version waits for the next one: the lane backs off.
+    if (!x.on[i] || !x.env[i] || x.fly[l] || x.env[i]! < (st.buc[b]!.ix[i]?.since ?? 0)) return null;
     const lane = x.lanes[l] ?? null;
     const page = x.page?.[l] ?? [];
     const all = this.waiting(x, i, b);
@@ -243,7 +295,7 @@ export class GidxModel implements Model<State> {
     const o = (x.opening[l] ??= [st.fresh++, lane?.nonce ?? NONE]);
     return { ...m, open: 1, ep: 0, nonce: o[0], was: o[1] };
   }
-  private answer(st: State, m: Msg, r: Reply) {
+  private answer(st: State, m: Msg, r: Exclude<Reply, { why: "old" }>) {
     const x = st.src[m.s]!;
     const l = this.lane(m.i, m.b);
     x.fly[l] = null;
@@ -272,14 +324,14 @@ export class GidxModel implements Model<State> {
       this.endPage(x);
     }
   }
-  private startable(x: Source, st: State): Resend | null {
-    if (x.job) return x.job.i >= 0 ? x.job : null;
-    for (let i = 0; i < this.j.indexes; i++) if (st.on[i] && x.st[i]! < x.env[i]!) return { i, b: -1, build: x.env[i]!, cur: 0, open: 0 };
+  private startable(x: Source): Resend | null {
+    if (x.job) return x.job.i >= 0 && x.env[x.job.i] ? x.job : null;
+    for (let i = 0; i < this.j.indexes; i++) if (x.on[i] && x.st[i]! < x.env[i]!) return { i, b: -1, build: x.env[i]!, cur: 0, open: 0 };
     const l = x.lanes.findIndex((y) => y?.owed === 1);
     return l < 0 ? null : { i: Math.floor(l / this.j.buckets), b: l % this.j.buckets, build: 0, cur: 0, open: 0 };
   }
-  private resend(x: Source, st: State) {
-    const job = this.startable(x, st)!;
+  private resend(x: Source) {
+    const job = this.startable(x)!;
     if (!x.job) {
       x.job = { ...job };
       for (let b = 0; b < this.j.buckets; b++) {
@@ -288,7 +340,8 @@ export class GidxModel implements Model<State> {
         const lane = x.lanes[l];
         if (!lane) continue;
         lane.owed = 0;
-        if (job.b === -1) {
+        // Not when every lane is newer than what the resend is for.
+        if (job.b === -1 && !this.has("resend-keeps-epochs") && (x.st[job.i] || x.since[job.i] !== job.build)) {
           lane.ep = 0;
           if (x.fly[l] && !x.fly[l]!.open) x.fly[l] = null;
         }
@@ -311,7 +364,9 @@ export class GidxModel implements Model<State> {
     x.job = null;
   }
   private done(x: Source, i: number): number {
+    if (!x.on[i]) return 0;
     if (this.has("owed-says-done")) return x.env[i]!;
+    if (x.job?.i === -1) return 0;
     if (!this.has("done-with-a-closed-lane")) for (let b = 0; b < this.j.buckets; b++) if (x.lanes[this.lane(i, b)]?.ep === 0) return 0;
     return x.st[i]!;
   }
@@ -320,6 +375,7 @@ export class GidxModel implements Model<State> {
 
   private receive(st: State, m: Msg): Reply {
     const y = st.buc[m.b]!;
+    if (m.build < (y.ix[m.i]?.since ?? 0)) return { why: "old" };
     const at = this.held(m.i, m.s);
     let h = y.src[at] ? { ...y.src[at]! } : null;
     const outside = this.has("page-outside-the-lane") && m.page > 0;
@@ -329,12 +385,12 @@ export class GidxModel implements Model<State> {
     } else if (h?.nonce !== m.nonce) {
       const holds = h?.nonce ?? NONE;
       if (holds !== m.was && !this.has("late-opening-accepted") && !(holds === NONE && this.has("opening-on-none"))) return { why: "held", nonce: holds };
-      if (h) h = { ...h, ep: h.ep + 1, nonce: m.nonce, ver: -1, more: 1, gone: 0, past: 0 };
+      if (h) h = { ...h, ep: h.ep + 1, nonce: m.nonce, ver: -1, more: 1, gone: 0 };
     }
     if (h && !outside && !this.has("no-mark") && (m.v < h.ver || (this.has("mark-strict") && m.v === h.ver))) return { why: "behind" };
-    const ix = (y.ix[m.i] ??= { inc: st.fresh++, build: m.build, ready: 0 });
+    const ix = (y.ix[m.i] ??= { inc: st.fresh++, build: m.build, ready: 0, since: 0 });
     ix.build = Math.max(ix.build, m.build);
-    h ??= { ep: 1, nonce: m.nonce, ver: -1, more: 1, floor: 0, build: 0, gone: 0, past: 0 };
+    h ??= { ep: this.has("epochs-start-at-one") ? 1 : ++y.seq[at]!, nonce: m.nonce, ver: -1, more: 1, floor: 0, build: 0, gone: 0 };
     const more = m.more && (m.v > h.ver || h.more || this.has("late-more-reopens")) ? 1 : 0;
     if (!more || this.has("floor-before-last-page")) h.floor = h.ep;
     h.more = more;
@@ -394,18 +450,27 @@ export class GidxModel implements Model<State> {
           run(n);
         });
     };
-    /** Every shard runs the version whose build is `target`. */
-    const deploy = (n: State) => {
-      for (const x of n.src) {
-        x.env = [...n.target];
-        this.boot(x);
-      }
+    const current = (n: State, s: number) => {
+      const x = n.src[s]!;
+      x.env = [...n.target];
+      x.on = [...n.on];
+      this.boot(x);
+    };
+    /** Every shard runs the version with the index whose build is `target`. */
+    const deploy = (n: State, i: number) => {
+      n.on[i] = 1;
+      n.need[i] = 0;
+      for (let s = 0; s < sources; s++) current(n, s);
     };
     const start = (n: State, i: number) => {
       if (!this.has("number-given-twice")) n.target[i] = ++n.top[i]!;
-      n.need[i] = 0;
-      deploy(n);
+      if (this.has("announce-after-the-deploy")) {
+        deploy(n, i);
+        n.need[i] = 2;
+        return;
+      }
       this.announce(n, i);
+      deploy(n, i);
     };
 
     st.src.forEach((x, s) => {
@@ -414,28 +479,30 @@ export class GidxModel implements Model<State> {
           if (x.job.open & (1 << b))
             step("progress", `s${s} opens b${b} anew`, (n) => {
               const y = n.src[s]!;
-              for (let i = 0; i < indexes; i++) if (n.on[i]) y.lanes[this.lane(i, b)] ??= { ep: 0, nonce: NONE, more: 0, owed: 0 };
+              for (let i = 0; i < indexes; i++) if (y.on[i]) y.lanes[this.lane(i, b)] ??= { ep: 0, nonce: NONE, more: 0, owed: 0 };
               y.job!.open &= ~(1 << b);
               if (!y.job!.open) y.job = null;
             });
-      if (!x.page && this.startable(x, st)) step("progress", `s${s} reads a page`, (n) => this.resend(n.src[s]!, n));
+      if (!x.page && this.startable(x)) step("progress", `s${s} reads a page`, (n) => this.resend(n.src[s]!));
       for (let i = 0; i < indexes; i++)
         for (let b = 0; b < buckets; b++) {
           const l = this.lane(i, b);
           const m = x.fly[l];
           if (m) {
             const arrive = (n: State) => {
-              if (n.forgot[b * sources + s]) n.forgot[b * sources + s] = 2;
-              return this.receive(n, n.src[s]!.fly[l]!);
+              const reply = this.receive(n, n.src[s]!.fly[l]!);
+              if (reply.why === "ok") n.forgot[b * indexes * sources + this.held(i, s)] = 0;
+              return reply;
             };
-            step("progress", `b${b} answers s${s} i${i}`, (n) => {
-              const reply = arrive(n);
-              this.answer(n, n.src[s]!.fly[l]!, reply);
-            });
             const failed = (n: State) => {
               n.src[s]!.fly[l] = null;
               n.src[s]!.lanes[l] ??= { ep: 0, nonce: NONE, more: 0, owed: 0 };
             };
+            step("progress", `b${b} answers s${s} i${i}`, (n) => {
+              const reply = arrive(n);
+              if (reply.why === "old") failed(n);
+              else this.answer(n, n.src[s]!.fly[l]!, reply);
+            });
             fault("fail", `the call of s${s} i${i} to b${b} is lost`, failed);
             fault("fail", `the answer of b${b} to s${s} i${i} is lost`, (n) => {
               arrive(n);
@@ -454,7 +521,7 @@ export class GidxModel implements Model<State> {
             fault("mutate", `s${s} row ${r} gets key ${k || "none"}`, (n) => {
               const y = n.src[s]!;
               y.v++;
-              for (const key of [y.row[r]!, k]) for (let i = 0; i < indexes; i++) if (key && n.on[i]) y.out[this.pair(i, r, key)] = y.v;
+              for (const key of [y.row[r]!, k]) for (let i = 0; i < indexes; i++) if (key && y.on[i]) y.out[this.pair(i, r, key)] = y.v;
               y.row[r] = k;
             });
       if (x.page || x.job || x.fly.some((m) => m) || x.opening.some((o) => o)) fault("crash", `s${s} restarts`, (n) => this.boot(n.src[s]!));
@@ -462,20 +529,19 @@ export class GidxModel implements Model<State> {
       for (const lose of [false, true])
         fault(lose ? "lose" : "restore", lose ? `s${s} loses its writes since the bookmark` : `s${s} is restored`, (n) => {
           const y = n.src[s]!;
-          Object.assign(y, structuredClone(x.snap ?? durable(this.initial()[0]!.src[s]!)));
+          Object.assign(y, durable(x.snap ?? this.initial()[0]!.src[s]!));
           this.crash(y);
-          if (lose) y.lost = 1;
+          if (lose) y.lost = n.top.map((t) => t + 1);
           else this.broken(n, s);
+          this.boot(y);
         });
       for (let i = 0; i < indexes; i++) {
-        if (x.env[i]! < st.target[i]!) {
-          step("progress", `s${s} runs the current version again`, (n) => {
-            n.src[s]!.env = [...n.target];
-            this.boot(n.src[s]!);
-          });
+        if (x.env[i] !== st.target[i] || x.on[i] !== st.on[i]) {
+          step("progress", `s${s} runs the current version`, (n) => current(n, s));
           break;
         }
-        if (st.on[i] && x.env[i]! > 1)
+        // Not to one from before the index was removed: that is a removal, then a build.
+        if (st.on[i] && x.env[i]! > st.cut[i]! + 1)
           fault("rollback", `s${s} runs the version before, for i${i}`, (n) => {
             n.src[s]!.env[i]!--;
             this.boot(n.src[s]!);
@@ -484,54 +550,56 @@ export class GidxModel implements Model<State> {
     });
 
     st.late.forEach((m, at) => {
-      if (faults) step("fault", `the copy to b${m.b} of s${m.s} i${m.i} arrives`, (n) => void this.receive(n, n.late.splice(at, 1)[0]!));
+      if (faults) step("fault", `the copy to b${m.b} of s${m.s} i${m.i} arrives`, (n) => {
+        n.late.splice(at, 1);
+        const lane = m.b * indexes * sources + this.held(m.i, m.s);
+        const none = !n.buc[m.b]!.src[this.held(m.i, m.s)];
+        if (this.receive(n, m).why === "ok" && none && m.was === NONE && n.forgot[lane]) n.forgot[lane] = 2;
+      });
     });
 
     st.buc.forEach((y, b) => {
       fault("wipe", `b${b} loses its data`, (n) => {
         // A walk that has not told it `ready` finds out by itself; else it is the operator's to build again.
         for (let i = 0; i < indexes; i++) if (n.on[i] && !n.need[i] && (!n.walk[i] || n.walk[i]!.sent & (1 << b))) n.need[i] = 1;
-        n.buc[b] = { ix: y.ix.map(() => null), src: y.src.map(() => null), ent: y.ent.map(() => 0) };
+        n.buc[b] = { ix: y.ix.map(() => null), src: y.src.map(() => null), seq: y.seq.map(() => 0), ent: y.ent.map(() => 0) };
       });
       for (let s = 0; s < sources; s++)
         if (y.src.some((h, at) => h && !h.gone && at % sources === s))
           fault("forget", `b${b} forgets s${s}`, (n) => {
-            n.forgot[b * sources + s] = 1;
             n.buc[b]!.src.forEach((h, at) => {
-              if (h && at % sources === s) Object.assign(h, { ep: h.ep + 1, nonce: n.fresh++, floor: h.ep + 1, more: 0, gone: 1 });
+              if (!h || at % sources !== s) return;
+              n.forgot[b * indexes * sources + at] = 1;
+              Object.assign(h, { ep: h.ep + 1, nonce: n.fresh++, floor: h.ep + 1, more: 0, gone: 1 });
             });
           });
       if (this.void(y))
         step("progress", `b${b} sweeps`, (n) => {
           for (let i = 0; i < indexes; i++) for (let s = 0; s < sources; s++) if (y.src[this.held(i, s)]?.gone) {
             this.dropOf(n, i, s, b);
-            // The limit of §3.8: a first opening in flight since before `forget` may meet a bucket that swept the source.
-            n.late = n.late.filter((m) => m.b !== b || m.s !== s || m.i !== i || !m.open || m.was !== NONE);
           }
         });
       for (let i = 0; i < indexes; i++) {
         const upTo = st.drop[b * indexes + i]!;
         if (!upTo) continue;
-        step("progress", `b${b} drops a page of i${i}`, (n) => {
+        step("progress", `b${b} removes i${i}`, (n) => {
           const ix = n.buc[b]!.ix[i];
-          const over = () => void (n.drop[b * indexes + i] = 0);
-          if (!ix || (ix.build > upTo && !this.has("drop-without-build"))) {
-            // Nobody wants the index again, and its entries stay for good.
-            if (ix && !n.on[i]) n.kept = 1;
-            return over();
-          }
-          if (ix.ready) Object.assign(ix, { ready: 0, inc: n.fresh++ });
-          const at = y.ent.findIndex((ep, e) => ep && Math.floor(e / (sources * rows * keys)) === i);
-          if (at >= 0) return void (n.buc[b]!.ent[at] = 0);
+          n.drop[b * indexes + i] = 0;
+          if (ix && Math.max(ix.build, ix.since) > upTo && !this.has("remove-without-build")) return;
           for (let s = 0; s < sources; s++) this.dropOf(n, i, s, b);
-          n.buc[b]!.ix[i] = null;
-          over();
+          n.buc[b]!.ix[i] = { inc: n.fresh++, build: 0, ready: 0, since: this.has("old-calls-count") ? 0 : upTo + 1 };
         });
       }
     });
 
     for (let i = 0; i < indexes; i++) {
       const walk = st.walk[i];
+      // During the walk as well as after it: the buckets refuse a build before the removal, so the walk may never end.
+      if (st.on[i] && !st.need[i] && st.cut[i]! > st.target[i]! && !this.has("removal-unseen"))
+        step("progress", `the deploy sees that i${i} was removed after its number`, (n) => {
+          n.need[i] = 1;
+          n.walk[i] = null;
+        });
       if (!walk) {
         if (st.need[i] === 1 && st.on[i]) step("progress", `a build of i${i} starts`, (n) => start(n, i));
         if (st.need[i] === 2)
@@ -549,8 +617,8 @@ export class GidxModel implements Model<State> {
           step("progress", `b${b} is told that i${i} is ready`, (n) => {
             const w = n.walk[i]!;
             const ix = n.buc[b]!.ix[i];
-            if (!ix || (ix.inc !== w.inc[b] && !this.has("ready-after-wipe"))) {
-              n.need[i] = 1;
+            if (!ix || ix.since > w.build || (ix.inc !== w.inc[b] && !this.has("ready-after-wipe"))) {
+              n.need[i] = n.on[i]!;
               n.walk[i] = null;
               return;
             }
@@ -561,44 +629,41 @@ export class GidxModel implements Model<State> {
     }
     for (let i = 0; i < indexes; i++) {
       if (!st.on[i]) {
-        step("progress", `a version with i${i} again`, (n) => {
-          n.on[i] = 1;
-          // The limit of §3.7: a call in flight since before the removal may meet a bucket that dropped the index.
-          n.late = n.late.filter((m) => m.i !== i);
-          for (const y of n.buc) y.src.forEach((h, at) => h && Math.floor(at / sources) === i && (h.past = 1));
-          for (const x of n.src) x.st[i] = x.row.some((k) => k) ? 0 : n.top[i]! + 1;
-          start(n, i);
+        step("progress", `a version with i${i} again`, (n) => start(n, i));
+        // The other of two deploys: its number is the one before the removal's, and it lands after it.
+        fault("race", `a deploy with i${i} that began before the removal lands`, (n) => {
+          n.target[i] = n.cut[i]! - 1;
+          // A bucket that has removed the index names a higher number, and the deploy starts again with one.
+          if (n.buc.some((y) => (y.ix[i]?.since ?? 0) > n.target[i]!)) return start(n, i);
+          this.announce(n, i, 0);
+          deploy(n, i);
         });
         continue;
       }
-      fault("build", `another build of i${i} starts`, (n) => start(n, i));
+      if (st.target[i]) fault("build", `another build of i${i} starts`, (n) => start(n, i));
       fault("abort", `another build of i${i} is announced, and its deploy fails`, (n) => {
         n.top[i]!++;
         for (const y of n.buc) {
-          const ix = (y.ix[i] ??= { inc: n.fresh++, build: 0, ready: 0 });
+          const ix = (y.ix[i] ??= { inc: n.fresh++, build: 0, ready: 0, since: 0 });
           ix.build = Math.max(ix.build, n.top[i]!);
         }
       });
+      // A shard goes on with the version before until its step to the current one: it may sleep through all of this.
       fault("remove", `a version without i${i}`, (n) => {
         n.on[i] = 0;
         n.need[i] = 0;
-        n.top[i]!++;
-        n.walk[i] = null;
+        // Its `ready` may be on its way.
+        if (n.walk[i]?.done !== (1 << sources) - 1) n.walk[i] = null;
+        const live = n.target[i]!;
+        // One number is taken by another deploy just before.
+        n.top[i]! += this.j.budget.race ? 2 : 1;
+        n.cut[i] = n.top[i]!;
+        n.target[i] = 0;
         n.buc.forEach((y, b) => {
           const ix = y.ix[i];
-          if (ix) Object.assign(ix, { ready: 0, inc: n.fresh++ });
-          n.drop[b * indexes + i] = this.has("drop-up-to-the-live-build") ? n.target[i]! : n.top[i]!;
+          if (ix) Object.assign(ix, { ready: 0, inc: this.has("removal-keeps-inc") ? ix.inc : n.fresh++ });
+          n.drop[b * indexes + i] = this.has("removal-up-to-the-live-build") ? live : n.top[i]!;
         });
-        for (const x of n.src) {
-          this.boot(x);
-          x.st[i] = 0;
-          if (x.job?.i === i) x.job = null;
-          for (let b = 0; b < buckets; b++) x.lanes[this.lane(i, b)] = null;
-          for (let r = 0; r < rows; r++) for (let k = 1; k <= keys; k++) x.out[this.pair(i, r, k)] = 0;
-          for (let b = 0; b < buckets; b++) x.brk[this.lane(i, b)] = 0;
-          // A bookmark from before the removal has the index; it is another question (§3.6).
-          x.snap = null;
-        }
       });
     }
     return out;
@@ -607,9 +672,12 @@ export class GidxModel implements Model<State> {
   // ---- properties
 
   invariant(st: State): string | null {
-    const { sources, indexes, rows, keys } = this.j;
-    if (st.kept) return "9: a dropped index still has its entries, and nothing will delete them";
+    const { sources, buckets, indexes, rows, keys } = this.j;
+    const lost = (s: number, i: number, b: number) => (st.buc[b]!.ix[i]?.ready ?? 0) < st.src[s]!.lost[i]!;
     for (let i = 0; i < indexes; i++) {
+      // A bucket that lost its data has also lost what it knew of a removal.
+      if (!st.on[i] && !this.j.budget.wipe)
+        for (let b = 0; b < buckets; b++) if (!st.drop[b * indexes + i] && st.buc[b]!.src.some((h, at) => h && Math.floor(at / sources) === i)) return `9: b${b} still has something of i${i}, which was removed`;
       for (let s = 0; s < sources; s++) {
         const x = st.src[s]!;
         for (let r = 0; r < rows; r++) {
@@ -620,8 +688,9 @@ export class GidxModel implements Model<State> {
           if (!st.on[i]) return `4: b${b} says complete for i${i}, which no version keeps`;
           // Exception (a): the pair waits, and the bucket was not told of a backlog in a lane the shard still has.
           const h = st.buc[b]!.src[this.held(i, s)];
-          const told = x.lanes[this.lane(i, b)] && h?.more && !h.past;
-          if ((x.out[this.pair(i, r, k)] && !told) || x.brk[this.lane(i, b)] || x.lost || st.forgot[b * sources + s]) continue;
+          // By this history of the lane: not before the index was removed, nor by writes that are lost.
+          const told = x.lanes[this.lane(i, b)] && h?.more && h.build > st.cut[i]! && !x.lost[i];
+          if ((x.out[this.pair(i, r, k)] && !told) || x.brk[this.lane(i, b)] || lost(s, i, b) || st.forgot[b * indexes * sources + this.held(i, s)]) continue;
           return `4: b${b} says complete for i${i}, and row ${r} of s${s} is missing`;
         }
       }
@@ -642,12 +711,13 @@ export class GidxModel implements Model<State> {
     for (let i = 0; i < indexes; i++) {
       for (let b = 0; b < this.j.buckets; b++) {
         // A shard that lost a lane with its writes cannot end what it told the bucket (§3.6: the next build does).
-        if (!this.complete(st.buc[b]!, i, st.target[i]!) && !st.src.some((x) => x.lost)) return `7: at rest, and b${b} is not complete for i${i}`;
+        const forgot = (s: number) => st.forgot[b * indexes * sources + this.held(i, s)]!;
+        if (!this.complete(st.buc[b]!, i, st.target[i]!) && !st.src.some((_, s) => lost(s, i, b) || forgot(s) === 2)) return `7: at rest, and b${b} is not complete for i${i}`;
         for (let s = 0; s < sources; s++) {
-          if (st.src[s]!.lost || st.forgot[b * sources + s] === 2) continue;
+          if (lost(s, i, b) || forgot(s) === 2) continue;
           for (let r = 0; r < rows; r++)
             for (let k = 1; k <= keys; k++) {
-              const now = st.src[s]!.row[r] === k && this.at(b, k, i) && !st.forgot[b * sources + s];
+              const now = st.src[s]!.row[r] === k && this.at(b, k, i) && !forgot(s);
               if (this.valid(st.buc[b]!, i, s, r, k) !== now) return `2: at rest, and b${b} ${now ? "misses" : "still has"} key ${k} of row ${r} of s${s} in i${i}`;
             }
         }
@@ -685,7 +755,7 @@ export class GidxModel implements Model<State> {
         for (let b = 0; b < buckets; b++) {
           const l = this.lane(i, b);
           const h = st.buc[b]!.src[this.held(i, at)];
-          const used = new Set([0, x.lanes[l]?.ep ?? 0, x.snap?.lanes[l]?.ep ?? 0, x.fly[l]?.ep ?? 0, h?.ep ?? 0, h?.floor ?? 0]);
+          const used = new Set([0, x.lanes[l]?.ep ?? 0, x.snap?.lanes[l]?.ep ?? 0, x.fly[l]?.ep ?? 0, h?.ep ?? 0, h?.floor ?? 0, st.buc[b]!.seq[this.held(i, at)]!]);
           for (const m of st.late) if (m.s === at && m.i === i && m.b === b) used.add(m.ep);
           for (let e = this.entry(i, at, 0, 1), n = rows * keys; n--; e++) used.add(st.buc[b]!.ent[e]!);
           ranks.push([...used].sort((c, d) => c - d));
@@ -704,28 +774,29 @@ export class GidxModel implements Model<State> {
     const held = (x: Durable, at: number) => {
       put(x.v, ...x.row, ...x.out);
       x.lanes.forEach((l, n) => (l ? put(1, rank(at, n, l.ep), name(l.nonce), l.more, l.owed) : put(0)));
-      put(...x.st);
+      put(...x.st, ...x.since, ...x.has);
       if (x.job) put(1, x.job.i + 1, x.job.b + 1, x.job.build, x.job.cur, x.job.open);
       else put(0);
     };
     st.src.forEach((x, at) => {
       held(x, at);
-      put(...x.env, x.snap ? 1 : 0);
+      put(...x.env, ...x.on, x.snap ? 1 : 0);
       if (x.snap) held(x.snap, at);
       for (const o of x.opening) if (o) put(1, name(o[0]), name(o[1]));
       else put(0);
       x.fly.forEach(msg);
       put(x.page ? 1 : 0);
       if (x.page) for (const q of x.page) pairs(q ?? []);
-      put(...x.brk, x.lost);
+      put(...x.brk, ...x.lost);
     });
     st.buc.forEach((y, b) => {
-      for (const ix of y.ix) if (ix) put(1, name(ix.inc), ix.build, ix.ready);
+      for (const ix of y.ix) if (ix) put(1, name(ix.inc), ix.build, ix.ready, ix.since);
       else put(0);
       y.src.forEach((h, n) => {
-        if (!h) return put(0);
         const [at, l] = [n % sources, this.lane(Math.floor(n / sources), b)];
-        put(1, rank(at, l, h.ep), name(h.nonce), h.ver + 1, h.more, rank(at, l, h.floor), h.build, h.gone, h.past);
+        put(rank(at, l, y.seq[n]!));
+        if (!h) return put(0);
+        put(1, rank(at, l, h.ep), name(h.nonce), h.ver + 1, h.more, rank(at, l, h.floor), h.build, h.gone);
       });
       y.ent.forEach((ep, e) => {
         const n = Math.floor(e / (rows * keys));
@@ -734,10 +805,10 @@ export class GidxModel implements Model<State> {
     });
     put(st.late.length);
     st.late.forEach(msg);
-    put(...st.target, ...st.top, ...st.on, ...st.need);
+    put(...st.target, ...st.top, ...st.cut, ...st.on, ...st.need);
     for (const w of st.walk) if (w) put(1, w.build, ...w.inc.map(name), w.done, w.sent);
     else put(0);
-    put(...st.drop, ...st.forgot, st.kept, ...st.left, names.size);
+    put(...st.drop, ...st.forgot, ...st.left, names.size);
     for (const n of out) if (!(n >= 0 && n < 256)) throw new Error(`${this.name}: ${n} does not fit a byte`);
     return { bytes: Uint8Array.from(out), rename: (l) => l };
   }
@@ -759,12 +830,15 @@ export class GidxModel implements Model<State> {
       out: some(indexes * rows * keys),
       lanes: list(lanes, () => (get() ? { ep: get(), nonce: get(), more: get(), owed: get() } : null)),
       st: some(indexes),
+      since: some(indexes),
+      has: some(indexes),
       job: get() ? { i: get() - 1, b: get() - 1, build: get(), cur: get(), open: get() } : null,
     });
     return {
       src: list(sources, () => ({
         ...held(),
         env: some(indexes),
+        on: some(indexes),
         snap: get() ? held() : null,
         opening: list(lanes, (): [number, number] | null => (get() ? [get(), get()] : null)),
         fly: list(lanes, msg),
@@ -775,33 +849,40 @@ export class GidxModel implements Model<State> {
             })
           : null,
         brk: some(lanes),
-        lost: get(),
+        lost: some(indexes),
       })),
-      buc: list(buckets, () => ({
-        ix: list(indexes, () => (get() ? { inc: get(), build: get(), ready: get() } : null)),
-        src: list(indexes * sources, () => (get() ? { ep: get(), nonce: get(), ver: get() - 1, more: get(), floor: get(), build: get(), gone: get(), past: get() } : null)),
-        ent: some(indexes * sources * rows * keys),
-      })),
+      buc: list(buckets, () => {
+        const seq: number[] = [];
+        return {
+          ix: list(indexes, () => (get() ? { inc: get(), build: get(), ready: get(), since: get() } : null)),
+          src: list(indexes * sources, () => {
+            seq.push(get());
+            return get() ? { ep: get(), nonce: get(), ver: get() - 1, more: get(), floor: get(), build: get(), gone: get() } : null;
+          }),
+          seq,
+          ent: some(indexes * sources * rows * keys),
+        };
+      }),
       late: list(get(), () => msg()!),
       target: some(indexes),
       top: some(indexes),
+      cut: some(indexes),
       on: some(indexes),
       need: some(indexes),
       walk: list(indexes, () => (get() ? { build: get(), inc: some(buckets), done: get(), sent: get() } : null)),
       drop: some(buckets * indexes),
-      forgot: some(buckets * sources),
-      kept: get(),
+      forgot: some(buckets * indexes * sources),
       left: some(FAULTS.length),
       fresh: get(),
     };
   }
   show(st: State): string {
-    const x = st.src.map((y) => JSON.stringify({ v: y.v, row: y.row, out: y.out, lanes: y.lanes, st: y.st, env: y.env, job: y.job, page: y.page, opening: y.opening, fly: y.fly.filter((m) => m), brk: y.brk, lost: y.lost }));
-    return [...x, JSON.stringify({ buc: st.buc, late: st.late, walk: st.walk, need: st.need, target: st.target, on: st.on, drop: st.drop, forgot: st.forgot })].join("\n        ");
+    const x = st.src.map((y) => JSON.stringify({ v: y.v, row: y.row, out: y.out, lanes: y.lanes, st: y.st, since: y.since, has: y.has, env: y.env, on: y.on, job: y.job, page: y.page, opening: y.opening, fly: y.fly.filter((m) => m), brk: y.brk, lost: y.lost }));
+    return [...x, JSON.stringify({ buc: st.buc, late: st.late, walk: st.walk, need: st.need, target: st.target, cut: st.cut, on: st.on, drop: st.drop, forgot: st.forgot })].join("\n        ");
   }
 }
 
-type Reply = { why: "ok"; ep: number } | { why: "held"; nonce: number } | { why: "behind" } | { why: "unknown" };
+type Reply = { why: "ok"; ep: number } | { why: "held"; nonce: number } | { why: "behind" } | { why: "unknown" } | { why: "old" };
 
 const list = <T>(n: number, of: () => T): T[] => {
   const out: T[] = [];
@@ -810,28 +891,29 @@ const list = <T>(n: number, of: () => T): T[] => {
 };
 const lanesOf = (l: Array<Lane | null>) => l.map((x) => x && { ...x });
 const msgOf = (m: Msg | null) => m && { ...m, pairs: m.pairs.map((p): Pair => [...p]) };
-const durable = (x: Durable): Durable => ({ v: x.v, row: [...x.row], out: [...x.out], lanes: lanesOf(x.lanes), st: [...x.st], job: x.job && { ...x.job } });
+const durable = (x: Durable): Durable => ({ v: x.v, row: [...x.row], out: [...x.out], lanes: lanesOf(x.lanes), st: [...x.st], since: [...x.since], has: [...x.has], job: x.job && { ...x.job } });
 const clone = (s: State): State => ({
   src: s.src.map((x) => ({
     ...durable(x),
     env: [...x.env],
+    on: [...x.on],
     snap: x.snap && durable(x.snap),
     opening: x.opening.map((o) => o && [o[0], o[1]]),
     fly: x.fly.map(msgOf),
     page: x.page && x.page.map((p) => p && p.map((q): Pair => [...q])),
     brk: [...x.brk],
-    lost: x.lost,
+    lost: [...x.lost],
   })),
-  buc: s.buc.map((y) => ({ ix: y.ix.map((i) => i && { ...i }), src: y.src.map((h) => h && { ...h }), ent: [...y.ent] })),
+  buc: s.buc.map((y) => ({ ix: y.ix.map((i) => i && { ...i }), src: y.src.map((h) => h && { ...h }), seq: [...y.seq], ent: [...y.ent] })),
   late: s.late.map((m) => msgOf(m)!),
   target: [...s.target],
   top: [...s.top],
+  cut: [...s.cut],
   on: [...s.on],
   need: [...s.need],
   walk: s.walk.map((w) => w && { ...w, inc: [...w.inc] }),
   drop: [...s.drop],
   forgot: [...s.forgot],
-  kept: s.kept,
   left: [...s.left],
   fresh: s.fresh,
 });

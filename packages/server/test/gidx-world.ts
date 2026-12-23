@@ -35,10 +35,14 @@ const functions = {
 const hex = (x: Uint8Array) => [...x].map((y) => y.toString(16).padStart(2, "0")).join("");
 /** The digest's stand-in: 16 bytes that only the key and the index give. */
 export const digest = (index: string, key: Uint8Array): Uint8Array => {
-  const s = `${index}${hex(key)}`;
-  let [a, b] = [2166136261, 5381];
-  for (let i = 0; i < s.length; i++) [a, b] = [Math.imul(a ^ s.charCodeAt(i), 16777619), Math.imul(b, 33) ^ s.charCodeAt(i)];
-  return new Uint8Array(new Uint32Array([a, b, s.length, a ^ b]).buffer);
+  let a = 2166136261;
+  let b = 5381;
+  for (const x of [new TextEncoder().encode(index), key])
+    for (let i = 0; i < x.length; i++) {
+      a = Math.imul(a ^ x[i]!, 16777619);
+      b = Math.imul(b, 33) ^ x[i]!;
+    }
+  return new Uint8Array(new Uint32Array([a, b, key.length, a ^ b]).buffer);
 };
 export const message = (shard: string, c: GidxCall): GidxMessage => {
   const { b: _b, pairs, ...rest } = c;
@@ -67,7 +71,7 @@ export class Shard {
   }
   /** The isolate starts again: what `GidxSource` had in memory is gone. */
   boot(): void {
-    this.source = new GidxSource(this.driver, { manifest: schema.manifest, buckets: this.world.n, buildOf: (i) => this.world.builds.get(i) ?? 1, nonce: () => `n${this.world.nonces++}` });
+    this.source = new GidxSource(this.driver, { manifest: schema.manifest, buckets: this.world.n, buildOf: (i) => this.world.builds.get(i)!, nonce: () => `n${this.world.nonces++}` });
     const { broken } = this.source;
     this.source.broken = (epoch) => {
       this.breaks++;
@@ -116,7 +120,9 @@ export type Sent = { shard: Shard; call: GidxCall; msg: GidxMessage; breaks: num
 
 export class World {
   nonces = 0;
+  /** The build of each index in the env, and the number of its last removal, as the registry has them. */
   readonly builds = new Map<string, number>(INDEXES.map((i) => [i.id, 1]));
+  readonly removed = new Map<string, number>();
   readonly buckets: Array<{ driver: NodeSqliteDriver; bucket: GidxBucket }> = [];
   readonly shards: Shard[];
   constructor(
@@ -136,6 +142,16 @@ export class World {
     for (const s of GIDX_BUCKET_DDL) driver.exec(s);
     this.buckets[b] = { driver, bucket: new GidxBucket(driver, () => `i${this.nonces++}`) };
   }
+  /** Runs `step` until it says false. */
+  static until(step: () => unknown, most = 100): number {
+    for (let n = 0; n < most; n++) if (!step()) return n;
+    throw new Error(`still not over after ${most} steps`);
+  }
+  /** A whole pass of bucket `b`'s sweep, `limit` entries a turn. Returns the turns. */
+  sweep(b: number, limit: number): number {
+    let c: string | null = null;
+    return World.until(() => (c = this.bucket(b).sweep(c, limit))) + 1;
+  }
   bucket(b: number): GidxBucket {
     return this.buckets[b]!.bucket;
   }
@@ -148,14 +164,15 @@ export class World {
     return driver.transaction(() => bucket.receive(s.msg));
   }
   answer(s: Sent, reply: GidxReply): void {
-    s.shard.driver.transaction(() => s.shard.source.answer(s.call, reply, s.shard.epoch));
+    if (!reply.ok && reply.why === "old") s.shard.source.failed(s.call, "old", 0);
+    else s.shard.driver.transaction(() => s.shard.source.answer(s.call, reply, s.shard.epoch));
   }
   /** Everything there is to send arrives, in every shard, until nothing is left. Returns the calls. */
   drain(shards = this.shards): GidxCall[] {
     const calls: GidxCall[] = [];
     for (const shard of shards) {
       for (let turn = 0; ; turn++) {
-        if (turn > 5000) throw new Error(`${shard.name} never ends: ${JSON.stringify([shard.source.work(), shard.source.toReopen()])}`);
+        if (turn > 2000) throw new Error(`${shard.name} never ends: ${JSON.stringify([shard.source.work(), shard.source.toReopen()])}`);
         for (const b of shard.source.toReopen()) shard.driver.transaction(() => shard.source.reopen(b));
         const more = shard.driver.transaction(() => shard.source.resend());
         const work = shard.source.work();
@@ -170,14 +187,17 @@ export class World {
     }
     return calls;
   }
+  /** The next build of an index: announced to the buckets, then deployed. */
+  start(id: string): { id: string; build: number; incs: string[] } {
+    const build = Math.max(this.builds.get(id)!, this.removed.get(id) ?? 0) + 1;
+    this.builds.set(id, build);
+    const incs = this.buckets.map((x) => x.bucket.announce(id, build, (this.removed.get(id) ?? -1) + 1).inc);
+    for (const s of this.shards) s.boot();
+    return { id, build, incs };
+  }
   /** A build of every index, walked to its end. */
   build(): void {
-    const incs = INDEXES.map((i) => {
-      const build = this.builds.get(i.id)! + 1;
-      this.builds.set(i.id, build);
-      return { id: i.id, build, incs: this.buckets.map((x) => x.bucket.announce(i.id, build)) };
-    });
-    for (const s of this.shards) s.boot();
+    const incs = INDEXES.map((i) => this.start(i.id));
     this.drain();
     for (const { id, build, incs: of } of incs) of.forEach((inc, b) => this.bucket(b).ready(id, build, inc, "secret"));
   }
