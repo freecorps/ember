@@ -15,9 +15,11 @@ import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN, PRICE_PRO, str
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
 import * as app from "./app.ts";
 import { shapes } from "./shapes.ts";
+import { subsReplicas, subsTriggers } from "./subscriptions-world.ts";
 
 export { System } from "@freecorps/ember-runtime";
 export { SessionsOneAuth, SessionsTwoAuth } from "./session-events-world.ts";
+export { SubsFourAuth, SubsOneAuth } from "./subscriptions-world.ts";
 export { OrgStripeFourAuth, OrgStripeOneAuth } from "./org-stripe.ts";
 export { InitWritesFourAuth, InitWritesOneAuth } from "./init-writes.ts";
 export { OrgFrozenFourAuth, OrgFrozenOneAuth, OrgGetterFourAuth, OrgGetterOneAuth, OrgInstanceFourAuth, OrgInstanceOneAuth } from "./org-options.ts";
@@ -179,19 +181,21 @@ export class ShardsCommandsAuth extends shardsCommands.Auth {
  * `tenantHooks.on` is the app's `before` hooks (its answer included), `down` an Auth shard no other can read.
  */
 export const tenantCommands: { system?: string[]; userShard?: string; orgMemberUsers?: boolean } = {};
-export const tenantHooks: { on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
+export const tenantHooks: { /** Better Auth's own hooks around a member's removal. */ removing?: ((when: "before" | "after") => void) | undefined; on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
 const tenantHooksOf = (model: string) => Object.fromEntries(["create", "update", "delete"].map((op) => [op, { before: async (row: Record<string, unknown>) => tenantHooks.on?.(model, op, row) }]));
 const tenantOptions = {
   emailAndPassword: { enabled: true },
   baseURL: ORIGIN,
   trustedOrigins: [ORIGIN],
   databaseHooks: Object.fromEntries(["user", "session", "member", "teamMember", "organization", "invitation"].map((m) => [m, tenantHooksOf(m)])),
+  session: { cookieCache: { enabled: true } },
   user: { additionalFields: { locale: { type: "string", required: false }, tier: { type: "string", required: false, input: false }, vault: { type: "string", required: false, returned: false } } },
   plugins: [
     organization({
       teams: { enabled: true },
       ac: createAccessControl({ project: ["read"] }),
       dynamicAccessControl: { enabled: true },
+      organizationHooks: { beforeRemoveMember: async () => tenantHooks.removing?.("before"), afterRemoveMember: async () => tenantHooks.removing?.("after") },
       // `stripeCustomerId` as the stripe plugin's organization mode declares it.
       schema: { member: { additionalFields: { seat: { type: "number", required: false, input: false } } }, organization: { additionalFields: { stripeCustomerId: { type: "string", required: false, input: false } } } },
     }),
@@ -281,7 +285,7 @@ export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMa
 // One app Worker serves the N = 1 plugin tests and the Auth shards above (N = 2): their profile rows reach
 // `global:main`'s inbox (#217 c5c), which a deployment's app Worker accepts from its own `emberAuth`'s `appSync`. The
 // N = 1 deliveries are unchanged by it (they never use the inbox).
-const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, authCommands: COMMANDS, createEngine });
+const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, authCommands: COMMANDS, replicas: subsReplicas, triggers: subsTriggers, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);
 
 export default worker;
