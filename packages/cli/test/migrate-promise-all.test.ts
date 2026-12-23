@@ -60,6 +60,23 @@ describe("a helper that runs a function it is given", () => {
     expect(s.of("sync-helper")[0]!.message).toContain("eachOf became synchronous (every call hands it functions that are)");
   });
 
+  // (The counter in a statement of its own: only a loop that does nothing else is `map`.)
+  const APART = EACH.replace("  for (const x of xs) out.push(fn(x, i++));\n", "  for (const x of xs) {\n    out.push(fn(x, i));\n    i += 1;\n  }\n");
+  it("with a counter in a statement of its own", () => {
+    const s = snippet({ "util.ts": APART, "a.ts": `import { eachOf } from "./util";\n${HEAD}${handler("query", "  return await eachOf(ids, async (id) => await item(ctx, id));")}` });
+    expect(s.manual).toEqual([]);
+    expect(s.out("util.ts")).toContain("  for (const x of xs) {\n    out.push(fn(x, i));\n    i += 1;\n  }\n  return out;\n");
+    expect(s.out("a.ts")).toContain("  return eachOf(ids, (id) => item(ctx, id));");
+  });
+  it.each([
+    ["something else in the loop", APART.replace("    i += 1;\n", "    i += 1;\n    seen.push(i);\n").replace("export", "const seen: number[] = [];\nexport")],
+    ["a counter that something else asks", APART.replace("fn(x, i)", "fn(x, i, () => i)").replace("i: number) =>", "i: number, now: () => number) =>")],
+  ])("%s: it stays as it is, with an item", (_, util) => {
+    const s = snippet({ "util.ts": util, "a.ts": `import { eachOf } from "./util";\n${HEAD}${handler("query", "  return await eachOf(ids, async (id) => await item(ctx, id));")}` });
+    expect(s.manual.length).toBeGreaterThan(0);
+    expect(s.out("util.ts")).toBe(util);
+  });
+
   it("given real I/O somewhere: that call keeps the original, the others get a synchronous copy", () => {
     const s = snippet({ "util.ts": EACH, "a.ts": `import { eachOf } from "./util";\n${HEAD}${handler("query", "  return await eachOf(ids, (id) => item(ctx, id));")}export const all = async (xs: string[]) => await eachOf(xs, mail);\n` });
     expect(s.manual).toEqual([]);
