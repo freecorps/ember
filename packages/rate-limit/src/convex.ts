@@ -26,6 +26,7 @@ import {
   type AnyDataModel,
   type FunctionReference,
   type GenericDataModel,
+  type AppClaims,
   type QueryCtx,
 } from "@freecorps/ember-server";
 import { checkConfig, DAY, refill, takeChecked, type RateLimitConfig as Config, type RateLimitState } from "./algorithms.ts";
@@ -281,7 +282,7 @@ type Options<Limits, Name, Args> = Name extends keyof Limits ? [options?: Limite
 type ValueOptions = { key?: string | undefined; /** No effect (one shard). */ sampleShards?: number };
 type HookOptions<DataModel extends GenericDataModel> = {
   /** The bucket's key, or how to get it (synchronous, PLAN D6); a key sent by the client is refused without a function. */
-  key?: string | ((ctx: QueryCtx<DataModel>, keyFromClient?: string) => string);
+  key?: string | ((ctx: QueryCtx<DataModel, AppClaims>, keyFromClient?: string) => string);
   sampleShards?: number;
 };
 type Given = { config?: RateLimitConfig; [option: string]: unknown };
@@ -327,7 +328,7 @@ export class RateLimiter<Limits extends Record<string, RateLimitConfig> = Record
         returns: valueReturns,
         handler: (ctx, args) => {
           if (args.key && !keyOrFn) throw invalid("To allow client-provided key, provide a `key` function in the hook options.");
-          const key = typeof keyOrFn === "function" ? keyOrFn(ctx as unknown as QueryCtx<DataModel>, args.key) : keyOrFn;
+          const key = typeof keyOrFn === "function" ? keyOrFn(ctx as unknown as QueryCtx<DataModel, AppClaims>, args.key) : keyOrFn;
           return ctx.runQuery(this.component.lib.getValue, this.args(args.name ?? name, { ...rest, ...defined(args), key } as Given) as never);
         },
       }),

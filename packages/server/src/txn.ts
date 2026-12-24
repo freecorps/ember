@@ -14,12 +14,13 @@
 import { EmberError } from "./errors.ts";
 import type { AnyDataModel, GenericDataModel } from "./schema.ts";
 import type { TriggerCtx } from "./triggers.ts";
+import type { AnyClaims } from "./types.ts";
 
 const TXN_STATE = Symbol.for("ember.txnState");
 /** The names defined while `ember codegen` evaluates the app, which refuses two slots of one name (cli build.ts). */
 const DEFINED = Symbol.for("ember.txnState.defined");
 
-export interface TxnStateOptions<S, DM extends GenericDataModel = AnyDataModel> {
+export interface TxnStateOptions<S, DM extends GenericDataModel = AnyDataModel, Claims = AnyClaims> {
   /** Makes the value, on the first `ctx.txn.get(slot)` of a transaction (and again after each of its flushes). */
   create: () => S;
   /**
@@ -27,7 +28,7 @@ export interface TxnStateOptions<S, DM extends GenericDataModel = AnyDataModel> 
    * transaction: a throw fails the whole mutation. Synchronous. Its writes fire triggers. Without it, the slot only
    * carries a value between the parts of a transaction.
    */
-  flush?: (ctx: TriggerCtx<DM>, state: S) => void;
+  flush?: (ctx: TriggerCtx<DM, Claims>, state: S) => void;
   /** Slots flush from the lowest `order` to the highest (default 0), and by name within one. */
   order?: number;
 }
@@ -39,7 +40,7 @@ export interface TxnStateSlot<S = unknown> {
   readonly [TXN_STATE]: { create: () => S; flush: ((ctx: unknown, state: never) => unknown) | undefined };
 }
 
-export type DefineTxnState<DM extends GenericDataModel> = <S>(name: string, options: TxnStateOptions<S, DM>) => TxnStateSlot<S>;
+export type DefineTxnState<DM extends GenericDataModel, Claims = AnyClaims> = <S>(name: string, options: TxnStateOptions<S, DM, Claims>) => TxnStateSlot<S>;
 
 /** `ctx.txn` of a mutation or a trigger. */
 export interface TxnState {
