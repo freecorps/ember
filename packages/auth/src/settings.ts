@@ -11,6 +11,7 @@ import type { AuthEnv, EmberAuthConfig, EmberAuthFactory } from "./define.ts";
 import type { PasswordRule } from "./password-rules.ts";
 import type { TurnstileIpAddressOptions } from "./turnstile.ts";
 import { disabledPathsOf, workerRefreshOffReason, type DisabledPaths } from "./disabled-paths.ts";
+import { prewarmOf, type PrewarmOption } from "./minted.ts";
 import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session-static.ts";
 import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
 import { authBasePath } from "./types.ts";
@@ -259,6 +260,8 @@ export interface AuthStaticSettings {
    */
   shards?: number;
   locationHint?: string;
+  /** `ember.prewarm` (#243, `minted.ts`), when the config sets it: the Worker reads it with each JWT it hands out. */
+  prewarm?: PrewarmOption;
 }
 
 export interface AuthWorkerSettings {
@@ -307,7 +310,7 @@ export function staticSettingsOfResolved(config: {
   plugins?: readonly { id?: unknown }[] | undefined;
   emailAndPassword?: { password?: { hash?: unknown; verify?: unknown } | undefined } | undefined;
   advanced?: { ipAddress?: unknown } | undefined;
-  ember?: { claims?: unknown; passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined } | undefined;
+  ember?: { claims?: unknown; passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined; prewarm?: unknown } | undefined;
 }): AuthStaticSettings {
   const pw = config.emailAndPassword?.password;
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
@@ -319,6 +322,7 @@ export function staticSettingsOfResolved(config: {
   const disabledPaths = d === null || typeof d === "string" ? d : [...new Set(d)].sort();
   const shards = config.ember?.shards ?? 1;
   const hint = config.ember?.locationHint;
+  const prewarm = prewarmOf(config.ember?.prewarm, "auth");
   return {
     basePath: authBasePath(config.basePath),
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
@@ -334,6 +338,7 @@ export function staticSettingsOfResolved(config: {
     ...(refresh ? { refresh } : {}),
     ...(disabledPaths === null || disabledPaths.length ? { disabledPaths } : {}),
     ...(shards > 1 ? { shards, ...(hint ? { locationHint: hint } : {}) } : {}),
+    ...(prewarm !== undefined ? { prewarm } : {}),
   };
 }
 
@@ -352,7 +357,9 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     (a.refresh === undefined || b.refresh === undefined || JSON.stringify(a.refresh) === JSON.stringify(b.refresh)) &&
     // #358: compared as they are (an older CLI's settings carry none): a config that disables a path the build did not
     // know about loads the full path, which reads them from the config.
-    JSON.stringify(a.disabledPaths === undefined ? [] : a.disabledPaths) === JSON.stringify(b.disabledPaths === undefined ? [] : b.disabledPaths)
+    JSON.stringify(a.disabledPaths === undefined ? [] : a.disabledPaths) === JSON.stringify(b.disabledPaths === undefined ? [] : b.disabledPaths) &&
+    // Compared as they are: a config that turns the pre-warm off is never overruled by a build that did not say so.
+    JSON.stringify(a.prewarm) === JSON.stringify(b.prewarm)
   );
 }
 

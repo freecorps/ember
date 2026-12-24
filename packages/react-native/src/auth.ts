@@ -513,7 +513,7 @@ export class EmberAuthClient {
    * Concurrent calls share one request. `{ fresh: true }` (what `EmberClient` asks after a `revoked` refusal) skips the
    * cache and a plain mint in flight, and makes the Auth DO mint it (`x-ember-grant: none`, once a grant was received).
    */
-  fetchToken = async (opts?: { fresh?: boolean }): Promise<string | null> => {
+  fetchToken = async (opts?: { fresh?: boolean; renewal?: boolean }): Promise<string | null> => {
     await this.loaded;
     if (!this.sessionToken) return null;
     const wantFresh = opts?.fresh === true;
@@ -531,7 +531,7 @@ export class EmberAuthClient {
       if (joinable()) return joinable();
     }
     const session = this.sessionToken;
-    const p: Promise<string | null> = this.mintJwt(session, wantFresh).finally(() => {
+    const p: Promise<string | null> = this.mintJwt(session, wantFresh, !wantFresh && opts?.renewal === true).finally(() => {
       if (this.jwtInFlight === p) this.jwtInFlight = null;
     });
     this.jwtInFlight = p;
@@ -539,11 +539,11 @@ export class EmberAuthClient {
     return p;
   };
 
-  private async mintJwt(session: string, fresh: boolean): Promise<string | null> {
+  private async mintJwt(session: string, fresh: boolean, renewal: boolean): Promise<string | null> {
     try {
       for (let tries = 0; ; tries++) {
         const gen = this.resetGen;
-        const r = await this.exchange<{ token?: string }>("/token", { fresh });
+        const r = await this.exchange<{ token?: string }>("/token", { fresh, ...(renewal ? { query: { renewal: "1" } } : {}) });
         const t = r.data?.token;
         if (!t) throw new AuthError(r.status, "NO_TOKEN", "auth: /token returned no token");
         if (session !== this.sessionToken) return t;

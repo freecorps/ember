@@ -94,6 +94,20 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     ]);
   });
 
+  it("marks a renewal on /token's URL (`?renewal=1`, #243), never a `fresh` call nor any other", async () => {
+    const s = server({ grants: false });
+    const auth = client(s);
+    await auth.ready();
+    await settle();
+    await auth.fetchToken({ fresh: true });
+    await auth.fetchToken({ fresh: true, renewal: true });
+    const later = client(s, { now: () => NOW + 3_600_000 });
+    await later.fetchToken({ renewal: true });
+    await later.fetchToken();
+    const urls = vi.mocked(s.fetch).mock.calls.map(([u]) => new URL(String(u))).filter((u) => u.pathname.endsWith("/token")).map((u) => u.search);
+    expect(urls).toEqual(["", "", "?renewal=1", ""]);
+  });
+
   it("keeps the launch's /get-session grant, sends it on /token, and takes each /token answer's", async () => {
     const s = server({ grants: true });
     const store = memoryGrantStore();

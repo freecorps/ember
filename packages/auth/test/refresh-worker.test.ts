@@ -4,7 +4,7 @@
  * lazy one), and a `worker`-mode Worker in front of a DO booted with the mode off mints nothing B after that boot
  * (D-b8). `feedMaxAge` 2 s: A = 2 s, S = 1 s, B = 3 s.
  */
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
 import { feedDefaults, feedSwitch, feedWorkerOf, moveFeedClock } from "./worker.ts";
@@ -79,6 +79,26 @@ describe("Worker refresh against a real Auth DO (#217 b5)", () => {
       expect(await refresh(name, route, session, bad), route).toEqual({ status: 200, jwt: expect.stringMatching(JWT), grant: expect.stringMatching(GRANT), minted: false, reason: "bad-grant" });
     }
     expect(w.lazy.loaded()).toBe(false);
+  });
+
+  it("a JWT the Worker minted tells the same claims as the Auth DO's (`ember.prewarm`, #243), and a marked renewal none", async () => {
+    const { session, grant, w } = await world();
+    const ask = async (a: typeof w.full | typeof w.lazy, query: string, sent: string) => {
+      const before = w.full.workerStats().refreshes;
+      const told: unknown[][] = [];
+      const ctx = createExecutionContext();
+      const r = (await a.fetch(new Request(`${ORIGIN}/api/auth/token${query}`, { headers: { origin: ORIGIN, authorization: `Bearer ${session}`, "x-ember-grant": sent } }), undefined, ctx, (...x) => void told.push(x)))!;
+      expect(((await r.json()) as { token: string }).token).toMatch(JWT);
+      await waitOnExecutionContext(ctx);
+      return { told, minted: w.full.workerStats().refreshes > before };
+    };
+    // `none`: the Auth DO mints.
+    const byDo = await ask(w.full, "", "none");
+    expect(byDo).toEqual({ minted: false, told: [[expect.objectContaining({ sid: expect.any(String) }), { org: "org" }]] });
+    for (const a of [w.full, w.lazy]) {
+      expect(await ask(a, "", grant)).toEqual({ minted: true, told: byDo.told });
+      expect(await ask(a, "?renewal=1", grant)).toEqual({ minted: true, told: [] });
+    }
   });
 
   it("mode off under a worker-mode Worker (D-b8): no Worker mint B after the boot that turned it off; the DO path serves", async () => {

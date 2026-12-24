@@ -32,6 +32,7 @@
  */
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { sendCommands } from "./command-classes.ts";
+import { tellMinted, type Minted } from "./minted.ts";
 import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
@@ -83,8 +84,8 @@ export type AuthConfigModule = { default: unknown };
 export interface EmberAuthLazy {
   /** The `Auth` Durable Object class: loads Better Auth when the object starts. */
   Auth: new (ctx: DurableObjectState, env: AuthEnv) => DurableObject<AuthEnv> & AuthRpc;
-  /** See `EmberAuth.fetch` (`ctx`: background feed refreshes in `ember.refresh` mode `"worker"`). */
-  fetch(request: Request, env?: AuthEnv, ctx?: WaitUntil): Promise<Response | null>;
+  /** See `EmberAuth.fetch` (`ctx`: background feed refreshes in `ember.refresh` mode `"worker"`; `minted`: `ember.prewarm`). */
+  fetch(request: Request, env?: AuthEnv, ctx?: WaitUntil, minted?: Minted): Promise<Response | null>;
   /** See `EmberAuth.verify`: null when invalid, `AuthUnavailable` thrown when it could not be checked (#424); every `verify*` alike. */
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
   /** See `EmberAuth.renews`; true while the config is not known (its function form, before the first load). */
@@ -465,66 +466,74 @@ export function emberAuthLazy(
   }
   Object.defineProperty(Auth, "name", { value: "Auth" });
 
+  async function serve(request: Request, env: AuthEnv, ctx: WaitUntil | undefined): Promise<Response | null> {
+    // Only `<basePath>/*` (and the oauth-provider's issuer metadata) needs Better Auth; every other path answers null.
+    if (!active || isLoaded) return (await loadOnce()).fetch(request, env, ctx);
+    const path = new URL(request.url).pathname;
+    if (!isAuthPath(path, active)) return null;
+    // Never a client's routing headers, on any path (§2.1, review A-1).
+    request = withoutRoutingHeaders(request);
+    // #358: as the full `fetch` does, a path Better Auth's `disabledPaths` lists goes straight to the DO (its 404),
+    // never through the refresh path (which serves `/token` only, and is not built when `/token` is listed).
+    const route = path.startsWith(active.basePath) ? path.slice(active.basePath.length) || "/" : path;
+    if (isDisabledAuthPath(path, active)) {
+      const r = routed(request, route);
+      return noRouteRedirect(withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request, undefined, r.opts)));
+    }
+    // What the full `fetch` does, in the same order, without evaluating Better Auth in this isolate: the JWKS from
+    // the verifier's cache, the Turnstile gate, the password plan, then the DO.
+    const jwks = await jwksFromVerifier(request, route, getVerifier);
+    if (jwks) return jwks;
+    // A load during that await may have found a divergence (`active` is then null): the full path from here on.
+    if (!active) return (await loadOnce()).fetch(request, env, ctx);
+    if (rulesFor?.s !== active) rulesFor = { s: active, rules: rulesOf(active) };
+    const rules = rulesFor.rules;
+    const passwordWork = needsPasswordPlan(request.method, route, rules);
+    if (routeHost && !settings.turnstile && !passwordWork) return routedFetch(routeHost, request, route, env, null, deliverOf(env, ctx));
+    if (!settings.turnstile && !passwordWork) {
+      const r = routed(request, route);
+      return send(r.request, env, ctx, undefined, r.shard, r.opts);
+    }
+    // Settings from an older CLI: the Worker's own work needs the config.
+    const light = active.worker;
+    if (!light) return (await loadOnce()).fetch(request, env, ctx);
+    if (settings.turnstile && !isJwksRequest(request, route)) {
+      gate ??= turnstileGate(settings.turnstile, { basePath: active.basePath, ...(light.ipAddress ? { advanced: { ipAddress: light.ipAddress } } : {}) });
+      const rejected = await gate(request, env);
+      if (rejected) return rejected;
+    }
+    if (routeHost && !passwordWork) return routedFetch(routeHost, request, route, env, null, deliverOf(env, ctx));
+    if (!passwordWork) {
+      const r = routed(request, route);
+      return send(r.request, env, ctx, undefined, r.shard, r.opts);
+    }
+    // The config's own password hooks: hashed with them (the token, if any, is spent: no second gate).
+    if (light.hasher !== "default") return (await loadOnce()).fetchGated(request, env, ctx);
+    const { defaultHasher, precheckForStub, preparePasswordPlan } = await import("./password.ts");
+    // A load during the gate (or that import) may have found a divergence (`active` is then null): the runtime
+    // config's hasher, past the gate already (no second gate, the token is spent).
+    if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
+    if (routeHost) {
+      return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, defaultHasher, lookup, rules, precheck), deliverOf(env, ctx), { early: true });
+    }
+    const r = routed(request, route);
+    const stub = stubOf(env, r.shard);
+    const { request: forward, plan, response } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, precheckForStub(stub));
+    if (response) return withoutInternalHeaders(response);
+    // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
+    // hooks. `forward` still carries the body; past the gate already (and past the limiter if already checked).
+    if (!active) return (await loadOnce()).fetchGated(forward, env, ctx, plan?.rateLimitChecked);
+    return send(forward, env, ctx, plan, r.shard, r.opts);
+  }
+
   return {
     Auth,
-    async fetch(request, env = getEnv(), ctx) {
-      // Only `<basePath>/*` (and the oauth-provider's issuer metadata) needs Better Auth; every other path answers null.
-      if (!active || isLoaded) return (await loadOnce()).fetch(request, env, ctx);
-      const path = new URL(request.url).pathname;
-      if (!isAuthPath(path, active)) return null;
-      // Never a client's routing headers, on any path (§2.1, review A-1).
-      request = withoutRoutingHeaders(request);
-      // #358: as the full `fetch` does, a path Better Auth's `disabledPaths` lists goes straight to the DO (its 404),
-      // never through the refresh path (which serves `/token` only, and is not built when `/token` is listed).
-      const route = path.startsWith(active.basePath) ? path.slice(active.basePath.length) || "/" : path;
-      if (isDisabledAuthPath(path, active)) {
-        const r = routed(request, route);
-        return noRouteRedirect(withoutInternalHeaders(await stubOf(env, r.shard).handle(r.request, undefined, r.opts)));
-      }
-      // What the full `fetch` does, in the same order, without evaluating Better Auth in this isolate: the JWKS from
-      // the verifier's cache, the Turnstile gate, the password plan, then the DO.
-      const jwks = await jwksFromVerifier(request, route, getVerifier);
-      if (jwks) return jwks;
-      // A load during that await may have found a divergence (`active` is then null): the full path from here on.
-      if (!active) return (await loadOnce()).fetch(request, env, ctx);
-      if (rulesFor?.s !== active) rulesFor = { s: active, rules: rulesOf(active) };
-      const rules = rulesFor.rules;
-      const passwordWork = needsPasswordPlan(request.method, route, rules);
-      if (routeHost && !settings.turnstile && !passwordWork) return routedFetch(routeHost, request, route, env, null, deliverOf(env, ctx));
-      if (!settings.turnstile && !passwordWork) {
-        const r = routed(request, route);
-        return send(r.request, env, ctx, undefined, r.shard, r.opts);
-      }
-      // Settings from an older CLI: the Worker's own work needs the config.
-      const light = active.worker;
-      if (!light) return (await loadOnce()).fetch(request, env, ctx);
-      if (settings.turnstile && !isJwksRequest(request, route)) {
-        gate ??= turnstileGate(settings.turnstile, { basePath: active.basePath, ...(light.ipAddress ? { advanced: { ipAddress: light.ipAddress } } : {}) });
-        const rejected = await gate(request, env);
-        if (rejected) return rejected;
-      }
-      if (routeHost && !passwordWork) return routedFetch(routeHost, request, route, env, null, deliverOf(env, ctx));
-      if (!passwordWork) {
-        const r = routed(request, route);
-        return send(r.request, env, ctx, undefined, r.shard, r.opts);
-      }
-      // The config's own password hooks: hashed with them (the token, if any, is spent: no second gate).
-      if (light.hasher !== "default") return (await loadOnce()).fetchGated(request, env, ctx);
-      const { defaultHasher, precheckForStub, preparePasswordPlan } = await import("./password.ts");
-      // A load during the gate (or that import) may have found a divergence (`active` is then null): the runtime
-      // config's hasher, past the gate already (no second gate, the token is spent).
-      if (!active) return (await loadOnce()).fetchGated(request, env, ctx);
-      if (routeHost) {
-        return routedFetch(routeHost, request, route, env, (req, lookup, precheck) => preparePasswordPlan(req, route, defaultHasher, lookup, rules, precheck), deliverOf(env, ctx), { early: true });
-      }
-      const r = routed(request, route);
-      const stub = stubOf(env, r.shard);
-      const { request: forward, plan, response } = await preparePasswordPlan(r.request, route, defaultHasher, (by) => stub.credentialHash(by) as Promise<string | null>, rules, precheckForStub(stub));
-      if (response) return withoutInternalHeaders(response);
-      // Same during the planning (body, hashing, credential lookup): a default-hasher plan does not fit the runtime
-      // hooks. `forward` still carries the body; past the gate already (and past the limiter if already checked).
-      if (!active) return (await loadOnce()).fetchGated(forward, env, ctx, plan?.rateLimitChecked);
-      return send(forward, env, ctx, plan, r.shard, r.opts);
+    async fetch(request, env = getEnv(), ctx, minted) {
+      const response = await serve(request, env, ctx);
+      // The settings in use by now: the config's, once this isolate loaded it and they differ from the build's.
+      const s = active ?? loaded?.staticSettings;
+      if (s) tellMinted(request, response, s.basePath, s.prewarm, ctx, minted);
+      return response;
     },
     verify: async (token, o) => (await getVerifier()).verify(token, o),
     // As the verifier in use (`getVerifier`): the build's settings while they hold, then the config's.

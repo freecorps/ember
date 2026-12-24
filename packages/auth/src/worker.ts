@@ -122,6 +122,7 @@ import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
 import { DRIFT_HEADER, kcOf, withoutInternalHeaders } from "./refresh/wire.ts";
 import { emptyRefreshStats, shardedRefresh, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
+import { mintsJwt, tellMinted, type Minted } from "./minted.ts";
 import { answerIdentity, answerJwt, driftedClaims, GRANT_HEADER, grantBodyFor, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, setSessionData, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { sessionDataDigest } from "./refresh/cookie.ts";
 import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
@@ -456,9 +457,10 @@ export interface EmberAuth {
   Auth: AuthClass;
   /**
    * Handle `<basePath>/*` (password work in the Worker); null for other paths. `ctx`: the Worker's `ExecutionContext`,
-   * for the background feed refreshes of `ember.refresh` mode `"worker"` (without it they run inline).
+   * for the background feed refreshes of `ember.refresh` mode `"worker"` (without it they run inline). `minted`: told the
+   * claims of the JWT that the answer hands out, in `ctx.waitUntil` (`ember.prewarm`, minted.ts).
    */
-  fetch(request: Request, env?: AuthEnv, ctx?: WaitUntil): Promise<Response | null>;
+  fetch(request: Request, env?: AuthEnv, ctx?: WaitUntil, minted?: Minted): Promise<Response | null>;
   /**
    * `EmberAuthHook.verify`: JWT → cookie-cache value → session token. Like every `verify*` here: null when the token is
    * invalid (forged, expired, ended, unknown, or not a credential at all: anything outside visible ASCII); throws an
@@ -548,8 +550,6 @@ export type EmberAuthWorkerStats = {
   shardPadFailures?: number;
 } & RefreshWorkerStats;
 
-/** A 200 of `route` that carries a JWT: `/token`, or `/get-session` with Better Auth's `set-auth-jwt`. */
-const mintsJwt = (route: string, response: Response) => route === "/token" || (route === "/get-session" && response.headers.has("set-auth-jwt"));
 /**
  * #217 c4b (review A m2): the final check's rerun answer, with the reset a remote write of the first run answered (the
  * rerun runs outside the remote-reset scope, and its write already committed).
@@ -3035,7 +3035,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     basePath,
     /** The `Auth` Durable Object class: export it from the Worker entry under the binding's class name. */
     Auth,
-    fetch: (request: Request, env?: AuthEnv, ctx?: WaitUntil) => fetchHandler(request, env, false, ctx),
+    fetch: async (request: Request, env?: AuthEnv, ctx?: WaitUntil, minted?: Minted) => {
+      const response = await fetchHandler(request, env, false, ctx);
+      tellMinted(request, response, basePath, staticSettings.prewarm, ctx, minted);
+      return response;
+    },
     fetchGated: (request: Request, env?: AuthEnv, ctx?: WaitUntil, rateLimitChecked?: boolean) => fetchHandler(request, env, true, ctx, rateLimitChecked),
     /** `EmberAuthHook.verify`: JWT → cookie-cache value → session token. */
     verify: (token: string, o?: VerifyOptions): Promise<Identity | null> => getVerifier().verify(token, o),
