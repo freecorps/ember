@@ -204,7 +204,8 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     scan: (t, index, lo, hi, asc, n) => {
       const rows = layer.scan(t.name, index, lo, hi, asc, n);
       count(rows.length);
-      return rows.map((r) => ({ ...r, doc: handOver(r.doc) as Doc }));
+      // (Named: `key` is a getter of the class of a SQL row, which a spread leaves out.)
+      return rows.map((r) => ({ key: r.key, doc: handOver(r.doc) as Doc }));
     },
     pluginQuery: (kind, t, spec, arg) => {
       if (!layer.pluginQuery) throw unsupported(`${kind.kind} index ${t.name}.${spec.name}`);
