@@ -13,6 +13,12 @@ const shelf = (ctx: any) => ({ add: async (by: string) => { await wait(); await 
 class Log { ctx: any; constructor(ctx: any) { this.ctx = ctx; } async add(by: string) { await wait(); await this.ctx.db.insert("audit", { by }); } }
 const send = async (x: unknown) => { await wait(); return String(x); };
 const plain = (ctx: unknown) => typeof ctx;
+const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; return () => (p ??= load()); };
+const lazy = <T>(load: () => Promise<T>) => { const get = () => load(); function twice() { return get(); } return { get, twice, both() { return [get(), load()]; } }; };
+const eager = <T>(load: () => Promise<T>) => { const p = load(); return () => p; };
+const early = <T>(load: () => Promise<T>) => { const get = () => load(); void get(); return get; };
+const desk = (ctx: any) => ({ seats: once(async () => { await wait(); await ctx.db.insert("audit", { by: "seats" }); }) });
+const watched = <R extends object>(reader: R): R => new Proxy(reader, { get: (of, key) => Reflect.get(of, key) });
 const titles = async (ctx: QueryCtx) => (await ctx.db.query("docs").collect()).map((d) => d.body);
 `;
 const ROW = `await ctx.db.insert("audit", { by: "row" });`;
@@ -32,6 +38,9 @@ const LEFT: Array<[what: string, body: string, call: string]> = [
   ["then", `void wait().then(() => ctx.db.insert("audit", { by: "then" }));`, "wait().then("],
   ["for each of a list", `["a"].forEach(async (by) => { await wait(); await ctx.db.insert("audit", { by }); });`, `["a"].forEach(`],
   ["a list of them", `["a"].map((by) => note(ctx, by));`, `["a"].map(`],
+  ["a function of the app that runs what it is given", `const get = eager(async () => { await wait(); ${ROW} });`, "eager("],
+  ["one that runs it by the function that it gives back", `const get = early(async () => { await wait(); ${ROW} });`, "early("],
+  ["what runs it later", "const d = desk(ctx); void d.seats();", "d.seats()"],
   ["new Promise", "void new Promise<void>((done) => { void note(ctx).then(done); });", "new Promise<void>("],
 ];
 const handler = (kind: string, name: string, body: string) => `export const ${name} = ${kind}({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { ${body} return null; } });\n`;
@@ -71,6 +80,8 @@ const FINE: Array<[what: string, body: string]> = [
   ["a row of no type", `const d = (await ctx.db.get(id)) as any; void send(d); void send(d.body); for (const x of [d]) void send(x);`],
   ["what a helper answers", "const all = await titles(ctx); void send(all); void send(all.length);"],
   ["a function that has no ctx", `const twice = async (x: string) => { await wait(); return x + x; }; void twice(id); void wait().then(() => id);`],
+  ["a function that is kept for later", `const seats = once(async () => { await wait(); ${ROW} }); const l = lazy(async () => { await wait(); ${ROW} }); void typeof seats; void typeof l.get; void typeof desk(ctx).seats;`],
+  ["what wraps the ctx's db", `const db = watched(ctx.db); const of = { db: watched(ctx.db), spent: () => 1 }; void of.spent(); void typeof db;`],
   ["what gives no Promise", "void ctx; void ctx.db; void plain(ctx); plain(ctx.db);"],
 ];
 describe("what is not", () => {

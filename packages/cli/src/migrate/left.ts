@@ -8,8 +8,9 @@
 //
 // What holds the `ctx` is read from where the value comes (`holds`); a type only says what cannot: a text, a document.
 import ts from "typescript";
-import { type Analysis, type FnNode, isFnNode, norm, skipOuter } from "./analyze.ts";
+import { type Analysis, type FnNode, isFnNode, norm, outerOf, paramsOf, skipOuter } from "./analyze.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
+import { fnOf } from "./held.ts";
 import type { Database } from "./touches.ts";
 
 /** What Ember has on a ctx, and refuses when its function has ended. */
@@ -31,15 +32,47 @@ export class LeftUnderWay {
     const { a } = this;
     const args = n.arguments ?? [];
     // (`rows.forEach(async (row) => { ... })`: whoever runs it, nothing here waits for it.)
-    const each = args.find((x) => {
+    const each = args.find((x, i) => {
       const f = a.callbackOf(x);
-      return !!f && !(f as ts.FunctionDeclaration).asteriskToken && a.candidates.has(f) && !a.sync.has(f) && this.isGiven(x);
+      return !!f && !(f as ts.FunctionDeclaration).asteriskToken && a.candidates.has(f) && !a.sync.has(f) && this.isGiven(x) && !this.isPutOff(n, i);
     });
     if (!each && !(this.isPromise(n) && [...args, ...this.on(n)].some((x) => this.isGiven(x)))) return undefined;
     return `\`${norm(n, 60)}\`, which ${each ? "runs a function that waits, and has" : "has"} the \`ctx\`, and does not wait for it: in Ember the \`ctx\` works only until this function ends, so what goes on after it is refused, and what it would write is lost. Await it, or start it with \`ctx.scheduler.runAfter(0, ...)\``;
   }
+  /** (What stays as it was, and gives by its type no Promise, has none to leave: `wrap(ctx.db)`.) */
   private isPromise(n: ts.CallExpression | ts.NewExpression): boolean {
-    return this.a.classify(n).k === "promise";
+    const { checker } = this.a;
+    const t = checker.getTypeAtLocation(n);
+    return this.a.classify(n).k === "promise" && (t.isUnion() ? t.types : [t]).some((x) => !!(x.flags & (ANY | ts.TypeFlags.Instantiable)) || !!checker.getPropertyOfType(checker.getApparentType(x), "then"));
+  }
+  /**
+   * `once(load)`, a function of the app that only gives back others that call `load`: nothing runs yet, and what they start is asked of
+   * who calls them. One that is not seen may run it at once.
+   */
+  private isPutOff(n: ts.CallExpression | ts.NewExpression, i: number): boolean {
+    const f = ts.isCallExpression(n) ? this.a.functionOf(skipOuter(n.expression)) : undefined;
+    const p = f && !n.arguments!.slice(0, i + 1).some(ts.isSpreadElement) ? paramsOf(f)[i] : undefined;
+    if (!f || !p || p.dotDotDotToken || !ts.isIdentifier(p.name)) return false;
+    return this.a.refsOf(p).every((r) => {
+      let g = fnOf(r);
+      while (g && g !== f && fnOf(g) !== f) g = fnOf(g);
+      return !!g && g !== f && this.isGivenBack(g, f);
+    });
+  }
+  /** Whether a function or an object that `f` makes is only what it gives, or a part of that. */
+  private isGivenBack(x: ts.Node, f: FnNode, depth = 0): boolean {
+    const y = outerOf(x);
+    const p = y.parent;
+    if (depth > 6) return false;
+    if (ts.isReturnStatement(p)) return fnOf(p) === f;
+    if (p === f) return (f as ts.ArrowFunction).body === y;
+    if (ts.isMethodDeclaration(x) || ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isConditionalExpression(p)) return this.isGivenBack(ts.isMethodDeclaration(x) || ts.isConditionalExpression(p) ? p : p.parent, f, depth + 1);
+    // (By its name, and in another function that is given back.)
+    const refs = ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) ? this.a.refsOf(p) : ts.isFunctionDeclaration(x) ? this.a.refsTo(x) : undefined;
+    return !!refs && refs.every((r) => {
+      const g = fnOf(r);
+      return g !== undefined && (g === x || this.isGivenBack(g === f ? r : g, f, depth + 1));
+    });
   }
   /** What a call is of, besides its arguments: `log` of `log.add(x)`, the function that is written there or in the one around it. */
   private *on(n: ts.CallExpression | ts.NewExpression): Generator<ts.Expression> {
