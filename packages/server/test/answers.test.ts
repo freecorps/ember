@@ -51,6 +51,23 @@ const appFns = {
   orNullQ: queryGeneric({ returns: v.union(v.string(), v.null()), handler: nothing }),
   stringQ: queryGeneric({ returns: v.string(), handler: nothing }),
   stringM: mutationGeneric({ returns: v.string(), handler: nothing }),
+  nullQ: queryGeneric({ handler: () => null }),
+  /** Nothing, then an error. */
+  failsQ: queryGeneric({ handler: (ctx) => { ctx.runQuery(q("m:nothingQ")); throw new Error("no"); } }),
+  handsQ: queryGeneric({
+    args: { how: v.string() },
+    handler: (ctx, { how }) => {
+      if (how === "on") return ctx.runQuery(q("m:nothingQ"));
+      if (how === "twice") return [ctx.runQuery(q("m:nothingQ")), ctx.runQuery(q("m:nothingQ"))].every((x) => x === null) ? null : "undefined";
+      if (how === "desk") return ctx.runQuery(q("@desk/lib:nothingQ"));
+      if (how === "null") return ctx.runQuery(q("m:nullQ"));
+      if (how === "text") return ctx.runQuery(q("m:nothingQ")) === null ? "text" : "undefined";
+      try {
+        ctx.runQuery(q("m:failsQ"));
+      } catch {}
+      return null;
+    },
+  }),
   memberQ: queryGeneric({ handler: () => ({ gone: undefined, kept: null }) }),
   /** What a query or a mutation is given by the query it calls: as a value, and as a member of its answer. */
   askQ: queryGeneric({ args: { fn: v.string() }, handler: (ctx, a) => ({ got: ctx.runQuery(q(a.fn)) }) }),
@@ -112,7 +129,7 @@ test("`returns` is checked against null: `v.null()` takes nothing, another type 
   expect(() => e.runMutation("m:stringM")).toThrow("Invalid return value of m:stringM: $: Expected string, got null");
 });
 
-test("asked as given (`runQueryAsGiven`), nothing is `undefined`, in the calls nested in it too; null is null", () => {
+test("asked by `runQueryAsGiven`, a `null` that comes from nothing is `undefined`; the calls nested in it get `null`", () => {
   const e = engineOf();
   const asked = (name: string, args = {}, more = {}) => e.runQuery(name, args, undefined, { asGiven: true, ...more }).value;
   expect(asked("m:nothingQ")).toBeUndefined();
@@ -122,10 +139,17 @@ test("asked as given (`runQueryAsGiven`), nothing is `undefined`, in the calls n
   const nested = new NestedQueryMemo();
   const usual = () => e.runQuery("m:askQ", { fn: "m:nothingQ" }, undefined, { nested, identity: { read: false } }).value;
   expect(usual()).toStrictEqual({ got: null });
-  expect(asked("m:askQ", { fn: "m:nothingQ" }, { nested, identity: { read: false } })).toStrictEqual({ got: undefined });
+  expect(asked("m:askQ", { fn: "m:nothingQ" }, { nested, identity: { read: false } })).toStrictEqual({ got: null });
+  expect(asked("m:throughQ", {}, { nested, identity: { read: false } })).toStrictEqual({ got: null });
   expect(asked("m:nothingQ", {}, { nested, identity: { read: false } })).toBeUndefined();
   expect(usual()).toStrictEqual({ got: null });
   expect(() => asked("m:stringQ")).toThrow("Expected string, got null");
+  // The outermost answer, when it is null: by a query that hands it on, that asks twice, that goes on after an error, or
+  // that asks a component; not one that says something else, nor one whose queries all said null.
+  for (const how of ["on", "twice", "caught", "desk"]) expect([how, asked("m:handsQ", { how })]).toEqual([how, undefined]);
+  for (const how of ["on", "twice", "caught", "desk"]) expect(e.runQuery("m:handsQ", { how }).value).toBeNull();
+  expect(asked("m:handsQ", { how: "null" })).toBeNull();
+  expect(asked("m:handsQ", { how: "text" })).toBe("text");
 });
 
 test("a member that is `undefined` is still left out", () => {

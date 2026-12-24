@@ -5,11 +5,11 @@
 export const answerOf = (value: unknown): unknown => (value === undefined ? null : value);
 
 /**
- * @internal `ctx.runQuery(fn, args)` of a component's action, with the answer as the handler gave it: `undefined` for a
- * query that returned nothing, not the `null` that everyone else gets (`answerOf`). For a security check in which `null` is
- * an answer the app chose (no key: store in clear) and a forgotten `return` is not: that one must refuse. The queries that
- * the asked one calls answer it the same way, or one that hands on what another gave would turn nothing into `null`. Only
- * for a component's action: the app's own `ctx.runQuery` ignores it.
+ * @internal `ctx.runQuery(fn, args)` of a component's action, whose `null` is one that the app wrote: `undefined` when the
+ * query, or one that it calls, returned nothing and the answer came out as `null`. For a security check in which `null` is
+ * an answer the app chose (no key: store in clear) and a forgotten `return` is not: that one must refuse. The app's code
+ * sees no difference: the queries nested in the run answer `null` for nothing, as to everyone, so what it decides by that
+ * is what it decides anywhere else. Only for a component's action: the app's own `ctx.runQuery` ignores it.
  */
 export const runQueryAsGiven = (ctx: { runQuery: unknown }, fn: unknown, args: unknown): Promise<unknown> =>
   (ctx.runQuery as (fn: unknown, args: unknown, o: { asGiven: true }) => Promise<unknown>)(fn, args, { asGiven: true });

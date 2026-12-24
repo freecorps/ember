@@ -1,13 +1,15 @@
 /**
  * An app whose zero-access key queries (`config.zeroAccess.key`) are ordinary queries, one install of the component for
- * each: `forgot` has no `return` on the way of a mailbox without a key, `through` hands on what `forgot` gave, and `none`
- * says it with `null`. Given to the test
+ * each: `forgot` has no `return` on the way of a mailbox without a key, `through` hands on what `forgot` gave, `unlessOut` asks
+ * another one that returns nothing whether it is null, and `none` says that there is no key with `null`. Given to the test
  * harness (given.test.ts) and to a real Worker (workerd/).
  */
 import { createFunctionHandle, defineApp, defineSchema, internalMutationGeneric, internalQueryGeneric, unsafeRef, v } from "@freecorps/ember-server";
-import { email } from "../src/index.ts";
+import { email, setEmailZeroAccess } from "../src/index.ts";
+import { zeroAccessInbound } from "../src/e2ee.ts";
 
 export const schema = defineSchema({});
+const KEY = { scope: "mailbox:support", epoch: 1, wkm: "hpke-x25519", publicKey: new Uint8Array(32).fill(7) };
 const KEYS: Record<string, { scope: string; epoch: number; wkm: string; publicKey: Uint8Array }> = {};
 
 export const keys = {
@@ -21,19 +23,28 @@ export const keys = {
   }),
   /** The same mistake, one query further. */
   through: internalQueryGeneric({ args: { mailbox: v.string() }, handler: (ctx, args) => ctx.runQuery(unsafeRef<"query">("keys:forgot"), args) }),
+  /** Nothing for a mailbox that did not opt out: the right test of that is `!== null`, and it is what the app sees anywhere. */
+  optedOut: internalQueryGeneric({ args: { mailbox: v.string() }, handler: (_ctx, { mailbox }) => { if (mailbox === "plain") return 1; } }),
+  unlessOut: internalQueryGeneric({ args: { mailbox: v.string() }, handler: (ctx, args) => (ctx.runQuery(unsafeRef<"query">("keys:optedOut"), args) !== null ? { sealed: false } : KEY) }),
+  unlessOutNull: internalQueryGeneric({ args: { mailbox: v.string() }, handler: (ctx, args) => (ctx.runQuery(unsafeRef<"query">("keys:optedOut"), args) !== null ? null : KEY) }),
   none: internalQueryGeneric({ args: { mailbox: v.string() }, handler: (_ctx, { mailbox }) => KEYS[mailbox] ?? null }),
 };
 
 const install = (domain: string, key: string, requireSealed?: boolean) => ({ name: domain.split(".")[0]!, config: { domains: [domain], zeroAccess: { key: createFunctionHandle(key), ...(requireSealed === undefined ? {} : { requireSealed }) } } });
-/** `[domain, key query, requireSealed, what the sender is told]`; null: accepted, and stored in clear. */
-export const INSTALLS: ReadonlyArray<[domain: string, key: string, requireSealed: boolean | undefined, rejected: string | null]> = [
-  ["forgot.test", "keys:forgot", undefined, "Mailbox unavailable"],
-  ["forgotfalse.test", "keys:forgot", false, "Mailbox unavailable"],
-  ["forgotsealed.test", "keys:forgot", true, "Mailbox unavailable"],
-  ["through.test", "keys:through", undefined, "Mailbox unavailable"],
-  ["none.test", "keys:none", undefined, null],
-  ["nonesealed.test", "keys:none", true, "Mailbox unavailable"],
+/** `[domain, key query, requireSealed, what becomes of a message]`. */
+export const INSTALLS: ReadonlyArray<[domain: string, key: string, requireSealed: boolean | undefined, then: "refused" | "sealed" | "in clear"]> = [
+  ["forgot.test", "keys:forgot", undefined, "refused"],
+  ["forgotfalse.test", "keys:forgot", false, "refused"],
+  ["forgotsealed.test", "keys:forgot", true, "refused"],
+  ["through.test", "keys:through", undefined, "refused"],
+  ["out.test", "keys:unlessOut", undefined, "sealed"],
+  ["outsealed.test", "keys:unlessOut", true, "sealed"],
+  ["outnull.test", "keys:unlessOutNull", undefined, "sealed"],
+  ["outnullsealed.test", "keys:unlessOutNull", true, "sealed"],
+  ["none.test", "keys:none", undefined, "in clear"],
+  ["nonesealed.test", "keys:none", true, "refused"],
 ];
+for (const [domain] of INSTALLS) setEmailZeroAccess(zeroAccessInbound(), domain.split(".")[0]!);
 export const appWith = (component: typeof email) => INSTALLS.reduce((a, [domain, key, requireSealed]) => a.use(component, install(domain, key, requireSealed)), defineApp());
 export const nameOf = (domain: string): string => domain.split(".")[0]!;
 

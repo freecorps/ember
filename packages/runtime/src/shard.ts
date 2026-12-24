@@ -8478,7 +8478,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * `internal`: callers inside the deployment (actions) may run internal functions; clients may not.
    * `opts.caller`: the caller measures this RPC and records the point (`outcome.metrics` carries the rows).
-   * `opts.asGiven`: `value` is `undefined` when the handler returned nothing (`runQueryAsGiven`), not `null`.
+   * `opts.asGiven`: an answer of `null` that comes from a handler which returned nothing is `undefined` (`runQueryAsGiven`).
    */
   async query(
     shard: string,
@@ -8526,7 +8526,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const cached = opts.asGiven ? undefined : this.cachedValue(fn, args, ctx);
       // A client query whose subscription follows (`httpFirst`): its run is kept for that `sub` (`takePrefetched`).
       const track: IdentityTrack = { read: false };
-      const r = cached ?? (opts.warm === true && !internal ? this.prefetchRun(fn, args, ctx, track) : this.engine.runQuery(fn, args, ctx, { identity: track , ...(opts.asGiven ? { asGiven: true as const } : {}) }));
+      const r = cached ?? (opts.warm === true && !internal ? this.prefetchRun(fn, args, ctx, track) : this.engine.runQuery(fn, args, ctx, { identity: track, ...(opts.asGiven ? { asGiven: true as const } : {}) }));
       if (!cached) readWhole(r.value, track);
       if ("usage" in r) usage = r.usage;
       this.limitAdvice(fn, usage);
