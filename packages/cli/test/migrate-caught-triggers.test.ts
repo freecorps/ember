@@ -10,10 +10,12 @@ const PUT = `await ctx.db.insert("docs", { body: "bad" });`;
 const helper = (body: string) => `const put = async (ctx: MutationCtx) => { ${body} };\n`;
 const add = (body: string, by = "guarded") => `export const add = ${by}({ args: { id: v.id("docs") }, handler: async (ctx: any, args: any) => { ${body} return 1; } } as any);\n`;
 
-const ITEM = /where its error is caught and the mutation goes on/;
+const LEND = `const lendOne = async (body: string) => { await ctx.db.insert("docs", { body }); };`;
+const ATTEMPT = `const attempt = async (f: () => Promise<any>) => { try { return await f(); } catch { return null; } };\n`;
+const ITEM = /and the mutation go(es)? on\b/;
 let n = 0;
-const run = async (b: string, value?: unknown) => {
-  const a = await app(`caught-${++n}`, HEAD + b);
+const run = async (b: string, value?: unknown, files: Record<string, string> = {}) => {
+  const a = await app(`caught-${++n}`, HEAD + b, files);
   const out = await compare(a, [{ fn: "add", kind: "mutation" }]);
   if (value !== undefined) expect(out.add!.original[1]).toEqual({ value });
   return { items: a.r.findings.filter((f) => ITEM.test(f.message)), differs: Object.keys(holes(out)).length > 0, all: a.r.findings };
@@ -34,23 +36,41 @@ describe("a write to a table with a trigger, whose error is caught", () => {
     ["a patch", setup() + add(`try { await ctx.db.patch(args.id, { body: "bad" }); } catch {}`)],
     ["of a trigger that throws first", setup(`triggers.register("docs", async (ctx: any, { newDoc }: any) => { if (newDoc?.body === "bad") throw new Error("no"); });\n`) + add(`try { ${PUT} } catch {}`)],
     ["of a trigger of what the trigger writes", setup(`triggers.register("docs", async (ctx: any, { newDoc }: any) => { await ctx.db.insert("audit", { by: "of " + newDoc?.body }); });\ntriggers.register("audit", async (ctx: any, { newDoc }: any) => { if (newDoc?.by === "of bad") throw new Error("no"); });\n`) + add(`try { ${PUT} } catch {}`)],
+    ["by a closure, in a loop", setup() + add(`${LEND} for (const b of ["good", "bad"]) { try { await lendOne(b); } catch { continue; } }`)],
+    ["by a function declared in the handler", setup() + add(`async function lendOne() { ${PUT} } try { await lendOne(); } catch {}`)],
+    ["by a closure with `.catch`", setup() + add(`${LEND} await lendOne("bad").catch(() => null);`)],
+    ["by a closure that another calls", setup() + add(`${LEND} const both = async () => { await lendOne("good"); await lendOne("bad"); }; try { await both(); } catch {}`)],
+    ["by a closure given to a helper that catches", setup() + ATTEMPT + add(`await attempt(() => ctx.db.insert("docs", { body: "bad" }));`)],
+    ["by one that a helper tries again", setup() + `const retry = async (f: () => Promise<any>) => { for (let i = 0; i < 2; i++) { try { return await f(); } catch (e) { if (i > 5) throw e; } } return null; };\n` + add(`await retry(async () => { ${PUT} });`)],
+    ["by a member of what a function made", setup() + `const repoOf = (ctx: MutationCtx) => ({ put: async () => { ${PUT} } });\n` + add(`const repo = repoOf(ctx); try { await repo.put(); } catch {}`)],
+    ["by a closure given to `map`", setup() + add(`${LEND} try { await Promise.all(["good", "bad"].map(lendOne)); } catch {}`)],
+    ["by a closure in `map`, whose Promises have a name", setup() + add(`const all = ["bad"].map(async (body) => { await ctx.db.insert("docs", { body }); }); try { await Promise.all(all); } catch {}`)],
+    ["in the function of a builder over the one that wraps", setup() + `const over = customMutation(guarded, customCtx(async (ctx: any) => { try { ${PUT} } catch {} return {}; }) as any);\n` + add("", "over"), 1],
+    ["in the function of a builder that wraps", setup() + `const over = customMutation(mutation, customCtx(async (ctx: any) => { const own = triggers.wrapDB(ctx); try { await own.db.insert("docs", { body: "bad" }); } catch {} return {}; }) as any);\n` + add("", "over"), 1],
     ["with `wrapDB` in the handler", setup() + add(`try { await triggers.wrapDB(ctx).db.insert("docs", { body: "bad" }); } catch {}`, "mutation")],
   ])("has an item: %s", async (_, b, value = 1) => {
     const { items, differs } = await run(b, value);
     expect(differs).toBe(true);
     expect(items.map((f) => [f.code, f.severity])).toEqual([["trigger-builder", "manual"]]);
-    expect(items[0]!.message).toMatch(/ writes to a table with a trigger \(.*`docs`.*\) .*: `add` \(b\.ts:\d+\)\. When a trigger throws there/);
+    expect(items[0]!.message).toMatch(/ writes to a table with a trigger \(.*`docs`.*\) .*: `(add|over)` \(b\.ts:\d+\)\. When a trigger throws there/);
   }, 60_000);
 
   it.each<[how: string, b: string, value?: unknown]>([
     ["nothing catches it", setup() + add(PUT)],
+    ["nor what calls the closure", setup() + add(`${LEND} try { args.id.toString(); } catch {} await lendOne("bad");`)],
+    ["nor what it is given to", setup() + `const twice = async (f: () => Promise<any>) => { await f(); return await f(); };\n` + add(`try { args.id.toString(); } catch {} await twice(() => ctx.db.insert("docs", { body: "bad" }));`)],
+    ["nor where its Promises are awaited", setup() + add(`try { args.id.toString(); } catch {} await Promise.all(["bad"].map((body) => ctx.db.insert("docs", { body })));`)],
+    ["another call of the helper is caught", setup() + ATTEMPT + add(`await attempt(async () => null); ${PUT}`)],
+    ["a mutation that this one runs", setup() + `export const inner = guarded({ args: {}, handler: async (ctx: any) => { ${PUT} return 1; } } as any);\n` + `import { anyApi } from "convex/server";\n` + add(`try { await ctx.runMutation(anyApi.b.inner, {}); } catch {}`), 1],
+    ["a `catch` that calls what always throws", setup() + `function fail(e: unknown): never { throw e; }\n` + add(`try { ${PUT} } catch (e) { fail(e); }`)],
+    ["a `switch` that throws in the end", setup() + add(`try { ${PUT} } catch (e) { switch (args.id) { case "x": default: throw e; } }`)],
     ["a `catch` that throws again", setup() + add(`try { ${PUT} } catch (e) { throw e; }`)],
     ["a `.catch` that throws again", setup() + add(`await ctx.db.insert("docs", { body: "bad" }).catch((e: any) => { throw e; });`)],
     ["a `finally` alone", setup() + add(`try { ${PUT} } finally { await ctx.db.insert("audit", { by: "end" }); }`)],
     ["a table without a trigger", setup() + add(`try { await ctx.db.insert("audit", { by: "bad" }); } catch {}`), 1],
     ["the write is in the `catch`", setup() + add(`try { throw new Error("x"); } catch { await ctx.db.insert("docs", { body: "good" }); }`), 1],
     ["a write in the trigger", setup(`triggers.register("docs", async (ctx: any, { newDoc }: any) => { try { await ctx.db.insert("audit", { by: "of " + newDoc?.body }); } catch {} });\ntriggers.register("audit", async (ctx: any, { newDoc }: any) => { if (newDoc?.by === "of bad") throw new Error("no"); });\n`) + add(PUT)],
-    ["the trigger catches it, as the item says", setup(TRIGGER.replace(`if (change`, `try { if (change`).replace(`"refused");`, `"refused"); } catch {}`)) + add(PUT), 1],
+    ["the trigger catches it", setup(TRIGGER.replace(`if (change`, `try { if (change`).replace(`"refused");`, `"refused"); } catch {}`)) + add(PUT), 1],
   ])("has none: %s", async (_, b, value) => {
     const { items, differs } = await run(b, value);
     expect(differs).toBe(false);
@@ -60,11 +80,24 @@ describe("a write to a table with a trigger, whose error is caught", () => {
   it("where a `ctx` goes out of sight, it may write", async () => {
     const { items, differs } = await run(`${setup()}${helper(PUT)}const ALL = new Map([["put", put]]);\n${add(`try { await (ALL.get("put") as any)(ctx); } catch {}`)}`, 1);
     expect(differs).toBe(true);
-    expect(items.map((f) => f.message)).toEqual([expect.stringMatching(/ may write to a table with a trigger /)]);
+    expect(items.map((f) => f.message)).toEqual([expect.stringMatching(/^a `ctx` that fires triggers goes where it is not followed .* may write to a table with a trigger /)]);
   }, 60_000);
   it("a write that fired no trigger has the item that says so", async () => {
     const { items, all } = await run(setup() + add(`try { ${PUT} } catch {}`, "mutation"), 1);
     expect(items).toEqual([]);
     expect(all.find((f) => /without `wrapDB`/.test(f.message))?.message).toContain("`add` (b.ts:");
+  }, 60_000);
+  it("in a helper of another file that catches", async () => {
+    const { items, differs } = await run(`import { attempt } from "./attempt";\n${setup()}${add(`await attempt(() => ctx.db.insert("docs", { body: "bad" }));`)}`, 1, { "attempt.ts": `export ${ATTEMPT}` });
+    expect(differs).toBe(true);
+    expect(items.map((f) => f.message)).toEqual([expect.stringMatching(/is caught \(attempt\.ts:1\).*: `add` /)]);
+  }, 60_000);
+  it.each([
+    ["a class has it", `class Repo { ctx: any; constructor(ctx: any) { this.ctx = ctx; } async put() { await this.ctx.db.insert("docs", { body: "bad" }); } }\n`, `const repo = new Repo(ctx); try { await repo.put(); } catch {}`],
+    ["a closure is kept", `const kept: any = {};\n`, `kept.put = async () => { ${PUT} }; try { await kept.put(); } catch {}`],
+  ])("where it is not followed, it may: %s", async (_, before, body) => {
+    const { items, differs } = await run(setup() + before + add(body), 1);
+    expect(differs).toBe(true);
+    expect(items).toHaveLength(1);
   }, 60_000);
 });

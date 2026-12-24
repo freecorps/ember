@@ -24,12 +24,12 @@ import { errorText, FileError, inFile, isLeftOut, leftOutFile, NO_PARSE } from "
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
 import { renderReport } from "./report.ts";
-import { Loads } from "./loads.ts";
+import { loadedBy, Loads } from "./loads.ts";
 import { reportReservedTables } from "./reserved-tables.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
 import { streamItems } from "./streams.ts";
-import { heldBuildersItems, stateReadsItems, survivedTriggersItems, triggersItem, unloadedTriggersItems } from "./trigger-writes.ts";
+import { heldBuildersItems, stateReadsItems, survivedTriggersItems, triggersItem, triggersOrderItem, unloadedTriggersItems } from "./trigger-writes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
@@ -424,6 +424,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     heldBuildersItems(a);
     triggersItem(a);
     unloadedTriggersItems(a);
+    triggersOrderItem(a);
     survivedTriggersItems(a);
     stateReadsItems(a);
     dbUsesItem(a);
@@ -486,6 +487,11 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
         if (r.status === "unchanged" || r.status === "copied") r.status = "converted";
         r.changes = { ...r.changes, triggers: st.triggers.length };
       }
+      const modules = new Map(files.flatMap((x) => (CODE.test(x.file) && x.status !== "skipped" ? [[x.file.replace(CODE, ""), x.file] as const] : [])));
+      const textOf = (m: string): string => outputs.get(modules.get(m)!) ?? readFileSync(join(src, modules.get(m)!), "utf8");
+      for (const m of new Set(st.triggers.map((t) => t.module)))
+        if (m !== "triggers" && loadedBy(m, (x) => modules.has(x), textOf).has("triggers"))
+          a.findings.push({ file: modules.get(m) ?? existing, line: 1, severity: "manual", code: "triggers-file", message: `ember/triggers.ts imports the trigger of this file, and this file loads ember/triggers.ts: a cycle, in which one of them reads what the other has not made yet, so the app does not load ("is not a function", "before initialization"). Move what is taken from ember/triggers.ts (a builder, a constant) to a module of its own, and import it from there` });
       a.findings.push({ file: existing, line: 1, severity: "review", code: "triggers-file", message: "ember/triggers.ts is a reserved file in Ember (its default export is defineTriggers; functions defined there are not registered): the default export was appended; move any query/mutation it defines to another module" });
     } else {
       outputs.set("triggers.ts", `// From the convex-helpers Triggers found by \`ember migrate convex\` (contracts.md "Triggers").\n${triggersImports(st.triggers, null)}\n${triggersDefault(st.triggers, false)}`);

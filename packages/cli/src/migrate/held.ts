@@ -140,10 +140,16 @@ function leaves(b: ts.Block): boolean {
       (ts.isTryStatement(s) && ((!!s.finallyBlock && ends(s.finallyBlock)) || (ends(s.tryBlock) && (!s.catchClause || ends(s.catchClause.block))))));
   return ends(b);
 }
-/** Whether a `catch` never lets the code after it run: it ends in a `throw` and leaves in no other way. */
-export function rethrows(block: ts.Block): boolean {
+/** Whether a `catch` never lets the code after it run: it ends in a `throw` and leaves in no other way. `throws`: a call that always does. */
+export function rethrows(block: ts.Block, throws?: (e: ts.CallExpression) => boolean): boolean {
   const ends = (s: ts.Statement | undefined): boolean =>
-    !!s && (ts.isThrowStatement(s) || (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) || (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)));
+    !!s &&
+    (ts.isThrowStatement(s) ||
+      (!!throws && ts.isExpressionStatement(s) && ts.isCallExpression(s.expression) && throws(s.expression)) ||
+      // (Without a `break`, each clause comes to the last one, or throws.)
+      (ts.isSwitchStatement(s) && s.caseBlock.clauses.some(ts.isDefaultClause) && ends(s.caseBlock.clauses.at(-1)!.statements.at(-1))) ||
+      (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) ||
+      (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)));
   let leaves = false;
   const visit = (n: ts.Node): void => {
     if (isFnNode(n)) return;

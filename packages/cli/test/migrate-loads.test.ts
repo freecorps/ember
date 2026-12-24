@@ -17,7 +17,7 @@ export const guarded = customMutation(mutation, customCtx(triggers.wrapDB as any
 `;
 /** Notes each document that is new: on \`docs\` unless told. */
 const registers = (table = "docs", if_ = `change.newDoc?.body === "new"`) => `triggers.register("${table}", async (ctx: any, change: any) => { if (${if_}) await ctx.db.insert("audit", { by: "seen in ${table}" }); });\n`;
-const FAR = `import { triggers } from "./registry";\nexport const LIMIT = 3;\nexport type What = { what: string };\n${registers()}`;
+const FAR = `import { triggers } from "./registry";\nexport const LIMIT = 3;\nexport class Base {}\nexport type What = { what: string };\n${registers()}`;
 const add = (name: string, by = "guarded") => `export const ${name} = ${by}({ args: { id: v.id("docs") }, handler: async (ctx: any) => { await ctx.db.insert("docs", { body: "new" }); return 1; } } as any);\n`;
 const IMPORT = `import { guarded } from "./registry";\n`;
 
@@ -28,6 +28,17 @@ const run = async (b: string, files: Record<string, string> = {}) => {
   const out = await compare(a, [{ fn: "add", kind: "mutation" }]);
   expect(out.add!.original[1]).toEqual({ value: 1 });
   return { items: a.r.findings.filter((f) => ITEM.test(f.message)), differs: Object.keys(holes(out)).length > 0, all: a.r.findings };
+};
+
+const root = join(TMP, `migrate-loads-${process.pid}`);
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+const SCHEMA = `import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ docs: defineTable({ body: v.string() }), audit: defineTable({ by: v.string() }) });\n`;
+const write = (dir: string, files: Record<string, string>) => {
+  for (const [f, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, f)), { recursive: true });
+    writeFileSync(join(dir, f), text);
+  }
+  convexGenerated(dir);
 };
 
 describe("a trigger in a file that the function does not load", () => {
@@ -60,6 +71,18 @@ describe("a trigger in a file that the function does not load", () => {
     expect(items).toEqual([]);
   }, 60_000);
 
+  it.each([
+    ["over the one that wraps", `(guarded, customCtx(async (ctx: any) => { await ctx.db.insert("docs", { body: "new" }); return {}; }) as any)`],
+    ["that wraps", `(mutation, customCtx(async (ctx: any) => { const own = triggers.wrapDB(ctx); await own.db.insert("docs", { body: "new" }); return {}; }) as any)`],
+  ])("the write of a builder's own function counts by the files of what is built with it: %s", async (_, over) => {
+    const files = { "over.ts": `import { customCtx, customMutation } from "convex-helpers/server/customFunctions";\nimport { mutation } from "./_generated/server";\nimport { guarded, triggers } from "./registry";\nexport const plain = guarded;\nexport const over = customMutation${over};\n` };
+    const b = `import { over } from "./over";\nexport const add = over({ args: { id: v.id("docs") }, handler: async () => 1 } as any);\n`;
+    const { items, differs } = await run(b, files);
+    expect(differs).toBe(true);
+    expect(items.map((f) => f.message)).toEqual([expect.stringContaining("`add` (b.ts:")]);
+    const loaded = await run(`import "./far";\n${b}`, files);
+    expect(loaded).toMatchObject({ items: [], differs: false });
+  }, 60_000);
   it("names only the functions of the files that do not load it", async () => {
     const other = `import { v } from "convex/values";\nimport { guarded } from "./registry";\n${add("addToo")}`;
     const { items, differs } = await run(`${IMPORT}import "./far";\n${add("add")}`, { "other.ts": other });
@@ -91,6 +114,41 @@ describe("triggers registered in more files than the one of the `Triggers`", () 
     expect(new Set(names).size).toBe(names.length);
     expect(Object.values(a.r.outputs).join("\n")).not.toMatch(/new Triggers|convex-helpers\/server/);
   }, 60_000);
+  it("the order that each file of functions loads them in is not one: an item", async () => {
+    const other = (a: string, b: string) => `import { v } from "convex/values";\n${IMPORT}import "./${a}";\nimport "./${b}";\n${add("addToo")}`;
+    const order = async (files: Record<string, string>) => {
+      const a = await app(`loads-${++n}`, `${HEAD}${IMPORT}import "./far";\nimport "./more";\n${add("add")}`, { "registry.ts": REGISTRY, "far.ts": says("far"), "more.ts": says("more"), ...files });
+      const differs = Object.keys(holes(await compare(a, [{ fn: "add", kind: "mutation" }]))).length > 0;
+      return { differs, items: a.r.findings.filter((f) => /^the triggers on `docs` are registered in 2 files/.test(f.message)) };
+    };
+    const { differs, items } = await order({ "aa.ts": other("more", "far") });
+    expect(differs).toBe(true);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ severity: "manual", message: expect.stringMatching(/ember\/triggers\.ts: more\.ts, far\.ts\)\. It is another one for the functions of b\.ts\./) });
+    expect(await order({ "aa.ts": other("far", "more") })).toEqual({ differs: false, items: [] });
+  }, 60_000);
+  it.each<[how: string, files: Record<string, string>, barrel: RegExp]>([
+    ["exported from there", { "registry.ts": REGISTRY + registers(), "barrel.ts": `export { triggers, guarded } from "./registry";\n` }, /^export \{ guarded \} from "\.\/registry";\n$/],
+    ["alone, by another name", { "registry.ts": REGISTRY + registers(), "barrel.ts": `export { triggers as all } from "./registry";\nexport { guarded } from "./registry";\n` }, /^\s*export \{ guarded \} from "\.\/registry";\n$/],
+    ["imported and exported", { "registry.ts": REGISTRY, "barrel.ts": `import { triggers, guarded } from "./registry";\nexport { guarded, triggers };\n`, "far.ts": FAR.replace("./registry", "./barrel") }, /^import \{ guarded \} from "\.\/registry";\nexport \{ guarded \};\n$/],
+    ["in a list of its own file", { "registry.ts": `${REGISTRY.replace("export const triggers", "const triggers")}${registers()}export { triggers };\n`, "barrel.ts": `export * from "./registry";\n` }, /./],
+  ])("a file that hands the `Triggers` on goes without it: %s", async (_, files, barrel) => {
+    const a = await app(`loads-${++n}`, `${HEAD}import { guarded } from "./barrel";\n${files["far.ts"] ? `import "./far";\n` : ""}${add("add")}`, files);
+    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    expect(holes(await compare(a, [{ fn: "add", kind: "mutation" }]))).toEqual({});
+    expect(a.r.outputs["barrel.ts"] ?? files["barrel.ts"]).toMatch(barrel);
+    expect(Object.values(a.r.outputs).join("\n")).not.toMatch(/\btriggers\b(?!\.ts)/);
+  }, 60_000);
+  it("the file that is ember/triggers.ts and one that registers there load each other: an item", () => {
+    const at = (files: Record<string, string>) => {
+      const dir = join(root, `cycle-${++n}`);
+      write(dir, { "convex/schema.ts": SCHEMA, ...files });
+      return migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") }).findings.filter((f) => f.code === "triggers-file" && f.severity === "manual");
+    };
+    const b = `import { v } from "convex/values";\nimport { guarded, triggers } from "./triggers";\n${registers()}`;
+    expect(at({ "convex/triggers.ts": REGISTRY, "convex/b.ts": b + add("add") })).toMatchObject([{ file: "b.ts", message: expect.stringContaining("a cycle") }]);
+    expect(at({ "convex/triggers.ts": REGISTRY, "convex/b.ts": b.replace("guarded, ", "") })).toEqual([]);
+  });
   it("what one reads of its `ctx` decides for the builder there too", async () => {
     const viewer = REGISTRY.replace("customCtx(triggers.wrapDB as any)", `customCtx((ctx: any) => triggers.wrapDB({ ...ctx, viewer: "x" }) as any)`);
     const reads = (what: string) => `import { triggers } from "./registry";\n${registers().replace('"seen in docs"', what)}`;
@@ -104,8 +162,6 @@ describe("triggers registered in more files than the one of the `Triggers`", () 
 });
 
 describe("what a bundle leaves out", () => {
-  const root = join(TMP, `migrate-loads-${process.pid}`);
-  afterAll(() => rmSync(root, { recursive: true, force: true }));
   const FNS = `import { v } from "convex/values";\n${IMPORT}`;
   // What esbuild keeps, as the CLI of Convex runs it, is what the codemod says is loaded.
   it.each<[how: string, b: string, kept: boolean, config?: { pkg?: object; ts?: object }]>([
@@ -114,15 +170,20 @@ describe("what a bundle leaves out", () => {
     ["a value that only a type names", `${FNS}import { LIMIT } from "./far";\nexport type Max = typeof LIMIT;\n${add("add")}`, false],
     ["a type, under `verbatimModuleSyntax`", `${FNS}import { LIMIT } from "./far";\nexport type Max = typeof LIMIT;\n${add("add")}`, true, { ts: { verbatimModuleSyntax: true } }],
     ["an import, in a package with no side effects", `${FNS}import "./far";\n${add("add")}`, false, { pkg: { sideEffects: false } }],
+    ["what a class that is declared extends", `${FNS}import { Base } from "./far";\nexport declare class Later extends Base {}\n${add("add")}`, false],
+    ["what a class extends", `${FNS}import { Base } from "./far";\nexport class Now extends Base {}\n${add("add")}`, true],
+    ["what a class implements", `${FNS}import { Base } from "./far";\nexport class Now implements Base {}\n${add("add")}`, false],
+    ["the name of a member of an interface", `${FNS}import { LIMIT } from "./far";\nexport interface Kept { [LIMIT]: 1 }\n${add("add")}`, false],
+    ["that of an abstract member", `${FNS}import { LIMIT } from "./far";\nexport abstract class Kept { abstract [LIMIT]: number }\n${add("add")}`, false],
+    ["that of a declared one", `${FNS}import { LIMIT } from "./far";\nexport class Kept { declare [LIMIT]: number }\n${add("add")}`, false],
+    ["that of a signature", `${FNS}import { LIMIT } from "./far";\nexport class Kept { [LIMIT](x: string): void; [3](_x: any): void {} }\n${add("add")}`, false],
+    ["that of a method", `${FNS}import { LIMIT } from "./far";\nexport class Kept { [LIMIT](): void {} }\n${add("add")}`, true],
+    ["a type that is exported again as if it were a value", `${FNS}import { What } from "./far";\nexport { What };\n${add("add")}`, true],
     ["a value, in a package with no side effects", `${FNS}import { LIMIT } from "./far";\nexport const max = LIMIT;\n${add("add")}`, true, { pkg: { sideEffects: false } }],
   ])("%s", async (how, b, kept, config = {}) => {
     const dir = join(root, how.replace(/\W+/g, "-"));
     const files = { "package.json": JSON.stringify({ name: "library", ...config.pkg }), "convex/tsconfig.json": JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler", strict: true, skipLibCheck: true, ...config.ts } }), "convex/schema.ts": `import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ docs: defineTable({ body: v.string() }), audit: defineTable({ by: v.string() }) });\n`, "convex/registry.ts": REGISTRY, "convex/far.ts": FAR, "convex/b.ts": b };
-    for (const [f, text] of Object.entries(files)) {
-      mkdirSync(dirname(join(dir, f)), { recursive: true });
-      writeFileSync(join(dir, f), text);
-    }
-    convexGenerated(dir);
+    write(dir, files);
     const { outputFiles } = await build({ entryPoints: [join(dir, "convex/b.ts")], bundle: true, write: false, format: "esm", platform: "browser", external: ["convex", "convex-helpers"], logLevel: "silent" });
     expect(outputFiles[0]!.text.includes("seen in docs")).toBe(kept);
     const { findings } = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });

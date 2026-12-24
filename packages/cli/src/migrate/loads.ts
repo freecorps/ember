@@ -2,9 +2,9 @@
 // loaded (`triggers.register("loans", …)`), so one that a function's file does not import did nothing in its runs. The CLI of Convex
 // bundles with esbuild, which leaves out an import that is only of types.
 
-import { dirname } from "node:path";
+import { dirname, posix } from "node:path";
 import ts from "typescript";
-import { inType, type Analysis } from "./analyze.ts";
+import { isTypeOnly, type Analysis } from "./analyze.ts";
 
 export class Loads {
   private readonly next = new Map<ts.SourceFile, readonly ts.SourceFile[]>();
@@ -25,10 +25,10 @@ export class Loads {
     return out;
   }
 
-  /** `files` in the order Convex runs them: what a module imports, in the order it is written, and then itself. (From the one that loads most of them.) */
-  inOrder(files: ReadonlySet<ts.SourceFile>): ts.SourceFile[] {
-    const from: Array<{ sf: ts.SourceFile; n: number }> = [];
-    this.a.eachFile((sf) => void from.push({ sf, n: [...this.with(sf)].filter((x) => files.has(x)).length }));
+  /** `files` in the order Convex runs them: what a module imports, in the order it is written, and then itself. Of those `from` loads; of all: from the one that loads most of them. */
+  inOrder(files: ReadonlySet<ts.SourceFile>, of?: ts.SourceFile): ts.SourceFile[] {
+    const from: Array<{ sf: ts.SourceFile; n: number }> = of ? [{ sf: of, n: 0 }] : [];
+    if (!of) this.a.eachFile((sf) => void from.push({ sf, n: [...this.with(sf)].filter((x) => files.has(x)).length }));
     const [out, seen] = [new Set<ts.SourceFile>(), new Set<ts.SourceFile>()];
     const run = (sf: ts.SourceFile): void => {
       if (seen.has(sf)) return;
@@ -67,8 +67,9 @@ export class Loads {
     if (!of) return false;
     const symbolOf = (n: ts.Identifier) => (ts.isShorthandPropertyAssignment(n.parent) ? checker.getShorthandAssignmentValueSymbol(n.parent) : ts.isExportSpecifier(n.parent) ? checker.getExportSpecifierLocalTargetSymbol(n.parent) : checker.getSymbolAtLocation(n));
     const visit = (n: ts.Node): boolean => {
-      if (ts.isImportDeclaration(n) || ts.isImportEqualsDeclaration(n) || (ts.isExportDeclaration(n) && (n.isTypeOnly || !!n.moduleSpecifier)) || (ts.isExportSpecifier(n) && n.isTypeOnly)) return false;
-      if (ts.isIdentifier(n) && n.text === name.text && !inType(n) && symbolOf(n) === of) return !ts.isExportSpecifier(n.parent) || isValue(checker, of);
+      if (isErased(n)) return false;
+      // (`export { What }` may be a value for all that esbuild sees, so the import stays.)
+      if (ts.isIdentifier(n) && n.text === name.text && symbolOf(n) === of) return true;
       return !!ts.forEachChild(n, visit);
     };
     return visit(sf);
@@ -93,4 +94,30 @@ function namesOf(st: ts.ImportDeclaration): ts.Identifier[] | undefined {
   const by = c.namedBindings;
   return [...(c.name ? [c.name] : []), ...(!by ? [] : ts.isNamespaceImport(by) ? [by.name] : by.elements.filter((x) => !x.isTypeOnly).map((x) => x.name))];
 }
-const isValue = (checker: ts.TypeChecker, s: ts.Symbol): boolean => !!((s.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s).flags & ts.SymbolFlags.Value);
+/** Whether nothing of a node is left once the types are out: imports apart, a type, what is declared or abstract, a signature without a body. */
+function isErased(n: ts.Node): boolean {
+  if (ts.isImportDeclaration(n) || ts.isImportEqualsDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || isTypeOnly(n)) return true;
+  if (ts.isExportDeclaration(n)) return n.isTypeOnly || !!n.moduleSpecifier;
+  if (ts.isExportSpecifier(n)) return n.isTypeOnly;
+  if (ts.isHeritageClause(n)) return n.token === ts.SyntaxKind.ImplementsKeyword;
+  if (ts.canHaveModifiers(n) && ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword || m.kind === ts.SyntaxKind.AbstractKeyword)) return !ts.isClassLike(n) || !!ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword);
+  return ts.isIndexSignatureDeclaration(n) || ((ts.isFunctionLike(n) && !ts.isTypeNode(n)) && !(n as ts.FunctionLikeDeclaration).body);
+}
+
+/** The modules that one of the output loads, by their paths without the extension. (An import that is only used as a type counts too.) */
+export function loadedBy(module: string, isModule: (m: string) => boolean, textOf: (m: string) => string): ReadonlySet<string> {
+  const out = new Set<string>();
+  const next = [module];
+  for (const m of next) {
+    for (const st of ts.createSourceFile(`${m}.ts`, textOf(m), ts.ScriptTarget.Latest).statements) {
+      if (!(ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) || !st.moduleSpecifier || !ts.isStringLiteral(st.moduleSpecifier) || !st.moduleSpecifier.text.startsWith(".")) continue;
+      if (ts.isExportDeclaration(st) ? st.isTypeOnly : !!st.importClause?.isTypeOnly || namesOf(st)?.length === 0) continue;
+      const path = posix.join(posix.dirname(m), st.moduleSpecifier.text).replace(/\.[cm]?[jt]sx?$/, "");
+      const to = [path, posix.join(path, "index")].find(isModule);
+      if (to === undefined || out.has(to)) continue;
+      out.add(to);
+      next.push(to);
+    }
+  }
+  return out;
+}

@@ -263,12 +263,12 @@ export function isMadeWith(a: Analysis, builder: ts.Expression, fn: FnNode): boo
   }
   return false;
 }
-/** The functions of the customizations that a builder is made with. */
-export function chainFns(a: Analysis, builder: ts.Expression): FnNode[] {
-  const out: FnNode[] = [];
+/** The functions of the customizations that a builder is made with, and the builder that each is over. */
+export function chainFns(a: Analysis, builder: ts.Expression): Array<{ fn: FnNode; base: ts.Expression }> {
+  const out: Array<{ fn: FnNode; base: ts.Expression }> = [];
   for (let x = madeBy(a, builder); x !== "cycle" && ts.isCallExpression(x) && x.arguments[1] && CUSTOM_BUILDERS.has(a.importOf(x.expression)?.name ?? ""); x = madeBy(a, x.arguments[0]!)) {
     const own = a.middlewareOf(x.arguments[1]);
-    if (own) out.push(own);
+    if (own) out.push({ fn: own, base: x.arguments[0]! });
   }
   return out;
 }
@@ -277,7 +277,7 @@ export function addersOf(a: Analysis, fn: FnNode): ReadonlySet<FnNode> {
   const out = new Set([fn]);
   const visit = (n: ts.Node): void => {
     if (ts.isCallExpression(n) && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "") && n.arguments[1]) {
-      const all = chainFns(a, n);
+      const all = chainFns(a, n).map((x) => x.fn);
       if (all.includes(fn)) for (const x of all) out.add(x);
     }
     ts.forEachChild(n, visit);

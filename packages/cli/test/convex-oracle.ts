@@ -163,7 +163,15 @@ export async function oracle(dir: string): Promise<Oracle> {
         if (!f) throw new Error(`no function ${getFunctionName(ref)}`);
         const given = sent(a);
         await later();
-        return sent(await f._handler(ctx, given));
+        // (A mutation that fails undoes what it wrote, also where the one that ran it goes on.)
+        const was = f.isMutation ? structuredClone(tables) : undefined;
+        try {
+          return sent(await f._handler(ctx, given));
+        } catch (e) {
+          await Promise.allSettled(flying);
+          if (was) tables = was;
+          throw e;
+        }
       };
       const ctx = fn.isQuery || fn.isMutation ? { db: { ...db, insert: issued(db.insert), patch: issued(db.patch), delete: issued(db.delete) }, auth, storage: {}, scheduler: {}, runQuery: nested, runMutation: nested } : { auth, storage: {}, scheduler: {} };
       try {
