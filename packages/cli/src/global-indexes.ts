@@ -60,7 +60,7 @@ export async function readBuilds(exec: RegistryExec, project: string, env: strin
 async function takeNumber(exec: RegistryExec, lease: DeployLease, index: IndexRef, kind: "build" | "removed", above: number): Promise<number> {
   const [r] = await exec(
     `INSERT INTO gidx_builds (project, env, index_id, name, ${kind}) SELECT ?, ?, ?, ?, MAX(? + 1, unixepoch()) WHERE ${LEASED}
-     ON CONFLICT (project, env, index_id) DO UPDATE SET name = excluded.name, ${kind} = MAX(gidx_builds.build + 1, gidx_builds.removed + 1, excluded.${kind}), ready = 0, incs = NULL, live_since = NULL, walk = NULL
+     ON CONFLICT (project, env, index_id) DO UPDATE SET name = excluded.name, ${kind} = MAX(gidx_builds.build + 1, gidx_builds.removed + 1, excluded.${kind}), ready = 0, incs = NULL, secret_check = NULL, live_since = NULL, walk = NULL
      RETURNING ${kind} AS n, removed`,
     lease.project, lease.env, index.id, index.name, above, ...leaseArgs(lease),
   );

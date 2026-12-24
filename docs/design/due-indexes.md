@@ -588,7 +588,9 @@ bindings without a walk.
 **The row holds for one version.** It is stamped with the version it was true for, and every deploy that keeps the
 bindings stamps it again for its own. A deploy trusts it only if that version is both the environment's last deploy in the
 registry and the only one Cloudflare serves right before the new one goes live, **in the same deployment as when it was
-stamped** (#635): Cloudflare gives each deployment an id, also one that goes back to a version. Otherwise shards may have run a version
+stamped** (#635). The stamp of the new version keeps what was armed only if Cloudflare's list shows nothing between that deployment and its own,
+nor after it but what a secret that the deploy wrote made: a deploy or a rollback may run while this one does. The second version of a deploy that builds a global index is chained to
+the first in the same way. Cloudflare gives each deployment an id, also one that goes back to a version. Otherwise shards may have run a version
 without the binding, and re-armed without it: a rollback made outside this CLI (`wrangler rollback`, the Cloudflare
 dashboard), a gradual deployment, a deploy whose version was never recorded, or an active version that could not be read
 (a warning), also a rollback made outside the CLI and undone there. A row from before the CLI kept the deployment does not

@@ -38,7 +38,13 @@ async function world() {
   /** What happens, in order: versions put in service and operations in the buckets. */
   const events: string[] = [];
   const live = {
-    indexes: [] as Array<{ id: string; name: string }>, arm: (): object => ({}), migrated: true,
+    indexes: [] as Array<{ id: string; name: string }>, arm: (): object | Response => ({}), migrated: true, check: "check",
+    /** Whether the shards have this version's schema, as `--wait` asks. */
+    ready: () => true,
+    /** `.due()` bindings that every version has, and the shards asked to arm for them. */
+    due: [] as string[], armed: [] as string[],
+    /** With local auth: the Worker answers its keys. */
+    jwks: false,
     /** Instead of Cloudflare's answer to a call that puts a version in service. */
     onLive: null as null | ((apply: () => Promise<Response>) => Promise<Response>),
     /** What Cloudflare lists instead of its deployments, the newest first. */
@@ -55,6 +61,8 @@ async function world() {
       const goes = init?.method === "PUT" && url.pathname.endsWith(`/scripts/${WORKER}`) || init?.method === "POST" && url.pathname.endsWith("/deployments");
       const apply = () => cf.fetchImpl(input, init);
       const r = goes && live.onLive ? await live.onLive(apply) : await apply();
+      // As Cloudflare does: a secret written alone is a version and a deployment of its own.
+      if (init?.method === "PUT" && url.pathname.endsWith("/secrets") && serving().length) outside(copyOf(serving()[0]!));
       if (live.list && r.ok && (init?.method ?? "GET") === "GET" && url.pathname.endsWith("/deployments")) {
         const x = (await r.json()) as { result: { deployments: unknown[] } };
         return Response.json({ ...x, result: { deployments: live.list(x.result.deployments) } });
@@ -64,16 +72,20 @@ async function world() {
       return r;
     }
     if (!serving().length) return Response.json({}, { status: 404 });
+    if (live.jwks && url.pathname === "/api/auth/jwks") return Response.json({ keys: [{ kid: "k1", kty: "OKP", crv: "Ed25519", x: "AAAA" }] });
     const path = url.pathname.slice("/api/_ember/".length);
     const body = init?.body ? JSON.parse(String(init.body)) : {};
-    if (path === "directory/buckets") return buckets.answer(body, { indexes: live.indexes, check: "check" });
+    if (path === "directory/buckets") return buckets.answer(body, { indexes: live.indexes, check: live.check });
     if (path === "directory/arm") {
       const builds = buildsOf(serving()[0]!);
-      return Response.json({ ok: true, shard: body.shard, refused: null, done: Object.fromEntries(live.indexes.map((i) => [i.id, builds[i.id] ?? 0])), ...live.arm() });
+      const own = live.arm();
+      if (own instanceof Response) return own;
+      return Response.json({ ok: true, shard: body.shard, refused: null, done: Object.fromEntries(live.indexes.map((i) => [i.id, builds[i.id] ?? 0])), ...own });
     }
+    if (path === "due/arm") return live.armed.push(body.shard), Response.json({ ok: true, shard: body.shard, bindings: live.due, armed: null, refused: null });
     if (path === "status") {
       const no = live.migrated ? null : { at: 0, fromVersion: null, toVersion: "f".repeat(64), code: "MigrationRefused", message: "no" };
-      return Response.json({ ok: true, expectedVersion: "f".repeat(64), shards: [{ shard: "global:main", expectedVersion: "f".repeat(64), schemaVersion: "f".repeat(64), ready: !no, staged: [], migrationError: no, lastMigrationError: no, version: 1, databaseSize: 0 }] });
+      return Response.json({ ok: true, expectedVersion: "f".repeat(64), shards: [{ shard: "global:main", expectedVersion: "f".repeat(64), schemaVersion: "f".repeat(64), ready: !no && live.ready(), staged: [], migrationError: no, lastMigrationError: no, version: 1, databaseSize: 0 }] });
     }
     const pinned = /="(.+)"/.exec(new Headers(init?.headers).get("cloudflare-workers-version-overrides") ?? "")?.[1];
     if (pinned) return Response.json({ ok: true, features: [], version: pinned, directory: { layout: "buckets", n: N, protocol: 1 } });
@@ -81,22 +93,23 @@ async function world() {
   }) as typeof fetch;
   const sql = (q: string, ...p: Array<string | number | null>) => [...cf.dbs.values()][0]!.db.prepare(q).all(...p) as Array<Record<string, unknown>>;
   const exec = async (q: string, ...p: unknown[]) => sql(q, ...(p as string[]));
+  /** Puts a version in service from outside this CLI. */
+  const outside = (id: string) => cf.deployNow(WORKER, [{ version_id: id, percentage: 100 }]);
+  const copyOf = (id: string) => cf.addVersion(WORKER, cf.versionsOf.get(WORKER)!.get(id) as unknown[]);
   const lines: string[] = [];
   const run = async (names: string[], o: Partial<DeployOptions> = {}) => {
-    const schema = schemaOf(...names);
-    events.length = lines.length = buckets.calls.length = 0;
+    const plain = schemaOf(...names);
+    const schema = live.due.length ? { ...plain, tables: { ...plain.tables, tasks: { indexes: [], due: live.due.map((binding) => ({ index: "by_at", field: "at", batch: 100, fn: "t:due", binding })) } } } as unknown as typeof plain : plain;
+    events.length = lines.length = buckets.calls.length = live.armed.length = 0;
     live.indexes = globalIndexesOf(schema).map(({ id, name }) => ({ id, name }));
     clock.now += 1_000;
     return deploy(projectFrom(dir, config), {
       env: "prod", token: "t", accountId: "acc", fetch: fetchImpl, sleep: async (ms) => void (clock.now += ms), adminToken: "admin", log: (l) => lines.push(l),
-      prebuilt: { build: { code: CODE, entry: "entry.mjs", outFile: "index.js", bytes: CODE.length, sha256: "f".repeat(64), auth: null, directoryProtocol: 1, globalIndexes: 1 }, hasCrons: false, schemaVersion: "f".repeat(64), schema: schema as never },
+      prebuilt: { build: { code: CODE, entry: "entry.mjs", outFile: "index.js", bytes: CODE.length, sha256: "f".repeat(64), auth: live.jwks ? { kind: "local", project: "chat", syncShard: "global:main" } : null, directoryProtocol: 1, globalIndexes: 1, dueIndexes: 1 }, hasCrons: false, schemaVersion: "f".repeat(64), schema: schema as never },
       ...o,
     });
   };
   const record = async (id = A) => (await readBuilds(exec, "chat", "prod")).get(id);
-  /** Puts a version in service from outside this CLI. */
-  const outside = (id: string) => cf.deployNow(WORKER, [{ version_id: id, percentage: 100 }]);
-  const copyOf = (id: string) => cf.addVersion(WORKER, cf.versionsOf.get(WORKER)!.get(id) as unknown[]);
   const said = () => lines.filter((l) => /global indexes/.test(l)).join("\n");
   return { cf, clock, buckets, events, live, lines, said, run, record, exec, sql, outside, copyOf, serving, buildsOf };
 }
@@ -216,6 +229,27 @@ describe("a deploy that removes a global index", () => {
     await w.run([ORDERS]);
     expect((await w.record())!.build).toBeGreaterThan((await w.record())!.removed);
     expect(w.buckets.ready(A, build)).toBe(0);
+  });
+
+  it("one that then does not go live says that the index is incomplete in the version in service", async () => {
+    const w = await world();
+    await w.run([ORDERS]);
+    const told = "orders.by_ref was already marked incomplete for this deploy: until the next ember deploy, which builds it again if the schema has it, no lookup of it is complete in the version in service either";
+    w.cf.failDeployments = 1;
+    await expect(w.run([ORDERS])).rejects.toThrow(/deployment failed$/);
+    w.cf.failDeployments = 1;
+    await expect(w.run([])).rejects.toThrow(told);
+    await w.run([ORDERS]);
+    w.buckets.dead.add(7);
+    await expect(w.run([])).rejects.toThrow(told);
+    // Not once a version of the deploy is live, whose own message says what it lacks.
+    w.buckets.dead.clear();
+    w.live.check = "other";
+    let calls = 0;
+    w.live.onLive = async (apply) => (++calls === 2 ? Response.json({ success: false, errors: [{ code: 1, message: "no" }] }, { status: 400 }) : apply());
+    const e = (await w.run([ORDERS]).catch((x: Error) => x)) as Error;
+    expect(e.message).toContain("the new code is live and works, but orders.by_ref has no build yet");
+    expect(e.message).not.toContain("already marked");
   });
 
   it("the next deploy deletes the entries that this one could not", async () => {
@@ -420,8 +454,99 @@ describe("two deploys", () => {
   it("the second version is not deployed over another deploy's", async () => {
     const w = await world();
     w.buckets.before = () => { if (w.serving().length && !w.buckets.calls.some((c) => c.ops.length)) w.outside(w.cf.addVersion(WORKER, [{ type: "plain_text", name: "EMBER_GIDX", text: `{"${A}":5}` }])); };
-    await expect(w.run([ORDERS])).rejects.toThrow("another deploy went live since");
+    await expect(w.run([ORDERS])).rejects.toThrow("its code must not replace that one's");
     expect(w.serving().map(w.buildsOf)).toEqual([{ [A]: 5 }]);
+  });
+
+  it.each(["before the first version was recorded", "while the first version was waited for", "while the second version was uploaded"])("nor over one with the very same builds: %s", async (when) => {
+    const w = await world();
+    let other: string | undefined;
+    const go = () => { if (!other && w.serving().length) w.outside((other = w.copyOf(w.serving()[0]!))); };
+    if (when.startsWith("before")) w.live.onLive = async (apply) => { const r = await apply(); go(); return r; };
+    if (when.includes("waited")) w.buckets.before = go;
+    const push = w.cf.calls.push.bind(w.cf.calls);
+    if (when.includes("uploaded")) w.cf.calls.push = (...c) => (c[0]!.path.endsWith("/versions") && c[0]!.method === "POST" && go(), push(...c));
+    const e = (await w.run([ORDERS]).catch((x: Error) => x)) as Error;
+    expect(e.message).toMatch(/this deploy stopped before its second version: another deployment was made since .* orders\.by_ref has no build of this deploy\. Look at what is in service/);
+    expect(e.message).not.toContain("the new code is live and works");
+    expect(w.serving()).toEqual([other]);
+    // No number is announced for a version that will not come.
+    if (!when.includes("uploaded")) expect(w.buckets.calls.flatMap((c) => c.ops)).toEqual([]);
+    expect(w.sql("SELECT deploy_op FROM environments")).toEqual([{ deploy_op: null }]);
+    w.live.onLive = null;
+    expect((await w.run([ORDERS])).indexes).toMatchObject({ outcome: { state: "ready" } });
+  });
+
+  it("the second version sends no secret: one that was changed since the first stays", async () => {
+    const w = await world();
+    const secrets = () => w.cf.secretsOf(WORKER);
+    const tell = w.buckets.before!;
+    w.buckets.before = (b) => { tell(b); if (secrets().size) secrets().set("EMBER_DIR_GEN", "newer"), secrets().set("EMBER_DIR_LAYOUT", "newer"); };
+    await w.run([ORDERS]);
+    expect([secrets().get("EMBER_DIR_GEN"), secrets().get("EMBER_DIR_LAYOUT")]).toEqual(["newer", "newer"]);
+    const uploads = w.cf.calls.filter((c) => c.metadata);
+    expect(uploads.map((c) => c.metadata.bindings.some((b: { type: string }) => b.type === "secret_text"))).toEqual([true, false]);
+    expect(uploads[1]!.metadata.keep_bindings).toContain("secret_text");
+  });
+
+  it("a secret that the deploy itself writes after its first version is no other deploy", async () => {
+    const w = await world();
+    w.live.jwks = true;
+    w.live.due = ["tasks.by_at#aaaaaaaa"];
+    const r = await w.run([ORDERS]);
+    expect(w.cf.secretsOf(WORKER).has("EMBER_AUTH_JWKS")).toBe(true);
+    expect(w.cf.history.get(WORKER)).toHaveLength(3);
+    expect(r).toMatchObject({ indexes: { outcome: { state: "ready" } }, dueArm: { fresh: true } });
+    expect(w.lines.join("\n")).not.toContain("armed again");
+    expect((await w.run([ORDERS])).dueArm).toBeUndefined();
+  });
+
+  it("a list that has the first version late delays the second, and does not stop it", async () => {
+    const w = await world();
+    await w.run([ORDERS]);
+    // Built again, while the version that a late list shows names the build before.
+    w.live.check = "other";
+    const [known, shown] = [w.cf.history.get(WORKER)!.length, new Map<string, number>()];
+    w.live.list = (all) => all.filter((d, i) => { const { id } = d as { id: string }; return all.length - i <= known || shown.set(id, (shown.get(id) ?? 0) + 1).get(id)! > 2; });
+    expect((await w.run([ORDERS])).indexes).toMatchObject({ built: [{ id: A }], outcome: { state: "ready" } });
+  });
+
+  it("P1b: another version right before the second one: every shard is armed again for the .due() indexes", async () => {
+    const w = await world();
+    w.live.due = ["tasks.by_at#aaaaaaaa"];
+    await w.run([]);
+    const [old] = w.serving() as [string];
+    expect((await w.run([])).dueArm).toBeUndefined();
+    let calls = 0;
+    // Under the lock, and sent already: only what Cloudflare lists afterwards can show it.
+    w.live.onLive = (apply) => (++calls === 2 && w.outside(old), apply());
+    const r = await w.run([ORDERS]);
+    expect(r).toMatchObject({ dueArm: { report: { shards: 1 } }, indexes: { outcome: { state: "ready" } } });
+    expect(w.live.armed).toContain("global:main");
+    w.live.onLive = null;
+    expect((await w.run([ORDERS])).dueArm).toBeUndefined();
+    // And none when nothing came between the two.
+    const plain = await w.run([ORDERS, USERS]);
+    expect([plain.dueArm, w.live.armed]).toEqual([undefined, []]);
+    // Nor is a Worker new that something else was put in service on meanwhile.
+    const other = await world();
+    other.live.due = w.live.due;
+    other.live.onLive = (apply) => (other.outside(other.cf.addVersion(WORKER, [])), apply());
+    expect((await other.run([])).dueArm).toMatchObject({ report: { shards: 1 } });
+  });
+
+  it("a rollback right after the second version, undone before the deployment is recorded, spends the build", async () => {
+    const w = await world();
+    await w.run([]);
+    const [old] = w.serving() as [string];
+    let calls = 0;
+    w.live.onLive = async (apply) => {
+      const r = await apply();
+      if (++calls === 2) { const [now] = w.serving() as [string]; w.outside(old), w.outside(now); }
+      return r;
+    };
+    expect((await w.run([ORDERS])).indexes!.outcome).toMatchObject({ state: "restart" });
+    expect(w.buckets.ready(A, (await w.record())!.build)).toBe(0);
   });
 });
 
@@ -480,6 +605,56 @@ describe("a build that does not end", () => {
     const r = await w.run([ORDERS]);
     expect(r.indexes!.built[0]!.build).toBeGreaterThan(build);
     expect(r.indexes!.outcome).toMatchObject({ state: "ready" });
+  });
+
+  it("another directory secret begins one new build, not one per deploy while it does not end", async () => {
+    const w = await world();
+    await w.run([ORDERS]);
+    w.live.check = "other";
+    w.live.arm = () => ({ refused: { code: "MigrationRefused", message: "no" } });
+    const { build } = (await w.run([ORDERS])).indexes!.built[0]!;
+    expect((await w.run([ORDERS])).indexes).toMatchObject({ kept: [{ id: A, build }], built: [], outcome: { state: "incomplete" } });
+    w.live.arm = () => ({});
+    expect((await w.run([ORDERS])).indexes).toMatchObject({ kept: [{ id: A, build }], outcome: { state: "ready" } });
+  });
+
+  it("a later deploy that can ask no shard says so, and that the index is not complete", async () => {
+    const w = await world();
+    w.live.arm = () => ({ refused: { code: "MigrationRefused", message: "no" } });
+    await w.run([ORDERS]);
+    const saved = process.env.EMBER_ADMIN_TOKEN;
+    delete process.env.EMBER_ADMIN_TOKEN;
+    try {
+      const r = await w.run([ORDERS], { adminToken: undefined as never });
+      expect(r.indexes!.outcome).toMatchObject({ state: "incomplete", why: expect.stringContaining("no EMBER_ADMIN_TOKEN") });
+      expect(w.said()).toMatch(/warning: global indexes: orders\.by_ref is not complete yet: this deploy had no EMBER_ADMIN_TOKEN.*complete: false/);
+    } finally {
+      if (saved !== undefined) process.env.EMBER_ADMIN_TOKEN = saved;
+    }
+  });
+
+  it("one call that global:main does not answer is not a build that stopped", async () => {
+    const w = await world();
+    await w.run([ORDERS]);
+    w.live.arm = () => Response.json({ ok: false, error: { code: "Unavailable", message: "busy" } }, { status: 503 });
+    await w.run([ORDERS]);
+    expect(w.said()).toMatch(/global:main did not say whether it can send to the index buckets \(.*busy.*\)\. The builds are done/);
+    expect(w.said()).not.toContain("stopped");
+  });
+
+  it("a --wait that ends before the second version says that there is no build; after it, the shards are asked all the same", async () => {
+    const wait = { wait: { timeoutMs: 1_000, intervalMs: 100 } };
+    const w = await world();
+    w.live.ready = () => false;
+    await expect(w.run([ORDERS], wait)).rejects.toThrow();
+    expect(w.said()).toContain("this deploy ended before its second version, so orders.by_ref has no build yet");
+    w.live.ready = () => deployed(w.events).length < 2 && !w.buildsOf(w.serving()[0]!)[A];
+    await expect(w.run([ORDERS], wait)).rejects.toThrow();
+    expect(w.said()).toContain("orders.by_ref: complete");
+    const refused = await world();
+    refused.buckets.before = (b) => { if (b.ops.length) refused.live.migrated = false; };
+    await expect(refused.run([ORDERS], wait)).rejects.toThrow("Schema migration refused");
+    expect(refused.said()).toContain("orders.by_ref is not complete yet: shards refuse this deploy's migration");
   });
 
   it("global:main without the layout secret is named, also when there is nothing to build", async () => {

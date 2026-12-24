@@ -3,7 +3,7 @@
 import { registryShards } from "../catalog.ts";
 import { armDeployed, armedBefore, dueBindingKeys, forgetArmed, parkedIn, parkedLines, stampDeployed, type DueArmOutcome } from "../due.ts";
 import type { AdminTarget } from "../shards.ts";
-import { deployments, directoryLosses } from "../directory-losses.ts";
+import { deployments, deploymentsWith, directoryLosses, putLive } from "../directory-losses.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -25,7 +25,7 @@ import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredP
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
 import { deployDirectory, openDirectoryDeploy, versionDirectoryReader, type DirectoryDeploy } from "./directory.ts";
-import { DIRECTORY_SECRET, planIndexDeploy, type IndexDeploy, type IndexDeployReport } from "./global-indexes.ts";
+import { DIRECTORY_SECRET, IndexDeployError, planIndexDeploy, type IndexDeploy, type IndexDeployReport } from "./global-indexes.ts";
 import { GIDX_VAR } from "../global-indexes.ts";
 import { directoryStatus } from "../directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
@@ -929,8 +929,10 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   // Due indexes: what the running version's shards are armed for, read before another version runs (due.ts).
   const dueKeys = dueBindingKeys(prepared.schema as { tables?: Record<string, unknown> } | undefined);
   const dueExec = "exec" in registry ? (sql: string, ...p: unknown[]) => (registry as unknown as SsoRegistry).exec(sql, ...p) : null;
-  const dueEnv = { project: c.project, env: env.name, log, active: async () => (await deployments(client, worker))[0] };
-  const dueBefore = dueExec && dueKeys.length && current.exists ? await armedBefore({ ...dueEnv, exec: dueExec }) : null;
+  const dueEnv = { project: c.project, env: env.name, log };
+  const dueBefore = dueExec && dueKeys.length && current.exists ? await armedBefore({ ...dueEnv, exec: dueExec, active: async () => (await deployments(client, worker))[0] }) : null;
+  /** The deployments this deploy made after its version's: a secret written alone makes one. */
+  let own = 0;
   // The bucketed catalog (deploy/directory.ts): the registry row read (and the directory lock checked) before any
   // step runs, a bucketed environment's secrets added to the upload, and the post-deploy verification once code is
   // live, whatever a later step did.
@@ -1086,6 +1088,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
             break;
           }
           await client.call(step.method, step.path, { name: "EMBER_AUTH_JWKS", text: fit.text, type: "secret_text" });
+          own++;
           jwks = "embedded";
           log(`  auth: embedded the JWKS (${fit.kept} key${fit.kept === 1 ? "" : "s"}) as EMBER_AUTH_JWKS`);
           if (note) log(`  warning: ${note}`);
@@ -1176,7 +1179,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           await dir?.delivered().catch((err: unknown) => log(`  warning: the Worker's Shard namespace was not recorded (${(err as Error).message}); the next deploy records it`));
           // A bucketed environment: the version's `dir_deployments` row and the root's loss re-send (#218 slice 5a′, BB5).
           await dir?.recorded(versionId, { split: splitDeploy() });
-          await idx?.recorded(splitDeploy());
+          await idx?.recorded(splitDeploy(), versionId, own);
           break;
       }
     }
@@ -1198,8 +1201,11 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   saveDeployment(project, env.name, { worker, url, versionId, at: new Date().toISOString() });
   // Before anything that may fail or take long: the version is live, and what was armed holds for it too.
   if (dueExec && !prepared.schema) await forgetArmed({ ...dueEnv, exec: dueExec });
-  const stampDue = async () => (dueExec && dueKeys.length ? stampDeployed({ ...dueEnv, exec: dueExec, versionId, keys: dueKeys, before: dueBefore, fresh: !current.exists }) : { armed: [], walk: null, deployment: null });
-  let armedNow = await stampDue();
+  const stampDue = async (o: Pick<Parameters<typeof stampDeployed>[0], "before" | "fresh"> & { own: number }): ReturnType<typeof stampDeployed> =>
+    dueExec && dueKeys.length
+      ? stampDeployed({ ...dueEnv, ...o, exec: dueExec, versionId, keys: dueKeys, history: () => deploymentsWith(client, worker, (all) => putLive(all, versionId) >= o.own, opts.sleep) })
+      : { had: { armed: [], walk: null, deployment: null }, upTo: null };
+  let due = await stampDue({ before: dueBefore, fresh: !current.exists, own });
   let walking: Promise<void> | undefined;
   const beforeWalk = opts.beforeDueArm && (() => (walking ??= opts.beforeDueArm!()));
   /** `failed`: the error `--wait` ended with. */
@@ -1209,19 +1215,19 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     const skip = opts.dueArm === false ? "--no-due-arm" : splitDeploy() ? "a gradual deployment: the previous version still answers" : locked ? "a migration's deploy" : failed instanceof MigrationRefusedError ? "shards refuse this deploy's migration: fix it and deploy again" : undefined;
     /** The shards this deploy talks to anyway: their parked rows are counted whichever shards the walk asks (§6.2). */
     const near = ["global:main", ...(wait?.shards ?? [])];
-    const due = await armDeployed({
+    const armed = await armDeployed({
       countParked: near,
-      ...dueEnv, keys: dueKeys, had: armedNow, exec: dueExec, versionId, target, fresh: !current.exists,
+      ...dueEnv, keys: dueKeys, had: due.had, exec: dueExec, versionId, target, fresh: !current.exists && (!dueExec || dueKeys.every((k) => due.had.armed.includes(k))),
       ...(skip ? { skip } : {}),
       ...(opts.dueArm && opts.dueArm.rate !== undefined ? { rate: opts.dueArm.rate } : {}),
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
       ...(beforeWalk && failed === undefined ? { before: beforeWalk } : {}),
     });
     // A walk's report has the parked rows. Without one, those of the shards this deploy talks to.
-    if (dueKeys.length && current.exists && typeof target !== "string" && (skip === undefined || opts.dueArm === false) && !(due && "report" in due)) {
+    if (dueKeys.length && current.exists && typeof target !== "string" && (skip === undefined || opts.dueArm === false) && !(armed && "report" in armed)) {
       for (const l of parkedLines(await parkedIn(target, near), env.name)) log(l);
     }
-    return due ? { dueArm: due } : {};
+    return armed ? { dueArm: armed } : {};
   };
   const waitShards = async () => {
     if (!wait) return undefined;
@@ -1248,7 +1254,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     if (idx?.twice) {
       await idx.second(async (gidx) => {
         const m = versionMetadata(metadata);
-        const bindings = [...m.bindings.filter((b) => b.name !== GIDX_VAR), { type: "plain_text", name: GIDX_VAR, text: gidx } as (typeof m.bindings)[number]];
+        const bindings = [...m.bindings.filter((b) => b.name !== GIDX_VAR && b.type !== "secret_text"), { type: "plain_text", name: GIDX_VAR, text: gidx } as (typeof m.bindings)[number]];
         const note = { "workers/message": message.slice(0, 100) };
         const v = await client.call<{ id: string }>("POST", `/workers/scripts/${worker}/versions`, workerForm({ ...m, bindings, annotations: note }, build.code, build.map, build.modules));
         await goLive("POST", `/workers/scripts/${worker}/deployments`, { strategy: "percentage", versions: [{ version_id: v.id, percentage: 100 }], annotations: note });
@@ -1257,7 +1263,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         await record(versionId);
         await dir?.recorded(versionId, { split: false });
         saveDeployment(project, env.name, { worker, url, versionId, at: new Date().toISOString() });
-        armedNow = await stampDue();
+        due = await stampDue({ before: { ...due.had, deployment: due.upTo }, fresh: false, own: 0 });
         return v.id;
       });
       await dir?.verify();
@@ -1266,6 +1272,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   } catch (e) {
     // The walk runs all the same (a version with this schema is live either way), but not over a refused migration.
     await armDue(e);
+    if (!(e instanceof IndexDeployError)) await idx?.finish(undefined, e instanceof MigrationRefusedError ? "shards refuse this deploy's migration: fix it and deploy again" : undefined);
     throw e;
   }
   const dueArm = await armDue();

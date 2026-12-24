@@ -571,7 +571,10 @@ the index later has a higher one. The record stays, also if the deploy then fail
    twice, and why. The checks of the deploy run for both, and a second one that fails does not take the first back. If the
    deploy dies between the two, the app works, the index is not complete, and the next `ember deploy` goes on from there
    without a flag. The lock (below) is not held between the two versions: shards may migrate meanwhile, and that can take
-   longer than the lock lasts. So the second step takes it again, and stops if another deploy went live since. `--gradual` is refused when a deploy adds, removes or rebuilds a global index, with an error that says to
+   longer than the lock lasts. So the second step takes it again, and stops
+   unless the deployment in service is still the one of the first version, whatever builds the other one names: its code would be replaced.
+   What a secret that this deploy wrote itself put in service (the JWKS) is no other deployment. The second version sends no secret, so
+   one that was changed since stays (`keep_bindings`). A `--wait` that ends before it leaves the index without a build, and says so. `--gradual` is refused when a deploy adds, removes or rebuilds a global index, with an error that says to
    run it without; a split between two versions that name the same builds stays allowed.
 
    **A deploy that fails after its announcement** leaves the buckets with a higher `build` and the old `ready`. The
@@ -603,7 +606,8 @@ the index later has a higher one. The record stays, also if the deploy then fail
    registry's D1 alone knows has no registration time, and the clocks of the shards that report one differ. So the progress
    has a digest of the names up to the cursor for each group of about 32 (by a hash of the name, at most 2,048 groups), and
    only the groups in which a name is new or gone are asked again. One new shard among 100,000 costs about 50 calls instead of
-   100,000. If every group changed, or the progress has no digests, the walk begins at the first shard. No cursor is kept
+   100,000. Those are asked first, and while some have not answered the progress marks their groups as changed instead of naming them, so a walk that is stopped again
+   and again does not go back. If every group changed, or the progress has no digests, the walk begins at the first shard. No cursor is kept
    when the list of shards could not be read again at the end. The walk of `.due()` shares this rule.
 4. **`ready`**: once every shard is done, **and every version that had any traffic since the build began, not only the
    newest, names this very build**, the CLI sends each bucket the build with its `inc`. It asks Cloudflare which versions those
@@ -630,7 +634,8 @@ the index later has a higher one. The record stays, also if the deploy then fail
 **A version without the index** writes rows and tells nobody, so `ready` must not survive it. Before such a version
 takes any traffic, a gradual split included, the CLI records the removal and withdraws `ready` in every bucket, with a
 new `inc`, so that a late `ready` is refused. The withdrawal has the removal's number: a bucket that knows a later build
-does nothing, so a deploy that slept past its lock takes no `ready` back from the build of another one. A version that holds the index back counts as one without it, and so does
+does nothing, so a deploy that slept past its lock takes no `ready` back from the build of another one. A deploy that ends between this and
+going live says that the index is incomplete in the running version too. A version that holds the index back counts as one without it, and so does
 one whose build is below `since`: it has the index, but the buckets refuse its shards. If the deploy then fails, the
 index stays incomplete; the record tells the next deploy that it needs a build.
 

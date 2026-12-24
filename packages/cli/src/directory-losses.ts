@@ -592,3 +592,15 @@ export async function deployments(client: CfClient, worker: string): Promise<Dep
   const d = await client.call<{ deployments?: Array<{ id?: string; versions?: Array<{ version_id?: string }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
   return (d?.deployments ?? []).map((x) => ({ id: x.id ?? null, versions: (x.versions ?? []).map((v) => v.version_id ?? "") }));
 }
+/** The waits for that list to have a deployment that was just made. */
+const LISTED_MS = [1_000, 4_000, 10_000];
+/** The list once `has` is true of it, or as it is after the last wait. */
+export async function deploymentsWith(client: CfClient, worker: string, has: (all: readonly Deployment[]) => boolean, sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<Deployment[]> {
+  for (let i = 0; ; i++) {
+    const all = await deployments(client, worker);
+    if (i === LISTED_MS.length || has(all)) return all;
+    await sleep(LISTED_MS[i]!);
+  }
+}
+/** Where the list has the deployment that put a new version in service: the oldest that has it. -1: nowhere. */
+export const putLive = (all: readonly Deployment[], versionId: string | null): number => all.findLastIndex((d) => versionId !== null && d.versions.includes(versionId));

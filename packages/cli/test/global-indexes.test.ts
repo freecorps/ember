@@ -7,6 +7,7 @@ import { DeployLease, LEASE_MS } from "../src/deploy-lease.ts";
 import { DirectoryLock } from "../src/directory-registry.ts";
 import { type BuildRun, finishBuilds, type GidxArmAnswer, type IndexBuild, readBuilds, recordLive, recordRemoval, removeIndexes, servedVersions, startBuilds, withdrawReady } from "../src/global-indexes.ts";
 import { D1Registry } from "../src/registry.ts";
+import { type WalkProgress, walkShards } from "../src/shard-walk.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { fakeIndexBuckets } from "./fake-index-buckets.ts";
 
@@ -495,6 +496,50 @@ describe("a walk that goes on", () => {
       expect(w.live.asked.length).toBeLessThan(80);
       expect(w.lines.join("\n")).toMatch(/asking \d+ of those \d+ again/);
     }
+  });
+
+  it("a walk that is stopped again and again, with new names each time, never goes back, and forgets none of them", async () => {
+    const all = Array.from({ length: 40_000 }, (_, i) => `room:${String(i).padStart(6, "0")}`);
+    const asked = new Set<string>();
+    let from: WalkProgress | null = null;
+    let again = 0;
+    /** Stops at the `n`th shard. */
+    const walk = async (n: number) => {
+      let left = n;
+      await walkShards({
+        label: "x", doing: "asking", done: "done", main: null, rate: 1_000, from, catalog: async () => all, sleep: async () => {}, now: () => 0,
+        ask: async (s) => { if (!left--) throw new Error("killed"); asked.add(s); return null; }, save: async (p) => void (from = p),
+        log: (l) => void (again = Number(/asking (\d+) of those/.exec(l)?.[1] ?? again)),
+      }).catch((e: Error) => expect(e.message).toBe("killed"));
+      return from!;
+    };
+    let at = (await walk(30_000)).after!;
+    const fresh: string[] = [];
+    // The third stops among the names whose group is not the same any more: 30 groups, about 700 names.
+    for (const n of [5_000, 5_000, 300, 1_000]) {
+      for (let i = 0; i < 30; i++) fresh.push(`room:${String(i * 900).padStart(6, "0")}-${fresh.length}`);
+      all.push(...fresh.slice(-30));
+      const p = await walk(n);
+      expect(p.after! >= at, `${p.after} after ${at}`).toBe(true);
+      at = p.after!;
+      // Those come first, and what is left of them does not grow into other groups.
+      if (n === 5_000) expect(fresh.filter((s) => !asked.has(s))).toEqual([]);
+      expect(again, String(n)).toBeLessThan(2_500);
+    }
+    await walk(Infinity);
+    expect(all.filter((s) => !asked.has(s))).toEqual([]);
+  });
+
+  it("many shards that failed before are asked last: the walk goes on past them", async () => {
+    const all = Array.from({ length: 400 }, (_, i) => `room:${String(i).padStart(3, "0")}`);
+    const [failed, asked] = [all.slice(0, 200), new Set<string>()];
+    let kept: WalkProgress | null = null;
+    const o = { label: "x", doing: "asking", done: "done", main: null, rate: 50, catalog: async () => all, sleep: async () => {}, now: () => 0, save: async (p: WalkProgress) => void (kept = p) };
+    // The first 300, of which 200 refuse.
+    await walkShards({ ...o, ask: async (s) => { if (s === "room:299") throw new Error("killed"); return failed.includes(s) && s !== "room:000" ? { error: "no", refused: true } : null; } }).catch(() => {});
+    expect(kept!.failed.length).toBeGreaterThan(150);
+    const r = await walkShards({ ...o, from: kept, ask: async (s) => (asked.add(s), failed.includes(s) ? { error: "no", refused: true } : null) });
+    expect([r.stopped, asked.has("room:399")]).toEqual([undefined, true]);
   });
 
   it("asks again to the end a shard that was at work and then did not answer for a moment", async () => {

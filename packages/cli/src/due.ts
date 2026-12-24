@@ -9,7 +9,7 @@
 import { compareCodePoints } from "@freecorps/ember-server";
 import { runtimeCatalog, wholeCatalog } from "./catalog.ts";
 import { catalogProblems } from "./deploy/preflight.ts";
-import { type Deployment, directoryLosses } from "./directory-losses.ts";
+import { type Deployment, directoryLosses, putLive } from "./directory-losses.ts";
 import { type NotDone, seenIn, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
@@ -68,7 +68,7 @@ export async function writeDueRecord(exec: Exec, project: string, env: string, r
 }
 
 /** What `r` still says for `keys`: a binding the schema lost is forgotten, so its rows are armed again if it comes back. */
-function keptFor(r: DueRecord, keys: readonly string[]): Pick<DueRecord, "armed" | "walk"> {
+function keptFor(r: DueState, keys: readonly string[]): Pick<DueRecord, "armed" | "walk"> {
   const has = new Set(keys);
   const bindings = (r.walk?.bindings ?? []).filter((b) => has.has(b));
   return { armed: r.armed.filter((b) => has.has(b)), walk: r.walk && bindings.length ? { ...r.walk, bindings } : null };
@@ -112,19 +112,30 @@ export async function armedBefore(o: { exec: Exec; project: string; env: string;
 
 /**
  * Once the deploy is recorded: the row for its version, with what `before` still says for the schema's bindings. `fresh`:
- * the Worker did not exist, so there is no shard asleep, and every one to come boots with the bindings.
+ * the Worker did not exist, so there is no shard asleep, and every one to come boots with the bindings. Either holds only
+ * if Cloudflare's list shows that nothing was in service between `before.deployment` and this version, nor since but the
+ * `own` deployments that this deploy made (a secret it wrote): a shard that woke under another version may have no alarm
+ * any more, so then every shard is armed again. `upTo`: the last deployment of which that is known, for a deploy that goes
+ * live once more.
  */
-export async function stampDeployed(o: { exec: Exec; project: string; env: string; versionId: string | null; keys: readonly string[]; before: DueRecord | null; fresh: boolean; active: Active; log(line: string): void }): Promise<DueState> {
-  const said = o.fresh ? { armed: [...o.keys], walk: null } : o.before ? keptFor(o.before, o.keys) : { armed: [], walk: null };
-  const kept: DueState = { ...said, deployment: null };
-  if (o.versionId === null) return kept;
+export async function stampDeployed(o: { exec: Exec; project: string; env: string; versionId: string | null; keys: readonly string[]; before: DueState | null; fresh: boolean; own?: number; history(): Promise<readonly Deployment[]>; log(line: string): void }): Promise<{ had: DueState; upTo: string | null }> {
+  let why = "another version was in service, or may have been, while this deploy ran";
+  const all = await o.history().catch((e: unknown) => ((why = `Cloudflare's list of deployments could not be read (${(e as Error).message})`), []));
+  const at = putLive(all, o.versionId);
+  const alone = at >= 0 && at === (o.own ?? 0);
+  const older = all[at + 1]?.id;
+  const proven = alone && (o.fresh ? all.length === at + 1 : o.before !== null && o.before.deployment !== null && older === o.before.deployment);
+  if (!proven && (o.fresh || o.before)) o.log(`  due indexes: ${why}: every shard is armed again`);
+  const said = !proven ? { armed: [], walk: null } : o.fresh ? { armed: [...o.keys], walk: null } : keptFor(o.before!, o.keys);
+  const kept: DueState = { ...said, deployment: deploymentOf(all[0], o.versionId) };
+  const upTo = alone ? all[0]!.id : null;
+  if (o.versionId === null) return { had: kept, upTo };
   try {
-    kept.deployment = deploymentOf(await o.active(), o.versionId);
     await writeDueRecord(o.exec, o.project, o.env, { versionId: o.versionId, ...kept });
   } catch (e) {
     o.log(`  warning: due indexes: what was armed could not be recorded (${(e as Error).message}): the next deploy arms every shard again`);
   }
-  return kept;
+  return { had: kept, upTo };
 }
 
 /** A deploy without its schema (a prebuilt input): its bindings are unknown, so the row goes. */

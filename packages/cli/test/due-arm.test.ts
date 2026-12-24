@@ -244,11 +244,97 @@ describe("ember deploy: the arm walk", () => {
     expect((await w.run(p, [A])).dueArm).toMatchObject({ bindings: [A], report: { shards: 3 } });
     expect(w.due()).toContain("the registry does not say with which deployment the running version went live: every shard is armed again");
     expect((await w.run(p, [A])).dueArm).toBeUndefined();
-    const active = async () => ({ id: "other", versions: ["another"] });
     const versionId = w.cf.deployments.get(WORKER)!.versions[0]!.version_id;
     const before = await readDueRecord(w.exec, "chat", "prod");
-    expect(await stampDeployed({ exec: w.exec, project: "chat", env: "prod", versionId, keys: [A], before, fresh: false, active, log: () => {} })).toMatchObject({ armed: [A], deployment: null });
+    const history = async () => [{ id: "other", versions: ["another"] }, { id: "ours", versions: [versionId] }, { id: before!.deployment, versions: ["before"] }];
+    expect(await stampDeployed({ exec: w.exec, project: "chat", env: "prod", versionId, keys: [A], before, fresh: false, history, log: () => {} })).toEqual({ had: { armed: [], walk: null, deployment: null }, upTo: null });
+    // A deployment without an id is not the one of a record without one, and a Worker that something else was put in service on is not new.
+    const stamp = (o: Pick<Parameters<typeof stampDeployed>[0], "before" | "fresh">) => stampDeployed({ exec: w.exec, project: "chat", env: "prod", versionId, keys: [A], history: async () => [{ id: "ours", versions: [versionId] }, { id: null, versions: ["before"] }], log: () => {}, ...o });
+    for (const o of [{ before: { armed: [A], walk: null, deployment: null }, fresh: false }, { before: null, fresh: true }]) expect((await stamp(o)).had).toEqual({ armed: [], walk: null, deployment: "ours" });
     expect((await w.run(p, [A])).dueArm).toMatchObject({ bindings: [A], report: { shards: 3 } });
+  });
+
+  describe("another version in service while a deploy runs: every shard is armed again", () => {
+    /** Two deploys: one without the binding, one with it that armed both shards. `during` runs around the calls of the next. */
+    const armedOnce = async () => {
+      const w = world();
+      const p = repo();
+      await w.run(p, []);
+      const old = w.cf.deployments.get(WORKER)!.versions[0]!.version_id;
+      w.shards(rooms(2));
+      await w.run(p, [A]);
+      const next = (during: (call: string, when: "before" | "after") => Promise<void> | void) => {
+        const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const call = `${init?.method ?? "GET"} ${new URL(String(input)).pathname.split(`/${WORKER}`)[1] ?? ""}`;
+          await during(call, "before");
+          const r = await w.fetchImpl(input, init);
+          await during(call, "after");
+          return r;
+        }) as typeof globalThis.fetch;
+        return w.run(p, [A], { fetch });
+      };
+      const check = async (r: Awaited<ReturnType<typeof next>>) => {
+        expect(r.dueArm).toEqual({ bindings: [A], report: { shards: 3, armed: 1, failed: [] } });
+        expect(w.due()).toContain("another version was in service, or may have been, while this deploy ran: every shard is armed again");
+        // What was recorded holds from there on.
+        expect((await w.run(p, [A])).dueArm).toBeUndefined();
+      };
+      return { w, p, old, next, check };
+    };
+
+    it("P2: a rollback made outside and undone, after it went live and before it recorded what was armed", async () => {
+      const { w, old, next, check } = await armedOnce();
+      await check(await next((call, when) => {
+        if (call !== "POST /deployments" || when !== "after") return;
+        const now = w.cf.deployments.get(WORKER)!.versions[0]!.version_id;
+        w.outside(old);
+        w.outside(now);
+      }));
+    });
+
+    it("P2b: a whole deploy without the binding, between what this one read and its version", async () => {
+      const { w, p, next, check } = await armedOnce();
+      let done = false;
+      await check(await next(async (call, when) => {
+        if (done || call !== "POST /versions" || when !== "before") return;
+        done = true;
+        await w.run(p, [], { allowSchemaRollback: true });
+        w.live.bindings = [A];
+      }));
+      expect(done).toBe(true);
+    });
+
+    it("P2c: a rollback made outside, which this deploy then replaces", async () => {
+      const { w, old, next, check } = await armedOnce();
+      await check(await next((call, when) => void (call === "POST /versions" && when === "before" && w.outside(old))));
+    });
+
+    it("a list that shows the new deployment late is asked again; one that cannot be read, or never shows it, is no proof", async () => {
+      const { w, p } = await armedOnce();
+      const late = (hidden: number) => {
+        const shown = new Map<string, number>();
+        const known = w.cf.history.get(WORKER)!.length;
+        return (async (input: string | URL | Request, init?: RequestInit) => {
+          const r = await w.fetchImpl(input, init);
+          if ((init?.method ?? "GET") !== "GET" || !String(input).endsWith(`/${WORKER}/deployments`)) return r;
+          const x = (await r.json()) as { result: { deployments: Array<{ id: string }> } };
+          const list = x.result.deployments.filter((d, i, all) => all.length - i <= known || shown.set(d.id, (shown.get(d.id) ?? 0) + 1).get(d.id)! > hidden);
+          return Response.json({ ...x, result: { deployments: list } });
+        }) as typeof fetch;
+      };
+      expect((await w.run(p, [A], { fetch: late(2) })).dueArm).toBeUndefined();
+      expect((await w.run(p, [A])).dueArm).toBeUndefined();
+      expect((await w.run(p, [A], { fetch: late(99) })).dueArm).toMatchObject({ report: { shards: 3 } });
+      await w.run(p, [A]);
+      let live = false;
+      const down = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (live && (init?.method ?? "GET") === "GET" && String(input).endsWith(`/${WORKER}/deployments`)) return Response.json({ success: false, errors: [{ code: 1, message: "down" }] }, { status: 403 });
+        live ||= init?.method === "POST" && String(input).endsWith("/deployments");
+        return w.fetchImpl(input, init);
+      }) as typeof fetch;
+      expect((await w.run(p, [A], { fetch: down })).dueArm).toMatchObject({ report: { shards: 3 } });
+      expect(w.due()).toMatch(/Cloudflare's list of deployments could not be read \(.*down.*\): every shard is armed again/);
+    });
   });
 
   it("is paced: 50 shards a second by default, --due-arm-rate otherwise; says how far it is", async () => {

@@ -145,6 +145,12 @@ const digestsOf = (names: readonly string[], groups = Math.min(GROUPS, Math.ceil
   for (const s of names) by[partitionOf(s, groups)]!.push(s);
   return by.map((g) => createHash("sha256").update(JSON.stringify(g)).digest("base64url").slice(0, DIGEST)).join("");
 };
+/** `seen` without the groups of `names`: no group has this digest, so the next walk asks for theirs again. */
+const without = (seen: SeenShards, names: Iterable<string>): SeenShards => {
+  const by = seen.match(new RegExp(`.{${DIGEST}}`, "g"))!;
+  for (const s of names) by[partitionOf(s, by.length)] = ".".repeat(DIGEST);
+  return by.join("");
+};
 /** `seen` of a stored progress; null: it is not there, as in one that another version of the CLI wrote. */
 export const seenIn = (x: unknown): SeenShards | null => (typeof x === "string" && x.length > 0 && x.length % DIGEST === 0 ? x : null);
 /** Of `names` (sorted), those whose group is not what it was: a name is new in it, or gone. */
@@ -187,8 +193,11 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
   if (again.length === passed.length) after = null;
   const left = after === null ? all : all.filter((s) => compareCodePoints(s, after!) > 0);
   // A shard deleted since is not asked again.
-  const before = after === null ? [] : [...new Set([...(o.from?.failed ?? []).filter((s) => known.has(s) && compareCodePoints(s, after!) <= 0), ...again])];
-  for (const s of before) failed.set(s, { error: "not asked again yet" });
+  const before = after === null ? [] : [...new Set((o.from?.failed ?? []).filter((s) => known.has(s) && compareCodePoints(s, after!) <= 0))];
+  const changed = after === null ? [] : again.filter((s) => !before.includes(s));
+  for (const s of [...before, ...changed]) failed.set(s, { error: "not asked again yet" });
+  /** Of `changed`, those that did not answer yet: their groups are kept as changed, not their names, which may be more than fit. */
+  const pending = new Set(changed);
 
   let saving: Promise<void> = Promise.resolve();
   let unsaved: Error | null = null;
@@ -196,12 +205,16 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
   let unread = false;
   const save = () => {
     if (!o.save || incomplete.length || unread) return;
-    const kept = keptProgress(after, failed.keys());
-    const p = { ...kept, seen: kept.after === null ? null : digestsOf(upTo(known, kept.after)) };
+    const kept = keptProgress(after, [...failed.keys()].filter((s) => !pending.has(s)));
+    // In the same groups as before while some of them are owed: in others their names would be among many more.
+    const groups = pending.size && seenIn(o.from!.seen) !== null ? o.from!.seen!.length / DIGEST : undefined;
+    const p = { ...kept, seen: kept.after === null ? null : without(digestsOf(upTo(known, kept.after), groups), pending) };
     saving = saving.then(() => o.save!(p)).then(() => void (unsaved = null), (e: unknown) => void (unsaved = e as Error));
   };
   try {
-    const queue = [...left, ...before];
+    // `changed` first: a walk that is stopped again must not find more of them than this one did. Those that failed before last: many of
+    // them in a row would look like a version that no shard answers under.
+    const queue = [...changed, ...left, ...before];
     if (queue.length > rate) o.log?.(`  ${o.label}: ${o.doing} ${queue.length} shards, about ${Math.ceil(queue.length / rate)} s at ${rate}/s`);
     // `after` moves over the shards answered so far without a gap: those after one still in flight are asked again.
     const answered = new Set<number>();
@@ -212,11 +225,12 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
     const finishedAtStart = finished;
     await paced(queue, rate, async (shard, i) => {
       await ask(shard);
+      pending.delete(shard);
       n++;
       const f = failed.get(shard);
       if (f && !f.old && !f.working) down++;
       answered.add(i);
-      while (answered.delete(gapless)) if (gapless++ < left.length) after = left[gapless - 1]!;
+      while (answered.delete(gapless)) if (gapless++ >= changed.length && gapless <= changed.length + left.length) after = left[gapless - 1 - changed.length]!;
       if (n % (rate * REPORT_S) === 0 && n < queue.length) {
         o.log?.(`  ${o.label}: ${n} of ${queue.length} shards asked${failed.size ? `, ${failed.size} not ${o.done}` : ""}`);
         save();
