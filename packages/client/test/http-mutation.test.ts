@@ -1,9 +1,9 @@
 // `mutateOverHttp`: one `POST /api/mutation`, sent once. What the caller learns when the answer is lost, and the only case
 // it is sent again: a token refused before anything ran.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { v } from "@freecorps/ember-values";
 import { composePlugins, EmberClient, mutateOverHttp, unsafeRef, type EmberClientOptions } from "../src/index.ts";
-import { makeClient, messagesServer, SHARD } from "./helpers.ts";
+import { makeClient, messagesServer, SHARD, tick } from "./helpers.ts";
 
 const send = unsafeRef<"mutation">("messages:send");
 const EXP = 4_000_000_000;
@@ -41,11 +41,10 @@ describe("mutateOverHttp", () => {
     c.close();
   });
 
-  it("the function's own error: rejected, nothing was written", async () => {
-    const server = messagesServer();
-    const c = makeClient(server);
-    await expect(mutateOverHttp(c, send, { channel: "a", body: "fail" })).rejects.toMatchObject({ code: "invalid_body", outcome: "rejected" });
-    expect(server.rows(SHARD, "messages")).toHaveLength(0);
+  it("the function's own error: rejected, nothing was written (its codes are the app's, so it is told by `kind`)", async () => {
+    const { c } = client([json(refusal("MessageTooLong", { kind: "app", data: { max: 5 } }), 400), json(refusal("Error"), 400)]);
+    await expect(mutateOverHttp(c, send, {})).rejects.toMatchObject({ code: "MessageTooLong", kind: "app", data: { max: 5 }, outcome: "rejected" });
+    await expect(mutateOverHttp(c, send, {})).rejects.toMatchObject({ code: "Error", outcome: "rejected" });
     c.close();
   });
 
@@ -57,6 +56,16 @@ describe("mutateOverHttp", () => {
     ["an answer that says neither", json({}), "http_200"],
     ["the shard failed on the way", json(refusal("unavailable"), 503), "unavailable"],
     ["the server broke", json(refusal("internal"), 500), "internal"],
+    ["a gateway answers a code of its own", json({ error: { code: "502", message: "bad gateway" } }, 502), "502"],
+    ["a gateway gives up", json({ error: { code: "FUNCTION_INVOCATION_TIMEOUT", message: "timeout" } }, 504), "FUNCTION_INVOCATION_TIMEOUT"],
+    ["a gateway answers in the shape of Ember's", json(refusal("upstream_timeout"), 504), "upstream_timeout"],
+    ["a gateway answers 4xx", json(refusal("request_timeout"), 408), "request_timeout"],
+    ["a limit in front of Ember", json(refusal("rate_limited"), 429), "rate_limited"],
+    ["a 400 with a code that is not Ember's", json(refusal("upstream_reset"), 400), "upstream_reset"],
+    ["a code of Ember's with another status", json(refusal("ValidationError"), 502), "ValidationError"],
+    ["an application's error with another status", json(refusal("MessageTooLong", { kind: "app" }), 502), "MessageTooLong"],
+    ["the commit failed", json(refusal("internal"), 400), "internal"],
+    ["a transaction saved halfway", json(refusal("PartialWrite"), 400), "PartialWrite"],
   ])("%s: it is sent once, and its outcome is unknown", async (_, answer, code) => {
     const { c, sent } = client([answer, json({ ok: true, value: "twice" })], { auth: () => "t" });
     await expect(mutateOverHttp(c, send, { channel: "a", body: "x" })).rejects.toMatchObject({ code, outcome: "unknown" });
@@ -65,7 +74,7 @@ describe("mutateOverHttp", () => {
   });
 
   it.each<[string, () => Response, string]>([
-    ["too many requests", json(refusal("rate_limited"), 429), "rate_limited"],
+    ["the shard is not registered yet", json(refusal("Unavailable"), 503), "Unavailable"],
     ["the token could not be checked", json(refusal("auth_unavailable"), 503), "auth_unavailable"],
   ])("%s: it is sent once, and was rejected", async (_, answer, code) => {
     const { c, sent } = client([answer, json({ ok: true, value: "twice" })], { auth: () => "t" });
@@ -110,5 +119,126 @@ describe("mutateOverHttp", () => {
     const e2ee = make({ plugins: [composePlugins({ name: "e2ee", mutationArgs: (a) => ({ wireArgs: a }) })] });
     await expect(mutateOverHttp(e2ee.c, send, { body: "secret" })).rejects.toThrow(/plugin that transforms mutations/);
     expect([closed, plain, checked, e2ee].flatMap((x) => x.sent)).toEqual([]);
+  });
+
+  describe("it runs as who called it, or not at all", () => {
+    const jwt = (sub: string, exp = EXP, n = 0) => `x.${Buffer.from(JSON.stringify({ sub, exp, n })).toString("base64url")}.y`;
+    const soon = () => Math.floor(Date.now() / 1000) + 10;
+    const ok = () => json({ ok: true, value: null });
+    /** Both writes over HTTP follow the same rule. */
+    const calls = [
+      ["mutateOverHttp", (c: EmberClient) => mutateOverHttp(c, send, {})],
+      ["client.action", (c: EmberClient) => c.action(unsafeRef<"action">("a:b"), {})],
+    ] as const;
+    const outcome = (p: Promise<unknown>) => p.then(() => "sent", (e: { code: string; outcome?: string }) => [e.code, e.outcome]);
+
+    it.each(calls)("%s: a sign-in or a sign-out on the next line", async (name, call) => {
+      for (const change of [(c: EmberClient) => c.setAuth(() => jwt("bob")), (c: EmberClient) => c.clearAuth()]) {
+        const { c, sent } = client([ok(), ok()], { auth: () => jwt("ana") });
+        await c.query(unsafeRef<"query">("q:q"), {});
+        const p = outcome(call(c));
+        change(c);
+        // An action whose token is at hand leaves at once, as ana.
+        if ((await p) === "sent") expect([name, sent[1]!.authorization]).toEqual(["client.action", `Bearer ${jwt("ana")}`]);
+        else expect([await p, sent.length]).toEqual([["identity_changed", "rejected"], 1]);
+        c.close();
+      }
+    });
+
+    it.each(calls)("%s: a sign-in while it waits for the token of before", async (_, call) => {
+      let give!: (t: string) => void;
+      const { c, sent } = client([ok()], { auth: () => new Promise<string>((r) => (give = r)) });
+      const p = outcome(call(c));
+      await tick();
+      const first = give;
+      c.setAuth(() => jwt("bob"));
+      await tick();
+      first(jwt("ana"));
+      expect([await p, sent.length]).toEqual([["identity_changed", "rejected"], 0]);
+      c.close();
+    });
+
+    it.each(calls)("%s: the same source answers for someone else, or for nobody, as the token is due", async (_, call) => {
+      for (const next of [jwt("bob"), null]) {
+        let token: string | null = jwt("ana", soon());
+        const { c, sent } = client([ok(), ok()], { auth: () => token });
+        await c.query(unsafeRef<"query">("q:q"), {});
+        token = next;
+        expect([await outcome(call(c)), sent.length]).toEqual([["identity_changed", "rejected"], 1]);
+        c.close();
+      }
+    });
+
+    it.each(calls)("%s: a source that fails: nothing is sent, unless the token at hand is still good", async (_, call) => {
+      let fails = true;
+      let exp = EXP;
+      const { c, sent } = client([ok(), ok(), ok()], {
+        auth: () => {
+          if (fails) throw new Error("offline");
+          return jwt("ana", exp);
+        },
+      });
+      expect([await outcome(call(c)), sent.length]).toEqual([["auth_failed", "rejected"], 0]);
+      // In its refresh window, not past it: it goes with it.
+      [fails, exp] = [false, soon()];
+      await c.query(unsafeRef<"query">("q:q"), {});
+      fails = true;
+      expect(await outcome(call(c))).toBe("sent");
+      expect(sent.map((x) => x.authorization)).toEqual(Array(2).fill(`Bearer ${jwt("ana", exp)}`));
+      const now = vi.spyOn(Date, "now").mockReturnValue((exp + 1) * 1000);
+      expect([await outcome(call(c)), sent.length]).toEqual([["auth_failed", "rejected"], 2]);
+      now.mockRestore();
+      c.close();
+    });
+
+    it.each(calls)("%s: signed out when it was called, and signed in by the same source since: it goes", async (_, call) => {
+      let token: string | null = null;
+      const { c, sent } = client([ok(), ok()], { auth: () => token });
+      await c.query(unsafeRef<"query">("q:q"), {});
+      token = jwt("ana");
+      expect(await outcome(call(c))).toBe("sent");
+      expect(sent[1]!.authorization).toBe(`Bearer ${token}`);
+      c.close();
+    });
+
+    it.each(calls)("%s: closed while it waits for the token", async (_, call) => {
+      let give!: (t: string) => void;
+      const { c, sent } = client([ok()], { auth: () => new Promise<string>((r) => (give = r)) });
+      const p = outcome(call(c));
+      await tick();
+      c.close();
+      give(jwt("ana"));
+      expect([await p, sent.length]).toEqual([["closed", "rejected"], 0]);
+    });
+
+    it("a sign-in as the same user while a refusal is on its way: not sent again under the new source", async () => {
+      let answer!: (r: Response) => void;
+      const { c, sent } = client([() => new Promise<Response>((r) => (answer = r)), ok()], { auth: () => jwt("ana") });
+      const p = outcome(mutateOverHttp(c, send, {}));
+      await vi.waitFor(() => expect(sent).toHaveLength(1));
+      c.setAuth(() => jwt("ana", EXP, 1));
+      await tick();
+      answer(json(refusal("unauthenticated"), 401)());
+      expect([await p, sent.length]).toEqual([["unauthenticated", "rejected"], 1]);
+      c.close();
+    });
+  });
+
+  it("an action whose answer is not Ember's: unknown", async () => {
+    const { c } = client([() => new Response("<h1>502</h1>", { status: 502 })]);
+    await expect(c.action(unsafeRef<"action">("a:b"), {})).rejects.toMatchObject({ code: "bad_response", outcome: "unknown" });
+    c.close();
+  });
+
+  it("a plugin that cannot read what it returned: it ran, so never rejected", async () => {
+    for (const thrown of [new Error("decode"), Object.freeze(new Error("frozen"))]) {
+      const { c } = client([json({ ok: true, value: 1 })], {
+        plugins: [composePlugins({ name: "p", result: () => { throw thrown; } })],
+      });
+      const e = (await mutateOverHttp(c, send, {}).catch((x: unknown) => x)) as { outcome?: string };
+      expect(e).toBe(thrown);
+      expect(e.outcome).toBe(Object.isFrozen(thrown) ? undefined : "unknown");
+      c.close();
+    }
   });
 });

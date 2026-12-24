@@ -1,4 +1,5 @@
 import { browserConnectivity, type ConnectivityEvent, type ConnectivitySource } from "./connectivity.ts";
+import type { Asker } from "./http-mutation.ts";
 import { EmberError, errorFromWire, type WireErrorLike } from "./errors.ts";
 import { CHANNEL_KEEPALIVE_MS, Channels, type Channel, type ChannelOptions } from "./channels.ts";
 import type { ClientFiles, UploadData, UploadedFile, UploadFileOptions } from "./files.ts";
@@ -2734,16 +2735,11 @@ export class EmberClient {
     return (await this.out("query", fn, shard, await this.http("query", fn, a, shard))) as Q["_returnType"];
   }
 
-  private async http(kind: "query" | "mutation" | "action", fn: string, args: Record<string, unknown>, shard: string): Promise<unknown> {
-    const { status, body } = kind === "query" ? await this.postQuery(fn, args, shard) : await this.post(kind, stringify({ fn, args, shard }));
+  private async http(kind: "query" | "action", fn: string, args: Record<string, unknown>, shard: string, by?: Asker): Promise<unknown> {
+    const { status, body } = kind === "query" ? await this.postQuery(fn, args, shard) : await this.post(kind, stringify({ fn, args, shard }), kind, by);
     const b = body as { ok?: boolean; value?: unknown; error?: WireErrorLike };
     if (b && b.ok === true) return b.value;
-    // A mutation the server failed on its side after it may have run (#424: `unavailable` or `internal`; an HTTP mutation
-    // carries no id the shard deduplicates) has an unknown outcome, and so has an answer without a code, which is not
-    // Ember's; any other refusal means nothing was written.
-    const code = b?.error?.code;
-    const isUnknown = typeof code !== "string" || (status >= 500 && (code === "unavailable" || code === "internal"));
-    throw errorFromWire(b?.error ? { message: `HTTP ${status}`, ...b.error } : { message: `HTTP ${status}` }, `http_${status}`, kind === "mutation" ? (isUnknown ? "unknown" : "rejected") : undefined);
+    throw errorFromWire(b?.error ? { message: `HTTP ${status}`, ...b.error } : { message: `HTTP ${status}` }, `http_${status}`);
   }
 
   /**
@@ -2771,13 +2767,30 @@ export class EmberClient {
     });
   }
 
-  private async post(kind: "query" | "mutation" | "action", payload: string, path: string = kind): Promise<HttpAnswer> {
+  /** Who a write is asked by. Taken before the call awaits anything. */
+  private asker(): Asker {
+    return { gen: this.authGen, token: this.tokenKnown ? this.token : undefined };
+  }
+
+  /**
+   * Refuses a write about to go out with `token` as anyone but who asked for it (`identity_changed`), or from a closed
+   * client. Nothing was sent. (Signed out when it was asked and signed in by the same source since: it goes.)
+   */
+  private checkAsker(by: Asker, token: string | null): void {
+    if (by.token === undefined) by.token = token;
+    if (this.closed) throw new EmberError("closed", "client closed", undefined, { outcome: "rejected" });
+    if (by.gen === this.authGen && (by.token === null || (token !== null && sameOwner(by.token, token)))) return;
+    throw new EmberError("identity_changed", "the signed-in identity changed before the call was sent", undefined, { outcome: "rejected" });
+  }
+
+  private async post(kind: "query" | "mutation" | "action", payload: string, path: string = kind, by?: Asker): Promise<HttpAnswer> {
     if (!this.fetchImpl) throw new EmberError("no_fetch", "no fetch implementation available");
     const gen = this.authGen;
-    let token = await this.httpToken();
+    let token = await this.httpToken(!!by);
     // Whoever the call runs as: a 401 is retried only for them (a renewed JWT), never as someone the fetcher now answers for.
     const idGen = this.identityGen;
     for (let tries = 0; ; tries++) {
+      if (by) this.checkAsker(by, token);
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (token) headers.authorization = `Bearer ${token}`;
       // A fresh fetch started after this send (`tokenSeq` above this) answers past the refusal this send may get.
@@ -2913,11 +2926,17 @@ export class EmberClient {
     }
   }
 
-  /** The token for an HTTP call: the current one, unless it expired or is about to (then a fresh one, if the fetcher has it). */
-  private async httpToken(): Promise<string | null> {
+  /**
+   * The token for an HTTP call: the current one, unless it expired or is about to (then a fresh one, if the fetcher has
+   * it). `write`: a source that fails with no token still good is an error, never a call as nobody.
+   */
+  private async httpToken(write = false): Promise<string | null> {
     const t = this.token;
     if (t && !this.refreshDue(t) && !this.expired()) return t;
-    return await this.fetchToken().catch(() => t);
+    return await this.fetchToken().catch((e: unknown) => {
+      if (write && (!t || this.expired())) throw new EmberError("auth_failed", `the auth token could not be fetched, so the call was not sent: ${(e as Error)?.message ?? String(e)}`, undefined, { outcome: "rejected" });
+      return t;
+    });
   }
 
   // ---------------------------------------------------------------------------------------------- mutations
@@ -3013,16 +3032,19 @@ export class EmberClient {
 
   /**
    * Run an action over HTTP (`POST /api/action`). Actions run in the Worker (not queued offline, not optimistic);
-   * `shard` is the shard its `ctx.runQuery/runMutation` target by default. Rejects with a typed EmberError.
+   * `shard` is the shard its `ctx.runQuery/runMutation` target by default. Rejects with a typed EmberError. It runs as
+   * who called it or not at all: `identity_changed` when someone else signed in (or nobody is) before it was sent,
+   * `auth_failed` when the token source fails with no token still good.
    */
   async action<A extends ActionReference>(ref: A, ...rest: ArgsAndOptions<A, ShardOptions>): Promise<A["_returnType"]> {
     const [args, opts] = rest as unknown as [A["_args"] | undefined, ShardOptions | undefined];
+    const by = this.asker();
     const a = toArgs(args);
     this.checkArgs(getFunctionName(ref), a);
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
     const fn = getFunctionName(ref);
-    return (await this.out("action", fn, shard, await this.http("action", fn, a, shard))) as A["_returnType"];
+    return (await this.out("action", fn, shard, await this.http("action", fn, a, shard, by))) as A["_returnType"];
   }
 
   // ---------------------------------------------------------------------------------------------- optimistic view
