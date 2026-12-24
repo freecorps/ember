@@ -23,6 +23,9 @@ declare namespace Cloudflare {
     AUTH_SHARDS_OFF: DurableObjectNamespace;
     AUTH_OPTION: DurableObjectNamespace;
     AUTH_SKEW: DurableObjectNamespace;
+    AUTH_PLAIN: DurableObjectNamespace;
+    AUTH_CLAIMS: DurableObjectNamespace;
+    AUTH_CLAIMS_SHARDS: DurableObjectNamespace;
     EMBER_AUTH_PLACE_KEY: string;
     EMBER_AUTH_SHARDS: string;
     EMBER_AUTH_SECRET: string;

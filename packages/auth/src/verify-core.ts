@@ -2,7 +2,8 @@
  * `verify(token)` for the Ember Worker (PLAN §9):
  *   (a) short-lived JWT (jwt plugin, EdDSA) verified locally against a cached JWKS
  *       (embedded at deploy + refreshed on unknown `kid` / TTL);
- *   (b) signed cookie-cache value (`<project>.session_data`) verified locally with the secret;
+ *   (b) signed cookie-cache value (`<project>.session_data`) verified locally with the secret (never with `ember.claims`:
+ *       the cache has none of them, so (c));
  *   (c) opaque session token → authoritative lookup in the Auth DO (or the identity project).
  * `sensitive` forces (c) for every token kind, so a revoked session is rejected immediately.
  *
@@ -25,6 +26,11 @@ export type SessionInfo = {
   name?: string;
   emailVerified?: boolean;
   org?: string | null;
+  /**
+   * Only from the Auth DO of an app with `ember.claims` (#651): every claim that a JWT minted from this session now would
+   * carry, registered names aside, the ones above included (the app may replace or remove them).
+   */
+  claims?: Record<string, unknown>;
 };
 
 export type SessionQuery = { token: string } | { sessionId: string } | { headers: [string, string][] };
@@ -88,6 +94,11 @@ export interface VerifierConfig {
   lookup: (q: SessionQuery) => Promise<SessionInfo | null>;
   /** Treat every verify as sensitive (always (c)). */
   sensitive?: boolean;
+  /**
+   * The app has `ember.claims`: (b) is not used, since a cookie cache has none of what it returns (#651). A cached session
+   * is looked up instead, as for `sensitive`.
+   */
+  appClaims?: boolean;
   /** Can the lookup resolve `{ sessionId }`? (false for SSO: sensitive + JWT fails closed, unless `sessionCheck`). */
   lookupBySessionId?: boolean;
   /**
@@ -143,11 +154,13 @@ export function classifyToken(token: string): TokenKind {
 }
 
 const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined): Identity => {
-  const claims: Record<string, unknown> = { sid: s.sessionId };
-  if (s.email !== undefined) claims.email = s.email;
-  if (s.name !== undefined) claims.name = s.name;
-  if (s.emailVerified !== undefined) claims.emailVerified = s.emailVerified;
-  if (s.org) claims.org = s.org;
+  const claims: Record<string, unknown> = { ...s.claims, sid: s.sessionId };
+  if (!s.claims) {
+    if (s.email !== undefined) claims.email = s.email;
+    if (s.name !== undefined) claims.name = s.name;
+    if (s.emailVerified !== undefined) claims.emailVerified = s.emailVerified;
+    if (s.org) claims.org = s.org;
+  }
   const id: Identity = { subject: s.userId, exp: Math.floor(s.expiresAt / 1000), claims };
   if (issuer) id.issuer = issuer;
   return id;
@@ -417,7 +430,7 @@ export function createVerifier(cfg: VerifierConfig) {
   async function fromCookieCache(headers: Headers, secure: boolean | "both", sensitive: boolean): Promise<VerifyResult | null | undefined> {
     const p = await cookieCachePayload(headers, secure);
     if (!p) return undefined;
-    if (sensitive) return fromSession({ sessionId: p.session.id }, p.user.id);
+    if (sensitive || cfg.appClaims) return fromSession({ sessionId: p.session.id }, p.user.id);
     const org = p.session.activeOrganizationId;
     return {
       identity: sessionIdentity(
@@ -456,6 +469,8 @@ export function createVerifier(cfg: VerifierConfig) {
           const live = await fromSession({ sessionId: payload.sid }, payload.sub);
           // The session is live, but the token still says when it was issued: a shard's revocation reads it.
           if (live && typeof payload.iat === "number") live.identity.iat = payload.iat;
+          // So it ends with the token too: who may do what by `ember.claims` is never vouched for beyond it.
+          if (live && cfg.appClaims && typeof payload.exp === "number") live.identity.exp = Math.min(live.identity.exp ?? payload.exp, payload.exp);
           return live;
         }
       }
@@ -488,13 +503,15 @@ export function createVerifier(cfg: VerifierConfig) {
     // Only the cookie-cache variant(s) the request carries are decoded (none: no work at all).
     // (No "=" in the name: a chunked cache is `<name>.0=`, `<name>.1=`…)
     const name = `${cfg.cookie.prefix}.session_data`;
-    if (cookie.includes(name)) {
+    const hasToken = cookie.includes(`${cfg.cookie.prefix}.session_token=`);
+    // `ember.claims`: the session cookie next to the cache says which session it is, as when there is no cache.
+    if (cookie.includes(name) && !(cfg.appClaims && !sensitive && hasToken)) {
       const secure = cookie.includes(`__Secure-${name}`);
       const plain = cookie.split(";").some((c) => c.trimStart().startsWith(name));
       const cached = await fromCookieCache(request.headers, secure && plain ? "both" : secure, sensitive);
       if (cached !== undefined) return cached;
     }
-    if (!cookie.includes(`${cfg.cookie.prefix}.session_token=`)) return null;
+    if (!hasToken) return null;
     return fromSession({ headers: [["cookie", cookie]] });
   }
 

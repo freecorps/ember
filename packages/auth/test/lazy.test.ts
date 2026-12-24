@@ -11,16 +11,16 @@ import { defineAuth, resolveAuthConfig } from "../src/index.ts";
 import { authStaticSettings } from "../src/settings.ts";
 import config from "./auth.config.ts";
 import { Client, ORIGIN, rnd } from "./helpers.ts";
-import { knownStatic, lazyAuth } from "./worker.ts";
+import { knownStatic, lazyAuth, plainConfig, plainStatic } from "./worker.ts";
 
 const password = "correct horse battery staple";
 const known = knownStatic;
 
 /** A fresh lazy instance (own counters) on the same Auth DO as the test Worker's `x-lazy` route. */
-function fresh(staticSettings: typeof known | null = known, extra: Partial<EmberAuthLazySettings> = {}) {
+function fresh(staticSettings: typeof known | null = known, extra: Partial<EmberAuthLazySettings> = {}, cfg: typeof config = config) {
   const loads = { impl: 0, config: 0 };
   const a = emberAuthLazy(
-    async () => (loads.config++, { default: config }),
+    async () => (loads.config++, { default: cfg }),
     { project: "acme", binding: "AUTH_LAZY", static: staticSettings, ...extra },
     async () => (loads.impl++, import("../src/worker.ts")),
   );
@@ -52,7 +52,8 @@ describe("emberAuthLazy", () => {
   let sessionToken = "";
 
   it("static settings come from the config (value form) and not from the function form", () => {
-    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", worker: { hasher: "default" } });
+    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: true, worker: { hasher: "default" } });
+    expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", worker: { hasher: "default" } });
     expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", worker: { hasher: "default" } });
     expect(authStaticSettings(defineAuth({ basePath: "/auth", baseURL: "https://x.test", session: { cookieCache: { enabled: true, strategy: "jwe" } } }))).toEqual({
       basePath: "/auth",
@@ -94,8 +95,27 @@ describe("emberAuthLazy", () => {
     expect(lazyAuth.loaded()).toBe(true);
   });
 
-  it("verifies JWT, cookie cache and session token without loading Better Auth", async () => {
+  it("with ember.claims, a cookie request is looked up for them (#651), without loading Better Auth", async () => {
     const { a, loads } = fresh();
+    const request = new Request(`${ORIGIN}/x`, { headers: { cookie: alice.cookieHeader() } });
+    expect(await a.verifyRequestDetailed(request)).toMatchObject({ via: "session", identity: { claims: { plan: "vip", email } } });
+    expect(loads).toEqual({ impl: 0, config: 0 });
+  });
+
+  it("a build that does not say the config has ember.claims (an older CLI) is reported, and that isolate then looks up", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { a } = fresh(plainStatic);
+      await a.load();
+      expect(spy.mock.calls.some((c) => String(c[0]).includes("resolved differently at runtime"))).toBe(true);
+      expect((await a.verifyRequestDetailed(new Request(`${ORIGIN}/x`, { headers: { cookie: alice.cookieHeader() } })))?.via).toBe("session");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("verifies JWT, cookie cache and session token without loading Better Auth", async () => {
+    const { a, loads } = fresh(plainStatic);
     const viaJwt = await a.verifyDetailed(jwt);
     expect(viaJwt?.via).toBe("jwt");
     expect(viaJwt?.identity.issuer).toBe(ORIGIN);
@@ -388,7 +408,7 @@ describe("emberAuthLazy", () => {
 
   it("settings that differ from what the config resolves to at runtime are reported, and that isolate switches to the runtime ones", async () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { a, loads } = fresh({ ...known, cookieStrategy: "jwe" });
+    const { a, loads } = fresh({ ...plainStatic, cookieStrategy: "jwe" }, {}, plainConfig);
     const cookie = () => new Request(`${ORIGIN}/x`, { headers: { cookie: alice.cookieHeader() } });
     // Build-time "jwe" cannot read the compact cookie cache the DO writes.
     expect((await a.verifyRequestDetailed(cookie()))?.via).not.toBe("cookie-cache");

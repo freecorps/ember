@@ -68,8 +68,10 @@ export interface EmberAuthExtras {
   /** One Cloudflare location hint for every Auth shard (D-c17): only with `shards` > 1, and sticky with it. */
   locationHint?: string;
   /**
-   * Extra JWT claims (keep them small: they ride along with every request / socket). Registered JWT names (`iss`,
-   * `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) are dropped: Ember sets them itself.
+   * Extra claims of the identity (keep them small: they ride along with every request / socket). It runs in the Auth DO,
+   * for each JWT minted and each check of a session (a session token, a cookie, an API key, `sensitive`): the same user and
+   * session give the same claims whichever credential came (#651). A throw mints nothing and answers 503. Registered JWT
+   * names (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) and `sid` are dropped: Ember sets them itself.
    */
   claims?: (session: AuthSession) => Record<string, unknown> | Promise<Record<string, unknown>>;
   /** JWT lifetime. Default "5m" (PLAN §9). */
@@ -142,8 +144,7 @@ export interface EmberAuthExtras {
 export const INJECTED_OPTIONS = ["database", "secret", "secondaryStorage"] as const;
 
 /**
- * Claims every Ember session's token carries (`jwt.definePayload` in `resolveAuthOptions`; a session-token or cookie
- * identity has the same): the Better Auth session id and the user's email, name and verification.
+ * Claims every Ember session's identity carries, whichever credential came (`sessionClaims`, `options.ts`): the Better Auth session id and the user's email, name and verification.
  */
 export type SessionClaims = {
   /** Better Auth session id. */
@@ -177,8 +178,8 @@ type CustomClaims<O> = O extends { ember?: { claims?: infer F } } ? ([F] extends
 type KnownKeys<T> = keyof { [K in keyof T as string extends K ? never : number extends K ? never : symbol extends K ? never : K]: 0 };
 /**
  * `Base` with `Custom` on top, as `jwt.definePayload` builds the token (`ember.claims`' result is spread last): a name
- * of both is the base's value (an identity without a JWT) or the custom one (a JWT); the custom names alone are optional
- * (an index signature of `Custom` too).
+ * of both is the base's value (a `remoteAuth` identity without a JWT) or the custom one; the custom names alone are
+ * optional (an index signature of `Custom` too).
  */
 type WithCustom<Base, Custom, Over extends keyof Base = Extract<keyof Base, KnownKeys<Custom>>> = {
   [K in keyof Base]: K extends Over ? Base[K] | Custom[K & keyof Custom] : Base[K];
@@ -186,9 +187,9 @@ type WithCustom<Base, Custom, Over extends keyof Base = Extract<keyof Base, Know
 
 /**
  * The claims of an identity signed in with these options: `SessionClaims`, `org` with the organization plugin, and
- * what `ember.claims` returns. Those are optional: only a JWT carries them (an identity from a session token or the
- * session cookie has the Better Auth claims alone). A custom claim that reuses a built-in name (`email`) replaces it in
- * the JWT, so that name is typed as either.
+ * what `ember.claims` returns. Every credential gives those (#651), but they stay optional: a JWT minted before a deploy
+ * that added one lacks it, as does a session token checked by `remoteAuth`. A custom claim that reuses a built-in name
+ * (`email`) replaces it, so that name is typed as either.
  */
 export type ClaimsOfOptions<O> = Expand<WithCustom<SessionClaims & (HasPlugin<O, "organization"> extends true ? OrganizationClaims : {}), CustomClaims<O>>>;
 

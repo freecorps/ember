@@ -331,6 +331,39 @@ export function userPasswordHooks(config: EmberAuthConfig | BetterAuthOptions): 
   return p?.hash && p.verify ? { hash: p.hash, verify: p.verify } : undefined;
 }
 
+/**
+ * The claims of a session, registered names aside: what `definePayload` puts in its JWT. The Auth DO answers the same for
+ * a session token, a cookie or a `sensitive` check (#651), so what a function sees of a caller does not depend on the
+ * credential that came. `ember.claims` is spread last: it may replace a name of Ember's, or take it out (`undefined`).
+ */
+export function sessionClaims(config: EmberAuthConfig | BetterAuthOptions, local?: boolean): (session: AuthSession) => Promise<Record<string, unknown>> {
+  const claims = (config as EmberAuthConfig).ember?.claims;
+  // Registered names (`iss`, `exp`, ...) from `ember.claims` are dropped in every mode (#217): they used to override
+  // Better Auth's own (a `claims` returning `exp` could outlive the 5 min TTL), and the Worker minter could not agree.
+  // So is `sid` (#217 b4): revocation and the final check of a request nothing was captured for key on it.
+  let warnedRegistered = false;
+  const appClaims = async (session: AuthSession): Promise<Record<string, unknown>> => {
+    if (!claims) return {};
+    const { claims: kept, dropped } = withoutReservedClaims(await claims(session));
+    if (dropped.length && local && !warnedRegistered) {
+      warnedRegistered = true;
+      console.warn(`ember: auth ember.claims returned claim names Ember sets itself (${dropped.join(", ")}); it drops these`);
+    }
+    return kept;
+  };
+  return async (session) => {
+    const org = session.session.activeOrganizationId;
+    return {
+      sid: session.session.id,
+      email: session.user.email,
+      name: session.user.name,
+      emailVerified: session.user.emailVerified,
+      ...(typeof org === "string" ? { org } : {}),
+      ...(await appClaims(session)),
+    };
+  };
+}
+
 export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, r: ResolveOptions): BetterAuthOptions {
   assertProjectName(r.project);
   const { options, extras } = stripEmber(config);
@@ -341,37 +374,13 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   }
   const baseURL = r.baseURL ?? (typeof options.baseURL === "string" ? options.baseURL : undefined);
   const issuer = jwtIssuer(baseURL);
-  const claims = extras.claims;
-  // Registered names (`iss`, `exp`, ...) from `ember.claims` are dropped in every mode (#217): they used to override
-  // Better Auth's own (a `claims` returning `exp` could outlive the 5 min TTL), and the Worker minter could not agree.
-  // So is `sid` (#217 b4): revocation and the final check of a request nothing was captured for key on it.
-  let warnedRegistered = false;
-  const appClaims = async (session: AuthSession): Promise<Record<string, unknown>> => {
-    if (!claims) return {};
-    const { claims: kept, dropped } = withoutReservedClaims(await claims(session));
-    if (dropped.length && r.local && !warnedRegistered) {
-      warnedRegistered = true;
-      console.warn(`ember: auth ember.claims returned claim names Ember sets itself (${dropped.join(", ")}); it drops these`);
-    }
-    return kept;
-  };
+  const payload = sessionClaims(config, r.local);
   plugins.push(
     jwt({
       jwt: {
         expirationTime: extras.jwtTtl ?? DEFAULT_JWT_TTL,
         ...(issuer ? { issuer, audience: issuer } : {}),
-        definePayload: async (s) => {
-          const session = s as unknown as AuthSession;
-          const org = session.session.activeOrganizationId;
-          return {
-            sid: session.session.id,
-            email: session.user.email,
-            name: session.user.name,
-            emailVerified: session.user.emailVerified,
-            ...(typeof org === "string" ? { org } : {}),
-            ...(await appClaims(session)),
-          };
-        },
+        definePayload: (s) => payload(s as unknown as AuthSession),
       },
     }) as unknown as BetterAuthPlugin,
   );

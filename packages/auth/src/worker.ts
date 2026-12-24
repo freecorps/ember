@@ -15,17 +15,17 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { isAPIError } from "better-auth/api";
 import { getCookieCache } from "better-auth/cookies";
-import { getAuthTables } from "better-auth/db";
+import { getAuthTables, parseSessionOutput, parseUserOutput } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
 import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
 import { doubledMembers } from "./import-members.ts";
 import { organizationGuardDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
-import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
+import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type AuthSession, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
-import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
 import { baseSecretOf, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
@@ -697,6 +697,21 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   // `ember.fetchTimeoutMs`: Better Auth's init and every call into it run in this scope (`fetch-timeout.ts`).
   const fetchTimeoutMs = fetchTimeoutOf(config);
   const bounded = <T>(fn: () => T): T => withFetchTimeout(fetchTimeoutMs, fn);
+  /**
+   * What a JWT minted from this session would carry, as the JWT has it (through JSON), or null without `ember.claims`
+   * (the caller's own answer then, at no cost). A claims function that throws (or whose `fetch` runs out of time) throws
+   * here too: could not check (#424), never an identity without its claims, which a deny check would let through.
+   */
+  const mintClaims = (config as EmberAuthConfig).ember?.claims ? sessionClaims(config) : null;
+  const claimed = async (info: SessionInfo | null, session: unknown): Promise<SessionInfo | null> => {
+    if (!info || !mintClaims) return info;
+    try {
+      return { ...info, claims: JSON.parse(JSON.stringify(await mintClaims(session as AuthSession))) as Record<string, unknown> };
+    } catch (e) {
+      // Never as thrown: an `APIError` of the app's would read as Better Auth refusing the credential.
+      throw new Error(`auth: ember.claims failed: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+    }
+  };
 
   class Auth extends DurableObject<AuthEnv> implements AuthRpc {
     readonly auth: AuthInstance;
@@ -2477,7 +2492,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (refused) throw refused;
         // §9's status: a lookup by session id is a `sensitive` check (an Auth shard's rate, in memory).
         if (typeof this.#shard === "number") this.#sensitive.note(Date.now());
-        const n = this.names();
+        const n = mintClaims ? null : this.names();
         if (n) {
           // The session row and its user in one statement (`adapter.findOne` + `findUserById`).
           const { session: s, user: u } = n;
@@ -2517,7 +2532,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               if (!session) return apiKeyHeader ? this.apiKeyById(q.sessionId) : null;
               if (new Date(session.expiresAt).getTime() <= Date.now()) return null;
               const user = await ctx.internalAdapter.findUserById(session.userId);
-              return user ? toSessionInfo({ session, user }) : null;
+              if (!user) return null;
+              // As `/token` hands them to `ember.claims`: without the fields that the schema never returns.
+              return claimed(toSessionInfo({ session, user }), mintClaims && { session: parseSessionOutput(ctx.options, session), user: parseUserOutput(ctx.options, user) });
             },
             (f) => {
               throw f;
@@ -2569,7 +2586,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (isAPIError(e) && e.statusCode < 500) return null;
         throw e;
       });
-      return toSessionInfo(s);
+      return claimed(toSessionInfo(s), s);
     }
 
     /**
@@ -2594,7 +2611,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const user = await ctx.internalAdapter.findUserById(key.referenceId);
       if (!user) return null;
       // No session row: the identity is valid for one JWT lifetime past this check (or until the key expires).
-      return toSessionInfo({ session: { id: key.id, expiresAt: Math.min(exp, Date.now() + 5 * 60_000) }, user });
+      const info = toSessionInfo({ session: { id: key.id, expiresAt: Math.min(exp, Date.now() + 5 * 60_000) }, user });
+      // The session that the api-key plugin makes up for the key, and the JWT is minted from. The key itself and the
+      // request it came with are not known here.
+      const now = new Date();
+      const lasts = key.expiresAt ? new Date(exp) : new Date(now.getTime() + (ctx.options.session?.expiresIn || 604_800));
+      return claimed(info, { user, session: { id: key.id, token: "", userId: key.referenceId, userAgent: null, ipAddress: null, createdAt: now, updatedAt: now, expiresAt: lasts } });
     }
 
     /**

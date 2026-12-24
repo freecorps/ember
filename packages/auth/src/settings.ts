@@ -221,6 +221,8 @@ export interface AuthStaticSettings {
   /** `baseURL` of the config when it is a string (the issuer falls back to it after `EMBER_AUTH_URL`). */
   baseURL?: string;
   cookieStrategy: "jwe" | "compact";
+  /** The config has `ember.claims`: the Worker takes no identity from a cookie cache, which lacks them (#651). */
+  appClaims?: true;
   /**
    * The oauth-provider plugin is on: it answers the issuer metadata (`/.well-known/openid-configuration`,
    * `/.well-known/oauth-authorization-server`) at the origin's root, outside `basePath`, where OAuth clients look for it.
@@ -295,7 +297,7 @@ export function staticSettingsOfResolved(config: {
   plugins?: readonly { id?: unknown }[] | undefined;
   emailAndPassword?: { password?: { hash?: unknown; verify?: unknown } | undefined } | undefined;
   advanced?: { ipAddress?: unknown } | undefined;
-  ember?: { passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined } | undefined;
+  ember?: { claims?: unknown; passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined } | undefined;
 }): AuthStaticSettings {
   const pw = config.emailAndPassword?.password;
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
@@ -311,6 +313,7 @@ export function staticSettingsOfResolved(config: {
     basePath: authBasePath(config.basePath),
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
     cookieStrategy: config.session?.cookieCache?.strategy === "jwe" ? "jwe" : "compact",
+    ...(config.ember?.claims ? { appClaims: true as const } : {}),
     ...(config.plugins?.some((p) => p?.id === "oauth-provider") ? { issuerMetadata: true as const } : {}),
     // `userPasswordHooks`: the config's hooks are used only when it gives both.
     worker: {
@@ -330,6 +333,7 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     a.basePath === b.basePath &&
     a.baseURL === b.baseURL &&
     a.cookieStrategy === b.cookieStrategy &&
+    a.appClaims === b.appClaims &&
     a.issuerMetadata === b.issuerMetadata &&
     // An older CLI's settings have no `worker` (that isolate then loads the config for the Worker's own work).
     (a.worker === undefined || b.worker === undefined || JSON.stringify(a.worker) === JSON.stringify(b.worker)) &&
@@ -380,6 +384,7 @@ export function makeVerifier(o: {
     },
     cookie: { secret: secretOf(o.settings, o.env), prefix: o.project, strategy: o.config.cookieStrategy },
     lookup: (q) => o.stub(q).lookupSession(q),
+    ...(o.config.appClaims ? { appClaims: true } : {}),
     ...(o.settings.sensitive !== undefined ? { sensitive: o.settings.sensitive } : {}),
   });
 }

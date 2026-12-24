@@ -1,0 +1,183 @@
+/**
+ * #651: the same user and session give the same claims whichever credential came. Each one is compared with the JWT minted
+ * from it, plain and `sensitive`, on one Auth object and on two Auth shards; and what `ember.claims` failing does.
+ */
+import { env, runInDurableObject } from "cloudflare:test";
+import { APIError } from "better-auth/api";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { EmberAuth, SessionInfo, SessionQuery } from "../src/worker.ts";
+import { authStub } from "../src/stub.ts";
+import { ORIGIN, rnd } from "./helpers.ts";
+import { claimsAuth, claimsShardsAuth, claimsSwitch, plainAuth, PlainAuth } from "./worker.ts";
+
+const password = "correct horse battery staple";
+const claimsOf = (jwt: string): Record<string, unknown> => {
+  const { iss: _i, aud: _a, sub: _s, exp: _e, iat: _t, ...claims } = JSON.parse(atob(jwt.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as Record<string, unknown>;
+  return claims;
+};
+const expOf = (jwt: string): number => JSON.parse(atob(jwt.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))).exp as number;
+afterEach(() => void (claimsSwitch.claims = () => ({})));
+
+async function signedUp(a: EmberAuth) {
+  const jar = new Map<string, string>();
+  const cookies = (...names: string[]) => [...jar].filter(([k]) => !names.length || names.some((n) => k.startsWith(n))).map(([k, v]) => `${k}=${v}`).join("; ");
+  const req = async (path: string, body?: unknown, headers: Record<string, string> = { cookie: cookies() }) => {
+    const res = (await a.fetch(new Request(`${ORIGIN}/api/auth${path}`, { method: body === undefined ? "GET" : "POST", headers: { origin: ORIGIN, "content-type": "application/json", ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })))!;
+    for (const c of res.headers.getSetCookie()) {
+      const [k, v] = [c.slice(0, c.indexOf("=")), c.slice(c.indexOf("=") + 1).split(";")[0]!];
+      if (v) jar.set(k, v);
+      else jar.delete(k);
+    }
+    return { status: res.status, json: (await res.json().catch(() => null)) as any, token: res.headers.get("set-auth-token") };
+  };
+  const email = `c-${rnd()}@x.test`;
+  const up = await req("/sign-up/email", { email, password, name: "Cleo" });
+  expect(up.status).toBe(200);
+  expect((await req("/organization/create", { name: "Acme", slug: `acme-${rnd()}` })).status).toBe(200);
+  // The active organization is in the session now: a new cookie cache has it too.
+  await req("/get-session?disableCookieCache=true");
+  const key = (await req("/api-key/create", { name: "ci" })).json.key as string;
+  const jwtOf = async (headers?: Record<string, string>) => (await req("/token", undefined, headers)).json?.token as string;
+  return { email, id: up.json.user.id as string, token: up.token!, key, cookies, req, jwt: () => jwtOf(), keyJwt: () => jwtOf({ "x-api-key": key }) };
+}
+const request = (cookie: string) => new Request(`${ORIGIN}/x`, { headers: { cookie } });
+
+describe.each([
+  ["one Auth object", claimsAuth, "AUTH_CLAIMS", 1],
+  ["two Auth shards", claimsShardsAuth, "AUTH_CLAIMS_SHARDS", 2],
+] as const)("%s", (_name, a, binding, n) => {
+  const sql = async (statement: string, ...params: unknown[]) => {
+    for (let k = 0; k < n; k++) {
+      const stub = n === 1 ? env[binding].get(env[binding].idFromName("auth")) : authStub(env as unknown as Record<string, unknown>, binding, "auth", { shard: k });
+      await runInDurableObject(stub as never, (_i, s: DurableObjectState) => void s.storage.sql.exec(statement, ...params));
+    }
+  };
+
+  it("every credential gives the claims of the JWT minted from it, a name replaced or taken out included", async () => {
+    claimsSwitch.claims = ({ user, session }) => ({
+      role: user.role ?? "none",
+      email: `masked:${user.id}`,
+      org: undefined,
+      tenant: session.activeOrganizationId ?? "key",
+      note: user.note ?? "hidden",
+      since: user.createdAt,
+      deep: { list: [1, { a: undefined, b: null }] },
+      sid: "forged",
+      exp: 1,
+    });
+    const u = await signedUp(a);
+    await sql(`UPDATE "user" SET role = 'admin', note = 'secret' WHERE id = ?`, u.id);
+    const jwt = await u.jwt();
+    const claims = claimsOf(jwt);
+    expect(claims).toMatchObject({ role: "admin", email: `masked:${u.id}`, name: "Cleo", emailVerified: false, note: "hidden", deep: { list: [1, { b: null }] } });
+    expect(typeof claims.since).toBe("string");
+    expect(claims.sid).not.toBe("forged");
+    expect(claims).not.toHaveProperty("org");
+    expect(claims.tenant).toEqual(expect.any(String));
+
+    const all = u.cookies();
+    const cache = all.split("; ").find((c) => c.startsWith("acme.session_data="))!;
+    expect(cache).toBeDefined();
+    const token = all.split("; ").find((c) => c.startsWith("acme.session_token="))!;
+    for (const sensitive of [false, true]) {
+      const o = { sensitive };
+      const got = {
+        jwt: await a.verify(jwt, o),
+        session: await a.verify(u.token, o),
+        "a request with both cookies": await a.verifyRequest(request(all), o),
+        "a request with the cache alone": await a.verifyRequest(request(cache), o),
+        "a request with the session cookie alone": await a.verifyRequest(request(token), o),
+        "the cache as a token": await a.verify(cache.slice(cache.indexOf("=") + 1), o),
+      };
+      for (const [name, identity] of Object.entries(got)) expect({ name, sensitive, subject: identity?.subject, claims: identity?.claims }).toEqual({ name, sensitive, subject: u.id, claims });
+    }
+
+    // An API key: the session that its plugin makes up, for the mint and for each check alike.
+    const keyJwt = await u.keyJwt();
+    const keyClaims = claimsOf(keyJwt);
+    expect(keyClaims).toMatchObject({ role: "admin", tenant: "key", email: `masked:${u.id}` });
+    for (const [name, credential, sensitive] of [["key", u.key, false], ["key", u.key, true], ["its JWT", keyJwt, false], ["its JWT", keyJwt, true]] as const) {
+      expect({ name, sensitive, claims: (await a.verify(credential, { sensitive }))?.claims }).toEqual({ name, sensitive, claims: keyClaims });
+    }
+  });
+
+  it("a cookie cache left by somebody else next to the session cookie: the session cookie says who it is", async () => {
+    claimsSwitch.claims = ({ user }) => ({ who: user.id });
+    const [one, two] = [await signedUp(a), await signedUp(a)];
+    const part = (u: typeof one, name: string) => u.cookies().split("; ").filter((c) => c.startsWith(name)).join("; ");
+    const mixed = request(`${part(one, "acme.session_data")}; ${part(two, "acme.session_token")}`);
+    expect((await a.verifyRequest(mixed))?.claims?.who).toBe(two.id);
+  });
+
+  it("a claim that changed counts at the next check of the session, and a live check ends with its JWT", async () => {
+    claimsSwitch.claims = ({ user }) => ({ role: user.role ?? null });
+    const u = await signedUp(a);
+    await sql(`UPDATE "user" SET role = 'admin' WHERE id = ?`, u.id);
+    const jwt = await u.jwt();
+    await sql(`UPDATE "user" SET role = 'none' WHERE id = ?`, u.id);
+    expect((await a.verify(jwt))?.claims?.role).toBe("admin");
+    const live = await a.verify(jwt, { sensitive: true });
+    expect(live?.claims?.role).toBe("none");
+    expect(live?.exp).toBe(expOf(jwt));
+    expect((await a.verify(u.token))?.claims?.role).toBe("none");
+    expect((await a.verifyRequest(request(u.cookies())))?.claims?.role).toBe("none");
+  });
+
+  it("ember.claims that throws, refuses or hangs on a fetch: could not check, never an identity without its claims", async () => {
+    const u = await signedUp(a);
+    const [jwt, keyJwt] = [await u.jwt(), await u.keyJwt()];
+    // Not a spy, which would pass for Ember's bounded fetch: that one is installed over this, as over the platform's.
+    const real = globalThis.fetch;
+    globalThis.fetch = () => new Promise<Response>(() => undefined);
+    const failures: [string, () => Promise<Record<string, unknown>>][] = [
+      ["throws", async () => { throw new Error("injected: no answer"); }],
+      // Better Auth's own word for a refused credential, from the app: still no answer.
+      ["an APIError", async () => { throw new APIError("UNAUTHORIZED", { message: "injected" }); }],
+      ["a value JSON cannot carry", async () => ({ n: 1n })],
+      ["hangs", async () => ({ status: (await fetch("https://claims.test/")).status })],
+    ];
+    try {
+      for (const [name, claims] of failures) {
+        claimsSwitch.claims = claims;
+        for (const [credential, sensitive] of [[u.token, false], [u.token, true], [jwt, true], [u.key, false], [keyJwt, true]] as const) {
+          await expect(a.verify(credential, { sensitive }), name).rejects.toThrow(/ember\.claims failed/);
+        }
+        await expect(a.verifyRequest(request(u.cookies())), name).rejects.toThrow(/ember\.claims failed/);
+        // Nothing to ask: the JWT has its claims.
+        expect((await a.verify(jwt))?.subject, name).toBe(u.id);
+      }
+    } finally {
+      globalThis.fetch = real;
+    }
+    claimsSwitch.claims = () => ({ ok: true });
+    expect((await a.verify(u.token))?.claims?.ok).toBe(true);
+    // An ended session is still no session, whatever `ember.claims` would do.
+    claimsSwitch.claims = () => { throw new Error("injected"); };
+    await sql(`DELETE FROM "session" WHERE "userId" = ?`, u.id);
+    expect(await a.verify(u.token)).toBeNull();
+    expect(await a.verify(jwt, { sensitive: true })).toBeNull();
+  });
+});
+
+it("without ember.claims nothing is added: the cookie cache answers alone, and a lookup says what it said", async () => {
+  const u = await signedUp(plainAuth);
+  const lookups = vi.fn();
+  const proto = PlainAuth.prototype as unknown as { lookupSession(q: SessionQuery): Promise<SessionInfo | null> };
+  const own = proto.lookupSession;
+  proto.lookupSession = async function (q) {
+    const s = await own.call(this, q);
+    lookups(s);
+    return s;
+  };
+  try {
+    expect((await plainAuth.verifyRequestDetailed(request(u.cookies())))?.via).toBe("cookie-cache");
+    expect(lookups).not.toHaveBeenCalled();
+    const claims = claimsOf(await u.jwt());
+    expect((await plainAuth.verify(u.token))?.claims).toEqual(claims);
+    expect((await plainAuth.verify(await u.jwt(), { sensitive: true }))?.claims).toEqual(claims);
+    expect(lookups).toHaveBeenCalledTimes(2);
+    for (const [s] of lookups.mock.calls) expect(s).not.toHaveProperty("claims");
+  } finally {
+    proto.lookupSession = own;
+  }
+});

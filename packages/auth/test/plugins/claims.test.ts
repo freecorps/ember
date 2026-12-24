@@ -1,0 +1,134 @@
+/**
+ * #651, through the real runtime and Auth object: a function decides the same by a claim of `ember.claims` whichever
+ * credential the caller sent, plain or `sensitive`, over HTTP or on a socket.
+ */
+import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { decodeServerMessage, encodeClientMessage, type ClientMessage, type ServerMessage } from "@freecorps/ember-runtime";
+import { afterEach, expect, it } from "vitest";
+import { ember } from "./auth.config.ts";
+import { claimsOf, Client, jwtOf, ORIGIN, signedUp, sleep } from "./helpers.ts";
+
+type Answer = { value?: any; code?: string; message?: string };
+type Kind = "query" | "mutation" | "action";
+const KINDS = ["query", "mutation", "action"] as const;
+afterEach(() => void ((ember.claimsFail = undefined), ember.tiers.clear()));
+
+async function http(kind: Kind, fn: string, shard: string, token: string): Promise<Answer & { status: number }> {
+  const res = await SELF.fetch(`${ORIGIN}/api/${kind}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ fn: `claims:${fn}`, args: {}, shard }) });
+  const { value, error } = (await res.json()) as { value?: unknown; error?: { code: string; message: string } };
+  return { status: res.status, ...(error ? { code: error.code, message: error.message } : { value }) };
+}
+
+async function open(shard: string, token: string) {
+  const res = await SELF.fetch(`${ORIGIN}/ws?shard=${shard}`, { headers: { Upgrade: "websocket" } });
+  const ws = res.webSocket!;
+  ws.accept();
+  const frames: ServerMessage[] = [];
+  ws.addEventListener("message", (e) => {
+    const text = String(e.data);
+    if (text !== "pong") for (const m of text.startsWith("[") ? (JSON.parse(text) as unknown[]).map((x) => JSON.stringify(x)) : [text]) frames.push(decodeServerMessage(m));
+  });
+  const send = (m: ClientMessage) => ws.send(encodeClientMessage(m));
+  const take = async (is: (m: ServerMessage) => boolean): Promise<any> => {
+    for (const end = Date.now() + 5000; Date.now() < end; await sleep(5)) {
+      const i = frames.findIndex(is);
+      if (i >= 0) return frames.splice(i, 1)[0]!;
+    }
+    throw new Error(`no such frame; got ${JSON.stringify(frames)}`);
+  };
+  send({ t: "hello", clientId: crypto.randomUUID(), protocol: 1, token });
+  await take((m) => m.t === "ready");
+  let id = 0;
+  const run = async (kind: "query" | "mutation", fn: string): Promise<Answer> => {
+    const n = ++id;
+    if (kind === "query") {
+      send({ t: "sub", qid: n, fn: `claims:${fn}`, args: {} });
+      const m = await take((f) => (f.t === "snap" || f.t === "err") && f.qid === n);
+      return m.t === "snap" ? { value: m.value } : { code: m.code, message: m.message };
+    }
+    send({ t: "mut", mid: n, fn: `claims:${fn}`, args: {} });
+    const m = await take((f) => f.t === "mres" && f.mid === n);
+    return m.ok ? { value: m.value } : { code: m.error.code, message: m.error.message };
+  };
+  return { run, send, take, close: () => ws.close(1000, "done") };
+}
+
+/** One user's credentials: the JWT, the session token, the cookie cache as a token, an API key and the JWT minted from it. */
+async function credentials(tier: string) {
+  const { c, user, sessionToken } = await signedUp("claims");
+  ember.tiers.set(user.id, tier);
+  const { key, id } = (await c.req("/api/auth/api-key/create", { body: { name: "ci" } })).json as { key: string; id: string };
+  // Without its plugin's own limit: 10 uses a day by default, and each look at the key is one.
+  await runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), (_o, s: DurableObjectState) => void s.storage.sql.exec(`UPDATE "apikey" SET "rateLimitEnabled" = 0 WHERE id = ?`, id));
+  const jwt = await jwtOf(c);
+  const cache = [...c.jar].find(([k]) => k.endsWith(".session_data"))![1];
+  return { user, jwt, sessionToken, all: { JWT: jwt, "session token": sessionToken, "cookie cache": cache, "API key": key, "API key's JWT": await jwtOf(new Client(), { "x-api-key": key }) } };
+}
+const own = (jwt: string) => {
+  const { iss: _i, aud: _a, sub: _s, exp: _e, iat: _t, ...claims } = claimsOf(jwt);
+  return claims;
+};
+
+it("a claim lets in, keeps out and routes the same, whichever credential came", async () => {
+  const gold = await credentials("gold");
+  const banned = await credentials("banned");
+  for (const name of Object.keys(gold.all) as (keyof typeof gold.all)[]) {
+    const [good, bad] = [gold.all[name], banned.all[name]];
+    const claims = own(name.startsWith("API key") ? gold.all["API key's JWT"] : gold.jwt);
+    expect(claims.tier).toBe("gold");
+    const [here, elsewhere, theirs] = [await open("org:gold", good), await open("org:silver", good), await open("org:gold", bad)];
+    for (const kind of KINDS) {
+      for (const sensitive of kind === "query" ? [""] : ["", "Sensitive"]) {
+        const answers = async (fn: string, shard: string, token: string, s: typeof here) => ({
+          http: await http(kind, fn, shard, token).then(({ status: _s, ...a }) => a),
+          // Actions run over HTTP only.
+          ...(kind === "action" ? {} : { socket: await s.run(kind, fn) }),
+        });
+        const both = (a: unknown) => ({ http: a, ...(kind === "action" ? {} : { socket: a }) });
+        const what = (fn: string) => `${name}: ${kind}${fn}${sensitive}`;
+        expect(await answers(`${kind}Allow${sensitive}`, "org:gold", good, here), what("Allow")).toEqual(both({ value: claims }));
+        expect(await answers(`${kind}Deny${sensitive}`, "org:gold", good, here), what("Deny")).toEqual(both({ value: claims }));
+        expect(await answers(`${kind}Route${sensitive}`, "org:gold", good, here), what("Route")).toEqual(both({ value: claims }));
+        expect(await answers(`${kind}Route${sensitive}`, "org:silver", good, elsewhere), what("Route elsewhere")).toEqual(both(expect.objectContaining({ code: "WrongShard" })));
+        expect(await answers(`${kind}Allow${sensitive}`, "org:gold", bad, theirs), what("Allow, banned")).toEqual(both(expect.objectContaining({ message: "gold only" })));
+        // With no claim at all this one let them through.
+        expect(await answers(`${kind}Deny${sensitive}`, "org:gold", bad, theirs), what("Deny, banned")).toEqual(both(expect.objectContaining({ message: "banned" })));
+      }
+    }
+    for (const s of [here, elsewhere, theirs]) s.close();
+  }
+});
+
+it("a sensitive mutation goes by the claims of now, on a socket as over HTTP; the socket keeps its own", async () => {
+  const u = await credentials("gold");
+  for (const token of [u.jwt, u.sessionToken]) {
+    ember.tiers.set(u.user.id, "gold");
+    const s = await open("org:gold", token);
+    expect((await s.run("mutation", "mutationAllowSensitive")).value.tier).toBe("gold");
+    ember.tiers.set(u.user.id, "banned");
+    expect(await s.run("mutation", "mutationAllowSensitive")).toMatchObject({ message: "gold only" });
+    expect(await s.run("mutation", "mutationDenySensitive")).toMatchObject({ message: "banned" });
+    expect(await s.run("mutation", "mutationRouteSensitive")).toMatchObject({ code: "WrongShard" });
+    expect(await http("mutation", "mutationDenySensitive", "org:gold", token)).toMatchObject({ message: "banned" });
+    expect(await http("action", "actionDenySensitive", "org:gold", token)).toMatchObject({ message: "banned" });
+    // Not sensitive: what the socket was opened with, until its next token.
+    expect((await s.run("mutation", "mutationAllow")).value.tier).toBe("gold");
+    s.close();
+  }
+  expect((await http("query", "queryDeny", "org:gold", u.jwt)).value.tier).toBe("gold");
+  expect(await http("query", "queryDeny", "org:gold", u.sessionToken)).toMatchObject({ message: "banned" });
+});
+
+it("ember.claims failing: 503 auth_unavailable, and nothing runs without the claims", async () => {
+  const u = await credentials("banned");
+  const s = await open("org:gold", u.jwt);
+  ember.claimsFail = "injected: the claims cannot be read";
+  for (const kind of KINDS) expect(await http(kind, `${kind}Deny`, "org:gold", u.sessionToken), kind).toMatchObject({ status: 503, code: "auth_unavailable" });
+  for (const kind of ["mutation", "action"] as const) expect(await http(kind, `${kind}DenySensitive`, "org:gold", u.jwt), kind).toMatchObject({ status: 503, code: "auth_unavailable" });
+  expect(await s.run("mutation", "mutationDenySensitive")).toMatchObject({ code: "auth_unavailable" });
+  // The JWT has its claims: nothing to ask.
+  expect(await http("query", "queryDeny", "org:gold", u.jwt)).toMatchObject({ message: "banned" });
+  ember.claimsFail = undefined;
+  expect(await s.run("mutation", "mutationDenySensitive")).toMatchObject({ message: "banned" });
+  s.close();
+});

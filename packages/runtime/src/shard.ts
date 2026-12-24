@@ -8022,21 +8022,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.eph.publish(ws, att.sid, msg.ch, msg.data, msg.ref);
         return;
       case "mut": {
-        const ctx: AuthCtx = { identity: att.identity };
         const mid = msg.mid;
         // Per user, not per claims as the query results are (#570): a retry after the claims changed must find the outcome
         // of the first try, else the mutation runs twice. Only its own client can name it (`clientId`, `mid`).
         const dedup = { identity: identityKey(att.identity), clientId: att.clientId ?? "", mid: qidKey(mid) };
         const answer = (o: MutationOutcome) => this.send(ws, o.ok ? { t: "mres", mid, ok: true, value: o.value, version: o.version } : { t: "mres", mid, ok: false, error: o.error });
-        const denied = this.checkCallable(msg.fn, "mutation") ?? (await this.checkSensitive(msg.fn, att));
-        if (denied) return answer("revoked" in denied ? this.refusal(dedup) : { ok: false, error: denied });
+        const live = this.checkCallable(msg.fn, "mutation") ?? (await this.checkSensitive(msg.fn, att));
+        if ("code" in live) return answer("revoked" in live ? this.refusal(dedup) : { ok: false, error: live });
         // A cut socket (catalog §5, BB1): its held mutations were removed, so nothing it sent after them may commit
         // before the client resends them, whatever the gate state now. No `mres`, nothing queued.
         if (this.cut.has(ws)) return;
         this.enqueue({
           fn: msg.fn,
           args: msg.args,
-          ctx,
+          ctx: live,
           dedup,
           origin: { sid: att.sid, mid },
           ...(att.ack ? { acks: true as const } : {}),
@@ -8155,9 +8154,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * revocation are immediate, not after the JWT's 5 minutes). Anonymous sockets run them anonymously. A check that
    * cannot be made (the hook threw: the session store out of reach) refuses the mutation as `auth_unavailable`, not as
    * an ended session (#424): nothing runs, and the client may send it again.
+   * What the mutation runs with: for a `sensitive` one the identity just checked, as over HTTP, so a role that is gone
+   * counts at once (#651). The socket keeps its own, and its subscriptions theirs, until its next token.
    */
-  private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | null> {
-    if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return null;
+  private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | AuthCtx> {
+    if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return { identity: att.identity };
     const hook = this.cfg.auth;
     if (!att.token || !hook) return { code: "reauth_required", message: `${fn} is sensitive, and the claims of the identity leave this socket no room for its token (16 KB): call it over HTTP, or make the claims smaller` };
     let fresh: Identity | null = null;
@@ -8173,7 +8174,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return { code: "auth_unavailable", message: "the session could not be checked: retry" };
     }
     if (!fresh || fresh.subject !== att.identity.subject) return { code: "unauthenticated", message: "the session is no longer valid" };
-    return null;
+    return { identity: kept(fresh) };
   }
 
   /** The auth hook's background work (the JWKS refresh after its TTL) outlives the event that started it. */

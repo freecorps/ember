@@ -45,8 +45,8 @@ const user = ctx.auth.require();         // throws Unauthenticated when signed o
 The claims are typed from this file: `ember codegen` prints `ClaimsOf<typeof authConfig>` in
 `ember/_generated/claims.d.ts`, and `./_generated/server` types `ctx.auth` and `fromAuth` with it. They are Better
 Auth's (`sid`, `email`, `name`, `emailVerified`), `org?` with the `organization()` plugin, and what `ember.claims`
-returns, optional (only a JWT carries those; an identity from a session token or the session cookie has Better
-Auth's alone):
+returns, optional. They are the same whichever credential the caller sent (a JWT, a session token, the session cookie,
+an API key):
 
 ```ts
 export default defineAuth({
@@ -56,7 +56,16 @@ export default defineAuth({
 // ctx.auth.require().claims?.role: "admin" | "member" | undefined; fromAuth("tenant"): a type error
 ```
 
-A custom claim that reuses a built-in name (`email`) replaces it in the JWT (`ember.claims` is spread last), so that
+`ember.claims` runs in the `Auth` object: when a JWT is minted, and in every check of a session (a call with a session
+token, a cookie or an API key, and each `sensitive` one). A JWT keeps what it was minted with until it expires (5 minutes
+by default); a check of the session gives the claims of now. When the function throws, no JWT is minted and a check
+answers 503 `auth_unavailable`: a caller never runs without the claims. In an app with `ember.claims` a request with
+only cookies costs one `Auth` call, since Better Auth's cookie cache does not have them; send the JWT to save it. A
+WebSocket keeps the claims it was opened with until its next token, which for one opened with a session token itself may
+be the session's whole life (`sensitive` mutations on it do go by the claims of now): give the client JWTs. With
+`remoteAuth`, only the origin's JWTs have its claims.
+
+A custom claim that reuses a built-in name (`email`) replaces it (`ember.claims` is spread last), so that
 name is typed as either value (`string | number` for `email: 123`).
 Registered JWT names (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) returned by `ember.claims` are dropped: Ember
 sets them itself (under `ember dev` it says so once).
@@ -372,7 +381,8 @@ migrated, and that secret fields are hidden.
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
 - `sensitive: true` mutations and actions recheck the session in the `Auth` object, so a signed-out session is refused
-  even with a JWT that has not expired.
+  even with a JWT that has not expired. They run with the claims of now, over HTTP and on a socket alike. With
+  `remoteAuth({ sessionLookup })` only the session is checked: the claims are the JWT's.
 - `verify`, `verifySensitive`, `verifyRequest` and their `*Detailed` forms (of `emberAuth`, `emberAuthLazy` and
   `remoteAuth`) answer null for an invalid token and **throw** (`code: "AuthUnavailable"`) when the token could not be
   checked: the `Auth` object, the origin or the signing keys out of reach. The Ember Worker answers that 503

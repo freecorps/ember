@@ -12,7 +12,7 @@ import { createVerifier, defaultHasher, remoteAuth, type AuthRpc } from "../src/
 import { toSessionInfo } from "../src/verify-core.ts";
 import { takeMail } from "./auth.config.ts";
 import { Client, ORIGIN, rnd, worker } from "./helpers.ts";
-import { auth, userEvents } from "./worker.ts";
+import { auth, plainVerifier, userEvents } from "./worker.ts";
 
 const password = "correct horse battery staple";
 const stats = () => auth.stub().stats();
@@ -83,7 +83,16 @@ describe("email + password, sessions, tokens", () => {
     expect((await alice.req("/api/auth/get-session")).headers.get("set-auth-jwt")?.split(".")).toHaveLength(3);
   });
 
+  it("verify: with ember.claims the cookie cache, which lacks them, is looked up (#651)", async () => {
+    const cookie = alice.cookieHeader();
+    for (const r of [await auth.verifyDetailed(alice.jar.get("acme.session_data")!), await auth.verifyRequestDetailed(new Request(`${ORIGIN}/x`, { headers: { cookie } })), await auth.verifyDetailed(sessionToken)]) {
+      expect(r).toMatchObject({ via: "session", identity: { claims: { plan: "vip", email: aliceEmail } } });
+    }
+  });
+
   it("verify: (a) JWT locally with one JWKS fetch, (b) cookie cache locally, (c) session token in the DO", async () => {
+    // An app without `ember.claims`, whose cookie cache has all there is (b).
+    const auth = plainVerifier;
     auth.verifier().reset();
     const a = await auth.verifyDetailed(jwt);
     expect(a?.via).toBe("jwt");
@@ -265,7 +274,8 @@ describe("email + password, sessions, tokens", () => {
     expect((await alice.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
     expect(await auth.verify(sessionToken)).toBeNull();
     expect((await auth.verifyDetailed(jwt))?.via).toBe("jwt");
-    expect((await auth.verifyDetailed(cookieValue))?.via).toBe("cookie-cache");
+    expect((await plainVerifier.verifyDetailed(cookieValue))?.via).toBe("cookie-cache");
+    expect(await auth.verify(cookieValue)).toBeNull();
     expect(await auth.verify(jwt, { sensitive: true })).toBeNull();
     expect(await auth.verify(cookieValue, { sensitive: true })).toBeNull();
     expect(await new Client().req("/whoami?sensitive", { headers: { authorization: `Bearer ${jwt}` } }).then((r) => r.status)).toBe(401);
@@ -473,9 +483,10 @@ describe("the function form, server-side calls, import", () => {
 
   it("the DO's direct reads (one JOIN) answer what Better Auth's adapter does: lookupSession by id, credentialHash by email", async () => {
     const email = `direct-${rnd()}@x.test`;
-    const up = await signUp(new Client(), email, "Direct");
+    // The object of an app without `ember.claims` (with them the app's function reads the whole rows).
+    const up = await new Client().req("/api/auth/sign-up/email", { body: { email, password, name: "Direct" }, headers: { "x-auth": "plain" } });
     expect(up.status).toBe(200);
-    await runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), async (instance, state) => {
+    await runInDurableObject(env.AUTH_PLAIN.get(env.AUTH_PLAIN.idFromName("auth")), async (instance, state) => {
       type Ctx = { adapter: { findOne(o: unknown): Promise<any> }; internalAdapter: { findUserById(id: string): Promise<any>; findUserByEmail(e: string, o: unknown): Promise<any> } };
       const o = instance as unknown as AuthRpc & { auth: { $context: Promise<Ctx> } };
       const ctx = await o.auth.$context;
