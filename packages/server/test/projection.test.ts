@@ -1,0 +1,691 @@
+// Projections without a runtime (docs/design/projections.md, #249): the definition's checks, `map` in the engine, and the two sides
+// over SQL, by hand and in random histories of the real code. The exhaustive model of what they decide is
+// packages/runtime/test/projection-model.
+import { describe, expect, it } from "vitest";
+import {
+  checkProjections,
+  createEngine,
+  defineProjection,
+  defineSchema,
+  defineTable,
+  GIDX_BUCKET_DDL,
+  GidxBucket,
+  gidxKeyOf,
+  mutationGeneric,
+  PROJECTION_BUCKET_DDL,
+  PROJECTION_GONE_MS,
+  ProjectionBucket,
+  ProjectionSource,
+  v,
+  type ProjectionCall,
+  type ProjectionDefinition,
+  type ProjectionListed,
+  type ProjectionReply,
+} from "../src/index.ts";
+import { createNodeSqliteDriver, type NodeSqliteDriver } from "../src/testing.ts";
+
+type Db = {
+  insert(t: string, d: unknown): string;
+  patch(id: string, f: unknown): void;
+  delete(id: string): void;
+  get(id: string): { amount: number } | null;
+  query(t: string): { collect(): Array<{ _id: string; amount: number }>; first(): { plan: string } | null };
+  aggregate(t: string, n: string): { get(group: unknown[]): { sum: { amount: number } } | null };
+  sql(s: TemplateStringsArray): unknown[];
+};
+const schema = defineSchema({
+  tables: {
+    orders: defineTable({ amount: v.number() }).aggregate("total", { by: [], sum: ["amount"] }),
+    accounts: defineTable({ plan: v.string() }),
+    notes: defineTable({ body: v.string() }),
+    settings: defineTable({ n: v.number() }).replicated(),
+  },
+});
+const functions = {
+  t: {
+    put: mutationGeneric({ args: { table: v.string(), doc: v.any() }, handler: (ctx, a) => (ctx.db as unknown as Db).insert(a.table, a.doc) }),
+    patch: mutationGeneric({ args: { id: v.string(), f: v.any() }, handler: (ctx, a) => void (ctx.db as unknown as Db).patch(a.id, a.f) }),
+    del: mutationGeneric({ args: { id: v.string() }, handler: (ctx, a) => void (ctx.db as unknown as Db).delete(a.id) }),
+  },
+};
+const VALUE = v.object({ n: v.number(), plan: v.nullable(v.string()) });
+const map = (ctx: { db: unknown }) => {
+  const db = ctx.db as Db;
+  return { n: db.query("orders").collect().reduce((n, o) => n + o.amount, 0), plan: db.query("accounts").first()?.plan ?? null };
+};
+const options = { from: ["orders", "accounts"], shard: "org", version: 1, debounceMs: 1_000, value: VALUE, orderBy: ["n", "plan"] as const, map };
+type Options = Parameters<typeof defineProjection>[1];
+const define = (o: Record<string, unknown> = {}, name = "summary") => defineProjection(name, { ...options, ...o } as unknown as Options) as unknown as ProjectionDefinition;
+
+describe("the definition", () => {
+  it("its manifest, and what a deploy sees changing", () => {
+    const { manifest } = define();
+    expect(manifest).toMatchObject({ name: "summary", version: 1, shard: "org", from: ["orders", "accounts"], debounceMs: 1_000, orderBy: ["n", "plan"], id: expect.stringMatching(/^[0-9a-f]{16}$/) });
+    expect(define({ debounceMs: undefined }).manifest.debounceMs).toBe(5_000);
+    const same = [{ version: 2 }, { debounceMs: 9_000 }, { from: ["accounts", "orders"] }, { orderBy: ["plan", "n"] }, { map: () => null }, { value: v.object({ plan: v.nullable(v.string()), n: v.number() }) }];
+    for (const o of same) expect(define(o).manifest.digest, JSON.stringify(o)).toBe(manifest.digest);
+    const other = [{ from: ["orders"] }, { shard: "team" }, { orderBy: ["n"] }, { value: v.object({ n: v.number(), plan: v.string() }) }];
+    for (const o of other) expect(define(o).manifest.digest, JSON.stringify(o)).not.toBe(manifest.digest);
+    expect(define({}, "other").manifest.id).not.toBe(manifest.id);
+  });
+
+  it("refuses what it cannot keep", () => {
+    const bad: [Record<string, unknown>, RegExp][] = [
+      [{ from: [] }, /from:/],
+      [{ from: ["orders", "orders"] }, /from:/],
+      [{ from: "orders" }, /from:/],
+      [{ shard: "org:1" }, /shard:/],
+      [{ version: 0 }, /version:/],
+      [{ version: 1.5 }, /version:/],
+      [{ debounceMs: 999 }, /debounceMs:/],
+      [{ debounceMs: Number.NaN }, /debounceMs:/],
+      [{ debounceMs: 3_600_001 }, /debounceMs:/],
+      [{ map: undefined }, /map:/],
+      [{ value: v.number() }, /value:/],
+      [{ value: undefined }, /value:/],
+      [{ orderBy: ["nope"] }, /no field "nope"/],
+      [{ orderBy: ["toString"] }, /no field "toString"/],
+      [{ orderBy: ["n"], value: v.object({ n: v.optional(v.number()) }) }, /n is optional/],
+      [{ orderBy: ["n"], value: v.object({ n: v.array(v.number()) }) }, /n has to be a string/],
+      [{ orderBy: ["n"], value: v.object({ n: v.union(v.number(), v.any()) }) }, /n has to be a string/],
+      [{ to: "global:main" }, /unknown option "to"/],
+    ];
+    for (const [o, why] of bad) expect(() => define(o), JSON.stringify(o)).toThrow(why);
+    for (const name of ["", "1a", "a-b", "a".repeat(65)]) expect(() => define({}, name), name).toThrow(/a name is/);
+  });
+
+  it("against the schema and the other projections", () => {
+    const check = (...p: unknown[]) => checkProjections(p as ProjectionDefinition[], schema.manifest);
+    expect(check(define(), define({}, "other"))).toHaveLength(2);
+    expect(() => check(define(), define())).toThrow(/Two projections are named summary/);
+    expect(() => check(define({ from: ["orders", "gone"] }))).toThrow(/no table gone/);
+    expect(() => check(define({ from: ["toString"] }))).toThrow(/no table toString/);
+    expect(() => check(define({ from: ["settings"] }))).toThrow(/settings is \.replicated\(\)/);
+    expect(() => check({ name: "summary" })).toThrow(/what defineProjection/);
+    expect(() => check(...Array.from({ length: 33 }, (_, i) => define({}, `p${i}`)))).toThrow(/at most 32/);
+  });
+});
+
+describe("`map` in the engine", () => {
+  const driver = createNodeSqliteDriver();
+  const engine = createEngine({ schema, functions, driver });
+  engine.migrate();
+  const id = engine.runMutation("t:put", { table: "orders", doc: { amount: 5 } }).value as string;
+  const note = engine.runMutation("t:put", { table: "notes", doc: { body: "x" } }).value as string;
+  const run = (o: Record<string, unknown>) => engine.runProjection(define({ orderBy: [], ...o }));
+  const n = (of: (db: Db) => number, o: Record<string, unknown> = {}) => run({ value: v.object({ n: v.number() }), map: (ctx: { db: Db }) => ({ n: of(ctx.db) }), ...o });
+
+  it("gives the value as JSON and the keys of its order", () => {
+    expect(engine.runProjection(define())).toEqual({ value: { n: 5, plan: null }, order: { n: gidxKeyOf([5]), plan: gidxKeyOf([null]) } });
+  });
+  it("reads the tables of `from` by every way there is, and no other", () => {
+    expect(n((db) => db.aggregate("orders", "total").get([])!.sum.amount).value).toEqual({ n: 5 });
+    expect(n((db) => db.get(id)!.amount).value).toEqual({ n: 5 });
+    expect(n((db) => db.sql`SELECT * FROM orders`.length).value).toEqual({ n: 1 });
+    const reads: ((db: Db) => unknown)[] = [(db) => db.query("notes").collect(), (db) => db.get(note), (db) => db.sql`SELECT * FROM notes`, (db) => db.query("notes")];
+    for (const read of reads) expect(() => n((db) => (read(db), 1))).toThrow(/map read notes, which from does not name/);
+    expect(() => n((db) => db.aggregate("orders", "total").get([])!.sum.amount, { from: ["accounts"] })).toThrow(/map read orders__total/);
+  });
+  it("writes nothing, waits for nothing, and gives what it declared", () => {
+    expect(() => n((db) => (db.insert("orders", { amount: 1 }), 1))).toThrow(/not a function/);
+    expect(() => run({ map: async () => ({ n: 1, plan: null }) })).toThrow(/synchronous/);
+    expect(() => run({ map: () => ({ n: "1", plan: null }) })).toThrow(/another value than declared: .*n/);
+    expect(() => run({ map: () => ({ n: 1, plan: "é".repeat(1_024) }) })).toThrow(/bytes as JSON \(limit 2048\)/);
+    let kept: Db | undefined;
+    n((db) => ((kept = db), 1));
+    expect(() => kept!.query("orders").collect()).toThrow();
+  });
+});
+
+// ------------------------------------------------------------------------------------------------ the two sides
+
+const V1 = define();
+const V2 = define({ version: 2, map: (ctx: { db: unknown }) => ({ ...map(ctx), n: map(ctx).n + 1_000 }) });
+const ID = V1.manifest.id;
+type Snapshot = { version: number; tables: Array<{ name: string; sql: string; rows: Array<Record<string, never>> }> };
+
+class World {
+  now = 1_000_000;
+  nonces = 0;
+  build = 1;
+  code: ProjectionDefinition | null = V1;
+  driver!: NodeSqliteDriver;
+  registry!: GidxBucket;
+  bucket!: ProjectionBucket;
+  readonly shards: Shard[];
+  constructor(shards = 1) {
+    this.wipe();
+    const { inc } = this.registry.announce(ID, 1, "");
+    this.registry.ready(ID, 1, inc, "");
+    this.shards = Array.from({ length: shards }, (_, i) => new Shard(`org:${i}`, this));
+  }
+  wipe(): void {
+    this.driver?.close();
+    this.driver = createNodeSqliteDriver();
+    for (const s of [...GIDX_BUCKET_DDL, ...PROJECTION_BUCKET_DDL]) this.driver.exec(s);
+    this.registry = new GidxBucket(this.driver, () => `i${this.nonces++}`, undefined, () => this.now);
+    this.bucket = new ProjectionBucket(this.driver, this.registry, undefined, () => `f${this.nonces++}`);
+  }
+  close(): void {
+    for (const x of [this, ...this.shards]) x.driver.close();
+  }
+  receive(shard: Shard, call: ProjectionCall): ProjectionReply {
+    return this.driver.transaction(() => this.bucket.receive({ ...call, shard: shard.name }, this.now));
+  }
+  asked = () => ({ proj: ID, build: this.build, version: this.code!.manifest.version });
+  get(shards = this.shards.map((s) => s.name)) {
+    return this.bucket.get({ ...this.asked(), shards }, this.now);
+  }
+  /** Every page of a list, `limit` rows each. */
+  list(order: string | null, desc = false, limit = 2): { rows: ProjectionListed[]; complete: boolean } {
+    const rows: ProjectionListed[] = [];
+    for (;;) {
+      const last = rows.at(-1);
+      const page = this.bucket.list({ ...this.asked(), order, desc, limit, after: last ? { key: last.key, shard: last.shard } : null }, this.now);
+      rows.push(...page.rows);
+      if (!page.more) return { rows, complete: page.complete };
+    }
+  }
+  /** Every shard with something due sends it, until there is nothing. */
+  drain(): ProjectionCall[] {
+    const calls: ProjectionCall[] = [];
+    for (const s of this.shards)
+      for (let turn = 0; ; turn++) {
+        if (turn > 50) throw new Error(`${s.name} never ends: ${JSON.stringify(s.source.lag(ID))}`);
+        const at = s.source.nextAt();
+        if (at === null) break;
+        this.now = Math.max(this.now, at);
+        const call = s.run();
+        if (!call) continue;
+        calls.push(call);
+        s.answer(call, this.receive(s, call));
+      }
+    return calls;
+  }
+  /** A deploy: announced, then in every shard of `on`. */
+  deploy(code = this.code, on = this.shards): string {
+    this.build++;
+    const { inc } = this.registry.announce(ID, this.build, "");
+    this.code = code;
+    for (const s of on) s.boot();
+    return inc;
+  }
+  /** The walk of the build, to its end. False: another build is needed. */
+  walk(inc: string): boolean {
+    this.drain();
+    for (const s of this.shards) if (s.source.builds().get(ID)! < this.build) throw new Error(`${s.name} is not done`);
+    return this.registry.ready(ID, this.build, inc, "");
+  }
+  sweep(): void {
+    for (let turn = 0; ; turn++) {
+      const at = this.bucket.nextAt(this.now);
+      if (at === null) return;
+      if (turn > 100) throw new Error("the sweep never ends");
+      this.now = Math.max(this.now, at);
+      this.driver.transaction(() => this.bucket.work(2, this.now));
+    }
+  }
+}
+
+class Shard {
+  readonly driver = createNodeSqliteDriver();
+  private readonly engine = createEngine({ schema, functions, driver: this.driver });
+  source!: ProjectionSource;
+  version = 0;
+  epoch = "e0";
+  private epochs = 0;
+  runs = 0;
+  constructor(
+    readonly name: string,
+    readonly world: World,
+  ) {
+    this.engine.migrate();
+    this.boot();
+  }
+  /** What it runs is the world's version of now. */
+  boot(): void {
+    const { world } = this;
+    const { build, code } = world;
+    this.code = code;
+    this.source = new ProjectionSource(this.driver, {
+      projections: code ? [code.manifest] : [],
+      buildOf: () => build,
+      backoffMs: (n) => 1_000 * 2 ** n,
+      empty: (t) => !this.driver.exec(`SELECT 1 AS x FROM "${t}" LIMIT 1`).rows.length,
+      nonce: () => `n${world.nonces++}`,
+    });
+    this.driver.transaction(() => this.source.open(this.epoch, world.now));
+  }
+  code: ProjectionDefinition | null = null;
+  commit(fn: "put" | "patch" | "del", args: unknown): string {
+    return this.driver.transaction(() => {
+      const r = this.engine.runMutation(`t:${fn}`, args);
+      if (r.changes.length) {
+        this.version++;
+        this.source.touched(new Set(r.changes.map((c) => c.table)), this.world.now);
+      }
+      return r.value as string;
+    });
+  }
+  put = (amount: number) => this.commit("put", { table: "orders", doc: { amount } });
+  /** The mark's window is over: `map` runs, and its call begins. Null: nothing is due. */
+  run(): ProjectionCall | null {
+    const due = this.driver.transaction(() => this.source.begin(this.world.now));
+    if (!due) return null;
+    this.runs++;
+    const { value, order } = this.engine.runProjection(this.code!);
+    return this.source.call(due.id, this.version, value, order);
+  }
+  answer(call: ProjectionCall, r: ProjectionReply): void {
+    this.driver.transaction(() => this.source.answer(call, r, this.world.now));
+  }
+  truth = () => this.engine.runProjection(this.code!).value;
+  snapshot(): Snapshot {
+    const tables = this.driver.exec("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND (name IN ('orders', 'accounts', 'orders__total') OR name = '_ember_proj_state')").rows;
+    return { version: this.version, tables: tables.map((t) => ({ name: t.name as string, sql: t.sql as string, rows: this.driver.exec(`SELECT * FROM "${t.name as string}"`).rows as Array<Record<string, never>> })) };
+  }
+  /** `noticed`: false for writes that were lost while nobody knew. */
+  restore(s: Snapshot, noticed = true): void {
+    this.driver.transaction(() => {
+      this.driver.exec("DROP TABLE IF EXISTS _ember_proj_state");
+      for (const t of s.tables) {
+        if (t.name === "_ember_proj_state") this.driver.exec(t.sql);
+        else this.driver.exec(`DELETE FROM "${t.name}"`);
+        for (const r of t.rows) this.driver.exec(`INSERT INTO "${t.name}" (${Object.keys(r).map((c) => `"${c}"`).join(", ")}) VALUES (${Object.keys(r).map(() => "?").join(", ")})`, ...Object.values(r));
+      }
+      this.version = s.version;
+      if (!noticed) return this.source.forgetRuns();
+      this.epoch = `e${++this.epochs}`;
+      this.source.broken(this.epoch, this.world.now);
+    });
+    this.boot();
+  }
+}
+
+const value = (n: number, plan: string | null = null) => ({ n, plan });
+
+describe("the source shard", () => {
+  it("a burst of writes is one mark, one run and one call; a commit in the window writes nothing more", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    expect(s.source.nextAt()).toBeNull();
+    s.put(1);
+    const at = s.source.nextAt()!;
+    expect(at).toBe(w.now + 1_000);
+    const writes = () => Number(s.driver.exec("SELECT total_changes() AS n").rows[0]!.n);
+    for (let i = 0; i < 1_000; i++) {
+      w.now += 0.5;
+      s.driver.transaction(() => expect(s.source.touched(new Set(["orders"]), w.now)).toBe(false));
+    }
+    const before = writes();
+    s.source.touched(new Set(["notes"]), w.now);
+    expect([s.source.nextAt(), writes() - before]).toEqual([at, 0]);
+    expect(w.drain()).toHaveLength(1);
+    expect([s.runs, s.source.nextAt(), w.get()]).toEqual([1, null, { rows: [{ shard: "org:0", value: value(1), at: w.now }], complete: true }]);
+    w.close();
+  });
+
+  it("a commit between `map` and the answer opens the next window", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    s.put(1);
+    w.now += 1_000;
+    const call = s.run()!;
+    expect([s.source.nextAt(), s.run()]).toEqual([null, null]); // one call at a time
+    s.put(2);
+    s.answer(call, w.receive(s, call));
+    expect(s.source.nextAt()).toBe(w.now + 1_000);
+    w.drain();
+    expect(w.get().rows[0]!.value).toEqual(value(3));
+    w.close();
+  });
+
+  it("a failure is kept with its error and tried again later; the row stays; a late answer changes nothing", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    s.put(1);
+    w.drain();
+    s.put(2);
+    w.now += 1_000;
+    const lost = s.run()!;
+    s.source.failed(ID, `no answer ${"x".repeat(600)}`, w.now, lost);
+    expect(s.source.lag(ID)).toEqual({ due: w.now + 2_000, attempts: 1, error: expect.stringMatching(/^no answer x{490}$/) });
+    expect(w.get()).toMatchObject({ rows: [{ value: value(1) }], complete: true });
+    s.answer(lost, { ok: true });
+    expect(s.source.lag(ID).attempts).toBe(1);
+    // It did arrive.
+    expect(w.receive(s, lost)).toEqual({ ok: true });
+    w.now += 2_000;
+    const again = s.run()!;
+    expect(again).toMatchObject({ nonce: lost.nonce, v: lost.v });
+    s.answer(again, w.receive(s, again));
+    expect(s.source.lag(ID)).toEqual({ due: null, attempts: 0, error: null });
+    w.close();
+  });
+
+  it("a mark that a boot finds overdue counts as a failure before `map` runs, once per boot", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    const begin = () => s.driver.transaction(() => s.source.begin(w.now));
+    s.put(1);
+    w.now += 1_500; // no later than an alarm may be
+    s.boot();
+    expect(begin()).toMatchObject({ sync: false });
+    for (let n = 1; n <= 3; n++) {
+      // `map` ends the isolate each time.
+      s.boot();
+      w.now = Math.max(w.now + 1_000, s.source.nextAt()!);
+      expect(begin()).toMatchObject({ sync: true, name: "summary" });
+      expect(s.source.lag(ID)).toMatchObject({ attempts: n, due: w.now + 1_000 * 2 ** n });
+    }
+    // This one lives, and throws: it is not counted twice.
+    s.source.failed(ID, "thrown", w.now);
+    expect(s.source.lag(ID)).toMatchObject({ attempts: 3, error: "thrown" });
+    w.now = s.source.nextAt()!;
+    expect(begin()).toMatchObject({ sync: false });
+    w.close();
+  });
+
+  it("sends nothing before the buckets were told of it, or when its tables never had a row", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    w.build = 0;
+    s.boot();
+    s.put(1);
+    expect(s.source.nextAt()).toBeNull();
+    w.build = 1;
+    s.boot();
+    expect(s.source.builds().get(ID)).toBe(0);
+    expect(w.drain()).toHaveLength(1);
+    expect(s.source.builds().get(ID)).toBe(1);
+    const idle = new Shard("org:idle", w);
+    expect([idle.source.nextAt(), idle.source.builds().get(ID)]).toEqual([null, 1]);
+    w.close();
+  });
+
+  it("a version without the projection marks nothing, and the next one with it sends the row again, of the same build too", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    s.put(1);
+    w.drain();
+    w.code = null;
+    s.boot();
+    s.put(2);
+    expect([s.source.nextAt(), s.source.lag(ID).due]).toEqual([null, null]);
+    w.code = V1;
+    s.boot();
+    w.drain();
+    expect(w.get().rows[0]!.value).toEqual(value(3));
+    w.close();
+  });
+
+  it("a migration that rewrites a table, and an import's step", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    s.put(1);
+    w.drain();
+    expect(s.source.rewritten(new Set(["notes"]), w.now)).toBe(false);
+    // The same version is another value now.
+    s.driver.exec("UPDATE orders SET amount = 7");
+    expect(s.source.rewritten(new Set(["orders"]), w.now)).toBe(true);
+    w.drain();
+    expect(w.get().rows[0]!.value).toEqual(value(7));
+    s.source.carry(s.epoch, "e-import");
+    s.epoch = "e-import";
+    s.boot();
+    expect(s.source.nextAt()).toBeNull();
+    s.epoch = "e-other";
+    s.boot();
+    expect(s.source.nextAt()).toBe(w.now);
+    w.close();
+  });
+
+  it("a removed projection's `old` waits, and the shard says so", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    s.put(1);
+    w.now += 1_000;
+    expect(w.registry.remove(ID, 1)).toBe(true);
+    const call = s.run()!;
+    s.answer(call, w.receive(s, call));
+    expect(s.source.lag(ID)).toMatchObject({ attempts: 1, error: expect.stringMatching(/removed/) });
+    w.close();
+  });
+});
+
+describe("the bucket", () => {
+  /** A world whose shards have these values. */
+  const filled = (...rows: [n: number, plan: string | null][]) => {
+    const w = new World(rows.length);
+    rows.forEach(([n, plan], i) => {
+      w.shards[i]!.put(n);
+      if (plan !== null) w.shards[i]!.commit("put", { table: "accounts", doc: { plan } });
+    });
+    w.drain();
+    return w;
+  };
+  const names = (r: { rows: ProjectionListed[] }) => r.rows.map((x) => Number(x.shard.slice(4)));
+
+  it("lists by each field, both ways, over pages, equal keys by the shard's name", () => {
+    const w = filled([5, "b"], [-3, null], [5, "a"], [1e9, "b"], [0.5, "é"]);
+    expect([names(w.list("n")), names(w.list("n", true))]).toEqual([[1, 4, 0, 2, 3], [3, 2, 0, 4, 1]]);
+    expect([names(w.list("plan")), names(w.list("plan", true))]).toEqual([[1, 2, 0, 3, 4], [4, 3, 0, 2, 1]]);
+    expect([names(w.list(null)), names(w.list(null, true))]).toEqual([[0, 1, 2, 3, 4], [4, 3, 2, 1, 0]]);
+    expect(w.list("n").complete).toBe(true);
+    // A field that is not one of its order: nothing, and no error here (the caller checks the name).
+    expect(w.list("other").rows).toEqual([]);
+    w.close();
+  });
+
+  it("writes a row for each ordered field that changed, and none for a repeat", () => {
+    const w = filled([5, "b"]);
+    const [s] = w.shards as [Shard];
+    const changes = () => Number(w.driver.exec("SELECT total_changes() AS n").rows[0]!.n);
+    const send = () => {
+      w.now += 1_000;
+      const call = s.run()!;
+      const before = changes();
+      s.answer(call, w.receive(s, call));
+      return [changes() - before, call] as const;
+    };
+    s.put(1);
+    const [both, call] = send();
+    expect(both).toBe(3); // the row, and the old and the new place of `n`
+    const before = changes();
+    expect(w.receive(s, call)).toEqual({ ok: true });
+    expect(changes()).toBe(before);
+    s.commit("put", { table: "accounts", doc: { plan: "z" } }); // not the first: the same value
+    expect(send()[0]).toBe(1);
+    expect(w.driver.exec("SELECT COUNT(*) AS n FROM _ember_proj_ord").rows[0]!.n).toBe(2);
+    w.close();
+  });
+
+  it("another `version`: a list and a `get` are complete only without rows of it", () => {
+    const w = filled([1, null], [2, null]);
+    const [a, b] = w.shards as [Shard, Shard];
+    const inc = w.deploy(V2, [a]);
+    w.drain();
+    expect(w.get()).toMatchObject({ rows: [{ value: value(1_001) }], complete: false });
+    b.boot();
+    w.drain();
+    expect(w.registry.ready(ID, 2, inc, "")).toBe(true);
+    expect([w.get().complete, w.list("n").complete, names(w.list("n"))]).toEqual([true, true, [0, 1]]);
+    // Put back in one shard: neither version has them all.
+    [w.build, w.code] = [1, V1];
+    a.boot();
+    w.drain();
+    expect([w.get(), w.get(["org:0"]).complete]).toMatchObject([{ rows: [{ shard: "org:0", value: value(1) }], complete: false }, true]);
+    w.close();
+  });
+
+  it("`forget` deletes the row at once and lets no late call bring it back; a shard that goes on is heard again", () => {
+    const w = filled([1, "a"], [2, "b"]);
+    const [a] = w.shards as [Shard];
+    a.put(1);
+    w.now += 1_000;
+    const late = a.run()!;
+    const never = new Shard("org:never", w);
+    never.put(9);
+    w.now += 1_000;
+    const first = never.run()!;
+    w.driver.transaction(() => w.bucket.forget("org:0", [ID], w.now));
+    w.driver.transaction(() => w.bucket.forget("org:never", [ID], w.now));
+    const clear = () => w.driver.exec("SELECT shard FROM _ember_proj WHERE value <> 'null' UNION SELECT shard FROM _ember_proj_ord ORDER BY shard").rows.map((r) => r.shard);
+    expect(clear()).toEqual(["org:1"]);
+    expect(w.get()).toMatchObject({ rows: [{ shard: "org:1" }], complete: true });
+    for (const [s, call] of [[a, late], [never, first]] as const) expect(w.receive(s, call)).toMatchObject({ ok: false, why: "held" });
+    expect(clear()).toEqual(["org:1"]);
+    // The marks go after longer than a call can be on its way, and not before.
+    expect(w.bucket.nextAt(w.now)).toBe(w.now + PROJECTION_GONE_MS);
+    // This one was not deleted after all: it goes on where the mark says.
+    a.answer(late, w.receive(a, late));
+    w.drain();
+    expect(w.get()).toMatchObject({ rows: [{ shard: "org:0", value: value(2, "a") }, { shard: "org:1" }], complete: true });
+    w.sweep();
+    expect(w.driver.exec("SELECT COUNT(*) AS n FROM _ember_proj WHERE gone IS NOT NULL").rows[0]!.n).toBe(0);
+    expect(w.get().rows).toHaveLength(2);
+    w.close();
+  });
+
+  it("sweeps the rows of a removed projection, and those of shards that a build did not find", () => {
+    const w = filled([1, "a"], [2, "b"], [3, "c"]);
+    const count = () => ["_ember_proj", "_ember_proj_ord"].map((t) => Number(w.driver.exec(`SELECT COUNT(*) AS n FROM ${t}`).rows[0]!.n));
+    // The tenant of the first one is gone, with its shard.
+    w.shards.shift()!.driver.close();
+    expect(w.walk(w.deploy())).toBe(true);
+    expect(w.list("n")).toMatchObject({ rows: [{ shard: "org:1" }, { shard: "org:2" }], complete: true });
+    w.sweep();
+    expect(count()).toEqual([2, 4]);
+    // Its number is of no other projection, also once the registry's row is gone.
+    expect(w.registry.remove(ID, w.build)).toBe(true);
+    expect(w.get()).toEqual({ rows: [], complete: false });
+    while (w.registry.drop(10));
+    w.sweep();
+    expect([count(), w.bucket.nextAt(w.now)]).toEqual([[0, 0], null]);
+    w.close();
+  });
+
+  it("knows nothing: not complete; and a refused delivery holds `complete` back", () => {
+    const w = filled([1, null]);
+    w.registry.refused(ID, w.now + 500, 100);
+    expect(w.get()).toMatchObject({ rows: [{}], complete: false });
+    w.now += 700;
+    expect(w.get().complete).toBe(true);
+    w.wipe();
+    expect([w.get(), w.list(null)]).toEqual([{ rows: [], complete: false }, { rows: [], complete: false }]);
+    w.close();
+  });
+});
+
+/** Mulberry32. */
+const random = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+describe("random histories", () => {
+  /** Loss, copies, restarts, restores, wipes, deploys and rollbacks: a complete answer has every row, of now or with a mark, and it all ends well. */
+  function run(seed: number): void {
+    const rnd = random(seed);
+    const pick = <T>(l: readonly T[]): T => l[Math.floor(rnd() * l.length)]!;
+    const w = new World(3);
+    const late: [Shard, ProjectionCall][] = [];
+    const saved = new Map<Shard, Snapshot>(w.shards.map((s) => [s, s.snapshot()]));
+    let walk: string | null = null;
+    let repair = false;
+    const served = [{ build: 1, code: V1 }];
+    const deploy = (code: ProjectionDefinition) => {
+      // A number of its own, also after a rollback.
+      w.build = Math.max(...served.map((x) => x.build));
+      walk = w.deploy(code, w.shards.filter(() => rnd() < 0.5));
+      served.push({ build: w.build, code });
+      repair = false;
+    };
+    const steps: (() => void)[] = [
+      () => void pick(w.shards).put(Math.floor(rnd() * 5)),
+      () => void pick(w.shards).commit("put", { table: "accounts", doc: { plan: pick(["a", "b"]) } }),
+      () => {
+        const s = pick(w.shards);
+        const o = s.driver.exec("SELECT _id FROM orders").rows;
+        const id = o.length && pick(o)._id;
+        if (id) rnd() < 0.3 ? s.commit("patch", { id, f: { amount: 9 } }) : s.commit("del", { id });
+      },
+      () => void (w.now += Math.floor(rnd() * 3_000)),
+      () => pick(w.shards).boot(),
+      () => void saved.set(pick(w.shards), pick(w.shards).snapshot()),
+      () => {
+        if (rnd() < 0.3) w.driver.transaction(() => w.bucket.work(2, w.now));
+        const l = late.length && rnd() < 0.5 ? late.splice(Math.floor(rnd() * late.length), 1)[0]! : null;
+        if (l) w.receive(...l);
+      },
+    ];
+    const send = () => {
+      const s = pick(w.shards);
+      const call = s.run();
+      if (!call) return;
+      if (rnd() < 0.2) late.push([s, call]);
+      if (rnd() < 0.2) s.put(1);
+      const lost = rnd();
+      const reply = lost < 0.15 ? null : w.receive(s, call);
+      if (lost < 0.3) s.driver.transaction(() => s.source.failed(ID, "no answer", w.now, call));
+      else if (lost < 0.35) s.boot();
+      else s.answer(call, reply!);
+    };
+    const check = (step: string) => {
+      for (const x of served) {
+        const asked = { proj: ID, build: x.build, version: x.code.manifest.version };
+        const names = w.shards.map((s) => s.name);
+        const got = w.bucket.get({ ...asked, shards: names }, w.now);
+        const list = w.bucket.list({ ...asked, order: "n", desc: false, after: null, limit: 100 }, w.now);
+        expect(list.complete, step).toBe(got.complete);
+        expect(list.rows.map((r) => r.shard).sort(), step).toEqual(got.rows.map((r) => r.shard));
+        if (!got.complete) continue;
+        for (const s of w.shards) {
+          const row = got.rows.find((r) => r.shard === s.name);
+          if (s.source.lag(ID).due !== null) continue;
+          const now = s.truth();
+          if (row ? JSON.stringify(row.value) !== JSON.stringify(now) : s.driver.exec("SELECT 1 AS x FROM orders UNION ALL SELECT 1 FROM accounts").rows.length) throw new Error(`${step}: complete, and ${s.name} has ${JSON.stringify(row?.value)}, not ${JSON.stringify(now)}, with nothing to send`);
+        }
+      }
+    };
+    for (let i = 0; i < 80; i++) {
+      const at = `seed ${seed}, step ${i}`;
+      const x = rnd();
+      if (x < 0.03) {
+        const s = pick(w.shards);
+        // Of this shard: another's bookmark would be another tenant's rows.
+        s.restore(saved.get(s)!.version <= s.version ? saved.get(s)! : s.snapshot());
+      } else if (x < 0.04) {
+        w.wipe();
+        [repair, walk] = [true, null];
+      } else if (x < 0.07 || (repair && x < 0.15)) deploy(pick([V1, V2]));
+      else if (x < 0.09) {
+        // Put back what was there: known to the buckets unless they lost their data.
+        const to = pick(served);
+        [w.build, w.code, walk] = [to.build, to.code, null];
+        pick(w.shards).boot();
+      } else if (x < 0.5) send();
+      else pick(steps)();
+      if (walk !== null && w.shards.every((s) => s.source.builds().get(ID)! >= w.build)) {
+        repair ||= !w.registry.ready(ID, w.build, walk, "");
+        walk = null;
+      }
+      check(at);
+    }
+    for (const l of late) w.receive(...l);
+    deploy(pick([V1, V2]));
+    for (const s of w.shards) s.boot();
+    expect(w.walk(walk!), `seed ${seed}`).toBe(true);
+    w.sweep();
+    check(`seed ${seed}, at the end`);
+    const { rows, complete } = w.get();
+    expect(complete, `seed ${seed}`).toBe(true);
+    for (const r of rows) expect(r.value, `seed ${seed}`).toEqual(w.shards.find((s) => s.name === r.shard)!.truth());
+    for (const s of w.shards) expect([s.source.nextAt(), s.source.lag(ID).attempts], `seed ${seed}`).toEqual([null, 0]);
+    expect(w.driver.exec("SELECT COUNT(*) AS n FROM _ember_proj_ord").rows[0]!.n, `seed ${seed}`).toBe(2 * rows.length);
+    w.close();
+  }
+  for (let part = 0; part < 4; part++) it(`50 seeds, ${part + 1} of 4`, () => void Array.from({ length: 50 }, (_, i) => run(part * 50 + i)), 60_000);
+});

@@ -1,6 +1,6 @@
 # Projections: `defineProjection`
 
-Issue #249, second half. The first is [operator routing](operator-routing.md). **Nothing of this is built yet.** Costs are *expected* until measured.
+Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`). No runtime uses it yet. Costs are *expected* until measured.
 
 A projection keeps one small computed row per tenant where a console can list and sort them, without reading every tenant.
 
@@ -23,11 +23,11 @@ export const orgSummary = defineProjection("orgSummary", {
 | P1 | **One row per source shard goes to buckets**, not to `global:main`. Upserts of every active tenant into one object is the load that #218 removed from the catalog. Read from actions with `ctx.directory.projection(orgSummary).get / getMany / list`; every answer says `complete`, as `ctx.directory.lookup`. |
 | P2 | **A named target is the second form, and part of #249** (B4): `to: "global:main"` first. Its rows are an ordinary read-only table, read reactively. This is what the issue's first criterion and its DX contract ask for, for a **bounded** number of rows: `maxRows` is enforced at the target, and a source that is refused shows the error in `inspect`. |
 | P3 | `map` reads the shard's state, not a change: one run covers many changes. It is synchronous and read-only, with a query's limits and **no clock**. "Overdue" has to come from a row that changes (`.due()`, #247), or it goes stale with no write to show it. |
-| P4 | A read of a table that `from` does not name throws: it would go stale silently. |
+| P4 | A read of a table that `from` does not name throws: it would go stale silently. A `.replicated()` table is refused in `from`: one change to it would make every shard send its row. |
 | P5 | What is sent is the whole value with the commit's version, never an increment. A repeated or late call changes nothing. |
 | P6 | The window opens at the **first** change and does not move. One that every write pushes back would never end in a shard that writes all the time. |
-| P7 | A changed `map` is announced by raising `version`: a digest of the bundled code would change with the minifier. **A deploy refuses a changed `value` shape or `from` without a higher `version`**, since it can see those. |
-| P8 | `value` is at most 2 KB. |
+| P7 | A changed `map` is announced by raising `version`: a digest of the bundled code would change with the minifier. **A deploy refuses a changed `value` shape, `from`, `shard` or `orderBy` without a higher `version`**, since it can see those (`manifest.digest`). |
+| P8 | `value` is at most 2 KB. A field in `orderBy` is a string, a number, a boolean or null, and is not optional: a row without it would be missing from the list. |
 | P9 | Access is that of `ctx.directory`: any action. A projection holds clear data of every tenant, so the action has to check its caller, and the docs say so. |
 
 **When to use which:** buckets for one row per tenant, always; a named target for a list that a page shows live and whose size the app bounds.
@@ -35,10 +35,31 @@ export const orgSummary = defineProjection("orgSummary", {
 ## 2. How it works
 
 1. The first commit that touches a table of `from` writes a **dirty mark** in its own transaction and arms the alarm. Later ones in the window write nothing.
-2. When the window ends, the shard runs `map` on committed state and sends the value with `(build, epoch, version)`.
-3. The target keeps the highest. The answer clears the mark, unless a commit came meanwhile: then another window opens.
+2. When the window ends, the shard runs `map` on committed state and sends the value with `(nonce, was, v, build, version)`.
+3. The bucket takes it or says why not. The answer clears the mark, unless a commit came meanwhile: then another window opens.
 
 A burst of 1,000 writes is one upsert per window (the issue's second criterion).
+
+**Which value is newer.** `v` is the shard's version. A `nonce` names one stretch of the shard's history under one build, and `v` only counts within it. A new build, a rollback, a
+restore, and a migration that rewrites a table of `from` each start another nonce. `was` is the nonce that the shard thinks the bucket holds.
+
+| The bucket holds | It does |
+|---|---|
+| the call's nonce, a lower `v` | takes the value |
+| the call's nonce and `v`, the same value | nothing: a repeat |
+| the call's nonce, a higher `v`, or another value at the same `v` | `behind`: the shard lost writes and nobody noticed. It goes on under a new nonce |
+| `was` | takes the value |
+| anything else, nothing included | `held`, and which: the shard calls again and names it |
+
+**When an answer is complete.** Builds go by the rules of the global indexes, in the same table of the bucket (routing.md §3.7): `ready` is the last build that a walk found every shard done
+with. A shard is done with a build once its row was taken under it, or when its tables are empty and it never sent one: that shard has no row, and writes one line of state. A row has the highest build that the
+bucket had heard of when it took it, so that a shard that was rolled back still counts. An answer is complete when the reader's build is ready, and no row that counts is of another
+`version`. Rows of a build below `ready` belong to shards that are gone, and are swept.
+
+**What complete does not say:** a shard with a mark may have changed since, for a window and a call, or longer while `map` or the bucket fails. `inspect` shows how long.
+
+**`forget`** deletes the value and its places in the order at once, and leaves a mark with a nonce of its own for an hour, so that a call that was on its way is `held`. *Limit:* a bucket that loses
+its data in that hour loses the mark, and then takes the shard's very first call, if that one arrives after both.
 
 | Crash or event | What is left | Result |
 |---|---|---|
@@ -46,13 +67,19 @@ A burst of 1,000 writes is one upsert per window (the issue's second criterion).
 | after the commit, before `map` | mark and alarm | the alarm runs `map` |
 | after the target wrote, answer lost | mark | the same or a newer value again |
 | `map` throws | mark and the error | writes go on; retried with backoff; the old row stays, reported stale |
-| `map` kills the isolate | an overdue mark | a boot that finds one counts the attempt before it runs `map`, and backs off |
-| source restored | a new epoch, marked dirty | calls of the old epoch are refused |
+| `map` kills the isolate | an overdue mark | a boot that finds one over 1 s late, or one that failed before, counts the attempt, on disk, before it runs `map`, and backs off |
+| source restored, also to before it had the projection | a new nonce, marked dirty | calls of the old nonce are `held` |
+| writes lost, and nobody noticed | the row is ahead | the next change finds out (`behind`), or the next build |
 | bucket lost | rows missing | `complete: false` until the walk asked every shard |
 | `version` raised, or a projection added | a new build | the walk marks every shard, idle ones too |
+| a version without the projection, then one with it | the state has no build | sent again. A version that `ember deploy` did not put in service is the gap of routing.md §3.7, found by the same rule (B3) |
 | projection removed | old rows | withdrawn, then swept |
 | tenant deleted | its row, **in clear** | `forget` deletes it |
 | named target restored | rows of idle sources missing | B4 needs a walk or a rebuild of its own |
+
+**Checked by** an exhaustive model of the protocol (`packages/runtime/test/projection-model`, `test:model:projections`: 31 jobs, each explored to the end, and 17 seeded bugs, each found), which calls the functions
+of `projection-rules.ts` themselves; and by random histories of the real code on SQLite (`packages/server/test/projection.test.ts`). Not promised, so not in the model: writes that were lost without
+anybody noticing, together with a copy of a call from the lost stretch that arrives after the shard sent again. The shard's next change mends the row.
 
 ## 3. Why #248's delivery, and not #220's R2 publisher
 
@@ -78,7 +105,8 @@ The publisher stays the right tool for a projection **to every shard**; that is 
 |---|---|
 | commit in a window that is open | 0 rows |
 | a window with a change | 3 rows in the shard (mark, alarm, clear), 1 in the bucket, more for each ordered field that changed; 2 requests |
-| an idle shard | 0 |
+| an idle shard | 0; one row of state in all, at its first start with the projection, and one per build |
+| a start that finds a mark over 1 s late, or one that failed | 1 row more |
 | `get` | 1 call |
 | `getMany`, 200 tenants | up to 32 calls, one per bucket |
 | `list`, a page | up to 32 calls |

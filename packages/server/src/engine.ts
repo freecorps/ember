@@ -2,7 +2,7 @@
 // mutations (capturing row changes and scheduled jobs), group-commits batches, migrates the schema, and decides
 // whether a commit's changes can affect a recorded read set.
 
-import { encodeJsonStable, ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toSqlValue, valueSize, validate, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
+import { encodeJsonStable, ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, toSqlValue, valueSize, validate, type JSONValue, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
@@ -53,6 +53,8 @@ import {
   type E2eeAllow,
   type PlanOptions,
 } from "./migrate.ts";
+import { gidxKeyOf } from "./gidx.ts";
+import { PROJECTION_VALUE_BYTES, type ProjectionCtx, type ProjectionDefinition } from "./projection.ts";
 import { QueryImpl, rowBytes, sqlPluginQuery, sqlScan, sqlValueBytes, type QueryEnv, type QueryProfile, type TableRuntime } from "./query.ts";
 import type { AnyDataModel, PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
 import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
@@ -465,6 +467,11 @@ export interface Engine {
   /** Whether the shard holds anything of the app's: without it, `fromAuth` lets no operator in. */
   occupied(): boolean;
   runQuery(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: RunQueryOptions): QueryResult;
+  /**
+   * A projection's `map` over the committed state (docs/design/projections.md): its value as JSON, and the key of each field
+   * that lists are ordered by. Throws as a query does, and when `map` read a table that `from` does not name.
+   */
+  runProjection(p: ProjectionDefinition): { value: JSONValue; order: Record<string, Uint8Array> };
   /**
    * `lateCtx`: asked when the mutation ends without an error. True: its ctx goes on working, each write on its own, with no version and no
    * change record. For `emberTest`'s `t.run(async (ctx) => ...)` only: never on a real shard (#518).
@@ -1996,6 +2003,33 @@ class EngineImpl implements Engine {
       memo.set(NestedQueryMemo.key(fnName, args), value, readSet, opts.touched ?? []);
     }
     return { value, readSet, usage: tx.usage };
+  }
+
+  runProjection(p: ProjectionDefinition): { value: JSONValue; order: Record<string, Uint8Array> } {
+    this.ensureMigrated();
+    const name = `projection ${p.name}`;
+    const tx = this.tx([]);
+    const touched = new Set<string>();
+    let value: unknown;
+    try {
+      const { db } = this.reader(tx, touched);
+      value = deterministicSection("query", name, () => p.map({ db } as unknown as ProjectionCtx));
+    } finally {
+      tx.ended = name;
+    }
+    if (isThenable(value)) {
+      Promise.resolve(value).catch(() => {});
+      throw new EmberError("AsyncHandler", `${name}: map returned a Promise: it must be synchronous`);
+    }
+    // An aggregate is read from tables of its own, which change with its table's commits.
+    const named = new Set(p.manifest.from.flatMap((t) => [t, ...(this.table(t).aggregates ?? []).map((a) => aggregateTable(t, a.name))]));
+    for (const t of touched) if (!named.has(t)) throw new EmberError("InvalidFunction", `${name}: map read ${t}, which from does not name: its changes would not make the row due`);
+    const r = validate(p.value, value, this.scoped(this.scopes.root).validate);
+    if (!r.ok) throw new EmberError("ValidationError", `${name}: map returned another value than declared: ${r.path}: ${r.message}`, { path: r.path });
+    const json = toJSONValue(value);
+    const bytes = new TextEncoder().encode(JSON.stringify(json)).length;
+    if (bytes > PROJECTION_VALUE_BYTES) throw new EmberError("ValidationError", `${name}: map returned ${bytes} bytes as JSON (limit ${PROJECTION_VALUE_BYTES})`);
+    return { value: json, order: Object.fromEntries(p.manifest.orderBy.map((f) => [f, gidxKeyOf([(value as Record<string, unknown>)[f]])])) };
   }
 
   /** Runs a query handler on a (possibly shared) transaction: top-level, or nested in a query / mutation. */
