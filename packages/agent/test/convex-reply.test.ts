@@ -395,10 +395,10 @@ describe("regenerate after a client tool's result was answered", () => {
     expect(JSON.stringify(s.prompts[2])).not.toContain("Old");
   });
 
-  test.each(["the prompt", "nothing"])("a late result, at %s, for a call the server answered", async (parent) => {
+  test.each(["the prompt", "nothing", "the call"])("a late result, at %s, for a call the server answered", async (parent) => {
     const s = setup(call("lookup"), text("Old"), text("New"));
     await s.generate();
-    mutation((ctx) => saveMessage(ctx, c, { threadId: s.threadId, promptMessageId: parent === "nothing" ? undefined : s.at.promptMessageId, message: result("lookup1", "late", "lookup") }));
+    mutation((ctx) => saveMessage(ctx, c, { threadId: s.threadId, promptMessageId: parent === "nothing" ? undefined : parent === "the call" ? docs(s.threadId)[1]!._id : s.at.promptMessageId, message: result("lookup1", "late", "lookup") }));
     expect(await s.generate({ regenerate: true })).toBe("New");
     expect(s.says()).toEqual(["Go", "New"]);
     expect(JSON.stringify(s.prompts[2])).not.toContain("Old");
