@@ -563,8 +563,11 @@ export class Database {
     return ts.isElementAccessExpression(x) && !!(this.a.checker.getTypeAtLocation(x.argumentExpression).flags & ts.TypeFlags.NumberLike);
   }
   private trap(all: Written, types: readonly ts.Type[], name: string | undefined, made: Trap["made"]): void {
-    if (types.some((t) => this.isAnything(t))) all.traps = true;
-    else all.trapped.push({ types, name, made });
+    if (!types.some((t) => this.isAnything(t))) return void all.trapped.push({ types, name, made });
+    all.traps = true;
+    // (A list or a row is read as one also where anything may be a `Proxy`: not one that goes by that type itself.)
+    const known = types.filter((t) => !this.isAnything(t) && this.isKnown(t));
+    if (known.length) all.trapped.push({ types: known, name, made });
   }
   /** What the object that `n` makes, or changes, goes by: its type, that of `o` which it is made of, and those of what is around it. */
   private goesBy(n: ts.Expression, o: ts.Expression | undefined, seen = new Set<ts.Node>()): ts.Type[] {

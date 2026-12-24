@@ -260,6 +260,8 @@ const EFFECTS: Record<string, Effect> = {
   "an accessor that a function puts on what has an id too": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\ninterface Titled { title: string; save(): void }\nfunction count(x: Titled) { Object.defineProperty(x, "title", { get: () => { LOG.n++; return "a"; } }); }\nconst made = { _id: "docs:a" as Row["_id"], title: "a", save() {} };\ncount(made);\nrows.push(made);\n`),
   "a `Proxy` of a list, by a number": log("void names[0];", `const names = new Proxy(["a"], ${TRAPS});\n`),
   "a `Proxy` of a list, gone over": log("for (const x of names) void x;", `const names = new Proxy(["a"], ${TRAPS});\n`),
+  "a `Proxy` of a list that has no type": log("void names[0];", `const names: string[] = new Proxy(["a"] as any, ${TRAPS});\n`),
+  "a `Proxy` of a row that has no type": log("void row.title;", `interface Row { _id: string; _creationTime: number; title: string }\nconst row: Row = new Proxy({ title: "a" } as any, ${TRAPS});\n`),
   "a `Proxy`, in a field of a class": log("new Uses().ask();", `${CLIENT}class Uses { inner = client; ask() { return this.inner.name; } }\n`),
   "an accessor by `Object.defineProperty`": log("void plain.name;", `${CLIENT_TYPE}const plain: Client = { name: "a", size: 1 };\nObject.defineProperty(plain, "name", { get: () => ++LOG.n });\n`),
   "an accessor by `Object.defineProperty`, behind a wider interface": log("void named.name;", `${CLIENT_TYPE}const plain: Client = { name: "a", size: 1 };\nObject.defineProperty(plain, "name", { get() { return ++LOG.n; }, enumerable: true });\nconst named: { name: string } = plain;\n`),
