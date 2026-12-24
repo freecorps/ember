@@ -139,7 +139,7 @@ type WriteCtx = SyncWriteCtx | AsyncCtx;
 type Out<Ctx, T> = Ctx extends { db: object } ? T : Promise<T>;
 type Work<Type extends "action" | "mutation" | "query", Args, Return> = FunctionReference<Type, Visibility, Args, NoInfer<Return>>;
 
-/** Items per `lib:enqueue` (its limit). */
+/** Items per `lib:enqueue` from an action (its limit). */
 const CHUNK = 1000;
 
 const then = <A, B>(x: A | Promise<A>, f: (a: A) => B): B | Promise<B> => (typeof (x as Promise<A>)?.then === "function" ? (x as Promise<A>).then(f) : f(x as A));
@@ -162,14 +162,17 @@ export function enqueueBatch<Ctx extends WriteCtx, Type extends "action" | "muta
   if (retryBehavior) item.retry = retryBehavior;
   if (runAt !== undefined) item.runAt = runAt;
   else if (runAfter !== undefined) item.runAfter = runAfter;
-  // One transaction in a mutation; in an action one per chunk (as Convex's, which splits by size).
+  const settings = maxParallelism === undefined ? {} : { maxParallelism };
+  // One call in a mutation: whatever fails in it, also where the caller catches the error, undoes all of it.
+  if ("db" in ctx) return (argsArray.length ? ctx.runMutation(component.lib.enqueue, { items: argsArray.map((args) => ({ ...item, args })), whole: true, ...settings }) : []) as Out<Ctx, WorkId[]>;
+  // In an action a transaction per chunk (as Convex's, which splits by size).
   const from = (i: number): string[] | Promise<string[]> => {
     if (i >= argsArray.length) return [];
     const items = argsArray.slice(i, i + CHUNK).map((args) => ({ ...item, args }));
-    const ids = ctx.runMutation(component.lib.enqueue, maxParallelism === undefined ? { items } : { items, maxParallelism }) as string[] | Promise<string[]>;
+    const ids = ctx.runMutation(component.lib.enqueue, { items, ...settings }) as string[] | Promise<string[]>;
     return then(ids, (a) => then(from(i + CHUNK), (b) => a.concat(b))) as string[] | Promise<string[]>;
   };
-  return ("db" in ctx ? from(0) : Promise.resolve(from(0))) as Out<Ctx, WorkId[]>;
+  return Promise.resolve(from(0)) as Out<Ctx, WorkId[]>;
 }
 
 /** `enqueueBatch` for one item. */

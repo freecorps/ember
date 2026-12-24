@@ -188,7 +188,7 @@ flowchart LR
 | Pacote | Descrição |
 |---|---|
 | [`@freecorps/ember-email`](packages/email) | Email transacional e entrada via Cloudflare Email Service + Email Routing: templates, supressões, threads, anexos, setup de DNS (`/cloudflare`) e entrada zero-access (`/e2ee`) |
-| [`@freecorps/ember-agent`](packages/agent) | Componente de agentes de IA: threads, deltas via WebSocket, tool calls, uso, hooks React (`/react`) e histórico zero-access (`/e2ee`) |
+| [`@freecorps/ember-agent`](packages/agent) | Componente de agentes de IA: threads, deltas via WebSocket, tool calls, uso, hooks React (`/react`), histórico zero-access (`/e2ee`) e os nomes e tipos do `@convex-dev/agent` (`/convex`) |
 | [`@freecorps/ember-presence`](packages/presence) | Presença em tempo real, indicadores de digitação e cursores via canais efêmeros do shard (0 escritas no banco) + salas cifradas (`/e2ee`) |
 | [`@freecorps/ember-push`](packages/push) | Envio de push em actions: Expo Push, APNs direto (HTTP/2) e FCM v1, registro de dispositivos e envelopes cifrados ponta a ponta (`/sender`) |
 | [`@freecorps/ember-sentry`](packages/sentry) | Rastreamento de erros compatível com a Sentry Envelope API (SDKs oficiais funcionam como estão): 0 linhas no DO na ingestão, lotes em Queue, simbolicação de sourcemaps em JS puro, arquivos no R2, alertas e scrubbing de E2EE |
@@ -196,10 +196,10 @@ flowchart LR
 | [`@freecorps/ember-audit`](packages/audit) | Log de auditoria transacional via `defineTriggers` com diffs por campo, redação, redatores E2EE e arquivamento diário no R2 |
 | [`@freecorps/ember-flags`](packages/flags) | Feature flags e configuração remota em tabela `.replicated()` avaliada localmente em cada shard (0 RTT), além de `/eval` e `/react` |
 | [`@freecorps/ember-webhooks`](packages/webhooks) | Webhooks de saída (Standard Webhooks HMAC, rotação de chaves, retries com backoff, circuit breaker, DLQ, replay) + verificação no receptor (`/verify`) |
-| [`@freecorps/ember-workpool`](packages/workpool) | Pools de concorrência limitada para actions e mutations com backoff, `onComplete` transacional e status reativo |
+| [`@freecorps/ember-workpool`](packages/workpool) | Pools de concorrência limitada para actions e mutations com backoff, `onComplete` transacional, status reativo e os nomes e tipos do `@convex-dev/workpool` (`/convex`) |
 | [`@freecorps/ember-workflows`](packages/workflows) | Workflows duráveis multi-etapa sobre o scheduler do shard |
-| [`@freecorps/ember-rate-limit`](packages/rate-limit) | Rate limit transacional (token bucket e janela fixa) dentro de mutations |
-| [`@freecorps/ember-migrations`](packages/migrations) | Migrações de dados em lotes retomáveis entre shards com dry-run, cursor, status reativo e CLI `ember migrations` |
+| [`@freecorps/ember-rate-limit`](packages/rate-limit) | Rate limit transacional (token bucket e janela fixa) dentro de mutations e os nomes e tipos do `@convex-dev/rate-limiter` (`/convex`) |
+| [`@freecorps/ember-migrations`](packages/migrations) | Migrações de dados em lotes retomáveis entre shards com dry-run, cursor, status reativo, CLI `ember migrations` e os nomes e tipos do `@convex-dev/migrations` (`/convex`) |
 
 ### Ferramentas, Testes e Dashboard
 
