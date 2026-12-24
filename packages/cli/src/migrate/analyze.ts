@@ -3129,7 +3129,7 @@ export class Analysis {
    * mixed-ctx helper edits that helper's copy (`Twin.edits`), or nothing when it gets none. `imp` adds an import to
    * the file and returns the local name to use.
    */
-  syncEdits(sf: ts.SourceFile, main: Edits, count: (what: string, n?: number) => void, imp: (module: string, imported: string, local?: string) => string): void {
+  syncEdits(sf: ts.SourceFile, main: Edits, count: (what: string, n?: number) => void, imp: (module: string, imported: string, local?: string, isType?: boolean) => string): void {
     const text = sf.text;
     this.thenEdits(sf, main, count);
     const own = this.candidatesOf(sf);
@@ -3146,6 +3146,7 @@ export class Analysis {
       }
     }
     this.cacheEdits(sf, target, count);
+    this.keepEdits(sf, target, imp);
     for (const at of new Set(this.started.unmarked(sf))) main.insert(at, `${STAYS}\n${/[ \t]*$/.exec(sf.text.slice(0, at))![0]}`);
     for (const t of this.plainTypes()) {
       if (t.getSourceFile() !== sf) continue;
@@ -3215,7 +3216,7 @@ export class Analysis {
           }
         } else if (ts.isVariableDeclaration(n)) {
           this.heldEdits(n, e, count);
-        } else if ((ts.isAsExpression(n) || ts.isSatisfiesExpression(n)) && promiseText(n.type) !== undefined) {
+        } else if ((ts.isAsExpression(n) || ts.isSatisfiesExpression(n)) && promiseText(n.type) !== undefined && !this.isKeptAs(n)) {
           // `load(ctx) as Promise<Item>`: what it answers.
           const k = this.classify(n.expression).k;
           if (k === "sync" || (k === "value" && !ts.isAwaitExpression(skipOuter(n.expression)))) this.unpromise(n.type, e);
@@ -3353,7 +3354,7 @@ export class Analysis {
 
   /** A const that held Promises and holds values: its declared type, and its tests for whether it was started (`Held.slot`). */
   private heldEdits(d: ts.VariableDeclaration, e: Edits, count: (what: string) => void): void {
-    if (!ts.isIdentifier(d.name)) return;
+    if (!ts.isIdentifier(d.name) || this.isKeptAs(d)) return;
     let array = false;
     if (this.constDecl(d.name)) {
       const init = skipOuter(d.initializer!);
@@ -3380,6 +3381,35 @@ export class Analysis {
     count("presence test of a held Promise → === undefined");
   }
   /** `const hit = cache.get(key); if (hit) return hit` → `if (cache.has(key)) return hit as Item`. */
+  /** Not `keepEdits`' to write: the types of a cache of `Kept`s, and the names of its entries. */
+  private isKeptAs(n: ts.VariableDeclaration | ts.AsExpression | ts.SatisfiesExpression): boolean {
+    return this.caches.all.some((c) => !c.fail && c.keep && (ts.isVariableDeclaration(n) ? c.keep.names.has(n) : [...c.keep.types].some((t) => t.pos >= n.type.pos && t.end <= n.type.end)));
+  }
+  /** A cache of `Kept`s (kept.ts): `cache.set(id, keep(() => load(ctx, id)))`, `Map<K, Kept<V>>`, and `.read()` where an entry is waited for. */
+  private keepEdits(sf: ts.SourceFile, target: (n: ts.Node) => Edits | null, imp: (module: string, imported: string, local?: string, isType?: boolean) => string): void {
+    for (const { fail, keep } of this.caches.all) {
+      if (fail || !keep) continue;
+      const here = <T extends ts.Node>(xs: Iterable<T>): Array<[T, Edits]> => [...xs].flatMap((x) => (x.getSourceFile() === sf && target(x) ? [[x, target(x)!]] : []));
+      for (const [t, e] of here(keep.types)) e.replace(t.typeName.getStart(sf), t.typeName.end, imp(EMBER_SERVER, "Kept", undefined, true));
+      for (const [x, e] of here(keep.loads)) {
+        const name = imp(EMBER_SERVER, "keep");
+        // (`(async () => { … })()`: the function itself.)
+        const fn = skipOuter(x.expression);
+        if (ts.isArrowFunction(fn) && !fn.parameters.length && !x.arguments.length && this.sync.has(fn)) {
+          e.replace(x.getStart(sf), fn.getStart(sf), `${name}(`);
+          e.replace(fn.end, x.end, ")");
+        } else {
+          e.insert(x.getStart(sf), `${name}(() => `);
+          e.insert(x.end, ")");
+        }
+      }
+      for (const [x, e] of here(keep.reads.keys())) {
+        const bare = ts.isLeftHandSideExpression(x) || ts.isParenthesizedExpression(x);
+        if (!bare) e.insert(x.getStart(sf), "(");
+        e.insert(x.end, `${bare ? "" : ")"}${keep.reads.get(x) ? "?" : ""}.read()`);
+      }
+    }
+  }
   private hasEdits(d: ts.VariableDeclaration, plan: NonNullable<SlotPlan["has"]>, e: Edits, count: (what: string) => void): void {
     if (d.type) this.unpromise(d.type, e);
     const name = d.name.getText();
@@ -3449,7 +3479,11 @@ export class Analysis {
     for (const s of states) this.moduleState(s);
     for (const c of caches) {
       if (c.fail) continue;
-      if (c.at.getSourceFile() === sf) count("cache of Promises → cache of values");
+      if (c.at.getSourceFile() === sf) count(c.keep ? "cache of Promises → cache of what `keep` holds" : "cache of Promises → cache of values");
+      if (c.keep) {
+        if (c.at.getSourceFile() === sf) this.find(c.at, "info", "kept-load", `\`${c.name}\` holds what \`keep\` gives (@freecorps/ember-server), the answer of a load or its error: ${c.keeps!.replace(/ (Let the error end the call, or|and once synchronous nothing is kept).*$/, "")}`);
+        continue;
+      }
       for (const t of c.types) {
         const e = t.getSourceFile() === sf ? target(t) : null;
         if (e) this.unpromise(t, e);

@@ -152,6 +152,7 @@ describe("the codemod's work", () => {
   it.each<[string, (n: number) => string, RegExp]>([
     ["caught calls, each before the same chain of helpers", caught, /runAll\(/g],
     ["loads of one memo that are caught, each before the same chain of helpers", memos, /= mutation\(\{ args: \{\}, handler: \(ctx/g],
+    ["loads of one memo that are kept, for what follows writes what they read", (n) => memos(n).replaceAll('insert("logs"', 'insert("items"'), /= mutation\(\{ args: \{\}, handler: \(ctx/g],
   ])("grows with the %s", (_, source, done) => {
     work(1, source);
     const small = work(20, source);

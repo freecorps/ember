@@ -346,10 +346,13 @@ export class Held {
     if (why) out.push({ node: starts[0]!, when, why });
   }
 
-  /** What makes a cache of Promises answer differently once it holds their results. */
-  ofCache(c: Cache): string | undefined {
+  /**
+   * What makes a cache of Promises answer differently once it holds their results. `keeps`: but for a failed load that is asked
+   * for again, which a cache of `Kept`s answers as Convex does (kept.ts).
+   */
+  ofCache(c: Cache, keeps = false): string | undefined {
     const starts = c.starts.flatMap((s) => this.begun(s.e).map((e) => ({ e, ...(s.key ? { key: s.key } : {}) })));
-    return this.tells(c.name, starts.map((s) => s.e), c.takes, c.sees, { starts, home: c.fields.size ? undefined : this.madeIn(c.at) });
+    return this.tells(c.name, starts.map((s) => s.e), c.takes, c.sees, { starts, home: c.fields.size ? undefined : this.madeIn(c.at) }, keeps);
   }
   /** The function of which each run has a map of its own: `const cache = new Map()` there, and in no field (`isStill`). */
   private madeIn(at: ts.Node): FnNode | undefined {
@@ -373,7 +376,7 @@ export class Held {
    *
    * `takes`: where what it holds is read; `sees`: where it can be seen that it holds something.
    */
-  private tells(name: string, starts: readonly ts.Expression[], takes: readonly ts.Expression[], sees: readonly ts.Node[], kept: Kept | undefined): string | undefined {
+  private tells(name: string, starts: readonly ts.Expression[], takes: readonly ts.Expression[], sees: readonly ts.Node[], kept: Kept | undefined, keeps = false): string | undefined {
     const { started } = this.a;
     const ends = takes.flatMap((t) => this.ends(t));
     for (const start of starts) {
@@ -391,6 +394,7 @@ export class Held {
       const caught = by && `whose failure ${ts.isTryStatement(by) || ts.isCallExpression(by) ? "is" : "may be"} caught at ${this.a.where(by)}`;
       const keep = "Let the error end the call, or keep the failure yourself";
       if (caught && !isNext) return `${it}, ${caught}, starts what \`${name}\` holds, and is waited for elsewhere${first ? ` (${this.a.where(first)})` : ""}. Once synchronous the error is thrown where it starts: start it and await it in the same \`try\``;
+      if (keeps) continue;
       const differs = (why: string): string => `${it}, ${caught}: in Convex \`${name}\` keeps the failed load and answers the next one that asks with the same error, and once synchronous it is loaded again, which may answer something else (${why}). ${keep}`;
       const by_ = caught && loud ? this.writtenAfter(start, ends, kept, loud) : undefined;
       if (by_) return differs(by_);
@@ -403,7 +407,7 @@ export class Held {
     return undefined;
   }
   /** Whether `e` gives a Promise whatever happens: a call on the ctx, of an `async` function, or of one of which each `return` does. */
-  private always(e: ts.Expression, depth = 0): boolean {
+  always(e: ts.Expression, depth = 0): boolean {
     const x = skipOuter(e);
     if (depth > 8) return false;
     const to = (y: ts.Expression): boolean => this.always(y, depth + 1);
@@ -478,7 +482,7 @@ export class Held {
     return false;
   }
   /** The calls that start what `e` holds, through the variables it was held in. */
-  private begun(e: ts.Expression, depth = 0): ts.Expression[] {
+  begun(e: ts.Expression, depth = 0): ts.Expression[] {
     const x = skipOuter(e);
     if (depth > 6) return [x];
     if (ts.isIdentifier(x)) {
@@ -1137,7 +1141,7 @@ export class Held {
    * What of an element may throw, or do something else, as it is made, before there is a Promise. An `async` function does
    * not; any other only answers with one (`return ctx.db.patch(id, { n })`), made of names, literals and reads that cannot fail.
    */
-  private early(n: ts.Node, depth = 0): ts.Node | undefined {
+  early(n: ts.Node, depth = 0): ts.Node | undefined {
     const to = (y: ts.Node): ts.Node | undefined => this.early(y, depth + 1);
     const first = (xs: readonly ts.Node[], is: (y: ts.Node) => ts.Node | undefined): ts.Node | undefined => {
       for (const y of xs) {
@@ -1315,9 +1319,22 @@ export class Held {
   }
   private readonly swallows = new Map<ts.Expression, ts.Node | undefined>();
   /** Where an error of `n` may be caught with the mutation going on: in its function, or in one that calls it. */
-  private swallowed(n: ts.Expression): ts.Node | undefined {
+  swallowed(n: ts.Expression): ts.Node | undefined {
     if (!this.swallows.has(n)) this.swallows.set(n, this.catchers(n).next().value?.node);
     return this.swallows.get(n);
+  }
+  /**
+   * The lists that `n` is one of several in, there or in a caller: `[known(ctx, a), known(ctx, b)]`, `ids.map((id) => …)`.
+   * Undefined when it goes where they are not all seen: `list.push(known(ctx, id))`.
+   */
+  listsOf(n: ts.Expression): ts.Expression[] | undefined {
+    const lists = new Set<ts.Expression>();
+    for (const c of this.catchers(n, new Set(), [], lists)) if (c.unseen) return undefined;
+    return [...lists];
+  }
+  /** The functions that `n` runs itself. */
+  runsIn(n: ts.Node): ReadonlySet<ts.Node> {
+    return this.own(n).runs;
   }
   /**
    * Whether nothing after a `catch` runs in its function, but the `finally` blocks around it: it ends there, and none of them
@@ -1337,8 +1354,8 @@ export class Held {
   private isLog(e: ts.Expression): boolean {
     return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && !this.a.inProjectDecl((e.expression as ts.PropertyAccessExpression).expression as ts.Identifier);
   }
-  /** Each place an error of `n` may be caught, from the inside out. */
-  private *catchers(n: ts.Expression, seen = new Set<ts.Node>(), ran: ts.Node[] = []): Generator<Catcher, void> {
+  /** Each place an error of `n` may be caught, from the inside out. `lists`: what `listsOf` asks, also of the code around the last one. */
+  private *catchers(n: ts.Expression, seen = new Set<ts.Node>(), ran: ts.Node[] = [], lists?: Set<ts.Expression>): Generator<Catcher, void> {
     let p: ts.Node = n;
     // Until it is awaited (or thrown, once in a caller), the error is in a Promise: a handler or a function may take it.
     let promise = true;
@@ -1353,11 +1370,12 @@ export class Held {
     for (; p.parent && !isFnNode(p); p = p.parent) {
       const q = p.parent;
       if (ts.isAwaitExpression(q)) promise = false;
+      if (promise && ts.isArrayLiteralExpression(q) && q.elements.length > 1) lists?.add(q); // (`[await a(ctx), await b(ctx)]` goes in turn.)
       if (ts.isTryStatement(q) && q.tryBlock === p) {
         const c = q.catchClause;
         if (c && !this.rethrows(c.block)) {
           yield caught(q, q.tryBlock, this.looksAt(c.variableDeclaration?.name, c.block), c);
-          if (!mayThrow(c.block)) return;
+          if (!mayThrow(c.block) && !lists) return;
         } else if (c) ran.push(c.block);
         if (q.finallyBlock && !falls(q.finallyBlock)) return yield caught(q, q.tryBlock, false);
         if (q.finallyBlock) ran.push(q.finallyBlock);
@@ -1368,9 +1386,10 @@ export class Held {
         const f = h && this.a.callbackOf(h);
         if (h && !(f?.body && ts.isBlock(f.body) && this.rethrows(f.body))) {
           yield caught(q.parent, p, !f || (!!paramsOf(f)[0] && (!f.body || this.looksAt(paramsOf(f)[0]!.name, f.body))), f, !!f);
-          if (f?.body && !mayThrow(f.body)) return;
+          if (f?.body && !mayThrow(f.body) && !lists) return;
         } else if (f?.body) ran.push(f.body);
       } else if (ts.isCallExpression(q) && q.expression !== p && !this.passes(q) && !this.a.caches.storedBy(q, p)) return yield unseen(p);
+      else if (ts.isCallExpression(q) && q.expression !== p && this.passes(q) && !this.a.promiseStatic(q)) lists?.add(q); // (`list.concat(known(ctx, id))`)
     }
     if (!isFnNode(p) || seen.has(p)) return;
     seen.add(p);
@@ -1379,10 +1398,16 @@ export class Held {
     const holder = outer(fn as ts.Expression).parent;
     if (ts.isCallExpression(holder) && holder.expression !== outer(fn as ts.Expression)) {
       if (this.a.builderKind(holder.expression) || this.a.candidates.get(p)?.role === "trigger") return;
-      if (this.passes(holder)) return yield* this.catchers(holder, seen, ran);
+      if (this.passes(holder)) {
+        lists?.add(holder);
+        return yield* this.catchers(holder, seen, ran, lists);
+      }
       const runs = this.runsOf(holder, outer(fn as ts.Expression)) ?? this.callsTo(fn);
       if (!runs) return yield unseen(holder.expression);
-      for (const r of runs) yield* this.catchers(r, seen, ran);
+      for (const r of runs) {
+        if (this.passes(r) && !this.a.promiseStatic(r)) lists?.add(r);
+        yield* this.catchers(r, seen, ran, lists);
+      }
       return;
     }
     if (ts.isPropertyAssignment(holder) || ts.isMethodDeclaration(fn)) {
@@ -1399,7 +1424,10 @@ export class Held {
     };
     const calls = refs?.every(isPlain) ? undefined : this.callsTo(fn);
     if (calls) {
-      for (const c of calls) yield* this.catchers(c, seen, ran);
+      for (const c of calls) {
+        if (this.passes(c) && !this.a.promiseStatic(c)) lists?.add(c); // (`ids.map(JOBS.one)`)
+        yield* this.catchers(c, seen, ran, lists);
+      }
       return;
     }
     if (!refs) return yield unseen(fn, false); // its callers cannot all be seen
@@ -1409,8 +1437,9 @@ export class Held {
       if (ts.isCallExpression(q)) {
         if (q.expression !== x && (this.a.builderKind(q.expression) || seen.has(q))) continue;
         const runs = q.expression !== x && !this.passes(q) ? this.runsOf(q, x) : [q];
+        if (q.expression !== x && this.passes(q)) lists?.add(q);
         if (!runs) yield unseen(q.expression);
-        else for (const r of runs) yield* this.catchers(r, seen, ran);
+        else for (const r of runs) yield* this.catchers(r, seen, ran, lists);
       } else if (!(ts.isPropertyAssignment(q) && ts.isCallExpression(q.parent.parent) && this.a.builderKind(q.parent.parent.expression))) yield unseen(x);
     }
   }

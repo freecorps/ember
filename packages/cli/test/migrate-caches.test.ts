@@ -67,6 +67,18 @@ const LOAD = (load: string) => `  const load = (key: ItemId) => {
     return p;
   };\n`;
 
+/** It holds what `keep` gives, since results alone would answer otherwise (`why`), and the converted `f` does what the original does. */
+async function keeps(source: string, why: RegExp): Promise<void> {
+  const { r, manual } = run(source);
+  expect(manual.map((x) => x.message)).toEqual([]);
+  expect(r.findings.filter((x) => x.code === "kept-load").map((x) => x.message).join("\n")).toMatch(why);
+  const out = r.outputs["a.ts"]!;
+  expect(out).toMatch(/\bkeep\(\(\) => /);
+  const rows = { items: ["a", "b", "c"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })), logs: [] };
+  for (const ids of [["items:a", "items:a", "items:b"], ["items:x", "items:x", "items:c"], ["items:c", "items:x"], []])
+    for (const id of ["items:x", "items:b"]) expect(runEmber(load(out, "f"), { ids, id }, rows)).toEqual(await runConvex(load(HEAD + source, "f"), { ids, id }, rows));
+}
+
 describe("a cache that converts", () => {
   it.each<[string, string, string]>([
     [
@@ -371,7 +383,6 @@ async function build(ctx: QueryCtx, c: Context, ids: ItemId[]) {
     ["the key may have", q("  const cache = new Map<ItemId, Promise<string | undefined>>();\n  let k = id;\n  const hit = cache.get(k);\n  k = ids[0]!;\n  if (hit) return await hit;\n  cache.set(k, nick(ctx, k));\n  return await cache.get(k);"), /`hit` .*its type includes `undefined`/],
     ["the entry may have at the next turn of the `for` that begins with it", q("  const cache = new Map<ItemId, Promise<string | undefined>>();\n  const out: string[] = [];\n  for (const hit = cache.get(id); out.length < 2; ) {\n    if (hit) out.push((await hit) ?? \"none\");\n    else out.push(\"new\");\n    cache.set(id, nick(ctx, id));\n  }\n  return [out, await cache.get(id)];"), /`hit` .*its type includes `undefined`/],
     ["a helper with the map and the load, one of whose loads is I/O", `${MEMO}${q("  const cache = new Map<string, Promise<Item | null>>();\n  return await memo(cache, id, () => item(ctx, id));")}export const g = action({ handler: async (_ctx, { u }: { u: string }) => await memo(new Map<string, Promise<string>>(), u, async () => await (await fetch(u)).text()) });\n`, /`memo` \(a\.ts:24\), which stays async because/],
-    ["a helper with the map and the load, whose failure is caught, and asked again after a write", `${MEMO}${m('  const cache = new Map<string, Promise<Item>>();\n  try {\n    await memo(cache, id, () => sure(ctx, id));\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return await memo(cache, id, () => sure(ctx, id));')}`, /in Convex `cache` keeps the failed load/],
     ["a type taken apart by keys that are not written there", `${CACHES}type Key = "items";\nasync function get(ctx: QueryCtx, id: ItemId, caches: Pick<Caches, Key>) {\n  if (!caches.items.has(id)) caches.items.set(id, item(ctx, id));\n  return await caches.items.get(id)!;\n}\n${q(`  const caches: Caches = ${NEW};\n  return await get(ctx, id, caches);`)}`, /`Pick<Caches, Key>` \(a\.ts:26\) uses it where the analysis does not look/],
     ["made by a factory that a map holds: the reason is that its calls are not seen", `type Run = { load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null> };\nfunction createRun(): Run {\n  const cache = new Map<ItemId, Promise<Item | null>>();\n  return {\n    load: async (ctx: QueryCtx, id: ItemId) => {\n      if (!cache.has(id)) cache.set(id, item(ctx, id));\n      return await cache.get(id)!;\n    },\n  };\n}\nconst RUNS = new Map<string, () => Run>([["one", createRun]]);\n${q("  return await RUNS.get(\"one\")!().load(ctx, id);")}`, /load takes a query\/mutation ctx, and not only queries and mutations may call it \(`\{ load: async/],
   ])("negative: %s", (_, source, why) => {
@@ -394,11 +405,17 @@ async function build(ctx: QueryCtx, c: Context, ids: ItemId[]) {
     ["one Promise in a field that may answer `undefined`", `type Caches = { pending?: Promise<string | undefined> };\n${q("  const caches: Caches = {};\n  if (!caches.pending) caches.pending = nick(ctx, id);\n  return await caches.pending;")}`, /a result can be `undefined`.*Keep beside it whether it was loaded/],
     ["b. started outside the `try` it is awaited in", `type Caches = { pending?: Promise<Item> };\n${q("  const caches: Caches = {};\n  caches.pending = sure(ctx, id);\n  try {\n    return await caches.pending;\n  } catch {\n    return null;\n  }")}`, /`sure\(ctx, id\)` \(line 27\), whose failure is caught at a\.ts:28, starts what `caches\.pending` holds, and is waited for elsewhere.*start it and await it in the same `try`/],
     ["c. started, then a write, then awaited", `type Caches = { items: Map<ItemId, Promise<Item | null>> };\n${m('  const caches: Caches = { items: new Map() };\n  caches.items.set(id, twin(ctx, id));\n  await ctx.db.patch(id, { name: "x" });\n  return await caches.items.get(id)!;')}`, /`twin\(ctx, id\)` \(line 27\) starts what `caches\.items` holds, and it is waited for later \(a\.ts:29\): it reads a table that f \(a\.ts:25\) writes/],
-    ["a failed load, asked for again after a write", `type Caches = { pending?: Promise<Item> };\n${m('  const caches: Caches = {};\n  const get = () => (caches.pending ??= sure(ctx, id));\n  try {\n    await get();\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return (await get()).name;')}`, /in Convex `caches\.pending` keeps the failed load/],
   ])("negative: %s", (_, source, why) => {
     const r = run(source);
     expect(r.out).toBe(stays(source));
     expect(r.why).toMatch(why);
+  });
+
+  it.each<[string, string, RegExp]>([
+    ["a helper with the map and the load, whose failure is caught, and asked again after a write", `${MEMO}${m('  const cache = new Map<string, Promise<Item>>();\n  try {\n    await memo(cache, id, () => sure(ctx, id));\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return await memo(cache, id, () => sure(ctx, id));')}`, /in Convex `cache` keeps the failed load/],
+    ["a failed load, asked for again after a write", `type Caches = { pending?: Promise<Item> };\n${m('  const caches: Caches = {};\n  const get = () => (caches.pending ??= sure(ctx, id));\n  try {\n    await get();\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return (await get()).name;')}`, /in Convex `caches\.pending` keeps the failed load/],
+  ])("%s: keeps", async (_, source, why) => {
+    await keeps(source, why);
   });
 
   it("one field that stays does not keep the others", () => {
@@ -506,15 +523,10 @@ describe("a load whose error or steps would come at another point", () => {
     ["b. in two functions", q("  const cache = new Map<ItemId, Promise<Item>>();\n  const start = (k: ItemId) => void cache.set(k, sure(ctx, k));\n  const end = async (k: ItemId) => {\n    try {\n      return await cache.get(k)!;\n    } catch {\n      return null;\n    }\n  };\n  start(id);\n  return await end(id);"), [/`sure\(ctx, k\)` \(line 26\), whose failure is caught at a\.ts:28, starts what `cache` holds, and is waited for elsewhere \(a\.ts:29\)/]],
     ["c. started, then a write, then awaited", m('  const cache = new Map<ItemId, Promise<Item | null>>();\n  for (const k of ids) cache.set(k, twin(ctx, k));\n  await ctx.db.patch(id, { name: "x" });\n  return await cache.get(id)!;'), [/`twin\(ctx, k\)` \(line 26\) starts what `cache` holds, and it is waited for later \(a\.ts:28\): it reads a table that f \(a\.ts:24\) writes/]],
     ["c. started by a call nobody waits for", m(`${NULLABLE}${LOAD("twin")}  void load(id);\n  await ctx.db.patch(id, { name: "x" });\n  return await load(id);`), [/calls `load\(id\)` without waiting for it, and it starts what a cache keeps for whoever asks next/]],
-    ["a failed load, caught and asked for again", m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  try {\n    await load(id);\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return await load(id);`), [/`sure\(ctx, key\)` \(line 29\), whose failure is caught at a\.ts:34: in Convex `cache` keeps the failed load and answers the next one that asks with the same error/, /Let the error end the call, or keep the failure yourself/]],
     ["a failed load, caught and counted", q(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  try {\n    await load(id);\n  } catch {\n    return cache.size;\n  }\n  return -1;`), [/`sure\(ctx, key\)` \(line 29\), whose failure is caught at a\.ts:34: in Convex `cache` keeps the failed load, which line 37 finds/]],
     ["an entry that marks what was visited", q("  const seen = new Map<ItemId, Promise<void>>();\n  const walk = async (key: ItemId): Promise<void> => {\n    if (seen.has(key)) return;\n    const next = visit(key);\n    seen.set(key, next);\n    await next;\n  };\n  const visit = async (key: ItemId): Promise<void> => {\n    const d = await twin(ctx, key);\n    if (d) await walk(d._id);\n  };\n  await walk(id);\n  return seen.size;"), [/`visit\(key\)` \(line 28\) comes back to line 27, which only asks whether it is in `seen`: in Convex the entry is there while the load runs/, /Mark what was visited in a `Set`/]],
-    ["a failed load in a loop that also writes what it reads", m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  for (const k of ids) {\n    try {\n      await load(k);\n    } catch {\n      await ctx.db.insert("items", { name: "x" });\n    }\n  }\n  return null;`), [/in Convex `cache` keeps the failed load/]],
-    ["a failed load, asked again by a caller after its write", `async function tryLoad(load: (k: ItemId) => Promise<Item>, k: ItemId) {\n  try {\n    await load(k);\n  } catch {}\n}\n${m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  await tryLoad(load, id);\n  await ctx.db.patch(id, { name: "x" });\n  return await load(id);`)}`, [/in Convex `cache` keeps the failed load/]],
-    ["a failed load that another load of the same entry would find", q(`  const cache = new Map<ItemId, Promise<Item | null>>();\n  const one = (k: ItemId) => {\n    if (!cache.has(k)) cache.set(k, sure(ctx, k));\n    return cache.get(k)!;\n  };\n  const other = (k: ItemId) => {\n    if (!cache.has(k)) cache.set(k, twin(ctx, k));\n    return cache.get(k)!;\n  };\n  try {\n    await one(id);\n  } catch {}\n  return await other(id);`), [/keeps the failed load, which line \d+ finds/]],
     ["a `let` given a Promise in each branch", q("  let p: Promise<Item | null>;\n  if (id) p = item(ctx, id);\n  else p = sure(ctx, ids[0]!);\n  return (await p)?.name;"), [/`item\(ctx, id\)`: it is a Promise there/]],
-    ["a mutation that catches a failed load and writes after the last time it asks", m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  let n = 0;\n  for (const k of ids) {\n    try {\n      n += (await load(k)).name.length;\n    } catch {}\n  }\n  const last = await load(id);\n  await ctx.db.patch(id, { name: last.name + n });\n  return n;`), [/in Convex `cache` keeps the failed load.*it reads a table that f \(a\.ts:24\) writes/]],
-    ["the same in a slot", m('  let p: Promise<Item> | undefined;\n  const get = () => (p ??= sure(ctx, id));\n  try {\n    await get();\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return (await get()).name;'), [/in Convex `p` keeps the failed load/]],
+    ["the same in a slot", m('  let p: Promise<Item> | undefined;\n  const get = () => (p ??= sure(ctx, id));\n  try {\n    await get();\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return (await get()).name;'), [/in Convex `p` keeps the failed load/, /Let the error end the call, or keep the failure yourself/]],
   ])("%s", (_, source, whys) => {
     const r = run(source);
     expect(r.out).toBe(stays(source));
@@ -531,6 +543,16 @@ describe("a load whose error or steps would come at another point", () => {
     const r = run(source);
     expect(r.why).toBe("");
     expect(r.out).not.toMatch(/await|handler: async/);
+  });
+
+  it.each<[string, string, RegExp]>([
+    ["a failed load, caught and asked for again", m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  try {\n    await load(id);\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return await load(id);`), /`sure\(ctx, key\)` \(line 29\), whose failure is caught at a\.ts:34: in Convex `cache` keeps the failed load and answers the next one that asks with the same error/,],
+    ["a failed load in a loop that also writes what it reads", m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  for (const k of ids) {\n    try {\n      await load(k);\n    } catch {\n      await ctx.db.insert("items", { name: "x" });\n    }\n  }\n  return null;`), /in Convex `cache` keeps the failed load/],
+    ["a failed load, asked again by a caller after its write", `async function tryLoad(load: (k: ItemId) => Promise<Item>, k: ItemId) {\n  try {\n    await load(k);\n  } catch {}\n}\n${m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  await tryLoad(load, id);\n  await ctx.db.patch(id, { name: "x" });\n  return await load(id);`)}`, /in Convex `cache` keeps the failed load/],
+    ["a failed load that another load of the same entry would find", q(`  const cache = new Map<ItemId, Promise<Item | null>>();\n  const one = (k: ItemId) => {\n    if (!cache.has(k)) cache.set(k, sure(ctx, k));\n    return cache.get(k)!;\n  };\n  const other = (k: ItemId) => {\n    if (!cache.has(k)) cache.set(k, twin(ctx, k));\n    return cache.get(k)!;\n  };\n  try {\n    await one(id);\n  } catch {}\n  return await other(id);`), /keeps the failed load, which line \d+ finds/],
+    ["a mutation that catches a failed load and writes after the last time it asks", m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  let n = 0;\n  for (const k of ids) {\n    try {\n      n += (await load(k)).name.length;\n    } catch {}\n  }\n  const last = await load(id);\n  await ctx.db.patch(id, { name: last.name + n });\n  return n;`), /in Convex `cache` keeps the failed load.*it reads a table that f \(a\.ts:24\) writes/],
+  ])("%s: keeps", async (_, source, why) => {
+    await keeps(source, why);
   });
 });
 

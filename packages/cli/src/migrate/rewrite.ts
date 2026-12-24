@@ -221,9 +221,9 @@ export class FileRewriter {
       this.sf,
       this.e,
       (w, n) => this.count(w, n),
-      (module, imported, local) => {
+      (module, imported, local, isType = false) => {
         const name = local ?? this.freeName(module, imported);
-        this.addImport(module, imported, false, name);
+        this.addImport(module, imported, isType, name);
         return name;
       },
     );

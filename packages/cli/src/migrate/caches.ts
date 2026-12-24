@@ -13,6 +13,7 @@ import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
 import { OF_CONVEX } from "./touches.ts";
+import { planKeep, type KeepPlan } from "./kept.ts";
 
 type Holder = ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement;
 /** Where the cache is inside what a variable holds: `GET` for a map around it, and the name of each field. */
@@ -48,6 +49,10 @@ export interface Cache {
   sees: ts.Node[];
   /** Something takes an entry out, or empties a field. */
   resets?: boolean;
+  /** It holds what `keep` gives, a load or its error, and how it is written so (kept.ts). */
+  keep?: KeepPlan;
+  /** What a cache of results would answer otherwise, which is why it holds that. */
+  keeps?: string;
   /** Why it cannot be followed or rewritten: a reason of its own. */
   problem?: string;
   /** Why it keeps its Promises: `problem`, or a value or a user of it that stays async. */
@@ -114,6 +119,10 @@ export class Caches {
   /** The cache a `.get(key)`, a `.values()` or a field reads. */
   readBy(e: ts.Expression): Cache | undefined {
     return this.reads.get(skipOuter(e));
+  }
+  /** Whether `e` is an entry that is waited for, of a cache of what `keep` gives. */
+  isKeptRead(e: ts.Expression): boolean {
+    return this.all.some((c) => !c.fail && !!c.keep?.reads.has(e));
   }
   /** The cache of which `n` asks for an entry, or puts one there. */
   usedBy(n: ts.Node): Cache | undefined {
@@ -1219,8 +1228,11 @@ export class Caches {
       if (c.fail) continue;
       this.a.at = c.at;
       const why = this.held.ofCache(c);
-      if (why) {
-        this.drop(c, why);
+      const plan = why && !this.held.ofCache(c, true) ? planKeep(this.a, c) : undefined;
+      delete c.keep;
+      if (plan && typeof plan !== "string") Object.assign(c, { keep: plan, keeps: why });
+      else if (why) {
+        this.drop(c, plan ? `${why}. \`keep\` (@freecorps/ember-server) holds the error too, but not here: ${plan}` : why);
         changed = true;
       }
     }

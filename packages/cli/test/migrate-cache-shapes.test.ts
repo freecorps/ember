@@ -4,7 +4,7 @@
 // output does what the original does (convex-sim.ts), and rows that stay, each with the reason its item gives.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
 import { load, runConvex, runEmber } from "./convex-sim.ts";
 import { TMP } from "./helpers.ts";
@@ -39,19 +39,39 @@ function run(source: string) {
     rmSync(join(dir, ".."), { recursive: true, force: true });
   }
   const out = r.outputs["a.ts"] ?? HEAD + source;
-  return { out, why: r.findings.filter((x) => x.severity === "manual").map((x) => x.message).join("\n") };
+  const said = (is: (x: MigrateResult["findings"][number]) => boolean) => r.findings.filter(is).map((x) => x.message).join("\n");
+  return { out, why: said((x) => x.severity === "manual"), kept: said((x) => x.code === "kept-load") };
 }
 const builder = Object.assign((def: unknown): unknown => def, { use: (): unknown => builder });
 const HELPERS = { "./_generated/server": { query: builder, mutation: builder, internalMutation: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder } };
+/** What `go` gives when `Math.random` gives the same numbers, in turn, to each run: one that draws another time, or in another order, answers otherwise. */
+function rolled<T>(go: () => T): T {
+  let n = 0;
+  const random = vi.spyOn(Math, "random").mockImplementation(() => ++n / 1000);
+  const back = () => random.mockRestore();
+  const r = go();
+  if (r instanceof Promise) return r.finally(back) as T;
+  back();
+  return r;
+}
 /** The converted `f` against the original: rows that are there, that are missing, that are asked for twice. */
-async function converts(source: string): Promise<string> {
-  const { out, why } = run(source);
+async function converts(source: string, keeps?: RegExp): Promise<string> {
+  const { out, why, kept } = run(source);
   expect(why).toBe("");
+  if (keeps) expect(kept).toMatch(keeps);
+  else expect(kept).toBe("");
   expect(out).toMatch(/export const f = \w+\(\{ (args: \{\}, )?handler: (go|\(ctx)/);
   const rows = { items: ["a", "b", "c"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })), logs: [] };
   for (const ids of [["items:a", "items:a", "items:b"], ["items:x", "items:x", "items:c"], ["items:c", "items:x", "items:a"], []])
-    for (const id of ["items:x", "items:b"]) expect(runEmber(load(out, "f", HELPERS), { ids, id }, rows)).toEqual(await runConvex(load(HEAD + source, "f", HELPERS), { ids, id }, rows));
+    for (const id of ["items:x", "items:b"]) {
+      const kept = rolled(() => runEmber(load(out, "f", HELPERS), { ids, id }, rows));
+      expect(kept).toEqual(await rolled(() => runConvex(load(HEAD + source, "f", HELPERS), { ids, id }, rows)));
+    }
   return out;
+}
+/** What would answer otherwise as a cache of results, for the reason `why`: it holds what `keep` gives, and does what the original does. */
+async function keeps(source: string, why: RegExp): Promise<void> {
+  expect(await converts(source, why)).toMatch(/\bkeep\(\(\) => /);
 }
 /** What stays async, which Ember refuses to run, with an item that says why. */
 function stays(source: string, why: RegExp): void {
@@ -184,9 +204,13 @@ describe("a memo kept by `ctx.db`, whose failed load is caught", () => {
     ["written by who calls it through a record", `${all}const JOBS = { namesOf };\n${f(`const a = await JOBS.namesOf(ctx, ids); ${PUT} return [a, await JOBS.namesOf(ctx, ids)];`)}`],
     ["written by who calls a mutation's function by its name", `async function go(ctx: MutationCtx, ${ARGS}) { ${NAMES} return out; }\nexport const g = mutation({ handler: go });\n${f(`const a = await go(ctx, { ids, id }); ${PUT} return [a, await go(ctx, { ids, id })];`)}`],
     ["written by a mutation it calls", `export const make = internalMutation({ handler: async (ctx: MutationCtx) => { ${PUT} } });\n${f(`${NAMES} await ctx.runMutation("a:make" as never, {}); ${NAMES.replace("const out: string[] = [];", "")} return out;`)}`],
+  ]))("%s: keeps", async (_, source) => {
+    await keeps(source, /in Convex `memos` keeps the failed load and answers the next one that asks with the same error, .* \(it reads a table that \w+ \(a\.ts:\d+\) writes\)/);
+  });
+  it.each(both([
     ["written by the other elements of a list", f(`const out: string[] = []; await Promise.all(ids.map(async (k) => { try { out.push((await known(ctx, k)).name); } catch { ${PUT} } })); return out;`)],
   ]))("%s: stays", (_, source) => {
-    stays(source, /in Convex `memos` keeps the failed load and answers the next one that asks with the same error, .* \(it reads a table that \w+ \(a\.ts:\d+\) writes\)/);
+    stays(source, /it reads a table that \w+ \(a\.ts:\d+\) writes.*but not here: .* has several, which in Convex go on by turns/);
   });
 });
 
@@ -238,8 +262,8 @@ function known(ctx: QueryCtx, id: ItemId, strict: boolean | number) {
     ["one of two, by what it is told", own("k", "strict ? sure(ctx, k) : maybe(ctx, k, false)", "", "try { await get(k, false); } catch { out.push(\"!\"); }"), /another load may have its key/],
     ["a random number is in its error", `async function odd(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await ctx.db.get(id); if (!d) throw new Error("no " + Math.random()); return d as Item; }\n${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}${f(`${NAMES} return out;`, "query")}`, /it has `Math\.random` \(a\.ts:\d+\) in it/],
     ["a random id is in its error", `async function odd(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await ctx.db.get(id); if (!d) throw new Error("no " + crypto.randomUUID()); return d as Item; }\n${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}${f(`${NAMES} return out;`, "query")}`, /it has `crypto\.randomUUID` \(a\.ts:\d+\) in it/],
-  ])("%s: stays", (_, source, why) => {
-    stays(source, why);
+  ])("%s: keeps", async (_, source, why) => {
+    await keeps(source, why);
   });
   it.each<[string, string]>([
     ["what it is given is the same for all that ask", GIVEN.replace("strict: boolean | number) {", "strict: boolean | number) {").replace("maybe(ctx, id, strict);\n    memo", "maybe(ctx, id, true);\n    memo") + f(TWICE, "query")],
@@ -262,7 +286,6 @@ describe("the error of a failed load, which is another object when it is loaded 
     ["it is compared with the one before", f(FIRST + names("if (e === last) same++; last = e;", "let last: unknown; let same = 0;", "out.push(same);"))],
     ["it is written to", f(FIRST + names('(e as Error).message += "!"; out.push((e as Error).message);'))],
     ["it is written to where it is thrown again", f(names("out.push((e as Error).message);").replace("out.push((await known(ctx, k)).name);", 'try { out.push((await known(ctx, k)).name); } catch (x) { (x as Error).message += "!"; throw x; }'), "query")],
-    ["it is handed on", `const seen = new WeakSet<object>();\nfunction isNew(e: unknown) { const was = seen.has(e as object); seen.add(e as object); return !was; }\n${f(names("out.push(isNew(e));"), "query")}`],
     ["a member of it is an object", f(names("const d = (e as any).data; out.push(d === last); last = d;", "let last: unknown;"), "query")],
     ["its stack is read", f(names("out.push((e as Error).stack!.length > 0);"), "query")],
     ["it is taken apart", f(names("out.push(message);").replace("catch (e)", "catch ({ message })"), "query")],
@@ -271,8 +294,11 @@ describe("the error of a failed load, which is another object when it is loaded 
     ["the same, in who calls who throws it again", `async function one(ctx: QueryCtx, id: ItemId) { try { return (await known(ctx, id)).name; } catch (x) { if (x instanceof Error) console.warn("no", x.message); throw x; } }\n${f(names("shown = e;", "let shown: unknown; const errs = new Set<unknown>();", "").replace("(await known(ctx, k)).name", "await one(ctx, k)").replace("shown = e; } }", "shown = e; } out.push(errs.has(shown)); errs.add(shown); }"), "query")}`],
     ["the same, in who calls it", `async function one(ctx: QueryCtx, id: ItemId) { return (await known(ctx, id)).name; }\n${f(names("shown = e;", "let shown: unknown; const errs = new Set<unknown>();", "").replace("(await known(ctx, k)).name", "await one(ctx, k)").replace("shown = e; } }", "shown = e; } out.push(errs.has(shown)); errs.add(shown); }"), "query")}`],
     ["a handler keeps it", f("const errs = new Set<unknown>(); for (const k of ids) await known(ctx, k).catch((e) => void errs.add(e)); return errs.size;", "query")],
-  ])("%s: stays", (_, source) => {
-    stays(ONE + source, /at a\.ts:\d+ more is done with the error than to read its message/);
+  ])("%s: keeps", async (_, source) => {
+    await keeps(ONE + source, /at a\.ts:\d+ more is done with the error than to read its message/);
+  });
+  it("it is handed on, to what outlives the call: stays", () => {
+    stays(ONE + `const seen = new WeakSet<object>();\nfunction isNew(e: unknown) { const was = seen.has(e as object); seen.add(e as object); return !was; }\n${f(names("out.push(isNew(e));"), "query")}`, /`seen` outlives a call/);
   });
   it.each<[string, string]>([
     ["it is logged", names('console.log("failed", { e }, e); out.push("?");')],
@@ -301,10 +327,16 @@ describe("what a mutation writes, that does not run once the load has failed", (
     ["in a loop around both sides of an `if`", f('const out: string[] = []; for (const k of ids) { if (k === id) { try { out.push((await known(ctx, k)).name); } catch { out.push("?"); } } else { await ctx.db.insert("items", { name: "new" }); } } return out;')],
     ["by a literal id", f('const out: string[] = []; for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch { out.push("?"); } await ctx.db.patch("items:a" as ItemId, { name: "x" }); } return out;')],
     ["in a `catch` that throws it again, inside the one that ends it", f('const out: string[] = []; try { try { out.push((await known(ctx, id)).name); } catch (e) { await ctx.db.insert("items", { name: "new" }); throw e; } } catch { out.push("?"); } return out;')],
-    ["before the load, by the next element of a list", f('const out: string[] = []; await Promise.all(ids.map(async (k) => { if (k !== id) await ctx.db.patch(id, { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } })); return out;')],
-    ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;')],
-  ])("%s: stays", (_, source) => {
-    stays(ONE + source, /it reads a table that \w+ \(a\.ts:\d+\) writes/);
+  ])("%s: keeps", async (_, source) => {
+    await keeps(ONE + source, /it reads a table that \w+ \(a\.ts:\d+\) writes/);
+  });
+  it.each<[string, string, RegExp]>([
+    ["before the load, by the next element of a list", f('const out: string[] = []; await Promise.all(ids.map(async (k) => { if (k !== id) await ctx.db.patch(id, { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } })); return out;'), /which in Convex go on by turns/],
+    ["before the load, by the next element that a function is given, by its name", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } await Promise.all(ids.map(one)); return out;'), /which in Convex go on by turns/],
+    ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;'), /what each of them runs is not seen/],
+  ])("%s: stays", (_, source, why) => {
+    stays(ONE + source, /it reads a table that \w+ \(a\.ts:\d+\) writes.*but not here: .* has several/);
+    stays(ONE + source, why);
   });
   it("by who calls a query's function, a method of a class: stays", () => {
     const go = `class Shop { static async go(ctx: QueryCtx, ${ARGS}) { const out: string[] = []; for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch { out.push("?"); } } return out; } }\nexport const g = query({ handler: Shop.go });\n`;
@@ -406,24 +438,27 @@ describe("what a rule accepts, and nothing beside it", () => {
     ["reads a member of what a check that checks nothing says is there", `const isItem = (x: Item | null): x is Item => x !== undefined;\n${ends("return x.name;", 'const x = (await ctx.db.get(id)) as Item | null; if (!isItem(x)) return "no";')}`],
     ["reads a member of what an assertion that asserts nothing says is there", `function sureOf(x: Item | null): asserts x is Item {}\n${ends("return x.name;", "const x: Item | null = (await ctx.db.get(id)) as Item | null; sureOf(x);")}`],
     ["reads a member of what the call made", ends("return s.n;", "const s = { n: 1 };")],
-    ["gives an object that a Promise waits for", ends("return { then: odd };", 'const odd = (): never => { throw new Error("no"); };')],
     ["gives a name that is only said to be there", `declare const nowhere: unknown;\n${ends("return nowhere;")}`],
     ["gives a name that is declared after the `try`", ends("return late;").replace(LOOP, `const late = "a"; ${LOOP}`)],
     ["writes a symbol that a cast says is a text", ends("return `none of ${mark}`;", 'const mark = Symbol("a") as unknown as string;')],
     ["writes a text that it is given", through("console.warn(`none of ${s}`); return s;", "s: string", 'Symbol("a") as any')],
     ["adds a text to what it is given", through('return "none of " + s;', "s: string", 'Symbol("a") as any')],
     ["writes an `any` under a type", ends("return `none of ${s}`;", 'const raw: any = Symbol("a"); const s: string = raw;')],
-  ])("a `catch` that ends the call, and %s: stays", (_, source) => {
-    stays(ONE + source, /it reads a table that \w+ \(a\.ts:\d+\) writes/);
+  ])("a `catch` that ends the call, and %s: keeps", async (_, source) => {
+    await keeps(ONE + source, /it reads a table that \w+ \(a\.ts:\d+\) writes/);
+  });
+  it("a `catch` that ends the call, and gives an object that a Promise waits for: stays", () => {
+    stays(ONE + ends("return { then: odd };", 'const odd = (): never => { throw new Error("no"); };'), /returns `\{ then: odd \}`, a Promise/);
   });
   it.each<[string, string]>([
     ["with no validator", ""],
     ["that are checked for nothing", "args: { who: v.any() }, "],
-  ])("a `catch` that ends the call, and reads a member of the arguments, %s: stays", (_, args) => {
+  ])("a `catch` that ends the call, and reads a member of the arguments, %s: keeps", (_, args) => {
     const source = f(`const out: string[] = []; try { try { out.push((await known(ctx, id)).name); } catch { return who.name; } } catch { out.push("none"); } ${NEW} ${LOOP} return out;`);
     const r = run(`import { v } from "convex/values";\n${ONE}${source.replace("{ handler", `{ ${args}handler`).replace(ARGS, "{ ids, id, who }: { ids: ItemId[]; id: ItemId; who: { name: string } }")}`);
-    expect(r.why).toMatch(/it reads a table that \w+ \(a\.ts:\d+\) writes/);
-    expect(r.out).toContain("handler: async (ctx");
+    expect(r.why).toBe("");
+    expect(r.kept).toMatch(/it reads a table that \w+ \(a\.ts:\d+\) writes/);
+    expect(r.out).toMatch(/\bkeep\(\(\) => /);
   });
   it.each<[string, string]>([
     ["gives a text", ends('return "?";')],
@@ -467,8 +502,8 @@ ${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}`;
     ["taken as text, by a class whose `name` counts", WRITTEN.replace("toString()", "get name()") + caught("out.push(`${e}`);")],
     ["logged as text, by a class that counts", WRITTEN + caught('console.log("no " + e); out.push((e as Error).message);')],
     ["logged in a template, by a class that counts", WRITTEN + caught("console.log(`no ${e}`); out.push((e as Error).message);")],
-  ])("an error that is %s: stays", (_, source) => {
-    stays(source, /at a\.ts:\d+ more is done with the error than to read its message/);
+  ])("an error that is %s: keeps", async (_, source) => {
+    await keeps(source, /at a\.ts:\d+ more is done with the error than to read its message/);
   });
   it.each<[string, string]>([
     ["of a class of errors, through `any`", ONE + caught("out.push((e as any).message);")],
@@ -492,8 +527,8 @@ ${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}`;
     ["the same under another name, in a helper", `function roll() { const { random: some } = Math; return some(); }\nasync function odd(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await ctx.db.get(id); if (!d) throw new Error("no " + roll()); return d as Item; }\n${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}${caught("out.push((e as Error).message);")}`, /it has `random` \(a\.ts:\d+\) in it/],
     ["what the app puts on `ctx.db`", `async function moded(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await ctx.db.get(id); if (!d && !(ctx.db as any).mode) throw new Error("no"); return (d ?? { name: "was" }) as Item; }\n${ONE.replace("sure(ctx, id)", "moded(ctx, id)")}${f(`const out: string[] = []; ${LOOP} (ctx.db as any).mode = 1; ${LOOP} return out;`)}`, /it reads what may be changed/],
     ["the same, of a name for `ctx.db`", `async function moded(ctx: QueryCtx, id: ItemId): Promise<Item> { const db = ctx.db as any; const d = await db.get(id); if (!d && !db.mode) throw new Error("no"); return (d ?? { name: "was" }) as Item; }\n${ONE.replace("sure(ctx, id)", "moded(ctx, id)")}${f(`const out: string[] = []; ${LOOP} (ctx.db as any).mode = 1; ${LOOP} return out;`)}`, /it reads what may be changed/],
-  ])("a failed load, and %s: stays", (_, source, why) => {
-    stays(source, why);
+  ])("a failed load, and %s: keeps", async (_, source, why) => {
+    await keeps(source, why);
   });
   it.each<[string, string]>([
     ["written twice with the same part of its key", `${BY}${MEMO}const one = (ctx: QueryCtx, id: ItemId, n: number) => { const s = \`x:\${id}\`; return memoized(ctx, \`\${s}:\${n}\`, () => by(ctx, s)); };\nconst two = (ctx: QueryCtx, of: ItemId, n: number) => { const s = \`x:\${of}\`; return memoized(ctx, \`\${s}:\${n}\`, () => by(ctx, s)); };\n${f('const out: string[] = []; try { out.push((await one(ctx, id, 1)).name); } catch { out.push("?"); } try { out.push((await two(ctx, id, 1)).name); } catch (e) { out.push((e as Error).message); } return out;', "query")}`],
@@ -570,5 +605,94 @@ async function ship(ctx: MutationCtx, args: { ids: ItemId[]; run?: Run }) {
     ["hands a member to who reads it", g("await told(ctx, (args as any).run);", "async function told(ctx: MutationCtx, run: any) { const mine = run; if (mine) await log(ctx, 'has'); }\n")],
   ])("a handler that %s of its arguments: converts", async (_, source) => {
     await converts(source);
+  });
+});
+
+describe("a failed load that is kept, as Convex keeps the Promise that failed", () => {
+  const RUN = `type Run = { items: Map<string, Promise<Item>>; twins: Map<string, Promise<Item>>; first?: Promise<Item> };
+const newRun = (): Run => ({ items: new Map(), twins: new Map() });
+function itemOf(ctx: QueryCtx, run: Run, id: ItemId) {
+  const hit = run.items.get(id);
+  if (hit) return hit;
+  const pending = sure(ctx, id);
+  run.items.set(id, pending);
+  return pending;
+}
+`;
+  const MEMO = `type Run = { items: Map<string, Promise<Item>>; twins: Map<string, Promise<Item>> };
+const newRun = (): Run => ({ items: new Map(), twins: new Map() });
+function memo<T>(entries: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> {
+  const hit = entries.get(key);
+  if (hit) return hit;
+  const pending = load();
+  entries.set(key, pending);
+  return pending;
+}
+const itemOf = (ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> => memo(run.items, id, () => sure(ctx, id));
+`;
+  // (What fails is written afterwards: loaded again, it would be there.)
+  const LOOP = (ask = "itemOf(ctx, run, k)", made = "newRun()") => f(`const run = ${made}; const out: string[] = []; for (const k of ids) { try { out.push((await ${ask}).name); } catch (e) { out.push((e as Error).message); await ctx.db.patch(id, { name: "late" }); await log(ctx, "x"); } } for (const k of ids) await ctx.db.patch(k, { name: "new" }).catch(() => {}); for (const k of ids) { try { out.push((await ${ask}).name); } catch { out.push("still"); } } return out;`.replace(" for (const k of ids) await ctx.db.patch(k, { name: \"new\" }).catch(() => {});", ""));
+
+  const KEPT = /in Convex `\S+` keeps the failed load/;
+  it("an entry that is given a name, put in the cache and returned", async () => {
+    const out = await converts(RUN + LOOP(), KEPT);
+    expect(out).toContain('import { type Kept, keep } from "@freecorps/ember-server";');
+    expect(out).toContain("type Run = { items: Map<string, Kept<Item>>; ");
+    expect(out).toContain(`  const hit = run.items.get(id);
+  if (hit) return hit.read();
+  const pending = keep(() => sure(ctx, id));
+  run.items.set(id, pending);
+  return pending.read();`);
+  });
+  it("a helper that is given the cache and the load", async () => {
+    const out = await converts(MEMO + LOOP(), KEPT);
+    expect(out).toContain(`function memo<T>(entries: Map<string, Kept<T>>, key: string, load: () => T): T {
+  const hit = entries.get(key);
+  if (hit) return hit.read();
+  const pending = keep(() => load());
+  entries.set(key, pending);
+  return pending.read();`);
+  });
+  it("one Promise in a field, that a function written there loads", async () => {
+    const out = await converts(`${RUN}async function firstOf(ctx: QueryCtx, run: Run, id: ItemId) {
+  run.first ??= (async () => {
+    const d = await ctx.db.get(id);
+    if (!d) throw new Error("none");
+    return d as Item;
+  })();
+  return run.first;
+}
+${LOOP("firstOf(ctx, run, k)")}`, KEPT);
+    expect(out).toContain(`  run.first ??= keep(() => {
+    const d = ctx.db.get(id);
+    if (!d) throw new Error("none");
+    return d as Item;
+  });
+  return run.first.read();`);
+  });
+  const TWIN = "const twinOf = (ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> => memo(run.twins, id, async () => { const d = await itemOf(ctx, run, id); return { ...d, name: d.name + d.name }; });\n";
+  it.each<[string, string]>([
+    ["asked for with `has`, and read by its key", `${RUN.replace(/  const hit = [\s\S]*?return pending;/, "  if (!run.items.has(id)) run.items.set(id, sure(ctx, id));\n  return run.items.get(id)!;")}${LOOP()}`],
+    ["waited for where it is asked for", `${RUN.replace("function itemOf", "async function itemOf").replace("if (hit) return hit;", "if (hit) return (await hit) as Item;").replace("return pending;", "return await pending;")}${LOOP()}`],
+    ["of a cache that another one's load asks", MEMO + TWIN + LOOP("twinOf(ctx, run, k)")],
+    ["of a cache whose load asks another one, through a function", `${MEMO}${TWIN}const twinName = async (ctx: QueryCtx, run: Run, id: ItemId) => ({ name: (await twinOf(ctx, run, id)).name + "?" });\n${LOOP("twinName(ctx, run, k)")}`],
+    ["whose load writes before it fails", `${RUN.replace("sure(ctx, id)", "noted(ctx as MutationCtx, id)")}async function noted(ctx: MutationCtx, id: ItemId) { await log(ctx, "load " + id); return await sure(ctx, id); }\n${LOOP()}`],
+  ])("%s: keeps", async (_, source) => {
+    await keeps(source, KEPT);
+  });
+  it.each<[string, string, RegExp]>([
+    ["that comes back to its own cache, through the load of another", MEMO.replace("() => sure(ctx, id));", "async () => { const d = await ctx.db.get(id); return d ? (d as Item) : await twinOf(ctx, run, id); });") + TWIN + LOOP("twinOf(ctx, run, k)"), /in a load, may ask for an entry of it: in Convex that would wait for itself/],
+    ["that asks another field, which may have the same map", MEMO.replace("({ items: new Map(), twins: new Map() })", "{ const items = new Map<string, Promise<Item>>(); return { items, twins: items }; }") + TWIN + LOOP("twinOf(ctx, run, k)"), /may ask for an entry of it|keeps the failed load/],
+    ["that asks another field, which is given the same map later", MEMO + TWIN + LOOP("twinOf(ctx, run, k)").replace("const out", "run.twins = run.items; const out"), /may ask for an entry of it|keeps the failed load/],
+    ["one of two in a list whose failure is caught", RUN + LOOP("Promise.all([itemOf(ctx, run, k), itemOf(ctx, run, id)]))[0]!").replaceAll("(await Promise", "((await Promise"), /has several, and a failure is caught/],
+    ["one of many, whose failure is caught by who calls", `${RUN}const namesOf = async (ctx: QueryCtx, run: Run, ids: ItemId[]) => ({ name: (await Promise.all(ids.map((k) => itemOf(ctx, run, k)))).map((d) => d.name).join() });\n${LOOP("namesOf(ctx, run, ids)")}`, /has several, and a failure is caught/],
+    ["of a cache that is counted", `${RUN}${LOOP().replace("return out;", "return [out, run.items.size];")}`, /asks for more than one entry|finds, and once synchronous nothing is kept/],
+    ["of a cache that is gone over", `${RUN}${LOOP().replace("return out;", "for (const p of run.items.values()) await p.catch(() => {}); return out;")}`, /run\.items|keeps the failed load/],
+    ["of a cache that an entry is taken out of", `${RUN}${LOOP().replace("return out;", "run.items.delete(id); return out;")}`, /an entry is taken out of it/],
+    ["whose start may fail before there is a Promise", `${RUN.replace("sure(ctx, id)", "early(ctx, id)")}function early(ctx: QueryCtx, id: ItemId): Promise<Item> { if (id === "items:x") throw new Error("early"); return sure(ctx, id); }\n${LOOP()}`, /early/],
+    ["with another step before it is waited for", `${RUN.replace("function itemOf", "async function itemOf").replace("  return pending;", "  await ctx.db.get(id);\n  return await pending;")}${LOOP()}`, /it is waited for later/],
+    ["of a cache that is handed an entry of no load", `${RUN.replace("  const hit", "  if (id === \"items:b\") run.items.set(\"b\", Promise.resolve({ name: \"b\" } as Item));\n  const hit")}${LOOP()}`, /is not one call that always gives a Promise/],
+  ])("%s: stays", (_, source, why) => {
+    stays(source, why);
   });
 });

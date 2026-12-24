@@ -173,6 +173,9 @@ describe("ember migrate convex: the fixture app", () => {
     expect(await t.query(api.caches.lengths, { ids: [], first: id2 })).toMatchObject({ head: "second" });
     expect(await t.mutation(api.caches.renameTwice, { id: id2 })).toEqual({ before: "second", after: "second", stored: "second!", same: true });
     expect(await t.mutation(api.caches.renameTwice, { id: id2 })).toMatchObject({ before: "second!", stored: "second!!" });
+    // (A load that failed is kept with its error: the team that is made then is only found by the next call.)
+    expect(await t.mutation(api.caches.ensureTeams, { names: ["Kept", "Kept"] })).toEqual(["no team Kept", "no team Kept"]);
+    expect(await t.mutation(api.caches.ensureTeams, { names: ["Kept"] })).toEqual(["Kept: 2"]);
 
     const fail = async (p: Promise<unknown>) => {
       try {
