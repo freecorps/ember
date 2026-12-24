@@ -335,6 +335,7 @@ export const PROJECTION_BUCKET_DDL: readonly string[] = [
   // What a sweep and `complete` look for. Their columns change with a build, not with a value.
   "CREATE INDEX IF NOT EXISTS _ember_proj_build ON _ember_proj (ix, build)",
   "CREATE INDEX IF NOT EXISTS _ember_proj_version ON _ember_proj (ix, version)",
+  // Only for a query that says `failing > 0` in these words: `failing = 2` alone reads every row of the projection.
   "CREATE INDEX IF NOT EXISTS _ember_proj_failing ON _ember_proj (ix, failing, build) WHERE failing > 0",
   "CREATE INDEX IF NOT EXISTS _ember_proj_gone ON _ember_proj (gone) WHERE gone IS NOT NULL",
   "CREATE TABLE IF NOT EXISTS _ember_proj_ord (ix INTEGER NOT NULL, f TEXT NOT NULL, key BLOB NOT NULL, shard TEXT NOT NULL, PRIMARY KEY (ix, f, key, shard)) WITHOUT ROWID",
@@ -357,7 +358,14 @@ export class ProjectionBucket {
     private readonly nonce: () => string = randomNonce,
   ) {}
 
-  private readonly exec = (sql: string, ...p: SqlValue[]): SqlRow[] => this.driver.exec(sql, ...p).rows;
+  /** Rows read so far: what a call cost is known once it ran. */
+  rowsRead = 0;
+
+  private readonly exec = (sql: string, ...p: SqlValue[]): SqlRow[] => {
+    const r = this.driver.exec(sql, ...p);
+    this.rowsRead += r.rowsRead;
+    return r.rows;
+  };
 
   /**
    * A shard's call, in the caller's transaction, which has to commit whatever the answer is: one that is not taken can write
@@ -409,7 +417,8 @@ export class ProjectionBucket {
   get(q: ProjectionAsk & { shards: readonly string[] }, at: number): { rows: ProjectionRead[]; complete: boolean; failing: number } {
     const heard = this.registry.index(q.proj);
     if (!heard) return { rows: [], complete: false, failing: 0 };
-    const found = this.exec("SELECT shard, value, at, version, failing FROM _ember_proj WHERE ix = ? AND shard IN (SELECT value FROM json_each(?)) AND build >= ? AND gone IS NULL ORDER BY shard", heard.ix, JSON.stringify(q.shards), heard.ready);
+    // `+`: by the shards' names, never by the index of the builds, which has every row.
+    const found = this.exec("SELECT shard, value, at, version, failing FROM _ember_proj WHERE ix = ? AND shard IN (SELECT value FROM json_each(?)) AND +build >= ? AND gone IS NULL ORDER BY shard", heard.ix, JSON.stringify(q.shards), heard.ready);
     const rows = found.filter((r) => Number(r.version) === q.version && Number(r.failing) < 2);
     return { rows: rows.map(readOf), complete: isComplete(heard, q, rows.length < found.length, at), failing: found.filter((r) => Number(r.failing) > 0).length };
   }
@@ -424,7 +433,8 @@ export class ProjectionBucket {
     if (!heard) return { rows: [], more: false, complete: false, failing: 0 };
     const limit = Math.max(1, Math.min(q.limit, PROJECTION_PAGE));
     const [op, dir] = q.desc ? ["<", "DESC"] : [">", "ASC"];
-    const live = "p.version = ? AND p.build >= ? AND p.gone IS NULL AND p.failing < 2";
+    // `+`: no index for these, or SQLite takes that of the versions, reads every row of this one and sorts them.
+    const live = "+p.version = ? AND +p.build >= ? AND p.gone IS NULL AND p.failing < 2";
     const found =
       q.order === null
         ? this.exec(`SELECT p.shard, p.value, p.at, NULL AS key FROM _ember_proj p WHERE p.ix = ? ${q.after ? `AND p.shard ${op} ?` : ""} AND ${live} ORDER BY p.shard ${dir} LIMIT ?`, heard.ix, ...(q.after ? [q.after.shard] : []), q.version, heard.ready, limit + 1)
@@ -438,8 +448,8 @@ export class ProjectionBucket {
     const others =
       ready &&
       (["<", ">"].some((other) => this.exec(`SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND version ${other} ? AND build >= ? AND gone IS NULL LIMIT 1`, heard.ix, q.version, heard.ready).length > 0) ||
-        this.exec("SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND failing = 2 AND build >= ? LIMIT 1", heard.ix, heard.ready).length > 0);
-    const failing = [1, 2].reduce((n, f) => n + Number(this.exec("SELECT COUNT(*) AS n FROM (SELECT 1 FROM _ember_proj WHERE ix = ? AND failing = ? AND build >= ? LIMIT ?)", heard.ix, f, heard.ready, PROJECTION_FAILING_MAX - n)[0]!.n), 0);
+        this.exec("SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND failing > 0 AND failing = 2 AND build >= ? LIMIT 1", heard.ix, heard.ready).length > 0);
+    const failing = [1, 2].reduce((n, f) => n + Number(this.exec("SELECT COUNT(*) AS n FROM (SELECT 1 FROM _ember_proj WHERE ix = ? AND failing > 0 AND failing = ? AND build >= ? LIMIT ?)", heard.ix, f, heard.ready, PROJECTION_FAILING_MAX - n)[0]!.n), 0);
     return { rows: found.slice(0, limit).map((r) => ({ ...readOf(r), key: r.key === null ? null : new Uint8Array(r.key as Uint8Array) })), more: found.length > limit, complete: ready && !others, failing };
   }
 

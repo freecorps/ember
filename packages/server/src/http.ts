@@ -3,7 +3,7 @@
 // _ember, /health) and before the auth routes and the 404. An httpAction runs in the Worker with an ActionCtx on
 // the `global:main` shard unless the route says otherwise (`shard`), or the handler picks one with `ctx.onShard`.
 
-import { encodeJson, decodeJson, v, validate, withDefaults, type GenericValidator, type ObjectShape, type ObjectType, type PropertyValidators, type Shape } from "@freecorps/ember-values";
+import { encodeJson, decodeJson, v, validate, withDefaults, type GenericValidator, type Infer, type ObjectShape, type ObjectType, type PropertyValidators, type Shape } from "@freecorps/ember-values";
 import { MAX_HTTP_BODY_BYTES, readLimitedText } from "./body.ts";
 import { errorInfo, isAppError, isEmberError, isErrorFactory, type AnyErrorFactory } from "./errors.ts";
 import { answerOf } from "./hand-over.ts";
@@ -47,7 +47,7 @@ export interface HttpRoute {
   typed?: TypedRouteSpec;
 }
 
-type Body<B> = B extends GenericValidator ? NonNullable<B["type"]> : B extends PropertyValidators ? ObjectType<B> : undefined;
+type Body<B> = B extends GenericValidator ? Infer<B> : B extends PropertyValidators ? ObjectType<B> : undefined;
 /** A typed route of any parameters (the runtime side). */
 type AnyTypedRoute = TypedRoute<PropertyValidators, PropertyValidators, GenericValidator | PropertyValidators | undefined, unknown>;
 

@@ -34,6 +34,7 @@ import {
   type GenericDataModel,
   type Infer,
   type MutationBuilder,
+  type AppClaims,
   type MutationCtx,
   type OrderedQuery,
   type PatchValue,
@@ -357,7 +358,7 @@ export class Migrations<
   }: {
     table: TableName;
     /** For each document: a patch to apply, or nothing. Synchronous, as every mutation; it may write through `ctx.db`. */
-    migrateOne: (ctx: MutationCtx<DataModel>, doc: DataModel[TableName]["document"]) => void | null | PatchValue<DataModel[TableName]["document"]>;
+    migrateOne: (ctx: MutationCtx<DataModel, AppClaims>, doc: DataModel[TableName]["document"]) => void | null | PatchValue<DataModel[TableName]["document"]>;
     /** Only these documents, in this order: `(q) => q.withIndex("by_plan", (q) => q.eq("plan", undefined))`. */
     customRange?: (q: QueryInitializer<DataModel[TableName]>) => OrderedQuery<DataModel[TableName]>;
     batchSize?: number;
@@ -368,7 +369,7 @@ export class Migrations<
     const each: MigrateOne = (ctx, doc) => {
       let patch: unknown;
       try {
-        patch = migrateOne(ctx as unknown as MutationCtx<DataModel>, doc);
+        patch = migrateOne(ctx as unknown as MutationCtx<DataModel, AppClaims>, doc);
       } catch (e) {
         console.error(`Document failed: ${doc._id}`);
         throw e;

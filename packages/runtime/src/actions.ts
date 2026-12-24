@@ -443,7 +443,7 @@ export class ActionRunner {
       ...handle,
       storage,
       tokens: this.tokens(scope, http ? null : shard),
-      directory: indexReader({ env: this.env, manifest: this.config.schema.manifest, tables: scope.tables, forbidden: publicFn, budget: this.budget }),
+      directory: indexReader({ env: this.env, manifest: this.config.schema.manifest, tables: scope.tables, forbidden: publicFn, projections: scope.path.length ? [] : (this.config.app?.projections ?? []), budget: this.budget }),
       images,
       browser: lazyBrowser(this.env as Record<string, unknown>),
       auth: {
