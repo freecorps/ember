@@ -71,6 +71,7 @@ describe("an import", () => {
     ["import()", `const { v } = await import("${COMPAT}/values");`],
     ["an import type", `type A = import("${COMPAT}/values").Infer<1>;`],
     ["an import for its effect", `import "${COMPAT}/values";`],
+    ["a default import beside names", `import C, { useQuery } from "${COMPAT}/react"; useQuery(api.a.b);`],
   ])("%s stays", (_, source) => {
     const { out, holds } = one(source);
     expect(out).toBe(source);
@@ -98,6 +99,10 @@ describe("`useQuery` and `useMutation`, by how they are used", () => {
     ["its type", "type Q = typeof useQuery;"],
     ["a function by its text", "useQuery(api['a'], {});"],
   ])("`useQuery` stays: %s", (_, use) => expect(moves("useQuery", use)).toBe(false));
+  test("`useQuery` stays under another name too, by the uses of that name", () => {
+    expect(moves("useQuery as live", "live(api.a.b, {}, {});")).toBe(false);
+    expect(moves("useQuery as live", "live(api.a.b, {});")).toBe(true);
+  });
 
   test.each([
     ["called", "const send = useMutation(api.a.b); send({ x: 1 }); void send(); send({}).catch(() => {});"],
