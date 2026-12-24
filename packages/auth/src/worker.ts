@@ -2864,7 +2864,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Read before the delete (catalog §7.2, W22): the values the user's tokens may carry, for the runtime's derived
       // revoke targets. `org` only on one Auth DO: at N > 1 a user's memberships live on their organizations' shards.
       // `ember.claims` runs over the same session rows, as the token mint runs it (an override is derived as minted).
-      const appClaims = this.#appClaims;
+      // With a count of its own: in the user's line, whoever is signed out could keep it from being answered.
+      const appClaims = appClaimsOf(config);
       const known = await revokeClaims(adapter, o.userId, { orgs: !layout && (this.options.plugins ?? []).some((p) => p.id === "organization"), ...(appClaims ? { appClaims } : {}) });
       return { ...(await revokeSessions(adapter, o)), ...(known ? { claims: known.claims, ...(known.partial.length ? { partial: known.partial } : {}) } : {}) };
     }

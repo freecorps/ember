@@ -200,8 +200,16 @@ describe.each([
     for (let i = 0; i < 2; i++) {
       let runs = 0;
       claimsSwitch.claims = () => (runs++, new Promise(() => undefined));
-      const lost = Array.from({ length: 10 }, () => a.verify(u.token).then(() => "answered", () => "failed"));
-      while (runs < 10) await sleep(1);
+      const lost: Promise<string>[] = [];
+      // Ten that go on at the reset: on a slow machine the first of them are out of time before the last ones come.
+      let over = true;
+      for (; runs < 10; await sleep(1)) {
+        if (!over) continue;
+        [runs, over] = [0, false];
+        const ten = Array.from({ length: 10 }, () => a.verify(u.token).then(() => "answered", () => "failed"));
+        lost.push(...ten);
+        void Promise.all(ten).then(() => (over = true));
+      }
       for (let k = 0; k < n; k++) {
         const stub = n === 1 ? env[binding].get(env[binding].idFromName("auth")) : authStub(env as unknown as Record<string, unknown>, binding, "auth", { shard: k });
         await runInDurableObject(stub as never, (_i, s: DurableObjectState) => s.abort("test: a reset")).catch(() => {});
@@ -210,6 +218,53 @@ describe.each([
     }
     claimsSwitch.claims = async () => (await sleep(1), { ok: true });
     expect(await Promise.all([a.verify(u.token), u.jwt().then((jwt) => a.verify(jwt))])).toMatchObject([{ claims: { ok: true } }, { claims: { ok: true } }]);
+  });
+
+  it("an admin revoke has its own answer from ember.claims: with 300 checks of the user waiting, after some that hung, and where it fails", async () => {
+    const revoke = (userId: string) => a.admin.revoke(env as never, { userId });
+    const hang = () => new Promise<never>(() => undefined);
+    const line = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // The checks have every place of the session, and the rest of them wait in line.
+      const one = await signedUp(a);
+      let runs = 0;
+      claimsSwitch.claims = () => (runs++, hang());
+      const checks = Array.from({ length: 300 }, () => a.verify(one.token).then(() => "answered", () => "failed"));
+      let over = false;
+      void Promise.race(checks).then(() => (over = true));
+      while (runs < 16 && !over) await sleep(1);
+      claimsSwitch.claims = () => ({ tenant: "t1" });
+      const first = await revoke(one.id);
+      expect(first).toMatchObject({ revoked: 1, claims: { tenant: ["t1"], email: [one.email] } });
+      expect(first.partial).toBeUndefined();
+      await Promise.all(checks);
+
+      // One check ran out of time and another is still going: nothing of the session starts.
+      const two = await signedUp(a);
+      claimsSwitch.claims = hang;
+      const out = a.verify(two.token).then(() => "answered", () => "failed");
+      await sleep(60);
+      const going = a.verify(two.token).then(() => "answered", () => "failed");
+      expect(await out).toBe("failed");
+      claimsSwitch.claims = () => ({ tenant: "t2" });
+      const second = await revoke(two.id);
+      expect(second).toMatchObject({ revoked: 1, claims: { tenant: ["t2"], email: [two.email] } });
+      expect(second.partial).toBeUndefined();
+      await going;
+
+      // It hangs for the revoke too: what does not come from it is there, and the sessions end.
+      const three = await signedUp(a);
+      claimsSwitch.claims = hang;
+      const third = await revoke(three.id);
+      expect(third).toMatchObject({ revoked: 1, claims: { email: [three.email], sid: [expect.any(String)] } });
+      expect(third.claims).not.toHaveProperty("tenant");
+      expect(third.partial).toContain("email");
+      expect(third.partial).not.toContain("sid");
+      claimsSwitch.claims = () => ({});
+      expect(await a.verify(three.token)).toBeNull();
+    } finally {
+      line.mockRestore();
+    }
   });
 
   it("a check by cookies does not extend the session, whose cookie it cannot renew; a session token's does", async () => {
@@ -297,14 +352,41 @@ describe("the time of ember.claims (`appClaimsOf`)", () => {
     expect(await outcome(claims(session))).toBe("answered");
   });
 
-  it("nobody waits for longer than the time of one, in line or not", async () => {
-    const claims = run(() => sleep(140).then(() => ({})), 200);
-    const from = Date.now();
-    const all = await Promise.all(Array.from({ length: 200 }, () => outcome(claims(session)).then((o) => ({ o, at: Date.now() - from }))));
-    expect(Math.max(...all.map((x) => x.at))).toBeLessThan(400);
-    expect(all.filter((x) => x.o === "answered").length).toBeGreaterThanOrEqual(16);
-    // Every place is free again.
-    await sleep(200);
-    expect(new Set(await Promise.all(Array.from({ length: 16 }, () => outcome(claims(session)))))).toEqual(new Set(["answered"]));
-  });
+  // On a clock of the test's own: what is checked here is who ends when, whatever the pace of the machine.
+  const clocked = async (test: () => Promise<void>) => {
+    vi.useFakeTimers();
+    try {
+      await test();
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it("a run that began late in its call's time and runs out of it says nothing of those behind it, while others end", () =>
+    clocked(async () => {
+      const claims = run(() => sleep(400).then(() => ({})), 1_000);
+      // 16 end at 400 ms and 16 at 800; the last 16 begin there, and run out of time at 1,000.
+      const early = Promise.all(Array.from({ length: 48 }, () => outcome(claims(session))));
+      await vi.advanceTimersByTimeAsync(900);
+      const later = Promise.all(Array.from({ length: 30 }, () => outcome(claims(session))));
+      await vi.advanceTimersByTimeAsync(150);
+      expect((await early).filter((o) => o === "answered").length).toBe(32);
+      const next = outcome(claims(session));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(new Set([...(await later), await next])).toEqual(new Set(["answered"]));
+    }));
+
+  it("nobody waits for longer than the time of one, in line or not", () =>
+    clocked(async () => {
+      const claims = run(() => sleep(140).then(() => ({})), 200);
+      const from = Date.now();
+      const all = Promise.all(Array.from({ length: 200 }, () => outcome(claims(session)).then((o) => ({ o, at: Date.now() - from }))));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(Math.max(...(await all).map((x) => x.at))).toBe(200);
+      expect((await all).filter((x) => x.o === "answered").length).toBe(16);
+      // Every place is free again.
+      const again = Promise.all(Array.from({ length: 16 }, () => outcome(claims(session))));
+      await vi.advanceTimersByTimeAsync(200);
+      expect(new Set(await again)).toEqual(new Set(["answered"]));
+    }));
 });
