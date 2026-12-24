@@ -223,6 +223,10 @@ export class Races {
       return ts.isCallExpression(x) ? [x] : [];
     }),
   );
+  /** Whether `f` is what the call runs, or one of those that it may run, and not something that it is given. */
+  private isRunBy(c: ts.CallExpression, f: FnNode): boolean {
+    return this.a.callers.records.ends(f).some(({ at }) => outerOf(at) === outerOf(c.expression));
+  }
   /** `run` of `f` beside another run of it, or of a function that has a call of it. */
   private above(f: FnNode, run: Run, seen: Set<ts.Node>): Race | undefined {
     if (seen.has(f)) return undefined;
@@ -250,17 +254,25 @@ export class Races {
     this.callsOf(f).flatMap((c) => {
       const home = homeOf(c);
       if (!home?.body) return [];
-      const isCallee = this.a.functionOf(skipOuter(c.expression)) === f;
+      // (Also of a table: `const run = RUNS[name]; await run(ctx, org)`.)
+      const isCallee = this.a.functionOf(skipOuter(c.expression)) === f || this.isRunBy(c, f);
       const beside = [...this.beside(c, home), ...this.startedBefore(c, home)];
-      const isTwin = (x: ts.Node): boolean => isCallee && this.calledIn(x) === f;
-      return [{ c, home, isCallee, again: isCallee ? this.inLoop(c, home) : c, twins: beside.filter(isTwin), others: beside.filter((x) => !isTwin(x)), isLate: this.firstWait(c, home) !== undefined }];
+      return [{ c, home, isCallee, again: isCallee ? this.inLoop(c, home) : c, twins: isCallee ? beside.filter((x) => this.mayCall(x, f)) : [], others: isCallee ? beside.filter((x) => this.calledIn(x) !== f) : beside, isLate: this.firstWait(c, home) !== undefined }];
     }),
   );
   /** The function that `x` is a call of: `moves()`, `const q = moves();`. */
   private calledIn(x: ts.Node): FnNode | undefined {
+    const y = this.callIn(x);
+    return y && this.a.functionOf(skipOuter(y.expression));
+  }
+  private mayCall(x: ts.Node, f: FnNode): boolean {
+    const y = this.callIn(x);
+    return !!y && (this.calledIn(x) === f || this.isRunBy(y, f));
+  }
+  private callIn(x: ts.Node): ts.CallExpression | undefined {
     const only = ts.isVariableStatement(x) && x.declarationList.declarations.length === 1 ? x.declarationList.declarations[0]!.initializer : ts.isExpressionStatement(x) ? x.expression : undefined;
     const y = only ? skipOuter(only) : ts.isExpression(x) ? skipOuter(x) : x;
-    return ts.isCallExpression(y) ? this.a.functionOf(skipOuter(y.expression)) : undefined;
+    return ts.isCallExpression(y) ? y : undefined;
   }
   /** Whether anything runs beside a call of `f`, or of a function that has one: where nothing does, nothing else is asked. */
   private readonly hasOthers = kept((f: FnNode): boolean => {
@@ -319,11 +331,17 @@ export class Races {
     const out = new Set<ts.Node>();
     const i = this.names(f).get(d);
     const callee = skipOuter(c.expression);
-    const given = i === undefined ? [] : isCallee ? c.arguments.slice(i, i + 1) : [...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : []), ...c.arguments.filter((x) => this.a.functionOf(x) !== f)];
-    // (What it changes of `{ row, cache }` is the parts that it changes.)
-    for (const e of given) for (const x of isRead || !isCallee ? [e] : this.db.partsOf(e, paramsOf(f)[i!]!)) for (const y of this.db.outline(x).sees) out.add(y);
+    const given = i === undefined ? [] : isCallee ? this.givenAt(c, f, i) : [...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : []), ...c.arguments.filter((x) => this.a.functionOf(x) !== f)];
+    // (What it changes of `{ row, cache }` is the parts that it changes. Of `await load(id)`, what `load` gives, not what it reads to make that.)
+    for (const e of given) for (const x of isRead || !isCallee ? [e] : this.db.partsOf(e, paramsOf(f)[i!]!)) for (const y of this.db.comesFrom(x)) out.add(y);
     if (!this.db.isLeftIn(d, f)) out.add(d);
     return out;
+  }
+  /** The arguments that the call `c` of `f` has for its parameter at `i`. (After a spread, any may be it.) */
+  private givenAt(c: ts.CallExpression, f: FnNode, i: number): readonly ts.Expression[] {
+    const spread = c.arguments.findIndex(ts.isSpreadElement);
+    if (spread >= 0 && spread <= i) return c.arguments.slice(spread);
+    return paramsOf(f)[i]?.dotDotDotToken ? c.arguments.slice(i) : c.arguments.slice(i, i + 1);
   }
   /**
    * What `f` does with its parameters, it does with what the call gives it. For another run, which has variables of its own: what one of
