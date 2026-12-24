@@ -521,6 +521,31 @@ describe("two deploys", () => {
     expect((await w.run([ORDERS])).dueArm).toBeUndefined();
   });
 
+  it("a version that another deploy uploaded meanwhile: the second one does not take its secrets", async () => {
+    const w = await world();
+    const tell = w.buckets.before!;
+    // A deploy with other secrets that waits for the lock, and says that nothing went live.
+    let theirs: string | undefined;
+    w.buckets.before = (b) => { tell(b); if (b.ops[0]?.op === "announce") theirs ??= (w.cf.secretsOf(WORKER).set("EMBER_ADMIN_TOKEN", "theirs"), w.copyOf(w.serving()[0]!)); };
+    const e = (await w.run([ORDERS]).catch((x: Error) => x)) as Error;
+    expect(e.message).toContain(`this deploy stopped before its second version: the version ${theirs} was uploaded since its first one, and the second one would take its secrets from that. orders.by_ref has no build of this deploy`);
+    expect(deployed(w.events)).toEqual(["live none"]);
+    expect(w.serving()).not.toContain(theirs);
+    w.buckets.before = tell;
+    expect((await w.run([ORDERS])).indexes?.outcome).toMatchObject({ state: "ready" });
+  });
+
+  it("names the deployment that its second version went over", async () => {
+    const w = await world();
+    let theirs = "", calls = 0;
+    w.live.onLive = (apply) => (++calls === 2 && w.outside((theirs = w.cf.addVersion(WORKER, []))), apply());
+    await w.run([ORDERS]);
+    expect(w.lines.join("\n")).toContain(`(version ${theirs}) went live right before the second version of this deploy, which replaced its code`);
+    w.live.onLive = null;
+    await w.run([ORDERS, USERS]);
+    expect(w.lines.join("\n")).not.toContain("replaced its code");
+  });
+
   it("a list that has the first version late delays the second, and does not stop it", async () => {
     const w = await world();
     await w.run([ORDERS]);

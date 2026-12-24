@@ -579,7 +579,11 @@ the index later has a higher one. The record stays, also if the deploy then fail
    longer than the lock lasts. So the second step takes it again, and stops
    unless the deployment in service is still the one of the first version, whatever builds the other one names: its code would be replaced.
    What a secret that this deploy wrote itself put in service (the JWKS) is no other deployment. The second version sends no secret, so
-   one that was changed since stays (`keep_bindings`). A `--wait` that ends before it leaves the index without a build, and says so. `--gradual` is refused when a deploy adds, removes or rebuilds a global index, with an error that says to
+   one that was changed since stays (`keep_bindings`). Those bindings are the ones of the version **uploaded** last, deployed or
+   not, and another deploy uploads before it waits for the lock: so right before its second upload a deploy asks whether that is
+   still its first version, and stops if not. An upload between that answer and its own is not seen: the second version would then
+   serve that deploy's secrets. Nor is what goes live between its last look at the deployments and its own: that code is replaced, and the
+   deploy, which reads the list again afterwards, names that deployment in a warning. A `--wait` that ends before it leaves the index without a build, and says so. `--gradual` is refused when a deploy adds, removes or rebuilds a global index, with an error that says to
    run it without; a split between two versions that name the same builds stays allowed.
 
    **A deploy that fails after its announcement** leaves the buckets with a higher `build` and the old `ready`. The
@@ -612,7 +616,8 @@ the index later has a higher one. The record stays, also if the deploy then fail
    has a digest of the names up to the cursor for each group of about 32 (by a hash of the name, at most 2,048 groups), and
    only the groups in which a name is new or gone are asked again. One new shard among 100,000 costs about 50 calls instead of
    100,000. Those are asked first, and while some have not answered the progress marks their groups as changed instead of naming them, so a walk that is stopped again
-   and again does not go back. If every group changed, or the progress has no digests, the walk begins at the first shard. No cursor is kept
+   and again does not go back. The same holds for the shards that failed past the 500 that the progress names. (While more than 500 go on failing, a walk that is stopped again and again may
+   not advance: their groups are asked first each time. It goes on once some are repaired.) If every group changed, or the progress has no digests, the walk begins at the first shard. No cursor is kept
    when the list of shards could not be read again at the end. The walk of `.due()` shares this rule.
 4. **`ready`**: once every shard is done, **and every version that had any traffic since the build began, not only the
    newest, names this very build**, the CLI sends each bucket the build with its `inc`. It asks Cloudflare which versions those

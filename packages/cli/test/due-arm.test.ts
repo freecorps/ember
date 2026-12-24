@@ -254,6 +254,24 @@ describe("ember deploy: the arm walk", () => {
     expect((await w.run(p, [A])).dueArm).toMatchObject({ bindings: [A], report: { shards: 3 } });
   });
 
+  it("another's deployment on a list that lacks the deploy's own secret is not taken for that secret's", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    w.shards(rooms(1));
+    await w.run(p, [A]);
+    const versionId = w.cf.deployments.get(WORKER)!.versions[0]!.version_id;
+    const before = await readDueRecord(w.exec, "chat", "prod");
+    const stamp = async (own: Array<string | null>, ...newer: string[]) =>
+      (await stampDeployed({ exec: w.exec, project: "chat", env: "prod", versionId, keys: [A], before, fresh: false, own, log: () => {}, history: async () => [...newer.map((id) => ({ id, versions: [`v-${id}`] })), { id: "me", versions: [versionId] }, { id: before!.deployment, versions: ["before"] }] })).had.armed;
+    expect(await stamp(["secret"], "secret")).toEqual([A]);
+    expect(await stamp(["secret"], "other")).toEqual([]);
+    // Which deployment the secret made could not be read.
+    expect(await stamp([null], "secret")).toEqual([]);
+    expect(await stamp(["one", "two"], "two", "one")).toEqual([A]);
+    expect(await stamp(["one", "two"], "one", "two")).toEqual([]);
+  });
+
   describe("another version in service while a deploy runs: every shard is armed again", () => {
     /** Two deploys: one without the binding, one with it that armed both shards. `during` runs around the calls of the next. */
     const armedOnce = async () => {
@@ -472,13 +490,13 @@ describe("ember deploy: the arm walk", () => {
     expect(w.record()).toEqual({ armed: [B], walk: null, current: true });
   });
 
-  it("keeps at most 500 names: with more, the walk goes on from the last that fits", () => {
+  it("keeps at most 500 names, and the cursor: the others are left over for their groups", () => {
     const s = rooms(9);
-    expect(keptProgress("room:008", ["global:main", "room:007", "room:001"], 3)).toEqual({ after: "room:008", failed: ["room:001", "room:007"] });
-    expect(keptProgress("room:008", s.slice(2), 3)).toEqual({ after: "room:004", failed: ["room:002", "room:003", "room:004"] });
+    expect(keptProgress("room:008", ["global:main", "room:007", "room:001"], 3)).toEqual({ after: "room:008", failed: ["room:001", "room:007"], rest: [] });
+    expect(keptProgress("room:008", s.slice(2), 3)).toEqual({ after: "room:008", failed: ["room:002", "room:003", "room:004"], rest: ["room:005", "room:006", "room:007", "room:008"] });
     // Shards past the cursor are asked anyway.
-    expect(keptProgress("room:003", ["room:002", "room:006"], 3)).toEqual({ after: "room:003", failed: ["room:002"] });
-    expect(keptProgress(null, ["room:002"], 3)).toEqual({ after: null, failed: [] });
+    expect(keptProgress("room:003", ["room:002", "room:006"], 3)).toEqual({ after: "room:003", failed: ["room:002"], rest: [] });
+    expect(keptProgress(null, ["room:002"], 3)).toEqual({ after: null, failed: [], rest: [] });
   });
 
   it("M4: --wait reports a refused migration at once: no walk, and the next deploy does it", async () => {

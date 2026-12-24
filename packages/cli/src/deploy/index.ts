@@ -3,7 +3,7 @@
 import { registryShards } from "../catalog.ts";
 import { armDeployed, armedBefore, dueBindingKeys, forgetArmed, parkedIn, parkedLines, stampDeployed, type DueArmOutcome } from "../due.ts";
 import type { AdminTarget } from "../shards.ts";
-import { deployments, deploymentsWith, directoryLosses, putLive } from "../directory-losses.ts";
+import { deployments, deploymentsWith, directoryLosses, latestVersion, type OwnDeployments, putLive } from "../directory-losses.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -268,12 +268,6 @@ export function workerForm(metadata: WorkerMetadata, code: string, map?: string,
     if (m.map !== undefined) add(`${m.name}.map`, m.map, "application/source-map");
   }
   return fd;
-}
-
-/** The Worker's most recently uploaded version (null when unreadable: a migration's re-check then refuses). */
-async function latestVersion(client: CfClient, worker: string): Promise<string | null> {
-  const r = await client.request<{ items?: Array<{ id: string }> }>("GET", `/workers/scripts/${worker}/versions?per_page=1`);
-  return r.success ? (r.result?.items?.[0]?.id ?? null) : null;
 }
 
 /** The version an unsplit deployment serves (one GET); null when it cannot tell. */
@@ -932,7 +926,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const dueEnv = { project: c.project, env: env.name, log };
   const dueBefore = dueExec && dueKeys.length && current.exists ? await armedBefore({ ...dueEnv, exec: dueExec, active: async () => (await deployments(client, worker))[0] }) : null;
   /** The deployments this deploy made after its version's: a secret written alone makes one. */
-  let own = 0;
+  const own: Array<OwnDeployments[number]> = [];
   // The bucketed catalog (deploy/directory.ts): the registry row read (and the directory lock checked) before any
   // step runs, a bucketed environment's secrets added to the upload, and the post-deploy verification once code is
   // live, whatever a later step did.
@@ -1088,7 +1082,11 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
             break;
           }
           await client.call(step.method, step.path, { name: "EMBER_AUTH_JWKS", text: fit.text, type: "secret_text" });
-          own++;
+          // Which of the deployments that is, for whoever has to tell it from another's (due.ts, global-indexes.ts).
+          if (idx || (dueExec && dueKeys.length)) {
+            const all = await deploymentsWith(client, worker, (x) => putLive(x, versionId) > own.length, opts.sleep).catch(() => []);
+            own.push(putLive(all, versionId) === own.length + 1 ? all[0]!.id : null);
+          }
           jwks = "embedded";
           log(`  auth: embedded the JWKS (${fit.kept} key${fit.kept === 1 ? "" : "s"}) as EMBER_AUTH_JWKS`);
           if (note) log(`  warning: ${note}`);
@@ -1201,9 +1199,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   saveDeployment(project, env.name, { worker, url, versionId, at: new Date().toISOString() });
   // Before anything that may fail or take long: the version is live, and what was armed holds for it too.
   if (dueExec && !prepared.schema) await forgetArmed({ ...dueEnv, exec: dueExec });
-  const stampDue = async (o: Pick<Parameters<typeof stampDeployed>[0], "before" | "fresh"> & { own: number }): ReturnType<typeof stampDeployed> =>
+  const stampDue = async (o: Pick<Parameters<typeof stampDeployed>[0], "before" | "fresh"> & { own: OwnDeployments }): ReturnType<typeof stampDeployed> =>
     dueExec && dueKeys.length
-      ? stampDeployed({ ...dueEnv, ...o, exec: dueExec, versionId, keys: dueKeys, history: () => deploymentsWith(client, worker, (all) => putLive(all, versionId) >= o.own, opts.sleep) })
+      ? stampDeployed({ ...dueEnv, ...o, exec: dueExec, versionId, keys: dueKeys, history: () => deploymentsWith(client, worker, (all) => putLive(all, versionId) >= o.own.length, opts.sleep) })
       : { had: { armed: [], walk: null, deployment: null }, upTo: null };
   let due = await stampDue({ before: dueBefore, fresh: !current.exists, own });
   let walking: Promise<void> | undefined;
@@ -1263,7 +1261,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         await record(versionId);
         await dir?.recorded(versionId, { split: false });
         saveDeployment(project, env.name, { worker, url, versionId, at: new Date().toISOString() });
-        due = await stampDue({ before: { ...due.had, deployment: due.upTo }, fresh: false, own: 0 });
+        due = await stampDue({ before: { ...due.had, deployment: due.upTo }, fresh: false, own: [] });
         return v.id;
       });
       await dir?.verify();

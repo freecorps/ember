@@ -585,6 +585,12 @@ export async function activeVersionIds(client: CfClient, worker: string): Promis
   return (await deployments(client, worker))[0]?.versions ?? [];
 }
 
+/** The Worker's most recently uploaded version, deployed or not; null: unreadable. An upload that keeps secrets takes them from it. */
+export async function latestVersion(client: CfClient, worker: string): Promise<string | null> {
+  const r = await client.request<{ items?: Array<{ id: string }> }>("GET", `/workers/scripts/${worker}/versions?per_page=1`);
+  return r.success ? (r.result?.items?.[0]?.id ?? null) : null;
+}
+
 /** A deployment as Cloudflare lists it. Going back to an earlier version makes another one, with an id of its own. `split`: the shares of its versions. */
 export type Deployment = { id: string | null; versions: string[]; split?: string };
 type RawDeployment = { id?: string; versions?: Array<{ version_id?: string; percentage?: number }> };
@@ -624,3 +630,8 @@ export async function deploymentsWith(client: CfClient, worker: string, has: (al
 }
 /** Where the list has the deployment that put a new version in service: the oldest that has it. -1: nowhere. */
 export const putLive = (all: readonly Deployment[], versionId: string | null): number => all.findLastIndex((d) => versionId !== null && d.versions.includes(versionId));
+/** Cloudflare's ids of the deployments that a deploy made after its version's own, the oldest first; null: which one it was is not known. */
+export type OwnDeployments = ReadonlyArray<string | null>;
+/** Whether the list begins with the deployment of `versionId`, and `own` on top of it: nobody else put anything in service since. */
+export const onlyOwn = (all: readonly Deployment[], versionId: string | null, own: OwnDeployments): boolean =>
+  putLive(all, versionId) === own.length && own.every((id, i) => id !== null && all[own.length - 1 - i]!.id === id);

@@ -131,12 +131,14 @@ async function paced(items: readonly string[], rate: number, run: (item: string,
 }
 
 /**
- * The progress worth keeping: at most `cap` names. With more shards to ask again, the walk goes on from the last one
- * whose name fits. `global:main` is left out: every walk asks it first.
+ * The progress worth keeping: at most `cap` names. `rest`: the others, whose groups have to count as changed. The cursor stays:
+ * the shards that failed are asked last, so a walk that went back to them and was cut each time would never end. While more than
+ * `cap` go on failing, their groups are asked again by each run, so runs that are cut short may advance no more until some are repaired.
+ * `global:main` is left out: every walk asks it first.
  */
-export function keptProgress(after: string | null, failed: Iterable<string>, cap = FAILED_KEPT): Pick<WalkProgress, "after" | "failed"> {
+export function keptProgress(after: string | null, failed: Iterable<string>, cap = FAILED_KEPT): Pick<WalkProgress, "after" | "failed"> & { rest: string[] } {
   const left = [...failed].filter((s) => s !== "global:main" && after !== null && compareCodePoints(s, after) <= 0).sort(compareCodePoints);
-  return left.length <= cap ? { after, failed: left } : { after: left[cap - 1]!, failed: left.slice(0, cap) };
+  return { after, failed: left.slice(0, cap), rest: left.slice(cap) };
 }
 
 const upTo = (names: Iterable<string>, after: string) => [...names].filter((s) => compareCodePoints(s, after) <= 0).sort(compareCodePoints);
@@ -205,10 +207,12 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
   let unread = false;
   const save = () => {
     if (!o.save || incomplete.length || unread) return;
-    const kept = keptProgress(after, [...failed.keys()].filter((s) => !pending.has(s)));
+    const { rest, ...kept } = keptProgress(after, [...failed.keys()].filter((s) => !pending.has(s)));
+    const owed = [...pending, ...rest];
     // In the same groups as before while some of them are owed: in others their names would be among many more.
-    const groups = pending.size && seenIn(o.from!.seen) !== null ? o.from!.seen!.length / DIGEST : undefined;
-    const p = { ...kept, seen: kept.after === null ? null : without(digestsOf(upTo(known, kept.after), groups), pending) };
+    const before = o.from?.seen ?? null;
+    const groups = owed.length && seenIn(before) !== null ? before!.length / DIGEST : undefined;
+    const p = { ...kept, seen: kept.after === null ? null : without(digestsOf(upTo(known, kept.after), groups), owed) };
     saving = saving.then(() => o.save!(p)).then(() => void (unsaved = null), (e: unknown) => void (unsaved = e as Error));
   };
   try {

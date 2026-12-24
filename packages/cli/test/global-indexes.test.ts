@@ -542,6 +542,39 @@ describe("a walk that goes on", () => {
     expect([r.stopped, asked.has("room:399")]).toEqual([undefined, true]);
   });
 
+  it("a walk whose runs are all cut short ends once at most 500 shards fail, and asks each of them again", async () => {
+    const all = Array.from({ length: 8_000 }, (_, i) => `room:${String(i).padStart(5, "0")}`);
+    // How many refuse in each run; the last number stays.
+    for (const downs of [[700, 1], [1_200, 400], [1_200, 600, 600, 1]]) {
+      const asked = new Set<string>();
+      let kept: WalkProgress | null = null;
+      let runs = 0;
+      for (let killed = true; killed; runs++) {
+        expect(runs).toBeLessThan(9);
+        killed = false;
+        let left = 2_000;
+        const refuses = new Set(all.slice(100, 100 + downs[Math.min(runs, downs.length - 1)]!));
+        const run = walkShards({
+          label: "x", doing: "asking", done: "done", main: null, rate: 100, from: kept, catalog: async () => all, sleep: async () => {}, now: () => 0, save: async (p) => void (kept = p),
+          ask: async (s) => { if (!left--) throw new Error("killed"); if (refuses.has(s)) return { error: "no", refused: true }; asked.add(s); return null; },
+        });
+        await run.catch((e: Error) => { expect(e.message).toBe("killed"); killed = true; });
+      }
+      expect(all.length - asked.size).toBe(downs.at(-1));
+    }
+  });
+
+  it("a run that is not cut loses none of the names past 500", async () => {
+    const all = Array.from({ length: 3_000 }, (_, i) => `room:${String(i).padStart(5, "0")}`);
+    const down = all.slice(100, 900);
+    let kept: WalkProgress | null = null;
+    const o = { label: "x", doing: "asking", done: "done", main: null, rate: 100, catalog: async () => all, sleep: async () => {}, now: () => 0, save: async (p: WalkProgress) => void (kept = p) };
+    await walkShards({ ...o, ask: async (s) => (down.includes(s) ? { error: "no", refused: true } : null) });
+    const asked = new Set<string>();
+    const r = await walkShards({ ...o, from: kept, ask: async (s) => (asked.add(s), null) });
+    expect([r.failed, down.filter((s) => !asked.has(s))]).toEqual([[], []]);
+  });
+
   it("asks again to the end a shard that was at work and then did not answer for a moment", async () => {
     const w = await building("room:a");
     let n = 0;

@@ -9,7 +9,7 @@
 import { compareCodePoints } from "@freecorps/ember-server";
 import { runtimeCatalog, wholeCatalog } from "./catalog.ts";
 import { catalogProblems } from "./deploy/preflight.ts";
-import { type Deployment, directoryLosses, putLive } from "./directory-losses.ts";
+import { type Deployment, directoryLosses, onlyOwn, type OwnDeployments, putLive } from "./directory-losses.ts";
 import { type NotDone, seenIn, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
@@ -118,11 +118,11 @@ export async function armedBefore(o: { exec: Exec; project: string; env: string;
  * any more, so then every shard is armed again. `upTo`: the last deployment of which that is known, for a deploy that goes
  * live once more.
  */
-export async function stampDeployed(o: { exec: Exec; project: string; env: string; versionId: string | null; keys: readonly string[]; before: DueState | null; fresh: boolean; own?: number; history(): Promise<readonly Deployment[]>; log(line: string): void }): Promise<{ had: DueState; upTo: string | null }> {
+export async function stampDeployed(o: { exec: Exec; project: string; env: string; versionId: string | null; keys: readonly string[]; before: DueState | null; fresh: boolean; own?: OwnDeployments; history(): Promise<readonly Deployment[]>; log(line: string): void }): Promise<{ had: DueState; upTo: string | null }> {
   let why = "another version was in service, or may have been, while this deploy ran";
   const all = await o.history().catch((e: unknown) => ((why = `Cloudflare's list of deployments could not be read (${(e as Error).message})`), []));
   const at = putLive(all, o.versionId);
-  const alone = at >= 0 && at === (o.own ?? 0);
+  const alone = onlyOwn(all, o.versionId, o.own ?? []);
   const older = all[at + 1]?.id;
   const proven = alone && (o.fresh ? all.length === at + 1 : o.before !== null && o.before.deployment !== null && older === o.before.deployment);
   if (!proven && (o.fresh || o.before)) o.log(`  due indexes: ${why}: every shard is armed again`);
