@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import type { CfClient } from "./deploy/cf.ts";
 import { DeployLease, leaseArgs, LEASED } from "./deploy-lease.ts";
 import type { RegistryExec } from "./directory-registry.ts";
-import { deployments } from "./directory-losses.ts";
+import { type Deployment, deploymentsBackTo } from "./directory-losses.ts";
 import { environmentShards } from "./due.ts";
 import { FAILED_KEPT, type NotDone, type ShardWalkReport, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
@@ -272,9 +272,29 @@ export const GIDX_VAR = "EMBER_GIDX";
 export type ServedVersion = { id: string; builds: Record<string, number>; serving: boolean };
 /**
  * `deployment`: Cloudflare's id of the one in service; going back to an earlier version makes a new one. `serving`: its versions. `versions`: for each
- * deployment asked for, what was in service since. Null: the list does not have it, so nobody can say.
+ * deployment asked for, what was in service since. Null: the list does not have it, so nobody can say. `doubts`: for each, why another
+ * version may have been in service all the same (`gapIn`).
  */
-export type Served = { deployment: string; serving: ServedVersion[]; versions: Array<ServedVersion[] | null> };
+export type Served = { deployment: string; serving: ServedVersion[]; versions: Array<ServedVersion[] | null>; doubts?: Array<string | null> };
+
+/** A list without the deployment that it has to go back to. */
+export const NOT_LISTED = "Cloudflare's list of deployments does not go back to its last build, or that deployment was deleted from it";
+
+/**
+ * Why a deployment may be missing in `range` (the newest first), or null. Anybody can delete one from Cloudflare's list once
+ * another is in service, and nothing tells that it was there but what came after it: the version from before goes live a
+ * second time, or an older one than was in service. Each has other causes too, and then costs a build that was not needed.
+ */
+function gapIn(range: readonly Deployment[], number: (version: string) => number | undefined): string | null {
+  for (let i = range.length - 2; i >= 0; i--) {
+    const [now, was] = [range[i]!, range[i + 1]!];
+    const again = now.split === was.split;
+    const newest = Math.max(...was.versions.map((v) => number(v) ?? -Infinity));
+    const older = now.versions.find((v) => !was.versions.includes(v) && (number(v) ?? Infinity) < newest);
+    if (again || older) return `the version ${(older ?? now.versions[0]!).slice(0, 8)} went live ${again ? "a second time" : "after a newer one"}, as after a rollback whose own deployment was deleted from Cloudflare's list`;
+  }
+  return null;
+}
 
 /**
  * What Cloudflare says was in service from each deployment of `since` on, down to a share of the traffic: the registry knows
@@ -282,19 +302,25 @@ export type Served = { deployment: string; serving: ServedVersion[]; versions: A
  * that ends after the first time would hide what came in between.
  */
 export async function servedVersions(client: CfClient, worker: string, since: readonly string[]): Promise<Served> {
-  const all = await deployments(client, worker);
+  const all = await deploymentsBackTo(client, worker, since);
   const first = since.map((id) => all.findIndex((x) => x.id === id));
   const range = all.slice(0, Math.max(0, ...first) + 1);
   const bad = range.findIndex((x) => !x.id || !x.versions.length || x.versions.includes(""));
   if (!range.length || bad >= 0) throw new Error(`${worker}: Cloudflare names no ${bad > 0 ? `version of the deployment ${all[bad]!.id ?? bad}` : "deployment in service, or no version of it"}`);
+  const numbers = new Map<string, number>();
   const known = new Map(await Promise.all([...new Set(range.flatMap((x) => x.versions))].map(async (id): Promise<[string, ServedVersion]> => {
-    const v = await client.call<{ resources?: { bindings?: Array<{ name?: string; text?: string }> } }>("GET", `/workers/scripts/${worker}/versions/${id}`);
+    const v = await client.call<{ number?: number; resources?: { bindings?: Array<{ name?: string; text?: string }> } }>("GET", `/workers/scripts/${worker}/versions/${id}`);
     const bindings = v?.resources?.bindings;
     if (!Array.isArray(bindings)) throw new Error(`version ${id} of ${worker}: no bindings in the answer`);
+    if (typeof v.number === "number") numbers.set(id, v.number);
     const text = bindings.find((b) => b.name === GIDX_VAR)?.text;
     return [id, { id, builds: text ? (JSON.parse(text) as Record<string, number>) : {}, serving: all[0]!.versions.includes(id) }];
   })));
-  return { deployment: all[0]!.id!, serving: [...known.values()].filter((v) => v.serving), versions: first.map((n) => (n < 0 ? null : [...known.values()].filter((v) => all.slice(0, n + 1).some((x) => x.versions.includes(v.id))))) };
+  return {
+    deployment: all[0]!.id!, serving: [...known.values()].filter((v) => v.serving),
+    versions: first.map((n) => (n < 0 ? null : [...known.values()].filter((v) => all.slice(0, n + 1).some((x) => x.versions.includes(v.id))))),
+    doubts: first.map((n) => (n < 0 ? null : gapIn(all.slice(0, n + 1), (v) => numbers.get(v)))),
+  };
 }
 
 // ------------------------------------------------------------------ the walk
@@ -442,9 +468,10 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
     const bad = o.builds.flatMap((b, i) => {
       const served = since[i] === null ? null : s.versions[asked.indexOf(since[i]!)]!;
       const v = served?.find((x) => x.builds[b.id] !== b.build);
-      if (served && !v) return [];
+      const doubt = since[i] === null ? "the registry has no deployment for it" : !served ? NOT_LISTED : (s.doubts?.[asked.indexOf(since[i]!)] ?? null);
+      if (!v && doubt === null) return [];
       const why = !v
-        ? `nobody can say whether a version without ${b.name} served since its build ${b.build} began: ${since[i] === null ? "the registry has no deployment for it" : "Cloudflare's list of deployments does not go back that far"}`
+        ? `nobody can say whether a version without ${b.name} served since its build ${b.build} began: ${doubt}`
         : `the version ${v.id.slice(0, 8)} ${v.serving ? "serves" : "served"} traffic ${v.builds[b.id] === undefined ? `without ${b.name}` : `with the build ${v.builds[b.id]} of ${b.name}, not ${b.build}`}`;
       return [{ why, spent: { index: b.id, build: b.build, above: null } }];
     });

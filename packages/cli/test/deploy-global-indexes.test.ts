@@ -307,6 +307,26 @@ describe("what was in service since the last deploy", () => {
     expect(w.events).toEqual([`live orders=${build}`]);
   });
 
+  it("ten and more changed secrets need the list's next pages, and no new build", async () => {
+    const w = await world();
+    const { versionId } = await w.run([ORDERS]);
+    for (let i = 0; i < 12; i++) w.outside(w.copyOf(versionId!));
+    const { build } = (await w.record())!;
+    await w.run([ORDERS]);
+    expect(w.events).toEqual([`live orders=${build}`]);
+  });
+
+  it("a rollback whose deployment was deleted builds it again, and says why", async () => {
+    const w = await world();
+    const { versionId } = await w.run([ORDERS]);
+    w.outside(w.cf.addVersion(WORKER, []));
+    w.cf.deleted.add(`d-${WORKER}-${w.cf.history.get(WORKER)!.length}`);
+    w.outside(versionId!);
+    const r = await w.run([ORDERS]);
+    expect(w.said()).toContain(`orders.by_ref is built: a version without it may have been in service: the version ${versionId} went live a second time, as after a rollback whose own deployment was deleted from Cloudflare's list`);
+    expect(r.indexes).toMatchObject({ built: [{ id: A }], outcome: { state: "ready" } });
+  });
+
   it.each([[true, "in service"], [false, "that was in service since its last build"]])("a rollback to a version without the index (still there: %s) builds it again, and says why", async (still, when) => {
     const w = await world();
     const { versionId } = await w.run([ORDERS]);

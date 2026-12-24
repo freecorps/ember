@@ -7,7 +7,7 @@ import { compareCodePoints, globalIndexesOf, type SchemaManifest } from "@freeco
 import { DeployLease } from "../deploy-lease.ts";
 import { deploymentsWith, putLive } from "../directory-losses.ts";
 import type { RegistryExec } from "../directory-registry.ts";
-import { type BuildOutcome, type BuildRecord, finishBuilds, type GidxArmAnswer, GIDX_VAR, type IndexBuild, type IndexRef, readBuilds, recordLive, recordRemoval, removeIndexes, type ServedVersion, servedVersions, startBuilds, withdrawReady } from "../global-indexes.ts";
+import { type BuildOutcome, type BuildRecord, finishBuilds, type GidxArmAnswer, GIDX_VAR, type IndexBuild, type IndexRef, NOT_LISTED, readBuilds, recordLive, recordRemoval, removeIndexes, type ServedVersion, servedVersions, startBuilds, withdrawReady } from "../global-indexes.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "../shards.ts";
 import { CloudflareApiError, type CfClient } from "./cf.ts";
 
@@ -88,12 +88,12 @@ const list = (xs: ReadonlyArray<{ name: string }>) => xs.map((x) => x.name).join
 const gidxVar = (builds: readonly IndexBuild[]) => JSON.stringify(Object.fromEntries(builds.map((b) => [b.id, b.build])));
 
 /** Why `index` cannot keep the build of `r`; null: every version in service since that build went live (`served`) names it. */
-export function whyNew(r: BuildRecord | undefined, served: readonly ServedVersion[] | null, o: { secret: boolean; check: string | null; unsure: string | null }): string | null {
+export function whyNew(r: BuildRecord | undefined, served: readonly ServedVersion[] | null, o: { secret: boolean; check: string | null; unsure: string | null; doubt?: string | null }): string | null {
   if (!r?.build) return "it is new";
   if (!o.secret) return `the Worker has no ${DIRECTORY_SECRET}, so its entries cannot be read any more`;
   if (r.liveSince === null) return "it was removed, or no version with its last build is known to have gone live";
   if (r.incs === null && r.removed < r.build) return "its last build cannot end: an index bucket lost its data, or knows a later build";
-  if (!served) return o.unsure ?? "Cloudflare's list of deployments does not go back to its last build, so a version without it may have been in service";
+  if (!served) return `a version without it may have been in service: ${o.unsure ?? NOT_LISTED}`;
   for (const v of served) {
     const has = v.builds[r.id];
     if (has === r.build) continue;
@@ -101,6 +101,7 @@ export function whyNew(r: BuildRecord | undefined, served: readonly ServedVersio
     if (has === undefined) return `the version ${now} (${v.id.slice(0, 8)}) has no build of it: a rollback, or a deploy made outside this CLI. What that version wrote is in no index bucket`;
     return `the version ${now} (${v.id.slice(0, 8)}) names its build ${has}, not ${r.build}: a rollback, or a deploy made outside this CLI. The index buckets refuse that build, so none of its lookups is complete`;
   }
+  if (o.doubt) return `a version without it may have been in service: ${o.doubt}`;
   if (o.check !== null && r.check !== null && r.check !== o.check) return `${DIRECTORY_SECRET} changed, so its entries cannot be read any more`;
   return r.incs === null ? "its last build is spent" : null;
 }
@@ -120,12 +121,12 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
     const records = await readBuilds(exec, project, env);
     // The secret tells an environment whose registry forgot its indexes.
     if (!indexes.length && !records.size && !hadSecret) return null;
-    if (!o.exists) return { records, deployment: null, serving: [] as ServedVersion[], served: new Map<string, ServedVersion[] | null>(), unsure: null };
+    if (!o.exists) return { records, deployment: null, serving: [] as ServedVersion[], served: new Map<string, ServedVersion[] | null>(), doubts: new Map<string, string | null>(), unsure: null };
     const since = [...new Set([...records.values()].flatMap((r) => r.liveSince ?? []))];
     // An answer that says nothing of the past must not keep a deploy from going live: the indexes are built again.
     let unsure: string | null = null;
     const s = await servedVersions(o.client, o.worker, since).catch((e: unknown) => ((unsure = (e as Error).message), servedVersions(o.client, o.worker, [])));
-    return { records, deployment: s.deployment, serving: s.serving, served: new Map(since.map((id, i) => [id, s.versions[i] ?? null])), unsure };
+    return { records, deployment: s.deployment, serving: s.serving, served: new Map(since.map((id, i) => [id, s.versions[i] ?? null])), doubts: new Map(since.map((id, i) => [id, s.doubts?.[i] ?? null])), unsure };
   };
   const seen = await read();
   if (!seen) return null;
@@ -157,7 +158,7 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   const starts: Array<IndexRef & { why: string }> = [];
   for (const i of indexes) {
     const r = records.get(i.id);
-    const why = o.rebuild?.names.includes(i.name) ? "ember index rebuild asked for it" : whyNew(r, seen.served.get(r?.liveSince ?? "") ?? null, { secret: hadSecret, check, unsure: seen.unsure });
+    const why = o.rebuild?.names.includes(i.name) ? "ember index rebuild asked for it" : whyNew(r, seen.served.get(r?.liveSince ?? "") ?? null, { secret: hadSecret, check, unsure: seen.unsure, doubt: seen.doubts.get(r?.liveSince ?? "") ?? null });
     if (why) starts.push({ ...i, why });
     else report.kept.push({ ...i, build: r!.build });
   }

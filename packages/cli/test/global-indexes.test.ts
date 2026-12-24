@@ -640,6 +640,53 @@ describe("what was in service decides `ready`", () => {
     }
   });
 
+  it("reads every page of the list: 10 deployments are not all that Cloudflare has", async () => {
+    const w = await building("room:a");
+    for (let i = 0; i < 230; i++) w.goLive(map(w.builds));
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+    const pages = () => w.cf.calls.filter((c) => c.path.includes("/deployments")).map((c) => c.path.split("deployments")[1]);
+    expect(pages()).toEqual(["", "?per_page=100&page=1", "?per_page=100&page=2", "?per_page=100&page=3", ""]);
+    // One that made another while the pages were read moves the rest down: none is there twice, and none is missed.
+    const s = await building("room:a");
+    s.goLive(null);
+    for (let i = 0; i < 120; i++) s.goLive(map(s.builds));
+    const served: BuildRun["served"] = (since) => servedVersions({ call: async (...a: Parameters<typeof s.cf.client.call>) => {
+      const r = await s.cf.client.call(...a);
+      if (a[1].includes("page=1")) s.goLive(map(s.builds));
+      return r;
+    } } as never, WORKER, since);
+    expect(await s.finish(s.builds, { served })).toMatchObject({ state: "restart", why: expect.stringContaining("served traffic without orders.by_ref") });
+  });
+
+  it("a deployment that was deleted from the list leaves a doubt, which is no proof", async () => {
+    type W = Awaited<ReturnType<typeof building>>;
+    const outside = (w: W) => (w.goLive(null), w.cf.deleted.add(w.deployment()));
+    const histories: Array<[string, (w: W) => void, string]> = [
+      ["back to the version of the build", (w) => (outside(w), w.serve(w.live.since)), "went live a second time"],
+      ["back to one from before the version in service", (w) => {
+        const [older] = w.goLive(map(w.builds));
+        w.goLive(map(w.builds));
+        outside(w);
+        w.serve(older!);
+      }, "went live after a newer one"],
+    ];
+    for (const [name, go, why] of histories) {
+      const w = await building("room:a");
+      go(w);
+      const r = await w.finish(w.builds);
+      expect(r, name).toMatchObject({ state: "restart", why: expect.stringContaining(why), spent: [{ above: null }] });
+      expect((r as { why: string }).why, name).toContain("nobody can say whether a version without orders.by_ref served since");
+      expect(w.ready(A.id, w.build)).toBe(0);
+    }
+    // Neither a changed secret nor the steps of a gradual deploy, back to its first version included, are one.
+    const w = await building("room:a");
+    const next = w.cf.addVersion(WORKER, [{ type: "plain_text", name: "EMBER_GIDX", text: JSON.stringify(map(w.builds)) }]);
+    for (const share of [10, 50]) w.cf.deployNow(WORKER, [{ version_id: next, percentage: share }, { version_id: w.live.since, percentage: 100 - share }]);
+    w.serve(w.live.since);
+    w.goLive(map(w.builds));
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+  });
+
   it("looks from where the last look ended, so a list need not go back to the build's first deployment for ever", async () => {
     const w = await building("room:a");
     const first = w.deployment();
@@ -668,13 +715,13 @@ describe("what was in service decides `ready`", () => {
 
   it("an answer that does not say it is an error, never \"no other version\"", async () => {
     const ask = (deployments: unknown, version: unknown = { resources: { bindings: [] } }, since = ["d1"]) =>
-      servedVersions({ call: async (_: string, path: string) => (path.endsWith("/deployments") ? { deployments } : version) } as never, WORKER, since);
+      servedVersions({ call: async (_: string, path: string) => (path.includes("/deployments") ? { deployments } : version) } as never, WORKER, since);
     const one = { id: "d1", versions: [{ version_id: "v1" }] };
     for (const none of [undefined, [], [{ id: "d1" }], [{ id: "d1", versions: [] }, one], [{ versions: one.versions }]]) await expect(ask(none)).rejects.toThrow("Cloudflare names no deployment in service, or no version of it");
     // Also one in between, which may have been without the index.
     for (const versions of [undefined, [], [{}]]) await expect(ask([{ ...one, id: "d3" }, { id: "d2", versions }, one])).rejects.toThrow("Cloudflare names no version of the deployment d2");
     for (const v of [null, {}, { resources: {} }, { resources: { bindings: "x" } }]) await expect(ask([one], v)).rejects.toThrow("version v1 of ember-chat-prod: no bindings in the answer");
     const [v1, v2] = ["v1", "v2"].map((id) => ({ id, builds: {}, serving: id === "v2" }));
-    expect(await ask([{ id: "d2", versions: [{ version_id: "v2" }] }, one], undefined, ["d1", "d0", "d2"])).toEqual({ deployment: "d2", serving: [v2], versions: [[v2, v1], null, [v2]] });
+    expect(await ask([{ id: "d2", versions: [{ version_id: "v2" }] }, one], undefined, ["d1", "d0", "d2"])).toEqual({ deployment: "d2", serving: [v2], versions: [[v2, v1], null, [v2]], doubts: [null, null, null] });
   });
 });
