@@ -631,6 +631,40 @@ export class OfflineStore implements StorageAdapter {
     return out;
   }
 
+  /**
+   * A local run's value with the known rows in place of the copies the handler got of them, where it changed nothing
+   * in them (`reader`: a re-run returns the objects of the previous one). What the handler returned is not written: it
+   * may keep an object of its own between runs.
+   */
+  private asKnown(shard: string, value: unknown): unknown {
+    const walk = (x: unknown, depth: number): unknown => {
+      if (typeof x !== "object" || x === null) return x;
+      if (depth > 64) throw new Error("too deep");
+      if (Array.isArray(x)) {
+        let out: unknown[] | undefined;
+        for (let i = 0; i < x.length; i++) {
+          const v = walk(x[i], depth + 1);
+          if (v !== x[i]) (out ??= x.slice())[i] = v;
+        }
+        return out ?? x;
+      }
+      if (!isPlainObject(x)) return x;
+      const row = typeof x._id === "string" ? this.rows.get(`${shard}\u0000${x._id}`) : undefined;
+      if (row && sameValue(row, x)) return row;
+      let out: Record<string, unknown> | undefined;
+      for (const k of Object.keys(x)) {
+        const v = walk(x[k], depth + 1);
+        if (v !== x[k]) (out ??= { ...x })[k] = v;
+      }
+      return out ?? x;
+    };
+    try {
+      return walk(value, 0);
+    } catch {
+      return value;
+    }
+  }
+
   /** Reads rows by id from the backend (async readers: fetch and retry until nothing is missing). */
   private async readRows(shard: string, ids: string[]): Promise<Map<string, Doc | null>> {
     const m = this.options.schema.manifest;
@@ -1029,7 +1063,7 @@ export class OfflineStore implements StorageAdapter {
         continue;
       }
       if (!out) throw error;
-      return out;
+      return { value: this.asKnown(req.shard, out.value), readSet: out.readSet };
     }
   }
 

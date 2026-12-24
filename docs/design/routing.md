@@ -548,9 +548,17 @@ the index later has a higher one. The record stays, also if the deploy then fail
 3. **The announcement comes before the deploy** (2a): the CLI tells each index bucket the build and `removed + 1`
    (`since`), takes back its `inc`, and only then deploys the version that names the build. In the other order a shard
    could be done with the build before a bucket had heard of it, and a bucket that lost its data between the two would be
-   marked ready without those rows. **The first deploy with index buckets** has nobody to announce to, so it names no build:
-   an index without one is held back, its pairs wait in the outbox, nothing is sent and no lookup is complete. Then the
-   CLI announces the build and deploys the same version with it.
+   marked ready without those rows.
+
+   **So a deploy that adds or rebuilds a global index goes live twice** (2c), with the same code. The first version names
+   no build for that index: it is held back, its pairs wait in the outbox, nothing is sent and no lookup is complete. Then
+   the CLI announces the build, and the second version names it. The first deploy with index buckets has to do this, since
+   before it there is nobody to announce to, and one path for every build is worth one more restart of the Durable Objects.
+   Four rules go with it. Only a deploy that adds or rebuilds an index pays it. The CLI says beforehand that it goes live
+   twice, and why. The checks of the deploy run for both, and a second one that fails does not take the first back. If the
+   deploy dies between the two, the app works, the index is not complete, and the next `ember deploy` goes on from there
+   without a flag. `--gradual` is refused when a deploy adds, removes or rebuilds a global index, with an error that says to
+   run it without; a split between two versions that name the same builds stays allowed.
 
    **A deploy that fails after its announcement** leaves the buckets with a higher `build` and the old `ready`. The
    running version asks for its own build, which is still `ready`, and every source keeps counting, so its lookups stay
@@ -561,10 +569,35 @@ the index later has a higher one. The record stays, also if the deploy then fail
    **The walk** then calls every shard of the catalog (`POST directory/arm`, 50/s), which wakes the idle ones and says
    when each is done, and at the end reads the catalog again for new ones. A shard is done with a build when its state
    has it **and no lane of the index is still to be opened** (2a): a source that was not heard since the build began
-   becomes void. Same code, record and resume as the `.due()` walk. A lossy catalog is walked and reported, never marked
-   ready.
-4. **`ready`**: once every shard is done, **and no version without the index takes traffic any more** (not even a share
-   of it; what counts as one is below), the CLI sends each bucket the build with its `inc`. A bucket that was emptied
+   becomes void. Same code, record and resume as the `.due()` walk, except that a shard which is still sending its rows is
+   asked again, for up to 10 minutes after the others. A lossy catalog is walked and reported, never marked ready.
+
+   **Another machine can go on with a walk** (2c), so what the buckets answered to the announcement has to outlive the
+   process. The registry keeps one digest of all N `inc`s per index. Every walk begins by announcing the same build again,
+   which changes nothing in a bucket that still knows it, and compares the digest. If it differs, a bucket was emptied, its
+   `ready` was taken back or the directory secret changed since, and the shards that are already done with this build would not send it their rows again: the
+   CLI starts a new build. So it does when a bucket or a shard names a higher number than the registry.
+
+   It goes on where the last run stopped only if nothing can have happened to a shard that counted then. The registry has
+   the id of Cloudflare's deployment that was in service (`live_since`, step 4), and the progress a count and a digest of the
+   catalog's names up to its cursor. If either is another one, the walk begins at the first shard: a shard created below the cursor was never asked. No cursor is kept
+   when the list of shards could not be read again at the end. The walk of `.due()` shares the rule for the names.
+4. **`ready`**: once every shard is done, **and every version that had any traffic since the build began, not only the
+   newest, names this very build**, the CLI sends each bucket the build with its `inc`. It asks Cloudflare which versions those
+   were before anything else, and again right before `ready` with the deploy lock in its hands (below), since the
+   registry knows only what was deployed from it and to its end. It looks from the deployment with which the build went live
+   (`live_since`, recorded under the lock), and then from the one where the last look ended. If Cloudflare's list does not
+   have that deployment any more, or the registry has none, nobody can say what served, and that counts as a version
+   without the index. (By the deployment, not by its version: one that was in service twice would hide what came
+   between, if the list ended there. How far back the list goes is not measured; a list that is too short costs a build,
+   never a wrong answer.) A version that does not name the build spends it, also one
+   that is gone again: the shards it served dropped what they knew of the index. Back under the build, one of them is done as
+   soon as it sent the rows it has, at once if it has none, and the buckets never hear of the keys that went meanwhile. So the registry
+   records the removal that this was, and the index needs a new build. Buckets that took `ready` before this came to light
+   (some of them, if the run before did not reach all, or all) have it taken back at once, with the removal's number, or
+   lookups would go on saying `complete` without what was written meanwhile. The outcome says that lookups are incomplete until the next
+   deploy, or names the buckets that could not be told; running it again tells them. If only the deployment is another one, the walk is
+   run again. A bucket takes no `ready` for a build it has not heard of. A bucket that was emptied
    since has another `inc` or none and refuses, and the CLI starts over with the next number, since the shards already
    said they are done with this one. From `ready` on, the sources that did not call since the build began are void:
    their shards have no rows for this bucket.
@@ -573,12 +606,29 @@ the index later has a higher one. The record stays, also if the deploy then fail
 
 **A version without the index** writes rows and tells nobody, so `ready` must not survive it. Before such a version
 takes any traffic, a gradual split included, the CLI records the removal and withdraws `ready` in every bucket, with a
-new `inc`, so that a late `ready` is refused. A version that holds the index back counts as one without it, and so does
+new `inc`, so that a late `ready` is refused. The withdrawal has the removal's number: a bucket that knows a later build
+does nothing, so a deploy that slept past its lock takes no `ready` back from the build of another one. A version that holds the index back counts as one without it, and so does
 one whose build is below `since`: it has the index, but the buckets refuse its shards. If the deploy then fails, the
-index stays incomplete; the record tells the next deploy that it needs a build. The CLI does not see a rollback made
-elsewhere (`wrangler rollback`, the Cloudflare dashboard). The next deploy detects one still in place and builds again.
-If it was also undone elsewhere, with no deploy in between, shards that slept since are missing while `complete` is
-true: **run `ember index rebuild` after any rollback made outside the CLI**, as with `ember due arm`.
+index stays incomplete; the record tells the next deploy that it needs a build.
+
+**If `ready` cannot be taken back in every bucket, the deploy stops** (2c), after a few tries with a wait, before anything
+goes live. The message names the index, the buckets that did not answer and the flag that goes on all the same, and what
+that risks: for a while a lookup may say that nobody has the key when somebody has. The flag leaves a record, because the
+removal took its number before the first try. So the index's build is spent: when the index comes back it gets a new number
+and is built again, whatever those buckets say.
+
+**Rollback.** The CLI has no command for it today (`ember expo rollback` is about app updates): going back is `ember deploy`
+of the older code, or `wrangler rollback` or the Cloudflare dashboard, which the CLI does not see.
+
+| Back to | With `ember deploy` | Outside the CLI |
+|---|---|---|
+| a version **without the index** | It removes the index: number, `ready` taken back, then live. When the index returns, it is built again | `ready` stays, and what the app writes meanwhile reaches no bucket. That version asks no lookup of the index. The next `ember deploy` finds that the version in service is not the registry's, and builds again |
+| a version with **the index and an older build** | It cannot happen: the deploy gives the older code the build that is in service, or a new one | Its lookups are never complete. The later build began with a version that held the index back, which took a removal's number, so the buckets answer the older one `old`. Its shards keep their pairs and send them once a version with a later build runs. The next `ember deploy` builds again |
+
+If a rollback made outside the CLI is also undone outside it, Cloudflare's list of deployments is all that shows it. While
+a build is under way, the CLI reads that list before `ready` (step 4). **Once the index is `ready`, nobody looks until the next
+command does** (it then takes `ready` back): what shards wrote during the rollback without the index, and have not sent since, is missing while `complete`
+is true. So **run `ember index rebuild` after any rollback made outside the CLI**, as with `ember due arm`.
 
 **Nothing from before a removal counts once the index is back** (`since`, 2a). A bucket answers `old` to a call that
 names a build below it, and changes nothing: not a batch that comes late, nor a first opening, nor a shard that still
@@ -599,17 +649,40 @@ So the pages never have to ask whether the index is wanted again: they delete ro
 
 - *A later deploy adds the index again.* Its number is higher, so a removal that comes after its announcement does
   nothing. One that came before costs a resend, which a new build is anyway.
-- *Two deploys at once.* In an environment with index buckets, every deploy holds the registry's lock (`dir_op`,
-  catalog.md §7.4) for its last step: it reads the indexes' records again, stops if one changed since it began, and puts
-  its version in service. A deploy that adds, removes or rebuilds a global index holds it from the number on. So no
-  version can land over another's change that it has not seen (slice 2c). The lock can be broken by hand, and then the
-  buckets still refuse what is older than the removal. For that case the deploy that has the index also reads `removed`
-  during its walk and after it; if that number is later than its own, it takes a new one and starts a build. It has to
-  look *during* the walk, since shards that are answered `old` are never done.
+- *Two deploys at once.* In an environment with index buckets, every deploy holds the deploy lock (below) for its last
+  step: it reads the indexes' records again, stops if one changed since it began, and puts its version in service. A deploy
+  that adds, removes or rebuilds a global index holds it from the number on. So no version can land over another's change
+  that it has not seen. A walk also reads `removed` while it goes on and after it; if that number is later than its own
+  build, it stops: the index is another deploy's now. It has to look *during* the walk, since shards that are answered `old`
+  are never done.
 - *The registry went back* (a backup). The next number is still higher than every earlier one, by the clock. If it has
   forgotten a removal, the buckets have not: `least` says so. A removal that no bucket had heard of leaves its
   entries. Nobody can ask for them, since no version has the index, and if it comes back, its new build makes them void or
   confirms them.
+
+**The deploy lock** (2c) is not the directory lock (`dir_op`, catalog.md §7.4). That one never ends by itself, because a
+migration that crashed must stay locked until it is resumed. A CI job killed in a deploy's last step may not leave every
+later deploy waiting for a person. So this lock has columns of its own beside it, `deploy_op`, `deploy_op_at` and
+`deploy_op_until`:
+
+- It holds for 5 minutes by D1's clock, and its holder renews it between the parts of the step. A renewal after that time
+  fails, also when nobody took the lock: another deploy may have come and gone.
+- The two locks keep each other out: this one is not taken while `dir_op` is held, nor `dir_op` while this one is valid.
+- Taking a number needs it, in the same statement.
+- The error of a deploy that finds it says who holds it, since when and until when.
+- Whoever takes one that has ended looks first at what is live, reads the registry again and starts the step anew.
+- `ember destroy` refuses while it is valid, before it deletes anything.
+- **An older CLI on the same registry knows nothing of it**: it neither takes it nor waits for it. Its deploy may land in
+  the last step of another one, and its `migrate` may begin there. So every machine that deploys to an account needs a CLI
+  with this lock before the app gets its first global index. What an older one deploys names no build, so to the next walk
+  or deploy it is a version without the index that the CLI did not put in service.
+
+Cloudflare's deploy call takes no condition, so nothing can refuse it once it is sent. Right before it, the holder renews
+the lock and gives up unless what is left, counted from before the renewal, is twice the call's time-out. **What is left of
+the problem:** a deploy is killed after it sent that call, and the call lands once the lock is over. The registry knows
+nothing of it. That is why `ready` asks Cloudflare and not the registry (step 4): a version that landed late, or a share of
+the traffic on one, keeps the index incomplete and the CLI says to deploy again. A call that lands even later, after a whole
+walk, is a rollback made outside the CLI, with the same remedy.
 
 **A lost bucket, or any doubt:** `ember index rebuild <index> --yes` starts a new build of the whole index. Like
 `reregister` (catalog.md §4.3), it deploys the running version again with the new var, which restarts every Durable
@@ -730,7 +803,7 @@ lag, and `t.directory.failNext(n)` (which exists) also covers lookups.
 
 A small exhaustive model (`packages/runtime/test/gidx-model/`, CI row `test (gidx-model)`) covers 2 to 4 and 7 to 9, and 1
 as far as it shows at rest: whatever stays is true. A lane's faults combine, but two sources, two buckets, two indexes
-and two pages of rows matter in different ways, so it is 46 jobs, each with one or two of these and a budget of events:
+and two pages of rows matter in different ways, so it is 55 jobs, each with one or two of these and a budget of events:
 
 - a key that moves, calls that are lost, answers that are lost, copies that arrive at any later point, restarts;
 - a restore, twice, and to before the first contact; writes lost without a new epoch, followed by new commits;
@@ -745,7 +818,11 @@ and two pages of rows matter in different ways, so it is 46 jobs, each with one 
   complete, and one of a later version falls under exception (c);
 - two deploys at once, the one that has the index landing after the removal, with the lower number;
 - a deploy that fails after its announcement;
-- a bucket emptied at any point, between "done" and `ready` too; `forget` and then a write, or a late opening.
+- a bucket emptied at any point, between "done" and `ready` too; `forget` and then a write, or a late opening;
+- a version without the index that the CLI did not put in service, before, during and after a walk, once and twice, also when
+  only some buckets have taken `ready`, and a
+  shard that such a version creates while the walk goes on. The model showed that a new build is not enough after one: a
+  first opening from before it could come late and count, so the CLI records the removal that nobody had (`since`).
 
 What an exception of invariant 4 covers ends where it should: `forget` at the shard's next accepted call, and lost
 writes at the next build's `ready`, so a rebuild has to repair them. At rest, the one late call that the model does not
@@ -753,11 +830,13 @@ hold against the protocol is the first opening of §3.8.
 
 **Not in the model**, only in the tests of the code: the bytes of a page, the secret's check, the pages of a lookup, a sweep
 of several turns and when it begins (in the model it may run at any time), the deletion in pages of what was removed, and
-everything about time: slots, pauses, backoffs and the alarm. Nor how a shard gets the proof of an open layout: in the model
+everything about time: slots, pauses, backoffs and the alarm. Nor how the CLI finds out (Cloudflare's list, the digest of
+the names): the model's walk sees before its first `ready` what these show it, a later command sees it after, or, in a seeded bug, does not see it. One history joins the
+CLI's walk with real shards, buckets and a D1 (`packages/runtime/test/index-build-walk.test.ts`). Nor how a shard gets the proof of an open layout: in the model
 it comes at some point, which is what the tests of `Shard` have to show, and no bucket is ever written under a wrong one.
 
 An import step is a commit to this protocol, so it has no event of its own; that a running job survives the step's new
-epoch is a test (`test/gidx.test.ts`). *Measured:* about 1,390,000 states and 3.5 million transitions, 56 to 63 s on a
+epoch is a test (`test/gidx.test.ts`). *Measured:* about 1,530,000 states and 3.9 million transitions, 51 to 85 s on a
 busy laptop with 8 processes; the runner fails above 2 minutes.
 
 It catches these seeded bugs, each in a named job and by a named invariant: `ack-ignores-ver`, `mark-strict` (equal
@@ -767,7 +846,8 @@ refused), `no-mark`, `nonce-not-checked`, `late-opening-accepted`, `opening-on-n
 `announce-after-the-deploy`, `number-given-twice`, `ready-after-wipe`, `removal-up-to-the-live-build`,
 `remove-without-build`, `removal-keeps-inc`, `removal-unseen`, `old-calls-count`, `lookup-ignores-since`,
 `held-back-drops-owed`, `held-back-resent`, `epochs-start-at-one`, `resend-keeps-epochs`, `job-widened-keeps-cursor`,
-`closed-for-good`, `closed-is-no-break` and `restore-known-buckets-only`.
+`closed-for-good`, `closed-is-no-break`, `gap-unseen`, `gap-walked-again`, `gap-without-a-number`, `gap-keeps-ready`, `new-shard-unseen` and
+`restore-known-buckets-only`.
 
 The model is written by hand beside the code, so random histories of the real code (`packages/server/test/gidx.test.ts`)
 check the same invariants over SQLite.
@@ -796,7 +876,7 @@ In workerd, with an object killed at the step, each ending in invariant 2:
 | **1b** | CLI: secret at deploy, `keys rotate --tokens`; docs; invitations in `examples/files-auth-jobs` | ≈ 250 + 350 |
 | **2a** | `gidx.ts` (source and bucket, pure), the model, schema option, types, codegen. Deploys refuse the option until 2c | ≈ 900 + 1,000 |
 | **2b** | Runtime, in three parts. **2b1**: the index buckets' role, admission, the alarm. **2b2**: the shard's side: drain, restore, import, accept; nothing is sent until the layout is open (§3.2). **2b3**: first the limits by work, below; then `ctx.directory`. Crash tests, singleton guard rows | ≈ 1,000 + 1,300 |
-| **2c** | CLI: builds, walk, `ember index status, lookup, rebuild, ready, forget`; admin endpoints; dashboard | ≈ 900 + 700 |
+| **2c** | CLI, in three parts. **2c1**: the admin endpoints; the registry's numbers, the deploy lock, the calls to the buckets and the walk (§3.7), which no command uses yet. **2c2**: `ember deploy`: the directory secret, builds and removals, its last step under the lock, `ember dev`; the runtime's marker, which ends the refusal of 2a. **2c3**: `ember index status, lookup, rebuild, ready, forget` and the operator's docs; the dashboard after it, if at all | ≈ 1,300 + 1,100 |
 | **2d** | Docs, a webhook example, the Cloudflare run, the criteria one by one | ≈ 200 + 300 |
 
 **The limits had to count work before anything outside could cause a lookup** (the first part of 2b3, from the review of

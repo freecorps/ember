@@ -76,6 +76,22 @@ describe("runLocalMutation", () => {
     expect(runLocalMutation(read, {}, { schema, reader: overlayReader(sqlLocalReader(local, schema), schema) }).value).toEqual(["a", "ab", "ab", "c", "abc"]);
   });
 
+  it("lastCreationTime: rows of runs in one millisecond come in the order of the runs", () => {
+    const r = overlayReader(EMPTY, schema);
+    const author = runLocalMutation(mutation((ctx) => ctx.db.insert("users", { name: "Ada", email: "ada@x.dev", admin: false })), {}, { schema, reader: r }).value as string;
+    const send = mutation((ctx, { bodies }) => bodies.forEach((body: string) => ctx.db.insert("messages", { channel: "a", body, likes: 0, author })), { bodies: v.array(v.string()) });
+    let last = 0;
+    const all = ["a", "b", "c", "d", "e", "f"].map((x) => [`${x}1`, `${x}2`]);
+    for (const [i, bodies] of all.entries()) {
+      last = runLocalMutation(send, { bodies }, { schema, reader: r, now: 10, seed: i, lastCreationTime: last }).lastCreationTime;
+    }
+    // A run that inserts nothing gives back what it was given.
+    expect(runLocalMutation(send, { bodies: [] }, { schema, reader: r, now: 99, lastCreationTime: last }).lastCreationTime).toBe(last);
+    const rows = runLocalQuery(byChannel, { channel: "a" }, { schema, reader: r }).value as Doc[];
+    expect(rows.map((m) => m.body)).toEqual(all.flat());
+    expect(rows.at(-1)!._creationTime).toBe(last);
+  });
+
   it("insert(table, (id) => doc) builds the document from its id, as on the server", () => {
     const r = overlayReader(EMPTY, schema);
     const id = runLocalMutation(mutation((ctx) => ctx.db.insert("users", (id: string) => ({ name: id, email: "a@x.dev", admin: false }))), {}, { schema, reader: r }).value as string;

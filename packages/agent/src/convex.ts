@@ -1,0 +1,47 @@
+/**
+ * `@freecorps/ember-agent/convex`: the names, shapes and types of `@convex-dev/agent` 0.7.14 over this package's threads
+ * and messages, so that a Convex app keeps its calls:
+ *
+ *   // ember/ember.config.ts
+ *   import { agent } from "@freecorps/ember-agent/convex";
+ *   export default defineApp().use(agent);
+ *
+ *   // ember/threads.ts
+ *   import { createThread, saveMessage } from "@freecorps/ember-agent/convex";
+ *   export const start = mutation({
+ *     args: { text: v.string() },
+ *     handler: (ctx, { text }) => {
+ *       const threadId = createThread(ctx, components.agent, { title: text });
+ *       saveMessage(ctx, components.agent, { threadId, prompt: text });
+ *       return threadId;
+ *     },
+ *   });
+ *
+ * In a query or a mutation the calls return their value (PLAN D6), in an action a Promise. What else is not as in
+ * Convex: README.md, "Coming from Convex".
+ */
+export { agent, type AgentComponent } from "./convex/component.ts";
+export { createThread, getThreadMetadata, listMessages, saveMessage, saveMessages, updateThreadMetadata, type SaveMessageArgs, type SaveMessagesArgs } from "./convex/client.ts";
+export { docsToModelMessages, extractText, isTool, serializeDataOrUrl, sorted, toModelMessage, toModelMessage as deserializeMessage } from "./convex/content.ts";
+export { listUIMessages, toUIMessages, type UIMessage } from "./convex/ui.ts";
+export {
+  vAssistantMessage,
+  vContent,
+  vMessage,
+  vMessageDoc,
+  vPaginationResult,
+  vProviderMetadata,
+  vSource,
+  vSystemMessage,
+  vThreadDoc,
+  vToolMessage,
+  vUsage,
+  vUserMessage,
+  type Message,
+  type MessageDoc,
+  type ProviderMetadata,
+  type SourcePart,
+  type ThreadDoc,
+  type Usage,
+} from "./convex/validators.ts";
+export type { AgentInstallConfig } from "./component.ts";

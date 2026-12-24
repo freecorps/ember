@@ -74,6 +74,29 @@ describe("fromAuth routing", () => {
     c.close();
   });
 
+  it("a mutation called before the token is known sends the arguments of the call, whatever the caller does to them while it waits", async () => {
+    const s = server();
+    let give!: (token: string) => void;
+    const token = new Promise<string>((resolve) => (give = resolve));
+    const c = makeClient(s, { defaultShard: undefined as never, auth: () => token });
+    const args = { body: "first" };
+    const p = c.mutation(add, args);
+    args.body = "changed";
+    give(jwt({ sub: "ana", org: "a" }));
+    await p;
+    expect(s.rows("org:a", "notes").map((n) => n.body)).toEqual(["first"]);
+    c.close();
+  });
+
+  it("arguments that are no object reject the call, also before the token is known", async () => {
+    const c = makeClient(server(), { defaultShard: undefined as never, auth: () => new Promise<string>(() => {}) });
+    let error: unknown;
+    c.mutation(add, "text" as never).catch((e: unknown) => (error = e));
+    await tick();
+    expect(error).toMatchObject({ code: "bad_args" });
+    c.close();
+  });
+
   it("a token's payload is decoded once, however many calls route by its claim (and the multi-tab keys read it)", async () => {
     const s = server();
     const nonce = `n${Math.random().toString(36).slice(2)}`;

@@ -45,6 +45,11 @@ export const BUGS = {
   "job-widened-keeps-cursor": "a resend that ends takes the shard's build of now, not the one it began with",
   "closed-for-good": "a shard that lost the proof of an open layout never gets it again",
   "closed-is-no-break": "such a shard goes on where it was, once it has the proof again",
+  "gap-unseen": "the walk does not see that a version without the index served since the build began",
+  "gap-walked-again": "after such a version the walk begins again with the same build, not with a new one",
+  "gap-without-a-number": "the build after such a version takes calls from before it, since no removal was recorded",
+  "gap-keeps-ready": "the buckets that took `ready` before such a version came to light keep it",
+  "new-shard-unseen": "`ready` only waits for the shards that were there when the walk began",
   "restore-known-buckets-only": "after a restore, only the buckets the restored shard remembers are opened",
 } as const;
 export type Bug = keyof typeof BUGS;
@@ -61,10 +66,12 @@ export type Job = {
    * `bookmarked`: settled, with row 0 delivered, and a bookmark of that.
    */
   start: "settled" | "added" | "bookmarked";
+  /** The last `unborn` sources are created later (`born`). */
+  unborn?: number;
   /** How often each of these can happen in a run. */
   budget: Partial<Record<Fault, number>>;
 };
-const FAULTS = ["mutate", "crash", "fail", "late", "snap", "restore", "lose", "wipe", "build", "rollback", "forget", "remove", "abort", "race", "close"] as const;
+const FAULTS = ["mutate", "crash", "fail", "late", "snap", "restore", "lose", "wipe", "build", "rollback", "forget", "remove", "abort", "race", "close", "gap", "born"] as const;
 export type Fault = (typeof FAULTS)[number];
 
 type Pair = [row: number, key: number, present: number];
@@ -92,6 +99,8 @@ type Source = Durable & {
    * the last number given to the index by then, plus 1 (0: nothing is lost). A later build repairs it. */
   brk: number[];
   lost: number[];
+  /** 1: it runs, or was created by, a version without the index that the CLI did not put there. */
+  gap: number[];
 };
 /** `gone`: forgotten, to be swept. */
 type Held = { ep: number; nonce: number; ver: number; more: number; floor: number; build: number; gone: number };
@@ -108,7 +117,11 @@ export type State = {
   cut: number[];
   on: number[];
   need: number[];
-  walk: Array<{ build: number; inc: number[]; done: number; sent: number } | null>;
+  /** `known`: the sources there were when it began. */
+  walk: Array<{ build: number; inc: number[]; done: number; sent: number; known: number } | null>;
+  /** Per index: a version without it has served since its last build began, and the CLI has not dealt with that. */
+  gone: number[];
+  born: number[];
   /** Removals that a bucket was not told of yet: per bucket and index, the number (0: none). */
   drop: number[];
   /**
@@ -156,7 +169,7 @@ export class GidxModel implements Model<State> {
   private readonly has = (b: Bug) => this.bugs.has(b);
 
   initial(): State[] {
-    const { sources, buckets, indexes, rows, keys, start, budget } = this.j;
+    const { sources, buckets, indexes, rows, keys, start, budget, unborn = 0 } = this.j;
     const zeros = (n: number) => new Array<number>(n).fill(0);
     const nulls = <T>(n: number) => new Array<T | null>(n).fill(null);
     const added = start === "added";
@@ -178,6 +191,7 @@ export class GidxModel implements Model<State> {
       page: null,
       brk: zeros(indexes * buckets),
       lost: zeros(indexes),
+      gap: zeros(indexes),
     });
     let fresh = 1;
     const bucket = (): Bucket => ({
@@ -197,12 +211,15 @@ export class GidxModel implements Model<State> {
       // The first version holds the index back, since its buckets have not heard of it: the build follows.
       need: Array.from({ length: indexes }, () => (added ? 1 : 0)),
       walk: nulls(indexes),
+      gone: zeros(indexes),
+      born: Array.from({ length: sources }, (_, at) => (at < sources - unborn ? 1 : 0)),
       drop: zeros(buckets * indexes),
       forgot: zeros(buckets * indexes * sources),
       left: FAULTS.map((f) => budget[f] ?? 0),
       fresh: 0,
     };
     s.fresh = fresh;
+    s.src.forEach((x, at) => !s.born[at] && [x.row, x.env, x.on, x.has, x.st, x.since].forEach((of) => of.fill(0)));
     if (start === "bookmarked")
       s.src.forEach((x, at) => {
         [x.v, x.row[0]] = [1, 1];
@@ -229,7 +246,22 @@ export class GidxModel implements Model<State> {
       if (since > ix.since) Object.assign(ix, { since, ready: 0, inc: st.fresh++ });
       return ix.inc;
     });
-    st.walk[i] = { build, inc, done: 0, sent: 0 };
+    st.walk[i] = { build, inc, done: 0, sent: 0, known: this.there(st) };
+  }
+  private there(st: State): number {
+    return st.born.reduce((m, b, s) => m | (b << s), 0);
+  }
+  /**
+   * What `s` writes under a version without index `i` is recorded nowhere, and nobody told the buckets. Before the walk gives
+   * `ready` the CLI has to see that; a bucket that has it answers without those writes until a command looks (exception (c)).
+   */
+  private without(st: State, s: number, i: number) {
+    const [x, w] = [st.src[s]!, st.walk[i]];
+    x.on[i] = 0;
+    this.boot(x);
+    x.gap[i] = 1;
+    const seen = w && !w.sent;
+    x.lost[i] = seen ? w.build : st.top[i]! + 1;
   }
 
   // ---- the shard (GidxSource)
@@ -249,7 +281,8 @@ export class GidxModel implements Model<State> {
       const empty = !x.row.some((k) => k);
       x.st[i] = x.on[i] && empty ? x.env[i]! : 0;
       x.since[i] = x.on[i] ? x.env[i]! : 0;
-      x.lost[i] = 0;
+      if (!x.gap[i]) x.lost[i] = 0;
+      x.gap[i] = 0;
       if (x.job?.i === i) x.job = null;
       for (let b = 0; b < this.j.buckets; b++) {
         x.lanes[this.lane(i, b)] = null;
@@ -481,9 +514,12 @@ export class GidxModel implements Model<State> {
     const deploy = (n: State, i: number) => {
       n.on[i] = 1;
       n.need[i] = 0;
-      for (let s = 0; s < sources; s++) current(n, s);
+      for (let s = 0; s < sources; s++) if (n.born[s]) current(n, s);
     };
     const start = (n: State, i: number) => {
+      // What a version without the index did is a removal that nobody recorded.
+      if (n.gone[i] && !this.has("gap-without-a-number")) n.cut[i] = ++n.top[i]!;
+      n.gone[i] = 0;
       if (!this.has("number-given-twice")) n.target[i] = ++n.top[i]!;
       if (this.has("announce-after-the-deploy")) {
         deploy(n, i);
@@ -495,6 +531,14 @@ export class GidxModel implements Model<State> {
     };
 
     st.src.forEach((x, s) => {
+      if (!st.born[s]) {
+        if (st.walk.some((w) => w && !w.sent))
+          fault("born", `s${s} is created, by a version without the index`, (n) => {
+            n.born[s] = 1;
+            for (let i = 0; i < indexes; i++) this.without(n, s, i);
+          });
+        return;
+      }
       if (x.closed && !this.has("closed-for-good"))
         step("progress", `s${s} hears that the layout is open`, (n) => {
           n.src[s]!.closed = 0;
@@ -576,6 +620,11 @@ export class GidxModel implements Model<State> {
           step("progress", `s${s} runs the current version`, (n) => current(n, s));
           break;
         }
+        if (st.on[i])
+          fault("gap", `s${s} runs a version without i${i}, outside the CLI`, (n) => {
+            this.without(n, s, i);
+            n.gone[i] = 1;
+          });
         // Also to one from before the index was removed, and to one that holds it back (0).
         if (st.on[i] && x.env[i])
           fault("rollback", `s${s} runs the version before, for i${i}`, (n) => {
@@ -636,6 +685,18 @@ export class GidxModel implements Model<State> {
           n.need[i] = 1;
           n.walk[i] = null;
         });
+      // Before the first `ready`, or by a later run or deploy: also when some buckets have it already, or all.
+      if (st.on[i] && st.gone[i] && !this.has("gap-unseen"))
+        step("progress", `it comes to light that a version without i${i} served`, (n) => {
+          n.gone[i] = 0;
+          if (this.has("gap-walked-again") && n.walk[i]) return void (n.walk[i]!.done = 0);
+          n.need[i] = 1;
+          n.walk[i] = null;
+          // A removal that nobody recorded.
+          if (!this.has("gap-without-a-number")) n.cut[i] = ++n.top[i]!;
+          for (const x of n.src) if (x.lost[i]) x.lost[i] = Math.min(x.lost[i]!, n.target[i]!);
+          if (!this.has("gap-keeps-ready")) for (const y of n.buc) if (y.ix[i]) Object.assign(y.ix[i]!, { ready: 0, inc: n.fresh++ });
+        });
       if (!walk) {
         if (st.need[i] === 1 && st.on[i]) step("progress", `a build of i${i} starts`, (n) => start(n, i));
         if (st.need[i] === 2)
@@ -645,9 +706,11 @@ export class GidxModel implements Model<State> {
           });
         continue;
       }
+      if (st.gone[i] && !walk.sent && !this.has("gap-unseen")) continue;
       for (let s = 0; s < sources; s++)
-        if (!(walk.done & (1 << s)) && this.done(st.src[s]!, i) >= walk.build) step("progress", `the walk of i${i} finds s${s} done`, (n) => (n.walk[i]!.done |= 1 << s));
-      if (walk.done !== (1 << sources) - 1 && !this.has("ready-without-the-walk")) continue;
+        if (st.born[s] && !(walk.done & (1 << s)) && this.done(st.src[s]!, i) >= walk.build) step("progress", `the walk of i${i} finds s${s} done`, (n) => (n.walk[i]!.done |= 1 << s));
+      const all = this.has("new-shard-unseen") ? walk.known : this.there(st);
+      if ((walk.done & all) !== all && !this.has("ready-without-the-walk")) continue;
       for (let b = 0; b < buckets; b++)
         if (!(walk.sent & (1 << b)))
           step("progress", `b${b} is told that i${i} is ready`, (n) => {
@@ -687,9 +750,9 @@ export class GidxModel implements Model<State> {
       // A shard goes on with the version before until its step to the current one: it may sleep through all of this.
       fault("remove", `a version without i${i}`, (n) => {
         n.on[i] = 0;
-        n.need[i] = 0;
+        n.need[i] = n.gone[i] = 0;
         // Its `ready` may be on its way.
-        if (n.walk[i]?.done !== (1 << sources) - 1) n.walk[i] = null;
+        if (n.walk[i]?.done !== this.there(n)) n.walk[i] = null;
         const live = n.target[i]!;
         // One number is taken by another deploy just before.
         n.top[i]! += this.j.budget.race ? 2 : 1;
@@ -738,7 +801,7 @@ export class GidxModel implements Model<State> {
       }
     }
     // 8, where nothing but a build makes a shard send again: a call that says `more` makes nothing void that is still true.
-    if (!this.j.budget.restore && !this.j.budget.close && !this.j.budget.lose && !this.j.budget.forget)
+    if (!this.j.budget.restore && !this.j.budget.close && !this.j.budget.lose && !this.j.budget.forget && !this.j.budget.gap)
       for (let i = 0; i < indexes; i++)
         for (let s = 0; s < sources; s++)
           for (let r = 0; r < rows; r++) {
@@ -829,7 +892,7 @@ export class GidxModel implements Model<State> {
       x.fly.forEach(msg);
       put(x.page ? 1 : 0);
       if (x.page) for (const q of x.page) pairs(q ?? []);
-      put(...x.brk, ...x.lost);
+      put(...x.brk, ...x.lost, ...x.gap);
     });
     st.buc.forEach((y, b) => {
       for (const ix of y.ix) if (ix) put(1, name(ix.inc), ix.build, ix.ready, ix.since);
@@ -848,7 +911,8 @@ export class GidxModel implements Model<State> {
     put(st.late.length);
     st.late.forEach(msg);
     put(...st.target, ...st.top, ...st.cut, ...st.on, ...st.need);
-    for (const w of st.walk) if (w) put(1, w.build, ...w.inc.map(name), w.done, w.sent);
+    put(...st.born, ...st.gone);
+    for (const w of st.walk) if (w) put(1, w.build, ...w.inc.map(name), w.done, w.sent, w.known);
     else put(0);
     put(...st.drop, ...st.forgot, ...st.left, names.size);
     for (const n of out) if (!(n >= 0 && n < 256)) throw new Error(`${this.name}: ${n} does not fit a byte`);
@@ -893,6 +957,7 @@ export class GidxModel implements Model<State> {
           : null,
         brk: some(lanes),
         lost: some(indexes),
+        gap: some(indexes),
       })),
       buc: list(buckets, () => {
         const seq: number[] = [];
@@ -912,7 +977,9 @@ export class GidxModel implements Model<State> {
       cut: some(indexes),
       on: some(indexes),
       need: some(indexes),
-      walk: list(indexes, () => (get() ? { build: get(), inc: some(buckets), done: get(), sent: get() } : null)),
+      born: some(sources),
+      gone: some(indexes),
+      walk: list(indexes, () => (get() ? { build: get(), inc: some(buckets), done: get(), sent: get(), known: get() } : null)),
       drop: some(buckets * indexes),
       forgot: some(buckets * indexes * sources),
       left: some(FAULTS.length),
@@ -920,7 +987,7 @@ export class GidxModel implements Model<State> {
     };
   }
   show(st: State): string {
-    const x = st.src.map((y) => JSON.stringify({ v: y.v, row: y.row, out: y.out, lanes: y.lanes, st: y.st, since: y.since, has: y.has, env: y.env, on: y.on, closed: y.closed, job: y.job, page: y.page, opening: y.opening, fly: y.fly.filter((m) => m), brk: y.brk, lost: y.lost }));
+    const x = st.src.map((y) => JSON.stringify({ v: y.v, row: y.row, out: y.out, lanes: y.lanes, st: y.st, since: y.since, has: y.has, env: y.env, on: y.on, closed: y.closed, job: y.job, page: y.page, opening: y.opening, fly: y.fly.filter((m) => m), brk: y.brk, lost: y.lost, gap: y.gap }));
     return [...x, JSON.stringify({ buc: st.buc, late: st.late, walk: st.walk, need: st.need, target: st.target, cut: st.cut, on: st.on, drop: st.drop, forgot: st.forgot })].join("\n        ");
   }
 }
@@ -947,6 +1014,7 @@ const clone = (s: State): State => ({
     page: x.page && x.page.map((p) => p && p.map((q): Pair => [...q])),
     brk: [...x.brk],
     lost: [...x.lost],
+    gap: [...x.gap],
   })),
   buc: s.buc.map((y) => ({ ix: y.ix.map((i) => i && { ...i }), src: y.src.map((h) => h && { ...h }), seq: [...y.seq], ent: [...y.ent] })),
   late: s.late.map((m) => msgOf(m)!),
@@ -955,6 +1023,8 @@ const clone = (s: State): State => ({
   cut: [...s.cut],
   on: [...s.on],
   need: [...s.need],
+  born: [...s.born],
+  gone: [...s.gone],
   walk: s.walk.map((w) => w && { ...w, inc: [...w.inc] }),
   drop: [...s.drop],
   forgot: [...s.forgot],
