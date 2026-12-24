@@ -353,13 +353,9 @@ describe("what a mutation writes, that does not run once the load has failed", (
   it.each<[string, string, RegExp]>([
     ["before the load, by the next element of a list", f('const out: string[] = []; await Promise.all(ids.map(async (k) => { if (k !== id) await ctx.db.patch(id, { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } })); return out;'), /mutation f stays async .* has several, which in Convex go on by turns/],
     ["before the load, by the next element that a function is given, by its name", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } await Promise.all(ids.map(one)); return out;'), /mutation f stays async .* has several, which in Convex go on by turns/],
+    ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;'), /mutation f stays async .*`JOBS\.one` is not a function the analysis can see/],
   ])("%s: stays, and the cache converts", async (_, source, why) => {
     await staysAlone(ONE + source, why);
-  });
-  it.each<[string, string, RegExp]>([
-    ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;'), /it reads a table that \w+ \(a\.ts:\d+\) writes.*but not here: .* has several.*what each of them runs is not seen/],
-  ])("%s: stays", (_, source, why) => {
-    stays(ONE + source, why);
   });
   it("by who calls a query's function, a method of a class: stays", () => {
     const go = `class Shop { static async go(ctx: QueryCtx, ${ARGS}) { const out: string[] = []; for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch { out.push("?"); } } return out; } }\nexport const g = query({ handler: Shop.go });\n`;
