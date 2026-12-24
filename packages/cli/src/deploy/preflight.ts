@@ -269,7 +269,7 @@ const DESTRUCTIVE = new Set(["dropColumn", "dropIndex", "rebuildTable", "dropTab
 
 function describeStep(s: PreflightStep): string {
   const what = [s.table, s.field ?? s.index].filter(Boolean).join(".");
-  const extra = s.op === "createIndex" ? ` (${s.kind}${s.staged ? ", staged backfill" : ""})` : "";
+  const extra = s.op === "createIndex" ? ` (${s.kind}${s.staged ? ", over existing rows" : ""})` : "";
   return `${s.op} ${what}${extra}${s.reason ? `: ${s.reason}` : ""}`;
 }
 
@@ -290,7 +290,7 @@ export function formatOutcome(x: PreflightOutcome): string[] {
   if (!r.changed) out.push(`  ✓ ${x.shard}: schema unchanged (${from})${now}`);
   else {
     const counted = r.steps.filter((s) => s.op !== "noop");
-    out.push(`  ✓ ${x.shard}: ${from} → ${r.toVersion.slice(0, 12)}: ${counted.length} step(s)${r.staged.length ? `, ${r.staged.length} staged index backfill(s)` : ""}${now}`);
+    out.push(`  ✓ ${x.shard}: ${from} → ${r.toVersion.slice(0, 12)}: ${counted.length} step(s)${r.staged.length ? `, ${r.staged.length} index(es) over existing rows (built at once if small, else in the background)` : ""}${now}`);
     for (const s of r.steps) out.push(`      ${DESTRUCTIVE.has(s.op) ? "! " : ""}${describeStep(s)}`);
   }
   for (const c of r.conversions) out.push(`      convert ${c.table} to compact storage${c.skipped ? ` (not yet: ${c.skipped})` : ""}`);

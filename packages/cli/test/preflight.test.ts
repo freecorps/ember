@@ -76,7 +76,7 @@ it("the deployed schema passes; a new required field is refused (documents lack 
   const ok = await preflightDeploy({ ...o, schema: withField("topic", true, "by_topic") });
   expect(ok.exitCode).toBe(0);
   expect(ok.outcomes[0]).toMatchObject({ state: "ok", answer: { result: { changed: true, staged: [{ table: "messages", index: "by_topic", kind: "db" }] } } });
-  expect(lines.join("\n")).toMatch(/createIndex messages\.by_topic \(db, staged backfill\)/);
+  expect(lines.join("\n")).toMatch(/createIndex messages\.by_topic \(db, over existing rows\)/);
 
   expect({ status: await status(), messages: await messages() }).toEqual(before);
 }, 60_000);

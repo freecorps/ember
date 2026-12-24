@@ -188,7 +188,7 @@ export default defineSchema({
 
 ## 6. Pluggable indexes
 
-Plugin API ✅ (spike): `defineIndexKind({ builder, ddl, backfill, query, matchesChange, types })`, typed via interface augmentation.
+Plugin API ✅ (spike): `defineIndexKind({ builder, ddl, backfill, buildWeight, query, matchesChange, types })`, typed via interface augmentation.
 
 | Plugin | Where | Usage | Reactive | Status |
 |---|---|---|---|---|
@@ -425,7 +425,7 @@ Distributed as `@freecorps/ember-cli` (`ember` binary, Node >= 22, no experiment
    - new optional field → no-op;
    - new optional scalar → `ADD COLUMN`;
    - required field or type change → rejected if data exists (requires an explicit migration);
-   - new index → *staged*, backfilled in 500-row batches via alarm, activated upon completion.
+   - new index → built by the migration itself on a small shard (✅ #503: at most 2,000 rows and 2 MiB written over all the new indexes, some 1 MiB of documents, `indexBuildBudget`), so it is ready for the first request after the deploy; else *staged*, backfilled in 500-row batches via alarm, activated upon completion.
 3. Multipart upload via the Workers API with the **full** `exports` map (R1). No wrangler required: either wrangler's OAuth token or an API token works. Code-only changes use versioned gradual deploys (R2: each DO stays pinned to a version). Changes to `exports` always go 100% in a script PUT (gradual returns error `100405`; a version whose binding points to the new class is rejected with `100406`).
 4. Records the new schema version in D1.
 5. Each shard applies the migration under a lock on first wake and reports back to the catalog.

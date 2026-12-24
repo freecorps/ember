@@ -1,4 +1,4 @@
-// accept-sweep.ts, `TWICE` part 2 of 4.
+// accept-sweep.ts, `TWICE` part 2 of 5.
 import { describe } from "vitest";
 import { twiceSweep } from "./accept-sweep.ts";
 

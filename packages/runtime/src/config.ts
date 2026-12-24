@@ -11,6 +11,7 @@ import {
 } from "@freecorps/ember-server";
 import type { AuthCtx, CreateEngine, Identity, SchemaLike } from "./engine-types.ts";
 import type { FilesConfig } from "./files.ts";
+import { INDEX_BUILD_BUDGET } from "./index-budget.ts";
 import type { AppSyncRead, AuditCursor, AuditPage } from "./auth-sync-out.ts";
 import type { AuthCommandAnswer, AuthCommandSend } from "./auth-commands.ts";
 
@@ -334,6 +335,13 @@ export interface EmberConfig {
   compactFormat?: 2 | 3;
   /** Rows backfilled per alarm turn for staged indexes (default 500). */
   backfillChunk?: number;
+  /**
+   * New indexes over existing rows that a shard's migration may build itself, so that the request that wakes the shard finds
+   * them ready: at most this many rows and bytes, over all of them together (default 2,000 rows and 2 MiB; `false`: none). What
+   * a kind of index writes for a row counts: a plain index, twice the row's stored bytes. The others are staged: built in the
+   * background, `IndexNotReady` until then.
+   */
+  indexBuildBudget?: { rows: number; bytes: number } | false;
   /** The `crons.ts` default export: `cronJobs()` or `CronDef[]` (fn by reference or name). */
   crons?: CronsExport;
   groupCommit?: { maxBatch?: number; windowMs?: number };
@@ -515,4 +523,20 @@ export function compactFormatOf(cfg: Pick<EmberConfig, "compactFormat" | "app">)
     throw new Error(`compactFormat ${own} differs from the app's defineApp({ storage: { compactFormat: ${fromApp} } }): set it in one place`);
   }
   return own ?? fromApp;
+}
+
+/**
+ * What a shard's migration may index itself: `indexBuildBudget` of the config, else the default; undefined: nothing. Throws
+ * on anything but two whole numbers from 0: SQLite refuses the rest as a `LIMIT`, and a missing one would be no limit.
+ */
+export function indexBuildBudgetOf(cfg: Pick<EmberConfig, "indexBuildBudget">): { rows: number; bytes: number } | undefined {
+  const own: unknown = cfg.indexBuildBudget;
+  if (own === undefined) return INDEX_BUILD_BUDGET;
+  if (own === false) return undefined;
+  const { rows, bytes } = (own ?? {}) as Record<string, unknown>;
+  const whole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+  if (!whole(rows) || !whole(bytes)) {
+    throw new Error(`createEmberWorker: indexBuildBudget must be false or { rows, bytes }, both whole numbers from 0 (got ${typeof own === "object" && own ? `{ rows: ${String(rows)}, bytes: ${String(bytes)} }` : shown(own)})`);
+  }
+  return { rows, bytes };
 }

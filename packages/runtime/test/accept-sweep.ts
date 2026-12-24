@@ -196,6 +196,7 @@ const TWICE: string[][] = [
   ["a deploy's migration and the report it owes to the shard's bucket", "the first table of storage format 3"],
   ["a deploy that rebuilds the copies of other shards' tables"],
   ["the storage of every table becomes compact"],
+  ["a deploy's migration that builds its new indexes itself"],
 ];
 
 /** The deploy is rolled back while the shard is stopped: accepted under the version before, and then deployed again. */

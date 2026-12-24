@@ -101,6 +101,7 @@ import {
   ANON,
   DEFAULT_CREATE_ENGINE,
   compactFormatOf,
+  indexBuildBudgetOf,
   SYSTEM,
   getEmberConfig,
   identityKey,
@@ -137,6 +138,7 @@ import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type 
 import { GATE_ATTEMPT_MS, RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
+import { INDEX_BUILD_MARK } from "./index-budget.ts";
 import { IndexSender, type IndexInspection } from "./index-sender.ts";
 import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs, type ProjectionReadArgs, type ProjectionReceiveArgs } from "./index-bucket.ts";
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
@@ -1606,6 +1608,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return stored?.get("shard") ?? (isShardId(this.env, this.ctx.id, REPLICATED_SOURCE) ? REPLICATED_SOURCE : null);
   }
 
+  /**
+   * Whether the migration may build indexes itself (#503): not if the last one to this version began to and was killed
+   * (`INDEX_BUILD_MARK`). The mark is written, and waited for, only when there is an index to build.
+   */
+  private async indexBuild(version: string): Promise<boolean> {
+    if (this.getMeta(INDEX_BUILD_MARK) === version) return false;
+    try {
+      if (!this.engine.buildsIndexes?.()) return true;
+    } catch {
+      return false; // no build then: `migrate()` says an error of the plan again, and one of the look must not stop every boot
+    }
+    this.setMeta(INDEX_BUILD_MARK, version);
+    await this.ctx.storage.sync();
+    return true;
+  }
+
   /** The W5 marker, and the record it is of (null: not known here). */
   private markOpen(rec: DirLayoutRecord | null, keepLegacy: boolean): void {
     this.driver.transaction(() => {
@@ -1685,6 +1703,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // them for good, and this is every start until then.
     if (restoredInIsolate.has(idKey)) this.driver.transaction(() => forgetProjectionTargets(this.driver));
 
+    const indexBuildBudget = indexBuildBudgetOf(this.cfg);
     this.engine = create({
       schema: this.cfg.schema,
       functions: this.cfg.functions,
@@ -1700,6 +1719,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       scheduledFunctions: { get: (id) => this.scheduledJob(id), list: (o) => this.scheduledJobs(o) },
       // `defineApp({ limits })` (PLAN §3): the project's limits; each function may set its own.
       ...(this.cfg.app?.limits ? { limits: this.cfg.app.limits } : {}),
+      // #503: a new index over few rows is ready for the request that wakes the shard.
+      ...(indexBuildBudget ? { indexBuildBudget } : {}),
       // `defineApp({ storage: { compactFormat } })` / `createEmberWorker({ compactFormat })`: the format of new tables.
       ...this.compactFormatOpt(),
       // `ember deploy --allow-e2ee-migration | --allow-e2ee-downgrade` (docs/design/e2ee.md §7.1): bound to its schema.
@@ -1720,10 +1741,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!cached) {
       // A runtime upgrade may have storage work for an unchanged schema (classic tables -> compact storage).
       if (from !== schemaVersion || verify || this.engine.storageBehind()) {
+        const build = await this.indexBuild(schemaVersion);
         try {
           this.driver.transaction(() => {
             if (verify) this.deleteMeta(VERIFY_SCHEMA);
-            const report = this.engine.migrate();
+            const report = this.engine.migrate({ build });
+            if (this.getMeta(INDEX_BUILD_MARK) !== null) this.deleteMeta(INDEX_BUILD_MARK);
             if (report.staged.length) this.setMeta("backfill", "1");
             this.setMeta("schema_version", schemaVersion);
             this.driver.exec(
