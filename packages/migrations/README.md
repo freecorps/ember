@@ -54,10 +54,69 @@ ember migrations cancel migrations:addPlan --all
   size, down to one document. Status and cancel move per job.
 - `dryRun`: one batch, rolled back; returns `processed`, `changed`, `isDone` and up to 10 `{ _id, before, after }`
   samples. Nothing is recorded or scheduled.
-- Starting a running migration changes nothing; a `done` one is a no-op unless `reset`. `runSerially` starts each
+- Starting a running migration changes nothing, unless its job is over without it (canceled from outside, or failed for
+  good): then it goes on from its cursor. A `done` one is a no-op unless `reset`. `runSerially` starts each
   migration when the previous one is `done`; a failure or cancel stops the chain.
 - `MigrationStatus`: `status` (`running`, `done`, `failed`, `canceled`), `processed`, `changed`, `failed`, `batches`,
   `batchSize`, `cursor`, `lastError?`, timestamps, `next`.
+
+## Coming from Convex
+
+`@freecorps/ember-migrations/convex` has the names, option shapes and types of `@convex-dev/migrations` **0.3.9**
+([`bc9db22`](https://github.com/get-convex/migrations/tree/bc9db229a4ca8ec574fc879945e3e5ae40c9e5d1)) over the same
+table, batches, dashboard and `ember migrations`: change the imports, install the component in `ember/ember.config.ts`,
+and take `async` and `await` out of the migrations.
+
+```ts
+// ember/ember.config.ts                                   // was: convex/convex.config.ts
+import { migrations } from "@freecorps/ember-migrations/convex";
+export default defineApp().use(migrations);
+
+// ember/migrations.ts
+import { Migrations } from "@freecorps/ember-migrations/convex";
+export const migrations = new Migrations(components.migrations, { internalMutation, schema });
+export const setPlan = migrations.define({
+  table: "orgs",
+  customRange: (query) => query.withIndex("by_plan", (q) => q.eq("plan", undefined)),
+  migrateOne: () => ({ plan: "free" }),
+});
+export const run = migrations.runner();                                    // { fn: "migrations:setPlan" }
+export const runAll = migrations.runner([internal.migrations.setPlan, internal.migrations.setSeats]);
+```
+
+`define`, `runner` (of one, of a series, of none), `runOne`, `runSerially`, `getStatus`, `cancel`, `cancelAll`,
+`runToCompletion`, and the types `MigrationFunctionReference`, `MigrationArgs` and `MigrationStatus`. As in Convex: the
+first batch runs in the call that starts a migration; one that runs is left alone, with `reset` too; a done one is
+skipped, unless with `reset` or a `cursor`; a failed or canceled one goes on from its cursor.
+
+What is not as in Convex:
+
+| | Convex 0.3.9 | Here |
+|---|---|---|
+| Where it runs | the deployment's one database | **the shard of the call**: every shard has its own rows and its own progress. All of them: `ember migrations run <name> --all` |
+| In a query or a mutation | every call returns a Promise, and so may `migrateOne` | every call returns its value (Ember's are synchronous); in an action, a Promise. An async `migrateOne` fails the migration, and says why |
+| After the first batch | one batch per scheduled job | several per job, up to 500 documents or 16 batches, each undone alone if it throws. `getStatus` moves, and `cancel` takes effect, between jobs |
+| A scheduled batch over the transaction's limits | the migration has failed | it goes on with less per job: one batch, then half the batch size, down to one document. A **first** batch over them throws to the caller, and nothing is recorded |
+| A shard that dies during a batch | the batch runs again | the same: its writes and its cursor commit together |
+| `batchSize` | any positive number | an integer, up to 4096 |
+| A patch that changes nothing | written | not written |
+| `customRange` | needs the `schema` option for an index | does not; `schema` only types the tables |
+| `parallelize` | the documents of a batch at the same time | accepted, no effect: one after the other |
+| A migration called directly (from the dashboard, or `npx convex run`) | starts itself, as a `runner` of it would | refused, unless with `oneBatchOnly`: use `ember migrations run`, or a `runner` |
+| A dry run of a migration that is done | fails with an internal error | refused with what to do: `reset: true` or a `cursor` |
+| `next`, in a runner's args | names that do not exist fail the call | fail when their turn comes, with `state: "failed"` |
+| What a runner answers | `npx convex` commands | `ember migrations` commands |
+| A canceled migration's `next` | in `getStatus`, until the next run | only in what `cancel` answers |
+| `runToCompletion` of one that runs | runs batches next to its job's | leaves it alone and answers with its status |
+| `cancelAll` | 100 migrations per call, then a job | all in the call; the status of up to 100 |
+
+Not here: `isNewFormatCursor`, `getFunctionMetadata` and `getTransactionMetrics` (Convex's own runtime), and the
+component's `lib:clearAll`. A cursor of a Convex deployment is none of Ember's.
+
+**Going back to a release without `/convex`:** the rows of both entries open as before, but for two: a series that is on
+its way (or has failed), and a migration between two runs of `oneBatchOnly`. A shard that has one is refused by the earlier
+release's schema check (`field chain was removed but documents still have it`, or `paused`). So first let them finish, or
+`cancelAll` the series that run.
 
 ## Limits
 

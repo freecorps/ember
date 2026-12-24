@@ -20,6 +20,9 @@
 // #239 (slice 1) re-recorded only the hash of `components/workpool`: `work.convex` and `work.delayed`, optional objects in
 // `_json` that only items of the `/convex` entry have (DDL unchanged, the plan is `noop`s; the way back too, while no row
 // has them: packages/workpool/test/rollback.test.ts).
+// #239 (slice 2) re-recorded `components/migrations` (hash and DDL) on purpose: the optional fields `chain` (in `_json`)
+// and `paused` (a column), which only migrations of `/convex` have; the migration from the previous schema is one
+// `addColumn paused`, and every other field and both indexes are as they were (`packages/migrations/test/rollback.test.ts`).
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";
