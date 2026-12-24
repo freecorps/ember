@@ -548,7 +548,7 @@ describe("what was in service decides `ready`", () => {
     await w.deployed(again);
     expect(await w.finish(again)).toMatchObject({ state: "ready", shards: 3 });
     // The run of the build before says nothing of the one that is complete.
-    expect(await w.finish(w.builds)).toEqual({ state: "overtaken", why: `orders.by_ref: its build is ${again[0]!.build} now, not ${w.build}` });
+    expect(await w.finish(w.builds)).toEqual({ state: "overtaken", why: `orders.by_ref: its build is ${again[0]!.build} now, not ${w.build}`, complete: [A.name] });
   });
 
   it("spends only the builds that such a version does not name, and never one that another deploy began meanwhile", async () => {
@@ -558,7 +558,7 @@ describe("what was in service decides `ready`", () => {
     w.goLive({ [A.id]: builds[0]!.build });
     let next: IndexBuild[] = [];
     const exec: typeof w.exec = async (sql, ...p) => {
-      if (!next.length && sql.includes("SET removed = MAX(build + 1")) next = await w.start(B);
+      if (!next.length && sql.includes("SET removed = CASE")) next = await w.start(B);
       return w.exec(sql, ...p);
     };
     expect(await w.finish(builds, { exec })).toMatchObject({ state: "restart", spent: [{ index: B.id }] });

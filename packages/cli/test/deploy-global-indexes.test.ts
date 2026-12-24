@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineSchema, defineTable, globalIndexesOf, v } from "@freecorps/ember-server";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { projectFrom, validateConfig } from "../src/config.ts";
 import { DeployLease, LEASE_MS } from "../src/deploy-lease.ts";
 import { deploy, deployExitCode, type DeployOptions } from "../src/deploy/index.ts";
@@ -767,6 +767,17 @@ it("a lock of another command keeps a deploy from going live", async () => {
   await l.release();
 });
 
+it("an index that is built again and removed is named once when nobody can tell the buckets", async () => {
+  const w = await world();
+  await w.run([ORDERS]);
+  vi.stubEnv("EMBER_ADMIN_TOKEN", undefined);
+  try {
+    await expect(w.run([ORDERS], { adminToken: undefined as never, rebuildIndexes: [ORDERS] })).rejects.toThrow("about orders.by_ref, and for that it needs EMBER_ADMIN_TOKEN");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 describe("the last lines of a build", () => {
   const builds = [{ id: A, name: "orders.by_ref", build: 7 }];
   const say = (r: Parameters<typeof outcomeLines>[1]) => outcomeLines(builds, r, "prod").join("\n");
@@ -776,6 +787,10 @@ describe("the last lines of a build", () => {
     expect(say({ state: "incomplete", why: "W", shards: 2 })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    ember deploy --env prod goes on where this stopped`);
     expect(say({ state: "restart", why: "W", spent: [] })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    ember deploy --env prod builds it again, from the start`);
     expect(say({ state: "overtaken", why: "W" })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    the later deploy goes on with it`);
+    const two = [...builds, { id: B, name: "users.by_email", build: 7 }];
+    expect(outcomeLines(two, { state: "overtaken", why: "W", complete: ["users.by_email"] }, "prod")).toEqual(["  global indexes: users.by_email: complete, by a later deploy (W)", ...say({ state: "overtaken", why: "W" }).split("\n")]);
+    const done = { indexes: { kept: [], built: [], removed: [], outcome: { state: "overtaken", why: "W", complete: [ORDERS] } } } as never;
+    expect([deployExitCode(done, [ORDERS]), deployExitCode(done, [ORDERS, USERS])]).toEqual([0, 1]);
     for (const state of ["restart", "overtaken"] as const)
       expect(say({ state, why: "W", lookups: "L", ...(state === "restart" ? { spent: [] } : {}) } as never)).toBe("  warning: global indexes: orders.by_ref is not complete yet: W. L\n    ember deploy --env prod builds it again, from the start");
   });

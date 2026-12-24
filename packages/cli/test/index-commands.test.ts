@@ -23,8 +23,8 @@ const complete = async (...names: string[]) => {
   w.lines.length = 0;
   return w;
 };
-/** A Worker from before admin API level 44: it refuses the operations that read a bucket. */
-const before44 = (w: World) => ({ ...w.target, fetch: (async (u: string | URL | Request, i?: RequestInit) => (/"op":"(inspect|known)"/.test(String(i?.body)) ? Response.json({ ok: false, error: { code: "bad_request", message: "ops: up to 100 of" } }, { status: 400 }) : w.target.fetch(u, i))) as typeof fetch });
+/** A Worker that refuses the operations that read a bucket, as those from before admin API level 44 do. */
+const before44 = (w: World, level = 43) => ({ ...w.target, fetch: (async (u: string | URL | Request, i?: RequestInit) => (String(u).endsWith("/capabilities") ? Response.json({ ok: true, level }) : /"op":"(inspect|known)"/.test(String(i?.body)) ? Response.json({ ok: false, error: { code: "bad_request", message: "ops: up to 100 of" } }, { status: 400 }) : w.target.fetch(u, i))) as typeof fetch });
 const back = (w: World & { builds: Parameters<typeof map>[0] }) => (w.goLive(null), w.goLive(map(w.builds)));
 
 describe("ember index status", () => {
@@ -121,6 +121,7 @@ describe("ember index status", () => {
   it("a runtime from before the operation is named", async () => {
     const w = await complete();
     await expect(indexStatus({ ...deps(w), target: before44(w) })).rejects.toThrow("needs admin API level 44");
+    await expect(indexStatus({ ...deps(w), target: before44(w, 44) })).rejects.toThrow("ops: up to 100 of");
   });
 });
 
@@ -235,6 +236,79 @@ describe("ember index ready", () => {
     expect(await indexReady({ ...deps(w), workingMs: 0 })).toBe(true);
     expect(w.ready(A.id, w.build)).toBe(128);
     expect((await status(w)).first).toMatchObject({ state: "complete", accepted: ["room:b"] });
+  });
+
+  /** `room:b` was accepted, and every bucket but 9 has the `ready`. */
+  const partial = async () => {
+    const w = await refusing();
+    await accept(w);
+    w.buckets.before = (c) => (c.ops[0]?.op === "ready" ? w.buckets.dead.add(9) : w.buckets.dead.clear());
+    expect(await accept(w, true)).toBe(false);
+    w.buckets.before = null;
+    w.buckets.dead.clear();
+    expect(w.ready(A.id, w.build)).toBe(127);
+    w.lines.length = 0;
+    return w;
+  };
+
+  it("an acceptance whose build is spent, because a bucket lost its data, is taken back in every other bucket", async () => {
+    const w = await partial();
+    w.lose(9);
+    expect(await indexReady({ ...deps(w), workingMs: 0 })).toBe(false);
+    expect(w.lines.join("\n")).toContain("Lookups of orders.by_ref are incomplete until the next deploy builds it again\n    next: ember deploy --env prod");
+    expect(w.ready(A.id, w.build)).toBe(0);
+    expect((await status(w)).first).toMatchObject({ state: "incomplete", stale: 0, accepted: ["room:b"], next: "ember deploy --env prod" });
+    // The same between the acceptance and its first \`ready\`.
+    const one = await refusing();
+    await accept(one);
+    one.buckets.before = (c) => void (c.ops[0]?.op === "ready" && c.from === 0 && one.lose(9));
+    expect(await accept(one, true)).toBe(false);
+    expect([one.ready(A.id, one.build), (await one.record()).accepted]).toEqual([0, ["room:b"]]);
+    expect(one.lines.at(-2)).toContain("are incomplete until the next deploy");
+  });
+
+  it("so is one of which a bucket knows a later build: `status` still has it, and says how many buckets could not be told", async () => {
+    const w = await partial();
+    const later = w.clock.now / 1000 + 1_000;
+    w.bucket(9).announce(A.id, later, "check");
+    w.buckets.before = (c) => void (c.ops[0]?.op === "withdraw" && w.buckets.dead.add(20));
+    expect(await indexReady({ ...deps(w), workingMs: 0 })).toBe(false);
+    expect(w.lines.join("\n")).toContain("may say until the next deploy that nobody has a key when somebody has");
+    w.buckets.before = null;
+    w.buckets.dead.clear();
+    expect((await status(w)).first).toMatchObject({ state: "incomplete", build: w.build, stale: 1, accepted: ["room:b"] });
+    expect((await w.record()).removed).toBeGreaterThan(later);
+    expect(await indexReady({ ...deps(w), index: A.name, workingMs: 0 })).toBe(false);
+    expect((await status(w)).first).toMatchObject({ stale: 0, accepted: ["room:b"] });
+  });
+
+  it("nothing is accepted for a build that another run found spent meanwhile", async () => {
+    const w = await refusing();
+    await accept(w);
+    const exec: typeof w.exec = async (sql, ...p) => (sql.startsWith("UPDATE gidx_accepted SET accepted") && (await w.exec("UPDATE gidx_builds SET incs = NULL")), w.exec(sql, ...p));
+    await expect(indexReady({ ...deps(w), exec, index: A.name, acceptMissing: true, yes: true, workingMs: 0 })).rejects.toThrow("nothing was accepted");
+    expect([w.ready(A.id, w.build), (await w.record()).accepted]).toEqual([0, []]);
+  });
+
+  it("a walk that another deploy overtook says that the later build is complete, once it is", async () => {
+    for (const ended of [true, false]) {
+      const w = await building("room:a", "room:b");
+      let next = 0;
+      w.live.done["room:a"] = async () => {
+        if (!next) {
+          const builds = await w.start(A);
+          next = builds[0]!.build;
+          await w.deployed(builds);
+          if (ended) expect(await w.finish(builds)).toMatchObject({ state: "ready" });
+        }
+        return { done: { [A.id]: next } };
+      };
+      w.lines.length = 0;
+      expect(await indexReady({ ...deps(w), workingMs: 0 })).toBe(ended);
+      expect(w.lines.join("\n")).toContain(ended ? "orders.by_ref: another run completed it (" : "orders.by_ref: not complete: ");
+      expect(w.lines.join("\n")).toContain(`orders.by_ref: its build is ${next} now, not ${w.build}`);
+      expect(w.lines.join("\n").includes("not complete")).toBe(!ended);
+    }
   });
 
   it("so is one whose command died between the buckets and the registry", async () => {
@@ -384,6 +458,36 @@ describe("ember index forget", () => {
     expect(w.lines[0]).toMatch(risk);
   });
 
+  it("a row that a bucket heard of before it forgot is missed from then on: said, with what repairs it", async () => {
+    const w = await opened();
+    w.buckets.before = (c) => void (c.ops[0]?.op === "forget" && w.live.rows.add(G));
+    expect(await indexForget(o(w), G, true)).toBe(false);
+    expect(w.lines.at(-1)).toMatch(/room:gone has rows of orders\.by_ref now.*lookups may miss them.*ember deploy --env prod --rebuild-index orders\.by_ref$/);
+    expect(w.lines.join("\n")).not.toContain("are deleted from every index bucket");
+    await expect(indexForget(o(w), G, true)).rejects.toThrow("No index bucket knows it now, so lookups miss those rows already");
+    // Also when the command ends early.
+    const early = await opened();
+    early.buckets.before = (c) => void (c.ops[0]?.op === "forget" && (early.live.rows.add(G), early.buckets.dead.add(9)));
+    expect(await indexForget(o(early), G, true)).toBe(false);
+    expect(early.lines.at(-1)).toContain("--rebuild-index orders.by_ref");
+    // And a shard that stops answering cannot say that it has none.
+    const mute = await opened();
+    mute.buckets.before = (c) => void (c.ops[0]?.op === "forget" && mute.live.down.add(G));
+    expect(await indexForget(o(mute), G, true)).toBe(false);
+    expect(mute.lines.at(-1)).toContain("had no rows before, and now nobody can say: it does not answer");
+  });
+
+  it("does not forget a shard whose deletions are still to be sent, nor say that it ended when there are some since", async () => {
+    const w = await opened();
+    w.live.waiting = 40;
+    await expect(indexForget(o(w), G, true)).rejects.toThrow("room:gone has no rows, and 40 changes that it has not sent to the index buckets yet");
+    expect(w.bucket(3).known(G)).toBe(true);
+    w.live.waiting = 0;
+    w.buckets.before = (c) => void (c.ops[0]?.op === "forget" && (w.live.waiting = 2));
+    expect(await indexForget(o(w), G, true)).toBe(false);
+    expect(w.lines.at(-1)).toContain("has 2 changes to send: the index buckets will know it again");
+  });
+
   it("does not say that it ended while a bucket deletes or did not answer, or knows the shard again", async () => {
     const w = await opened();
     w.buckets.sweeps = false;
@@ -413,6 +517,7 @@ describe("ember index forget", () => {
     const w = await opened();
     await expect(indexForget({ ...o(w), target: before44(w) }, G, true)).rejects.toThrow("needs admin API level 44");
     expect(w.bucket(3).known(G)).toBe(true);
+    await expect(indexForget({ ...o(w), target: before44(w, 44) }, G, true)).rejects.toThrow("ops: up to 100 of");
   });
 });
 

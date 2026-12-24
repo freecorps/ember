@@ -656,7 +656,9 @@ the index later has a higher one. The record stays, also if the deploy then fail
    catalog that may miss some, nor a version without the index. **The names are in the registry (`gidx_accepted`) before the first bucket gets its `ready`**:
    from that call on a lookup may be `complete` without their rows, also if the command dies or a bucket does not answer. So
    until every bucket has it, `status` and every later run say that they were accepted and in how many of the N buckets that holds,
-   and any later run, or deploy, finishes it without asking those shards. The names belong to one build: a new one accepts nobody. Their
+   and any later run, or deploy, finishes it without asking those shards. If the build can no longer end, because a bucket lost its data
+   for example, the registry records a removal, as for a version without the index, and `ready` is taken back in every bucket: those that
+   have it would go on answering `complete` without the accepted rows. The names belong to one build: a new one accepts nobody. Their
    sources are void from then on, also for keys they had sent before, until each works again and sends its rows by itself.
 
 **A version without the index** writes rows and tells nobody, so `ready` must not survive it. Before such a version
@@ -767,7 +769,14 @@ asks the shard first (`rows` in `inspect`: a table with a global index is not em
 it, since an operator who wants a tenant gone deletes its rows. A shard that does not answer, refuses its data, or is not in the
 catalog (asking it would create it) cannot say, and that is the case the command exists for as well. The prompt then says that a lookup may
 miss keys that are there, and how to repair it: a write of the shard to the index, or a rebuild. Before it says that the name is gone the
-command asks every bucket again (`known`): a shard that wrote meanwhile is in use. Nothing records who was forgotten, so `ember index
+command asks every bucket again (`known`): a shard that wrote meanwhile is in use. A shard without rows whose deletions are still queued
+(`waiting`) is refused as well, since it would make the buckets know it again.
+
+A row can also be written after the first question and reach a bucket before that bucket forgets. The shard has its answer and sends the row
+no more, so lookups miss it. So the command asks for rows once more at its end, however it ended, and if there are some it names
+`ember deploy --rebuild-index` and exits 1. Only a write between the first question and the bucket's `forget` can cause this; no message exists that makes a shard send again.
+
+A tenant of a kind that the schema dropped can be forgotten too: the buckets still know it, although no shard of it can be asked. Nothing records who was forgotten, so `ember index
 status` does not show it.
 
 **A limit** (2a). Once `forget`'s sweep has ended, the bucket has no source for the shard. A *first* opening that was

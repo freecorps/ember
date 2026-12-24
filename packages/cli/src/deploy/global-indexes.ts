@@ -103,7 +103,7 @@ export function whyNew(r: BuildRecord | undefined, served: readonly ServedVersio
   }
   if (o.doubt) return `a version without it may have been in service: ${o.doubt}`;
   if (o.check !== null && r.check !== null && r.check !== o.check) return `${DIRECTORY_SECRET} changed, so its entries cannot be read any more`;
-  return r.incs === null ? "its last build is spent" : null;
+  return r.incs === null ? "its last build is spent: an index bucket lost its data or knows a later build, or a version without it served" : null;
 }
 
 /** What is wrong with the names of `--rebuild-index`, or null. */
@@ -151,7 +151,7 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
 
   const target = await o.admin();
   const caller = () => {
-    if (!target) throw new IndexDeployError(`${project}/${env}: this deploy has to tell the index buckets about ${list([...starts, ...removals])}, and for that it needs EMBER_ADMIN_TOKEN and the Worker's URL (--url); nothing went live`);
+    if (!target) throw new IndexDeployError(`${project}/${env}: this deploy has to tell the index buckets about ${[...new Set([...starts, ...removals].map((i) => i.name))].join(", ")}, and for that it needs EMBER_ADMIN_TOKEN and the Worker's URL (--url); nothing went live`);
     return { target, ...(o.sleep ? { sleep: o.sleep } : {}) };
   };
   // The secret's check value, from the Worker in service. One that does not say it is no reason for a rebuild: a lookup
@@ -368,6 +368,8 @@ export const layoutSecretMissing = (env: string) =>
 
 /** What the operator reads at the end of a build that ran. */
 export function outcomeLines(builds: readonly IndexBuild[], r: BuildOutcome, env: string): string[] {
+  const later = r.state === "overtaken" ? builds.filter((b) => r.complete?.includes(b.name)) : [];
+  if (later.length) return [`  global indexes: ${list(later)}: complete, by a later deploy (${(r as { why: string }).why})`, ...(later.length < builds.length ? outcomeLines(builds.filter((b) => !later.includes(b)), { ...r, complete: [] } as BuildOutcome, env) : [])];
   const what = list(builds);
   if (r.state === "ready") return [`  global indexes: ${what}: complete (${r.shards} shard${r.shards === 1 ? "" : "s"} asked)${r.accepted ? `, without the rows of ${r.accepted.length} shard${r.accepted.length === 1 ? "" : "s"} accepted as missing: ${r.accepted.slice(0, 5).join(", ")}${r.accepted.length > 5 ? ", ..." : ""}` : ""}`];
   const out = [`  warning: global indexes: ${what} ${builds.length === 1 ? "is" : "are"} not complete yet: ${r.why}. ${"lookups" in r && r.lookups ? r.lookups : "Until then a lookup that finds nobody says complete: false"}`];

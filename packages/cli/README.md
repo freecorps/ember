@@ -120,12 +120,13 @@ code that should be in service. It exits 1 unless the index is complete at the e
 (at most 500; `status --json` has all their names) and accepts none. Run again with `--yes`, it completes the index without the
 rows of those it listed, so a lookup may say that nobody has a key that is there; if another shard is not done by then, it
 names it and accepts nothing. If it ends half way, `status` says in how many index buckets the acceptance holds already, and
-running it again finishes it. `status` keeps naming the shards. Each sends its rows by itself once it works again.
+running it again finishes it; if the build cannot end any more, it takes the acceptance back everywhere and the next deploy builds the index again. `status` keeps naming the shards. Each sends its rows by itself once it works again.
 
 `ember index forget <kind:key> --yes` is for a tenant that is gone and whose keys and name must not stay in the index. Delete its
 rows first: a shard that answers and still has rows is refused, because a lookup would say that nobody has a key that is there.
 Of a shard that does not answer nobody can say that, and the command warns: if it does have rows, they are missing until it writes
-to the index again or the index is built again (`--rebuild-index`). It returns when every bucket has deleted the entries, and nothing
+to the index again or the index is built again (`--rebuild-index`). A shard that still has deletions to send is refused: run it again
+once they are sent. If rows were written while it ran, it says so and exits 1, since lookups may miss them until `--rebuild-index`. A tenant of a kind that the schema no longer has can be forgotten too. It returns when every bucket has deleted the entries, and nothing
 keeps a list of the shards forgotten: `status` does not show them. Cloudflare keeps 30 days of a Durable Object's history, which nobody can shorten.
 
 ## MCP server

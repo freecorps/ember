@@ -31,7 +31,7 @@ const post = async (path: string, body: unknown): Promise<Answer> => {
   const json = (b: unknown, status = 200) => Response.json(b, { status });
   const r = await handleIndexAdmin(new Request(url, { method: "POST", body: JSON.stringify(body) }), url, {
     env: env as never, manifest: schema.manifest, json,
-    validShard: (s) => /^[a-z]+:.+$/.test(s),
+    validShard: (s) => /^(?!dropped:)[a-z]+:.+$/.test(s),
     arm: (s) => shardStub(s).gidxArm(s),
     error: (status, code, message) => json({ ok: false, error: { code, message } }, status),
   });
@@ -181,6 +181,10 @@ describe("what refuses", () => {
     ];
     for (const b of bad) expect([b, (await post("directory/buckets", b)).status]).toEqual([b, 400]);
     expect((await post("directory/arm", { shard: "nobody" })).error?.code).toBe("bad_shard");
+    for (const op of ["forget", "known"]) expect((await post("directory/buckets", { ops: [{ op, shard: "nobody" }] })).error).toEqual({ code: "bad_shard", message: 'invalid shard "nobody": a shard\'s name is <kind>:<key>' });
+    // Of a kind that the schema dropped, a tenant can still be forgotten.
+    expect((await post("directory/arm", { shard: "dropped:x" })).error?.code).toBe("bad_shard");
+    for (const op of ["forget", "known"]) expect((await post("directory/buckets", { limit: 1, ops: [{ op, shard: "dropped:x" }] })).buckets).toEqual([{ b: 0, answers: [false], busy: false }]);
     expect((await post("directory/lookup", { index: "boxes.by_address", key: "a" })).status).toBe(400);
     expect(await post("directory/lookup", { index: "boxes.other", key: ["a"] })).toMatchObject({ status: 400, error: { code: "ValidationError" } });
   });

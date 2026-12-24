@@ -5,6 +5,7 @@
 
 import { heldLock } from "./deploy-lease.ts";
 import { layoutSecretMissing, whyNew } from "./deploy/global-indexes.ts";
+import { preflightSupport } from "./deploy/preflight.ts";
 import { ACCEPT_MAX, acceptedText, type BucketIndex, type BuildRecord, bucketsKnowing, countsIn, erasingBuckets, finishBuilds, forgetInBuckets, type GidxArmAnswer, type IndexRef, inspectBuckets, readBuilds, type Served } from "./global-indexes.ts";
 import type { RegistryExec } from "./directory-registry.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
@@ -137,10 +138,10 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
 }
 
 /** `inspectBuckets`, with the reason when the deployed runtime does not know the operation. */
-const inspected = (o: IndexCommand, ids: string[]) => level44(inspectBuckets(o, ids));
-const level44 = <T>(answer: Promise<T>): Promise<T> =>
-  answer.catch((e: unknown) => {
-    if (e instanceof AdminApiError && e.code === "bad_request") throw new Error("the deployed runtime cannot show its index buckets (it needs admin API level 44): update @freecorps/ember-runtime and deploy");
+const inspected = (o: IndexCommand, ids: string[]) => level44(o.target, inspectBuckets(o, ids));
+const level44 = <T>(target: AdminTarget, answer: Promise<T>): Promise<T> =>
+  answer.catch(async (e: unknown) => {
+    if (e instanceof AdminApiError && e.code === "bad_request" && (await preflightSupport(target)).level < 44) throw new Error("the deployed runtime cannot show its index buckets (it needs admin API level 44): update @freecorps/ember-runtime and deploy");
     throw e;
   });
 
@@ -249,7 +250,11 @@ async function finishOpen(o: Parameters<typeof indexReady>[0], open: readonly Bu
     if (r.accepted) o.log("    A lookup may say that nobody has a key that one of them has. Each sends its rows by itself once it works again");
     return true;
   }
-  o.log(`${names}: not complete: ${r.why}. ${r.lookups ?? "Until then a lookup that finds nobody says complete: false"}`);
+  const later = r.state === "overtaken" ? (r.complete ?? []) : [];
+  if (later.length) o.log(`${later.join(", ")}: another run completed ${later.length > 1 ? "them" : "it"} (${r.why})`);
+  const left = open.filter((x) => !later.includes(x.name)).map((x) => x.name);
+  if (!left.length) return true;
+  o.log(`${left.join(", ")}: not complete: ${r.why}. ${r.lookups ?? "Until then a lookup that finds nobody says complete: false"}`);
   if (r.state !== "incomplete") return o.log(`    next: ember deploy --env ${o.env}`), false;
   const failed = r.report?.failed ?? [];
   for (const f of failed.slice(0, 20)) o.log(`    ${f.shard}: ${f.error}`);
@@ -275,11 +280,11 @@ export interface ForgetCommand extends Pick<IndexCommand, "target" | "sleep" | "
   env: string | null;
 }
 
-/** The global indexes in whose tables the shard has rows; `why`: it does not say. */
-async function rowsOf(o: ForgetCommand, shard: string): Promise<{ rows: string[] } | { why: string }> {
+/** The global indexes in whose tables the shard has rows, and the changes it still has to send; `why`: it does not say. */
+async function rowsOf(o: ForgetCommand, shard: string): Promise<{ rows: string[]; waiting: number } | { why: string }> {
   if (!(await o.known()).includes(shard)) return { why: "the shard catalog does not have it, so it was not asked" };
   const indexes = (await inService(o)) ?? [];
-  let said: Array<{ index: string; rows?: boolean }>;
+  let said: Array<{ index: string; rows?: boolean; waiting: number }>;
   try {
     said = (await adminRequest<{ shard: { globalIndexes?: typeof said } }>(o.target, "GET", `/api/_ember/inspect?shard=${encodeURIComponent(shard)}`)).shard.globalIndexes ?? [];
   } catch (e) {
@@ -287,25 +292,45 @@ async function rowsOf(o: ForgetCommand, shard: string): Promise<{ rows: string[]
     return { why: `it does not answer (${(e as Error).message})` };
   }
   if (!indexes.every((i) => said.some((x) => x.index === i.name && typeof x.rows === "boolean"))) return { why: "it does not say whether it has rows (it refuses its schema or its data, for example)" };
-  return { rows: said.filter((x) => x.rows).map((x) => x.index) };
+  return { rows: said.filter((x) => x.rows).map((x) => x.index), waiting: said.reduce((n, x) => n + x.waiting, 0) };
 }
 
 /** Makes every index bucket forget a shard without rows, or one that cannot say. True: its entries and its name are gone from all of them. */
 export async function indexForget(o: ForgetCommand, shard: string, yes: boolean): Promise<boolean> {
+  const rebuild = (index = "<table.index>") => `ember deploy --env ${o.env ?? "<name>"} --rebuild-index ${index}`;
   // Before anything else: a runtime that cannot say who is known cannot say that it ended either.
-  await level44(bucketsKnowing(o, shard));
+  const known = await level44(o.target, bucketsKnowing(o, shard));
   const has = await rowsOf(o, shard);
-  if ("rows" in has && has.rows.length) throw new Error(`${shard} answers and has rows of ${has.rows.join(", ")}: if the index buckets forgot it, a lookup would say that nobody has a key that is there. Delete its rows, which deletes their entries, and run this again; nothing was forgotten`);
-  const risk = "why" in has ? ` ${shard}: ${has.why}. If it has rows, a lookup may then say that nobody has a key that is there, until the shard writes to the index again or the index is built again: ember deploy --env ${o.env ?? "<name>"} --rebuild-index <table.index>.` : "";
+  if ("rows" in has && has.rows.length) {
+    const missed = known.had || known.missed.length || has.waiting ? "" : `. No index bucket knows it now, so lookups miss those rows already, unless it is about to send them: ${rebuild(has.rows[0])} repairs that`;
+    throw new Error(`${shard} answers and has rows of ${has.rows.join(", ")}: if the index buckets forgot it, a lookup would say that nobody has a key that is there. Delete its rows, which deletes their entries, and run this again; nothing was forgotten${missed}`);
+  }
+  if ("rows" in has && has.waiting) throw new Error(`${shard} has no rows, and ${plural(has.waiting, "change")} that it has not sent to the index buckets yet: they would know it again. Run this again in a while (ember shards inspect ${shard} says why its calls fail, if they do); nothing was forgotten`);
+  const risk = "why" in has ? ` ${shard}: ${has.why}. If it has rows, a lookup may then say that nobody has a key that is there, until the shard writes to the index again or the index is built again: ${rebuild()}.` : "";
   if (!yes) throw new Error(`every index bucket forgets ${shard}: no lookup finds it, and its entries and its name are deleted.${risk} Its own rows stay, and if it writes to a global index again it sends them again. Run it with --yes`);
   if (risk) o.log(`warning:${risk}`);
-  const now = o.now ?? Date.now;
-  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const r = await forgetInBuckets(o, shard);
   o.log(`${shard}: ${r.had ? `${plural(r.had, "index bucket")} knew it, and no lookup finds it there any more` : "no index bucket knew it"}`);
+  if (!r.had && !r.missed.length) return true;
+  const gone = await erased(o, shard, r);
+  // A row that came after the first question, and that a bucket heard of before it forgot: the shard sends it no more.
+  const now = await rowsOf(o, shard);
+  if ("rows" in now && now.rows.length) {
+    for (const index of now.rows) o.log(`warning: ${shard} has rows of ${index} now, written since this command began: lookups may miss them and still say complete: true. Build the index again: ${rebuild(index)}`);
+    return false;
+  }
+  if ("rows" in now && now.waiting) return o.log(`${shard}: it wrote meanwhile, and has ${plural(now.waiting, "change")} to send: the index buckets will know it again. Run this again`), false;
+  if ("why" in now && !risk) return o.log(`warning: ${shard} had no rows before, and now nobody can say: ${now.why}. Run this again`), false;
+  if (gone) o.log(`${shard}: its entries and its name are deleted from every index bucket. Cloudflare keeps 30 days of a Durable Object's history, which nobody can shorten, and the shard catalog still has the name`);
+  return gone;
+}
+
+/** Waits until every bucket has deleted what it was told to forget, and says why not. */
+async function erased(o: ForgetCommand, shard: string, r: { missed: number[]; error: string | null }): Promise<boolean> {
+  const now = o.now ?? Date.now;
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   const again = (x: { missed: number[]; error: string | null }) => (o.log(`warning: ${plural(x.missed.length, "index bucket")} did not answer (${some(x.missed.map(String), 8)}): ${x.error}. Run this again`), false);
   if (r.missed.length) return again(r);
-  if (!r.had) return true;
   const until = now() + ERASE_MS;
   for (let i = 0; ; i++) {
     const left = await erasingBuckets(o);
@@ -318,10 +343,6 @@ export async function indexForget(o: ForgetCommand, shard: string, yes: boolean)
   }
   const back = await bucketsKnowing(o, shard);
   if (back.missed.length) return again(back);
-  if (back.had) {
-    o.log(`${shard}: ${plural(back.had, "index bucket")} ${back.had === 1 ? "knows" : "know"} it again: it wrote to a global index meanwhile, so it is in use. Its entries from before are deleted`);
-    return false;
-  }
-  o.log(`${shard}: its entries and its name are deleted from every index bucket. Cloudflare keeps 30 days of a Durable Object's history, which nobody can shorten, and the shard catalog still has the name`);
-  return true;
+  if (back.had) o.log(`${shard}: ${plural(back.had, "index bucket")} ${back.had === 1 ? "knows" : "know"} it again: it wrote to a global index meanwhile, so it is in use. Its entries from before are deleted`);
+  return !back.had;
 }

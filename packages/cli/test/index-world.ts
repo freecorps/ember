@@ -33,19 +33,19 @@ export async function world() {
     /** Instead of the Worker's answer to a lookup. */
     lookup: (_: Record<string, unknown>): object => ({ claimants: [], cursor: null, complete: true }),
     api: {} as Record<string, () => unknown>, features: [] as string[],
-    /** Shards with a row in the table of each of those indexes, those that do not answer, and those that say nothing of their indexes. */
-    rows: new Set<string>(), down: new Set<string>(), mute: new Set<string>(),
+    /** Shards with a row in the table of each of those indexes, how many changes each has to send, those that do not answer, and those that say nothing of their indexes. */
+    rows: new Set<string>(), waiting: 0, down: new Set<string>(), mute: new Set<string>(),
     /** The version of the last deploy from here. */
     since: "",
   };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const path = new URL(String(input)).pathname.slice("/api/_ember/".length);
-    if (path === "capabilities") return Response.json({ ok: true, features: live.features, directory: { protocol: 1 } });
+    if (path === "capabilities") return Response.json({ ok: true, level: 44, features: live.features, directory: { protocol: 1 } });
     if (live.api[path]) return Response.json(live.api[path]());
     if (path === "inspect") {
       const shard = new URL(String(input)).searchParams.get("shard")!;
       if (live.down.has(shard)) return Response.json({ ok: false, error: { code: "Unavailable", message: "no answer" } }, { status: 503 });
-      return Response.json({ ok: true, shard: { globalIndexes: live.mute.has(shard) ? [] : live.indexes.map((i) => ({ index: i.name, rows: live.rows.has(shard) })) } });
+      return Response.json({ ok: true, shard: { globalIndexes: live.mute.has(shard) ? [] : live.indexes.map((i) => ({ index: i.name, rows: live.rows.has(shard), waiting: live.waiting })) } });
     }
     const body = JSON.parse(String(init?.body ?? "{}"));
     if (path === "directory/arm") {

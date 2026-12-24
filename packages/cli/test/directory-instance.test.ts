@@ -544,6 +544,10 @@ describe("ember destroy: the registry's catalog after the Worker (§7.3)", () =>
     w.sentinel("org");
     w.sql("INSERT INTO shard_buckets (project, env, incarnation, bucket, stats, at) VALUES ('chat', 'prod', 'inc', 0, '{}', 1)");
     w.sql("INSERT INTO dir_deployments (project, env, incarnation, version_id, at) VALUES ('chat', 'prod', 'inc', 'v9', 1)");
+    for (const env of ["prod", "staging"]) {
+      w.sql(`INSERT INTO gidx_builds (project, env, index_id, name, build) VALUES ('chat', '${env}', 'a', 'orders.by_ref', 7)`);
+      w.sql(`INSERT INTO gidx_accepted (project, env, index_id, build, accepted) VALUES ('chat', '${env}', 'a', 7, '["org:a"]')`);
+    }
     // Another environment's rows stay.
     w.sql("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES ('chat', 'staging', 'org:s', 'org', 's', 1)");
     w.sql("UPDATE environments SET dir_layout = 'buckets', dir_buckets = 32, dir_incarnation = 'inc', dir_gen = 1, root_do_id = 'r'");
@@ -573,6 +577,8 @@ describe("ember destroy: the registry's catalog after the Worker (§7.3)", () =>
     expect(w.envRow()).toMatchObject({ dir_layout: null, dir_buckets: null, dir_incarnation: null, dir_gen: 0, instance_id: null, instance_at: 0, root_do_id: null, shard_ns_id: null });
     expect(w.sql("SELECT COUNT(*) AS n FROM deployments")[0]!.n).toBe(history);
     expect(w.sql("SELECT shard FROM shards WHERE env = 'staging'")).toEqual([{ shard: "org:s" }]);
+    // A shard's name, and what the next environment of this name would take for its own.
+    for (const table of ["gidx_builds", "gidx_accepted"]) expect([table, w.sql(`SELECT env FROM ${table}`)]).toEqual([table, [{ env: "staging" }]]);
     // A new Worker later: nothing stale, a plain fresh reservation.
     w.lines.length = 0;
     w.clock.ms = T0 + 5000;

@@ -101,9 +101,10 @@ async function recordOffer(o: Pick<BuildRun, "exec" | "project" | "env">, b: Ind
 
 /** What an operator accepted, all of it, before a bucket is told. */
 async function recordAccepted(exec: RegistryExec, lease: DeployLease, b: IndexBuild, shards: readonly string[]): Promise<void> {
-  const [ok] = await exec(`UPDATE gidx_accepted SET accepted = ? WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND ${LEASED} RETURNING 1 AS ok`, JSON.stringify(shards), lease.project, lease.env, b.id, b.build, ...leaseArgs(lease));
+  // Nor of a build that another run found spent meanwhile: that run saw no acceptance, so it left `ready` where it was given.
+  const [ok] = await exec(`UPDATE gidx_accepted SET accepted = ? WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND EXISTS (SELECT 1 FROM gidx_builds b WHERE b.project = gidx_accepted.project AND b.env = gidx_accepted.env AND b.index_id = gidx_accepted.index_id AND b.build = gidx_accepted.build AND b.removed < b.build AND b.incs IS NOT NULL) AND ${LEASED} RETURNING 1 AS ok`, JSON.stringify(shards), lease.project, lease.env, b.id, b.build, ...leaseArgs(lease));
   if (!ok) await lease.renew();
-  if (!ok) throw new Error(`the list of shards to accept for ${b.name} is not in the registry any more; run it again without --yes`);
+  if (!ok) throw new Error(`the list of shards to accept for ${b.name}, or its build, is not in the registry any more, and nothing was accepted; run it again without --yes`);
 }
 
 // ------------------------------------------------------------------ the buckets
@@ -389,8 +390,8 @@ export type BuildOutcome =
   | { state: "incomplete"; why: string; shards: number; report?: ShardWalkReport; offered?: true; lookups?: string }
   /** The builds of `spent` can never be `ready`, and the registry says so: each needs a new one. */
   | { state: "restart"; why: string; spent: Spent[]; lookups?: string }
-  /** Another deploy changed the index since, or an earlier run found that the build is spent. */
-  | { state: "overtaken"; why: string; lookups?: string };
+  /** Another deploy changed the index since, or an earlier run found that the build is spent. `complete`: the indexes whose later build has ended. */
+  | { state: "overtaken"; why: string; lookups?: string; complete?: string[] };
 
 const WALK_RATE = 50;
 const WORKING_WAIT_MS = 10 * 60_000;
@@ -440,6 +441,8 @@ const spent = (b: IndexBuild, why: string, above = b.build): BuildOutcome => ({ 
  * Asks every shard for `builds` until each is done, then marks them `ready`. It goes on from what an earlier run recorded,
  * from any machine. A build that cannot end is spent in the registry too, so that no later run goes on with it. A version
  * without the index gets the number of a removal there: the buckets then refuse whatever was sent before it and comes late.
+ * So does an acceptance, decided in the statement that reads it: a bucket that has the `ready` it allowed calls lookups
+ * complete without those rows, and only a removal takes it back.
  */
 export async function finishBuilds(o: BuildRun): Promise<BuildOutcome> {
   let r: BuildOutcome;
@@ -459,11 +462,22 @@ export async function finishBuilds(o: BuildRun): Promise<BuildOutcome> {
   // `live_since` stays, so that the next deploy finds the version that spent the build, and can say why it builds again.
   if (r.state === "restart")
     for (const { index, build, above } of r.spent) {
-      const set = above === null ? "removed = MAX(build + 1, unixepoch()), ready = 0" : "build = MAX(build, ?)";
-      await o.exec(`UPDATE gidx_builds SET ${set}, incs = NULL, walk = NULL WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`, ...(above === null ? [] : [above]), o.project, o.env, index, build);
+      const gone = above === null ? "1" : "EXISTS (SELECT 1 FROM gidx_accepted a WHERE a.project = gidx_builds.project AND a.env = gidx_builds.env AND a.index_id = gidx_builds.index_id AND a.build = gidx_builds.build AND a.accepted IS NOT NULL)";
+      await o.exec(
+        `UPDATE gidx_builds SET removed = CASE WHEN ${gone} THEN MAX(build + 1, ? + 1, unixepoch()) ELSE removed END, ready = CASE WHEN ${gone} THEN 0 ELSE ready END, build = CASE WHEN ${gone} THEN build ELSE MAX(build, ?) END, incs = NULL, walk = NULL WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`,
+        above ?? 0, above ?? 0, o.project, o.env, index, build,
+      );
     }
   if (r.state !== "restart" && r.state !== "overtaken") return r;
   const lookups = await withdrawRemoved(o);
+  const now = await readBuilds(o.exec, o.project, o.env);
+  const later = o.builds.filter((b) => (now.get(b.id)?.build ?? 0) > b.build);
+  // A walk learns of a later deploy from the version in service too, or from a shard, and then took its own build for spent.
+  if (r.state === "restart" && later.length === o.builds.length && later.every((b) => now.get(b.id)!.incs !== null)) r = { state: "overtaken", why: `${r.why}. ${later.map((b) => `${b.name}: its build is ${now.get(b.id)!.build} now, not ${b.build}`).join("; ")}` };
+  if (r.state === "overtaken") {
+    const complete = later.filter((b) => now.get(b.id)!.ready === now.get(b.id)!.build && now.get(b.id)!.removed < now.get(b.id)!.build).map((b) => b.name);
+    if (complete.length) r = { ...r, complete };
+  }
   return lookups === null ? r : { ...r, lookups };
 }
 
