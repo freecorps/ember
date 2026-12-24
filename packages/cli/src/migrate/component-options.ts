@@ -142,6 +142,14 @@ export class ComponentOptions {
   }
   /** Whether a `const` of options is only read: `limits.borrow = …`, `Object.assign(limits, …)` or a function that is given it may change them. */
   private isLeftAlone(d: ts.Node): boolean {
+    const known = this.alone.get(d);
+    if (known !== undefined) return known;
+    const is = this.isOnlyRead(d);
+    this.alone.set(d, is);
+    return is;
+  }
+  private readonly alone = new Map<ts.Node, boolean>();
+  private isOnlyRead(d: ts.Node): boolean {
     return this.a.references.of(d).every((r) => {
       let at = outerOf(r);
       for (let p = at.parent; (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === at; p = at.parent) at = outerOf(p);
@@ -215,7 +223,7 @@ export class ComponentOptions {
     if (ts.isBinaryExpression(x)) {
       const op = OPS[x.operatorToken.kind];
       const [a, b] = op ? [of(x.left), of(x.right)] : [];
-      return a && b && [...a, ...b].every((v) => typeof v === "number") ? a.flatMap((l) => b.map((r) => op!(l as number, r as number))) : undefined;
+      return a && b && [...a, ...b].every((v) => typeof v === "number") ? [...new Set(a.flatMap((l) => b.map((r) => op!(l as number, r as number))))] : undefined;
     }
     const member = this.memberOf(x);
     if (member) return of(member);
