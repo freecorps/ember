@@ -1078,9 +1078,9 @@ export const functions = {
      * `{ failed: true }`: the step was failed here (a context search on an install without search).
      */
     start: mutation({
-      /** `zeroAccess`: the run's end will be sealed. Nothing to do here; the component of `/convex` refuses it. */
+      /** `zeroAccess`: the run's end will be sealed. Gives the thread's owner (`owner`), whom the key is asked for; the component of `/convex` refuses it. */
       args: { messageId: v.string(), recentMessages: v.number(), search: v.optional(v.object({ limit: v.number() })), zeroAccess: v.optional(v.boolean()) },
-      handler: (ctx, a): { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] } | { failed: true } | null => {
+      handler: (ctx, a): { runId: string; threadId: string; userId?: string; owner?: string; agentName?: string; context: ContextMessage[] } | { failed: true } | null => {
         const m = message(ctx, a.messageId);
         if (!m || m.status !== "pending") return null;
         // `contextOptions.searchOtherMessages` on an install without search: checked before the message is touched,
@@ -1096,7 +1096,8 @@ export const functions = {
         // The prompt of this turn is what the context search looks for.
         const prompt = a.search ? ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).eq("stepOrder", 0)).unique() : null;
         const context = contextFor(ctx, m, a.recentMessages, a.search && prompt ? { text: prompt.text, limit: a.search.limit } : undefined);
-        return { runId, threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), ...(m.agentName !== undefined ? { agentName: m.agentName } : {}), context };
+        const owner = a.zeroAccess ? ctx.db.get(m.thread)?.userId : undefined;
+        return { runId, threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), ...(owner !== undefined ? { owner } : {}), ...(m.agentName !== undefined ? { agentName: m.agentName } : {}), context };
       },
     }),
 

@@ -4,8 +4,8 @@
 import { actionGeneric, defineApp, defineSchema, mutationGeneric, paginationOptsValidator, queryGeneric, v } from "@freecorps/ember-server";
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
 import { sealToPublicKey } from "@freecorps/ember-e2ee/seal";
-import { describe, expect, test } from "vitest";
-import { Agent, agent, mockModel, tool, vStreamArgs, type AgentModel, type ModelMessage } from "../src/index.ts";
+import { describe, expect, test, vi } from "vitest";
+import { Agent, agent, mockModel, NO_SEAL_KEY, tool, vStreamArgs, type AgentModel, type ModelMessage, type ZeroAccessKeyAnswer, type ZeroAccessSealError } from "../src/index.ts";
 import { openAgentMessage, zeroAccessHistory } from "../src/e2ee.ts";
 import { anyComponents } from "@freecorps/ember-server";
 import { harness } from "./harness.ts";
@@ -75,6 +75,102 @@ describe("zeroAccessHistory", () => {
     const ctx = JSON.stringify(seen.at(-1));
     expect(ctx).toContain("segunda");
     expect(ctx).not.toContain("sigilosa");
+  });
+});
+
+// #638: what `key` may answer. Anything else is an error of the app, never read as "this thread is in clear".
+describe("zeroAccessHistory: the answer of `key`", () => {
+  const good = { scope: "user:ana", epoch: 1, wkm: "hpke-x25519" as const, publicKey: keys.publicKey };
+  let answer: () => unknown = () => good;
+  const reports: ZeroAccessSealError[] = [];
+  let calls = 0;
+  const make = (action: string, requireSealed?: boolean) => {
+    const a = new Agent(anyComponents.agent, {
+      name: "vault",
+      model: { provider: "mock", modelId: "mock", stream: (r) => (calls++, mockModel([{ text: "resposta 5521" }]).stream(r)) },
+      action,
+      retry: false,
+      zeroAccessHistory: zeroAccessHistory({
+        key: (ctx: any, t) => (action.endsWith("Asked") ? ctx.runQuery("chat:keyOf", { threadId: t.threadId }) : answer()) as ZeroAccessKeyAnswer,
+        ...(requireSealed ? { requireSealed } : {}),
+        onSealError: (e) => void reports.push(e),
+      }),
+    });
+    return { a, send: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, x: any) => a.sendMessage(ctx, { threadId: x.threadId, text: "pergunta 5521" }) }) };
+  };
+  const plain = make("chat:generate");
+  const strict = make("chat:generateStrict", true);
+  const strictAsked = make("chat:generateStrictAsked", true);
+  const run = async (which: "send" | "sendStrict" | "sendStrictAsked", given: () => unknown) => {
+    answer = given;
+    reports.length = 0;
+    calls = 0;
+    const h = harness({
+      schema: defineSchema({ tables: {} }),
+      functions: {
+        chat: {
+          createThread: mutationGeneric({ args: {}, handler: (ctx: any) => plain.a.createThread(ctx, {}) }),
+          send: plain.send,
+          sendStrict: strict.send,
+          sendStrictAsked: strictAsked.send,
+          generate: plain.a.action(),
+          generateStrict: strict.a.action(),
+          generateStrictAsked: strictAsked.a.action(),
+          retry: mutationGeneric({ args: { messageId: v.string() }, handler: (ctx: any, a: any) => plain.a.retry(ctx, a.messageId) }),
+          keyOf: queryGeneric({ args: { threadId: v.string() }, handler: () => answer() }),
+          list: queryGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => plain.a.listMessages(ctx, { threadId: a.threadId, paginationOpts: page }) }),
+        },
+      },
+      app: defineApp().use(agent),
+    });
+    const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+    const threadId = h.mutate("chat:createThread", {}) as string;
+    h.mutate(`chat:${which}`, { threadId });
+    const error = await h.tick().then(() => undefined, (e: Error) => e);
+    const said = logs.mock.calls.map((c) => c.join(" "));
+    logs.mockRestore();
+    const list = () => (h.query("chat:list", { threadId }) as { page: any[] }).page;
+    return { h, threadId, said, error, list, reply: () => list().find((m) => m.role === "assistant") };
+  };
+  test.each<[string, "send" | "sendStrict" | "sendStrictAsked", () => unknown, string]>([
+    ["nothing", "send", () => undefined, "returned nothing"],
+    ["`{ sealed: true }`", "send", () => ({ sealed: true }), "something else than `false`"],
+    ["an empty object", "send", () => ({}), "no key"],
+    ["a key without its epoch", "send", () => ({ ...good, epoch: undefined }), "no key"],
+    ["a key as text", "send", () => ({ ...good, publicKey: "abc" }), "no key"],
+    ["`false`", "send", () => false, "answered no object"],
+    ["an empty text", "send", () => "", "answered no object"],
+    ["`null`, with `requireSealed`", "sendStrict", () => null, "requireSealed is set"],
+    ["nothing, of a query of the app, with `requireSealed`", "sendStrictAsked", () => undefined, "requireSealed is set"],
+  ])("%s: the model is not called, and the message fails", async (_, which, given, what) => {
+    const { reply, said, h } = await run(which, given);
+    expect(calls).toBe(0);
+    expect(reply()).toMatchObject({ status: "failed", error: NO_SEAL_KEY, text: "" });
+    expect(reports.map((r) => [r.reason, (r.error as Error).message.includes(what)])).toEqual([["hook", true]]);
+    expect(said.join("\n")).toContain("agent: zero-access seal failed");
+    expect(JSON.stringify(h.sql(`SELECT * FROM "agent$messages"`), (_k, x) => (x instanceof Uint8Array ? new TextDecoder().decode(x) : typeof x === "bigint" ? String(x) : x))).not.toContain("resposta 5521");
+  });
+  test("a retry runs it once the app is right, and the whole turn is sealed", async () => {
+    const r = await run("send", () => undefined);
+    answer = () => good;
+    expect(r.h.mutate("chat:retry", { messageId: r.reply()._id })).toBe(true);
+    await r.h.tick();
+    expect(calls).toBe(1);
+    expect(r.list().map((m) => [m.status, m.zeroAccess, m.text])).toEqual([["success", true, ""], ["success", true, ""]]);
+  });
+  test.each<[string, "send" | "sendStrict", () => unknown]>([
+    ["`{ sealed: false }`", "send", () => ({ sealed: false })],
+    ["`{ sealed: false }`, with `requireSealed`", "sendStrict", () => ({ sealed: false })],
+    ["`null`", "send", () => null],
+  ])("%s: the thread is in clear, with nothing to report", async (_, which, given) => {
+    const { reply, said } = await run(which, given);
+    expect(reply()).toMatchObject({ status: "success", text: "resposta 5521" });
+    expect(reply().zeroAccess).toBeUndefined();
+    expect([reports, said]).toEqual([[], []]);
+  });
+  test("a key seals it, with `requireSealed` too", async () => {
+    const { reply } = await run("sendStrict", () => good);
+    expect(reply()).toMatchObject({ status: "success", text: "", zeroAccess: true });
   });
 });
 

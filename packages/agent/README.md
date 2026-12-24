@@ -141,6 +141,21 @@ import { zeroAccessHistory } from "@freecorps/ember-agent/e2ee";
 const assistant = new Agent(components.agent, { ..., zeroAccessHistory: zeroAccessHistory({ key: (ctx, { threadId }) => ctx.runQuery(internal.keys.threadKey, { threadId }) }) });
 ```
 
+What `key` answers decides:
+
+| `key` | the thread |
+| --- | --- |
+| `{ scope, epoch, wkm, publicKey }` | sealed to that key |
+| `{ sealed: false }` | in clear: the app says so |
+| `null` ("no key") | in clear, or an error with `zeroAccessHistory({ key, requireSealed: true })` |
+| nothing (a forgotten `return`), or anything else | an error |
+
+It is asked before the model is called. After one of these errors the model is not called and no answer is saved: the
+message fails with `NO_SEAL_KEY`, the action fails, and `onSealError` gets the reason (`"hook"`). `retry` runs it again
+once `key` is right. The **prompt** is in the thread since `sendMessage`, before any `key` is asked: it stays in clear
+until a run that has the key seals it. Set `requireSealed` when `key` asks a query of your app, as above: a query with a
+forgotten `return` answers `null` to `ctx.runQuery`.
+
 When a turn finishes (success, failure or abort), each of its messages is sealed to the thread's scope **public** key
 (`hpke-*`) into `sealed`: text, parts and `error`; `text` becomes empty, `error` leaves the row and `parts` keeps only
 its file parts (their refcounts). The client opens them with `openAgentMessage(message, { key, scope, shard })` (it
@@ -160,7 +175,7 @@ grow is one read per running message of the thread (pending or streaming: one pe
 index probes of the last turn. A thread's sealed history is never read again, and a thread with more in clear (one that
 ran for long before `zeroAccessHistory` was turned on) is sealed over the next runs, or by calling `assistant.sealTurn`
 again. It returns how many messages it took out of clear (sealed, or dropped as unsealable). A `0` means nothing was
-sealed by this call, not that the thread is clean: nothing sealable is left, or the `key` hook returned null, or every
+sealed by this call, not that the thread is clean: nothing sealable is left, or the `key` hook answered `null` or `{ sealed: false }`, or every
 row changed meanwhile, or `by_thread_seal` is still backfilling (`IndexNotReady`, the deploy that added it). Call it
 again later (a cron) in the last three cases. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
 
@@ -229,7 +244,7 @@ Limits:
 - while the turn runs, the prompt, the deltas and the answer are in clear in the shard; point-in-time recovery (30 days)
   and FTS segments not yet merged may keep them for a while;
 - a turn whose run never got to seal (the isolate died or hit the CPU limit, a deploy landed mid-stream, the `key`
-  lookup threw or returned null, an abort through `components.agent.lib.abort` directly instead of `assistant.abort`)
+  lookup threw or answered `null`, an abort through `components.agent.lib.abort` directly instead of `assistant.abort`)
   stays in clear **until the next run of that thread**. For threads that may get no next turn, call
   `assistant.sealTurn(ctx, messageId)` from your own action (a cron);
 - **a run whose action died mid-stream** (evicted, crashed, a deploy) leaves its step `streaming`: a redelivery of its
