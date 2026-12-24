@@ -134,6 +134,8 @@ const journalSeen = new WeakSet<SqlStorage>();
 const outboxReady = new WeakSet<SqlStorage>();
 /** Users one `appSyncRows` call reads (#396: an app shard's reconciles, a page per call). */
 const APP_SYNC_ROWS = 500;
+/** The next look of an Auth object that may send nothing (#507): a deploy that fixes its config finds the alarm set. */
+const FIELDS_RETRY_MS = 10 * 60_000;
 /** The app shards an Auth shard's status lists (§9, #217 c6): the endpoint asks each for its inbox. */
 export const SYNC_TARGETS_LISTED = 100;
 const metaReady = new WeakSet<SqlStorage>();
@@ -860,6 +862,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   const OWN_ALARM = Symbol.for("ember.auth.ownAlarm");
   /** Why the Auth shard serves nothing (`@freecorps/ember-auth`'s `AUTH_STOPPED`, #217 c6d), or null. */
   const AUTH_STOPPED = Symbol.for("ember.auth.stopped");
+  /** What to wait for before anything is sent (`@freecorps/ember-auth`'s `AUTH_FIELDS`, #507): it rejects when nothing may be. */
+  const AUTH_FIELDS = Symbol.for("ember.auth.fields");
   /** The storage, with `setAlarm` reporting each call (the rest untouched). */
   const noticingSetAlarm = (storage: DurableObjectStorage, noticed: () => void): DurableObjectStorage =>
     new Proxy(storage, {
@@ -921,7 +925,13 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             if (typeof f !== "function" || m === "constructor" || m === "authStatus") continue;
             proto[m] = function (this: WithOutbox, ...a: unknown[]) {
               const why = stoppedWhy(this);
-              if (why === null) return (f as (...a: unknown[]) => unknown).apply(this, a);
+              if (why === null) {
+                const run = () => (f as (...a: unknown[]) => unknown).apply(this, a);
+                const fields = (this as { [AUTH_FIELDS]?: () => Promise<void> | null })[AUTH_FIELDS]?.();
+                if (!fields) return run();
+                // Refused: the rows stay, and an alarm stays set for them, since no boot looks for a row without one.
+                return m === "alarm" ? fields.then(run, () => this.ctx.storage.setAlarm(Date.now() + FIELDS_RETRY_MS)) : fields.then(run);
+              }
               return m === "alarm" ? Promise.resolve() : Promise.reject(Object.assign(new Error(`AuthShardsChanged: ${why}`), { name: "AuthShardsChanged" }));
             };
           }

@@ -10,3 +10,10 @@ export const OWN_ALARM: unique symbol = Symbol.for("ember.auth.ownAlarm");
  * own RPCs and skips its alarm then. The same registered symbol on both sides; not an RPC method.
  */
 export const AUTH_STOPPED: unique symbol = Symbol.for("ember.auth.stopped");
+
+/**
+ * What a call waits for before it serves anybody (#507, `init-fields.ts`): null once nothing is left to wait for, a
+ * promise while Better Auth's context starts, one that rejects when a plugin's `init` hid a field that Ember sends to the
+ * app. The runtime's `authOutbox` wrap waits for it too. The same registered symbol on both sides; not an RPC method.
+ */
+export const AUTH_FIELDS: unique symbol = Symbol.for("ember.auth.fields");
