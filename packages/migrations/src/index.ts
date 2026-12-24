@@ -23,7 +23,7 @@
  * the shard scheduler. The state lives in the shard being migrated: every shard migrates on its own.
  */
 import {
-  createFunctionHandle,
+  functionHandleFrom,
   EmberError,
   getFunctionName,
   internalMutationGeneric,
@@ -43,7 +43,12 @@ export { migrations, functions as migrationsFunctions, DRY_RUN, MAX_BATCH_SIZE, 
 type Ref<T extends "query" | "mutation", A, R> = FunctionReference<T, "public", A, R>;
 type NextItem = { name: string; fn: string };
 type StartArgs = { name: string; fn: string; batchSize?: number; reset?: boolean; dryRun?: boolean; next?: NextItem[] };
-type StartResult = { status: MigrationStatus | null; dryRun?: DryRunReport };
+type StartResult = {
+  status: MigrationStatus | null;
+  dryRun?: DryRunReport;
+  /** Why nothing started, and what to start later: in a component, where a run started by 0.11.0 or before is under way (README, "How it runs"). */
+  note?: string;
+};
 
 /** What `components.<name>` of the migrations component looks like (structural: any install name works). */
 export interface MigrationsComponentApi {
@@ -126,12 +131,12 @@ export class Migrations<DM extends GenericDataModel = AnyDataModel> {
     }) as unknown as MigrationDefinition;
   }
 
-  private startArgs(ref: MigrationRef, o: RunOptions, next: MigrationRef[] = []): StartArgs {
-    const a: StartArgs = { name: migrationName(ref), fn: createFunctionHandle(ref as never) as string };
+  private startArgs(ctx: object, ref: MigrationRef, o: RunOptions, next: MigrationRef[] = []): StartArgs {
+    const a: StartArgs = { name: migrationName(ref), fn: functionHandleFrom(ctx, ref as never) as string };
     if (o.batchSize !== undefined) a.batchSize = o.batchSize;
     if (o.reset) a.reset = true;
     if (o.dryRun) a.dryRun = true;
-    if (next.length) a.next = next.map((r) => ({ name: migrationName(r), fn: createFunctionHandle(r as never) as string }));
+    if (next.length) a.next = next.map((r) => ({ name: migrationName(r), fn: functionHandleFrom(ctx, r as never) as string }));
     return a;
   }
 
@@ -143,7 +148,7 @@ export class Migrations<DM extends GenericDataModel = AnyDataModel> {
   run(ctx: AsyncCtx, ref: MigrationRef, opts?: RunOptions): Promise<StartResult>;
   run(ctx: SyncCtx | AsyncCtx, ref: MigrationRef, opts: RunOptions = {}): StartResult | Promise<StartResult> {
     if (!ctx.runMutation) throw new Error("migrations.run needs a mutation or action ctx");
-    return ctx.runMutation(this.component.lib.start, this.startArgs(ref, opts));
+    return ctx.runMutation(this.component.lib.start, this.startArgs(ctx, ref, opts));
   }
 
   /**
@@ -156,7 +161,7 @@ export class Migrations<DM extends GenericDataModel = AnyDataModel> {
     if (!ctx.runMutation) throw new Error("migrations.runSerially needs a mutation or action ctx");
     const [head, ...rest] = refs;
     if (!head) return null;
-    return ctx.runMutation(this.component.lib.start, this.startArgs(head, {}, rest));
+    return ctx.runMutation(this.component.lib.start, this.startArgs(ctx, head, {}, rest));
   }
 
   /** Status of a migration in this shard (reactive in a query); null if it never ran here. */

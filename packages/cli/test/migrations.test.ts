@@ -120,3 +120,21 @@ it("refuses what is not a migration, and a missing token", async () => {
   const [bad] = await migrationStatus({ ...o, adminToken: "wrong" }, "setEdited");
   expect(bad!.error).toMatch(/refused the token/);
 });
+
+it("a done migration that says why its chain ended is done, with a note; a failed one has an error", async () => {
+  const row = (status: string) => ({ name: "backfill:setEdited", status, processed: 1, changed: 1, failed: 0, batches: 1, batchSize: null, cursor: null, startedAt: 1, updatedAt: 1, next: [], lastError: "why" });
+  const answers = (status: string) => ({ ...o, fetch: (async () => Response.json({ ok: true, value: row(status) })) as unknown as typeof fetch });
+  expect(exitCode(await migrationStatus(answers("done"), "setEdited"), "status")).toBe(0);
+  expect(lines.at(-1)).toMatch(/ done .* note: why$/);
+  expect(exitCode(await migrationStatus(answers("failed"), "setEdited"), "status")).toBe(1);
+  expect(lines.at(-1)).toMatch(/ failed .* error: why$/);
+  // It starts one migration, never a series. One that did not start is no success, also with --wait, which does not wait for it.
+  const calls: unknown[] = [];
+  const notStarted = { ...o, fetch: (async (_url: string, init: RequestInit) => (calls.push(JSON.parse(String(init.body))), Response.json({ ok: true, value: { status: row("running"), note: "another runs" } }))) as unknown as typeof fetch };
+  for (const mode of ["run", "wait"] as const) {
+    const outs = await runMigration({ ...notStarted, wait: mode === "wait", pollMs: 1 }, "setEdited");
+    expect(exitCode(outs, mode)).toBe(1);
+    expect(lines.at(-1)).toMatch(/NOT STARTED: another runs$/);
+  }
+  expect(calls).toEqual(Array(2).fill({ fn: "@migrations/lib:start", args: { name: "backfill:setEdited", fn: "&backfill:setEdited" }, shard: "global:main" }));
+});
