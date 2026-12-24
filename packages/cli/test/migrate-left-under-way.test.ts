@@ -24,6 +24,7 @@ const startNumber = ({ ctx }: { ctx: any }): number => { void note(ctx, "n"); re
 const startTwice = (ctx: any) => startAny(ctx);
 class Box { ctx: any; constructor(ctx: any) { this.ctx = ctx; } start(): void { void note(this.ctx); } size() { return 1; } }
 const keepIt = ({ ctx, x }: { ctx: any; x: string }) => { void send(x); const p = send(x); return { p, of: () => note(ctx) }; };
+const run = async <T>(ctx: MutationCtx, f: () => Promise<T>) => { await ctx.db.query("docs").first(); return await f(); };
 const titles = async (ctx: QueryCtx) => (await ctx.db.query("docs").collect()).map((d) => d.body);
 `;
 const ROW = `await ctx.db.insert("audit", { by: "row" });`;
@@ -92,6 +93,7 @@ const FINE: Array<[what: string, body: string]> = [
   ["a function that has no ctx", `const twice = async (x: string) => { await wait(); return x + x; }; void twice(id); void wait().then(() => id);`],
   ["a function that is kept for later", `const seats = once(async () => { await wait(); ${ROW} }); const l = lazy(async () => { await wait(); ${ROW} }); void typeof seats; void typeof l.get; void typeof desk(ctx).seats;`],
   ["a helper whose ctx has no type, and that starts nothing with it", "const kept = keepIt({ ctx, x: id }); void typeof kept; void new Box(ctx).size();"],
+  ["a function given to one that converts and waits for it", "const c: any = ctx; const who = await run(ctx, () => c.auth.getUserIdentity()); void send(typeof who);"],
   ["what gives no Promise", "void ctx; void ctx.db; void plain(ctx); plain(ctx.db);"],
 ];
 describe("what is not", () => {

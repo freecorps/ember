@@ -72,10 +72,11 @@ export class LeftUnderWay {
   }
   /**
    * `once(load)`, a function of the app that only gives back others that call `load`: nothing runs yet, and what they start is asked of
-   * who calls them. One that is not seen may run it at once.
+   * who calls them. One that is not seen may run it at once. (In one that converts, what waits for it is a `syncValue(...)`.)
    */
   private isPutOff(n: ts.CallExpression | ts.NewExpression, i: number): boolean {
     const f = ts.isCallExpression(n) ? this.a.functionOf(skipOuter(n.expression)) : undefined;
+    if (f && this.a.sync.has(f)) return true;
     const p = f && !n.arguments!.slice(0, i + 1).some(ts.isSpreadElement) ? paramsOf(f)[i] : undefined;
     if (!f || !p || p.dotDotDotToken || !ts.isIdentifier(p.name)) return false;
     return this.a.refsOf(p).every((r) => {
