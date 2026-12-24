@@ -1795,7 +1795,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const res = await this.#handle(request, plan, opts);
       // §9's status (#407): every 503 an Auth shard answers (AUTH_BUSY, AuthRemoteUnavailable) is counted.
       if (res.status === 503 && typeof this.#shard === "number") this.#busy++;
-      return res;
+      // Better Auth leaves it out: a cache in front that goes by the URL would give one person's JWT to the next (#651).
+      if (res.status !== 200 || !request.url.includes("/token") || new URL(request.url).pathname.replace(/\/+$/, "") !== `${basePath}/token` || res.headers.has("cache-control")) return res;
+      const headers = new Headers(res.headers);
+      headers.set("cache-control", "no-store");
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
     }
 
     async #handle(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined): Promise<Response> {
