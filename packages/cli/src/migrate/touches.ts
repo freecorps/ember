@@ -16,6 +16,7 @@ import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { dbArgs, dbTable } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
+import { Knots } from "./knots.ts";
 
 const ALL = "*";
 const READS = new Set(["get", "query", "normalizeId"]);
@@ -398,6 +399,10 @@ export class Database {
     if (hit) return hit;
     const own: Own = { reads: new Set(), writes: new Set(), changes: new Map(), sees: new Set(), runs: [], calls: [] };
     this.own.set(n, own);
+    if (this.knots.isCut(() => this.read(n, own))) this.own.delete(n);
+    return own;
+  }
+  private read(n: ts.Node, own: Own): void {
     const all = (): void => {
       own.reads.add(ALL);
       own.writes.add(ALL);
@@ -457,7 +462,6 @@ export class Database {
       ts.forEachChild(x, visit);
     };
     visit(n);
-    return own;
   }
 
   /**
@@ -1236,6 +1240,10 @@ export class Database {
     if (hit) return hit;
     const all: Fills = { put: [], given: [], open: false };
     this.filled.set(d, all);
+    if (this.knots.isCut(() => this.fill(d, all))) this.filled.delete(d);
+    return all;
+  }
+  private fill(d: ts.Node, all: Fills): void {
     const names = new Set<ts.Node>([d]);
     const under = (n: ts.BindingName): void => (ts.isIdentifier(n) ? void names.add(n.parent) : n.elements.forEach((y) => ts.isBindingElement(y) && under(y.name)));
     const flows = new Set<ts.Node>();
@@ -1292,7 +1300,6 @@ export class Database {
       all.open = true;
     };
     for (const x of names) for (const r of this.a.references.of(x)) flow(r); // (a `Set` goes on to what is added)
-    return all;
   }
   private readonly filled = new Map<ts.Node, Fills>();
   /** A list of texts, an object of numbers: nothing that is put in it can be changed there. */
@@ -1313,13 +1320,8 @@ export class Database {
   }
   /** Whether all of it is `isOwn`. */
   private isFilledOwn(d: ts.VariableDeclaration, isOwn: (x: ts.Expression) => boolean): boolean {
-    if (this.asking.has(d)) return (this.isCut = true);
-    this.asking.add(d);
     const { put, given, open } = this.fills(d);
-    const ok = !open && !given.length && put.every(isOwn);
-    this.asking.delete(d);
-    this.isWhole();
-    return ok;
+    return !open && !given.length && put.every(isOwn);
   }
   /** `new Denied("...")`: what making one of a class of the app runs. False when it is not all seen. */
   private made(callee: ts.Expression, own: Own, depth = 0): boolean {
@@ -1465,31 +1467,17 @@ export class Database {
   }
   /** `d`, and what its value was made of: `const wrap = { box }` holds `box` too. (`isPart` false: what `d` itself may be.) */
   private names(d: ts.Declaration, to: { has(x: Held): boolean; add(x: Held): unknown }, isPart = true): void {
-    const known = this.holding[isPart ? 1 : 0];
-    let all = known.get(d);
-    if (all && this.busy.has(d)) this.isCut = true;
-    if (!all) {
-      this.busy.add(d);
-      known.set(d, (all = new Set([d])));
-      this.valuesOf(d, all, (x) => this.roots(x, x, all!, isPart), isPart);
+    const all = this.knots.ask(this.holding[isPart ? 1 : 0], d, (found) => {
+      found.add(d);
+      this.valuesOf(d, found, (x) => this.roots(x, x, found, isPart), isPart);
       // (Put there by a function, of what it was given: whose that is, is not known here.)
-      for (const x of [...all]) if (x !== d && typeof x !== "string" && (ts.isParameter(x) || isFnNode(x)) && !this.isIn(d, ts.isParameter(x) ? x.parent : x)) all.add("any");
-      this.busy.delete(d);
-      if (!this.isWhole()) known.delete(d);
-    }
+      for (const x of [...found]) if (x !== d && typeof x !== "string" && (ts.isParameter(x) || isFnNode(x)) && !this.isIn(d, ts.isParameter(x) ? x.parent : x)) found.add("any");
+    });
     for (const x of all) to.add(x);
   }
-  private readonly busy = new Set<ts.Node>();
-  private isCut = false;
-  /**
-   * Whether what was just found may be kept. `a.b = b; b.a = a`: what is found on the way of the one is not all that the
-   * other holds, and neither is what a function gives while it is asked. Only the first that was asked has it all.
-   */
-  private isWhole(): boolean {
-    if (!this.busy.size && !this.asking.size) this.isCut = false;
-    return !this.isCut;
-  }
-  private readonly holding = [new Map<ts.Node, Set<Held>>(), new Map<ts.Node, Set<Held>>()] as const;
+  /** What a variable holds, what a function gives and what a call changes are made of each other: `a.b = b; b.a = a`. */
+  private readonly knots = new Knots<Held>();
+  private readonly holding = [new Map<ts.Node, ReadonlySet<Held>>(), new Map<ts.Node, ReadonlySet<Held>>()] as const;
   /** What `d` may hold: what it is made of, set to, and filled with. */
   private valuesOf(d: ts.Declaration, to: Set<Held>, visit: (x: ts.Expression) => void, isPart: boolean): void {
     if (ts.isExportAssignment(d)) return isPart ? visit(d.expression) : undefined; // (`export default { box }`)
@@ -1513,16 +1501,7 @@ export class Database {
   private readonly inside = new Map<ts.Node, ReadonlySet<Held>>();
   /** What `ask` finds in the body of `f`, seen from its call `x`: for a parameter, what the call gives. (`of`: `f`, or its parameter that is asked for. What is found there is the same for every call.) */
   private through(x: ts.CallExpression, f: FnNode, of: ts.Node, to: Set<Held>, visit: (x: ts.Expression) => void, ask: (visit: (x: ts.Expression) => void, all: Set<Held>) => void): void {
-    let all = this.inside.get(of);
-    if (!all) {
-      if (this.asking.has(f)) return void to.add("any"); // (it calls itself, maybe with its arguments the other way round)
-      this.asking.add(f);
-      const found = new Set<Held>();
-      ask((y) => this.roots(y, f.body!, found), found);
-      this.asking.delete(f);
-      if (this.isWhole()) this.inside.set(of, found);
-      all = found;
-    }
+    const all = this.knots.ask(this.inside, of, (found) => ask((y) => this.roots(y, f.body!, found), found));
     for (const h of all) {
       if (typeof h === "string" || !(h === (f as ts.Node) || (ts.isParameter(h) && h.parent === f))) to.add(h);
       else for (const e of this.argsOf({ f, x }, h)) e && ts.isExpression(e) ? visit(e) : to.add(e ?? "any");
@@ -1631,13 +1610,10 @@ export class Database {
     const kept = this.heldBy[deep ? 1 : 0];
     let of = kept.get(e);
     if (!of) kept.set(e, (of = new Map()));
-    let all = of.get(n); // (asked again for each that comes to the call)
-    if (!all) {
-      const found = new Set<Held>();
+    // (Asked again for each that comes to the call.)
+    const all = this.knots.ask(of, n, (found) => {
       if (!this.isOwn(e, n, deep)) this.roots(ts.isSpreadElement(x) ? x.expression : x, n, found, deep || !ts.isIdentifier(x));
-      if (this.isWhole()) of.set(n, found);
-      all = found;
-    }
+    });
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     for (const y of all) change(to, y, y === d ? how : "");
   }
@@ -1646,11 +1622,25 @@ export class Database {
     return !!d && n.pos <= d.pos && d.end <= n.end && d.getSourceFile() === n.getSourceFile();
   }
   /** Whether nothing outside of `n` has the value of `e`: it was made in `n`. `deep`: nor anything that is in it. */
-  private isOwn(e: ts.Expression, n: ts.Node, deep = false, depth = 0): boolean {
+  private isOwn(e: ts.Expression, n: ts.Node, deep = false): boolean {
+    const known = this.owned[deep ? 1 : 0];
+    let of = known.get(n);
+    if (!of) known.set(n, (of = new Map()));
+    let is = of.get(e);
+    if (is === undefined && !this.knots.isCut(() => (is = this.isMadeIn(e, n, deep, 0, [new Map(), new Map()])))) of.set(e, is!);
+    return is!;
+  }
+  private readonly owned = [new Map<ts.Node, Map<ts.Node, boolean>>(), new Map<ts.Node, Map<ts.Node, boolean>>()] as const;
+  /** `seen`: what was asked on the way (by `deep`, and of which `n`). All of it has to be so: one that is not has ended it already. */
+  private isMadeIn(e: ts.Expression, n: ts.Node, deep: boolean, depth: number, seen: ReadonlyArray<Map<ts.Node, Set<ts.Node>>>): boolean {
     const a = this.a;
-    const to = (y: ts.Expression, d = deep): boolean => this.isOwn(y, n, d, depth + 1);
+    const to = (y: ts.Expression, d = deep): boolean => this.isMadeIn(y, n, d, depth + 1, seen);
     const x = skipOuter(e);
     if (depth > 12) return false;
+    const of = seen[deep ? 1 : 0]!;
+    const asked = of.get(n) ?? of.set(n, new Set()).get(n)!;
+    if (asked.has(x)) return true;
+    asked.add(x);
     if (isFnNode(x) || isValue(a.checker.getTypeAtLocation(x))) return true;
     if (ts.isAwaitExpression(x)) return to(x.expression);
     if (ts.isSpreadElement(x)) return to(x.expression);
@@ -1683,7 +1673,7 @@ export class Database {
     if (ts.isCallExpression(x) && (a.isSyncCtxCall(x) || a.isQueryTerminal(x) || this.isQuery(x))) return true; // (a row is read anew each time)
     const f = ts.isCallExpression(x) ? this.functionOf(x.expression) : undefined;
     if (f?.asteriskToken) return false;
-    if (f?.body) return !!this.targets(x.expression)?.every((g) => !g.asteriskToken && a.returnsOf(g).every((r) => !r || this.isOwn(r, g.body!, deep, depth + 1)));
+    if (f?.body) return !!this.targets(x.expression)?.every((g) => !g.asteriskToken && a.returnsOf(g).every((r) => !r || this.isMadeIn(r, g.body!, deep, depth + 1, seen)));
     if (!this.isLibrary(a.checker.getResolvedSignature(x)?.declaration)) return false;
     const callee = skipOuter(x.expression);
     if (ts.isNewExpression(x)) return !(deep || VIEW.test(callee.getText())) || (x.arguments ?? []).every((y) => to(y));
