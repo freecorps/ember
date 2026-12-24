@@ -217,13 +217,15 @@ describe("what goes wrong", () => {
     const [a, b] = [fresh(), fresh()];
     const real = Shard.prototype.projPull;
     let n = 0;
+    let down = true; // until the status has said so: on a slow machine a fixed number of failures is over before it is asked
     vi.spyOn(Shard.prototype, "projPull").mockImplementation(function (this: Shard, x) {
-      return x.b === partitionOf(a, N) && n++ < 2 ? Promise.reject(new Error("the network")) : real.call(this, x);
+      return x.b === partitionOf(a, N) && (n++ < 2 || down) ? Promise.reject(new Error("the network")) : real.call(this, x);
     });
     notices((_projs, pass, from) => (from === partitionOf(a, N) && n > 0 ? Promise.reject(new Error("the network")) : pass()));
     await run(a);
     await run(b);
     await until(async () => expect(await status()).toMatchObject([{ rows: 1, failing: [{ b: partitionOf(a, N), error: "the network" }], complete: false }]));
+    down = false;
     await until(async () => expect((await top()).map(([s]) => s).sort()).toEqual([a, b].sort()));
     expect(await status()).toMatchObject([{ rows: 2, failing: [], complete: true }]);
     expect(error).toHaveBeenCalledWith(expect.stringMatching(/index bucket \d+ could not be read for projection:.*the network/));
