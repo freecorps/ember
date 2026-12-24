@@ -170,7 +170,7 @@ flowchart LR
 | Package | Description |
 |---|---|
 | [`@freecorps/ember-client`](packages/client) | Sync client: WebSocket protocol, optimistic updates, offline queue, multi-tab sync, ephemeral channels, and client plugins |
-| [`@freecorps/ember-react`](packages/react) | React hooks: `EmberProvider`, `useQuery`, `useMutation`, `useAction`, `usePaginatedQuery` |
+| [`@freecorps/ember-react`](packages/react) | React hooks: `EmberProvider`, `useQuery`, `useQueries`, `useMutation`, `useAction`, `usePaginatedQuery` |
 | [`@freecorps/ember-react-query`](packages/react-query) | `emberQuery()` adapter for TanStack Query |
 | [`@freecorps/ember-offline`](packages/offline) | Offline-first storage adapters (IndexedDB, OPFS SQLite-Wasm with FTS5, `expo-sqlite`, TinyBase), local query engine, and multi-tab coordination |
 | [`@freecorps/ember-react-native`](packages/react-native) | Expo / React Native integration: AppState + NetInfo connectivity, AsyncStorage queue, SecureStore auth, push registration |

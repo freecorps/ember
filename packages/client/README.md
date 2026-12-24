@@ -49,7 +49,18 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - Methods: `query` (one shot), `subscribe` / `watchQuery` (live), `mutation`, `action`, `setAuth` / `clearAuth`,
   `connectionState` / `onConnectionStateChange`, `discardPending`, `fetchForHydration` / `hydrate` / `dehydrate` (SSR; `WebSocket: null` on the server),
   `files.upload` / `files.url`, `close`.
-- `watchPaginatedQuery` for paginated queries (what `usePaginatedQuery` is built on).
+- `watchPaginatedQuery` for paginated queries (what `usePaginatedQuery` is built on). When the server refuses a page's
+  cursor (`InvalidCursor`: a deploy moved the query between `paginate` and `mergeStreams`, for example) the list starts
+  over from its first page. A deploy that changes the index of the query is not refused: the server checks what kind of
+  cursor it is, not of which index.
+- `watchAuth(client)`: whether the client is signed in, as a store (`subscribe`, `getSnapshot`) of
+  `{ status: "loading" | "authenticated" | "unauthenticated" | "refused", refreshing }`. It opens no connection, so
+  `"authenticated"` means "there is a token and every request carries it"; one that the server then refuses, with
+  nothing newer to send, is `"refused"`. A token past its `exp` that the source did not renew yet is `"authenticated"`
+  with `refreshing: true` (the source is asked again, later each time). When the source starts to answer for someone
+  else, the open sockets are given the new token before anybody is told, and the status is `"loading"` until each has it.
+- `mutateOverHttp(client, ref, args, { shard }?)`: a mutation as one `POST`, for scripts, servers and a page about to
+  go. See "Mutations over HTTP".
 - Errors: `EmberError` (`code`, `data`, `kind: "app" | "system"`), `isError(e, ref, code)`, `isAppError`, `errorRef`.
   The codes `unavailable` and `auth_unavailable` (an HTTP 503 with `Retry-After`) are the platform's, not the caller's:
   the call may be sent again, and the session is still valid (only a 401 `unauthenticated` renews the token).
@@ -75,6 +86,34 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - **`@freecorps/ember-client/testing`**: `FakeEmberServer` and `FakeSocket`, an in-process fake speaking the WebSocket
   protocol, for testing client SDKs (it is not a database; app tests belong in `@freecorps/ember-testing`); and
   `FakeBrowser`, fake tabs (BroadcastChannel + Web Locks, with crash and freeze) for testing `multiTab`.
+
+## Mutations over HTTP
+
+`client.mutation` goes over the socket: it is queued, kept while offline, and sent again after a lost answer, because
+the shard knows it by its id. `mutateOverHttp` has none of that. It is sent **once**, and an answer that is lost leaves
+its outcome unknown:
+
+```ts
+try {
+  await mutateOverHttp(client, api.orders.place, { cartId });
+} catch (e) {
+  // "rejected": nothing was written. "unknown": it may have run, so look before you call again.
+  if (e instanceof EmberError && e.outcome === "unknown") await checkOrder(cartId);
+}
+```
+
+`"rejected"` is for the refusals that Ember is known to give instead of a commit (`NOTHING_WRITTEN` in
+`src/http-mutation.ts`) and for application errors (`defineErrors`); any other answer, a gateway's own error included, is
+`"unknown"`.
+
+It runs as who called it, or not at all: a `setAuth` or `clearAuth` between the call and the request, or a token source
+that now answers for someone else, rejects it with `identity_changed`, and a source that fails, with no token still good,
+with `auth_failed`. Nothing was sent in either case. `client.action` keeps the same rule.
+
+The only case it is sent again by itself is a token that the server refused before anything ran, with a newer token of
+the same user, where the tokens say who that is (JWTs). With session tokens or API keys it rejects with
+`unauthenticated`, and nothing ran. It runs no optimistic update, keeps no order with other calls, and refuses a client
+whose plugin transforms mutations (E2EE).
 
 ## Real-user latency: `rum`
 
@@ -163,6 +202,13 @@ Without a `StorageAdapter` the client keeps results in memory and queues mutatio
 (`@freecorps/ember-offline`) it also answers queries from the device. A queued mutation only ever goes out under the
 identity that issued it: signed out it waits, another identity signing in drops it (`identity_changed`).
 `discardPending()` drops the whole queue and rolls back its optimistic effects.
+
+- Called right after `setAuth`, a mutation waits for the new token source and runs as the user it answers for. If another
+  `setAuth` comes before that answer, it is rejected.
+- Called signed out and not sent yet, it runs as whoever signs in. Once it went out it is never sent again as someone
+  else: `identity_changed` with `outcome: "unknown"` says that it may have run.
+- **Session tokens and API keys** do not say whose they are. When the token source gives another one, the client takes it
+  for the same user's, and a mutation that waits runs under it. Call `setAuth` when the user changes.
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):
 "WS Protocol v1", "Multi-tab", "Function contract", "Files", and "Offline". Examples:

@@ -51,7 +51,7 @@ describe("ember index status", () => {
     expect((await status(w)).text).toContain(`${B.name}: not complete: it is new\n    next: ember deploy --env prod`);
     w.live.indexes = [];
     await w.exec("DELETE FROM gidx_builds");
-    expect((await status(w)).text).toBe("no global index");
+    expect((await status(w)).text).toBe("no global index, and no projection");
   });
 
   it("after a rollback outside the CLI: why, and that a deploy builds it again", async () => {

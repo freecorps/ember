@@ -418,9 +418,9 @@ describe("acks (feature \"ack\")", () => {
     const ws = server.open()[0]!;
     // Switching users on the open socket: the ack goes first, then `auth`.
     client.setAuth(() => "user:eve");
-    await until(() => msgs(ws, "auth").length === 1);
+    await until(() => msgs(ws, "auth").length === 2);
     const order = ws.sent.filter((m) => m !== "ping" && typeof m === "object" && (m.t === "ack" || m.t === "auth")).map((m) => (m as ClientMessage).t);
-    expect(order).toEqual(["ack", "auth"]);
+    expect(order).toEqual(["ack", "auth", "auth"]);
     // A drop, then another user before the next socket: eve's waiting ack is not sent as amy's.
     await client.mutation(send, { channel: "x", body: "two" });
     await tick(10);

@@ -1,15 +1,15 @@
-// `ember dev`'s global indexes (#248, docs/design/routing.md §3.7 and §3.11): the deploy's order over the local state, with
+// `ember dev`'s global indexes (#248, docs/design/routing.md §3.7 and §3.11) and projections (#249): the deploy's order over the local state, with
 // a file in place of the registry. One session has one version at a time, so it needs no lock and takes no `ready` back.
 
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { globalIndexesOf, type SchemaManifest } from "@freecorps/ember-server";
+import type { ProjectionManifest, SchemaManifest } from "@freecorps/ember-server";
 import { runtimeCatalog } from "./catalog.ts";
 import { DirectoryLayoutError, type Project } from "./config.ts";
-import { DIRECTORY_SECRET } from "./deploy/global-indexes.ts";
+import { DIRECTORY_SECRET, indexRefs, shapeProblem } from "./deploy/global-indexes.ts";
 import type { DevDirectory } from "./dev-directory.ts";
-import { announce, askShard, giveReady, GIDX_VAR, incsDigest, type IndexBuild, type IndexRef, removeIndexes, WalkStop } from "./global-indexes.ts";
+import { announce, askShard, giveReady, GIDX_VAR, incompleteText, incsDigest, type IndexBuild, type IndexRef, nounOf, type ProjectionRef, removeIndexes, rowlessOf, rowlessText, WalkStop } from "./global-indexes.ts";
 import { untilLive, walkShards } from "./shard-walk.ts";
 import type { AdminTarget } from "./shards.ts";
 
@@ -19,7 +19,7 @@ export const INDEXES_FILE = "ember-indexes.json";
 const WORKING_MS = 60_000;
 
 /** The registry's `gidx_builds`, as much of it as a local state needs. */
-type Local = { name: string; build: number; removed: number; erased: number; ready: number; incs: string | null };
+type Local = { name: string; build: number; removed: number; erased: number; ready: number; incs: string | null; /** What `build` is of, for a projection. */ projection?: ProjectionRef };
 type State = { secret: string; indexes: Record<string, Local> };
 
 const names = (xs: ReadonlyArray<{ name: string }>) => xs.map((x) => x.name).join(", ");
@@ -29,7 +29,7 @@ export class DevIndexes {
   private readonly bucketed: boolean;
   private readonly stateDir: string;
   private state: State;
-  /** The indexes of the schema that runs. */
+  /** The indexes and projections of the app that runs. */
   private indexes: IndexRef[] = [];
 
   constructor(project: Project, o: { persist: boolean; layout: DevDirectory["layout"] }) {
@@ -46,26 +46,33 @@ export class DevIndexes {
   }
 
   /** The next number of an index: above all it had, and above those of a file that was deleted. */
-  private next({ id, name }: IndexRef, kind: "build" | "removed"): Local {
+  private next({ id, name, projection }: IndexRef, kind: "build" | "removed"): Local {
     const r = this.state.indexes[id] ?? { name, build: 0, removed: 0, erased: 0, ready: 0, incs: null };
-    return (this.state.indexes[id] = { ...r, name, [kind]: Math.max(r.build + 1, r.removed + 1, Math.floor(Date.now() / 1000)), ready: 0, incs: null });
+    return (this.state.indexes[id] = { ...r, name, [kind]: Math.max(r.build + 1, r.removed + 1, Math.floor(Date.now() / 1000)), ready: 0, incs: null, ...(projection ? { projection } : {}) });
   }
 
   /** The builds a version may name: every bucket heard of them, and no removal came since (`next` clears `incs`). */
   private get builds(): IndexBuild[] {
-    return this.indexes.flatMap(({ id, name }) => {
-      const r = this.state.indexes[id];
-      return r?.incs ? [{ id, name, build: r.build }] : [];
+    return this.indexes.flatMap((i) => {
+      const r = this.state.indexes[i.id];
+      return r?.incs ? [{ ...i, build: r.build }] : [];
     });
   }
 
-  /** Before `schema` runs. What it leaves out is over: its rows are written unseen from here on. */
-  plan(schema: SchemaManifest): void {
-    const indexes = globalIndexesOf(schema).map(({ id, name }) => ({ id, name }));
-    if (indexes.length && !this.bucketed) throw new DirectoryLayoutError(`global indexes (${names(indexes)}) live in the buckets of the shard catalog, and the local state is in the global layout, which a local state never leaves. To start a fresh bucketed state, delete ${this.stateDir} (its local data is lost) and leave "directory" out of ember.json, or set its layout to "buckets".`);
+  /** Before the app of `schema` and `projections` runs. What it leaves out is over: its rows are written unseen from here on. */
+  plan(schema: SchemaManifest, projections: readonly ProjectionManifest[] = [], log: (line: string) => void = () => {}): void {
+    const indexes = indexRefs(schema, projections);
+    if (indexes.length && !this.bucketed) throw new DirectoryLayoutError(`${nounOf(indexes)} (${names(indexes)}) live in the buckets of the shard catalog, and the local state is in the global layout, which a local state never leaves. To start a fresh bucketed state, delete ${this.stateDir} (its local data is lost) and leave "directory" out of ember.json, or set its layout to "buckets".`);
     this.indexes = indexes;
-    const gone = Object.entries(this.state.indexes).filter(([id, r]) => r.build > r.removed && !indexes.some((i) => i.id === id));
-    for (const [id, r] of gone) this.next({ id, name: r.name }, "removed");
+    // Another `version`, or shape, of a projection: the rows of the last build go, and it is built again. A deploy refuses another shape of the same version.
+    const other = (i: IndexRef | undefined, r: Local) => !!i?.projection && (i.projection.version !== r.projection?.version || i.projection.digest !== r.projection.digest);
+    const gone = Object.entries(this.state.indexes).filter(([id, r]) => r.build > r.removed && (!indexes.some((i) => i.id === id) || other(indexes.find((i) => i.id === id), r)));
+    for (const [id, r] of gone) {
+      const i = indexes.find((x) => x.id === id);
+      const problem = i?.projection && r.projection ? shapeProblem(i, r.projection) : null;
+      if (problem) log(`warning: ${problem}. ember deploy refuses it; here its rows are built again`);
+      this.next({ id, name: r.name }, "removed");
+    }
     if (gone.length) this.save();
   }
 
@@ -88,14 +95,17 @@ export class DevIndexes {
       const open = this.builds.filter((b) => this.state.indexes[b.id]!.ready !== b.build);
       if (!open.length) return;
       const shards = await this.finish(target, open);
-      log(`global indexes: ${names(open)}: complete (${shards} shard${shards === 1 ? "" : "s"} asked)`);
+      const rowless = await rowlessOf({ target }, open);
+      const whole = open.filter((b) => !rowless.some((x) => x.name === b.name));
+      if (whole.length) log(`${nounOf(whole)}: ${names(whole)}: complete (${shards} shard${shards === 1 ? "" : "s"} asked)`);
+      for (const x of rowless) log(`warning: projections: ${rowlessText(x)}`);
     } catch (e) {
-      log(`warning: global indexes: a build did not end (${(e as Error).message}): a lookup that finds nobody says complete: false. The next reload goes on with it`);
+      log(`warning: ${nounOf(this.indexes)}: a build did not end (${(e as Error).message}): ${incompleteText(this.indexes)}. The next reload goes on with it`);
     }
   }
 
   private async erase(target: AdminTarget): Promise<void> {
-    const gone = Object.entries(this.state.indexes).filter(([id, r]) => r.removed > r.erased && !this.indexes.some((i) => i.id === id));
+    const gone = Object.entries(this.state.indexes).filter(([id, r]) => r.removed > r.erased && r.removed > r.build && (r.projection || !this.indexes.some((i) => i.id === id)));
     if (!gone.length) return;
     const { missed, error } = await removeIndexes({ target }, gone.map(([id, r]) => ({ id, upTo: r.removed })));
     if (missed.length) throw new Error(error ?? "an index bucket did not answer");
@@ -140,7 +150,7 @@ export class DevIndexes {
     };
     try {
       const main = await untilLive(ask, sleep);
-      const { failed, stopped } = await walkShards({ label: "global indexes", doing: "asking", done: "done", main, ask, catalog: () => runtimeCatalog(target), rate: 1_000, workingMs: WORKING_MS, sleep });
+      const { failed, stopped } = await walkShards({ label: nounOf(builds), doing: "asking", done: "done", main, ask, catalog: () => runtimeCatalog(target), rate: 1_000, workingMs: WORKING_MS, sleep });
       if (stopped !== undefined || failed.length) throw new Error(stopped ?? `${failed[0]!.shard}: ${failed[0]!.error}`);
     } catch (e) {
       if (e instanceof WalkStop && e.later) this.spend(e.later.build.id, e.later.above);

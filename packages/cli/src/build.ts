@@ -8,7 +8,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { constants as vmConstants, runInThisContext } from "node:vm";
-import { cronList, setEnvSource, type EnvSource } from "@freecorps/ember-server";
+import { cronList, type AppDefinition, type EnvSource, type ProjectionManifest, setEnvSource } from "@freecorps/ember-server";
 import * as esbuild from "esbuild";
 import type { AuthStaticSettings } from "@freecorps/ember-auth";
 import { authTodoRecorder, authTodosLeft, explainAuthTodos, type AuthTodo, type AuthTodoRecorder } from "./auth-todo.ts";
@@ -101,6 +101,21 @@ export function globalRuntimeProblem(schema: { tables?: Record<string, unknown> 
   return `schema.ts declares global indexes ({ global: true } on ${names.join(", ")}), but the bundled @freecorps/ember-runtime does not keep them (its package.json has no "ember": { "globalIndexes" }): the directory would never learn of a row, and no lookup would work. Upgrade @freecorps/ember-runtime to a version with global indexes, or remove the option.`;
 }
 
+/** The same for projections (#249, docs/design/projections.md): `"ember": { "projections": n }`. Null: none. */
+export function runtimeProjections(projectDir: string, cliRoot: string = CLI_ROOT): number | null {
+  const p = packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.projections;
+  return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
+}
+
+/** `dueRuntimeProblem`, for `defineApp({ projections })`: a runtime without them would keep no row. */
+export function projectionRuntimeProblem(projections: ReadonlyArray<{ name: string }>, support: number | null | undefined): string | null {
+  if ((support ?? 0) >= 1 || !projections.length) return null;
+  return `ember.config.ts names projections (${projections.map((p) => p.name).join(", ")}), but the bundled @freecorps/ember-runtime does not keep them (its package.json has no "ember": { "projections" }): no row would ever be sent. Upgrade @freecorps/ember-runtime to a version with projections, or remove them from defineApp.`;
+}
+
+/** The projections of the evaluated app. `composeApp` checked them. */
+export const projectionsOf = (loaded: Pick<LoadedProject, "app"> | undefined): ProjectionManifest[] => ((loaded?.app as AppDefinition | undefined)?.projections ?? []).map((p) => p.manifest);
+
 /**
  * Whether the bundled `@freecorps/ember-runtime` copies subscriptions (#235; its package.json
  * `"ember": { "subscriptionReplica": 1 }`): an older one's resync of an organization leaves them out, which deletes them
@@ -110,7 +125,7 @@ export function runtimeSubscriptionReplica(projectDir: string, cliRoot: string =
   return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.subscriptionReplica === 1;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown } };
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown; projections?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
@@ -789,6 +804,8 @@ export interface WorkerBuild {
   dueIndexes?: number | null;
   /** The bundled runtime's global-index support (`runtimeGlobalIndexes`); null or absent: none (`globalRuntimeProblem`). */
   globalIndexes?: number | null;
+  /** The bundled runtime's support for projections (`runtimeProjections`); null or absent: none (`projectionRuntimeProblem`). */
+  projections?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
   /** `ember.shards` > 1 (#217 c6d) as the Worker's static settings embed it; absent at N = 1. */
@@ -982,6 +999,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     replicasLayout: runtimeReplicasLayout(project.dir),
     dueIndexes: runtimeDueIndexes(project.dir),
     globalIndexes: runtimeGlobalIndexes(project.dir),
+    projections: runtimeProjections(project.dir),
     metafile: result.metafile,
     ...(local?.settings?.shards ? { authShards: { n: local.settings.shards, ...(local.settings.locationHint ? { locationHint: local.settings.locationHint } : {}) } } : {}),
   };

@@ -131,7 +131,7 @@ import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-rep
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
 import { IndexSender, type IndexInspection } from "./index-sender.ts";
 import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs, type ProjectionReadArgs, type ProjectionReceiveArgs } from "./index-bucket.ts";
-import { ProjectionSender } from "./projection-sender.ts";
+import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
@@ -837,6 +837,8 @@ export interface ShardInspection {
   due: DueInspection[];
   /** The global indexes: what waits for the index buckets, and what this shard is done with (docs/design/routing.md §3.9). */
   globalIndexes: IndexInspection[];
+  /** The projections of this kind of shard: what is owed, and why it was not sent (docs/design/projections.md). */
+  projections: ProjectionInspection[];
 }
 
 /**
@@ -9025,7 +9027,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * RPC, the walk of a global index's build (docs/design/routing.md §3.7): wakes the shard, which goes on with what it owes, and says per index
+   * RPC, the walk of a build of a global index or a projection (docs/design/routing.md §3.7): wakes the shard, which goes on with what it owes, and says per
    * id which build it is done with (0: not with this one yet), and what keeps it from sending. A refused shard is done with none.
    */
   async gidxArm(shard: string): Promise<GidxArmAnswer> {
@@ -9034,8 +9036,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     await this.openIndexes(GATE_ATTEMPT_MS);
     this.gidx.kick();
     if (this.lastArmed === undefined) this.armEarlier(false);
-    const blocked = this.gidx.closed ? (this.isReplicatedSource && this.catalogMoved && !this.bucketLayout() ? "layout_secret" : "not_open") : this.gidx.unkeyed ? "directory_secret" : null;
-    return { done: this.gidx.done(), refused: null, ...(blocked ? { blocked } : {}) };
+    const blocked = this.gidx.closed || this.proj.mustOpen ? (this.isReplicatedSource && this.catalogMoved && !this.bucketLayout() ? "layout_secret" : "not_open") : this.gidx.unkeyed ? "directory_secret" : null;
+    return { done: { ...this.gidx.done(), ...this.proj.done() }, refused: null, ...(blocked ? { blocked } : {}) };
   }
 
   /** RPC (admin `GET /api/_ember/due`, due-indexes.md §10): the due bindings, what is due now and what is held back. */
@@ -9166,6 +9168,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ephemeral: { ...this.eph.counts(), ...this.eph.stats },
       due: ahead || this.refused ? [] : this.due.inspect(),
       globalIndexes: ahead || this.refused ? [] : this.gidx.inspect(),
+      projections: ahead || this.refused ? [] : this.proj.inspect(),
     };
   }
 

@@ -4,7 +4,7 @@
 
 import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, globalRuntimeProblem, type WorkerBuild } from "./build.ts";
+import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, type WorkerBuild } from "./build.ts";
 import { codegen } from "./codegen/index.ts";
 import { authTodosLeftWarning } from "./auth-todo.ts";
 import { TypeOracle } from "./codegen/returnTypes.ts";
@@ -12,7 +12,7 @@ import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_D
 import { devDirectory, devDirectoryMismatch, type DevDirectory } from "./dev-directory.ts";
 import { DevIndexes } from "./dev-indexes.ts";
 import { armLocal, dueBindingKeys } from "./due.ts";
-import type { SchemaManifest } from "@freecorps/ember-server";
+import type { ProjectionManifest, SchemaManifest } from "@freecorps/ember-server";
 import { DEV_VARS_FILE, loadDevVars } from "./env.ts";
 import { planRemote, remoteEnv, remoteFingerprint, startRemote, type RemoteSession } from "./remote.ts";
 import type { SchemaManifestLike } from "./deploy/ai.ts";
@@ -63,11 +63,12 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   const buildContext = createWorkerBuildContext();
 
   let schema: SchemaManifestLike = { tables: {} };
+  let projections: ProjectionManifest[] = [];
   let declaredEnv: Array<{ name: string; optional: boolean }> = [];
   // One TypeScript program for the whole session: each save re-checks incrementally.
   const oracle = new TypeOracle();
   /** A build of `p` and what the session takes from it once it is running (`adopt`). */
-  type Built = { build: WorkerBuild; schema: SchemaManifestLike; schemaVersion: string | null; env: typeof declaredEnv; components: LocalOptions["components"] };
+  type Built = { build: WorkerBuild; schema: SchemaManifestLike; projections: ProjectionManifest[]; schemaVersion: string | null; env: typeof declaredEnv; components: LocalOptions["components"] };
   const rebuild = async (p: Project): Promise<Built> => {
     const t = Date.now();
     const gen = await codegen(p, { oracle });
@@ -75,14 +76,15 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     const build = await buildWorker(p, { outDir, loaded: gen.loaded, context: buildContext });
     // (With one codegen did reach, its warnings already say that nothing deploys.)
     if (build.authTodosLeft && !build.authTodos) log(`warning: ${authTodosLeftWarning(build.authTodosLeft)}`);
-    // `.due()` (#247) or `{ global: true }` (#248) on a runtime without support for it: refused, like the deploy.
+    // `.due()` (#247), `{ global: true }` (#248) or projections (#249) on a runtime without support for it: refused, like the deploy.
     const schema = gen.manifest.schema as { tables?: Record<string, unknown> };
-    const problem = dueRuntimeProblem(schema, build.dueIndexes) ?? globalRuntimeProblem(schema, build.globalIndexes);
+    const problem = dueRuntimeProblem(schema, build.dueIndexes) ?? globalRuntimeProblem(schema, build.globalIndexes) ?? projectionRuntimeProblem(projectionsOf(gen.loaded), build.projections);
     if (problem) throw new Error(problem);
     log(`built in ${Date.now() - t} ms (${gen.manifest.functions.length} functions, ${(build.bytes / 1024).toFixed(0)} KiB)`);
     return {
       build,
       schema: gen.manifest.schema as unknown as SchemaManifestLike,
+      projections: projectionsOf(gen.loaded),
       schemaVersion: (gen.manifest.schema as { version?: string }).version ?? null,
       env: gen.manifest.env ?? [],
       components: (gen.manifest.schema as { components?: LocalOptions["components"] }).components,
@@ -91,6 +93,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   let schemaVersion: string | null = null;
   const adopt = (b: Built) => {
     schema = b.schema;
+    projections = b.projections;
     schemaVersion = b.schemaVersion;
     declaredEnv = b.env;
     components = b.components;
@@ -144,7 +147,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   try {
     dirLayout = devDirectory(project, { persist: opts.persist ?? true, protocol: first.directoryProtocol ?? null });
     indexes = new DevIndexes(project, { persist: opts.persist ?? true, layout: dirLayout.layout });
-    indexes.plan(schema as unknown as SchemaManifest);
+    indexes.plan(schema as unknown as SchemaManifest, projections, log);
   } catch (e) {
     await remote?.dispose();
     await buildContext.dispose();
@@ -228,7 +231,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       }
       const target = pending ?? project;
       const b = await rebuild(target);
-      indexes.plan(b.schema as unknown as SchemaManifest);
+      indexes.plan(b.schema as unknown as SchemaManifest, b.projections, log);
       await apply(target, b.build, devVars(target).vars, b.components);
       adopt(b);
       project = target;
@@ -252,7 +255,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     dueArmed = keys;
     if (added) await armLocal({ url: url.origin, adminToken: sessionToken }, keys, log);
   };
-  // Global indexes: the builds this version needs, as a deploy's last step. A new one restarts the runtime once more.
+  // Global indexes and projections: the builds this version needs, as a deploy's last step. A new one restarts the runtime once more.
   const settleIndexes = () => indexes.settle({ url: url.origin, adminToken: sessionToken }, () => apply(project, current, devVars().vars, components), log);
   let running: Promise<void> = armDue().then(settleIndexes);
   const reload = (kind: "code" | "config" | "vars") => (running = running.then(() => reloadNow(kind)));

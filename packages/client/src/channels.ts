@@ -101,6 +101,8 @@ interface Entry {
   retry: ReturnType<typeof setTimeout> | null;
   /** `Channels.gen` when its last `join` went out, until a `joined` answers (null: none waits). */
   sentGen: number | null;
+  /** Asked again after a sign-out (`onAuth`): a `left` that comes first is about nobody. */
+  kicked?: boolean;
 }
 
 const EMPTY: readonly ChannelMember[] = Object.freeze([]);
@@ -306,11 +308,15 @@ export class Channels {
 
   /**
    * An `auth` went out (another identity, a fresh token): refused channels try again under it, and a refusal of a join
-   * still waiting for its answer (sent under the identity before) is tried again when it comes.
+   * still waiting for its answer (sent under the identity before) is tried again when it comes. `out`: signed out just
+   * before it, so the shard may have put the member out as nobody: joined ones ask again too.
    */
-  onAuth(shard: string): void {
+  onAuth(shard: string, out = false): void {
     this.gen++;
-    for (const e of this.byShard.get(shard) ?? []) if (e.status === "refused") this.sendJoin(e);
+    for (const e of this.byShard.get(shard) ?? []) {
+      e.kicked = out && e.status === "joined";
+      if (e.status === "refused" || e.kicked) this.sendJoin(e);
+    }
   }
 
   /**
@@ -338,6 +344,7 @@ export class Channels {
         if (!e || e.status === "unsupported") return true;
         const first = !this.joined(shard);
         e.sentGen = null;
+        if (m.ref !== undefined) e.kicked = false;
         if (m.ref !== undefined && e.asked?.ref === m.ref) e.asked = null;
         e.status = "joined";
         e.error = null;
@@ -380,6 +387,10 @@ export class Channels {
         if (e.sentGen !== null && e.sentGen < this.gen) {
           // The join went out before the last `auth`: refused as the identity before it. Again, as the one now.
           this.sendJoin(e);
+          return true;
+        }
+        if (e.kicked) {
+          e.kicked = false;
           return true;
         }
         e.sentGen = null;

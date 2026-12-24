@@ -11,6 +11,7 @@ import {
   useMutationState,
   usePaginatedQuery,
   usePreloadedQuery,
+  useQueries,
   useQuery,
   useQueryState,
   useSuspenseQuery,
@@ -83,6 +84,19 @@ export function Hooks() {
   assert<Equals<typeof p.results, Array<{ body: string }>>>();
   // @ts-expect-error not a paginated query
   usePaginatedQuery(api.get, { id: "x" }, { initialNumItems: 10 });
+
+  const many = useQueries({ one: { query: api.get, args: { id: "x" } }, list: { query: api.all, args: {} }, org: { query: api.stats, args: {}, shard: "org:acme" } });
+  if (!(many.one instanceof Error)) assert<Equals<typeof many.one, { name: string } | null | undefined>>();
+  if (!(many.org instanceof Error)) assert<Equals<typeof many.org, number | undefined>>();
+  const byId = useQueries(Object.fromEntries(["x"].map((id) => [id, { query: api.get, args: { id } }])));
+  const one = byId.x;
+  if (!(one instanceof Error)) assert<Equals<typeof one, { name: string } | null | undefined>>();
+  // @ts-expect-error wrong arg type
+  useQueries({ one: { query: api.get, args: { id: 1 } } });
+  // @ts-expect-error the org shard must be named
+  useQueries({ org: { query: api.stats, args: {} } });
+  // @ts-expect-error not a query
+  useQueries({ send: { query: api.send, args: { body: "x" } } });
 
   // select: the hook returns the selection's type
   const n = useQuery(api.get, { id: "x" }, { select: (d) => d?.name.length ?? 0 });

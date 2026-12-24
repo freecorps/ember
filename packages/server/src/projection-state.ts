@@ -176,7 +176,8 @@ export class ProjectionSource {
     this.there = undefined;
   }
 
-  private isEmpty(p: ProjectionManifest): boolean {
+  /** The shard has no row in any table of `from`. */
+  isEmpty(p: ProjectionManifest): boolean {
     return p.from.every((t) => this.o.empty(t));
   }
 
@@ -444,27 +445,41 @@ export class ProjectionBucket {
             heard.ix, q.order, ...(q.after ? [q.after.key!, q.after.shard] : []), q.version, heard.ready, limit + 1,
           );
     const ready = isComplete(heard, q, false, at);
-    // Ranges, each at its first row: the rows of the asked version are not read for it.
-    const others =
-      ready &&
-      (["<", ">"].some((other) => this.exec(`SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND version ${other} ? AND build >= ? AND gone IS NULL LIMIT 1`, heard.ix, q.version, heard.ready).length > 0) ||
-        this.exec("SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND failing > 0 AND failing = 2 AND build >= ? LIMIT 1", heard.ix, heard.ready).length > 0);
     const failing = [1, 2].reduce((n, f) => n + Number(this.exec("SELECT COUNT(*) AS n FROM (SELECT 1 FROM _ember_proj WHERE ix = ? AND failing > 0 AND failing = ? AND build >= ? LIMIT ?)", heard.ix, f, heard.ready, PROJECTION_FAILING_MAX - n)[0]!.n), 0);
-    return { rows: found.slice(0, limit).map((r) => ({ ...readOf(r), key: r.key === null ? null : new Uint8Array(r.key as Uint8Array) })), more: found.length > limit, complete: ready && !others, failing };
+    return { rows: found.slice(0, limit).map((r) => ({ ...readOf(r), key: r.key === null ? null : new Uint8Array(r.key as Uint8Array) })), more: found.length > limit, complete: ready && !this.without(heard, q.version, 1).length, failing };
   }
 
-  /** For the operator: the shards whose `map` fails, and whether they have a value of before. The errors are in the shards (`lag`). */
-  failingShards(proj: string, limit: number): Array<{ shard: string; value: boolean }> {
+  /**
+   * Up to `limit` of the shards that count and have no row for a reader of `version`: `map` never gave one, or the row is of
+   * another version, which a shard keeps while its `map` fails. With one of them no `list` is complete.
+   */
+  private without({ ix, ready }: { ix: number; ready: number }, version: number, limit: number): string[] {
+    const out = new Set<string>();
+    // Ranges, each at its first rows: those of `version` are not read for it.
+    for (const other of ["version < ? AND gone IS NULL", "version > ? AND gone IS NULL", "failing > 0 AND failing = 2"])
+      if (out.size < limit) for (const r of this.exec(`SELECT shard FROM _ember_proj WHERE ix = ? AND ${other} AND build >= ? LIMIT ?`, ix, ...(other.includes("?") ? [version] : []), ready, limit)) out.add(r.shard as string);
+    return [...out].slice(0, limit);
+  }
+
+  /**
+   * For the operator, up to `limit` of each. `without`: what keeps every `list` of `version` from being complete (`without`).
+   * `failing`: shards whose `map` fails and that keep a row of `version`. The errors are in the shards (`lag`).
+   */
+  standing(proj: string, version: number, limit: number): { without: string[]; failing: string[] } {
     const heard = this.registry.index(proj);
-    return heard ? this.exec("SELECT shard, failing FROM _ember_proj WHERE ix = ? AND failing > 0 AND build >= ? LIMIT ?", heard.ix, heard.ready, limit).map((r) => ({ shard: r.shard as string, value: r.failing === 1 })) : [];
+    if (!heard) return { without: [], failing: [] };
+    // `+`: only the shards that fail are read, not every row of the version.
+    const kept = this.exec("SELECT shard FROM _ember_proj WHERE ix = ? AND failing > 0 AND failing = 1 AND build >= ? AND +version = ? LIMIT ?", heard.ix, heard.ready, version, limit);
+    return { without: this.without(heard, version, limit), failing: kept.map((r) => r.shard as string) };
   }
 
   /**
    * The shard's tenant was deleted: its rows go at once, since they are in clear. A mark stays in the place of each, and for
    * every other projection that the bucket knows, so that a call that was on its way does not bring a row back. A shard that
-   * goes on after this sends its row again with its next change, and one whose tables are empty has none.
+   * goes on after this sends its row again with its next change, and one whose tables are empty has none. Whether the bucket had it (`knows`).
    */
-  forget(shard: string, at: number): void {
+  forget(shard: string, at: number): boolean {
+    const knew = this.knows(shard);
     // A projection's builds are announced without a secret (`check`): that is how the bucket tells them from the indexes.
     const known = new Set([...this.numbers(), ...this.exec("SELECT ix FROM _ember_gidx_indexes WHERE index_id IS NOT NULL AND secret = ''").map((r) => Number(r.ix))]);
     for (const ix of known) {
@@ -478,6 +493,12 @@ export class ProjectionBucket {
       this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone, failing) VALUES (?, ?, ?, 0, 0, 0, 'null', '[]', ?, ?, 0)", ix, shard, FORGOTTEN + this.nonce(), at, at);
     }
     this.owed();
+    return knew;
+  }
+
+  /** Whether a projection has something of `shard`: a value, or that its `map` fails. The mark of an empty shard, or of one that was forgotten, goes by itself. */
+  knows(shard: string): boolean {
+    return this.numbers().some((ix) => this.exec("SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND shard = ? AND gone IS NULL", ix, shard).length > 0);
   }
 
   /** The projections that have a row here, removed ones too. */

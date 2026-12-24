@@ -1,11 +1,13 @@
 // The builds of global indexes (docs/design/routing.md §3.7, #248 slice 2c): the numbers the registry gives, what the CLI
-// tells the index buckets, and the walk that ends with `ready`. `ember deploy` and `ember index` are its callers.
+// tells the index buckets, and the walk that ends with `ready`. `ember deploy` and `ember index` are its callers. The builds
+// of projections go by the same rules, in the same tables (#249, docs/design/projections.md §2).
 //
 // The order is what keeps an answer from being wrongly complete: a number is taken, announced to every bucket, and only
 // then named by a version; and before a version without the index takes traffic, its removal is recorded and `ready` taken
 // back. The registry keeps, for each index, the last number of a build and of a removal, and what the buckets answered.
 
 import { createHash } from "node:crypto";
+import { compareCodePoints, shardKindOf } from "@freecorps/ember-server";
 import type { CfClient } from "./deploy/cf.ts";
 import { DeployLease, leaseArgs, LEASED } from "./deploy-lease.ts";
 import type { RegistryExec } from "./directory-registry.ts";
@@ -17,9 +19,22 @@ import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 type Sleep = (ms: number) => Promise<void>;
 const realSleep: Sleep = (ms) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** An index as `globalIndexesOf` names it: `id` is its identity in the buckets and the registry. */
-export type IndexRef = { id: string; name: string };
+/** What a deploy sees of a projection's definition (server `ProjectionManifest`). `shard`: the kind of its shards. */
+export type ProjectionRef = { version: number; shard: string; digest?: string };
+/** An index as `globalIndexesOf` names it, or a projection: `id` is its identity in the buckets and the registry. */
+export type IndexRef = { id: string; name: string; projection?: ProjectionRef };
 export type IndexBuild = IndexRef & { build: number };
+
+/** What `refs` are, for the operator. */
+export function nounOf(refs: ReadonlyArray<Pick<IndexRef, "projection">>): string {
+  const some = refs.some((r) => r.projection);
+  return !some ? "global indexes" : refs.every((r) => r.projection) ? "projections" : "global indexes and projections";
+}
+/** What the readers of `refs` get while they are not complete. */
+export const incompleteText = (refs: ReadonlyArray<Pick<IndexRef, "projection">>): string =>
+  ({ "global indexes": "a lookup that finds nobody says complete: false", projections: "every answer says complete: false" })[nounOf(refs)] ?? "a lookup that finds nobody, and every answer of a projection, says complete: false";
+/** A projection's rows are in clear, so its builds have no check value. */
+const checkOf = (r: Pick<IndexRef, "projection">, check: string | null) => (r.projection ? "" : check);
 
 // ------------------------------------------------------------------ the registry
 
@@ -46,17 +61,19 @@ export type BuildRecord = IndexRef & {
   accepted: string[];
   /** Those that the last `--accept-missing` listed, the only ones that can be accepted. Null: none did for this build. */
   offered: string[] | null;
+  /** Of a projection: the `version` that `build` is of, and the digest of every `version` that was built here. */
+  projection?: ProjectionRef & { shapes: Record<string, string> };
 };
 
 /** The most shards that can be accepted as missing: more is no list that anybody reads. */
 export const ACCEPT_MAX = FAILED_KEPT;
 
 export async function readBuilds(exec: RegistryExec, project: string, env: string): Promise<Map<string, BuildRecord>> {
-  const rows = await exec("SELECT b.*, a.offered, a.accepted FROM gidx_builds b LEFT JOIN gidx_accepted a ON a.project = b.project AND a.env = b.env AND a.index_id = b.index_id AND a.build = b.build WHERE b.project = ? AND b.env = ? ORDER BY b.index_id", project, env);
+  const rows = await exec("SELECT b.*, a.offered, a.accepted, p.shard AS proj_shard, p.version AS proj_version, p.shapes AS proj_shapes FROM gidx_builds b LEFT JOIN proj_versions p ON p.project = b.project AND p.env = b.env AND p.proj_id = b.index_id LEFT JOIN gidx_accepted a ON a.project = b.project AND a.env = b.env AND a.index_id = b.index_id AND a.build = b.build WHERE b.project = ? AND b.env = ? ORDER BY b.index_id", project, env);
   return new Map(rows.map((r) => {
     const id = String(r.index_id);
     const w = r.walk === null ? null : (JSON.parse(String(r.walk)) as WalkProgress);
-    return [id, { id, name: String(r.name), build: Number(r.build), removed: Number(r.removed), erased: Number(r.erased), ready: Number(r.ready), incs: r.incs as string | null, check: r.secret_check as string | null, liveSince: r.live_since as string | null, walk: w, accepted: r.accepted ? (JSON.parse(String(r.accepted)) as string[]) : [], offered: r.offered ? (JSON.parse(String(r.offered)) as string[]) : null }];
+    return [id, { id, name: String(r.name), build: Number(r.build), removed: Number(r.removed), erased: Number(r.erased), ready: Number(r.ready), incs: r.incs as string | null, check: r.secret_check as string | null, liveSince: r.live_since as string | null, walk: w, accepted: r.accepted ? (JSON.parse(String(r.accepted)) as string[]) : [], offered: r.offered ? (JSON.parse(String(r.offered)) as string[]) : null, ...(typeof r.proj_shard === "string" ? { projection: { version: Number(r.proj_version), shard: r.proj_shard, shapes: JSON.parse(String(r.proj_shapes)) as Record<string, string> } } : {}) }];
   }));
 }
 
@@ -75,6 +92,16 @@ async function takeNumber(exec: RegistryExec, lease: DeployLease, index: IndexRe
   if (!r) await lease.renew();
   if (!r) throw new Error(`internal: the registry gave no number to ${index.name}`);
   return Number(r.n);
+}
+
+/** Which `version` the next build of a projection is of, before a bucket hears of that build: from then on, that number means this shape. */
+async function recordVersion(exec: RegistryExec, lease: DeployLease, { id, projection: p }: IndexRef): Promise<void> {
+  if (!p) return;
+  await exec(
+    `INSERT INTO proj_versions (project, env, proj_id, shard, version, shapes) SELECT ?, ?, ?, ?, ?, ? WHERE ${LEASED}
+     ON CONFLICT (project, env, proj_id) DO UPDATE SET shard = excluded.shard, version = excluded.version, shapes = json_patch(shapes, excluded.shapes)`,
+    lease.project, lease.env, id, p.shard, p.version, JSON.stringify({ [p.version]: p.digest ?? "" }), ...leaseArgs(lease),
+  );
 }
 
 /**
@@ -110,9 +137,11 @@ async function recordAccepted(exec: RegistryExec, lease: DeployLease, b: IndexBu
 // ------------------------------------------------------------------ the buckets
 
 /** What a bucket says of an index (runtime `inspect`): `holding`: shards that said more is coming; `shed`: not complete before then. */
-export type BucketIndex = { build: number; ready: number; since: number; check: string | null; shed: number; holding: string[] };
+export type BucketIndex = { build: number; ready: number; since: number; check: string | null; shed: number; holding: string[]; /** Of a projection of the version that answered, some of the shards without a row of its `version`, each of which keeps every list from being complete, and of those that keep one of before while their `map` fails. */ without?: string[]; failing?: string[] };
 type BucketAnswer = { b: number; answers: Array<boolean | { inc: string; least: number } | BucketIndex | null>; busy: boolean };
-type BucketsPage = { n: number; incarnation: string; check: string | null; indexes: IndexRef[]; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
+type BucketsPage = { n: number; incarnation: string; check: string | null; indexes: IndexRef[]; projections?: Array<{ id: string; name: string; shard: string; version: number }>; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
+/** The global indexes and the projections of the version that answered. */
+export const refsOf = (r: Pick<BucketsPage, "indexes" | "projections">): IndexRef[] => [...r.indexes, ...(r.projections ?? []).map(({ id, name, shard, version }) => ({ id, name, projection: { shard, version } }))];
 /** The operations of `POST directory/buckets` for the buckets `from` to `to - 1` (runtime index-admin.ts). */
 type PageOps = (from: number, to: number) => Array<Record<string, unknown>>;
 
@@ -143,7 +172,7 @@ async function everyBucket(o: BucketCaller, ops: PageOps): Promise<AllBuckets> {
   const sleep = o.sleep ?? realSleep;
   const answers = new Map<number, BucketAnswer>();
   const errors = new Map<number, string>();
-  let layout: Pick<BucketsPage, "n" | "incarnation" | "check" | "indexes"> | null = null;
+  let layout: Pick<BucketsPage, "n" | "incarnation" | "check" | "indexes" | "projections"> | null = null;
   const page = async (from: number, limit: number) => {
     const r = await adminRequest<BucketsPage>({ timeoutMs: BUCKETS_TIMEOUT_MS, ...o.target }, "POST", "/api/_ember/directory/buckets", { from, limit, ops: ops(from, from + limit) });
     layout ??= r;
@@ -191,7 +220,7 @@ async function everyBucket(o: BucketCaller, ops: PageOps): Promise<AllBuckets> {
     await each([...spans.values()]);
   }
   const missed = [...errors.keys()].sort((x, y) => x - y);
-  return { n, check: (layout as BucketsPage | null)?.check ?? null, indexes: (layout as BucketsPage | null)?.indexes ?? [], answers, missed, error: missed.length ? errors.get(missed[0]!)! : null };
+  return { n, check: (layout as BucketsPage | null)?.check ?? null, indexes: layout ? refsOf(layout as BucketsPage) : [], answers, missed, error: missed.length ? errors.get(missed[0]!)! : null };
 }
 
 const shown = (missed: readonly number[]) => `${missed.slice(0, 8).join(", ")}${missed.length > 8 ? ` and ${missed.length - 8} more` : ""}`;
@@ -205,7 +234,7 @@ export type Announced = { incs: string[]; least: number };
 
 /** Tells every bucket the builds. */
 export async function announce(o: BucketCaller, builds: ReadonlyArray<IndexBuild & { since: number }>): Promise<Announced[]> {
-  const r = await everyBucket(o, () => builds.map(({ id, build, since }) => ({ op: "announce", index: id, build, since })));
+  const r = await everyBucket(o, () => builds.map(({ id, build, since, projection }) => ({ op: "announce", index: id, build, since, ...(projection ? { projection: true } : {}) })));
   if (r.missed.length) throw missing(r);
   return builds.map((_, i) => {
     const all = Array.from({ length: r.n }, (_, b) => r.answers.get(b)!.answers[i] as { inc: string; least: number });
@@ -219,21 +248,22 @@ export async function announce(o: BucketCaller, builds: ReadonlyArray<IndexBuild
  */
 export async function startBuilds(o: BucketCaller & { exec: RegistryExec; lease: DeployLease; indexes: ReadonlyArray<IndexRef & { above?: number }> }): Promise<IndexBuild[]> {
   const out: IndexBuild[] = [];
-  let left = o.indexes.map(({ id, name, above }) => ({ id, name, above: above ?? 0 }));
+  let left = o.indexes.map(({ above, ...ref }) => ({ ref, above: above ?? 0 }));
   for (let attempt = 0; left.length; attempt++) {
-    if (attempt === 3) throw new Error(`the index buckets keep naming a later build of ${left.map((i) => i.name).join(", ")}: another deploy is under way; run the command again`);
+    if (attempt === 3) throw new Error(`the index buckets keep naming a later build of ${left.map((i) => i.ref.name).join(", ")}: another deploy is under way; run the command again`);
     const builds = [];
-    for (const i of left) builds.push({ id: i.id, name: i.name, build: await takeNumber(o.exec, o.lease, i, "build", i.above), since: 0 });
+    for (const { ref, above } of left) builds.push({ ...ref, build: await takeNumber(o.exec, o.lease, ref, "build", above), since: 0 });
+    for (const { ref } of left) await recordVersion(o.exec, o.lease, ref);
     const records = await readBuilds(o.exec, o.lease.project, o.lease.env);
     for (const b of builds) b.since = records.get(b.id)!.removed + 1;
     const said = await announce(o, builds);
     const again: typeof left = [];
-    for (const [i, { id, name, build }] of builds.entries()) {
-      if (said[i]!.least > build) again.push({ id, name, above: said[i]!.least });
+    for (const [i, { build, since: _, ...ref }] of builds.entries()) {
+      if (said[i]!.least > build) again.push({ ref, above: said[i]!.least });
       else {
-        const [kept] = await o.exec(`UPDATE gidx_builds SET incs = ? WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build AND ${LEASED} RETURNING 1 AS ok`, incsDigest(said[i]!.incs), o.lease.project, o.lease.env, id, build, ...leaseArgs(o.lease));
+        const [kept] = await o.exec(`UPDATE gidx_builds SET incs = ? WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build AND ${LEASED} RETURNING 1 AS ok`, incsDigest(said[i]!.incs), o.lease.project, o.lease.env, ref.id, build, ...leaseArgs(o.lease));
         if (!kept) await o.lease.renew();
-        out.push({ id, name, build });
+        out.push({ ...ref, build });
       }
     }
     left = again;
@@ -243,7 +273,7 @@ export async function startBuilds(o: BucketCaller & { exec: RegistryExec; lease:
 
 /** `ready` in every bucket, for the walk that began with `said`. `lost`: a bucket that is not the one it was, or took `ready` back. */
 export async function giveReady(o: BucketCaller, builds: readonly IndexBuild[], said: readonly Announced[]): Promise<{ lost: IndexBuild | null; missing: string | null; check: string | null }> {
-  const r = await everyBucket(o, (a, z) => builds.map((b, i) => ({ op: "ready", index: b.id, build: b.build, incs: said[i]!.incs.slice(a, z) })));
+  const r = await everyBucket(o, (a, z) => builds.map((b, i) => ({ op: "ready", index: b.id, build: b.build, incs: said[i]!.incs.slice(a, z), ...(b.projection ? { projection: true } : {}) })));
   const lost = builds.find((_, i) => [...r.answers.values()].some((x) => x.answers[i] !== true)) ?? null;
   return { lost, missing: r.missed.length ? missing(r).message : null, check: r.check };
 }
@@ -275,12 +305,36 @@ export async function inspectBuckets(o: BucketCaller, ids: readonly string[]): P
   return { n: r.n, check: r.check, indexes: r.indexes, missed: r.missed, error: r.error, at: [...r.answers.values()].map((a) => a.answers as Array<BucketIndex | null>) };
 }
 
+/** A projection that is built, and whose lists say `complete: false` all the same: `shards` have no row, since their `map` fails. `unknown`: why nobody can say whether there are more. */
+export type Rowless = { name: string; shards: string[]; unknown?: string };
+
+/** Of the projections among `refs`, whose builds just got their `ready`, those that are not complete. Never throws. */
+export async function rowlessOf(o: BucketCaller, refs: readonly IndexRef[]): Promise<Rowless[]> {
+  const asked = refs.filter((r) => r.projection);
+  if (!asked.length) return [];
+  try {
+    const seen = await inspectBuckets(o, asked.map((r) => r.id));
+    return asked.flatMap(({ name }, i) => {
+      const shards = seen.at.flatMap((a) => a[i]?.without ?? []).sort(compareCodePoints);
+      return shards.length || seen.error !== null ? [{ name, shards, ...(seen.error === null ? {} : { unknown: `${seen.missed.length} of ${seen.n} index buckets did not answer: ${seen.error}` }) }] : [];
+    });
+  } catch (e) {
+    return asked.map(({ name }) => ({ name, shards: [], unknown: (e as Error).message }));
+  }
+}
+
+/** What the operator reads instead of "complete". */
+export const rowlessText = (r: Rowless): string =>
+  r.shards.length
+    ? `${r.name} is built, but \`map\` fails in ${r.shards.slice(0, 5).join(", ")}${r.shards.length > 5 ? ", ..." : ""}, which ha${r.shards.length === 1 ? "s" : "ve"} no row of this version: every list says complete: false until it works there`
+    : `${r.name} is built, and nobody could say whether \`map\` fails in a shard (${r.unknown})`;
+
 /** Whether a bucket (`x`: what it says of the index) has the last build of `r` as `ready`; one that lost its data does not. */
-export const countsIn = (x: BucketIndex | null, r: BuildRecord, check: string | null): boolean => x !== null && r.build > 0 && x.ready >= r.build && x.since <= r.build && x.check === check;
+export const countsIn = (x: BucketIndex | null, r: BuildRecord, check: string | null): boolean => x !== null && r.build > 0 && x.ready >= r.build && x.since <= r.build && x.check === checkOf(r, check);
 
 /** An acceptance that did not reach every bucket, or may not have: `given` of `n` have the build as `ready`. */
 export const acceptedText = (r: BuildRecord, given: number, n: number): string =>
-  `${r.accepted.length} shard${r.accepted.length === 1 ? " was" : "s were"} accepted as missing (${r.accepted.slice(0, 5).join(", ")}${r.accepted.length > 5 ? ", ..." : ""}), and \`ready\` was given in ${given} of ${n} index buckets: there a lookup of ${r.name} may say that nobody has a key that one of them has`;
+  `${r.accepted.length} shard${r.accepted.length === 1 ? " was" : "s were"} accepted as missing (${r.accepted.slice(0, 5).join(", ")}${r.accepted.length > 5 ? ", ..." : ""}), and \`ready\` was given in ${given} of ${n} index buckets: there ${r.projection ? `an answer of ${r.name} may say complete: true without their rows` : `a lookup of ${r.name} may say that nobody has a key that one of them has`}`;
 
 /** The buckets that know `shard`, writing nothing: from the first call that named it until its entries and its name are deleted, or until `forget`. */
 export async function bucketsKnowing(o: BucketCaller, shard: string): Promise<{ had: number; missed: number[]; error: string | null }> {
@@ -383,7 +437,8 @@ export interface BuildRun extends BucketCaller {
   log(line: string): void;
 }
 
-export type BuildOutcome =
+export type BuildOutcome = { /** Of the builds that ended, by this run or another: not complete all the same. */ rowless?: Rowless[] } & BuildEnd;
+type BuildEnd =
   /** `accepted`: the shards whose rows are missing, accepted now or by an earlier run. */
   | { state: "ready"; shards: number; accepted?: string[] }
   /** `complete`: those of `builds` that another run has ended meanwhile. To be run again: it goes on where it stopped, and asks again the shards whose names are among others than then. `offered`: `report.failed` can be accepted now. */
@@ -397,7 +452,7 @@ const WALK_RATE = 50;
 const WORKING_WAIT_MS = 10 * 60_000;
 const BLOCKED = {
   layout_secret: "global:main runs without the layout secret (EMBER_DIR_LAYOUT), although its catalog has moved to the buckets: it records nothing and its rows reach no global index",
-  directory_secret: "the Worker has no EMBER_DIRECTORY_SECRET, so no shard can send its rows",
+  directory_secret: "the Worker has no EMBER_DIRECTORY_SECRET, so no shard can send its rows to a global index",
   not_open: "the shard's catalog is not open yet",
 } as const;
 
@@ -425,8 +480,10 @@ export async function askShard(target: AdminTarget, builds: readonly IndexBuild[
     const has = a.done[b.id];
     if (has !== undefined && has > b.build) throw new WalkStop(`${b.name}: ${shard} is done with the build ${has}, later than ${b.build}`, { build: b, above: has });
   }
-  if (a.blocked === "layout_secret" || a.blocked === "directory_secret") throw new WalkStop(BLOCKED[a.blocked]);
-  if (a.blocked) return { error: BLOCKED[a.blocked], working: true };
+  // A projection's rows are in clear, and go without the secret.
+  const blocked = a.blocked === "directory_secret" && builds.every((b) => b.projection) ? undefined : a.blocked;
+  if (blocked === "layout_secret" || blocked === "directory_secret") throw new WalkStop(BLOCKED[blocked]);
+  if (blocked) return { error: BLOCKED[blocked], working: true };
   const without = builds.filter((b) => a.done[b.id] === undefined);
   if (without.length) return { error: `still on a version without ${without.map((b) => b.name).join(", ")}`, old: true };
   const working = builds.filter((b) => a.done[b.id]! < b.build);
@@ -445,6 +502,12 @@ const spent = (b: IndexBuild, why: string, above = b.build): BuildOutcome => ({ 
  * complete without those rows, and only a removal takes it back.
  */
 export async function finishBuilds(o: BuildRun): Promise<BuildOutcome> {
+  const r = await endBuilds(o);
+  const rowless = await rowlessOf(o, r.state === "ready" ? o.builds : r.state === "restart" ? [] : o.builds.filter((b) => r.complete?.includes(b.name)));
+  return rowless.length ? { ...r, rowless } : r;
+}
+
+async function endBuilds(o: BuildRun): Promise<BuildOutcome> {
   let r: BuildOutcome;
   try {
     r = await walkBuilds(o);
@@ -507,6 +570,7 @@ async function withdrawRemoved(o: BuildRun): Promise<string | null> {
   if (!gone.length) return null;
   const stale = await everyBucket(o, () => gone.map((r) => ({ op: "withdraw", index: r.id, upTo: r.removed }))).then((r) => (r.missed.length ? missing(r) : null), (e: unknown) => e as Error);
   const names = gone.map((r) => r.name).join(", ");
+  if (gone.every((r) => r.projection)) return `Answers of ${names} are ${stale ? `called complete until the next deploy although rows may be missing, because not every index bucket could be told: ${stale.message}. Deploy again, or run this again to tell them` : `incomplete until the next deploy builds ${gone.length > 1 ? "them" : "it"} again`}`;
   return stale
     ? `Lookups of ${names} may say until the next deploy that nobody has a key when somebody has, because not every index bucket could be told: ${stale.message}. Deploy again, or run this again to tell them`
     : `Lookups of ${names} are incomplete until the next deploy builds ${gone.length > 1 ? "them" : "it"} again`;
@@ -575,6 +639,8 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
     const mine = o.builds.filter((_, i) => !without[i]!.has(shard));
     // `global:main` also says that the version is live.
     if (!mine.length && shard !== "global:main") return null;
+    // A shard of another kind has no row, and is not woken to say so.
+    if (shard !== "global:main" && mine.every((b) => b.projection && b.projection.shard !== shardKindOf(shard))) return null;
     const r = await askShard(o.target, mine, shard);
     if (!mine.length) return r?.old ? r : null;
     if (!r) done.add(shard);
@@ -583,14 +649,17 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
 
   // The progress of a walk that another one overtook comes too late to say anything of a build that is `ready`.
   const record = (walk: WalkProgress | null, ready?: string | null) =>
-    Promise.all(o.builds.map((b) => o.exec(`UPDATE gidx_builds SET live_since = ?, walk = ?${ready === undefined ? "" : ", ready = build, secret_check = ?"} WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build${ready === undefined ? " AND ready < build" : ""}`, since[0], walk && JSON.stringify(walk), ...(ready === undefined ? [] : [ready]), o.project, o.env, b.id, b.build)));
+    Promise.all(o.builds.map((b) => o.exec(`UPDATE gidx_builds SET live_since = ?, walk = ?${ready === undefined ? "" : ", ready = build, secret_check = ?"} WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build${ready === undefined ? " AND ready < build" : ""}`, since[0], walk && JSON.stringify(walk), ...(ready === undefined ? [] : [b.projection ? null : ready]), o.project, o.env, b.id, b.build)));
   // One walk covers all the builds, so its progress counts only when each of them has the same.
   const from = had.every((r) => JSON.stringify(r.walk) === JSON.stringify(had[0]!.walk)) ? had[0]!.walk : null;
   let report: ShardWalkReport;
   try {
     const main = await untilLive(ask, o.sleep);
+    const whole = environmentShards(o);
+    // Projections alone: the shards of other kinds are left out before the walk paces its calls, and are none of its first ones, all of which may fail.
+    const kinds = o.builds.every((b) => b.projection) ? new Set(o.builds.map((b) => b.projection!.shard)) : null;
     report = await walkShards({
-      ...environmentShards(o), label: "global indexes", doing: "asking", done: "done", main, ask, from, overtaken,
+      ...whole, ...(kinds ? { catalog: async () => (await whole.catalog()).filter((s) => kinds.has(shardKindOf(s))) } : {}), label: nounOf(o.builds), doing: "asking", done: "done", main, ask, from, overtaken,
       rate: o.rate ?? WALK_RATE, workingMs: o.workingMs ?? WORKING_WAIT_MS, save: async (p) => void (await record(p)), log: o.log,
       ...(o.sleep ? { sleep: o.sleep } : {}), ...(o.now ? { now: o.now } : {}),
     });

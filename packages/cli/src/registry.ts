@@ -43,6 +43,9 @@ export const REGISTRY_DDL: string[] = [
   "CREATE TABLE IF NOT EXISTS gidx_builds (project TEXT NOT NULL, env TEXT NOT NULL, index_id TEXT NOT NULL, name TEXT NOT NULL, build INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, erased INTEGER NOT NULL DEFAULT 0, ready INTEGER NOT NULL DEFAULT 0, incs TEXT, secret_check TEXT, live_since TEXT, walk TEXT, PRIMARY KEY (project, env, index_id))",
   // What an operator was shown and accepted as missing of `build` (`ember index ready --accept-missing`): JSON arrays of shard names.
   "CREATE TABLE IF NOT EXISTS gidx_accepted (project TEXT NOT NULL, env TEXT NOT NULL, index_id TEXT NOT NULL, build INTEGER NOT NULL, offered TEXT, accepted TEXT, PRIMARY KEY (project, env, index_id))",
+  // Projections (#249), whose builds are in gidx_builds too: the kind of their shards, the `version` of the last build, and what each
+  // `version` that was built here looked like (JSON, the digest by the version), so that a deploy refuses another shape under the same number.
+  "CREATE TABLE IF NOT EXISTS proj_versions (project TEXT NOT NULL, env TEXT NOT NULL, proj_id TEXT NOT NULL, shard TEXT NOT NULL, version INTEGER NOT NULL, shapes TEXT NOT NULL, PRIMARY KEY (project, env, proj_id))",
   // The Ember Dashboard's audit log and its CSRF key (apps/dashboard audit.ts; the dashboard also creates them).
   ...DASHBOARD_DDL,
 ];

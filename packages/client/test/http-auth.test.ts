@@ -1,7 +1,7 @@
 // HTTP calls (`query` over HTTP, `action`, `fetchForHydration`) and the token: an expired (or about to expire) JWT is
 // renewed before it goes out, and a `401 unauthenticated` renews it and sends the call again, exactly once.
 import { describe, expect, it } from "vitest";
-import { EmberClient, EmberError, unsafeRef } from "../src/index.ts";
+import { EmberClient, EmberError, mutateOverHttp, unsafeRef } from "../src/index.ts";
 
 const jwt = (sub: string, expInS: number) => `x.${Buffer.from(JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + expInS })).toString("base64url")}.y`;
 
@@ -138,9 +138,7 @@ describe("HTTP calls and the JWT", () => {
     for (const [status, code, outcome] of answers) {
       const fetch = (async () => new Response(JSON.stringify({ ok: false, error: { code, message: "x" } }), { status })) as unknown as typeof globalThis.fetch;
       const { c } = client(fetch, [jwt("ana", 3600)]);
-      // No public path sends a mutation over HTTP today (they go over the socket): the helper every HTTP call uses.
-      const http = (c as unknown as { http(kind: "mutation", fn: string, args: Record<string, unknown>, shard: string): Promise<unknown> }).http.bind(c);
-      const e = (await http("mutation", "notes:add", {}, "global:main").catch((x: unknown) => x)) as EmberError;
+      const e = (await mutateOverHttp(c, unsafeRef<"mutation">("notes:add"), {}, { shard: "global:main" }).catch((x: unknown) => x)) as EmberError;
       expect([e.code, e.outcome], `${status} ${code}`).toEqual([code, outcome]);
       c.close();
     }
