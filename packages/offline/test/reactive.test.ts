@@ -2,7 +2,7 @@
 // backend; then the client side: an offline subscription follows replica changes made by another client.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmberClient, stableStringify, type LocalQueryResult, type QuerySnapshot, unsafeRef } from "@freecorps/ember-client";
-import type { Doc } from "@freecorps/ember-server";
+import { query, v, type Doc } from "@freecorps/ember-server";
 import type { RowDiff } from "@freecorps/ember-values";
 import { engineServer, offlineQueries, schema } from "./app.ts";
 import { backend, BACKENDS } from "./backends.ts";
@@ -36,6 +36,56 @@ describe.each(BACKENDS)("reactive local results: %s", (kind) => {
       return s;
     };
   };
+
+  it("a query that changes the documents it read changes neither the replica nor the value on screen", async () => {
+    const srv = engineServer();
+    for (const body of ["one", "two"]) srv.m("messages:send", { channel: "a", body });
+    // Not idempotent: over the same objects a second run adds another "!".
+    const shout = (rows: Doc[]) => {
+      for (const r of rows) (r as any).body += "!";
+      return rows;
+    };
+    const args = { channel: v.string() };
+    const list = (ctx: any, channel: string) => ctx.db.query("messages").withIndex("by_channel", (r: any) => r.eq("channel", channel)).collect();
+    const queries = {
+      messages: {
+        ...offlineQueries.messages,
+        shoutAll: query({ args, handler: (ctx, a: { channel: string }) => shout(list(ctx, a.channel)) }),
+        shoutOne: query({ args: { id: v.id("messages") }, handler: (ctx, a: { id: any }) => shout([ctx.db.get(a.id) as Doc]) }),
+        shoutFound: query({ handler: (ctx) => shout((ctx.db.query("messages") as any).withSearchIndex("search_body", (s: any) => s.search("body", "one")).collect()) }),
+        // Changes only what it does not return.
+        first: query({ args, handler: (ctx, a: { channel: string }) => { const [first, ...rest] = list(ctx, a.channel) as Doc[]; shout(rest); return { first }; } }),
+      },
+    };
+    const make = setup();
+    const s = make({ queries });
+    await s.load();
+    const value = srv.q("messages:list", { channel: "a" }) as Doc[];
+    const shown = structuredClone(value);
+    await s.applyPatch(upd("messages:list", { channel: "a" }, value));
+    const run = async (store: OfflineStore, fn: string, a: Record<string, unknown> = {}) => (await store.runQueryLocally(req(`messages:${fn}`, a)))!.value;
+    const all = async (store: OfflineStore) => {
+      for (let i = 0; i < 2; i++) {
+        expect(bodies(await run(store, "shoutAll", { channel: "a" }))).toEqual(["one!", "two!"]);
+        expect(bodies(await run(store, "shoutOne", { id: shown[0]!._id }))).toEqual(["one!"]);
+        expect(bodies(await run(store, "shoutFound"))).toEqual(["one!"]);
+        expect(await run(store, "first", { channel: "a" })).toEqual({ first: shown[0] });
+        expect(await run(store, "list", { channel: "a" })).toEqual(shown);
+      }
+    };
+    await all(s);
+    expect(value).toEqual(shown);
+    // After a reload too (rows read back from the storage, not the server's value).
+    await s.close();
+    open.splice(open.indexOf(s), 1);
+    const again = make({ queries });
+    await again.load();
+    await all(again);
+    // The rows nobody changed are the same objects at each run: what follows them compares by identity.
+    const [x, y] = [await run(again, "list", { channel: "a" }), await run(again, "list", { channel: "a" })] as [Doc[], Doc[]];
+    expect(x[0]).toBe(y[0]);
+    expect(((await run(again, "first", { channel: "a" })) as { first: Doc }).first).toBe(x[0]);
+  });
 
   it("re-runs a watched query when rows inside its read set change, and only then", async () => {
     const srv = engineServer();

@@ -18,10 +18,11 @@
 // - Inserted documents get local ids; the server's confirmed value (its own ids) replaces them.
 //
 // Cost per call (EmberClient re-runs every pending update on each recompute): the replica holds the loaded documents
-// by reference and a handler (the mutation's or a query's) gets a copy of a document only when it reads it, so none
-// can change the screen's documents in place; the mutation runs first, and a query is run (before and after it) only
-// when the rows it changed meet that query's read set (`localReadSetMatches`), remembered per loaded value from the
-// last check that reproduced it. The optimistic value keeps the identity of the screen's unchanged parts.
+// by reference and a handler (the mutation's or a query's) gets a copy of a document only when it reads it
+// (`runLocalMutation`, `runLocalQuery`), so none can change the screen's documents in place; the mutation runs first,
+// and a query is run (before and after it) only when the rows it changed meet that query's read set
+// (`localReadSetMatches`), remembered per loaded value from the last check that reproduced it. The optimistic value
+// keeps the identity of the screen's unchanged parts.
 
 import { stableStringify, unsafeRef, type OptimisticLocalStore, type OptimisticUpdate, type PendingMutationRecord } from "@freecorps/ember-client";
 import {
@@ -34,7 +35,6 @@ import {
   runLocalQuery,
   flattenFunctions,
   type AnyRegisteredFunction,
-  type Doc,
   type ForeignIds,
   type Identity,
   type LocalReader,
@@ -65,9 +65,18 @@ const EMPTY: LocalReader = { scan: () => [], get: () => null };
  * ids and `ctx.random`/`ctx.now` stay the same across re-runs (no remounted rows, stacked edits find the row), and two
  * calls never share a seed, even when the app passes the same args object twice (a form, a double submit).
  */
-const runs = new WeakMap<object, { now: number; seed: number }>();
-function runOf(mutation: PendingMutationRecord | undefined): { now: number; seed: number } {
-  const fresh = () => ({ now: Date.now(), seed: Math.floor(Math.random() * 0x100000000) });
+const runs = new WeakMap<object, Run>();
+type Run = {
+  now: number;
+  seed: number;
+  /** Its place among the mutations of the page. */
+  order: number;
+  /** The last `_creationTime` of the pending mutations before it: its rows come after theirs. */
+  after: number;
+};
+let order = 0;
+function runOf(mutation: PendingMutationRecord | undefined): Run {
+  const fresh = (): Run => ({ now: Date.now(), seed: Math.floor(Math.random() * 0x100000000), order: order++, after: 0 });
   if (!mutation) return fresh();
   let r = runs.get(mutation);
   if (!r) runs.set(mutation, (r = fresh()));
@@ -81,36 +90,6 @@ function runOf(mutation: PendingMutationRecord | undefined): { now: number; seed
  * then by query and args (one value object may be on screen for several queries).
  */
 const reproduced = new WeakMap<object, Map<string, ReadSet>>();
-
-/**
- * Reads of a reader for a handler: the first read of a document gives a copy (kept in `copies`, so reads agree), so
- * what the handler reads — and may change in place — is never the document on screen. With `copying` off, a document
- * not copied yet is given as it is (the mutation's layer, once it ran: queries read through their own copies).
- */
-function copyOnRead(base: LocalReader, copies = new Map<object, Doc>()): LocalReader & { copying: boolean } {
-  const out = (doc: Doc): Doc => {
-    let c = copies.get(doc);
-    if (!c && r.copying) copies.set(doc, (c = structuredClone(doc)));
-    return c ?? doc;
-  };
-  const r: LocalReader & { copying: boolean } = {
-    copying: true,
-    get: (table, id) => {
-      const d = base.get(table, id);
-      return d ? out(d) : d;
-    },
-    scan: (...a) => base.scan(...a).map((row) => ({ ...row, doc: out(row.doc) })),
-    ...(base.pluginQuery
-      ? {
-          pluginQuery: (...a: Parameters<NonNullable<LocalReader["pluginQuery"]>>) => {
-            const res = base.pluginQuery!(...a);
-            return { ...res, docs: res.docs.map(out) };
-          },
-        }
-      : {}),
-  };
-  return r;
-}
 
 function sameValue(a: unknown, b: unknown): boolean {
   try {
@@ -128,12 +107,20 @@ export function localOptimisticUpdates(o: LocalOptimisticOptions): Record<string
     assertLocalMutation(name, fn);
     mutations.set(name, fn as AnyRegisteredFunction);
   }
+  const pass: Pass = { order: -1, last: 0 };
   const out: Record<string, OptimisticUpdate> = {};
   for (const [name, fn] of mutations) {
-    out[name] = (store: OptimisticLocalStore, args: unknown, mutation?: PendingMutationRecord) => runOptimistic(o, queries, name, fn, store, args, mutation);
+    out[name] = (store: OptimisticLocalStore, args: unknown, mutation?: PendingMutationRecord) => runOptimistic(o, queries, name, fn, store, args, mutation, pass);
   }
   return out;
 }
+
+/**
+ * One recompute: the pending mutations run in the order of their calls, so a run that is not after the last one begins
+ * another. `last` is the last `_creationTime` its mutations gave: without it, two mutations called in one millisecond
+ * give their rows the same time, and their ids (random there) order them. The engine never gives a time twice.
+ */
+type Pass = { order: number; last: number };
 
 function runOptimistic(
   o: LocalOptimisticOptions,
@@ -143,6 +130,7 @@ function runOptimistic(
   store: OptimisticLocalStore,
   args: unknown,
   mutation: PendingMutationRecord | undefined,
+  pass: Pass,
 ): void {
   const m = o.schema.manifest;
   // What the screen shows now (earlier pending mutations included: the store returns the optimistic view).
@@ -153,29 +141,26 @@ function runOptimistic(
     }
   }
   if (!loaded.length) return;
-  // The screen's documents, by reference: the mutation reads copies (copyOnRead), queries only read.
+  // The screen's documents, by reference: every handler reads copies.
   const replica = overlayReader(EMPTY, o.schema);
   for (const l of loaded) for (const { table, doc } of documentsIn(m, l.value, undefined, o.foreignIds)) replica.put(table, doc);
   const identity = o.identity?.() ?? null;
   const foreign = o.foreignIds ? { foreignIds: o.foreignIds } : {};
-  const { now, seed } = runOf(mutation);
-  const cow = copyOnRead(replica);
-  const after = overlayReader(cow, o.schema);
+  const run = runOf(mutation);
+  const { now, seed } = run;
+  if (run.order <= pass.order) pass.last = 0;
+  pass.order = run.order;
+  // (Never back: its rows keep their times and ids when the ones before it are confirmed, or insert less this time.)
+  pass.last = run.after = Math.max(run.after, pass.last);
+  const after = overlayReader(replica, o.schema);
   try {
-    runLocalMutation(fn, args, { schema: o.schema, reader: after, identity, now, seed, ...foreign });
+    pass.last = runLocalMutation(fn, args, { schema: o.schema, reader: after, identity, now, seed, lastCreationTime: run.after, ...foreign }).lastCreationTime;
   } catch (e) {
     o.onError?.(name, e as Error);
     return;
   }
-  cow.copying = false;
-  // `before` from the replica: the overlay took it from the mutation's copy, which a handler that changed a document
-  // in place before writing it has changed already.
-  const changes = after.changes().map((c) => ({ ...c, before: replica.get(c.table, c.id) }));
+  const changes = after.changes();
   if (!changes.length) return;
-  // Queries read copies too (shared by every run of this call: a document is copied once, and only if a query reads it).
-  const shown = new Map<object, Doc>();
-  const beforeReader = copyOnRead(replica, shown);
-  const afterReader = copyOnRead(after, shown);
   for (const l of loaded) {
     const key = `${l.name}\u0000${stableStringify(l.args)}`;
     const memos = typeof l.value === "object" && l.value !== null ? reproduced.get(l.value) : undefined;
@@ -185,7 +170,7 @@ function runOptimistic(
     // Only queries the replica reproduces get an optimistic value.
     let readSet: ReadSet;
     try {
-      const before = runLocalQuery(l.fn, l.args, { schema: o.schema, reader: beforeReader, identity, now, ...foreign });
+      const before = runLocalQuery(l.fn, l.args, { schema: o.schema, reader: replica, identity, now, ...foreign });
       if (!sameValue(before.value, l.value)) continue;
       readSet = before.readSet;
     } catch {
@@ -199,7 +184,7 @@ function runOptimistic(
     if (!matches(o.schema, readSet, changes)) continue;
     let value: unknown;
     try {
-      value = runLocalQuery(l.fn, l.args, { schema: o.schema, reader: afterReader, identity, now, ...foreign }).value;
+      value = runLocalQuery(l.fn, l.args, { schema: o.schema, reader: after, identity, now, ...foreign }).value;
     } catch (e) {
       o.onError?.(l.name, e as Error);
       continue;

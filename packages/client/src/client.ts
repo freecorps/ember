@@ -24,7 +24,7 @@ import {
   type PendingStorage,
   type StorageAdapter,
 } from "./storage.ts";
-import { parse, stableStringify, stringify } from "./wire.ts";
+import { copyArgs, parse, stableStringify, stringify } from "./wire.ts";
 import type { PageHost } from "./paginate.ts";
 import { RoutedStore, type ClaimRoute } from "./route.ts";
 import { FrameQueue, withoutStale, zframeSupported } from "./zframe.ts";
@@ -2816,7 +2816,8 @@ export class EmberClient {
     let shard: string;
     let a: Record<string, unknown>;
     try {
-      a = toArgs(args);
+      // The arguments as they are now: the frame may go out much later (offline), and the object is the caller's.
+      a = copyArgs(toArgs(args));
       this.checkArgs(getFunctionName(ref), a);
       shard = this.shardOf(opts, ref, a);
     } catch (e) {
@@ -3026,7 +3027,8 @@ export class EmberClient {
         },
       };
       try {
-        p.update!(store, p.opt ?? p.record.args, p.record);
+        // (A copy: it runs again at each recompute, and the record's are what is sent.)
+        p.update!(store, copyArgs(p.opt ?? p.record.args), p.record);
       } catch (e) {
         this.report(new EmberError("optimistic_update_failed", (e as Error).message), { shard: defaultShard });
       }
