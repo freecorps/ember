@@ -30,7 +30,8 @@ export const refuseMember = async ({ user, organization: org }: { user: { id: st
 };
 
 /**
- * The accept endpoint with a clean refusal (#611). Accepting into one team, Better Auth sets the session cookie with that
+ * The accept endpoint with a clean refusal (#611): whoever refuses, Better Auth or a hook of the app, its status, body and
+ * headers, without the headers the endpoint had collected. Accepting into one team, Better Auth sets the session cookie with that
  * team active before it writes the member; when that write is refused all of it is rolled back, but its answer would
  * still carry the cookie (on the error object, where better-call keeps an endpoint's headers).
  */
@@ -39,7 +40,9 @@ export function cleanRefusal<E extends (...a: never[]) => unknown>(accept: E): E
     try {
       return await accept(...a);
     } catch (e) {
-      throw isAlreadyAMember(e) ? APIError.from("BAD_REQUEST", ALREADY_A_MEMBER) : e;
+      if (!isAlreadyAMember(e)) throw e;
+      const { status, body, headers, statusCode } = e as APIError;
+      throw new APIError(status, body, headers, statusCode);
     }
   };
   return Object.assign(run, accept) as unknown as E;

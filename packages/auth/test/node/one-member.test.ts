@@ -1,7 +1,8 @@
 /**
  * #611 on in-process Auth DOs (`directory-harness.ts`): a second `member` row refused wherever the write came from.
  * - an SSO sign-in whose provisioning loses the race signs the person in, at one Auth DO and on two Auth shards;
- * - a create sent to the organization's Auth shard: refused at once outside a transaction; after a commit, it is done;
+ * - a create sent to the organization's Auth shard: refused at once outside a transaction; after a commit, it is done
+ *   if the row there says the same;
  * - `update` and `updateMany` of the adapter, which no command and no endpoint of Better Auth reaches with these fields.
  * (Better Auth's own endpoints and the commands: test/plugins/one-member.test.ts.)
  */
@@ -37,7 +38,7 @@ describe.each([1, 2])("N = %i", (n) => {
     const person = async (email: string) => ((await c.call(H, "signUpEmail", { body: { email, password: PASSWORD, name: "Person" } })) as { user: { id: string } }).user.id;
     const members = (user: string) => c.shards[O]!.store.peek(`SELECT "id", "role" FROM "member" WHERE "userId" = ? AND "organizationId" = ?`, user, org.id);
     const adapter = async (i: number) => ((await c.shards[i]!.auth.$context) as unknown as { adapter: Adapter }).adapter;
-    const join = (userId: string) => c.call(O, "addMember", { body: { userId, organizationId: org.id, role: "admin" } });
+    const join = (userId: string, role = "admin") => c.call(O, "addMember", { body: { userId, organizationId: org.id, role } });
     const row = (userId: string, role = "member") => ({ model: "member", data: { organizationId: org.id, userId, role, createdAt: new Date() } });
     return { c, org, organizationOf, providers, person, members, adapter, join, row };
   }
@@ -110,7 +111,7 @@ describe.each([1, 2])("N = %i", (n) => {
     for (const s of statements) expect(s).toMatch(/^DROP TRIGGER IF EXISTS/);
   });
 
-  it.runIf(n > 1)("a create that waits for the commit and finds a member there is done: the writes after it are made too", async () => {
+  it.runIf(n > 1)("a create that waits for the commit and finds the same member there is done: the writes after it are made too; with another role it failed", async () => {
     const w = await world();
     const [user, other] = [await w.person("late@example.com"), await w.person("other@example.com")];
     const db = await w.adapter(H);
@@ -127,11 +128,18 @@ describe.each([1, 2])("N = %i", (n) => {
           await tx.create(w.row(other));
         }),
       );
-    await w.join(user);
+    await w.join(user, "member");
+    const there = w.members(user);
     await both(user);
     expect(w.c.shards[H]!.store.peek(`SELECT "name" FROM "user" WHERE "id" = ?`, user)).toEqual([{ name: "Committed" }]);
-    expect([w.members(user), w.members(other)]).toMatchObject([[{ role: "admin" }], [{ role: "member" }]]);
+    expect([w.members(user), w.members(other)]).toMatchObject([there, [{ role: "member" }]]);
     expect(errors.filter((e) => e.includes("AuthPartialCommit"))).toEqual([]);
+
+    // They are an admin there, not the member this one makes them: what was asked for is not what is there.
+    const admin = await w.person("admin@example.com");
+    await w.join(admin);
+    await expect(both(admin)).rejects.toMatchObject({ name: "AuthPartialCommit" });
+    expect(w.members(admin)).toMatchObject([{ role: "admin" }]);
 
     // Any other failure there is still a partial commit.
     const late = await w.person("late-2@example.com");

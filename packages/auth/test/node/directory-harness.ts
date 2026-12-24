@@ -24,7 +24,7 @@ import { admin, anonymous, organization, phoneNumber, siwe, username } from "bet
 import Stripe from "stripe";
 import { getHostname } from "tldts";
 import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adapter.ts";
-import { oneMemberDDL } from "../../src/one-member.ts";
+import { organizationGuardDDL } from "../../src/one-member.ts";
 import { migrate, tableSpecs, userJournalDDL, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { ownDeleteUser, resolveAuthOptions } from "../../src/options.ts";
@@ -630,7 +630,7 @@ export async function cluster(
       migrate(store.sql, options, o.plain ? {} : o.withReferences === false ? { withReferences: false } : { shards: true });
       store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
       if (!o.plain) for (const stmt of [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...[...directoryTriggersDDL(specs, self), ...refsDDL(specs, self, o.rep?.columns ?? null), ...(o.noMirror ? [] : mirrorDDL(options, self)), ...(dir!.sso?.ddl() ?? [])].map(o.mutateTrigger ?? ((x) => x))]) store.sql.exec(stmt);
-      for (const stmt of oneMemberDDL(options)) store.sql.exec(stmt);
+      for (const stmt of organizationGuardDDL(options)) store.sql.exec(stmt);
       // With a profile-sync hook: the user journal's triggers, as the Auth DO's boot installs them.
       if (sync) for (const stmt of userJournalDDL(options)) store.sql.exec(stmt);
     }

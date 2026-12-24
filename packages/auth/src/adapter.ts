@@ -16,7 +16,7 @@ import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { APIError } from "better-auth/api";
 import { SSO_PROVIDER_ID_IN_USE, tableSpecs, usesNumericIds } from "./ddl.ts";
-import { memberRefusal, signInAsMember } from "./one-member.ts";
+import { organizationRefusal, signInAsMember } from "./one-member.ts";
 import { notRoutable } from "./routing.ts";
 import type { InnerAdapter, Router } from "./shards/router.ts";
 
@@ -29,12 +29,12 @@ export type ExecResult = {
 };
 /**
  * A guard trigger's refusal, as Better Auth's endpoints answer it; any other error is rethrown as is.
- * - `oneMemberDDL` (#611): a second `member` row for a person (`memberRefusal`).
+ * - `organizationGuardDDL` (#611, #605): a second `member` row for a person, a `team` moved to another organization.
  * - `ssoGuardDDL` (#408): an `ssoProvider` row whose providerId accounts still use. Answered as `/sso/register`
  *   answers a providerId that another provider row holds (422), with its own code.
  */
 function guardRefusal(e: unknown): never {
-  memberRefusal(e);
+  organizationRefusal(e);
   if (e instanceof Error && e.message.includes(SSO_PROVIDER_ID_IN_USE)) {
     throw new APIError("UNPROCESSABLE_ENTITY", { code: SSO_PROVIDER_ID_IN_USE, message: "This providerId is still used by linked accounts or by another sign-in method; choose another providerId" });
   }
@@ -186,7 +186,7 @@ export function joinedReads(
 
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 
-const toSqlValue = (v: unknown): SqlValue => {
+export const toSqlValue = (v: unknown): SqlValue => {
   if (v === undefined || v === null) return null;
   if (typeof v === "boolean") return v ? 1 : 0;
   if (typeof v === "bigint") return Number(v);

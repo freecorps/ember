@@ -865,7 +865,7 @@ Made in slice 3 and confirmed by the manager on PR #487, whose security review a
 26. **What §7 left open** (§7.2 "As built"): the authority as part of the search; the fields a `where` may name and a result shows org authority; the hooks' limit, and no new user for a membership; the active team that goes with its organization; integer ids by their canonical text only; `count: 0` for another tenant's `deleteMany`.
 27. **System-only fields added** (§7.3): `phoneNumber`, `phoneNumberVerified`, `username`, `stripeScheduleId`. **A subscription is created by a system source only**: §7.3 said so and §8's row 13 said otherwise.
 28. **The runtime checks the source's name against the shard's own id** before it sends (§7.1).
-29. **A `teamMember` row is never moved**, by any source, nor is a `team` row to another organization (#605), and a command keeps its `membershipKey` and the team's `memberCount` (§7.2).
+29. **A `teamMember` row is never moved**, by any source, nor is a `team` row to another organization (#605; a trigger holds that for every other writer), and a command keeps its `membershipKey` and the team's `memberCount` (§7.2).
 30. **An RPC of its own for tenant sources**, so an older Auth DO holds their commands instead of refusing them (§7.2).
 
 Decided by the manager for slice 4:

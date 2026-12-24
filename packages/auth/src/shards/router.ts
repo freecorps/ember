@@ -18,6 +18,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { APIError } from "better-auth/api";
+import { toSqlValue } from "../adapter.ts";
 import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
 import { isAlreadyAMember } from "../one-member.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, listTooDeep, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
@@ -532,6 +533,8 @@ type Resolution = "here" | "none" | { home: number } | { dir: number };
 interface RequestState extends RouterOutcome {
   /** #235: it applies one Auth command, which never relies on a write to another shard (auth-commands.md §4.4). */
   command: boolean;
+  /** An import (#611): the rows it was given, or a failure. */
+  exact: boolean;
   /** What the request is (`GET /path`), for the logs. */
   flow: string | undefined;
   /** Transactions the request opened: a transaction's index pins its ids. */
@@ -656,9 +659,10 @@ export function createRouter(h: RouterHost) {
   /** The base inner adapter (no transaction) and its field names: what `serve` runs a remote operation with. */
   let base: { inner: InnerAdapter; names: FieldNames } | null = null;
   const dirOf = async (kind: string, key: string) => (await place(await h.placeKey(), `${kind}:${key}`)) % n;
-  const newState = (o: { apiKeyShard?: number | undefined; flow?: string | undefined; command?: boolean } = {}): RequestState => ({
+  const newState = (o: { apiKeyShard?: number | undefined; flow?: string | undefined; command?: boolean; exact?: boolean } = {}): RequestState => ({
     failure: null,
     command: o.command === true,
+    exact: o.exact === true,
     apiKeyShard: o.apiKeyShard,
     flow: o.flow,
     txs: 0,
@@ -1553,9 +1557,9 @@ export function createRouter(h: RouterHost) {
   /**
    * Runs one request (a `handle`, an `api()` call, a session lookup or a `remote`): what failed in it, whatever Better
    * Auth caught. `routed.apiKeyShard`: the shard its API keys name (`apiKeyShardOf`); `routed.flow`: what it is, for logs.
-   * `routed.command` (#235): `fn` applies one Auth command.
+   * `routed.command` (#235): `fn` applies one Auth command; `routed.exact` (#611): it imports rows as they are.
    */
-  async function inRequest<R>(fn: () => Promise<R>, routed: { apiKeyShard?: number | undefined; flow?: string | undefined; command?: boolean } = {}): Promise<{ value: R; failure: Error | null } | { error: unknown; failure: Error | null }> {
+  async function inRequest<R>(fn: () => Promise<R>, routed: { apiKeyShard?: number | undefined; flow?: string | undefined; command?: boolean; exact?: boolean } = {}): Promise<{ value: R; failure: Error | null } | { error: unknown; failure: Error | null }> {
     const r = newState(routed);
     const frame = {
       owner: routerId,
@@ -1639,6 +1643,21 @@ export function createRouter(h: RouterHost) {
     }
   }
 
+  /**
+   * #611: a deferred member create refused because the person is one already is done when the row there says all that this
+   * one would have (the role above all): not a failure of what committed here, and the writes after it still go. Another
+   * role is not what was asked for, so it is reported, as a partial commit.
+   */
+  async function memberIsThere(r: RequestState, { shard, op }: { shard: number; op: RemoteOp }, e: unknown): Promise<boolean> {
+    const { model, modelKey } = op.args;
+    if (r.exact || op.op !== "create" || (modelKey ?? model) !== "member" || !isAlreadyAMember(e)) return false;
+    const data = op.args.data as Record<string, unknown>;
+    const field = (c: string) => (base ? logicalOf(base.names, "member", c) : c);
+    const where = Object.keys(data).filter((c) => field(c) === "organizationId" || field(c) === "userId").map((c) => ({ field: c, value: data[c], operator: "eq", connector: "AND" }));
+    const there = (await value(shard, { op: "findOne", args: { model, modelKey, where } } as RemoteOp).catch(() => null)) as Record<string, unknown> | null;
+    return !!there && Object.entries(data).every(([c, v]) => v === undefined || field(c) === "id" || STAMPS.has(field(c)) || toSqlValue(v) === there[c]);
+  }
+
   /** One transaction of the adapter, with its re-runs (§4.2). */
   async function transaction<R>(go: (check: () => void) => Promise<R>): Promise<R> {
     const r = getRequest();
@@ -1706,9 +1725,7 @@ export function createRouter(h: RouterHost) {
         try {
           await value(d.shard, d.op);
         } catch (e) {
-          // #611: the person is a member already, which is all this create was for. Not a failure of what committed here,
-          // and the writes after it still go.
-          if (d.op.op === "create" && (d.op.args.modelKey ?? d.op.args.model) === "member" && isAlreadyAMember(e)) continue;
+          if (await memberIsThere(r, d, e)) continue;
           console.error(`ember: auth ${AUTH_PARTIAL_COMMIT}: a ${d.op.op} of ${d.op.args.modelKey ?? d.op.args.model} on Auth shard ${d.shard}, deferred after the commit on shard ${self}, failed: ${e instanceof Error ? e.message : String(e)}`);
           const err = routerError(AUTH_PARTIAL_COMMIT, `a write to Auth shard ${d.shard} failed after shard ${self} committed`);
           r.failure = err;

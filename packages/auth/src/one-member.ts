@@ -6,21 +6,39 @@
  *
  * Not a unique index: a database that holds two rows for somebody already could not build it. The triggers look only at
  * a write that makes such a row, so the rows there are keep their other updates and their deletes.
+ *
+ * Also here, since it is held the same way: a `team` row stays in its organization (#605). `/organization/update-team`
+ * writes what the app's `beforeUpdateTeam` answers, an `organizationId` included.
  */
 import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import type { BetterAuthOptions } from "better-auth";
 import { APIError } from "better-auth/api";
+import { ALL_ROWS } from "./adapter.ts";
 import { tableSpecs } from "./ddl.ts";
 
 /** Better Auth's refusal of somebody who is a member, from its own endpoints (`ORGANIZATION_ERROR_CODES`). */
 export const ALREADY_A_MEMBER = { code: "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION", message: "User is already a member of this organization" };
 
+/** A team moved to another organization: its members' rows would stay in the old one's shard. */
+export const TEAM_STAYS = { code: "TEAM_STAYS_IN_ITS_ORGANIZATION", message: "a team row is never moved to another organization: delete it and create the new one" };
+
 const GUARD = "_ember_one_member";
+const TEAM_GUARD = "_ember_team_stays";
 const TRIGGERS = ["ins", "upd"] as const;
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 
-/** The triggers, for the boot (drop and create in one transaction, like `ssoGuardDDL`); only the drops with no organization plugin. */
+/** Every trigger of this file, for the boot (drop and create in one transaction, like `ssoGuardDDL`); only the drops for a table the app does not have. */
+export const organizationGuardDDL = (options: BetterAuthOptions): string[] => [...oneMemberDDL(options), ...teamStaysDDL(options)];
+
+export function teamStaysDDL(options: BetterAuthOptions): string[] {
+  const team = tableSpecs(options).find((t) => t.key === "team");
+  const org = team?.columns.find((c) => c.field === "organizationId")?.name;
+  const drop = `DROP TRIGGER IF EXISTS "${TEAM_GUARD}"`;
+  if (!team || !org) return [drop];
+  return [drop, `CREATE TRIGGER "${TEAM_GUARD}" BEFORE UPDATE OF ${q(org)} ON ${q(team.name)} WHEN NEW.${q(org)} IS NOT OLD.${q(org)} BEGIN SELECT RAISE(ABORT, '${TEAM_STAYS.code}'); END`];
+}
+
 export function oneMemberDDL(options: BetterAuthOptions): string[] {
   const member = tableSpecs(options).find((t) => t.key === "member");
   const column = (field: string) => member?.columns.find((c) => c.field === field)?.name;
@@ -38,9 +56,10 @@ export function oneMemberDDL(options: BetterAuthOptions): string[] {
   return TRIGGERS.flatMap((w, i) => [drops[i]!, `CREATE TRIGGER "${GUARD}_${w}" ${body[w]}`]);
 }
 
-/** The triggers' error as Better Auth's own 400; any other error is not touched. */
-export function memberRefusal(e: unknown): void {
-  if (e instanceof Error && !(e instanceof APIError) && e.message.includes(ALREADY_A_MEMBER.code)) throw APIError.from("BAD_REQUEST", ALREADY_A_MEMBER);
+/** The triggers' errors as a 400, a second member's as Better Auth's own; any other error is not touched. */
+export function organizationRefusal(e: unknown): void {
+  if (!(e instanceof Error) || e instanceof APIError) return;
+  for (const said of [ALREADY_A_MEMBER, TEAM_STAYS]) if (e.message.includes(said.code)) throw APIError.from("BAD_REQUEST", said);
 }
 
 /** Whether `e` is that 400, from this Auth shard or another one. */
@@ -71,4 +90,44 @@ export function signInAsMember(adapter: DBAdapter<BetterAuthOptions>, create: Cr
       return there;
     }
   } as Create;
+}
+
+type Row = Record<string, unknown>;
+type Reads = Pick<DBAdapter<BetterAuthOptions>, "findOne" | "findMany">;
+const list = (ids: string[]) => ids.map((x) => JSON.stringify(x)).join(", ");
+/** Pairs a refusal names; the rest are counted. */
+const NAMED = 20;
+
+/**
+ * Why these `member` rows cannot be imported as they are, or null: two of them, or one and a row there already, make the
+ * same person a member of the same organization twice. A row whose id is there is not written, so it is no second one.
+ * Read before anything is written, from the Auth shard of each organization: past the commit a refusal comes too late.
+ */
+export async function doubledMembers(db: Reads, rows: readonly Row[]): Promise<string | null> {
+  const orgs = new Map<string, { organizationId: string; users: Map<string, { userId: string; ids: Set<string> }> }>();
+  for (const r of rows) {
+    const [o, u] = [r.organizationId as string, r.userId as string];
+    if (o == null || u == null) continue; // refused by its column
+    const org = orgs.get(String(o)) ?? { organizationId: o, users: new Map() };
+    orgs.set(String(o), org);
+    const user = org.users.get(String(u)) ?? { userId: u, ids: new Set() };
+    org.users.set(String(u), user);
+    user.ids.add(String(r.id));
+  }
+  const said: string[] = [];
+  for (const [o, { organizationId, users }] of orgs) {
+    const there = await db.findMany<Row>({ model: "member", where: [{ field: "organizationId", value: organizationId }, { field: "userId", operator: "in", value: [...users.values()].map((u) => u.userId) }], limit: ALL_ROWS });
+    for (const [u, { ids }] of users) {
+      const stored = there.filter((r) => String(r.userId) === u).map((r) => String(r.id));
+      let fresh = [...ids].filter((id) => !stored.includes(id));
+      if (!fresh.length || fresh.length + stored.length < 2) continue;
+      // An id there as somebody else's row is skipped too.
+      const found = await Promise.all(fresh.map((id) => db.findOne({ model: "member", where: [{ field: "id", value: id }] })));
+      fresh = fresh.filter((_, i) => !found[i]);
+      if (!fresh.length || fresh.length + stored.length < 2) continue;
+      said.push(`user ${JSON.stringify(u)} in organization ${JSON.stringify(o)}: ${list(fresh)}${stored.length ? ` (stored already: ${list(stored)})` : ""}`);
+    }
+  }
+  if (!said.length) return null;
+  return `these member rows would make somebody a member of an organization twice, so nothing was imported. ${said.slice(0, NAMED).join("; ")}${said.length > NAMED ? `; and ${said.length - NAMED} more` : ""}. Keep one row for each, the one with the role the person should have, and import again`;
 }

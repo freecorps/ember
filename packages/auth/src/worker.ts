@@ -19,7 +19,7 @@ import { getAuthTables } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
 import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
-import { oneMemberDDL } from "./one-member.ts";
+import { doubledMembers, organizationGuardDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
@@ -175,7 +175,7 @@ import { writeFirstOf } from "./shards/write-first.ts";
 import { captureDatabaseHooks, type CapturedHooks } from "./plugin-hooks.ts";
 import { sendCommands } from "./command-classes.ts";
 import { createCommandApplier, type CommandApplierDeps, type AuthCommandIn, type AuthCommandOut, type AuthReadIn, type AuthReadOut, type CommandContext } from "./commands.ts";
-import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
+import { AUTH_PARTIAL_COMMIT, AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import { authBasePath, type Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
@@ -330,7 +330,8 @@ export interface AuthRpc {
   /**
    * Inserts rows of any Better Auth table (`{ tables: { user, account, organization, member, ... } }`, by model key)
    * as given, parents before children, skipping ids already there, in one transaction. No hook runs; organization
-   * data reaches the org shards through replication like any write (the triggers journal the inserts).
+   * data reaches the org shards through replication like any write (the triggers journal the inserts). Rows that would
+   * make somebody a member of an organization twice are named in the refusal, and nothing is imported (#611).
    */
   importAuthTables(rows: AuthTablesImport): Promise<AuthTablesImportResult>;
   /** Dashboard: users (newest first; `q` matches email or name), without credentials. */
@@ -1290,18 +1291,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       // sso (#408): a provider's accounts go with its row and a providerId in use is not taken again; N = 1 only.
       const sso = layout ? ssoGuardDropDDL() : ssoGuardDDL(this.options);
-      // One `member` row per person and organization (#611), on every Auth shard: each holds its organizations' members.
+      // One `member` row per person and organization (#611), and no `team` moved to another one (#605), on every Auth shard:
+      // each holds its organizations' rows.
       // `migrate()` made them with the tables; here for a database whose tables are older than they are.
-      const members = oneMemberDDL(this.options);
+      const guards = organizationGuardDDL(this.options);
       // Session events (#235): the journal and its triggers only while the app subscribes (the runtime's outbox drops the
       // table of a subscription that ended).
       const session = this.#sessionSource && sessionSub ? sessionJournalDDL(this.options, sessionSub.kinds) : sessionJournalDropDDL();
-      if (triggersCurrent(sql, [...user, ...replica, ...sso, ...members, ...session])) return;
+      if (triggersCurrent(sql, [...user, ...replica, ...sso, ...guards, ...session])) return;
       transaction(() => { for (const stmt of session) sql.exec(stmt); });
       if (user.length) transaction(() => { for (const stmt of user) sql.exec(stmt); });
       transaction(() => { for (const stmt of replica) sql.exec(stmt); });
       transaction(() => { for (const stmt of sso) sql.exec(stmt); });
-      if (!triggersCurrent(sql, members)) transaction(() => { for (const stmt of members) sql.exec(stmt); });
+      if (!triggersCurrent(sql, guards)) transaction(() => { for (const stmt of guards) sql.exec(stmt); });
     }
 
     /**
@@ -1692,8 +1694,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (row?.value === fp) return;
       this.#db.transaction(() => {
         this.applied = migrate(sql, this.options, opts);
-        // In the unit that makes (or rebuilds) `member`: no boot leaves that table without them (#611).
-        for (const stmt of oneMemberDDL(this.options)) sql.exec(stmt);
+        // In the unit that makes (or rebuilds) `member` and `team`: no boot leaves those tables without them (#611).
+        for (const stmt of organizationGuardDDL(this.options)) sql.exec(stmt);
         sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('schema', ?)`, fp);
       });
     }
@@ -2756,24 +2758,40 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           }
         }
       }
+      // Auth shards: `exact`, since a member somebody else made meanwhile is not the row the import was given (#611).
+      const run = async (fn: () => Promise<void>): Promise<void> => {
+        if (!this.#directory) return fn();
+        const inKeys = () => this.#directory!.inRequest(wanted, fn);
+        if (!this.#adapterRouter) return inKeys();
+        const out = await this.#adapterRouter.inRequest(inKeys, { flow: "importAuthTables", exact: true });
+        if ("error" in out) throw out.failure ?? out.error;
+      };
       // One transaction: a failed row leaves nothing half imported.
       try {
-        const run = (fn: () => Promise<void>) => (this.#directory ? this.#directory.inRequest(wanted, fn) : fn());
+        const doubled = await doubledMembers(ctx.adapter, tables.member ?? []);
+        if (doubled) return { ok: false, error: doubled };
         await run(() => ctx.adapter.transaction(async (tx: typeof ctx.adapter) => {
+          // Auth shards run it again when a row needs another shard's answer: what an earlier run counted was rolled back.
+          Object.assign(result, { imported: {}, skipped: 0 });
+          importedUsers.length = 0;
+          const given = new Set<string>(); // of this model: a row sent to another shard is not there to be read yet
           for (const model of order) {
             const spec = byKey.get(model)!;
+            given.clear();
             for (const row of tables[model]!) {
-              if (await tx.findOne({ model, where: [{ field: "id", value: row.id as string }] })) {
+              const id = String(row.id);
+              if (given.has(id) || (await tx.findOne({ model, where: [{ field: "id", value: row.id as string }] }))) {
                 result.skipped++;
                 continue;
               }
+              given.add(id);
               const twin = model === "user" ? "organization" : model === "organization" ? "user" : null;
               if (twin && subscriptionsCopied && (await tx.findOne({ model: twin, where: [{ field: "id", value: row.id as string }] }))) {
                 throw new Error(`a user and an organization would both have the id ${JSON.stringify(row.id)}: with ember.replicate.subscription, a subscription's referenceId must say which one it is of. Give one of the two another id, in the rows that name it too, and import again`);
               }
               await tx.create({ model, data: convert(spec, row), forceAllowId: true });
               result.imported[model] = (result.imported[model] ?? 0) + 1;
-              if (model === "user") importedUsers.push(String(row.id));
+              if (model === "user") importedUsers.push(id);
             }
           }
           // A copy, not a sign-up: the profile-sync trigger's journal rows go too, in the same transaction, so the
@@ -2784,7 +2802,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           }
         }));
       } catch (e) {
-        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+        const error = e instanceof Error ? e.message : String(e);
+        return { ok: false, error: e instanceof Error && e.name === AUTH_PARTIAL_COMMIT ? `${error}: the rows written before that stay; import again (rows that are there are skipped)` : error };
       }
       return result;
     }

@@ -28,17 +28,18 @@ const emailAt1 = async () => {
   for (let i = 0; ; i++) if ((await place(key, `email:${i}@cut.test`)) % 4 === 1) return `${i}@cut.test`;
 };
 
-const memberTriggers = (s: DurableObjectState) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '\\_ember\\_one\\_member\\_%' ESCAPE '\\' ORDER BY name").toArray().map((r) => String(r.name));
-const dropMemberTriggers = (s: DurableObjectState) => memberTriggers(s).forEach((t) => s.storage.sql.exec(`DROP TRIGGER "${t}"`));
+const GUARDS = ["_ember_one_member_ins", "_ember_one_member_upd", "_ember_team_stays"];
+const guards = (s: DurableObjectState) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name").toArray().map((r) => String(r.name)).filter((t) => GUARDS.includes(t));
+const dropGuards = (s: DurableObjectState) => guards(s).forEach((t) => s.storage.sql.exec(`DROP TRIGGER "${t}"`));
 
 const turns: Record<string, OwnTurn> = {
   "the first boot": { units: ["schema", "_ember_auth_meta schema", "_ember_auth_meta", "schema"], stub: box, run: (_i, s) => booted(authOn(auth, s)) },
   "the first boot, with the feed": { units: ["schema", "_ember_auth_meta schema", "_ember_auth_meta", "_ember_auth_meta schema", "_ember_auth_meta", "_ember_auth_meta"], stub: box, run: (_i, s) => booted(authOn(refreshAuth, s)) },
   "an Auth shard's first boot": { units: ["schema", "_ember_auth_meta", "_ember_auth_meta schema", "_ember_auth_meta", "_ember_auth_ref_v schema", "_ember_auth_meta", "alarm"], stub: box, run: (_i, s) => booted(shardOn(s)) },
-  "a boot over tables older than the member triggers": {
+  "a boot over tables older than their guards": {
     units: ["schema"],
     stub: box,
-    setup: async (_i, s) => (await booted(authOn(auth, s)), dropMemberTriggers(s)),
+    setup: async (_i, s) => (await booted(authOn(auth, s)), dropGuards(s)),
     run: (_i, s) => booted(authOn(auth, s)),
   },
   "a key rotation": {
@@ -61,21 +62,20 @@ const turns: Record<string, OwnTurn> = {
   },
 };
 
-it("a boot stopped at any of its writes leaves no `member` table without its triggers, and the next one completes an older table's (#611)", async () => {
-  const both = ["_ember_one_member_ins", "_ember_one_member_upd"];
-  const boot = (_i: unknown, s: DurableObjectState) => booted(authOn(auth, s));
+it("a boot stopped at any of its writes leaves no `member` or `team` table without its triggers, and the next one completes an older table's (#611)", async () => {
+  const boot = (_i: unknown, s: DurableObjectState) => booted(shardOn(s)); // its app has teams
   for (const older of [false, true]) {
     let [cuts, without] = [0, 0];
     for (let at = 0; ; at++) {
       const stub = box();
-      if (older) await runInDurableObject(stub(), async (i, s) => (await boot(i, s), dropMemberTriggers(s)));
+      if (older) await runInDurableObject(stub(), async (i, s) => (await boot(i, s), dropGuards(s)));
       if (!(await cutObject(stub, boot, at)).cut) break;
       cuts++;
       await runInDurableObject(stub(), async (i, s) => {
-        const table = s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'member'").toArray().length > 0;
-        if (table && memberTriggers(s).length < 2) without++;
+        const table = s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('member', 'team')").toArray().length > 0;
+        if (table && guards(s).length < GUARDS.length) without++;
         await boot(i, s); // before any request
-        expect(memberTriggers(s)).toEqual(both);
+        expect(guards(s)).toEqual(GUARDS);
       });
     }
     expect(cuts).toBeGreaterThan(3);

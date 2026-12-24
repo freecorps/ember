@@ -3,8 +3,10 @@
 // never moved to another organization. Synthetic data only. (SSO, writes sent to another Auth shard, and an update by
 // the adapter: test/node/one-member.test.ts.)
 import { env, runInDurableObject } from "cloudflare:test";
+import { APIError } from "better-auth/api";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ORIGIN } from "./auth.config.ts";
+import type { AuthRpc } from "../../src/worker.ts";
 import { until } from "./helpers.ts";
 import { by, type Data, MAIN, now, type Row, type Tenant, tenantWorld } from "./tenant-world.ts";
 import { tenantFour, tenantHooks, tenantOne } from "./worker.ts";
@@ -14,6 +16,8 @@ const ALREADY = { code: "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION", message
 afterEach(() => {
   tenantHooks.joining = undefined;
   tenantHooks.on = undefined;
+  tenantHooks.updatingTeam = undefined;
+  tenantHooks.remote = undefined;
 });
 
 describe.each([1, 4])("N = %i", (N) => {
@@ -53,7 +57,7 @@ describe.each([1, 4])("N = %i", (N) => {
       const id = await w.make("invitation", X.id, { organizationId: X.id, email, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: X.user, createdAt: now(), teamId: X.team });
       const accept = async () => {
         const r = await (auth.fetch(new Request(`${ORIGIN}/api/auth/organization/accept-invitation`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, authorization: `Bearer ${token}` }, body: JSON.stringify({ invitationId: id }) }), env as never) as Promise<Response>);
-        return { status: r.status, json: (await r.json()) as Data, cookies: r.headers.getSetCookie() };
+        return { status: r.status, json: (await r.json()) as Data, headers: r.headers, cookies: r.headers.getSetCookie() };
       };
       const state = async () => {
         const [invitation, team, signedIn] = (await Promise.all([w.rowOf("invitation", id), w.rowOf("team", X.team), w.rowOf("session", session)])) as [Row, Row, Row];
@@ -81,6 +85,17 @@ describe.each([1, 4])("N = %i", (N) => {
       w.applied(await w.remove(MAIN, "member", member!));
       expect(await p.accept()).toMatchObject({ status: 200 });
       expect([await members(p.user), await p.state()]).toMatchObject([[expect.any(String)], { invitation: "accepted", inTeam: 1, seats: before.seats + 1, active: [X.id, X.team] }]);
+    });
+
+    it("a refusal by the app's own hook with that code is the app's: its status, text and headers", async () => {
+      const p = await invited();
+      tenantHooks.joining = () => {
+        throw new APIError("CONFLICT", { code: ALREADY.code, message: "Ask your administrator", hint: "synthetic" }, { "x-app": "yes" });
+      };
+      const r = await p.accept();
+      expect([r.status, r.json]).toEqual([409, { code: ALREADY.code, message: "Ask your administrator", hint: "synthetic" }]);
+      expect([r.headers.get("x-app"), r.cookies]).toEqual(["yes", []]);
+      expect(await p.state()).toMatchObject({ invitation: "pending", inTeam: 0 });
     });
 
     it("two addMember calls whose hook waits, into a team: one member, in the team once; the other is Better Auth's refusal", async () => {
@@ -173,8 +188,77 @@ describe.each([1, 4])("N = %i", (N) => {
     expect(await reads(ids[41]!)).toBeLessThanOrEqual(small + 2);
   });
 
+  // Called on the organization's Auth shard, or on another one, which sends the rows there after its own commit.
+  describe.each(N === 1 ? [0] : [1, 3])("an import on Auth shard %i", (shard) => {
+    const load = (member: Data[]) => (w.stub(shard) as unknown as AuthRpc).importAuthTables({ tables: { member } });
+    const row = (user: string, role = "member", id = w.idOn(1)) => ({ id, ...w.rowsOf.member(X.id, user), role });
+    const roles = async (user: string) => (await w.on(w.at(X.id), `SELECT "role" FROM "member" WHERE "organizationId" = ? AND "userId" = ? ORDER BY "role"`, X.id, user)).map((r) => r.role);
+
+    it("writes the rows as they are, and counts each once", async () => {
+      const [a, b] = [await w.userOn(1), await w.userOn(3)];
+      const rows = [row(a, "owner"), row(b, "admin")];
+      expect(await load(rows)).toEqual({ ok: true, imported: { member: 2 }, skipped: 0 });
+      for (const r of rows) expect(await w.rowOf("member", r.id)).toMatchObject({ role: r.role, userId: r.userId });
+      expect(await load(rows)).toEqual({ ok: true, imported: {}, skipped: 2 });
+    });
+
+    it("the same person twice in it: nothing is written, and the refusal names the rows", async () => {
+      const [user, other] = [await w.userOn(1), await w.userOn(1)];
+      const [first, second] = [row(user), row(user, "owner")];
+      const r = await load([row(other), first, second]);
+      expect(r).toMatchObject({ ok: false, error: expect.stringContaining(`"${first.id}", "${second.id}"`) });
+      expect([await roles(user), await roles(other)]).toEqual([[], []]);
+      // The row twice, by its id, is one row.
+      expect(await load([second, second])).toMatchObject({ ok: true, imported: { member: 1 } });
+      expect(await roles(user)).toEqual(["owner"]);
+    });
+
+    it("a member there under another id: refused, both named; a row there by its id is skipped, a doubled one too", async () => {
+      const mine = row(X.user, "owner");
+      const refused = await load([mine]);
+      expect(refused).toMatchObject({ ok: false, error: expect.stringMatching(new RegExp(`"${mine.id}" \\(stored already: "${X.member}"\\)`)) });
+      expect(await roles(X.user)).toEqual(["member"]);
+      const twin = await w.double(X.member);
+      expect(await load([row(X.user, "owner", X.member), row(X.user, "owner", twin)])).toEqual({ ok: true, imported: {}, skipped: 2 });
+      expect(await roles(X.user)).toEqual(["member", "member"]);
+      // An id that is somebody else's row there by now is skipped as well: it makes nobody a member twice.
+      const moved = await w.make("member", X.id, w.rowsOf.member(X.id, await w.userOn(1)));
+      expect(await load([row(X.user, "owner", moved)])).toEqual({ ok: true, imported: {}, skipped: 1 });
+    });
+
+    it.runIf(N > 1 && shard !== 1)("somebody makes them a member after the import looked: it says that it failed", async () => {
+      const user = await w.userOn(1);
+      const mine = row(user); // the same role: still not the row it was given
+      tenantHooks.remote = async (op, model) => {
+        if (op !== "create" || model !== "member") return;
+        tenantHooks.remote = undefined;
+        await w.make("member", X.id, w.rowsOf.member(X.id, user));
+      };
+      expect(await load([mine])).toMatchObject({ ok: false, error: expect.stringMatching(/Auth shard 1 failed after shard 3 committed.*import again/) });
+      expect(await members(user)).not.toContain(mine.id);
+      // Again: now it names them.
+      expect(await load([mine])).toMatchObject({ ok: false, error: expect.stringContaining(mine.id) });
+    });
+  });
+
   describe("a team stays in its organization (#605)", () => {
-    const said = { code: "CommandRefused", message: "a team row is never moved to another organization: delete it and create the new one" };
+    const text = "a team row is never moved to another organization: delete it and create the new one";
+    const said = { code: "CommandRefused", message: text };
+
+    it("nor does the app's beforeUpdateTeam, or its own code: the write is refused; the same organization is no move", async () => {
+      const near = await w.tenant(1, 1);
+      const owner = await w.userOn(1);
+      await w.make("member", X.id, { ...w.rowsOf.member(X.id, owner), role: "owner" });
+      const token = (await w.on(w.at(owner), `SELECT "token" FROM "session" WHERE "id" = ?`, await w.session(owner, X.id)))[0]!.token as string;
+      const rename = (organizationId: string) => {
+        tenantHooks.updatingTeam = () => ({ data: { name: "Renamed", organizationId } });
+        return auth.api("updateTeam", { body: { teamId: X.team, data: { organizationId: X.id } }, headers: [["authorization", `Bearer ${token}`]] }, env as never);
+      };
+      const before = await w.rowOf("team", X.team);
+      expect(await rename(near.id)).toEqual({ ok: false, error: { status: 400, code: "TEAM_STAYS_IN_ITS_ORGANIZATION", message: text } });
+      expect(await w.rowOf("team", X.team)).toEqual(before);
+      expect(await rename(X.id)).toMatchObject({ ok: true, value: { name: "Renamed", organizationId: X.id } });
+    });
 
     it("a system source does not move it, on this shard or to another one's organization; nor to where it is", async () => {
       const [near, far] = [await w.tenant(1, 1), await w.tenant(3, 0)];

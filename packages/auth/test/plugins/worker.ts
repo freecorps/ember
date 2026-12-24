@@ -181,7 +181,7 @@ export class ShardsCommandsAuth extends shardsCommands.Auth {
  * `tenantHooks.on` is the app's `before` hooks (its answer included), `down` an Auth shard no other can read.
  */
 export const tenantCommands: { system?: string[]; userShard?: string; orgMemberUsers?: boolean } = {};
-export const tenantHooks: { /** Better Auth's own hooks before somebody joins. */ joining?: ((by: "accept" | "addMember") => void | Promise<void>) | undefined; /** Better Auth's own hooks around a member's removal. */ removing?: ((when: "before" | "after") => void | Promise<void>) | undefined; on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
+export const tenantHooks: { /** Better Auth's own hooks before somebody joins. */ joining?: ((by: "accept" | "addMember") => void | Promise<void>) | undefined; /** Better Auth's own hooks around a member's removal. */ removing?: ((when: "before" | "after") => void | Promise<void>) | undefined; on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; /** The app's `beforeUpdateTeam`. */ updatingTeam?: (() => unknown) | undefined; /** Before each call an Auth shard gets from another one. */ remote?: ((op: string, model: string) => Promise<void>) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
 const tenantHooksOf = (model: string) => Object.fromEntries(["create", "update", "delete"].map((op) => [op, { before: async (row: Record<string, unknown>) => tenantHooks.on?.(model, op, row) }]));
 const tenantOptions = {
   emailAndPassword: { enabled: true },
@@ -195,7 +195,7 @@ const tenantOptions = {
       teams: { enabled: true },
       ac: createAccessControl({ project: ["read"] }),
       dynamicAccessControl: { enabled: true },
-      organizationHooks: { beforeAcceptInvitation: async () => tenantHooks.joining?.("accept"), beforeAddMember: async () => tenantHooks.joining?.("addMember"), beforeRemoveMember: async () => tenantHooks.removing?.("before"), afterRemoveMember: async () => tenantHooks.removing?.("after") },
+      organizationHooks: { beforeAcceptInvitation: async () => tenantHooks.joining?.("accept"), beforeAddMember: async () => tenantHooks.joining?.("addMember"), beforeRemoveMember: async () => tenantHooks.removing?.("before"), afterRemoveMember: async () => tenantHooks.removing?.("after"), beforeUpdateTeam: async () => tenantHooks.updatingTeam?.() as never },
       // `stripeCustomerId` as the stripe plugin's organization mode declares it.
       schema: { member: { additionalFields: { seat: { type: "number", required: false, input: false } } }, organization: { additionalFields: { stripeCustomerId: { type: "string", required: false, input: false } } } },
     }),
@@ -243,6 +243,7 @@ export class TenantFourAuth extends tenantFour.Auth {
   override async remote(m: Parameters<InstanceType<typeof tenantFour.Auth>["remote"]>[0]) {
     const ns = (env as { AUTH_TENANT_FOUR: DurableObjectNamespace }).AUTH_TENANT_FOUR;
     if (tenantHooks.down !== undefined && ns.idFromName(cmdShardName(tenantHooks.down)).equals(this.ctx.id)) throw new Error("test: this Auth shard is down");
+    await tenantHooks.remote?.(m.op, m.args.modelKey ?? m.args.model);
     return super.remote(m);
   }
 }
