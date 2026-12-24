@@ -703,7 +703,6 @@ export const GIDX_BUCKET_DDL: readonly string[] = [
 type Source = { src: number; ep: number; nonce: string; ver: number; more: boolean; floor: number };
 type IndexRow = { ix: number; inc: string; build: number; ready: number; secret: string | null; since: number };
 
-/** What a lookup asks a bucket. `build` and `check`: what the asking version and its secret expect. */
 /**
  * A lookup's cursor: the last source of its page, and the bucket's `inc` at the time. A bucket that lost its data gives its sources
  * other numbers, so a page after one of the old ones could pass over a claimant. Null: not a cursor.
@@ -713,6 +712,7 @@ export function gidxCursor(cursor: unknown): { inc: string; src: number } | null
   return m && { inc: m[1]!, src: Number(m[2]) };
 }
 
+/** What a lookup asks a bucket. `build` and `check`: what the asking version and its secret expect. */
 export type GidxLookup = { index: string; dk: Uint8Array; build: number; check: string; cursor?: string | null };
 
 /**
