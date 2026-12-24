@@ -497,6 +497,7 @@ const checkedView = (env: Record<string, unknown>, declared: PropertyValidators)
   });
 
 export const isAppDefinition = (x: unknown): x is AppDefinition<any> => typeof x === "object" && x !== null && (x as any)[IS_APP] === true;
+export const isComponentDefinition = (x: unknown): x is AnyComponentDefinition => typeof x === "object" && x !== null && (x as { [IS_COMPONENT]?: unknown })[IS_COMPONENT] === true;
 
 // ------------------------------------------------------------------------------------------------ typed refs
 

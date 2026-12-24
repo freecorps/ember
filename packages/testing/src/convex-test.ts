@@ -17,8 +17,8 @@
 // - one shard per name (`<kind>:<key>`), as in `emberTest`: calls route by the function's shard argument, else
 //   `global:main`;
 // - files are in memory (`ctx.storage` of actions and of `t.run`, as `emberTest`): the same bytes stored twice in a
-//   shard are one file with one id, `sha256` is hex, and a file that a row references cannot be deleted; Convex
-//   components (`registerComponent`) are not emulated: pass Ember components as `app`;
+//   shard are one file with one id, `sha256` is hex, and a file that a row references cannot be deleted;
+// - `t.registerComponent` takes Ember components, before the first call (register-component.ts);
 // - `ctx.db.system` is there for the test's own code (`t.run`, functions given to `t.query` and `t.mutation`), not for the
 //   app's functions, which have none on Ember (`ctx.scheduler.get/list`, `ctx.storage.getMetadata`);
 // - not supported, each with an error that says what to do: `transactionLimits` other than `false` (`limits`),
@@ -28,8 +28,10 @@
 
 import type { ActionCtx, AnyDataModel, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
+import { anyComponents, isAppDefinition } from "@freecorps/ember-server";
 import { type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, RUN_ACTION, RUN_HELD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
+import { checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
 import { thrown } from "./thrown.ts";
 
 export type { ScheduledFunctionDoc, StorageDoc, SystemQuery, SystemReader } from "./system-tables.ts";
@@ -98,6 +100,14 @@ export interface TestConvex<S extends AnySchema = AnySchema> {
    * `advanceTimers` cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left out, without an error.
    */
   finishAllScheduledFunctions(advanceTimers: () => void, maxIterations?: number): Promise<void>;
+  /**
+   * Installs an Ember component in the app under test: its schema, and a glob of its folder (`{ component }` will do), one of
+   * whose modules exports it. A published component has `register(t, name?)` in its test entry. Before the first call
+   * of `t`. An install of `ember.config.ts` under that name stays as it is, with its config.
+   *
+   * @returns References to the component's functions.
+   */
+  registerComponent<Api = unknown>(name: string, schema: AnySchema, modules: ConvexTestModules): Api;
   /** The `emberTest` underneath (`scheduled()`, `engine(shard)`, ...), once the modules are loaded. */
   ember(): Promise<EmberTest>;
   /**
@@ -120,7 +130,10 @@ export interface ConvexTestOptions {
   defaultShard?: string;
   /** `ctx.env` of actions. */
   env?: Record<string, unknown>;
-  /** `ember/ember.config.ts`'s default export: its components are composed in (`EmberTestOptions.app`). */
+  /**
+   * `ember/ember.config.ts`'s default export: its components are composed in (`EmberTestOptions.app`). Default: the
+   * `ember.config` module's, when `modules` has it.
+   */
   app?: AppDefinition;
   /** `ember/triggers.ts`'s default export. Default: the `triggers` module's, when `modules` has it. */
   triggers?: TriggersDefinition;
@@ -177,9 +190,9 @@ const unsupported = (what: string, instead: string): never => {
   throw new Error(`${what} is not supported by Ember's convexTest: ${instead}`);
 };
 
-/** Not supported: throws. Components come from the app (`convexTest(schema, modules, { app })`). */
+/** Not supported: throws. Components come from the app's ember.config.ts, and `t.registerComponent`. */
 export function defineTestApp(..._: unknown[]): never {
-  return unsupported("defineTestApp", "call convexTest in each test, with the app's components in its options: convexTest(schema, modules, { app }), app being ember.config.ts's default export");
+  return unsupported("defineTestApp", "call convexTest in each test: it installs the components of the ember.config.ts among its modules, and of its option `app`");
 }
 
 /** As fast as they come, whatever fakes the timers later. */
@@ -225,7 +238,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
         },
         // (Recorded as `failed` by emberTest.)
         (e: unknown) => {
-          if (!closed) console.error(`Error when running scheduled function ${fn}`, thrown.get(e as object) ?? e);
+          if (!closed) console.error(`Error when running scheduled function ${fn}`, explained(thrown.get(e as object) ?? e));
         },
       )
       .finally(() => inProgress.delete(p));
@@ -243,20 +256,33 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     (timer as { unref?: () => void }).unref?.();
     timers.add(timer);
   };
-  const loading = (async () => {
+  const registered: RegisteredComponent[] = [];
+  let installed: string[] = [];
+  let loading: Promise<EmberTest> | undefined;
+  /** At the first call, so that `register(t)` comes before it. */
+  const load = () => (loading ??= (async () => {
     const paths = modulePaths(Object.keys(modules ?? {}));
     const loaded: Record<string, object> = {};
     let http: HttpRouter | undefined;
+    let app = opts.app;
     for (const [key, m] of Object.entries(modules ?? {})) {
       const name = paths.get(key)!;
-      if (SKIP.test(name)) continue;
+      const config = name === "ember.config" && !app;
+      if (SKIP.test(name) && !config) continue;
       const mod = (typeof m === "function" ? await (m as () => Promise<unknown>)() : m) as Record<string, unknown>;
+      if (config) {
+        if (!isAppDefinition(mod.default)) throw new Error(`convexTest: ${key} has no defineApp(...) as its default export`);
+        app = mod.default;
+        continue;
+      }
       if (name === "http") {
         http = mod.default as HttpRouter | undefined;
         continue;
       }
       loaded[name] = mod;
     }
+    app = await withRegistered(app, registered);
+    installed = app?.components.map((c) => c.name) ?? [];
     base = emberTest({
       schema,
       modules: loaded,
@@ -264,7 +290,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       ...(http ? { http } : {}),
       ...(opts.defaultShard ? { defaultShard: opts.defaultShard } : {}),
       ...(opts.env ? { env: opts.env } : {}),
-      ...(opts.app ? { app: opts.app } : {}),
+      ...(app ? { app } : {}),
       ...(opts.triggers ? { triggers: opts.triggers } : {}),
       ...(opts.replicas ? { replicas: opts.replicas } : {}),
       ...(opts.limits ? { limits: opts.limits } : {}),
@@ -272,7 +298,20 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     });
     if (closed) base.close();
     return base;
-  })();
+  })());
+
+  /** A call into a component that the test has not installed says how to. */
+  const explained = (e: unknown): unknown => {
+    const [, name] = (e instanceof Error && (e as { code?: unknown }).code === "FunctionNotFound" && /^Function @([^/]+)\//.exec(e.message)) || [];
+    if (name && !installed.includes(name)) {
+      (e as Error).message += `. The component "${name}" is not installed in this test (${installed.length ? `installed: ${installed.join(", ")}` : "none is"}). A published one has a test entry: import { register } from "@freecorps/ember-<component>/test"; register(t). Another: t.registerComponent("${name}", schema, modules). Or have ember/ember.config.ts among convexTest's modules`;
+    }
+    return e;
+  };
+  const told = <A extends unknown[]>(f: (...a: A) => Promise<unknown>) => (...a: A) =>
+    f(...a).catch((e: unknown) => {
+      throw explained(e);
+    });
 
   const finishInProgress = async () => {
     while (inProgress.size) await Promise.all([...inProgress]);
@@ -280,31 +319,37 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
 
   const make = (identity: Identity | null): TestConvex => {
     const as = async () => {
-      const t = await loading;
+      const t = await load();
       return identity ? t.withIdentity(identity) : t;
     };
     /** `t.query`, `t.mutation`, `t.action`: of a function of the app, or of one written in the call. */
     const call = (type: "query" | "mutation" | "action") =>
-      (async (ref: Ref<typeof type> | InlineFn, ...rest: [unknown?, Options?]) => {
+      told(async (ref: Ref<typeof type> | InlineFn, ...rest: [unknown?, Options?]) => {
         const t = (await as()) as EmberTest & HeldRunner;
         if (typeof ref === "function") return type === "action" ? t[RUN_ACTION](ref, rest[0], rest[1]) : t[RUN_HELD](type, ref, rest[0], rest[1]);
         if (!modules) throw new Error(`t.${type}: convexTest was given no modules. Convex's finds the convex/ folder by itself, Ember's does not: convexTest(schema, import.meta.glob("../ember/**/*.ts"))`);
         return (t[type] as (...a: unknown[]) => Promise<unknown>)(ref, ...rest);
       }) as never;
-    const held = async (kind: HeldKind, fn: InlineFn, o?: Options) => ((await as()) as EmberTest & HeldRunner)[RUN_HELD](kind, fn, {}, o);
+    const held = told(async (kind: HeldKind, fn: InlineFn, o?: Options) => ((await as()) as EmberTest & HeldRunner)[RUN_HELD](kind, fn, {}, o));
     return {
       query: call("query"),
       mutation: call("mutation"),
       action: call("action"),
       run: ((fn: InlineFn, o?: Options) => held("run", fn, o)) as never,
+      registerComponent: <Api>(name: string, schema: AnySchema, modules: ConvexTestModules) => {
+        checkRegistration(name, schema, modules);
+        if (loading) throw new Error(`t.registerComponent(${JSON.stringify(name)}): after the first call of t, whose tables were made then. Register components right after convexTest(...)`);
+        registered.push({ name, schema, modules });
+        return anyComponents[name] as Api;
+      },
       withIdentity: (i) => make(toIdentity(i)),
       fetch: async (path, init) => (await as()).fetch(path, init),
       finishInProgressScheduledFunctions: async () => {
-        await loading;
+        await load();
         await finishInProgress();
       },
       finishAllScheduledFunctions: async (advanceTimers, maxIterations = 100) => {
-        await loading;
+        await load();
         const faked = globalThis.setTimeout;
         const advance = () => {
           if (globalThis.setTimeout !== faked) throw new Error("finishAllScheduledFunctions: timers were restored or replaced while waiting for scheduled functions.");
@@ -341,14 +386,14 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
         }
         throw new Error(`finishAllScheduledFunctions: scheduled functions still pending after ${maxIterations} rounds (a job that always reschedules itself?)`);
       },
-      ember: () => loading,
+      ember: load,
       close,
       withRequestMetadata: () => unsupported("t.withRequestMetadata", "a function on Ember does not see the request (no ctx.meta.getRequestMetadata). Pass what it needs as an argument, or read the headers in an HTTP action: t.fetch(path, { headers })"),
       jwks: () => unsupported("t.jwks", "Ember has no ctx.auth.signJwt, whose keys these are"),
       [Symbol.dispose]: close,
       async [Symbol.asyncDispose]() {
         // A harness closed while its modules still load closes once they are.
-        await loading.catch(() => undefined);
+        await loading?.catch(() => undefined);
         await finishInProgress();
         close();
       },

@@ -99,6 +99,9 @@ export const runAll = migrations.runner([internal.migrations.setPlan, internal.m
 first batch runs in the call that starts a migration; one that runs is left alone, with `reset` too; a done one is
 skipped, unless with `reset` or a `cursor`; a failed or canceled one goes on from its cursor.
 
+In a test, `import migrations from "@freecorps/ember-migrations/test"` is `@convex-dev/migrations/test`: `migrations.register(t, name?)`,
+for the `convexTest` of [`@freecorps/ember-testing/convex-test`](https://github.com/freecorps/ember/tree/main/packages/testing#readme).
+
 What is not as in Convex:
 
 | | Convex 0.3.9 | Here |

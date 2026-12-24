@@ -89,7 +89,7 @@ describe("convexTest({ schema, modules })", () => {
     const t = start();
     expect(() => t.withRequestMetadata({ ip: "203.0.113.1" })).toThrow(/t\.withRequestMetadata is not supported.*t\.fetch\(path, \{ headers \}\)/);
     expect(() => t.jwks()).toThrow(/t\.jwks is not supported.*signJwt/);
-    expect(() => defineTestApp({ schema })).toThrow(/defineTestApp is not supported.*\{ app \}/);
+    expect(() => defineTestApp({ schema })).toThrow(/defineTestApp is not supported.*call convexTest in each test.*ember\.config\.ts.*`app`/);
   });
 });
 
