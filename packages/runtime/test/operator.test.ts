@@ -54,7 +54,12 @@ const functionsFor = (list: readonly string[]) => {
   };
 };
 
-/** Tokens as an app's JWTs carry them; `sessions` stands in for the Auth object: the claims that a token minted now would have (#651). */
+/**
+ * Tokens as an app's JWTs carry them; `sessions` stands in for the Auth object: the claims that a token minted now would
+ * have (#651), under the end of the session, days ahead, or of the JWT that asks if that is sooner. A session token
+ * (`session:<sid>`) has the session's own end.
+ */
+const SESSION_S = 7 * 86_400;
 const jwts = new Map<string, Identity>();
 const sessions = new Map<string, Record<string, unknown>>();
 let n = 0;
@@ -75,11 +80,14 @@ const configFor = (list: readonly string[]) => {
     functions: functionsFor(list),
     auth: {
       verify: (token: string, opts?: { sensitive?: boolean }) => {
+        const end = Date.now() / 1000 + SESSION_S;
+        const sid = token.startsWith("session:") ? token.slice(8) : undefined;
+        if (sid) return sessions.has(sid) ? { subject: "oz", exp: end, claims: { sid, ...sessions.get(sid) } } : null;
         const jwt = jwts.get(token);
         if (!jwt || jwt.exp! <= Date.now() / 1000) return null;
         if (!opts?.sensitive) return jwt;
         const live = sessions.get(jwt.claims!.sid as string);
-        return live ? { subject: jwt.subject, exp: Date.now() / 1000 + 300, claims: { sid: jwt.claims!.sid, ...live } } : null;
+        return live ? { subject: jwt.subject, iat: jwt.iat!, exp: Math.min(end, jwt.exp!), claims: { sid: jwt.claims!.sid, ...live } } : null;
       },
     },
   } as unknown as typeof config;
@@ -361,6 +369,17 @@ describe("sensitive functions", () => {
     const left = issue("ana", { org: id, orgRole: "admin" }, { sid: "left" });
     sessions.set("left", { org: "home" });
     expect((await call("mutation", shard, "close", { body: "x" }, left)).code).toBe("WrongShard");
+  });
+
+  it("a session token lives as long as its session: it makes no operator, `sensitive` or not", async () => {
+    issue("oz", { org: "home", orgRole: "admin", platformRole: "support" }, { sid: "opaque" });
+    const token = "session:opaque";
+    for (const [path, fn, args] of [["query", "list", {}], ["mutation", "close", { body: "x" }], ["action", "closeAction", {}]] as const) expect((await call(path, shard, fn, args, token)).code, fn).toBe("WrongShard");
+    const s = await socket(token);
+    expect(await s.sub("claims")).toEqual({ code: "WrongShard" });
+    s.close();
+    await call("mutation", "org:home", "seed", { body: "x" }, token);
+    expect((await call("query", "org:home", "list", {}, token)).value).toContain("x");
   });
 
   it("change the role, then auth/revoke: refused at once, and a socket at the latest at the token's exp", async () => {

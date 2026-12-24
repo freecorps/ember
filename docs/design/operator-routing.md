@@ -28,12 +28,14 @@ Decided in the shard, on the verified identity, by `checkShard` (`packages/serve
 2. The caller's claim names this shard: a **member**. `ctx.auth.operator` is `null` and nothing else changes, whatever other claims they have.
 3. Otherwise the caller is an **operator** if all of these hold:
    - their claim has one of the listed values;
-   - their token has an `exp` at most **one hour** ahead (§4);
+   - their token lives at most **one hour**, from its `iat` (or from now, if that is sooner or there is none) to its `exp` (§4);
    - the shard is **occupied** (§3).
 4. Otherwise `WrongShard`, the same error for each reason. Somebody who is no operator is refused before the shard looks
    whether there is a tenant, so the answer does not tell them. An operator does learn it, which their work needs.
 
 `ctx.auth.operator` is `{ claim, value }`. It is there in queries, mutations and actions, and is `null` in functions without the option.
+Whoever is neither a member nor an operator never reaches a handler: `checkShard` gives the identity a function runs with, in every phase of a
+query, and has no answer that is such a caller's own identity.
 An `operator` that an auth hook, a client or a test puts on the identity is dropped (`outsideIdentity`).
 
 ## 2. What the function sees of an operator
@@ -51,7 +53,8 @@ the admin of *their* organization for an admin of *this* one. So in operator mod
 A list of what must go would need the runtime to know the name of the app's role claim. With this list an unknown name is absent, and a check on it fails closed.
 
 `keepClaims: ["locale"]` keeps a claim that says something of the person. Codegen refuses the claim that `fromAuth` names and names that speak
-of an organization or a role (`org…`, `organization…`, `team…`, `tenant…`, `workspace…`, `member…`, `role`, `roles`, `permissions`, `scopes`).
+of an organization or a role (`org…`, `organization…`, `team…`, `tenant…`, `workspace…`, `company…`, `customer…`, `member…`, `…role`, `…roles`, `permissions`, `scopes`,
+`groups`, `admin`, `isAdmin`, `owner`). The same names cannot be the operator claim, except the ones that may be the platform's own (`platformRole`, `role`, `isAdmin`; §5).
 **A role claim under a name that this list does not know (`level`, say) can still be kept: whoever adds it to `keepClaims` takes on
 that every check on it, in every function they open, may be passed by an operator's own value.**
 
@@ -82,17 +85,29 @@ An action runs in the Worker, so it asks the shard first: one more call per acti
 
 The role is in the token, so **who loses it keeps it until the token ends**: 5 minutes by default (`ember.jwtTtl`), one hour at most.
 
-- **A token without `exp`, or with more than one hour left, opens nothing.** The caller gets `WrongShard`; the shard's log says why, once. Codegen refuses a longer `ember.jwtTtl` when an
+- **A token without `exp`, or that lives longer than one hour, opens nothing.** The caller gets `WrongShard`; the shard's log says why, once. Codegen refuses a longer `ember.jwtTtl` when an
   operator function exists.
+- **A session token has the life of its session** (days), so it makes no operator until its identity ends sooner than that (#651, second part). The Ember client gets a JWT and is not concerned. For a caller
+  with a session token or the session cookie: ask `/token` for a JWT.
+- **With `ember.refresh` in mode `"worker"`, "one hour at most" holds only for a role in a column of the user or the session.** There the Worker makes new tokens from the claims of an earlier one for as long as the
+  Auth object's feed shows no change of that user or session. The feed sees the columns of those two rows, less `ignoreColumns`. **A role from a list in the code of `ember.claims`, from another table, or from an ignored column can go into
+  new tokens for up to `reconfirmAfter`, 24 hours by default, after it was taken away.** Codegen refuses an ignored column that it sees decide the claim, and warns when it sees no column decide it. If the role has to come from elsewhere,
+  raise `ember.refresh.claimsVersion` in the deploy that changes it (`claimsRollout` says over how long it spreads), or lower `reconfirmAfter`.
+- **An API key** of the user, with `enableSessionForAPIKeys`, gets tokens with the same claims for as long as the key exists, and `auth/revoke` ends sessions, not keys. Changing the role ends it for keys too.
 - **A socket** ends at the `exp` of its token unless the client renews it. A renewed token with other claims makes every subscription ask again.
 - **`POST auth/revoke` does not cut an operator's sockets at once.** It finds the shards of a user by their claims, and an operator's shards are in none. The
   session ends, so no new token is issued, and the sockets end **at the latest at the token's `exp`**. With `ember.refresh` in mode `"worker"` a token can still be renewed for `feedMaxAge` + 1 s
   (11 s by default) after the revocation, so add that. An operator that must go now: also call `auth/revoke-sockets` with the shards you know of.
-- **`sensitive: true`** on a mutation or an action asks for the live session at each call, and over HTTP decides by **its** claims, not by the token's (#651): a role or a session that is gone counts at once.
-  On a socket it checks that the session is alive, and the role is the token's.
+- **`sensitive: true`** on a mutation or an action asks for the live session at each call, and decides by **its** claims, not by the token's (#651): a role or a session that is gone counts at once.
+  **Not with remote auth:** the project has no `ember.claims` of its own to ask, so its `sessionLookup` says whether the session is alive, and the role is the token's until its `exp`.
 
-**To take the role away from somebody: change the role first, then call `auth/revoke`.** After that a `sensitive` call is refused at once, and
-the rest at the latest at `exp`. In the other order they can sign in again in between and get another token with the role.
+**Runbook: to take the role away from somebody**
+
+1. Change the role. If it is not in a column of the user or the session and `ember.refresh` is in mode `"worker"`: raise `claimsVersion` and deploy with a short `claimsRollout`, or it can last up to `reconfirmAfter` (24 h).
+2. Call `auth/revoke`. In the other order they can sign in again in between and get another token with the role.
+3. Delete their API keys, if the app has any: a key outlives the sessions.
+
+After that a `sensitive` call is refused at once, and the rest at the latest at `exp` (plus 11 s in mode `"worker"`).
 
 ## 5. Where the claim comes from
 
@@ -107,11 +122,13 @@ Codegen refuses the project when:
 
 - no `ember.claims` is there, or `ember.jwtTtl` is over an hour;
 - `ember.claims` gives an operator's value to a user with nothing set, or to one whose **own** fields hold it. It runs `ember.claims` on
-  made-up users in which every field that Better Auth lets a user write (`input` not `false`, the name, the image) holds one of the listed values.
+  made-up users in which the fields that Better Auth lets a user write (`input` not `false`, the name, the image, a field with `references`) hold one of the listed values: each field alone, then all of them;
+- the claim is `role`, `admin` or `isAdmin`, the app has organizations, and its users have no field of that name nor `role`: it would be the role in the organization, and every organization has its admins;
+- `ember.refresh.ignoreColumns` has the column that decides the claim (§4).
 
-It warns when `ember.claims` throws on such a user, and with remote auth, whose issuer it cannot ask.
+It warns when `ember.claims` throws on such a user, when no column decides the claim in mode `"worker"` (§4), and with remote auth, whose issuer it cannot ask.
 
-**What it cannot see:** a role by email address. `user.email.endsWith("@example.com")` makes an operator of anybody who signs up with such an address: check `user.emailVerified` as well.
+**What it cannot see:** a value made from another one. `platformRole: user.tier === "staff" ? "support" : null` gives nothing for a `tier` of `"support"`, so a `tier` that a user can write goes unnoticed. And a role by email address. `user.email.endsWith("@example.com")` makes an operator of anybody who signs up with such an address: check `user.emailVerified` as well.
 And a row that a function of the app writes for a user.
 
 `_generated/api.js` and `api.d.ts` name neither the claim nor its values.
@@ -125,11 +142,12 @@ And a row that a function of the app writes for a user.
 | action: `runQuery`, `runMutation`, `runAction`, `onShard`, `ctx.shards` | the operator, on every shard, the one of their own organization included |
 | HTTP action | whatever its caller is; each function that it calls decides as in §1 |
 | trigger | the operator. The audit component stores `operator: "platformRole=support"` beside the actor |
-| offline client that replays a queued mutation | whatever the token says **at the replay**. A role lost meanwhile refuses it |
-| ephemeral channel | not touched: its own `authorize` decides |
+| offline client that replays a queued mutation | whatever the token says **at the replay**. A role lost meanwhile refuses it. What the client computes offline has no operator mode: `ctx.auth.operator` is `null` there |
+| ephemeral channel | not touched: its own `authorize` decides, with the identity as it came. It must compare the organization's claim with the shard, for anybody, before it looks at a role |
 
 ## 7. Shared results and subscriptions
 
+- **An operator's results are kept by token**, as is the check that lets them in, since it depends on how long the token lives: another token of the same session is asked again. Renewing the token runs an operator's subscriptions again.
 - **A result is shared** only between callers with the same whole identity once a query reads who is calling. Reading `ctx.auth.operator` counts as that. A query that reads
   neither is shared between members and operators, and each caller passes §1 first.
 - **A claim that is gone** from a renewed token: every subscription of the socket is asked again and ends with `WrongShard`.
@@ -144,4 +162,7 @@ organization's chain. They see the fields that are in clear. A write in plaintex
 
 ## 9. Cost
 
-Nothing for a member. For an operator, one indexed `SELECT 1 … LIMIT 1` per table until the first yes of an incarnation, and one call to the shard before an action.
+Nothing for a member. For an operator, one `SELECT 1 … LIMIT 1` per table until the first yes of an incarnation, and one call to the shard before an action. A shard that is empty is asked in full each time:
+about 1.2 ms with 300 tables (SQLite in Node on a laptop), and only for somebody with an operator's claim.
+
+**During a gradual deploy** a new Worker can meet an object that still runs the old version. It knows no operators: queries and mutations answer `WrongShard`, and an operator's action fails. Members notice nothing.

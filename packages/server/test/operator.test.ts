@@ -35,6 +35,16 @@ const functions = {
     },
   }),
   "m:touch": mutation({ handler: seen }),
+  "m:touchOpen": mutation({ shard: open, handler: seen }),
+  /** Writes the first row, calls a function that lets operators in, and fails. */
+  "m:addThenFail": mutation({
+    handler: (ctx: MutationCtx) => {
+      ctx.db.insert("users", { name: "x", email: "x@x.test", admin: false } as never);
+      ctx.runMutation(makeFunctionReference<"mutation">("m:touchOpen"));
+      ctx.runQuery(makeFunctionReference<"query">("m:count"));
+      throw new Error("no after all");
+    },
+  }),
   "m:outer": mutation({ handler: (ctx: MutationCtx) => ({ in: ctx.runMutation(makeFunctionReference<"mutation">("m:rename"), { name: "n" }), out: seen(ctx) }) }),
 };
 
@@ -73,9 +83,13 @@ describe("the option", () => {
     [{ operator: {} }, /claim name or/],
     [{}, /second argument/],
     [null, /second argument/],
-    ...["org", "orgRole", "role", "organizationRole", "activeOrganizationId", "memberRole", "teamId", "permissions"].map((c) => [{ operator: { claim: "platformRole", in: ["admin"], keepClaims: [c] } }, /keepClaims cannot have/] as [unknown, RegExp]),
+    ...["orgRole", "org_role", "memberRole", "teamRole", "tenantAdmin", "companyId", "customerId", "groups", "permissions", "owner"].map((c) => [{ operator: { claim: c, in: ["admin"] } }, /claim cannot make an operator: it says what somebody is in their own/] as [unknown, RegExp]),
+    ...["org", "orgRole", "role", "roles", "organizationRole", "activeOrganizationId", "memberRole", "teamId", "permissions", "accessRole", "access_role", "isAdmin", "is_admin", "admin", "owner", "isOwner", "companyId", "groups"].map((c) => [{ operator: { claim: "platformRole", in: ["admin"], keepClaims: [c] } }, /keepClaims cannot have/] as [unknown, RegExp]),
   ])("%j is refused", (options, why) => {
     expect(() => fromAuth("org", options as never)).toThrow(why);
+  });
+  test.each(["platformRole", "role", "isStaff", "isAdmin", "origin"])("%s can be the operator claim, also named again in keepClaims", (claim) => {
+    expect(fromAuth("org", { operator: { claim, in: ["admin"], keepClaims: [claim, "locale", "administrativeArea"] } }).operator).toMatchObject({ claim });
   });
   test("keepClaims cannot have the claim of the shard, whatever its name", () => {
     expect(() => fromAuth("customer", { operator: { claim: "platformRole", in: ["admin"], keepClaims: ["customer"] } })).toThrow(/keepClaims cannot have customer/);
@@ -126,6 +140,15 @@ describe("who gets in", () => {
     expect(e.run("m:count", member).value).toBe(0);
     e.engine.runMutation("m:rename", { name: "ada" }, { identity: member });
     expect(e.run("m:count", op).value).toBe(1);
+  });
+  test("a row of a transaction that is rolled back leaves the shard empty for an operator, in a batch too", () => {
+    const e = env(false);
+    expect(() => e.engine.runMutation("m:addThenFail", {}, { identity: op })).toThrow(/no after all/);
+    expect(e.run("m:count", op).code).toBe("WrongShard");
+    const [failed] = e.engine.runMutationBatch([{ name: "m:addThenFail", args: {}, ctx: { identity: op } }] as never);
+    expect(failed).toMatchObject({ ok: false });
+    expect(e.engine.occupied()).toBe(false);
+    expect(e.run("m:count", op).code).toBe("WrongShard");
   });
   test("copies of replicated tables, which every shard gets, are no tenant; its own rows are", () => {
     let shard = "global:main";

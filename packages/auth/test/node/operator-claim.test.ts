@@ -1,4 +1,5 @@
 // `operatorClaimProblem` (docs/design/operator-routing.md §5): what codegen refuses of the claim that makes an operator.
+import { admin, organization } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
 import { defineAuth, operatorClaimProblem, type EmberAuthConfig } from "../../src/index.ts";
 
@@ -12,7 +13,7 @@ const withField = (field: object, extra: object = {}) =>
 const claims = (f: (s: { user: Record<string, unknown>; session: Record<string, unknown> }) => Record<string, unknown>) => defineAuth({ emailAndPassword: { enabled: true }, ember: { claims: f } } as never) as EmberAuthConfig;
 const problem = async (c: EmberAuthConfig, o: { claim: string; in: (string | true)[] } = op) => {
   const p = await operatorClaimProblem(c, o);
-  return p === null ? null : "error" in p ? `error: ${p.error}` : `warning: ${p.warning}`;
+  return p === null ? null : "error" in p ? `error: ${p.error}` : `warning: ${p.warnings.join(" | ")}`;
 };
 
 describe("the claim that makes an operator", () => {
@@ -43,5 +44,44 @@ describe("the claim that makes an operator", () => {
 
   it("an ember.claims that cannot be asked is a warning", async () => {
     expect(await problem(claims(() => { throw new Error("no database here"); }))).toMatch(/^warning: could not ask .*no database here/);
+  });
+
+  it("one field that hides another, and one with references, are seen: each is asked about alone", async () => {
+    const fields = (extra: object) => ({ user: { additionalFields: { tier: { type: "string", required: false, input: false }, team: { type: "string", required: false, ...extra }, plan: { type: "string", required: false } } } });
+    const config = (extra: object, f: (u: Record<string, unknown>) => unknown) => defineAuth({ emailAndPassword: { enabled: true }, ...fields(extra), ember: { claims: ({ user }: { user: Record<string, unknown> }) => ({ platformRole: f(user) }) } } as never) as EmberAuthConfig;
+    expect(await problem(config({}, (u) => (u.plan ? null : u.team)))).toMatch(/^error: a user can give themselves .*user\.team/);
+    expect(await problem(config({ references: { model: "user", field: "id" } }, (u) => u.team))).toMatch(/^error: a user can give themselves .*user\.team/);
+    // It takes two of them.
+    expect(await problem(config({}, (u) => (u.plan === u.team ? u.team : null)))).toMatch(/^error: a user can give themselves .*takes it from fields that the user writes/);
+    expect(await problem(config({ input: false }, (u) => u.team))).toBeNull();
+  });
+
+  it("`role` with organizations and no role of the user is the organization's", async () => {
+    const config = (plugins: unknown[], extra: object = {}) => defineAuth({ emailAndPassword: { enabled: true }, plugins, ...extra, ember: { claims: ({ user }: { user: { role?: string } }) => ({ role: user.role }) } } as never) as EmberAuthConfig;
+    const role = { claim: "role", in: ["admin"] };
+    expect(await problem(config([organization()]), role)).toMatch(/^error: the role claim can be what somebody is in their organization/);
+    expect(await problem(config([organization(), admin()]), role)).toBeNull();
+    expect(await problem(config([]), role)).toBeNull();
+    const isAdmin = (plugins: unknown[]) => problem(defineAuth({ emailAndPassword: { enabled: true }, plugins, ember: { claims: ({ user }: { user: { role?: string } }) => ({ isAdmin: user.role === "admin" }) } } as never) as EmberAuthConfig, { claim: "isAdmin", in: [true] });
+    expect(await isAdmin([organization()])).toMatch(/^error: the isAdmin claim can be .*no isAdmin or role field/);
+    expect(await isAdmin([organization(), admin()])).toBeNull();
+    expect(await problem(config([organization()], { user: { additionalFields: { role: { type: "string", input: false } } } }), role)).toBeNull();
+  });
+
+  describe("ember.refresh in mode \"worker\"", () => {
+    const refresh = (o: object = {}) => ({ refresh: { mode: "worker", ...o } });
+    it("refuses a claim from a column that the feed leaves out, by its field or its column's name", async () => {
+      expect(await problem(withField({ input: false }, refresh()))).toBeNull();
+      expect(await problem(withField({ input: false }, refresh({ ignoreColumns: { user: ["platformRole"] } })))).toMatch(/^error: ember\.claims takes the platformRole claim from user\.platformRole, which ember\.refresh\.ignoreColumns leaves out: .*24 h/);
+      expect(await problem(withField({ input: false, fieldName: "platform_role" }, refresh({ ignoreColumns: { user: ["platform_role"] } })))).toMatch(/^error: .*ignoreColumns/);
+      expect(await problem(withField({ input: false }, refresh({ ignoreColumns: { user: ["image"] } })))).toBeNull();
+      // Every token comes from the Auth object there, which asks `ember.claims` each time.
+      expect(await problem(withField({ input: false }, { refresh: { mode: "do", ignoreColumns: { user: ["platformRole"] } } }))).toBeNull();
+    });
+    it("warns about a role that no column was seen to hold: a list in the code", async () => {
+      const list = (extra: object) => defineAuth({ emailAndPassword: { enabled: true }, ember: { claims: ({ user }: { user: { id: string } }) => ({ platformRole: ["u1"].includes(user.id) ? "admin" : null }), ...extra } } as never) as EmberAuthConfig;
+      expect(await problem(list({}))).toBeNull();
+      expect(await problem(list(refresh({ reconfirmAfter: "12h" })))).toMatch(/^warning: with ember\.refresh in mode "worker".*within 11 s.*reconfirmAfter \(12 h\).*claimsVersion/);
+    });
   });
 });

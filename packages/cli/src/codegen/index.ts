@@ -565,7 +565,7 @@ async function authManifest(project: Project, loaded: LoadedProject, manifest: E
     if (!("operatorClaimProblem" in mod)) throw new Error(`${f.name}: operator functions need a newer @freecorps/ember-auth`);
     const p = await mod.operatorClaimProblem(cfg, f.operator!);
     if (p && "error" in p) throw new Error(`${f.name}: ${p.error}`);
-    if (p) warnings.push(`${f.name}: ${p.warning}`);
+    if (p) warnings.push(...p.warnings.map((w) => `${f.name}: ${w}`));
   }
   // An older @freecorps/ember-auth has no replication.
   // #358: `ember.refresh` mode "worker" against Better Auth's `disabledPaths` (an older @freecorps/ember-auth says nothing).

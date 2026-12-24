@@ -1922,18 +1922,24 @@ class EngineImpl implements Engine {
 
   private readonly operatorCheck: OperatorCheck;
   private isOccupied = false;
+  /** A mutation is running: a row that it, or one before it in its batch, wrote may be undone. */
+  private mutating = false;
 
   /**
    * Whether this shard holds a row of one of the app's tables or of Better Auth's copies (`auth:*`), but not of those that
    * `global:main` sends to every shard, nor of a component's. What tells the shard of a tenant from one that somebody only
-   * named, which is enough to register it in the catalog. A yes is remembered for this engine's life; a no is asked again.
+   * named, which is enough to register it in the catalog. A yes is remembered for this engine's life, unless it was seen
+   * while a mutation ran; a no is asked again.
    */
   occupied(): boolean {
     if (this.isOccupied) return true;
     const copy = this.shardName() !== REPLICATED_SOURCE;
     for (const name of this.scopes.root.tables.values()) {
       if (copy && this.tables.get(name)?.manifest.replicated) continue;
-      if (this.driver.exec(`SELECT 1 AS x FROM "${name}" LIMIT 1`).rows.length) return (this.isOccupied = true);
+      if (this.driver.exec(`SELECT 1 AS x FROM "${name}" LIMIT 1`).rows.length) {
+        this.isOccupied = !this.mutating;
+        return true;
+      }
     }
     return false;
   }
@@ -2227,10 +2233,12 @@ class EngineImpl implements Engine {
     // The module-level env (env.ts): only `publicEnv` vars, for the handler, its nested calls and triggers.
     let value: unknown;
     let late = false;
+    this.mutating = true;
     try {
       value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
       late = lateCtx?.() === true;
     } finally {
+      this.mutating = false;
       const u = st.tx.usage;
       this.batchBytes += u.bytesRead + u.bytesWritten + u.scheduledFunctionArgsBytes;
       // (One that threw, in a flush for example, rolls back: its ctx never goes on.)

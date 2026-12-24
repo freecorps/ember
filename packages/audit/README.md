@@ -40,6 +40,9 @@ export const send = mutation({
 `{ table, docId, op: "insert" | "update" | "delete" | "log", actor, at, diff?, action?, data?, truncated?, omitted? }`
 
 - `operator`: `<claim>=<value>` when an operator of `fromAuth(claim, { operator })` made the change, who is no member of the shard; absent otherwise.
+  **Going back:** once a shard has a row with it, a version of this component without the field refuses that shard when it starts
+  (its schema does not know what is stored). Before a rollback past the version that brought operators, know that such rows
+  stop it; a deploy of the newer version opens the shard again, and nothing is lost.
 - `actor`: the identity subject of the mutation, or `"system"` (jobs, crons, the dashboard). `at`: the mutation's
   `ctx.now`.
 - `diff`: `{ <field>: { from?, to? } }` with only the audited fields that changed (an insert has every field as `to`,
