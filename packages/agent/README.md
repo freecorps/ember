@@ -330,9 +330,9 @@ bounded pool is a planned follow-up.
 
 `@freecorps/ember-agent/convex` has the names, shapes and types of `@convex-dev/agent` **0.7.14**
 ([`3d2a7be`](https://github.com/get-convex/agent/tree/3d2a7be81464cb9bdde693d64dd5cc155547b554)) over this package's
-threads and messages: threads, messages and their conversion to and from the AI SDK's, the `Agent` class, generation and
-tools. **Not in it yet**: `saveStreamDeltas` and the React hooks (a client sees a step when it is saved, not while it is
-written), and tool approvals. Both are refused with an error, before anything is written.
+threads and messages: threads, messages and their conversion to and from the AI SDK's, the `Agent` class, generation,
+tools, and replies that clients see while they are written, with the hooks of `@convex-dev/agent/react` in
+`@freecorps/ember-agent/convex/react`. **Not in it yet**: tool approvals, refused with an error before anything is written.
 
 ```sh
 bun add @freecorps/ember-agent ai@^7.0.129   # and a provider, such as @ai-sdk/openai
@@ -399,8 +399,47 @@ messages are those of `ai`.
 `contextOptions`, `contextHandler`, `storageOptions`, `usageHandler`, `rawRequestResponseHandler`, `callSettings`,
 `providerOptions`, `maxSteps`, `prepareStep`. The model calls and the loop over the steps are the AI SDK's own.
 
-It is the main entry's component with one table more, `messageDetails`: what an AI SDK message has and Ember's `parts` do
-not (a file by its URL or bytes, provider options, sources, citations). The main entry's `Agent` works over it, on the
+**Streaming**: `saveStreamDeltas` (`true`, or `{ chunking, throttleMs, sendSources, returnImmediately }`) of a
+`streamText`, `syncStreams`, `listStreams`, `abortStream`, `vStreamArgs`, `compressUIMessageChunks`,
+`deriveUIMessagesFromDeltas`; and in `/convex/react`: `useUIMessages`, `useThreadMessages`, `useStreamingUIMessages`,
+`useStreamingThreadMessages`, `optimisticallySendMessage`, `useSmoothText`, `SmoothText`, `toUIMessages`. The hooks take
+one option more, `shard`, as `useQuery`.
+
+```ts
+// ember/chat.ts
+export const listThreadMessages = query({
+  args: { threadId: v.string(), paginationOpts: paginationOptsValidator, streamArgs: vStreamArgs },
+  handler: (ctx, args) => ({
+    ...listUIMessages(ctx, components.agent, args),
+    streams: syncStreams(ctx, components.agent, args),
+  }),
+});
+export const answer = internalAction({
+  args: { threadId: v.string(), promptMessageId: v.string() },
+  handler: async (ctx, { threadId, promptMessageId }) => {
+    await support.streamText(ctx, { threadId }, { promptMessageId }, { saveStreamDeltas: true });
+  },
+});
+
+// web/Chat.tsx
+import { useUIMessages } from "@freecorps/ember-agent/convex/react";
+const { results, status, loadMore } = useUIMessages(api.chat.listThreadMessages, { threadId }, { initialNumItems: 10, stream: true });
+```
+
+The save that ends a reply deletes its stream, in the same transaction. The hooks read messages and streams by two
+queries, and show a reply once and never shorter than it was, whichever of the two answers first, also after a reconnect.
+They tell from the field `stream` of a message (`{ streamId, live }`): **a query that maps the messages has to leave it
+there**. Without it the hooks go by the message's place, and a reply may be there twice, or not at all, for a moment at its
+end. One case is left with it: after a reconnect, when a reply had gone on after another reply to the same prompt and its
+messages are on two pages, its first step may show twice until the second page is answered.
+
+What it costs: a delta writes one row, and one more each 8 KB. It is a row of the last 8 KB said, written again with each
+delta, so 6 to 7 KB are written for one of 60 characters, however long the reply. Convex writes a row of its own for each,
+of the delta's size, and deletes them all later. A client reads two rows for a delta and gets some 320 bytes. The list of
+messages is not read again until a step is saved.
+
+It is the main entry's component with three tables more. `messageDetails`: what an AI SDK message has and Ember's `parts` do
+not (a file by its URL or bytes, provider options, sources, citations). `streams` and `streamChunks`: what is being written. The main entry's `Agent` works over it, on the
 same threads, and sees each message's `parts`, in its lists and in what its model reads: a file by its URL is not in them.
 It also sends its model a tool call your app has not answered yet, which some providers refuse: answer it first.
 
@@ -428,13 +467,19 @@ What is not as in Convex:
 | A file of Ember's storage, saved by the main entry | | `data` is its signed URL, made at each read |
 | `updateMessage` of a pending message | its content may change | refused: its generation ends it |
 | `updateMessage` with content or metadata `parts` do not hold, on a message over 30 days old that had none | works | refused, nothing changed: save a new message |
-| `saveStreamDeltas` | supported | refused, until streaming is here. `streamText` works, and saves each step as it ends |
+| A stream that ended | stays for 5 minutes, `finished` or `aborted` | is deleted by the save that ends it: `listStreams` and `syncStreams` have only streams being written, whatever `includeStatuses` asks, and the hooks' `statuses` changes nothing |
+| `DeltaStreamer`, `useStreamingText` | a stream of your own, beside any message | not here (a type error): a stream is of a reply that is saved. `saveStreamDeltas` with `saveMessages: "none"` is refused; without a thread it does nothing, as in Convex |
+| `saveStreamDeltas` of a `streamObject` | a type error | the same, and refused when it is given anyway |
+| A part of a stream over 256 KB | in the stream; files and large tool results in file storage | not in the stream: its message has it when the step is saved. If the reply is stopped before that, it is lost |
+| A reply that is stopped, or whose action died: what it had said since its last saved step | saved, as failed | the same, up to 512 KB; of more, nothing. A tool call whose input had not all come is not kept |
+| `abortStream` by its order | stops the streams | the same: a generation there without `saveStreamDeltas` goes on. End that one with `finalizeMessage` |
+| `useSmoothText` | 128 characters a second at first, then the text's own rate | that of `@freecorps/ember-agent/react`: 256 a second, faster when it is over a second behind |
 | A tool with `needsApproval`, `toolApproval` | asks the user | refused, until approvals are here |
 | `embeddingModel`, `textEmbeddingModel`, `onSaveMessages`, `searchOptions.vectorSearch` | supported | refused with an error that names it |
 | `searchOptions.textSearch` | always there | needs the install's `{ config: { search: true } }`; an error without it |
 | A text search with many hits it cannot use (pending or failed messages, texts of tool calls, what comes after the prompt) | the first two are left out by the index: it looks at the best 1,024 others | looks at them one by one, best first, as far as one transaction reads: about 400 hits of a few words, 190 of 1,000 characters, 90 of 4,000. One behind more than that is not found |
 | An answer to a prompt that had failed | saved as failed, after the model was asked | an error before the model is asked, nothing written |
-| A step that ends after its generation was stopped (called again, message deleted) | saved, as failed | not saved: the call throws why it was stopped |
+| A step that ends after its generation was stopped (called again, message deleted) | saved, as failed | not saved: the call throws why it was stopped (a `streamText` with `saveStreamDeltas` just ends, as in Convex) |
 | A result your app saved for a call, when a later step uses the same `toolCallId` | goes on with any reply to that prompt that waits on the id | is for the last call before it with that id. Save it with the call's message as its `promptMessageId`, and it is for that call; with any other message than the prompt, it counts for no call here |
 | `regenerate`, and a result your app saved for a call of the reply with the prompt, or nothing, as its `promptMessageId` | stays, without its call; goes if it was saved at the prompt under the agent's name, and the call has no `prompt`, `messages`, `output` or `replyKey` | goes with the call, and what answered it too. A message with the result of another reply's call as well stays whole |
 | `regenerate`, and a late result your app saved, for a call already answered, with a message of the reply as its `promptMessageId` | replaces nothing: the old reply stays, and the new one is made after it | replaces the reply, and the late result goes with it |
@@ -446,7 +491,7 @@ What is not as in Convex:
 | A message the main entry had sealed | | listed with an empty content (`status` as it was); `updateMessage` refuses it, and so does a generation that is to answer it. It is left out of every context |
 
 Of an `Agent`, not here (a type error): `generateAction` and `retryGeneration` (Convex's durable turns), `asTextAction`,
-`asObjectAction`, `createThreadMutation`, `asSaveMessagesMutation`, `syncStreams`, `deleteThreadSync`, `addToolOutput`, the
+`asObjectAction`, `createThreadMutation`, `asSaveMessagesMutation`, `deleteThreadSync`, `addToolOutput`, the
 approval methods (`approveToolCall`, `denyToolCall`, ...) and those of embeddings.
 
 Not here: `fromUIMessages`, vector search and embeddings, `searchThreadTitles`, `cloneThread`, the playground, the file helpers
@@ -466,7 +511,8 @@ same call made again goes on from what was saved.
 - **The step that was under way is lost**: the model is asked for it again, and is paid again. If its tools had run, they
   run again, with new call ids: make their effects idempotent on something of your own, not on `toolCallId`.
 - The row the dead call had open is `failed` ("Restarting") once the call is made again. Until then it stays `pending`:
-  end it with `finalizeMessage`, or delete it.
+  end it with `finalizeMessage`, or delete it. With `saveStreamDeltas` it ends by itself ten minutes after its last delta
+  (`failed`, "Stream timed out"), and has what it had said, as when it is called again before that.
 - If all of the answer had been saved, the same call gives it again without the model (`regenerate: true` for another).
 - `regenerate: true` deletes the reply first, as in Convex: if the action dies then, the old one is gone. Called again, it
   goes on from the new one's steps; called again after that one ended, it makes another.
@@ -487,11 +533,13 @@ same call made again goes on from what was saved.
 - A call with `prompt` and no `promptMessageId` saves that prompt again each time it is made.
 
 **Going back** to the main entry, or to a release without `/convex`: every thread and message opens as before, without
-what `messageDetails` holds, which stays in its table. Coming forward, the messages are whole again, with no index to
+what `messageDetails` holds, which stays in its table. A reply that was being written stays under way, empty, until
+something ends it; what it had said stays in `streams` and `streamChunks`, which that component does not know either.
+Coming forward, the messages are whole again, with no index to
 wait for; a message that was given another answer meanwhile (`retry`) has nothing of the one before. (One case is not told
 apart: a failed reply that `updateMessage` had given only a source, and whose `retry` failed again in the very same way,
 has that source back.) But a component that
-does not know the table leaves the details of what it deletes or replaces: after coming forward, run this once in every
+does not know the tables leaves the details of what it deletes or replaces, and the streams of what it ends: after coming forward, run this once in every
 shard, from a mutation (it goes on in jobs of its own):
 
 ```ts
@@ -514,7 +562,7 @@ A thread being deleted when you go back goes on being deleted, unless the deleti
   not know. Stop writing through `/convex`, then delete every message's details, and only then deploy the main entry:
 
 ```ts
-ctx.runMutation(components.agent.messages.purgeDetails, {}); // for good: files by URL or bytes, provider options, sources
+ctx.runMutation(components.agent.messages.purgeDetails, {}); // for good: files by URL or bytes, provider options, sources, and streams (their replies stop)
 ```
 
 Wait for its jobs (`messages:_purge`) to end. What it leaves is what the main entry sees and seals. One thing more is in the

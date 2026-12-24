@@ -5,7 +5,7 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { anyApi, EmberClient, unsafeRef } from "@freecorps/ember-client";
 import { FakeEmberServer } from "@freecorps/ember-client/testing";
 import { EmberProvider, useMutation } from "@freecorps/ember-react";
-import { StrictMode, type ReactNode } from "react";
+import { StrictMode, useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { optimisticallySendMessage, SmoothText, useSmoothText, useStreamingThreadMessages, useStreamingUIMessages, useThreadMessages, useUIMessages, type ThreadMessagesQuery, type UIMessage, type UIMessagesQuery } from "../src/convex/react.ts";
 import { toUIMessages, type MessageDoc, type StreamArgs } from "../src/convex.ts";
@@ -189,6 +189,25 @@ describe("the others", () => {
     expect(renders.some((r) => r.length > 3 && r.slice(1).every((m) => m.streaming))).toBe(true);
     expect(renders.at(-1)!.map((m) => [m.role, m.streaming])).toEqual([["user", false], ["assistant", false], ["tool", false], ["assistant", false], ["tool", false], ["assistant", false]]);
     expect(text(renders.at(-1)!)).toBe(WHOLE);
+  });
+
+  it("gives the same results while nothing changed, for a memo of the app", async () => {
+    open(12);
+    const seen: unknown[][] = [];
+    let again!: () => void;
+    function Thread() {
+      const [, set] = useState(0);
+      again = () => set((n) => n + 1);
+      seen.push([useUIMessages(api.chat.ui, { threadId }, { initialNumItems: 50, stream: true }).results, useThreadMessages(api.chat.docs, { threadId }, { initialNumItems: 50, stream: true }).results]);
+      return null;
+    }
+    show(<Thread />);
+    await waitFor(() => expect(seen.at(-1)!.map((r) => (r as UIMessage[]).length)).toEqual([2, 3]));
+    expect((seen.at(-1)![1] as Array<{ streaming: boolean }>).some((m) => m.streaming)).toBe(true);
+    const before = seen.at(-1)!;
+    act(again);
+    expect(seen.at(-1)).not.toBe(before);
+    for (const [i, r] of seen.at(-1)!.entries()) expect(r).toBe(before[i]);
   });
 
   it("useStreamingUIMessages and useStreamingThreadMessages: only what is being written", async () => {

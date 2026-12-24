@@ -693,7 +693,7 @@ describe("refused before anything is written", () => {
     await expect(action((ctx) => make(m).generateText(ctx, { threadId: id }, { prompt: "go" }, on as never))).rejects.toThrow("an option of a call of streamText only");
     await expect(action((ctx) => make(m).start(ctx, { prompt: "go" }, { threadId: id, ...on } as never))).rejects.toThrow("an option of a call of streamText only");
     await expect(action((ctx) => make(m).streamText(ctx, { threadId: id }, { prompt: "go" }, { ...on, storageOptions: { saveMessages: "none" } }))).rejects.toThrow("not supported");
-    expect([m.doGenerateCalls.length, m.doStreamCalls.length, stored()]).toEqual([0, 0, []]);
+    expect([m.doGenerateCalls.length, m.doStreamCalls.length, list(id)]).toEqual([0, 0, []]);
   });
   test("what the agent is made with", () => {
     for (const k of ["embeddingModel", "textEmbeddingModel", "onSaveMessages", "zeroAccessHistory"]) expect(() => make(model([]), { [k]: {} } as never)).toThrow(`${k} is not supported`);

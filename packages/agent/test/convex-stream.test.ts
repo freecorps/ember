@@ -170,6 +170,44 @@ describe("a long stream", () => {
     }
     expect([asked, starts]).toEqual([1, Array.from({ length: 12 }, (_, i) => i)]);
   });
+  it("of more rows than a transaction deletes goes in jobs", async () => {
+    const { streamId, append } = open();
+    for (let i = 0; i < 70; i++) append(i, "x".repeat(8 * 1024));
+    expect(count("streamChunks")).toBe(71);
+    expect(run((ctx) => abortStream(ctx, c, { streamId, reason: "x" }))).toBe(true);
+    expect([count("streams"), count("streamChunks")]).toEqual([0, 7]);
+    await h.tick();
+    expect(left()).toEqual(NONE);
+  });
+  it("that says more than a message holds is stopped all the same, without it", async () => {
+    const { id, streamId } = open();
+    const part = (i: number, x: object[]) => run((ctx) => ctx.runMutation(c.streams.append, { streamId, start: i, end: i + 1, parts: JSON.stringify(x), steps: i ? [] : [0] }));
+    part(0, [{ type: "start-step" }, { type: "text-start", id: "t" }]);
+    for (let i = 1; i < 12; i++) part(i, [{ type: "text-delta", id: "t", delta: "x".repeat(250 * 1024) }]);
+    expect(run((ctx) => abortStream(ctx, c, { streamId, reason: "x" }))).toBe(true);
+    expect(docs(id)[1]).toMatchObject({ status: "failed", error: "x" });
+    expect(docs(id)[1]!.text).toBeUndefined();
+    await h.tick();
+    expect(left()).toEqual(NONE);
+  });
+  it("is stopped by its order only: not another's, nor a reply that writes none", () => {
+    const { id, streamId } = open();
+    const { streamId: other } = open(id);
+    const plain = run((ctx) => ctx.runMutation(c.generations.begin, { threadId: id, promptMessageId: docs(id)[0]!._id, regenerate: true, messages: [] })) as { pending: MessageDoc };
+    expect(plain.pending.order).toBe(0);
+    expect(run((ctx) => abortStream(ctx, c, { threadId: id, order: 7, reason: "x" }))).toBe(false);
+    run((ctx) => abortStream(ctx, c, { threadId: id, order: 0, reason: "x" }));
+    expect(streams(id).map((s) => s.streamId)).toEqual([other]);
+    expect(streams(id).some((s) => s.streamId === streamId)).toBe(false);
+    expect(docs(id).find((m) => m._id === plain.pending._id)).toMatchObject({ status: "pending" });
+  });
+  it("tells its writer why it was stopped, not why a later one of its order was", () => {
+    const { id, streamId, append } = open();
+    run((ctx) => abortStream(ctx, c, { streamId, reason: "the first" }));
+    const again = run((ctx) => ctx.runMutation(c.generations.begin, { threadId: id, promptMessageId: docs(id)[0]!._id, regenerate: false, messages: [], stream: {} })) as { streamId: string };
+    run((ctx) => abortStream(ctx, c, { streamId: again.streamId, reason: "the second" }));
+    expect(append(0, "a")).toEqual({ stopped: "the first" });
+  });
   it("takes a delta made again as made, and refuses a gap", () => {
     const { id, streamId, append } = open();
     expect(append(0, "a")).toEqual({});
@@ -253,12 +291,42 @@ describe("a stream that is stopped", () => {
     before = (name) => (name === "streams:append" && ++calls === 4 ? void signal.abort(new Error("enough")) : undefined);
     await go(id, botOf(), { abortSignal: signal.signal });
     expect(brief(id)[1]).toMatch(/^0\.1 assistant failed\(.*enough.*\) Let me/);
+    const never = thread();
+    await go(never, botOf(), { abortSignal: signal.signal }); // aborted before the call
+    expect(brief(never)[1]).toMatch(/^0\.1 assistant failed\(.*enough.*\)/);
     const broken = modelOf();
     broken.doStream = async () => ({ stream: new ReadableStream({ start: (x) => (x.enqueue({ type: "stream-start", warnings: [] }), x.enqueue({ type: "text-start", id: "1" }), x.enqueue({ type: "text-delta", id: "1", delta: "Some of it. " }), x.enqueue({ type: "error", error: new Error("broken") }), x.close()) }) });
     const other = thread();
     // An error of the model does not make the call throw, as in Convex.
     await go(other, botOf(broken), { onError: () => {} });
     expect(brief(other)[1]).toMatch(/^0\.1 assistant failed\(.*broken.*\) Some of it\./);
+    expect(left()).toEqual(NONE);
+  });
+
+  it("before what came last is written: that is kept too", async () => {
+    const signal = new AbortController();
+    const slow = modelOf();
+    slow.doStream = async () => ({
+      stream: new ReadableStream({
+        start(x) {
+          for (const p of [{ type: "stream-start", warnings: [] }, { type: "text-start", id: "1" }, { type: "text-delta", id: "1", delta: "One. " }, { type: "text-delta", id: "1", delta: "Two. " }]) x.enqueue(p as never);
+          setTimeout(() => signal.abort(new Error("enough")), 30);
+        },
+      }),
+    });
+    const id = thread();
+    await go(id, botOf(slow), { abortSignal: signal.signal }, { throttleMs: 60_000 });
+    expect(brief(id)[1]).toMatch(/^0\.1 assistant failed\(.*enough.*\) One\. Two\./);
+  });
+
+  it("by a save that fails: the call throws it", async () => {
+    const id = thread();
+    before = (name) => {
+      if (name === "generations:saveStep") throw new Error("no space");
+      return undefined;
+    };
+    await expect(go(id)).rejects.toThrow("no space");
+    expect(brief(id)).toEqual(["0.0 user success go", expect.stringMatching(/^0\.1 assistant failed\(.*no space.*\) Let me look, now\./), expect.stringMatching(/^0\.2 tool failed/)]);
     expect(left()).toEqual(NONE);
   });
 

@@ -20,8 +20,8 @@ export { toUIMessages, type UIMessage } from "./ui.ts";
 type Fn<Args, Returns> = FunctionReference<"query", Visibility, Args, Returns, never, null>;
 type Loose = Record<string, unknown>;
 /** The app's query, when it takes `streamArgs: vStreamArgs` and returns `streams` from `syncStreams`. */
-export type StreamQuery<Args = Loose> = FunctionReference<"query", Visibility, { threadId: string; streamArgs?: StreamArgs } & Args, { streams?: SyncStreamsReturnValue }>;
-type Paged<Args, M> = { threadId: string; paginationOpts: PaginationOptions; streamArgs?: StreamArgs } & Args extends infer A ? Fn<A, PaginationResult<M> & { streams?: SyncStreamsReturnValue }> : never;
+export type StreamQuery<Args = Loose> = FunctionReference<"query", Visibility, { threadId: string; streamArgs?: StreamArgs | undefined } & Args, { streams?: SyncStreamsReturnValue | undefined }>;
+type Paged<Args, M> = { threadId: string; paginationOpts: PaginationOptions; streamArgs?: StreamArgs | undefined } & Args extends infer A ? Fn<A, PaginationResult<M> & { streams?: SyncStreamsReturnValue | undefined }> : never;
 type UIMessageLike = Pick<UIMessage, "order" | "stepOrder" | "status" | "parts" | "role">;
 type MessageDocLike = { order: number; stepOrder: number; status: MessageStatus | "streaming"; message?: MessageDoc["message"] };
 export type UIMessagesQuery<Args = unknown, M extends UIMessageLike = UIMessageLike> = Paged<Args, M>;
@@ -29,7 +29,7 @@ export type ThreadMessagesQuery<Args = unknown, M extends MessageDocLike = Messa
 
 /** A query of a thread, by what the hooks need of it: the rest of its types is the app's. */
 type PagedQuery<M> = { readonly _type: "query"; readonly _visibility: Visibility; readonly _args: { threadId: string; paginationOpts: PaginationOptions }; readonly _returnType: PaginationResult<M> };
-type LiveQuery = { readonly _type: "query"; readonly _visibility: Visibility; readonly _args: { threadId: string; streamArgs?: StreamArgs }; readonly _returnType: { streams?: SyncStreamsReturnValue } };
+type LiveQuery = { readonly _type: "query"; readonly _visibility: Visibility; readonly _args: { threadId: string; streamArgs?: StreamArgs | undefined }; readonly _returnType: { streams?: SyncStreamsReturnValue | undefined } };
 type Given<Q extends { _args: object }> = { [K in keyof Q["_args"] as K extends "paginationOpts" | "streamArgs" ? never : K]: Q["_args"][K] };
 type RowOf<Q extends { _returnType: { page: unknown[] } }> = Q["_returnType"]["page"][number];
 /** `stream: true` is for a query that can stream: `streamArgs` in its args and `streams` in what it returns. */
@@ -47,7 +47,7 @@ type AnyArgs = Loose & { threadId: string };
 
 // -------------------------------------------------------------------------------------------------------- streams
 
-const useLoose = useQuery as unknown as (ref: unknown, args: Loose | "skip", o: Loose) => { streams?: SyncStreamsReturnValue } | undefined;
+const useLoose = useQuery as unknown as (ref: unknown, args: Loose | "skip", o: Loose) => { streams?: SyncStreamsReturnValue | undefined } | undefined;
 const shardOf = (o: { shard?: string | undefined } | undefined) => (o?.shard === undefined ? {} : { shard: o.shard });
 const keyOf = (query: unknown, args: Loose | "skip", shard: string | undefined) => (args === "skip" ? undefined : `${getFunctionName(query as never)}:${shard ?? ""}:${encodeJsonStable(args)}`);
 const NO_ROWS: LiveRow[] = [];

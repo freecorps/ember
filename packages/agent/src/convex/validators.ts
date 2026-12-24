@@ -160,7 +160,7 @@ export const vMessageDoc = v.object({
   embeddingId: text,
   fileIds: v.optional(v.array(s)),
   id: text,
-  /** Of a reply written with `saveStreamDeltas`: its stream, on the message that is being written, and on those that ended it. */
+  /** Of a reply written with `saveStreamDeltas`: its stream, on the message that is being written, on its first one while later ones are, and on those that ended it. */
   stream: v.optional(v.object({ streamId: s, live: v.boolean() })),
 });
 export type MessageDoc = Infer<typeof vMessageDoc>;
