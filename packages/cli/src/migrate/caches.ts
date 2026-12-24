@@ -226,7 +226,8 @@ export class Caches {
    * that `onCtx` would not see it; undefined when there is none. What is accepted: `ctx.name` and `ctx["name"]`, another name
    * for it, a copy (`{ ...ctx, user }`), an argument of functions of the app (followed there, in an object too:
    * `open({ ctx, id })`), what these give back, a question (`if (ctx)`), and an argument of a package, which knows no name of
-   * the app's, unless it is given a function too. Anything else is such a place.
+   * the app's, unless it is given what holds a function of the app too. Anything else is such a place. It is looked for from
+   * the ctx of each handler and trigger, and from each parameter that is a ctx by its type, whoever calls it.
    */
   private strayCtx(): ts.Node | undefined {
     if (this.strays) return this.strays.at;
@@ -254,8 +255,8 @@ export class Caches {
         else if (key && of === key) hold(el, "");
       }
     };
-    const isOfPackage = (x: ts.CallExpression | ts.NewExpression): boolean => {
-      if (x.arguments?.some((e) => a.callbackOf(e) && !!paramsOf(a.callbackOf(e)!).length)) return false;
+    const isOfPackage = (x: ts.CallExpression | ts.NewExpression, it: ts.Expression): boolean => {
+      if (x.arguments?.some((e) => e !== it && (this.hasOwn(e) || this.runsOwn(a.checker.getTypeAtLocation(e), e)))) return false;
       const d = a.checker.getResolvedSignature(x)?.declaration;
       if (d) return !a.program.isSourceFileDefaultLibrary(d.getSourceFile()) && !a.inProject(d);
       let e = skipOuter(x.expression);
@@ -267,7 +268,7 @@ export class Caches {
     };
     const given = (x: ts.Expression, p: ts.CallExpression | ts.NewExpression, key: string): void => {
       const fns = ts.isCallExpression(p) ? (a.runsAt(p.expression) ?? a.handedTo(p.expression)) : undefined;
-      if (!fns) return isOfPackage(p) ? undefined : stray(p);
+      if (!fns) return isOfPackage(p, x) ? undefined : stray(p);
       const i = p.arguments!.indexOf(x);
       if (p.arguments!.slice(0, i).some(ts.isSpreadElement)) return stray(p);
       for (const f of fns) {
@@ -313,6 +314,7 @@ export class Caches {
         const f = keyOf(n.name) !== "onSuccess" ? undefined : ts.isMethodDeclaration(n) ? n : a.callbackOf(n.initializer);
         if (f) inputs.push(f);
       }
+      if (ts.isParameter(n) && isFnNode(n.parent) && a.ctxType(n.type)?.path.length === 1) hold(n, "");
       ts.forEachChild(n, visit);
     };
     a.eachFile(visit);
@@ -321,6 +323,21 @@ export class Caches {
     for (const f of a.actionHandlers) if (paramsOf(f)[0]) hold(paramsOf(f)[0]!, "");
     this.strays = { at: bad };
     return bad;
+  }
+  /** Whether a function that takes something is written in `n`. */
+  private hasOwn(n: ts.Node): boolean {
+    return (isFnNode(n) && paramsOf(n).length > 0) || !!ts.forEachChild(n, (x) => this.hasOwn(x) || undefined);
+  }
+  /** Whether a value of type `t` may hold a function of the app that takes something, as far as the type says. */
+  private runsOwn(t: ts.Type, at: ts.Node, depth = 0): boolean {
+    const { checker } = this.a;
+    if (depth > 4) return true;
+    return this.parts(t).some((p) => {
+      if (!(p.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection))) return false;
+      if (p.getCallSignatures().some((s) => s.parameters.length > 0 && (!s.declaration || this.a.inProject(s.declaration)))) return true;
+      if (checker.isArrayType(p) || checker.isTupleType(p)) return checker.getTypeArguments(p as ts.TypeReference).some((q) => this.runsOwn(q, at, depth + 1));
+      return p.getProperties().some((s) => s.declarations?.some((d) => this.a.inProject(d)) && this.runsOwn(checker.getTypeOfSymbolAtLocation(s, at), at, depth + 1));
+    });
   }
   private objects: Array<ts.SpreadAssignment | ts.ElementAccessExpression | ts.PropertyAssignment> | undefined;
   /** Each spread in an object of the app, each `x[key]`, and each member under a quoted name. */

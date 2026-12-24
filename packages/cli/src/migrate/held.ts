@@ -12,7 +12,7 @@
 // function as it was, with a manual item that says what to do. A variable of the function itself (`const p = load(ctx)`)
 // is judged by started.ts alone.
 import ts from "typescript";
-import { forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { repeatable, type Cache } from "./caches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
@@ -1561,7 +1561,7 @@ export class Held {
       if (ts.isVariableDeclaration(p) && p.initializer === x && ts.isIdentifier(p.name) && ts.isVariableStatement(p.parent.parent) && !this.a.reassigned(p)) return !!names.set(p, fnOf(p)?.body ?? body);
       // (`tell(e)`: what it does with its parameter.)
       const f = ts.isCallExpression(p) && p.expression !== x && !p.arguments.some(ts.isSpreadElement) ? this.a.functionOf(p.expression) : undefined;
-      const to = f?.body && !f.asteriskToken ? paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)] : undefined;
+      const to = f?.body && !f.asteriskToken && !usesArguments(f) ? paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)] : undefined;
       if (to && ts.isIdentifier(to.name) && !to.initializer && !to.dotDotDotToken && !this.a.reassigned(to)) return !!names.set(to, f!.body!);
       if (ts.isTypeOfExpression(p)) return true;
       if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InKeyword) return p.right === x && ts.isStringLiteralLike(p.left);

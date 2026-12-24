@@ -2314,8 +2314,10 @@ export class Analysis {
   private neverWaits(f: FnNode, k: Klass): Klass {
     const of = this.checker.getSignatureFromDeclaration(f);
     const t = of && this.checker.getReturnTypeOfSignature(of);
-    if (!t || t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return k;
-    return (t.isUnion() ? t.types : [t]).some((p) => this.checker.getPropertyOfType(this.checker.getApparentType(p), "then")) ? k : { k: "sync" };
+    // (Not `T`, `object` or `{}`, which a Promise may be too.)
+    const isPlain = (p: ts.Type): boolean =>
+      !(p.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) && (!(p.flags & ts.TypeFlags.Object) || p.getProperties().length > 0 || !!p.getStringIndexType()) && !this.checker.getPropertyOfType(p, "then");
+    return t && (t.isUnion() ? t.types : [t]).every(isPlain) ? { k: "sync" } : k;
   }
 
   private readonly handing = new Set<FnNode>();
