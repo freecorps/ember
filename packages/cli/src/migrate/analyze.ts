@@ -3003,12 +3003,12 @@ export class Analysis {
     }
     let out: ReturnType<Analysis["hashStays"]>;
     let isHash = true;
-    let any = false;
+    let waits = false;
     forEachDirect(f, (n) => {
       if (ts.isForOfStatement(n) && n.awaitModifier) isHash = false;
       const x = ts.isAwaitExpression(n) ? skipOuter(n.expression) : ts.isCallExpression(n) && this.subtleMethod(n) ? n : undefined;
       if (!x) return;
-      any = true;
+      waits = true;
       const method = this.subtleMethod(x);
       const own = ts.isCallExpression(x) && !method ? this.functionOf(skipOuter(x.expression)) : undefined;
       if (method && !this.cryptoPlan(x as ts.CallExpression)) out ??= { why: `awaits ${cryptoWhy(method, x as ts.CallExpression)}`, root: { kind: "promise-method", at: (x as ts.CallExpression).expression } };
@@ -3018,7 +3018,7 @@ export class Analysis {
         else isHash = false;
       } else if (!method && !own) isHash = false;
     });
-    if (!any || !isHash || out) return isHash ? out : undefined;
+    if (!waits || !isHash || out) return isHash ? out : undefined;
     const use = this.asPromise(f);
     if (use === null) return { why: "only hashes, and is exported in a way that hides who calls it (a default export, or under another name)", root: { kind: "async-function", at: f, decl: f } };
     return use && { why: `only hashes, and has a use that is not known to do the same with its value as with its Promise: \`${useText(use)}\` (${this.where(use)}). Await that call where it is`, root: { kind: "started-promise", at: outerOf(use).parent } };
