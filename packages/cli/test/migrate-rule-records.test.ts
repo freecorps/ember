@@ -158,6 +158,7 @@ describe("the error of a failed load, under another name", () => {
     ["kept in a closure that runs later", caught("const err = e; later.push(() => errs.add(err));", "", `${KEEP} const later: Array<() => unknown> = [];`, "for (const go of later) go(); out.push(errs.size);")],
     ["kept by a callback that a helper gives it to", caught("told(e, (x) => errs.add(x));", "function told(e: unknown, to: (x: unknown) => unknown) { to(e); }\n", KEEP, "out.push(errs.size);")],
     ["kept by the method of a class that extends the one it names", caught("const by: By = ids.length ? new Keeps() : new By(); by.told(e, errs);", "class By { told(_e: unknown, _all: Set<unknown>): void {} }\nclass Keeps extends By { told(e: unknown, all: Set<unknown>): void { all.add(e); } }\n", KEEP, "out.push(errs.size);")],
+    // (The first line alone: the others name lines of the code, which is written again.)
     ["taken apart by a helper", caught("out.push(told(e as Error));", "const told = ({ stack }: Error) => stack?.split(\"\\n\")[0];\n")],
     ["written to by a helper", caught("told(e as Error); out.push((e as Error).message);", 'function told(e: Error) { e.message += "!"; }\n')],
     ["given to a package", caught("out.push(told(e));", 'import { told } from "some-errors";\n')],
