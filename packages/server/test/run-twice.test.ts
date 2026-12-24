@@ -131,13 +131,16 @@ test("each trigger of a write has its own copy of the change", () => {
   const spoil = (_: unknown, c: any) => { seen.push(structuredClone(c)); (c.newDoc ?? c.oldDoc).tags.length = 0; if (c.oldDoc) c.oldDoc.of = "spoiled"; c.operation = "none"; };
   const e = createEngine({ schema: defineSchema({ rows: defineTable({ of: v.string(), tags: v.array(v.string()) }) }), triggers: defineTriggers({ rows: [spoil, spoil, spoil] } as never) as never, driver: createNodeSqliteDriver(), functions: {
     "m:go": mutationGeneric({ args: {}, handler: (ctx: any) => { const id = ctx.db.insert("rows", { of: "x", tags: ["a"] }); ctx.db.patch(id, { of: "y" }); ctx.db.delete(id); return id; } }),
+    "m:keep": mutationGeneric({ args: {}, handler: (ctx: any) => { const id = ctx.db.insert("rows", { of: "x", tags: ["a"] }); ctx.db.patch(id, { of: "y" }); return id; } }),
   } });
   e.migrate();
-  const { value: id, changes } = e.runMutation("m:go", {});
+  const { value: id } = e.runMutation("m:go", {});
   const doc = (of: string) => ({ _id: id, _creationTime: expect.any(Number), of, tags: ["a"] });
   const wrote = [{ id, operation: "insert", oldDoc: null, newDoc: doc("x") }, { id, operation: "update", oldDoc: doc("x"), newDoc: doc("y") }, { id, operation: "delete", oldDoc: doc("y"), newDoc: null }];
   expect(seen).toEqual(wrote.flatMap((c) => [c, c, c]));
-  expect(changes.every((c) => (c.before ?? c.after)!.tags instanceof Array)).toBe(true);
+  // (Nor is what the change log and the subscriptions get what a trigger made of its copy.)
+  const kept = e.runMutation("m:keep", {});
+  expect(kept.changes.map((c) => [c.before, c.after])).toEqual([[null, { ...doc("y"), _id: kept.value }]]);
 });
 
 describe("on a replica (local runs)", () => {
