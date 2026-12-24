@@ -272,6 +272,8 @@ export function outerOf(n: ts.Node): ts.Node {
   while (ts.isParenthesizedExpression(n.parent) || ts.isAsExpression(n.parent) || ts.isNonNullExpression(n.parent) || ts.isSatisfiesExpression(n.parent) || ts.isTypeAssertionExpression(n.parent)) n = n.parent;
   return n;
 }
+/** Whether `p` is a `for` that begins with `d`, and its part `n` comes after that: one value of `d` for all the turns. (`for…of` and `for…in` make one for each.) */
+export const isForOver = (p: ts.Node, n: ts.Node, d: ts.Node): boolean => ts.isForStatement(p) && !!p.initializer && n !== p.initializer && p.initializer.pos <= d.pos && d.end <= p.initializer.end;
 /** The outermost parenthesized expression around `n` (`n` itself without parentheses). */
 function upParens(n: ts.Node): ts.Node {
   while (ts.isParenthesizedExpression(n.parent)) n = n.parent;
@@ -933,6 +935,9 @@ export class Analysis {
     const c = this.candidateOf(f);
     if (!c) {
       const action = this.actionHandlers.has(f) || this.insideAction(f) || this.takesAction(f);
+      // (A closure of one that stays: `const get = (id) => …` in an async function that an action may call too.)
+      const around = action || isAsync(f) || promiseReturn(f) ? undefined : homeOf(f);
+      if (around) return this.runs(around, seen);
       return action || isAsync(f) || promiseReturn(f) ? { k: "promise", why: action ? `\`${this.nameOf(f)}\` (${this.where(f)}), code of an action, whose loads stay Promises: give it a cache of its own` : this.asyncFnWhat(f), root: { kind: "async-function", at: f, decl: f } } : undefined;
     }
     if (!this.sync.has(f)) return { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
@@ -1302,8 +1307,8 @@ export class Analysis {
       const p = this.ctxPath(e.expression);
       return p ? this.ctxMember(p, e.name.text, e) : undefined;
     }
-    // `triggers.wrapDB(ctx)` becomes `ctx`: Ember fires triggers on every write.
-    return ts.isCallExpression(e) && this.isWrapDB(e) ? this.ctxPath(e.arguments[0]!) : undefined;
+    // `triggers.wrapDB(ctx)` becomes `ctx`: Ember fires triggers on every write. `stream(ctx.db, schema)` becomes `ctx.db`.
+    return ts.isCallExpression(e) && (this.isWrapDB(e) || this.isStreamDb(e)) ? this.ctxPath(e.arguments[0]!) : undefined;
   }
   /** The `Triggers` of convex-helpers a name holds. */
   registryOf(e: ts.Expression): ts.VariableDeclaration | undefined {
@@ -1319,6 +1324,20 @@ export class Analysis {
     if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "wrapDB" || n.arguments.length !== 1 || ts.isSpreadElement(n.arguments[0]!)) return false;
     const d = this.registryOf(callee.expression);
     return !!d && this.registrationsMove(d);
+  }
+  /** `stream(ctx.db, schema)` of convex-helpers (`paginator` is the same function): Ember's own queries do what its do. */
+  isStreamDb(n: ts.CallExpression): boolean {
+    if (n.arguments.length !== 2 || !(this.isStreamCall(n, "stream", "stream") || this.isStreamCall(n, "paginator", "pagination"))) return false;
+    const path = this.ctxPath(n.arguments[0]!);
+    return path?.length === 2 && path[1] === "db";
+  }
+  /** `mergedStream(streams, orderBy)` of convex-helpers: Ember's `mergeStreams`. */
+  isMerged(n: ts.CallExpression): boolean {
+    return n.arguments.length === 2 && this.isStreamCall(n, "mergedStream", "stream");
+  }
+  private isStreamCall(n: ts.CallExpression, name: string, module: string): boolean {
+    const r = n.arguments.some(ts.isSpreadElement) ? undefined : this.importOf(n.expression);
+    return r?.name === name && r.module.replace(/\.js$/, "") === `convex-helpers/server/${module}`;
   }
   /** The `Triggers` of a `triggers.wrapDB(ctx)`. In Convex a write runs the triggers of that one, and in Ember those of all. */
   wrappedBy(n: ts.CallExpression): ts.VariableDeclaration {
@@ -1346,7 +1365,7 @@ export class Analysis {
   /** Segments of a call chain on a ctx path: `ctx.db.query("t").withIndex(...).collect()` → ctx, db, query, withIndex, collect. */
   chain(e: ts.Expression): string[] | undefined {
     e = skipOuter(e);
-    if (ts.isCallExpression(e)) return this.isWrapDB(e) ? this.ctxPath(e) : this.chain(e.expression);
+    if (ts.isCallExpression(e)) return this.isWrapDB(e) || this.isStreamDb(e) ? this.ctxPath(e) : this.chain(e.expression);
     if (ts.isPropertyAccessExpression(e)) {
       const s = this.chain(e.expression);
       return s ? this.ctxMember(s, e.name.text, e) : undefined;
@@ -2568,6 +2587,7 @@ export class Analysis {
       return !!values && values.length > 0 && values.every((v) => this.isQueryValue(v, seen));
     }
     if (ts.isCallExpression(b)) {
+      if (this.isMerged(b)) return true;
       const f = this.functionOf(b.expression);
       if (!f || !this.candidates.has(f) || !this.sync.has(f)) return false;
       if (seen.has(f)) return true;

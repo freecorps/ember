@@ -84,6 +84,14 @@ const defs = {
     },
   }),
   seats: m.define({ table: "orgs", migrateOne: (_ctx, doc) => (doc.seats === undefined ? { seats: doc.plan === "free" ? 1 : 10 } : undefined) }),
+  // Writes, and then returns what the page had (org0) or what was missing (the others).
+  writesAndReturns: m.define({
+    table: "orgs",
+    migrateOne: (ctx, doc) => {
+      ctx.db.patch(doc._id, { plan: "written" });
+      return { plan: doc.plan ?? "free" };
+    },
+  }),
   // Reads every org for each document: over a small read limit with big batches.
   heavy: m.define({
     table: "orgs",
@@ -163,7 +171,12 @@ function harness(limits?: Partial<Limits>, triggers?: Record<string, unknown>) {
   };
   const status = (name: string) => engine.runQuery("api:status", { name }).value as MigrationStatus | null;
   const sql = (s: string) => driver.exec(s).rows;
-  return { engine, mutate, mutateFull, tick, status, sql, jobs: () => jobs, errors, advance: (ms: number) => (now += ms) };
+  /** Cancels every pending job from outside. */
+  const dropJobs = () => {
+    for (const j of jobs) history.set(j.id, { ...history.get(j.id)!, state: { kind: "canceled" } });
+    jobs = [];
+  };
+  return { engine, mutate, mutateFull, tick, status, sql, dropJobs, jobs: () => jobs, errors, advance: (ms: number) => (now += ms) };
 }
 
 const plans = (h: ReturnType<typeof harness>) => h.sql(`SELECT plan FROM orgs ORDER BY _creationTime, _id`).map((r) => r.plan ?? null);
@@ -227,6 +240,19 @@ describe("migrations component", () => {
     expect(plans(h)).toEqual(["pro", "free", "free", "free", "pro", "free", "free", "free"]);
   });
 
+  test("a component's function over what the app's left (#636): no batch size of it stays, not even as the one to halve", () => {
+    const h = harness();
+    h.mutate("api:seed", { n: 8 });
+    probe.failOn = "org4";
+    h.mutate("api:run", { name: "addPlan", batchSize: 2 });
+    h.tick();
+    probe.failOn = "";
+    const sizes = () => h.sql(`SELECT fn, "batchSize", "lastBatchSize" FROM "migrations$migrations"`)[0];
+    expect(sizes()).toEqual({ fn: "&defs:addPlan", batchSize: 2, lastBatchSize: 2 });
+    h.mutate("@migrations/lib:start", { name: "defs:addPlan", fn: "&@outer/defs:addPlan" });
+    expect(sizes()).toEqual({ fn: "&@outer/defs:addPlan", batchSize: null, lastBatchSize: null });
+  });
+
   test("dryRun runs one batch in a savepoint that is rolled back and reports what would change", () => {
     const h = harness();
     h.mutate("api:seed", { n: 5 });
@@ -268,8 +294,9 @@ describe("migrations component", () => {
     expect(run(defs.noop)).toEqual({ get: 0, patch: 0, changed: 0 });
     // A migration that writes elsewhere for every document still compares each one (it may have written it).
     expect(run(defs.audit)).toEqual({ get: 5, patch: 0, changed: 0 });
-    // Patches returned: applied, never re-read (outside a dry run), as before.
-    expect(run(defs.addPlan)).toEqual({ get: 0, patch: 5, changed: 5 });
+    // A returned patch is compared with the stored document, one read each: `migrateOne` may have changed the one it was
+    // given, or an earlier one of the batch written it. The read costs a fraction of the write it can save.
+    expect(run(defs.addPlan)).toEqual({ get: 5, patch: 5, changed: 5 });
     // A nested mutation counts once it returns; one that throws (caught) wrote nothing: the fast path stays.
     expect(run(defs.bestEffort)).toEqual({ get: 5, patch: 0, changed: 0 });
     const failing = () => {
@@ -437,6 +464,36 @@ describe("migrations component", () => {
     expect(s.status).toBe("failed");
     expect(s.lastError).toMatch(/even with 1 document per batch/);
     expect(h.jobs()).toEqual([]);
+  });
+
+  test("a running migration whose job is over starts again from its cursor, instead of staying `running` for good", () => {
+    const h = harness();
+    h.mutate("api:seed", { n: 3 * STEP_BATCHES + 3 });
+    h.mutate("api:run", { name: "addPlan" });
+    h.tick(1);
+    // A live one is left alone, its job included.
+    const [job] = h.jobs();
+    h.mutate("api:run", { name: "addPlan" });
+    expect(h.jobs()).toEqual([job]);
+    // From the beginning: its job goes with it.
+    h.mutate("api:run", { name: "addPlan", reset: true });
+    expect(h.jobs()).toHaveLength(1);
+    h.tick(1);
+    // What an operator can do to any job.
+    h.dropJobs();
+    expect(h.mutate("api:run", { name: "addPlan" }).status).toMatchObject({ status: "running", processed: 3 * STEP_BATCHES });
+    h.tick();
+    expect(h.status("addPlan")).toMatchObject({ status: "done", processed: 3 * STEP_BATCHES + 3 });
+  });
+
+  test("a patch returned after a write is compared with the document as migrateOne left it", () => {
+    const h = harness();
+    h.mutate("api:seed", { n: 3 });
+    // org0 ends as it began, though it was written twice.
+    h.mutate("api:run", { name: "writesAndReturns" });
+    h.tick();
+    expect(h.sql(`SELECT plan FROM orgs ORDER BY _creationTime, _id`).map((r) => r.plan ?? null)).toEqual(["pro", "free", "free"]);
+    expect(h.status("writesAndReturns")).toMatchObject({ status: "done", processed: 3, changed: 2 });
   });
 
   test("bad arguments", () => {

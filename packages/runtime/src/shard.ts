@@ -391,8 +391,7 @@ export function runtimeSchemaAhead(stored: string | null): boolean {
 
 /**
  * The W5 marker `"<n>+catalog"` (docs/design/catalog.md §9.2), written by `migrate`'s `open`: `global:main`'s legacy catalog moved
- * into the buckets. Nothing in this runtime writes it: slice 4b2′'s `open` will, once its migration has copied and
- * verified the catalog. Accepted only on `global:main` (`shard`, its stored name) with `n` ≤ RUNTIME_SCHEMA: the runtime
+ * into the buckets. Accepted only on `global:main` (`shard`: `nameAtBoot`) with `n` ≤ RUNTIME_SCHEMA: the runtime
  * schema to upgrade from is `n`, and the suffix is kept when the tables are upgraded. null anywhere else (no marker,
  * another shard, a newer `n`): the value is then read as today (a non-number refuses with `RuntimeSchemaTooNew`).
  */
@@ -1487,7 +1486,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const rtValue = stored?.get("rt_schema") ?? null;
     const raw = rtValue === null || rtValue.trim() === "" ? null : rtValue;
     // `global:main`'s W5 marker (`open`): upgraded from its `n`, kept as a suffix.
-    const moved = catalogMarker(raw, stored?.get("shard"));
+    const moved = catalogMarker(raw, this.nameAtBoot(stored));
     this.catalogMoved = moved !== null;
     const storedRt = moved ?? raw;
     if (runtimeSchemaAhead(storedRt)) return this.refuseReadOnly(runtimeSchemaTooNew(storedRt!), create, schemaVersion);
@@ -1539,7 +1538,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private bornMarker(stored: Map<string, string> | null): void {
     if (this.catalogMoved || this.refused || this.readOnlyStop) return;
-    if ((stored?.get("shard") ?? this.ctx.id.name) !== REPLICATED_SOURCE || !dirLayoutOf(this.env)?.born) return;
+    if (!dirLayoutOf(this.env)?.born || this.nameAtBoot(stored) !== REPLICATED_SOURCE) return;
     // A legacy table with rows is not a born environment's (a `born` secret set by hand): no marker, so nothing deletes
     // them; `GET /shards/migration` says the environment needs `migrate` (#351 n4).
     if (this.legacy.status().maxRowid > 0) return;
@@ -1547,9 +1546,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.markOpen(this.version === 0 ? dirLayoutOf(this.env) : null, false);
   }
 
+  /**
+   * The stored name; without one (the first call stores it, and the object may have stopped before), `global:main` if this
+   * is its id. Not `ctx.id.name`: an alarm may come without it.
+   */
+  private nameAtBoot(stored: Map<string, string> | null): string | null {
+    return stored?.get("shard") ?? (isShardId(this.env, this.ctx.id, REPLICATED_SOURCE) ? REPLICATED_SOURCE : null);
+  }
+
   /** The W5 marker, and the record it is of (null: not known here). */
   private markOpen(rec: DirLayoutRecord | null, keepLegacy: boolean): void {
     this.driver.transaction(() => {
+      // With the marker, which older runtimes accept only under this name.
+      if (!this.shardName) this.setMeta("shard", REPLICATED_SOURCE);
       this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
       if (rec) this.setMeta(OPEN_RECORD, `${rec.n}:${rec.incarnation}`);
       if (keepLegacy) this.setMeta("keep_legacy", "1");

@@ -291,6 +291,41 @@ describe("mutations", () => {
     client.close();
   });
 
+  it("sends the arguments of the call, whatever the optimistic update or the caller does to them afterwards", async () => {
+    const got: unknown[] = [];
+    const server = messagesServer({ mutations: { "messages:sendAll": (_db, args) => void got.push(args) } });
+    const client = makeClient(server);
+    const c = collect<string[]>();
+    client.subscribe(api.messages.list, { channel: "o" }, {}, c.cb);
+    await until(() => c.last()?.status === "success");
+    server.open()[0]!.holdIncoming();
+    const bytes = new Uint8Array([1, 2]);
+    const args = { channel: "o", bodies: ["x", "y"], meta: { tags: ["t"], bytes } };
+    const p = client.mutation(makeFunctionReference<"mutation", typeof args, null>("messages:sendAll"), args, {
+      optimisticUpdate: (store, a) => {
+        const cur = store.getQuery(api.messages.list, { channel: a.channel }) ?? [];
+        const added: string[] = [];
+        while (a.bodies.length) added.push(`${a.bodies.shift()!}*`);
+        a.meta.tags.push("changed");
+        a.meta.bytes[0] = 9;
+        store.setQuery(api.messages.list, { channel: a.channel }, [...cur, ...added]);
+      },
+    });
+    expect(c.last()!.value).toEqual(["x*", "y*"]);
+    expect(args).toEqual({ channel: "o", bodies: ["x", "y"], meta: { tags: ["t"], bytes: new Uint8Array([1, 2]) } });
+    // It runs again over another writer's commit, with the arguments whole.
+    server.mutateDirect(SHARD, "messages:send", { channel: "o", body: "theirs" });
+    await until(() => c.last()!.value!.includes("theirs"));
+    expect(c.last()!.value).toEqual(["theirs", "x*", "y*"]);
+    // The caller uses its object again (a form that is cleared) before the frame goes out on a new socket.
+    args.bodies.length = 0;
+    bytes[0] = 7;
+    server.open()[0]!.drop();
+    await p;
+    expect(got).toEqual([{ channel: "o", bodies: ["x", "y"], meta: { tags: ["t"], bytes: new Uint8Array([1, 2]) } }]);
+    client.close();
+  });
+
   it("rolls back and rejects with a typed EmberError on mres ok:false", async () => {
     const server = messagesServer();
     const client = makeClient(server);

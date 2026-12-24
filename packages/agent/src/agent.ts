@@ -2,7 +2,7 @@
 // and schedule responses (sync, same transaction); `agent.action()` is the app's internalAction that runs the
 // model (D6: I/O only in actions), streams deltas, executes tools and records usage.
 
-import { createFunctionHandle, internalActionGeneric, isE2eeEnvelope, v, type ActionCtx, type ArgsType, type ArgsValidator, type FileId, type FunctionReference, type PaginationOpts, type RegisteredAction } from "@freecorps/ember-server";
+import { functionHandleFrom, internalActionGeneric, isE2eeEnvelope, v, type ActionCtx, type ArgsType, type ArgsValidator, type FileId, type FunctionReference, type PaginationOpts, type RegisteredAction } from "@freecorps/ember-server";
 import { isValidator, toJsonSchema, withDefaults, type GenericValidator, type Visibility } from "@freecorps/ember-values";
 import { aiSdk, isLanguageModel, type LanguageModelLike } from "./ai-sdk.ts";
 import { SEAL_FILES, SEAL_TOO_LARGE, type AgentMessage, type AgentThread, type ContextMessage, type MessagePart, type MessageRole, type StreamDelta, type Unsealable, type Usage } from "./component.ts";
@@ -309,18 +309,18 @@ export class Agent {
 
   // -------------------------------------------------------------------------------------------- messages
 
-  private generateArg(): GenerateArg {
-    const g: GenerateArg = { action: createFunctionHandle(this.options.action), agentName: this.options.name };
-    if (this.options.onUsage !== undefined) g.onUsage = createFunctionHandle(this.options.onUsage);
+  private generateArg(ctx: object): GenerateArg {
+    const g: GenerateArg = { action: functionHandleFrom(ctx, this.options.action), agentName: this.options.name };
+    if (this.options.onUsage !== undefined) g.onUsage = functionHandleFrom(ctx, this.options.onUsage);
     return g;
   }
 
-  private sendArgs(a: SendMessageArgs, generate: boolean) {
+  private sendArgs(ctx: object, a: SendMessageArgs, generate: boolean) {
     const out: { threadId: string; userId?: string; prompt?: PromptArg; generate?: GenerateArg; zeroAccess?: boolean } = { threadId: a.threadId };
     if (a.userId !== undefined) out.userId = a.userId;
     const parts = a.parts ?? (a.text !== undefined ? [{ type: "text" as const, text: a.text }] : undefined);
     if (parts) out.prompt = { parts, ...(a.metadata !== undefined ? { metadata: a.metadata } : {}) };
-    if (generate) out.generate = this.generateArg();
+    if (generate) out.generate = this.generateArg(ctx);
     // `zeroAccessHistory`: a prompt whose sealed form would not fit is refused (`DocumentTooLarge`, `SEAL_TOO_LARGE`).
     if (this.options.zeroAccessHistory) out.zeroAccess = true;
     return out;
@@ -333,14 +333,14 @@ export class Agent {
   sendMessage(ctx: SyncCtx, args: SendMessageArgs): { messageId?: string; responseId: string; order: number };
   sendMessage(ctx: AsyncCtx, args: SendMessageArgs): Promise<{ messageId?: string; responseId: string; order: number }>;
   sendMessage(ctx: AnyCtx, args: SendMessageArgs) {
-    return mutate(ctx, "sendMessage", this.component.lib.send, this.sendArgs(args, true));
+    return mutate(ctx, "sendMessage", this.component.lib.send, this.sendArgs(ctx, args, true));
   }
 
   /** Saves a message without generating a response (`role` default "user"). */
   saveMessage(ctx: SyncCtx, args: SendMessageArgs & { role?: "user" | "assistant" | "system" }): { messageId: string; order: number };
   saveMessage(ctx: AsyncCtx, args: SendMessageArgs & { role?: "user" | "assistant" | "system" }): Promise<{ messageId: string; order: number }>;
   saveMessage(ctx: AnyCtx, args: SendMessageArgs & { role?: "user" | "assistant" | "system" }) {
-    const a = this.sendArgs(args, false);
+    const a = this.sendArgs(ctx, args, false);
     if (!a.prompt) throw new Error("agent.saveMessage needs text or parts");
     if (args.role) a.prompt.role = args.role;
     return mutate(ctx, "saveMessage", this.component.lib.send, a);
@@ -381,7 +381,7 @@ export class Agent {
   abort(ctx: SyncCtx, target: { threadId: string } | { messageId: string }, reason?: string): number;
   abort(ctx: AsyncCtx, target: { threadId: string } | { messageId: string }, reason?: string): Promise<number>;
   abort(ctx: AnyCtx, target: { threadId: string } | { messageId: string }, reason?: string) {
-    const seal = this.options.zeroAccessHistory ? { seal: true, action: createFunctionHandle(this.options.action) } : {};
+    const seal = this.options.zeroAccessHistory ? { seal: true, action: functionHandleFrom(ctx, this.options.action) } : {};
     return mutate<number>(ctx, "abort", this.component.lib.abort, { ...target, ...(reason !== undefined ? { reason } : {}), ...seal });
   }
 
@@ -614,8 +614,11 @@ export class Agent {
   private async generate(ctx: ActionCtx, messageId: string): Promise<"done" | "failed"> {
     const lib = this.component.lib;
     const ctxOpts = this.options.contextOptions ?? {};
+    // `zeroAccessHistory`: a step whose sealed form would not fit fails (`SEAL_TOO_LARGE`), nothing of it kept in clear.
+    const za = this.options.zeroAccessHistory ? { zeroAccess: true } : {};
     const started = await ctx.runMutation(lib.start, {
       messageId,
+      ...za,
       recentMessages: ctxOpts.recentMessages ?? 20,
       ...(ctxOpts.searchOtherMessages ? { search: { limit: ctxOpts.searchOtherMessages.limit } } : {}),
     });
@@ -624,8 +627,6 @@ export class Agent {
     const { runId } = started;
     const model = this.streamModel;
     const meta = { model: model.modelId, provider: model.provider };
-    // `zeroAccessHistory`: a step whose sealed form would not fit fails (`SEAL_TOO_LARGE`), nothing of it kept in clear.
-    const za = this.options.zeroAccessHistory ? { zeroAccess: true } : {};
     const history: ModelMessage[] = await Promise.all(started.context.map(async (m) => ({ role: m.role, content: await this.modelParts(ctx, m.parts) })));
     const streaming = this.options.streaming === false ? null : { throttleMs: this.options.streaming?.throttleMs ?? 200, maxChars: this.options.streaming?.maxChars ?? DEFAULT_MAX_CHARS };
     const specs = [...this.tools.values()].map((t) => t.spec);

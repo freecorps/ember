@@ -519,6 +519,16 @@ export function createFunctionHandle<F extends AnyFunctionReference>(ref: F | st
   if (name.startsWith("&")) return name as any;
   return `&${name}` as any;
 }
+/**
+ * @internal For a component's client, which has the caller's `ctx`: the handle to `ref` as that caller names it. In a
+ * component that is its own function (or its child's), so the handle has its install path; without it, it would name the
+ * app's function of that name (#624, #636). A handle is taken as it is.
+ */
+export function functionHandleFrom<F extends AnyFunctionReference>(ctx: object, ref: F | string): FunctionHandle<F["_type"], F["_args"], F["_returnType"]> {
+  const own = (ctx as { component?: { name: string } }).component?.name;
+  const name = getFunctionName(ref as AnyFunctionReference);
+  return createFunctionHandle<F>(own && !name.startsWith("&") ? `&${own.split("/").map((p) => `@${p}/`).join("")}${name}` : ref);
+}
 
 // ------------------------------------------------------------------------------------------------ scopes
 

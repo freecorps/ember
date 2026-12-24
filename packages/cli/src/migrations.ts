@@ -15,6 +15,8 @@ import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
 export type MigrationStatus = {
   name: string;
+  /** Handle of the function that ran; not from a component of an earlier release. */
+  fn?: string;
   status: "running" | "done" | "failed" | "canceled";
   processed: number;
   changed: number;
@@ -58,7 +60,7 @@ export interface RunMigrationOptions extends MigrationsOptions {
   pollMs?: number;
 }
 
-export type ShardOutcome = { shard: string; status: MigrationStatus | null; dryRun?: DryRunReport; error?: string };
+export type ShardOutcome = { shard: string; status: MigrationStatus | null; dryRun?: DryRunReport; /** Why nothing started. */ note?: string; error?: string };
 
 export function manifestOf(project: Project): EmberManifest {
   const p = join(project.generatedDir, "manifest.json");
@@ -81,8 +83,9 @@ export function migrationsInstall(manifest: EmberManifest, component?: string): 
 
 /** `migrations.addPlan`, `migrations:addPlan`, or `addPlan` when only one module defines it; must be a `Migrations.define`. */
 export function resolveMigration(manifest: EmberManifest, name: string): string {
+  // Of `/convex`, a `runner` has the args of a migration, but for `batch`.
   const isMigration = (f: EmberManifest["functions"][number]) =>
-    !f.component && f.type === "mutation" && f.visibility === "internal" && !!f.args && "cursor" in f.args.fields && "dryRun" in f.args.fields;
+    !f.component && f.type === "mutation" && f.visibility === "internal" && !!f.args && "cursor" in f.args.fields && "dryRun" in f.args.fields && (!("fn" in f.args.fields) || "batch" in f.args.fields);
   let fn: string;
   if (!/[:./]/.test(name)) {
     const found = manifest.functions.filter((f) => isMigration(f) && f.name.endsWith(`:${name}`));
@@ -142,7 +145,8 @@ async function shardsOf(o: MigrationsOptions): Promise<string[]> {
 
 const line = (shard: string, s: MigrationStatus | null, width: number) => {
   if (!s) return `  ${shard.padEnd(width)}  never ran here`;
-  const err = s.lastError ? `  ${s.status === "running" ? "note" : "error"}: ${s.lastError}` : "";
+  // Done or running with one: its chain ended after it, or its batches got smaller. Not a failure.
+  const err = s.lastError ? `  ${s.status === "running" || s.status === "done" ? "note" : "error"}: ${s.lastError}` : "";
   const next = s.next.length ? `  then ${s.next.join(", ")}` : "";
   return `  ${shard.padEnd(width)}  ${s.status.padEnd(8)}  processed ${s.processed}, changed ${s.changed}, failed batches ${s.failed}, batches ${s.batches}${next}${err}`;
 };
@@ -150,7 +154,7 @@ const line = (shard: string, s: MigrationStatus | null, width: number) => {
 function summary(outs: ShardOutcome[]): string {
   const by = new Map<string, number>();
   for (const o of outs) {
-    const k = o.error ? "error" : (o.status?.status ?? "never ran");
+    const k = o.error ? "error" : o.note ? "not started" : (o.status?.status ?? "never ran");
     by.set(k, (by.get(k) ?? 0) + 1);
   }
   return [...by].map(([k, n]) => `${n} ${k}`).join(", ");
@@ -166,7 +170,7 @@ function print(o: MigrationsOptions, outs: ShardOutcome[]) {
       const d = x.dryRun;
       log(`  ${x.shard.padEnd(width)}  dry run: ${d.changed} of ${d.processed} document(s) in the first batch would change${d.isDone ? " (whole table)" : ""}; nothing was written`);
       for (const s of d.samples.slice(0, 3)) log(`      ${s._id}: ${JSON.stringify(s.before)} -> ${JSON.stringify(s.after)}`);
-    } else log(line(x.shard, x.status, width));
+    } else log(x.note ? `  ${x.shard.padEnd(width)}  NOT STARTED: ${x.note}` : line(x.shard, x.status, width));
   }
   if (outs.length > 1) log(`${outs.length} shard(s): ${summary(outs)}`);
 }
@@ -188,8 +192,8 @@ export async function runMigration(o: RunMigrationOptions, name: string): Promis
   if (!o.json) log(`${o.dryRun ? "dry run of" : "run"} ${fn} on ${shards.length} shard(s)`);
   let outs = await pool(shards, o.concurrency ?? 8, async (shard): Promise<ShardOutcome> => {
     try {
-      const r = await adminRun<{ status: MigrationStatus | null; dryRun?: DryRunReport }>(o, `@${install}/lib:start`, args, shard);
-      return { shard, status: r.status, ...(r.dryRun ? { dryRun: r.dryRun } : {}) };
+      const r = await adminRun<{ status: MigrationStatus | null; dryRun?: DryRunReport; note?: string }>(o, `@${install}/lib:start`, args, shard);
+      return { shard, status: r.status, ...(r.dryRun ? { dryRun: r.dryRun } : {}), ...(r.note ? { note: r.note } : {}) };
     } catch (e) {
       return { shard, status: null, error: (e as Error).message };
     }
@@ -204,7 +208,7 @@ async function waitFor(o: RunMigrationOptions, install: string, fn: string, outs
   const pollMs = o.pollMs ?? 2000;
   let cur = outs;
   for (;;) {
-    const running = cur.filter((x) => !x.error && x.status?.status === "running");
+    const running = cur.filter((x) => !x.error && !x.note && x.status?.status === "running");
     if (!running.length) return cur;
     if (Date.now() > deadline) throw new Error(`${running.length} shard(s) still running ${fn} after the wait timeout (see \`ember migrations status ${fn}\`)`);
     await new Promise((r) => setTimeout(r, pollMs));
@@ -266,7 +270,9 @@ export async function cancelMigration(o: MigrationsOptions, name: string): Promi
   const shards = await shardsOf(o);
   const outs = await pool(shards, o.concurrency ?? 8, async (shard) => {
     try {
-      return { shard, canceled: await adminRun<boolean>(o, `@${install}/lib:cancel`, { name: fn }, shard) };
+      // `/convex` answers with the status it leaves.
+      const r = await adminRun<boolean | { state: string }>(o, `@${install}/lib:cancel`, { name: fn }, shard);
+      return { shard, canceled: typeof r === "boolean" ? r : r.state === "canceled" };
     } catch (e) {
       return { shard, canceled: false, error: (e as Error).message };
     }
@@ -276,9 +282,9 @@ export async function cancelMigration(o: MigrationsOptions, name: string): Promi
   return outs;
 }
 
-/** Exit code: 0 when every shard is done (status / run --wait) or started (run), 1 otherwise. */
+/** Exit code: 1 when a shard failed or did not start; else 0 when every shard is done (status / run --wait) or started (run), 1 otherwise. */
 export function exitCode(outs: ShardOutcome[], mode: "run" | "wait" | "status"): number {
-  if (outs.some((x) => x.error)) return 1;
+  if (outs.some((x) => x.error || x.note)) return 1;
   if (mode === "run") return outs.some((x) => x.status && x.status.status !== "running" && x.status.status !== "done") ? 1 : 0;
   return outs.every((x) => x.dryRun || x.status?.status === "done") ? 0 : 1;
 }
