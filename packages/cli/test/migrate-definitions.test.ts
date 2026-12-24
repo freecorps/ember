@@ -46,7 +46,7 @@ describe("ember migrate convex: definitions", () => {
     memberChanged: [`const BOOKS: any = { read: async () => "open" };\nBOOKS.read = ${RUN};\nexport const q = query({ ${ARGS}, handler: BOOKS.read });`, "handler is `BOOKS.read`"],
     memberAssigned: [`const BOOKS = { read: async (_: any): Promise<string> => "open" };\nObject.assign(BOOKS, { read: ${RUN} });\nexport const q = query({ ${ARGS}, handler: BOOKS.read });`, "handler is `BOOKS.read`"],
     memberByText: [`const BOOKS: Record<string, any> = { read: ${RUN} };\nexport const q = query({ ${ARGS}, handler: BOOKS["read"]! });`, "handler is `BOOKS[\"read\"]!`"],
-    memberInit: [`const BOOKS: any = { read: async () => "open", init() { this.read = ${RUN}; } };\nBOOKS.init();\nexport const q = query({ ${ARGS}, handler: BOOKS.read });`, "handler is `BOOKS.read`"],
+    memberInit: [`const BOOKS = { read: async (_: any): Promise<string> => "open", init() { this.read = ${RUN}; } };\nBOOKS.init();\nexport const q = query({ ${ARGS}, handler: BOOKS.read });`, "handler is `BOOKS.read`"],
     memberInitOutside: [`function init(this: any) { this.read = ${RUN}; }\nconst BOOKS = { read: async (_: any): Promise<string> => "open", init };\nBOOKS.init();\nexport const q = query({ ${ARGS}, handler: BOOKS.read });`, "handler is `BOOKS.read`"],
     // (A Promise with one more member is one.)
     tagged: [`interface Tagged<T> extends Promise<T> { tag: string }\nconst make = (): ((ctx: any) => Tagged<string>) => (${RUN}) as any;\nexport const q = query({ ${ARGS}, handler: make() });`, "handler is `make()`"],

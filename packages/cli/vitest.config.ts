@@ -48,7 +48,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/codegen-due.test.ts": 19.5,
   "test/auth.test.ts": 18.8,
   "test/codegen-dx.test.ts": 17.7,
-  "test/migrate-definitions.test.ts": 62,
+  "test/migrate-definitions.test.ts": 95,
   "test/migrate-convex.test.ts": 17.4,
   "test/deploy-ai.test.ts": 15.7,
   "test/codegen-ts-crash.test.ts": 15.4,
