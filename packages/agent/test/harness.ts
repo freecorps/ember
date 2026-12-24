@@ -22,10 +22,12 @@ export function harness(def: {
    * run, then success or failed (a job runs once here: no retries), canceled. `forgetJob` drops one (past retention).
    */
   jobStates?: boolean;
+  /** The database of another harness: the same shard, opened by another release of the app. */
+  driver?: ReturnType<typeof createNodeSqliteDriver>;
 }) {
   let now = T0;
   const composed = composeApp({ schema: def.schema, functions: def.functions, app: def.app });
-  const driver = createNodeSqliteDriver();
+  const driver = def.driver ?? createNodeSqliteDriver();
   const states = new Map<string, { job: Job; at: number; state: ScheduledFunction["state"]; attempts: number }>();
   const scheduledFunctions = {
     get: (id: string): ScheduledFunction | null => {
@@ -150,6 +152,7 @@ export function harness(def: {
   }
   return {
     engine,
+    driver,
     counters,
     jobs: () => jobs,
     mutate,
