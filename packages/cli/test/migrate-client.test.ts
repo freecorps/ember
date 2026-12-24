@@ -475,6 +475,27 @@ describe("leaves to a person", () => {
       expect(said(START, START)).toEqual([]);
     });
 
+    test("a shared package is guarded when every Start app that depends on it is", () => {
+      const pkg = (dir: string, needs: string[], files: Files = {}, kind = "dependencies") => Object.fromEntries(Object.entries({ "package.json": JSON.stringify({ name: `@a/${dir}`, [kind]: Object.fromEntries(needs.map((n) => [n, "*"])) }), "src/x.ts": "export {};", ...files }).map(([f, text]) => [`${dir}/${f}`, text]));
+      const said = (...apps: Files[]) => run(Object.assign(pkg("shared", ["@tanstack/react-start"], SERVER, "peerDependencies"), ...apps) as Files).findings.flatMap((f) => (f.code === "start" ? [f.file] : []));
+      const item = ["shared/src/auth-server.ts"];
+      const web = pkg("web", ["@tanstack/react-start", "@a/shared"], START);
+      expect(said(web)).toEqual([]);
+      expect(said()).toEqual(item);
+      expect(said(web, pkg("admin", ["@tanstack/react-start", "@a/shared"]))).toEqual(item);
+      expect(said(web, pkg("admin", ["@tanstack/react-start", "@a/shared"], START))).toEqual([]);
+      // It does not depend on it.
+      expect(said(pkg("web", ["@tanstack/react-start"], START))).toEqual(item);
+      // An app without Start has nothing to guard, and guards nothing.
+      expect(said(web, pkg("mobile", ["@a/shared"]))).toEqual([]);
+      expect(said(pkg("mobile", ["@a/shared"]))).toEqual(item);
+      // Through another package, which is no app; and two that depend on each other.
+      const between = pkg("ui", ["@a/shared", "@tanstack/react-start"], {}, "peerDependencies");
+      expect(said(between, pkg("web", ["@tanstack/react-start", "@a/ui"], START))).toEqual([]);
+      expect(said(between, pkg("web", ["@tanstack/react-start", "@a/ui"]))).toEqual(item);
+      expect(said(pkg("ui", ["@a/shared", "@a/web"]), pkg("web", ["@tanstack/react-start", "@a/ui"], START))).toEqual(item);
+    });
+
     test("another app's middleware does not count", () => {
       const other = { "other/package.json": '{ "name": "other" }', "other/convex/a.ts": 'import { query } from "./_generated/server";', "other/convex/_generated/api.d.ts": "", "other/src/start.ts": START["src/start.ts"] };
       expect(run({ ...SERVER, ...other }).findings.map((f) => f.code).sort()).toEqual(["other-app", "start"]);

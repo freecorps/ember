@@ -81,8 +81,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   const otherApp = (path: string) => others.has(resolver.packageJson(path));
 
   const tests = testsOfFunctions(read);
-  /** The packages whose own code guards the pages: another Start app of the workspace says nothing of this one. */
-  const guarded = new Set(read.flatMap(({ path, r }) => (r.guards ? [resolver.packageJson(path)] : [])));
+  const guarded = guardedIn(read.map(({ path, r }) => ({ at: resolver.packageJson(path) ?? "", guards: r.guards })));
   const native = options.native ? planNative(read.filter(({ path, r }) => r.native && !otherApp(path) && !tests.has(path)), name) : undefined;
   /** What imports go through on their way to the Convex folder, with how many do. */
   const through = new Map<string, Through & { imports: number; files: Set<string> }>();
@@ -95,8 +94,8 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       else if (r.edits.length || r.findings.length || r.through.length) findings.push({ file: name(path), line: r.line, severity: "review", code: "functions-test", message: "only the tests of the functions use it: left whole, to move with them" });
       continue;
     }
-    if (r.start !== undefined && !guarded.has(resolver.packageJson(path)))
-      r.findings.push({ line: r.start, severity: "manual", code: "start", message: `in \`src/start.ts\`, add \`createMiddleware().server(${GUARD})\`, of \`@freecorps/ember-auth/react-start\`, as the first of \`requestMiddleware\`: without it a call for a signed-in visitor fails in development, and a page with a token may be cached in production. After it there has to be \`createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" })\`, whether you make the file for this or have it already: Start's own check of who calls a server function is only there while the app has no \`src/start.ts\`. README of the compat package, "Better Auth"` });
+    if (r.start !== undefined && !guarded(resolver.packageJson(path)))
+      r.findings.push({ line: r.start, severity: "manual", code: "start", message: `in \`src/start.ts\` (of every app that uses this package, if it is a shared one), add \`createMiddleware().server(${GUARD})\`, of \`@freecorps/ember-auth/react-start\`, as the first of \`requestMiddleware\`: without it a call for a signed-in visitor fails in development, and a page with a token may be cached in production. After it there has to be \`createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" })\`, whether you make the file for this or have it already: Start's own check of who calls a server function is only there while the app has no \`src/start.ts\`. README of the compat package, "Better Auth"` });
     const p = packageOf(path);
     for (const { types, ...t } of r.through) {
       const key = `${t.file}\0${t.name}`;
@@ -185,6 +184,28 @@ function refuseUncommitted(cwd: string, paths: string[]): void {
   // (`XY path`, and after a rename the old path in an entry of its own, which has no state.)
   const dirty = status.split("\0").flatMap((l) => (/^.. ./.test(l) ? [l.slice(3)] : []));
   if (dirty.length) throw new Error(`${dirty.length} of the files to edit ${dirty.length === 1 ? "has" : "have"} uncommitted changes: commit them, or pass --force.\n${dirty.slice(0, 20).map((f) => `  ${f}`).join("\n")}${dirty.length > 20 ? `\n  … ${dirty.length - 20} more` : ""}`);
+}
+
+/**
+ * Whether the pages of a package have the guard: its own code uses it, or that of every Start app of the workspace that
+ * depends on it (a shared package has no `src/start.ts`). Another app that is guarded says nothing.
+ */
+function guardedIn(files: readonly { at: string; guards: boolean }[]): (at: string | undefined) => boolean {
+  const own = new Set(files.flatMap((f) => (f.guards ? [f.at] : [])));
+  const all = [...new Set(files.map((f) => f.at))].map((at) => {
+    const json = readJson(at) ?? {};
+    const needs = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].flatMap((k) => Object.keys((json[k] as object | undefined) ?? {}));
+    return { at, name: json.name, needs: new Set(needs) };
+  });
+  const usersOf = (name: unknown) => (typeof name === "string" ? all.filter((p) => p.needs.has(name)) : []);
+  return (at = "") => {
+    if (own.has(at)) return true;
+    const reached = new Set(all.filter((p) => p.at === at));
+    for (const p of reached) for (const user of usersOf(p.name)) reached.add(user);
+    // (An app is what nothing depends on. One without Start, a mobile one, has no pages to guard.)
+    const apps = [...reached].filter((p) => p.at !== at && p.needs.has("@tanstack/react-start") && !usersOf(p.name).length);
+    return apps.length > 0 && apps.every((p) => own.has(p.at));
+  };
 }
 
 /**
