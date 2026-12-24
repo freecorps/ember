@@ -1004,14 +1004,41 @@ export class Held {
     for (const c of [...this.catchers(n)]) {
       if (c.handed) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) is handed it, and may catch the failure where the analysis does not look`;
       // (`ctx.run.ids.add(id)`: the ones still running had not added theirs yet. A builder may read it at the end: `review`.)
-      const sees = adds && c.after().find((x) => !x || !this.a.started.leavesCtx(isFnNode(x) ? x.body! : x));
-      if (adds && c.after().some((x) => !x || x === sees)) return `an element adds to a \`Set\` on the ctx, and what comes after the \`catch\` at ${this.a.where(c.node)} ${sees ? `(${this.a.where(sees)}) ` : ""}may read what is on the ctx: in Convex the ones still running had not added theirs yet`;
+      if (adds) {
+        const by = this.asksCtx(c);
+        if (by) return `an element adds to a \`Set\` on the ctx, and ${by === c.node ? "" : `\`${norm(by, 40)}\` (${this.a.where(by)}), in what runs with `}the \`catch\` at ${this.a.where(c.node)}${by === c.node ? " is followed by what is not known, which" : ""} may read what is on the ctx: in Convex the ones still running had not added theirs yet`;
+      }
       if (adds) plan.review ??= c.node;
       const next = steps && !plan.review ? c.after().reduce((e, x) => merge(e, x ? this.total(x) : { reads: new Set(["*"]), writes: new Set(["*"]) }), noEffects()) : undefined;
       if (next && (shared(rest.writes, new Set([...next.reads, ...next.writes])) ?? shared(rest.reads, next.writes)) !== undefined) plan.review ??= c.node;
       if (c.looks && (steps || parts.some((x) => this.throws(x)))) plan.review ??= c.node;
     }
     return plan;
+  }
+  /**
+   * What may ask for what is on the ctx once the failure is caught: the code after it, up to the handler, or what gives it
+   * another name there before (`const kept = [ctx.run.ids]`), anywhere in the functions it is written in.
+   */
+  private asksCtx(c: Catcher): ts.Node | undefined {
+    const { started } = this.a;
+    const homes = new Set<ts.Node>();
+    for (const x of [c.node, ...c.after()]) {
+      if (!x) return c.node;
+      const code = isFnNode(x) ? x.body! : x;
+      if (x !== c.node) {
+        const at = started.leavesCtx(code) ? started.keepsCtx(code, true) : code;
+        if (at) return at;
+      }
+      let home: FnNode | undefined;
+      for (let f = isFnNode(x) ? x : fnOf(x); f; f = fnOf(f)) home = f;
+      if (!home) return c.node;
+      homes.add(home);
+    }
+    for (const f of homes) {
+      const at = started.keepsCtx(f);
+      if (at) return at;
+    }
+    return undefined;
   }
   /** The elements of an array of Promises made where it is awaited; why they cannot be made to wait for their turn. */
   private thunks(arr: ts.Expression, plan: RunAll): string | undefined {
@@ -1550,7 +1577,8 @@ export class Held {
     if (!name) return undefined;
     if (!ts.isIdentifier(name)) return name;
     const body = ts.isCatchClause(by) ? by.block : by.body!;
-    const names = new Map<ts.Declaration, ts.Node>([[name.parent as ts.Declaration, body]]);
+    // (What stands in for another parameter reads it too: `(e, last = e) => …`.)
+    const names = new Map<ts.Declaration, ts.Node>([[name.parent as ts.Declaration, ts.isCatchClause(by) ? body : by]]);
     /** `e.message`, a text or a number by what is thrown: the type of `e` is what a cast says. */
     const isValue = (m: ts.Expression): boolean =>
       ts.isPropertyAccessExpression(m) && /^(message|name|code)$/.test(m.name.text) && !this.a.references.isGetter(m) && this.throwsErrors(start, m.name.text);
@@ -1573,8 +1601,8 @@ export class Held {
       if (ts.isVariableDeclaration(p) && p.initializer === x && ts.isIdentifier(p.name) && ts.isVariableStatement(p.parent.parent) && !this.a.reassigned(p)) return !!names.set(p, fnOf(p)?.body ?? body);
       // (`tell(e)`: what it does with its parameter.)
       const f = ts.isCallExpression(p) && p.expression !== x && !p.arguments.some(ts.isSpreadElement) ? this.a.functionOf(p.expression) : undefined;
-      const to = f?.body && !f.asteriskToken && !usesArguments(f) ? paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)] : undefined;
-      if (to && ts.isIdentifier(to.name) && !to.initializer && !to.dotDotDotToken && !this.a.reassigned(to)) return !!names.set(to, f!.body!);
+      const to = f?.body && !f.asteriskToken && !usesArguments(f) && !this.a.references.hasKin(f) ? paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)] : undefined;
+      if (to && ts.isIdentifier(to.name) && !to.initializer && !to.dotDotDotToken && !this.a.reassigned(to)) return !!names.set(to, f!);
       if (ts.isTypeOfExpression(p) || testOf(x)) return true; // (`if (!e)`, `e !== null`)
       if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InKeyword) return p.right === x && ts.isStringLiteralLike(p.left);
       // (To the \`catch\` around this one, which is asked for by itself: with none in it that may have it first.)
@@ -1780,7 +1808,7 @@ export class Held {
   private onlyThrows(e: ts.Expression, depth = 0): boolean {
     const x = skipOuter(e);
     const f = ts.isCallExpression(x) && !x.questionDotToken ? this.a.functionOf(x.expression) : undefined;
-    return depth < 4 && !!f?.body && ts.isBlock(f.body) && !isAsync(f) && !(f as ts.FunctionDeclaration).asteriskToken && rethrows(f.body, (y) => this.onlyThrows(y, depth + 1));
+    return depth < 4 && !!f?.body && ts.isBlock(f.body) && !this.a.references.hasKin(f) && !isAsync(f) && !(f as ts.FunctionDeclaration).asteriskToken && rethrows(f.body, (y) => this.onlyThrows(y, depth + 1));
   }
   /** A `finally` that lets the error go on. */
   private falls(block: ts.Block): boolean {

@@ -205,8 +205,11 @@ export const f = own({ args: {}, handler: async (ctx: MutationCtx, ${ARGS}) => {
   it.each<[string, string]>([
     ["and nothing asks for it afterwards", app()],
     ["by an optional chain", app({ trigger: "if (change.newDoc) (ctx as { run?: Run }).run?.names.add(change.newDoc.name);" })],
+    ["by the element itself", app({ call: "await Promise.all(ids.map((id) => note(ctx, id)));", more: 'async function note(ctx: MutationCtx, id: ItemId) { const d = await sure(ctx, id); (ctx as unknown as RunCtx).run.names.add(d.name); await ctx.db.patch(id, { name: "x" }); }\n' })],
     ["and a row is read afterwards", app({ after: "const d = await ctx.db.get(id); return d;" })],
     ["and a row is written afterwards, whose trigger adds too", app({ after: 'await ctx.db.insert("logs", { name: "x" }); return 1;' })],
+    ["and a helper is given the ctx before and afterwards", app({ before: "const first = await sure(ctx, id); const { db } = ctx; const all = await countOf({ ctx, id });", after: "const d = await sure(ctx, id); await db.patch(id, { name: first.name + all }); return d.name;", more: "async function countOf({ ctx, id }: { ctx: MutationCtx; id: ItemId }): Promise<number> { return (await sure(ctx, id)).name.length; }\n" })],
+    ["in a helper, whose caller goes on with its own rows", app({ before: "await quiet(ctx, ids);", after: "await quiet(ctx, ids); return ids.length;", more: "async function quiet(ctx: MutationCtx, ids: ItemId[]) { try { await tellAll(ctx, ids); } catch {} }\n" })],
   ])("%s: runs all of them", (_, source) => {
     const { out, why } = run(source);
     expect(why).not.toMatch(/Promise\.all/);
@@ -217,6 +220,20 @@ export const f = own({ args: {}, handler: async (ctx: MutationCtx, ${ARGS}) => {
     ["read afterwards under a name it had before", app({ before: "const { names } = (ctx as unknown as RunCtx).run;", after: "return names.size;" })],
     ["read in the `catch`", app({ inCatch: "return (ctx as unknown as RunCtx).run.names.size;" })],
     ["read by a helper that is given it", app({ before: "return await tell(ctx, ids, (ctx as unknown as RunCtx).run.names);", more: "async function tell(ctx: MutationCtx, ids: ItemId[], names: Set<string>) { try { await tellAll(ctx, ids); } catch {} return names.size; }\n" })],
+    ["read by a closure that was made before", app({ before: "const size = () => (ctx as unknown as RunCtx).run.names.size;", after: "return size();" })],
+    ["read by a callback", app({ after: "return by((c) => c.run.names.size, ctx);", more: "const by = (go: (c: any) => number, c: unknown) => go(c);\n" })],
+    ["read through a list that has it", app({ before: "const kept = [(ctx as unknown as RunCtx).run.names];", after: "return kept[0]!.size;" })],
+    ["read through a copy of the ctx", app({ before: "const mine = { ...ctx } as unknown as RunCtx;", after: "return mine.run.names.size;" })],
+    ["read by an object that has the ctx", app({ before: "const by = new By(ctx);", after: "return by.size();", more: "class By { constructor(readonly c: any) {} size() { return this.c.run.names.size; } }\n" })],
+    ["read in a caller, by a name it had before", app({ before: "const { names } = (ctx as unknown as RunCtx).run; await quiet(ctx, ids); return names.size;", more: "async function quiet(ctx: MutationCtx, ids: ItemId[]) { try { await tellAll(ctx, ids); } catch {} }\n" })],
+    ["that is a set the function made before", app({ before: "const names = new Set<string>(); (ctx as any).run = { names };", after: "return names.size;" })],
+    ["read of what a helper gives back", app({ after: "return same(ctx).run.names.size;", more: "const same = (c: any) => c;\n" })],
+    ["read of what a helper gave back before", app({ before: "const mine = same(ctx);", after: "return mine.run.names.size;", more: "const same = (c: any) => c;\n" })],
+    ["read of what a helper filled before", app({ before: "const box: { run?: Run } = {}; fill(ctx, box);", after: "return box.run!.names.size;", more: "function fill(ctx: MutationCtx, box: { run?: Run }) { box.run = (ctx as unknown as RunCtx).run; }\n" })],
+    ["read of what a callback kept before", app({ before: "let kept: Run | undefined; by(ctx, (c) => { kept = c.run; });", after: "return kept!.names.size;", more: "const by = (c: any, go: (c: any) => void) => go(c);\n" })],
+    ["read of a list that a helper is given the ctx in", app({ before: "const all = [ctx] as unknown as RunCtx[];", after: "return all[0]!.run.names.size;" })],
+    ["read by a helper that makes a copy of the ctx", app({ after: "return sizeOf(ctx);", more: "function sizeOf(ctx: MutationCtx) { const mine = { ...ctx } as unknown as RunCtx; return mine.run.names.size; }\n" })],
+    ["read by a helper through a name that is not a ctx's", app({ after: "return sizeOf({ ctx });", more: "const sizeOf = (i: { ctx: any }): number => i.ctx.run.names.size;\n" })],
     ["that a package may read afterwards", app({ after: "done(ctx); return 1;", more: 'import { done } from "some-runs";\n' })],
     ["that decides what the trigger does", app({ trigger: 'const run = (ctx as { run?: Run }).run; if (run && change.newDoc && !run.names.has(change.newDoc.name)) { run.names.add(change.newDoc.name); await ctx.db.patch("items:a", { name: "touched" }); }' })],
     ["whose size the trigger reads", app({ trigger: "const run = (ctx as { run?: Run }).run; if (run && change.newDoc) { const all = run.names.add(change.newDoc.name); if (all.size > 1) throw new Error(\"two\"); }" })],
@@ -251,6 +268,8 @@ async function touch(ctx: MutationCtx, id: ItemId) { await sure(ctx, id); await 
     ["that comes back for some", wipe('told("no");', "function told(text: string): void { if (text.length > 9) throw new Error(text); return; }\n")],
     ["that an optional call may not run", wipe('refuseAll?.("no");', "const refuseAll: ((text: string) => never) | undefined = undefined as never;\n")],
     ["whose failure is caught in it", wipe('try { refuse("no"); } catch {}')],
+    ["that a class which extends its own does in another way", wipe("const by: By = ids.length ? new Calm() : new By(); by.refuse();", 'class By { refuse(): void { throw new Error("no"); } }\nclass Calm extends By { refuse(): void {} }\n')],
+    ["that is given what it throws, and only calls it", wipe("told(() => { throw error; });", "function told(go: () => void): void { go(); }\n")],
     ["that is not awaited", wipe('later("no");', "async function later(text: string): Promise<never> { throw new Error(text); }\n")],
   ])("%s: does not count as one", (_, source) => {
     expect(run(source).out).toMatch(/runAll\(/);
@@ -324,6 +343,11 @@ describe("the error of a failed load, under another name", () => {
     ["given back by a helper", caught("errs.add(same(e));", "const same = (x: unknown) => x;\n", KEEP, "out.push(errs.size);")],
     ["kept by a helper of a helper", caught("told(e, errs);", "const keep = (x: unknown, all: Set<unknown>) => all.add(x);\nfunction told(e: unknown, all: Set<unknown>) { keep(e, all); }\n", KEEP, "out.push(errs.size);")],
     ["kept by a helper through its `arguments`", caught("told(e, errs);", "function told(_: unknown, all: Set<unknown>) { all.add(arguments[0]); }\n", KEEP, "out.push(errs.size);")],
+    ["kept by a helper through what stands in for another parameter", caught("told(e, errs);", "function told(e: unknown, all: Set<unknown>, last = e) { all.add(last); }\n", KEEP, "out.push(errs.size);")],
+    ["kept by a helper in a callback", caught("told(e, errs);", "function told(e: unknown, all: Set<unknown>) { const err = e; [1].forEach(() => { all.add(err); }); }\n", KEEP, "out.push(errs.size);")],
+    ["kept in a closure that runs later", caught("const err = e; later.push(() => errs.add(err));", "", `${KEEP} const later: Array<() => unknown> = [];`, "for (const go of later) go(); out.push(errs.size);")],
+    ["kept by a callback that a helper gives it to", caught("told(e, (x) => errs.add(x));", "function told(e: unknown, to: (x: unknown) => unknown) { to(e); }\n", KEEP, "out.push(errs.size);")],
+    ["kept by the method of a class that extends the one it names", caught("const by: By = ids.length ? new Keeps() : new By(); by.told(e, errs);", "class By { told(_e: unknown, _all: Set<unknown>): void {} }\nclass Keeps extends By { told(e: unknown, all: Set<unknown>): void { all.add(e); } }\n", KEEP, "out.push(errs.size);")],
     ["taken apart by a helper", caught("out.push(told(e as Error));", "const told = ({ stack }: Error) => stack;\n")],
     ["written to by a helper", caught("told(e as Error); out.push((e as Error).message);", 'function told(e: Error) { e.message += "!"; }\n')],
     ["given to a package", caught("out.push(told(e));", 'import { told } from "some-errors";\n')],

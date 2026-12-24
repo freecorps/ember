@@ -13,7 +13,7 @@
 // no case of its own in `ownOf`, is `ALL`. So is each form that runs code without a call, where that code is not found by
 // the name it has in the app (`Written`): an accessor, a `toJSON`, an iterator, a method that another class or object has too.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, skipOuter, writeOf, paramsOf } from "./analyze.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, LOGICAL, outerOf, skipOuter, usesArguments, writeOf, paramsOf } from "./analyze.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 
 const ALL = "*";
@@ -1643,6 +1643,84 @@ export class Database {
     const all = [...sees, ...changes.keys()];
     const adds = all.some((d) => d === "ctx" || d === "added") && this.addsOnly(n);
     return all.every((d) => (typeof d === "string" ? adds && d !== "any" : false) || (typeof d !== "string" && !isFnNode(d) && !ts.isClassLike(d) && (!ts.isParameter(ownerOf(d)) || isSent(ownerOf(d)))));
+  }
+  /**
+   * The first place in `n` where what is on the ctx could get another name, or be kept, so that `leavesCtx` would not see it
+   * asked for; undefined when there is none. What is accepted of the ctx: a member of Convex's (`ctx.db`), what `addsOnly`
+   * asks of the app's, another name for it that is followed, and to be given to a function that gives back only data and is
+   * given nothing else that could keep it. `all`: in each function that `n` runs too, which has it under a name that is followed.
+   */
+  keepsCtx(n: ts.Node, all: boolean): ts.Node | undefined {
+    const seen = new Set<ts.Node>([n]);
+    let bad: ts.Node | undefined;
+    for (const f of seen) {
+      const visit = (x: ts.Node): void => {
+        if (bad || ts.isTypeNode(x)) return;
+        if (ts.isIdentifier(x) && !this.isCtxLeft(x, all)) bad = x;
+        else ts.forEachChild(x, visit);
+      };
+      visit(f);
+      if (bad) return bad;
+      if (all) for (const g of this.ownOf(f).runs) seen.add(g);
+    }
+    return undefined;
+  }
+  private isCtxLeft(x: ts.Identifier, all: boolean): boolean {
+    const path = this.a.ctxPath(x);
+    const at = x.parent;
+    const isName = (ts.isPropertyAccessExpression(at) || ts.isPropertyAssignment(at) || ts.isParameter(at) || ts.isVariableDeclaration(at)) && at.name === x;
+    if (!path || isName || ts.isBindingElement(at)) return !(ts.isBindingElement(at) && at.dotDotDotToken);
+    if (this.isOnCtx(x)) return this.isOnlyAsked(x);
+    if (path.length > 1) return true;
+    let e: ts.Expression = outerOf(x) as ts.Expression;
+    const p = e.parent;
+    if (ts.isPropertyAccessExpression(p) && p.expression === e) return true;
+    // (`const mine = ctx`, `const { db } = ctx`)
+    if (ts.isVariableDeclaration(p)) {
+      const followed = (name: ts.BindingName): boolean => (ts.isIdentifier(name) ? !!this.a.ctxPath(name) : name.elements.every((el) => ts.isBindingElement(el) && !el.dotDotDotToken && !el.initializer && followed(el.name)));
+      return p.initializer === e && followed(p.name) && (!ts.isIdentifier(p.name) || !this.a.reassigned(p));
+    }
+    let key: string | undefined;
+    if ((ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && !p.parent.properties.some(ts.isSpreadAssignment)) {
+      if (!p.parent.properties.every((q) => q === p || (ts.isPropertyAssignment(q) ? this.isPlainData(q.initializer) : ts.isShorthandPropertyAssignment(q) && this.isPlainData(q.name)))) return false;
+      key = keyOf(p.name);
+      if (key === undefined) return false;
+      e = outerOf(p.parent) as ts.Expression;
+    }
+    const call = e.parent;
+    if (!ts.isCallExpression(call) || call.expression === e || !call.arguments.every((y) => y === e || this.isPlainData(y) || this.isStep(y))) return false;
+    const out = outerOf(ts.isAwaitExpression(outerOf(call).parent) ? outerOf(call).parent : call).parent;
+    if (!ts.isExpressionStatement(out) && !this.isPlainData(call)) return false;
+    if (!all) return true;
+    return !!this.targets(call.expression)?.every((f) => {
+      const to = paramsOf(f)[call.arguments.indexOf(e)]?.name;
+      const el = to && key !== undefined && ts.isObjectBindingPattern(to) ? to.elements.find((y) => keyOf(y.propertyName ?? y.name) === key)?.name : key === undefined ? to : undefined;
+      return !usesArguments(f) && (!to || (!!el && ts.isIdentifier(el) && !!this.a.ctxPath(el)));
+    });
+  }
+  /** `(id) => …`, whose parameters are data or a ctx: what it does is looked at where it is written. */
+  private isStep(e: ts.Expression): boolean {
+    const f = skipOuter(e);
+    return isFnNode(f) && !usesArguments(f) && paramsOf(f).every((q) => (ts.isIdentifier(q.name) && !!this.a.ctxPath(q.name)) || this.isDataType(this.a.checker.getTypeAtLocation(q)));
+  }
+  private isPlainData(e: ts.Expression): boolean {
+    return this.isDataType(this.a.checker.getTypeAtLocation(e));
+  }
+  /** Texts, numbers, documents, and lists and plain objects of these, or a Promise of one: nothing that could hold what is on the ctx. */
+  private isDataType(t: ts.Type, depth = 0): boolean {
+    const { checker } = this.a;
+    if (t.isUnion()) return t.types.every((u) => this.isDataType(u, depth));
+    const of = checker.getAwaitedType(t);
+    if (of && of !== t) return this.isDataType(of, depth);
+    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) return false;
+    if (t.isIntersection() && t.types.some((u) => !(u.flags & (ts.TypeFlags.Object | ts.TypeFlags.Instantiable)))) return true; // (`string & { __tableName: "items" }`)
+    if (!(t.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection))) return true;
+    if (checker.isArrayType(t) || checker.isTupleType(t)) return checker.getTypeArguments(t as ts.TypeReference).every((u) => this.isDataType(u, depth + 1));
+    const props = checker.getPropertiesOfType(t);
+    if (depth > 4 || t.getCallSignatures().length || t.getConstructSignatures().length || !props.length) return false;
+    if (props.some((q) => q.name === "_id") && props.some((q) => q.name === "_creationTime")) return true;
+    const index = t.getStringIndexType();
+    return (!index || this.isDataType(index, depth + 1)) && props.every((q) => !!q.valueDeclaration && this.isDataType(checker.getTypeOfSymbolAtLocation(q, q.valueDeclaration), depth + 1));
   }
   /** `seen.add(id);` and `cut = true;`: nothing is read of what they change. */
   private isFilled(x: ts.Identifier): boolean {

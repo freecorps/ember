@@ -648,6 +648,9 @@ export class StartedCalls {
   leavesCtx(n: ts.Node): boolean {
     return this.db.leavesCtx(n);
   }
+  keepsCtx(n: ts.Node, all = false): ts.Node | undefined {
+    return this.db.keepsCtx(n, all);
+  }
   /** Whether Convex does `n` whole where it is called too: a call on the ctx. Only its error comes later. */
   isAtOnce(n: ts.Expression): boolean {
     return this.db.isAtOnce(n);
