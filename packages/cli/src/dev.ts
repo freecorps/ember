@@ -40,7 +40,11 @@ const devFile = (project: Project) => join(project.stateDir, "dev.json");
 export interface DevSession {
   url: URL;
   close(): Promise<void>;
-  /** Settles once the reloads already triggered (by the watchers or `reload`) are done (tests). */
+  /**
+   * Settles once the reloads already triggered (by the watchers or `reload`) are done, one still in the watchers' debounce
+   * included (tests). A reload restarts the runtime, which cuts the requests on their way: after writing a file, call this
+   * before the next request, also after `reload`, since the watcher reloads for the same write on its own.
+   */
   idle(): Promise<void>;
   /** What a change of `kind` would do, without waiting for the watcher (tests; the watchers call it). */
   reload(kind: "code" | "config" | "vars"): Promise<void>;
@@ -301,7 +305,10 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     adminToken: sessionToken,
     reload,
     idle: async () => {
-      await running;
+      for (let seen: Promise<void> | null = null; timers.size > 0 || seen !== running; ) {
+        if (timers.size > 0) await new Promise((r) => setTimeout(r, 25));
+        else await (seen = running);
+      }
     },
     async close() {
       closing = true;
