@@ -3,7 +3,7 @@
 // the values that only the code refuses are here, by hand.
 
 import ts from "typescript";
-import { keyOf, lastOf, norm, outerOf, skipOuter, writeOf, type Analysis } from "./analyze.ts";
+import { isAsync, keyOf, lastOf, norm, outerOf, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import type { EntryModule, OptionShape } from "./component-calls.ts";
 
 type Value = string | number | boolean | null | undefined;
@@ -21,14 +21,17 @@ interface Rule {
   is: (v: Value) => boolean;
   /** A value that is not read in the code is let be: a call with one that is refused fails, and says why. */
   isLoose?: true;
+  /** A number that is not read in the code is let be, where it is written out as this option: what Convex takes is taken as it is there. */
+  isAnyNumber?: true;
 }
 const above = (n: number, takes: string): Rule => ({ takes, is: (v) => typeof v === "number" && v > n && Number.isFinite(v) });
+const from = (n: number, takes: string): Rule => ({ takes, is: (v) => typeof v === "number" && v >= n && Number.isFinite(v) });
 const whole = (max: number): Rule => ({ takes: `a whole number from 1 to ${max}`, is: (v) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= max });
 const only = (value: Value, takes = `only \`${JSON.stringify(value)}\``): Rule => ({ takes, is: (v) => v === value });
 /** By the Convex package and the option's name, wherever it is in what is given. A function that is given for one is no value: refused. */
 const VALUES: Readonly<Record<string, Readonly<Record<string, Rule>>>> = {
   "@convex-dev/workpool": { maxParallelism: whole(1000), maxAttempts: whole(Number.MAX_SAFE_INTEGER), base: { takes: "a number from 1 up", is: (v) => typeof v === "number" && v >= 1 } },
-  "@convex-dev/rate-limiter": { rate: above(0, "a number above 0"), period: above(0, "a number above 0"), capacity: above(0, "a number above 0"), shards: only(1), applyUpdates: only("transactionally") },
+  "@convex-dev/rate-limiter": { rate: { ...from(0, "a number from 0 up"), isAnyNumber: true }, period: { ...above(0, "a number above 0"), isAnyNumber: true }, capacity: from(0, "a number from 0 up"), shards: only(1), applyUpdates: only("transactionally") },
   "@convex-dev/migrations": { batchSize: { ...whole(4096), isLoose: true }, defaultBatchSize: { ...whole(4096), isLoose: true } },
   "@convex-dev/agent": { vectorSearch: only(false), textSearch: only(false, "only `false`, unless the component is installed with `{ config: { search: true } }`") },
 };
@@ -105,9 +108,11 @@ export class ComponentOptions {
       return void [...(x.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ? [] : [x.left]), x.right].forEach(again);
     }
     const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
-    if (init && isLiteral(init)) return this.isLeftAlone(this.a.declOf(x as ts.Identifier)!) ? again(init) : this.unread(x, to);
+    if (init && (isLiteral(init) || this.returned(init))) return this.isLeftAlone(this.a.declOf(x as ts.Identifier)!) ? again(init) : this.unread(x, to);
     const member = this.memberOf(x);
     if (member) return again(member);
+    const made = this.returned(x);
+    if (made) return this.isNew(made.of, shape, `${to.of.from} ${to.name} ${key}`) ? made.all.forEach(again) : undefined;
     if (ts.isArrayLiteralExpression(x) && of["*"]) return x.elements.forEach((y) => (ts.isSpreadElement(y) ? again(y.expression) : this.check(y, of["*"]!, to, "", depth + 1)));
     if (!ts.isObjectLiteralExpression(x)) return this.typed(x, shape, to);
     for (const p of x.properties) {
@@ -129,6 +134,24 @@ export class ComponentOptions {
       else if (on && Object.hasOwn(VALUES[to.of.from] ?? {}, on)) this.refused(p, on, VALUES[to.of.from]![on]!, to);
     }
   }
+  /** `perDay(plan)`, of a function of the app each of whose returns is an object that is written there: a new one for each call. */
+  private returned(e: ts.Expression): { of: FnNode; all: ts.Expression[] } | undefined {
+    const x = skipOuter(e);
+    const callee = ts.isCallExpression(x) && !x.questionDotToken ? skipOuter(x.expression) : undefined;
+    // (By its own name: a member of an object or of a class may be another function's by then.)
+    const of = callee && ts.isIdentifier(callee) ? this.a.functionOf(callee) : undefined;
+    if (!of || isAsync(of) || (!ts.isArrowFunction(of) && of.asteriskToken)) return undefined;
+    const all = this.a.returnsOf(of);
+    return all.length && all.every((r) => r !== null && ts.isObjectLiteralExpression(skipOuter(r))) ? { of, all: all as ts.Expression[] } : undefined;
+  }
+  /** Whether what a function returns was not looked at yet as these options: once is all, however many calls and ways there are. */
+  private isNew(of: FnNode, shape: OptionShape, to: string): boolean {
+    const all = this.looked.get(of) ?? [];
+    if (all.some((y) => y.shape === shape && y.to === to)) return false;
+    this.looked.set(of, [...all, { shape, to }]);
+    return true;
+  }
+  private readonly looked = new Map<FnNode, ReadonlyArray<{ shape: OptionShape; to: string }>>();
   /** `limits.borrow`, of a `const` that is an object written out and only read: what it holds. */
   private memberOf(x: ts.Expression): ts.Expression | undefined {
     if (!ts.isPropertyAccessExpression(x)) return undefined;
@@ -202,7 +225,8 @@ export class ComponentOptions {
   private value(e: ts.Expression, rule: Rule, to: To, key: string): void {
     const all = this.valuesOf(e);
     const bad = all?.find((v) => v !== undefined && v !== null && !rule.is(v));
-    if (all ? bad !== undefined : !rule.isLoose && !isGood(this.a.checker, this.a.checker.getTypeAtLocation(e), rule)) this.refused(e, key, rule, to, all ? undefined : "is not read here, and ");
+    const isLetBe = (): boolean => !!rule.isLoose || isGood(this.a.checker, this.a.checker.getTypeAtLocation(e), rule) || (!!rule.isAnyNumber && isNumber(this.a.checker.getTypeAtLocation(skipOuter(e)), rule));
+    if (all ? bad !== undefined : !isLetBe()) this.refused(e, key, rule, to, all ? undefined : "is not read here, and ");
   }
   /** The values that an expression may have, by the literals that make it; undefined: they are not all seen. */
   private valuesOf(e: ts.Expression, depth = 0): Value[] | undefined {
@@ -269,6 +293,8 @@ function isGood(checker: ts.TypeChecker, t: ts.Type, rule: Rule): boolean {
   if (t.flags & ts.TypeFlags.BooleanLiteral) return rule.is(checker.typeToString(t) === "true");
   return t.isLiteral() && typeof t.value !== "object" && rule.is(t.value);
 }
+/** A number of which no more is known (never `any`), or one of a union that the rule takes. */
+const isNumber = (t: ts.Type, rule: Rule): boolean => (t.isUnion() ? t.types.every((x) => isNumber(x, rule)) : t.isNumberLiteral() ? rule.is(t.value) : !!(t.flags & ts.TypeFlags.NumberLike));
 /** A number, a text: what is read of it changes nothing. */
 const isPlain = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isPlain) : !!(t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
 const isLiteral = (e: ts.Expression): boolean => {

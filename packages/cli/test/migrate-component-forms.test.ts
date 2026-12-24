@@ -161,7 +161,7 @@ const pool = new Workpool(components.noticePool, {});
   const wrong = {
     shards: limiter(`{ ask: { kind: "token bucket", rate: 1000, period: MINUTE, shards: 10 } }`),
     updates: limiter(`{ ask: { ...limits.ask, applyUpdates: "asynchronously" } }`),
-    noRate: limiter(`{ ask: { kind: "token bucket", rate: 0, period: MINUTE } }`),
+    noRate: limiter(`{ ask: { kind: "token bucket", rate: -1, period: MINUTE } }`),
     anyLimits: limiter(`outside`),
     mutated: [`const late: any = { ask: { kind: "token bucket", rate: 1, period: 1 } }; late.ask.shards = 4;`, limiter("late")],
     embeddings: `new Agent(components.agent, { name: "Guide", languageModel: model, embeddingModel: model });`,
@@ -204,6 +204,78 @@ const pool = new Workpool(components.noticePool, {});
     expect(of("`embeddingModel` of `Agent`")).toContain("@freecorps/ember-agent/convex does not take it");
     expect(of("maxParallelism: 0")).toContain("takes a whole number from 1 to 1000");
     expect(of("maxParallelism: Number")).toContain("is not read here, and @freecorps/ember-workpool/convex takes a whole number from 1 to 1000");
+  });
+});
+
+describe("a limit that the app works out for each call", () => {
+  const TOP = `${HEAD}import { DAY, HOUR, RateLimiter, type RateLimitConfig } from "@convex-dev/rate-limiter";
+const limiter = new RateLimiter(components.rateLimiter);
+type Plan = { loans: number; days: number; kind: string; size?: number };
+const plans: Record<string, Plan> = { free: { loans: 0, days: 1, kind: "x" }, paid: { loans: 2, days: 1, kind: "x" } };
+declare const outside: any;
+function loansPerDay(plan: Plan): RateLimitConfig { return { kind: "fixed window", rate: plan.loans, period: DAY }; }
+const limits = { perDay(plan: Plan): RateLimitConfig { return { kind: "fixed window", rate: plan.loans, period: DAY }; } };
+const wide = { kind: "fixed window", rate: 1, period: DAY, shards: 4 } as const;
+let turned = loansPerDay; export const turn = () => { turned = () => ({ kind: "fixed window", rate: 1, period: DAY, shards: 4 }) as never; };
+`;
+  /** `[what comes before it, the config]` */
+  const call = (name: string, x: string | string[]) => {
+    const [before, config] = typeof x === "string" ? ["", x] : x;
+    return `${before} export const ${name} = mutation({ args: { plan: v.string(), count: v.optional(v.number()) }, handler: async (ctx, a) => { const plan = plans[a.plan]!; const r = await limiter.limit(ctx, "${name}", { key: a.plan, count: a.count, reserve: true, throws: false, config: ${config} }); return r.ok ? (r.retryAfter ?? 0) : null; } });`;
+  };
+  const right = {
+    direct: `loansPerDay(plan)`,
+    inline: `{ kind: "token bucket", rate: plan.loans, period: plan.days * DAY }`,
+    arrow: [`const perHour = (plan: Plan) => ({ kind: "token bucket" as const, rate: plan.loans * 2, period: HOUR, shards: 1 as const });`, `perHour(plan)`],
+    either: [`function byKind(plan: Plan): RateLimitConfig { if (plan.days > 1) { return { kind: "token bucket", rate: plan.loans, period: DAY }; } return { kind: "fixed window", rate: 5, period: DAY, capacity: 5 }; }`, `byKind(plan)`],
+    over: [`const doubled = (plan: Plan): RateLimitConfig => ({ ...loansPerDay(plan), rate: plan.loans * 2 });`, `doubled(plan)`],
+    spread: `{ ...loansPerDay(plan), capacity: 3 }`,
+    held: `config`,
+  };
+  const heldBy = (text: string) => text.replace("const r =", "const config = loansPerDay(plan); if (!(await limiter.check(ctx, \"held\", { key: a.plan, count: a.count, reserve: true, config })).ok) return null; const r =");
+  // (Each is an item where it is: at the call, or at what the function has in its return.)
+  const wrong = {
+    shards: [`function sharded(plan: Plan): any { return { kind: "fixed window", rate: plan.loans, period: DAY, shards: 4 }; }`, `sharded(plan)`],
+    capacity: [`function roomy(plan: Plan): RateLimitConfig { return { kind: "token bucket", rate: plan.loans, period: DAY, capacity: plan.size }; }`, `roomy(plan)`],
+    kind: [`function ofKind(plan: Plan): any { return { kind: plan.kind, rate: plan.loans, period: DAY }; }`, `ofKind(plan)`],
+    asserted: [`function named(plan: Plan) { return { kind: plan.kind as "fixed window", rate: outside.rate as number, period: DAY }; }`, `named(plan)`],
+    unknown: [`function more(o: any): RateLimitConfig { return { kind: "fixed window", rate: 1, period: DAY, ...o }; }`, `more(outside)`],
+    typed: [`function rest(o: Partial<RateLimitConfig>): any { return { kind: "fixed window", rate: 1, period: DAY, ...o }; }`, `rest(outside)`],
+    back: [`function same(o: RateLimitConfig): RateLimitConfig { return o; }`, `same(wide as never)`],
+    narrow: [`function thin(o: { kind: "fixed window"; rate: number; period: number }) { return o; }`, `thin(wide)`],
+    half: [`function maybe(plan: Plan): any { if (plan.days > 1) return outside; return { kind: "fixed window", rate: 1, period: DAY }; }`, `maybe(plan)`],
+    none: [`function gone(plan: Plan): any { if (plan.days > 1) return; return { kind: "fixed window", rate: 1, period: DAY }; }`, `gone(plan)`],
+    later: [`async function soon(plan: Plan): Promise<any> { return { kind: "fixed window", rate: plan.loans, period: DAY }; }`, `await soon(plan)`],
+    replaced: `turned(plan)`,
+    member: `limits.perDay(plan)`,
+    given: `((f: (plan: Plan) => RateLimitConfig) => f(plan))(loansPerDay)`,
+    changed: `changed`,
+    asIs: `changed2 as RateLimitConfig`,
+  };
+  const all = Object.fromEntries(Object.entries({ ...right, ...wrong }).map(([k, x]) => [k, call(k, x)]));
+  all.held = heldBy(all.held!);
+  all.changed = all.changed!.replace("const r =", `const changed: any = loansPerDay(plan); changed.shards = 4; const r =`);
+  all.asIs = all.asIs!.replace("const r =", `const changed2 = outside; const r =`);
+  const file = lines(TOP, all);
+  const a = convert("made-limits", { "a.ts": file.text });
+
+  test("is read in the function that makes it; what is not all seen is an item", () => {
+    expect(file.hit(a.manual, "a.ts", "convex-component")).toEqual(Object.keys(wrong).sort());
+    const of = (x: string) => a.manual.filter((m) => m.includes(x));
+    expect(of("`shards: 4` of `RateLimiter.limit`")).toHaveLength(1);
+    expect(of("`capacity: plan.size` of")[0]).toContain("is not read here, and @freecorps/ember-rate-limit/convex takes a number from 0 up");
+  });
+  test("is taken by the entry as it is, also of a plan that has none", async () => {
+    const b = convert("made-limits-run", { "a.ts": `${TOP.replace(/^(declare|let) .*\n/gm, "")}${Object.keys(right).map((k) => all[k]).join("\n")}\n` });
+    expect(b.manual).toEqual([]);
+    expect((await check(b.dir)).diagnostics).toEqual([]);
+    const t = await load(b.dir, ["a"]);
+    for (const name of ["direct", "held"]) {
+      const take = (plan: string, count?: number) => t.mutation(api.a[name], { plan, ...(count === undefined ? {} : { count }) });
+      expect([await take("paid"), await take("paid"), await take("paid")].map((x) => x === 0), name).toEqual([true, true, false]);
+      expect(await take("free", 0), name).toBe(0);
+      expect(await take("free"), name).toBe(Infinity);
+    }
   });
 });
 

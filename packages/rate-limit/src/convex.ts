@@ -116,7 +116,8 @@ function emberConfig(name: string, c: AnyConfig): Config {
   if (maxReserved !== undefined) out.maxReserved = maxReserved;
   if (out.kind === "fixed window" && typeof c.start === "number") out.start = c.start;
   try {
-    checkConfig(out);
+    // (0 tokens is a rate and a capacity in Convex: a limit that never fills again, or that never allows.)
+    checkConfig({ ...out, rate: rate === 0 ? 1 : rate, ...(capacity === 0 ? { capacity: 1 } : {}) });
   } catch (e) {
     throw invalid((e as Error).message);
   }
@@ -179,7 +180,8 @@ function decide(ctx: ReadCtx, a: Bucket & { count?: number | undefined; reserve?
   checkCount(a.name, count, reserve ? capacity + (b.config.maxReserved ?? Infinity) : capacity);
   const { result, state } = takeChecked(b.config, b.prev, ctx.now, count, reserve);
   const retryAfter = result.retryAfter;
-  if (retryAfter !== undefined && !Number.isFinite(retryAfter)) throw invalid(`Rate limit ${a.name} count ${count} is too large to track.`);
+  // (With a rate of 0 the tokens never come: `Infinity`, as in Convex.)
+  if (b.config.rate > 0 && retryAfter !== undefined && !Number.isFinite(retryAfter)) throw invalid(`Rate limit ${a.name} count ${count} is too large to track.`);
   if (retryAfter && a.throws) throw new AppError("RateLimited", `Rate limit ${a.name} exceeded; retry in ${retryAfter} ms`, { kind: "RateLimited", name: a.name, retryAfter }, 429);
   return { ...b, state, status: result };
 }

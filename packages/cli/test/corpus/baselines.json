@@ -19,8 +19,8 @@
     "codegen": "ok"
   },
   "chef": {
-    "manual": 12,
-    "roots": 12,
+    "manual": 11,
+    "roots": 11,
     "tsc": null,
     "codegen": "failed"
   },
