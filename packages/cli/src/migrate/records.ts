@@ -27,8 +27,9 @@ export interface End {
 const ANY: unique symbol = Symbol("any");
 const ITEM: unique symbol = Symbol("item");
 const DEEP: unique symbol = Symbol("deep");
-/** The name of a member; `ANY`: whatever it is called. */
-type Name = string | typeof ANY;
+/** The name of a member; `ANY`: whatever it is called, `COPY`: it is in another object too, by a spread. */
+type Name = string | typeof ANY | typeof COPY;
+const COPY: unique symbol = Symbol("copy");
 type Key = string | typeof ANY | typeof ITEM | typeof DEEP;
 /** The members from a value to the function in it; none: the value is the function. */
 type Path = readonly Key[];
@@ -48,7 +49,7 @@ const MOST_DEEP = 200;
 /** A function that is not seen. */
 const OTHER: unique symbol = Symbol("other");
 /** How far one function is followed: no app of the corpus comes near. */
-const STEPS = 50_000;
+export const STEPS = 50_000;
 /**
  * How far all of an app's are, together. A helper is followed once for each parameter and member that it is given (`Frame`), so
  * this grows with the app: one of 600 modules takes a tenth. Past it, what is asked is lost.
@@ -194,8 +195,10 @@ export class Records {
   /** Whether following member `k` of what `d` is comes to nothing: no use of `d` names it, there or where it is handed. */
   isUnnamed(d: ts.Node, k: Key | undefined): boolean {
     if (!isName(k)) return false;
-    const names = this.namesNow(d);
-    return !names.has(ANY) && !names.has(k);
+    return !this.isNamed(this.namesNow(d), k);
+  }
+  private isNamed(names: ReadonlySet<Name>, k: string): boolean {
+    return names.has(ANY) || names.has(k) || (names.has(COPY) && !!this.a.caches.anyThis(k));
   }
   /** (While the names are being read, what is known of them so far is not all.) */
   private namesNow(n: ts.Node): ReadonlySet<Name> {
@@ -218,7 +221,8 @@ export class Records {
       if (!isCut) this.byName.set(fn, out);
       of = out;
     }
-    return [...new Set([...(of.get(ANY) ?? []), ...(of.get(k) ?? [])])];
+    const names: Name[] = of.has(COPY) && this.a.caches.anyThis(k) ? [ANY, k, COPY] : [ANY, k];
+    return [...new Set(names.flatMap((name) => of.get(name) ?? []))];
   }
   /** The members that are named of what `n` declares, or of the value it is; `ANY`: a use that is none of those here. */
   private namesOf(n: ts.Node): ReadonlySet<Name> {
@@ -254,6 +258,8 @@ export class Records {
     if (ts.isVariableDeclaration(p) && p.initializer === x) return binding(p.name);
     if (ts.isExpressionStatement(p) || (ts.isIfStatement(p) && p.expression === x) || (ts.isConditionalExpression(p) && p.condition === x)) return;
     if (ts.isAwaitExpression(p) || ts.isConditionalExpression(p) || (ts.isBinaryExpression(p) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(p.operatorToken.kind))) return this.named(p, found);
+    // (`{ ...ctx, desk }`: the copy has them too, for a function in it that says `this` as well.)
+    if (ts.isSpreadAssignment(p)) return found.add(COPY), this.named(p.parent, found);
     if (ts.isPropertyAccessExpression(p) && ts.isIdentifier(p.name)) return void found.add(isName(p.name.text) ? p.name.text : ANY);
     const i = ts.isCallExpression(p) ? p.arguments.indexOf(x as ts.Expression) : -1;
     if (!ts.isCallExpression(p) || i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) || objectStatic(p) || this.runs(p, i, ["handler"])) return void found.add(ANY);
@@ -291,6 +297,7 @@ export class Records {
     this.depth++;
     const all = this.knots.ask(known, x, (found) => {
       if (found.has(OTHER)) return;
+      if (this.a.followed >= WORK) this.a.tooFar ??= x;
       const fns = this.a.followed >= WORK ? undefined : this.valuesOf(x, path);
       if (fns) for (const f of fns) found.add(f);
       else found.add(OTHER);
@@ -465,6 +472,7 @@ class Walk {
   private steps = 0;
   /** Whether a query or a mutation runs it: what it is given there comes from no call. */
   isRun = false;
+  private isLost = false;
   /** What a helper is given goes back to the call that gave it (`defineRule({ … })`), not to every call of it. */
   private frame: Frame | undefined;
   /** Whether what puts another value where the function is loses it too (`Records.intact`). */
@@ -477,6 +485,7 @@ class Walk {
   }
 
   private lost(at: ts.Node): void {
+    this.isLost = true;
     this.found.push({ at, call: false });
   }
   /** `map((x) => ...)`: a function that is written where it is given, to what calls it there. */
@@ -587,11 +596,16 @@ class Walk {
 
   /** What is done with the value of `e`. What is not listed is lost. */
   follow(e: ts.Node, path: Path): void {
+    if (this.asksWrites && this.isLost) return; // (one is enough: `Records.isKept`)
     const x = outerOf(e);
     const key = `${this.frame?.id ?? ""}|${path.map(keyText).join("")}`;
     const before = this.seen.get(x);
     if (before?.has(key)) return;
-    if (path.length > DEPTH || ++this.steps > STEPS || this.a.followed >= WORK) return this.lost(x);
+    if (path.length > DEPTH) return this.lost(x);
+    if (++this.steps > STEPS || this.a.followed >= WORK) {
+      this.a.tooFar ??= x;
+      return this.lost(x);
+    }
     if (before) before.add(key);
     else this.seen.set(x, new Set([key]));
     this.a.followed++;

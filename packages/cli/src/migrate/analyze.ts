@@ -1102,6 +1102,8 @@ export class Analysis {
 
   /** How many values were followed one use further, in the whole app, by all that reads it (records.ts). */
   followed = 0;
+  /** The first that was not followed because there was too much: what comes after it is not known. */
+  tooFar: ts.Node | undefined;
   /** The uses of what the app declares. */
   get references(): References {
     return (this.indexed ??= new References(this));

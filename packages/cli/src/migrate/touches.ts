@@ -1028,7 +1028,12 @@ export class Database {
     }
     if (later.some((f) => f.open)) return this.isTrappedIn(this.a.checker.getTypeAtLocation(e));
     return [...all, ...later.flatMap((f) => f.put)].some((y) => {
-      if ("kind" in y) return this.isTrapIn(y, seen);
+      if ("kind" in y) {
+        // (`by.box = box;`: what `box` is in is filled with `box`. One that is asked for already has its answer there.)
+        if (seen.has(y)) return false;
+        if (!ts.isObjectLiteralExpression(y)) seen.add(y);
+        return this.isTrapIn(y, seen);
+      }
       if (!y.made) return this.isTrappedIn(y.t);
       if (this.isTrapped(y.t, undefined, y.made)) return true;
       if (seen.has(y.made)) return false;

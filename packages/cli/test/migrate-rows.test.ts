@@ -231,4 +231,16 @@ describe("a function where two at a time print a row", () => {
     ["a row that a package was given", `${ROW} fillIn(row); return print(row.meta);`, 'import { fillIn } from "some-tools";'],
     ["a row, or a client", `${ROW} let m: unknown = row.meta; if (args.x) m = late(); return print(m);`, ""],
   ])("stays async: %s", (_, body, more) => expect(app(body, more)).not.toMatch(/export const f = query\(\{ args: \{\}, handler: \(ctx/));
+  const BOX = "const box: Record<string, unknown> = { a: 1 };";
+  // (`known`: whether it is known without the client.)
+  it.each([
+    { by: "in another", known: true, body: `${BOX} const by: any = {}; by.box = box; @`, put: "by.box.client = late();" },
+    { by: "in one that another has", known: true, body: `${BOX} const inner: any = {}; const by: any = { inner }; @`, put: "by.inner.box = box; inner.box.client = late();" },
+    { by: "in another that has two names", known: false, body: `${BOX} const by: any = {}; const all = by; all.box = box; @`, put: "by.box.client = late();" },
+    { by: "in another, by a helper", known: false, body: `${BOX} const by: any = {}; put(by, box); @`, put: "by.box.client = late();", more: "function put(by: any, box: object): void { by.box = box; }" },
+    { by: "in itself", known: false, body: `${BOX} box.self = box; @`, put: "(box.self as any).client = late();" },
+  ])("an object that is put $by: a client that it is given there counts", ({ known, body, put, more }) => {
+    const isSync = (by: string) => /export const f = query\(\{ args: \{\}, handler: \(ctx/.test(app(`${body.replace("@", () => by)} return print(box);`, more));
+    expect([isSync(""), isSync(put)]).toEqual([known, false]);
+  });
 });

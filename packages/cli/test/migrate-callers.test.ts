@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Analysis } from "../src/migrate/analyze.ts";
 import { ModuleState } from "../src/migrate/module-state.ts";
 import { WORK } from "../src/migrate/records.ts";
+import { migrateFiles } from "./migrate-oracle.ts";
 import { answered, app, compare, HEAD, holes, REFUSED, root, textOf, type Call } from "./migrate-app.ts";
 
 const CHECK = `const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject };`;
@@ -774,11 +775,39 @@ ${more}`;
     expect(asked("own", code("")).seen).toEqual({ it: ['async () => "mine"'] });
     expect(asked("real", code("export const g = query({ args: {}, handler: async (ctx: QueryCtx) => await read(ctx) });")).seen).toEqual({ it: undefined });
   });
+  it("a helper that names no member of what it is given is left out, unless a function there has it by `this`", () => {
+    const code = (more: string, read = "") => `type Room = { desk?: Desk; note?: () => unknown };
+function none(room: Room): void { if (n) copy(room); }
+function copy(room: Room): void { const all = { ...room, at: n }; last(all); ${more} }
+function last(room: Room & { at: number }): void { if (room.at) return; ${read} }
+export const f = () => { const desk: Desk = { load: () => "mine" }; const room: Room = { desk }; none(room); /* it */ desk.load(); };`;
+    const mine = { it: ['() => "mine"'] };
+    expect(asked("left-out", code("")).seen).toEqual(mine);
+    // (Each puts another `load` there.)
+    expect(asked("named", code("", 'room.desk!.load = () => "other";')).seen).toEqual({ it: undefined });
+    expect(asked("this", code('const late = { ...room, note() { this.desk!.load = () => "other"; } }; late.note();')).seen).toEqual({ it: undefined });
+    expect(asked("whole", code("Object.values(room).forEach((x: any) => { x.load = () => 1; });")).seen).toEqual({ it: undefined });
+  });
   it("two helpers that hand an object to each other: each is asked for once, and has what all give", () => {
     const code = (n: number) => `${Array.from({ length: n }, (_, i) => `function h${i}(desk: Desk, left: number): void { /* h${i} */ desk.load(); if (left) { ${Array.from({ length: n }, (_, j) => `h${j}(desk, left - 1); `).join("")}} }\nexport const f${i} = () => { const desk: Desk = { load: () => "${i}" }; h${i}(desk, 1); };\n`).join("")}`;
     const { seen, followed } = asked("circle", code(6));
     const all = Array.from({ length: 6 }, (_, i) => `() => "${i}"`);
     expect(seen).toEqual(Object.fromEntries(all.map((_, i) => [`h${i}`, all])));
     expect(followed).toBeLessThan(2_000);
+  });
+  it("an app that is too large to follow is said to be, once, at the line where it stopped", () => {
+    const files = { "a.ts": `${HEAD}async function check(ctx: QueryCtx) { ${CHECK} }\n${fnOf("query", "q", "await check(ctx);")}` };
+    const said = () => migrateFiles(files).findings.filter((f) => f.code === "follow-limit").map((f) => [f.severity, f.file, /500,000 for the app/.test(f.message)]);
+    expect(said()).toEqual([]);
+    const { run } = Analysis.prototype;
+    vi.spyOn(Analysis.prototype, "run").mockImplementation(function (this: Analysis) {
+      this.followed = WORK;
+      run.call(this);
+    });
+    try {
+      expect(said()).toEqual([["review", "a.ts", true]]);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
