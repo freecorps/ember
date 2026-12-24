@@ -1100,31 +1100,41 @@ export class Held {
     const plan: RunAll = { elements: [], callbacks: [], filled: new Set() };
     const bad = each ? this.thunk(each, plan) : this.thunks(n.arguments[0]!, plan);
     if (bad) return bad;
+    const parts = [...plan.elements, ...plan.callbacks.map((c) => this.a.callbackOf(c.fn)!)];
+    // (First what needs no word of what the code does: that is asked of all that it calls.)
+    for (const y of parts) {
+      const at = this.early(y);
+      if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)})`;
+    }
+    const hooks = callers.afterHandlers();
+    if (!Array.isArray(hooks)) return `what \`${norm(hooks, 40)}\` (${this.a.where(hooks)}) runs after the handler is not seen`;
+    const after: Array<[Catcher, FnNode | ts.Node]> = [];
+    const caught = [...this.catchers(n)];
+    for (const c of caught) {
+      if (c.handed || c.unseen) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) may catch the failure where the analysis does not look`;
+      for (const y of [...c.after(), ...hooks]) {
+        if (!y) return `what runs after the \`catch\` (${this.a.where(c.node)}) is not all seen`;
+        after.push([c, y]);
+      }
+    }
     const later = noEffects();
-    for (const y of [...plan.elements, ...plan.callbacks.map((c) => this.a.callbackOf(c.fn)!)]) {
+    for (const y of parts) {
       const by = started.unknownIn(y);
       if (by) return `what an element does is not known, by ${by}`;
       const { writes, changes } = started.touches(isFnNode(y) ? y.body! : y);
       const [d] = changes.keys();
       if (writes.size) return `an element writes \`${[...writes][0]}\``;
       if (d) return `an element changes ${typeof d === "string" ? "what is outside it" : `\`${norm(d, 40)}\` (${this.a.where(d)})`}`;
-      const at = this.early(y);
-      if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)})`;
       merge(later, this.later(y));
     }
-    const hooks = callers.afterHandlers();
-    if (!Array.isArray(hooks)) return `what \`${norm(hooks, 40)}\` (${this.a.where(hooks)}) runs after the handler is not seen`;
-    for (const c of this.catchers(n)) {
-      if (c.handed || c.unseen) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) may catch the failure where the analysis does not look`;
-      for (const y of [...c.after(), ...hooks]) {
-        if (!y) return `what runs after the \`catch\` (${this.a.where(c.node)}) is not all seen`;
-        const does = started.touches(isFnNode(y) ? y.body! : y);
-        const table = shared(later.reads, does.writes);
-        if (table) return `one that is still running in Convex when the failure is caught (${this.a.where(c.node)}) may read \`${table}\`, which is written after that (${this.a.where(y)})`;
-        if (loads.some((e) => started.goesBy(e, y))) return `what is loaded goes by something that is changed after the \`catch\` (${this.a.where(y)})`;
-      }
-      if (c.looks) plan.review ??= c.node;
+    for (const [c, y] of after) {
+      const does = started.touches(isFnNode(y) ? y.body! : y);
+      const table = shared(later.reads, does.writes);
+      if (table) return `one that is still running in Convex when the failure is caught (${this.a.where(c.node)}) may read \`${table}\`, which is written after that (${this.a.where(y)})`;
+      if (loads.some((e) => started.goesBy(e, y))) return `what is loaded goes by something that is changed after the \`catch\` (${this.a.where(y)})`;
     }
+    const looks = caught.find((c) => c.looks);
+    if (looks) plan.review = looks.node;
     return { call: n, plan };
   }
   private planRunAll(n: ts.CallExpression, arg: ts.Expression): RunAll | string {

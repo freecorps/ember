@@ -95,28 +95,6 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     waits.push([x, lists]);
     plan.loads.add(x);
   }
-  for (const [x, lists] of waits)
-    for (const l of lists) {
-      if (isOff(l)) continue;
-      const isBeside = (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(each(l)!)!));
-      const why = isBeside ? `${at(l)} has several, which in Convex go on by turns, and one may write what another one loads` : undefined;
-      if (why && !stay(l, why)) return why;
-      if (!why && held.swallowed(l)) among.set(l, [...(among.get(l) ?? []), x]);
-    }
-  for (const [l, loads] of among) {
-    if (isOff(l)) continue;
-    const all = held.keptAll(l, loads);
-    const by = `${at(l)} has several, and a failure is caught (${a.where(held.swallowed(l)!)}): the ones past it would not be loaded`;
-    if (typeof all === "string") {
-      const why = `${by}, and \`runAll\` cannot load them, for ${all}`;
-      if (!stay(l, why)) return why;
-      continue;
-    }
-    // (A load that starts later than the `catch` in Convex is there already.)
-    const other = c.sees.find((n) => !held.isAsk(n));
-    if (other) return `${by}, and ${at(other.parent)} asks whether one is there`;
-    plan.lists.set(all.call, all.plan);
-  }
   if (!plan.loads.size) return "it is given no load";
   if (c.resets) return "an entry is taken out of it";
   for (const n of c.sees) {
@@ -199,7 +177,33 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     const why = typed(t);
     if (why) return why;
   }
-  return comesBack(a, c, plan.loads) ?? plan;
+  const back = comesBack(a, c, plan.loads);
+  if (back) return back;
+
+  // (Last what asks what code does, with all that it calls.)
+  for (const [x, lists] of waits)
+    for (const l of lists) {
+      if (isOff(l)) continue;
+      const isBeside = (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(each(l)!)!));
+      const why = isBeside ? `${at(l)} has several, which in Convex go on by turns, and one may write what another one loads` : undefined;
+      if (why && !stay(l, why)) return why;
+      if (!why && held.swallowed(l)) among.set(l, [...(among.get(l) ?? []), x]);
+    }
+  for (const [l, loads] of among) {
+    if (isOff(l)) continue;
+    const all = held.keptAll(l, loads);
+    const by = `${at(l)} has several, and a failure is caught (${a.where(held.swallowed(l)!)}): the ones past it would not be loaded`;
+    if (typeof all === "string") {
+      const why = `${by}, and \`runAll\` cannot load them, for ${all}`;
+      if (!stay(l, why)) return why;
+      continue;
+    }
+    // (A load that starts later than the `catch` in Convex is there already.)
+    const other = c.sees.find((n) => !held.isAsk(n));
+    if (other) return `${by}, and ${at(other.parent)} asks whether one is there`;
+    plan.lists.set(all.call, all.plan);
+  }
+  return plan;
 }
 
 /**
