@@ -77,6 +77,22 @@ async function converts(source: string, keeps?: RegExp): Promise<string> {
 async function keeps(source: string, why: RegExp): Promise<void> {
   expect(await converts(source, why)).toMatch(/\bkeep\(\(\) => /);
 }
+/**
+ * `f` stays, for the list it has, and the cache converts: Ember refuses to run `f`, where Convex answers, and `g`, which asks
+ * the same cache again once a failure is caught, is the `same`.
+ */
+async function staysAlone(source: string, why: RegExp): Promise<void> {
+  const more = `${source}${f('const out: string[] = []; for (const k of [id, ...ids, id]) { try { out.push((await known(ctx, k)).name); } catch (e) { out.push((e as Error).message); } await ctx.db.patch("items:b" as ItemId, { name: "late" }); } return out;', "mutation", "g")}`;
+  const { out, why: said } = run(more);
+  expect(said).toMatch(why);
+  expect(said).not.toMatch(/mutation g stays async/);
+  const rows = { items: ["a", "b", "c"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })), logs: [] };
+  for (const ids of [["items:a", "items:b"], ["items:x", "items:c"]]) {
+    expect(await runConvex(load(HEAD + more, "f", HELPERS), { ids, id: "items:b" }, rows)).toHaveProperty("value");
+    expect(runEmber(load(out, "f", HELPERS), { ids, id: "items:b" }, rows)).toMatchObject({ error: "AsyncHandler" });
+  }
+  await same(more, out, "g");
+}
 /** What stays async, which Ember refuses to run, with an item that says why. */
 function stays(source: string, why: RegExp): void {
   const r = run(source);
@@ -213,8 +229,8 @@ describe("a memo kept by `ctx.db`, whose failed load is caught", () => {
   });
   it.each(both([
     ["written by the other elements of a list", f(`const out: string[] = []; await Promise.all(ids.map(async (k) => { try { out.push((await known(ctx, k)).name); } catch { ${PUT} } })); return out;`)],
-  ]))("%s: stays", (_, source) => {
-    stays(source, /mutation f stays async .* has several, which in Convex go on by turns, and one may write what another one loads/);
+  ]))("%s: stays, and the cache converts", async (_, source) => {
+    await staysAlone(source, /mutation f stays async .* has several, which in Convex go on by turns, and one may write what another one loads/);
   });
 });
 
@@ -337,6 +353,10 @@ describe("what a mutation writes, that does not run once the load has failed", (
   it.each<[string, string, RegExp]>([
     ["before the load, by the next element of a list", f('const out: string[] = []; await Promise.all(ids.map(async (k) => { if (k !== id) await ctx.db.patch(id, { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } })); return out;'), /mutation f stays async .* has several, which in Convex go on by turns/],
     ["before the load, by the next element that a function is given, by its name", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } await Promise.all(ids.map(one)); return out;'), /mutation f stays async .* has several, which in Convex go on by turns/],
+  ])("%s: stays, and the cache converts", async (_, source, why) => {
+    await staysAlone(ONE + source, why);
+  });
+  it.each<[string, string, RegExp]>([
     ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;'), /it reads a table that \w+ \(a\.ts:\d+\) writes.*but not here: .* has several.*what each of them runs is not seen/],
   ])("%s: stays", (_, source, why) => {
     stays(ONE + source, why);
