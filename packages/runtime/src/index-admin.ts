@@ -7,10 +7,11 @@ import type { GidxArmAnswer } from "./admin-api.ts";
 import type { EmberEnv } from "./config.ts";
 import { dirLayoutOf, type DirAnswer, type DirRootStatus } from "./directory.ts";
 import { RpcBudget, withTimeout } from "./directory-merge.ts";
-import type { GidxManageArgs, GidxOp, GidxOpAnswer, IndexBucket } from "./index-bucket.ts";
+import { type GidxManageArgs, type GidxOp, type GidxOpAnswer, type IndexBucket, readsOnly } from "./index-bucket.ts";
 import { indexReader } from "./index-reader.ts";
 import { digestsOf, directorySecretOf } from "./index-sender.ts";
 import { gidxStub, rootStub } from "./stubs.ts";
+import { isValidShardName } from "./shard-name.ts";
 import { parse } from "./wire.ts";
 
 export const INDEX_ADMIN_FEATURES = ["directory/arm", "directory/buckets", "directory/lookup"] as const;
@@ -38,12 +39,14 @@ export type GidxBucketAnswer = { b: number; answers: GidxOpAnswer[]; busy: boole
 const isNumber = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
 const isIndex = (x: unknown): x is string => typeof x === "string" && /^[0-9a-f]{16}$/.test(x);
 
-function opOf(x: unknown, buckets: number, validShard: (s: string) => boolean): PageOp | null {
+function opOf(x: unknown, buckets: number): PageOp | null {
   const o = (x && typeof x === "object" ? x : {}) as Record<string, unknown>;
   const { op, index, build, since, upTo, shard, incs } = o;
-  if (op === "forget") return typeof shard === "string" && validShard(shard) ? { op, shard } : null;
+  // Any name, not only of a kind that this version has: the buckets still know the shards of one that the schema dropped.
+  if (op === "forget" || op === "known") return typeof shard === "string" && isValidShardName(shard) ? { op, shard } : null;
   if (!isIndex(index)) return null;
   if (op === "announce") return isNumber(build) && build > 0 && isNumber(since) ? { op, index, build, since } : null;
+  if (op === "inspect") return { op, index };
   if (op === "withdraw" || op === "remove") return isNumber(upTo) ? { op, index, upTo } : null;
   if (op === "ready") return isNumber(build) && build > 0 && Array.isArray(incs) && incs.length === buckets && incs.every((i) => typeof i === "string") ? { op, index, build, incs: incs as string[] } : null;
   return null;
@@ -82,22 +85,24 @@ async function lookup({ index, key, cursor }: Record<string, unknown>, { env, ma
 
 /**
  * The same `ops` in buckets `from` to `from + limit - 1`, each bucket's in one transaction. One that cannot be reached has an
- * `error` in its place, and may have done them all the same: every operation can be sent again. With no `ops` it reads: `busy`,
+ * `error` in its place, and may have done them all the same: every operation can be sent again. `inspect` and `known` alone, and no `ops`, read: `busy`,
  * the version's global indexes, and `check`, which changes with the directory secret (null: there is none).
  */
-async function buckets(body: Record<string, unknown>, { env, manifest, validShard, json, error }: IndexAdminDeps): Promise<Response> {
+async function buckets(body: Record<string, unknown>, { env, manifest, json, error }: IndexAdminDeps): Promise<Response> {
   const layout = dirLayoutOf(env);
   if (!layout) return error(409, "not_bucketed", "this environment's shard catalog is not bucketed, or its layout secret (EMBER_DIR_LAYOUT) is missing: global indexes live in its buckets");
   const { from = 0, limit = GIDX_BUCKETS_PAGE } = body;
   if (!isNumber(from) || from >= layout.n || !isNumber(limit) || limit < 1 || limit > GIDX_BUCKETS_PAGE) return error(400, "bad_request", `from is a bucket (0..${layout.n - 1}) and limit 1..${GIDX_BUCKETS_PAGE}`);
   const end = Math.min(layout.n, from + limit);
   const raw = Array.isArray(body.ops) && body.ops.length <= OPS_MAX ? body.ops : [null];
-  const ops = raw.map((o) => opOf(o, end - from, validShard));
+  const ops = raw.map((o) => opOf(o, end - from));
   const secret = directorySecretOf(env);
-  if (ops.includes(null)) return error(400, "bad_request", `ops: up to ${OPS_MAX} of announce { index, build, since }, ready { index, build, incs }, withdraw { index, upTo }, remove { index, upTo } and forget { shard }`);
+  const name = raw.find((o, i) => !ops[i] && (o?.op === "forget" || o?.op === "known"));
+  if (name) return error(400, "bad_shard", `invalid shard ${JSON.stringify(name.shard)}: a shard's name is <kind>:<key>`);
+  if (ops.includes(null)) return error(400, "bad_request", `ops: up to ${OPS_MAX} of announce { index, build, since }, ready { index, build, incs }, withdraw { index, upTo }, remove { index, upTo }, forget { shard }, known { shard } and inspect { index }`);
   if (!secret && ops.some((o) => o!.op === "ready" || o!.op === "announce")) return error(409, "no_directory_secret", "EMBER_DIRECTORY_SECRET is not set, and `announce` and `ready` need its check value");
   // An index bucket keeps the first layout it is written under, so none is written before the layout is final (§3.2).
-  if (ops.length) {
+  if (ops.some((o) => !readsOnly(o!))) {
     const refused = await notOpen(env, layout).catch((e: unknown) => `the directory root could not be read (${String((e as Error)?.message ?? e).slice(0, 200)}); retry`);
     if (refused) return error(409, "directory_not_open", refused);
   }

@@ -123,6 +123,8 @@ export async function oracle(dir: string): Promise<Oracle> {
       };
       return q;
     },
+    // (No file and no job is ever there.)
+    system: { get: async () => (await later(), null) },
     async insert(table: string, doc: object) {
       await later();
       const _id = `${table}|${++next}`;

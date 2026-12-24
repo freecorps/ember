@@ -21,10 +21,12 @@ type Cli = {
   startBuilds(o: object): Promise<Build[]>;
   recordLive(exec: Exec, lease: Lease, builds: Build[], deployment: string): Promise<void>;
   finishBuilds(o: object): Promise<{ state: string; why?: string }>;
+  indexStatus(o: object): Promise<{ indexes: Array<{ state: string; stale: number; why: string[]; next: string | null }>; warnings: string[] }>;
+  indexForget(o: object, shard: string, yes: boolean): Promise<boolean>;
   REGISTRY_DDL: readonly string[];
   migrateDirectoryRegistry(exec: Exec, o: { tables: boolean }): Promise<unknown>;
 };
-const cli = async (): Promise<Cli> => Object.assign({}, ...(await Promise.all(["global-indexes", "deploy-lease", "registry", "directory-registry"].map((m) => import(new URL(`../../cli/src/${m}.ts`, import.meta.url).href))))) as Cli;
+const cli = async (): Promise<Cli> => Object.assign({}, ...(await Promise.all(["global-indexes", "deploy-lease", "registry", "directory-registry", "index-commands"].map((m) => import(new URL(`../../cli/src/${m}.ts`, import.meta.url).href))))) as Cli;
 
 const vars = env as unknown as { EMBER_GIDX: string | undefined; EMBER_DIRECTORY_SECRET: string | undefined; EMBER_REGISTRY: D1Database };
 const people = (global: boolean) => defineSchema({ tables: { people: global ? defineTable({ email: v.string() }).index("by_email", ["email"], { global: true }) : defineTable({ email: v.string() }).index("by_email", ["email"]) } });
@@ -64,6 +66,7 @@ const target = {
   fetch: (async (input: string, init: RequestInit) => {
     const url = new URL(input);
     if (url.pathname.endsWith("/capabilities")) return json({ ok: true, features: [], directory: { protocol: 1 } });
+    if (url.pathname.endsWith("/inspect")) return json({ ok: true, shard: await shardStub(url.searchParams.get("shard")!).inspect() });
     const { shard } = JSON.parse(String(init.body)) as { shard?: string };
     if (shard && down.has(shard)) return error(503, "Unavailable", "busy");
     const r = await handleIndexAdmin(new Request(url, { method: "POST", body: String(init.body) }), url, { env: env as never, manifest: people(true).manifest, validShard: () => true, arm: (s) => shardStub(s).gidxArm(s), error, json });
@@ -88,7 +91,7 @@ afterEach(() => {
 });
 
 it("a version without the index between two runs of the walk: its writes are never missing from a complete answer", async () => {
-  const { DeployLease, startBuilds, recordLive, finishBuilds, REGISTRY_DDL, migrateDirectoryRegistry } = await cli();
+  const { DeployLease, startBuilds, recordLive, finishBuilds, REGISTRY_DDL, migrateDirectoryRegistry, indexStatus, indexForget } = await cli();
   const exec: Exec = async (sql, ...p) => (await vars.EMBER_REGISTRY.prepare(sql).bind(...p).all()).results as Array<Record<string, unknown>>;
   for (const ddl of REGISTRY_DDL) await exec(ddl);
   await migrateDirectoryRegistry(exec, { tables: false });
@@ -112,7 +115,8 @@ it("a version without the index between two runs of the walk: its writes are nev
     await lease.release();
   };
   const lines: string[] = [];
-  const finish = (builds: Build[], workingMs: number) => finishBuilds({ exec, project: "app", env: "prod", target, sleep, builds, served: async (since: string[]) => ({ deployment: served.deployment, versions: since.map(() => served.versions) }), workingMs, log: (l: string) => lines.push(l) });
+  const command = { exec, project: "app", env: "prod", target, sleep, served: async (since: string[]) => ({ deployment: served.deployment, versions: since.map(() => served.versions) }), log: (l: string) => lines.push(l) };
+  const finish = (builds: Build[], workingMs: number) => finishBuilds({ ...command, builds, workingMs });
 
   await deploy(null);
   await run(A, "put", { email: "old@example.test" });
@@ -139,15 +143,34 @@ it("a version without the index between two runs of the walk: its writes are nev
   const next = await start();
   expect(next[0]!.build).toBeGreaterThan(builds[0]!.build);
   await live(next);
-  expect(await finish(next, 15_000)).toEqual({ state: "ready", shards: 4 });
+  // Stopped half way again, but the next deployment names this build: the walk goes on, and what a shard that was done wrote meanwhile is there.
+  down.add(C);
+  await expect.poll(async () => (await finish(next, 0)).why, { timeout: 15_000 }).toBe("1 shard is not done");
+  await run(A, "put", { email: "between@example.test" });
+  await deploy(next);
+  await run(B, "put", { email: "after@example.test" });
+  down.clear();
+  expect(await finish(next, 15_000)).toEqual({ state: "ready", shards: 2 });
   // Its last call of each lane says that nothing more comes, a moment after the shard is done.
   await expect.poll(() => lookup("nobody@example.test"), { timeout: 5_000 }).toEqual([[], true]);
+  await expect.poll(async () => [await lookup("between@example.test"), await lookup("after@example.test")], { timeout: 5_000 }).toEqual([[[A], true], [[B], true]]);
   await expect.poll(async () => [await lookup("old@example.test"), await lookup("new@example.test"), await lookup("gone@example.test")], { timeout: 5_000 }).toEqual([[[A], true], [[A], true], [[], true]]);
+
+  // What the operator's commands see of the same objects (index-commands.ts).
+  expect(await indexStatus(command)).toMatchObject({ warnings: [], indexes: [{ state: "complete", why: [], next: null }] });
+  const forget = { ...command, known: async () => [...SHARDS] };
+  await expect(indexForget(forget, A, true)).rejects.toThrow("answers and has rows of people.by_email");
+  expect(await lookup("old@example.test")).toEqual([[A], true]);
+  await run(A, "clear");
+  expect(await indexForget(forget, A, true)).toBe(true);
+  expect(lines.at(-1)).toContain("deleted from every index bucket");
+  expect(await lookup("old@example.test")).toEqual([[], true]);
 
   // Once more, with every bucket `ready`: complete answers miss what was written meanwhile until a command looks.
   await deploy(null);
   await run(B, "put", { email: "late@example.test" });
   await deploy(next);
-  expect(await finish(next, 15_000)).toMatchObject({ state: "restart", why: expect.stringContaining("Lookups of people.by_email are incomplete until the next deploy") });
+  expect((await indexStatus(command)).indexes).toMatchObject([{ state: "incomplete", stale: 128, why: [expect.stringContaining("a rollback")], next: "ember deploy --env prod" }]);
+  expect(await finish(next, 15_000)).toMatchObject({ state: "restart", lookups: expect.stringContaining("Lookups of people.by_email are incomplete until the next deploy") });
   expect((await lookup("late@example.test"))[1]).toBe(false);
 }, 60_000);
