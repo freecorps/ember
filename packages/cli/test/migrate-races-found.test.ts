@@ -1,0 +1,138 @@
+// A call beside a hash that becomes synchronous, whose function goes by another place than its name: what is not found may wait, and may do anything.
+import { beforeAll, describe, expect, it } from "vitest";
+import { app, compare, HEAD } from "./migrate-app.ts";
+
+/** `mark` changes after its wait what `tag` reads after its hash. */
+const B = `const shelf = { at: "a" }; type Shelf = { at: string }; type Mark = (s: Shelf) => Promise<string>; const mark: Mark = async (s) => { await turn(); await turn(); await turn(); await turn(); s.at = "b"; return ""; }; const calm: Mark = async (s) => { await turn(); return s.at.slice(9); }; const k = "mark" as string;
+const tag = async () => { const key = await hash("t"); return key + shelf.at; }; `;
+const P = (x: string, pre = "") => `${B} ${pre} return (await Promise.all([tag(), ${x}]))[0];`;
+const OPS = `const OPS: Record<string, Mark> = { mark, calm };`;
+/** How `mark` is called beside `tag`, or started before it. */
+const CALLED: ReadonlyArray<readonly [what: string, body: string]> = [
+  ["record", P(`OPS[k]!(shelf)`, OPS)],
+  ["record, by name", P(`OPS.mark!(shelf)`, OPS)],
+  ["record as const", P(`OPS.mark(shelf)`, `const OPS = { mark, calm };`)],
+  ["options", `${B} const run = async (o: { mark: Mark }) => (await Promise.all([tag(), o.mark(shelf)]))[0]; return await run({ mark });`],
+  ["options taken out", `${B} const run = async ({ mark: go }: { mark: Mark }) => (await Promise.all([tag(), go(shelf)]))[0]; return await run({ mark });`],
+  ["factory member", P(`make().mark(shelf)`, `const make = () => ({ mark });`)],
+  ["factory member named", P(`own.mark(shelf)`, `const make = () => ({ mark }); const own = make();`)],
+  ["factory that closes over it", P(`own.go()`, `const make = (s: Shelf) => ({ go: async () => { await turn(); s.at = "b"; return ""; } }); const own = make(shelf);`)],
+  ["tag in options", `${B} const run = async (o: { tag: () => Promise<string>; mark: Mark }) => (await Promise.all([o.tag(), o.mark(shelf)]))[0]; return await run({ tag, mark });`],
+  ["tag in options, mark by name", `${B} const run = async (o: { tag: () => Promise<string> }) => (await Promise.all([o.tag(), mark(shelf)]))[0]; return await run({ tag });`],
+  ["tag out of a record", `${B} const T: Record<string, () => Promise<string>> = { tag }; return (await Promise.all([T[k.replace("mark", "tag")]!(), mark(shelf)]))[0];`],
+  ["list", P(`LIST[k.length - 4]!(shelf)`, `const LIST: Mark[] = [mark, calm];`)],
+  ["map", P(`MAP.get(k)!(shelf)`, `const MAP = new Map<string, Mark>([["mark", mark], ["calm", calm]]);`)],
+  ["condition", P(`(k === "mark" ? mark : calm)(shelf)`)],
+  ["condition named", P(`go(shelf)`, `const go = k === "mark" ? mark : calm;`)],
+  ["named out of a record", P(`go(shelf)`, `${OPS} const go = OPS[k]!;`)],
+  ["taken out of a record", P(`go(shelf)`, `const OPS = { mark, calm }; const { mark: go } = OPS;`)],
+  ["let", P(`go(shelf)`, `let go = calm; if (k === "mark") go = mark;`)],
+  ["callback by name", P(`...[shelf].map(mark)`)],
+  ["callback out of a record", P(`...[shelf].map(OPS[k]!)`, OPS)],
+  ["callback out of a record, in a list", P(`Promise.all([shelf].map(OPS.mark!))`, OPS)],
+  ["class method", P(`desk.mark(shelf)`, `class Desk { async mark(s: Shelf) { await turn(); s.at = "b"; return ""; } } const desk = new Desk();`)],
+  ["class method, own field", `class Desk { at = "a"; async mark() { await turn(); this.at = "b"; return ""; } } const desk = new Desk(); const tag = async () => { const key = await hash("t"); return key + desk.at; }; return (await Promise.all([tag(), desk.mark()]))[0];`],
+  ["constructor", P(`new Job(shelf).done`, `class Job { done: Promise<string>; constructor(s: Shelf) { this.done = mark(s); } }`)],
+  ["getter", P(`o.go`, `const o = { get go() { return mark(shelf); } };`)],
+  ["call", P(`mark.call(undefined, shelf)`)],
+  ["bind", P(`go()`, `const go = mark.bind(undefined, shelf);`)],
+  ["below", P(`other()`, `${OPS} const other = async () => await OPS[k]!(shelf);`)],
+  ["below, returned", P(`other()`, `${OPS} const other = () => OPS[k]!(shelf);`)],
+  ["given to a helper", P(`each(OPS[k]!)`, `${OPS} const each = async (f: Mark) => await f(shelf);`)],
+  ["given to a helper by name", P(`each(mark)`, `const each = async (f: Mark) => await f(shelf);`)],
+  ["given to a helper in options", P(`each({ f: mark })`, `const each = async (o: { f: Mark }) => await o.f(shelf);`)],
+  ["given in options out of a record", P(`each({ f: OPS[k]! })`, `${OPS} const each = async (o: { f: Mark }) => await o.f(shelf);`)],
+  ["started before", `${B} ${OPS} const p = OPS[k]!(shelf); const r = await tag(); await p; return r;`],
+  ["void before", `${B} ${OPS} void OPS[k]!(shelf); const r = await tag(); await turn(); return r;`],
+  ["alone before", `${B} ${OPS} OPS[k]!(shelf); return await tag();`],
+  ["pushed before", `${B} const jobs: Promise<string>[] = []; jobs.push(mark(shelf)); const r = await tag(); await Promise.all(jobs); return r;`],
+  ["kept in a Map before", `${B} const jobs = new Map<string, Promise<string>>(); jobs.set("a", mark(shelf)); const r = await tag(); await Promise.all(jobs.values()); return r;`],
+  ["in an object before", `${B} const jobs = { a: mark(shelf) }; const r = await tag(); await jobs.a; return r;`],
+  ["any before", `${B} const go: any = mark; const p = go(shelf); const r = await tag(); await p; return r;`],
+  ["any beside", P(`go(shelf)`, `const go: any = mark;`)],
+  ["mapped before", `${B} ${OPS} const p = [shelf].map(OPS.mark!); const r = await tag(); await Promise.all(p); return r;`],
+  ["started by a function that gives nothing", `${B} const kick = (s: Shelf): void => { void mark(s); }; kick(shelf); return await tag();`],
+  ["the same, beside", P(`kick(shelf)`, `const kick = (s: Shelf): string => { void mark(s); return ""; };`)],
+  ["the same, in a loop of the language", `${B} [shelf].forEach((s) => { void mark(s); }); return await tag();`],
+  ["the same, by name", `${B} ${OPS} [shelf].forEach(OPS.mark!); return await tag();`],
+  ["a constructor before", `${B} class Job { constructor(s: Shelf) { void mark(s); } } new Job(shelf); return await tag();`],
+  ["a getter before", `${B} const o = { get go() { return mark(shelf); } }; const p = o.go; const r = await tag(); await p; return r;`],
+  ["an object with one", `${B} const start = (s: Shelf) => ({ done: mark(s) }); const p = start(shelf); const r = await tag(); await p.done; return r;`],
+  ["a call that is not found after the hash", `${B} const LATE = new Map<string, () => string>([["mark", () => shelf.at]]); const tag2 = async () => { const key = await hash("t"); return key + LATE.get(k)!(); }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  ["runs of one that calls what is not found", `${B} let n = 0; const ADD = new Map<string, () => number>([["mark", () => n++]]); const one = async (t: string, i: number) => { for (let j = 0; j < i * 3; j++) await turn(); ADD.get(k)!(); const key = await hash(t); return key + n; }; return await Promise.all(["a", "b", "c"].map(one));`],
+  ["then", P(`turn().then(() => { shelf.at = "b"; })`)],
+  ["then by name", P(`turn().then(late)`, `const late = () => { shelf.at = "b"; };`)],
+  ["then out of a record", P(`turn().then(L[k]!)`, `const L: Record<string, () => void> = { mark: () => { shelf.at = "b"; } };`)],
+  ["tag pushed", `${B} const jobs: Promise<string>[] = []; jobs.push(tag()); await mark(shelf); return (await Promise.all(jobs))[0];`],
+  ["tag in an object", `${B} const jobs = { a: tag() }; await mark(shelf); return await jobs.a;`],
+  ["tag in a loop, pushed", `${B} const jobs: Promise<string>[] = []; for (const s of [shelf, shelf]) { jobs.push(tag()); jobs.push(mark(s)); } return (await Promise.all(jobs))[0];`],
+  ["wrapped", P(`lazy(shelf)`, `const wrap = (f: Mark): Mark => async (s) => await f(s); const lazy = wrap(mark);`)],
+  ["curried", P(`go("x")(shelf)`, `const go = (_: string): Mark => mark;`)],
+  ["generator", P(`(async () => { for await (const x of gen()) void x; return ""; })()`, `async function* gen() { await turn(); shelf.at = "b"; yield 1; }`)],
+];
+/** How the shelf comes to either, and how the function with the hash is called. */
+const REACHED: ReadonlyArray<readonly [what: string, body: string]> = [
+  ["it in a Map", P(`mark(all.get("a")!)`, `const all = new Map([["a", shelf]]);`)],
+  ["it in a list", P(`mark(all[0]!)`, `const all = [shelf];`)],
+  ["it in an object", P(`mark(all.a)`, `const all = { a: shelf };`)],
+  ["it by a function", P(`mark(shelfOf())`, `const shelfOf = () => shelf;`)],
+  ["it by a function not found", P(`mark(AT.get("a")!())`, `const AT = new Map([["a", () => shelf]]);`)],
+  ["it found in a list", P(`mark(all.find((s) => s.at === "a")!)`, `const all = [shelf];`)],
+  ["it in a loop", P(`(async () => { for (const s of all) await mark(s); return ""; })()`, `const all = [shelf];`)],
+  ["it by another name", P(`mark(same)`, `const same = shelf;`)],
+  ["it put in a list later", P(`mark(all[0]!)`, `const all: Shelf[] = []; all.push(shelf);`)],
+  ["it put in a Map later", P(`mark(all.get("a")!)`, `const all = new Map<string, Shelf>(); all.set("a", shelf);`)],
+  ["it put in a list later, items", P(`...all.map(mark)`, `const all: Shelf[] = []; all.push(shelf);`)],
+  ["it held by a class", P(`desk.mark()`, `class Desk { s: Shelf; constructor(s: Shelf) { this.s = s; } async mark() { await turn(); await turn(); await turn(); this.s.at = "b"; return ""; } } const desk = new Desk(shelf);`)],
+  ["it in options, method not found", P(`BY.get("a")!.go(shelf)`, `const BY = new Map([["a", { go: mark }]]);`)],
+  ["object of a Map that has it", P(`BY.get("a")!.go()`, `const make = (s: Shelf) => ({ go: async () => { await turn(); await turn(); await turn(); s.at = "b"; return ""; } }); const BY = new Map([["a", make(shelf)]]);`)],
+  ["read by another name after", `${B} const same = shelf; const tag2 = async () => { const key = await hash("t"); return key + same.at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  ["read out of a Map after", `${B} const all = new Map([["a", shelf]]); const tag2 = async () => { const key = await hash("t"); return key + all.get("a")!.at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  ["read by a function after", `${B} const at = () => shelf.at; const tag2 = async () => { const key = await hash("t"); return key + at(); }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  ["read as text after", `${B} const tag2 = async () => { const key = await hash("t"); return key + JSON.stringify(shelf); }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  ["read by a getter after", `${B} const o = { get at() { return shelf.at; } }; const tag2 = async () => { const key = await hash("t"); return key + o.at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  ["read in a pattern after", `${B} const tag2 = async () => { const key = await hash("t"); const { at } = shelf; return key + at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  ["a part given in a part", `${B} const put = async (i: { box: Shelf }) => { await turn(); await turn(); await turn(); BY.get("a")!(i.box); return ""; }; const BY = new Map([["a", (s: Shelf) => { s.at = "b"; }]]); return (await Promise.all([tag(), put({ box: shelf })]))[0];`],
+  ["a method of a part, not found", `${B} class Box { s: Shelf; constructor(s: Shelf) { this.s = s; } set(at: string) { this.s.at = at; } } const put = async (i: { box: any }) => { await turn(); await turn(); await turn(); i.box.set("b"); return ""; }; return (await Promise.all([tag(), put({ box: new Box(shelf) })]))[0];`],
+  ["the hash in a helper that gets the object", `${B} const tag2 = async (s: Shelf) => { const key = await hash("t"); return key + s.at; }; const T2: Record<string, typeof tag2> = { mark: tag2 }; return (await Promise.all([T2[k]!(shelf), mark(shelf)]))[0];`],
+  ["the hash in a helper out of a Map", `${B} const tag2 = async (s: Shelf) => { const key = await hash("t"); return key + s.at; }; const T2 = new Map([["mark", tag2]]); return (await Promise.all([T2.get(k)!(shelf), mark(shelf)]))[0];`],
+  ["the hash in a helper out of a Map, before", `${B} const tag2 = async (s: Shelf) => { const key = await hash("t"); return key + s.at; }; const T2 = new Map([["mark", tag2]]); const p = mark(shelf); const r = await T2.get(k)!(shelf); await p; return r;`],
+  ["the hash in a class", `${B} class Tag { async tag() { const key = await hash("t"); return key + shelf.at; } } return (await Promise.all([new Tag().tag(), mark(shelf)]))[0];`],
+  ["the hash in a class out of a Map", `${B} class Tag { async tag() { const key = await hash("t"); return key + shelf.at; } } const T2 = new Map([["a", new Tag()]]); return (await Promise.all([T2.get("a")!.tag(), mark(shelf)]))[0];`],
+  ["the hash by call", `${B} return (await Promise.all([tag.call(undefined), mark(shelf)]))[0];`],
+  ["the hash by any", `${B} const t: any = tag; return (await Promise.all([t(), mark(shelf)]))[0];`],
+  ["the hash by a list of functions", `${B} return (await Promise.all([tag, () => mark(shelf)].map((f) => f())))[0];`],
+  ["the hash given to a list helper", `${B} const all = async (fs: Array<() => Promise<string>>) => await Promise.all(fs.map((f) => f())); return (await all([tag, () => mark(shelf)]))[0];`],
+  ["the hash given to a list helper by a loop", `${B} const all = async (fs: Array<() => Promise<string>>) => { const ps: Promise<string>[] = []; for (const f of fs) ps.push(f()); return await Promise.all(ps); }; return (await all([tag, () => mark(shelf)]))[0];`],
+  ["the hash in a list of an object, by a function", `${B} const T2 = { tags: [tag] }; const at = (i: number) => T2.tags[i]; return (await Promise.all([at(0)!(), mark(shelf)]))[0];`],
+  ["the hash in a loop of functions out of a Map", `${B} const T2 = new Map([["a", tag], ["b", () => mark(shelf)]]); return (await Promise.all([...T2.values()].map((f) => f())))[0];`],
+  ["the hash in a list of functions, in options", `${B} const both = async (o: { fs: Array<() => Promise<string>> }) => await Promise.all(o.fs.map((f) => f())); return (await both({ fs: [tag, () => mark(shelf)] }))[0];`],
+  ["the hash in a list, spread", `${B} const tag2 = async () => { const [key] = await Promise.all(["t"].map((t) => hash(t))); return key + shelf.at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  ["the hash returned by a helper", `${B} const early = () => hash("t"); const tag2 = async () => { const key = await early(); return key + shelf.at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  ["the hash in a condition", `${B} const tag2 = async () => { const key = k === "mark" ? await hash("t") : ""; return key + shelf.at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+];
+/** None of these shares anything that changes. */
+const NONE: ReadonlyArray<readonly [what: string, body: string]> = [
+  ["all of a record that only read", P(`ONLY[k]!(shelf)`, `const ONLY: Record<string, Mark> = { mark: calm, calm };`)],
+  ["a function that is not found, beside texts", `${B} const all = new Map<string, Mark>([["mark", calm]]); const name = "n"; const tag2 = async () => { const key = await hash("t"); return key + name + k; }; return (await Promise.all([tag2(), all.get(k)!(shelf)]))[0];`],
+  ["functions of a list that share nothing", `const all = async (fs: Array<() => Promise<string>>) => await Promise.all(fs.map((f) => f())); return await all([async () => await hash("t"), async () => { await turn(); return "b"; }]);`],
+  ["one that is not found, and waited for before", `${B} const all = new Map([["mark", mark]]); await all.get(k)!(shelf); return await tag();`],
+  ["one of the language, given a function by its name", `${B} const up = (s: string) => s.toUpperCase(); const names = ["a"].map(up); const key = await hash("t"); return [key, shelf.at, names];`],
+];
+const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
+export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
+
+describe.each([["called", CALLED, true], ["reached", REACHED, true], ["shared", NONE, false]] as const)("a race with what is not found by its name: %s", (name, cases, isItem) => {
+  let a: Awaited<ReturnType<typeof app>>;
+  let out: Awaited<ReturnType<typeof compare>>;
+  beforeAll(async () => {
+    a = await app(`races-found-${name}`, `${HEAD}const encoder = new TextEncoder();\nconst turn = () => Promise.resolve();\n${cases.map(([, body], i) => `${PRE(i)}export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body.replace(/\bhash\(/g, `hash${i}(`)} } });\n`).join("")}`);
+    out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
+  });
+  it.each(cases.map(([what], i) => [what, i] as const))("%s", (_, i) => {
+    expect(out[`ask${i}`]!.original[0]).toHaveProperty("value");
+    expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);
+    const items = a.r.findings.filter((f) => f.severity === "manual" && f.message.includes(`mutation add${i} `)).map((f) => f.message);
+    expect(items).toEqual(isItem ? [expect.stringMatching(/is awaited \(b\.ts:\d+\) before .* is (read|changed), which /)] : []);
+  });
+});

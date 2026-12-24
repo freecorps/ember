@@ -110,6 +110,19 @@ export interface Outline {
   sees: ReadonlySet<ts.Node>;
   changes: ReadonlyMap<ts.Node, string>;
 }
+/** What is found of the functions in a value. */
+interface Code {
+  fs: Set<FnNode>;
+  ds: Set<ts.Node>;
+  isOpen: boolean;
+}
+/** What some code runs that is written elsewhere. */
+export interface Below {
+  bodies: readonly ts.Node[];
+  /** The calls of which it is not found. */
+  open: readonly ts.Node[];
+  waits: boolean;
+}
 /** What is put in an object, and where it goes. */
 interface Fills {
   put: ts.Expression[];
@@ -217,7 +230,7 @@ export class Database {
     const sees = new Set<ts.Node>();
     const changes = new Map<Held, string>(own.changes);
     for (const d of own.sees) if (typeof d !== "string") sees.add(d);
-    for (const b of own.runs) {
+    for (const b of this.runsOf(n).bodies) {
       const at = this.above.get(b);
       if (at !== undefined) {
         low = Math.min(low, at); // (it is among what it calls)
@@ -240,7 +253,7 @@ export class Database {
     const all = new Map<ts.Node, string>();
     const isWhole = low < depth || this.leftBy(n, new Set([n])).size > 0;
     if (isWhole) for (const d of this.of(n).sees) if (typeof d !== "string") sees.add(d);
-    for (const [d, how] of isWhole ? this.of(n).changes : changes) if (typeof d !== "string") all.set(d, how);
+    for (const [d, how] of isWhole ? [...changes, ...this.of(n).changes] : changes) if (typeof d !== "string") all.set(d, how);
     const out: Outline = { sees, changes: all };
     this.outlines.set(n, out);
     return out;
@@ -260,26 +273,144 @@ export class Database {
     else if (g?.body && g !== skipOuter(e)) for (const d of this.outline(g.body).sees) void (this.isOf(d, g) || found.add(d)); // (`begin(lentOf, title)`)
     else if (!this.mayRun(e)) this.roots(ts.isSpreadElement(e) ? e.expression : e, e, found);
     else found.add("any");
-    const out = found.has("any") ? this.outline(e).sees : new Set([...found].filter((d) => typeof d !== "string"));
+    const out = found.has("any") ? new Set([...this.outline(e).sees, ...this.changedBy(e).sees]) : new Set([...found].filter((d) => typeof d !== "string"));
     this.origins.set(e, out);
     return out;
   }
   private readonly origins = new Map<ts.Node, ReadonlySet<ts.Node>>();
-  /** What the function that `e` is, or the functions in it, read and change when they are called; and the parameters around it that they call. */
-  changedBy(e: ts.Expression): { sees: ReadonlySet<ts.Node>; changes: ReadonlySet<ts.Node>; calls: ReadonlySet<ts.Node> } {
-    const own = this.paramOf(e);
-    if (own) return { sees: new Set(), changes: new Set(), calls: new Set([own]) };
-    const g = this.callback(e);
-    const n = g?.body ?? e;
-    if (!g && !this.mayRun(e)) return { sees: new Set(), changes: new Set(), calls: new Set() };
-    const of = (ds: Iterable<ts.Node>) => new Set([...ds].filter((d) => !g || !this.isOf(d, g)));
-    return { sees: of(this.outline(n).sees), changes: of(this.outline(n).changes.keys()), calls: this.calledIn(n) };
+  /**
+   * What the function that `e` is, or the functions in it, read and change when they are called; the parameters around it that they
+   * call; and whether one of them is not found.
+   */
+  changedBy(e: ts.Expression): { sees: ReadonlySet<ts.Node>; changes: ReadonlySet<ts.Node>; calls: ReadonlySet<ts.Node>; fs: readonly FnNode[]; isOpen: boolean } {
+    const { fs, ds, isOpen } = this.functionsIn(e);
+    const of = (what: (n: ts.Node) => Iterable<ts.Node>) => [...fs].flatMap((f) => (f.body ? [...what(f.body)].filter((d) => !this.isOf(d, f)) : []));
+    return { sees: new Set(of((n) => this.outline(n).sees)), changes: new Set(of((n) => this.outline(n).changes.keys())), calls: new Set([...ds, ...of((n) => this.calledIn(n))]), fs: [...fs], isOpen };
+  }
+  /** The functions that `e` is, or that are in it, the parameters that they come by (`ds`), and whether there may be another. */
+  private functionsIn(e: ts.Expression, out: Code = { fs: new Set(), ds: new Set(), isOpen: false }, depth = 0): Code {
+    const x = skipOuter(e);
+    const to = (y: ts.Expression): Code => this.functionsIn(y, out, depth + 1);
+    const lost = (): Code => ((out.isOpen = true), out);
+    if (!isFnNode(x) && !this.mayRun(x)) return out;
+    const fs = this.runBy(x);
+    if (fs) return fs.forEach((f) => out.fs.add(f)), out;
+    if (depth > 8) return lost();
+    const d = this.givenFor(x);
+    if (d) return out.ds.add(d), out;
+    if (ts.isConditionalExpression(x)) return to(x.whenTrue), to(x.whenFalse);
+    if (ts.isBinaryExpression(x)) return to(x.left), to(x.right);
+    if (ts.isAwaitExpression(x)) return to(x.expression);
+    if (ts.isArrayLiteralExpression(x)) return x.elements.forEach((y) => to(ts.isSpreadElement(y) ? y.expression : y)), out;
+    if (ts.isObjectLiteralExpression(x)) {
+      for (const p of x.properties)
+        if (ts.isPropertyAssignment(p)) to(p.initializer);
+        else if (ts.isShorthandPropertyAssignment(p)) to(p.name);
+        else if (ts.isSpreadAssignment(p)) to(p.expression);
+        else if (ts.isMethodDeclaration(p)) out.fs.add(p);
+        else out.isOpen = true; // (an accessor)
+      return out;
+    }
+    const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
+    return init ? to(init) : lost();
   }
   /** The parameter that `e` names, of a function or an object with one: what runs is what a call of the function around it gives. */
   private paramOf(e: ts.Expression): ts.Declaration | undefined {
     const x = skipOuter(e);
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     return d && ts.isParameter(ownerOf(d)) && this.a.checker.getTypeAtLocation(x).getCallSignatures().length > 0 && !this.a.ctxPath(x) ? d : undefined;
+  }
+  /** The functions that a call of `e` runs. Undefined: not all of them are found. */
+  runBy(e: ts.Expression): readonly FnNode[] | undefined {
+    const x = skipOuter(e);
+    return isFnNode(x) ? [x] : (this.targets(x) ?? this.callbacks(x) ?? (this.a.mayBeOwn(x) ? this.a.callers.records.calledAt(x) : undefined));
+  }
+  /**
+   * What `n` runs that is written elsewhere: the bodies that are found, and the calls of which they are not (`open`), which may do
+   * anything, after a wait too. Not of what a parameter around it is given: that is `calledIn`. `waits`: a package gives a Promise.
+   */
+  runsOf(n: ts.Node): Below {
+    const hit = this.running.get(n);
+    if (hit) return hit;
+    const bodies = new Set<ts.Node>(this.ownOf(n).runs);
+    const open = new Set<ts.Node>();
+    let waits = false;
+    const visit = (x: ts.Node): void => {
+      if (ts.isTypeNode(x)) return;
+      if (ts.isCallExpression(x)) {
+        const { fs, by, isPackage, isOpen } = this.runner(x);
+        for (const f of fs) {
+          if (!f.body) continue;
+          bodies.add(f.body);
+          // (`each({ f: mark })`: what it calls of what it is given.)
+          for (const d of this.calledIn(f.body))
+            if (this.isOf(d, f))
+              for (const e of this.argsOf({ f, x }, ownerOf(d))) {
+                const code = e && ts.isExpression(e) ? this.functionsIn(e) : undefined;
+                for (const g of code?.fs ?? []) if (g.body) bodies.add(g.body);
+                if (code?.isOpen) open.add(x);
+              }
+        }
+        if (isOpen || by.some((e) => !this.givenFor(e))) open.add(x);
+        waits ||= !!isPackage && this.isThenable(x);
+      }
+      ts.forEachChild(x, visit);
+    };
+    visit(n);
+    const out: Below = { bodies: [...bodies], open: [...open], waits };
+    this.running.set(n, out);
+    return out;
+  }
+  private readonly running = new Map<ts.Node, Below>();
+  /** By its type: a Promise, a list that has some, or anything. */
+  isThenable(e: ts.Expression): boolean {
+    const { checker } = this.a;
+    const is = (t: ts.Type, depth: number): boolean =>
+      partsOf(t).some((x) => isOpen(x) || !!checker.getPropertyOfType(checker.getApparentType(x), "then") || (depth < 3 && !!((x as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) && checker.getTypeArguments(x as ts.TypeReference).some((y) => y !== x && is(y, depth + 1))));
+    return is(checker.getTypeAtLocation(e), 0);
+  }
+  /** Whether a read of `x` runs code of the app. */
+  isAccessor(x: ts.PropertyAccessExpression): boolean {
+    return this.written.accessors.has(x.name.text) && this.runsOf(x).bodies.length > 0;
+  }
+  /** Whether what `d` holds may be another later: one that is set again, or an object. */
+  mayChange(d: ts.Node): boolean {
+    if (!(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d))) return true;
+    return this.a.reassigned(d) || !this.isFixed(this.a.checker.getTypeAtLocation(d));
+  }
+  /** The functions that a call runs, and what it calls, or has the language or a package call, that is not found (`by`). */
+  private runner(x: ts.CallExpression): { fs: readonly FnNode[]; by: readonly ts.Expression[]; isPackage?: boolean; isOpen?: boolean } {
+    const { a } = this;
+    const callee = skipOuter(x.expression);
+    const own = isFnNode(callee) ? [] : this.runBy(callee);
+    if (own) return { fs: own, by: [] };
+    if (a.ctxPath(callee) || a.isQueryTerminal(x) || a.components.touches(x) || this.isQuery(x) || this.isRange(callee)) return { fs: [], by: [] };
+    const d = a.checker.getResolvedSignature(x)?.declaration;
+    const on = ts.isPropertyAccessExpression(callee) ? callee.expression : undefined;
+    const isLanguage = !!on && this.isLibrary(d);
+    if (!isLanguage && !this.isLibrary(a.declOf(callee)) && (a.mayBeOwn(callee) || (!d && !this.isImported(callee)))) return { fs: [], by: [x.expression] };
+    // (`f.call(box)`: what it is given goes by other places.)
+    if (isLanguage && ["call", "apply"].includes((callee as ts.PropertyAccessExpression).name.text)) return { fs: [], by: [], isOpen: true };
+    // (`ids.map(f)`, `each(ids, f)` of a package.)
+    const given = [...x.arguments.filter((e) => !isFnNode(skipOuter(e)) && a.checker.getTypeAtLocation(e).getCallSignatures().length > 0)];
+    const all = given.map((e) => ({ e, fs: this.runBy(e) }));
+    return { fs: all.flatMap((y) => y.fs ?? []), by: all.flatMap(({ e, fs }) => (fs || this.isLibrary(a.declOf(skipOuter(e))) ? [] : [e])), isPackage: !isLanguage };
+  }
+  /** `f`, `ns.f`, `tools.list.f`: of what a package exports. */
+  private isImported(e: ts.Expression): boolean {
+    let x = skipOuter(e);
+    while (ts.isPropertyAccessExpression(x)) x = skipOuter(x.expression);
+    const own = ts.isIdentifier(x) ? this.a.symbolOf(x)?.declarations?.[0] : undefined;
+    return !!own && (ts.isImportSpecifier(own) || ts.isImportClause(own) || ts.isNamespaceImport(own));
+  }
+  /** The parameter that `e`, which is called, is of: `count`, `given.count`, `go` of `const { go } = given;`. */
+  private givenFor(e: ts.Expression, depth = 0): ts.Declaration | undefined {
+    let x = skipOuter(e);
+    while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) x = skipOuter(x.expression);
+    const d = ts.isIdentifier(x) && !this.a.ctxPath(x) ? this.a.declOf(x) : undefined;
+    const of = d && ownerOf(d);
+    if (!of || ts.isParameter(of)) return d;
+    return depth < 8 && ts.isVariableDeclaration(of) && of.initializer && !this.a.reassigned(of) ? this.givenFor(of.initializer, depth + 1) : undefined;
   }
   /**
    * The parameters, of a function that `n` is in, that `n` calls, or a function that it calls, where what they run is not known
@@ -309,18 +440,16 @@ export class Database {
     round.open.add(n);
     const { size } = out;
     const add = (e: ts.Expression): void => {
-      let x = skipOuter(e);
-      while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) x = skipOuter(x.expression);
-      const d = ts.isIdentifier(x) && !this.a.ctxPath(x) ? this.a.declOf(x) : undefined;
-      if (d && ts.isParameter(ownerOf(d)) && !this.isIn(d, n)) out.add(d);
+      const d = this.givenFor(e);
+      const x = skipOuter(e);
+      for (const y of d ? [d] : ts.isObjectLiteralExpression(x) || ts.isArrayLiteralExpression(x) ? this.functionsIn(x).ds : []) if (!this.isIn(y, n)) out.add(y);
     };
     const visit = (x: ts.Node): void => {
       if (ts.isTypeNode(x)) return;
       if (ts.isCallExpression(x)) {
-        const fs = this.targets(x.expression);
-        const by = this.a.checker.getResolvedSignature(x)?.declaration;
-        if (!fs && by && this.isSeen(by)) add(x.expression);
-        for (const f of fs ?? []) if (f.body) for (const d of this.calledFrom(f.body, round)) if (this.isOf(d, f)) for (const e of this.argsOf({ f, x }, ownerOf(d))) e && ts.isExpression(e) && add(e);
+        const { fs, by } = this.runner(x);
+        by.forEach(add);
+        for (const f of fs) if (f.body) for (const d of this.calledFrom(f.body, round)) if (this.isOf(d, f)) for (const e of this.argsOf({ f, x }, ownerOf(d))) e && ts.isExpression(e) && add(e);
       }
       ts.forEachChild(x, visit);
     };
@@ -1385,8 +1514,10 @@ export class Database {
     if (ts.isPropertyAccessExpression(callee) && PURE.has(name) && this.isQuery(callee.expression)) return; // (`q.withIndex(...)`)
     if (this.isRange(callee)) return;
     if (ts.isNewExpression(x) && this.made(callee, own)) return;
-    if (this.mayReach(x)) return all();
+    const isAny = this.mayReach(x);
+    if (isAny) all(); // (and what it is given, for who asks which variables it changes: races.ts)
     for (const e of x.arguments ?? []) if (!this.isOwn(e, n, true)) this.changed(e, "", own.changes, n);
+    if (isAny) return;
     // (`tally.set(5)`, of an object that a package has; `R.sum(rows)` of `import * as R` is a function of it.)
     const of = ts.isPropertyAccessExpression(callee) ? this.objectOf(callee.expression) : undefined;
     if (of && isPure(name)) own.sees.add(of);
