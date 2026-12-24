@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { anyApi, fromAuth, defineErrors, defineSchema, defineTriggers, defineShard, defineTable, actionGeneric as action, mutationGeneric as mutation, queryGeneric as query, internalMutationGeneric as internalMutation, unsafeRef, v, type ApiFromModules } from "@freecorps/ember-server";
+import { anyApi, AppError, MAX_ANSWER_BYTES, fromAuth, defineErrors, defineSchema, defineTriggers, defineShard, defineTable, actionGeneric as action, mutationGeneric as mutation, queryGeneric as query, internalMutationGeneric as internalMutation, unsafeRef, v, type ApiFromModules } from "@freecorps/ember-server";
 import { emberTest, expectError } from "../src/index.ts";
 import { harnessCatalog } from "../src/catalog-layout.ts";
 import { harnessReplicas } from "../src/replicas-layout.ts";
@@ -201,6 +201,29 @@ describe("an answer that cannot be encoded (#520)", () => {
       await expect(call()).rejects.toMatchObject({ code: "ResultNotEncodable", message: "The result of answers:bad cannot be encoded: no rows" });
     }
     expect(await t.query(api.messages.list, { room: "a" })).toEqual([]);
+  });
+
+  it("a copy is answered, and an error's data is copied or left out, as from a shard", async () => {
+    class Point { x = 1; }
+    let reads = 0;
+    const Refused = (data: unknown) => new AppError("Refused", "refused", data);
+    const answers = {
+      value: mutation({ args: {}, handler: () => ({ at: new Point(), get n() { return ++reads; } }) }),
+      large: mutation({ args: {}, handler: () => "x".repeat(MAX_ANSWER_BYTES) }),
+      instance: mutation({ args: {}, handler: () => { throw Refused({ at: new Point() }); } }),
+      getter: mutation({ args: {}, handler: () => { throw Refused({ get n(): never { throw new Error("no n"); } }); } }),
+      bare: mutation({ args: {}, handler: () => { throw Object.create(null); } }),
+    };
+    using t = emberTest({ schema, modules: { messages, answers } });
+    const value = (await t.mutation(anyApi.answers!.value!, {})) as { at: object; n: number };
+    expect([value.n, value.n, value.at instanceof Point, value.at]).toEqual([1, 1, false, { x: 1 }]);
+    await expect(t.mutation(anyApi.answers!.large!, {})).rejects.toMatchObject({ code: "ResultNotEncodable", message: expect.stringContaining("the limit is 4194304") });
+    const thrown = async (name: string) => t.mutation(anyApi.answers![name]!, {}).then(() => null, (e: unknown) => e as AppError<string, unknown>);
+    const [instance, getter, bare] = [await thrown("instance"), await thrown("getter"), await thrown("bare")];
+    expect((instance!.data as { at: object }).at instanceof Point).toBe(false);
+    expect(instance).toMatchObject({ code: "Refused", data: { at: { x: 1 } } });
+    expect([getter!.code, getter!.data]).toEqual(["Refused", undefined]);
+    expect(bare!.message).toBe("What was thrown cannot be read");
   });
 });
 

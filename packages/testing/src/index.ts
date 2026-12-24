@@ -34,7 +34,9 @@ import {
   failApi,
   compareCodePoints,
   errorFromWire,
+  answerCopy,
   errorInfo,
+  sendableError,
   flattenFunctions,
   getFunctionName,
   answerOf,
@@ -86,7 +88,6 @@ import {
 } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import {
-  encodeJson,
   FUNCTION_NAME,
   FUNCTION_SHARD,
   getFunctionShard,
@@ -629,13 +630,13 @@ export function emberTest(options: EmberTestOptions): EmberTest {
 
   /** Rethrows engine errors as they would reach a client (code, data, kind). */
   const asClientError = (e: unknown): never => {
-    throw errorFromWire(errorInfo(e));
+    throw errorFromWire(sendableError(errorInfo(e)));
   };
 
   /** Arguments as the function gets them: a copy, as over the wire. The test, or a job that is retried, uses its own again. */
   const sent = (args: unknown): unknown => handOver(args ?? {});
-  /** A mutation whose answer has no wire form fails and stores nothing, as in a shard (`ResultNotEncodable`). */
-  const encodable = (value: unknown): unknown => (encodeJson(value), value);
+  /** As in a shard: a mutation whose answer has no wire form fails and stores nothing (`ResultNotEncodable`), and a copy is answered. */
+  const answer = (value: unknown): unknown => answerCopy(value).value;
 
   const queue = (shard: string, scheduled: Job[], cancelled: string[]) => {
     for (const id of cancelled) {
@@ -779,7 +780,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const runMutation = (name: AnyFunctionReference | string, args: unknown, shard: string) => {
       let r;
       try {
-        r = outsideAction(() => engineOf(shard).runMutation(name as never, sent(args), auth, { answer: encodable }));
+        r = outsideAction(() => engineOf(shard).runMutation(name as never, sent(args), auth, { answer }));
       } catch (e) {
         return asClientError(e);
       }

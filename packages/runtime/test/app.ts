@@ -5,6 +5,7 @@
 import {
   action,
   AppError,
+  MAX_ANSWER_BYTES,
   fromAuth,
   defineErrors,
   internalAction,
@@ -313,7 +314,25 @@ const answers: Record<string, (ctx: M) => unknown> = {
   late: (ctx) => ({ get rows() { return ctx.db.query("messages").withIndex("by_channel", (q: any) => q.eq("channel", "x")).collect(); } }),
   function: () => ({ f: () => 1 }),
   symbol: () => Symbol("s"),
+  /** A new number at each read. */
+  counting: () => {
+    let reads = 0;
+    return { get n() { return ++reads; } };
+  },
+  huge: () => "x".repeat(MAX_ANSWER_BYTES),
+  large: () => "x".repeat(MAX_ANSWER_BYTES - 2),
+  // 3 bytes each: over the limit in bytes, well under it in characters.
+  hugeWide: () => "€".repeat(MAX_ANSWER_BYTES / 3),
   cycle,
+  hugeError: () => {
+    throw new AppError("Refused", "m".repeat(9_000_000), { s: "x".repeat(9_000_000) });
+  },
+  nullError: () => {
+    throw Object.create(null);
+  },
+  getterError: () => {
+    throw Object.defineProperty(new Error("x"), "message", { get() { throw new Error("no message"); } });
+  },
   errorData: () => {
     throw new AppError("Refused", "refused", { reason: 1, get rows(): never { throw new Error("no rows"); } });
   },

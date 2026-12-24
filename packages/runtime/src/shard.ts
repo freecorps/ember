@@ -4,7 +4,10 @@ import { installModuleEnv } from "./module-env.ts";
 import { claimKey, encodeParts, rowDiffJson, unverifiedJwtPayload, valueDiffJson, type EncodedValue } from "@freecorps/ember-values";
 import {
   createMatchIndex,
+  answerCopy,
+  answerText,
   errorInfo,
+  sendableError,
   kindReceivesReplicated,
   readReplicaStatus,
   replicaTablesOf,
@@ -1010,28 +1013,6 @@ interface Pending {
 }
 
 const qidKey = (qid: Id) => JSON.stringify(qid);
-/**
- * A copy of `value` (whose JSON is `text`) that no later read can make fail and that Durable Object RPC takes: it refuses
- * an instance of a class, and would run a getter again (#520).
- */
-function detached(value: unknown, text: string): unknown {
-  if (typeof value !== "object" || value === null) return value;
-  try {
-    return structuredClone(value);
-  } catch {
-    return parse(text);
-  }
-}
-/** `e` as it can travel: its `data` read once, here, and left out when it cannot be encoded. */
-function sendable(e: WireError): WireError {
-  if (e.data === undefined) return e;
-  try {
-    return { ...e, data: detached(e.data, stringify(e.data)) as NonNullable<WireError["data"]> };
-  } catch {
-    const { data: _data, ...rest } = e;
-    return rest;
-  }
-}
 /** `{t:"mres", mid, ...outcome}` from the outcome's JSON (`{"ok":…}`), equal to encoding the object form. */
 const mresFrame = (mid: Id, outcome: string): string => `{"t":"mres","mid":${stringify(mid)},${outcome.slice(1)}`;
 /** Key of a mutation outcome: identity key, client id, qidKey(mid). */
@@ -1064,6 +1045,12 @@ const entryUnits = (e: OutcomeEntry): number => stringify([e[0], e[1], e[2], e[3
  * for a later row, so the value never grows past the limit because of them.
  */
 const MAX_RING_ROW_UNITS = 512 * 1024;
+/**
+ * The most a commit's own outcomes put in its ring row together: the length of their JSON, 3 MiB at worst as the row holds
+ * it (3 bytes a unit, or 2 for one it escapes), next to the commit's changes. One that does not fit has a dedup row of its
+ * own (#520): answers that fit alone never add up to a value SQLite refuses, which would undo the whole group.
+ */
+const MAX_RING_OUTCOME_UNITS = 1024 * 1024;
 
 const isExpired = (identity: Identity | null): boolean => identity?.exp !== undefined && identity.exp * 1000 <= Date.now();
 
@@ -5595,9 +5582,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           const inRing: OutcomeEntry[] = [];
           const inTable: OutcomeEntry[] = [];
           const volatile: OutcomeEntry[] = [];
+          let ringUnits = 0;
+          const toRing = (e: OutcomeEntry) => {
+            const fits = ringUnits + e[3].length <= MAX_RING_OUTCOME_UNITS;
+            if (fits) ringUnits += e[3].length;
+            (fits ? inRing : inTable).push(e);
+          };
           results.forEach((r, j) => {
             const i = toRun[j]!;
-            const out: MutationOutcome = r.ok ? { ok: true, value: r.value, version: v } : { ok: false, error: sendable(r.error) };
+            const out: MutationOutcome = r.ok ? { ok: true, value: r.value, version: v } : { ok: false, error: sendableError(r.error) };
             outcomes[i] = out;
             const d = batch[i]!.dedup;
             if (!d || (!out.ok && d.okOnly)) return;
@@ -5606,10 +5599,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             else if (batch[i]!.acks && (!r.ok || (!wroteRows && !r.changes.length && !r.scheduled.length && !r.cancelled?.length && r.files === false && !r.authCommands))) {
               // No effect (an error is undone by its savepoint), for a client that acknowledges: in the ring row if
               // there is one (flagged: never spilled), else in memory (a large one in the dedup table, as before).
-              if (all.length) inRing.push([e[0], e[1], e[2], e[3], 1]);
+              if (all.length) toRing([e[0], e[1], e[2], e[3], 1]);
               else if (entryUnits(e) > MAX_VOLATILE_ENTRY_UNITS) inTable.push(e);
               else volatile.push(e);
-            } else (all.length ? inRing : inTable).push(e);
+            } else if (all.length) toRing(e);
+            else inTable.push(e);
           });
           const rest = () => {
             if (this.due.active) results.forEach((r, j) => r.ok && r.changes.length && ADMIN_EDITS.has(items[j]!.name) && this.due.operatorWrote(items[j]!.args as { table: string; id: string }, r.changes));
@@ -5631,9 +5625,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           maxBytes: GROUP_BYTES,
           // Here, not at the commit: an answer that cannot be encoded fails its own mutation, and undoes no other (#520).
           answer: (value, j) => {
-            const text = (texts[j] = stringify(value));
             // A socket gets the text. The rest get the value over RPC, which must not refuse it once the row is stored.
-            return batch[toRun[j]!]!.origin ? value : detached(value, text);
+            const a = batch[toRun[j]!]!.origin ? { text: answerText(value), value } : answerCopy(value);
+            texts[j] = a.text;
+            return a.value;
           },
         }));
         this.insideEnded(true);
