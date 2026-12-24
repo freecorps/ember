@@ -337,10 +337,13 @@
         "typescript": "^5.9.3",
       },
       "devDependencies": {
+        "@freecorps/ember-agent": "workspace:*",
         "@freecorps/ember-dashboard": "workspace:*",
         "@freecorps/ember-expo-updates": "workspace:*",
         "@freecorps/ember-migrations": "workspace:*",
+        "@freecorps/ember-rate-limit": "workspace:*",
         "@freecorps/ember-testing": "workspace:*",
+        "@freecorps/ember-workpool": "workspace:*",
         "convex": "1.52.0",
         "convex-helpers": "0.1.140",
         "wrangler": "^4.157.0",

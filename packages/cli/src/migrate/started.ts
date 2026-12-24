@@ -255,7 +255,7 @@ export class StartedCalls {
       const segs = a.chain(x)!;
       return !segs.includes("normalizeId") && (!segs.includes("query") || QUERY_TERMINALS.has(segs[segs.length - 1]!));
     }
-    if (a.isQueryTerminal(x) || a.auth?.classify(x)?.k === "sync") return true;
+    if (a.isQueryTerminal(x) || a.auth?.classify(x)?.k === "sync" || a.components.turnCtx(x)) return true;
     if (a.promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
     const own = a.functionOf(skipOuter(x.expression));
     // (`fn(x)`, of a function that is given it by all that call it.)

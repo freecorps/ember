@@ -19,6 +19,7 @@ import ts from "typescript";
 import { Awaits } from "./awaits.ts";
 import { Callers } from "./callers.ts";
 import { Caches, MODULE_WHY } from "./caches.ts";
+import { ComponentCalls } from "./component-calls.ts";
 import type { State } from "./module-state.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
@@ -451,6 +452,7 @@ export class Analysis {
   /** Promises held before they are awaited. */
   readonly held = new Held(this);
   /** Caches of them, and what module-level variables keep of the database. */
+  readonly components = new ComponentCalls(this);
   readonly caches = new Caches(this, this.held);
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
@@ -1447,6 +1449,7 @@ export class Analysis {
     const up = outerOf(n).parent;
     // (In an app that was converted.)
     if (ts.isCallExpression(up) && this.importOf(up.expression)?.name === "syncValue") return false;
+    if (this.components.turnCtx(n)) return true;
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === "getUserIdentity") return true;
     if (!this.isSyncCtxCall(n)) return false;
     const segs = this.chain(n)!;
@@ -1454,7 +1457,7 @@ export class Analysis {
   }
   /** Whether the call is written as `syncValue(ctx.auth.getUserIdentity())`: what comes out of it is no Promise. */
   refusesInActions(n: ts.CallExpression): boolean {
-    return this.isPromiseInActions(n) && !this.callers.isOwnCtx(n) && !this.auth?.converted.has(n);
+    return this.isPromiseInActions(n) && !this.callers.isOwnCtx(this.components.turnCtx(n) ?? n) && !this.auth?.converted.has(n);
   }
   /** `ctx.db.query(...)...` without a terminal (`.collect()`...): a query, iterable in Convex. */
   isOpenQuery(e: ts.Expression): boolean {
@@ -1909,6 +1912,17 @@ export class Analysis {
       else if (mw) this.actionMiddlewares.add(mw);
       return;
     }
+    const given = this.components.callback(n);
+    if (given) {
+      const name = `${this.nameOf(n)}'s ${given.name}`;
+      if (!given.fn) this.find(given.at, "manual", "unread-handler", `${name}: \`${norm(given.at, 60)}\` was not followed. Ember's component runs it in a ${given.kind}, which is synchronous (PLAN D6): write the function in place, or take \`async\` and \`await\` out of it by hand`);
+      else if (isInside(given.fn, n)) {
+        this.add(given.fn, given.kind, "handler", name);
+        const p = paramsOf(given.fn)[0];
+        if (p) this.bind(p.name, ["ctx"]);
+      } else this.middlewares.push({ fn: given.fn, kind: given.kind, name, ...(ts.isIdentifier(skipOuter(given.at)) ? { at: skipOuter(given.at) as ts.Identifier } : {}) });
+      return;
+    }
     // convex-helpers triggers: <triggers>.register("table", fn)
     const on = skipOuter(n.expression);
     const registry = ts.isPropertyAccessExpression(on) && on.name.text === "register" ? skipOuter(on.expression) : undefined;
@@ -2154,6 +2168,12 @@ export class Analysis {
     for (let x = this.candidates.get(fn); x; x = x.parent) if (x.mixed) return false;
     return true;
   }
+  /** Whether `n` is in a function that is synchronous in the output, or has a copy that is. */
+  isInSync(n: ts.Node): boolean {
+    const f = fnOf(n);
+    const c = f && this.candidates.get(f);
+    return !!c && this.converts(c);
+  }
   /** Whether the output makes `c` synchronous: in `sync`, and not in a mixed-ctx helper that gets no copy. */
   converts(c: Candidate): boolean {
     if (!this.sync.has(c.node)) return false;
@@ -2200,7 +2220,7 @@ export class Analysis {
         const r = this.settleKlass(e, depth);
         if (r) return r;
       }
-      const auth = this.auth?.classify(e);
+      const auth = this.auth?.classify(e) ?? this.components.classify(e);
       if (auth) return auth;
       const segs = this.chain(e);
       if (segs && segs[0] === "ctx" && segs[1] === "runAction") return { k: "promise", why: `\`ctx.runAction(${e.arguments[0] ? norm(e.arguments[0], 60) : ""})\` (an action-only call)`, io: true, root: { kind: "run-action", at: e } };
@@ -3706,7 +3726,7 @@ export class Analysis {
       return !!init && this.isValueNow(init, depth + 1);
     }
     if (!ts.isCallExpression(x) || this.promiseStatic(x) || isSettle(x)) return false;
-    if (this.isSyncCtxCall(x) || this.isQueryTerminal(x)) {
+    if (this.isSyncCtxCall(x) || this.isQueryTerminal(x) || this.components.turnCtx(x)) {
       // (Not in a function that actions call too: there it is a Promise.)
       for (let p: ts.Node = x.parent; p; p = p.parent) if (isFnNode(p) && this.candidates.get(p)?.mixed) return false;
       return true;
@@ -3728,7 +3748,7 @@ export class Analysis {
   private usesDb(fn: FnNode): boolean {
     let hit = false;
     forEachDirect(fn, (n) => {
-      if (!hit && ts.isCallExpression(n) && this.isSyncCtxCall(n)) hit = true;
+      if (!hit && ts.isCallExpression(n) && (this.isSyncCtxCall(n) || this.components.turnCtx(n))) hit = true;
     });
     return hit;
   }

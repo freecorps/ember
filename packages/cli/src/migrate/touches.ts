@@ -351,7 +351,7 @@ export class Database {
     };
     visit(body);
     if (!call || waits !== (ts.isAwaitExpression(x) ? 1 : 0)) return false;
-    if (this.isAtOnce(call)) return true;
+    if (this.isAtOnce(call) || this.a.components.turnCtx(call)) return true;
     // (A write that may have a trigger to run: each waits for the triggers of the one before it, `lockedWrite`.)
     const w = skipOuter(call);
     const segs = ts.isCallExpression(w) ? this.a.ctxPath(w.expression) : undefined;
@@ -373,6 +373,7 @@ export class Database {
   }
   /** Two writes that wait for each other's triggers, and are given nothing that these change. */
   takeTurns(x: ts.Expression, y: ts.Expression): boolean {
+    if (this.a.components.isSame(x, y)) return true;
     const [a, b] = [this.lockedWrite(x), this.lockedWrite(y)];
     return !!a && !!b && !a.some((e) => clash(this.of(e), this.of(y))) && !b.some((e) => clash(this.of(e), this.of(x)));
   }
@@ -881,7 +882,7 @@ export class Database {
   private isPromise(e: ts.Expression): boolean {
     const x = skipOuter(e);
     if (!ts.isCallExpression(x)) return false;
-    return this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x) || !!this.targets(x.expression)?.every((f) => isAsync(f) && !(f as ts.FunctionDeclaration).asteriskToken);
+    return this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x) || !!this.a.components.turnCtx(x) || !!this.targets(x.expression)?.every((f) => isAsync(f) && !(f as ts.FunctionDeclaration).asteriskToken);
   }
   /** `e` is made a text or a number, or waited for: a method of its own says how. */
   private turned(e: ts.Expression | undefined, by: readonly string[], own: Own, all: () => void): void {
@@ -1123,6 +1124,13 @@ export class Database {
       else if ((member === "scheduler" || member === "storage") && op) (ASKS.has(op) ? own.reads : own.writes).add(`_${member}`);
       else if (member === "runQuery") own.reads.add(ALL);
       else all();
+      return;
+    }
+    const component = ts.isCallExpression(x) ? a.components.touches(x) : undefined;
+    if (component) {
+      if (component.what === "*") return all();
+      own.reads.add(component.what);
+      if (component.writes) own.writes.add(component.what);
       return;
     }
     // (`authComponent.getAuthUser(ctx)`: of the component's own tables.)

@@ -61,6 +61,12 @@ export type RunResult<Returns = unknown> =
 
 export type OnCompleteArgs<Context = unknown, Returns = unknown> = { workId: string; context: Context; result: RunResult<Returns> };
 
+/**
+ * The same as the reference of an `onComplete` has them: of `vOnCompleteArgs()` with no validator for the context, or for the result,
+ * codegen writes `context?: any` and `returnValue?: any`, which is what they are.
+ */
+type OnCompleteRefArgs<Context, Returns> = { workId: string; context?: Context; result: Exclude<RunResult, { kind: "success" }> | { kind: "success"; returnValue?: Returns } };
+
 /** The args of an `onComplete` mutation: `internalMutation({ args: vOnCompleteArgs(v.object({ ... })), handler })`. */
 export function vOnCompleteArgs<Context extends GenericValidator = VUnsafeAny, Return extends GenericValidator = VUnsafeAny>(context?: Context, runResult?: Return) {
   // The optional fields are typed as required, as in Convex: a handler reads `context` whether or not one was given.
@@ -121,7 +127,7 @@ export type EnqueueOptions<Context = unknown, ReturnValue = unknown> = {
    * A mutation run when the item succeeds, fails for good or is canceled: in the transaction that finishes it, or after
    * the one that cancels it. That of an action or a query has one more try, on its own, if it throws.
    */
-  onComplete?: FunctionReference<"mutation", Visibility, OnCompleteArgs<Context, ReturnValue>> | null;
+  onComplete?: FunctionReference<"mutation", Visibility, OnCompleteRefArgs<Context, ReturnValue>> | null;
   /** Results `onComplete` is not called for. */
   onCompleteExcludeKinds?: readonly RunResult["kind"][];
   /** Passed back to `onComplete`. */

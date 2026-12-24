@@ -63,7 +63,7 @@ export class Awaits {
     if (a.refusesInActions(x)) return true; // (checked by itself)
     if (a.asyncMapOf(x)) return true; // (so are its elements)
     if (a.auth?.converted.has(x)) return true; // (authCompat.ts gives a value, or fails)
-    if (a.isSyncCtxCall(x)) return this.isOwn(x);
+    if (a.isSyncCtxCall(x) || a.components.turnCtx(x)) return this.isOwn(a.components.turnCtx(x) ?? x);
     if (a.auth?.classify(x)?.k === "sync") {
       // `authComponent.getAuthUser(ctx)`: the generated one gives a Promise where the ctx is an action's.
       const ctx = x.arguments[0] && skipOuter(x.arguments[0]);

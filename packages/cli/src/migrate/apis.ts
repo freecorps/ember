@@ -153,13 +153,13 @@ export const WEEKDAYS: Record<string, number> = { sunday: 0, monday: 1, tuesday:
 /**
  * Functions that an official component (or convex-helpers) runs in a query or a mutation of its own, each checked in its
  * published source: the function or the method it is given to, which argument, and the members to it (`*`: any).
- * `()` is what `makeMigration(…)` returns.
+ * `()` is what `makeMigration(…)` returns. `ctx`: of a component that Ember has, what the member that is given a ctx runs in.
  */
-export const COMPONENT_CALLBACKS: ReadonlyArray<{ module: string; call: string; argument: number; members: ReadonlyArray<readonly string[]> }> = [
-  { module: "@convex-dev/migrations", call: "define", argument: 0, members: [["migrateOne"], ["customRange"]] },
+export const COMPONENT_CALLBACKS: ReadonlyArray<{ module: string; call: string; argument: number; members: ReadonlyArray<readonly string[]>; ctx?: readonly [member: string, kind: "query" | "mutation"] }> = [
+  { module: "@convex-dev/migrations", call: "define", argument: 0, members: [["migrateOne"], ["customRange"]], ctx: ["migrateOne", "mutation"] },
   { module: "convex-helpers/server/migrations", call: "()", argument: 0, members: [["migrateOne"], ["customRange"]] },
-  { module: "@convex-dev/workpool", call: "defineOnComplete", argument: 0, members: [["handler"]] },
-  { module: "@convex-dev/rate-limiter", call: "hookAPI", argument: 1, members: [["key"]] },
+  { module: "@convex-dev/workpool", call: "defineOnComplete", argument: 0, members: [["handler"]], ctx: ["handler", "mutation"] },
+  { module: "@convex-dev/rate-limiter", call: "hookAPI", argument: 1, members: [["key"]], ctx: ["key", "query"] },
   { module: "@convex-dev/r2", call: "clientApi", argument: 0, members: [["checkUpload"], ["checkReadKey"], ["checkReadBucket"], ["checkDelete"], ["onUpload"], ["onDelete"], ["onSyncMetadata"]] },
   { module: "@convex-dev/prosemirror-sync", call: "syncApi", argument: 0, members: [["checkRead"], ["checkWrite"], ["onSnapshot"]] },
   { module: "@convex-dev/resend", call: "defineOnEmailEvent", argument: 0, members: [[]] },

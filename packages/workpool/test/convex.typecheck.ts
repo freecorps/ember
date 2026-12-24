@@ -27,6 +27,17 @@ assert<Equal<typeof batch, WorkId[]>>();
 assert<Equal<typeof state, Status>>();
 assert<Equal<typeof states, Promise<Status[]>>>();
 
+// As codegen writes the references of `vOnCompleteArgs(v.object({ … }))` and of `vOnCompleteArgs()`.
+type Any = ReturnType<typeof JSON.parse>;
+type Generated<C> = C & { workId: string; result: { kind: "success"; returnValue?: Any } | { kind: "failed"; error: string; errorData?: Any } | { kind: "canceled" } };
+declare const ofContext: FunctionReference<"mutation", "internal", Generated<{ context: { docId: string } }>, null>;
+declare const ofNone: FunctionReference<"mutation", "internal", Generated<{ context?: Any }>, null>;
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofContext, context: { docId: "d" } });
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofNone, context: 1 });
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofNone });
+// @ts-expect-error the onComplete takes another context
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofContext, context: { docId: 1 } });
+
 // @ts-expect-error the arguments are the function's
 pool.enqueueAction(m, summarize, { docId: 1 });
 // @ts-expect-error an action is no mutation

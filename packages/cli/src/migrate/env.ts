@@ -8,6 +8,16 @@ import ts from "typescript";
 import { keyOf, skipOuter, type Analysis, type Finding } from "./analyze.ts";
 import { reindent } from "./edits.ts";
 
+export interface InstalledComponent {
+  module: string;
+  name: string | null;
+  line: number;
+  /** The keys of what `use` is given besides `name`; null: some cannot be read. */
+  options: string[] | null;
+  /** Whether it is a statement of its own on the app: `app.use(component)`, or in a chain of those. */
+  isPlain: boolean;
+}
+
 /** What `convex.config.ts`'s `defineApp(...)` declares. */
 export interface ConvexAppConfig {
   /** The text of `env`'s object literal, as written; null when `defineApp` declares no `env`. */
@@ -21,7 +31,7 @@ export interface ConvexAppConfig {
   /** `app.use(...)` calls: Convex components, which still need a person. */
   uses: number;
   /** Of those, the ones whose argument is imported: the module, and the name given in `use` ("": none; null: one that cannot be read here). */
-  installed: Array<{ module: string; name: string | null; line: number }>;
+  installed: InstalledComponent[];
   /**
    * `defineApp` may declare an `env` this reader cannot carry over (Prunae, #471): `env` given as a variable, a
    * shorthand or a computed value, a spread in its argument, or an argument that is not an object literal. A person
@@ -51,7 +61,7 @@ export function readConvexAppConfig(fileName: string, text: string): ConvexAppCo
         out.uses++;
         const component = n.arguments[0] && held(n.arguments[0]);
         const module = component && ts.isIdentifier(component) ? imports.get(component.text) : undefined;
-        if (module) out.installed.push({ module, name: installedName(n.arguments[1], held), line: line(n) });
+        if (module) out.installed.push({ module, name: installedName(n.arguments[1], held), line: line(n), options: otherOptions(n.arguments[1], held), isPlain: isPlainUse(n, held) });
       }
       if (ts.isIdentifier(callee) && callee.text === "defineApp" && out.env === null) {
         const arg = n.arguments[0];
@@ -143,8 +153,45 @@ function installedName(options: ts.Expression | undefined, held: (e: ts.Expressi
   return "";
 }
 
-/** `ember.config.ts` for the `env` of a Convex `defineApp`; `publicEnv`: the vars queries or mutations read. */
-export function emberConfigFile(config: ConvexAppConfig, publicEnv: readonly string[], from: string): string {
+/** The keys of `app.use(component, { … })` besides `name`. */
+function otherOptions(options: ts.Expression | undefined, held: (e: ts.Expression) => ts.Expression): string[] | null {
+  const o = options && held(options);
+  if (!o) return [];
+  if (!ts.isObjectLiteralExpression(o)) return null;
+  const keys = o.properties.map((p) => (ts.isSpreadAssignment(p) ? undefined : keyOf(p.name)));
+  return keys.every((k) => k !== undefined) ? keys.filter((k) => k !== "name") : null;
+}
+/** `app.use(…);`, `export default defineApp().use(…).use(…)`: run once, whatever happens, on the app itself. */
+function isPlainUse(use: ts.CallExpression, held: (e: ts.Expression) => ts.Expression): boolean {
+  let on: ts.Expression = use;
+  while (ts.isCallExpression(on) && ts.isPropertyAccessExpression(on.expression) && on.expression.name.text === "use") on = held(on.expression.expression);
+  if (!ts.isCallExpression(on) || !ts.isIdentifier(on.expression) || on.expression.text !== "defineApp") return false;
+  let at: ts.Node = use;
+  while (ts.isCallExpression(at) || ts.isPropertyAccessExpression(at) || ts.isParenthesizedExpression(at) || ts.isVariableDeclaration(at) || ts.isVariableDeclarationList(at)) at = at.parent;
+  return (ts.isExpressionStatement(at) || ts.isExportAssignment(at) || ts.isVariableStatement(at)) && ts.isSourceFile(at.parent);
+}
+
+/** A component of the app's `ember.config.ts`: `import { [export] } from [module]`, installed as `name` ("": its own). */
+export interface EmberInstall {
+  module: string;
+  export: string;
+  name: string;
+}
+
+/** `ember.config.ts` for a Convex `defineApp`: its `env`, and its components that Ember has; `publicEnv`: the vars queries or mutations read. */
+export function emberConfigFile(config: ConvexAppConfig, publicEnv: readonly string[], from: string, installs: readonly EmberInstall[] = []): string {
+  const names = new Map<string, string[]>();
+  for (const i of installs) names.set(i.module, [...new Set([...(names.get(i.module) ?? []), i.export])]);
+  const imports = [...names].map(([m, all]) => `import { ${all.join(", ")} } from ${JSON.stringify(m)};\n`).join("");
+  const uses = installs.map((i) => `.use(${i.export}${i.name ? `, { name: ${JSON.stringify(i.name)} }` : ""})`);
+  const chain = uses.length > 1 ? uses.map((u) => `\n  ${u}`).join("") : uses.join("");
+  if (config.env === null) {
+    return `// From ${from} (\`ember migrate convex\`): the app's components.
+import { defineApp } from "@freecorps/ember-server";
+${imports}
+export default defineApp()${chain};
+`;
+  }
   const list = publicEnv.length
     ? `  // Read by queries or mutations in the Convex code (\`ember migrate convex\`): Ember lets them read only these. Remove
   // any secret from this list (a query's result reaches clients) and read it in an action instead.
@@ -155,10 +202,10 @@ export function emberConfigFile(config: ConvexAppConfig, publicEnv: readonly str
 // \`import { env } from "./_generated/server"\`, checked when read (EnvMissing). Install Ember components here too
 // (\`defineApp({ env }).use(component, { config })\`).
 import { defineApp, v } from "@freecorps/ember-server";
-
+${imports}
 export default defineApp({
   env: ${reindent(config.env!, 2)},
-${list}});
+${list}})${chain};
 `;
 }
 

@@ -14,9 +14,10 @@ import { packageName, quiet } from "./auth-path.ts";
 import { BetterAuth, promotedFiles } from "./better-auth.ts";
 import { updateOneThrew } from "./component-version.ts";
 import { claimsItem, replacedClaims, unconvertedItems } from "./identity.ts";
+import { componentCalls, emberInstalls, entryFindings, entryItems } from "./component-calls.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
-import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
+import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig, type EmberInstall } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { isDiscovered, RESERVED } from "../modules.ts";
 import { dbUsesItem } from "./db-uses.ts";
@@ -189,7 +190,10 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const promoted = promotedFiles(components, read);
   for (const c of components) for (const f of c.files) if (!promoted.has(f)) inComponent.set(f, `local Convex component \`${c.name}\` (${c.config}): not converted`);
   /** convex.config.ts's `defineApp({ env })`, moved into ember.config.ts (env.ts, #245). */
-  let appEnv: { file: string; config: ConvexAppConfig } | null = null;
+  let appConfig: { file: string; config: ConvexAppConfig; installs: EmberInstall[] } | null = null;
+  /** Of its components: what is left for a person. */
+  const installItems: Finding[] = [];
+  const installed: Array<{ from: string; file: string; line: number }> = [];
   const manualConfig = new Set<string>();
   /** Better Auth's component (better-auth.ts): the names convex.config.ts installs it as. */
   const authNames: string[] = [];
@@ -210,19 +214,22 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
       }
       // (A name that is not read is not guessed: `createClient(components.x)` may still say it.)
       for (const c of auth) if (c.name !== null) authNames.push(c.name || (BETTER_AUTH_PKG.test(c.module) ? "betterAuth" : authDirs.get(c.module.replace(/\.(ts|js)$/, ""))!.name));
-      const uses = config.uses - auth.length;
       const hasEmberConfig = all.some((x) => /^ember\.config\.(ts|js|mts)$/.test(x));
-      if (config.env !== null && !hasEmberConfig && !config.unreadEnv) appEnv = { file: f, config };
+      const own = hasEmberConfig || config.unreadEnv ? { installs: [], left: 0, done: [], items: [] } : emberInstalls(f, config);
+      for (const c of own.done) installed.push({ ...c, file: f });
+      installItems.push(...own.items);
+      const uses = config.uses - auth.length - own.done.length;
+      if ((config.env !== null || own.installs.length) && !hasEmberConfig && !config.unreadEnv) appConfig = { file: f, config, installs: own.installs };
       if (config.unreadEnv) {
         // Never dropped silently (Prunae, #471): an env the codemod cannot read is moved by a person.
         skipped.set(f, "defineApp's env is not an inline object literal of named validators (a variable, a shorthand, a spread or a computed key): move it into ember/ember.config.ts's defineApp({ env }) by hand");
         manualConfig.add(f);
       } else if (config.env === null && auth.length > 0 && uses === 0) {
         skipped.set(f, "Better Auth's component: Ember runs Better Auth itself (ember/auth.config.ts)");
-      } else if (config.env === null || uses > 0 || hasEmberConfig) {
-        skipped.set(f, `Convex components: install Ember components in ember/ember.config.ts (defineApp().use(...))${appEnv ? "; its env moved there" : ""}`);
+      } else if ((config.env === null && !own.installs.length) || uses > own.left || hasEmberConfig) {
+        skipped.set(f, `Convex components: install Ember components in ember/ember.config.ts (defineApp().use(...))${appConfig ? `; ${[...(config.env !== null ? ["its env"] : []), ...own.done.map((c) => c.from)].join(", ")} moved there` : ""}`);
         manualConfig.add(f);
-      } else skipped.set(f, "defineApp({ env }) moved to ember.config.ts");
+      } else skipped.set(f, `${[...(config.env !== null ? ["defineApp({ env })"] : []), ...(own.installs.length ? ["its components"] : [])].join(" and ")} moved to ember.config.ts`);
     }
   }
   const code = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts") && !skipped.has(f) && !inComponent.has(f));
@@ -291,7 +298,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   if (auth.active) reportReservedTables(a, auth.optionsNode);
 
   const errorsModule = free("errors");
-  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [], wrappers: new Set(), auth, routes };
+  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [], wrappers: new Set(), auth, routes, entries: new Map() };
   if (auth.unauthenticated.length) st.errors.set("Unauthenticated", { code: "Unauthenticated", raw: new Set(["Unauthenticated"]), sites: [...auth.unauthenticated] });
   const outputs = new Map<string, string>();
   for (const [f, error] of failed) {
@@ -426,6 +433,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     dbUsesItem(a);
     claimsItem(a);
     unconvertedItems(a);
+    entryItems(a);
   });
   const generated = (f: string, text: string, changes: Record<string, number> = {}) => {
     outputs.set(f, text);
@@ -450,13 +458,18 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   }
   const reads = envReads(a, [...abs.keys()].flatMap((file) => program.getSourceFile(file) ?? []));
   a.findings.push(...platformEnvFindings(reads));
-  if (appEnv) {
-    const declared = new Set(appEnv.config.names);
+  a.findings.push(...installItems);
+  if (appConfig) {
+    const { config, file, installs } = appConfig;
+    const declared = new Set(config.names);
     const publicEnv = [...new Set(reads.filter((r) => r.kind && declared.has(r.name)).map((r) => r.name))].sort();
-    outputs.set("ember.config.ts", emberConfigFile(appEnv.config, publicEnv, appEnv.file));
-    files.push({ file: "ember.config.ts", status: "generated", changes: { "env vars": appEnv.config.names.length, ...(publicEnv.length ? { publicEnv: publicEnv.length } : {}) } });
-    a.findings.push(...envFindings(appEnv.config, appEnv.file, reads));
+    outputs.set("ember.config.ts", emberConfigFile(config, publicEnv, file, installs));
+    files.push({ file: "ember.config.ts", status: "generated", changes: { ...(config.env !== null ? { "env vars": config.names.length } : {}), ...(publicEnv.length ? { publicEnv: publicEnv.length } : {}), ...(installs.length ? { components: installs.length } : {}) } });
+    if (config.env !== null) a.findings.push(...envFindings(config, file, reads));
+    a.findings.push(...componentCalls(a, installs));
   }
+  for (const { from, ...at } of installed) if (!st.entries.has(from)) st.entries.set(from, at);
+  a.findings.push(...entryFindings(st.entries));
   for (const [f, note] of inComponent) files.push(auth.carried.has(f) ? { file: f, status: "copied", changes: {} } : { file: f, status: "skipped", changes: {}, note });
   a.findings.push(...componentFindings(a, src, all, components, auth));
   const crons = classifyCrons(a);

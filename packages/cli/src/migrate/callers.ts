@@ -182,6 +182,7 @@ export class Callers {
           if (fn && (own !== "action" || guarded.has(fn))) add(fn, n);
           if (input) this.inputs.add(input);
         } else {
+          add(this.a.components.callback(n)?.fn, n);
           if (this.registersTrigger(n)) add(n.arguments[1] && this.a.functionOf(n.arguments[1]), n);
           // (Ember's own, in an app that was converted: `defineTriggers({ … })`.)
           const r = this.a.importOf(n.expression);
@@ -311,8 +312,8 @@ export class Callers {
    * Whether the ctx a call is made on is that of a function written where it is registered (`query({ handler: async (ctx)
    * => … })`): nothing else has that function, so its ctx is a query's or a mutation's.
    */
-  isOwnCtx(call: ts.CallExpression): boolean {
-    let e: ts.Expression = call;
+  isOwnCtx(call: ts.Expression): boolean {
+    let e = call;
     for (let i = 0; i < 20; i++) {
       e = skipOuter(e);
       if (ts.isCallExpression(e) || ts.isPropertyAccessExpression(e)) {

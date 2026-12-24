@@ -7,6 +7,7 @@ import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, keyOf, norm, outerOf, paramsOf, type RegisterLoop, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
+import { entryOf, nameIn, type ComponentEntry, type EntryModule } from "./component-calls.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
 import { readsOfState, type State } from "./states.ts";
@@ -41,6 +42,8 @@ export interface MigrationState {
   wrappers: Set<ts.Node>;
   /** The routes on paths Ember serves itself. */
   routes?: Routes;
+  /** The Convex packages that became their `/convex` entry, and where one is first used. */
+  entries: Map<string, { file: string; line: number }>;
 }
 
 export interface RefusedBuilder {
@@ -255,6 +258,7 @@ export class FileRewriter {
     this.separate(this.sf);
     this.twins();
     this.freeze();
+    this.componentExports();
     this.imports();
     // (The imports it removes are statements too.)
     this.separate(this.sf);
@@ -1213,6 +1217,41 @@ export class FileRewriter {
 
   // ---------------------------------------------------------------------------------------------- imports
 
+  /** An import of a component that has a `/convex` entry: from there, but for the names it has not. */
+  private component(d: ts.ImportDeclaration, of: EntryModule, specs: Array<Spec & { node: ts.ImportSpecifier }>, keep: Map<ts.ImportDeclaration, Spec[]>, moved: Map<ts.ImportDeclaration, { module: string }>): void {
+    const clause = d.importClause;
+    const missing = (at: ts.Node, name: string): void => void this.find(at, "manual", "convex-component", `\`${name}\` of ${(d.moduleSpecifier as ts.StringLiteral).text}: ${of.module} does not have it. ${componentReadme(of.entry)}`);
+    if (!clause) return missing(d, this.text(d));
+    if (clause.name && !nameIn(of, "default")) return missing(clause.name, "default");
+    const whole = clause.namedBindings && ts.isNamespaceImport(clause.namedBindings) ? clause.namedBindings.name : undefined;
+    for (const x of whole ? this.usesLeft(whole) : []) {
+      const name = ts.isPropertyAccessExpression(x) ? x.name.text : ts.isQualifiedName(x) ? x.right.text : undefined;
+      if (name === undefined) this.find(x, "review", "convex-component", `\`${this.text(x)}\`, all of ${of.from}, is ${of.module} now: check what is read of it`);
+      else if (!nameIn(of, name)) missing(x, this.text(x));
+    }
+    const rest = specs.filter((s) => !nameIn(of, s.imported));
+    for (const s of rest) missing(s.node, s.imported);
+    // (What the entry has goes in an import of its own; the rest stays, and says where it was from.)
+    if (rest.length && !clause.name) {
+      for (const s of specs) if (!rest.includes(s)) this.addImport(of.module, s.imported, s.type, s.local);
+      keep.set(d, rest);
+    } else moved.set(d, { module: of.module });
+    this.st.entries.set(of.from, this.st.entries.get(of.from) ?? { file: this.a.name(this.sf.fileName), line: this.a.line(d) });
+    this.count("imports of components → their /convex entry");
+  }
+  /** `export { Workpool } from "@convex-dev/workpool"`. */
+  private componentExports(): void {
+    for (const d of this.sf.statements) {
+      const of = ts.isExportDeclaration(d) && d.moduleSpecifier && ts.isStringLiteral(d.moduleSpecifier) ? entryOf(d.moduleSpecifier.text) : undefined;
+      if (!of || !ts.isExportDeclaration(d)) continue;
+      const names = d.exportClause && ts.isNamedExports(d.exportClause) ? d.exportClause.elements : [];
+      for (const s of names) if (!nameIn(of, (s.propertyName ?? s.name).text)) this.find(s, "manual", "convex-component", `\`${(s.propertyName ?? s.name).text}\` of ${of.from}: ${of.module} does not have it. ${componentReadme(of.entry)}`);
+      this.e.replace(d.moduleSpecifier!.getStart(this.sf), d.moduleSpecifier!.end, JSON.stringify(of.module));
+      this.st.entries.set(of.from, this.st.entries.get(of.from) ?? { file: this.a.name(this.sf.fileName), line: this.a.line(d) });
+      this.count("imports of components → their /convex entry");
+    }
+  }
+
   private imports(): void {
     const sf = this.sf;
     const decls = sf.statements.filter(ts.isImportDeclaration);
@@ -1220,7 +1259,7 @@ export class FileRewriter {
     const keep = new Map<ts.ImportDeclaration, Spec[]>();
     const replaced: ts.ImportDeclaration[] = [];
     /** The new module of a declaration, and what to say of it. Written at the end, once: names of it, or all of it, may go before that. */
-    const moved = new Map<ts.ImportDeclaration, { module: string; code: string; message: string }>();
+    const moved = new Map<ts.ImportDeclaration, { module: string; code?: string; message?: string }>();
     /** Declarations standing for names whose module is gone. */
     const placeholders: string[] = [];
     const generated = (m: string, mod: string) => new RegExp(`^(\\.{1,2}/)+_generated/${mod}(\\.js)?$`).test(m);
@@ -1312,6 +1351,11 @@ export class FileRewriter {
         this.find(d, "manual", "unsupported-api", `import from ${m} in server code: use the Ember client packages (@freecorps/ember-client, -react) outside ember/`);
         continue;
       }
+      const component = entryOf(m);
+      if (component) {
+        this.component(d, component, specs.filter(used), keep, moved);
+        continue;
+      }
       if (m.startsWith("@convex-dev/")) this.find(d, "manual", "convex-component", `${m}: Convex component or package, no automatic port. ${componentHint(m)}`);
     }
 
@@ -1391,7 +1435,7 @@ export class FileRewriter {
     for (const [d, { module, code, message }] of moved) {
       if (replaced.includes(d)) continue;
       if (!keep.has(d)) this.e.replace(d.moduleSpecifier.getStart(sf), d.moduleSpecifier.end, JSON.stringify(module));
-      this.find(d, "review", code, message);
+      if (code !== undefined && message !== undefined) this.find(d, "review", code, message);
     }
     for (const [d, specs] of keep) this.e.replace(d.getStart(sf), d.end, renderImport(moved.get(d)?.module ?? (d.moduleSpecifier as ts.StringLiteral).text, specs));
     if (fresh.length) {
@@ -1469,13 +1513,12 @@ function helperHint(name: string): string {
   return "";
 }
 
+/** Where an entry says what is not as in Convex. */
+export const componentReadme = (entry: ComponentEntry): string => `What is not there, and what differs: "Coming from Convex" in the README of ${entry.to}`;
+
 function componentHint(m: string): string {
   if (m.startsWith("@convex-dev/auth")) return "Ember auth is Better Auth (ember/auth.config.ts): ctx.auth.getUserIdentity()?.subject is the user id.";
-  if (m.startsWith("@convex-dev/rate-limiter")) return "Use @freecorps/ember-rate-limit.";
   if (m.startsWith("@convex-dev/workflow")) return "Use @freecorps/ember-workflows.";
   if (m.startsWith("@convex-dev/aggregate")) return "Use defineTable(...).aggregate(name, ...) and ctx.db.aggregate (built in).";
-  if (m.startsWith("@convex-dev/migrations")) return "See PLAN §22 L10 (migrations component).";
-  if (m.startsWith("@convex-dev/workpool")) return "See PLAN §22 L11 (workpool component).";
-  if (m.startsWith("@convex-dev/agent")) return "See PLAN §22 L12 (agent component).";
   return "";
 }
