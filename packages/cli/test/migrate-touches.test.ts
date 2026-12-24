@@ -603,6 +603,27 @@ export const mutation = customMutation(raw, customCtx(triggers.wrapDB));
     expect(why).not.toMatch(/not known/);
     expect(out).toContain("runAll(rows.filter(");
   });
+  // (The row of a table that is a type parameter has any member: `{ [x: string]: any; _id: Id<T> }`.)
+  const TYPED = `type Id<T> = string & { __tableName: T };
+type Tables = Record<string, { document: any }>;
+type Row<DM extends Tables, T extends keyof DM> = T extends keyof DM ? { [x: string]: any; _id: Id<T> } & DM[T]["document"] : never;
+export type Change<DM extends Tables, T extends keyof DM> = { id: Id<T> } & ({ operation: "insert"; oldDoc: null; newDoc: Row<DM, T> } | { operation: "delete"; oldDoc: Row<DM, T>; newDoc: null });
+export declare class Triggers<DM extends Tables> { register<T extends keyof DM>(table: T, f: (ctx: any, change: Change<DM, T>) => Promise<void>): void; wrapDB: <C>(ctx: C) => C }
+`;
+  const generic = (body: string) => {
+    const files = app("", { more: 'type Data = { books: { document: { shelf: string } }; shelves: { document: { shelf: string } } };\n', register: `const TABLES = ["books", "shelves", "logs"] as const;\nfunction follow<T extends "books" | "shelves">(table: T) {\n  triggers.register(table, async (ctx, change) => { const d = change.newDoc ?? change.oldDoc; if (!d) return; ${body} });\n}\nfor (const t of TABLES) if (t !== "logs") follow(t);` });
+    return { ...files, "fn.ts": files["fn.ts"].replace("Triggers<any>", "Triggers<Data>"), "../node_modules/convex-helpers/server/triggers.d.ts": TYPED };
+  };
+  it("of a table that a loop gives the function that registers it: it is a row, too", () => {
+    const { why, out } = mark(generic("await ctx.db.patch(d.shelf, { name: change.id });"));
+    expect(why).not.toMatch(/not known/);
+    expect(out).toContain("runAll(rows.filter(");
+  });
+  it("of such a table, which is given what a `Proxy` may be: stays not known", () => {
+    const { why, out } = mark(generic("(d as any).meta = mailer(); await ctx.db.patch(d.shelf, { name: change.id });"));
+    expect(why).toMatch(/what an element changes is not known, by `/);
+    expect(out).not.toContain("runAll(");
+  });
   it.each<[string, Record<string, string>]>([
     ["is given another row", app(`change.newDoc = mailer(); ${CALL}`)],
     ["is given what a `Proxy` may be, by a `const`", app(`const d = change.newDoc; d.meta = mailer(); ${CALL}`)],

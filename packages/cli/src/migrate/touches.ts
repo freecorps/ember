@@ -631,7 +631,8 @@ export class Database {
     if (partsOf(t).every(isValue)) return [];
     if (ts.isObjectLiteralExpression(x)) return [{ t, made: x }];
     const isAny = this.parts(t).some((p) => this.isAnything(p));
-    if (isAny && this.isOfChange(x)) return [];
+    // (Its type may also be one that has any member: a row of a table that is a type parameter.)
+    if (this.isOfChange(x)) return [];
     const itself = [{ t }];
     const all = (...xs: Array<ts.Expression | null | undefined>): readonly Source[] => {
       const out = xs.flatMap((y) => (y ? this.sourcesOf(y, names, seen) : []));
@@ -971,7 +972,7 @@ export class Database {
     // (`Object.keys`: the language's own.)
     if (!(ts.isIdentifier(on) && this.isLibrary(this.a.declOf(on))) && (ts.isExpression(on) && isWhole ? this.isTrap(on, [name]) : this.isTrapped(t, [name]))) return all();
     if ((!accessors.size && !traps) || this.isKnown(t)) return;
-    if (traps) return all();
+    if (traps && !(ts.isExpression(on) && isWhole && this.isOfChange(on))) return all();
     const from = ts.isExpression(on) && isWhole ? this.sources(on) : [{ t }];
     for (const g of name === undefined ? [...accessors.values()].flat() : [...(accessors.get(name) ?? []), ...(accessors.get(ANY_NAME) ?? [])])
       if (ts.isGetAccessor(g) === (kind === "get") && from.some((x) => (x.made ? g.parent === x.made : this.mayBe(g.parent, x.t)))) g.body ? this.enter({ f: g, on, value }, own) : all();
