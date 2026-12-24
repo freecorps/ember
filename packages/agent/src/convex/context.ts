@@ -2,9 +2,11 @@
 // already answers it, as `@convex-dev/agent` 0.7.14 puts them together. In an action.
 import { EmberError } from "@freecorps/ember-server";
 import type { ModelMessage } from "ai";
+import { assertAnswered, continuationContext, denyUnresolved, partsOf, usesOf, withoutApprovals, type Part } from "./approvals.ts";
+import type { Decided } from "./claims.ts";
 import type { AgentComponent } from "./component.ts";
 import { defined, type ReadsCtx } from "./client.ts";
-import { docsToModelMessages, extractText, sorted, toModelMessage, type AnyMessage } from "./content.ts";
+import { assertMessages, docsToModelMessages, extractText, isDynamic, sorted, toModelMessage, type AnyMessage } from "./content.ts";
 import type { Message, MessageDoc } from "./validators.ts";
 
 export type ContextOptions = {
@@ -38,16 +40,13 @@ const RECENT = 100;
 const REST_OF_ORDER = 1000;
 
 const refused = (what: string) => new EmberError("ValidationError", `agent: ${what} is not supported by @freecorps/ember-agent/convex`);
-const partsOf = (d: MessageDoc) => (typeof d.message?.content === "string" ? [] : ((d.message?.content ?? []) as Array<{ type: string; toolCallId?: string }>));
 
-/** `docs` without the tool calls that have no result, and the results that have no call. */
+/** `docs` without the tool calls that have no result and asked for no approval, and the results that have no call. */
 export function filterOutOrphanedToolMessages(docs: MessageDoc[]): MessageDoc[] {
-  const ids = (type: string) => new Set(docs.flatMap((d) => partsOf(d).flatMap((p) => (p.type === type ? [p.toolCallId] : []))));
-  const calls = ids("tool-call");
-  const results = ids("tool-result");
-  return docs.flatMap((d) => {
-    const parts = partsOf(d);
-    const kept = parts.filter((p) => (p.type === "tool-call" ? results.has(p.toolCallId) : p.type !== "tool-result" || calls.has(p.toolCallId)));
+  const { of } = usesOf(docs.map((d) => d.message));
+  return docs.flatMap((d, i) => {
+    const parts = partsOf(d.message);
+    const kept = parts.filter((p, j) => (p.type === "tool-call" ? of[i]![j]!.answered || of[i]![j]!.requests.length > 0 : p.type !== "tool-result" || of[i]![j]));
     if (kept.length === parts.length) return [d];
     return kept.length ? [{ ...d, message: { ...d.message, content: kept } as Message }] : [];
   });
@@ -114,12 +113,43 @@ export async function fetchContextMessages(
   args: Omit<Asked, "contextOptions"> & { contextOptions?: ContextOptions | undefined; messages?: AnyMessage[] | undefined; /** The name of `targetMessageId` before. */ upToAndIncludingMessageId?: string | undefined },
 ): Promise<MessageDoc[]> {
   const targetMessageId = args.targetMessageId ?? args.upToAndIncludingMessageId;
+  assertMessages(args.messages ?? []);
   const last = args.messages?.at(-1);
   const { recent, search } = await contextDocs(ctx, component, { ...args, targetMessageId, searchText: args.searchText ?? (targetMessageId || !last ? undefined : extractText(last as never)), contextOptions: args.contextOptions ?? {} });
   return [...search, ...recent];
 }
 
 export const promptArray = (prompt: string | AnyMessage[] | undefined): AnyMessage[] => (!prompt ? [] : typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt);
+
+/**
+ * The approvals that a generation goes on from, `at` a message with decisions, or with an output of the app for a step
+ * that asked for approvals too. `docs`: the thread's. Undefined: it goes on from none.
+ */
+function continuation(at: MessageDoc, docs: MessageDoc[]): { approvalIds: Set<string>; /** Those of `decided`. */ claimed: Set<string>; decided: Decided } | undefined {
+  const parts = partsOf(at.message);
+  const answers = new Set(parts.flatMap((p) => (p.type === "tool-approval-response" ? [p.approvalId] : [])));
+  const results = new Set(parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : [])));
+  const inOrder = docs.filter((d) => d.order === at.order);
+  const request = inOrder.findLast((d) => {
+    if (d.stepOrder >= at.stepOrder || d.message?.role !== "assistant") return false;
+    // An output is for the last call with its id, whether its step asked for approvals too or not.
+    return partsOf(d.message).some((p) => (answers.size ? p.type === "tool-approval-request" && answers.has(p.approvalId) : p.type === "tool-call" && results.has(p.toolCallId)));
+  });
+  if (!answers.size && !partsOf(request?.message).some((p) => p.type === "tool-approval-request")) return undefined;
+  const asked = partsOf(request?.message).filter((p) => p.type === "tool-approval-request");
+  const approvalIds = new Set(asked.map((p) => p.approvalId!));
+  if (!request || [...answers].some((id) => !approvalIds.has(id!))) throw new EmberError("ValidationError", "agent: Approval continuation requires one complete request message");
+  const decisions = new Map(inOrder.flatMap((d) => (d.message?.role === "tool" ? partsOf(d.message).flatMap((p) => (p.type === "tool-approval-response" ? [[p.approvalId!, d._id] as const] : [])) : [])));
+  const callsThat = (are: (p: Part) => boolean) => new Set(partsOf(request.message).flatMap((p) => (p.type === "tool-call" && are(p) ? [p.toolCallId] : [])));
+  const dynamic = callsThat(isDynamic);
+  const byProvider = callsThat((p) => !!p.providerExecuted);
+  const calls: Decided["calls"] = new Map();
+  for (const { approvalId, toolCallId } of asked) {
+    const messageId = decisions.get(approvalId!);
+    if (messageId !== undefined && !results.has(toolCallId)) calls.set(toolCallId!, { approvalId: approvalId!, messageId, dynamic: dynamic.has(toolCallId), byProvider: byProvider.has(toolCallId), twice: asked.filter((p) => p.toolCallId === toolCallId).length > 1 });
+  }
+  return { approvalIds, claimed: new Set(asked.flatMap((p) => (calls.has(p.toolCallId!) ? [p.approvalId!] : []))), decided: { requestId: request._id, calls } };
+}
 
 type PromptArgs<Ctx> = {
   userId: string | undefined;
@@ -129,25 +159,43 @@ type PromptArgs<Ctx> = {
   promptMessageId?: string | undefined;
   contextOptions?: ContextOptions | undefined;
   contextHandler?: ((ctx: Ctx, args: ContextHandlerArgs) => ModelMessage[] | Promise<ModelMessage[]>) | undefined;
+  storageOptions?: { saveMessages?: "all" | "none" | "promptAndOutput" | undefined } | undefined;
 };
 /**
  * The messages for the model: what a search finds, the last ones, `messages`, the prompt (`prompt`, or the message
- * `promptMessageId`) and what already answers it.
+ * `promptMessageId`) and what already answers it. An approval that waits, or that the generation could not save the
+ * result of, is not one the model may see as open: it is left out, or denied (`denyUnresolved`). `decided`: the calls
+ * the AI SDK will act on, which the generation has to claim.
  */
-export async function fetchContextWithPrompt<Ctx extends ReadsCtx>(ctx: Ctx, component: AgentComponent, args: PromptArgs<Ctx>): Promise<{ messages: ModelMessage[]; order: number | undefined; stepOrder: number | undefined }> {
+export async function fetchContextWithPrompt<Ctx extends ReadsCtx>(ctx: Ctx, component: AgentComponent, args: PromptArgs<Ctx>): Promise<{ messages: ModelMessage[]; order: number | undefined; stepOrder: number | undefined; decided?: Decided }> {
   const { userId, threadId, promptMessageId } = args;
   let prompt = promptArray(args.prompt);
+  assertMessages([...(args.messages ?? []), ...prompt]);
   const last = prompt.at(-1) ?? (promptMessageId ? undefined : args.messages?.at(-1));
   const docs = await contextDocs(ctx, component, { userId, threadId, targetMessageId: promptMessageId, searchText: last && extractText(last as never), contextOptions: args.contextOptions ?? {} });
   const at = promptMessageId ? docs.recent.findIndex((d) => d._id === promptMessageId) : -1;
   const target = docs.recent[at];
   if (!prompt.length && target?.message) prompt = [target.message];
-  const search = docsToModelMessages(docs.search);
+  // The one the context ends with, wherever the generation begins: the AI SDK acts on its decisions.
+  const ends = target && at < docs.recent.length - 1 ? docs.recent.at(-1) : args.prompt?.length || (!target && args.messages?.length) ? undefined : (target ?? docs.recent.at(-1));
+  const from = args.prompt === undefined && target?.message?.role === "tool" ? target : ends?.message?.role === "tool" ? ends : undefined;
+  const goesOn = from && continuation(from, docs.recent);
+  const saves = threadId !== undefined && args.storageOptions?.saveMessages !== "none";
+  // An approval is of its thread: what a search finds in the user's others asks for nothing here.
+  const found = docs.search.flatMap((d) => (d.threadId === threadId || !d.message ? [d] : withoutApprovals([d.message]).map((message) => ({ ...d, message }))));
+  // Read before the handler is given messages that share their objects.
+  const stored = docsToModelMessages(structuredClone([...found, ...docs.recent]));
+  const search = docsToModelMessages(found);
   const recent = docsToModelMessages(target ? docs.recent.slice(0, at) : docs.recent);
   const inputMessages = (args.messages ?? []).map(toModelMessage);
   const inputPrompt = prompt.map(toModelMessage);
   const existingResponses = docsToModelMessages(target ? docs.recent.slice(at + 1) : []);
   const allMessages = [...search, ...recent, ...inputMessages, ...inputPrompt, ...existingResponses];
-  const messages = args.contextHandler ? await args.contextHandler(ctx, { allMessages, search, recent, inputMessages, inputPrompt, existingResponses, userId, threadId }) : allMessages;
-  return { messages, order: target?.order, stepOrder: target?.stepOrder };
+  const handled = args.contextHandler ? await args.contextHandler(ctx, { allMessages, search, recent, inputMessages, inputPrompt, existingResponses, userId, threadId }) : allMessages;
+  // In a thread, a yes counts that the thread has, and that this generation claims the call of: `messages` and `prompt`
+  // may come from a client, with a request and a yes of its own. Without one there is nothing to look at.
+  const counts = threadId === undefined ? undefined : { stored, claimed: goesOn && saves ? goesOn.claimed : new Set<string>() };
+  const messages = denyUnresolved(goesOn ? continuationContext(handled, saves ? goesOn.approvalIds : new Set(), stored) : handled, counts);
+  if (goesOn) assertAnswered(messages);
+  return { messages, order: target?.order, stepOrder: target?.stepOrder, ...(goesOn && saves && goesOn.decided.calls.size ? { decided: goesOn.decided } : {}) };
 }

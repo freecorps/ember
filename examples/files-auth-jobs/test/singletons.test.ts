@@ -15,7 +15,7 @@ import { singletonCallsBetween, singletonTotals, type SingletonCounts } from "@f
 import { selfFetch } from "@freecorps/ember-example-testing";
 import { describe, expect, it } from "vitest";
 import authConfig from "../ember/auth.config.ts";
-import { auth as workerAuth, lazyRefreshConfig } from "./worker.ts";
+import { auth as workerAuth, lazyRefreshConfig, refreshConfig } from "./worker.ts";
 
 type Calls = { counts: SingletonCounts; calls: string[] };
 const NONE: Calls = { counts: { global: 0, system: 0, auth: 0 }, calls: [] };
@@ -394,6 +394,16 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
       take(out.res);
       expect([...jar.keys()].filter((k) => k === TOKEN || k === GRANT)).toEqual([]);
       expect(a.loaded(), "the lazy Worker never loaded Better Auth").toBe(false);
+    });
+
+    it("a cookie request in an app with `ember.claims` (#651): one session check each, for the claims of now", async () => {
+      const a = emberAuthLazy(async () => ({ default: refreshConfig }), { project: PROJECT, binding: "AUTH", instance: `claims-${Date.now()}-${n++}`, static: authStaticSettings(refreshConfig) });
+      const up = await authFetch(a, "/sign-up/email", { body: { email: `claims-${Date.now()}-${n++}@example.test`, password: "correct horse battery staple", name: "Claims" } });
+      const cookie = up.res.headers.getSetCookie().map((c) => c.slice(0, c.indexOf(";"))).join("; ");
+      expect(cookie).toContain(`${PROJECT}.session_data=`);
+      const viaCookie = async () =>
+        expect(await a.verifyRequestDetailed(new Request(`${BASE}/api/query`, { headers: { cookie } }))).toMatchObject({ via: "session", identity: { claims: { platformRole: null } } });
+      for (let i = 0; i < 3; i++) expect(await singletonCalls(viaCookie), `request ${i}`).toEqual(ALLOWED.sessionCheck);
     });
 
     describe("/get-session served in the Worker (#217 Q12, docs/design/get-session-worker.md §6, scenario getSession)", () => {

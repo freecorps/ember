@@ -25,13 +25,12 @@ interface Rule {
 const above = (n: number, takes: string): Rule => ({ takes, is: (v) => typeof v === "number" && v > n && Number.isFinite(v) });
 const whole = (max: number): Rule => ({ takes: `a whole number from 1 to ${max}`, is: (v) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= max });
 const only = (value: Value, takes = `only \`${JSON.stringify(value)}\``): Rule => ({ takes, is: (v) => v === value });
-const none: Rule = { takes: "no value: it is not supported", is: () => false };
 /** By the Convex package and the option's name, wherever it is in what is given. A function that is given for one is no value: refused. */
 const VALUES: Readonly<Record<string, Readonly<Record<string, Rule>>>> = {
   "@convex-dev/workpool": { maxParallelism: whole(1000), maxAttempts: whole(Number.MAX_SAFE_INTEGER), base: { takes: "a number from 1 up", is: (v) => typeof v === "number" && v >= 1 } },
   "@convex-dev/rate-limiter": { rate: above(0, "a number above 0"), period: above(0, "a number above 0"), capacity: above(0, "a number above 0"), shards: only(1), applyUpdates: only("transactionally") },
   "@convex-dev/migrations": { batchSize: { ...whole(4096), isLoose: true }, defaultBatchSize: { ...whole(4096), isLoose: true } },
-  "@convex-dev/agent": { needsApproval: only(false), toolApproval: none, vectorSearch: only(false), textSearch: only(false, "only `false`, unless the component is installed with `{ config: { search: true } }`") },
+  "@convex-dev/agent": { vectorSearch: only(false), textSearch: only(false, "only `false`, unless the component is installed with `{ config: { search: true } }`") },
 };
 /** What Convex's have and the entries have not: looked for by the type of what is no literal. (Of a literal, every key is looked at.) */
 const NOT_THERE: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -126,7 +125,7 @@ export class ComponentOptions {
       const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
       const on = of["*"] ? "" : name!;
       if (value) this.check(value, inner, to, on, depth + 1);
-      // (A method: `needsApproval() { … }`.)
+      // (A method: `maxParallelism() { … }`.)
       else if (on && Object.hasOwn(VALUES[to.of.from] ?? {}, on)) this.refused(p, on, VALUES[to.of.from]![on]!, to);
     }
   }

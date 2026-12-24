@@ -3,13 +3,13 @@
 // says now, what a stream still says that no message does, so that a reply is never gone, twice, or shorter than it was,
 // also while one query is behind the other (each is answered on its own after a reconnect). No React and no `ai` here.
 import { joinText, sorted } from "./content.ts";
-import { isToolPart, messagesOf, NOTHING, reduceChunks, toolNameOf, type Reduced, type UIPart } from "./chunks.ts";
+import { isToolPart, joinPart, messagesOf, NOTHING, ownerOf, reduceChunks, type Reduced, type UIPart } from "./chunks.ts";
 import type { UIMessage } from "./ui.ts";
 import type { Message, MessageDoc, StreamDelta, StreamMessage } from "./validators.ts";
 
 type Placed = { order: number; stepOrder: number };
 /** What is read of a saved message, a doc or a UI message. */
-export type LiveRow = Placed & { status: string; stream?: MessageDoc["stream"] };
+export type LiveRow = Placed & { status: string; role?: string; message?: { role: string } | undefined; text?: string | undefined; stream?: MessageDoc["stream"] };
 export type LiveStream = {
   info: StreamMessage;
   /** The end of what was received, and the one asked from: it follows behind, since a new one is a new subscription. */
@@ -26,6 +26,8 @@ export type LiveStream = {
   open: boolean;
   /** The listing does not have it any more. */
   gone: boolean;
+  /** Listed still, but a finished message, of those that name no stream, has all it says: the listing is behind. */
+  over: boolean;
   createdAt: number;
 };
 export type LiveState = { key: string | undefined; listed: StreamMessage[] | undefined; streams: { readonly [id: string]: LiveStream } };
@@ -67,7 +69,7 @@ export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefine
     const info = infos.get(id) ?? before!.info;
     if (isOver(info, marks)) continue;
     const marked = marks.some((m) => m.streamId === id);
-    const next: LiveStream = { ...(before ?? { cursor: 0, asked: 0, since: 0, said: NOTHING, ready: false, seen: false, open: false, createdAt: now.at }), info: before?.info ?? info, gone: !infos.has(id) };
+    const next: LiveStream = { ...(before ?? { cursor: 0, asked: 0, since: 0, said: NOTHING, ready: false, seen: false, open: false, over: false, createdAt: now.at }), info: before?.info.stepOrder === info.stepOrder ? before.info : info, gone: !infos.has(id) };
     next.seen ||= marked;
     const mine = rows.filter((r) => r.order === info.order);
     // Of one that went on after another, a UI message begins where that one did: then all of the order says it.
@@ -89,6 +91,8 @@ export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefine
       if (parts.length && !now.answer.more) next.ready = true;
       if (next.cursor > next.asked && (now.answer.more || next.since >= ASK_AGAIN)) Object.assign(next, { asked: next.cursor, since: 0 });
     }
+    const text = next.open && !placed.length && !mine.some((r) => r.stream || isOpen(r)) ? joinText(next.said.parts) : "";
+    next.over = text !== "" && mine.some((r) => r.status === "success" && (r.role ?? r.message?.role) === "assistant" && r.text?.endsWith(text));
     streams[id] = before && (Object.keys(next) as Array<keyof LiveStream>).every((k) => next[k] === before[k]) ? before : next;
   }
   const ids = Object.keys(streams);
@@ -167,42 +171,49 @@ export function liveDocs(threadId: string, m: UIMessage, info: StreamMessage): S
 /** The streams to show, in order, once they are ready. */
 export const shownOf = (s: LiveState, o: { startOrder?: number | undefined; skipStreamIds?: readonly string[] | undefined } = {}): LiveStream[] =>
   Object.values(s.streams)
-    .filter(({ info, ready }) => ready && info.order >= (o.startOrder ?? 0) && !o.skipStreamIds?.includes(info.streamId))
+    .filter(({ info, ready, over }) => ready && !over && info.order >= (o.startOrder ?? 0) && !o.skipStreamIds?.includes(info.streamId))
     .sort((a, b) => a.info.order - b.info.order || a.info.stepOrder - b.info.stepOrder);
-/** The saved messages that no shown stream says: one says its order from its start on, but for what another ended with. */
-export function withoutStreamed<R extends Placed & { stream?: MessageDoc["stream"] }>(rows: readonly R[], streams: readonly StreamMessage[]): R[] {
+type Saved = Placed & { stream?: MessageDoc["stream"]; message?: { role: string } | undefined; parts?: readonly { type: string }[] };
+/** Of a row that begins with results, those: a tool message, or the UI message of a page that begins with one. */
+function resultsOf<R extends Saved>(r: R): R | undefined {
+  if (!r.parts) return r.message?.role === "tool" ? r : undefined;
+  const end = r.parts.findIndex((p) => !isToolPart(p as UIPart));
+  return end === 0 || !r.parts.length ? undefined : end < 0 ? r : { ...r, parts: r.parts.slice(0, end), text: "" };
+}
+/**
+ * The saved messages that no shown stream says: one says its order from its start on, but for what another ended with,
+ * and for results before its first message: they took its place, and the listing, which is behind, has it there yet.
+ */
+export function withoutStreamed<R extends Saved>(rows: readonly R[], streams: readonly StreamMessage[]): R[] {
   const from = new Map<number, number>();
   const shown = new Set(streams.map((s) => s.streamId));
   for (const s of streams) from.set(s.order, Math.min(s.stepOrder, from.get(s.order) ?? Infinity));
-  return rows.filter((r) => r.stepOrder < (from.get(r.order) ?? Infinity) || (r.stream?.live === false && !shown.has(r.stream.streamId)));
+  const isBefore = (r: R) => r.stepOrder < (from.get(r.order) ?? Infinity);
+  const first = new Map<number, number>();
+  for (const r of rows) if (!isBefore(r) && resultsOf(r) !== r) first.set(r.order, Math.min(r.stepOrder, first.get(r.order) ?? Infinity));
+  return rows.flatMap((r) => {
+    if (isBefore(r) || (r.stream?.live === false && !shown.has(r.stream.streamId))) return [r];
+    return r.stepOrder <= (first.get(r.order) ?? Infinity) ? (resultsOf(r) ?? []) : [];
+  });
 }
 
-/** How far a tool call has got: its state only goes forward. */
-const STAGE: Record<string, number> = { "input-streaming": 0, "input-available": 1, "approval-requested": 2, "approval-responded": 3, "output-denied": 4, "output-available": 5, "output-error": 5 };
 /** Joins again a reply that the end of a page, or a stream that goes on after its first messages, cut in two. */
 export function combineUIMessages<M extends UIMessage>(list: M[]): M[] {
   const out: M[] = [];
   for (const m of list) {
     const last = out.at(-1);
-    const callOf = (parts: UIPart[], p: UIPart) => parts.findLastIndex((x) => isToolPart(x) && x.toolCallId === p.toolCallId && toolNameOf(x) === toolNameOf(p) && STAGE[String(x.state)]! < 5);
     const parts = m.parts as unknown as UIPart[];
     const before = (last?.parts ?? []) as unknown as UIPart[];
     // After a failure a retry is a reply of its own, but the result of a call is the call's.
-    const isResult = !!parts[0] && isToolPart(parts[0]) && callOf(before, parts[0]) >= 0;
+    const isResult = !!parts[0] && isToolPart(parts[0]) && ownerOf(before, parts[0]) >= 0;
     if (!last || last.role !== "assistant" || m.role !== "assistant" || last.order !== m.order || (last.status === "failed" && !isResult)) {
       out.push(m);
       continue;
     }
     const joined = [...before];
     for (const [i, p] of parts.entries()) {
-      const at = isToolPart(p) && parts[i - 1]?.type !== "step-start" ? callOf(joined, p) : -1;
-      if (at < 0) {
-        joined.push(p);
-        continue;
-      }
-      const call = joined[at]!;
-      const { type: _, toolName: _n, state, ...rest } = p;
-      joined[at] = { ...call, ...rest, state: STAGE[String(state)]! >= STAGE[String(call.state)]! ? state : call.state };
+      if (isToolPart(p) && parts[i - 1]?.type !== "step-start") joinPart(joined, p);
+      else joined.push(p);
     }
     const { status, metadata = last.metadata, agentName = last.agentName, stream = last.stream } = m;
     out[out.length - 1] = { ...last, ...Object.fromEntries(Object.entries({ metadata, agentName, stream }).filter(([, x]) => x !== undefined)), status, parts: joined as unknown as M["parts"], text: joinText(joined) };

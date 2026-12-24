@@ -224,9 +224,30 @@ test("what a save of Convex takes and this one does not is refused, with nothing
   const id = thread();
   for (const more of [{ idempotencyKey: "k" }, { idempotencyKey: "" }, { embeddings: { model: "m", vectors: [[1]] } }, { pendingMessageId: "m" }, { failPendingSteps: true }]) expect(() => save(id, [user("a")], more)).toThrow(`${Object.keys(more)[0]} is not supported`);
   expect(() => save(id, [user("a")], { metadata: [{ fileIds: ["f"] }] })).toThrow(/fileIds is not supported/);
-  expect(() => save(id, [{ role: "tool", content: [{ type: "tool-approval-response", approvalId: "a", approved: true }] }])).toThrow(/tool-approval-response parts are not supported yet/);
   expect(save(id, [], { failPendingSteps: false, metadata: [] })).toEqual([]);
   expect(stored("messages")).toEqual([]);
+});
+
+test("the parts of an approval are saved, each at its place, and given back", () => {
+  const id = thread();
+  const asked: Message = {
+    role: "assistant",
+    content: [
+      { type: "text", text: "May I?" },
+      { ...call, input: {}, args: {} },
+      { type: "tool-approval-request", approvalId: "a", toolCallId: call.toolCallId, isAutomatic: false, signature: "s", reason: "costly", inputSchemaInput: { x: 1 } },
+      { type: "text", text: "Or not?" },
+      { type: "tool-approval-request", approvalId: "b", toolCallId: "other" },
+    ],
+  };
+  const decided: Message = { role: "tool", content: [{ type: "tool-approval-response", approvalId: "a", approved: false, reason: "no", providerExecuted: true }, { ...result, output: { type: "execution-denied", reason: "no" } }] };
+  const docs = save(id, [user("a"), asked, decided]);
+  expect(docs.map((d) => d.message)).toEqual([{ role: "user", content: "a" }, asked, decided]);
+  expect(list(id).page.map((d) => d.message)).toEqual([decided, asked, { role: "user", content: "a" }]);
+  // Not among the parts a release without approvals shows: it refuses to.
+  const kept = stored("messageDetails").map((r) => JSON.parse(JSON.parse(r)._json).content) as Array<{ parts?: Array<{ part: { type?: string } }>; approvals: object[] }>;
+  expect(kept.map((x) => x.approvals.length)).toEqual([2, 1]);
+  expect(kept.flatMap((x) => x.parts ?? []).some((o) => o.part.type?.startsWith("tool-approval-"))).toBe(false);
 });
 
 // ------------------------------------------------------------------------------------------------- lists and updates

@@ -168,7 +168,6 @@ const pool = new Workpool(components.noticePool, {});
     hook: `new Agent(components.agent, { name: "Guide", languageModel: model, onSaveMessages: async () => {} });`,
     spread: `new Agent(components.agent, { name: "Guide", ...outside });`,
     search: `new Agent(components.agent, { name: "Guide", languageModel: model, contextOptions: { searchOptions: { limit: 3, vectorSearch: true } } });`,
-    approval: `createTool({ description: "x", inputSchema: outside, needsApproval: async () => true, execute: async () => "" });`,
     member: [`const own = { ask: { kind: "fixed window", rate: 1, period: MINUTE, shards: 3 } } as const;`, limiter("{ ask: own.ask }")],
     paused: `new Workpool(components.noticePool, { maxParallelism: 0 });`,
     fromEnv: `new Workpool(components.noticePool, { maxParallelism: Number(process.env.JOBS) });`,
@@ -189,6 +188,8 @@ const pool = new Workpool(components.noticePool, {});
     kept: say(`{ threadId, prompt: "x", agentName: "Guide", metadata: { status: "success" } }`),
     maybe: say(`{ threadId, prompt: "x", ...(threadId ? { userId: "u" } : {}) }`),
     tool: `createTool({ description: "x", inputSchema: outside, needsApproval: false, execute: async () => "" });`,
+    approval: `createTool({ description: "x", inputSchema: outside, needsApproval: async () => true, execute: async () => "" });`,
+    policy: `async (ctx: any) => { const { thread } = await guide.continueThread(ctx, { threadId: "t" }); await thread.streamText({ prompt: "x", toolApproval: { lend: "user-approval" } } as any); };`,
     stream: `async (ctx: any) => { const { thread } = await guide.continueThread(ctx, { threadId: "t" }); await thread.streamText({ prompt: "x" }, { saveStreamDeltas: true }); };`,
   };
   /** `[what comes before it, the value]` */
@@ -203,6 +204,38 @@ const pool = new Workpool(components.noticePool, {});
     expect(of("`embeddingModel` of `Agent`")).toContain("@freecorps/ember-agent/convex does not take it");
     expect(of("maxParallelism: 0")).toContain("takes a whole number from 1 to 1000");
     expect(of("maxParallelism: Number")).toContain("is not read here, and @freecorps/ember-workpool/convex takes a whole number from 1 to 1000");
+  });
+});
+
+describe("the answers to a tool call that waits for one", () => {
+  const TOP = `${HEAD}import { Agent, type ToolCallApprovalDecision } from "@convex-dev/agent";
+declare const model: any;
+const guide = new Agent(components.agent, { name: "Guide", languageModel: model });
+`;
+  const ids = `args: { threadId: v.string(), approvalId: v.string() }`;
+  const answers = {
+    yes: `export const yes = mutation({ ${ids}, handler: async (ctx, a) => { const { messageId } = await guide.approveToolCall(ctx, a); await ctx.db.insert("notes", { text: messageId }); return messageId; } });`,
+    no: `export const no = mutation({ ${ids}, handler: async (ctx, { threadId, approvalId }) => (await guide.denyToolCall(ctx, { threadId, approvalId, reason: "too dear" })).messageId });`,
+    all: `const respond = async (ctx: MutationCtx, threadId: string, decisions: ToolCallApprovalDecision[]) => await guide.respondToToolCallApprovals(ctx, { threadId, decisions }); export const all = mutation({ ${ids}, handler: async (ctx, a) => { await respond(ctx, a.threadId, [{ approvalId: a.approvalId, approved: true }]); } });`,
+  };
+  const goesOn = {
+    yesOn: `export const yesOn = mutation({ ${ids}, handler: async (ctx, a) => { await guide.approveToolCall(ctx, { ...a, generate: true }); } });`,
+    noOn: `export const noOn = mutation({ ${ids}, handler: async (ctx, a) => { await guide.denyToolCall(ctx, { ...a, generate: { handler: internal.a.go } }); } });`,
+    allOn: `export const allOn = mutation({ ${ids}, handler: async (ctx, { threadId, approvalId }) => { await guide.respondToToolCallApprovals(ctx, { threadId, decisions: [{ approvalId, approved: false }], generate: true }); } });`,
+  };
+  const file = lines(TOP, { ...answers, ...goesOn });
+  const a = convert("approvals", { "a.ts": file.text });
+
+  test("are synchronous, and of the types of the entry", async () => {
+    for (const line of a.out("a.ts").split("\n").filter((l) => /export const (yes|no|all) /.test(l))) expect(line).not.toMatch(/async|await/);
+    // (`generate` alone is an error: of each of its lines, and of no other.)
+    const at = (l: string) => `a.ts:${a.out("a.ts").split("\n").findIndex((x) => x.startsWith(`export const ${l} `)) + 1}`;
+    const { diagnostics } = await check(a.dir);
+    expect(diagnostics.filter((d) => !d.includes("'./_generated/api'")).map((d) => /^a\.ts:\d+/.exec(d)?.[0])).toEqual(["yesOn", "noOn", "allOn"].map(at));
+  });
+  test("`generate`, which goes on by itself in Convex and is refused here, is an item", () => {
+    expect(file.hit(a.manual, "a.ts", "convex-component")).toEqual(Object.keys(goesOn).sort());
+    expect(a.manual.find((m) => m.includes("Agent.approveToolCall"))).toContain("`generate`");
   });
 });
 

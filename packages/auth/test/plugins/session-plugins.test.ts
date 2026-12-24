@@ -24,9 +24,9 @@ describe("customSession", () => {
     expect(claimsOf(headerJwt)).toMatchObject({ sub: user.id, email });
     expect((await whoami(headerJwt))?.subject).toBe(user.id);
 
-    // The cookie cache (verified in the Worker without the DO) still holds Better Auth's session.
+    // The cookie cache still holds Better Auth's session (which the Auth object is asked about: this app has `ember.claims`).
     const cache = c.jar.get("plug.session_data")!;
-    expect(await auth.verifyDetailed(cache)).toMatchObject({ via: "cookie-cache", identity: { subject: user.id } });
+    expect(await auth.verifyDetailed(cache)).toMatchObject({ via: "session", identity: { subject: user.id } });
 
     // Regression: Ember's lookups (bearer session tokens, sensitive checks, the session behind a password check) read
     // the session row, not `/get-session`, which this app reshaped (no session id).
