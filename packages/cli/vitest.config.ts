@@ -1,7 +1,7 @@
 import { defineConfig } from "vitest/config";
 import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 
-// Seconds per file, the median of seven CI runs of 2026-12-23, so that the seven shards of ci.yml
+// Seconds per file, the median of seven CI runs of 2026-12-23, so that the ten shards of ci.yml
 // stay balanced. A file that takes long and is not here goes wherever there is room: add it with its time.
 const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-wrapped-ctx.test.ts": 307.4,
@@ -12,6 +12,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-auth-property.test.ts": 167.1,
   "test/migrate-states-packages.test.ts": 195,
   "test/migrate-started-again.test.ts": 153,
+  "test/migrate-definitions.test.ts": 180,
   "test/migrate-touches.test.ts": 145.6,
   "test/migrate-started.test.ts": 139,
   "test/migrate-states.test.ts": 132,
@@ -20,6 +21,12 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-callers.test.ts": 116.7,
   "test/migrate-claims-routes.test.ts": 110,
   "test/migrate-auth-touches.test.ts": 98.5,
+  "test/migrate-callee.test.ts": 87,
+  "test/migrate-cache-shapes.test.ts": 85,
+  "test/migrate-caches.test.ts": 64.5,
+  "test/migrate-held.test.ts": 41.8,
+  "test/migrate-module-state.test.ts": 31.2,
+  "test/migrate-held-forms.test.ts": 22.6,
   "test/migrate-states-beside.test.ts": 95,
   "test/migrate-better-auth-writes.test.ts": 86.4,
   "test/auth-todo.test.ts": 82.6,
@@ -50,7 +57,6 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/codegen-due.test.ts": 19.5,
   "test/auth.test.ts": 18.8,
   "test/codegen-dx.test.ts": 17.7,
-  "test/migrate-definitions.test.ts": 95,
   "test/migrate-streams.test.ts": 20,
   "test/migrate-convex.test.ts": 17.4,
   "test/deploy-ai.test.ts": 15.7,
