@@ -31,6 +31,7 @@ import {
   type Visibility,
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
+import { handOver } from "./hand-over.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { Importer } from "./importer.ts";
@@ -283,10 +284,10 @@ function measureValue(x: unknown, meter: { bytes: number; limit: number }): void
 }
 
 /**
- * A deep copy of a query result (plain objects, arrays, bytes, primitives). Throws on anything else (a copy would change
- * what the caller gets), unless `isHanded` (`handOver`): then it stays as it is, and a member that is `undefined` goes.
+ * A deep copy of a query result (plain objects, arrays, bytes, primitives): what each memo hit hands out. Throws on
+ * anything else (a copy would change what the caller gets).
  */
-export function copyValue(x: unknown, meter?: { bytes: number; limit: number }, isHanded = false): unknown {
+export function copyValue(x: unknown, meter?: { bytes: number; limit: number }): unknown {
   if (meter) {
     // A cheap estimate of what the copy holds (V8-ish sizes), checked as it grows: an oversized value stops early.
     meter.bytes += typeof x === "string" ? 16 + x.length * 2 : x instanceof Uint8Array ? 64 + x.byteLength : 16;
@@ -297,37 +298,20 @@ export function copyValue(x: unknown, meter?: { bytes: number; limit: number }, 
   if (x instanceof Uint8Array) return new Uint8Array(x);
   if (Array.isArray(x)) {
     const out = new Array<unknown>(x.length);
-    for (let i = 0; i < x.length; i++) out[i] = copyValue(x[i], meter, isHanded);
+    for (let i = 0; i < x.length; i++) out[i] = copyValue(x[i], meter);
     return out;
   }
   const proto = Object.getPrototypeOf(x);
-  if (proto !== Object.prototype && proto !== null) {
-    if (isHanded) return x;
-    throw new TypeError("not plain data");
-  }
+  if (proto !== Object.prototype && proto !== null) throw new TypeError("not plain data");
   const out: Record<string, unknown> = {};
   for (const k in x as Record<string, unknown>) {
     if (!Object.prototype.hasOwnProperty.call(x, k)) continue;
     if (meter) meter.bytes += 8 + k.length * 2;
-    const v = copyValue((x as Record<string, unknown>)[k], meter, isHanded);
-    if (isHanded && v === undefined) continue;
+    const v = copyValue((x as Record<string, unknown>)[k], meter);
     if (k === "__proto__") Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
     else out[k] = v;
   }
   return out;
-}
-/**
- * What a nested `ctx.runQuery`/`ctx.runMutation` is given, and what it gives, as the other side gets it, and what a job is
- * scheduled with: a copy, as in Convex. Neither side sees what the other changes in it afterwards, nor may it change an object of the module that came
- * with it, which the calls of every shard of the isolate share.
- */
-function handOver(x: unknown): unknown {
-  try {
-    return copyValue(x, undefined, true);
-  } catch {
-    // (An object that has itself in it, returned by a function that declares no `returns`.)
-    return x;
-  }
 }
 export type MutationBatchItem = { name: string; args: unknown; ctx: AuthCtx };
 export type MutationBatchResult = ({ ok: true } & MutationResult) | { ok: false; error: WireError };
@@ -1980,7 +1964,10 @@ class EngineImpl implements Engine {
       this.nestedNames.add(target.name);
       const from = claim === undefined || vouched ? st : { ...st, vouched: [...(st.vouched ?? []), claim] };
       const memo = st.memo;
-      if (!memo) return handOver(this.query(target.name, target.fn, handOver(a ?? {}), { ...from, depth: st.depth + 1 }));
+      if (!memo) {
+        const value = this.query(target.name, target.fn, handOver(a ?? {}), { ...from, depth: st.depth + 1 });
+        return handOver(value, st.track?.read); // (after the run, which may be what read it)
+      }
       return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
     };
     const scheduler = this.schedulerReader(st.tx, st.touched);
@@ -2035,7 +2022,8 @@ class EngineImpl implements Engine {
     const from = st.tx.readSet ? st.tx.readSet.length : 0;
     let value: unknown;
     try {
-      value = handOver(this.query(name, fn, gated(fn) ? args : handOver(args), { ...inner, track, touched, relied }, gated(fn) ? "handler" : undefined));
+      value = this.query(name, fn, gated(fn) ? args : handOver(args), { ...inner, track, touched, relied }, gated(fn) ? "handler" : undefined);
+      value = handOver(value, track.read || st.track?.read);
     } finally {
       // What the nested run read is the caller's too.
       if (track.read && st.track) st.track.read = true;

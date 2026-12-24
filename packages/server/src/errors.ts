@@ -1,4 +1,5 @@
 import { type ErrorSpec, type GenericValidator, type Infer, type Shape } from "@freecorps/ember-values";
+import { handOver } from "./hand-over.ts";
 
 export type EmberErrorCode =
   | "ValidationError"
@@ -195,6 +196,8 @@ export function defineErrors<const Defs extends Record<string, ErrorDefinition>>
       } else if (data !== undefined) {
         throw new EmberError("ValidationError", `errors.${code} takes no data`);
       }
+      // (A function that catches it may change it: not what it was made of, which may be a constant of the module.)
+      data = handOver(data, true);
       const message = options?.message ?? (typeof def.message === "function" ? (def.message as (d: unknown) => string)(data) : def.message) ?? code;
       return new AppError(code, message, data, def.status);
     };
