@@ -22,6 +22,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-claims-routes.test.ts": 110,
   "test/migrate-auth-touches.test.ts": 98.5,
   "test/migrate-callee.test.ts": 87,
+  "test/migrate-run-shapes.test.ts": 77,
   "test/migrate-cache-shapes.test.ts": 85,
   "test/migrate-caches.test.ts": 64.5,
   "test/migrate-held.test.ts": 41.8,
