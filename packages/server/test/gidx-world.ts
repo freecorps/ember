@@ -171,7 +171,7 @@ export class World {
     return driver.transaction(() => bucket.receive(s.msg));
   }
   answer(s: Sent, reply: GidxReply): void {
-    if (!reply.ok && reply.why === "old") s.shard.source.failed(s.call, "old", 0);
+    if (!reply.ok && reply.why === "old") s.shard.source.failed(s.call, "old", () => 0);
     else s.shard.driver.transaction(() => s.shard.source.answer(s.call, reply, s.shard.epoch));
   }
   /** Everything there is to send arrives, in every shard, until nothing is left. Returns the calls. */

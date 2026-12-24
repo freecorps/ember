@@ -1,0 +1,2767 @@
+{
+  "mode": "remote",
+  "startedAt": "2026-12-23T23:37:28.260Z",
+  "dates": {
+    "old": "2026-09-30",
+    "new": "2026-10-01"
+  },
+  "rows": [
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 5000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 5191,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 5173,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "6f3f01f8",
+          "at": 1798069061675,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "6f3f01f8",
+          "at": 1798069061710,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "6f3f01f8",
+          "at": 1798069061710,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "6f3f01f8",
+          "at": 1798069062710,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "6f3f01f8",
+          "at": 1798069066901,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "fe188226",
+          "at": 1798069096874,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 5000,
+      "i": 1,
+      "error": "Error: /arm?o=floating-5000-1-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 5000,
+      "i": 2,
+      "error": "Error: /arm?o=floating-5000-2-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 30000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 30212,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 30190,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "5d27eaf1",
+          "at": 1798069061674,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "5d27eaf1",
+          "at": 1798069061709,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "5d27eaf1",
+          "at": 1798069061709,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "5d27eaf1",
+          "at": 1798069062709,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "5d27eaf1",
+          "at": 1798069091921,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "da241fd7",
+          "at": 1798069121867,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 30000,
+      "i": 1,
+      "error": "Error: /arm?o=floating-30000-1-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 30000,
+      "i": 2,
+      "error": "Error: /arm?o=floating-30000-2-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 120000,
+      "i": 0,
+      "answer": null,
+      "answerMs": null,
+      "sameInstance": null,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 120109,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "3c122555",
+          "at": 1798069061738,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "3c122555",
+          "at": 1798069061763,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "3c122555",
+          "at": 1798069061763,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "3c122555",
+          "at": 1798069062763,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "bfd11016",
+          "at": 1798069211976,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 120000,
+      "i": 1,
+      "answer": "failed",
+      "answerMs": 120,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "5d5ad516",
+          "at": 1798069061829,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "5d5ad516",
+          "at": 1798069061855,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "5d5ad516",
+          "at": 1798069061855,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "5d5ad516",
+          "at": 1798069061975,
+          "note": "internal error; reference = g0p8qo9cc8bgkgj2cqtdn07o"
+        },
+        {
+          "what": "second turn",
+          "boot": "5d5ad516",
+          "at": 1798069062855,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "b5fb10a0",
+          "at": 1798069212047,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 120000,
+      "i": 2,
+      "error": "Error: /arm?o=floating-120000-2-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 240000,
+      "i": 0,
+      "answer": null,
+      "answerMs": null,
+      "sameInstance": null,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "e11a0de2",
+          "at": 1798069061701,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "e11a0de2",
+          "at": 1798069061742,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "e11a0de2",
+          "at": 1798069061742,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "e11a0de2",
+          "at": 1798069062742,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "e4a84155",
+          "at": 1798069331944,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 240000,
+      "i": 1,
+      "answer": null,
+      "answerMs": null,
+      "sameInstance": null,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "a71681ae",
+          "at": 1798069061703,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "a71681ae",
+          "at": 1798069061734,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "a71681ae",
+          "at": 1798069061734,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "a71681ae",
+          "at": 1798069062734,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "80c6173f",
+          "at": 1798069331943,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 240000,
+      "i": 2,
+      "answer": null,
+      "answerMs": null,
+      "sameInstance": null,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "616538f5",
+          "at": 1798069061778,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "616538f5",
+          "at": 1798069061814,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "616538f5",
+          "at": 1798069061814,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "616538f5",
+          "at": 1798069062814,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "7e681820",
+          "at": 1798069332041,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 5000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 5224,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 5206,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "bceeeb2e",
+          "at": 1798069061773,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "bceeeb2e",
+          "at": 1798069061813,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "bceeeb2e",
+          "at": 1798069061813,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "bceeeb2e",
+          "at": 1798069062813,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "bceeeb2e",
+          "at": 1798069067037,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "bcbae07d",
+          "at": 1798069096968,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 5000,
+      "i": 1,
+      "answer": "answered",
+      "answerMs": 5112,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 5101,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "7d3bab26",
+          "at": 1798069061735,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "7d3bab26",
+          "at": 1798069061760,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "7d3bab26",
+          "at": 1798069061760,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "7d3bab26",
+          "at": 1798069062760,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "7d3bab26",
+          "at": 1798069066872,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "f192079a",
+          "at": 1798069096946,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 5000,
+      "i": 2,
+      "answer": "answered",
+      "answerMs": 5152,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 5133,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "587a694d",
+          "at": 1798069061653,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "587a694d",
+          "at": 1798069061688,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "587a694d",
+          "at": 1798069061688,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "587a694d",
+          "at": 1798069062688,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "587a694d",
+          "at": 1798069066840,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "6feae621",
+          "at": 1798069096854,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 30000,
+      "i": 0,
+      "answer": "failed",
+      "answerMs": 196,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "6830088d",
+          "at": 1798069061690,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "6830088d",
+          "at": 1798069061716,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "6830088d",
+          "at": 1798069061716,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "6830088d",
+          "at": 1798069061912,
+          "note": "internal error; reference = aqh1a3du45rtfjqskilsruvf"
+        },
+        {
+          "what": "second turn",
+          "boot": "6830088d",
+          "at": 1798069062716,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "919345b5",
+          "at": 1798069121891,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 30000,
+      "i": 1,
+      "answer": "answered",
+      "answerMs": 30183,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 30150,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "872373df",
+          "at": 1798069061830,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "872373df",
+          "at": 1798069061856,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "872373df",
+          "at": 1798069061856,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "872373df",
+          "at": 1798069062856,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "872373df",
+          "at": 1798069092039,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "8cac60cd",
+          "at": 1798069122018,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 30000,
+      "i": 2,
+      "error": "Error: /arm?o=waitUntil-30000-2-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 120000,
+      "i": 0,
+      "answer": "failed",
+      "answerMs": 132,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "64792500",
+          "at": 1798069061768,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "64792500",
+          "at": 1798069061791,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "64792500",
+          "at": 1798069061791,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "64792500",
+          "at": 1798069061923,
+          "note": "internal error; reference = bkqhinf5mnfb6milltvb8dvd"
+        },
+        {
+          "what": "second turn",
+          "boot": "64792500",
+          "at": 1798069062791,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "d8dc5e2b",
+          "at": 1798069212016,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 120000,
+      "i": 1,
+      "answer": null,
+      "answerMs": null,
+      "sameInstance": null,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 120188,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "cc1675c4",
+          "at": 1798069061697,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "cc1675c4",
+          "at": 1798069061720,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "cc1675c4",
+          "at": 1798069061720,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "cc1675c4",
+          "at": 1798069062720,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "bf36f437",
+          "at": 1798069211938,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 120000,
+      "i": 2,
+      "answer": "failed",
+      "answerMs": 96,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "9e82e2f9",
+          "at": 1798069061789,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "9e82e2f9",
+          "at": 1798069061820,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "9e82e2f9",
+          "at": 1798069061820,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "9e82e2f9",
+          "at": 1798069061916,
+          "note": "internal error; reference = plvas8ut9ss8baq4u4pi9alc"
+        },
+        {
+          "what": "second turn",
+          "boot": "9e82e2f9",
+          "at": 1798069062820,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "79e5ce0d",
+          "at": 1798069212036,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 240000,
+      "i": 0,
+      "answer": null,
+      "answerMs": null,
+      "sameInstance": null,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "0c7637ba",
+          "at": 1798069061814,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "0c7637ba",
+          "at": 1798069061839,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "0c7637ba",
+          "at": 1798069061839,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "0c7637ba",
+          "at": 1798069062839,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "899947bc",
+          "at": 1798069332046,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 240000,
+      "i": 1,
+      "error": "Error: /arm?o=waitUntil-240000-1-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 240000,
+      "i": 2,
+      "answer": "failed",
+      "answerMs": 119,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "82cb3b75",
+          "at": 1798069061790,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "82cb3b75",
+          "at": 1798069061833,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "82cb3b75",
+          "at": 1798069061833,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "82cb3b75",
+          "at": 1798069061952,
+          "note": "internal error; reference = uom1e794shun2mnaordq6ov1"
+        },
+        {
+          "what": "second turn",
+          "boot": "82cb3b75",
+          "at": 1798069062833,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "aa30d446",
+          "at": 1798069332041,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 5000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 5213,
+      "sameInstance": true,
+      "alarmMs": 5213,
+      "secondTurnMs": 5229,
+      "calleeEndedMs": 5194,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "59140001",
+          "at": 1798069061684,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "59140001",
+          "at": 1798069061720,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "59140001",
+          "at": 1798069066933,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "59140001",
+          "at": 1798069066933,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "59140001",
+          "at": 1798069066949,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "a4a5d896",
+          "at": 1798069096886,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 5000,
+      "i": 1,
+      "answer": "answered",
+      "answerMs": 5172,
+      "sameInstance": true,
+      "alarmMs": 5172,
+      "secondTurnMs": 5190,
+      "calleeEndedMs": 5155,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "a1d61083",
+          "at": 1798069061730,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "a1d61083",
+          "at": 1798069061767,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "a1d61083",
+          "at": 1798069066939,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "a1d61083",
+          "at": 1798069066939,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "a1d61083",
+          "at": 1798069066957,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "a587440a",
+          "at": 1798069096931,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 5000,
+      "i": 2,
+      "answer": "answered",
+      "answerMs": 5166,
+      "sameInstance": true,
+      "alarmMs": 5166,
+      "secondTurnMs": 5182,
+      "calleeEndedMs": 5147,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "6a1db2e5",
+          "at": 1798069061582,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "6a1db2e5",
+          "at": 1798069061618,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "6a1db2e5",
+          "at": 1798069066784,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "6a1db2e5",
+          "at": 1798069066784,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "6a1db2e5",
+          "at": 1798069066800,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "6d006cb0",
+          "at": 1798069096779,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 30000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 30175,
+      "sameInstance": true,
+      "alarmMs": 30175,
+      "secondTurnMs": 30192,
+      "calleeEndedMs": 30157,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "e7f61dc6",
+          "at": 1798069061814,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "e7f61dc6",
+          "at": 1798069061850,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "e7f61dc6",
+          "at": 1798069092025,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "e7f61dc6",
+          "at": 1798069092025,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "e7f61dc6",
+          "at": 1798069092042,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "c58386aa",
+          "at": 1798069122012,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 30000,
+      "i": 1,
+      "answer": "failed",
+      "answerMs": 62,
+      "sameInstance": true,
+      "alarmMs": 62,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "759a81cb",
+          "at": 1798069061842,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "759a81cb",
+          "at": 1798069061874,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "759a81cb",
+          "at": 1798069061936,
+          "note": "internal error; reference = m3b8kk595he41ttk4gdf62ps"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "759a81cb",
+          "at": 1798069061936,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "759a81cb",
+          "at": 1798069062874,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "2a292182",
+          "at": 1798069122039,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 30000,
+      "i": 2,
+      "error": "Error: /arm?o=awaited-30000-2-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 120000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 120176,
+      "sameInstance": true,
+      "alarmMs": 120176,
+      "secondTurnMs": 120195,
+      "calleeEndedMs": 120133,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "0a5bf0ff",
+          "at": 1798069061565,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "0a5bf0ff",
+          "at": 1798069061605,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "0a5bf0ff",
+          "at": 1798069181781,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "0a5bf0ff",
+          "at": 1798069181781,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "0a5bf0ff",
+          "at": 1798069181800,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "ee955e99",
+          "at": 1798069211765,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 120000,
+      "i": 1,
+      "answer": "answered",
+      "answerMs": 120182,
+      "sameInstance": true,
+      "alarmMs": 120182,
+      "secondTurnMs": 120201,
+      "calleeEndedMs": 120162,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "b09dfc54",
+          "at": 1798069061621,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "b09dfc54",
+          "at": 1798069061657,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "b09dfc54",
+          "at": 1798069181839,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "b09dfc54",
+          "at": 1798069181839,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "b09dfc54",
+          "at": 1798069181858,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "01613d4f",
+          "at": 1798069211817,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 120000,
+      "i": 2,
+      "answer": "failed",
+      "answerMs": 182,
+      "sameInstance": true,
+      "alarmMs": 182,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "d3eb3cbd",
+          "at": 1798069061725,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "d3eb3cbd",
+          "at": 1798069061753,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "d3eb3cbd",
+          "at": 1798069061935,
+          "note": "internal error; reference = kkiaeuq56v1v8kaipupsqk80"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "d3eb3cbd",
+          "at": 1798069061935,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "d3eb3cbd",
+          "at": 1798069062753,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "3433259c",
+          "at": 1798069211963,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 240000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 240153,
+      "sameInstance": true,
+      "alarmMs": 240153,
+      "secondTurnMs": 240170,
+      "calleeEndedMs": 240133,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "45a49360",
+          "at": 1798069061805,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "45a49360",
+          "at": 1798069061844,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "45a49360",
+          "at": 1798069301997,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "45a49360",
+          "at": 1798069301997,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "45a49360",
+          "at": 1798069302014,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "d8eeef2b",
+          "at": 1798069331998,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 240000,
+      "i": 1,
+      "error": "Error: /arm?o=awaited-240000-1-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 240000,
+      "i": 2,
+      "answer": "answered",
+      "answerMs": 240211,
+      "sameInstance": true,
+      "alarmMs": 240211,
+      "secondTurnMs": 240220,
+      "calleeEndedMs": 240188,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "5715994b",
+          "at": 1798069061800,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "5715994b",
+          "at": 1798069061827,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "5715994b",
+          "at": 1798069302038,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "5715994b",
+          "at": 1798069302038,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "5715994b",
+          "at": 1798069302047,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "58d38558",
+          "at": 1798069332012,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 5000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 5182,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 5153,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "53fdf03e",
+          "at": 1798069061469,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "53fdf03e",
+          "at": 1798069061501,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "53fdf03e",
+          "at": 1798069061501,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "53fdf03e",
+          "at": 1798069062501,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "53fdf03e",
+          "at": 1798069066683,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "96be6a88",
+          "at": 1798069096685,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 5000,
+      "i": 1,
+      "answer": "answered",
+      "answerMs": 5108,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 5088,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "a9ec6270",
+          "at": 1798069061590,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "a9ec6270",
+          "at": 1798069061626,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "a9ec6270",
+          "at": 1798069061626,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "a9ec6270",
+          "at": 1798069062626,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "a9ec6270",
+          "at": 1798069066734,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "4132ab82",
+          "at": 1798069096788,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 5000,
+      "i": 2,
+      "error": "Error: /arm?o=floating-5000-2-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 30000,
+      "i": 0,
+      "error": "Error: /arm?o=floating-30000-0-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 30000,
+      "i": 1,
+      "answer": "failed",
+      "answerMs": 141,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "2ecbaa30",
+          "at": 1798069061542,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "2ecbaa30",
+          "at": 1798069061579,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "2ecbaa30",
+          "at": 1798069061579,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "2ecbaa30",
+          "at": 1798069061720,
+          "note": "internal error; reference = tpadf8mhd3ma9lifkb9oic5f"
+        },
+        {
+          "what": "second turn",
+          "boot": "2ecbaa30",
+          "at": 1798069062579,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "71cf6b38",
+          "at": 1798069121737,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 30000,
+      "i": 2,
+      "answer": "failed",
+      "answerMs": 103,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "0b987082",
+          "at": 1798069061850,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "0b987082",
+          "at": 1798069061888,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "0b987082",
+          "at": 1798069061888,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "0b987082",
+          "at": 1798069061991,
+          "note": "internal error; reference = ue7m1335lkkrvj0jjqjg7d87"
+        },
+        {
+          "what": "second turn",
+          "boot": "0b987082",
+          "at": 1798069062888,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "eadbf2c4",
+          "at": 1798069122051,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 120000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 120156,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 120135,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "0918803d",
+          "at": 1798069061702,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "0918803d",
+          "at": 1798069061738,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "0918803d",
+          "at": 1798069061738,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "0918803d",
+          "at": 1798069062738,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "0918803d",
+          "at": 1798069181894,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "5c64dd69",
+          "at": 1798069211947,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 120000,
+      "i": 1,
+      "answer": "failed",
+      "answerMs": 142,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "9e9b25d3",
+          "at": 1798069061536,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "9e9b25d3",
+          "at": 1798069061564,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "9e9b25d3",
+          "at": 1798069061564,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "9e9b25d3",
+          "at": 1798069061706,
+          "note": "internal error; reference = bc20iamujq0ibf5s8biphi8v"
+        },
+        {
+          "what": "second turn",
+          "boot": "9e9b25d3",
+          "at": 1798069062564,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "7b5c9053",
+          "at": 1798069211801,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 120000,
+      "i": 2,
+      "answer": "answered",
+      "answerMs": 120193,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 120174,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "6cfc3a1f",
+          "at": 1798069061567,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "6cfc3a1f",
+          "at": 1798069061608,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "6cfc3a1f",
+          "at": 1798069061608,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "6cfc3a1f",
+          "at": 1798069062608,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "6cfc3a1f",
+          "at": 1798069181801,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "507f6edf",
+          "at": 1798069211823,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 240000,
+      "i": 0,
+      "error": "Error: /arm?o=floating-240000-0-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 240000,
+      "i": 1,
+      "answer": "answered",
+      "answerMs": 240183,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 240153,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "8f71f6e2",
+          "at": 1798069061513,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "8f71f6e2",
+          "at": 1798069061550,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "8f71f6e2",
+          "at": 1798069061550,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "8f71f6e2",
+          "at": 1798069062550,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "8f71f6e2",
+          "at": 1798069301733,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "71e1f8e5",
+          "at": 1798069331776,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 240000,
+      "i": 2,
+      "answer": "failed",
+      "answerMs": 109,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "399cfccb",
+          "at": 1798069061720,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "399cfccb",
+          "at": 1798069061760,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "399cfccb",
+          "at": 1798069061760,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "399cfccb",
+          "at": 1798069061869,
+          "note": "internal error; reference = 8el13qtfgrhkh278je3i8np3"
+        },
+        {
+          "what": "second turn",
+          "boot": "399cfccb",
+          "at": 1798069062760,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "6f273806",
+          "at": 1798069331972,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 5000,
+      "i": 0,
+      "error": "Error: /arm?o=waitUntil-5000-0-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 5000,
+      "i": 1,
+      "error": "Error: /arm?o=waitUntil-5000-1-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 5000,
+      "i": 2,
+      "answer": "failed",
+      "answerMs": 124,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "3c60834f",
+          "at": 1798069061729,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "3c60834f",
+          "at": 1798069061761,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "3c60834f",
+          "at": 1798069061761,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "3c60834f",
+          "at": 1798069061885,
+          "note": "internal error; reference = qfkqi4mfkofec48gev8fl947"
+        },
+        {
+          "what": "second turn",
+          "boot": "3c60834f",
+          "at": 1798069062761,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "7a2b3ca8",
+          "at": 1798069096940,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 30000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 30221,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 30202,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "4128a228",
+          "at": 1798069061736,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "4128a228",
+          "at": 1798069061775,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "4128a228",
+          "at": 1798069061775,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "4128a228",
+          "at": 1798069062775,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "4128a228",
+          "at": 1798069091996,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "43b6f299",
+          "at": 1798069121932,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 30000,
+      "i": 1,
+      "error": "Error: /arm?o=waitUntil-30000-1-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 30000,
+      "i": 2,
+      "error": "Error: /arm?o=waitUntil-30000-2-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 120000,
+      "i": 0,
+      "error": "Error: /arm?o=waitUntil-120000-0-cc9a55: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 120000,
+      "i": 1,
+      "answer": "failed",
+      "answerMs": 70,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "c6c70b1c",
+          "at": 1798069061696,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "c6c70b1c",
+          "at": 1798069061722,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "c6c70b1c",
+          "at": 1798069061722,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "c6c70b1c",
+          "at": 1798069061792,
+          "note": "internal error; reference = 2emo9ei367984d4s2p4hff9b"
+        },
+        {
+          "what": "second turn",
+          "boot": "c6c70b1c",
+          "at": 1798069062722,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "c6ae3bc9",
+          "at": 1798069211934,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 120000,
+      "i": 2,
+      "answer": "answered",
+      "answerMs": 120202,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 120183,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "e8fb70c6",
+          "at": 1798069061633,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "e8fb70c6",
+          "at": 1798069061669,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "e8fb70c6",
+          "at": 1798069061669,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "e8fb70c6",
+          "at": 1798069062669,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "e8fb70c6",
+          "at": 1798069181871,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "75c07c72",
+          "at": 1798069211870,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 240000,
+      "i": 0,
+      "error": "Error: /arm?o=waitUntil-240000-0-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 240000,
+      "i": 1,
+      "answer": "failed",
+      "answerMs": 82,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "962e1cd4",
+          "at": 1798069061843,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "962e1cd4",
+          "at": 1798069061884,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "962e1cd4",
+          "at": 1798069061884,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "962e1cd4",
+          "at": 1798069061966,
+          "note": "internal error; reference = 9c1l1tob9n5gfegd0b6rsfgu"
+        },
+        {
+          "what": "second turn",
+          "boot": "962e1cd4",
+          "at": 1798069062884,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "8512ff26",
+          "at": 1798069332092,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 240000,
+      "i": 2,
+      "answer": "answered",
+      "answerMs": 240130,
+      "sameInstance": true,
+      "alarmMs": 0,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": 240121,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "23bbef43",
+          "at": 1798069061772,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "23bbef43",
+          "at": 1798069061798,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "23bbef43",
+          "at": 1798069061798,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "23bbef43",
+          "at": 1798069062798,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "23bbef43",
+          "at": 1798069301928,
+          "note": "ok"
+        },
+        {
+          "what": "boot",
+          "boot": "85f1a561",
+          "at": 1798069332005,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 5000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 5160,
+      "sameInstance": true,
+      "alarmMs": 5160,
+      "secondTurnMs": 5180,
+      "calleeEndedMs": 5134,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "df98c7b9",
+          "at": 1798069061783,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "df98c7b9",
+          "at": 1798069061809,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "df98c7b9",
+          "at": 1798069066969,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "df98c7b9",
+          "at": 1798069066969,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "df98c7b9",
+          "at": 1798069066989,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "a5ac3af4",
+          "at": 1798069096974,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 5000,
+      "i": 1,
+      "answer": "answered",
+      "answerMs": 5156,
+      "sameInstance": true,
+      "alarmMs": 5156,
+      "secondTurnMs": 5174,
+      "calleeEndedMs": 5137,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "9b9bb8e3",
+          "at": 1798069061718,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "9b9bb8e3",
+          "at": 1798069061760,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "9b9bb8e3",
+          "at": 1798069066916,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "9b9bb8e3",
+          "at": 1798069066916,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "9b9bb8e3",
+          "at": 1798069066934,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "6b877175",
+          "at": 1798069096923,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 5000,
+      "i": 2,
+      "answer": "answered",
+      "answerMs": 5166,
+      "sameInstance": true,
+      "alarmMs": 5166,
+      "secondTurnMs": 5182,
+      "calleeEndedMs": 5146,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "3fcc982e",
+          "at": 1798069061755,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "3fcc982e",
+          "at": 1798069061790,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "3fcc982e",
+          "at": 1798069066956,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "3fcc982e",
+          "at": 1798069066956,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "3fcc982e",
+          "at": 1798069066972,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "227895c5",
+          "at": 1798069096948,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 30000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 30211,
+      "sameInstance": true,
+      "alarmMs": 30211,
+      "secondTurnMs": 30227,
+      "calleeEndedMs": 30194,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "57f2eb26",
+          "at": 1798069061832,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "57f2eb26",
+          "at": 1798069061870,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "57f2eb26",
+          "at": 1798069092081,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "57f2eb26",
+          "at": 1798069092081,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "57f2eb26",
+          "at": 1798069092097,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "d102d657",
+          "at": 1798069122031,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 30000,
+      "i": 1,
+      "error": "Error: /arm?o=awaited-30000-1-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 30000,
+      "i": 2,
+      "answer": "failed",
+      "answerMs": 105,
+      "sameInstance": true,
+      "alarmMs": 105,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "49420e8e",
+          "at": 1798069061707,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "49420e8e",
+          "at": 1798069061729,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "49420e8e",
+          "at": 1798069061834,
+          "note": "internal error; reference = f45kr9o5s471rgd5cpacl7p2"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "49420e8e",
+          "at": 1798069061834,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "49420e8e",
+          "at": 1798069062729,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "6755cbc5",
+          "at": 1798069121918,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 120000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 120199,
+      "sameInstance": true,
+      "alarmMs": 120199,
+      "secondTurnMs": 120214,
+      "calleeEndedMs": 120181,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "d6d39fac",
+          "at": 1798069061874,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "d6d39fac",
+          "at": 1798069061914,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "d6d39fac",
+          "at": 1798069182113,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "d6d39fac",
+          "at": 1798069182113,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "d6d39fac",
+          "at": 1798069182128,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "6cd0de5f",
+          "at": 1798069212083,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 120000,
+      "i": 1,
+      "answer": "failed",
+      "answerMs": 159,
+      "sameInstance": true,
+      "alarmMs": 159,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "917e0dc6",
+          "at": 1798069061825,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "917e0dc6",
+          "at": 1798069061864,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "917e0dc6",
+          "at": 1798069062023,
+          "note": "internal error; reference = pcg24te7rpudbtgvjog3m76p"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "917e0dc6",
+          "at": 1798069062023,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "917e0dc6",
+          "at": 1798069062864,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "d56f831c",
+          "at": 1798069212071,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 120000,
+      "i": 2,
+      "error": "Error: /arm?o=awaited-120000-2-cc9a55: 500 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-"
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 240000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 240198,
+      "sameInstance": true,
+      "alarmMs": 240198,
+      "secondTurnMs": 240215,
+      "calleeEndedMs": 240177,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "2e92503f",
+          "at": 1798069061871,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "2e92503f",
+          "at": 1798069061906,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "2e92503f",
+          "at": 1798069302104,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "2e92503f",
+          "at": 1798069302104,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "2e92503f",
+          "at": 1798069302121,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "7862ab3e",
+          "at": 1798069332075,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 240000,
+      "i": 1,
+      "answer": "answered",
+      "answerMs": 240245,
+      "sameInstance": true,
+      "alarmMs": 240245,
+      "secondTurnMs": 240260,
+      "calleeEndedMs": 240221,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "699189f7",
+          "at": 1798069061591,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "699189f7",
+          "at": 1798069061626,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "699189f7",
+          "at": 1798069301871,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "699189f7",
+          "at": 1798069301871,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "699189f7",
+          "at": 1798069301886,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "dd3ab083",
+          "at": 1798069331819,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 240000,
+      "i": 2,
+      "answer": "failed",
+      "answerMs": 149,
+      "sameInstance": true,
+      "alarmMs": 149,
+      "secondTurnMs": 1000,
+      "calleeEndedMs": null,
+      "boots": 2,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "09cddca0",
+          "at": 1798069061526,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "09cddca0",
+          "at": 1798069061556,
+          "note": null
+        },
+        {
+          "what": "failed",
+          "boot": "09cddca0",
+          "at": 1798069061705,
+          "note": "internal error; reference = 3mel3nuhlv5qkuusdfbv0bs1"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "09cddca0",
+          "at": 1798069061705,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "09cddca0",
+          "at": 1798069062556,
+          "note": null
+        },
+        {
+          "what": "boot",
+          "boot": "a99679f8",
+          "at": 1798069331763,
+          "note": null
+        }
+      ]
+    }
+  ],
+  "left": []
+}

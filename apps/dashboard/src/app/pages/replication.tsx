@@ -17,6 +17,8 @@ interface TargetRow {
   scan_seq?: number;
   snapshot: number;
   attempts: number;
+  /** The `auth` source: sends in a row without an answer. They use up no attempt. */
+  silent?: number;
   next_at: number;
   dead: number;
   last_error: string | null;
@@ -58,6 +60,8 @@ const age = (at: number | null | undefined) => (typeof at === "number" && at > 0
 
 function state(t: TargetRow, max: number | undefined): { label: string; tone: "ok" | "bad" | "warn" | "info" | undefined; title?: string } {
   if (t.dead) return { label: "parked", tone: "bad", title: `Failed ${t.attempts}${max ? ` of ${max}` : ""} attempts; waits for a resync` };
+  // No answer is no refusal: it is sent again and never parked.
+  if (t.silent) return { label: t.snapshot ? "resync: no answer" : "no answer", tone: "warn", title: `${t.silent} in a row, sent again; next ${fmtTime(t.next_at)}` };
   const tries = `${t.attempts}${max ? `/${max}` : ""}`;
   // A failed resync keeps `snapshot = 1` and counts its attempts (parked at maxAttempts): show the retry, not "queued".
   if (t.snapshot) return t.attempts > 0 ? { label: `resync retrying ${tries}`, tone: "warn", title: `Next attempt ${fmtTime(t.next_at)}` } : { label: "resync queued", tone: "info" };

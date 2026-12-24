@@ -137,6 +137,9 @@ function follow(a: Analysis, watch: Watch): void {
   /** The one whose handler is followed. */
   let name = "";
   let isRun = true;
+  /** Another handler than the one that is followed may run: `unread` says it of all that the function does with its `ctx`. */
+  let isOther = false;
+  const tellLost: NonNullable<Watch["lost"]> = (...x) => void (isOther || watch.lost?.(...x));
   /** Whether a `db` that a `Triggers` wraps fires the triggers that are asked about. */
   const firedBy = (d: ts.VariableDeclaration | boolean): boolean => !!d && (!watch.by || d === watch.by);
   const runsIn = (builder: ts.Expression): { refuses: boolean; fires: boolean } => {
@@ -156,7 +159,7 @@ function follow(a: Analysis, watch: Watch): void {
   /** What the `ctx` of the one that is followed has of the builders. */
   let kept = none;
   /** A use that is not followed, when all of them count: the `ctx` may come to a read there. */
-  const use = watch.of ? watch.of.use : watch.every && ((_: ts.Node): void => watch.lost?.(name, kept, isRun));
+  const use = watch.of ? watch.of.use : watch.every && ((_: ts.Node): void => tellLost(name, kept, isRun));
   /** Of what a value may be: the one that is asked about, or all. */
   const worst = use ? eitherOf : worstOf;
   /** Whether `key` of it is what a builder kept. */
@@ -168,7 +171,7 @@ function follow(a: Analysis, watch: Watch): void {
   const lost = (...hs: ReadonlyArray<Held | undefined>): void => {
     if (watch.of) return void (reading && watch.of.use(reading));
     const all = hs.flatMap(ctxsIn).map((h) => h.keeps ?? none);
-    watch.lost?.(name, new Set([...(all[0] ?? kept)].filter((k) => all.every((x) => x.has(k)))), isRun);
+    tellLost(name, new Set([...(all[0] ?? kept)].filter((k) => all.every((x) => x.has(k)))), isRun);
   };
 
   const lostAt = (n: ts.Node, h: Held): void => {
@@ -700,11 +703,14 @@ function follow(a: Analysis, watch: Watch): void {
       } else if (h) {
         const { refuses, fires } = kind === "mutation" ? runsIn(n.expression) : { refuses: false, fires: false };
         isRun = !refuses;
+        // (`{ handler, ...base }`, `let handler`: another may run.)
+        const isFixed = a.isFixed(n, h);
+        isOther = !isFixed && !fires && !!watch.unread;
         if (isRun || watch.read) start(h, n, fires, watch.read && kind === "mutation" ? keepsOf(a, n.expression) : none, 0, undefined, watch.every && addedBy(chainFns(a, n.expression)));
         isRun = true;
+        isOther = false;
         if (kind !== "mutation") watch.kind?.(name, kind!);
-        // (`{ handler, ...base }`, `let handler`: another may run.)
-        if (!a.isFixed(n, h)) watch.unread?.(`\`${a.nameOf(n)}\` (${a.where(n)})`, kind!, fires, !refuses, n);
+        if (!isFixed) watch.unread?.(`\`${a.nameOf(n)}\` (${a.where(n)})`, kind!, fires, !refuses, n);
       } else if (!kind && watch.from.has("mutation")) component(n), handed(n);
       const base = watch.from.has("host") && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "") ? n.arguments[0] : undefined;
       const fn = base && n.arguments[1] && a.middlewareOf(n.arguments[1]);
@@ -1021,7 +1027,7 @@ export function heldBuildersItems(a: Analysis): void {
     if (a.builderKind(at as ts.Expression) !== kind) return false;
     const name = ts.isVariableDeclaration(by) ? by.name : ts.isBinaryExpression(by) && ts.isExpressionStatement(by.parent) ? skipOuter(by.left) : undefined;
     const d = name && ts.isIdentifier(name) ? a.declOf(name) : undefined;
-    const uses = d && ts.isVariableDeclaration(d) ? a.usesOf(d) : undefined;
+    const uses = d && ts.isVariableDeclaration(d) ? a.constUses(d) : undefined;
     return !!uses?.every((r) => {
       const x = outerOf(r);
       const w = writeOf(x as ts.Expression);

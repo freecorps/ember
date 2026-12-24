@@ -218,11 +218,11 @@ describe("ember migrate convex: what a builder keeps for its triggers", () => {
     expect(reasons(a)).toBeUndefined();
     const state = items("txn-state");
     expect(state).toHaveLength(1);
-    expect(state[0]).toMatch(/: `m3` \(\w+\.ts:\d+\), `a1` \(\w+\.ts:\d+\), whose handler is not followed\. A query or an action among them has no `ctx\.txn`/);
+    expect(state[0]).toMatch(/: `m2` \(\w+\.ts:\d+\), `m3` \(\w+\.ts:\d+\), `a1` \(\w+\.ts:\d+\), whose handler is not followed\. A query or an action among them has no `ctx\.txn`/);
     const own = items("unread-handler");
-    expect(own.map((m) => /^\w+ (\w+)/.exec(m)![1])).toEqual(["m1", "m2", "q1"]);
-    for (const m of own.slice(0, 2)) expect(m).toMatch(/may come to a read of it: it had none, and now it has one.*its writes fired no trigger, and in Ember they do \(`docs`\)|its writes fired no trigger, and in Ember they do \(`docs`\).*it had none, and now it has one/);
-    expect(own[2]).toMatch(/may come to a read of it: it has no `ctx\.txn`, so that read fails$/);
+    expect(own.map((m) => /^\w+ (\w+)/.exec(m)![1])).toEqual(["m1", "q1"]);
+    for (const m of own.slice(0, 1)) expect(m).toMatch(/may come to a read of it: it had none, and now it has one.*its writes fired no trigger, and in Ember they do \(`docs`\)|its writes fired no trigger, and in Ember they do \(`docs`\).*it had none, and now it has one/);
+    expect(own[1]).toMatch(/may come to a read of it: it has no `ctx\.txn`, so that read fails$/);
     // (`m3` writes to no table itself, and what is not known of the others is said there.)
     expect(items("trigger-builder")).toEqual([]);
   }, 60_000);

@@ -192,7 +192,7 @@ export class FileRewriter {
       if (st.getSourceFile() !== this.sf) continue;
       this.separate(st, t.edits);
       const copy = this.e.renderWith(st.getStart(this.sf), st.end, t.edits.list);
-      const doc = `/** \`${t.c.mixed!.name.text}\` for queries and mutations (synchronous): added by \`ember migrate convex\`, actions keep the original. Keep the two in step. */`;
+      const doc = `/** \`${t.c.mixed!.name.text}\` for queries and mutations (synchronous): added by \`ember migrate convex\`, ${t.c.callbacks ? "for calls that hand it synchronous functions; the others" : "actions"} keep the original. Keep the two in step. */`;
       this.e.insert(st.end, `\n\n${doc}\n${copy}`);
       this.count("synchronous copies of mixed-ctx helpers");
     }
@@ -242,11 +242,30 @@ export class FileRewriter {
     this.triggerRegistrations();
     this.separate(this.sf);
     this.twins();
+    this.freeze();
     this.imports();
     // (The imports it removes are statements too.)
     this.separate(this.sf);
     if (!this.e.size) return null;
     return this.e.apply();
+  }
+
+  /** The constants of the module not every use of which is known to leave them as they are (module-state.ts): once they are made, a write throws. */
+  private freeze(): void {
+    const isGone = (n: ts.Node): boolean => !ts.isSourceFile(n) && (!!this.st.auth?.owns(n) || !!this.st.routes?.has(n) || this.dropped.has(n) || isGone(n.parent));
+    const all = this.a.caches.frozen.filter((s) => s.at.getSourceFile() === this.sf);
+    const here = all.filter((s) => !isGone(s.at) && !this.e.consumed(s.at.getStart(this.sf), s.at.end));
+    for (const s of all) if (!here.includes(s)) this.a.moduleState(s);
+    const [first] = here;
+    if (!first) return;
+    const local = this.freeName(EMBER_SERVER, "deepFreeze");
+    this.addImport(EMBER_SERVER, "deepFreeze", false, local);
+    const names = here.map((s) => s.freeze).join(", ");
+    this.e.insert(this.sf.text.length, `${this.sf.text.endsWith("\n") ? "" : "\n"}\n// Every shard of the isolate shares these: a write to one throws.\n${local}({ ${names} });\n`);
+    this.count("module-level constants that are frozen", here.length);
+    this.find(first.at, "review", "frozen-constant", `${here.map((s) => `\`${s.name}\``).join(", ")}: nothing is seen to write to ${here.length > 1 ? "them, and not every use of them" : "it, and not every use of it"} can be followed (\`${norm(first.use, 60)}\`, ${this.a.where(first.use)}). One isolate of Ember serves several shards, so ${here.length > 1 ? "they are" : "it is"} frozen as the module has loaded (\`deepFreeze\`): code that does write to an object or a list there throws, and has to make a copy of its own`);
+    for (const { at, name, caught } of here)
+      if (caught) this.find(at, "review", "frozen-constant-caught", `\`${name}\` is frozen, and \`${norm(caught, 60)}\` (${this.a.where(caught)}) is given it where a failure is caught: if something there writes to it, that throws, and this \`catch\` has it. Check that nothing there does, or give it a copy`);
   }
 
   // ------------------------------------------------------------------------------------------------- calls
@@ -1050,13 +1069,6 @@ export class FileRewriter {
     }
   }
 
-  /** Whether an identifier is a use of what `s` is: also in `export { s }`. */
-  private names(n: ts.Identifier, s: ts.Symbol | undefined): boolean {
-    const p = n.parent;
-    if (ts.isExportSpecifier(p)) return !p.parent.parent.moduleSpecifier && (p.propertyName ?? p.name) === n && this.a.checker.getExportSpecifierLocalTargetSymbol(p) === s;
-    return this.a.symbolOf(n) === s;
-  }
-
   /** Whether some reference to `s` is outside `except` and not inside code an edit replaced. */
   refsOutside(s: ts.Symbol, except?: ts.Node): boolean {
     let hit = false;
@@ -1070,6 +1082,13 @@ export class FileRewriter {
     };
     visit(this.sf);
     return hit;
+  }
+
+  /** Whether `n` is a use of `s`: `{ asyncMap }` and `export { asyncMap }` have a symbol of their own beside that of the name (`symbolOf` knows the first). */
+  private names(n: ts.Identifier, s: ts.Symbol | undefined): boolean {
+    const p = n.parent;
+    if (ts.isExportSpecifier(p)) return !p.parent.parent.moduleSpecifier && n === (p.propertyName ?? p.name) && this.a.checker.getExportSpecifierLocalTargetSymbol(p) === s;
+    return !!s && this.a.symbolOf(n) === s;
   }
 
   /** The uses of an imported namespace that no edit replaced, with the member each is of: `helpers.nullThrows`. */
@@ -1100,6 +1119,19 @@ export class FileRewriter {
     };
     visit(this.sf);
     return uses > 0 && !this.refsOutside(s);
+  }
+
+  /** An import every use of which was replaced by something else (`asyncMap` → `Array.from`). */
+  private replaced(spec: ts.ImportSpecifier): boolean {
+    const s = this.a.symbolOf(spec.name);
+    const uses: ts.Identifier[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n)) return;
+      if (ts.isIdentifier(n) && n.text === spec.name.text && this.names(n, s)) uses.push(n);
+      ts.forEachChild(n, visit);
+    };
+    visit(this.sf);
+    return uses.length > 0 && uses.every((u) => this.a.replaced.has(u));
   }
 
   /** Deletes a statement with its line break. */
@@ -1200,7 +1232,7 @@ export class FileRewriter {
           for (const x of new Map(left.map((y) => [this.text(y), y])).values()) this.find(x, "manual", "convex-helpers", `convex-helpers \`${this.text(x)}\` (${m}): no automatic port. ${helperHint(ts.isPropertyAccessExpression(x) || ts.isQualifiedName(x) ? (ts.isQualifiedName(x) ? x.right : x.name).text : "")}`);
           continue;
         }
-        const rest = specs.filter((s) => used(s));
+        const rest = specs.filter((s) => used(s) && !this.replaced(s.node));
         for (const s of rest) this.find(s.node, "manual", "convex-helpers", `convex-helpers \`${s.imported}\` (${m}): no automatic port. ${helperHint(s.imported)}`);
         if (rest.length === specs.length && specs.length) continue;
         if (rest.length) keep.set(d, rest);

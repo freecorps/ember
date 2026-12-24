@@ -199,7 +199,7 @@ export const lend = lending({ args: { id: v.id("docs") }, handler: async (ctx: a
     ["a method in a name", `const { insert } = ${W}.db; await insert("audit", { by: "lent" });`],
     ["in a helper", `await put(${W}.db);`, `const put = async (db: MutationCtx["db"]) => { await db.insert("audit", { by: "lent" }); };\n`],
     ["asked for", `const { db } = ${W}; if (db && typeof db === "object" && db !== undefined) await db.insert("audit", { by: "lent" });`],
-    ["beside a \`db\` of something else", `await ${W}.db.insert("audit", { by: "lent" }); CONFIG.db.host = "b"; if (CONFIG.db === (CONFIG.db as any)) await ctx.db.get(id);`, `const CONFIG = { db: { host: "a" } };\n`],
+    ["beside a \`db\` of something else", `await ${W}.db.insert("audit", { by: "lent" }); const config = { db: { host: "a" } }; config.db.host = "b"; if (config.db === (config.db as any)) await ctx.db.get(id);`],
   ])("plain use of its `db` has no item: %s", async (name, body, pre = "") => {
     const a = await converted(`db-plain-${name}`, handler(`${SIGNED("ctx")} ${body}`, pre));
     expect(others(a)).toEqual([]);

@@ -61,6 +61,7 @@ export class Awaits {
     const ps = this.a.promiseStatic(x);
     if (ps) return ps === "all" || ps === "reject" || (ps === "resolve" && (!x.arguments[0] || this.plain(x.arguments[0], seen))); // (the elements of an `all` are asked there)
     if (a.refusesInActions(x)) return true; // (checked by itself)
+    if (a.asyncMapOf(x)) return true; // (so are its elements)
     if (a.auth?.converted.has(x)) return true; // (authCompat.ts gives a value, or fails)
     if (a.isSyncCtxCall(x)) return this.isOwn(x);
     if (a.auth?.classify(x)?.k === "sync") {
@@ -166,12 +167,14 @@ export class Awaits {
       // (Named once more, something may be put in it.)
       const init = a.constInit(x);
       const d = init && (a.declOf(x) as ts.VariableDeclaration);
-      return !!d && a.usesOf(d)?.length === 1 && to(init!);
+      return !!d && a.constUses(d)?.length === 1 && to(init!);
     }
     if (!ts.isCallExpression(x)) return false;
     const callee = skipOuter(x.expression);
     const f = a.functionOf(callee);
     if (f && isAsync(f) && (f as ts.FunctionDeclaration).asteriskToken) return this.isDirect(callee) && a.sync.has(f); // (each `yield` is asked there)
+    const each = a.asyncMapOf(x)?.fn;
+    if (each) return (isFnNode(skipOuter(each)) || this.isDirect(skipOuter(each))) && this.plainFn(a.callbackOf(each)!, new Set());
     const how = ts.isPropertyAccessExpression(callee) && x.arguments[0] ? callee.name.text : "";
     const given = ts.isPropertyAccessExpression(callee) && (how === "map" || how === "flatMap") && x.arguments[0] && this.isList(callee.expression) ? a.callbackOf(x.arguments[0]) : undefined;
     if (!given || !(isFnNode(skipOuter(x.arguments[0]!)) || this.isDirect(skipOuter(x.arguments[0]!)))) return false;
