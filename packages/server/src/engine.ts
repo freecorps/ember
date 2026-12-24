@@ -2062,6 +2062,7 @@ class EngineImpl implements Engine {
   runMutation(name: FnArg, args: unknown = {}, ctx: AuthCtx = ANON, opts?: { lateCtx?: () => boolean }): MutationResult {
     this.ensureMigrated();
     const { name: fnName, fn } = this.resolve(name, "mutation");
+    // (`args` as given, not a copy: it runs once, and a member that is `undefined` keeps its meaning. The shard runs batches.)
     return this.driver.transaction(() => this.mutate(fnName, fn, args, ctx, opts?.lateCtx));
   }
 
@@ -2099,11 +2100,11 @@ class EngineImpl implements Engine {
   private batchBytes = 0;
 
   /**
-   * What an item of a batch runs with. A batch of several may run again (one failed, or the runtime's commit did), so each
-   * run has its own: a handler that empties a list of its arguments would find it empty the second time.
+   * What an item of a batch runs with: a copy. The batch may run again (one failed, or the runtime's commit did), and who gave
+   * the item goes on with it after the run (a due batch's ids, the row of an inbox), also when it is alone.
    */
-  private argsOf(item: MutationBatchItem, items: readonly MutationBatchItem[]): unknown {
-    return items.length > 1 ? handOver(item.args) : item.args;
+  private argsOf(item: MutationBatchItem): unknown {
+    return handOver(item.args);
   }
 
   /** `run` for each item, in order, until they have used `maxBytes` (`MutationBatchLimit`). */
@@ -2120,7 +2121,7 @@ class EngineImpl implements Engine {
       let r: MutationBatchResult;
       try {
         const { name, fn } = this.resolve(item.name, "mutation");
-        r = { ok: true, ...this.driver.transaction(() => this.mutate(name, fn, this.argsOf(item, items), item.ctx)) };
+        r = { ok: true, ...this.driver.transaction(() => this.mutate(name, fn, this.argsOf(item), item.ctx)) };
       } catch (e) {
         r = { ok: false, error: errorInfo(e) };
       }
@@ -2134,7 +2135,7 @@ class EngineImpl implements Engine {
     return this.upTo(maxBytes, items, (item): MutationBatchResult => {
       try {
         const { name, fn } = this.resolve(item.name, "mutation");
-        return { ok: true, ...this.mutate(name, fn, this.argsOf(item, items), item.ctx) };
+        return { ok: true, ...this.mutate(name, fn, this.argsOf(item), item.ctx) };
       } catch (e) {
         throw new BatchItemFailed(e);
       }
@@ -2271,7 +2272,13 @@ class EngineImpl implements Engine {
     return {
       has: (table) => this.triggers.has(table),
       enqueue: (table, change) => {
-        for (const fn of this.triggers.get(table)!) if (!inTrigger || !skipsNested(fn)) trig.queue.push({ fn, change });
+        // (The first runs with this one, each after it with a copy made before any has run.)
+        let isGiven = false;
+        for (const fn of this.triggers.get(table)!) {
+          if (inTrigger && skipsNested(fn)) continue;
+          trig.queue.push({ fn, change: isGiven ? (handOver(change) as Change) : change });
+          isGiven = true;
+        }
       },
       // Every write with triggers gets its savepoint, also inside a trigger (a trigger catching its own write's error
       // gets that write and what it enqueued undone). Inside a trigger the loop already running drains what this

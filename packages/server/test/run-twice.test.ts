@@ -1,7 +1,7 @@
 // A handler may change what it was given: its `args`, and a document it has written. What the engine or its caller uses
 // again must not be that object: a batch that runs again, a memo's key, a subscription, the changes of the commit.
 import { describe, expect, test } from "vitest";
-import { createEngine, defineSchema, defineTable, localSchema, makeFunctionReference, mutationGeneric, NestedQueryMemo, overlayReader, queryGeneric, runLocalMutation, runLocalQuery, v, type AuthCtx, type IdentityTrack, type LocalReader, type MutationBatchResult } from "../src/index.ts";
+import { createEngine, defineSchema, defineTable, defineTriggers, localSchema, makeFunctionReference, mutationGeneric, NestedQueryMemo, overlayReader, queryGeneric, runLocalMutation, runLocalQuery, v, type AuthCtx, type IdentityTrack, type LocalReader, type MutationBatchResult } from "../src/index.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 
 const LIST = { xs: v.array(v.string()) };
@@ -47,6 +47,14 @@ describe("a batch that runs again", () => {
     expect(rows(e)).toEqual(["a", "b", "c"]);
     // (Nor are the caller's changed: the shard may run each item again, alone.)
     expect(batch).toEqual(items());
+  });
+  test("a batch of one: who gave it uses it after", () => {
+    const e = engineOf();
+    const args = { xs: ["a"] };
+    expect(answers(e.runMutationBatch([{ name: "m:drain", args, ctx: ANON }]))).toEqual([[1, 1]]);
+    expect(answers(e.commitMutationBatch([{ name: "m:drain", args, ctx: ANON }], (r) => r))).toEqual([[1, 1]]);
+    expect(answers(e.runMutationBatch([{ name: "m:fail", args, ctx: ANON }]))).toEqual(["no"]);
+    expect(args).toEqual({ xs: ["a"] });
   });
   test("runMutationBatch", () => {
     const e = engineOf();
@@ -103,6 +111,35 @@ describe("the changes of a commit are what was written", () => {
   });
 });
 
+describe("a patch of an encrypted document", () => {
+  const sealed = defineTable({ box: v.string(), body: v.string() }).e2ee({ mode: "required", scope: { kind: "mailbox", field: "box" }, fields: ["body"] });
+  const env = (n: number) => ({ __e2ee: 1, alg: "aes-256-gcm", scope: "mailbox:b1", epoch: 0, wk: new Uint8Array(80).fill(1), wkm: "scope-aes-gcm", iv: new Uint8Array(12).fill(2), ct: new Uint8Array(40).fill(n), kc: new Uint8Array(32).fill(4) });
+  test("its envelope in the change is what was written", () => {
+    const e = createEngine({ schema: defineSchema({ sealed } as never), driver: createNodeSqliteDriver(), functions: {
+      "m:edit": mutationGeneric({ args: {}, handler: (ctx: any) => { const id = ctx.db.insert("sealed", { box: "b1", _e2ee: env(3) }); const _e2ee = env(5); ctx.db.patch(id, { _e2ee }); _e2ee.ct[0] = 9; _e2ee.epoch = 7; return id; } }),
+    } });
+    e.migrate();
+    const { changes, value } = e.runMutation("m:edit", {});
+    const after = changes.at(-1)!.after as unknown as { _e2ee: ReturnType<typeof env> };
+    expect(after._e2ee).toEqual(env(5));
+    expect(e.runQuery(queryGeneric({ handler: (ctx: any) => ctx.db.get(value as string) }) as never).value).toEqual(after);
+  });
+});
+
+test("each trigger of a write has its own copy of the change", () => {
+  const seen: unknown[] = [];
+  const spoil = (_: unknown, c: any) => { seen.push(structuredClone(c)); (c.newDoc ?? c.oldDoc).tags.length = 0; if (c.oldDoc) c.oldDoc.of = "spoiled"; c.operation = "none"; };
+  const e = createEngine({ schema: defineSchema({ rows: defineTable({ of: v.string(), tags: v.array(v.string()) }) }), triggers: defineTriggers({ rows: [spoil, spoil, spoil] } as never) as never, driver: createNodeSqliteDriver(), functions: {
+    "m:go": mutationGeneric({ args: {}, handler: (ctx: any) => { const id = ctx.db.insert("rows", { of: "x", tags: ["a"] }); ctx.db.patch(id, { of: "y" }); ctx.db.delete(id); return id; } }),
+  } });
+  e.migrate();
+  const { value: id, changes } = e.runMutation("m:go", {});
+  const doc = (of: string) => ({ _id: id, _creationTime: expect.any(Number), of, tags: ["a"] });
+  const wrote = [{ id, operation: "insert", oldDoc: null, newDoc: doc("x") }, { id, operation: "update", oldDoc: doc("x"), newDoc: doc("y") }, { id, operation: "delete", oldDoc: doc("y"), newDoc: null }];
+  expect(seen).toEqual(wrote.flatMap((c) => [c, c, c]));
+  expect(changes.every((c) => (c.before ?? c.after)!.tags instanceof Array)).toBe(true);
+});
+
 describe("on a replica (local runs)", () => {
   const rowsSchema = defineSchema({ rows: defineTable({ of: v.string(), tags: v.array(v.string()) }) });
   const empty = { get: () => null, scan: () => [] } as unknown as LocalReader;
@@ -120,5 +157,26 @@ describe("on a replica (local runs)", () => {
     const gated = queryGeneric({ args: LIST, authorize: (_, a) => void a.xs.pop(), handler: (_, a) => a.xs.splice(0) });
     expect(runLocalQuery(gated, args, local).value).toEqual(["a", "b"]);
     expect(args).toEqual({ xs: ["a", "b"] });
+  });
+
+  test("what a mutation reads is its own: by id, by a query; and so are a job's arguments", () => {
+    const add = mutationGeneric({
+      args: {},
+      handler: (ctx: any) => {
+        const id = ctx.db.insert("rows", { of: "a", tags: ["a"] });
+        ctx.db.get(id).tags.push("late");
+        ctx.db.query("rows").first().tags.push("later");
+        ctx.db.query("rows").collect()[0].of = "z";
+        const job = { xs: ["a"] };
+        ctx.scheduler.runAfter(0, "m:drain", job);
+        ctx.scheduler.runAt(5_000, "m:drain", job);
+        job.xs.length = 0;
+        return ctx.db.get(id);
+      },
+    });
+    const { value, changes, jobs } = runLocalMutation(add, {}, { ...local, reader: overlayReader(empty, localSchema(rowsSchema.manifest)), now: 1_000, seed: 1 });
+    expect(value).toMatchObject({ of: "a", tags: ["a"] });
+    expect(changes.map((c) => c.after)).toMatchObject([{ of: "a", tags: ["a"] }]);
+    expect(jobs.map((j) => j.args)).toEqual([{ xs: ["a"] }, { xs: ["a"] }]);
   });
 });

@@ -197,19 +197,20 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     if (!t) return null;
     const doc = layer.get(t, id);
     count(doc ? 1 : 0);
-    return doc;
+    // (The handler's own: this one is the overlay's, whose changes the queries then read.)
+    return handOver(doc) as Doc | null;
   };
   const env: QueryEnv = {
     scan: (t, index, lo, hi, asc, n) => {
       const rows = layer.scan(t.name, index, lo, hi, asc, n);
       count(rows.length);
-      return rows;
+      return rows.map((r) => ({ ...r, doc: handOver(r.doc) as Doc }));
     },
     pluginQuery: (kind, t, spec, arg) => {
       if (!layer.pluginQuery) throw unsupported(`${kind.kind} index ${t.name}.${spec.name}`);
       const out = layer.pluginQuery(t.name, kind, spec, arg);
       count(out.docs.length);
-      return out;
+      return { ...out, docs: out.docs.map((d) => handOver(d) as (typeof out.docs)[number]) };
     },
     table,
     readSet,
@@ -385,12 +386,12 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   const scheduler = {
     runAfter: (delayMs: number, ref: unknown, jobArgs?: unknown) => {
       const id = makeId("job", now, random);
-      jobs.push({ id, fn: nameOf(ref), args: jobArgs ?? {}, runAt: now + Math.max(0, finite(delayMs)) });
+      jobs.push({ id, fn: nameOf(ref), args: handOver(jobArgs ?? {}), runAt: now + Math.max(0, finite(delayMs)) });
       return id;
     },
     runAt: (at: number | Date, ref: unknown, jobArgs?: unknown) => {
       const id = makeId("job", now, random);
-      jobs.push({ id, fn: nameOf(ref), args: jobArgs ?? {}, runAt: finite(typeof at === "number" ? at : at.getTime()) });
+      jobs.push({ id, fn: nameOf(ref), args: handOver(jobArgs ?? {}), runAt: finite(typeof at === "number" ? at : at.getTime()) });
       return id;
     },
     cancel: (id: string) => {
