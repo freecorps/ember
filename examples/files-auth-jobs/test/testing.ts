@@ -1,6 +1,6 @@
 // Test-only functions (not part of the app).
 import { v } from "@freecorps/ember-server";
-import { action, mutation, query } from "../ember/_generated/server";
+import { action, fromAuth, mutation, query } from "../ember/_generated/server";
 
 /** Uploads as the app would have left them after losing their jobs: `processing`, and no job scheduled. In one transaction. */
 export const insertStuck = mutation({
@@ -61,4 +61,11 @@ export const writeMember = mutation({
   shard: "org",
   args: {},
   handler: (ctx) => ctx.db.insert("auth:member", { id: "forged", organizationId: "x", userId: "me", role: "owner", createdAt: 0 }),
+});
+
+/** Checks the session at each call; who ran it (operator.test.ts). */
+export const sensitiveWho = mutation({
+  shard: { org: fromAuth("org", { operator: { claim: "platformRole", in: ["support"] } }) },
+  sensitive: true,
+  handler: (ctx) => ({ operator: ctx.auth.operator?.value ?? null, org: ctx.auth.getUserIdentity()?.claims?.org ?? null }),
 });

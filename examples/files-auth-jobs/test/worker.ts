@@ -31,11 +31,13 @@ const outbox = authOutbox({
 /**
  * Worker-side refresh (#217 b5, `ember.refresh`): this app's config with the mode on. `AUTH`: `feedMaxAge` 2 s, so
  * B = A + S = 3 s bounds the revocation tests (refresh.test.ts). `AUTH_LAZY`: 60 s, so a measure of singleton RPCs
- * (singletons.test.ts) never meets a snapshot refresh that a clock decided.
+ * (singletons.test.ts) never meets a snapshot refresh that a clock decided; and no `ember.claims`, with which a cookie
+ * request asks the Auth object (#651), measured there on `AUTH`.
  */
-const withRefresh = (feedMaxAge: string) => defineAuth({ ...authConfig, ember: { ...authConfig.ember, refresh: { mode: "worker", feedMaxAge } } });
-export const refreshConfig = withRefresh("2s");
-export const lazyRefreshConfig = withRefresh("60s");
+const { claims: _claims, ...withoutClaims } = authConfig.ember!;
+const withRefresh = (feedMaxAge: string, ember: typeof withoutClaims) => defineAuth({ ...authConfig, ember: { ...ember, refresh: { mode: "worker", feedMaxAge } } });
+export const refreshConfig = withRefresh("2s", authConfig.ember!);
+export const lazyRefreshConfig = withRefresh("60s", withoutClaims);
 export const auth = emberAuth(refreshConfig, { project: "files-auth-jobs", onUserChange: outbox.onUserChange });
 export const Auth = outbox.wrap(auth.Auth);
 // The form the generated entry uses (`emberAuthLazy`, Better Auth loaded on the object's first event), with the same

@@ -372,19 +372,13 @@ export class FileRewriter {
 
   /** `ctx.db.table("books")` of Convex: the database of one table (#668). */
   private dbTable(n: ts.Node, table: string): void {
-    this.find(n, "manual", "db-table", `\`${this.text(n).slice(0, 60)}\`: Ember's ctx.db has no \`table()\`, so this throws when it runs. Write \`ctx.db.query(${table})\`, \`ctx.db.insert(${table}, value)\`, \`ctx.db.get(id)\`, \`ctx.db.patch(id, value)\` (an id says which table it is of)`);
+    this.find(n, "manual", "db-table", `\`${this.text(n).slice(0, 60)}\`: Ember's ctx.db has no \`table()\`, so this throws when it runs. Name the table in the call: \`ctx.db.query(${table})\`, \`ctx.db.insert(${table}, value)\`, \`ctx.db.get(${table}, id)\`, \`ctx.db.patch(${table}, id, value)\``);
   }
-  /** `ctx.db.get("table", id)` (table first), `ctx.db.table(name)` and `ctx.db.system.*`. */
+  /** `ctx.db.table(name)` and `ctx.db.system.*`. (`ctx.db.get("table", id)` stays as it is written: Ember has it, and checks the table.) */
   private dbCall(n: ts.CallExpression, callee: ts.PropertyAccessExpression, segs: string[]): void {
     const sf = this.sf;
     const method = segs[2];
     const args = n.arguments;
-    const arity: Record<string, number> = { get: 2, delete: 2, patch: 3, replace: 3 };
-    if (segs.length === 3 && method && arity[method] === args.length && ts.isStringLiteralLike(args[0]!)) {
-      this.e.delete(args[0]!.getStart(sf), args[1]!.getStart(sf));
-      this.count(`ctx.db.${method}(table, id) → ctx.db.${method}(id)`);
-      return;
-    }
     if (method === "table" && segs.length === 3) return this.dbTable(n, args[0] ? this.text(args[0]) : "table");
     if (method !== "system" || segs.length !== 4) return;
     // callee = <ctx>.db.system.<op>

@@ -30,6 +30,7 @@ import {
   type FunctionReference,
   type FunctionReturnType,
   type FunctionType,
+  type OperatorSpec,
   type OptionalRestArgs,
   type ShardSpec,
   type Visibility,
@@ -50,7 +51,7 @@ import type { ReplicaStatus } from "./replica.ts";
 import type { SqlValue } from "@freecorps/ember-values";
 import type { AnyDataModel, BlindFields, GenericDataModel } from "./schema.ts";
 import type { E2eeEnvelope } from "./e2ee-envelope.ts";
-import type { AnyClaims, AuthCtx, ClaimName, Doc, Identity } from "./types.ts";
+import type { AnyClaims, AuthCtx, ClaimName, Doc, Identity, Operator } from "./types.ts";
 import type { VectorSearchQuery, VectorSearchResult } from "./vector.ts";
 import type { AiSearchQuery, AiSearchResult } from "./aiSearch.ts";
 import type { AuthAdmin } from "./auth-admin.ts";
@@ -97,6 +98,8 @@ export interface AggregateReader<D, A extends AggInfo> {
 }
 
 export interface DatabaseReader<DM extends GenericDataModel> {
+  /** The document of an id of `table`; an id of another table is refused (`ValidationError`). */
+  get<T extends TableNamesIn<DM>>(table: T, id: GenericId<NoInfer<T>>): DM[T]["document"] | null;
   get<T extends TableNamesIn<DM>>(id: GenericId<T>): DM[T]["document"] | null;
   query<T extends TableNamesIn<DM>>(table: T): QueryInitializer<DM[T]>;
   /** The id if it is a well-formed id of `table`, else null. */
@@ -132,8 +135,11 @@ export interface DatabaseWriter<DM extends GenericDataModel> extends DatabaseRea
     options?: InsertOptions<NoInfer<T>>,
   ): GenericId<T>;
   /** Shallow merge; a field set to `undefined` is removed. */
+  patch<T extends TableNamesIn<DM>>(table: T, id: GenericId<NoInfer<T>>, value: PatchValue<WithoutSystemFields<DM[T]["document"]>>): void;
   patch<T extends TableNamesIn<DM>>(id: GenericId<T>, value: PatchValue<WithoutSystemFields<DM[T]["document"]>>): void;
+  replace<T extends TableNamesIn<DM>>(table: T, id: GenericId<NoInfer<T>>, value: WithoutSystemFields<DM[T]["document"]>): void;
   replace<T extends TableNamesIn<DM>>(id: GenericId<T>, value: WithoutSystemFields<DM[T]["document"]>): void;
+  delete<T extends TableNamesIn<DM>>(table: T, id: GenericId<NoInfer<T>>): void;
   delete(id: GenericId<string>): void;
   /** Adds `delta` to a number / int64 field without reading the document in user code; returns the new value. */
   increment<T extends TableNamesIn<DM>, F extends NumericFieldsOf<DM[T]["document"]>>(
@@ -145,6 +151,11 @@ export interface DatabaseWriter<DM extends GenericDataModel> extends DatabaseRea
 
 /** `ctx.auth` of queries and mutations; `Claims`: the identity's claims (`_generated/claims.d.ts`). */
 export interface Auth<Claims = AnyClaims, User = Record<string, unknown>> {
+  /**
+   * Set when the caller runs here as an operator, on a shard that is not theirs (`fromAuth("org", { operator })`,
+   * docs/design/operator-routing.md); null for a member and for any other caller. Reading it reads the identity.
+   */
+  readonly operator: Operator | null;
   getUserIdentity(): Identity<Claims> | null;
   /** The caller's identity; throws `Unauthenticated` (a system error) when nobody is signed in. */
   require(): Identity<Claims>;
@@ -160,6 +171,8 @@ export interface Auth<Claims = AnyClaims, User = Record<string, unknown>> {
 export type AuthUserOf<DM extends GenericDataModel> = string extends keyof DM ? Record<string, unknown> : "auth:user" extends keyof DM ? DM["auth:user"]["document"] : never;
 /** `ctx.auth` of actions (it may ask the Auth DO, so it is async). */
 export interface ActionAuth<Claims = AnyClaims> {
+  /** As `Auth.operator`. */
+  readonly operator: Operator | null;
   getUserIdentity(): Promise<Identity<Claims> | null>;
   require(): Promise<Identity<Claims>>;
 }
@@ -506,7 +519,7 @@ export type ArgsInput<A extends ArgsValidator> = A extends GenericValidator ? In
 
 const FROM_AUTH: unique symbol = Symbol.for("ember.fromAuth");
 /** `fromAuth("org")`: the shard key is a claim of the caller's verified identity (see `ShardDef`). */
-export type FromAuth<Claim extends string = string> = { readonly [FROM_AUTH]: Claim };
+export type FromAuth<Claim extends string = string> = { readonly [FROM_AUTH]: Claim; readonly operator?: OperatorSpec };
 const CLAIM_NAME = /^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$/;
 
 /**
@@ -514,10 +527,50 @@ const CLAIM_NAME = /^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$/;
  * `org:<identity.claims.org>` (multi-tenant apps where the org comes from the session, not from the arguments). The
  * Worker and the client route there by themselves; the engine refuses a caller without identity (`Unauthenticated`)
  * or whose claim is another key (`WrongShard`).
+ *
+ * `operator` also lets the people who run the platform in, on the shard that they name (`{ shard: "org:acme" }`):
+ * `fromAuth("org", { operator: { claim: "platformRole", in: ["admin", "support"] } })`. `ctx.auth.operator` is then set,
+ * and the identity has no claim of the operator's own organization (docs/design/operator-routing.md).
  */
-export function fromAuth<const Claim extends string>(claim: Claim): FromAuth<Claim> {
+export function fromAuth<const Claim extends string, const Names extends string = string>(claim: Claim, options?: { operator: OperatorOption<Names> }): FromAuth<Claim> {
   if (typeof claim !== "string" || !CLAIM_NAME.test(claim)) throw new Error(`fromAuth: bad claim name ${JSON.stringify(claim)}`);
-  return Object.freeze({ [FROM_AUTH]: claim }) as FromAuth<Claim>;
+  if (options === undefined) return Object.freeze({ [FROM_AUTH]: claim }) as FromAuth<Claim>;
+  const { operator, ...rest } = (typeof options === "object" && options !== null ? options : {}) as { operator?: unknown };
+  if (operator === undefined || Object.keys(rest).length) throw new Error(`fromAuth(${JSON.stringify(claim)}): the second argument is { operator }`);
+  return Object.freeze({ [FROM_AUTH]: claim, operator: operatorSpecOf(claim, operator) }) as FromAuth<Claim>;
+}
+
+/**
+ * Who is an operator. `"platformOperator"`: that claim is exactly `true`. `{ claim, in }`: it equals one of the values
+ * (a string, or `true`; never a list or a part of a string). `keepClaims`: more claims to leave on the identity in
+ * operator mode; every claim named neither here nor in {@link PERSON_CLAIMS} is absent there.
+ */
+export type OperatorOption<Names extends string = string> = Names | { readonly claim: Names; readonly in: readonly (string | true)[]; readonly keepClaims?: readonly Names[] };
+
+/** The claims about the person, not about an organization: what an operator's identity keeps, with the operator claim. */
+export const PERSON_CLAIMS: ReadonlySet<string> = new Set(["sid", "email", "name", "emailVerified", "act"]);
+/** Names that Ember, Better Auth or the JWT itself give a meaning: a user chooses some of them, and none is a role of the platform. */
+const NO_OPERATOR_CLAIM: ReadonlySet<string> = new Set([...PERSON_CLAIMS, "org", "iss", "sub", "aud", "exp", "nbf", "iat", "jti"]);
+/** A claim that says what the caller is in their own organization, or which one that is. */
+const TENANT_CLAIM = /^((is|current|active|user)_?)*(roles|permissions?|scopes?|groups?|owner|(org|organi[sz]ation|member|team|tenant|workspace|company|customer).*)$/i;
+/** Of those, the platform's own people all the same: the team that serves the customers, the company that runs it. */
+const STAFF_CLAIM = /^(is_?)?(customer|company)_?(support|success|care|service|staff)$/i;
+/** One that may: a role, of whatever. The claim of the operators themselves has such a name (`platformRole`). */
+const ROLE_CLAIM = /(roles?|^(is_?)?(admin|owner))$/i;
+
+function operatorSpecOf(from: string, o: unknown): OperatorSpec {
+  const where = `fromAuth(${JSON.stringify(from)}): operator`;
+  const { claim, in: values, keepClaims = [], ...rest } = (typeof o === "string" ? { claim: o, in: [true] } : typeof o === "object" && o !== null ? o : {}) as Record<string, unknown>;
+  if (typeof claim !== "string" || !CLAIM_NAME.test(claim) || Object.keys(rest).length) throw new Error(`${where} must be a claim name or { claim, in, keepClaims? }`);
+  if (claim === from || NO_OPERATOR_CLAIM.has(claim)) throw new Error(`${where}: the ${claim} claim cannot make an operator: issue one of its own (ember.claims in ember/auth.config.ts)`);
+  if (TENANT_CLAIM.test(claim) && !STAFF_CLAIM.test(claim)) throw new Error(`${where}: the ${claim} claim cannot make an operator: it says what somebody is in their own organization, and each has its admins. Issue one of its own, like platformRole (ember.claims in ember/auth.config.ts)`);
+  if (!Array.isArray(values) || !values.length || values.some((x) => x !== true && (typeof x !== "string" || !x))) throw new Error(`${where}: in must list the values that make an operator (non-empty strings, or true)`);
+  if (!Array.isArray(keepClaims) || keepClaims.some((x) => typeof x !== "string" || !CLAIM_NAME.test(x))) throw new Error(`${where}: keepClaims must be a list of claim names`);
+  const tenant = (keepClaims as string[]).find((x) => x !== claim && (x === from || TENANT_CLAIM.test(x) || ROLE_CLAIM.test(x)));
+  if (tenant !== undefined) {
+    throw new Error(`${where}: keepClaims cannot have ${tenant}: it says what the operator is in their own organization, and a function would take it for this one`);
+  }
+  return Object.freeze({ claim, in: Object.freeze([...new Set(values as (string | true)[])]), keepClaims: Object.freeze([...new Set(keepClaims as string[])]) });
 }
 
 const claimOf = (x: unknown): string | undefined => (typeof x === "object" && x !== null && FROM_AUTH in x ? (x as FromAuth)[FROM_AUTH] : undefined);
@@ -794,20 +847,30 @@ function watchedIdentity(identity: Identity, track: IdentityTrack): Identity {
  */
 export function authApi(identity: Identity | null, track: IdentityTrack | undefined, userOf: (identity: Identity) => Doc | null): Auth {
   let seen: Identity | undefined;
+  /** (An operator is one for as long as their token says: what a function learns of them is of that token.) */
+  const read = () => {
+    if (!track) return;
+    track.read = true;
+    if (identity?.operator) markTokenRead(track);
+  };
   /** The same object for the whole run. */
   const see = (who: Identity) => (seen ??= track ? watchedIdentity(ownIdentity(who), track) : ownIdentity(who));
   return {
+    get operator() {
+      read();
+      return identity?.operator ?? null;
+    },
     getUserIdentity: () => {
-      if (track) track.read = true;
+      read();
       return identity && see(identity);
     },
     require: () => {
-      if (track) track.read = true;
+      read();
       if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
       return see(identity);
     },
     user: () => {
-      if (track) track.read = true;
+      read();
       return identity && userOf(identity);
     },
   };
@@ -874,7 +937,10 @@ export function shardSpecOf(def: ShardDef<any> | undefined, args: ObjectShape, w
   const [kind, from] = entries[0]!;
   if (!SHARD_KIND.test(kind)) throw new Error(`${where}: bad shard kind ${JSON.stringify(kind)}`);
   const claim = claimOf(from);
-  if (claim !== undefined) return Object.freeze({ kind, fromClaim: claim });
+  if (claim !== undefined) {
+    const { operator } = from as FromAuth;
+    return Object.freeze({ kind, fromClaim: claim, ...(operator ? { operator } : {}) });
+  }
   if (typeof from !== "string") throw new Error(`${where}: shard ${JSON.stringify(kind)} must name an argument ("roomId") or a claim (fromAuth("org"))`);
   const field = args.fields[from];
   if (!field || field.optional) throw new Error(`${where}: shard key argument ${JSON.stringify(from)} must be a required argument`);
@@ -886,16 +952,23 @@ export function shardSpecOf(def: ShardDef<any> | undefined, args: ObjectShape, w
  * routes by, and for `fromAuth` the key in the caller's claim (no identity: `Unauthenticated`; another key or no
  * claim: `WrongShard`). The claim is not checked for system runs (`auth.system`: scheduled jobs, crons, component
  * hooks) nor when `claims: false` (the handler phase of a query whose per-caller check already ran). Throws.
+ *
+ * Answers whom the function runs for: `auth`, or for an operator (`ShardSpec.operator`) their identity in operator mode.
+ * No other identity than a member's gets through as it came, with `claims: false` too: there, only the callers without an
+ * identity (a result shared by everyone runs as nobody) and what `occupied` says are left to the check that ran before.
+ * `occupied`: whether the shard holds anything (`Engine.occupied`): asked for an operator only. `now`: the time in ms, to
+ * see how long a token lives. `anyToken`: do not look at that (`OPERATOR_TOKEN_S`): the test harness. `track`: marked
+ * when the answer is the token's (`IdentityTrack.token`), or refuses this caller.
  */
 export function checkShard(
   name: string,
   spec: ShardSpec | undefined,
   shard: string | null | undefined,
   args: unknown,
-  auth?: AuthCtx | null,
-  opts?: { claims?: boolean },
-): void {
-  if (!spec || !shard) return;
+  auth?: AuthCtx,
+  opts?: { claims?: boolean } & OperatorCheck,
+): AuthCtx | undefined {
+  if (!spec || !shard) return auth;
   const at = shard.indexOf(":");
   const kind = at < 0 ? shard : shard.slice(0, at);
   const key = at < 0 ? "" : shard.slice(at + 1);
@@ -904,13 +977,64 @@ export function checkShard(
     const v = (args as Record<string, unknown> | null | undefined)?.[spec.fromArg];
     if (String(v) !== key) throw new EmberError("WrongShard", `${name} runs in the shard of its ${spec.fromArg} (${spec.kind}:${String(v)}), not in ${shard}`, { expected: `${spec.kind}:${String(v)}`, shard });
   }
-  if (spec.fromClaim !== undefined && opts?.claims !== false && !auth?.system) {
-    const identity = auth?.identity;
-    if (!identity) throw new EmberError("Unauthenticated", `${name} runs in the "${spec.kind}" shard of the caller's ${spec.fromClaim} claim: not signed in`);
-    const v = claimKey(identity.claims, spec.fromClaim);
-    if (v === undefined) throw new EmberError("WrongShard", `${name} runs in the "${spec.kind}" shard of the caller's ${spec.fromClaim} claim, and the identity has none`, { expected: spec.kind, shard });
-    if (v !== key) throw new EmberError("WrongShard", `${name} runs in the shard of the caller's ${spec.fromClaim} claim (${spec.kind}:${v}), not in ${shard}`, { expected: `${spec.kind}:${v}`, shard });
+  if (spec.fromClaim === undefined || auth?.system) return auth;
+  const identity = auth?.identity;
+  const v = identity ? claimKey(identity.claims, spec.fromClaim) : undefined;
+  if (identity ? v === key : opts?.claims === false) return auth;
+  if (identity) {
+    // From here on nobody runs with the identity they came with: they get in as an operator, or not at all.
+    const operator = operatorIdentity(name, spec, identity, opts);
+    // (An empty shard answers an operator what it answers anyone else.)
+    if (operator && (opts?.claims === false || opts?.occupied?.() !== false)) return operator === identity ? auth : { identity: operator };
+    if (opts?.track) opts.track.read = true;
   }
+  const where = `${name} runs in the "${spec.kind}" shard of the caller's ${spec.fromClaim} claim`;
+  if (!identity) throw new EmberError("Unauthenticated", `${where}: not signed in`);
+  if (v === undefined) throw new EmberError("WrongShard", `${where}, and the identity has none`, { expected: spec.kind, shard });
+  throw new EmberError("WrongShard", `${name} runs in the shard of the caller's ${spec.fromClaim} claim (${spec.kind}:${v}), not in ${shard}`, { expected: `${spec.kind}:${v}`, shard });
+}
+
+/** The longest life of a token that makes an operator, in seconds: how long one that lost the role, or its session, may keep it. */
+export const OPERATOR_TOKEN_S = 3_600;
+let warnedLongToken = false;
+/** What {@link checkShard} knows of the shard and the clock, for an operator. */
+export type OperatorCheck = { occupied?: () => boolean; now?: number; anyToken?: boolean; track?: IdentityTrack | undefined };
+
+/**
+ * `identity` in operator mode for `spec` (itself when it is already), or null: it is no operator there. What it keeps is a list of what is known to be
+ * about the person: a claim of their own organization (`orgRole: "admin"`) would pass for a role in this one.
+ */
+function operatorIdentity(name: string, spec: ShardSpec, identity: Identity, o: ({ claims?: boolean } & OperatorCheck) | undefined): Identity | null {
+  const op = spec.operator;
+  const claims = identity.claims;
+  if (!op || !claims || typeof claims !== "object" || !Object.prototype.hasOwnProperty.call(claims, op.claim)) return null;
+  const value = claims[op.claim] as string | true;
+  if (!op.in.includes(value)) return null;
+  const now = (o?.now ?? Date.now()) / 1000;
+  const short = o?.anyToken || (identity.exp !== undefined && identity.exp - Math.min(identity.iat ?? now, now) <= OPERATOR_TOKEN_S);
+  // The answer is this token's, not the caller's: another one with the same claims may live longer. (The run that checked
+  // nothing and lets them in has not told anything yet: `authApi` marks it when the function looks at who it is.)
+  if (o?.track && (o.claims !== false || !short)) markTokenRead(o.track);
+  if (!short) {
+    // The caller gets the `WrongShard` of anyone else.
+    if (!warnedLongToken) console.warn(`ember: ${name} refuses an operator whose token ${identity.exp === undefined ? "has no expiry (exp)" : "is valid for longer than one hour"}: nothing would end their access in time (docs/design/operator-routing.md). Issue tokens of at most one hour (ember.jwtTtl)`);
+    warnedLongToken = true;
+    return null;
+  }
+  const kept: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(claims)) if (k === op.claim || PERSON_CLAIMS.has(k) || TOKEN_FIELDS.has(k) || op.keepClaims.includes(k)) kept[k] = x;
+  if (identity.operator?.claim === op.claim && identity.operator.value === value && Object.keys(kept).length === Object.keys(claims).length) return identity;
+  const { subject, issuer, exp, iat } = identity;
+  return { subject, ...(issuer !== undefined ? { issuer } : {}), ...(exp !== undefined ? { exp } : {}), ...(iat !== undefined ? { iat } : {}), claims: kept, operator: Object.freeze({ claim: op.claim, value }) };
+}
+
+/**
+ * An identity that comes from outside (a `verify` hook), as the runtime takes it: `operator` is the runtime's own word.
+ */
+export function outsideIdentity(identity: Identity): Identity {
+  if (!("operator" in identity)) return identity;
+  const { operator: _, ...own } = identity;
+  return own;
 }
 
 /** The context of a system run (scheduled jobs, crons, component hooks): no identity, no claim check. */
