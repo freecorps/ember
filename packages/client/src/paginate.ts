@@ -48,12 +48,15 @@ export interface PageHost {
   key(paginationOpts: Record<string, unknown>): string;
   /**
    * Ref-counted listener on the page query. `seedFrom`: the key of a subscription whose confirmed value is this one's
-   * too (pinning): the new subscription starts with it and asks the server to `resume` from it.
+   * too (pinning): the new subscription starts with it and asks the server to `resume` from it. `fresh`: nothing held
+   * for it here is shown or resumed from (a cache, a subscription waiting out its grace): the server runs it again.
    */
-  listen(paginationOpts: Record<string, unknown>, listener: () => void, seedFrom?: string): () => void;
+  listen(paginationOpts: Record<string, unknown>, listener: () => void, seedFrom?: string, fresh?: boolean): () => void;
   snapshot(key: string): QuerySnapshot;
   /** The confirmed server value of a subscription (no optimistic layers), or undefined. */
   confirmed(key: string): unknown;
+  /** The server answered this subscription, and not with an error (a value it started from says nothing yet). */
+  answered(key: string): boolean;
 }
 
 interface Page {
@@ -93,7 +96,10 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
   private cache: { snaps: QuerySnapshot[]; shape: number; value: PaginatedSnapshot<T> } | null = null;
   /** Bumped on every structural change (pages added, replaced, removed). */
   private shape = 0;
-  /** Keys of the pages whose cursor the server refused: one refused again is an error, not another start over. */
+  /**
+   * Keys of the pages whose cursor the server refused, until it answers every page of the list: one refused again
+   * before that is an error, not another start over.
+   */
   private readonly refused = new Set<string>();
 
   constructor(
@@ -118,8 +124,8 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
     this.emit();
   };
 
-  private listen(p: Page, seedFrom?: string): void {
-    if (this.active && !p.off) p.off = this.host.listen(this.opts(p), this.onChange, seedFrom);
+  private listen(p: Page, seedFrom?: string, fresh?: boolean): void {
+    if (this.active && !p.off) p.off = this.host.listen(this.opts(p), this.onChange, seedFrom, fresh);
   }
 
   private release(p: Page): void {
@@ -228,16 +234,23 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
   }
 
   /**
-   * The server refused a page's cursor (`InvalidCursor`: a deploy changed the index it is of): no page after the first
-   * can be read again, so the list starts from its first page, with `initialNumItems`, as `convex/react` does.
+   * The server refused a page's cursor (`InvalidCursor`: it is not one of this query's any more): no page after the
+   * first can be read again, so the list starts from its first page, with `initialNumItems`, as `convex/react` does. A
+   * page on its way in (a split, a merge, a pin) counts as well. The first page held here has a cursor of the old kind
+   * and rows that may not have changed, so the server would call it current: it is asked for as if never seen.
    */
   private startOver(): boolean {
-    const bad = this.pages.filter((p) => !this.refused.has(p.key) && this.host.snapshot(p.key).error?.code === "InvalidCursor");
-    if (!bad.length) return false;
-    for (const p of bad) this.refused.add(p.key);
+    const keys = this.pages.flatMap((p) => [p.key, ...(p.probe ? [p.probe.key] : []), ...(p.swap?.pages.map((q) => q.key) ?? [])]);
+    const bad = keys.filter((k) => !this.refused.has(k) && this.host.snapshot(k).error?.code === "InvalidCursor");
+    if (!bad.length) {
+      // (The first page alone, not pinned yet, has no cursor: its answer says nothing of them.)
+      if (this.refused.size && this.pages.some((p) => p.cursor !== null || p.end !== undefined) && keys.every((k) => this.host.answered(k))) this.refused.clear();
+      return false;
+    }
+    for (const k of bad) this.refused.add(k);
     const first = this.page(null, undefined, this.initialNumItems);
-    this.listen(first);
     this.replace(0, this.pages.length, [first]);
+    this.listen(first, undefined, true);
     return true;
   }
 

@@ -2041,15 +2041,19 @@ export class EmberClient {
     }
     return {
       key: (paginationOpts) => this.subKey(shard, fn, stableStringify(withOpts(paginationOpts))),
-      listen: (paginationOpts, listener, seedFrom) => {
+      listen: (paginationOpts, listener, seedFrom, fresh) => {
         const args = withOpts(paginationOpts);
         const argsJson = stableStringify(args);
-        return this.addListener(this.subKey(shard, fn, argsJson), shard, fn, args, argsJson, listener, seedFrom === undefined ? undefined : this.seedOf(seedFrom));
+        return this.addListener(this.subKey(shard, fn, argsJson), shard, fn, args, argsJson, listener, seedFrom === undefined ? undefined : this.seedOf(seedFrom), fresh);
       },
       snapshot: (key) => this.subs.get(key)?.snapshot ?? LOADING,
       confirmed: (key) => {
         const s = this.subs.get(key);
         return s?.confirmed && !s.error ? s.confirmed.value : undefined;
+      },
+      answered: (key) => {
+        const s = this.subs.get(key);
+        return !!s?.confirmed && !s.error && s.awaitingReply === false;
       },
     };
   }
@@ -2061,11 +2065,12 @@ export class EmberClient {
     return { value: s.confirmed.value, version: s.version, epoch: s.epoch, ik: s.ik, authGen: s.authGen, fromHttp: s.fromHttp === true, owner: s.owner };
   }
 
-  private addListener(key: string, shard: string, fn: string, args: Record<string, unknown>, argsJson: string, listener: () => void, seed?: Seed): () => void {
+  private addListener(key: string, shard: string, fn: string, args: Record<string, unknown>, argsJson: string, listener: () => void, seed?: Seed, fresh = false): () => void {
     if (this.closed) return () => {};
     let sub = this.subs.get(key);
-    if (sub && !sub.listeners.size && !this.reusable(sub)) {
-      // Kept for another identity (defense in depth: identity changes end these already): never handed out.
+    if (sub && !sub.listeners.size && (fresh || !this.reusable(sub))) {
+      // Kept for another identity (defense in depth: identity changes end these already), or not wanted (`fresh`):
+      // never handed out.
       this.endLingering(sub);
       sub = undefined;
     }
@@ -2083,7 +2088,7 @@ export class EmberClient {
         snapshot: LOADING,
         ...(this.rumWanted ? { rumAt: this.rumMark()! } : {}),
       };
-      const hydrated = seed ? undefined : this.hydrated.get(key);
+      const hydrated = seed || fresh ? undefined : this.hydrated.get(key);
       if (hydrated) {
         // A value the server rendered (SSR): shown now, and the `sub` asks to resume from it (as after `httpFirst`).
         // Its snapshot is the one `getSnapshot` returned so far: the same object, so React sees no change.
@@ -2104,10 +2109,21 @@ export class EmberClient {
       this.recompute([sub]);
       const conn = this.ensure(shard);
       // A cached value may let the `sub` resume (nothing downloaded): it waits for the cache, briefly.
-      if (!sub.confirmed && (this.offline || this.snapshots)) this.startLocal(sub);
+      if (!sub.confirmed && !fresh && (this.offline || this.snapshots)) this.startLocal(sub);
       if (!conn.ready && !sub.confirmed && !sub.local && !sub.localPending && !sub.httpFirst) this.maybeHttpFirst(conn, sub);
       if (this.subscribable(conn) && !sub.httpFirst && !sub.localPending && !conn.qids.has(sub.qid)) this.sendSub(conn, sub);
       if (sub.confirmed) this.persist([sub]);
+    }
+    else if (fresh && (sub.confirmed || sub.local)) {
+      // Another list shows it too: it asks again for both, for the full value.
+      this.dropLocal(sub);
+      Object.assign(sub, { confirmed: null, epoch: null, ik: undefined, resumeBase: undefined, resumeOffered: undefined });
+      const conn = this.ensure(shard);
+      if (conn.qids.has(sub.qid)) {
+        this.send(conn, { t: "unsub", qid: sub.qid });
+        this.sendSub(conn, sub);
+      }
+      this.recompute([sub]);
     }
     else if (sub.graceTimer) {
       // Back within `unsubscribeGraceMs`: the live subscription (and its value) is reused.
