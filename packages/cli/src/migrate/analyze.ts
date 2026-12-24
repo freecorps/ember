@@ -277,6 +277,12 @@ export const keyOf = (name: ts.Node | undefined): string | undefined => {
   return name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) ? name.text : undefined;
 };
 const propName = (p: ts.ObjectLiteralElementLike): string | undefined => keyOf(p.name);
+/** The member that an object gets under a name, unless a spread or a computed key after it may give it another. */
+function lastOf(o: ts.ObjectLiteralExpression, name: string): ts.ObjectLiteralElementLike | undefined {
+  const p = o.properties.findLast((x) => ts.isSpreadAssignment(x) || [undefined, name].includes(propName(x)));
+  return p && !ts.isSpreadAssignment(p) && propName(p) === name ? p : undefined;
+}
+const handlerIn = (def: ts.ObjectLiteralExpression) => lastOf(def, "handler");
 /** A node that is only a type: `class A extends make(x)` has an expression there, which runs. */
 export function isTypeOnly(n: ts.Node): boolean {
   return ts.isTypeNode(n) && !(ts.isExpressionWithTypeArguments(n) && ts.isHeritageClause(n.parent) && n.parent.token === ts.SyntaxKind.ExtendsKeyword && ts.isClassLike(n.parent.parent));
@@ -639,28 +645,63 @@ export class Analysis {
     const d = this.declOf(arg)!;
     return !this.references.exposed(d) && this.references.of(d).every((r) => r === arg) ? def : undefined;
   }
-  /** Known, and no Promise in any of its forms. */
-  private isPlainType(t: ts.Type): boolean {
-    if (t.isUnionOrIntersection()) return t.types.every((x) => this.isPlainType(x));
-    return !(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) && !t.getProperty("then");
+  /** Whether the handler of a definition is that one and no other: nothing after it may have another, and nothing writes to its name. */
+  isFixed(call: ts.CallExpression, h: FnNode): boolean {
+    if (call.arguments.length !== 1) return false;
+    const def = this.definitionOf(call);
+    if (!def) return this.isOnly(call.arguments[0]!, h);
+    const p = handlerIn(def);
+    return !!p && (p === h || (ts.isPropertyAssignment(p) ? this.isOnly(p.initializer, h) : ts.isShorthandPropertyAssignment(p) && this.isOnly(p.name, h)));
+  }
+  /** Whether what an expression names is `h`, always: `lend`, `books.lend` of a module, or of a constant that nothing changes. */
+  private isOnly(e: ts.Expression, h: FnNode, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (x === h) return true;
+    if (depth > 8 || !(ts.isIdentifier(x) || ts.isPropertyAccessExpression(x))) return false;
+    const d = this.declOf(ts.isPropertyAccessExpression(x) ? x.name : x);
+    if (!d) return false;
+    if (ts.isFunctionDeclaration(d)) return this.bodyOf(d) === h && !this.reassigned(d);
+    if (ts.isVariableDeclaration(d)) return !!d.initializer && this.inProject(d) && !!(d.parent.flags & ts.NodeFlags.Const) && this.isOnly(d.initializer, h, depth + 1);
+    const on = ts.isPropertyAccessExpression(x) ? skipOuter(x.expression) : undefined;
+    const init = on && ts.isIdentifier(on) ? this.constInit(on) : undefined;
+    const of = init && skipOuter(init);
+    if (!of || d.parent !== of || !ts.isObjectLiteralExpression(of)) return false;
+    const v = this.declOf(on!)!;
+    // (`BOOKS.lend = …`, `Object.assign(BOOKS, …)`, `const other = BOOKS`.)
+    if (this.references.exposed(v) || !this.references.of(v).every((r) => ts.isPropertyAccessExpression(r.parent) && r.parent.expression === r && !writeOf(r.parent))) return false;
+    if (lastOf(of, keyOf((d as ts.PropertyAssignment).name)!) !== d) return false;
+    return d === h || (ts.isPropertyAssignment(d) && this.isOnly(d.initializer, h, depth + 1));
   }
   /**
-   * Says that the handler of a query or a mutation was not found: `query(def)`, `handler: store.get("x")`. It stays as it is, and
-   * one that is asynchronous fails on every call. (Not of one whose type says that it answers no Promise.)
+   * Whether a type says that a value is no Promise: a primitive, a list, or an object with a member that a Promise has not.
+   * (An `async` function is a `() => void`, a `() => object` and a `() => {}` too.)
+   */
+  private isNoPromise(t: ts.Type): boolean {
+    if (t.isUnion()) return t.types.every((x) => this.isNoPromise(x));
+    if (t.isIntersection()) return t.types.some((x) => this.isNoPromise(x));
+    if (t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined)) return true;
+    if (!(t.flags & ts.TypeFlags.Object)) return false;
+    return this.checker.isArrayType(t) || this.checker.isTupleType(t) || t.getProperties().some((p) => !(p.flags & ts.SymbolFlags.Optional) && !p.name.startsWith("__@") && !(p.name in Promise.prototype));
+  }
+  /**
+   * Says that the handler of a query or a mutation was not found: `query(def)`, `handler: store.get("x")`, `{ handler, ...base }`. What
+   * runs may still be asynchronous, and then fails on every call. (Not of one whose type says that it answers no Promise.)
    */
   private unreadHandler(call: ts.CallExpression, kind: BuilderKind): void {
     const arg = call.arguments[0];
     if (!arg) return;
     const def = this.definitionOf(call);
-    const p = def?.properties.find((x) => propName(x) === "handler");
+    const p = def && handlerIn(def);
     const at = p && ts.isPropertyAssignment(p) ? p.initializer : p && ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
     const type = this.checker.getTypeAtLocation(at ?? arg);
     const member = at ? undefined : type.getProperty("handler");
     const calls = (member ? this.checker.getTypeOfSymbolAtLocation(member, arg) : type).getCallSignatures();
-    if (calls.length && calls.every((s) => this.isPlainType(s.getReturnType()))) return;
+    // (Of `{ handler, ...base }` the type is that of what is seen of `base`.)
+    const isSeen = !!p || !def?.properties.some((x) => propName(x) === "handler");
+    if (isSeen && calls.length && calls.every((s) => this.isNoPromise(s.getReturnType()))) return;
     const name = this.nameOf(call);
     const what = at ? `its handler is \`${norm(at, 50)}\`` : `its definition is \`${norm(arg, 50)}\``;
-    this.find(call, "manual", "unread-handler", `${kind} ${name} was not converted: ${what}, and which function that is was not followed. Ember runs queries and mutations synchronously (PLAN D6), so an async one fails on every call with "returned a Promise". Write it in place, \`${norm(call.expression, 30)}({ args: { ... }, handler: (ctx, args) => { ... } })\`, or as a function of its own that \`handler\` names, and run the codemod again`);
+    this.find(call, "manual", "unread-handler", `${kind} ${name}: ${what}, and which function runs was not followed. Ember runs queries and mutations synchronously (PLAN D6), so one that is still async fails on every call with "returned a Promise". Write it in place, \`${norm(call.expression, 30)}({ args: { ... }, handler: (ctx, args) => { ... } })\`, or as a function of its own that \`handler\` names, and run the codemod again`);
   }
 
   // -------------------------------------------------------------------------------------------- ctx types
@@ -1212,7 +1253,8 @@ export class Analysis {
     const kind = this.builderKind(n.expression);
     if (kind) {
       const h = this.handlerOf(n);
-      if (!h) return void (kind !== "action" && !this.builderKind(n) && this.unreadHandler(n, kind));
+      if (kind !== "action" && !this.builderKind(n) && !(h && this.isFixed(n, h))) this.unreadHandler(n, kind);
+      if (!h) return;
       if (kind === "action") {
         this.actionHandlers.add(h);
         return;

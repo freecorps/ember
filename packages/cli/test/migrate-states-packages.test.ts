@@ -222,6 +222,18 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["calls a function that does", "(doc: any) => bodyOf(doc)", true],
         ["is a function that does", "bodyOf", true],
         ["has a type", "(doc: { body: string }) => doc.body.length", true],
+        ["ranks them by a constant", "(doc: any) => RANK[doc.kind] ?? 0", true],
+        ["ranks them by a list", "(doc: any) => ORDER[doc._creationTime] ?? \"z\"", true],
+        ["finds a function by a computed key", "(doc: any) => { (OWN as any)[\"p\" + \"ut\"](doc); return 1; }"],
+        ["keeps it in each of a list outside", "(doc: any) => { lists.forEach((s) => { s.last = doc; }); return 1; }"],
+        ["gives each of a list outside to what may be a function", "(_: any) => { made.forEach(later); return 1; }"],
+        ["gives each of a list outside to a member that may be one", "(_: any) => { made.forEach(OWN2.put); return 1; }"],
+        ["gives each of a list outside to what it was given", "(doc: any) => { lists.forEach(doc.each); return 1; }"],
+        ["keeps it in a member of what is outside", "(doc: any) => { const s: any = store.inner; s.kept = doc; return 1; }"],
+        ["keeps it in a member, by its text", "(doc: any) => { const s: any = store[\"inner\"]; s.kept = doc; return 1; }"],
+        ["keeps it in what a constant got later", "(doc: any) => { const s: any = LATER[doc.kind ?? \"a\"]; s.kept = doc; return 1; }"],
+        ["keeps it in what a constant was assigned", "(doc: any) => { const s: any = GIVEN[doc.kind ?? \"a\"]; s.kept = doc; return 1; }"],
+        ["keeps it in what a constant has by a cast", "(doc: any) => { const s: any = CAST[doc.kind ?? \"a\"]; s.kept = doc; return 1; }"],
         ["reads the key", "(doc: any) => { doc.touched?.add(\"p\"); return 1; }"],
         ["reads it deeper", "(doc: any) => { doc.a?.b?.touched?.add(\"p\"); return 1; }"],
         ["takes it out", "({ touched }: any) => { touched?.add(\"p\"); return 1; }"],
@@ -239,7 +251,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       ] as Array<[string, string, true?]>
     ).map(([name, fn, same]) => [
       name,
-      [used(`tree.leak(ctx, { a: 1 } as any);`.replace("leak", same ? "insert" : "leak"), `const bodyOf = (doc: any) => doc.body?.length ?? 0;\nconst put = (c: any): void => { c[K]?.add("p"); };\nconst TOOLS = new Map([["put", put]]);\nlet last: any;\nconst all: any[] = [];\nconst store: any = {};\nconst stores = new Map([["a", store]]);\nconst tree = new Tree({}, { sortKey: ${fn} });`).replace("{ a: 1 } as any", same ? `{ body: "x", kind: "b", _creationTime: 1 }` : `"x"`), BOXES, boxes("Tree"), same],
+      [used(`tree.leak(ctx, { a: 1 } as any);`.replace("leak", same ? "insert" : "leak"), `const bodyOf = (doc: any) => doc.body?.length ?? 0;\nconst put = (c: any): void => { c[K]?.add("p"); };\nconst TOOLS = new Map([["put", put]]);\nlet last: any;\nconst all: any[] = [];\nconst store: any = { inner: {} };\nconst lists: any[] = [store];\nconst made: any[] = [];\nlet later: any = put;\nconst OWN = { put };\nconst OWN2: any = OWN;\nconst RANK: Record<string, number> = { a: 1, b: 2 };\nconst ORDER = ["x", "y"] as const;\nconst LATER: Record<string, number> = { a: 1 };\nLATER.a = store;\nconst GIVEN: Record<string, number> = { a: 1 };\nObject.assign(GIVEN, { a: store });\nconst CAST: Record<string, number> = { a: store as unknown as number };\nconst stores = new Map([["a", store]]);\nconst tree = new Tree({}, { sortKey: ${fn} });`).replace("{ a: 1 } as any", same ? `{ body: "x", kind: "b", _creationTime: 1 }` : `"x"`), BOXES, boxes("Tree"), same],
     ]),
   ),
   "a function of the app in options whose type does not say": Object.fromEntries(

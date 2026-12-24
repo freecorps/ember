@@ -1293,9 +1293,9 @@ function declaredArgs(a: Analysis, e: ts.Expression | undefined): { names: strin
   const names = literalNames(a, e);
   if (names) return { names };
   const x = skipOuter(e);
-  if (!ts.isIdentifier(x)) return undefined;
   const helper = helperArgs(a, x);
   if (helper) return { names: helper.names };
+  if (!ts.isIdentifier(x)) return undefined;
   const init = constantOf(a, x);
   const own = init && usesOf(a, x)?.every((u) => isRead(u)) ? literalNames(a, init) : undefined;
   return own ? { names: own, constant: x.text } : undefined;

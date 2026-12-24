@@ -109,7 +109,7 @@ export class Packaged {
   constructor(a: Analysis, keys: ReadonlySet<string>) {
     this.a = a;
     this.keys = keys;
-    this.blind = new Blind(a, keys);
+    this.blind = new Blind(a, keys, (d) => this.isUntouched(d));
   }
   /** Whether a call that is given a `ctx` only takes it, and answers data. */
   onlyTakes(n: ts.CallExpression, kept: Kept): boolean {

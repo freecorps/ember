@@ -2,7 +2,7 @@
 // docs/design/txn-state.md §3 "Codemod mapping"). Each app runs twice, as it was written and converted: what each
 // function answers and writes is the same, or it refuses.
 import { describe, expect, it } from "vitest";
-import { app, HEAD } from "./migrate-app.ts";
+import { app, compare, HEAD, holes } from "./migrate-app.ts";
 import { ADD, check, INDEX, input, lend, NEW, PRE, reasons, SIGNED, TRIGGER, type Case } from "./migrate-states-app.ts";
 
 /** A helper that takes what is kept as an optional field of `ctx`, and one more function that calls it, built without the builder. */
@@ -203,10 +203,17 @@ describe("ember migrate convex: what a builder keeps for its triggers", () => {
   it("names the functions whose handler is not found, each in one item", async () => {
     const a = await app(
       "states-handlers",
-      `${HEAD}${PRE}${lend(input(), `${MARK}\nconst logged = (f: any) => (ctx: any, args: any) => f(ctx, args);\nconst make = (by: string) => async (ctx: MutationCtx) => { mark(ctx, by); return 1; };\nconst def = { args: {}, handler: async (ctx: MutationCtx) => { mark(ctx, "d"); return 1; } };`, `mark(ctx, "n");`)}export const m1 = mutation({ args: {}, handler: logged(async (ctx: MutationCtx) => { mark(ctx, "l"); return 1; }) });\nexport const m2 = mutation({ args: {}, handler: make("m") });\nexport const m3 = mutation(def);\nexport const q1 = query({ args: {}, handler: logged(async () => 1) });\nexport const a1 = action({ args: {}, handler: logged(async () => 1) });\n`,
-      {},
-      true,
+      `${HEAD}${PRE}${lend(input(), `${MARK}\nconst logged = (f: any) => (ctx: any, args: any) => f(ctx, args);\nconst make = (by: string) => async (ctx: MutationCtx) => { mark(ctx, by); return 1; };\nconst def = { args: {}, handler: async (ctx: MutationCtx) => { mark(ctx, "d"); return 1; } };`, `mark(ctx, "n");`)}export const m1 = mutation({ args: {}, returns: v.number(), handler: logged(async (ctx: MutationCtx) => { mark(ctx, "l"); return 1; }) });\nexport const m2 = mutation({ args: {}, handler: make("m") });\nexport const m3 = mutation(def);\nexport const q1 = query({ args: {}, returns: v.number(), handler: logged(async () => 1) });\nexport const a1 = action({ args: {}, returns: v.number(), handler: logged(async () => 1) });\n`,
     );
+    const kinds = { lendFn: "mutation", m1: "mutation", m2: "mutation", m3: "mutation", q1: "query", a1: "action" } as const;
+    const out = await compare(a, Object.entries(kinds).map(([fn, kind]) => ({ fn, kind, ...(fn === "lendFn" ? {} : { args: { id: undefined } }) })));
+    // (Two that did convert have a state where they had none, as their items say: it is flushed. Two stay, and fail until someone acts.)
+    expect(Object.keys(holes(out)).sort(), a.text).toEqual(["m1", "m2", "m3", "q1"]);
+    for (const [fn, by] of [["m2", "m"], ["m3", "d"]] as const) {
+      expect(out[fn]!.converted, fn).toEqual(out[fn]!.original);
+      expect(JSON.stringify(out[fn]!.wrote), fn).toContain(`{"by":"${by}"}`);
+    }
+    for (const fn of ["m1", "q1"]) for (const x of out[fn]!.converted) expect(x, fn).toEqual({ error: expect.stringMatching(/returned a Promise/) });
     const items = (code: string, what = /./) => a.r.findings.filter((f) => f.code === code && f.severity === "manual" && what.test(f.message)).map((f) => f.message);
     expect(reasons(a)).toBeUndefined();
     const state = items("txn-state");
