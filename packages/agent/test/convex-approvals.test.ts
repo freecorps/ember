@@ -468,12 +468,12 @@ describe("retryReply.test.ts", () => {
 });
 
 describe("approvalClaims.test.ts", () => {
-  function approved(yes = true, reason?: string) {
+  function approved(yes = true, beside?: string) {
     const threadId = mutation((ctx) => createThread(ctx, c));
     const save = (message: Message) => mutation((ctx) => saveMessage(ctx, c, { threadId, message })).messageId;
     save({ role: "user", content: "Order." });
-    const requestId = save({ role: "assistant", content: [{ type: "tool-call", toolCallId: "c0", toolName: "place", input: {} }, { type: "tool-approval-request", approvalId: "a0", toolCallId: "c0" }] });
-    const { messageId } = mutation((ctx) => ctx.runMutation(c.messages.respondToToolCallApprovals, { threadId, decisions: [{ approvalId: "a0", approved: yes, ...(reason !== undefined ? { reason } : {}) }] }));
+    const requestId = save({ role: "assistant", content: [{ type: "tool-call", toolCallId: "c0", toolName: "place", input: {} }, { type: "tool-approval-request", approvalId: "a0", toolCallId: "c0" }, ...(beside === undefined ? [] : [{ type: "tool-call" as const, toolCallId: "c1", toolName: "ask", input: {} }])] });
+    const { messageId } = mutation((ctx) => ctx.runMutation(c.messages.respondToToolCallApprovals, { threadId, decisions: [{ approvalId: "a0", approved: yes }], outputs: beside === undefined ? [] : [{ toolCallId: "c1", toolName: "ask", output: { type: "text", value: beside } }] }));
     /** A generation that goes on from the decision, of an agent of its own: two may be under way. */
     const begin = (key: string) => {
       const r = mutation((ctx) => ctx.runMutation(c.generations.begin, { threadId, promptMessageId: messageId, replyKey: key, messages: [] })) as { runId: string; pending: MessageDoc };
@@ -522,17 +522,18 @@ describe("approvalClaims.test.ts", () => {
   });
 
   test("the same for a result that did not fit beside its decision, and is in a message of its own", () => {
-    const { begin, results } = approved(true, "r".repeat(1_500_000));
+    const { threadId, begin, results } = approved(true, "b".repeat(1_200_000));
     const first = begin("1");
     first.claim();
     const placed = "p".repeat(1_200_000);
     first.answer(placed);
-    expect(results()).toEqual([placed]);
+    expect(results()).toEqual(["b".repeat(1_200_000), placed]);
+    expect(docs(threadId).map((m) => [m.message!.role, m.status])).toEqual([["user", "success"], ["assistant", "success"], ["tool", "success"], ["tool", "success"], ["assistant", "pending"]]);
     const second = begin("2");
     expect(second.claim()).toEqual({ kind: "result", part: expect.objectContaining({ output: { type: "text", value: placed } }) });
     second.answer("not run again");
     first.answer("placed again");
-    expect(results()).toEqual([placed]);
+    expect(results()).toEqual(["b".repeat(1_200_000), placed]);
   });
 
   test("a result for an approval its decision row doesn't hold is not saved in that row", () => {
