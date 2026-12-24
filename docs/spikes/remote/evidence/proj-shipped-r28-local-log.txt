@@ -1,0 +1,24 @@
+[2026-12-24T14:50:31.673Z]   dev: built in 4176 ms (8 functions, 1806 KiB)
+[2026-12-24T14:50:32.675Z]   dev: ember dev: http://127.0.0.1:50215/  (state in <project>/.ember/state)
+[2026-12-24T14:50:32.675Z]   dev: shard catalog: buckets (N = 32, born, a new state)
+[2026-12-24T14:50:33.877Z]   dev: projections: stats: complete (1 shard asked)
+[2026-12-24T14:50:53.329Z] q1: {"probes":6,"lagMs":{"min":6043,"p50":6076,"p95":6093,"max":6093}}
+[2026-12-24T14:50:53.330Z] PASS 1: each tenant's row reaches a subscriber of the table within the window (5 s) and 5 s more, and none before the window ends {"min":6043,"p50":6076,"p95":6093,"max":6093}
+[2026-12-24T14:51:17.602Z] q2: {"orgs":40,"changesPerSecond":20,"seconds":14.056,"idle":{"n":20,"failed":0,"p50":5,"p95":12,"max":27},"busy":{"n":54,"failed":0,"p50":6,"p95":16,"max":19},"main":{"commitsPerSecond":4.055207740466705,"rowsWrittenPerSecond":44.03813318155948,"restarted":false},"noticesInTail":null,"tailEvents":null}
+[2026-12-24T14:51:17.602Z] PASS 2: global:main applies at most one page a second for each of the 32 buckets, whatever the number of tenants {"commitsPerSecond":4.055207740466705}
+[2026-12-24T14:51:17.602Z] PASS 2: its other work goes on: no ping fails, and their p95 is at most twice the idle one plus 50 ms {"idle":{"n":20,"failed":0,"p50":5,"p95":12,"max":27},"busy":{"n":54,"failed":0,"p50":6,"p95":16,"max":19}}
+[2026-12-24T14:51:24.304Z] PASS 2: within 30 s the table and the list have exactly the tenants' own numbers, of version 1, and the list says complete {"tenants":46,"left":0,"table":46,"list":46,"complete":true,"failing":0,"afterMs":6702}
+[2026-12-24T14:51:36.580Z]   forget: org:t0: no index bucket knew it
+[2026-12-24T14:51:36.583Z] PASS 3: `ember index forget` says that the tenant is gone, and then the table does not have it {"done":true,"rows":45}
+[2026-12-24T14:51:36.583Z] q3: no point-in-time restore here: the second half is the remote run's
+[2026-12-24T14:51:43.493Z]   dev: built in 1472 ms (8 functions, 1806 KiB)
+[2026-12-24T14:51:46.431Z]   dev: projections: stats: complete (47 shards asked)
+[2026-12-24T14:51:46.431Z]   dev: reloaded
+[2026-12-24T14:51:46.723Z]   dev: built in 291 ms (8 functions, 1806 KiB)
+[2026-12-24T14:51:47.024Z]   dev: reloaded
+[2026-12-24T14:52:08.085Z] q4: {"deployMs":4412,"lists":23,"errors":0,"incomplete":2,"codes":[1,2],"pushed":29,"pushedCodes":[1,2],"fewestRowsPushed":12}
+[2026-12-24T14:52:08.085Z] PASS 4: no answer and no push has a row of another version than the code that gave it {"deployMs":4412,"lists":23,"errors":0,"incomplete":2,"codes":[1,2],"pushed":29,"pushedCodes":[1,2],"fewestRowsPushed":12}
+[2026-12-24T14:52:08.086Z] PASS 4: no list that says complete lacks a tenant []
+[2026-12-24T14:52:08.347Z] PASS 4: within 30 s the table and the list have exactly the tenants' own numbers, of version 2, and the list says complete {"tenants":45,"left":0,"table":45,"list":45,"complete":true,"failing":0,"afterMs":261}
+[2026-12-24T14:52:26.370Z] q5: {"seconds":10.011,"commits":0,"projectionCallsInTail":null,"tailAliveAfter":null}
+[2026-12-24T14:52:26.371Z] PASS 5: in 10.011 s without a change global:main commits nothing, and no call of a projection is made {"seconds":10.011,"commits":0,"projectionCallsInTail":null,"tailAliveAfter":null}
