@@ -2,7 +2,7 @@
 // read-only replica tables (`auth:organization`, `auth:member`, `auth:invitation`, `auth:team`, `auth:teamMember` and
 // the members' `auth:user`), so a permission check is a local, synchronous read in the same transaction, and every
 // membership change reaches subscribers like any other write.
-import { query, type QueryCtx } from "./_generated/server";
+import { fromAuth, query, type QueryCtx } from "./_generated/server";
 
 /** The caller's membership in this organization (the shard's own `auth:member`), or null: signed out, or not a member. */
 function membership(ctx: QueryCtx) {
@@ -57,4 +57,16 @@ export const overview = query({
 export const myEmail = query({
   shard: "org",
   handler: (ctx) => ctx.auth.user()?.email ?? null,
+});
+
+/**
+ * For the organization's members (their active organization routes the call), and for the platform's support, who are
+ * no members and name the organization: `client.query(api.orgs.memberEmails, {}, { shard: shards.org(id) })`.
+ */
+export const memberEmails = query({
+  shard: { org: fromAuth("org", { operator: { claim: "platformRole", in: ["support"] } }) },
+  handler: (ctx) => ({
+    emails: ctx.db.query("auth:user").collect().map((u) => u.email).sort(),
+    operator: ctx.auth.operator?.value ?? null,
+  }),
 });

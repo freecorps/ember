@@ -5,13 +5,13 @@
 import type { BetterAuthOptions } from "better-auth";
 import { getAuthTables } from "better-auth/db";
 import type { DBFieldAttribute } from "@better-auth/core/db";
-import { resolveAuthConfig, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
+import { resolveAuthConfig, type AuthSession, type EmberAuthConfig, type EmberAuthExtras, type EmberAuthFactory } from "./define.ts";
 import { resolveAuthOptions } from "./options.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf } from "./hidden.ts";
 import { feedDDL } from "./refresh/feed.ts";
 import { betterAuthPath, disabledPathsOf, workerRefreshOffReason } from "./disabled-paths.ts";
 import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session-static.ts";
-import { refreshOptionsOf } from "./refresh/options.ts";
+import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
 import { authBasePath } from "./types.ts";
 import { refreshSettingsOf } from "./refresh/test-flag.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
@@ -110,6 +110,134 @@ export function authRefreshNotes(config: EmberAuthConfig | EmberAuthFactory | Be
     .filter((p) => betterAuthPath(p, basePath) === "/token")
     .map((p) => `auth: disabledPaths lists ${JSON.stringify(p)}, which Better Auth never matches (it compares entries verbatim with the path after ${JSON.stringify(basePath)}, without a trailing slash): /token stays served, by the Worker refresh too; list "/token" to disable it`);
 }
+
+/** The operators of a `fromAuth(claim, { operator })` function, as `@freecorps/ember-server` keeps them (`OperatorSpec`). */
+export type OperatorClaim = { claim: string; in: readonly (string | true)[] };
+
+/** User fields that no request of the user sets by itself. */
+const NOT_THE_USERS: ReadonlySet<string> = new Set(["id", "emailVerified", "createdAt", "updatedAt"]);
+/** The longest `ember.jwtTtl` of an app with operators, in seconds (`OPERATOR_TOKEN_S` of `@freecorps/ember-server`). */
+const OPERATOR_TTL_S = 3_600;
+
+/** Names that say what somebody is, but not where: with organizations, `ember.claims` may take them from the member's row. */
+const ROLE_ANYWHERE = /^((is|current|active|user)_?)*(role|admin|owner)$/i;
+
+type MadeUp = { user: Record<string, unknown>; session: Record<string, unknown> };
+/**
+ * What somebody does without the leave of anyone, in fields that they do not write by themselves: a condition on one may
+ * hide a field that they do write, so `ember.claims` is asked about each combination. (Not `banned`: that user gets no
+ * token. `role` starts as the plugin gives it to everybody.)
+ */
+const DOES: ReadonlyArray<{ field?: string; says: string; to: (who: MadeUp) => void }> = [
+  { field: "emailVerified", says: "verified their email address", to: ({ user }) => void (user.emailVerified = true) },
+  { field: "phoneNumberVerified", says: "verified their phone number", to: ({ user }) => void Object.assign(user, { phoneNumber: "+15555550100", phoneNumberVerified: true }) },
+  { field: "twoFactorEnabled", says: "turned two-factor authentication on", to: ({ user }) => void (user.twoFactorEnabled = true) },
+  { field: "isAnonymous", says: "signed in as an anonymous user", to: ({ user }) => void (user.isAnonymous = true) },
+  { says: "made an organization of their own", to: ({ session }) => void Object.assign(session, { activeOrganizationId: "ember-codegen", activeTeamId: "ember-codegen" }) },
+];
+
+/**
+ * What is wrong with an operator claim in this config (docs/design/operator-routing.md §5), for codegen. `error`: nothing
+ * issues it, its tokens live too long, a user can give it to themselves, or a change of it would not reach the tokens in
+ * time. `warnings`: what could not be told. `ember.claims` is asked about made-up users: one who set nothing, and others
+ * whose fields hold a value that makes an operator, one field at a time (one may hide another) and all of them, each with
+ * and without what a user brings about by themselves (`DOES`).
+ */
+export async function operatorClaimProblem(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, op: OperatorClaim): Promise<{ error: string } | { warnings: string[] } | null> {
+  const resolved = resolveAuthConfig(config, {});
+  const ember = (resolved as { ember?: Pick<EmberAuthExtras, "claims" | "jwtTtl" | "refresh"> }).ember ?? {};
+  const { claims, jwtTtl } = ember;
+  if (!claims) return { error: `no token has the ${op.claim} claim: issue it in ember.claims (ember/auth.config.ts)` };
+  const ttl = jwtTtlSeconds(jwtTtl);
+  if (ttl === null || ttl > OPERATOR_TTL_S) return { error: `ember.jwtTtl must be a duration of at most one hour in an app with operators: until its token ends, somebody who lost the ${op.claim} claim is still one` };
+  const tables = getAuthTables(codegenOptions(resolved, {}));
+  if (ROLE_ANYWHERE.test(op.claim) && tables.member && ![op.claim, "role"].some((k) => Object.hasOwn(tables.user?.fields ?? {}, k))) {
+    return { error: `the ${op.claim} claim can be what somebody is in their organization, and every organization has its admins: users have no ${op.claim === "role" ? "role" : `${op.claim} or role`} field here. Give the claim a name of its own, like platformRole, and take it from a field of the user with input: false` };
+  }
+  type Field = { model: "user" | "session"; key: string; column: string; users: boolean; value: (v: string | true) => unknown };
+  const fields = (["user", "session"] as const).flatMap((model) =>
+    Object.entries(tables[model]?.fields ?? {})
+      .filter(([k]) => !(model === "user" ? NOT_THE_USERS : SESSION_FIELDS).has(k))
+      .map(([key, f]): Field => {
+        const t = Array.isArray(f.type) ? "string" : f.type;
+        return {
+          model,
+          key,
+          column: f.fieldName ?? key,
+          users: f.input !== false,
+          value: (v) => (t === "boolean" ? true : t === "number" ? 1 : t === "date" ? new Date(0) : t === "string[]" ? [String(v)] : t === "json" ? { [op.claim]: v } : String(v)),
+        };
+      }),
+  );
+  /** What a new user's row, or a new session's, has where nobody gave a value. */
+  const defaults = (model: "user" | "session") =>
+    Object.fromEntries(
+      Object.entries(tables[model]?.fields ?? {}).flatMap(([key, f]) => {
+        const d = f.defaultValue as unknown;
+        const value = typeof d === "function" ? (d as () => unknown)() : d;
+        return value === undefined ? [] : [[key, value]];
+      }),
+    );
+  const plugins = ((resolved as { plugins?: unknown }).plugins ?? []) as Array<{ id?: string; options?: { defaultRole?: string } }>;
+  const adminPlugin = plugins.find((p) => p?.id === "admin");
+  const does = DOES.filter((d) => (d.field === undefined ? !!tables.organization : Object.hasOwn(tables.user?.fields ?? {}, d.field)));
+  const situations = Array.from({ length: 1 << does.length }, (_, i) => does.filter((_, bit) => i & (1 << bit)));
+  /** The claim's value for a user with these fields set, who did these things. */
+  const askOne = async (set: readonly Field[], v: string | true, did: typeof does): Promise<string | true | undefined> => {
+    const who: MadeUp = {
+      user: { ...(adminPlugin ? { role: adminPlugin.options?.defaultRole ?? "user" } : {}), ...defaults("user"), id: "ember-codegen", email: "codegen@example.com", name: "codegen", emailVerified: false },
+      session: { ...defaults("session"), id: "ember-codegen", userId: "ember-codegen", ...(tables.organization ? { activeOrganizationId: null } : {}) },
+    };
+    for (const d of did) d.to(who);
+    for (const f of set) who[f.model][f.key] = f.value(v);
+    const got = (await claims(who as unknown as AuthSession))?.[op.claim] as string | true;
+    return op.in.includes(got) ? got : undefined;
+  };
+  /** The first of `situations` in which these fields make an operator. */
+  const ask = async (set: readonly Field[], v: string | true): Promise<{ got: string | true; did: typeof does } | undefined> => {
+    for (const did of situations) {
+      const got = await askOne(set, v, did);
+      if (got !== undefined) return { got, did };
+    }
+    return undefined;
+  };
+  const refresh = refreshOptionsOf(ember, "auth");
+  const worker = refresh?.mode === "worker" && workerRefreshOffReason((resolved as { disabledPaths?: unknown }).disabledPaths, "/token") === null ? refresh : null;
+  const ignored = (f: Field) => worker?.ignoreColumns[f.model]?.some((c) => c === f.key || c === f.column) === true;
+  const warnings: string[] = [];
+  const own = fields.filter((f) => f.users);
+  /** Whether a column that the refresh feed watches decides the claim. */
+  let watched = false;
+  try {
+    const nobody = await ask([], true);
+    if (nobody !== undefined) {
+      const { got, did } = nobody;
+      return { error: `ember.claims gives the ${op.claim} claim ${JSON.stringify(got)}, which makes an operator, to a user ${did.length ? `who only ${did.map((d) => d.says).join(" and ")}: anybody can` : "with nothing set"}` };
+    }
+    for (const v of op.in) {
+      for (const set of [...own.map((f) => [f]), own]) {
+        const got = await ask(set, v);
+        const one = set.length === 1 ? set[0] : undefined;
+        if (got !== undefined) return { error: `a user can give themselves the ${op.claim} claim ${JSON.stringify(got.got)}: ember.claims takes it from ${one ? `${one.model}.${one.key}, which` : "fields that"} the user writes. Declare ${one ? "that field" : "them"} with input: false` };
+      }
+      if (!worker) continue;
+      for (const f of fields.filter((x) => !x.users)) {
+        if ((await ask([f], v)) === undefined) continue;
+        if (ignored(f)) return { error: `ember.claims takes the ${op.claim} claim from ${f.model}.${f.key}, which ember.refresh.ignoreColumns leaves out: somebody who lost it would be an operator until ember.refresh.reconfirmAfter (${worker.reconfirmAfterMs / 3_600_000} h). Take it out of that list` };
+        watched = true;
+      }
+    }
+  } catch (e) {
+    warnings.push(`could not ask ember.claims whether a user can give themselves the ${op.claim} claim (it threw: ${e instanceof Error ? e.message : String(e)}): make sure that no field a user can write decides it`);
+  }
+  if (worker && !watched) {
+    warnings.push(
+      `with ember.refresh in mode "worker", a change of the ${op.claim} claim reaches new tokens within ${worker.feedMaxAgeMs / 1000 + 1} s only when it is a change of a column of the user or the session, and no column was seen to hold it. From anywhere else (a list in the code, another table) somebody who lost it gets new tokens with it for up to ember.refresh.reconfirmAfter (${worker.reconfirmAfterMs / 3_600_000} h): keep it in a field of the user, or raise ember.refresh.claimsVersion with each change (docs/design/operator-routing.md §4)`,
+    );
+  }
+  return warnings.length ? { warnings } : null;
+}
+const SESSION_FIELDS: ReadonlySet<string> = new Set(["id", "token", "userId", "expiresAt", "createdAt", "updatedAt", "ipAddress", "userAgent", "activeOrganizationId", "activeTeamId"]);
 
 export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}): AuthTableDescriptor[] {
   const resolved = resolveAuthConfig(config, {});

@@ -29,7 +29,10 @@
       { "name": "AUTH_SHARDS_REFRESH", "class_name": "ShardsRefreshAuth" },
       { "name": "AUTH_SHARDS_OFF", "class_name": "ShardsOffAuth" },
       { "name": "AUTH_OPTION", "class_name": "OptionAuth" },
-      { "name": "AUTH_SKEW", "class_name": "SkewAuth" }
+      { "name": "AUTH_SKEW", "class_name": "SkewAuth" },
+      { "name": "AUTH_PLAIN", "class_name": "PlainAuth" },
+      { "name": "AUTH_CLAIMS", "class_name": "ClaimsAuth" },
+      { "name": "AUTH_CLAIMS_SHARDS", "class_name": "ClaimsShardsAuth" }
     ]
   },
   "migrations": [
@@ -48,7 +51,8 @@
     { "tag": "v13", "new_sqlite_classes": ["ShardsRefreshAuth"] },
     { "tag": "v14", "new_sqlite_classes": ["OptionAuth"] },
     { "tag": "v15", "new_sqlite_classes": ["SkewAuth"] },
-    { "tag": "v16", "new_sqlite_classes": ["CustomRateLimitAuth", "MemoryRateLimitAuth"] }
+    { "tag": "v16", "new_sqlite_classes": ["CustomRateLimitAuth", "MemoryRateLimitAuth"] },
+    { "tag": "v17", "new_sqlite_classes": ["PlainAuth", "ClaimsAuth", "ClaimsShardsAuth"] }
   ],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",

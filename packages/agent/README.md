@@ -331,8 +331,8 @@ bounded pool is a planned follow-up.
 `@freecorps/ember-agent/convex` has the names, shapes and types of `@convex-dev/agent` **0.7.14**
 ([`3d2a7be`](https://github.com/get-convex/agent/tree/3d2a7be81464cb9bdde693d64dd5cc155547b554)) over this package's
 threads and messages: threads, messages and their conversion to and from the AI SDK's, the `Agent` class, generation,
-tools, and replies that clients see while they are written, with the hooks of `@convex-dev/agent/react` in
-`@freecorps/ember-agent/convex/react`. **Not in it yet**: tool approvals, refused with an error before anything is written.
+tools, tool calls that wait for the user's approval, and replies that clients see while they are written, with the hooks of
+`@convex-dev/agent/react` in `@freecorps/ember-agent/convex/react`.
 
 ```sh
 bun add @freecorps/ember-agent ai@^7.0.129   # and a provider, such as @ai-sdk/openai
@@ -426,6 +426,77 @@ import { useUIMessages } from "@freecorps/ember-agent/convex/react";
 const { results, status, loadMore } = useUIMessages(api.chat.listThreadMessages, { threadId }, { initialNumItems: 10, stream: true });
 ```
 
+**Approvals**: `needsApproval` of a tool (`true`, or a function of the ctx and the input) and `toolApproval` of a call; the
+answers `approveToolCall`, `denyToolCall`, `respondToToolCallApprovals` (several of one step, all or none) and
+`addToolOutput` (for a tool without `execute`). A step that asks ends the generation. Its UI message has the call as
+`approval-requested`, with `approval.id`. The answer is a message, and the generation goes on from its id:
+
+```ts
+// ember/files.ts
+const files = new Agent(components.agent, {
+  name: "Files",
+  languageModel: openai.chat("gpt-5"),
+  tools: {
+    deleteFile: createTool({
+      inputSchema: z.object({ name: z.string() }),
+      needsApproval: true,
+      execute: (ctx, { name }) => ctx.runMutation(internal.files.remove, { name }),
+    }),
+  },
+  stopWhen: stepCountIs(5),
+});
+/** The answers to all that one step asked. */
+export const decide = mutation({
+  args: { threadId: v.string(), decisions: v.array(v.object({ approvalId: v.string(), approved: v.boolean() })) },
+  handler: (ctx, { threadId, decisions }) => {
+    // Whoever gets past this line makes the tool run.
+    if (getThreadMetadata(ctx, components.agent, { threadId }).userId !== ctx.auth.require().subject) throw new Error("Not your thread");
+    const { messageId } = files.respondToToolCallApprovals(ctx, { threadId, decisions });
+    ctx.scheduler.runAfter(0, internal.files.goOn, { threadId, promptMessageId: messageId });
+  },
+});
+export const goOn = internalAction({
+  args: { threadId: v.string(), promptMessageId: v.string() },
+  handler: async (ctx, { threadId, promptMessageId }) => {
+    await files.generateText(ctx, { threadId }, { promptMessageId });
+  },
+});
+```
+
+**The agent does not check who answers**, as in Convex: it knows no users. That is your mutation's, as above. An approval
+is found only in the thread it is given with, so a check of the thread is enough.
+
+- **An approved tool runs at most once.** The generation writes down that it begins a call, in a mutation of its own,
+  before the tool starts. Of two that go on from the same decision, one runs it. The result is saved as soon as the tool
+  has it, before the model is asked and also when the generation was aborted or failed meanwhile, so the call made again
+  with the same `promptMessageId` uses it.
+- **Only a yes that the thread has makes a tool run**: one saved with the calls above, or by your app with `saveMessage`.
+  `prompt` and `messages` may come from a client, and so may the approval requests and decisions in them. In a thread these
+  count for nothing: the model is told that such a call was denied, and what is saved of them is without them. So never
+  save a client's own `tool-approval-request` or `tool-approval-response` with `saveMessage`.
+- **When the action dies while the tool runs**, nobody knows how far it came, and it is not run again. Called again, the
+  generation goes on, and the call ends in an error, which the model reads and the user sees (`output-error`): "This
+  approved call was started by an earlier generation that saved no result, so it was not run again. **It may have taken
+  effect.**" To do it after all, the model has to call the tool anew, and that asks the user again. If your tool can tell
+  whether it took effect, give the model another one that looks. This holds for approved calls: any other tool of the step
+  under way runs again (below).
+- **The policy is asked again when the generation goes on**, as in Convex. The user's yes stands, whatever `needsApproval`
+  says then; only a `toolApproval` that says `denied` stops the call, and the input has to pass the tool's schema again.
+  The user's no stands. A policy that throws fails the generation, before anything is begun: the same call made again asks
+  it again.
+- **A result too large to be saved** (some 2 MiB; two that do not fit in one message have one each) is given to the model
+  once. The thread has an error in its place, for the user and for later generations: "This approved call ran, and its
+  result was too large to be saved. It is not run again."
+- **A tool that yields, stopped in the middle** (`abortStream`), goes no further, as in Convex. The call ends in an error
+  that says so, and that it may have taken effect, with its last output.
+- An answer finds its request among the last 100 messages of the thread, as in Convex, or among as many as one call can
+  read: some 40 of 100 KB, 80 of 50 KB. Behind more than that it is refused, with an error that says how many were read.
+- A step with several requests goes on once each has its decision. Go on earlier, and the model is given only what was
+  decided. A new prompt instead of an answer leaves the request as it is: the model is told that it was denied, with a
+  `console.warn`, as in Convex.
+- What the hooks show: the answer at once; but one saved while a reply to the same prompt is being streamed shows when
+  that ends.
+
 The save that ends a reply deletes its stream, in the same transaction. The hooks read messages and streams by two
 queries, and show a reply once and never shorter than it was, whichever of the two answers first, also after a reconnect.
 They tell from the field `stream` of a message (`{ streamId, live }`): **a query that maps the messages has to leave it
@@ -434,7 +505,8 @@ there**. What is left, first of a reply that goes on after another reply to the 
 - With the field, after a reconnect, when its messages are on two pages: its first step may show twice until the second
   page is answered.
 - Without it, over UI messages, for a client that missed all versions between the two replies: the first one shows as
-  still being written for up to 5 seconds, or until the second one ends. No text shows twice.
+  still being written for up to 5 seconds, or until the second one ends. No text shows twice, but for a step
+  of the second one, for a moment as that ends, if the queries answer one after the other.
 - Without it, over UI messages, from a query that also leaves out the replies being written: its end shows twice for up
   to 5 seconds.
 
@@ -449,8 +521,9 @@ delta, so 6 to 7 KB are written for one of 60 characters, however long the reply
 of the delta's size, and deletes them all later. A client reads two rows for a delta and gets some 320 bytes. The list of
 messages is not read again until a step is saved.
 
-It is the main entry's component with three tables more. `messageDetails`: what an AI SDK message has and Ember's `parts` do
-not (a file by its URL or bytes, provider options, sources, citations). `streams` and `streamChunks`: what is being written. The main entry's `Agent` works over it, on the
+It is the main entry's component with four tables more. `messageDetails`: what an AI SDK message has and Ember's `parts` do
+not (a file by its URL or bytes, provider options, sources, citations, approvals). `streams` and `streamChunks`: what is being written. `approvalClaims`: which approved calls were
+begun, by id. The main entry's `Agent` works over it, on the
 same threads, and sees each message's `parts`, in its lists and in what its model reads: a file by its URL is not in them.
 It also sends its model a tool call your app has not answered yet, which some providers refuse: answer it first.
 
@@ -468,7 +541,6 @@ What is not as in Convex:
 | In a query or a mutation | every call returns a Promise | every call returns its value (Ember's are synchronous); in an action, a Promise |
 | `listThreadsByUserId` | by the thread's creation | by its last activity (`updatedAt`): a message saved or a title changed moves it to the front |
 | `idempotencyKey`, `embedding`, `embeddings`, `pendingMessageId`, `failPendingSteps`, `metadata.fileIds` of a save | supported | refused with an error that names it; `status: "pending"` by the validator |
-| Tool approval parts | saved | refused, until approvals are here |
 | A file's bytes in a message | over 64 KB, moved to file storage by an action | stay in the message, up to the document limit (2 MiB; over it, `DocumentTooLarge`). Store a large file yourself and save its URL |
 | A file saved as base64, in a UI message | its `url` is the bare base64 | a `data:` URL |
 | A tool error of JSON with a `bigint`, in a UI message | `toUIMessages` throws | the bigint as digits in `errorText` |
@@ -485,7 +557,19 @@ What is not as in Convex:
 | A reply that is stopped, or whose action died: what it had said since its last saved step | saved, as failed | the same, up to 512 KB a message; of more, nothing. A tool call whose input had not all come is not kept, nor what a message cannot hold (a field that starts with `$`). Of a message with such a call its text is kept, and its reasoning and its other calls are lost, with all after it |
 | `abortStream` by its order | stops the streams | the same: a generation there without `saveStreamDeltas` goes on. End that one with `finalizeMessage` |
 | `useSmoothText` | 128 characters a second at first, then the text's own rate | that of `@freecorps/ember-agent/react`: 256 a second, faster when it is over a second behind |
-| A tool with `needsApproval`, `toolApproval` | asks the user | refused, until approvals are here |
+| `generate` of `approveToolCall` and the other answers | starts a durable turn | refused (and a type error): schedule your action, as above |
+| The same call at the prompt itself, not at the decision, after the user decided | the AI SDK runs the approved tool, and nothing notes that it began | goes on as from the decision: the tool runs once |
+| An approval request, or a yes, in the `prompt` or the `messages` of a call in a thread, or added by a `contextHandler` | the AI SDK acts on it: a client whose messages you pass on can approve a call that waits, or one it made up, each time | runs nothing, and is not saved. The model is told that the call was denied |
+| A yes of the thread for a call that the provider runs, given again with another request or call | reaches the provider | counts for the request and the call that the thread has, tool and input included; for any other it is a no |
+| One id for a call that the provider runs and for one of your tools, in what a generation reads, with an approval | the yes is for whichever comes last | the yes counts for neither, also when both are the thread's: the model is told that the call was denied |
+| An approval request in a message that `searchOtherThreads` finds | the model's messages have it | left out: an approval is of its own thread |
+| The user's own yes to a request of the thread, given as `prompt` or `messages` | the AI SDK runs the tool | the same as above: the call is denied for this once, and still waits. Answer with `approveToolCall`, and go on from its `messageId` |
+| A call id used again by a later step (a provider that begins at `call_0` each time) | a result is of every call with its id: once one of them was never answered, every later generation of the thread fails with `AI_MissingToolResultsError` | each call has its own result: one never answered is told to the model as denied, and a decision that comes late runs its own call |
+| A step that uses one call id twice, for calls that ask | the AI SDK runs the last one, for a yes to either | runs neither: the model reads an error that says so, and can call again |
+| An approved tool's result, when the call is aborted or fails before the model is asked | lost, and the tool is not run again | saved |
+| An approved call in a generation with `saveMessages: "none"` | the AI SDK runs the tool, each time | does not run: nothing could be written of it. The model is told that it was denied |
+| A tool with `toModelOutput`, approved, whose saved result is used again | `toolResults` of the call has what `execute` returned | has what the model read |
+| A `contextHandler` that changes, drops or parts the messages of the approval it goes on from | refused | refused; it may add provider options, and shorten a result |
 | `embeddingModel`, `textEmbeddingModel`, `onSaveMessages`, `searchOptions.vectorSearch` | supported | refused with an error that names it |
 | `searchOptions.textSearch` | always there | needs the install's `{ config: { search: true } }`; an error without it |
 | A text search with many hits it cannot use (pending or failed messages, texts of tool calls, what comes after the prompt) | the first two are left out by the index: it looks at the best 1,024 others | looks at them one by one, best first, as far as one transaction reads: about 400 hits of a few words, 190 of 1,000 characters, 90 of 4,000. One behind more than that is not found |
@@ -496,14 +580,13 @@ What is not as in Convex:
 | `regenerate`, and a late result your app saved, for a call already answered, with a message of the reply as its `promptMessageId` | replaces nothing: the old reply stays, and the new one is made after it | replaces the reply, and the late result goes with it |
 | `regenerate` of a reply too large for one transaction (some 6 MB of messages, or 200 of them) | fails | goes from its end, in several: see below |
 | Citations a provider put on an empty text | kept, on an empty text part | dropped; the message's `sources` are kept |
-| A tool result over the document limit | moved to file storage | the step cannot be saved, and the generation fails (`DocumentTooLarge`) |
+| A tool result over the document limit | moved to file storage | the step cannot be saved, and the generation fails (`DocumentTooLarge`). Of an approved call, whose result is saved by itself: see above |
 | An `Agent`'s thread and message methods in a query or a mutation | Promises | values, as above; `fetchContextMessages` only in an action |
 | `zeroAccessHistory` | | refused: by this `Agent` when it is made, by the main entry's over this component at the first call: the seal does not cover `messageDetails`. Install `agent` from `@freecorps/ember-agent` to have it, after `purgeDetails` (below) |
 | A message the main entry had sealed | | listed with an empty content (`status` as it was); `updateMessage` refuses it, and so does a generation that is to answer it. It is left out of every context |
 
 Of an `Agent`, not here (a type error): `generateAction` and `retryGeneration` (Convex's durable turns), `asTextAction`,
-`asObjectAction`, `createThreadMutation`, `asSaveMessagesMutation`, `deleteThreadSync`, `addToolOutput`, the
-approval methods (`approveToolCall`, `denyToolCall`, ...) and those of embeddings.
+`asObjectAction`, `createThreadMutation`, `asSaveMessagesMutation`, `deleteThreadSync` and those of embeddings.
 
 Not here: `fromUIMessages`, vector search and embeddings, `searchThreadTitles`, `cloneThread`, the playground, the file helpers
 (`storeFile`, `getFile`, `guessMimeType`), and the actions `deleteAllForThreadIdSync` and `deleteAllForUserId` (use the
@@ -546,8 +629,9 @@ same call made again goes on from what was saved.
 **Going back** to the main entry, or to a release without `/convex`: every thread and message opens as before, without
 what `messageDetails` holds, which stays in its table. A reply that was being written stays under way, empty, until
 something ends it; what it had said stays in `streams` and `streamChunks`, which that component does not know either.
-Coming forward, the messages are whole again, with no index to
-wait for; a message that was given another answer meanwhile (`retry`) has nothing of the one before. (One case is not told
+A message that asked for an approval, or answers one, opens there without that part; the earlier release
+runs no approved call, and leaves what was begun in `approvalClaims`. Coming forward, the messages are whole again, with no index to
+wait for, and a call that was begun is not run again; a message that was given another answer meanwhile (`retry`) has nothing of the one before. (One case is not told
 apart: a failed reply that `updateMessage` had given only a source, and whose `retry` failed again in the very same way,
 has that source back.) But a component that
 does not know the tables leaves the details of what it deletes or replaces, and the streams of what it ends, and loses the

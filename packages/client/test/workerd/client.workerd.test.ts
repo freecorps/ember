@@ -5,6 +5,7 @@
 import { env, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { EmberClient, memorySnapshotCache, unsafeRef, watchPaginatedQuery, type QuerySnapshot, type WebSocketLike } from "../../src/index.ts";
+import { auth } from "./worker.ts";
 
 /** WHATWG-style socket over `SELF.fetch` + `Upgrade: websocket` (workerd's `WebSocketPair` client end). */
 class SelfWebSocket implements WebSocketLike {
@@ -362,5 +363,64 @@ describe("EmberClient over a real WebSocket in workerd", () => {
     await expect.poll(() => seen.at(-1)).toBe("carol");
     expect(SelfWebSocket.log).toHaveLength(2);
     client.close();
+  });
+
+  it("a token that cannot be checked (#651): the client stays signed in, keeps what it has cached, and comes back by itself", async () => {
+    const shard = `org:it-${crypto.randomUUID()}`;
+    const cache = memorySnapshotCache();
+    const errors: string[] = [];
+    const tokenOf = (sub: string) => `x.${btoa(JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + 300 })).replace(/=+$/, "")}.good`;
+    const open = () =>
+      new EmberClient({
+        url: "http://ember",
+        WebSocket: SelfWebSocket,
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => SELF.fetch(input as any, init as any)) as typeof fetch,
+        connectivity: null,
+        defaultShard: shard,
+        heartbeat: false,
+        httpFirst: false,
+        snapshotCache: cache,
+        backoff: { initialMs: 5, maxMs: 20 },
+        auth: () => tokenOf("alice"),
+        onError: (e) => errors.push(e.code),
+      });
+    const watch = (client: EmberClient) => {
+      const seen: unknown[] = [];
+      client.subscribe(unsafeRef("auth:whoami"), {}, {}, (s: QuerySnapshot<unknown>) => s.value !== undefined && seen.push(s.value));
+      return seen;
+    };
+    const first = open();
+    const before = watch(first);
+    await expect.poll(() => before.at(-1)).toBe("alice");
+    first.close();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      auth.down = true;
+      const client = open();
+      const seen = watch(client);
+      await expect.poll(() => errors.length).toBeGreaterThan(2);
+      expect(new Set(errors)).toEqual(new Set(["auth_unavailable"]));
+      expect(client.connectionState().shards[shard]).not.toBe("open");
+      expect(seen).toEqual(["alice"]);
+      const sent = client.mutation(unsafeRef("messages:send"), { channel: "c", body: "hi" });
+      auth.down = false;
+      await expect.poll(() => client.connectionState().shards[shard]).toBe("open");
+      await sent;
+      // A new token on the open socket, unchecked for a while: the same.
+      auth.down = true;
+      const n = errors.length;
+      client.setAuth(() => tokenOf("alice2"));
+      await expect.poll(() => errors.length).toBeGreaterThan(n);
+      auth.down = false;
+      await expect.poll(() => seen.at(-1)).toBe("alice2");
+      // Never as nobody.
+      expect(new Set(seen)).toEqual(new Set(["alice", "alice2"]));
+      const rows = (await client.query(unsafeRef("messages:list"), { channel: "c" })) as Array<{ author: string }>;
+      expect(rows.map((r) => r.author)).toEqual(["alice"]);
+      client.close();
+    } finally {
+      auth.down = false;
+      vi.restoreAllMocks();
+    }
   });
 });

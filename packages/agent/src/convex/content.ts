@@ -74,11 +74,12 @@ const FIELDS: Record<string, readonly string[]> = {
   source: ["sourceType", "id", "url", "title", "mediaType", "filename"],
   "tool-call": ["toolCallId", "toolName", "providerExecuted", "title", "toolMetadata"],
   "tool-result": ["toolCallId", "toolName", "providerExecuted"],
+  "tool-approval-request": ["approvalId", "toolCallId", "isAutomatic", "signature", "reason", "inputSchemaInput"],
+  "tool-approval-response": ["approvalId", "approved", "reason", "providerExecuted"],
 };
 
 function storedPart(p: Fields): Fields[] {
   const type = String(p.type);
-  if (type.startsWith("tool-approval-")) throw new EmberError("ValidationError", `agent: ${type} parts are not supported yet by @freecorps/ember-agent/convex`);
   const keep = FIELDS[type];
   if (!keep) return []; // as Convex: a part it does not know is left out
   const out: Fields = { type };
@@ -100,8 +101,18 @@ function storedPart(p: Fields): Fields[] {
   return [out];
 }
 
+/** Throws for what is no message of the AI SDK's: a `UIMessage` has `parts` and no `content`. */
+export function assertMessages(messages: readonly unknown[]): void {
+  for (const m of messages) {
+    const content = isRecord(m) ? m.content : undefined;
+    if (typeof content !== "string" && !Array.isArray(content)) throw new EmberError("ValidationError", "agent: a message needs a content, a text or an array of parts: a UIMessage goes through convertToModelMessages first");
+    if (Array.isArray(content) && !content.every((p) => isRecord(p) && typeof p.type === "string")) throw new EmberError("ValidationError", "agent: each part of a message's content needs a type, a string");
+  }
+}
+
 /** A message as it is stored: no URL nor `ArrayBuffer`, today's names. The same when it is stored already. */
 export function storedMessage(m: AnyMessage): Message {
+  assertMessages([m]);
   const content = typeof m.content === "string" ? m.content : (m.content as unknown as Fields[]).flatMap(storedPart);
   return { role: m.role, content, ...(m.providerOptions ? { providerOptions: m.providerOptions } : {}) } as Message;
 }
@@ -240,9 +251,12 @@ function fromEmberPart(p: MessagePart, url: (file: string) => string | null): Fi
 /**
  * What `parts` lack of a message's content. Each entry is about the part at `at` of the content: with `own`, a part
  * `parts` do not have; without, the fields that part has and Ember's does not. No text is there twice: an `output`
- * without its `value` has the result of Ember's part.
+ * without its `value` has the result of Ember's part. `approvals`: the requests and decisions, each at its place once
+ * the others are there. Apart, as an earlier release refuses to show a message that has one among its `parts`; that
+ * release reads this one as if it had none, and keeps them when it changes something else of it.
  */
-export type Overlay = { form?: "text" | "parts"; parts?: Array<{ at: number; own?: true; part: Fields }> };
+export type Overlay = { form?: "text" | "parts"; parts?: Array<{ at: number; own?: true; part: Fields }>; approvals?: Array<{ at: number; part: Fields }> };
+const isApproval = (p: Fields) => String(p.type).startsWith("tool-approval-");
 
 export const same = (a: unknown, b: unknown) => encodeJsonStable(a) === encodeJsonStable(b);
 /** The form Convex gives a content of only one text: a string, but for the assistant's. */
@@ -250,7 +264,9 @@ const defaultForm = (role: string, content: readonly Fields[]) => (role === "sys
 
 /** A stored message as Ember's parts, and what they lack (undefined: nothing). */
 export function splitContent(m: Message): { parts: MessagePart[]; overlay?: Overlay } {
-  const content = (typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content) as Fields[];
+  const all = (typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content) as Fields[];
+  const content = all.filter((p) => !isApproval(p));
+  const approvals = all.flatMap((part, at) => (isApproval(part) ? [{ at, part }] : []));
   const parts: MessagePart[] = [];
   const over: NonNullable<Overlay["parts"]> = [];
   content.forEach((p, at) => {
@@ -266,7 +282,7 @@ export function splitContent(m: Message): { parts: MessagePart[]; overlay?: Over
     if (Object.keys(extra).length) over.push({ at, part: extra });
   });
   const form = typeof m.content === "string" ? "text" : "parts";
-  const overlay: Overlay = { ...(form !== defaultForm(m.role, content) ? { form } : {}), ...(over.length ? { parts: over } : {}) };
+  const overlay: Overlay = { ...(form !== defaultForm(m.role, content) ? { form } : {}), ...(over.length ? { parts: over } : {}), ...(approvals.length ? { approvals } : {}) };
   return { parts, ...(Object.keys(overlay).length ? { overlay } : {}) };
 }
 
@@ -289,5 +305,6 @@ export function joinContent(role: string, parts: readonly MessagePart[], overlay
     content.push({ ...back, ...o?.part, ...(output ? { output: back.output } : {}) });
   }
   const form = overlay.form ?? defaultForm(role, content);
+  for (const { at, part } of overlay.approvals ?? []) content.splice(at, 0, part);
   return (form === "text" ? textOf(content as unknown as MessagePart[]) : content) as Message["content"];
 }

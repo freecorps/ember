@@ -9,6 +9,7 @@ import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { bearer, jwt, magicLink, organization } from "better-auth/plugins";
 import { acceptOnce, cleanRefusal, refuseMember } from "./accept-invitation.ts";
+import { appClaimsOf, type AppClaims } from "./app-claims.ts";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
@@ -42,6 +43,8 @@ export interface ResolveOptions {
   /** Project name: becomes `advanced.cookiePrefix` (PLAN §21). */
   project: string;
   secret?: string;
+  /** `ember.claims` as this Auth object runs it (`appClaimsOf`): the mint and the lookups count its runs together. */
+  appClaims?: AppClaims;
   /**
    * Rotated secrets, newest first (`EMBER_AUTH_SECRET_R<n>`): Better Auth's versioned `secrets` (the first signs and
    * encrypts, the others decrypt); `secret` stays as the legacy key for payloads encrypted before any rotation.
@@ -247,6 +250,7 @@ function emberSessionPlugin(capture?: SessionCapture): BetterAuthPlugin {
       ...(capture ? { after: [{ matcher: (ctx: { path?: string }) => MINTS_JWT.has(ctx.path ?? ""), handler: createAuthMiddleware(async (ctx) => captureHook(ctx, capture)) }] } : {}),
     },
     endpoints: {
+      // `disableRefresh`: the read does not extend the session (`getSessionFromCtx` takes it from the query).
       [EMBER_SESSION_ENDPOINT]: createAuthEndpoint.serverOnly({ method: "GET", requireHeaders: true }, async (ctx) =>
         ctx.json(await getSessionFromCtx(ctx, { disableCookieCache: true })),
       ),
@@ -331,6 +335,41 @@ export function userPasswordHooks(config: EmberAuthConfig | BetterAuthOptions): 
   return p?.hash && p.verify ? { hash: p.hash, verify: p.verify } : undefined;
 }
 
+/**
+ * The claims of a session, registered names aside: what `definePayload` puts in its JWT. The Auth DO answers the same for
+ * a session token, a cookie or a `sensitive` check (#651), so what a function sees of a caller does not depend on the
+ * credential that came. `ember.claims` is spread last: it may replace a name of Ember's, or take it out (`undefined`).
+ * With one, all of it goes through what a JWT's payload does (`jose`: a structured clone, then JSON), so a value that no
+ * JWT can carry throws for every credential, and one that JSON changes is changed for every one.
+ */
+export function sessionClaims(config: EmberAuthConfig | BetterAuthOptions, local?: boolean, claims: AppClaims | undefined = appClaimsOf(config)): (session: AuthSession) => Promise<Record<string, unknown>> {
+  // Registered names (`iss`, `exp`, ...) from `ember.claims` are dropped in every mode (#217): they used to override
+  // Better Auth's own (a `claims` returning `exp` could outlive the 5 min TTL), and the Worker minter could not agree.
+  // So is `sid` (#217 b4): revocation and the final check of a request nothing was captured for key on it.
+  let warnedRegistered = false;
+  const appClaims = async (session: AuthSession): Promise<Record<string, unknown>> => {
+    if (!claims) return {};
+    const { claims: kept, dropped } = withoutReservedClaims(await claims(session));
+    if (dropped.length && local && !warnedRegistered) {
+      warnedRegistered = true;
+      console.warn(`ember: auth ember.claims returned claim names Ember sets itself (${dropped.join(", ")}); it drops these`);
+    }
+    return kept;
+  };
+  return async (session) => {
+    const org = session.session.activeOrganizationId;
+    const all = {
+      sid: session.session.id,
+      email: session.user.email,
+      name: session.user.name,
+      emailVerified: session.user.emailVerified,
+      ...(typeof org === "string" ? { org } : {}),
+      ...(await appClaims(session)),
+    };
+    return claims ? (JSON.parse(JSON.stringify(structuredClone(all))) as Record<string, unknown>) : all;
+  };
+}
+
 export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, r: ResolveOptions): BetterAuthOptions {
   assertProjectName(r.project);
   const { options, extras } = stripEmber(config);
@@ -341,37 +380,13 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   }
   const baseURL = r.baseURL ?? (typeof options.baseURL === "string" ? options.baseURL : undefined);
   const issuer = jwtIssuer(baseURL);
-  const claims = extras.claims;
-  // Registered names (`iss`, `exp`, ...) from `ember.claims` are dropped in every mode (#217): they used to override
-  // Better Auth's own (a `claims` returning `exp` could outlive the 5 min TTL), and the Worker minter could not agree.
-  // So is `sid` (#217 b4): revocation and the final check of a request nothing was captured for key on it.
-  let warnedRegistered = false;
-  const appClaims = async (session: AuthSession): Promise<Record<string, unknown>> => {
-    if (!claims) return {};
-    const { claims: kept, dropped } = withoutReservedClaims(await claims(session));
-    if (dropped.length && r.local && !warnedRegistered) {
-      warnedRegistered = true;
-      console.warn(`ember: auth ember.claims returned claim names Ember sets itself (${dropped.join(", ")}); it drops these`);
-    }
-    return kept;
-  };
+  const payload = sessionClaims(config, r.local, r.appClaims);
   plugins.push(
     jwt({
       jwt: {
         expirationTime: extras.jwtTtl ?? DEFAULT_JWT_TTL,
         ...(issuer ? { issuer, audience: issuer } : {}),
-        definePayload: async (s) => {
-          const session = s as unknown as AuthSession;
-          const org = session.session.activeOrganizationId;
-          return {
-            sid: session.session.id,
-            email: session.user.email,
-            name: session.user.name,
-            emailVerified: session.user.emailVerified,
-            ...(typeof org === "string" ? { org } : {}),
-            ...(await appClaims(session)),
-          };
-        },
+        definePayload: (s) => payload(s as unknown as AuthSession),
       },
     }) as unknown as BetterAuthPlugin,
   );
