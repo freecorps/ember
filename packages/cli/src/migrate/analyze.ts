@@ -28,6 +28,7 @@ import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isS
 import { Edits, skipSpace } from "./edits.ts";
 import { ctxParts } from "./ctx-parts.ts";
 import { type CtxWrapper, ctxWrapper, onlyPasses } from "./given-ctx.ts";
+import { ownMembers } from "./own-members.ts";
 import { MEMBERS, ownCtx } from "./own-ctx.ts";
 import { StartedCalls, STAYS } from "./started.ts";
 import { WrittenTypes } from "./written-types.ts";
@@ -160,6 +161,10 @@ export const norm = (n: ts.Node, max = 80): string => {
   const t = n.getText().replace(/\s+/g, " ");
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 };
+/** What to do with a function that is put on a ctx (`ctx-wrapper`). */
+const MORE = "In Convex that takes turns with what else runs: the order may be another one. Do the rest in the functions that call it, by its name";
+const WAITS = "Make it synchronous: its own item says what it waits for";
+const UNKNOWN = "Who calls it on that ctx is judged as if it were Convex's, which it may not be. Call it as a function of its own, not as the ctx's";
 /** The annotation of the error a `.catch` rewrite catches: Convex typed the rejection reason as any. */
 const CAUGHT_TYPE = ": any";
 export const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
@@ -1716,9 +1721,10 @@ export class Analysis {
     for (const { fn, own } of wrappers.values())
       for (const o of own) {
         if (this.sync.has(o.fn) && onlyPasses(this, o, (n) => this.started.touches(n))) continue;
-        const does = this.sync.has(o.fn) ? `does more than the \`ctx.db.${o.name}\` that it is asked for. In Convex that takes turns with what else runs: the order may be another one. Do the rest in the functions that call it, by its name` : `stays async, and who calls \`ctx.db.${o.name}\` on that ctx does not wait for it. Make it synchronous: its own item says what it waits for`;
+        const does = this.sync.has(o.fn) ? `does more than the \`ctx.db.${o.name}\` that it is asked for. ${MORE}` : `stays async, and who calls \`ctx.db.${o.name}\` on that ctx does not wait for it. ${WAITS}`;
         this.find(fn, "manual", "ctx-wrapper", `\`${this.nameOf(fn)}\` gives back a ctx with its own \`${o.name}\` (${this.where(o.fn)}), which ${does}`);
       }
+    ownMembers(this, wrappers, (n) => this.started.touches(n), (at, name, why, how) => this.find(at, "manual", "ctx-wrapper", `The app puts its own \`${name ? `ctx.${name}` : "ctx"}\` here${why}. ${{ more: MORE, waits: WAITS, unknown: UNKNOWN }[how]}`));
     this.planTwins();
   }
 
@@ -2114,6 +2120,10 @@ export class Analysis {
     return { stmt, name };
   }
 
+  /** Whether a function is only an action's: what it does with its ctx stays async. */
+  isActions(fn: FnNode): boolean {
+    return !this.candidates.has(fn) && (this.actionHandlers.has(fn) || this.insideAction(fn) || this.takesAction(fn));
+  }
   private insideAction(n: ts.Node): boolean {
     if (this.auth?.owns(n)) return true; // it runs in the Auth Durable Object, as an action's code does
     for (let p: ts.Node | undefined = n; p; p = p.parent) if (isFnNode(p) && this.actionHandlers.has(p)) return true;

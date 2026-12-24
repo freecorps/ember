@@ -121,7 +121,21 @@ export function onlyPasses(a: Analysis, { fn, passes }: Own, touches: (n: ts.Nod
     ts.forEachChild(n, visit);
   };
   visit(fn.body!);
+  // (What the function reads after it waited may have been changed by what else runs.)
+  const last = Math.max(...[...passes].map((n) => n.end));
+  const after = (n: ts.Node): void => {
+    if (!ok || ts.isTypeNode(n)) return;
+    const d = n.getStart() > last && ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n) ? a.declOf(n) : undefined;
+    if (d && !isOwn(d) && a.inProject(d) && !ts.isFunctionLike(d) && !isFixedValue(a, d)) ok = false;
+    ts.forEachChild(n, after);
+  };
+  after(fn.body!);
   return ok;
+}
+/** A constant that holds a text, a number, or another value with nothing in it. */
+function isFixedValue(a: Analysis, d: ts.Declaration): boolean {
+  const init = ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && !a.reassigned(d) ? d.initializer && skipOuter(d.initializer) : undefined;
+  return !!init && (ts.isLiteralExpression(init) || isFnNode(init) || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(init.kind));
 }
 
 /** `MutationCtx` of `<Ctx extends MutationCtx>(ctx: Ctx)`. */
