@@ -262,7 +262,7 @@ export class Records {
   private given(v: ts.ParameterDeclaration, d: ts.Declaration, path: Path, depth: number): FnNode[] | undefined {
     const f = v.parent;
     // (A function that is given one is asked by itself: `Analysis.handedTo`.)
-    if (!path.length || !isFnNode(f) || v.initializer || v.dotDotDotToken || usesArguments(f) || this.references.isWritten(d)) return undefined;
+    if (!path.length || !isFnNode(f) || v.dotDotDotToken || usesArguments(f) || this.references.isWritten(d)) return undefined;
     const known = this.asked.get(v) ?? new Map<string, FnNode[] | undefined>();
     this.asked.set(v, known);
     const key = path.map(keyText).join("");
@@ -273,8 +273,10 @@ export class Records {
     this.asking.add(now);
     const cuts = this.cuts;
     const i = paramsOf(f).indexOf(v);
-    const out: FnNode[] = [];
-    const all = this.ends(f).every((e) => {
+    // (`given: { desk?: Desk } = {}`: of a call that gives none.)
+    const own = v.initializer ? this.values(v.initializer, path, depth + 1) : [];
+    const out: FnNode[] = [...(own ?? [])];
+    const all = !!own && this.ends(f).every((e) => {
       const call = e.at.parent;
       if (!e.call || !ts.isCallExpression(call) || call.expression !== e.at || call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
       const fns = call.arguments[i] ? this.values(call.arguments[i]!, path, depth + 1) : [];

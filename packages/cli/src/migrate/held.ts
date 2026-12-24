@@ -776,7 +776,7 @@ export class Held {
     return starts.some((c) => {
       const f = ts.isCallExpression(c) ? this.a.functionOf(c.expression) : undefined;
       // (`load()`, of a function that is given it.)
-      return (f ? [f] : ts.isCallExpression(c) ? (this.a.handedTo(c.expression) ?? []) : []).some((g) => isAsync(g) || promiseReturn(g));
+      return (f ? [f] : ts.isCallExpression(c) ? (this.a.handedTo(c.expression) ?? []) : []).some((g) => isAsync(g) || promiseReturn(g)) || this.always(c); // (`once(() => load(ctx))`: what it gives is one)
     });
   }
   /** A ctx call whose result is a value in Convex too: `ctx.db.normalizeId(...)`, a query not run yet. */

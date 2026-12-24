@@ -34,11 +34,14 @@ const CONVERTED: Record<string, { pre: string; use: string; kind?: "mutation"; a
   "a member of what a factory gives": { pre: `${RULES}\n${allowed(RULE)}`, use: 'const may = rules(ctx, "ana"); return [await allowed(ctx, ids, undefined, may.lent), await allowed(ctx, ids, 3, may.named), await allowed(ctx, ids)];' },
   "the same, typed by the object": { pre: `${RULES}\n${allowed('Rules["lent"]')}`, use: 'const may = rules(ctx, "ana"); return [await allowed(ctx, ids, 1, may.lent), await allowed(ctx, ids, 4, may.lent)];' },
   "the same, of a type that is written": { pre: `interface Rules { lent: (x: string) => Promise<boolean> }\nfunction rules(ctx: QueryCtx): Rules { return { lent: async (x) => (await ctx.db.get(x as any)) !== null }; }\n${allowed('Rules["lent"]')}`, use: "const may = rules(ctx); return await allowed(ctx, ids, 1, may.lent);" },
+  "a member that has a name first, or is given only sometimes": { pre: `${RULES}\n${allowed('Rules["lent"]')}`, use: 'const lent = rules(ctx, "ana").lent; const may = ids.length ? rules(ctx, "ana").lent : undefined; const none = ids.length ? undefined : rules(ctx, "").lent; return [await allowed(ctx, ids, 1, lent), await allowed(ctx, ids, 3, may), await allowed(ctx, ids, 1, none), await allowed(ctx, ids, 3, none ?? rules(ctx, "").lent), await allowed(ctx, ids, 3, ids.length > 5 ? undefined : may)];' },
+  "one of two members": { pre: `${RULES}\n${allowed(RULE)}`, use: 'const may = rules(ctx, "ana"); const one = ids.length > 5 ? may.lent : may.named; return [await allowed(ctx, ids, 3, one), await allowed(ctx, ids, 3, ids.length > 5 ? may.named : may.lent)];' },
+  "of an object that is an option": { pre: `${RULES}\nasync function lentOf(ctx: QueryCtx, ids: string[], given: { may?: Rules; most?: number } = {}) { const may = given.may ?? rules(ctx, "ana"); let n = 0; for (const x of ids) if (n < (given.most ?? 9) && (await may.lent(x))) n++; return n; }`, use: 'return [await lentOf(ctx, ids), await lentOf(ctx, ids, { most: 1 }), await lentOf(ctx, ids, { may: rules(ctx, "") }), await lentOf(ctx, ids, { may: rules(ctx, "ana"), most: 2 })];' },
   "a member, given to map there": { pre: RULES, use: 'const may = rules(ctx, "ana"); return await Promise.all(ids.map(may.lent));' },
 };
 /** The same, by a function around it. (Not of `Array.from`, which has no such row, nor of the action's: what one may run is asked for all that call it.) */
 const called = (s: string) => s.replace(/\.map\((fn|keep)\)/g, ".map((y) => $1(y))");
-const NAMES = /\b(inBatches|isLent|shelf|each|every|rules|Rules|allowed)\b/g;
+const NAMES = /\b(inBatches|isLent|shelf|each|every|rules|Rules|allowed|lentOf)\b/g;
 const handler = (kind: string, name: string, ctx: string, body: string) => `export const ${name} = ${kind}({ args: { id: v.id("docs") }, handler: async (ctx: ${ctx}, args: any) => { const ids: string[] = [args.id, args.id, args.id]; ${body} } });\n`;
 const manualOf = (r: App["r"]) => r.findings.filter((f) => f.severity === "manual").map((f) => `${f.line}: ${f.message}`);
 
@@ -86,6 +89,21 @@ const STAYS: Record<string, { code: string; item: RegExp }> = {
       ["that is merged into", "const may = rules(ctx, 'ana'); Object.assign(may, { lent: far });"],
       ["of an object that may be another", "let may = rules(ctx, 'ana'); if (ids.length) may = { lent: far, named: far };"],
     ] as const).map(([what, body]) => [`a member of what a factory gives, ${what}`, { code: `${RULES}\n${allowed(RULE)}\nfunction swap(of: Rules) { of.lent = far; }\n${query(`${body} return await allowed(ctx, ids, 1, may.lent);`)}`, item: /see stays async/ }]),
+  ),
+  ...Object.fromEntries(
+    ([
+      ["that has a name first, of one that is written to", "const may = rules(ctx, 'ana'); may.lent = far; const keep = may.lent;", "keep"],
+      ["on a condition, or I/O", "const keep = ids.length ? rules(ctx, 'ana').lent : far;", "keep"],
+      ["or else I/O", "const keep = ids.length ? rules(ctx, 'ana').lent : undefined;", "keep ?? far"],
+      ["whose name is given another", "let keep = rules(ctx, 'ana').lent; if (ids.length) keep = far;", "keep"],
+      ["of an object that may be another's", "const may: Rules = ids.length ? rules(ctx, 'ana') : { lent: far, named: far }; const keep = may.lent;", "keep"],
+    ] as const).map(([what, body, keep]) => [`a member of what a factory gives, ${what}`, { code: `${RULES}\n${allowed(RULE)}\n${query(`${body} return await allowed(ctx, ids, 1, ${keep});`)}`, item: /see stays async/ }]),
+  ),
+  ...Object.fromEntries(
+    ([
+      ["that is given one with I/O", "given: { may?: Rules } = {}", "{ may: { lent: far, named: far } }"],
+      ["that has one with I/O when it is not given", "given: { may?: Rules } = { may: { lent: far, named: far } }", "{}"],
+    ] as const).map(([what, given, arg]) => [`an object that is an option, ${what}`, { code: `${RULES}\nasync function lent(ctx: QueryCtx, ids: string[], ${given}) { const may = given.may ?? rules(ctx, "ana"); let n = 0; for (const x of ids) if (await may.lent(x)) n++; return n; }\n${query(`await lent(ctx, ids, ${arg});`)}`, item: /see stays async/ }]),
   ),
   "of a helper that is called where nothing is seen": { code: `${BATCH}\nexport const tools: any = { inBatches };\n${query(`return await tools.inBatches(ids, ${READ});`)}`, item: /see stays async/ },
 };

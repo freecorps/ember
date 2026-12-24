@@ -499,6 +499,7 @@ function isShown(ctx: QueryCtx, id: ItemId, o: { cache: Shown }): Promise<boolea
     ["the same, by a function at module level", `${DESK(BACK, "", ONCE)}${HELP}${f(USE)}`],
     ["the same, declared as a function", `${DESK(BACK, "", "function once<T>(load: () => Promise<T>) { let p: Promise<T> | undefined; return () => (p ??= load()); }\n")}${HELP}${f(USE)}`],
     ["the same, which asks with an `if`", `${DESK(BACK, "const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; return () => { if (!p) p = load(); return p; }; };\n")}${HELP}${f(USE)}`],
+    ["whose load gives back the Promise of another", `${DESK(BACK.replace("async () => await itemsOf(ctx)", "() => itemsOf(ctx)").replace("async () => (ids.length ? await logsOf(ctx) : NONE)", "() => logsOf(ctx)"))}${HELP}${f(USE)}`],
     ["which is not kept", `${DESK(BACK, "const once = <T>(load: () => Promise<T>) => () => load();\n")}${HELP}${f(USE)}`],
     ["written out, each with a variable of its own", `${DESK("{ items: () => (a ??= itemsOf(ctx)), logs: () => (b ??= logsOf(ctx)), shown: newShown() }", "let a: Promise<Item[]> | undefined;\n  let b: Promise<Named[]> | undefined;\n")}${HELP}${f(USE)}`],
     ["taken out of the object in a helper", `${DESK()}${HELP.replace("desk: Desk", "{ items, logs, shown }: Desk").replaceAll("desk.", "")}${f(USE)}`],
@@ -546,6 +547,11 @@ ${f('const desk = newDesk(ctx);\n  const first = await told(desk);\n  await log(
 ${ONCE}const newDesk = (ctx: QueryCtx, id: ItemId): Desk => ({ one: once(async () => await sure(ctx, id)) });
 async function told(desk: Desk) { try { return (await desk.one()).name; } catch (e) { return e; } }
 ${f("const desk = newDesk(ctx, id);\n  const first = await told(desk);\n  return [first === (await told(desk)), ids.length];")}`, /caught/],
+    ["whose failure is caught, which gives back the Promise of another, and which is asked for again", `type Desk = { one: () => Promise<Item> };
+${ONCE}const newDesk = (ctx: QueryCtx, id: ItemId): Desk => ({ one: once(() => sure(ctx, id)) });
+async function told(desk: Desk) { try { return (await desk.one()).name; } catch (e) { return e; } }
+${f("const desk = newDesk(ctx, id);\n  const first = await told(desk);\n  return [first === (await told(desk)), ids.length];")}`, /caught/],
+    ["whose load gives back a Promise that waits for something else", `${OTHER}${DESK(BACK.replace("async () => await itemsOf(ctx)", "() => other()"))}${HELP}${f(USE)}`, /`other` \(a\.ts:\d+\), an async function/],
     ["one of which writes what another reads, both at once", `${DESK(BACK.replace("async () => await itemsOf(ctx)", 'async () => { await log(ctx as MutationCtx, "a"); return await itemsOf(ctx); }'))}${HELP}${f("const desk = newDesk(ctx, ids);\n  const [items, logs] = await Promise.all([desk.items(), desk.logs()]);\n  return [items.length, logs.length, id];")}`, /beside `desk\.logs\(\)`/],
   ])("%s: stays", (_, source, why) => stays(source, why));
 });

@@ -688,6 +688,18 @@ export class Analysis {
     const again = this.reassigned(d) ? d : this.memberWrites.of(d);
     return again ? { ...k, why: `\`${norm(e, 60)}\`, whose function is assigned again (${this.where(again)})`, io: false } : k;
   }
+  private readonly others = new Map<ts.PropertyAccessExpression, readonly FnNode[]>();
+  /**
+   * What else `x` may be, which its type says is the member `f` of the object that a factory gives: of
+   * `lent(ctx, { may: { lent: far } })`, where the helper says `given: { may?: ReturnType<typeof rules> }`.
+   */
+  private othersAt(x: ts.PropertyAccessExpression, f: FnNode): readonly FnNode[] {
+    const on = skipOuter(x.expression);
+    if (this.typeless || !ts.isObjectLiteralExpression(ts.isPropertyAssignment(f.parent) ? f.parent.parent : f.parent) || !(ts.isIdentifier(on) || ts.isPropertyAccessExpression(on))) return [];
+    let all = this.others.get(x);
+    if (!all) this.others.set(x, (all = this.callers.records.calledAt(x)?.filter((g) => g !== f) ?? []));
+    return all;
+  }
   /** The other declarations of a function or a method in the same place: its overloads. */
   private overloads(fn: FnNode): FnNode[] {
     const name = ts.isFunctionDeclaration(fn) || ts.isMethodDeclaration(fn) ? fn.name : undefined;
@@ -1793,8 +1805,15 @@ export class Analysis {
     if (!arg || !isGiven(arg)) return undefined;
     const own = this.callbackParam(arg);
     if (own) return own.c.mixed ? (this.sync.has(own.c.node) ? undefined : { k: "promise", why: this.asyncFnWhat(own.c.node), root: { kind: "async-function", at: arg, decl: own.c.node } }) : this.siteBlock(own.c, own.p, depth + 1);
-    const f = this.callbackOf(arg);
-    if (!f) return { k: "promise", why: `its callback \`${norm(arg, 40)}\` is not a function the analysis can see`, root: { kind: "promise-all", at: arg } };
+    const fns = this.callbacksOf(arg);
+    if (!fns) return { k: "promise", why: `its callback \`${norm(arg, 40)}\` is not a function the analysis can see`, root: { kind: "promise-all", at: arg } };
+    for (const f of fns) {
+      const b = this.fnBlock(f, arg, depth);
+      if (b) return b;
+    }
+    return undefined;
+  }
+  private fnBlock(f: FnNode, arg: ts.Expression, depth: number): Klass | undefined {
     const c = this.candidateOf(f);
     if (c) return this.sync.has(f) ? undefined : { k: "promise", why: `its callback ${this.cascadeWhat(c)}`, io: c.blockers.some((b) => b.io), via: c };
     if (isAsync(f) || promiseReturn(f)) return { k: "promise", why: `its callback ${this.asyncFnWhat(f)}`, root: { kind: "async-function", at: arg, decl: f } };
@@ -1814,8 +1833,7 @@ export class Analysis {
       if (!call) return undefined;
       const arg = isGiven(call.arguments[i]) ? call.arguments[i] : own.p.initializer; // (`fn = load`: of a call that gives none)
       if (!arg) continue;
-      const f = this.callbackOf(arg);
-      const more = f ? [f] : this.handedTo(arg, depth + 1);
+      const more = this.callbacksOf(arg) ?? this.handedTo(arg, depth + 1);
       if (!more) return undefined;
       out.push(...more);
     }
@@ -1823,8 +1841,7 @@ export class Analysis {
   }
   /** What runs for each item of `list.map(e)`: that function, or what every call of the project hands over as `e`, a callback parameter. */
   eachFns(e: ts.Expression): FnNode[] | undefined {
-    const f = this.callbackOf(e);
-    return f ? [f] : this.handedTo(e);
+    return this.callbacksOf(e) ?? this.handedTo(e);
   }
   /** What some call hands to a callback parameter that is not synchronous (undefined: every call hands a synchronous function). */
   private siteBlock(c: Candidate, p: ts.ParameterDeclaration, depth: number): Klass | undefined {
@@ -2469,6 +2486,10 @@ export class Analysis {
           const other = g === f ? undefined : g ? this.callOf(g, e, depth) : this.unfollowed(e, this.byType(e));
           if (other?.k === "promise") return other;
         }
+        for (const g of ts.isPropertyAccessExpression(callee) ? this.othersAt(callee, f) : []) {
+          const other = this.callOf(g, e, depth) ?? this.inLoader(g) ?? this.neverWaits(g, this.byType(e));
+          if (other.k === "promise" || other.k === "unknown") return other;
+        }
         return is;
       }
       const k = this.byType(e);
@@ -2938,6 +2959,19 @@ export class Analysis {
     const f = ts.isPropertyAccessExpression(x) ? this.functionOf(x) : undefined;
     const all = f && this.callers.records.calledAt(x);
     return all?.length === 1 && all[0] === f ? f : undefined;
+  }
+  /**
+   * Every function that an argument may be, also one that has a name first, or is given only sometimes: `const may = on ?
+   * checks(ctx).book : undefined;`, `may ?? checks(ctx).book`. (Not one that is a parameter: `handedTo`.)
+   */
+  callbacksOf(e: ts.Expression): FnNode[] | undefined {
+    const f = this.callbackOf(e);
+    if (f) return [f];
+    const x = skipOuter(e);
+    if (this.callbackParam(x) || !(ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isConditionalExpression(x) || ts.isBinaryExpression(x))) return undefined;
+    const all = this.callers.records.calledAt(x);
+    // (Of one that actions call too, what is handed over is the one that stays asynchronous.)
+    return all?.some((y) => this.candidates.get(y)?.mixed) ? undefined : all;
   }
   /** The returned expressions of `fn`'s own body (`null` for a bare `return;`). */
   returnsOf(fn: FnNode): Array<ts.Expression | null> {
