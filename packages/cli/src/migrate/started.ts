@@ -642,16 +642,22 @@ export class StartedCalls {
     const at = this.db.of(isFnNode(n) ? (n.body ?? n) : n).unknown;
     return at ? `\`${norm(at, 50)}\` (${this.a.where(at)})` : "";
   }
+  addsOnly(n: ts.Node): boolean {
+    return this.db.addsOnly(n);
+  }
+  leavesCtx(n: ts.Node): boolean {
+    return this.db.leavesCtx(n);
+  }
   /** Whether Convex does `n` whole where it is called too: a call on the ctx. Only its error comes later. */
   isAtOnce(n: ts.Expression): boolean {
     return this.db.isAtOnce(n);
   }
   /** Whether `n` only reads, and what it reads besides tables cannot be changed. */
-  onlyReads(n: ts.Expression): boolean {
+  onlyReads(n: ts.Node): boolean {
     return this.db.isRead(n) && !this.db.of(n).sees.size;
   }
   /** Whether what `x` runs may write a table that `n` reads. */
-  isWrittenBy(n: ts.Expression, x: ts.Node): boolean {
+  isWrittenBy(n: ts.Node, x: ts.Node): boolean {
     return clash(this.db.of(n), { reads: new Set(), writes: this.db.of(isFnNode(x) ? (x.body ?? x) : x).writes, changes: new Map(), sees: new Set() });
   }
   /** Why it matters when `n` runs; undefined: it only reads, and nothing changes what it reads. */

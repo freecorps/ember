@@ -93,6 +93,8 @@ interface Load {
   at: ts.Node;
   parts: readonly Part[];
   says: string;
+  /** The calls through which it is given what it runs, the one that starts it first; none: it is written where it starts. */
+  by: readonly ts.CallExpression[];
 }
 /** What is kept by a cache or by a variable: each start with its key, and the function of which each run has one of its own. */
 interface Kept {
@@ -345,7 +347,7 @@ export class Held {
    *  - and, when some `try` may get its error (Convex keeps the failed load, and here there is no entry): both of the first
    *    two, so that it is the same error at the same place, and again when it is loaded again; and whoever looks for the
    *    entry loads it the same way when there is none, and waits for it when there is one (`isAsk`). What the load reads
-   *    may be written in that mutation, only not where it may still run once the failure is caught (`isWrittenAfter`); and
+   *    may be written in that mutation, only not where it may still run once the failure is caught (`writtenAfter`); and
    *    it is the same load, of its key and of nothing else, whose error is only read (`isOther`).
    *
    * `takes`: where what it holds is read; `sees`: where it can be seen that it holds something.
@@ -369,7 +371,8 @@ export class Held {
       const keep = "Let the error end the call, or keep the failure yourself";
       if (caught && !isNext) return `${it}, ${caught}, starts what \`${name}\` holds, and is waited for elsewhere${first ? ` (${this.a.where(first)})` : ""}. Once synchronous the error is thrown where it starts: start it and await it in the same \`try\``;
       const differs = (why: string): string => `${it}, ${caught}: in Convex \`${name}\` keeps the failed load and answers the next one that asks with the same error, and once synchronous it is loaded again, which may answer something else (${why}). ${keep}`;
-      if (caught && loud && this.isWrittenAfter(start, ends)) return differs(loud);
+      const by_ = caught && loud ? this.writtenAfter(start, ends, kept, loud) : undefined;
+      if (by_) return differs(by_);
       const twins = [start, ...starts.filter((x) => x !== start && this.isTwin(x, start))];
       const other = sees.find((n) => !this.isAsk(n) || !twins.some((t) => this.isBeside(n, t)));
       if (caught && other) return `${it}, ${caught}: in Convex \`${name}\` keeps the failed load, which line ${this.a.line(other)} finds, and once synchronous nothing is kept. ${keep}`;
@@ -984,15 +987,23 @@ export class Held {
       const counts = this.countsOutside(x);
       if (counts) return `an element changes \`${norm(counts, 40)}\` (line ${this.a.line(counts)}), which the ones still running in Convex had not changed yet when the failure was caught`;
     }
+    let adds = false;
     for (const x of parts) {
       const by = this.a.started.unknownIn(x);
-      if ([...this.a.started.changesOf(isFnNode(x) ? x.body! : x)].some((d) => typeof d === "string")) return `what an element changes is not known${by ? `, by ${by}` : ""}, and the ones still running in Convex had not changed it yet when the failure was caught`;
+      const does = isFnNode(x) ? x.body! : x;
+      const known = [...this.a.started.changesOf(does)].filter((d) => typeof d === "string");
+      if (known.length && this.a.started.addsOnly(does)) adds = true;
+      else if (known.length) return `what an element changes is not known${by ? `, by ${by}` : ""}, and the ones still running in Convex had not changed it yet when the failure was caught`;
       const at = this.early(x);
       if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)}), which in Convex keeps the ones after it from starting. Make the function \`async\``;
     }
     const steps = rest.reads.size > 0 || rest.writes.size > 0;
     for (const c of [...this.catchers(n)]) {
       if (c.handed) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) is handed it, and may catch the failure where the analysis does not look`;
+      // (`ctx.run.ids.add(id)`: the ones still running had not added theirs yet. A builder may read it at the end: `review`.)
+      const sees = adds && c.after().find((x) => !x || !this.a.started.leavesCtx(isFnNode(x) ? x.body! : x));
+      if (adds && c.after().some((x) => !x || x === sees)) return `an element adds to a \`Set\` on the ctx, and what comes after the \`catch\` at ${this.a.where(c.node)} ${sees ? `(${this.a.where(sees)}) ` : ""}may read what is on the ctx: in Convex the ones still running had not added theirs yet`;
+      if (adds) plan.review ??= c.node;
       const next = steps && !plan.review ? c.after().reduce((e, x) => merge(e, x ? this.total(x) : { reads: new Set(["*"]), writes: new Set(["*"]) }), noEffects()) : undefined;
       if (next && (shared(rest.writes, new Set([...next.reads, ...next.writes])) ?? shared(rest.reads, next.writes)) !== undefined) plan.review ??= c.node;
       if (c.looks && (steps || parts.some((x) => this.throws(x)))) plan.review ??= c.node;
@@ -1441,12 +1452,38 @@ export class Held {
   }
   /**
    * Whether what a load reads may be other once its failure is caught: something but a table that may change, or a table
-   * that is written by what may still run then, in that call or after it. (What was written before the load, both have read.)
+   * that is written by what may still run then, in that call or after it: why. (What was written before the load, both have
+   * read.) `loud`: what may write it anywhere.
+   *
+   * A function that keeps what it is given to run (`memoized(ctx, key, () => …)`) has as many loads as callers, each with a
+   * key of its own (`isOther`): each is asked for by itself, what it reads and what comes after the calls that ask for it.
    */
-  private isWrittenAfter(start: ts.Expression, ends: readonly ts.Expression[]): boolean {
+  private writtenAfter(start: ts.Expression, ends: readonly ts.Expression[], kept: Kept | undefined, loud: string): string | undefined {
     const { started } = this.a;
-    if (!started.onlyReads(start)) return true;
-    return [start, ...ends].some((e) => [...this.catchers(e)].some((c) => c.after().some((x) => !x || started.isWrittenBy(start, x))));
+    const ask = (reads: ts.Node, calls: readonly ts.Expression[]): string | undefined => {
+      if (!started.onlyReads(reads)) return loud;
+      for (const e of calls)
+        for (const c of this.catchers(e))
+          for (const x of c.after()) {
+            if (!x) return "what else runs with it is not known";
+            const by = started.isWrittenBy(reads, x) ? (isFnNode(x) ? x : fnOf(x)) : undefined;
+            if (by) return `it reads a table that ${this.a.nameOf(by)} (${this.a.where(x)}) writes`;
+          }
+      return undefined;
+    };
+    const x = skipOuter(start);
+    const f = fnOf(start);
+    const run = kept?.starts.length === 1 && ts.isCallExpression(x) && x.arguments.every((y) => !!this.a.ctxPath(y)) ? this.a.declOf(x.expression as ts.Identifier) : undefined;
+    const loads = run && ts.isParameter(run) && run.parent === f ? this.loadsOf(start, kept!.starts[0]!.key, kept!.home) : [];
+    // (All that may catch it is in who calls the function that keeps it.)
+    const isApart = !!f && Array.isArray(loads) && loads.length > 0 && loads.every((l) => l.by.length === 1 && this.a.callbackOf(l.at as ts.Expression)?.body) && [start, ...ends].every((e) => fnOf(e) === f && !triesAround(e, f).length);
+    if (!isApart) return ask(start, [start, ...ends]);
+    for (const l of loads as Load[]) {
+      const same = (loads as Load[]).filter((y) => y.says === l.says && isAlike(y.parts, l.parts, this.a));
+      const why = ask(this.a.callbackOf(l.at as ts.Expression)!.body!, same.map((y) => y.by[0]!));
+      if (why) return why;
+    }
+    return undefined;
   }
 
   // ----------------------------------------------------------------------- a failed load, that is loaded again
@@ -1589,7 +1626,7 @@ export class Held {
       const list = ts.isVariableDeclaration(d) ? d.parent.parent : undefined;
       return !!list && ts.isVariableStatement(list) && list.parent === home.body;
     };
-    const go = (nodes: readonly ts.Node[], parts: readonly Part[], named: ReadonlySet<ts.Declaration>, f: FnNode | undefined, said: string, depth: number): Load[] | string => {
+    const go = (nodes: readonly ts.Node[], parts: readonly Part[], named: ReadonlySet<ts.Declaration>, f: FnNode | undefined, said: string, by: readonly ts.CallExpression[]): Load[] | string => {
       if (!isClear(parts, this.a)) return lost;
       const given = new Set<ts.ParameterDeclaration>();
       const says = [said];
@@ -1610,10 +1647,10 @@ export class Held {
         }
         says.push(this.saying(n, at));
       }
-      if (!given.size) return [{ at: nodes[0]!, parts, says: says.join("|") }];
+      if (!given.size) return [{ at: nodes[0]!, parts, says: says.join("|"), by }];
       const uses = this.a.usesOf(f!);
       const calls = uses?.every((u) => ts.isCallExpression(u.parent) && u.parent.expression === u) ? uses.map((u) => u.parent as ts.CallExpression) : this.callsTo(f!);
-      if (!calls || depth > 4) return "not all that call it are seen";
+      if (!calls || by.length > 4) return "not all that call it are seen";
       const out: Load[] = [];
       for (const c of calls) {
         const arg = (d: ts.ParameterDeclaration): ts.Expression | undefined => {
@@ -1633,7 +1670,7 @@ export class Held {
         }
         const runs = [...given].map(arg);
         if (!runs.every((x) => !!x)) return lost;
-        const more = go(runs as ts.Expression[], joined(to), names, fnOf(c), says.join("|"), depth + 1);
+        const more = go(runs as ts.Expression[], joined(to), names, fnOf(c), says.join("|"), [...by, c]);
         if (!Array.isArray(more)) return more;
         out.push(...more);
       }
@@ -1641,7 +1678,7 @@ export class Held {
     };
     const names = new Set<ts.Declaration>();
     const parts = key ? this.partsOf(key, names) : [];
-    return parts ? go([skipOuter(start)], joined(parts), names, fnOf(start), "", 0) : lost;
+    return parts ? go([skipOuter(start)], joined(parts), names, fnOf(start), "", []) : lost;
   }
   /** What a key is made of, through the constants that hold it, which go to `names`; undefined when it is something else. */
   private partsOf(e: ts.Expression, names: Set<ts.Declaration>, depth = 0): Part[] | undefined {

@@ -37,9 +37,10 @@ const OF_CTX = ["auth", "db", "runQuery", "runMutation", "runAction"];
 
 /**
  * What holds a value: a variable or a parameter; for `this`, the function that has it; a function of a package, for what
- * it gives; what the app put on its ctx; anything.
+ * it gives; what the app put on its ctx; a `Set` there that is only added to (`ctx.run.ids.add(id);`), which is asked of as
+ * anything is, but by `addsOnly`; anything.
  */
-type Held = ts.Node | "ctx" | "any";
+type Held = ts.Node | "ctx" | "added" | "any";
 export interface Touches {
   reads: Set<string>;
   writes: Set<string>;
@@ -158,7 +159,7 @@ const STILL = new Set(
 const isShared = (x: ReadonlySet<string>, y: ReadonlySet<string>): boolean => (x.size > 0 && y.has(ALL)) || (y.size > 0 && x.has(ALL)) || [...x].some((t) => y.has(t));
 const change = (to: Map<Held, string>, what: Held, how: string): unknown => to.set(what, (to.get(what) ?? how) === how ? how : "");
 const isChanged = (x: Touches, y: Touches): boolean =>
-  (x.changes.has("any") && y.sees.size + y.changes.size > 0) || (x.changes.size > 0 && y.sees.has("any")) || [...x.changes].some(([d, how]) => y.sees.has(d) || (y.changes.has(d) && (!how || how === "push" || y.changes.get(d) !== how)));
+  ((x.changes.has("any") || x.changes.has("added")) && y.sees.size + y.changes.size > 0) || (x.changes.size > 0 && y.sees.has("any")) || [...x.changes].some(([d, how]) => y.sees.has(d) || (y.changes.has(d) && (!how || how === "push" || y.changes.get(d) !== how)));
 /** Whether one reads what the other writes or changes, or both change it in a way that depends on the order. */
 export const clash = (x: Touches, y: Touches): boolean => isShared(x.reads, y.writes) || isShared(x.writes, y.reads) || isChanged(x, y) || isChanged(y, x);
 
@@ -339,6 +340,12 @@ export class Database {
       if (paramsOf(each).length > 2 || [...of].some((d) => sees.has(d) || changes.has(d))) return { clash: true };
     }
     let adds: ts.Node | undefined;
+    // (`ctx.run.ids.add(id);`: a `Set` too, which none of them asks for more than whether it is there.)
+    if (changes.has("added") && [each.body!, ...each.parameters].every((x) => this.addsOnly(x))) {
+      changes.delete("added");
+      sees.delete("ctx");
+      adds = each;
+    }
     for (const [d, how] of changes) {
       if (typeof d === "string" || !how || sees.has("any") || sees.has(d)) return { clash: true };
       if (how === "push" || how === "add") adds ??= d;
@@ -1134,6 +1141,7 @@ export class Database {
       } else if (member === "db") own.reads.add("_system");
       else if ((member === "scheduler" || member === "storage") && op) (ASKS.has(op) ? own.reads : own.writes).add(`_${member}`);
       else if (member === "runQuery") own.reads.add(ALL);
+      else if (this.addsTo(x as ts.CallExpression, member)) own.changes.set("added", "");
       else all();
       return;
     }
@@ -1315,7 +1323,7 @@ export class Database {
   /** Whether a method of the app only reads the object it is called on. */
   private isStill(x: ts.CallExpression): boolean {
     const fs = this.targets(x.expression);
-    return !!fs?.every((f) => !f.body || ![...this.ownOf(f.body).changes.keys()].some((d) => d === f || d === "any"));
+    return !!fs?.every((f) => !f.body || ![...this.ownOf(f.body).changes.keys()].some((d) => d === f || d === "any" || d === "added"));
   }
   /** Whether all of it is `isOwn`. */
   private isFilledOwn(d: ts.VariableDeclaration, isOwn: (x: ts.Expression) => boolean): boolean {
@@ -1588,6 +1596,53 @@ export class Database {
       names.push(ts.isPropertyAccessExpression(p) ? p.name.text : ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : "");
     const [member, of] = names;
     return member !== undefined && (!OF_CONVEX.has(member) || (of !== undefined && !OF_CONVEX.get(member)!.has(of)));
+  }
+  /** `ctx.run.ids.add(id);`: a `Set` that the app keeps on the ctx, and nothing is read of it. */
+  private addsTo(x: ts.CallExpression, member: string | undefined): boolean {
+    const callee = skipOuter(x.expression);
+    if (member === undefined || OF_CONVEX.has(member) || !ts.isPropertyAccessExpression(callee) || callee.name.text !== "add" || !ts.isExpressionStatement(outerOf(x).parent)) return false;
+    return x.arguments.length === 1 && this.isSet(callee.expression) && this.isLibrary(this.a.checker.getResolvedSignature(x)?.declaration);
+  }
+  /**
+   * Whether all that `n` changes of what is not its own is what it adds to a `Set` on the ctx, and all it asks of what the app
+   * put there is whether it is there: so it does the same whatever the others have added.
+   */
+  addsOnly(n: ts.Node): boolean {
+    if ([...this.of(n).changes.keys()].some((d) => typeof d === "string" && d !== "added")) return false;
+    const seen = new Set<ts.Node>([n]);
+    for (const f of seen) {
+      let ok = true;
+      const visit = (x: ts.Node): void => {
+        if (ts.isTypeNode(x)) return;
+        if (ts.isIdentifier(x) && this.isOnCtx(x) && !this.isOnlyAsked(x)) ok = false;
+        if (ok) ts.forEachChild(x, visit);
+      };
+      visit(f);
+      if (!ok) return false;
+      for (const g of this.ownOf(f).runs) seen.add(g);
+    }
+    return true;
+  }
+  /** `const run = ctx.run`, `if (run && ...)`, `run.ids.add(id);`. */
+  private isOnlyAsked(x: ts.Identifier): boolean {
+    let e = outerOf(x) as ts.Expression;
+    while (ts.isPropertyAccessExpression(e.parent) && e.parent.expression === e) e = outerOf(e.parent) as ts.Expression;
+    const p = e.parent;
+    if (ts.isCallExpression(p) && p.expression === e) return this.addsTo(p, this.a.ctxPath(skipOuter(p.expression))?.[1]);
+    if (ts.isVariableDeclaration(p)) return p.name === e || (p.initializer === e && ts.isIdentifier(p.name) && !this.a.reassigned(p) && !!this.a.ctxPath(p.name));
+    for (let y: ts.Node = e; ; y = y.parent) {
+      const q = y.parent;
+      if (ts.isIfStatement(q)) return q.expression === y;
+      if (!ts.isParenthesizedExpression(q) && !(ts.isPrefixUnaryExpression(q) && q.operator === ts.SyntaxKind.ExclamationToken) && !(ts.isBinaryExpression(q) && (q.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || q.operatorToken.kind === ts.SyntaxKind.BarBarToken))) return false;
+    }
+  }
+  /** Whether nothing that `n` runs asks for or changes what the app put on the ctx, but as `addsOnly` says, or may: by its name, or by what it is given. */
+  leavesCtx(n: ts.Node): boolean {
+    const { sees, changes } = this.of(n);
+    const isSent = (d: ts.Node): boolean => ts.isParameter(d) && this.a.candidates.get(d.parent as FnNode)?.role === "handler" && paramsOf(d.parent as FnNode)[1] === d;
+    const all = [...sees, ...changes.keys()];
+    const adds = all.some((d) => d === "ctx" || d === "added") && this.addsOnly(n);
+    return all.every((d) => (typeof d === "string" ? adds && d !== "any" : false) || (typeof d !== "string" && !isFnNode(d) && !ts.isClassLike(d) && (!ts.isParameter(ownerOf(d)) || isSent(ownerOf(d)))));
   }
   /** `seen.add(id);` and `cut = true;`: nothing is read of what they change. */
   private isFilled(x: ts.Identifier): boolean {
