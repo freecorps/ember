@@ -45,6 +45,8 @@ export class FakeFunctionError extends Error {
     message: string,
     /** The error's `data` on the wire (an engine error's, such as `DocumentExists { table, id, slot }`). */
     readonly data?: object | string | number | boolean | bigint | null,
+    /** `"app"`: an error of the app's own (`defineErrors`), as the runtime marks it. */
+    readonly kind?: "app",
   ) {
     super(message);
   }
@@ -889,10 +891,11 @@ function touch(writes: Set<string>, t: string, row: Record<string, unknown> | un
 
 const identityKey = (identity: FakeIdentity | null): string => (identity ? `user:${identity.subject}` : "anon");
 
-function errInfo(e: unknown, fallback: string): { code: string; message: string; data?: object | string | number | boolean | bigint | null } {
+function errInfo(e: unknown, fallback: string): { code: string; message: string; data?: object | string | number | boolean | bigint | null; kind?: "app" } {
   const code = typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : fallback;
   const data = e instanceof FakeFunctionError ? e.data : undefined;
-  return { code, message: e instanceof Error ? e.message : String(e), ...(data !== undefined ? { data } : {}) };
+  const kind = e instanceof FakeFunctionError ? e.kind : undefined;
+  return { code, message: e instanceof Error ? e.message : String(e), ...(data !== undefined ? { data } : {}), ...(kind && { kind }) };
 }
 
 /** Identity tag (feature "ident"): any stable short string per identity works for the fake. */
