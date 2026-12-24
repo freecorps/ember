@@ -1,17 +1,17 @@
 {
  "mode": "local",
- "startedAt": "2026-12-24T14:50:27.491Z",
- "worker": "ember-bench-proj-96eefc-run",
+ "startedAt": "2026-12-24T15:30:05.438Z",
+ "worker": "ember-bench-proj-2d101c-run",
  "checks": [
   {
    "q": "1",
    "rule": "each tenant's row reaches a subscriber of the table within the window (5 s) and 5 s more, and none before the window ends",
    "ok": true,
    "got": {
-    "min": 6043,
-    "p50": 6076,
-    "p95": 6093,
-    "max": 6093
+    "min": 6032,
+    "p50": 6050,
+    "p95": 6077,
+    "max": 6077
    }
   },
   {
@@ -19,7 +19,7 @@
    "rule": "global:main applies at most one page a second for each of the 32 buckets, whatever the number of tenants",
    "ok": true,
    "got": {
-    "commitsPerSecond": 4.055207740466705
+    "commitsPerSecond": 3.8732394366197185
    }
   },
   {
@@ -30,22 +30,22 @@
     "idle": {
      "n": 20,
      "failed": 0,
-     "p50": 5,
-     "p95": 12,
-     "max": 27
+     "p50": 4,
+     "p95": 5,
+     "max": 5
     },
     "busy": {
-     "n": 54,
+     "n": 55,
      "failed": 0,
-     "p50": 6,
-     "p95": 16,
-     "max": 19
+     "p50": 4,
+     "p95": 13,
+     "max": 51
     }
    }
   },
   {
    "q": "2",
-   "rule": "within 30 s the table and the list have exactly the tenants' own numbers, of version 1, and the list says complete",
+   "rule": "within 30 s the table and the list have exactly the tenants' own numbers, of version 1, and the list and the table's status say complete",
    "ok": true,
    "got": {
     "tenants": 46,
@@ -54,7 +54,20 @@
     "list": 46,
     "complete": true,
     "failing": 0,
-    "afterMs": 6702
+    "target": {
+     "proj": "f700aac15f36c6af",
+     "rows": 46,
+     "maxRows": 1000,
+     "short": false,
+     "waiting": 0,
+     "invalid": {
+      "n": 0,
+      "shards": []
+     },
+     "failing": [],
+     "complete": true
+    },
+    "afterMs": 6301
    }
   },
   {
@@ -71,20 +84,20 @@
    "rule": "no answer and no push has a row of another version than the code that gave it",
    "ok": true,
    "got": {
-    "deployMs": 4412,
-    "lists": 23,
+    "deployMs": 2558,
+    "lists": 26,
     "errors": 0,
     "incomplete": 2,
     "codes": [
      1,
      2
     ],
-    "pushed": 29,
+    "pushed": 34,
     "pushedCodes": [
      1,
      2
     ],
-    "fewestRowsPushed": 12
+    "fewestRowsPushed": 4
    }
   },
   {
@@ -95,7 +108,7 @@
   },
   {
    "q": "4",
-   "rule": "within 30 s the table and the list have exactly the tenants' own numbers, of version 2, and the list says complete",
+   "rule": "within 30 s the table and the list have exactly the tenants' own numbers, of version 2, and the list and the table's status say complete",
    "ok": true,
    "got": {
     "tenants": 45,
@@ -104,15 +117,28 @@
     "list": 45,
     "complete": true,
     "failing": 0,
-    "afterMs": 261
+    "target": {
+     "proj": "f700aac15f36c6af",
+     "rows": 45,
+     "maxRows": 1000,
+     "short": false,
+     "waiting": 0,
+     "invalid": {
+      "n": 0,
+      "shards": []
+     },
+     "failing": [],
+     "complete": true
+    },
+    "afterMs": 160
    }
   },
   {
    "q": "5",
-   "rule": "in 10.011 s without a change global:main commits nothing, and no call of a projection is made",
+   "rule": "in 10.009 s without a change global:main commits nothing, and no call of a projection is made",
    "ok": true,
    "got": {
-    "seconds": 10.011,
+    "seconds": 10.009,
     "commits": 0,
     "projectionCallsInTail": null,
     "tailAliveAfter": null
@@ -123,61 +149,76 @@
  "q1": {
   "probes": 6,
   "lagMs": {
-   "min": 6043,
-   "p50": 6076,
-   "p95": 6093,
-   "max": 6093
+   "min": 6032,
+   "p50": 6050,
+   "p95": 6077,
+   "max": 6077
   }
  },
+ "tenants": [
+  {
+   "commits": 9,
+   "rows": 218,
+   "commitsInLoad": 7,
+   "rowsInLoad": 98
+  },
+  {
+   "commits": 9,
+   "rows": 218,
+   "commitsInLoad": 7,
+   "rowsInLoad": 98
+  },
+  {
+   "commits": 9,
+   "rows": 219,
+   "commitsInLoad": 7,
+   "rowsInLoad": 99
+  }
+ ],
  "q2": {
   "orgs": 40,
   "changesPerSecond": 20,
-  "seconds": 14.056,
+  "seconds": 14.2,
   "idle": {
    "n": 20,
    "failed": 0,
-   "p50": 5,
-   "p95": 12,
-   "max": 27
+   "p50": 4,
+   "p95": 5,
+   "max": 5
   },
   "busy": {
-   "n": 54,
+   "n": 55,
    "failed": 0,
-   "p50": 6,
-   "p95": 16,
-   "max": 19
+   "p50": 4,
+   "p95": 13,
+   "max": 51
   },
   "main": {
-   "commitsPerSecond": 4.055207740466705,
-   "rowsWrittenPerSecond": 44.03813318155948,
+   "commitsPerSecond": 3.8732394366197185,
+   "rowsWrittenPerSecond": 43.87323943661972,
    "restarted": false
   },
   "noticesInTail": null,
   "tailEvents": null
  },
- "rowsWrittenByTenants": [
-  218,
-  218,
-  218
- ],
  "q4": {
-  "deployMs": 4412,
-  "lists": 23,
+  "deployMs": 2558,
+  "lists": 26,
   "errors": 0,
   "incomplete": 2,
   "codes": [
    1,
    2
   ],
-  "pushed": 29,
+  "pushed": 34,
   "pushedCodes": [
    1,
    2
   ],
-  "fewestRowsPushed": 12
+  "fewestRowsPushed": 4
  },
  "q5": {
-  "seconds": 10.011,
+  "seconds": 10.009,
   "commits": 0,
   "projectionCallsInTail": null,
   "tailAliveAfter": null

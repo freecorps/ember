@@ -34,8 +34,8 @@ const EV_FILE = join(EVIDENCE, `proj-shipped-r28${LOCAL ? "-local" : ""}.json`);
 const LOG_FILE = join(EVIDENCE, `proj-shipped-r28${LOCAL ? "-local" : ""}-log.txt`);
 const ACCOUNT_NAME = /freecorps/i;
 
-/** The load: tenants, changes of each, and the time between two. `probes`: tenants whose first row is timed. */
-const LOAD = LOCAL ? { orgs: 40, ticks: 8, everyMs: 2_000, probes: 6 } : { orgs: 500, ticks: 60, everyMs: 2_000, probes: 20 };
+/** The load: tenants, changes of each (`deployTicks`: while version 2 goes live), and the time between two. `probes`: tenants whose first row is timed. */
+const LOAD = LOCAL ? { orgs: 40, ticks: 8, deployTicks: 8, everyMs: 2_000, probes: 6 } : { orgs: 500, ticks: 40, deployTicks: 60, everyMs: 2_000, probes: 20 };
 const WINDOW = 5_000;
 /** Index buckets of a new environment (packages/cli/src/deploy/directory.ts `NEW_ENV_BUCKETS`). */
 const BUCKETS = 32;
@@ -245,11 +245,12 @@ async function converge(q: string, version: number, withinMs: number) {
   const from = Date.now();
   let got: Record<string, unknown> = {};
   for (;;) {
-    const [want, b, l] = [await truth(), await board(), await list()];
-    const ok = want.left === 0 && same(flat(b.rows), want.rows) && same(flat(l.rows), want.rows) && l.complete && l.failing === 0 && [b, l].every((x) => x.code === version && x.rows.every((r) => r.v === version));
-    got = { tenants: want.rows.length, left: want.left, table: b.rows.length, list: l.rows.length, complete: l.complete, failing: l.failing, afterMs: Date.now() - from };
+    const [want, b, l, t] = [await truth(), await board(), await list(), (await inspect(MAIN)).projectionTargets?.[0]];
+    const whole = !!t && t.complete && t.rows === want.rows.length && t.invalid.n === 0 && t.failing.length === 0;
+    const ok = whole && want.left === 0 && same(flat(b.rows), want.rows) && same(flat(l.rows), want.rows) && l.complete && l.failing === 0 && [b, l].every((x) => x.code === version && x.rows.every((r) => r.v === version));
+    got = { tenants: want.rows.length, left: want.left, table: b.rows.length, list: l.rows.length, complete: l.complete, failing: l.failing, target: t, afterMs: Date.now() - from };
     if (ok || Date.now() - from > withinMs) {
-      check(q, `within ${withinMs / 1_000} s the table and the list have exactly the tenants' own numbers, of version ${version}, and the list says complete`, ok, got);
+      check(q, `within ${withinMs / 1_000} s the table and the list have exactly the tenants' own numbers, of version ${version}, and the list and the table's status say complete`, ok, got);
       return;
     }
     await sleep(1_000);
@@ -333,10 +334,14 @@ async function q2Load() {
   await each(orgs, 25, (o, i) => run(o, "start", { ticks: LOAD.ticks, at: at + (i % 20) * 100 }));
   if (Date.now() > at) return invalid("q2: the tenants were not ready before the load's start");
   await sleepUntil(at + 2_000);
+  // Of three tenants during the load: what a change costs, without a shard's first boot.
+  const tenants = async () => (await Promise.all([org(0), org(1), org(2)].map(inspect))).map((x) => ({ commits: x.version as number, rows: x.rows.written as number }));
+  const mid = await tenants();
   const [a, t0] = [await inspect(MAIN), Date.now()];
   const end = at + LOAD.ticks * LOAD.everyMs;
   const busy = await pings(() => Date.now() < end);
   const [b, t1] = [await inspect(MAIN), Date.now()];
+  ev.tenants = (await tenants()).map((x, i) => ({ ...x, commitsInLoad: x.commits - mid[i]!.commits, rowsInLoad: x.rows - mid[i]!.rows }));
   const seconds = (t1 - t0) / 1_000;
   // Each page that `global:main` applied is a commit of its own, and so is each ping.
   const commits = b.version - a.version - busy.n;
@@ -346,7 +351,6 @@ async function q2Load() {
   check("2", `global:main applies at most one page a second for each of the ${BUCKETS} buckets, whatever the number of tenants`, commits / seconds <= BUCKETS, { commitsPerSecond: commits / seconds });
   check("2", "its other work goes on: no ping fails, and their p95 is at most twice the idle one plus 50 ms", busy.failed === 0 && busy.p95 <= 2 * idle.p95 + 50, { idle, busy });
   await converge("2", 1, 30_000);
-  ev.rowsWrittenByTenants = (await Promise.all([org(0), org(1), org(2)].map(inspect))).map((x) => x.rows.written);
 }
 
 /** 3: a tenant is erased, and `global:main` goes back to before that. */
@@ -379,7 +383,7 @@ async function q3Erase() {
 /** 4: another `version` goes live while tenants change. */
 async function q4Version() {
   const busy = Array.from({ length: Math.min(100, LOAD.orgs - 1) }, (_, i) => org(i + 1));
-  await each(busy, 25, (o) => run(o, "start", { ticks: LOAD.ticks }));
+  await each(busy, 25, (o) => run(o, "start", { ticks: LOAD.deployTicks }));
   await sleep(WINDOW);
   const want = (await truth()).rows.length;
   const from = Date.now();
@@ -396,7 +400,7 @@ async function q4Version() {
   if (session) await session.reload("code");
   else await doDeploy("version 2 of the projection");
   const deployed = Date.now();
-  await sleepUntil(Math.max(deployed + 10_000, from + LOAD.ticks * LOAD.everyMs + WINDOW + 5_000));
+  await sleepUntil(Math.max(deployed + 10_000, from + LOAD.deployTicks * LOAD.everyMs + WINDOW + 5_000));
   on = false;
   await polling;
   const pushed = shown.filter((s) => s.t >= from);
