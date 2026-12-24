@@ -1,0 +1,7 @@
+{
+  "name": "@notes/mobile",
+  "dependencies": {
+    "convex": "1.52.0",
+    "react": "19"
+  }
+}
