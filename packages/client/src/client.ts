@@ -24,7 +24,7 @@ import {
   type PendingStorage,
   type StorageAdapter,
 } from "./storage.ts";
-import { parse, stableStringify, stringify } from "./wire.ts";
+import { copyArgs, parse, stableStringify, stringify } from "./wire.ts";
 import type { PageHost } from "./paginate.ts";
 import { RoutedStore, type ClaimRoute } from "./route.ts";
 import { FrameQueue, withoutStale, zframeSupported } from "./zframe.ts";
@@ -765,7 +765,11 @@ function lazyFiles(client: EmberClient): FilesApi {
     ));
   return {
     url: (pathOrUrl) => (/^https?:\/\//.test(pathOrUrl) ? pathOrUrl : `${client.url.replace(/^ws(s?):/, "http$1:")}${pathOrUrl.startsWith("/") ? "" : "/"}${pathOrUrl}`),
-    upload: async (data, opts) => (await load()).upload(data, opts),
+    upload: async (data, opts) => {
+      // (The arguments of its mutation as they are at the call, before the helper is loaded.)
+      const own = opts?.args ? { ...opts, args: copyArgs(opts.args) } : opts;
+      return (await load()).upload(data, own);
+    },
   };
 }
 
@@ -2802,21 +2806,29 @@ export class EmberClient {
   mutation<M extends MutationReference>(ref: M, ...rest: ArgsAndOptions<M, MutationOptions<M["_args"]>>): Promise<M["_returnType"]> {
     const [args, opts] = rest as unknown as [M["_args"] | undefined, MutationOptions<M["_args"]> | undefined];
     if (this.closed) return Promise.reject(new EmberError("closed", "client closed"));
+    let a: Record<string, unknown>;
+    try {
+      // The arguments as they are now: the frame may go out much later (a token to wait for, offline), and the object
+      // is the caller's. Not of args the plugin made: it finds what it knows of them by the object (`ownsArgs`).
+      a = toArgs(args);
+      if (!this.px?.ownsArgs?.(a)) a = copyArgs(a);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     // `fromAuth` before the token is known: queued once it is, on the shard of its claim then (kept if it changes later).
     if (this.awaitsToken(ref, opts)) {
       return this.fetchToken()
         .catch(() => null)
-        .then(() => this.enqueueMutation(ref, args, opts));
+        .then(() => this.enqueueMutation(ref, a, opts));
     }
-    return this.enqueueMutation(ref, args, opts);
+    return this.enqueueMutation(ref, a, opts);
   }
 
-  private enqueueMutation<M extends MutationReference>(ref: M, args: M["_args"] | undefined, opts: MutationOptions<M["_args"]> | undefined): Promise<M["_returnType"]> {
+  /** Queues a call with `a` itself, never a copy: `mutation()` made one, and a plugin's `retry` gives args it marked. */
+  private enqueueMutation<M extends MutationReference>(ref: M, a: Record<string, unknown>, opts: MutationOptions<M["_args"]> | undefined): Promise<M["_returnType"]> {
     if (this.closed) return Promise.reject(new EmberError("closed", "client closed"));
     let shard: string;
-    let a: Record<string, unknown>;
     try {
-      a = toArgs(args);
       this.checkArgs(getFunctionName(ref), a);
       shard = this.shardOf(opts, ref, a);
     } catch (e) {
@@ -3026,7 +3038,8 @@ export class EmberClient {
         },
       };
       try {
-        p.update!(store, p.opt ?? p.record.args, p.record);
+        // (A copy: it runs again at each recompute, and the record's are what is sent.)
+        p.update!(store, copyArgs(p.opt ?? p.record.args), p.record);
       } catch (e) {
         this.report(new EmberError("optimistic_update_failed", (e as Error).message), { shard: defaultShard });
       }
