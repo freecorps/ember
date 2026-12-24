@@ -1,13 +1,15 @@
 // `@convex-dev/better-auth/react` (0.13.1) over @freecorps/ember-auth/react. README, "Better Auth".
 import { useBetterAuthToken, type BetterAuthReactClient } from "@freecorps/ember-auth/react";
-import { Component, createElement, useCallback, useEffect, type ReactNode } from "react";
+import { Component, createElement, useEffect, useMemo, type ReactNode } from "react";
 import { Authenticated, ConvexProviderWithAuth, useConvexAuth } from "../auth.ts";
-import type { AuthTokenFetcher } from "../client.ts";
-import { useQuery } from "../hooks.ts";
+import type { AuthTokenFetcher, ConvexReactClient } from "../client.ts";
+import { ConvexProvider, useQuery } from "../hooks.ts";
 import type { CallableHere, EmptyObject, FunctionReference } from "../types.ts";
 
 /** Better Auth's React client (`createAuthClient` of `better-auth/react`), with or without `convexClient()`. */
 export type AuthClient = BetterAuthReactClient & { getSession(...args: never[]): Promise<unknown> };
+
+type SetAuth = (fetchToken: AuthTokenFetcher, onChange: (isAuthenticated: boolean) => void, onRefreshChange?: (isRefreshing: boolean) => void) => void;
 
 /** `ConvexProviderWithAuth` for whoever is signed in to `authClient`. `initialToken`: what `getToken()` gave the page. */
 export function ConvexBetterAuthProvider({
@@ -17,16 +19,37 @@ export function ConvexBetterAuthProvider({
   initialToken,
 }: {
   children: ReactNode;
-  client: { setAuth(fetchToken: AuthTokenFetcher): void; clearAuth(): void };
+  client: { setAuth: SetAuth; clearAuth(): void };
   authClient: AuthClient;
   initialToken?: string | null | undefined;
 }): ReactNode {
+  /** `client`, which can be told to ask for a token again as it was told the last time. */
+  const signing = useMemo(() => {
+    let last: Parameters<SetAuth> | undefined;
+    return {
+      setAuth: (...how: Parameters<SetAuth>) => client.setAuth(...(last = how)),
+      clearAuth: () => ((last = undefined), client.clearAuth()),
+      again: () => last && client.setAuth(...last),
+    };
+  }, [client]);
   const useAuth = () => {
-    const { isLoading, isAuthenticated, fetchToken } = useBetterAuthToken(authClient, initialToken);
-    const fetchAccessToken = useCallback(({ forceRefreshToken }: { forceRefreshToken: boolean }) => fetchToken({ fresh: forceRefreshToken }), [fetchToken]);
-    return { isLoading, isAuthenticated, fetchAccessToken };
+    const { isLoading, isAuthenticated, sessionId, fetchToken } = useBetterAuthToken(authClient, initialToken);
+    // One function for a session, or the provider takes a new name of the user for another sign-in: it would be loading,
+    // and what is below `Authenticated` gone.
+    const session = useMemo(() => {
+      const mine = { fetchToken, fetchAccessToken: (o: { forceRefreshToken: boolean }) => mine.fetchToken({ fresh: o.forceRefreshToken }) };
+      return mine;
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [sessionId]);
+    // What the token says has changed (another active organization): no call goes out with the one before.
+    useEffect(() => {
+      if (session.fetchToken === fetchToken) return;
+      session.fetchToken = fetchToken;
+      signing.again();
+    }, [session, fetchToken]);
+    return { isLoading, isAuthenticated, fetchAccessToken: session.fetchAccessToken };
   };
-  return createElement(ConvexProviderWithAuth, { client, useAuth }, children);
+  return createElement(ConvexProviderWithAuth, { client: signing, useAuth }, createElement(ConvexProvider, { client: client as ConvexReactClient }, children));
 }
 
 interface BoundaryProps {

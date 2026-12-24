@@ -2,15 +2,15 @@
 // on this package's hooks here, so what differs is the component. README, "Better Auth".
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { createAuthClient } from "better-auth/react";
-import { Component, useSyncExternalStore, type ReactNode } from "react";
+import { Component, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as theirs from "@convex-dev/better-auth/react";
 import { convexClient as theirPlugin } from "@convex-dev/better-auth/client/plugins";
 import { FakeFunctionError } from "@freecorps/ember-client/testing";
 import * as ours from "../src/better-auth/react.ts";
 import { convexClient } from "../src/better-auth/client/plugins.ts";
-import { useConvexAuth, useQuery } from "../src/react.ts";
+import { Authenticated, useConvexAuth, useQuery } from "../src/react.ts";
 import type { FunctionReference } from "../src/server.ts";
 import { api, makeClient, makeServer, ref, subjectOf, tick, until } from "./helpers.tsx";
 
@@ -166,6 +166,22 @@ describe.each([
     await leave(client);
   });
 
+  test("AuthBoundary: nor one that is gone when the children are tried again", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { client } = makeClient(server());
+    const auth = fakeAuth(session("ana"));
+    let thrown = 0;
+    // (React renders all anew after an error, and only then tells the boundary: it has to throw until there.)
+    const Once = () => {
+      if (thrown < 4) throw new Error(`once ${++thrown}`);
+      return <i>child</i>;
+    };
+    const { onUnauth } = boundary(auth, client, <Once />);
+    await tick(20);
+    expect([thrown, screen.queryByText("child") !== null, onUnauth.mock.calls.length, auth.getSession.mock.calls.length]).toEqual([4, true, 0, 0]);
+    await leave(client);
+  });
+
   test("AuthBoundary: another error is not its own", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const { client } = makeClient(server());
@@ -176,6 +192,131 @@ describe.each([
     expect(onUnauth).not.toHaveBeenCalled();
     await leave(client);
   });
+});
+
+/** Better Auth's own client over `on`, its server: one session, and tokens that say its user and its organization. */
+function realAuth(plugin: typeof convexClient) {
+  const on = { session: { id: "s1", userId: "ana", activeOrganizationId: "o1" }, user: { id: "ana", name: "A" }, tokenStatus: 200, asked: 0 };
+  const customFetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
+    if (path.endsWith("/token")) {
+      on.asked++;
+      const { session, user } = on;
+      await tick(10);
+      return on.tokenStatus === 200 ? Response.json({ token: `h.${Buffer.from(JSON.stringify({ sub: user.id, sid: session.id, sessionId: session.id, org: session.activeOrganizationId, n: ++made, exp: 4e9 })).toString("base64url")}.s` }) : new Response(null, { status: on.tokenStatus });
+    }
+    if (path.endsWith("/update-user")) on.user = { ...on.user, ...(JSON.parse(String(init!.body)) as object) };
+    return Response.json(path.endsWith("/get-session") ? { session: on.session, user: on.user } : { status: true });
+  };
+  const client = createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 }, plugins: [plugin()] });
+  const changed = () => client.$store.notify("$sessionSignal");
+  return { on, client, changed };
+}
+
+describe.each([
+  ["Convex's", theirs as unknown as typeof ours, theirPlugin as unknown as typeof convexClient],
+  ["Ember's", ours, convexClient],
+])("%s, when what Better Auth knows of the user changes", (name, { ConvexBetterAuthProvider }, plugin) => {
+  const whoIn = ref<FunctionReference<"query", "public", Record<string, never>, string>>("auth:in");
+  const run = ref<FunctionReference<"mutation", "public", Record<string, never>, string>>("auth:run");
+  const mounts = vi.fn();
+  // (Inside `act` nothing is rendered until all is done, and a loading state in between is not seen.)
+  const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  beforeEach(() => void (env.IS_REACT_ACT_ENVIRONMENT = false));
+  afterEach(() => void (env.IS_REACT_ACT_ENVIRONMENT = true));
+  function Form(): ReactNode {
+    useEffect(() => mounts(), []);
+    return (
+      <>
+        <input data-testid="input" />
+        <p data-testid="who">{useQuery(whoIn)}</p>
+      </>
+    );
+  }
+  async function form() {
+    mounts.mockClear();
+    const claims = (t: string) => JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string; org: string };
+    const is = ({ identity }: { identity?: { subject: string; claims?: Record<string, unknown> } | null }) => `${identity?.subject} ${identity?.claims?.org as string}`;
+    const s = makeServer({ verify: (t) => ({ subject: claims(t).sub, claims: claims(t) }), queries: { "auth:in": (_db, _args, ctx) => is(ctx) }, mutations: { "auth:run": (_db, _args, ctx) => is(ctx) } });
+    const { client } = makeClient(s);
+    const auth = realAuth(plugin);
+    const states: string[] = [];
+    const Watch = () => {
+      const { isLoading, isAuthenticated } = useConvexAuth();
+      states.push(isLoading ? "loading" : isAuthenticated ? "in" : "out");
+      return null;
+    };
+    render(
+      <ConvexBetterAuthProvider client={client} authClient={auth.client}>
+        <Watch />
+        <Authenticated>
+          <Form />
+        </Authenticated>
+      </ConvexBetterAuthProvider>,
+    );
+    const who = () => screen.queryByTestId("who")?.textContent;
+    await until(() => who() === "ana o1");
+    const input = () => screen.queryByTestId<HTMLInputElement>("input");
+    input()!.value = "half";
+    states.length = 0;
+    return { ...auth, convex: client, who, states, kept: () => [input()?.value, mounts.mock.calls.length, states.filter((x) => x !== "in")] };
+  }
+
+  test.each([200, 503])("another name: what is half typed stays (`/token` answers %s)", async (status) => {
+    const { on, client, kept, who, convex } = await form();
+    on.tokenStatus = status;
+    await client.updateUser({ name: "B" });
+    await tick(80);
+    expect(client.$store.atoms.session!.get()).toMatchObject({ data: { user: { name: "B" } } });
+    expect([kept(), who()]).toEqual([["half", 1, []], "ana o1"]);
+    await leave(convex);
+  });
+
+  test("another session: loading, with nothing of the user before", async () => {
+    const { on, changed, kept, who, states, convex } = await form();
+    on.session = { id: "s2", userId: "bo", activeOrganizationId: "o1" };
+    on.user = { id: "bo", name: "B" };
+    const shown = new Set<unknown>();
+    const watch = new MutationObserver(() => shown.add(who()));
+    watch.observe(document.body, { subtree: true, childList: true, characterData: true });
+    changed();
+    await until(() => who() === "bo o1");
+    watch.disconnect();
+    expect([states.includes("loading"), states.includes("out"), kept().slice(0, 2)]).toEqual([true, false, ["", 2]]);
+    expect([...shown].filter((x) => x)).toEqual(["bo o1"]);
+    await leave(convex);
+  });
+
+  // (Convex's package goes on with the token it has, until that ends.)
+  if (name === "Ember's") {
+    test("another active organization: the server has the new token at once, and nothing is mounted anew", async () => {
+      const { on, changed, kept, who, convex } = await form();
+      const before = on.asked;
+      on.session = { ...on.session, activeOrganizationId: "o2" };
+      changed();
+      await until(() => who() === "ana o2");
+      expect([on.asked - before, kept()]).toEqual([1, ["half", 1, []]]);
+      await leave(convex);
+    });
+
+    test("and when `/token` fails at that moment: no call goes out with the token before, and it is asked for again", async () => {
+      const { on, changed, kept, who, convex } = await form();
+      on.tokenStatus = 503;
+      on.session = { ...on.session, activeOrganizationId: "o2" };
+      const before = on.asked;
+      changed();
+      await until(() => on.asked > before);
+      let answered: unknown;
+      const asked = convex.mutation(run).then((x) => (answered = x));
+      await tick(80);
+      expect([kept(), who(), answered]).toEqual([["half", 1, []], "ana o1", undefined]);
+      on.tokenStatus = 200;
+      expect(await asked).toBe("ana o2");
+      await until(() => who() === "ana o2");
+      expect(kept()).toEqual(["half", 1, []]);
+      await leave(convex);
+    });
+  }
 });
 
 test("a server that cannot be reached signs nobody out (Convex's does)", async () => {
@@ -208,6 +349,46 @@ test("a token that the server refuses is made anew, not taken from Better Auth's
   );
   await until(() => shown() === "in ana");
   expect(auth.asked).toEqual(["ana", "ana disableCookieCache"]);
+  await leave(client);
+});
+
+test("a source for each session, and none for a client of Better Auth's that nobody is signed in to", async () => {
+  const { client } = makeClient(server());
+  const setAuth = vi.spyOn(client, "setAuth");
+  const tree = (auth: Auth) => (
+    <ours.ConvexBetterAuthProvider client={client} authClient={auth.client}>
+      <Me />
+    </ours.ConvexBetterAuthProvider>
+  );
+  const auth = fakeAuth(session("ana"));
+  const { rerender } = render(tree(auth));
+  await until(() => shown() === "in ana");
+  auth.set(session("bo"));
+  await until(() => shown() === "in bo");
+  expect(setAuth).toHaveBeenCalledTimes(2);
+  auth.set(NONE);
+  await until(() => shown() === "out null");
+  rerender(tree(fakeAuth(NONE)));
+  await tick(20);
+  expect([shown(), setAuth.mock.calls.length]).toEqual(["out null", 2]);
+  await leave(client);
+});
+
+test("signed out by a refused token and a `/token` that fails: in again when something of the session changes", async () => {
+  const refused = jwt("ana");
+  const { client } = makeClient(makeServer({ verify: (t) => (t === refused ? null : { subject: subjectOf(t).sub }) }));
+  const auth = fakeAuth(session("ana"));
+  auth.answers.push(() => ({ data: { token: refused } }), () => ({ data: null, error: { status: 503 } }));
+  render(
+    <ours.ConvexBetterAuthProvider client={client} authClient={auth.client}>
+      <Me />
+    </ours.ConvexBetterAuthProvider>,
+  );
+  await until(() => shown() === "out null");
+  await tick(40);
+  expect(auth.asked).toEqual(["ana", "ana disableCookieCache"]);
+  auth.set({ data: { session: { id: "ana" }, user: { id: "ana", name: "B" } as { id: string } }, isPending: false });
+  await until(() => shown() === "in ana");
   await leave(client);
 });
 

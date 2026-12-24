@@ -79,7 +79,7 @@ test("what an app does not import is not in its bundle", async () => {
 test("/better-auth/react, over the provider of @freecorps/ember-auth and the client; no Better Auth and no server code with it", async () => {
   const under = `${CLASS}, useQuery, ${AUTH}`;
   const provider = app({ "./src/react.ts": under, "./src/better-auth/react.ts": "ConvexBetterAuthProvider, AuthBoundary" });
-  expect(await over(provider, app({ "./src/react.ts": under, "@freecorps/ember-auth/react": "useBetterAuthToken" }))).toBeLessThan(370);
+  expect(await over(provider, app({ "./src/react.ts": under, "@freecorps/ember-auth/react": "useBetterAuthToken" }))).toBeLessThan(440);
   const { files } = await bundle(provider);
   expect(files.filter((f) => /^auth\/|better-auth/.test(f)).sort()).toEqual(["auth/src/react.ts", "convex-compat/src/better-auth/react.ts"]);
   // A plugin of a few lines.
