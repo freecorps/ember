@@ -31,6 +31,11 @@
       "@freecorps/ember-source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./convex": {
+      "@freecorps/ember-source": "./src/convex.ts",
+      "types": "./dist/convex.d.ts",
+      "default": "./dist/convex.js"
     }
   },
   "files": [
@@ -48,5 +53,9 @@
   "dependencies": {
     "@freecorps/ember-server": "workspace:*",
     "@freecorps/ember-values": "workspace:*"
+  },
+  "devDependencies": {
+    "@freecorps/ember-testing": "workspace:*",
+    "esbuild": "0.28.2"
   }
 }
