@@ -442,6 +442,12 @@ export interface Engine {
    */
   runMutation(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: { lateCtx?: () => boolean }): MutationResult;
   /**
+   * A mutation whose handler may be asynchronous, in a transaction that the caller opened and holds: it commits when this
+   * resolves and rolls back when it rejects, and nothing else may use the shard's database meanwhile. For `convexTest`'s
+   * `t.run` only (#242): a real shard cannot hold a transaction across an `await`.
+   */
+  runMutationHeld(name: FnArg, args?: unknown, ctx?: AuthCtx): Promise<MutationResult>;
+  /**
    * Group commit: one transaction, one savepoint per item; a failing item is rolled back alone. Never throws per item.
    * `savepointEach`: one savepoint per item from the start (items likely to fail, such as retried jobs), instead of one
    * for the whole batch and a second pass when an item fails. `afterEach` (implies it): called in the transaction
@@ -2072,6 +2078,22 @@ class EngineImpl implements Engine {
     return this.driver.transaction(() => this.mutate(fnName, fn, args, ctx, opts?.lateCtx));
   }
 
+  async runMutationHeld(name: FnArg, args: unknown = {}, ctx: AuthCtx = ANON): Promise<MutationResult> {
+    this.ensureMigrated();
+    const { name: fnName, fn } = this.resolve(name, "mutation");
+    const st = this.mutationState(fn, ctx);
+    const c = this.mutationCtx(this.scopeOf(fnName), st);
+    c.fail = failApi(fn);
+    try {
+      const value = answerOf(await deterministicSection("mutation", fnName, () => fn.handler(c, args)));
+      deterministicSection("mutation", fnName, () => this.flushTxn(st));
+      return this.mutationResult(st, value);
+    } finally {
+      st.txn.close();
+      st.tx.ended = fnName;
+    }
+  }
+
   runMutationBatch(items: MutationBatchItem[], opts: MutationBatchOptions = {}): MutationBatchResult[] {
     this.ensureMigrated();
     return this.driver.transaction(() => {
@@ -2158,8 +2180,9 @@ class EngineImpl implements Engine {
     }
   }
 
-  private mutate(fnName: string, fn: AnyRegisteredFunction, args: unknown, ctx: AuthCtx | undefined, lateCtx?: () => boolean): MutationResult {
-    const st: MutationState = {
+  /** What a mutation starts with. */
+  private mutationState(fn: AnyRegisteredFunction, ctx: AuthCtx | undefined): MutationState {
+    return {
       tx: this.tx(null, this.limitsOf(fn)),
       now: this.now(),
       random: seededRandom((Math.floor(this.random() * 2 ** 32) ^ (++this.mutationSeq * 2654435761)) >>> 0),
@@ -2174,6 +2197,19 @@ class EngineImpl implements Engine {
       txn: new TxnFrame(this.txnNames),
       runs: { n: 0 },
     };
+  }
+
+  /** What a mutation that answered `value` did. */
+  private mutationResult(st: MutationState, value: unknown): MutationResult {
+    // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
+    const out = [...st.changes.values()].filter(
+      (c) => (c.before || c.after) && (this.tables.has(c.table) || !c.before || !c.after || stringifyValue(c.before) !== stringifyValue(c.after)),
+    );
+    return { value, changes: out, scheduled: st.scheduled, cancelled: st.cancelled, files: st.files.touched, usage: st.tx.usage, ...(st.cmds.n ? { authCommands: st.cmds.n } : {}) };
+  }
+
+  private mutate(fnName: string, fn: AnyRegisteredFunction, args: unknown, ctx: AuthCtx | undefined, lateCtx?: () => boolean): MutationResult {
+    const st = this.mutationState(fn, ctx);
     // The module-level env (env.ts): only `publicEnv` vars, for the handler, its nested calls and triggers.
     let value: unknown;
     let late = false;
@@ -2186,11 +2222,7 @@ class EngineImpl implements Engine {
       // (One that threw, in a flush for example, rolls back: its ctx never goes on.)
       if (!late) st.tx.ended = fnName;
     }
-    // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
-    const out = [...st.changes.values()].filter(
-      (c) => (c.before || c.after) && (this.tables.has(c.table) || !c.before || !c.after || stringifyValue(c.before) !== stringifyValue(c.after)),
-    );
-    return { value, changes: out, scheduled: st.scheduled, cancelled: st.cancelled, files: st.files.touched, usage: st.tx.usage, ...(st.cmds.n ? { authCommands: st.cmds.n } : {}) };
+    return this.mutationResult(st, value);
   }
 
   /** Runs one mutation handler on the shared state (top-level or nested through `ctx.runMutation`). */
