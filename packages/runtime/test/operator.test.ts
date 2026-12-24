@@ -355,6 +355,19 @@ describe("two tokens of one session with the same claims, one short and one that
     nothing(o, "after the renewal");
     o.close();
   });
+
+  it.each(watched)("%s: the same for a socket whose shard was evicted in between", async (fn) => {
+    const { short, long } = pair();
+    const o = await socket(short);
+    expect(await o.sub(fn)).toHaveProperty("value");
+    await evictDurableObject(shardStub(shard));
+    o.send({ t: "auth", token: long });
+    expect(((await o.waitFor((f) => f.t === "err")) as { code?: string }).code).toBe("WrongShard");
+    expect((await call("mutation", shard, "add", { body: "after the eviction" }, member)).status).toBe(200);
+    expect(await o.sub(fn)).toEqual({ code: "WrongShard" });
+    nothing(o, "after the eviction");
+    o.close();
+  });
 });
 
 describe("sensitive functions", () => {
