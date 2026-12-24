@@ -3,7 +3,7 @@
 AI assistants for Ember apps, as a component. You get threads and messages stored in the caller's shard, responses
 streamed to every live client through ordinary reactive queries, tool calls, and token usage tracking. Models can
 be Workers AI (`env.EMBER_AI`, optionally through an AI Gateway) or any Vercel AI SDK model your app passes in.
-The `ai` package is not a dependency.
+The `ai` package is not a dependency (an optional peer, for the types of [`/convex`](#coming-from-convex)).
 
 ## Setup
 
@@ -325,3 +325,99 @@ the helpers (`assistant.getThread(ctx, threadId)?.userId === me`). Clients never
 Each response is one action job on the shard's scheduler. To cap concurrent model calls (an API budget, a
 provider's rate limit), throttle in `send` with `@freecorps/ember-rate-limit`. Running the generation through a
 bounded pool is a planned follow-up.
+
+## Coming from Convex
+
+`@freecorps/ember-agent/convex` has the names, shapes and types of `@convex-dev/agent` **0.7.14**
+([`3d2a7be`](https://github.com/get-convex/agent/tree/3d2a7be81464cb9bdde693d64dd5cc155547b554)) over this package's
+threads and messages. **So far only the data**: threads, messages and their conversion to and from the AI SDK's. Its
+`Agent`, `createTool`, streaming, `toUIMessages`, the React hooks and tool approvals are not in it yet.
+
+```ts
+// ember/ember.config.ts                                   // was: convex/convex.config.ts
+import { agent } from "@freecorps/ember-agent/convex";
+export default defineApp().use(agent);
+
+// ember/threads.ts
+import { createThread, listMessages, saveMessage } from "@freecorps/ember-agent/convex";
+export const start = mutation({
+  args: { text: v.string() },
+  handler: (ctx, { text }) => {
+    const threadId = createThread(ctx, components.agent, { title: text });
+    saveMessage(ctx, components.agent, { threadId, prompt: text });
+    return threadId;
+  },
+});
+```
+
+`createThread`, `getThreadMetadata`, `updateThreadMetadata`, `saveMessage`, `saveMessages`, `listMessages`,
+`toModelMessage`, `docsToModelMessages`, `serializeDataOrUrl`, `extractText`, `isTool`, `sorted`, the validators
+(`vMessage`, `vMessageDoc`, `vThreadDoc`, ...) and their types. The component answers under Convex's own names too:
+`components.agent.threads` (`createThread`, `getThread`, `listThreadsByUserId`, `updateThread`,
+`deleteAllForThreadIdAsync`), `.messages` (`addMessages`, `listMessagesByThreadId`, `getMessagesByIds`, `updateMessage`,
+`deleteByIds`, `deleteByOrder`) and `.users` (`listUsersWithThreads`, `deleteAllForUserIdAsync`). The types of the
+messages are those of `ai` (`^7.0.129`, an optional peer); nothing of it is bundled.
+
+It is the main entry's component with one table more, `messageDetails`: what an AI SDK message has and Ember's `parts` do
+not (a file by its URL or bytes, provider options, sources, citations). The main entry's `Agent` works over it, on the
+same threads, and sees each message's `parts`, in its lists and in what its model reads: a file by its URL is not in them.
+
+What is not as in Convex:
+
+| | Convex 0.7.14 | Here |
+|---|---|---|
+| Where it runs | the deployment's one database | **the shard of the call**: a thread is in the shard that made it |
+| In a query or a mutation | every call returns a Promise | every call returns its value (Ember's are synchronous); in an action, a Promise |
+| `listThreadsByUserId` | by the thread's creation | by its last activity (`updatedAt`): a message saved or a title changed moves it to the front |
+| `idempotencyKey`, `embedding`, `embeddings`, `pendingMessageId`, `failPendingSteps`, `metadata.fileIds` of a save | supported | refused with an error that names it; `status: "pending"` by the validator |
+| Tool approval parts | saved | refused, until approvals are here |
+| A file's bytes in a message | over 64 KB, moved to file storage by an action | stay in the message, up to the document limit (2 MiB; over it, `DocumentTooLarge`). Store a large file yourself and save its URL |
+| A text of a message | up to 1 MiB in all | the same in practice: a row holds it twice, within 2 MiB |
+| Tool arguments and results with a field that starts with `$` | kept as text | refused: `Field names may not start with '$'` |
+| `v.bytes()` | `ArrayBuffer` | `Uint8Array` |
+| A file of Ember's storage, saved by the main entry | | `data` is its signed URL, made at each read |
+| `updateMessage` of a pending message | its content may change | refused: its generation ends it |
+| `updateMessage` with content or metadata `parts` do not hold, on a message over 30 days old that had none | works | refused, nothing changed: save a new message |
+| `zeroAccessHistory` | | refused at the first call: the seal does not cover `messageDetails`. Install `agent` from `@freecorps/ember-agent` to have it, after `purgeDetails` (below) |
+| A message the main entry had sealed | | listed with an empty content (`status` as it was); `updateMessage` refuses it |
+
+Not here: vector search and embeddings, `searchThreadTitles`, `cloneThread`, the playground, the file helpers
+(`storeFile`, `getFile`, `guessMimeType`), and the actions `deleteAllForThreadIdSync` and `deleteAllForUserId` (use the
+`Async` ones).
+
+**Deletes** take a message's row, its details, what it streamed and its job, together: by ids, by order, a thread, a
+user, from `/convex` or from the main entry's `deleteThread`. By ids and by order, they also stop what is being generated
+in the orders of the deleted messages (`failed`, "Message deleted"), as in Convex, and drop what it had streamed.
+
+**Going back** to the main entry, or to a release without `/convex`: every thread and message opens as before, without
+what `messageDetails` holds, which stays in its table. Coming forward, the messages are whole again, with no index to
+wait for; a message that was given another answer meanwhile (`retry`) has nothing of the one before. (One case is not told
+apart: a failed reply that `updateMessage` had given only a source, and whose `retry` failed again in the very same way,
+has that source back.) But a component that
+does not know the table leaves the details of what it deletes or replaces: after coming forward, run this once in every
+shard, from a mutation (it goes on in jobs of its own):
+
+```ts
+ctx.runMutation(components.agent.messages.purgeOrphans, {});
+```
+
+A thread being deleted when you go back goes on being deleted, unless the deletion was given a `limit`. One of a user
+(`deleteAllForUserIdAsync`) stops: delete the threads it left, or call it again after coming forward.
+
+**`zeroAccessHistory` and the two components.** Do these around the switch, in every shard:
+
+- *From the main entry to `/convex`*: let the turns of an `Agent` with `zeroAccessHistory` end, or abort them, **before**
+  the deploy. One still in flight fails after it with nothing more of its answer stored, but its prompt, and the steps it
+  had finished, stay in clear, as `/convex` has no sealer. Go back and retry it, or delete it. A reply that was being
+  streamed drops what it had when its run ends, when that run expires (`maxRunMs`, an hour) and its job comes again, when
+  its prompt is deleted, or when you abort it with **the same `Agent`**: the `abort` of one without `zeroAccessHistory`
+  keeps the text, as it does for its own.
+- *From `/convex` to the main entry*: a message written through `/convex` **is not zero-access after the switch**, even
+  though the main entry seals its row and says so: its details stay in clear in `messageDetails`, which that component does
+  not know. Stop writing through `/convex`, then delete every message's details, and only then deploy the main entry:
+
+```ts
+ctx.runMutation(components.agent.messages.purgeDetails, {}); // for good: files by URL or bytes, provider options, sources
+```
+
+Wait for its jobs (`messages:_purge`) to end. What it leaves is what the main entry sees and seals.

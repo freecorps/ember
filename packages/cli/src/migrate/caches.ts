@@ -830,7 +830,7 @@ export class Caches {
    */
   private isSentTo(v: ts.ParameterDeclaration, f: FnNode, path: Path): boolean {
     const a = this.a;
-    if (paramsOf(f)[1] !== v || v.dotDotDotToken || v.initializer || !isField(path[0]) || !this.isLeft(v, path)) return false;
+    if (paramsOf(f)[1] !== v || v.dotDotDotToken || v.initializer || usesArguments(f) || !isField(path[0]) || !this.isLeft(v, path)) return false;
     const own = outer(f as ts.Expression).parent;
     const o = ts.isPropertyAssignment(own) && keyOf(own.name) === "handler" ? own.parent : ts.isMethodDeclaration(f) && keyOf(f.name) === "handler" ? f.parent : undefined;
     const call = o ? (ts.isObjectLiteralExpression(o) ? outer(o).parent : undefined) : own;
@@ -856,7 +856,7 @@ export class Caches {
       return v.name.elements.every((el) => {
         const name = keyIn(el);
         if (el.dotDotDotToken) return isNamed || path.length < 2 || this.isLeft(el, path, seen);
-        return name !== undefined && (name !== path[0] || this.isLeft(el, path.slice(1), seen));
+        return name !== undefined && (name !== path[0] || (!el.initializer && this.isLeft(el, path.slice(1), seen))); // (`{ run = lazy() }`)
       });
     }
     if (!ts.isIdentifier(v.name) || (ts.isVariableDeclaration(v) && exported(v))) return false;
@@ -875,7 +875,7 @@ export class Caches {
       if (testOf(x) || ts.isExpressionStatement(p) || ts.isTypeOfExpression(p)) return true;
       if (ts.isAwaitExpression(p) || (ts.isConditionalExpression(p) && p.condition !== x) || (ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind))) return isKept(p, [name, ...rest]);
       const f = ts.isCallExpression(p) && p.expression !== x && !p.arguments.some(ts.isSpreadElement) ? a.functionOf(p.expression) : undefined;
-      if (!f || usesArguments(f) || paramsOf(f).some((q) => q.dotDotDotToken)) return false;
+      if (!f || a.references.hasKin(f) || usesArguments(f) || paramsOf(f).some((q) => q.dotDotDotToken)) return false;
       const to = paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)];
       return !to || this.isLeft(to, [name, ...rest], seen);
     };

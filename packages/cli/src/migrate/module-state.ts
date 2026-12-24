@@ -251,12 +251,12 @@ export class ModuleState {
       return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && this.isGlobal(e.expression) && e.arguments.every((x) => isIdle(x, at, found));
     };
     /**
-     * The names that are something once `e` was asked: whatever it answered, since a member of it was read (`d!.name.length > 1`),
+     * The names, never given another value, that are something once `e` was asked: whatever it answered, since a member of it was read (`d!.name.length > 1`),
      * or, with `isTrue`, since it is true (`d && !told`, `d !== null` of what `ctx.db` gave).
      */
     const finds = (e: ts.Expression, to: Found, isTrue: boolean): void => {
       const x = skipOuter(e);
-      const find = (y: ts.Expression, how: "read" | "true"): unknown => ((d) => d && to.get(d) !== "read" && to.set(d, how))(this.declared(y));
+      const find = (y: ts.Expression, how: "read" | "true"): unknown => ((d) => d && !this.a.reassigned(d) && to.get(d) !== "read" && to.set(d, how))(this.declared(y));
       if (isTrue) find(x, "true");
       if (ts.isPropertyAccessExpression(x) && !x.questionDotToken) find(x.expression, "read"), finds(x.expression, to, false);
       else if (ts.isPrefixUnaryExpression(x)) {

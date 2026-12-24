@@ -1226,6 +1226,7 @@ export class Held {
     if (!d || !v) return false;
     if (ts.isParameter(v)) return isIn(at, v.parent) && !isIn(at, v);
     if (!ts.isVariableDeclaration(v) || !ts.isVariableDeclarationList(v.parent) || ts.isCaseOrDefaultClause(v.parent.parent.parent)) return !!v && ts.isVariableDeclaration(v) && ts.isCatchClause(v.parent);
+    if (ts.getCombinedModifierFlags(v) & ts.ModifierFlags.Ambient || v.getSourceFile().isDeclarationFile) return false; // (`declare const x`: it may not be there.)
     if (v.getSourceFile() !== at.getSourceFile()) return !fnOf(v);
     if (v.end > at.pos) return false;
     for (let f = fnOf(at); f && !isIn(v, f); f = fnOf(f)) if (ts.isFunctionDeclaration(f) && fnOf(v)) return false;

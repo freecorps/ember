@@ -7,7 +7,7 @@ import { mutation, v } from "@freecorps/ember-server";
 import { engineServer, messages, schema } from "./app.ts";
 
 const SHARD = "org:acme";
-type Msg = { _id: string; body: string; channel: string };
+type Msg = { _id: string; _creationTime: number; body: string; channel: string };
 
 const until = (cond: () => unknown, timeout = 3000) =>
   vi.waitFor(
@@ -175,6 +175,37 @@ describe("localOptimisticUpdates", () => {
     await Promise.all([p1, p2, p3]);
   });
 
+  it("rows of mutations sent in the same millisecond keep the order of the calls, at each recompute and once confirmed", async () => {
+    const { srv, c, watch, errors } = setup();
+    const list = watch<Msg[]>("messages:list", { channel: "a" });
+    await until(() => list.last()?.status === "success");
+    const bodies = () => list.last().value!.map((m) => m.body);
+    let at = Date.now() + 10;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => at);
+    cleanups.push(() => clock.mockRestore());
+    const all: string[] = ["first", "second"];
+    // (Ids of one millisecond are ordered by chance: enough rounds to see it.)
+    for (let round = 0; round < 8; round++, at += 1000) {
+      for (const ws of srv.fake.open(SHARD)) ws.holdIncoming();
+      const p1 = c.mutation(unsafeRef("messages:send"), { channel: "a", body: `${round}.1` });
+      const p2 = c.mutation(unsafeRef("messages:send"), { channel: "a", body: `${round}.2` });
+      all.push(`${round}.1`, `${round}.2`);
+      await until(() => list.last().value!.length === all.length);
+      expect(bodies()).toEqual(all);
+      const ids = list.last().value!.slice(-2).map((m) => [m._id, m._creationTime]);
+      const p3 = c.mutation(unsafeRef("messages:send"), { channel: "a", body: `${round}.3` });
+      all.push(`${round}.3`);
+      await until(() => list.last().value!.length === all.length);
+      expect(bodies()).toEqual(all);
+      expect(list.last().value!.slice(-3, -1).map((m) => [m._id, m._creationTime])).toEqual(ids);
+      for (const ws of srv.fake.open(SHARD)) ws.releaseIncoming();
+      await Promise.all([p1, p2, p3]);
+      await until(() => !list.last().optimistic);
+      expect(bodies()).toEqual(all);
+    }
+    expect(errors).toEqual([]);
+  });
+
   it("the same args object sent twice gets two distinct local rows", async () => {
     const { srv, c, watch } = setup();
     const list = watch<Msg[]>("messages:list", { channel: "a" });
@@ -216,6 +247,45 @@ describe("localOptimisticUpdates", () => {
     expect(errors.some((e) => e.startsWith("messages:edit"))).toBe(true);
     for (const ws of srv.fake.open(SHARD)) ws.releaseIncoming();
     await p;
+  });
+});
+
+describe("localOptimisticUpdates: the order of the pending mutations' rows", () => {
+  it("a mutation that inserts more rows when it runs again stays before the next one, which keeps its times", async () => {
+    const srv = engineServer();
+    srv.m("messages:send", { channel: "a", body: "m0" });
+    const at = Date.now() + 10;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => at);
+    cleanups.push(() => clock.mockRestore());
+    let copies = 1;
+    const sendMany = mutation({
+      args: { channel: v.string(), body: v.string() },
+      handler: (ctx: any, a: { channel: string; body: string }) => {
+        for (let i = 0; i < copies; i++) ctx.db.insert("messages", { channel: a.channel, body: `${a.body}${i}` });
+      },
+    });
+    const updates = localOptimisticUpdates({ schema, mutations: { messages: { sendMany, send: messages.send } }, queries: { messages: { list: messages.list } } });
+    const pendingOf = (fn: string, body: string) => ({ mid: body, shard: SHARD, fn, args: { channel: "a", body }, createdAt: at });
+    const confirmed = srv.q("messages:list", { channel: "a" }) as Msg[];
+    /** One recompute, as the client's: every pending update in order, each over what the ones before it show. */
+    const recompute = (records: Array<ReturnType<typeof pendingOf>>): Msg[] => {
+      const args = { channel: "a" };
+      let value = confirmed;
+      const store = { getAllQueries: () => [{ args, value }], setQuery: (_r: unknown, _a: unknown, x: unknown) => void (value = x as Msg[]) } as any;
+      for (const r of records) updates[r.fn]!(store, r.args, r);
+      return value.slice(confirmed.length);
+    };
+    const bodies = (rows: Msg[]) => rows.map((m) => m.body);
+    const [many, one] = [pendingOf("messages:sendMany", "x"), pendingOf("messages:send", "y")];
+    expect(bodies(recompute([many, one]))).toEqual(["x0", "y"]);
+    copies = 5;
+    const wider = recompute([many, one]);
+    expect(bodies(wider)).toEqual(["x0", "x1", "x2", "x3", "x4", "y"]);
+    // The first is confirmed (or inserts less again): the other's row does not move back.
+    const alone = recompute([one]);
+    expect([alone[0]!._id, alone[0]!._creationTime]).toEqual([wider[5]!._id, wider[5]!._creationTime]);
+    copies = 1;
+    expect(recompute([many, one])[1]!._creationTime).toBe(wider[5]!._creationTime);
   });
 });
 

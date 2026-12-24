@@ -97,6 +97,12 @@ export class References {
     const kin = this.kinOf(d as ts.ClassElement, name).filter((m) => m !== d);
     return kin.length ? this.named(name).filter((n) => this.declared(n).some((x) => kin.includes(x)) && !this.declared(n).includes(d as ts.Declaration)) : [];
   }
+  /** Whether `f` is a method that another class has too, in what its own extends or in what extends it: a call by its type may be of that one. */
+  hasKin(f: ts.Node): boolean {
+    const d = ts.isPropertyDeclaration(f.parent) ? f.parent : f;
+    const name = ts.isClassElement(d) && ts.isClassLike(d.parent) ? textOf(d.name) : undefined;
+    return name !== undefined && this.kinOf(d as ts.ClassElement, name).some((m) => m !== d);
+  }
   /** Every `x.name` in the app, whatever it is of. */
   named(name: string): readonly ts.Identifier[] {
     return this.members.get(name) ?? [];
