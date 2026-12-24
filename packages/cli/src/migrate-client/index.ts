@@ -143,7 +143,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
 function refuseUncommitted(cwd: string, paths: string[]): void {
   let status: string;
   try {
-    status = execFileSync("git", ["status", "--porcelain", "-uall", "--ignored", "-z", "--", ...paths], { cwd, encoding: "utf8", maxBuffer: 2 ** 30, stdio: ["ignore", "pipe", "ignore"] });
+    status = execFileSync("git", ["status", "--porcelain", "--ignored", "-z", "--", ...paths], { cwd, encoding: "utf8", maxBuffer: 2 ** 30, stdio: ["ignore", "pipe", "ignore"] });
   } catch {
     throw new Error("this is no git repository, and the files are edited in place: nothing would have what was there. Pass --force to go on");
   }
