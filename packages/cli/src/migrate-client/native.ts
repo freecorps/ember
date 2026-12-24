@@ -34,7 +34,7 @@ const DIRECT: Readonly<Record<string, string>> = {
   useQuery: "not just called with a function of an imported `api`: Ember's `useQuery` takes other arguments over a type parameter",
   useMutation: "its result is handed on, or has an optimistic update: Ember's `useMutation` gives another type. It moves where the result is just called",
 };
-export const reasonFor = (name: string): string => HOLDS.find(([names]) => names.has(name))?.[1] ?? "not in Ember's own packages by this name";
+const reasonFor = (name: string): string => HOLDS.find(([names]) => names.has(name))?.[1] ?? "";
 
 /** What the uses of one file say. `names` undefined: it takes the module as a whole. */
 export function nativeOf(sf: ts.SourceFile, uses: readonly { node: ts.Node; from: string; names: string[] | undefined; mock: boolean; fromConvex: boolean }[]): Native {
@@ -158,6 +158,8 @@ export function planNative(files: readonly { path: string; r: FileResult }[], na
   const plans = new Map<string, Plan>();
   const held = new Map<string, Map<string, { module: string; name: string; files: Set<string> }>>();
   const hold = (path: string, n: Name, reason: string) => {
+    // (Not in the compat package either: an item of its own.)
+    if (n.name !== "*" && !MODULES[n.from]!.names.has(n.name)) return;
     let names = held.get(reason);
     if (!names) held.set(reason, (names = new Map()));
     const key = `${n.from}\0${n.name}`;
@@ -171,9 +173,9 @@ export function planNative(files: readonly { path: string; r: FileResult }[], na
     for (const i of imports) {
       const mock = (n: Name) => mocked.get(path)?.find((m) => m.from === n.from && (!m.names || m.names.includes(n.name)));
       const reasons = new Map(i.names.map((n) => [n, n.reason ?? (mock(n) && `mocked in the app's tests (\`${name(mock(n)!.by)}\`): the mock gives it to the module it is imported from now`)]));
-      if ([...reasons.values()].some((x) => x) && commented(i)) for (const [n, x] of reasons) reasons.set(n, x ?? COMMENTED);
-      for (const [n, reason] of reasons) if (reason) hold(path, n, reason);
-      const { edits, renamed } = splitImport(i, new Set([...reasons].flatMap(([n, reason]) => (reason ? [] : [n]))));
+      if ([...reasons.values()].some((x) => x !== undefined) && commented(i)) for (const [n, x] of reasons) reasons.set(n, x ?? COMMENTED);
+      for (const [n, reason] of reasons) if (reason !== undefined) hold(path, n, reason);
+      const { edits, renamed } = splitImport(i, new Set([...reasons].flatMap(([n, reason]) => (reason === undefined ? [n] : []))));
       const start = i.node.moduleSpecifier.getStart() + 1;
       if (renamed) {
         plan.edits = plan.edits.filter((e) => e.start !== start);

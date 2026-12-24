@@ -274,7 +274,7 @@ See [`packages/e2ee/README.md`](packages/e2ee/README.md), [`examples/e2ee`](exam
 Ember provides **codemods** and a **data importer** to migrate existing Convex apps:
 
 - **Code migration**: `ember migrate convex` rewrites a `convex/` directory to Ember (`schema.ts`, functions, triggers, middleware) — see [docs/migrate-from-convex.md](docs/migrate-from-convex.md).
-- **Client migration**: `ember migrate convex-client` moves the clients' imports to Convex's names over Ember ([`@freecorps/ember-convex-compat`](packages/convex-compat)), and lists what it does not know.
+- **Client migration**: `ember migrate convex-client` moves the clients' imports to Convex's names over Ember ([`@freecorps/ember-convex-compat`](packages/convex-compat)), and lists what it does not know. With `--native`, the names that are the same in Ember's own packages come from there.
 - **Data migration**: `ember import convex` imports Convex snapshot ZIPs (including file storage) directly into Ember shards while preserving `_id`, `_creationTime`, and storage IDs.
 
 ```ts

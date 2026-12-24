@@ -199,7 +199,15 @@ describe("the report", () => {
     expect(r.files).toEqual([]);
     expect(r.report).toContain("## What holds the app on the compat package\n\n- `ConvexProvider` (2 files), `ConvexReactClient` (1 file): the client, its provider");
     expect(r.report).toContain("- `useAction` (2 files): waits for a connection");
+    expect(r.report).toContain('"Leaving this package" in the README of `@freecorps/ember-convex-compat`');
     expect(r.report).toContain("- `convex/values` as a whole (1 file): imported in a form");
+  });
+
+  test("a name that the compat package does not have is an item, and holds nothing", () => {
+    const r = run({ "src/a.ts": 'import { convexToJson, v } from "convex/values";' });
+    expect(r.text("src/a.ts")).toBe(`import { convexToJson } from "${COMPAT}/values";\nimport { v } from "@freecorps/ember-values";`);
+    expect([r.findings.map((f) => f.code), r.holds]).toEqual([["name"], {}]);
+    expect(r.report).toContain("Nothing of these files.");
   });
 
   test("nothing of it without `--native`", () => {
