@@ -57,6 +57,8 @@ export interface PageHost {
   confirmed(key: string): unknown;
   /** The server answered this subscription, and not with an error (a value it started from says nothing yet). */
   answered(key: string): boolean;
+  /** Calls `listener` once when the server says that the page's value did not change (nobody hears of that otherwise). */
+  onSame(key: string, listener: () => void): void;
 }
 
 interface Page {
@@ -123,6 +125,8 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
     this.reconcile();
     this.emit();
   };
+
+  private readonly onSame = () => this.reconcile();
 
   private listen(p: Page, seedFrom?: string, fresh?: boolean): void {
     if (this.active && !p.off) p.off = this.host.listen(this.opts(p), this.onChange, seedFrom, fresh);
@@ -246,6 +250,8 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
     if (!bad.length) {
       // (The first page alone, not pinned yet, has no cursor: its answer says nothing of them.)
       if (this.refused.size && this.pages.some((p) => p.cursor !== null || p.end !== undefined) && keys.every((k) => this.host.answered(k))) this.refused.clear();
+      // (An answer that changes nothing is one too: a deploy rolled back.)
+      if (this.refused.size) for (const k of keys) this.host.onSame(k, this.onSame);
       return false;
     }
     for (const k of bad) this.refused.add(k);

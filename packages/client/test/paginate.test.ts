@@ -410,6 +410,43 @@ describe("watchPaginatedQuery: fixed page boundaries", () => {
       client.close();
     });
 
+    it("deployed, rolled back, deployed again, with no row changed and no loadMore: no error", async () => {
+      const { server, client, ref, add, redeploy } = versioned();
+      for (let i = 0; i < 30; i++) add(i);
+      const h = watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 5 });
+      const w = watch(h);
+      await loadPages(h, w, 2, 5);
+      for (let round = 0; round < 4; round++) {
+        const socket = server.history.length;
+        redeploy();
+        await until(() => server.history.length > socket && w.snap().status === "CanLoadMore" && server.subscriptionCount(SHARD) === 1);
+        await tick(20);
+        expect(w.ns()).toEqual(newest(29, 5));
+      }
+      expect(w.seen.filter((s) => s.error)).toEqual([]);
+      w.off();
+      client.close();
+    });
+
+    it("the answer the shard was still sending for the shared first page is not taken for the new one", async () => {
+      const { server, client, ref, add, deploy } = versioned();
+      for (let i = 0; i < 30; i++) add(i);
+      const h = watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 5 });
+      const w = watch(h);
+      const other = client.watchQuery(ref, { list: "a", paginationOpts: { numItems: 5, cursor: null } });
+      const off = other.subscribe(() => {});
+      await loadPages(h, w, 2, 5);
+      const first = () => server.open(SHARD)[0]!.sent.filter((m) => m !== "ping" && m.t === "sub" && (m.args as { paginationOpts?: { cursor?: unknown; endCursor?: unknown } }).paginationOpts?.cursor === null && !(m.args as { paginationOpts: { endCursor?: unknown } }).paginationOpts.endCursor);
+      const before = new Set(first().map((m) => (m as { qid: unknown }).qid));
+      deploy();
+      add(30);
+      await until(() => w.ns()[0] === 30 && w.snap().status === "CanLoadMore");
+      expect(first().slice(before.size).map((m) => before.has((m as { qid: unknown }).qid))).toEqual([false]);
+      off();
+      w.off();
+      client.close();
+    });
+
     it("the first page is shown elsewhere too: both get the one the server ran again", async () => {
       const { server, client, ref, add, redeploy } = versioned();
       for (let i = 0; i < 30; i++) add(i);
