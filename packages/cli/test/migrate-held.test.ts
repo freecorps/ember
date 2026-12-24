@@ -70,10 +70,10 @@ async function loose(ctx: QueryCtx, id: Id<"items">): Promise<any> {
 }
 `;
 /** Whatever is asked of it, or done before it is awaited: nothing shows that it is the same, so it stays, with an item. */
-function stays(kind: "query" | "mutation", body: string, before = "") {
+function stays(kind: "query" | "mutation", body: string, before = "", left = body) {
   const { why, handler } = run(kind, body, before);
   // (A `.catch()` waits for a Promise still.)
-  expect(handler).toContain(kept(body.includes("p.catch(") ? body.replace("item(ctx, id)", "(async () => item(ctx, id))()") : body));
+  expect(handler).toContain(kept(left.includes("p.catch(") ? left.replace("item(ctx, id)", "(async () => item(ctx, id))()") : left));
   return why;
 }
 
@@ -101,10 +101,13 @@ describe("a. a held promise tested for whether it was started", () => {
     ["another start that is no load", '    const p = ids.length ? maybe(ctx, id) : "";\n    return p ? await p : 0;'],
     ["a list, or a Promise of nothing, where nothing is loaded", "    const p = ids.length ? maybe(ctx, id) : Promise.resolve(undefined);\n    return p ? [await p] : 0;"],
     ["a `.then` where it was started", "    const p = ids.length ? maybe(ctx, id) : null;\n    return p ? await p.then((d) => [d?.name]) : 0;"],
-    ["casts", "    const p = (ids.length ? (maybe(ctx, id) as Promise<any>) : undefined) as Promise<any> | undefined;\n    return p ? [await p] : 0;"],
     ["`ReturnType<typeof load>`", "    let p: ReturnType<typeof maybe> | undefined;\n    if (ids.length) p = maybe(ctx, id);\n    return p ? [await p] : 0;"],
   ])("%s: stays", (_, body) => {
     expect(stays("query", body, LOADS)).toMatch(/without waiting for|awaits `p`/);
+  });
+  it("casts: stays, and `tsc` takes both: `maybe` gives an `Item | undefined` now, which is no `Promise<any>`", () => {
+    const body = "    const p = (ids.length ? (maybe(ctx, id) as Promise<any>) : undefined) as Promise<any> | undefined;\n    return p ? [await p] : 0;";
+    expect(stays("query", body, LOADS, body.replace("maybe(ctx, id) as Promise<any>", "maybe(ctx, id) as any"))).toMatch(/without waiting for/);
   });
 
   it("does not take `normalizeId`, or a query not run yet, for a Promise", () => {

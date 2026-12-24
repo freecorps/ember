@@ -104,6 +104,26 @@ describe("typed identity claims (ember/auth.config.ts → _generated/claims.d.ts
     expect(r.contracts.get("uses:email")).toBe("Query<{}, string | null, never>");
   });
 
+  it("a trigger, a slot's flush and a component's callback have a ctx that the app's own helpers take", () => {
+    const text = `import { defineTriggers, defineTxnState, type MutationCtx, type TriggerCtx } from "./ember/_generated/server";
+import { Migrations, type MigrationsComponent } from "@freecorps/ember-migrations/convex";
+import type { DataModel } from "./ember/_generated/server";
+declare const component: MigrationsComponent;
+const by = (ctx: Omit<MutationCtx, "component">) => ctx.auth.getUserIdentity()?.claims?.role;
+const count = (ctx: MutationCtx) => void by(ctx);
+export const onWrite = (ctx: TriggerCtx) => {
+  const role: "admin" | "member" | undefined = by(ctx);
+  const own: "owner" | undefined = ctx.auth.require().claims?.role; // ERR "admin" | "member"
+  return void [role, own];
+};
+export default defineTriggers({ messages: [onWrite, (ctx) => void by(ctx)] });
+export const slot = defineTxnState("slot", { create: () => 0, flush: (ctx) => void by(ctx) });
+export const move = new Migrations<DataModel>(component).define({ table: "messages", migrateOne: (ctx) => count(ctx) });
+`;
+    writeFileSync(join(project.root, "ctx_claims.ts"), text);
+    expect(errorLines(project, "ctx_claims.ts")).toEqual(expectedLines(text));
+  });
+
   it("an undeclared claim is a type error (fromAuth, claims.x), and the values are typed", () => {
     expect(errorLines(project, "server_error.ts")).toEqual(expectedLines(SERVER_ERROR));
   });

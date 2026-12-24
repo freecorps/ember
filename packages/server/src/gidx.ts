@@ -735,13 +735,14 @@ export class GidxBucket {
 
   private readonly exec = (sql: string, ...p: SqlValue[]): SqlRow[] => this.driver.exec(sql, ...p).rows;
 
-  private index(id: string): IndexRow | undefined {
+  /** The row of an index, or of a projection (projection-state.ts), whose builds go by the same rules. */
+  index(id: string): IndexRow | undefined {
     const r = this.exec("SELECT * FROM _ember_gidx_indexes WHERE index_id = ?", id)[0];
     return r && { ix: Number(r.ix), inc: r.inc as string, build: Number(r.build), ready: Number(r.ready), secret: r.secret as string | null, since: Number(r.since), shed: Number(r.shed) };
   }
 
   /** The index's row, which now knows of `build` and the secret its entries are made with. */
-  private heard(id: string, build: number, check: string): IndexRow {
+  heard(id: string, build: number, check: string): IndexRow {
     const row = this.index(id);
     if (!row) this.exec("INSERT INTO _ember_gidx_indexes (index_id, inc, build, ready, secret, since) VALUES (?, ?, ?, 0, ?, 0)", id, this.nonce(), build, check);
     else if (build > row.build) {
