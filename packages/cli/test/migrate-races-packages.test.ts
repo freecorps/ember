@@ -129,8 +129,8 @@ const GENERIC_ON: readonly Row[] = [
   ["set by a pattern", `${S} jobs_I.at(0)!.run(shelf); ${READ}`, `${RUNS} const all_I: Partial<Record<string, Job["run"]>> = {}; [all_I[["r", "un"].join("")]] = [run_I]; const jobs_I = [all_I as unknown as Job];\n`],
 ];
 /** A call whose arguments wait: what these do is over before it is made. What it does itself, and what they leave, is not. */
-const CACHE = `const cached = <T,>(read: (id: string) => Promise<T>) => { const kept = new Map<string, T>(); return { async load(id: string) { if (!kept.has(id)) kept.set(id, await read(id)); return kept.get(id)!; }, peek(id: string) { return kept.get(id); } }; };
-const books = cached(async (id) => { await null; return { title: id }; }); const desks = cached(async (id) => { await null; return { by: id }; });`;
+const CACHE = `const cached = <K extends string, T>(read: (id: K) => Promise<T>) => { const kept = new Map<K, T>(); return { async load(id: K) { if (!kept.has(id)) kept.set(id, await read(id)); return kept.get(id)!; }, peek(id: K) { return kept.get(id); } }; };
+const books = cached(async (id: string) => { await null; return { title: id }; }); const desks = cached(async (id: string) => { await null; return { by: id }; });`;
 const TURNS = `for (let i = 0; i < 4; i++) await null;`;
 const JUDGE = `const key = await hash(JSON.stringify(facts)); return key + ["a", "b"].map((id) => books.peek(id)?.title).join();`;
 const ARGS: ReadonlyArray<readonly [what: string, body: string]> = [
