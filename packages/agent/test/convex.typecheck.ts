@@ -1,7 +1,7 @@
 // Types of `/convex` (compiled by `tsc -b`, never run): what a Convex app writes has the types it expects.
 import { componentsOf, defineApp, type ActionCtx, type MutationCtx, type PaginationResult, type QueryCtx } from "@freecorps/ember-server";
-import type { ModelMessage } from "ai";
-import { agent, createThread, docsToModelMessages, getThreadMetadata, listMessages, saveMessage, saveMessages, toModelMessage, type AgentComponent, type Message, type MessageDoc, type ThreadDoc } from "../src/convex.ts";
+import type { ModelMessage, UIMessage as AIUIMessage } from "ai";
+import { agent, createThread, docsToModelMessages, getThreadMetadata, listMessages, listUIMessages, saveMessage, saveMessages, toModelMessage, toUIMessages, type AgentComponent, type Message, type MessageDoc, type ThreadDoc, type UIMessage } from "../src/convex.ts";
 import { agent as main } from "../src/index.ts";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -43,3 +43,11 @@ saveMessage(m, c, { threadId: id, prompt: "x", metadata: { status: "pending" } }
 saveMessage(m, c, { threadId: id, prompt: "x", idempotencyKey: "k" });
 // @ts-expect-error the main entry's component has none of these functions
 componentsOf(defineApp().use(main)).agent satisfies AgentComponent;
+
+// UI messages: the AI SDK's, with the app's own tools and metadata.
+type Tools = { find: { input: { q: string }; output: number } };
+const ui = toUIMessages<{ n: number }, never, Tools>([]);
+is<Equal<typeof ui, UIMessage<{ n: number }, never, Tools>[]>>();
+ui satisfies AIUIMessage<{ n: number }, never, Tools>[];
+const uiPage = listUIMessages(q, c, { threadId: "t", paginationOpts: { numItems: 1, cursor: null } });
+is<Equal<typeof uiPage, PaginationResult<UIMessage>>>();
