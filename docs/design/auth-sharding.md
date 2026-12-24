@@ -1064,7 +1064,7 @@ The table follows each endpoint of the organization plugin (`BA:plugins/organiza
 
 | Endpoint | Runs on | Clauses (adapter.mjs) | Remote |
 |---|---|---|---|
-| `create` | H (= O) | `organization` create (142), slug (132, pre-reserved), `member` create (292) | slug reservation when D(slug) ≠ H |
+| `create` | H (= O) | `organization` create (142), slug (132, pre-reserved), `member where organizationId, userId`, Ember's own before each `beforeAddMember` (#604), `member` create (292) | slug reservation when D(slug) ≠ H |
 | `check-slug` | D(slug) | `organization where slug` (132), a directory key | none |
 | `update` | O (`organizationId` or active org) | `organization where id` (358-366), `member where userId and organizationId` (417-428) | a new slug is reserved |
 | `delete` | O | `member`/`invitation where organizationId`, `organization where id` (377-401) | mirror deletes and `refDel` through queues (§6.8) |

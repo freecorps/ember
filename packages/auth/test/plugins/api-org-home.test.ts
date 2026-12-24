@@ -122,6 +122,31 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
       }
     });
 
+    it("several addMember calls at once, and one against an accept: one member, the user homed with the organization or elsewhere", async () => {
+      const already = { status: 400, code: "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION" };
+      for (const home of homes) {
+        const t = await world(home);
+        for (const teamId of [undefined, t.team2]) {
+          const [, , before] = await joined(t, t.user);
+          const add = (userId: string) => auth.api("addMember", { body: { userId, role: "member", organizationId: t.id, ...(teamId ? { teamId } : {}) } }, env as never);
+          const one = async (user: string, all: Array<{ ok: boolean; error?: Data }>) => {
+            expect(all.filter((r) => r.ok), JSON.stringify(all)).toHaveLength(1);
+            for (const r of all) if (!r.ok) expect(r.error).toMatchObject(already);
+            const [members, inTeam] = await joined(t, user);
+            expect([members, teamId ? inTeam : 0], JSON.stringify(all)).toEqual([1, teamId ? 1 : 0]);
+          };
+          const user = await w.userOn(home);
+          await one(user, await Promise.all([add(user), add(user), add(user)]));
+
+          const invited = await w.userOn(home);
+          const token = (await w.on(w.at(invited), `SELECT "token" FROM "session" WHERE "id" = ?`, await w.session(invited, null)))[0]!.token as string;
+          const invitationId = await w.make("invitation", t.id, { organizationId: t.id, email: (await w.rowOf("user", invited))!.email, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: t.owner, createdAt: now(), ...(teamId ? { teamId } : {}) });
+          await one(invited, await Promise.all([api("acceptInvitation", token, { invitationId }), add(invited)]));
+          expect((await joined(t, invited))[2]).toBe(before! + (teamId ? 2 : 0));
+        }
+      }
+    });
+
     it("addTeamMember, the organization named or active; a caller with no right adds nobody", async () => {
       for (const home of homes) {
         for (const active of [false, true]) {

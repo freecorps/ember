@@ -16,13 +16,15 @@ import { overlay, viewOf, wrapped } from "./overlay.ts";
 
 type OrganizationOptions = NonNullable<Parameters<typeof organization>[0]>;
 type OrgHooks = NonNullable<OrganizationOptions["organizationHooks"]>;
-type BeforeAccept = NonNullable<OrgHooks["beforeAcceptInvitation"]>;
 
 /** Better Auth's refusal of an invitation to a member, from its own invite endpoint (`ORGANIZATION_ERROR_CODES`). */
 const ALREADY = { code: "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION", message: "User is already a member of this organization" };
 
-/** Throws when the user is a member of the organization: one read by the two ids, on the organization's Auth shard. */
-export const refuseMember: BeforeAccept = async ({ user, organization: org }) => {
+/**
+ * Throws when the user is a member of the organization: one read by the two ids, on the organization's Auth shard. At N > 1
+ * `addMember` runs it too, after the registration with the user's home, which its own check does not wait for.
+ */
+export const refuseMember = async ({ user, organization: org }: { user: { id: string }; organization: { id: string } }): Promise<void> => {
   const { adapter } = getCurrentAuthEndpointContext().context;
   const member = await adapter.findOne({ model: "member", where: [{ field: "organizationId", value: org.id }, { field: "userId", value: user.id }], select: ["id"] });
   if (member) throw APIError.from("BAD_REQUEST", ALREADY);

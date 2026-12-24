@@ -2621,8 +2621,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /**
      * #589, #604: the Auth shard that holds the organization of a server-side call Better Auth cannot run anywhere else
-     * (`ORG_HOME_CALLS`), when it is not this one, the credential's; else null. With no session of its own (an API key is
-     * answered on its shard only) the call stays here; `addMember` needs none when its body names the organization.
+     * (`ORG_HOME_CALLS`), when it is not this one, the credential's; else null. With no session of its own the call stays
+     * here, but for an `addMember` whose body names the organization, which needs none. So does a call with an API key:
+     * its plugin looks the key up before any endpoint, and only the key's shard can answer.
      */
     async #orgHome(endpoint: string, input: AuthApiInput): Promise<number | null> {
       if (!layout || this.#shard === undefined || this.#shard === null) return null;
@@ -2632,10 +2633,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const by = ORG_HOME_CALLS.get(typeof path === "string" ? path : endpoint);
       if (!by || apiShardOf(input) !== this.#shard) return null;
       const body = (input.body ?? {}) as { organizationId?: unknown; invitationId?: unknown };
+      const headers = new Headers(input.headers ?? []);
+      if (apiKeyHeader && headers.get(apiKeyHeader)) return null;
       let named = by === "invitationId" ? body.invitationId : body.organizationId;
       if (typeof path === "string" || !named) {
-        const headers = new Headers(input.headers ?? []);
-        if (apiKeyHeader && headers.get(apiKeyHeader)) return null;
         const session = await this.#ownSession(new Request("https://auth.invalid/", { headers }), !!input.query?.disableCookieCache);
         if (!session) return null;
         if (by === "organizationId or active") named ||= session.activeOrganizationId;
@@ -2645,9 +2646,20 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return to === this.#shard ? null : to;
     }
 
+    /**
+     * #604: an `addMember` into a team with an API key of another shard than the organization's, which runs on the key's
+     * (`#orgHome`): refused before anything is written. Better Auth would write the member on the organization's shard, fail
+     * to write the team's row, and fail again to take the member back.
+     */
+    #halfAdded(endpoint: string, input: AuthApiInput): Error | null {
+      const { teamId, organizationId } = (input.body ?? {}) as { teamId?: unknown; organizationId?: unknown };
+      if (endpoint !== "addMember" || !teamId || typeof organizationId !== "string" || !layout || shardOf(organizationId, layout.n) === this.#shard) return null;
+      return apiKeyHeader && new Headers(input.headers ?? []).get(apiKeyHeader) ? notRoutable("addMember with a teamId and an API key, whose shard is not the organization's: call it without the key") : null;
+    }
+
     async #api(endpoint: string, input: AuthApiInput, home?: number): Promise<AuthApiResult> {
       if (this.#shard !== undefined) {
-        const refused = this.#misrouted(home ?? apiShardOf(input), `api ${endpoint}`);
+        const refused = this.#misrouted(home ?? apiShardOf(input), `api ${endpoint}`) ?? this.#halfAdded(endpoint, input);
         if (refused) return { ok: false, error: { status: 500, code: refused.name, message: refused.message } };
       }
       const fn = Object.hasOwn(this.auth.api, endpoint) ? this.auth.api[endpoint] : undefined;
