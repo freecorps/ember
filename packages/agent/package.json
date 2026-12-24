@@ -35,6 +35,11 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./convex": {
+      "@freecorps/ember-source": "./src/convex.ts",
+      "types": "./dist/convex.d.ts",
+      "default": "./dist/convex.js"
+    },
     "./react": {
       "@freecorps/ember-source": "./src/react.ts",
       "types": "./dist/react.d.ts",
@@ -65,7 +70,8 @@
   "peerDependencies": {
     "@freecorps/ember-react": "workspace:^",
     "react": ">=18",
-    "@freecorps/ember-e2ee": "workspace:^"
+    "@freecorps/ember-e2ee": "workspace:^",
+    "ai": "^7.0.129"
   },
   "peerDependenciesMeta": {
     "@freecorps/ember-react": {
@@ -75,6 +81,9 @@
       "optional": true
     },
     "@freecorps/ember-e2ee": {
+      "optional": true
+    },
+    "ai": {
       "optional": true
     }
   },
@@ -89,9 +98,12 @@
     "@freecorps/ember-testing": "workspace:*",
     "@testing-library/react": "^16.3.3",
     "@types/react": "19",
+    "ai": "7.1.20",
+    "esbuild": "0.28.2",
     "happy-dom": "^21.0.4",
     "react": "19",
     "react-dom": "19",
-    "wrangler": "^4.157.0"
+    "wrangler": "^4.157.0",
+    "zod": "^4.6.6"
   }
 }

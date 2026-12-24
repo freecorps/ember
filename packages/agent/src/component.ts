@@ -26,7 +26,9 @@ import {
   paginationOptsValidator,
   sha256Hex,
   v,
+  type ComponentBinding,
   type ComponentCtx,
+  type DashboardSpecInput,
   type DataModelFromSchema,
   type GenericId,
   type Infer,
@@ -62,7 +64,7 @@ export type MessageStatus = Infer<typeof messageStatusValidator>;
 export type Unsealable = Infer<typeof unsealableValidator>;
 export type Usage = Infer<typeof usageValidator>;
 
-const schema = defineSchema({
+export const schema = defineSchema({
   tables: {
     threads: defineTable({
       /** Owner (the app's user id, opaque here). Access control is the app's: it checks this before calling. */
@@ -175,13 +177,14 @@ function checkSearch(ctx: { component: { config: AgentInstallConfig | undefined 
   if (!searchOn(ctx)) throw new EmberError("ValidationError", SEARCH_OFF);
 }
 
-const { query, mutation, internalMutation, internalQuery } = componentBuilders<typeof schema, AgentInstallConfig | undefined>();
+export const { query, mutation, internalMutation, internalQuery } = componentBuilders<typeof schema, AgentInstallConfig | undefined>();
 
 type DM = DataModelFromSchema<typeof schema>;
-type Ctx = ComponentCtx<typeof schema, AgentInstallConfig | undefined>["mutation"];
-type ReadCtx = ComponentCtx<typeof schema, AgentInstallConfig | undefined>["query"];
-type MessageDoc = DM["messages"]["document"];
-type ThreadDoc = DM["threads"]["document"];
+export type Ctx = ComponentCtx<typeof schema, AgentInstallConfig | undefined>["mutation"];
+export type ReadCtx = ComponentCtx<typeof schema, AgentInstallConfig | undefined>["query"];
+export type MessagesInfo = DM["messages"];
+export type MessageDoc = MessagesInfo["document"];
+export type ThreadDoc = DM["threads"]["document"];
 type DeltaDoc = DM["deltas"]["document"];
 type MId = GenericId<"messages">;
 /** A patch (an `undefined` field is removed). */
@@ -240,8 +243,8 @@ export type StreamDelta = { _id: string; message: string; seq: number; text: str
 /** A message as the model sees it (context window). */
 export type ContextMessage = { _id: string; role: MessageRole; parts: MessagePart[]; order: number; stepOrder: number };
 
-const ZERO: Usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-const DELETE_BATCH = 200;
+export const ZERO: Usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+export const DELETE_BATCH = 200;
 /**
  * Delta compaction factor: the batch with seq `n` where `n + 1` is a multiple of 16^k (k ≥ 1) merges the rows of
  * seqs `[n + 1 - 16^k, n]` into the first one. Rows per streaming message stay under 15 per level (16^level ≥ batches).
@@ -267,7 +270,7 @@ function toolSummary(parts: readonly MessagePart[]): string {
     .join("\n");
 }
 
-const textOf = (parts: readonly MessagePart[]) =>
+export const textOf = (parts: readonly MessagePart[]) =>
   parts
     .filter((p): p is Extract<MessagePart, { type: "text" }> => p.type === "text")
     .map((p) => p.text)
@@ -380,8 +383,8 @@ const DOCUMENT_SIZE = DEFAULT_LIMITS.documentSize;
  * (each reads its row twice), whether a loop of pages goes on. `paginate` itself ends a page early within the budget
  * (#465), so a page is one read.
  */
-const fitting = (ctx: ReadCtx, again = 0): number => Math.floor((ctx.meta.getTransactionMetrics().bytesRead.remaining - again) / DOCUMENT_SIZE);
-const bytesUsed = (ctx: ReadCtx): number => ctx.meta.getTransactionMetrics().bytesRead.used;
+export const fitting = (ctx: ReadCtx, again = 0): number => Math.floor((ctx.meta.getTransactionMetrics().bytesRead.remaining - again) / DOCUMENT_SIZE);
+export const bytesUsed = (ctx: ReadCtx): number => ctx.meta.getTransactionMetrics().bytesRead.used;
 
 /**
  * `take(n)` of a search within the read budget: a search has no cursor, so it runs again for more, each run reading
@@ -566,15 +569,15 @@ function publicThread(t: ThreadDoc): AgentThread {
 
 const publicDelta = (d: DeltaDoc): StreamDelta => (d.reasoning ? { _id: d._id, message: d.message, seq: d.seq, text: d.text, reasoning: d.reasoning } : { _id: d._id, message: d.message, seq: d.seq, text: d.text });
 
-function thread(ctx: ReadCtx, id: string): ThreadDoc | null {
+export function thread(ctx: ReadCtx, id: string): ThreadDoc | null {
   const tid = ctx.db.normalizeId("threads", id);
   return tid ? ctx.db.get(tid) : null;
 }
-function message(ctx: ReadCtx, id: string): MessageDoc | null {
+export function message(ctx: ReadCtx, id: string): MessageDoc | null {
   const mid = ctx.db.normalizeId("messages", id);
   return mid ? ctx.db.get(mid) : null;
 }
-function mustThread(ctx: ReadCtx, id: string): ThreadDoc {
+export function mustThread(ctx: ReadCtx, id: string): ThreadDoc {
   const t = thread(ctx, id);
   if (!t) throw new EmberError("ValidationError", `agent: unknown thread ${id}`);
   return t;
@@ -594,7 +597,7 @@ function takeDeltas(ctx: Ctx, m: { _id: MId; thread: GenericId<"threads"> }): { 
   }
   return { text, reasoning };
 }
-const clearDeltas = (ctx: Ctx, m: { _id: MId; thread: GenericId<"threads"> }) => void takeDeltas(ctx, m);
+export const clearDeltas = (ctx: Ctx, m: { _id: MId; thread: GenericId<"threads"> }) => void takeDeltas(ctx, m);
 
 /** Writes batch `seq` of `m`, merging it with the batches before it on a compaction boundary (DELTA_FANOUT). */
 function writeDelta(ctx: Ctx, m: { _id: MId; thread: GenericId<"threads"> }, seq: number, text: string, reasoning?: string) {
@@ -617,7 +620,7 @@ function writeDelta(ctx: Ctx, m: { _id: MId; thread: GenericId<"threads"> }, seq
   for (const d of rest) ctx.db.delete(d._id);
 }
 
-const addUsage = (a: Usage, b: Usage): Usage => ({ inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens, totalTokens: a.totalTokens + b.totalTokens });
+export const addUsage = (a: Usage, b: Usage): Usage => ({ inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens, totalTokens: a.totalTokens + b.totalTokens });
 
 /**
  * Adds a step's usage to its thread (with `thread`: more fields for the same write) and calls the app's onUsage handle
@@ -693,32 +696,34 @@ function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text:
 /**
  * Deletes up to DELETE_BATCH rows of a thread (deltas, then messages); true when more may be left. A delete reads its
  * document again, so a batch also ends where the read budget does (`fitting`, #236), and the next batch goes on.
+ * `also`: deletes what `/convex` keeps beside each message, at most one document. `max`: rows per batch.
  */
-function deleteSome(ctx: Ctx, t: TId): boolean {
+export function deleteSome(ctx: Ctx, t: TId, also?: (m: MessageDoc) => void, max = DELETE_BATCH): boolean {
   let n = 0;
   for (const table of ["deltas", "messages"] as const) {
     for (;;) {
       // Each row is read twice: by the take and by its delete.
-      const k = Math.min(DELETE_BATCH - n, Math.floor(fitting(ctx) / 2));
+      const k = Math.min(max - n, Math.floor(fitting(ctx) / (also ? 4 : 2)));
       if (k < 1) return true;
       const rows =
         table === "deltas" ? ctx.db.query("deltas").withIndex("by_thread", (q) => q.eq("thread", t)).take(k) : ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", t)).take(k);
       for (const x of rows) {
         if ("job" in x && x.job) ctx.scheduler.cancel(x.job);
+        if ("parts" in x) also?.(x);
         ctx.db.delete(x._id);
         n++;
       }
       if (rows.length < k) break;
     }
   }
-  return n >= DELETE_BATCH;
+  return n >= max;
 }
 
 /**
  * Stops a pending or streaming message: the job is cancelled, the streamed text kept (with `zeroAccess`, dropped when
  * the row could then not be sealed: `dropUnsealable`).
  */
-function stop(ctx: Ctx, m: MessageDoc, reason: string, zeroAccess: boolean) {
+export function stop(ctx: Ctx, m: MessageDoc, reason: string, zeroAccess: boolean) {
   if (m.job) ctx.scheduler.cancel(m.job);
   const patch: MessagePatch = { status: "aborted", error: reason, job: undefined };
   const { text, reasoning } = takeDeltas(ctx, m);
@@ -743,6 +748,9 @@ function runStart(runId: string | undefined): number | undefined {
   return Number.isSafeInteger(t) ? t : undefined;
 }
 
+/** A `streaming` message whose run started more than `maxRunMs` ago. */
+export const runExpired = (ctx: ReadCtx, m: MessageDoc, maxRunMs: number): boolean => ctx.now - (runStart(m.runId) ?? Infinity) > maxRunMs;
+
 /**
  * `expireRuns`: how long past `maxRunMs` a `pending` message whose job the scheduler no longer knows may wait before it
  * is taken as dead (the job's retries with backoff, an hour at most each by default, and the actions Queue's lease).
@@ -760,7 +768,7 @@ function pendingDead(ctx: Ctx, x: MessageDoc, maxRunMs: number): boolean {
 }
 
 /** The streaming message of run `runId`, or null when it was aborted, finished or taken by another run. */
-function owned(ctx: ReadCtx, id: string, runId: string): MessageDoc | null {
+export function owned(ctx: ReadCtx, id: string, runId: string): MessageDoc | null {
   const m = message(ctx, id);
   return m && m.status === "streaming" && m.runId === runId ? m : null;
 }
@@ -1028,8 +1036,7 @@ export const functions = {
         if (!m) return 0;
         let n = 0;
         for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", "streaming")).collect()) {
-          const started = runStart(x.runId);
-          if (started === undefined || ctx.now - started <= a.maxRunMs) continue;
+          if (!runExpired(ctx, x, a.maxRunMs)) continue;
           stop(ctx, x, RUN_EXPIRED, a.zeroAccess === true);
           n++;
         }
@@ -1068,7 +1075,8 @@ export const functions = {
      * `{ failed: true }`: the step was failed here (a context search on an install without search).
      */
     start: mutation({
-      args: { messageId: v.string(), recentMessages: v.number(), search: v.optional(v.object({ limit: v.number() })) },
+      /** `zeroAccess`: the run's end will be sealed. Nothing to do here; the component of `/convex` refuses it. */
+      args: { messageId: v.string(), recentMessages: v.number(), search: v.optional(v.object({ limit: v.number() })), zeroAccess: v.optional(v.boolean()) },
       handler: (ctx, a): { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] } | { failed: true } | null => {
         const m = message(ctx, a.messageId);
         if (!m || m.status !== "pending") return null;
@@ -1377,7 +1385,7 @@ export const functions = {
 // ------------------------------------------------------------------------------------------------ dashboard
 
 /** What the dashboard's screen reads (module `dashboard`, internal: never part of the component's API). */
-const dashboardFunctions = {
+export const dashboardFunctions = {
   /**
    * Threads in this shard by activity, most recent first: one user's (`by_user`; a status filters that user's), one
    * status's (`by_status`) or all (`by_updated`). Each page is a range of an index, never a scan of the table.
@@ -1418,51 +1426,57 @@ const dashboardFunctions = {
   }),
 };
 
+// The threads' screen in the Ember Dashboard (contracts.md "Declarative screens"): threads live per shard.
+export const dashboard = (deleteThread: typeof functions.lib.deleteThread): DashboardSpecInput => ({
+  label: "Agent",
+  icon: "bot",
+  description: "Threads and their messages (a timeline of prompts, steps and tool calls); archive or delete a thread.",
+  tabs: [
+    {
+      id: "threads",
+      label: "Threads",
+      blocks: [
+        {
+          kind: "table",
+          id: "threads",
+          query: dashboardFunctions.threads,
+          columns: [
+            { label: "Title", path: "title" },
+            { label: "User", path: "userId", format: "code" },
+            { label: "Status", path: "status", format: "badge" },
+            { label: "Prompts", path: "prompts", format: "number" },
+            { label: "Tokens", path: "tokens", format: "number" },
+            { label: "Updated", path: "updatedAt", format: "ago" },
+          ],
+          detail: {
+            query: dashboardFunctions.thread,
+            fromRow: { threadId: "_id" },
+            sections: [
+              { kind: "kv", items: [{ label: "Title", path: "title" }, { label: "Summary", path: "summary" }, { label: "Status", path: "status", format: "badge" }, { label: "Usage", path: "usage", format: "json" }] },
+              { kind: "timeline", label: "Messages", path: "messages", time: "at", title: "title", status: "status", detail: "detail" },
+            ],
+          },
+          rowActions: [
+            { id: "archive", label: "Archive", fn: functions.lib.updateThread, args: { patch: { status: "archived" } }, fromRow: { threadId: "_id" } },
+            { id: "delete", label: "Delete", fn: deleteThread, fromRow: { threadId: "_id" }, destructive: true, description: "Deletes the thread with its messages." },
+          ],
+        },
+      ],
+    },
+  ],
+});
+
+export const configValidator = v.optional(v.object({ workersAi: v.optional(v.boolean()), search: v.optional(v.boolean()) }));
+export const bindings = (config: AgentInstallConfig | undefined): ComponentBinding[] => (config?.workersAi === false ? [] : [{ type: "ai", name: "EMBER_AI" }]);
+// The FTS5 index only where search is on (AgentInstallConfig.search).
+export const omitIndexes = (config: AgentInstallConfig | undefined) => (config?.search === true ? [] : ["messages.search_text"]);
+
 export const agent = defineComponent({
   name: "agent",
   schema,
   functions: { ...functions, dashboard: dashboardFunctions },
-  // The threads' screen in the Ember Dashboard (contracts.md "Declarative screens"): threads live per shard.
-  dashboard: {
-    label: "Agent",
-    icon: "bot",
-    description: "Threads and their messages (a timeline of prompts, steps and tool calls); archive or delete a thread.",
-    tabs: [
-      {
-        id: "threads",
-        label: "Threads",
-        blocks: [
-          {
-            kind: "table",
-            id: "threads",
-            query: dashboardFunctions.threads,
-            columns: [
-              { label: "Title", path: "title" },
-              { label: "User", path: "userId", format: "code" },
-              { label: "Status", path: "status", format: "badge" },
-              { label: "Prompts", path: "prompts", format: "number" },
-              { label: "Tokens", path: "tokens", format: "number" },
-              { label: "Updated", path: "updatedAt", format: "ago" },
-            ],
-            detail: {
-              query: dashboardFunctions.thread,
-              fromRow: { threadId: "_id" },
-              sections: [
-                { kind: "kv", items: [{ label: "Title", path: "title" }, { label: "Summary", path: "summary" }, { label: "Status", path: "status", format: "badge" }, { label: "Usage", path: "usage", format: "json" }] },
-                { kind: "timeline", label: "Messages", path: "messages", time: "at", title: "title", status: "status", detail: "detail" },
-              ],
-            },
-            rowActions: [
-              { id: "archive", label: "Archive", fn: functions.lib.updateThread, args: { patch: { status: "archived" } }, fromRow: { threadId: "_id" } },
-              { id: "delete", label: "Delete", fn: functions.lib.deleteThread, fromRow: { threadId: "_id" }, destructive: true, description: "Deletes the thread with its messages." },
-            ],
-          },
-        ],
-      },
-    ],
-  },
-  config: v.optional(v.object({ workersAi: v.optional(v.boolean()), search: v.optional(v.boolean()) })),
-  bindings: (config) => (config?.workersAi === false ? [] : [{ type: "ai", name: "EMBER_AI" }]),
-  // The FTS5 index only where search is on (AgentInstallConfig.search).
-  omitIndexes: (config) => (config?.search === true ? [] : ["messages.search_text"]),
+  dashboard: dashboard(functions.lib.deleteThread),
+  config: configValidator,
+  bindings,
+  omitIndexes,
 });

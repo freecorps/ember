@@ -122,13 +122,13 @@ it("random Promises, started and awaited apart: the same answer, or a refusal", 
   const N = 160;
   for (let i = 0; i < N; i++) {
     const start = pick(STARTS);
-    const code = start.code.replace(/IN\{ (.*?) \}(?= |$)/, (_, x: string) => pick(TRIES).replace("X", () => x)).replaceAll("S;", `${pick(ASKS)};`).replaceAll("S]", `${pick(ASKS)}]`).replaceAll("S)", `${pick(ASKS)})`).replaceAll("S :", `${pick(ASKS)} :`);
-    const use = pick(TRIES).replace("X", () => pick(USES[start.of]).replace("S]", () => `${pick(ASKS)}]`).replaceAll("NO", 'return `denied ${log}`;'));
+    const code = start.code.replace(/IN\{ (.*?) \}(?= |$)/, (_, x: string) => pick(TRIES).replace("X", () => x)).replace(/\bS\b/g, () => pick(ASKS));
+    const use = pick(TRIES).replace("X", () => pick(USES[start.of]).replace(/\bS\b/g, () => pick(ASKS)).replaceAll("NO", 'return `denied ${log}`;'));
     text += own(`export const r${i} = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const log: string[] = []; ${pick(TRIES).replace("X", () => `${code} ${use}`)} return \`secret \${log}\`; } });\n`, i);
     calls.push({ fn: `r${i}`, kind: "query" });
   }
   for (let i = N; i < N + 24; i++) {
-    const body = `${pick(KNOWN.starts)} ${pick(KNOWN.uses)}`.replace(/\bS(?=[;\] ])/g, () => pick(KNOWN.asks)).replaceAll("NO", 'return `denied ${log}`;');
+    const body = `${pick(KNOWN.starts)} ${pick(KNOWN.uses)}`.replace(/\bS\b/g, () => pick(KNOWN.asks)).replaceAll("NO", 'return `denied ${log}`;');
     text += own(`export const r${i} = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const log: string[] = []; ${body} return \`secret \${log}\`; } });\n`, i);
     calls.push({ fn: `r${i}`, kind: "query" });
   }
