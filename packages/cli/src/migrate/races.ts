@@ -59,7 +59,12 @@ interface Around {
   isLate: boolean;
 }
 /** By the function and the variable, for what it reads and for what it changes; `null`: looked for, and there is none. */
-type Found = readonly [Map<FnNode, Map<ts.Node, ts.Node | null>>, Map<FnNode, Map<ts.Node, ts.Node | null>>];
+type Found = readonly [Kept, Kept];
+type Kept = readonly [Map<FnNode, Map<ts.Node, ts.Node | null>>, Map<FnNode, Map<ts.Node, ts.Node | null>>];
+interface Done {
+  sees: ReadonlySet<ts.Node>;
+  changes: ReadonlySet<ts.Node>;
+}
 export interface Race {
   /** What comes after the `await`: it reads (`isRead`) or changes what `by`, which runs beside it, changes or reads. */
   late: ts.Node;
@@ -195,9 +200,9 @@ export class Races {
   }
   /** What runs beside a call of `f`, or of a function that has one, and changes `d`, which `f` reads (`isRead`), or reads what it changes. */
   private clash(f: FnNode, d: ts.Node, isRead: boolean): ts.Node | undefined {
-    return this.search(this.clashes, f, d, isRead, ({ others }, _f, _d, ys) => {
+    return this.search(this.clashes, f, d, isRead, ({ others }, _f, _d, ys, isLeft) => {
       for (const y of ys) {
-        const x = others.find((z) => (isRead ? this.hasOf(this.doneBy(z), "changes", y) : this.hasOf(this.doneBy(z), "sees", y) && this.useIn(z, y, true) !== null));
+        const x = others.find((z) => this.hasOf(this.doneBy(z), isRead ? "changes" : "sees", y) && (!isLeft(y) || this.doneBy(z)[isRead ? "changes" : "sees"].has(ANY) || this.comesTo(z, y)) && (isRead || this.useIn(z, y, true) !== null));
         if (x) return x;
       }
       return undefined;
@@ -257,34 +262,39 @@ export class Races {
       return out.sees.size || out.changes.size || out.calls.size ? [out] : [];
     });
   }
-  private readonly clashes: Found = [new Map(), new Map()];
-  private readonly meets: Found = [new Map(), new Map()];
+  private readonly clashes: Found = [[new Map(), new Map()], [new Map(), new Map()]];
+  private readonly meets: Found = [[new Map(), new Map()], [new Map(), new Map()]];
   /**
    * What `look` finds at a call of `f`, or of a function that has one, and so on, of `d` by the names that it has there (`ys`). Kept
-   * by the function and the variable: many hashes come up by the same calls.
+   * by the function and the variable: many hashes come up by the same calls. `isLeft`: the function that has `y` is among those that
+   * were left on the way, so what another call beside it does to `y` of this run is not what that function gives a helper: that is of
+   * a call of its own, asked there.
    */
-  private search(known: Found, f: FnNode, d: ts.Node, isRead: boolean, look: (x: Around, f: FnNode, d: ts.Node, ys: ReadonlySet<ts.Node>) => ts.Node | undefined): ts.Node | undefined {
-    const of = known[isRead ? 0 : 1];
-    const at = (g: FnNode): Map<ts.Node, ts.Node | null> => of.get(g) ?? of.set(g, new Map()).get(g)!;
-    const seen = new Map<FnNode, Set<ts.Node>>();
-    const next: Array<[FnNode, ts.Node]> = [];
-    const go = (g: FnNode, e: ts.Node): void => {
-      const es = seen.get(g) ?? seen.set(g, new Set()).get(g)!;
-      if (!es.has(e)) es.add(e), next.push([g, e]);
+  private search(known: Found, f: FnNode, d: ts.Node, isRead: boolean, look: (x: Around, f: FnNode, d: ts.Node, ys: ReadonlySet<ts.Node>, isLeft: (y: ts.Node) => boolean) => ts.Node | undefined): ts.Node | undefined {
+    const at = (g: FnNode, isLeft: boolean): Map<ts.Node, ts.Node | null> => ((of) => of.get(g) ?? of.set(g, new Map()).get(g)!)(known[isRead ? 0 : 1][isLeft ? 1 : 0]);
+    const seen = [new Map<FnNode, Set<ts.Node>>(), new Map<FnNode, Set<ts.Node>>()] as const;
+    const next: Array<[g: FnNode, e: ts.Node, isLeft: boolean]> = [];
+    const go = (g: FnNode, e: ts.Node, isLeft: boolean): void => {
+      // (What none does to it, none does to it when it is left.)
+      if (isLeft && (seen[0].get(g)?.has(e) || at(g, false).get(e) === null)) return;
+      const of = seen[isLeft ? 1 : 0];
+      const es = of.get(g) ?? of.set(g, new Set()).get(g)!;
+      if (!es.has(e)) es.add(e), next.push([g, e, isLeft]);
     };
-    go(f, d);
-    for (const [g, e] of next) {
-      const hit = at(g).get(e);
+    go(f, d, false);
+    for (const [g, e, was] of next) {
+      const hit = at(g, was).get(e);
       if (hit === null) continue;
-      if (hit) return at(f).set(d, hit), hit;
+      if (hit) return at(f, false).set(d, hit), hit;
+      const isLeft = known === this.clashes && (was || homeOf(e) === g); // (`meets` does not ask)
       for (const x of this.around(g)) {
         const ys = this.givenAs(e, g, x, isRead);
-        const found = ys.size ? look(x, g, e, ys) : undefined;
-        if (found) return at(f).set(d, found), found;
-        for (const y of ys) go(x.home, y);
+        const found = ys.size ? look(x, g, e, ys, (y) => isLeft && y === e) : undefined;
+        if (found) return at(f, false).set(d, found), found;
+        for (const y of ys) go(x.home, y, isLeft && y === e);
       }
     }
-    for (const [g, e] of next) at(g).set(e, null);
+    for (const [g, e, isLeft] of next) at(g, isLeft).set(e, null);
     return undefined;
   }
 
@@ -686,18 +696,15 @@ export class Races {
     return false;
   }
   /** What the functions around `n` are given for those that it calls, by each call of them: `() => lent`, of `count()`. */
-  private readonly givenIn = kept((n: ts.Node): { sees: ReadonlySet<ts.Node>; changes: ReadonlySet<ts.Node>; fs: readonly FnNode[]; isOpen: boolean } => {
+  private readonly givenIn = kept((n: ts.Node): Done & { fs: readonly FnNode[]; isOpen: boolean } => {
     const out = { sees: new Set<ts.Node>(), changes: new Set<ts.Node>(), fs: new Set<FnNode>(), isOpen: false };
     const seen = new Set<ts.Node>(this.db.calledIn(n));
     for (const d of seen) {
+      const all = this.givenAll(d);
       const f = homeOf(d);
-      // (Of `(f) => f()`, given to `map`, what the list has.)
-      const all = f ? this.callsOf(f).flatMap((c) => this.givenFor(d, f, { c, isCallee: this.isCalleeOf(c, f) })) : [];
-      if (!all.length || this.lostAt(f!)) out.isOpen = true;
-      for (const e of all) {
-        const by = this.db.changedBy(e);
-        for (const y of by.sees) out.sees.add(y);
-        for (const y of by.changes) out.changes.add(y);
+      if (!all.length || !f || this.lostAt(f)) out.isOpen = true;
+      for (const { by } of all) {
+        for (const what of ["sees", "changes"] as const) for (const y of by[what]) out[what].add(y);
         for (const y of by.fs) out.fs.add(y);
         for (const y of by.calls) seen.add(y);
         out.isOpen ||= by.isOpen;
@@ -706,16 +713,58 @@ export class Races {
     return { ...out, fs: [...out.fs] };
   });
   /** What `n` reads and changes, also in those. */
-  private readonly doneBy = kept((n: ts.Node): { sees: ReadonlySet<ts.Node>; changes: ReadonlySet<ts.Node> } => {
+  private readonly doneBy = kept((n: ts.Node): Done => {
     const { sees, changes } = this.db.outline(n);
     const given = this.givenIn(n);
     const lost = given.isOpen || this.isOpen(n) ? [ANY] : [];
     return { sees: new Set([...sees, ...given.sees, ...lost]), changes: new Set([...changes.keys(), ...given.changes, ...lost]) };
   });
   /** Whether one that reads or changes `of` (`what`) does so with `d`. */
-  private hasOf(of: { sees: ReadonlySet<ts.Node>; changes: ReadonlySet<ts.Node> }, what: "sees" | "changes", d: ts.Node): boolean {
+  private hasOf(of: Done, what: "sees" | "changes", d: ts.Node): boolean {
     return of[what].has(d) || (d === ANY ? of[what].size > 0 : of[what].has(ANY) && this.db.mayChange(d));
   }
+  /**
+   * Whether `n` comes to `d`, a variable of a function `f` that it is outside of, by another way than what `f` gives to a helper. In
+   * `both(one, two)` of `f`, `both` calls the two of that run of `f`: another call of `both` has others.
+   */
+  private comesTo(n: ts.Node, d: ts.Node): boolean {
+    const f = homeOf(d);
+    if (!f || !(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d))) return true;
+    const of = this.without.get(f) ?? this.without.set(f, new Map()).get(f)!;
+    if (!of.has(n)) of.set(n, this.runsWithout(n, f));
+    const seen = of.get(n);
+    return !seen || this.a.refsOf(d).some((r) => seen.some((x) => isIn(r, x)));
+  }
+  private readonly without = new Map<FnNode, Map<ts.Node, readonly ts.Node[] | undefined>>();
+  /** What `n` runs that is in `f`, or has it in it, but for what `f` gives. Undefined: not all of it is found. */
+  private runsWithout(n: ts.Node, f: FnNode): readonly ts.Node[] | undefined {
+    const seen = new Set<ts.Node>([n]);
+    const params = new Set<ts.Node>();
+    for (const x of seen) {
+      const { bodies, handed } = this.db.runsOf(x);
+      for (const b of bodies) if (!handed.bodies.has(b)) seen.add(b);
+      const next = new Set([...handed.params, ...this.db.calledIn(x)]);
+      for (const p of next) {
+        if (params.has(p)) continue;
+        params.add(p);
+        const all = this.givenAll(p);
+        if (!all.length) return undefined;
+        for (const { e, by } of all) {
+          if (isIn(e, f)) continue;
+          if (by.isOpen) return undefined;
+          for (const g of by.fs) if (g.body) seen.add(g.body);
+          for (const q of by.calls) next.add(q);
+        }
+      }
+    }
+    return [...seen].filter((x) => isIn(x, f) || isIn(f, x));
+  }
+  /** What each call gives for the parameter `p` of its function, and what that does. */
+  private readonly givenAll = kept((p: ts.Node): ReadonlyArray<{ e: ts.Expression; by: ReturnType<Database["changedBy"]> }> => {
+    const f = homeOf(p);
+    // (Of `(f) => f()`, given to `map`, what the list has.)
+    return f ? this.callsOf(f).flatMap((c) => this.givenFor(p, f, { c, isCallee: this.isCalleeOf(c, f) }).map((e) => ({ e, by: this.db.changedBy(e) }))) : [];
+  });
   private unseenAt(d: ts.Node, by: ts.Node): { isUnseen?: true } {
     return d === ANY || this.doneBy(by).sees.has(ANY) ? { isUnseen: true } : {};
   }

@@ -117,7 +117,8 @@ export class StartedCalls {
   private readonly alone = new Set<ts.CallExpression>();
   private count = 0;
   private awaits: Awaits;
-  private readonly races: Races;
+  private races: Races;
+  private sync = 0;
   constructor(a: Analysis) {
     this.a = a;
     this.db = new Database(a);
@@ -140,6 +141,9 @@ export class StartedCalls {
     const before = this.count;
     a.at = undefined;
     this.awaits = new Awaits(a, ownCtx(a));
+    // (What it keeps goes by who is synchronous now.)
+    if (a.sync.size !== this.sync) this.races = new Races(a, this.db);
+    this.sync = a.sync.size;
     const gives = new Map<FnNode, Candidate>();
     this.judged.clear();
     for (const c of a.candidates.values()) {

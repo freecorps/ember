@@ -253,8 +253,7 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
         return put.call(this, k, v) as Map<unknown, unknown>;
       };
       try {
-        // (Shared: `both` is called by all of them, so each may have what another gives it.)
-        expect(workOf({ "a.ts": given(n, isShared) }).manual).toHaveLength(isShared && n > 1 ? 1 : 0);
+        expect(workOf({ "a.ts": given(n, isShared) }).manual).toEqual([]);
       } finally {
         Map.prototype.set = put;
       }

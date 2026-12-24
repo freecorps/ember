@@ -110,6 +110,11 @@ const REACHED: ReadonlyArray<readonly [what: string, body: string]> = [
   ["the hash in a list, spread", `${B} const tag2 = async () => { const [key] = await Promise.all(["t"].map((t) => hash(t))); return key + shelf.at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
   ["the hash returned by a helper", `${B} const early = () => hash("t"); const tag2 = async () => { const key = await early(); return key + shelf.at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
   ["the hash in a condition", `${B} const tag2 = async () => { const key = k === "mark" ? await hash("t") : ""; return key + shelf.at; }; return (await Promise.all([tag2(), mark(shelf)]))[0];`],
+  // (Of a run that is over, or whose own call is asked: what another call beside it has of it by another way than a helper.)
+  ["its own, handed out of it", `const kept: { go?: () => Promise<string> } = {}; const say = async (f: () => Promise<string>) => await f(); const run = async () => { const s = { at: "a" }; kept.go = async () => { await turn(); s.at = "b"; return ""; }; return await say(async () => { const key = await hash("t"); return key + s.at; }); }; const other = async () => await kept.go!(); return (await Promise.all([run(), other()]))[0];`],
+  ["its own, handed out in a list", `const all: Array<() => Promise<string>> = []; const say = async (f: () => Promise<string>) => await f(); const run = async () => { const s = { at: "a" }; all.push(async () => { await turn(); s.at = "b"; return ""; }); return await say(async () => { const key = await hash("t"); return key + s.at; }); }; const other = async () => (await Promise.all(all.map((f) => f()))).join(); return (await Promise.all([run(), other()]))[0];`],
+  ["its own, by a helper that another call has too", `const both = async (f: () => Promise<string>, g: () => Promise<string>) => (await Promise.all([f(), g()]))[0]; const run = async (by: string) => { const s = { at: by }; return await both(async () => { const key = await hash("t"); return key + s.at; }, async () => { await turn(); s.at = "b"; return ""; }); }; return await Promise.all([run("a"), run("c")]);`],
+  ["of a factory, by both of its members", `const make = () => { const s = { at: "a" }; return { tag: async () => { const key = await hash("t"); return key + s.at; }, mark: async () => { await turn(); s.at = "b"; return ""; } }; }; const own = make(); return (await Promise.all([own.tag(), own.mark()]))[0];`],
 ];
 /** None of these shares anything that changes. */
 const NONE: ReadonlyArray<readonly [what: string, body: string]> = [
@@ -118,6 +123,7 @@ const NONE: ReadonlyArray<readonly [what: string, body: string]> = [
   ["functions of a list that share nothing", `const all = async (fs: Array<() => Promise<string>>) => await Promise.all(fs.map((f) => f())); return await all([async () => await hash("t"), async () => { await turn(); return "b"; }]);`],
   ["one that is not found, and waited for before", `${B} const all = new Map([["mark", mark]]); await all.get(k)!(shelf); return await tag();`],
   ["one of the language, given a function by its name", `${B} const up = (s: string) => s.toUpperCase(); const names = ["a"].map(up); const key = await hash("t"); return [key, shelf.at, names];`],
+  ["its own, by a helper that others call beside it", `const each = async (f: () => Promise<string>) => await f(); const run = async (by: string) => { const s = { at: by }; const key = await each(async () => { const key = await hash("t"); return key + s.at; }); await each(async () => { await turn(); s.at = "b"; return ""; }); return key + s.at; }; return await Promise.all([run("a"), run("c")]);`],
 ];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;

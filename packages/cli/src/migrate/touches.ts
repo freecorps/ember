@@ -122,6 +122,8 @@ export interface Below {
   /** The calls of which it is not found. */
   open: readonly ts.Node[];
   waits: boolean;
+  /** Of the bodies, those that are only run as a parameter around `n`, and these. */
+  handed: { bodies: ReadonlySet<ts.Node>; params: ReadonlySet<ts.Node> };
 }
 /** What is put in an object, and where it goes. */
 interface Fills {
@@ -333,15 +335,20 @@ export class Database {
     const hit = this.running.get(n);
     if (hit) return hit;
     const bodies = new Set<ts.Node>(this.ownOf(n).runs);
+    const handed = { bodies: new Set<ts.Node>(), params: new Set<ts.Node>() };
+    const named = new Set<ts.Node>();
     const open = new Set<ts.Node>();
     let waits = false;
     const visit = (x: ts.Node): void => {
       if (ts.isTypeNode(x)) return;
       if (ts.isCallExpression(x)) {
-        const { fs, by, isPackage, isOpen } = this.runner(x);
+        const { fs, by: lost, isPackage, isOpen } = this.runner(x);
+        const by = fs.length ? this.givenFor(x.expression) : undefined;
+        if (by) handed.params.add(by);
         for (const f of fs) {
           if (!f.body) continue;
           bodies.add(f.body);
+          (by ? handed.bodies : named).add(f.body);
           // (`each({ f: mark })`: what it calls of what it is given.)
           for (const d of this.calledIn(f.body))
             if (this.isOf(d, f))
@@ -351,13 +358,14 @@ export class Database {
                 if (code?.isOpen) open.add(x);
               }
         }
-        if (isOpen || by.some((e) => !this.givenFor(e))) open.add(x);
+        if (isOpen || lost.some((e) => !this.givenFor(e))) open.add(x);
         waits ||= !!isPackage && this.isThenable(x);
       }
       ts.forEachChild(x, visit);
     };
     visit(n);
-    const out: Below = { bodies: [...bodies], open: [...open], waits };
+    for (const b of named) handed.bodies.delete(b);
+    const out: Below = { bodies: [...bodies], open: [...open], waits, handed };
     this.running.set(n, out);
     return out;
   }
