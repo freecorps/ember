@@ -405,7 +405,7 @@ class HandlerReader {
       return;
     }
     if (m && WRITES.has(m.name) && isDb(m.on)) {
-      const { table: first, id: target } = dbArgs(m.name, n.arguments);
+      const { table: first, id: target } = dbArgs(this.a.checker, m.name, n.arguments);
       const table = first && dbTable(this.a.checker, m.name, n.arguments);
       this.writes.push({ op: m.name, loop, f, ...(table !== undefined ? { table } : {}), ...(target ? { target: { e: target, f } } : {}), ...(m.name === "insert" && n.arguments[1] ? { doc: { e: n.arguments[1], f } } : {}) });
       return;

@@ -32,7 +32,7 @@ import {
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { answerOf, handOver } from "./hand-over.ts";
-import { idOfTable } from "./table-first.ts";
+import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { Importer } from "./importer.ts";
@@ -990,6 +990,10 @@ class EngineImpl implements Engine {
   }
 
   /** A logical table name of `scope` -> its physical name. */
+  /** (In a component, a table of the app's is one too: `phys` refuses it.) */
+  private isTableFirst(scope: Scope, args: IArguments, most: 2 | 3): boolean {
+    return isTableFirst(args, most, (t) => scope.tables.has(t) || this.tables.has(t));
+  }
   private phys(scope: Scope, table: string): string {
     const t = typeof table === "string" ? scope.tables.get(table) : undefined;
     if (!t) throw new EmberError("ValidationError", `Unknown table ${JSON.stringify(table)}`);
@@ -1225,13 +1229,14 @@ class EngineImpl implements Engine {
     };
     const scoped = this.scoped(scope);
     const { usage } = tx;
+    const named = (args: IArguments, most: 2 | 3) => this.isTableFirst(scope, args, most);
     const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.tableOfId(id) === this.phys(scope, t));
     const db = {
       // `databaseQueries`: each `get`, each `query(...)` and each `sql` statement the function asks for.
-      // `get(id)` or `get(table, id)`, by how many it is given: `get(table, undefined)` is no `get(id)`.
+      // `get(id)` or `get(table, id)`, as Convex tells them apart (table-first.ts).
       get(id: string): Doc | null {
         usage.databaseQueries++;
-        return getById(arguments.length > 1 ? idIn("get", arguments, 2) : id);
+        return getById(named(arguments, 2) ? idIn("get", arguments, 2) : id);
       },
       query: (logical: string) => {
         alive(tx);
@@ -1677,6 +1682,7 @@ class EngineImpl implements Engine {
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, cur.doc, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
+    const named = (args: IArguments, most: 2 | 3) => this.isTableFirst(scope, args, most);
     const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.tableOfId(id) === this.phys(scope, t));
     const patchOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
       const cur = getRaw(id);
@@ -1772,15 +1778,15 @@ class EngineImpl implements Engine {
       // Tables with file fields: the row and its refcounts in one savepoint (see insert).
       // Each takes the table first too, as in Convex: `patch(table, id, value)`.
       patch(id: string, value: unknown): void {
-        if (arguments.length > 2) patchOne(idIn("patch", arguments, 3), arguments[2]);
+        if (named(arguments, 3)) patchOne(idIn("patch", arguments, 3), arguments[2]);
         else patchOne(id, value);
       },
       replace(id: string, value: unknown): void {
-        if (arguments.length > 2) replaceOne(idIn("replace", arguments, 3), arguments[2]);
+        if (named(arguments, 3)) replaceOne(idIn("replace", arguments, 3), arguments[2]);
         else replaceOne(id, value);
       },
       delete(id: string): void {
-        deleteOne(arguments.length > 1 ? idIn("delete", arguments, 2) : id);
+        deleteOne(named(arguments, 2) ? idIn("delete", arguments, 2) : id);
       },
       // The replication applier only (replica.ts): a `.replicated()` row arriving with the source's `_id`/`_creationTime`.
       ...(replica

@@ -139,9 +139,17 @@ export async function oracle(dir: string): Promise<Oracle> {
     },
     async patch(a: string, b: string | object, c?: object) {
       await later();
-      const row = find(c ? idOf(a, b as string) : a);
+      const row = find(c ? idOf(a, b as string) : idOf(a));
       if (!row) throw new Error("missing");
       Object.assign(row, c ?? b);
+    },
+    async replace(a: string, b: string | object, c?: object) {
+      await later();
+      const row = find(c ? idOf(a, b as string) : idOf(a));
+      if (!row) throw new Error("missing");
+      const { _id, _creationTime } = row;
+      for (const k of Object.keys(row)) delete (row as Record<string, unknown>)[k];
+      Object.assign(row, c ?? b, { _id, _creationTime });
     },
     async delete(a: string, b?: string) {
       await later();
@@ -181,7 +189,7 @@ export async function oracle(dir: string): Promise<Oracle> {
           throw e;
         }
       };
-      const ctx = fn.isQuery || fn.isMutation ? { db: { ...db, insert: issued(db.insert), patch: issued(db.patch), delete: issued(db.delete) }, auth, storage: {}, scheduler: {}, runQuery: nested, runMutation: nested } : { auth, storage: {}, scheduler: {} };
+      const ctx = fn.isQuery || fn.isMutation ? { db: { ...db, insert: issued(db.insert), patch: issued(db.patch), replace: issued(db.replace), delete: issued(db.delete) }, auth, storage: {}, scheduler: {}, runQuery: nested, runMutation: nested } : { auth, storage: {}, scheduler: {} };
       try {
         const value = await fn._handler(ctx, args);
         await Promise.allSettled(flying);

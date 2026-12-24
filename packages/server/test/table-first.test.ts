@@ -49,6 +49,11 @@ const shelf = defineComponent({
               refused.push((e as Error).message);
             }
           }
+          try {
+            ctx.db.get("books" as "notes", undefined as never);
+          } catch (e) {
+            refused.push((e as Error).message);
+          }
           return { text: ctx.db.get("cards", id)?.text, refused };
         },
       }),
@@ -57,6 +62,7 @@ const shelf = defineComponent({
 });
 
 type Db = any;
+const added = (db: Db): string => db.insert("books", { title: "for a moment" });
 const m = (handler: (ctx: { db: Db }, a: any) => unknown) => mutationGeneric({ args: { a: v.optional(v.any()) }, handler: handler as any });
 
 function setup(triggers?: ReturnType<typeof defineTriggers>) {
@@ -108,7 +114,37 @@ describe.each(Object.entries(places))("the table first: %s", (_, open) => {
     expect(tx((db) => db.get(id))).toMatchObject({ title: "one" });
   });
 
-  test("the forms are told apart by the number of arguments: an id that is not there is no call with the id alone", () => {
+  test("a call with the id alone may end in `undefined`, as one that a helper forwards does", () => {
+    const tx = open();
+    const id = tx((db) => db.insert("books", { title: "one", pages: 3 }));
+    // (`(id, undefined)` is what an optional last argument that is not given is forwarded as.)
+    const get = (db: Db, a: unknown, b?: unknown) => db.get(a, b);
+    const patch = (db: Db, a: unknown, b: unknown, c?: unknown) => db.patch(a, b, c);
+    const replace = (db: Db, a: unknown, b: unknown, c?: unknown) => db.replace(a, b, c);
+    const remove = (db: Db, a: unknown, b?: unknown) => db.delete(a, b);
+    expect(tx((db) => get(db, id))).toMatchObject({ _id: id, title: "one" });
+    expect(tx((db) => get(db, "books", id))).toEqual(tx((db) => get(db, id)));
+    tx((db) => patch(db, id, { title: "two" }));
+    expect(tx((db) => get(db, id))).toMatchObject({ title: "two", pages: 3 });
+    tx((db) => replace(db, id, { title: "three" }));
+    expect(tx((db) => get(db, id))).not.toHaveProperty("pages");
+    // Where the error would be caught, nothing said that the write was not done.
+    const caught = tx((db) => {
+      try {
+        patch(db, id, { title: "four" });
+        remove(db, added(db));
+        return "done";
+      } catch (e) {
+        return (e as Error).message;
+      }
+    });
+    expect(caught).toBe("done");
+    expect(tx((db) => get(db, id))).toMatchObject({ title: "four" });
+    tx((db) => remove(db, id));
+    expect(tx((db) => get(db, id))).toBeNull();
+  });
+
+  test("a table whose id is not there is no call with the id alone, and no form takes more than it has", () => {
     const tx = open();
     const id = tx((db) => db.insert("books", { title: "one" }));
     const none = /needs an id string/;
@@ -116,10 +152,12 @@ describe.each(Object.entries(places))("the table first: %s", (_, open) => {
     expect(() => tx((db) => db.delete("books", undefined))).toThrow(none);
     expect(() => tx((db) => db.patch("books", undefined, { title: "x" }))).toThrow(none);
     expect(() => tx((db) => db.replace("books", null, { title: "x" }))).toThrow(none);
-    // (The id alone, and one argument more than its form takes.)
-    for (const f of [(db: Db) => db.get(id, undefined), (db: Db) => db.delete(id, undefined), (db: Db) => db.patch(id, { title: "x" }, undefined), (db: Db) => db.replace(id, { title: "x" }, undefined)]) {
-      expect(() => tx(f)).toThrow(/Unknown table/);
-    }
+    expect(() => tx((db) => db.patch("books", id, undefined))).toThrow();
+    expect(() => tx((db) => db.replace("books", id, undefined))).toThrow();
+    // `ids.map(ctx.db.get)`: each call has the index and the list too.
+    expect(() => tx((db) => [id].map(db.get))).toThrow(/db\.get\(\) takes 1 or 2 arguments, not 3/);
+    expect(() => tx((db) => [id].forEach(db.delete))).toThrow(/db\.delete\(\) takes 1 or 2 arguments, not 3/);
+    expect(() => tx((db) => db.get(id, 0))).toThrow(/Unknown table/);
     expect(() => tx((db) => db.get("books", id, 1))).toThrow(/db\.get\(\) takes 1 or 2 arguments, not 3/);
     expect(() => tx((db) => db.patch("books", id, { title: "x" }, 1))).toThrow(/db\.patch\(\) takes 2 or 3 arguments, not 4/);
     expect(tx((db) => db.get(id))).toMatchObject({ title: "one" });
@@ -131,7 +169,7 @@ describe("where else a function has a database", () => {
     const { engine } = setup();
     const { text, refused } = engine.runMutation("t:shelf", {}).value as { text: string; refused: string[] };
     expect(text).toBe("b");
-    expect(refused).toEqual([expect.stringMatching(/is not an id of notes$/), 'Unknown table "books"', 'Unknown table "shelf$cards"']);
+    expect(refused).toEqual([expect.stringMatching(/is not an id of notes$/), 'Unknown table "books"', 'Unknown table "shelf$cards"', 'Unknown table "books"']);
   });
 
   test("triggers fire on the longer form, and have it", () => {
@@ -164,6 +202,8 @@ describe("where else a function has a database", () => {
     expect(run((db) => db.get("books", id))).toEqual(run((db) => db.get(id)));
     expect(() => run((db) => db.get("loans", id))).toThrow(/is not an id of loans/);
     expect(() => run((db) => db.get("books", undefined))).toThrow(/needs an id string/);
+    expect(run((db) => db.get(id, undefined))).toEqual(row);
+    expect(() => run((db) => [id].map(db.get))).toThrow(/takes 1 or 2 arguments, not 3/);
     // An imported id: of any table while the shard's map is not known, of its own with it.
     const imported = makeConvexId(10_001, () => 0.5);
     expect(run((db) => db.get("books", imported))).toBeNull();

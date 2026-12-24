@@ -1233,7 +1233,7 @@ class Reader {
   private isUntriggered(call: ts.CallExpression, name: string): boolean {
     const tables = triggeredTables(this.a);
     if (!tables) return false;
-    const table = tableOf(call, name);
+    const table = tableOf(this.a, call, name);
     return !tables.size || (table !== undefined && !tables.has(table));
   }
 
@@ -1332,8 +1332,8 @@ const promiseAll = (n: ts.Node): boolean =>
 /** Whether `n` is written in `of`. */
 const isWithin = (n: ts.Node, of: ts.Node): boolean => n === of || (!!n.parent && isWithin(n.parent, of));
 /** The table a write names: `db.insert("t", doc)`, `db.patch("t", id, doc)`. */
-function tableOf(call: ts.CallExpression, name: string): string | undefined {
-  const { table } = dbArgs(name.slice("db.".length), call.arguments);
+function tableOf(a: Analysis, call: ts.CallExpression, name: string): string | undefined {
+  const { table } = dbArgs(a.checker, name.slice("db.".length), call.arguments);
   const x = table && skipOuter(table);
   return x && ts.isStringLiteralLike(x) ? x.text : undefined;
 }

@@ -49,6 +49,37 @@ describe("the table first", () => {
     expect(checked.diagnostics.filter((d) => /^b\.ts/.test(d))).toEqual([]);
   }, 120_000);
 
+  it("a helper with an optional last argument is of both forms, as on Convex: by whether that one is `undefined`", async () => {
+    // (As the wrappers of older convex-helpers are written: they hand on what they were given.)
+    const forward = `async function maybe(ctx: QueryCtx, a: any, b?: any) { return await ctx.db.get(a, b); }
+async function change(ctx: MutationCtx, a: any, b: any, c?: any) { await ctx.db.patch(a, b, c); }
+async function swap(ctx: MutationCtx, a: any, b: any, c?: any) { await ctx.db.replace(a, b, c); }
+async function drop(ctx: MutationCtx, a: any, b?: any) { await ctx.db.delete(a, b); }
+`;
+    const row = `return (await ctx.db.query("docs").collect()).map((d: any) => d.body);`;
+    const b = [
+      HEAD,
+      forward,
+      q("alone", `(await maybe(ctx, id))?.body`),
+      q("both", `(await maybe(ctx, "docs", id))?.body`),
+      q("written", `(await ctx.db.get(id, undefined as never))?.body`),
+      q("noId", `await maybe(ctx, "docs")`),
+      m("changed", `await change(ctx, id, { body: "a" }); ${row}`),
+      m("changedIn", `await change(ctx, "docs", id, { body: "b" }); ${row}`),
+      m("put", `await swap(ctx, id, { body: "c" }); ${row}`),
+      m("dropped", `await drop(ctx, id); ${row}`),
+      m("caught", `try { await change(ctx, id, { body: "d" }); await drop(ctx, id); } catch { return "caught"; } ${row}`),
+      m("noIdCaught", `try { await drop(ctx, "docs"); } catch { return "caught"; } ${row}`),
+    ].join("");
+    const a = await app("table-first-optional", b);
+    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    const want = { alone: "secret", both: "secret", written: "secret", changed: ["a"], changedIn: ["b"], put: ["c"], dropped: [], caught: [], noIdCaught: "caught" };
+    const out = await compare(a, Object.keys(want).map((fn) => ({ fn, kind: ["alone", "both", "written"].includes(fn) ? ("query" as const) : ("mutation" as const) })));
+    for (const [fn, value] of Object.entries(want)) expect(out[fn], fn).toEqual({ original: [{ value }, { value }], converted: [{ value }, { value }] });
+    const { noId } = await compare(a, [{ fn: "noId", kind: "query" }]);
+    for (const o of [...noId!.original, ...noId!.converted]) expect(o).toHaveProperty("error");
+  }, 120_000);
+
   it("a write whose error is caught, on a table with a trigger: also by a table in a variable", async () => {
     const triggers = `const triggers = new Triggers<any>();
 triggers.register("docs", async (ctx: any) => { await ctx.db.insert("audit", { by: "seen" }); });
@@ -64,11 +95,14 @@ const guarded = customMutation(mutation, customCtx(triggers.wrapDB as any));
       other: `patch("audit", id, { by: "x" })`,
       otherConstant: `patch(OTHER, id, { by: "x" })`,
       otherRemoved: `delete(OTHER, id)`,
+      // (An argument that is \`undefined\`, or may be: the first is the id, or either.)
+      idAlone: `delete(id as Id<"docs">, undefined as never)`,
+      mayBe: `delete(id as Id<"docs">, table as any as Id<"docs"> | undefined)`,
     };
     const { r } = await app("table-first-triggers", `${HEAD}${TABLES}const OTHER = "audit" as const;\n${triggers}${Object.entries(all).map(([k, x]) => caught(k, x)).join("")}`, {}, true);
     const from = `${HEAD}${TABLES}const OTHER = "audit" as const;\n${triggers}`.split("\n").length;
     const hit = r.findings.filter((f) => f.severity === "manual" && /and the mutation go(es)? on\b/.test(f.message)).map((f) => Object.keys(all)[f.line - from]);
-    expect(hit).toEqual(["literal", "constant", "either", "any", "removed"]);
+    expect(hit).toEqual(["literal", "constant", "either", "any", "removed", "idAlone", "mayBe"]);
   });
 
   it("items of a list that read the rows that others write: by the id, which is the second argument", async () => {
@@ -77,11 +111,13 @@ const guarded = customMutation(mutation, customCtx(triggers.wrapDB as any));
       literal: `const d = await ctx.db.get("docs", row.to); await ctx.db.patch("docs", row.to, { body: d!.body + "x" });`,
       variable: `const d = await ctx.db.get(table as "docs", row.to); await ctx.db.patch(table as "docs", row.to, { body: d!.body + "x" });`,
       constant: `const d = await ctx.db.get(DOCS, row.to); await ctx.db.insert("audit", { by: d!.body });`,
+      forwarded: `const d = await ctx.db.get(row.to as any, undefined); await ctx.db.patch(row.to, { body: d!.body + "x" });`,
+      optional: `const d = await ctx.db.get(table as any, row.id as Id<"docs"> | undefined); await ctx.db.patch(row.id, { body: d!.body + "x" });`,
       apart: `const d = await ctx.db.get("docs", row.to); await ctx.db.insert("audit", { by: d!.body });`,
     };
     const head = `${HEAD}${TABLES}`;
     const { r } = await app("table-first-rows", `${head}${Object.entries(all).map(([k, x]) => each(k, x)).join("")}`, {}, true);
     const from = head.split("\n").length;
-    expect(r.findings.filter((f) => f.code === "parallel-writes").map((f) => Object.keys(all)[f.line - from])).toEqual(["literal", "variable"]);
+    expect(r.findings.filter((f) => f.code === "parallel-writes").map((f) => Object.keys(all)[f.line - from])).toEqual(["literal", "variable", "forwarded", "optional"]);
   });
 });

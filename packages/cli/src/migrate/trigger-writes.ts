@@ -1116,7 +1116,7 @@ function isRead(n: ts.Node): n is ts.Identifier {
 
 /** Whether a write may be to one of `tables`: by the name written there, or by the type of the id. */
 function mayBeOf(a: Analysis, call: ts.CallExpression, method: string, tables: ReadonlySet<string>): boolean {
-  const { table, id } = dbArgs(method, call.arguments);
+  const { table, id } = dbArgs(a.checker, method, call.arguments);
   const at = table ?? id;
   if (!at) return true;
   const x = skipOuter(at);

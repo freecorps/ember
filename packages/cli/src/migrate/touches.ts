@@ -1743,7 +1743,7 @@ export class Database {
         if (ts.isIdentifier(x)) return mine.has(this.a.declOf(x) as ts.Node);
         if (ts.isPropertyAccessExpression(x)) return x.name.text === "_id" && isMine(x.expression);
         const segs = ts.isCallExpression(x) ? this.a.ctxPath(x.expression) : undefined;
-        return segs?.[1] === "db" && (segs[2] === "insert" || (segs[2] === "get" && isMine(dbArgs("get", (x as ts.CallExpression).arguments).id)) || (segs[2] === "normalizeId" && isMine((x as ts.CallExpression).arguments[1])));
+        return segs?.[1] === "db" && (segs[2] === "insert" || (segs[2] === "get" && isMine(dbArgs(this.a.checker, "get", (x as ts.CallExpression).arguments).id)) || (segs[2] === "normalizeId" && isMine((x as ts.CallExpression).arguments[1])));
       };
       const visit = (n: ts.Node): void => {
         if (hit) return;
@@ -1752,7 +1752,7 @@ export class Database {
           const segs = this.a.ctxPath(n.expression);
           const g = segs ? undefined : this.functionOf(n.expression);
           const op = segs?.[1] === "db" && segs.length === 3 ? segs[2]! : undefined;
-          if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !isMine(dbArgs(op, n.arguments).id))) {
+          if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !isMine(dbArgs(this.a.checker, op, n.arguments).id))) {
             const table = this.tableOf(n);
             if (isShared(new Set([table]), writes)) hit = { read: n, table: table === ALL ? [...writes][0]! : table, isWrite: !READS.has(op) };
           } else if (g) {

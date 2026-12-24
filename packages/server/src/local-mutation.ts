@@ -19,7 +19,7 @@ import { EmberError } from "./errors.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { authApi, failApi, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import type { ForeignIds } from "./foreignIds.ts";
-import { idOfTable } from "./table-first.ts";
+import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idMicros, isMaxIdAge, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, type E2eeWritePlan } from "./e2ee.ts";
 import { shapeHasFiles } from "./files.ts";
@@ -263,6 +263,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     return { table: t, doc };
   };
   let lastCreationTime = o.lastCreationTime ?? 0;
+  const named = (args: IArguments, most: 2 | 3) => isTableFirst(args, most, (t) => Object.hasOwn(m.tables, t));
   const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, table, (x, t) => (tableOfId(x) ?? (acceptId(x) ? t : undefined)) === t);
   const patch = (id: string, value: unknown): void => {
     const cur = current(id);
@@ -285,7 +286,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   const db = {
     // Each takes the table first too, as the engine's: `get(table, id)`, `patch(table, id, value)`.
     get(id: string): Doc | null {
-      return getById(arguments.length > 1 ? idIn("get", arguments, 2) : id);
+      return getById(named(arguments, 2) ? idIn("get", arguments, 2) : id);
     },
     query: (name: string) => QueryImpl.of(env, table(name)),
     normalizeId: (name: string, id: string) => (tableOfId(id) === name ? id : null),
@@ -362,15 +363,15 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
       }
     },
     patch(id: string, value: unknown): void {
-      if (arguments.length > 2) patch(idIn("patch", arguments, 3), arguments[2]);
+      if (named(arguments, 3)) patch(idIn("patch", arguments, 3), arguments[2]);
       else patch(id, value);
     },
     replace(id: string, value: unknown): void {
-      if (arguments.length > 2) replace(idIn("replace", arguments, 3), arguments[2]);
+      if (named(arguments, 3)) replace(idIn("replace", arguments, 3), arguments[2]);
       else replace(id, value);
     },
     delete(id: string): void {
-      remove(arguments.length > 1 ? idIn("delete", arguments, 2) : id);
+      remove(named(arguments, 2) ? idIn("delete", arguments, 2) : id);
     },
     increment: (id: string, field: string, delta: number | bigint): number | bigint => {
       if (typeof field !== "string" || !field || field.startsWith("_") || field.includes(".")) {
