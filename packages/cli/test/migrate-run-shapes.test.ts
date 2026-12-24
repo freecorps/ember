@@ -216,6 +216,8 @@ export const f = own({ args: {}, handler: async (ctx: MutationCtx, ${ARGS}) => {
     ["that a package may read afterwards", app({ after: "done(ctx); return 1;", more: 'import { done } from "some-runs";\n' })],
     ["that decides what the trigger does", app({ trigger: 'const run = (ctx as { run?: Run }).run; if (run && change.newDoc && !run.names.has(change.newDoc.name)) { run.names.add(change.newDoc.name); await ctx.db.patch("items:a", { name: "touched" }); }' })],
     ["whose size the trigger reads", app({ trigger: "const run = (ctx as { run?: Run }).run; if (run && change.newDoc) { const all = run.names.add(change.newDoc.name); if (all.size > 1) throw new Error(\"two\"); }" })],
+    ["that the trigger takes a name out of", app({ trigger: "const run = (ctx as { run?: Run }).run; if (run && change.newDoc) run.names.delete(change.newDoc.name);" })],
+    ["with a call of what is not known beside it", app({ trigger: `(change as any).tell(); ${ADDS}` })],
     ["that is a map", app({ trigger: "const run = (ctx as { run?: Run }).run; if (run && change.newDoc) run.items.set(change.id, change.newDoc.name);" })],
     ["that the trigger makes anew", app({ trigger: "(ctx as { run?: Run }).run = { names: new Set(), items: new Map() };" })],
   ])("%s: stays", (_, source) => {
@@ -245,10 +247,17 @@ async function touch(ctx: MutationCtx, id: ItemId) { await sure(ctx, id); await 
     ["that comes back for some", wipe('told("no");', "function told(text: string): void { if (text.length > 9) throw new Error(text); return; }\n")],
     ["that an optional call may not run", wipe('refuseAll?.("no");', "const refuseAll: ((text: string) => never) | undefined = undefined as never;\n")],
     ["whose failure is caught in it", wipe('try { refuse("no"); } catch {}')],
-    ["that is not awaited", wipe('void later("no");', "async function later(text: string): Promise<never> { throw new Error(text); }\n")],
+    ["that is not awaited", wipe('later("no");', "async function later(text: string): Promise<never> { throw new Error(text); }\n")],
   ])("%s: does not count as one", (_, source) => {
-    const { out, why } = run(source);
-    expect(`${why}${out}`).toMatch(/runAll\(|whose failure is caught|later/);
+    expect(run(source).out).toMatch(/runAll\(/);
+  });
+});
+
+describe("a `catch` that throws again, by what may have changed", () => {
+  it("stays", () => {
+    stays(`function refuse(text: string): never { throw new Error("refused: " + text); }
+async function wipe(ctx: MutationCtx, ids: ItemId[]) { try { const all = ids.map((id) => ctx.db.patch(id, { name: "x" })); ids.pop(); await Promise.all(all); } catch (error) { if (ids.length > 1) refuse("many"); else throw error; } return ids.length; }
+${f("return await wipe(ctx, ids);")}`, /once synchronous, its error would come before that/);
   });
 });
 
@@ -301,7 +310,7 @@ describe("the error of a failed load, under another name", () => {
     ["compared, by a constant", caught("const err = e; out.push(err === last); last = err;", "", "let last: unknown;")],
     ["given back by a helper", caught("errs.add(same(e));", "const same = (x: unknown) => x;\n", KEEP, "out.push(errs.size);")],
     ["kept by a helper of a helper", caught("told(e, errs);", "const keep = (x: unknown, all: Set<unknown>) => all.add(x);\nfunction told(e: unknown, all: Set<unknown>) { keep(e, all); }\n", KEEP, "out.push(errs.size);")],
-    ["kept by a helper through its `arguments`", caught("told(e);", "const errs = new Set<unknown>();\nfunction told(_: unknown) { errs.add(arguments[0]); }\n")],
+    ["kept by a helper through its `arguments`", caught("told(e, errs);", "function told(_: unknown, all: Set<unknown>) { all.add(arguments[0]); }\n", KEEP, "out.push(errs.size);")],
     ["taken apart by a helper", caught("out.push(told(e as Error));", "const told = ({ stack }: Error) => stack;\n")],
     ["written to by a helper", caught("told(e as Error); out.push((e as Error).message);", 'function told(e: Error) { e.message += "!"; }\n')],
     ["given to a package", caught("out.push(told(e));", 'import { told } from "some-errors";\n')],
