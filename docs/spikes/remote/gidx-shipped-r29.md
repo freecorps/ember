@@ -52,7 +52,7 @@ commit, and the driver counts the committed rows per second of the plan:
 - at least 95 % of them inside the planned seconds, and in each of those seconds at least 80 % of the rate.
 
 Also invalid: a deploy or a request of the driver fails; the index is not complete before the load; a phase has fewer than 300
-probes; the tenants were not ready before a phase's start. One more attempt at most, after the cause is fixed in the harness and
+probes; the tenants were not ready before a phase's start; the burst was not started (below). One more attempt at most, after the cause is fixed in the harness and
 checked locally.
 
 **Rows written.** The tenants' part is from the local run, by the engine's counters. A bucket writes an entry per row and a mark
@@ -69,8 +69,11 @@ per batch (measured in `packages/runtime/test/index-sender.test.ts`). The first 
 | alarms, which Cloudflare counts and the engine does not: about 2 a commit | 34,000 |
 | **Expected, at most** | **about 775,000** |
 
-The load is fixed and the probes are bounded: the ceiling is 900,000. The count that Cloudflare gives is read before the teardown
-and written to the evidence. About 62,000 rows are looked up once, and lookups write nothing.
+**The ceiling is 900,000, and it is checked before the burst.** After the steady phase the driver waits until Cloudflare's own count
+of the rows written stops growing. That count has the tenants, the buckets and the alarms in it. It is divided by what this table
+expected up to there, and the burst's estimate grows by the same factor. If what is written and that estimate together pass
+900,000, the burst does not start, and the run ends as invalid with that reason. The same if the count does not settle in 12
+minutes, or is below the tenants' own counters. The count is read again before the teardown. About 62,000 rows are looked up once, and lookups write nothing.
 
 **Resources and cleanup inventory.** A fresh random `<r>` per run; the driver refuses to start if any
 `ember-bench-gidx-*` resource exists, and it only ever deletes names that start with this run's own prefix.
@@ -86,7 +89,7 @@ No dashboard, no custom domain, no analytics dataset, no new paid resource type.
 after the first deploy, before any load, and written to the evidence. The teardown runs after a failure, an error or a
 signal too, and it is verified by listing Workers, queues, buckets, databases and namespaces.
 
-**Duration and cost.** About 15 minutes, one `ember deploy` (two versions, since it builds an index). At list price, as if nothing of
+**Duration and cost.** About 25 minutes, much of it waiting for that count, one `ember deploy` (two versions, since it builds an index). At list price, as if nothing of
 the plan's allowance were left: 775,000 rows written are $0.78, and the requests, rows read and duration a few cents more. Under $1.
 
 **Local check.** `gidx-shipped.ts local` runs the same app and rules against `ember dev` with a small load

@@ -10,6 +10,7 @@
 // packages/cli/.tmp (gitignored, 0600) until then. `local` checks the driver and the rules, and measures the rows, not the platform.
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { loadavg } from "node:os";
 import { join } from "node:path";
 import { loadProject } from "../../../../packages/cli/src/config.ts";
 import { CfClient, resolveToken } from "../../../../packages/cli/src/deploy/cf.ts";
@@ -264,12 +265,62 @@ async function committed(phase: string) {
   return { seconds, left: all.reduce((a, r) => a + r.value.left, 0) };
 }
 
+const writtenBy = async (orgs: readonly string[]) => {
+  const out: number[] = [];
+  await each(orgs, 25, async (o, i) => (out[i] = (await inspect(o)).rows.written));
+  return out;
+};
+/** Rows that the plan expects of a phase: its table, for these tenants and seconds. Alarms count for Cloudflare alone. */
+function estimate(p: Phase, probes: number) {
+  const commits = p.orgs * p.seconds;
+  const tenants = commits * (p.rows === 1 ? 14 : 57) + probes * 7;
+  // 32 buckets: 10 rows go to about 9 of them. First contact: 3 rows for each tenant and bucket.
+  const rest = commits * (p.rows + Math.min(p.rows, 9)) + probes * 2 + commits * 2 + (p.name === "steady" ? p.orgs : p.orgs - PHASES[0]!.orgs) * 32 * 3;
+  return { tenants, all: tenants + rest };
+}
+/** The most rows that this run may write. */
+const CEILING = 900_000;
+
+/**
+ * Before the burst: what is written so far, all of it (tenants, buckets, alarms), as Cloudflare counts it, against what the plan
+ * expected of it. The burst's own estimate grows by the same factor, and does not start if the sum passes the ceiling, nor when
+ * the count cannot be had. Index buckets have no counter that an operator could read, so the engine's is the tenants' only: a
+ * count of Cloudflare's below that one is not whole yet.
+ */
+async function mayBurst(burst: Phase): Promise<boolean> {
+  const engine = ev.steady.rowsWrittenByTenants as number;
+  let written: number | null = null;
+  if (LOCAL) written = engine;
+  else {
+    let last = -1;
+    for (const from = Date.now(); written === null && Date.now() - from < 12 * 60_000; ) {
+      await sleep(60_000);
+      const now = (await billedRows())?.rowsWritten ?? -1;
+      say("rows written so far, as Cloudflare counts them:", now);
+      // It lags some minutes: whole once it no longer grows.
+      if (now >= engine && now - last <= now * 0.005) written = now;
+      last = now;
+    }
+  }
+  const boots = ORGS * (120 + 14 + 2 + 3);
+  const planned = LOCAL ? estimate(PHASES[0]!, ev.steady.probes).tenants : boots + estimate(PHASES[0]!, ev.steady.probes).all;
+  const atMost = estimate(burst, burst.probers * 5 * burst.seconds).all;
+  const factor = written === null ? null : Math.max(1, written / planned);
+  const total = written === null ? null : Math.round(written + atMost * factor!);
+  ev.budget = { engineTenantsSteady: engine, written, planned, factor, burstEstimate: atMost, total, ceiling: CEILING };
+  say("before the burst:", ev.budget);
+  flush();
+  if (total !== null && total <= CEILING) return true;
+  invalid(total === null ? "the burst was not started: Cloudflare's count of the rows did not settle, so the ceiling could not be checked" : `the burst was not started: with it the run would write about ${total} rows, over ${CEILING}`);
+  return false;
+}
+
 async function phase(p: Phase) {
   const orgs = Array.from({ length: p.orgs }, (_, i) => org(i));
   const rate = p.orgs * p.rows;
   // On a whole second, so that the seconds of the commits are those of the plan.
   const at = Math.ceil((Date.now() + (LOCAL ? 3_000 : 25_000)) / 1_000) * 1_000;
-  const before = await Promise.all(orgs.slice(0, 3).map(inspect));
+  const before = await writtenBy(orgs);
   await each(orgs, 25, (o, i) => run(o, "start", { at: at + Math.floor((i * 700) / p.orgs), seconds: p.seconds, rows: p.rows, phase: p.name }));
   if (Date.now() > at) return invalid(`${p.name}: the tenants were not ready before the load's start`);
   await sleepUntil(at + 200);
@@ -288,6 +339,9 @@ async function phase(p: Phase) {
       errors += r.errors;
     }
   }));
+  // Now, while the objects are awake: the counters are of an instance, and begin again with it.
+  await sleepUntil(end + 1_500);
+  const tenants = (await writtenBy(orgs)).map((n, i) => (n >= before[i]! ? n - before[i]! : n)).reduce((a, n) => a + n, 0);
   await sleepUntil(end + SETTLE_MS);
   const swept = { n: 0, missing: 0, missingComplete: 0, others: 0, incomplete: 0, errors: 0 };
   const from = Date.now();
@@ -299,7 +353,6 @@ async function phase(p: Phase) {
   const { seconds, left } = await committed(p.name);
   const perSecond = Array.from({ length: p.seconds }, (_, i) => seconds.get(at / 1_000 + i) ?? 0);
   const all = [...seconds.values()].reduce((a, n) => a + n, 0);
-  const after = await Promise.all(orgs.slice(0, 3).map(inspect));
   const [bySend, byAck] = [spread(probes.map((x) => x.fromSend)), spread(probes.map((x) => x.fromAck))];
   const early = probes.filter((x) => x.early > 0).map((x) => x.earlyMs);
   const got = {
@@ -307,7 +360,7 @@ async function phase(p: Phase) {
     commitToLookup: { fromSend: bySend, fromAck: byAck }, lookupMs: spread(lookups), lookupErrors: errors,
     completeWithoutTheRow: { probes: early.length, lastMsAfterAck: early.length ? Math.max(...early) : null },
     sweep: { afterMs: from - end, tookMs: sweepMs, ...swept },
-    rowsWrittenByTenants: after.map((x, i) => (x.epoch === before[i].epoch ? { rows: x.rows.written - before[i].rows.written, commits: x.version - before[i].version } : null)),
+    rowsWrittenByTenants: tenants, estimateOfTenants: estimate(p, probes.length).tenants, loadAverage: loadavg().map((x) => Math.round(x)),
   };
   ev[p.name] = got;
   say(`${p.name}:`, got);
@@ -414,7 +467,10 @@ async function questions() {
   // Every tenant exists before the load: its first boot is not what is measured.
   await each(Array.from({ length: ORGS }, (_, i) => org(i)), 25, (o) => run(o, "put", { key: `warm:${o}`, phase: "warm" }));
   await sleep(LOCAL ? 1_000 : 15_000);
-  for (const p of PHASES) await phase(p);
+  const [steady, burst] = [PHASES[0]!, PHASES[1]!];
+  await phase(steady);
+  if (ev.invalid.length || !(await mayBurst(burst))) return;
+  await phase(burst);
 }
 const passed = () => (ev.checks as Check[]).every((c) => c.ok) && ev.invalid.length === 0;
 
