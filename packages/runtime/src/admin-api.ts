@@ -28,7 +28,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 43;
+export const ADMIN_API_LEVEL = 44;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -232,7 +232,8 @@ export const ADMIN_FEATURES = [
   "auth/events/skip-session",
   // level 43 (#248 slice 2c1): global indexes (docs/design/routing.md §3.7, index-admin.ts). `POST directory/arm { shard }`
   // wakes a shard and says which builds it is done with, `POST directory/buckets { from?, limit?, ops }` runs the CLI's
-  // operations in a page of index buckets, and `POST directory/lookup { index, key, cursor? }` is `ctx.directory.lookup`
+  // operations in a page of index buckets, and `POST directory/lookup { index, key, cursor? }` is `ctx.directory.lookup`;
+  // level 44 (slice 2c3): `buckets` takes `inspect { index }` and `known { shard }`, and `GET inspect` says whether a global index has `rows`, for `ember index`
   ...INDEX_ADMIN_FEATURES,
 ] as const;
 

@@ -6,7 +6,8 @@
  */
 import { createEmberWorker } from "@freecorps/ember-runtime";
 import { workersAi, type WorkersAiBinding } from "../../src/index.ts";
-import { app, functions, models, schema } from "../app.ts";
+import { functions, models, schema } from "../app.ts";
+import { app, convex } from "./convex.ts";
 
 export { Shard } from "@freecorps/ember-runtime";
 
@@ -42,4 +43,4 @@ const fakeAi: WorkersAiBinding = {
 
 models.current = workersAi("@cf/meta/llama-3.3-70b-instruct-fp8-fast", { ai: fakeAi, stream: true });
 
-export default createEmberWorker({ schema, functions, app });
+export default createEmberWorker({ schema, functions: { ...functions, convex }, app });

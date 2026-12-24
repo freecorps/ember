@@ -219,8 +219,10 @@ try {
   mkdirSync(app, { recursive: true });
   writeFileSync(join(app, "package.json"), JSON.stringify({ name: "ember-verify-app", private: true, type: "module" }, null, 2));
   const ts = JSON.parse(readFileSync(join(import.meta.dir, "..", "node_modules/typescript/package.json"), "utf8")).version;
-  await step("npm install tarballs (+ typescript, react, @types/react, @types/node)", () => {
-    run("npm", ["install", "--no-audit", "--no-fund", "--prefer-offline", "--loglevel=error", ...packed.map((p) => p.tarball), `typescript@${ts}`, "react@19", "@types/react@19", "@types/node@22"]);
+  // `/convex` of ember-agent needs its optional peer `ai`: the version its tests run with.
+  const ai = JSON.parse(readFileSync(join(import.meta.dir, "..", "packages/agent/package.json"), "utf8")).devDependencies.ai;
+  await step("npm install tarballs (+ typescript, react, @types/react, @types/node, ai)", () => {
+    run("npm", ["install", "--no-audit", "--no-fund", "--prefer-offline", "--loglevel=error", ...packed.map((p) => p.tarball), `typescript@${ts}`, `ai@${ai}`, "react@19", "@types/react@19", "@types/node@22"]);
   });
   await Promise.all([
     step("ember --help on plain node", async () => {

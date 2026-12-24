@@ -906,7 +906,23 @@ export class GidxBucket {
     return true;
   }
 
+  /**
+   * What the operator is shown of an index (§3.9), or null: the bucket never heard of it. `holding`: the first `limit` shards that
+   * said more is coming, which keeps it incomplete. No count of entries: that would read each of them.
+   */
+  inspect(index: string, limit = 6): { build: number; ready: number; since: number; check: string | null; shed: number; holding: string[] } | null {
+    const r = this.index(index);
+    if (!r) return null;
+    const holding = this.exec("SELECT shard FROM _ember_gidx_sources WHERE ix = ? AND more = 1 AND build >= ? LIMIT ?", r.ix, r.ready, limit).map((x) => x.shard as string);
+    return { build: r.build, ready: r.ready, since: r.since, check: r.secret, shed: r.shed, holding };
+  }
+
   // ---- erasure (§3.8)
+
+  /** Whether the bucket keeps `shard`'s name, and was not told to forget it since. */
+  known(shard: string): boolean {
+    return this.exec(`SELECT 1 AS x FROM _ember_gidx_sources WHERE shard = ? AND NOT (${IS_FORGOTTEN}) AND ix IN (SELECT ix FROM _ember_gidx_indexes) LIMIT 1`, shard).length > 0;
+  }
 
   /** Ends `shard`'s epochs from this side: its entries are void at once, and the sweep deletes them and its name. */
   forget(shard: string): boolean {
