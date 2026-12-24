@@ -383,6 +383,78 @@ test("a message sealed by the main entry: its doc is empty, and it is not change
   expect(texts(now)).toEqual(["", ""]);
 });
 
+// ---------------------------------------------------------------------------------------------------------- approvals
+
+/** A thread whose approved call was begun, by an action that died before it saved what the call gave. */
+async function begunCall() {
+  const ran: string[] = [];
+  const pay = convex.createTool({ inputSchema: jsonSchema({}), needsApproval: true, execute: async () => (ran.push("paid"), "paid") });
+  const says = convex.mockModel({ contentSteps: [[{ type: "tool-call", toolCallId: "a", toolName: "pay", input: "{}" }], [{ type: "text", text: "done" }]] });
+  const bot = new convex.Agent(c, { name: "bot", languageModel: says, tools: { pay }, maxSteps: 3 });
+  const go = (h: ReturnType<typeof open>, args: object) => ((act = (ctx) => bot.generateText(ctx, { threadId }, args)), h.runAction("api:act", {}) as Promise<{ text: string }>);
+  let cut = false;
+  const h = open(convex.agent, undefined, (name) => (cut && name.endsWith("answerApproval") ? Promise.reject(new Error("cut")) : undefined));
+  const threadId = h.run((ctx) => convex.createThread(ctx, c));
+  await go(h, { prompt: "go" });
+  const [request] = h.list(threadId);
+  const { approvalId } = (request!.message!.content as Array<{ type: string; approvalId: string }>).find((p) => p.type === "tool-approval-request")!;
+  const { messageId } = h.run((ctx) => bot.approveToolCall(ctx, { threadId, approvalId }));
+  cut = true;
+  await expect(go(h, { promptMessageId: messageId })).rejects.toThrow("cut");
+  expect(ran).toEqual(["paid"]);
+  return { h, threadId, request: request!, ran, claims: () => h.sql(`SELECT * FROM "agent$approvalClaims"`).length, goOn: (at: ReturnType<typeof open>) => go(at, { promptMessageId: messageId }) };
+}
+
+test("an approved call that was begun is not run again after a time at the main entry, nor while its claim is unknown", async () => {
+  const { h, threadId, ran, goOn } = await begunCall();
+  const docs = h.list(threadId);
+  const back = open(agent, h.driver);
+  expect(back.run((ctx) => main.listMessages(ctx, { threadId, paginationOpts: all })).page.map((m) => [m.role, m.status])).toEqual([["assistant", "failed"], ["tool", "success"], ["assistant", "success"], ["user", "success"]]);
+  back.run((ctx) => main.saveMessage(ctx, { threadId, text: "while away" }));
+
+  const forward = open(convex.agent, h.driver);
+  expect(forward.list(threadId).slice(1)).toEqual(docs);
+  expect((await goOn(forward)).text).toBe("done");
+  expect(ran).toEqual(["paid"]);
+  expect(JSON.stringify(forward.list(threadId))).toContain("It may have taken effect");
+});
+
+test("a request whose claims are gone runs nothing: nobody can tell what ran", async () => {
+  const { h, threadId, ran, goOn } = await begunCall();
+  h.sql(`DELETE FROM "agent$approvalClaims"`);
+  await goOn(open(convex.agent, h.driver));
+  expect(ran).toEqual(["paid"]);
+  expect(JSON.stringify(h.list(threadId))).toContain("It may have taken effect");
+});
+
+test("claims go with a thread the main entry deleted, once purgeOrphans runs, and with purgeDetails", async () => {
+  const one = await begunCall();
+  one.h.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await one.h.tick();
+  expect(one.claims()).toBe(1);
+  const back = open(agent, one.h.driver);
+  back.run((ctx) => main.deleteThread(ctx, one.threadId));
+  await back.tick();
+  expect(one.claims()).toBe(1);
+  const forward = open(convex.agent, one.h.driver);
+  forward.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await forward.tick();
+  expect([one.claims(), forward.details()]).toEqual([0, 0]);
+
+  const two = await begunCall();
+  two.h.run((ctx) => ctx.runMutation(c.messages.purgeDetails, {}));
+  await two.h.tick();
+  expect(two.claims()).toBe(0);
+});
+
+// A release refuses its own schema while a row has a column it does not know (`Schema migration refused`): what is new
+// goes in a table of its own, or inside `content` and `fields`.
+test("messageDetails has the columns of the release that made it", async () => {
+  const { h } = await begunCall();
+  const columns = h.sql(`SELECT * FROM "agent$messageDetails"`).flatMap((r) => [...Object.keys(r), ...Object.keys(JSON.parse(String(r._json)))]);
+  expect([...new Set(columns)].filter((k) => !k.startsWith("_")).sort()).toEqual(["content", "fields", "of"]);
+});
+
 // ------------------------------------------------------------------------------------------------------- purgeOrphans
 
 test("purgeOrphans goes through a shard in jobs, and misses none", async () => {

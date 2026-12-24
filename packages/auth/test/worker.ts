@@ -224,8 +224,8 @@ const apiKeyConfig = defineAuth((e) => {
   };
 });
 /** Keys kept in the plugin's own `customStorage`: no row of theirs is in the Auth object's database. */
-export const keyStorage = new Map<string, string>();
 const apiKeyStoredConfig = defineAuth((e) => {
+  const keyStorage = new Map<string, string>();
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
   const customStorage = {
     get: (k: string) => keyStorage.get(k) ?? null,
