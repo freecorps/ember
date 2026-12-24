@@ -208,6 +208,8 @@ export interface EmberAuthSettings {
   baseURL?: string;
   /** Default: env `EMBER_AUTH_SECRET`, then `BETTER_AUTH_SECRET`. */
   secret?: string;
+  /** The app's `defineApp({ origins })` (`app.origins`): Better Auth takes them as `trustedOrigins` too (#729). */
+  origins?: { allowed(env: object): Iterable<string> } | undefined;
   /** Every verify does the authoritative DO lookup (path c). */
   sensitive?: boolean;
   /** Fail instead of hashing inside the DO when an endpoint was not prepared by the Worker. */
@@ -941,6 +943,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(this.#appClaims ? { appClaims: this.#appClaims } : {}),
         ...(rotatedOf(env).length ? { secrets: [...rotatedOf(env), { version: 0, value: baseSecretOf(settings, env) }] } : {}),
         ...(baseURL ? { baseURL } : {}),
+        ...(settings.origins ? { origins: settings.origins.allowed(env) } : {}),
         // Every `jwks` key Ember inserts moves the front (first) or the mark (serial: appended) when it may (#298).
         database: doSqliteAdapter(executor, {
           onCreate: (table, row) => {

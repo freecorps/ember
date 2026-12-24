@@ -15,7 +15,7 @@ import { startLocal } from "../../../packages/cli/src/local.ts";
 
 const APP = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-const freePort = () =>
+export const freePort = () =>
   new Promise<number>((resolve, reject) => {
     const s = netServer();
     s.once("error", reject);

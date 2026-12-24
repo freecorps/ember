@@ -51,6 +51,8 @@ export interface ResolveOptions {
    */
   secrets?: Array<{ version: number; value: string }>;
   baseURL?: string;
+  /** `defineApp({ origins })` in this env (exact origins): added to the config's `trustedOrigins`. */
+  origins?: Iterable<string>;
   database?: BetterAuthOptions["database"];
   /** Replaces `emailAndPassword.password` (the Auth DO passes its pre-hashed lookup here). */
   password?: PasswordHooks;
@@ -433,6 +435,8 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
     }),
   };
   if (baseURL) out.baseURL = baseURL;
+  const origins = [...(r.origins ?? [])];
+  if (origins.length) out.trustedOrigins = trusting(options.trustedOrigins, origins);
   if (r.secret) out.secret = r.secret;
   if (r.secrets?.length) out.secrets = r.secrets;
   if (r.database) out.database = r.database;
@@ -446,6 +450,11 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   if (r.shards) return withShardHooks(out, r.shards);
   out.plugins = plugins.map((p) => (p.id === "organization" ? acceptOnce(p) : p));
   return out;
+}
+
+/** The app's `trustedOrigins`, in the form it has, and `origins` after them. */
+function trusting(app: BetterAuthOptions["trustedOrigins"], origins: string[]): NonNullable<BetterAuthOptions["trustedOrigins"]> {
+  return typeof app === "function" ? async (request) => [...((await app(request)) ?? []), ...origins] : [...(app ?? []), ...origins];
 }
 
 type OrganizationOptions = NonNullable<Parameters<typeof organization>[0]>;

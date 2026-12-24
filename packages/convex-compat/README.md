@@ -53,14 +53,19 @@ Everything Convex has no name for is one step away: `convex.ember` is the `Ember
 ## The address
 
 Convex answers a page on any origin. Ember's WebSocket does too, but its HTTP API (`/api/query`, `/api/mutation`,
-`/api/action`) sends no CORS headers, so a browser refuses its answers to a page on another origin. From such a page:
+`/api/action`) only answers the pages of the origins that the app lists. From any other page queries and mutations of the
+hooks work, since they go over the socket, but **an action, and any call of a `ConvexHttpClient`, fails**. (On a server, or
+in React Native, both work.) List the page's origin:
 
-- Queries, mutations and signing in work: they go over the socket.
-- **An action, and any call of a `ConvexHttpClient`, fails.** On a server, or in React Native, both work.
+```ts
+// ember/ember.config.ts
+export default defineApp({ env: { WEB_URL: v.string() }, origins: (env) => [env.WEB_URL] });
+```
 
-([#729](https://github.com/freecorps/ember/issues/729) is about changing that.) For an app that calls them from the browser, serve Ember from the page's own origin: routes of the web app's domain
-(`/api/*` and `/ws`) that lead to Ember's Worker, or a proxy, as Vite's in development. On TanStack Start a server
-function with `fetchAuthAction` does it too.
+With Ember's own sign-in the origin becomes one that Better Auth trusts too, which is more than CORS:
+["Origins"](../auth/README.md#origins). Better Auth's own routes (`/api/auth/*`) stay closed to a page on another origin.
+Serve them from the page's origin, by routes of the web app's domain (`/api/*` and `/ws`) that lead to Ember's Worker, or a
+proxy, as Vite's in development; then no list is needed.
 
 ## Shards
 
