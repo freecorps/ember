@@ -56,7 +56,7 @@ describe("the role", () => {
     expect(await lookup(1, 7)).toEqual(found);
     await evictDurableObject(stub(1));
     expect(await lookup(1, 7)).toEqual(found);
-    expect(await onStorage(stub(1), tables)).toEqual(["_ember_gidx", "_ember_gidx_indexes", "_ember_gidx_sources", "_ember_gidx_sweep", "_ember_guard", "_ember_never", "_ember_proj", "_ember_proj_ord", "_ember_rt_meta"]);
+    expect(await onStorage(stub(1), tables)).toEqual(["_ember_gidx", "_ember_gidx_indexes", "_ember_gidx_sources", "_ember_gidx_sweep", "_ember_guard", "_ember_never", "_ember_proj", "_ember_proj_feed", "_ember_proj_news", "_ember_proj_ord", "_ember_rt_meta"]);
     expect(await rows(1, "SELECT k, v FROM _ember_rt_meta ORDER BY k")).toEqual([["dir_layout", JSON.stringify({ layout: "buckets", n: N, incarnation: "inc-1" })], ["dir_role", "gidx:1"], ["rt_schema", "dir"]]);
   });
 

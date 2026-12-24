@@ -5,11 +5,12 @@
 // Everything it holds can be sent again by the shards. So where a catalog bucket keeps what it finds, this one empties
 // itself: after a transaction saved halfway, when an older runtime took the empty object for an app shard, and when its role is gone.
 
-import { askProjectionBucket, GIDX_BUCKET_DDL, GidxBucket, PROJECTION_BUCKET_DDL, ProjectionBucket, q, type GidxLookup, type GidxMessage, type GidxReply, type ProjectionCall, type ProjectionPage, type ProjectionQuery, type ProjectionReply, type SqlDriver, type SqlRow } from "@freecorps/ember-server";
+import { askProjectionBucket, DIR_PROTOCOL, GIDX_BUCKET_DDL, GidxBucket, PROJECTION_BUCKET_DDL, ProjectionBucket, q, type GidxLookup, type GidxMessage, type GidxReply, type HopAnswer, type ProjectionCall, type ProjectionHopRow, type ProjectionPage, type ProjectionQuery, type ProjectionReply, type SqlDriver, type SqlRow } from "@freecorps/ember-server";
 import { isSavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { DirectoryObject, dirNow, dirRandom, dirRoleText, refuse, type DirAnswer, type DirLayoutArgs, type DirRefusal } from "./directory.ts";
 import { RateWindow } from "./directory-recovery.ts";
 import { INDEX_SENDER } from "./index-sender.ts";
+import type { ProjectionNoticeArgs, ProjectionPullArgs } from "./projection-puller.ts";
 
 /**
  * What a bucket admits per second (§3.5): lookups and deliveries apart, so that strangers who drive lookups cannot keep the
@@ -108,7 +109,7 @@ export class IndexBucket extends DirectoryObject {
 
   /** When the alarm has work (null: none). At boot the platform may have given up on it. */
   nextAt(): number | null {
-    const at = [this.gidx.nextAt(), this.projections.nextAt(dirNow())].filter((x) => x !== null);
+    const at = [this.gidx.nextAt(), this.projections.nextAt(dirNow()), this.projections.feed.nextAt()].filter((x) => x !== null);
     return at.length ? Math.min(...at) : null;
   }
 
@@ -178,6 +179,29 @@ export class IndexBucket extends DirectoryObject {
     return { ok: true, ...page };
   }
 
+  /** `global:main`'s question about a projection with a named target (docs/design/projections.md §2.1). It is a receipt too, so it writes. */
+  pull(a: ProjectionPullArgs): DirAnswer<{ answer: HopAnswer<ProjectionHopRow> }> {
+    const bad = this.check(a) ?? this.busy("reads", 1);
+    if (bad) return bad;
+    const before = this.projections.rowsRead;
+    const answer = this.write(a, () => this.projections.hop(a, dirNow()));
+    this.reads.charge(readUnits({ sent: "over" in answer ? 0 : answer.rows.length, rowsRead: this.projections.rowsRead - before }));
+    return { ok: true, answer };
+  }
+
+  /** In an alarm turn: the notice to `global:main` that is due, or null. It counts as given before it goes out. */
+  notice(): ProjectionNoticeArgs | null {
+    const record = this.record();
+    if (!record || (this.projections.feed.nextAt() ?? Infinity) > dirNow()) return null;
+    const projs = this.db.transaction(() => this.projections.feed.notice(dirNow()));
+    return { b: (this.role as { b: number }).b, p: DIR_PROTOCOL, n: record.n, incarnation: record.incarnation, projs };
+  }
+
+  /** `global:main` has no table for these. */
+  unfollowed(projs: readonly string[]): void {
+    if (projs.length) this.db.transaction(() => projs.forEach((p) => this.projections.feed.drop(p)));
+  }
+
   /** The CLI's calls, saved together. `busy`: what was removed or forgotten is still being deleted, by the alarm; with no `ops` it only says that. */
   manage(a: GidxManageArgs): DirAnswer<{ answers: GidxOpAnswer[]; busy: boolean }> {
     const bad = this.check(a);
@@ -194,7 +218,10 @@ export class IndexBucket extends DirectoryObject {
         return x && o.version !== undefined ? { ...x, ...this.projections.standing(o.index, o.version, STANDING_NAMED) } : x;
       }
       if (o.op === "known") return this.gidx.known(o.shard) || this.projections.knows(o.shard);
-      return o.op === "remove" ? this.gidx.remove(o.index, o.upTo) : this.gidx.withdraw(o.index, o.upTo);
+      if (o.op === "withdraw") return this.gidx.withdraw(o.index, o.upTo);
+      const removed = this.gidx.remove(o.index, o.upTo);
+      if (removed) this.projections.feed.drop(o.index);
+      return removed;
     };
     // One that nobody wrote to keeps no layout because somebody looked.
     const answers = a.ops.some((o) => !readsOnly(o)) ? this.write(a, () => {

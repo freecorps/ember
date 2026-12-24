@@ -100,3 +100,46 @@ it("a page of a list reads what it shows, however many rows the projection has; 
     // A `version` that is still being built: docs/design/projections.md §4.
     expect(read(list(2, "n"))).toBeGreaterThan(60_000);
   }));
+
+it("a named target: what a changed row, the notice, the question and the receipt write in the bucket, and that a question reads only its page", () =>
+  runInDurableObject(shardStub("room:projection-hop-rows"), (_o, state) => {
+    const d = new DoSqlDriver(state.storage);
+    for (const s of [...GIDX_BUCKET_DDL, ...PROJECTION_BUCKET_DDL]) d.exec(s);
+    const registry = new GidxBucket(d, () => "own", undefined, () => 0);
+    const bucket = new ProjectionBucket(d, registry);
+    const { inc } = registry.announce(ID, 1, "");
+    registry.ready(ID, 1, inc, "");
+    const cost = <R>(f: () => R): [number, number, R] => {
+      const [r, w] = [d.rowsRead, d.rowsWritten];
+      const x = d.transaction(f);
+      return [d.rowsRead - r, d.rowsWritten - w, x];
+    };
+    const v = new Map<string, number>();
+    const put = (shard: string, n: number, to = true) => {
+      const next = (v.get(shard) ?? 0) + 1;
+      v.set(shard, next);
+      return cost(() => bucket.receive({ shard, proj: ID, build: 1, version: 1, nonce: "a", was: next === 1 ? inc : "a", v: next, says: "value", value: { n }, order: {}, ...(to ? { to: true as const } : {}) }, 0))[1];
+    };
+    const ask = (token: string | null, o: object = { news: true }) => cost(() => bucket.hop({ proj: ID, version: 1, ask: { token, ...o } as never }, 0));
+    const many = Array.from({ length: 100 }, (_, i) => `org:${i}`);
+    // The feed's own row is written with the first change.
+    for (const s of many) put(s, 0);
+    let token = (ask(null)[2] as { token: string }).token;
+    for (let more = true; more; ) {
+      const a = ask(token)[2] as unknown as { token: string; rows: unknown[] };
+      token = a.token;
+      more = a.rows.length > 0;
+    }
+    expect(ask(token)[1], "a question with nothing to answer").toBe(0);
+
+    // The value, its entry, and the first one the time of the notice.
+    expect([put("org:1", 1), put("org:2", 1), put("org:1", 2)]).toEqual([3, 2, 1]);
+    const [, notice, projs] = cost(() => bucket.feed.notice(2_000));
+    expect([notice, projs]).toEqual([1, [ID]]);
+    const [read, answered, a] = ask(token);
+    expect(a).toMatchObject({ rows: [{ shard: "org:1" }, { shard: "org:2" }], gone: [] });
+    // The two entries, and the token.
+    expect(answered).toBe(3);
+    expect(read).toBeLessThan(20);
+    expect(ask((a as { token: string }).token)[1], "the receipt").toBe(1);
+  }));
