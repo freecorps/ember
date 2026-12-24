@@ -12,6 +12,7 @@ import { inType, isAsync, promiseText, isFnNode, keyOf, lazy, LOGICAL, norm, par
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
+import { ownMember } from "./records.ts";
 import { OF_CONVEX } from "./touches.ts";
 import { planKeep, type KeepPlan } from "./kept.ts";
 
@@ -292,10 +293,11 @@ export class Caches {
   /**
    * The first place where the ctx of a handler or of a trigger goes where a member of it could be read without its name, so
    * that `onCtx` would not see it; undefined when there is none. What is accepted: `ctx.name` and `ctx["name"]`, another name
-   * for it, a copy (`{ ...ctx, user }`), an argument of functions of the app (followed there, in an object too:
-   * `open({ ctx, id })`), what these give back, a question (`if (ctx)`), and an argument of a package, which knows no name of
-   * the app's, unless it is given what holds a function of the app too. Anything else is such a place. It is looked for from
-   * the ctx of each handler and trigger, and from each parameter that is a ctx by its type, whoever calls it.
+   * for it, a copy (`{ ...ctx, user }`), a member of an object that is written in the same function (`box.ctx = ctx`), an
+   * argument of functions of the app (followed there, in an object too: `open({ ctx, id })`), what these give back, a question
+   * (`if (ctx)`), and an argument of a package, which knows no name of the app's, unless it is given what holds a function of
+   * the app too. Anything else is such a place. It is looked for from the ctx of each handler and trigger, and from each
+   * parameter that is a ctx by its type, whoever calls it.
    */
   private strayCtx(): ts.Node | undefined {
     if (this.strays) return this.strays.at;
@@ -378,6 +380,9 @@ export class Caches {
       if (ts.isBinaryExpression(p)) {
         const op = p.operatorToken.kind;
         if (LOGICAL.has(op)) return use(p, key);
+        const own = op === ts.SyntaxKind.EqualsToken && !key ? ownMember(a, skipOuter(p.left)) : undefined;
+        const box = own?.parent as ts.ObjectLiteralExpression | undefined;
+        if (own && box && !box.properties.some((q) => this.asksItself(q, ANY))) return p.left === x ? undefined : (use(box, keyOf(own.name)!), use(p, key));
         if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.InKeyword) return;
       }
       stray(p);

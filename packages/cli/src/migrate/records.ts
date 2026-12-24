@@ -479,7 +479,7 @@ class Walk {
       if (p.left === x) return undefined;
       const to = skipOuter(p.left);
       const d = ts.isIdentifier(to) ? this.a.declOf(to) : undefined;
-      const own = d ? undefined : this.ownMember(to);
+      const own = d ? undefined : ownMember(this.a, to);
       if (own) {
         this.within(this.frame && isIn(own, this.frame.fn) ? this.frame : undefined, () => this.member(own, path));
         return this.follow(p, path);
@@ -493,17 +493,6 @@ class Walk {
     return passes ? this.follow(p, path) : this.lost(x);
   }
 
-  /** `box.ctx` of `const box = { ctx, … }`, an object written in the same function: what is put there goes where the member of the literal does. */
-  private ownMember(to: ts.Expression): ts.PropertyAssignment | ts.ShorthandPropertyAssignment | undefined {
-    if (!ts.isPropertyAccessExpression(to)) return undefined;
-    const on = skipOuter(to.expression);
-    const init = ts.isIdentifier(on) ? this.a.constInit(on) : undefined;
-    const o = init && skipOuter(init);
-    if (!o || !ts.isObjectLiteralExpression(o) || !enclosing(o) || enclosing(o) !== enclosing(to)) return undefined;
-    const same = o.properties.filter((m) => !ts.isSpreadAssignment(m) && keyOf(m.name) === to.name.text);
-    const [p] = same;
-    return p && same.length === 1 && (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) ? p : undefined;
-  }
   /** `x.k`, `x[k]`. */
   private access(p: ts.PropertyAccessExpression | ts.ElementAccessExpression, path: Path): void {
     const [k, ...rest] = path;
@@ -683,6 +672,17 @@ export const enclosing = (n: ts.Node): FnNode | undefined => {
   let p: ts.Node | undefined = n.parent;
   while (p && !ts.isFunctionLike(p) && !ts.isClassLike(p)) p = p.parent;
   return p && isFnNode(p) ? p : undefined;
+};
+/** `box.ctx` of `const box = { ctx, … }`, an object written in the same function: what is put there goes where the member of the literal does. */
+export const ownMember = (a: Analysis, to: ts.Expression): ts.PropertyAssignment | ts.ShorthandPropertyAssignment | undefined => {
+  if (!ts.isPropertyAccessExpression(to)) return undefined;
+  const on = skipOuter(to.expression);
+  const init = ts.isIdentifier(on) ? a.constInit(on) : undefined;
+  const o = init && skipOuter(init);
+  if (!o || !ts.isObjectLiteralExpression(o) || !enclosing(o) || enclosing(o) !== enclosing(to)) return undefined;
+  const same = o.properties.filter((m) => !ts.isSpreadAssignment(m) && keyOf(m.name) === to.name.text);
+  const [p] = same;
+  return p && same.length === 1 && (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) ? p : undefined;
 };
 /** What a class or a function has in it that runs with the `this` around it: `extends`, computed names, decorators. */
 const outsideOf = (n: ts.Node): ts.Node[] => {
