@@ -35,7 +35,7 @@ import { awaits, testOf } from "./held.ts";
 import { LeftUnderWay } from "./left.ts";
 import { ownCtx } from "./own-ctx.ts";
 import { Races } from "./races.ts";
-import { clash, Database, type SharedRow, type Touches } from "./touches.ts";
+import { clash, Database, isCounting, type SharedRow, type Touches } from "./touches.ts";
 
 /** Why a function stays async: `verb` and `klass.why` are the sentence ("uses `p` ..."). */
 export interface Started {
@@ -752,7 +752,8 @@ export class StartedCalls {
   goesBy(n: ts.Node, x: ts.Node): boolean {
     const none = { reads: new Set<string>(), writes: new Set<string>() };
     const { sees } = this.db.of(n);
-    return sees.size > 0 && clash({ ...none, changes: new Map(), sees }, { ...none, changes: this.db.of(isFnNode(x) ? (x.body ?? x) : x).changes, sees: new Set() });
+    const does = this.db.of(isFnNode(x) ? (x.body ?? x) : x);
+    return sees.size > 0 && (isCounting({ sees }, does) || clash({ ...none, changes: new Map(), sees }, { ...none, changes: does.changes, sees: new Set() }));
   }
   /** Whether what `x` runs may write a table that `n` reads. */
   isWrittenBy(n: ts.Node, x: ts.Node): boolean {

@@ -17,6 +17,9 @@ export type Outcome = { value?: unknown; error?: string; rows: Rows };
 class Db {
   readonly rows: Rows;
   private n = 0;
+  private asked = 0;
+  /** `ctx.meta`: how many reads were done so far. */
+  readonly meta = { getTransactionMetrics: () => ({ documentsRead: { used: this.asked } }) };
   constructor(rows: Rows) {
     this.rows = structuredClone(rows);
   }
@@ -25,10 +28,12 @@ class Db {
     return [list, list.findIndex((r) => r._id === id)];
   }
   get(id: string): Row | null {
+    this.asked++;
     const [list, i] = this.at(id);
     return i < 0 ? null : structuredClone(list[i]!);
   }
   collect(table: string): Row[] {
+    this.asked++;
     return structuredClone(this.rows[table] ?? []);
   }
   insert(table: string, doc: object): string {
@@ -134,6 +139,7 @@ export async function runConvex(handler: Handler, args: unknown, rows: Rows): Pr
       delete: (id: string) => step(false, () => db.delete(id)),
     },
     runQuery: (ref: Ref, args: unknown) => step(false, () => ref(db, args)),
+    meta: { getTransactionMetrics: () => step(true, () => db.meta.getTransactionMetrics()) },
   };
   const unhandled: unknown[] = [];
   const onUnhandled = (e: unknown) => void unhandled.push(e);
@@ -168,7 +174,7 @@ export async function runConvex(handler: Handler, args: unknown, rows: Rows): Pr
 /** The converted handler as Ember runs it. */
 export function runEmber(handler: Handler, args: unknown, rows: Rows): Outcome {
   const db = new Db(rows);
-  const ctx = { db: { get: (id: string) => db.get(id), query: query((t) => db.collect(t)), insert: (t: string, d: object) => db.insert(t, d), patch: (id: string, d: object) => db.patch(id, d), delete: (id: string) => db.delete(id) }, runQuery: (ref: Ref, args: unknown) => ref(db, args) };
+  const ctx = { db: { get: (id: string) => db.get(id), query: query((t) => db.collect(t)), insert: (t: string, d: object) => db.insert(t, d), patch: (id: string, d: object) => db.patch(id, d), delete: (id: string) => db.delete(id) }, runQuery: (ref: Ref, args: unknown) => ref(db, args), meta: db.meta };
   try {
     const value = syncRun("mutation", "f", () => handler(ctx, args)); // (which ends with a failure under `keep` that nothing read)
     if (typeof (value as { then?: unknown } | null)?.then === "function") return { error: "AsyncHandler", rows };

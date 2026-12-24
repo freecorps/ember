@@ -223,6 +223,7 @@ describe("a memo kept by `ctx.db`, whose failed load is caught", () => {
     ["in a mutation that wrote the table before it", f(`for (const k of ids) if (await ctx.db.get(k)) await ctx.db.patch(k, { name: "was" }); ${NAMES} return out;`)],
     ["in a helper, whose caller wrote it before", `${all}${f(`${PUT} return [await namesOf(ctx, ids), await namesOf(ctx, ids)];`)}`],
     ["in a helper of a record, whose caller writes another table", `${all}const JOBS = { namesOf };\n${f("const a = await JOBS.namesOf(ctx, ids); await log(ctx, a.join()); return [a, await JOBS.namesOf(ctx, ids)];")}`],
+    ["in a mutation that asks after it how much was read", `const enough = async (ctx: MutationCtx) => { if ((await ctx.meta.getTransactionMetrics()).documentsRead.used > 99) throw new Error("too many"); };\n${f(`${NAMES} await enough(ctx); return out;`)}`],
     ["caught nowhere, and the table is written", f(`const d = await known(ctx, id); await ctx.db.patch(id, { name: "x" }); return [d.name, (await known(ctx, id)).name];`)],
   ]))("%s: converts", async (_, source) => {
     expect(await converts(source)).toMatch(/new WeakMap<object, Map<string, (Item|unknown)>>/);
@@ -1374,6 +1375,7 @@ ${f("const trip: Trip = { counts: new Map(), names: new Set() }; const out: unkn
     ["by functions in it, one after the other", app(`${OWN} const all = async () => { const rows = await rowsOf(ctx, "items"); ${ADD} }; const more = async () => { const rows = await rowsOf(ctx, "logs"); ${ADD} }; await all(); await more(); ${END}`)],
     ["by one that another one in it calls", app(`${OWN} async function all(table: "items" | "logs") { for (const r of await rowsOf(ctx, table)) put(r.name); } const put = (name: string) => { cut = names.has(name); names.add(name); }; await all("items"); await all("logs"); ${END}`)],
     ["by what is run for each of a list", app(`${OWN} const rows = await rowsOf(ctx, "items"); rows.forEach((r) => { if (names.has(r.name)) cut = true; names.add(r.name); }); ${END}`)],
+    ["by what is run with what is waited for", app(`${OWN} await rowsOf(ctx, "items").then((rows) => { ${ADD} }); const put = (more: Row[]) => { cut ||= more.length > 9; }; put(await rowsOf(ctx, "logs")); ${END}`, "type Row = { name: string };\n")],
     ["by what is run for each of a list, all waited for", app(`${OWN} const tables = ["items", "logs"] as const; await Promise.all(tables.map(async (table) => { for (const r of await rowsOf(ctx, table)) names.add(r.name); })); ${END}`)],
   ])("%s: converts", async (_, source) => {
     await converts(source, undefined, undefined, undefined, TYPED);
@@ -1399,8 +1401,105 @@ ${f("const trip: Trip = { counts: new Map(), names: new Set() }; const out: unkn
   });
   it.each<[string, string]>([
     ["are not waited for", app(`${OWN} ${ALL} void all(); ${END}`)],
+    ["run with what is not waited for", app(`${OWN} void rowsOf(ctx, "items").then((rows) => { ${ADD} }); ${END}`)],
     ["may still go on when a failure is caught", app(`${OWN} ${ALL} const bad = async () => { cut = true; await sure(ctx, "items:x" as ItemId); }; try { await Promise.all([bad(), all()]); } catch { cut = false; } ${END}`)],
   ])("functions in it that %s: stays", (_, source) => {
     stays(source, /namesOf stays async/, TYPED);
+  });
+});
+
+describe("a `Proxy` of anything in the app, and a load that reads a member of what may be one", () => {
+  /** `known` starts its load before it waits for something else, so the load may do nothing but read, and `lengthOf` is given what may be a `Proxy`. */
+  const app = (more: string, reads = 'return (tag.text ?? "").length;') => `type Trip = { lengths: Map<string, Promise<number>> };
+type Tag = { text?: string; box?: { wide: number }; print?: () => string };
+${more}
+async function known(ctx: QueryCtx, trip: Trip, id: ItemId): Promise<number> { const hit = trip.lengths.get(id); if (hit) return await hit; const p = load(ctx, id); trip.lengths.set(id, p); await ctx.db.get(id); return await p; }
+async function load(ctx: QueryCtx, id: ItemId): Promise<number> { const row = await ctx.db.get(id); return lengthOf(JSON.parse(JSON.stringify(row ? { text: row.name, box: { wide: 2 } } : {})) as Tag); }
+export function lengthOf(tag: Tag): number { ${reads} }
+${f("const trip: Trip = { lengths: new Map() }; const out: unknown[] = []; for (const k of [...ids, id]) out.push(await known(ctx, trip, k)); return out;", "query")}`;
+  const over = (handler: string, more = "") => `${more}const view = <T extends object>(of: T): T => new Proxy(of, ${handler});\nexport const viewed = (of: unknown) => view(of as object);\n`;
+  /** One that counts the calls of two members, and wraps a third, once. */
+  const counting = ({ calls = "view(of as object)", key = 'key === "system" && ' } = {}) => `export function counting(of: unknown) {
+  let calls = 0;
+  let inner: object | undefined;
+  const view = <T extends object>(at: T): T => new Proxy(at, {
+    get(to, key) {
+      const has = Reflect.get(to, key, to) as unknown;
+      if (key === "print" || key === "send") return (...args: unknown[]) => { calls++; if (calls > 99) throw new Error("many"); return (has as (...args: unknown[]) => unknown).apply(to, args); };
+      if (${key}typeof has === "object" && has !== null) { inner ??= view(has); return inner; }
+      return typeof has === "function" ? has.bind(to) : has;
+    },
+  });
+  return { of: ${calls}, calls: () => calls };
+}
+`;
+  const PLAIN = "{ get: (to, key) => Reflect.get(to, key) }";
+  it.each<[string, string]>([
+    ["with no `get`", app(over("{}"))],
+    ["that gives what its target has", app(over(PLAIN))],
+    ["that gives what its target has, by its key", app(over("{ get(to: any, key) { return to[key]; } }"))],
+    ["that gives a function of its target bound to it", app(over('{ get(to, key, self) { const has = Reflect.get(to, key, self) as unknown; return typeof has === "function" ? has.bind(to) : has; } }'))],
+    ["that gives a `Proxy` of what is in it", app(over('{ get(to, key) { const has = Reflect.get(to, key) as unknown; return typeof has === "object" && has !== null ? view(has) : has; } }'), "return tag.box?.wide ?? 0;")],
+    ["that gives a function of its own for some names", app(counting())],
+    ["that gives a function of its own for some names, and a pattern", app(counting(), 'const { text, box } = tag; return (text ?? "").length + (box ? box.wide : 0);')],
+    ["that gives a function of its own for some names, and a text of all of it", app(counting(), "return JSON.stringify(tag).length + `${tag.text}`.length;")],
+    ["that gives a function of its own for some names, and what was thrown", app(counting(), 'try { return (tag.text ?? "").length; } catch (e) { return (e as { data?: { n?: number } } | null)?.data?.n ?? 0; }')],
+    ["that gives a function of its own, and a member that is none", app(over('{ get(to, key) { const has = Reflect.get(to, key) as unknown; return typeof has === "function" ? () => 1 : has; } }'))],
+  ])("%s: converts", async (_, source) => {
+    await converts(source, undefined, undefined, undefined, TYPED);
+  });
+  const ANYTHING = /starts what `trip\.lengths` holds, and it is waited for later \(a\.ts:\d+\): it changes something/;
+  it.each<[string, string]>([
+    // By what its `get` does.
+    ["whose `get` writes to the database", app(`export const viewed = (ctx: MutationCtx, of: unknown) => new Proxy(of as object, { get(to, key) { void ctx.db.insert("logs", { name: "read" }); return Reflect.get(to, key); } });\n`)],
+    ["whose `get` starts a function of the app that writes", app(over('{ get(to, key) { void log(CTX.at!, "read"); return Reflect.get(to, key); } }', "const CTX: { at?: MutationCtx } = {};\n"))],
+    ["whose `get` changes what it was made with", app("export const viewed = (seen: { n: number }, of: unknown) => new Proxy(of as object, { get(to, key) { seen.n++; return Reflect.get(to, key); } });\n")],
+    ["whose `get` changes its target", app(over("{ get(to: any, key) { to.seen = true; return to[key]; } }"))],
+    ["whose `get` calls what it was given", app("export const viewed = (of: unknown, on: (key: unknown) => void) => new Proxy(of as object, { get(to, key) { on(key); return Reflect.get(to, key); } });\n")],
+    // By what its `get` gives.
+    ["whose `get` gives an object of its own", app(over("{ get: () => ({ wide: 1 }) }"))],
+    ["whose `get` gives what it was made with", app("export const viewed = (box: unknown, of: unknown) => new Proxy(of as object, { get(to, key) { return key === \"box\" ? box : Reflect.get(to, key); } });\n")],
+    ["whose `get` gives another member", app(over('{ get: (to, key) => Reflect.get(to, key === "text" ? "name" : key) }'))],
+    ["whose `get` gives a member of another object", app(over("{ get: (to, key) => Reflect.get(OTHER, key) }", "const OTHER: object = {};\n"))],
+    ["whose `get` may throw", app(over('{ get(to, key) { if (!(key in to)) throw new Error("none"); return Reflect.get(to, key); } }'))],
+    ["whose `get` is async", app(over("{ get: async (to, key) => Reflect.get(to, key) }"))],
+    ["whose `get` has a `this`", app(over("{ get(to, key) { void this; return Reflect.get(to, key); } }"))],
+    ["that keeps one `Proxy` for each name", app(counting({ key: "" }))],
+    ["that keeps one `Proxy` for two targets", app(counting({ calls: "[view(of as object), view({})]" }))],
+    ["that gives a function of its own, which is called", app(counting(), 'return tag.print ? tag.print().length : 0;')],
+    // By its handler.
+    ["whose handler has a name", app("const HANDLER: ProxyHandler<object> = { get: (to, key) => Reflect.get(to, key) };\nexport const viewed = (of: unknown) => new Proxy(of as object, HANDLER);\n")],
+    ["whose handler has all of another", app(over("{ ...HANDLER }", "const HANDLER: ProxyHandler<object> = {};\n"))],
+    ["whose handler has a name that is worked out", app(over("{ [TRAP]: (to: object, key: string) => Reflect.get(to, key) }", 'const TRAP: "get" | "has" = "get";\n'))],
+    ["whose `get` has a name", app(over("{ get }", "const get = (to: object, key: string | symbol): unknown => Reflect.get(to, key);\n"))],
+    ["whose handler has a `set` too", app(over("{ get: (to, key) => Reflect.get(to, key), set: () => true }"))],
+    ["whose handler has a `has`", app(over("{ has: () => true }"))],
+    ["that can be revoked", app(`export const viewed = (of: unknown) => Proxy.revocable(of as object, ${PLAIN});\n`)],
+    ["beside one that is not known", app(`${over(PLAIN)}export const made = (of: object) => Object.create(of, {}) as unknown;\n`)],
+  ])("%s: stays", (_, source) => {
+    stays(source, ANYTHING, TYPED);
+  });
+  it.each<[string, string, string?]>([
+    // (By the type of a row it is no `Proxy` of anything.)
+    ["a row, whose `get` counts, and the count is read there", 'const row = await ctx.db.get(id); const seen = { n: 0 }; const at = new Proxy(row!, { get(to, key) { seen.n++; return Reflect.get(to, key); } }); const name = async () => { await ctx.db.get(id); return at.name; }; const count = async () => { await ctx.db.get(id); await ctx.db.get(id); return seen.n; }; return await Promise.all([count(), name()]);'],
+    ["an object, which is changed through it", "const box = { n: 0 }; const at = new Proxy(box as object, {}) as { n: number }; const put = async () => { await ctx.db.get(id); at.n = 1; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return box.n; }; return await Promise.all([see(), put()]);"],
+    ["an object, which one changes that is read through it", "const box = { n: 0 }; const at = new Proxy(box as object, {}) as { n: number }; const put = async () => { await ctx.db.get(id); box.n = 1; }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return at.n; }; return await Promise.all([see(), put()]);"],
+  ])("over %s: stays", (_, body) => {
+    stays(f(body, "query"), /one reads or changes what the other writes/, TYPED);
+  });
+});
+
+describe("how much was read so far, beside a read", () => {
+  const USED = "const used = async () => { await ctx.db.get(id); return (await ctx.meta.getTransactionMetrics()).documentsRead.used; };";
+  const BY_TURNS = /in Convex they go on by turns, one step at each `await`/;
+  it.each<[string, string]>([
+    ["that is done after its own", `${USED} return await Promise.all([used(), ctx.db.get(id)]);`],
+    ["in a call that goes on beside it", `${USED} const two = async () => { await ctx.db.get(id); return await ctx.db.get(id); }; return await Promise.all([two(), used()]);`],
+    ["in the same call, for each of a list", "return await Promise.all(ids.map(async (k) => { await ctx.db.get(k); return (await ctx.meta.getTransactionMetrics()).documentsRead.used; }));"],
+  ])("%s: stays", (_, body) => {
+    stays(f(body, "query"), BY_TURNS);
+  });
+  it("that is done at once, before it: converts", async () => {
+    await converts(f(`${USED} return await Promise.all([ctx.db.get(id), used()]);`, "query"));
   });
 });
