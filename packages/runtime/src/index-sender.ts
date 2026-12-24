@@ -259,7 +259,7 @@ export class IndexSender {
   /** It ends, and what is due goes on: in this invocation, or in the next one if this one's calls are spent. */
   endTurn(): void {
     const t = this.turn;
-    clearTimeout(t?.timer);
+    if (t?.timer !== undefined) clearTimeout(t.timer);
     this.turn = null;
     this.kick(t ?? undefined);
   }
@@ -268,7 +268,7 @@ export class IndexSender {
   private watch(least: number): void {
     const t = this.turn;
     if (!t) return;
-    clearTimeout(t.timer);
+    if (t.timer !== undefined) clearTimeout(t.timer);
     if (this.running || t.calls >= INDEX_SENDER.runCalls || !this.active || !this.secret || this.host.sendsAs() === null) return;
     const now = Date.now();
     const at = this.dueAt(now);
