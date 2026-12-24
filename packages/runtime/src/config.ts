@@ -63,6 +63,20 @@ export interface EmberAuthVerifyOptions {
    * workerd does not cancel it when the response ends.
    */
   waitUntil?: (p: Promise<unknown>) => void;
+  /** Set when a socket's token is asked about again (`EmberAuthHook.renews`): see {@link TokenRenewal}. */
+  renewal?: TokenRenewal;
+}
+
+/**
+ * Whose the token was when its socket showed it: a hook may check that session, or API key, by its id. The shard asks on its
+ * own, so such a check is no use of a key and, unless `used`, no sign that anybody is there (it does not extend a session).
+ */
+export interface TokenRenewal {
+  subject: string;
+  /** The identity's `sid`: the session, or the API key. */
+  sid?: string;
+  /** A client of this token sent something, on any of its sockets, since the last check that had an answer. */
+  used: boolean;
 }
 
 /** `emberAuth(...)` / `remoteAuth(...)` from `@freecorps/ember-auth/worker` satisfy this. */
@@ -84,6 +98,12 @@ export interface EmberAuthHook {
    * Runs in the Worker (HTTP and WS upgrade) and in the Shard (`hello`/`auth`, sensitive mutations).
    */
   verify(token: string, opts?: EmberAuthVerifyOptions): Promise<Identity | null> | Identity | null;
+  /**
+   * Whether the `exp` of an opaque token's identity says how long that answer holds, not when the token ends (#651): a
+   * socket on such a token has the shard call `verify` with it again around `exp` (docs/design/contracts.md "Renewal").
+   * Absent or false: the token ends at `exp`, and its client is asked for another. A JWT is never asked about again.
+   */
+  renews?(): boolean;
   /**
    * Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. `ctx`: the request's,
    * for work that outlives the answer (`ember.refresh`'s background feed refreshes).

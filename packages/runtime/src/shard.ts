@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { ColoCache } from "./colo.ts";
 import { installModuleEnv } from "./module-env.ts";
-import { claimKey, encodeParts, rowDiffJson, valueDiffJson, type EncodedValue } from "@freecorps/ember-values";
+import { claimKey, encodeParts, rowDiffJson, unverifiedJwtPayload, valueDiffJson, type EncodedValue } from "@freecorps/ember-values";
 import {
   createMatchIndex,
   errorInfo,
@@ -87,6 +87,7 @@ import {
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
+import { renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -303,14 +304,17 @@ const JOB_GC_MAX = 20_000;
  */
 const RUNNING_RECOVERY_MS = 5 * 60_000;
 const MAX_ATTACHMENT_BYTES = 16_000;
+/** What may wait behind a socket's renewal (`Shard.renew`): over it the socket is closed, and its client sends all of it again. */
+const MAX_WAITING_FRAMES = 256;
+const MAX_WAITING_BYTES = 1024 * 1024;
 /** A client is told that its identity does not fit in its socket (`Shard.saveAttachment`): never run with a part of it (#541). */
 const IDENTITY_TOO_LARGE = { code: "unauthenticated", message: "the identity does not fit in this WebSocket: its claims and the channels the socket is in share 16 KB. Make the claims smaller, leave channels, or call over HTTP" };
 /**
  * `a` with the fields that must fit at any later time, whatever else is there: `hold` (`gateSettled`), `tok`
- * (`markTokenSids`) and an `exp` (`revokeSockets`). What an attachment is measured by, so writing one never makes one too
- * large.
+ * (`markTokenSids`), an `exp` (`endAccess`) and a later `renew`. What an attachment is measured by, so writing one never
+ * makes one too large.
  */
-const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number.MAX_SAFE_INTEGER, identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
+const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number.MAX_SAFE_INTEGER, ...(a.renew === undefined ? {} : { renew: Number.MAX_SAFE_INTEGER }), identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
 /**
  * An identity as a socket keeps it: it always has the key `claims`, `undefined` when the app's hook gave none (a
  * structured clone keeps it, JSON leaves it out). A clone, since the app's `verify` may keep, and change, the one it gave;
@@ -621,6 +625,12 @@ export interface Attachment {
    * only): a boot that finds it lost them to an eviction, so it cuts the socket and closes it at the period's end.
    */
   hold?: number;
+  /**
+   * The identity's `exp` only says how long the token's answer holds (`EmberAuthHook.renews`): the shard asks about
+   * `token` again from this time on (ms), when the socket has traffic. 0: it ended, and frames or patches wait for the
+   * answer; a boot that finds it lost them, so it closes the socket.
+   */
+  renew?: number;
 }
 
 /** Options of the `mutation` RPC. */
@@ -1128,6 +1138,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Gates of queries with `authorize`, per (fn, args, identity). */
   private readonly gates = new Map<string, GateEntry>();
   private readonly chains = new Map<string, Promise<void>>();
+  /** What the opaque tokens of this shard's sockets answer now: one check per token (#651). */
+  private readonly tokenChecks = new TokenChecks(async (token, renewal) => {
+    const identity = await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal });
+    return identity ? outsideIdentity(identity) : null;
+  }, () => [...this.attachments.values()].map((a) => a.token));
+  /** Sids whose identity still holds and is being asked about again: nothing waits for it. */
+  private readonly renewingEarly = new Set<string>();
+  /** Sids whose identity ended and is being asked about again (`renew`), with what came in meanwhile. */
+  private readonly renewing = new Map<string, { done: Promise<void>; frames: number; bytes: number }>();
   /** Read-set index over `queries` (interval structure per (table, index); PLAN §4). */
   private index!: MatchIndex<string>;
   /** fn -> every table any run of it touched: a failing query is re-run only on commits to these. */
@@ -1962,6 +1981,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       try {
         const att = ws.deserializeAttachment() as Attachment | null;
         if (claimsCut(att)) this.closeSignedOut(ws, att!);
+        // The mutations it held are gone, and nothing here will answer them.
+        else if (att?.renew === 0) this.closeToRetry(ws, att, "ember: interrupted");
         else this.send(ws, { t: "err", code: err.code, message: err.message });
       } catch {
         // a closing socket
@@ -2005,6 +2026,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const att = ws.deserializeAttachment() as Attachment | null;
       if (!att?.sid) continue;
       if (claimsCut(att)) this.closeSignedOut(ws, att);
+      else if (att.renew === 0) this.closeToRetry(ws, att, "ember: interrupted");
       else live.set(att.sid, { ws, att });
     }
     for (const [sid, { ws, att }] of live) {
@@ -5024,11 +5046,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * True when the socket's identity has expired (checked at patch time): its patches stop, and it is told
-   * `authExpired` once until it sends `auth`.
+   * `authExpired` once until it sends `auth`. One that the shard renews itself (`Attachment.renew`) is told nothing: it
+   * gets every value again after that.
    */
   private expiredSocket(sid: string): boolean {
     const att = this.attachments.get(sid);
-    if (!att || !(isExpired(att.identity) || this.isRevoked(att.identity))) return false;
+    if (!att) return false;
+    const revoked = this.isRevoked(att.identity);
+    if (!revoked && att.renew !== undefined) {
+      const ws = this.sockets.get(sid);
+      const over = isExpired(att.identity);
+      if (ws && over) void this.renew(ws, sid);
+      else if (ws) this.renewEarly(ws, att);
+      return over;
+    }
+    if (!revoked && !isExpired(att.identity)) return false;
     if (!this.expiredNotified.has(sid)) {
       this.expiredNotified.add(sid);
       const ws = this.sockets.get(sid);
@@ -7787,7 +7819,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const pair = new WebSocketPair();
     const server = pair[1];
     const sid = crypto.randomUUID();
-    if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
+    if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}), ...this.renewOf(token, identity) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
     this.ctx.acceptWebSocket(server, [`sid:${sid}`]);
     this.sockets.set(sid, server);
     if (this.refused) this.send(server, { t: "err", code: this.refused.code, message: this.refused.message });
@@ -7872,6 +7904,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.unarmed) this.armUnarmed();
     const att = this.attachmentOf(ws);
     this.eph.touch(att.sid);
+    const waiting = this.renewing.get(att.sid);
+    if (waiting && att.renew === 0 && (++waiting.frames > MAX_WAITING_FRAMES || (waiting.bytes += typeof data === "string" ? data.length : data.byteLength) > MAX_WAITING_BYTES)) {
+      return this.closeToRetry(ws, att, "ember: too much waits for the session's check");
+    }
     // Serialize handling per socket: `hello` may await token verification.
     const prev = this.chains.get(att.sid) ?? Promise.resolve();
     const pulling = this.pullGate();
@@ -7913,6 +7949,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.send(ws, { t: "err", code: "no_hello", message: "send hello first" });
       return;
     }
+    // An identity that the shard renews itself: the frame runs under the renewed one, in its place.
+    if (att.renew !== undefined && (msg.t === "sub" || msg.t === "mut" || msg.t === "q" || msg.t === "join" || msg.t === "pub")) {
+      if (att.token) this.tokenChecks.used(att.token);
+      while (att.renew !== undefined && isExpired(att.identity) && !this.isRevoked(att.identity)) {
+        await this.renew(ws, att.sid);
+        // Closed meanwhile, by either side: the frame was not answered, so its client sends it again.
+        if (this.cut.has(ws) || this.sockets.get(att.sid) !== ws) return;
+        att = this.attachmentOf(ws);
+      }
+      this.renewEarly(ws, att);
+    }
     // An expired (or revoked) token never runs anything anonymously: the frame is refused until the client sends `auth`.
     if ((msg.t === "sub" || msg.t === "mut" || msg.t === "q") && (isExpired(att.identity) || this.isRevoked(att.identity))) {
       const error = { code: "auth_expired", message: "the token expired; send {t:\"auth\"} with a fresh one" };
@@ -7949,7 +7996,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const identity = verified ?? current.identity;
         const token = verified ? msg.token : current.token;
         // What this hello negotiates replaces what an earlier one did (a hello racing another past the check above).
-        const { token: _old, ack: _ack, rum: _rum, ...prevAtt } = current;
+        const { token: _old, ack: _ack, rum: _rum, renew: renewAt, ...prevAtt } = current;
+        const renew = verified ? this.renewOf(token, verified) : renewAt !== undefined ? { renew: renewAt } : {};
         const rowdiff = msg.features?.includes("rowdiff") === true;
         const vdiff = msg.features?.includes("vdiff") === true;
         const ident = msg.features?.includes("ident") === true;
@@ -7958,11 +8006,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const zframe = msg.features?.includes("zframe") === true && zframeSupported();
         const rum = msg.features?.includes("rum") === true;
         const ephemeral = msg.features?.includes("ephemeral") === true;
-        att = { ...prevAtt, ...(rum ? { rum: true as const } : {}), identity, clientId: msg.clientId, hello: true, ...(identity && token ? { token } : {}), ...(rowdiff ? { rowdiff: true as const } : {}), ...(vdiff ? { vdiff: true as const } : {}), ...(ident ? { ident: true as const } : {}), ...(batch ? { batch: true as const } : {}), ...(acks ? { ack: true as const } : {}), ...(zframe ? { zframe: true as const } : {}), ...(ephemeral ? { eph: prevAtt.eph ?? { m: memberId(), ch: [] } } : {}) };
+        att = { ...prevAtt, ...(rum ? { rum: true as const } : {}), identity, clientId: msg.clientId, hello: true, ...(identity && token ? { token } : {}), ...renew, ...(rowdiff ? { rowdiff: true as const } : {}), ...(vdiff ? { vdiff: true as const } : {}), ...(ident ? { ident: true as const } : {}), ...(batch ? { batch: true as const } : {}), ...(acks ? { ack: true as const } : {}), ...(zframe ? { zframe: true as const } : {}), ...(ephemeral ? { eph: prevAtt.eph ?? { m: memberId(), ch: [] } } : {}) };
         if (!this.saveAttachment(ws, att)) {
           // Refused as an invalid token is (the client knows that it runs signed out), never cut to what fits (#541).
           this.identityRefused(ws, att);
-          const { token: _drop, ...rest } = att;
+          const { token: _drop, renew: _renew, ...rest } = att;
           att = { ...rest, identity: null };
           this.saveAttachment(ws, att);
         }
@@ -8060,48 +8108,144 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             return;
           }
         }
-        const { token: _old, ...prevAtt } = ws.deserializeAttachment() as Attachment;
-        // Attached acks are mids, keyed by the socket's identity when read back (`rebuildRegistry`, `applyRing`): under
-        // another identity they would name that identity's outcomes. Their full keys stay in `pendingAcks` and land in
-        // the next ring row; a hibernation before it loses them, which only spills those outcomes.
-        if (prevAtt.acks && identityKey(prevAtt.identity) !== identityKey(identity)) delete prevAtt.acks;
-        // A renewal (same identity and claims, a later `exp`) while every patch reached the socket: its values are
-        // current and every entry and gate it reads stays the same, so only the token changes (no re-run, no snaps).
-        // A subscription that did read a field of the token is the exception (`renewed`).
-        const renewal = sameIdentityClaims(prevAtt.identity, identity) && !this.expiredNotified.has(att.sid) && !isExpired(prevAtt.identity) && !this.isRevoked(prevAtt.identity);
-        att = { ...prevAtt, identity, ...(msg.token !== null ? { token: msg.token } : {}) };
-        if (!this.saveAttachment(ws, att)) {
-          // The client already takes this socket for the new identity's: neither the one before nor an anonymous one may
-          // run its frames. Its next socket sends the token in `hello`, whose refusal tells it that it runs signed out.
-          this.identityRefused(ws, att);
-          this.closeSignedOut(ws, prevAtt);
-          return;
-        }
-        this.expiredNotified.delete(att.sid);
-        if (renewal) {
-          // Dormant subscriptions stay dormant: their values are as current as the live ones'.
-          this.stats.authRenewals++;
-          this.renewed(ws, prevAtt);
-          return;
-        }
-        // Its channels are authorized again under the new identity (feature "ephemeral").
-        this.eph.reauth(ws, att.sid);
-        // Not a renewal: a frame still being compressed for this socket (feature "zframe") holds values of the identity
-        // before; its `snap`/`patch` are dropped unsent (as on a revocation), and the fresh snaps below replace them.
-        if (this.zsending.has(ws)) this.zcut.set(ws, (this.zcut.get(ws) ?? 0) + 1);
-        // Identity changed: every subscription of this socket is re-evaluated under the new identity (the dormant ones
-        // run first, so each has its entry to re-bind from).
-        this.warmDormant(Infinity, att.sid);
-        for (const sub of [...(this.subs.get(att.sid)?.values() ?? [])]) {
-          const old = this.queries.get(sub.key);
-          this.detach(att.sid, sub.qid);
-          const { entry, gate } = this.bind(att.sid, sub.qid, old?.fn ?? "", old?.args ?? {}, identity);
-          this.sendSnap(ws, att, sub.qid, entry, gate);
-        }
-        this.markTokenSids();
+        this.takeIdentity(ws, identity, msg.token ?? undefined, this.renewOf(msg.token ?? undefined, identity));
         return;
       }
     }
+  }
+
+  /** The socket goes on under `identity`: the one of an `auth` frame (null: signed out), or its own token's, renewed. */
+  private takeIdentity(ws: WebSocket, identity: Identity | null, token: string | undefined, renew: Pick<Attachment, "renew">): void {
+    const { token: _old, renew: _renew, ...prevAtt } = this.attachmentOf(ws);
+    const { sid } = prevAtt;
+    // Attached acks are mids, keyed by the socket's identity when read back (`rebuildRegistry`, `applyRing`): under
+    // another identity they would name that identity's outcomes. Their full keys stay in `pendingAcks` and land in
+    // the next ring row; a hibernation before it loses them, which only spills those outcomes.
+    if (prevAtt.acks && identityKey(prevAtt.identity) !== identityKey(identity)) delete prevAtt.acks;
+    // A renewal (same identity and claims, a later `exp`) while every patch reached the socket: its values are
+    // current and every entry and gate it reads stays the same, so only the token changes (no re-run, no snaps).
+    // A subscription that did read a field of the token is the exception (`renewedInPlace`).
+    const renewal = sameIdentityClaims(prevAtt.identity, identity) && !this.expiredNotified.has(sid) && !isExpired(prevAtt.identity) && !this.isRevoked(prevAtt.identity);
+    const att: Attachment = { ...prevAtt, identity, ...(token !== undefined ? { token } : {}), ...renew };
+    if (!this.saveAttachment(ws, att)) {
+      // The client already takes this socket for the new identity's: neither the one before nor an anonymous one may
+      // run its frames. Its next socket sends the token in `hello`, whose refusal tells it that it runs signed out.
+      this.identityRefused(ws, att);
+      this.closeSignedOut(ws, prevAtt);
+      return;
+    }
+    this.expiredNotified.delete(sid);
+    if (renewal) {
+      // Dormant subscriptions stay dormant: their values are as current as the live ones'.
+      this.stats.authRenewals++;
+      this.renewedInPlace(ws, prevAtt);
+      return;
+    }
+    // Its channels are authorized again under the new identity (feature "ephemeral").
+    this.eph.reauth(ws, sid);
+    // Not a renewal: a frame still being compressed for this socket (feature "zframe") holds values of the identity
+    // before; its `snap`/`patch` are dropped unsent (as on a revocation), and the fresh snaps below replace them.
+    if (this.zsending.has(ws)) this.zcut.set(ws, (this.zcut.get(ws) ?? 0) + 1);
+    // Identity changed: every subscription of this socket is re-evaluated under the new identity (the dormant ones
+    // run first, so each has its entry to re-bind from).
+    this.warmDormant(Infinity, sid);
+    for (const sub of [...(this.subs.get(sid)?.values() ?? [])]) {
+      const old = this.queries.get(sub.key);
+      this.detach(sid, sub.qid);
+      const { entry, gate } = this.bind(sid, sub.qid, old?.fn ?? "", old?.args ?? {}, identity);
+      this.sendSnap(ws, att, sub.qid, entry, gate);
+    }
+    this.markTokenSids();
+  }
+
+  /** Whether, and from when, the shard asks about `token` again (`Attachment.renew`). A JWT says itself when it ends. */
+  private renewOf(token: string | undefined, identity: Identity | null): Pick<Attachment, "renew"> {
+    if (!token || identity?.exp === undefined || !this.cfg.auth?.renews?.() || unverifiedJwtPayload(token)) return {};
+    return { renew: renewalTime(identity.exp) };
+  }
+
+  private asker(ws: WebSocket, sid: string, token: string, { subject, claims }: Identity): Asker {
+    const id = claims?.sid;
+    return {
+      renewal: () => ({ subject, ...(typeof id === "string" ? { sid: id } : {}) }),
+      waits: () => this.sockets.get(sid) === ws && this.attachmentOf(ws).token === token,
+    };
+  }
+
+  /** In the last part of an identity's life: its token is asked about again behind the traffic, and nothing waits. */
+  private renewEarly(ws: WebSocket, { sid, renew, token, identity }: Attachment): void {
+    if (!renew || renew > Date.now() || !token || !identity?.exp || this.renewingEarly.has(sid)) return;
+    const asked = this.tokenChecks.early(token, identity.exp, this.asker(ws, sid, token, identity));
+    if (!asked) return;
+    this.renewingEarly.add(sid);
+    const done = asked.then((answer) => {
+      this.renewingEarly.delete(sid);
+      if (answer) this.renewed(ws, sid, token, answer);
+    });
+    this.ctx.waitUntil(done.catch((e: unknown) => console.error(`ember: ${this.shardName ?? "?"}: a socket's renewal failed: ${messageOf(e)}`)));
+  }
+
+  /**
+   * The identity ended, but its token may not have: nothing is delivered and no frame runs until the token has answered,
+   * then every value is sent again. Once per socket at a time. No answer in time (`TokenChecks.limits`): the socket is
+   * closed, so its client reconnects, shows that it does, and sends again what was not answered.
+   */
+  private renew(ws: WebSocket, sid: string): Promise<void> {
+    let w = this.renewing.get(sid);
+    if (!w) {
+      w = { frames: 0, bytes: 0, done: Promise.resolve() };
+      this.renewing.set(sid, w);
+      // Not in this turn: a commit's delivery may be walking this socket's subscriptions.
+      w.done = Promise.resolve()
+        .then(() => this.renewOver(ws, sid))
+        .catch((e: unknown) => {
+          console.error(`ember: ${this.shardName ?? "?"}: a socket's renewal failed: ${messageOf(e)}`);
+          this.closeToRetry(ws, this.attachmentOf(ws), "ember: the session could not be renewed");
+        })
+        .finally(() => this.renewing.delete(sid));
+      this.ctx.waitUntil(w.done);
+    }
+    return w.done;
+  }
+
+  private async renewOver(ws: WebSocket, sid: string): Promise<void> {
+    if (this.sockets.get(sid) !== ws) return;
+    this.flushSubs(ws);
+    const att = this.attachmentOf(ws);
+    const { token, identity } = att;
+    // Stored first: an eviction loses what waits here, and the boot must know (`rebuildRegistry`). Ended for good, too: with
+    // a clock that is set back it would hold again, and what was not delivered would be missing.
+    if (!token || !identity || !this.saveAttachment(ws, { ...att, renew: 0, identity: { ...identity, exp: 0 } })) return this.closeToRetry(ws, att, "ember: the session could not be renewed");
+    const answer = await this.tokenChecks.insist(token, this.asker(ws, sid, token, identity));
+    if (answer) this.renewed(ws, sid, token, answer);
+    else if (this.sockets.get(sid) === ws && this.attachmentOf(ws).token === token) this.closeToRetry(ws, this.attachmentOf(ws), "ember: the session could not be checked");
+  }
+
+  /** The token of `ws` answered: the socket goes on under that identity, or without one when the session is gone. */
+  private renewed(ws: WebSocket, sid: string, token: string, { identity, renewAt }: Checked): void {
+    if (this.sockets.get(sid) !== ws || this.cut.has(ws)) return;
+    this.flushSubs(ws);
+    const att = this.attachmentOf(ws);
+    // Another token since (`auth`), or none (`revokeSockets`).
+    if (att.token !== token || !att.identity) return;
+    if (!identity || this.isRevoked(identity) || this.isRevoked(att.identity)) return this.endAccess(ws, att, this.isRevoked(identity ?? att.identity));
+    // Never back to an answer older than the socket's own: it only waits for the next one.
+    if (!isExpired(att.identity) && identity.exp !== undefined && identity.exp <= (att.identity.exp ?? 0)) {
+      if (!this.saveAttachment(ws, { ...att, renew: renewAt })) this.closeSignedOut(ws, att);
+      return;
+    }
+    this.takeIdentity(ws, kept(identity), token, identity.exp === undefined ? {} : { renew: renewAt });
+  }
+
+  /** Expired from now on: its patches stop and its frames are refused until a fresh token arrives (`auth`). */
+  private endAccess(ws: WebSocket, att: Attachment, revoked: boolean): void {
+    // A frame still being compressed for it (feature "zframe") was produced before: dropped, never sent after this.
+    if (this.zsending.has(ws)) this.zcut.set(ws, (this.zcut.get(ws) ?? 0) + 1);
+    const { token: _token, renew: _renew, ...rest } = att;
+    // A mark that cannot be kept (an older runtime's attachment with no room for it): the socket goes, not the revocation.
+    if (!this.saveAttachment(ws, { ...rest, identity: att.identity && { ...att.identity, exp: 0 } })) return this.closeSignedOut(ws, att);
+    this.expiredNotified.add(att.sid);
+    this.send(ws, { t: "authExpired", ...(revoked ? { revoked: true as const } : {}) });
   }
 
   /** Tells the client, and the operator's log, that an identity does not fit in its socket. */
@@ -8111,12 +8255,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
+   * Closes a socket so that its client reconnects (1013: with a backoff), subscribes anew and sends its unanswered
+   * mutations again. Nothing that it still sent here runs.
+   */
+  private closeToRetry(ws: WebSocket, att: Attachment, why: string): void {
+    this.closeForGood(ws, att, 1013, why);
+  }
+
+  /**
    * The token of a `hello` or an `auth` could not be checked: the client is told so, and closed with 1013, which every
    * release of it answers by coming back later with the same session. Going on would be as nobody, or as the one before.
    */
   private closeUnavailable(ws: WebSocket): void {
     this.send(ws, { t: "err", code: "auth_unavailable", message: "the token could not be checked: retry" });
-    this.closeForGood(ws, this.attachmentOf(ws), 1013, "ember: the token could not be checked");
+    this.closeToRetry(ws, this.attachmentOf(ws), "ember: the token could not be checked");
   }
 
   /** Closes a socket whose identity may not be used any more. */
@@ -8138,7 +8290,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * token. They run again under the new one, and those that changed are sent. The dormant ones of a socket that has any
    * (`tok`) run first: which they are is not known after a wake.
    */
-  private renewed(ws: WebSocket, prev: Attachment): void {
+  private renewedInPlace(ws: WebSocket, prev: Attachment): void {
     const { sid, identity } = this.attachmentOf(ws);
     const cold = new Set<string>();
     // One token has a field that the other lacks: a function may have seen its name (`callerId`).
@@ -8173,7 +8325,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * an ended session (#424): nothing runs, and the client may send it again.
    * What the mutation runs with: for a `sensitive` one the identity just checked, as over HTTP, so a role that is gone
    * counts at once (#651), and so does a revocation that reaches it by a claim that the socket's own does not have. The
-   * socket keeps its own, and its subscriptions theirs, until its next token.
+   * socket keeps its own, and its subscriptions theirs, until its next token or renewal.
    */
   private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | AuthCtx> {
     if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return { identity: att.identity };
@@ -8640,6 +8792,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.driver.exec("DELETE FROM _ember_revoked WHERE k = ?", revokeKey(match));
     }
     this.revocations = null;
+    this.tokenChecks.forget((identity) => revokeMatches(match, identity));
     this.refuseWaiting(match, opts.close === true);
     let reached = 0;
     for (const ws of this.ctx.getWebSockets()) {
@@ -8653,18 +8806,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.dropSocket(att.sid);
         continue;
       }
-      // Expired from now on: its patches stop and its frames are refused until a fresh token arrives (`auth`). A frame
-      // still being compressed for it (feature "zframe") was produced before: dropped, never sent after this.
-      if (this.zsending.has(ws)) this.zcut.set(ws, (this.zcut.get(ws) ?? 0) + 1);
-      const { token: _drop, ...rest } = att;
-      const expired: Attachment = { ...rest, identity: { ...att.identity, exp: 0 } };
-      // A mark that cannot be kept (an older runtime's attachment with no room for it): the socket goes, not the revocation.
-      if (!this.saveAttachment(ws, expired)) {
-        this.closeSignedOut(ws, att);
-        continue;
-      }
-      this.expiredNotified.add(att.sid);
-      this.send(ws, { t: "authExpired", revoked: true });
+      this.endAccess(ws, att, true);
     }
     return { sockets: reached };
   }
