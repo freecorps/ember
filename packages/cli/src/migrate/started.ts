@@ -583,7 +583,9 @@ export class StartedCalls {
       this.waited(root, n, r, wait, gives);
     }
     if (this.isSafe(n)) return;
-    if (around(n).tried) return this.before(root, n, d);
+    // (In a `try` whose `catch` throws all of it again, and gets it there and here: `passesOn`.)
+    const { tried } = around(n);
+    if (tried && (this.catcher(n) || uses.some((r) => around(r).tried !== tried))) return this.before(root, n, d);
     const catcher = this.catcher(d);
     if (catcher) this.add(root, n, "calls", `\`${norm(n, 60)}\` and waits for it later: once synchronous its error comes sooner, and it may be caught (${this.a.where(catcher)}). Call it where it is awaited`, n);
   }
@@ -758,13 +760,22 @@ export class StartedCalls {
   private readonly caught = new Map<ts.Node, ts.Node | undefined>();
   /** Where an error of the code at `n` may be caught, or is not known not to be: a `try`, or a call that does not just wait. */
   private catcher(n: ts.Node): ts.Node | undefined {
-    const { fn, tried } = around(n);
-    if (tried) return tried;
+    let { fn, tried } = around(n);
+    for (let x = n; tried; x = tried, { fn, tried } = around(tried)) if (!isIn(x, tried.tryBlock) || !this.passesOn(tried)) return tried;
     if (!this.caught.has(fn)) {
       this.caught.set(fn, undefined); // (one that calls itself: as the other calls)
       this.caught.set(fn, this.catcherOf(fn));
     }
     return this.caught.get(fn);
+  }
+  /**
+   * Whether a `try` lets each error go on, and nobody can tell there what else still ran: its `catch` throws whatever it is
+   * given, and reads nothing that may change, in the database or out of it.
+   */
+  private passesOn(t: ts.TryStatement): boolean {
+    if (!t.catchClause || t.finallyBlock || !this.a.held.rethrows(t.catchClause.block)) return false;
+    const { reads, sees } = this.db.of(t.catchClause.block);
+    return !reads.size && [...sees].every((d) => typeof d !== "string" && isIn(d, t.catchClause!));
   }
   private catcherOf(fn: ts.Node): ts.Node | undefined {
     if (!isFnNode(fn)) return fn;

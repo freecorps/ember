@@ -1066,13 +1066,14 @@ export class Analysis {
       return out;
     }
     if (ts.isTypeLiteralNode(t)) {
+      // (`{ db: QueryCtx["db"] }`, `{ runQuery: QueryCtx["runQuery"] }`: a part of a ctx, under its own name.)
+      const kinds = new Set<BuilderKind>();
       for (const m of t.members) {
-        if (ts.isPropertySignature(m) && keyOf(m.name) === "db") {
-          const r = this.ctxType(m.type, depth + 1);
-          if (r && r.path.join(".") === "ctx.db") return { kinds: r.kinds, path: ["ctx"] };
-        }
+        const key = ts.isPropertySignature(m) ? keyOf(m.name) : undefined;
+        const r = key !== undefined ? this.ctxType((m as ts.PropertySignature).type, depth + 1) : undefined;
+        if (r && r.path.join(".") === `ctx.${key}`) for (const k of r.kinds) kinds.add(k);
       }
-      return undefined;
+      return kinds.size ? { kinds, path: ["ctx"] } : undefined;
     }
     if (ts.isIndexedAccessTypeNode(t)) return this.indexedCtx(t, depth);
     let name: ts.EntityName | ts.Expression | undefined;

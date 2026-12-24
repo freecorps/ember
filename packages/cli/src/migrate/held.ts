@@ -162,10 +162,10 @@ function endsHere(b: ts.Block): boolean {
   const calls = (n: ts.Node): boolean => ts.isCallExpression(n) ? !/^console\.\w+$/.test(n.expression.getText()) || n.arguments.some(calls) : ts.isNewExpression(n) || ts.isAwaitExpression(n) || !!ts.forEachChild(n, (x) => calls(x) || undefined);
   return leaves(b) && !jumps(b) && !(calls(b) && triesAround(b.parent.parent, fnOf(b)!).some((t) => t.catchClause));
 }
-/** Whether a `catch` never lets the code after it run: it ends in a `throw` and leaves in no other way. */
-function rethrows(block: ts.Block): boolean {
+/** Whether a `catch` never lets the code after it run: it ends in a `throw`, or in a call that only throws, and leaves in no other way. */
+function rethrows(block: ts.Block, onlyThrows: (e: ts.Expression) => boolean): boolean {
   const ends = (s: ts.Statement | undefined): boolean =>
-    !!s && (ts.isThrowStatement(s) || (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) || (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)));
+    !!s && (ts.isThrowStatement(s) || (ts.isExpressionStatement(s) && onlyThrows(s.expression)) || (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) || (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)));
   let leaves = false;
   const visit = (n: ts.Node): void => {
     if (isFnNode(n)) return;
@@ -1220,7 +1220,7 @@ export class Held {
       if (ts.isAwaitExpression(q)) promise = false;
       if (ts.isTryStatement(q) && q.tryBlock === p) {
         const c = q.catchClause;
-        if (c && !rethrows(c.block)) {
+        if (c && !this.rethrows(c.block)) {
           yield caught(q, q.tryBlock, this.looksAt(c.variableDeclaration?.name, c.block), c);
           if (!mayThrow(c.block)) return;
         } else if (c) ran.push(c.block);
@@ -1231,7 +1231,7 @@ export class Held {
       if (ts.isPropertyAccessExpression(q) && q.expression === p && ts.isCallExpression(q.parent) && q.parent.expression === q) {
         const h = q.name.text === "catch" ? q.parent.arguments[0] : q.name.text === "then" ? q.parent.arguments[1] : undefined;
         const f = h && this.a.callbackOf(h);
-        if (h && !(f?.body && ts.isBlock(f.body) && rethrows(f.body))) {
+        if (h && !(f?.body && ts.isBlock(f.body) && this.rethrows(f.body))) {
           yield caught(q.parent, p, !f || (!!paramsOf(f)[0] && (!f.body || this.looksAt(paramsOf(f)[0]!.name, f.body))), f, !!f);
           if (f?.body && !mayThrow(f.body)) return;
         } else if (f?.body) ran.push(f.body);
@@ -1601,6 +1601,16 @@ export class Held {
       return parts.length ? parts.join(" ") : x.getText();
     };
     return say(n);
+  }
+  /** Whether a `catch` throws whatever it is given. */
+  rethrows(b: ts.Block): boolean {
+    return rethrows(b, (e) => this.onlyThrows(e));
+  }
+  /** `refuse(code, message)`, of a function of the app that throws whatever it is given (`never`): told by what it does, not by its type. */
+  private onlyThrows(e: ts.Expression, depth = 0): boolean {
+    const x = skipOuter(e);
+    const f = ts.isCallExpression(x) && !x.questionDotToken ? this.a.functionOf(x.expression) : undefined;
+    return depth < 4 && !!f?.body && ts.isBlock(f.body) && !isAsync(f) && !(f as ts.FunctionDeclaration).asteriskToken && rethrows(f.body, (y) => this.onlyThrows(y, depth + 1));
   }
   /** A `finally` that lets the error go on. */
   private falls(block: ts.Block): boolean {
