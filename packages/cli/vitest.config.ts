@@ -74,6 +74,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-call-forms.test.ts": 9,
   "test/codegen-components.test.ts": 7.8,
   "test/dev-directory.test.ts": 7.6,
+  "test/migrate-components.test.ts": 7.6,
   "test/codegen-ai.test.ts": 7.5,
   "test/codegen.test.ts": 7,
   "test/auth-module-env.test.ts": 6.5,
