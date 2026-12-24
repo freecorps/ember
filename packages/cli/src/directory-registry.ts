@@ -42,6 +42,10 @@ export const DIRECTORY_COLUMNS: ReadonlyArray<readonly [table: "environments" | 
   ["environments", "dir_gen_map", "TEXT", "no bump: EMBER_DIR_GEN absent, generation 0 for every bucket"],
   ["environments", "dir_op", "TEXT", "the directory lock is free"],
   ["environments", "dir_op_at", "INTEGER", "the directory lock is free"],
+  // The lock of a deploy's last step (deploy-lease.ts, #248): it ends by itself.
+  ["environments", "deploy_op", "TEXT", "the deploy lock is free"],
+  ["environments", "deploy_op_at", "INTEGER", "the deploy lock is free"],
+  ["environments", "deploy_op_until", "INTEGER", "the deploy lock is free"],
   ["environments", "dir_migrate", "TEXT", "never migrated (JSON: bookmark, cursor, quarantined, paused_at, opened_at, counts and sums)"],
   ["environments", "instance_id", "TEXT", "no instance reserved (the CAS targets IS NULL)"],
   ["environments", "instance_at", "INTEGER NOT NULL DEFAULT 0", "never NULL: 0 = no recreation confirmed"],
@@ -173,16 +177,18 @@ export class DirectoryLock {
    * an earlier run of the same idempotent operation (one that crashed before releasing it): this run takes it over with
    * a compare-and-set from that holder to its own (`prune --previous-instance`, `reregister --secrets-only`, #218 slice
    * 4b3). The earlier run's release then changes nothing, its deploy is refused (`openDirectoryDeploy` checks the
-   * holder), and of two concurrent re-runs one wins. No age is checked: that would be a lease (D-53).
+   * holder), and of two concurrent re-runs one wins. No age is checked: that would be a lease (D-53). While a deploy holds
+   * its own lock for its last step (deploy-lease.ts), no directory operation starts.
    */
   static async acquire(exec: RegistryExec, project: string, env: string, operation: string, o: { rerun?: boolean } = {}): Promise<DirectoryLock> {
     if (!/^[a-z][a-z-]*$/.test(operation)) throw new Error(`internal: bad directory operation name ${JSON.stringify(operation)}`);
     const holder = `${operation}:${randomUUID()}`;
-    const [r] = await exec(`UPDATE environments SET dir_op = ?, dir_op_at = ${D1_NOW_MS} WHERE project = ? AND env = ? AND dir_op IS NULL RETURNING 1 AS ok`, holder, project, env);
+    const [r] = await exec(`UPDATE environments SET dir_op = ?, dir_op_at = ${D1_NOW_MS} WHERE project = ? AND env = ? AND dir_op IS NULL AND (deploy_op IS NULL OR deploy_op_until <= ${D1_NOW_MS}) RETURNING 1 AS ok`, holder, project, env);
     if (r) return new DirectoryLock(exec, project, env, holder);
     const d = await readDirectoryEnv(exec, project, env);
     if (!d) throw new DirectoryLockError(`the registry has no environment ${project}/${env}`);
     if (d.op === holder) return new DirectoryLock(exec, project, env, holder);
+    if (d.op === null) throw new DirectoryLockError(`${project}/${env}: a deploy holds the deploy lock for its last step (or another directory operation ended just now); retry in a few minutes`);
     if (o.rerun && d.op?.startsWith(`${operation}:`)) {
       const [took] = await exec(`UPDATE environments SET dir_op = ?, dir_op_at = ${D1_NOW_MS} WHERE project = ? AND env = ? AND dir_op = ? RETURNING 1 AS ok`, holder, project, env, d.op);
       if (took) return new DirectoryLock(exec, project, env, holder);

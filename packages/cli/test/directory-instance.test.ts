@@ -12,8 +12,9 @@ import { registryShards, runtimeCatalog } from "../src/catalog.ts";
 import { projectFrom, validateConfig, type Project } from "../src/config.ts";
 import { deploy, fetchCurrentState, type DeployOptions } from "../src/deploy/index.ts";
 import { RecreationError, versionDirectoryReader, type VersionDirectory } from "../src/deploy/directory.ts";
+import { DeployLease } from "../src/deploy-lease.ts";
 import { destroy } from "../src/destroy.ts";
-import { checkInstance, confirmRecreation, instanceHash, pruneCommand, reserveInstance, secretsOnlyCommand, type LiveWorker, type PruneDeps, type SecretsOnlyDeps } from "../src/directory-instance.ts";
+import { checkInstance, confirmRecreation, forgetEnvironment, instanceHash, pruneCommand, reserveInstance, secretsOnlyCommand, type LiveWorker, type PruneDeps, type SecretsOnlyDeps } from "../src/directory-instance.ts";
 import { SENTINEL_KEY } from "../src/directory-migrate.ts";
 import { DirectoryLock, readDirectoryEnv, type RegistryExec } from "../src/directory-registry.ts";
 import { directoryStatus } from "../src/directory.ts";
@@ -622,6 +623,21 @@ describe("ember destroy: the registry's catalog after the Worker (§7.3)", () =>
     expect(catalogOf(w).shards).toHaveLength(3);
     await lock.release();
   });
+
+  it("refuses while a deploy is in its last step, deleting nothing; one that began after the check keeps the registry's rows", async () => {
+    const w = await deployed();
+    seed(w);
+    const lock = await DeployLease.acquire(w.exec, "chat", "prod", "deploy");
+    await expect(destroy(w.project, opts(w))).rejects.toThrow(/^ember destroy refuses to delete ember-chat-prod: chat\/prod: deploy:\S+ holds the deploy lock since .* Nothing was deleted\.$/);
+    expect(w.cf.workers.has(W)).toBe(true);
+    await expect(forgetEnvironment(w.exec, "chat", "prod")).rejects.toThrow("holds the deploy lock");
+    expect(catalogOf(w).shards).toHaveLength(3);
+    // A lock that is over keeps nobody out: its deploy was killed.
+    await w.exec("UPDATE environments SET deploy_op_until = 1");
+    await destroy(w.project, opts(w));
+    expect(catalogOf(w).shards).toEqual([]);
+    await lock.release();
+  });
 });
 
 describe("ember shards directory prune --previous-instance (§7.3, X-M5)", () => {
@@ -947,7 +963,7 @@ describe("review probes (#359 reviewer A, D-68)", () => {
     // An operation holds the lock at the reset's first try and releases it before the read.
     const opts = { env: "prod", yes: true, token: "t", accountId: "acc", fetch: (async (input: string | URL | Request, init?: RequestInit) => {
       const body = typeof init?.body === "string" ? init.body : "";
-      if (!flipped && /dir_op IS NULL RETURNING 1 AS ok/.test(body) && /instance_at = 0/.test(body)) {
+      if (!flipped && /dir_op IS NULL AND .* RETURNING 1 AS ok/.test(body) && /instance_at = 0/.test(body)) {
         flipped = true;
         w.sql("UPDATE environments SET dir_op = 'migrate:x', dir_op_at = 1");
         const r = await w.fetchImpl(input, init);

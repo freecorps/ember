@@ -145,6 +145,11 @@ export class IndexSender {
     return !!this.source?.indexes.length;
   }
 
+  /** Without the directory secret nothing can be sent: a bucket knows a key only by its digest. */
+  get unkeyed(): boolean {
+    return this.active && !this.secret;
+  }
+
   /** The schema has a global index, and this shard does not know of an open layout yet. */
   get closed(): boolean {
     return !this.source && globalIndexesOf(this.host.manifest).length > 0;

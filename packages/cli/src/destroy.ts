@@ -28,7 +28,7 @@ import { deleteComponentQueues, loadComponentQueueState, saveComponentQueueState
 import { deleteEnvQueue, detachConsumer, envPartitionQueues } from "./deploy/partitions.ts";
 import { unlinkDashboard } from "./dashboard-link.ts";
 import { D1Registry, registryName } from "./registry.ts";
-import { lockedMessage, readDirectoryEnv } from "./directory-registry.ts";
+import { heldLock } from "./deploy-lease.ts";
 import { forgetEnvironment } from "./directory-instance.ts";
 
 export interface DestroyOptions {
@@ -74,8 +74,8 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
   });
   const exec = registry ? (sql: string, ...p: unknown[]) => registry.exec(sql, ...p) : null;
   if (exec) {
-    const d = await readDirectoryEnv(exec, c.project, env.name);
-    if (d?.op) throw new Error(`ember destroy refuses to delete ${worker}: ${lockedMessage(c.project, env.name, d)} Nothing was deleted.`);
+    const by = await heldLock(exec, c.project, env.name);
+    if (by) throw new Error(`ember destroy refuses to delete ${worker}: ${by} Nothing was deleted.`);
   }
 
   // Best effort: the dashboard is optional and must not block a destroy (its next deploy drops the binding anyway).
