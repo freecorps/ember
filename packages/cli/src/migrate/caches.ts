@@ -267,7 +267,7 @@ export class Caches {
       return ts.isIdentifier(of) && !!a.importOf(of) && !a.declOf(of);
     };
     const given = (x: ts.Expression, p: ts.CallExpression | ts.NewExpression, key: string): void => {
-      const fns = ts.isCallExpression(p) ? (a.runsAt(p.expression) ?? a.handedTo(p.expression)) : undefined;
+      const fns = ts.isCallExpression(p) ? (a.heldAt(p.expression) ?? a.handedTo(p.expression)) : undefined;
       if (!fns) return isOfPackage(p, x) ? undefined : stray(p);
       const i = p.arguments!.indexOf(x);
       if (p.arguments!.slice(0, i).some(ts.isSpreadElement)) return stray(p);

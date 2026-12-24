@@ -1,5 +1,5 @@
-// `ember migrate convex` (#238): what an app of some size does with a run and with rules, in the shapes that were refused
-// although each step can be followed: a run that a builder puts on the ctx under a computed name, a ctx of which a helper
+// `ember migrate convex` (#238): what is done with a run and with rules, in the shapes that were refused although each
+// step can be followed: a run that a builder puts on the ctx under a computed name, a ctx of which a helper
 // takes one member, a record of rules some of which wait, a caught `Promise.all` whose triggers only add to a set of the
 // run, a `catch` that throws through a helper, a memo whose loads are judged one by one, an error under another name.
 // Each has rows that convert (compared with the original by convex-sim.ts, where it has what they use) and rows that stay.
@@ -182,6 +182,8 @@ ${f("const cache: Cache = { items: new Map() }; const out: unknown[] = []; for (
     ["one of which gives what it is not known not to wait for", app(`{ a: { open: ${open} }, b: { open: ({ id }) => same(later(id)) } }`, undefined, "const same = <T,>(x: T): T => x;\nconst later = (id: ItemId): any => Promise.resolve(id.length > 7);\n"), /mayOpen|RULES/],
     ["one of which is put there later", `${app(`{ a: { open: ${open} }, b: null }`)}export function add(rule: Rule) { RULES.b = rule; }\n`, /mayOpen|RULES|items/],
     ["one of which a package makes", app(`{ a: { open: ${open} }, b: made }`, undefined, 'import { made } from "some-rules";\n'), /mayOpen|RULES|items/],
+    ["one of which an action calls too", `${app("{ a: { open }, b: null }", undefined, `async function open({ ctx, id }: Input): Promise<boolean> { return await isOpen(ctx, id); }\n`)}export const g = action({ args: {}, handler: async (ctx, ${ARGS}) => await open({ ctx: ctx as any, cache: { items: new Map() }, id }) });\n`, /mayOpen|RULES|items/],
+    ["one of which an action calls too, with the ctx first", `async function check(ctx: QueryCtx, id: ItemId) { if (!(await ctx.db.get(id))) throw new Error("denied"); }\nconst CHECKS = { check };\n${f("await CHECKS.check(ctx, id); return 1;", "query")}export const g = action({ args: {}, handler: async (ctx, ${ARGS}) => { await check(ctx as any, id); return 1; } });\n`, /query f stays async because it awaits `CHECKS\.check\(ctx, id\)`/],
     ["one of which gives it to a method that a class which extends it has too", app(`{ a: { open: async ({ ctx, cache, id }) => { const by: By = id ? new Keeps() : new By(); by.see(cache); return await (cache.items.get(id) ?? isOpen(ctx, id)); } }, b: null }`, undefined, "class By { see(_c: Cache): void {} }\nclass Keeps extends By { kept: unknown; see(c: Cache): void { this.kept = [...c.items.values()].map((p) => p.then((x) => !x)); } }\n"), /mayOpen|RULES|items/],
   ])("%s: stays", (_, source, why) => {
     stays(source, why);
@@ -252,6 +254,15 @@ async function touch(ctx: MutationCtx, id: ItemId) { await sure(ctx, id); await 
     ["that is not awaited", wipe('later("no");', "async function later(text: string): Promise<never> { throw new Error(text); }\n")],
   ])("%s: does not count as one", (_, source) => {
     expect(run(source).out).toMatch(/runAll\(/);
+  });
+  const PATCHES = 'const all = ids.map((id) => ctx.db.patch(id, { name: "x" }));';
+  it.each<[string, string]>([
+    ["how far it had come", wipe("refuse(String(step));", "", `${PATCHES} step = 1; await Promise.all(all);`).replace("{ try {", "{ let step = 0; try {")],
+    ["a row that the others write", wipe("const d = (await ctx.db.get(ids[1]!)) as Item | null; refuse(d?.name ?? \"none\");", "", `${PATCHES} await Promise.all(all);`)],
+  ])("that reads %s: the writes that were started before stay", (_, source) => {
+    const { out, why } = run(source);
+    expect(why).toMatch(/wipe/);
+    expect(out).toContain("async function wipe(");
   });
 });
 

@@ -845,28 +845,24 @@ export class Analysis {
    * app or of Convex runs it as well, as a handler or an `input`; null when some use of it is neither.
    */
   runOf(f: FnNode): { calls: ts.CallExpression[]; built: boolean } | null {
+    const named = this.callsOf(f);
+    if (named) return { calls: named, built: false };
+    // (What a record holds is the function itself, never its synchronous copy.)
+    if (this.typeless || this.candidates.get(f)?.mixed || (ts.isMethodDeclaration(f) && ts.isClassLike(f.parent))) return null;
     let out = this.calledBy.get(f);
     if (out !== undefined) return out;
-    const named = this.callsOf(f);
-    out = named && { calls: named, built: false };
-    if (!out && !this.typeless && !(ts.isMethodDeclaration(f) && ts.isClassLike(f.parent))) {
-      const ends = this.callers.records.ends(f);
-      const calls = ends.flatMap(({ at, call }) => (call && ts.isCallExpression(at.parent) && at.parent.expression === at ? [at.parent] : []));
-      const others = ends.length - calls.length;
-      const built = this.callers.isRegistered(f);
-      if (ends.length || built) out = others === ends.filter((e) => !e.call && this.callers.registers(e.at, f)).length ? { calls, built } : null;
-    }
+    out = null;
+    const ends = this.callers.records.ends(f);
+    const calls = ends.flatMap(({ at, call }) => (call && ts.isCallExpression(at.parent) && at.parent.expression === at ? [at.parent] : []));
+    const others = ends.length - calls.length;
+    const built = this.callers.isRegistered(f);
+    if (ends.length || built) out = others === ends.filter((e) => !e.call && this.callers.registers(e.at, f)).length ? { calls, built } : null;
     this.calledBy.set(f, out);
     return out;
   }
-  /** Every call of `f`, wherever it is held; null when something else runs it too. */
-  allCallsOf(f: FnNode): ts.CallExpression[] | null {
-    const by = this.runOf(f);
-    return by && !by.built ? by.calls : null;
-  }
   private readonly runBy = new Map<ts.Expression, FnNode[] | null>();
   /** Every function a call may run, one by its name or those that a record holds; undefined when some are out of sight. */
-  runsAt(callee: ts.Expression): FnNode[] | undefined {
+  heldAt(callee: ts.Expression): FnNode[] | undefined {
     const x = skipOuter(callee);
     const f = this.functionOf(x);
     if (f && !this.references.hasKin(f) && (isFnNode(x) || this.declaredAs(ts.isPropertyAccessExpression(x) ? x.name : x).length < 2)) return [f];
@@ -874,6 +870,12 @@ export class Analysis {
     let out = this.runBy.get(x);
     if (out === undefined) this.runBy.set(x, (out = this.callers.records.calledAt(x) ?? null));
     return out ?? undefined;
+  }
+  /** The same, each of which is there what the codemod makes of it: not one that an action may call too, which stays asynchronous there (`functionOf`). */
+  runsAt(callee: ts.Expression): FnNode[] | undefined {
+    const named = this.functionOf(callee);
+    const fns = this.heldAt(callee);
+    return fns?.some((f) => f !== named && this.candidates.get(f)?.mixed) ? undefined : fns;
   }
   /** Every identifier of that text, whatever it names. */
   *spelled(name: string): Generator<ts.Identifier> {
