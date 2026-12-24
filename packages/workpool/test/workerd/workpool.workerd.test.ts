@@ -61,6 +61,26 @@ describe("workpool in workerd", () => {
     expect(probes.commands).toHaveLength(6);
   });
 
+  it("/convex: a delayed item runs at its time and not before, on the shard's alarm; an application error's payload crosses the job, and NonRetryableError ends it (#239)", async () => {
+    reset();
+    const shard = "wp:convex";
+    const at = Date.now();
+    const id = (await call("mutation", "api:enqueueConvex", { runAfter: 700 }, shard)) as string;
+    const done = async (n: number) => (await call("query", "api:done", {}, shard)).length === n;
+    await pumpQueue([shard], () => done(2));
+    if (Date.now() - at < 600) expect(await call("query", "api:convexStatus", { id }, shard)).toEqual({ state: "pending", previousAttempts: 0 });
+    await pumpQueue([shard], () => done(3));
+    expect(Date.now() - at).toBeGreaterThanOrEqual(700);
+    expect(await call("query", "api:convexStatus", { id }, shard)).toEqual({ state: "finished" });
+    expect([...probes.started].sort()).toEqual(["false", "false", "later", "true"]);
+    const results = Object.fromEntries(((await call("query", "api:done", {}, shard)) as Array<{ label: string; result: unknown }>).map((d) => [d.label, d.result]));
+    expect(results).toMatchObject({
+      later: { kind: "success", returnValue: "done:later" },
+      true: { kind: "failed", error: "synthetic: no use" },
+      false: { kind: "failed", error: "synthetic: failed", errorData: { n: 7 } },
+    });
+  });
+
   it("a burst of 20 with maxParallelism 3: never more than 3 at once, FIFO, one onComplete each", async () => {
     reset();
     const shard = "wp:burst";

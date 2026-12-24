@@ -43,7 +43,8 @@ export const vOnCompleteArgs = { workId: v.string(), context: v.any(), result: v
 export type OnCompleteArgs<Context = unknown, Ret = unknown> = { workId: string; context: Context; result: WorkResult<Ret> };
 
 export type WorkItem = {
-  kind: "action" | "mutation";
+  /** `query`, `runAt`, `runAfter` and `convex` are what the `/convex` entry sends (component.ts, `itemValidator`). */
+  kind: "action" | "mutation" | "query";
   fn: string;
   args?: unknown;
   onComplete?: string;
@@ -51,6 +52,9 @@ export type WorkItem = {
   retry?: RetryBehavior;
   priority?: number;
   key?: string;
+  runAt?: number;
+  runAfter?: number;
+  convex?: { excludeKinds?: Array<WorkResult["kind"]> };
 };
 type EnqueueArgs = { items: WorkItem[]; maxParallelism?: number; retentionMs?: number; reclaimIntervalMs?: number };
 

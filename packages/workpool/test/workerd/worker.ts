@@ -4,10 +4,11 @@
  * not sent to a Queue: `dispatchAction` records them and the test delivers them to the Worker's queue consumer
  * (concurrently, or never: a stalled queue), as the runtime's own lease tests do.
  */
-import { anyComponents, actionGeneric, defineApp, defineSchema, defineTable, internalActionGeneric, internalMutationGeneric, mutationGeneric, queryGeneric, unsafeRef, v } from "@freecorps/ember-server";
+import { AppError, anyComponents, actionGeneric, defineApp, defineSchema, defineTable, internalActionGeneric, internalMutationGeneric, mutationGeneric, queryGeneric, unsafeRef, v } from "@freecorps/ember-server";
 import { createEmberWorker, type ActionJobMessage } from "@freecorps/ember-runtime";
+import { NonRetryableError, vOnCompleteArgs as vConvexOnCompleteArgs, Workpool as ConvexWorkpool, type OnCompleteArgs as ConvexOnCompleteArgs, type WorkpoolComponent } from "../../src/convex.ts";
 import { Workpool, vOnCompleteArgs, workpool, type OnCompleteArgs } from "../../src/index.ts";
-import type { ActionCtx, FunctionReference } from "@freecorps/ember-server";
+import type { ActionCtx, FunctionReference, MutationCtx, QueryCtx } from "@freecorps/ember-server";
 
 export { Shard } from "@freecorps/ember-runtime";
 
@@ -19,6 +20,10 @@ const call = unsafeRef<"action">("work:call");
 const adminWrites = unsafeRef<"action">("work:adminWrites");
 const done = unsafeRef("work:done") as FunctionReference<"mutation", "internal", OnCompleteArgs>;
 const pool = (maxParallelism: number) => new Workpool(anyComponents.aiPool, { maxParallelism });
+/** `/convex` (#239) over the same install. */
+const convexPool = new ConvexWorkpool(anyComponents.aiPool as WorkpoolComponent, { retryActionsByDefault: true, defaultRetryBehavior: { maxAttempts: 2, initialBackoffMs: 10, base: 2 } });
+const fails = unsafeRef<"action">("work:fails");
+const convexDone = unsafeRef("work:convexDone") as FunctionReference<"mutation", "internal", ConvexOnCompleteArgs>;
 const globalPool = new Workpool(anyComponents.globalPool, { maxParallelism: 2, shard: "global:main" });
 
 export const functions = {
@@ -37,6 +42,13 @@ export const functions = {
         }
       },
     }),
+    fails: internalActionGeneric({
+      args: { label: v.string(), forGood: v.boolean() },
+      handler: async (_ctx: unknown, a: { label: string; forGood: boolean }) => {
+        probes.started.push(a.label);
+        throw a.forGood ? new NonRetryableError("synthetic: no use") : new AppError("Synthetic", "synthetic: failed", { n: 7 });
+      },
+    }),
     /** Two writes through `ctx.authAdmin`, then a failure, `probes.failures` times in all. */
     adminWrites: internalActionGeneric({
       args: {},
@@ -53,6 +65,10 @@ export const functions = {
       args: vOnCompleteArgs,
       handler: (ctx: any, a: any) => void ctx.db.insert("done", { workId: a.workId, label: a.context.label, result: a.result }),
     }),
+    convexDone: internalMutationGeneric({
+      args: vConvexOnCompleteArgs(v.object({ label: v.string() })),
+      handler: (ctx: any, a) => void ctx.db.insert("done", { workId: a.workId, label: a.context.label, result: a.result }),
+    }),
   },
   api: {
     enqueue: mutationGeneric({
@@ -60,6 +76,16 @@ export const functions = {
       handler: (ctx: any, a: { labels: string[]; max: number }) => a.labels.map((label) => pool(a.max).enqueueAction(ctx, call, { label }, { onComplete: done, context: { label } })),
     }),
     enqueueAdmin: mutationGeneric({ args: {}, handler: (ctx: any) => pool(1).enqueueAction(ctx, adminWrites, {}, { retry: { maxAttempts: 2, initialBackoffMs: 10, base: 2 } }) }),
+    /** `/convex`: one in a while, one that fails for good and one that fails twice. */
+    enqueueConvex: mutationGeneric({
+      args: { runAfter: v.number() },
+      handler: (ctx: MutationCtx, a) => {
+        const later = convexPool.enqueueAction(ctx, call as never, { label: "later" }, { runAfter: a.runAfter, onComplete: convexDone, context: { label: "later" } });
+        for (const forGood of [true, false]) convexPool.enqueueAction(ctx, fails, { label: `${forGood}`, forGood }, { onComplete: convexDone, context: { label: `${forGood}` } });
+        return later;
+      },
+    }),
+    convexStatus: queryGeneric({ args: { id: v.string() }, handler: (ctx: QueryCtx, a) => convexPool.status(ctx, a.id as never) }),
     /** On any shard: enqueues into the pool pinned to global:main (one cap for every shard). */
     enqueueGlobal: actionGeneric({
       args: { labels: v.array(v.string()) },
