@@ -280,8 +280,13 @@ export class StartedCalls {
   private isStartedList(x: ts.CallExpression): boolean {
     const callee = skipOuter(x.expression);
     const each = this.a.arrayFrom(x)?.fn ?? (ts.isPropertyAccessExpression(callee) && ["map", "flatMap"].includes(callee.name.text) ? x.arguments[0] : undefined);
-    const f = each && this.a.callbackOf(each);
-    return !!f && this.a.sync.has(f) && (isAsync(f) || promiseReturn(f) || this.a.returnsOf(f).some((r) => !!r && this.gives(r, 0)));
+    return !!each && !!this.eachFns(each)?.some((f) => this.a.sync.has(f) && (isAsync(f) || promiseReturn(f) || this.a.returnsOf(f).some((r) => !!r && this.gives(r, 0))));
+  }
+  /** What runs for each item of a list. (Of a callback parameter: one that stays async is given to the original of the helper, and this is about its synchronous copy.) */
+  private eachFns(e: ts.Expression): FnNode[] | undefined {
+    const { a } = this;
+    const f = a.callbackOf(e);
+    return f ? [f] : a.handedTo(e)?.filter((g) => a.sync.has(g) || !(isAsync(g) || promiseReturn(g)));
   }
 
   private readonly judged = new Set<ts.CallExpression>();
@@ -361,8 +366,11 @@ export class StartedCalls {
    */
   private notFree(n: ts.CallExpression, isList: boolean): string | null | undefined {
     const { a } = this;
-    const f = isList ? this.eachIn(n) : a.functionOf(skipOuter(n.expression));
-    if (!f || !a.total.hashes(f)) return null;
+    const own = isList ? undefined : a.functionOf(skipOuter(n.expression));
+    const fns = isList ? this.eachIn(n) : own && [own];
+    if (!fns?.length || !fns.every((f) => a.total.hashes(f))) return null;
+    const f = fns.find((y) => a.total.why(y) || a.total.unsteady(y));
+    if (!f) return undefined;
     const fails = a.total.why(f);
     if (fails) return `\`${norm(fails, 40)}\` (${a.where(fails)}) may fail, and once synchronous its error would come before what is beside it has started`;
     const reads = a.total.unsteady(f);
@@ -467,10 +475,10 @@ export class StartedCalls {
     // (What a function declares itself is gone when it throws.)
     const { fn, tried } = around(wait.at);
     const stays = (x: ts.Node): boolean => !this.db.isRead(x) && (!!tried || !this.db.isGoneWith(x, fn));
-    const writes = each?.body && stays(each.body) ? n : others.find(stays);
+    const writes = each?.some((f) => f.body && stays(f.body)) ? n : others.find(stays);
     // (`Promise.all([...]).catch(f)`: caught there.)
     if (writes && (isSettled(wait.at) || this.catcher(wait.at)) && !this.runsAll(wait, n)) return this.before(root, n, writes);
-    if (each && this.amongItems(root, n, each)) return;
+    if (each?.some((f) => this.amongItems(root, n, f))) return;
     // (`list.flatMap((x) => [first(x), second(x)])`: of all the items, beside those of its own.)
     for (let x: ts.Node = n; !ts.isStatement(x); x = x.parent) {
       const f = ts.isCallExpression(x) && x !== n && methodOf(x, x.arguments[0] ?? x) === "flatMap" && this.isMap(x) ? this.a.callbackOf(x.arguments[0]!) : undefined;
@@ -479,10 +487,10 @@ export class StartedCalls {
     if (!this.runsAll(wait, n)) this.errors(root, wait.at, wait.list ?? n);
     this.turns(root, n, others);
   }
-  /** The function that is called for each of a list: of `list.map(f)`, of `asyncMap(list, f)`. */
-  private eachIn(n: ts.CallExpression): FnNode | undefined {
+  /** The function that is called for each of a list, or each of those that it may be: of `list.map(f)`, of `asyncMap(list, f)`. */
+  private eachIn(n: ts.CallExpression): FnNode[] | undefined {
     const each = (this.a.asyncMapOf(n) ?? this.a.arrayFrom(n))?.fn ?? (n.arguments[0] && this.isMap(n) ? n.arguments[0] : undefined);
-    return each && this.a.callbackOf(each);
+    return each && this.eachFns(each);
   }
   /**
    * A helper that is `map` written out: `const out = []; for (const x of xs) out.push(fn(x)); return Promise.all(out);`, of a
@@ -503,7 +511,7 @@ export class StartedCalls {
     const wait = uses.length === 1 ? this.waitOf(uses[0]!, true) : undefined;
     const after = (by.parent as ts.Block).statements[(by.parent as ts.Block).statements.indexOf(by as ts.Statement) + 1];
     // (One that stays async is given to the original of the helper: this is about its synchronous copy.)
-    const fns = a.handedTo(n.expression)?.filter((f) => a.sync.has(f) || !(isAsync(f) || promiseReturn(f)));
+    const fns = a.handedTo(n.expression) && this.eachFns(n.expression);
     if (!wait || !after || !isIn(uses[0]!, after) || (!ts.isReturnStatement(after) && !ts.isVariableStatement(after) && !ts.isExpressionStatement(after)) || !fns?.length || around(wait.at).tried) return false;
     if (wait.by && !isAsync(wait.by) && !gives.has(wait.by)) gives.set(wait.by, root);
     const writes = fns.some((f) => f.body && !this.db.isRead(f.body));
@@ -557,7 +565,7 @@ export class StartedCalls {
       if (init) return look(init, x);
       if (ts.isArrayLiteralExpression(x)) return x.elements.forEach((y) => look(y));
       const each = ts.isCallExpression(x) ? this.eachIn(x) : undefined;
-      if (each?.body ? this.db.mayFail(each.body) : this.db.mayFail(x)) fail.push(as ?? x, ...(each ? [as ?? x] : []));
+      if (each?.length ? each.some((f) => (f.body ? this.db.mayFail(f.body) : this.db.mayFail(x))) : this.db.mayFail(x)) fail.push(as ?? x, ...(each?.length ? [as ?? x] : []));
     };
     look(list);
     if (fail.length > 1) this.failing.set(at, { root, fail: [fail[0]!, fail[1]!], by });

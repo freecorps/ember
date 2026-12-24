@@ -18,6 +18,8 @@ import { isInNamespace, type References } from "./references.ts";
 export interface End {
   at: ts.Node;
   call: boolean;
+  /** The call that hands it to what calls it there, by a parameter: `each(ids, load)`, of the `fn(x)` in `each`. It runs there for no other. */
+  by?: ts.CallExpression;
 }
 
 /** Any member of an object (a computed name), an element of a list, and any member at any depth. */
@@ -323,6 +325,8 @@ export class Records {
 interface Frame {
   readonly fn: FnNode;
   readonly call: ts.CallExpression;
+  /** The argument that it is. */
+  readonly given: ts.Node;
   readonly up: Frame | undefined;
   readonly depth: number;
   readonly id: string;
@@ -349,6 +353,27 @@ class Walk {
 
   private lost(at: ts.Node): void {
     this.ends.push({ at, call: false });
+  }
+  /** `map((x) => ...)`: a function that is written where it is given, to what calls it there. */
+  private isCalledBack(f: ts.Node): boolean {
+    const x = outerOf(f);
+    const call = x.parent;
+    return ts.isCallExpression(call) && this.r.callsBack(call, call.arguments.indexOf(x as ts.Expression));
+  }
+  private called(at: ts.Node): End {
+    let by: ts.CallExpression | undefined;
+    // (Of one that is typed to give a Promise. Any other converts though it is not known, with a check of what it gives.)
+    // (By its name alone, in the function itself: what is kept, and called from there, may be what another call left.)
+    for (let x = at, f = this.frame; f; x = f.given, f = f.up) {
+      const e = skipOuter(x as ts.Expression);
+      const d = ts.isIdentifier(e) ? this.a.declOf(e) : undefined;
+      let fn: ts.Node = x.parent;
+      // (`items.map((x) => fn(x))` too: `map` runs that one there.)
+      while (!ts.isSourceFile(fn) && (!isFnNode(fn) || this.isCalledBack(fn))) fn = fn.parent;
+      if (fn !== f.fn || !d || d.parent !== f.fn || !ts.isParameter(d) || !this.a.isCallback(d.type) || this.r.references.isWritten(d)) return { at, call: true };
+      by = f.call;
+    }
+    return by ? { at, call: true, by } : { at, call: true };
   }
   private within(frame: Frame | undefined, f: () => void): void {
     const outer = this.frame;
@@ -450,7 +475,7 @@ class Walk {
     if (ts.isCallExpression(p)) {
       if (p.expression !== x) return this.argument(p, x, path);
       // (An object with the function in it is no function: the call would throw.)
-      return void (path.length && !deep ? undefined : this.ends.push({ at: x, call: true }));
+      return void (path.length && !deep ? undefined : this.ends.push(this.called(x)));
     }
     if (ts.isShorthandPropertyAssignment(p)) return p.objectAssignmentInitializer === x ? this.lost(x) : this.member(p, path);
     // (`{ ...f }` has what the app put on `f`, not `f`.)
@@ -566,7 +591,8 @@ class Walk {
       if (path.length && of === "entries") return this.follow(call, [ITEM, "1", ...(path[0] === DEEP ? path : path.slice(1))]);
     }
     if (i === 0 && this.isKey(callee)) return undefined;
-    if (!path.length && this.r.callsBack(call, i)) return void this.ends.push({ at: x, call: true });
+    // (Of an object that is followed whole: a function in it, which is only called there.)
+    if ((!path.length || path[0] === DEEP) && this.r.callsBack(call, i)) return void this.ends.push(this.called(x));
     const fns = this.r.calledAt(callee);
     if (!fns || (this.frame?.depth ?? 0) >= DEPTH) return this.lost(x);
     for (const f of fns) {
@@ -578,7 +604,7 @@ class Walk {
       // (`walk(ctx, desk, depth - 1)` in `walk` itself: the same call again.)
       let again = up;
       while (again && !(again.call === call && again.fn === f)) again = again.up;
-      if (p) this.within(again ?? { fn: f, call, up, depth: (up?.depth ?? 0) + 1, id: `${up?.id ?? ""}/${this.r.idOf(call)}` }, () => this.named(p.name, i >= rest ? [ITEM, ...path] : path));
+      if (p) this.within(again ?? { fn: f, call, given: x, up, depth: (up?.depth ?? 0) + 1, id: `${up?.id ?? ""}/${this.r.idOf(call)}` }, () => this.named(p.name, i >= rest ? [ITEM, ...path] : path));
     }
   }
 

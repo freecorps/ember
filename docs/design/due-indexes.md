@@ -3,9 +3,9 @@
 > **Status:** approved (§15, all points as recommended; point 3 re-confirmed on 2026-12-21 after R20, knowing that 10,000
 > rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler time); revision 4 adds slice 0's measurements (R20),
 > revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16), revision 6 the reviews of slice 2
-> (rollbacks, imports, the boot's arm, the arm walk's record, §16), revision 7 what slice 3 settled, revision 8 what slice 4 settled, revision 9 what slice 5 settled, revision 10 what slice 6 found on Cloudflare, revision 11 what explains its memory kill (§16). All the slices
+> (rollbacks, imports, the boot's arm, the arm walk's record, §16), revision 7 what slice 3 settled, revision 8 what slice 4 settled, revision 9 what slice 5 settled, revision 10 what slice 6 found on Cloudflare, revision 11 what explains its memory kill, revision 12 what #493 changed for it (§16). All the slices
 > of §13 are implemented: schema and codegen, delivery, operations, the codemod's suggestions, and the docs and example.
-> §14 names the test of each criterion and lists what is not met. The approval points for the owner are in §15; every decision below names its alternative. The protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
+> §14 names the test of each criterion, and what it does not show. The approval points for the owner are in §15; every decision below names its alternative. The protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
 **Goal.** A table's own rows wake their shard when they fall due. A sweep that Convex apps run as a global cron over a
 due, TTL or lease index (one `System` wake fanned out to every tenant, ~4.1M wakes/day at 1,000 orgs in the reference
@@ -31,7 +31,7 @@ shard with no due row arms nothing.
 | D-d6 | **A durable in-flight marker and a fallback alarm**, both written and synced before any handler runs, so a batch that kills the isolate (CPU, memory) is charged like a throw: the fallback is an alarm present in storage after the failed invocation, so the platform does not retry it (R20), and it wakes the shard after a delay backed off per consecutive crash (§4.4). |
 | D-d7 | **Not due after the handler, or charged.** A row still due after a successful handler costs one attempt (the scheduler's backoff) and parks after `maxAttempts` (§5). A thrown multi-row batch charges nothing and is bisected; a row that throws alone is charged. A replication pause defers the batch uncharged; the replicated cap halves it (as for mutation jobs). |
 | D-d8 | **Retry, lease and parked state live in `_ember_due`**, a runtime table keyed by `(binding, row id)`, created lazily, never in the app's row (§5.1). An entry ends only when its row's due or `where` fields change, the row is deleted, the operator retries it, or (a lease) its job ends: other writes, the handler's scheduled ones included, keep the budget (§5.4). |
-| D-d9 | **At-least-once per due episode, exactly-once effects for what the handler writes** (§8): a row is never delivered early, never to two batches at once, never while leased, and the handler's writes commit atomically with the check that made the row not due. The exception is a kill by the memory limit on Cloudflare, which keeps the writes made before it (R22, #493, §4.4, §16 revision 11). |
+| D-d9 | **At-least-once per due episode, exactly-once effects for what the handler writes** (§8): a row is never delivered early, never to two batches at once, never while leased, and the handler's writes commit atomically with the check that made the row not due. A kill by the memory limit on Cloudflare kept the writes made before it (R22, §16 revision 11); since #493 the transaction guard refuses such a commit (§14, 3e). |
 | D-d10 | **No singleton RPC** (D16): the whole path runs in the shard's own alarm (§7.5). |
 | D-d11 | **v1 scope:** app and component tables, `.e2ee()` tables on a clear field; `.replicated()` and replica tables refused (§7). |
 
@@ -364,8 +364,8 @@ healthy turn) is deferred, not rejected (§4.4).
 
 ### 4.4 The in-flight marker and the fallback alarm
 
-A handler can kill the isolate (CPU or memory limit) instead of throwing. Its transaction is lost (**not so for the
-memory limit** on Cloudflare: the writes made before the kill stay, R22, #493, §16 revision 11) and nothing is
+A handler can kill the isolate (CPU or memory limit) instead of throwing. Its transaction is lost (for the memory
+limit on Cloudflare only since the transaction guard of #493: before it the writes made before the kill stayed, R22, §16 revision 11) and nothing is
 charged; without more, the same batch would run again on every retry of the alarm and on every later arm, forever. The
 marker (meta `due_inflight`, made durable before any handler runs, §4.2 step 2) prevents it: a turn that finds it (a
 retried alarm, a later arm: a marker counts as a candidate at `now`, or a boot) records its batches as thrown (§5.3)
@@ -981,12 +981,12 @@ fleet-wide parked count; `.retain` (#222) and `v.blob` retention (#244) on top o
 |---|---|---|---|
 | 1 | A shard with no due rows sets no alarm for due indexes (workerd) | **Met** | due, "idle": "a shard with no deliverable row arms nothing: not at boot, not after commits, not after a drain" (null, undefined, outside `where`), "parked and leased rows arm nothing at boot", "a commit to another table reads no minimum…" (`alarmDueReads` stays the same). The one exception is a row due beyond 30 days: "…arms the alarm's 30-day chain, which delivers nothing and chains again". Model: I2 |
 | 2 | 10,000 due rows drain in batches of `batch`, one transaction each, re-armed between | **Met** | due, "draining": "10,000 due rows: 100 batches of 100 in index order, one version and one sync each, a client's mutation between two"; "a row written while the turn waits for its sync is not delivered at its old time". On Cloudflare (R21): the same 10,000 rows, 100 turns, 19.8 s |
-| 3 | A handler that leaves a row due parks it after the retry budget and does not loop | **Partly met** | the nine rows below: all are met but 3e, whose killer parks after a kill by the memory limit too, but takes two healthy rows of its batch with it |
+| 3 | A handler that leaves a row due parks it after the retry budget and does not loop | **Met** | the nine rows below. The criterion is about a handler that leaves a row due (3a to 3c); 3e, a handler that kills the isolate, goes beyond it |
 | 3a | left due | Met | due, "left due": "parks after maxAttempts at the backoff's times; only a write of its due field gives it back"; "operations": `due/retry` and an admin edit give it back |
 | 3b | the handler patches the row itself, later | Met | "a handler that schedules a patch of the row it leaves due still parks it after maxAttempts" |
 | 3c | the due field set to the present | Met | "the due field set to the present is still due (charged, parked); set to now + 1 it is not"; in the harness, `packages/testing/test/due.test.ts` "present: …" |
 | 3d | a throwing batch | Met | "a batch of 8 with one throwing row: the other 7 succeed within log2(8) more deliveries, the bad one parks" |
-| 3e | the handler kills the isolate | **Met for the CPU limit, not for the memory limit** | "a handler that kills the isolate" (8 tests: charged through the marker, 2 s then 4 s, no platform retry, parks). In workerd the kill is `ctx.abort()`. On Cloudflare (R21) a real kill by the CPU limit does the same. A real kill by the memory limit parks the killer and charges no other binding, but two healthy rows of its batch were never delivered. The platform keeps the writes a mutation made before such a kill (R22, #493), which explains the state R21 found; it was not reproduced inside Ember ([`due-shipped-r21.md`](../spikes/remote/due-shipped-r21.md)) |
+| 3e | the handler kills the isolate | **Met for the CPU limit. For the memory limit since the transaction guard (#493), by a reading of R24 and not by its rule** | "a handler that kills the isolate" (8 tests: charged through the marker, 2 s then 4 s, no platform retry, parks). In workerd the kill is `ctx.abort()`. On Cloudflare (R21) a real kill by the CPU limit does the same. A real kill by the memory limit parked the killer there too and charged no other binding, but two healthy rows of its batch were never delivered ([`due-shipped-r21.md`](../spikes/remote/due-shipped-r21.md)): the platform keeps the writes a mutation made before such a kill (R22). Since #493 a transaction refuses its own half-written commit. **R24** ([`turn-guard-r24.md`](../spikes/remote/turn-guard-r24.md)) killed a due batch by memory inside its transaction. Without the guard 9 of 9 were half-written. With it, 24 kills: the driver counted 21 with nothing left and flagged 3; the database of those 3, read after the run, has nothing of the batch either, and their rows are undelivered. **So by the plan's rule, as the driver applied it, the case fails** (on those 3, and on one CPU kill whose state is not known; R25 had 60 of 60 due batches with nothing left after a CPU kill). By the reading no batch of the 24 was half-written. R21's own case, a killer among healthy rows until it parks, was not run again with the guard |
 | 3f | the `sync()` before the handler is needed | Met | "unsynced crash: …the platform retries the turn and the batch is redelivered uncharged" |
 | 3g | two bindings in the crashed turn | Met | "ambiguous: two bindings in the crashed turn, nothing charged; each then runs alone, and only the killer is charged and parks" |
 | 3h | the fallback alarm stays | Met | "fallback kept: a commit during step 2's sync neither postpones nor deletes the wake; a crash after it re-fires at once" |
@@ -999,7 +999,7 @@ fleet-wide parked count; `.retain` (#222) and `v.blob` retention (#244) on top o
 | 8 | DX: `ember dev` and the dashboard show each due index's next timestamp and parked rows | **Met** | The dashboard shows both (`apps/dashboard/test/browser/dashboard.browser.test.ts` "schedules: …"). `ember dev`'s terminal prints a line when a row parks, a binding halts or a row repeats, and each binding's next time ("`ember dev`'s terminal", "a binding's next time"; over a real `ember dev`, with a drain of 3,000 rows printing a bounded number of lines: `packages/cli/test/dev-due.test.ts`) |
 
 **On Cloudflare:** R21 ran the delivery as shipped (criterion 2, parking, 3e, the job-tied lease, the arm walk on an idle
-shard), one run each; only the memory kill failed. Not run there: a `null` alarm on a shard with nothing due after two idle
+shard), one run each; only the memory kill failed, and R24 killed a due batch by memory again with the guard (3e). Not run there: a `null` alarm on a shard with nothing due after two idle
 hours, and everything else in the table, whose tests run in workerd or Node.
 
 From the review of #478: a boot keeps the alarm of a live pull subscription (`replicated-pull-shard.test.ts`); a rollback
@@ -1213,3 +1213,8 @@ Revision 11 (R22), what explains revision 10's open point:
   batches that the turn had committed before it stay as well, where §4.4 takes them back: they are out of the marker, so they
   are not delivered twice.
 - **Nothing changed in the engine.** `ctx.abort()`, the tests' kill, rolls back, so no local test can show it.
+
+Revision 12 (after #493), revision 10's open point:
+- **A due batch that the memory limit kills leaves nothing half-written, by R24's 24 kills with the transaction guard.** The count and its limits are in
+  §14, 3e. `packages/runtime/src/turn-guard.ts` and [`partial-writes.md`](partial-writes.md) are the guard.
+- Criterion 3 is met: it asks for a row that is left due.

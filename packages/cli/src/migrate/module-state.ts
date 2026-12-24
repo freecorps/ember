@@ -193,7 +193,7 @@ export class ModuleState {
     if (written.length && !once) return at(outer(written[0]!).parent);
     home.isPackages = !!from && this.isPackages(from);
     if ((from && home.isPackages && this.isConvex(from)) || (ts.getCombinedModifierFlags(v as ts.Declaration) & ts.ModifierFlags.Ambient && !this.isOf(refs[0] ?? (d.name as ts.Expression), "language"))) return at(refs.map((r) => this.keptBy(r, home) ?? this.writtenIn(r, home)).find((x) => x));
-    if (this.isPlain(d.name as ts.Expression, "") || (from && isEnv(from))) return undefined;
+    if (this.isPlain(d.name as ts.Expression, "") || (from && this.isVar(from))) return undefined;
     const q = this.firstOf(once ?? refs, home, d);
     const use = q.write ?? q.use ?? (whole.length ? whole[0]!.parent : undefined);
     if (!use || q.write || f || once || !isConstant(d) || ![...q.loads].every((n) => this.isBeforeEnd(n, d.getSourceFile()) && this.isPutData(n))) return at(use);
@@ -234,8 +234,10 @@ export class ModuleState {
       return ts.isBinaryExpression(p) && p.left === outer(r) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && isConstantValue(p.right) && ts.isExpressionStatement(p.parent);
     };
     // (A test, or an argument of `console`, that cannot fail or leave anything: literals, names, and a member of a name that
-    // the test has just found, as `isPlain` says; in a test, what asks one of these whether it is there or the same.)
-    const isIdle = (e: ts.Expression, at: ts.Node, found: Found): boolean => this.a.held.isPlain(e, at, (x) => ts.isPropertyAccessExpression(x) && !this.a.references.isGetter(x) && this.isFound(x.expression, found));
+    // the test has just found, as `isPlain` says, or a text with variables of the environment: `${env.NAME ?? "none"} is ignored`;
+    // in a test, what asks one of these whether it is there or the same.)
+    const isIdle = (e: ts.Expression, at: ts.Node, found: Found): boolean =>
+      this.a.held.isPlain(e, at, (x) => (ts.isTemplateExpression(x) ? x.templateSpans.every((y) => (this.isVar(y.expression) && !mentions(y, ts.isElementAccessExpression)) || this.a.held.isText(y.expression, at)) : ts.isPropertyAccessExpression(x) && !this.a.references.isGetter(x) && this.isFound(x.expression, found)));
     const isAsked = (e: ts.Expression, at: ts.Node, found: Found): boolean => {
       const x = skipOuter(e);
       const to = (y: ts.Expression): boolean => isAsked(y, at, found);
@@ -282,6 +284,7 @@ export class ModuleState {
         // (`!(d && !told)`, `(d && !told) || on`: it no longer says that `d` is something.)
         if (!ts.isIfStatement(p) && !isAnd) for (const [y, how] of found) if (how === "true") found.delete(y);
         if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) continue;
+        if (ts.isBinaryExpression(p) && SAME.has(p.operatorToken.kind) && isConstantValue(p.left === x ? p.right : p.left)) continue; // (`told === false`)
         // (What comes after it in the test runs or not by what it says.)
         if (ts.isBinaryExpression(p) && (isAnd || op === ts.SyntaxKind.BarBarToken) && (p.right === x || isAsked(p.right, p, found))) {
           const other = p.right === x ? p.left : p.right;
@@ -308,6 +311,15 @@ export class ModuleState {
   private declared(e: ts.Expression): ts.Declaration | undefined {
     const x = skipOuter(e);
     return ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+  }
+  /** `process.env.SITE_URL!`, `env.SITE_URL ?? "…"` with the `env` that is generated: a text, also in an app without Node's types. */
+  private isVar(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return this.isVar(x.left) && (ts.isStringLiteralLike(skipOuter(x.right)) || this.isVar(x.right));
+    if (!isMember(x)) return false;
+    const of = skipOuter(x.expression);
+    const from = ts.isIdentifier(of) ? this.a.importOf(of) : undefined;
+    return of.getText() === "process.env" || (from?.name === "env" && /(^|\/)_generated\/server(\.js)?$/.test(from.module));
   }
   private isFound(e: ts.Expression, found: Found): boolean {
     const d = this.declared(e);
@@ -887,7 +899,7 @@ export class ModuleState {
     const x = skipOuter(e);
     const of = (y: ts.Expression): boolean => this.isData(y, given, depth) && !this.isIterator(y);
     if (depth > 12) return false;
-    if (this.isText(a.checker.getTypeAtLocation(x)) || (isFnNode(x) && !hasOwnName(x)) || isEnv(x) || this.isReference(x)) return true;
+    if (this.isText(a.checker.getTypeAtLocation(x)) || (isFnNode(x) && !hasOwnName(x)) || this.isVar(x) || this.isReference(x)) return true;
     if (this.isLoose && this.isOf(x, "package")) return true;
     if (ts.isRegularExpressionLiteral(x)) return !/[gy][a-z]*$/.test(x.text);
     if (ts.isArrayLiteralExpression(x)) return x.elements.every((y) => (ts.isSpreadElement(y) ? this.isData(y.expression, given, depth) : ts.isOmittedExpression(y) || of(y)));
@@ -1310,12 +1322,6 @@ const isEither = ({ operatorToken: { kind } }: ts.BinaryExpression): boolean => 
 const isCalled = (p: Member): boolean => ts.isCallExpression(outer(p).parent) && (outer(p).parent as ts.CallExpression).expression === outer(p);
 /** `x = …`, `x++`, `[x] = …`, `delete x`. */
 const isTarget = (e: ts.Expression): boolean => writeOf(outer(e)) !== undefined || ts.isDeleteExpression(outer(e).parent);
-/** `process.env.SITE_URL!`, `process.env.SITE_URL ?? "…"`: a text, also in an app without Node's types. */
-const isEnv = (e: ts.Expression): boolean => {
-  const x = skipOuter(e);
-  if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return isEnv(x.left) && (ts.isStringLiteralLike(skipOuter(x.right)) || isEnv(x.right));
-  return isMember(x) && skipOuter(x.expression).getText() === "process.env";
-};
 /** What the class around `n` extends. */
 function baseOf(n: ts.Node): ts.Expression | undefined {
   while (n && !ts.isClassLike(n)) n = n.parent;

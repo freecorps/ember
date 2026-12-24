@@ -100,6 +100,9 @@ export class Callers {
     }
     return end.at;
   }
+  private runsAt(e: End): boolean {
+    return this.isKnown(e.at) || (!!e.by && this.isKnown(e.by));
+  }
   /** Whether `n` is in code known to run as a query or a mutation. */
   isKnown(n: ts.Node): boolean {
     let last: Unit | undefined;
@@ -314,8 +317,8 @@ export class Callers {
     const ends = this.records.ends(u);
     // Written in known code, and not kept there: it runs there, unless a call elsewhere is seen. (Or in the call that registers it.)
     // One with a ctx of its own gets it from what calls it: `kept.run = wrap(async (c) => check(c))`.
-    if (!this.isNamed(u) && !isStored(u) && (this.registered.has(u) || this.isKnown(u.parent))) return ends.find((e) => (e.call ? !this.isKnown(e.at) : !this.registered.has(u) && this.takesCtx(u)));
-    return ends.find((e) => (e.call ? !this.isKnown(e.at) : !this.registers(e.at, u)));
+    if (!this.isNamed(u) && !isStored(u) && (this.registered.has(u) || this.isKnown(u.parent))) return ends.find((e) => (e.call ? !this.runsAt(e) : !this.registered.has(u) && this.takesCtx(u)));
+    return ends.find((e) => (e.call ? !this.runsAt(e) : !this.registers(e.at, u)));
   }
   /** Whether a parameter may be a ctx: by its type, or, when that says nothing, by where it goes. */
   private takesCtx(fn: FnNode): boolean {
