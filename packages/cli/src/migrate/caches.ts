@@ -22,6 +22,19 @@ const GET = "()";
 /** A field whose name was computed: `out[key] = accumulator.create()`. */
 const ANY = "[*]";
 const isField = (s: string | undefined): s is string => s !== undefined && s !== GET;
+/** A `this`: the member it is asked for (any, where that is not told), and the method of a class that it is in. */
+interface Says {
+  readonly name: string;
+  readonly at: ts.Node;
+  readonly method?: string;
+}
+/** `Caches.selves`: `taken` has what is read of an object and not called, by its name; `byAnyName` may be any method. */
+interface Selves {
+  readonly says: readonly Says[];
+  readonly taken: ReadonlyMap<string, readonly ts.Node[]>;
+  readonly byAnyName: ts.Node | undefined;
+  readonly itself: ts.Node | undefined;
+}
 export interface Cache {
   /** Where it is declared, and its name. */
   at: ts.Node;
@@ -819,7 +832,7 @@ export class Caches {
       const m = p.name.text;
       if (isField(path[0])) {
         const rest = path.slice(1);
-        if (path[0] === ANY ? this.isUsedPlain(p) : m !== path[0]) return this.asksOther(p) ? lost(outer(p).parent, a.heldAt(p) ? undefined : this.usesThis?.at) : undefined;
+        if (path[0] === ANY ? this.isUsedPlain(p) : m !== path[0]) return this.asksOther(p, path[0]) ? lost(outer(p).parent, a.heldAt(p) ? undefined : this.anyThis(path[0])) : undefined;
         if (!first(p, path)) return;
         known.add(p.name);
         if (c.slot && !rest.length) return slotUse(p);
@@ -993,72 +1006,106 @@ export class Caches {
   /** Where the member `p` of an object asks for the whole object, or for `key` of it, by `this`. */
   private asksItself(p: ts.ObjectLiteralElementLike, key: string | undefined): ts.Node | undefined {
     const e = ts.isPropertyAssignment(p) ? skipOuter(p.initializer) : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
-    if (e ? !ts.isFunctionExpression(e) : ts.isSpreadAssignment(p)) return e && !ts.isArrowFunction(e) && this.mayUseThis(e) ? p : undefined;
+    if (e ? !ts.isFunctionExpression(e) : ts.isSpreadAssignment(p)) return e && !ts.isArrowFunction(e) && this.mayUseThis(e, key) ? p : undefined;
     const at = thisIn(e ?? p, (x) => !(ts.isPropertyAccessExpression(x.parent) && x.parent.name.text !== key && key !== ANY));
     return at && ts.isPropertyAccessExpression(at.parent) ? at.parent : at;
   }
   /** Whether what `e` gives is a function that may ask for the object it is called on. (One of a package knows no name of the app's.) */
-  private mayUseThis(e: ts.Expression): boolean {
+  private mayUseThis(e: ts.Expression, key?: string): boolean {
     const { a } = this;
     if (!a.checker.getTypeAtLocation(e).getCallSignatures().length) return false;
     const fns = a.heldAt(e);
     if (fns) return fns.some((f) => !!thisIn(f, () => true));
-    return a.checker.getTypeAtLocation(e).getCallSignatures().some((s) => !s.declaration || a.inProject(s.declaration)) && !!this.anyThis;
+    return a.checker.getTypeAtLocation(e).getCallSignatures().some((s) => !s.declaration || a.inProject(s.declaration)) && !!this.anyThis(key);
   }
-  private usesThis: { readonly at: ts.Node | undefined } | undefined;
+  private readonly usesThis = new Map<string, ts.Node | undefined>();
   /**
-   * Where a function of the app may ask for the object it is called on, whichever that is: one outside of a class that says
-   * `this`, or a method of a class that does and is taken off its object (`{ seats: room.seats }`). Where there is none, a
-   * member whose functions are not seen (`{ seats: once(() => loadSeats(ctx)), cache }`) knows no more than it was made with.
+   * Where a function of the app may ask for `key` of the object it is called on, whichever that is (with no `key`: for anything of
+   * it): one outside of a class that says `this`, or a method of a class that does and may be taken off its object
+   * (`{ seats: room.seats }`). Where there is none, a member whose functions are not seen (`{ seats: once(() => loadSeats(ctx)), cache }`)
+   * knows no more than it was made with.
    */
-  private get anyThis(): ts.Node | undefined {
-    if (this.usesThis) return this.usesThis.at;
-    const { checker } = this.a;
-    let at: ts.Node | undefined;
-    const methods = new Set<string>();
-    const taken = new Map<string, ts.Node>();
+  anyThis(key?: string): ts.Node | undefined {
+    // (A list has methods that give what is in it: `this.slice()`.)
+    const to = key === undefined || /^\d+$/.test(key) ? ANY : key;
+    if (!this.usesThis.has(to)) this.usesThis.set(to, this.thisOf(to));
+    return this.usesThis.get(to);
+  }
+  private thisOf(key: string): ts.Node | undefined {
+    const { says, taken, byAnyName, itself } = this.selves;
+    if (itself) return itself;
+    const of = says.filter((s) => s.name === ANY || key === ANY || s.name === key);
+    const free = of.find((s) => s.method === undefined);
+    if (free) return free.at;
+    for (const s of of) {
+      const at = byAnyName ?? taken.get(s.method!)?.find((n) => this.mayBeFn(n));
+      if (at) return at;
+    }
+    return undefined;
+  }
+  /** `rows[i]`: no method of a class has a number for its name. */
+  private isIndex(n: ts.ElementAccessExpression): boolean {
+    return !!(this.a.checker.getTypeAtLocation(n.argumentExpression).flags & ts.TypeFlags.NumberLike);
+  }
+  private mayBeFn(n: ts.Node): boolean {
+    const t = this.a.checker.getTypeAtLocation(n);
+    return !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable)) || this.parts(t).some((p) => p.getCallSignatures().length > 0);
+  }
+  private selvesOf: Selves | undefined;
+  /** What the app does with `this`, and what it takes off an object by a name. */
+  private get selves(): Selves {
+    if (this.selvesOf) return this.selvesOf;
+    const { a } = this;
+    const says: Says[] = [];
+    const taken = new Map<string, ts.Node[]>();
     let byAnyName: ts.Node | undefined;
-    const isFn = (n: ts.Node): boolean => {
-      const t = checker.getTypeAtLocation(n);
-      return !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable)) || this.parts(t).some((p) => p.getCallSignatures().length > 0);
-    };
     const take = (name: string | undefined, n: ts.Node): void => {
-      if (name !== undefined) taken.set(name, n);
-      else if (!byAnyName && isFn(n)) byAnyName = n;
+      if (name === undefined || name === ANY) byAnyName ??= this.mayBeFn(n) ? n : undefined;
+      else if (taken.has(name)) taken.get(name)!.push(n);
+      else taken.set(name, [n]);
+    };
+    // (`Object.prototype.hasOwnProperty.call(x, key)`: what the language has knows no method of the app.)
+    const ofLanguage = (x: ts.Expression): boolean => {
+      const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
+      return !!d && a.program.isSourceFileDefaultLibrary(d.getSourceFile());
     };
     const visit = (n: ts.Node, inside: ts.ClassElement | "function" | undefined): void => {
-      if (at || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
+      if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
       if ((n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword) && inside) {
-        const name = inside !== "function" && ts.isMethodDeclaration(inside) ? keyOf(inside.name) : undefined;
-        if (name !== undefined) methods.add(name);
-        else if (inside === "function" || ts.isMethodDeclaration(inside)) at = n.parent;
+        const method = inside !== "function" && ts.isMethodDeclaration(inside) ? inside : undefined;
+        const x = outer(n as ts.Expression);
+        const p = x.parent;
+        const name = n.kind === ts.SyntaxKind.ThisKeyword && isAccess(p) && p.expression === x ? (ts.isPropertyAccessExpression(p) ? p.name.text : memberOf(p)) : ANY;
+        const by = method && keyOf(method.name);
+        // (`this.valueOf()` is `this`.)
+        if (inside === "function" || method) says.push({ name: name === "valueOf" ? ANY : name, at: p, ...(by === undefined ? {} : { method: by }) });
       }
-      if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+      if (isAccess(n)) {
         const x = outer(n);
         const name = ts.isPropertyAccessExpression(n) ? n.name.text : memberOf(n);
-        if (!(ts.isCallExpression(x.parent) && x.parent.expression === x)) take(name === ANY ? undefined : name, n);
+        if (name === "prototype" || name === "__proto__" || name?.startsWith("getOwnPropertyDescriptor")) byAnyName ??= name === "prototype" && ofLanguage(skipOuter(n.expression)) ? undefined : n;
+        else if (!(ts.isCallExpression(x.parent) && x.parent.expression === x) && !(name === ANY && this.isIndex(n as ts.ElementAccessExpression))) take(name, n);
       } else if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent) && !n.dotDotDotToken) take(keyIn(n), n);
       const to = ts.isClassElement(n) && ts.isClassLike(n.parent) ? n : ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) || ts.isAccessor(n) ? "function" : ts.isClassLike(n) ? undefined : inside;
       ts.forEachChild(n, (x) => visit(x, to));
     };
-    this.a.eachFile((n) => visit(n, undefined));
-    for (const name of ["prototype", "__proto__", "valueOf", ...methods]) at ??= taken.get(name);
-    if (methods.size) at ??= byAnyName;
-    return (this.usesThis = { at }).at;
+    a.eachFile((n) => visit(n, undefined));
+    // (`valueOf` gives the object it is called on.)
+    return (this.selvesOf = { says, taken, byAnyName, itself: taken.get("valueOf")?.find((n) => this.mayBeFn(n)) });
   }
   /**
    * Whether what is done with another member of the object may ask for the whole of it: a method that is called, which has it as
    * `this`, or a function that is put there. A list gives what is in it to its methods too: `pair.map(count)`.
    */
-  private asksOther(p: ts.PropertyAccessExpression): boolean {
+  private asksOther(p: ts.PropertyAccessExpression, key?: string): boolean {
     const { a } = this;
     const x = outer(p);
     const w = x.parent;
-    if (ts.isBinaryExpression(w) && w.left === x && writeOf(x) !== undefined) return this.mayUseThis(w.right);
+    if (ts.isBinaryExpression(w) && w.left === x && writeOf(x) !== undefined) return this.mayUseThis(w.right, key);
     if (!ts.isCallExpression(w) || w.expression !== x || a.ctxPath(p)) return false;
     const d = a.declOf(p.name);
     if (d && a.program.isSourceFileDefaultLibrary(d.getSourceFile())) return p.name.text !== "hasOwnProperty";
-    return this.mayUseThis(p);
+    return this.mayUseThis(p, key);
   }
   private isMap(e: ts.Expression): boolean {
     return this.parts(this.a.checker.getTypeAtLocation(e)).some((p) => MAPS.has(p.getSymbol()?.name ?? ""));

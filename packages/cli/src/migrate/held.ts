@@ -703,7 +703,8 @@ export class Held {
     if (isAsync(fn) || refs.some((r) => ts.isAwaitExpression(outer(r).parent) || this.inAll(r))) return true;
     return starts.some((c) => {
       const f = ts.isCallExpression(c) ? this.a.functionOf(c.expression) : undefined;
-      return !!f && (isAsync(f) || promiseReturn(f));
+      // (`load()`, of a function that is given it.)
+      return (f ? [f] : ts.isCallExpression(c) ? (this.a.handedTo(c.expression) ?? []) : []).some((g) => isAsync(g) || promiseReturn(g));
     });
   }
   /** A ctx call whose result is a value in Convex too: `ctx.db.normalizeId(...)`, a query not run yet. */
@@ -795,7 +796,7 @@ export class Held {
     if (!tests.length && !ors.length && !and) return null;
     // What a cache holds, where a helper that is given one names it `Promise<V>`.
     const cached = leaves.flatMap((l) => this.a.caches.readBy(l) ?? []);
-    const said = () => either(cached.length ? cached.map((c) => c.value) : d.type ? [this.answerOf(d.type)] : leaves.filter((l) => !isNull(l) && !isUndefined(l)).map((l) => this.answer(l)));
+    const said = () => either(cached.length ? cached.map((c) => c.value) : [d.type && this.answerOf(d.type)].flatMap((of) => of ?? leaves.filter((l) => !isNull(l) && !isUndefined(l)).map((l) => this.answer(l))));
     const known = this.awaited(this.a.checker.getTypeAtLocation(d.name)) ?? said();
     const v = known && { empty: new Set<string>(), ...known };
     if (!v) return "its type is not known";
@@ -843,7 +844,9 @@ export class Held {
     const segs = this.a.isSyncCtxCall(x) ? this.a.chain(x) : undefined;
     if (segs) return READS.get(segs[segs.length - 1]!);
     const f = this.a.functionOf(x.expression);
-    return f && ((f.type && this.answerOf(f.type)) ?? this.returned(f));
+    // (`load()`, of a function that is given it by all that call it: what theirs answer.)
+    const fns = f ? [f] : this.a.handedTo(x.expression);
+    return fns?.length ? either(fns.map((g) => (g.type && this.answerOf(g.type)) ?? this.returned(g))) : undefined;
   }
   private readonly returning = new Map<FnNode, Answer | null>();
   /** What a function's own `return`s say it answers, where no type does. */

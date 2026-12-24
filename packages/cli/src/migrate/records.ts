@@ -52,7 +52,12 @@ export class Records {
   private readonly runs: (call: ts.CallExpression, index: number, path: readonly unknown[]) => boolean;
   readonly references: References;
   private readonly ended = new Map<FnNode, End[]>();
-  private readonly intactly = new Map<ts.Declaration, boolean>();
+  private readonly intactly = new Map<ts.Declaration, Map<string, boolean>>();
+  private readonly kept = new Map<ts.Node, Map<string, boolean>>();
+  private readonly asked = new Map<ts.ParameterDeclaration, Map<string, FnNode[] | undefined>>();
+  /** What is being asked now, and how often it was met again. */
+  private readonly asking = new Set<string>();
+  private cuts = 0;
   private readonly ids = new Map<ts.Node, number>();
   private written: ReadonlyMap<string, ts.Node[]> | undefined;
 
@@ -181,7 +186,7 @@ export class Records {
     if (ts.isLiteralExpression(x) || x.kind === ts.SyntaxKind.NullKeyword || x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword || (ts.isIdentifier(x) && x.text === "undefined")) return [];
     if (ts.isObjectLiteralExpression(x)) {
       const [k, ...rest] = path;
-      if (k === undefined || k === ITEM) return undefined;
+      if (k === undefined || k === ITEM || !this.keepsOwn(x, k)) return undefined;
       return all(
         x.properties.map((p) => {
           if (p.name && keyOf(p.name) === "__proto__") return undefined;
@@ -212,7 +217,7 @@ export class Records {
           const i = d && ts.isParameter(d) && ts.isIdentifier(d.name) && !d.dotDotDotToken && !d.initializer ? paramsOf(f).indexOf(d) : -1;
           if (i < 0) return to(r, path);
           const given = x.arguments[i];
-          return !given || x.arguments.slice(0, i + 1).some(ts.isSpreadElement) || this.references.isWritten(d!) || usesArguments(f) || (path.length && !this.intact(d!)) ? undefined : to(given, path);
+          return !given || x.arguments.slice(0, i + 1).some(ts.isSpreadElement) || this.references.isWritten(d!) || usesArguments(f) || (path.length && !this.intact(d!, path)) ? undefined : to(given, path);
         };
         return fns?.length ? all(fns.flatMap((f) => (isAsyncFn(f) || f.asteriskToken ? [undefined] : this.a.returnsOf(f).map((r) => (r ? back(f, r) : []))))) : undefined;
       }
@@ -244,22 +249,72 @@ export class Records {
       keys.unshift(key);
       v = v.parent.parent;
     }
+    if (ts.isParameter(v)) return this.given(v, d, [...keys, ...path], depth);
     if (!ts.isVariableDeclaration(v) || !ts.isVariableDeclarationList(v.parent) || this.references.isWritten(d)) return undefined;
     const from = ts.isForOfStatement(v.parent.parent) ? v.parent.parent.expression : v.initializer;
     if (!from) return undefined;
     const p: Key[] = [...(ts.isForOfStatement(v.parent.parent) ? [ITEM as Key] : []), ...keys, ...path];
-    return p.length && !this.intact(d) ? undefined : to(from, p);
+    return p.length && !this.intact(d, path) ? undefined : to(from, p);
   }
-  /** Whether every use of what a constant holds is seen, and none changes it. */
-  private intact(d: ts.Declaration): boolean {
-    const hit = this.intactly.get(d);
+  /** Those at `path` in what every call gives the parameter `v`: `desk.seats()`, of `(ctx: QueryCtx, desk: Desk) => …`. (`d`: the name that has it.) */
+  private given(v: ts.ParameterDeclaration, d: ts.Declaration, path: Path, depth: number): FnNode[] | undefined {
+    const f = v.parent;
+    // (A function that is given one is asked by itself: `Analysis.handedTo`.)
+    if (!path.length || !isFnNode(f) || v.initializer || v.dotDotDotToken || usesArguments(f) || this.references.isWritten(d)) return undefined;
+    const known = this.asked.get(v) ?? new Map<string, FnNode[] | undefined>();
+    this.asked.set(v, known);
+    const key = path.map(keyText).join("");
+    if (known.has(key)) return known.get(key);
+    // (One that hands on what it was given to itself: nothing new. What is found meanwhile is not all of it.)
+    const now = `${this.idOf(v)}${key}`;
+    if (this.asking.has(now)) return this.cuts++, [];
+    this.asking.add(now);
+    const cuts = this.cuts;
+    const i = paramsOf(f).indexOf(v);
+    const out: FnNode[] = [];
+    const all = this.ends(f).every((e) => {
+      const call = e.at.parent;
+      if (!e.call || !ts.isCallExpression(call) || call.expression !== e.at || call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
+      const fns = call.arguments[i] ? this.values(call.arguments[i]!, path, depth + 1) : [];
+      out.push(...(fns ?? []));
+      return !!fns;
+    });
+    const got = all && this.intact(d, path) ? out : undefined;
+    this.asking.delete(now);
+    if (!got || this.cuts === cuts || !this.asking.size) known.set(key, got);
+    return got;
+  }
+  /** Whether no method that is written in an object puts something else under `k` of it: `{ seats, close() { this.seats = none; } }`. */
+  private keepsOwn(o: ts.ObjectLiteralExpression, k: Key): boolean {
+    const known = this.kept.get(o) ?? new Map<string, boolean>();
+    this.kept.set(o, known);
+    const hit = known.get(keyText(k));
     if (hit !== undefined) return hit;
-    this.intactly.set(d, true);
-    const walk = new Walk(this, this.a, () => false);
-    walk.uses(d, [DEEP]);
+    known.set(keyText(k), true);
+    const walk = new Walk(this, this.a, () => false, true);
+    walk.self(o, k === DEEP ? [DEEP] : [k, DEEP]);
+    const ok = walk.ends.every((e) => e.call);
+    known.set(keyText(k), ok);
+    return ok;
+  }
+  /**
+   * Whether every use of what a constant holds is seen, and none changes what is under `path` there. (Its other members may
+   * change: `desk.cache.rows.set(id, …)`, of `{ seats: () => …, cache }`.)
+   */
+  private intact(d: ts.Declaration, path: Path): boolean {
+    const open = path.findIndex((k) => typeof k !== "string");
+    const at: Path = [...(open < 0 ? path : path.slice(0, open)), DEEP];
+    const known = this.intactly.get(d) ?? new Map<string, boolean>();
+    this.intactly.set(d, known);
+    const key = at.map(keyText).join("");
+    const hit = known.get(key);
+    if (hit !== undefined) return hit;
+    known.set(key, true);
+    const walk = new Walk(this, this.a, () => false, true);
+    walk.uses(d, at);
     if (ts.isVariableDeclaration(d) && d.initializer) walk.selves(d.initializer);
     const ok = walk.ends.every((e) => e.call);
-    this.intactly.set(d, ok);
+    known.set(key, ok);
     return ok;
   }
 }
@@ -283,10 +338,13 @@ class Walk {
   private steps = 0;
   /** What a helper is given goes back to the call that gave it (`defineRule({ … })`), not to every call of it. */
   private frame: Frame | undefined;
-  constructor(r: Records, a: Analysis, runs: ConstructorParameters<typeof Records>[2]) {
+  /** Whether what puts another value where the function is loses it too (`Records.intact`). */
+  private readonly asksWrites: boolean;
+  constructor(r: Records, a: Analysis, runs: ConstructorParameters<typeof Records>[2], asksWrites = false) {
     this.r = r;
     this.a = a;
     this.runs = runs;
+    this.asksWrites = asksWrites;
   }
 
   private lost(at: ts.Node): void {
@@ -333,7 +391,7 @@ class Walk {
     visit(e);
   }
   /** The `this` that is the object `o`: in the methods written in it, and in the functions of the app it is given. */
-  private self(o: ts.ObjectLiteralExpression, path: Path): void {
+  self(o: ts.ObjectLiteralExpression, path: Path): void {
     const of = (f: FnNode | ts.AccessorDeclaration) => {
       for (const self of thisIn(f)) this.within(undefined, () => this.follow(self, path));
     };
@@ -361,7 +419,7 @@ class Walk {
           // `{ check: step }` where only its type is known.
           const fns = ts.isSpreadAssignment(p) ? undefined : this.r.calledAt(e);
           if (fns) fns.forEach(of);
-          else this.lost(p);
+          else if (this.a.caches.anyThis(typeof path[0] === "string" ? path[0] : undefined)) this.lost(p);
         }
       }
     }
@@ -438,7 +496,7 @@ class Walk {
     const call = ts.isCallExpression(x.parent) && x.parent.expression === x ? x.parent : undefined;
     if (k === undefined) return this.isOther(name) ? undefined : this.lost(x);
     if (writeOf(x as ts.Expression) !== undefined) {
-      if (k === DEEP) return this.lost(x);
+      if (k === DEEP || (this.asksWrites && fits(k, name))) return this.lost(x);
       return isLogicalWrite(x.parent) && fits(k, name) ? this.follow(x.parent, rest) : undefined;
     }
     if (k !== name && typeof name === "string") {
@@ -512,7 +570,10 @@ class Walk {
       const rest = params.at(-1)?.dotDotDotToken ? params.length - 1 : Infinity;
       const p = params[Math.min(i, rest)];
       const up = this.frame;
-      if (p) this.within({ fn: f, call, up, depth: (up?.depth ?? 0) + 1, id: `${up?.id ?? ""}/${this.r.idOf(call)}` }, () => this.named(p.name, i >= rest ? [ITEM, ...path] : path));
+      // (`walk(ctx, desk, depth - 1)` in `walk` itself: the same call again.)
+      let again = up;
+      while (again && !(again.call === call && again.fn === f)) again = again.up;
+      if (p) this.within(again ?? { fn: f, call, up, depth: (up?.depth ?? 0) + 1, id: `${up?.id ?? ""}/${this.r.idOf(call)}` }, () => this.named(p.name, i >= rest ? [ITEM, ...path] : path));
     }
   }
 

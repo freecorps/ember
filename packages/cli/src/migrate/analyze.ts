@@ -178,6 +178,8 @@ const promiseFn = (t: ts.TypeNode | undefined): ts.FunctionTypeNode | undefined 
   const promise = (r: ts.TypeNode): boolean => (ts.isUnionTypeNode(r) ? r.types.some(promise) : ts.isParenthesizedTypeNode(r) ? promise(r.type) : ts.isTypeReferenceNode(r) && PROMISE_TYPES.has(r.typeName.getText()));
   return ts.isFunctionTypeNode(t) && promise(t.type) ? t : undefined;
 };
+/** The parameters of a function that are given such a callback. */
+const givenFns = (fn: FnNode): ts.ParameterDeclaration[] => fn.parameters.filter((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && !!promiseFn(p.type));
 /** Whether `n` is written in `of`. */
 const isInside = (n: ts.Node, of: ts.Node): boolean => n === of || (!!n.parent && isInside(n.parent, of));
 export const promiseReturn = (fn: FnNode) => !!fn.type && ts.isTypeReferenceNode(fn.type) && PROMISE_TYPES.has(fn.type.typeName.getText()) && fn.type.typeArguments?.length === 1;
@@ -1713,20 +1715,25 @@ export class Analysis {
     return at === top ? say(at) : `${say(at)}; in the end, because of ${isFnNode(top) ? `${this.nameOf(top)}: ` : ""}${say(top)}`;
   }
   private addCallbacks(fn: FnNode): void {
-    const params = fn.parameters.filter((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && !!promiseFn(p.type));
+    const params = givenFns(fn);
     if (!params.length) return;
     const c = this.candidates.get(fn);
     if (c) {
       if (!c.mixed && c.role === "helper") c.callbacks = params;
       return;
     }
-    if (!(isAsync(fn) || promiseReturn(fn) || (!fn.type && this.givesPromise(fn))) || this.actionHandlers.has(fn) || this.insideAction(fn) || this.takesAction(fn)) return;
+    if (!(isAsync(fn) || promiseReturn(fn) || (!fn.type && this.givesPromise(fn)) || this.isLoader(fn, params)) || this.actionHandlers.has(fn) || this.insideAction(fn) || this.takesAction(fn)) return;
     const shape = this.twinShape(fn);
     if (typeof shape === "string") return;
     const h = this.add(fn, "query", "helper", this.nameOf(fn));
     h.pure = true;
     h.mixed = { ...shape, param: params[0]! };
     h.callbacks = params;
+  }
+  /** Whether a function gives one of its own that runs what it is given: `(load) => { let p; return () => (p ??= load()); }`. */
+  private isLoader(fn: FnNode, params: readonly ts.ParameterDeclaration[]): boolean {
+    const back = this.returnsOf(fn).map((r) => r && skipOuter(r));
+    return !!back.length && back.every((r) => !!r && isFnNode(r) && params.some((p) => this.refsOf(p).some((x) => fnOf(x) === r)));
   }
   /** Whether a function with no return type written returns a Promise, by its type. */
   private givesPromise(fn: FnNode): boolean {
@@ -1737,7 +1744,7 @@ export class Analysis {
   private callbackParam(e: ts.Expression): { c: Candidate; p: ts.ParameterDeclaration } | undefined {
     const x = skipOuter(e);
     const d = ts.isIdentifier(x) ? this.declOf(x) : undefined;
-    if (!d || !ts.isParameter(d) || !isFnNode(d.parent)) return undefined;
+    if (!d || !ts.isParameter(d) || !isFnNode(d.parent) || this.reassigned(d)) return undefined;
     const c = this.candidates.get(d.parent);
     return c?.callbacks?.includes(d) ? { c, p: d } : undefined;
   }
@@ -2061,8 +2068,15 @@ export class Analysis {
   private givenSignature(fn: FnNode): ts.SignatureDeclaration | undefined {
     if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn) && !ts.isMethodDeclaration(fn)) return undefined;
     if (this.isGivenOutside(fn)) return undefined;
-    const member = ts.isMethodDeclaration(fn) && ts.isObjectLiteralExpression(fn.parent) ? this.checker.getContextualType(fn.parent)?.getProperty(fn.name.getText()) : undefined;
-    const t = ts.isMethodDeclaration(fn) ? member && this.checker.getTypeOfSymbolAtLocation(member, fn) : this.checker.getContextualType(fn);
+    if (ts.isMethodDeclaration(fn)) return ts.isObjectLiteralExpression(fn.parent) ? this.givenAt(fn.parent, fn.name) : undefined;
+    return this.signatureIn(this.checker.getContextualType(fn));
+  }
+  /** The same of a member of an object that is written there. */
+  private givenAt(o: ts.ObjectLiteralExpression, name: ts.PropertyName): ts.SignatureDeclaration | undefined {
+    const member = this.checker.getContextualType(o)?.getProperty(name.getText());
+    return this.signatureIn(member && this.checker.getTypeOfSymbolAtLocation(member, o));
+  }
+  private signatureIn(t: ts.Type | undefined): ts.SignatureDeclaration | undefined {
     const [of, ...more] = t ? this.checker.getSignaturesOfType(this.checker.getNonNullableType(t), ts.SignatureKind.Call) : [];
     const d = more.length ? undefined : of?.declaration;
     return d && !ts.isJSDocSignature(d) && this.inProject(d) ? d : undefined;
@@ -2076,11 +2090,20 @@ export class Analysis {
   private plainTypes(): ReadonlyArray<ts.TypeReferenceNode> {
     if (this.plain) return this.plain;
     const all = new Map<ts.TypeReferenceNode, boolean>();
+    const isPromised = (t: ts.SignatureDeclaration | undefined): t is ts.FunctionTypeNode & { type: ts.TypeReferenceNode } => !!t && ts.isFunctionTypeNode(t) && ts.isTypeReferenceNode(t.type) && PROMISE_TYPES.has(t.type.typeName.getText()) && t.type.typeArguments?.length === 1;
     const visit = (n: ts.Node): void => {
+      // (`{ seats: once(() => loadSeats(ctx)) }`: what a call gives, or a name)
+      const given = ts.isPropertyAssignment(n) && !isFnNode(skipOuter(n.initializer)) ? n.initializer : ts.isShorthandPropertyAssignment(n) ? n.name : undefined;
+      const type = given && this.givenAt(n.parent as ts.ObjectLiteralExpression, (n as ts.PropertyAssignment).name);
+      if (isPromised(type)) {
+        const fns = this.checker.getTypeAtLocation(given!).getCallSignatures().length ? this.callers.records.calledAt(given!) : [];
+        if (fns) for (const f of fns) all.set(type.type, all.get(type.type) !== false && this.becomesSync(f));
+        else all.set(type.type, false);
+      }
       const t = isFnNode(n) ? this.givenSignature(n) : undefined;
       // (That of a helper which runs what it is given is rewritten with the helper, or with its copy.)
       const isHelpers = !!t && ts.isParameter(t.parent) && !!this.candidates.get(t.parent.parent as FnNode)?.callbacks?.includes(t.parent);
-      if (t && !isHelpers && ts.isFunctionTypeNode(t) && ts.isTypeReferenceNode(t.type) && PROMISE_TYPES.has(t.type.typeName.getText()) && t.type.typeArguments?.length === 1) all.set(t.type, all.get(t.type) !== false && this.becomesSync(n as FnNode));
+      if (!isHelpers && isPromised(t)) all.set(t.type, all.get(t.type) !== false && this.becomesSync(n as FnNode));
       ts.forEachChild(n, visit);
     };
     for (const sf of this.program.getSourceFiles()) if (this.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
@@ -2132,13 +2155,17 @@ export class Analysis {
   private addNested(c: Candidate): void {
     const visit = (n: ts.Node) => {
       if (n !== c.node && isFnNode(n) && n.body) {
-        this.addNested(this.add(n, c.kind, "nested", `${c.name} (nested function)`, c));
+        const own = this.add(n, c.kind, "nested", `${c.name} (nested function)`, c);
+        const params = givenFns(n);
+        if (this.isLoader(n, params)) own.callbacks = params;
+        this.addNested(own);
         return;
       }
       ts.forEachChild(n, visit);
     };
     for (const p of c.node.parameters) visit(p);
-    if (c.node.body) ts.forEachChild(c.node.body, visit);
+    // (`(load) => () => load()`: what it gives is one.)
+    if (c.node.body) ts.isBlock(c.node.body) ? ts.forEachChild(c.node.body, visit) : visit(c.node.body);
   }
 
   /** `const db = ctx.db`, `const { db, auth } = ctx` inside candidates. */
@@ -2207,7 +2234,14 @@ export class Analysis {
       const c = pick(this.callbackOf(x.arguments[0]));
       if (c) return c;
     }
-    return pick(this.functionOf(callee));
+    const named = this.functionOf(callee);
+    if (named) return pick(named);
+    // (`desk.seats()`, of an object that is followed)
+    for (const f of (ts.isPropertyAccessExpression(callee) && this.heldAt(callee)) || []) {
+      const c = pick(f);
+      if (c) return c;
+    }
+    return undefined;
   }
 
   /**
@@ -2306,7 +2340,7 @@ export class Analysis {
       if (k.k !== "promise") return k;
       // `const rule = RULES[kind]; await rule.open(input)`: each function that the records hold there.
       const fns = this.runsAt(callee);
-      if (fns) return fns.map((g) => this.callOf(g, e, depth) ?? this.neverWaits(g, k)).reduce(join);
+      if (fns) return fns.map((g) => this.callOf(g, e, depth) ?? this.inLoader(g) ?? this.neverWaits(g, k)).reduce(join);
       return (this.typeless ? undefined : this.inField(e)) ?? this.unfollowed(e, k);
     }
     if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Promise") return { k: "promise", why: "`new Promise` (only an action can wait on it)", io: true, root: { kind: "new-promise", at: e } };
@@ -2406,6 +2440,14 @@ export class Analysis {
     const c = this.candidateOf(f);
     if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
     return isAsync(f) || promiseReturn(f) || this.candidates.get(f)?.callbacks ? { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } : undefined;
+  }
+  /** The same of what a function gives that runs what it is given, and that has to stay as it is: `once(() => loadSeats(ctx))`. */
+  private inLoader(f: FnNode): Klass | undefined {
+    for (let c = this.candidates.get(f); c; c = c.parent) {
+      const why = c.callbacks && c.pure && !this.sync.has(c.node) ? firstBlocker(c)?.why : undefined;
+      if (why) return { k: "promise", why: `what \`${c.name}\` (${this.where(c.node)}) gives, which stays async because it ${why}`, root: { kind: "async-function", at: f, decl: c.node } };
+    }
+    return undefined;
   }
   /** What a call of a function that never waited gives, by its type: a Promise that a class or a factory keeps may be a value now. */
   private madeBy(e: ts.CallExpression, f: FnNode): Klass {

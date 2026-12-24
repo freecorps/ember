@@ -391,6 +391,10 @@ ${f("const desk = newDesk(ids.length);\n  const out: unknown[] = [];\n  for (con
   it.each<[string, string]>([
     ["where the app has no `this`", DESK("() => n")],
     ["where only a class of its own says `this`, whose methods are called on it", DESK("() => n + room.seats()", "class Room { n = 1; seats() { return this.n; } }\nconst room = new Room();\n")],
+    ["where a class that extends `Error` says it, and what the language has is asked by its prototype", DESK("() => (has(\"a\") ? n : n + new Lost(\"x\").kind.length)", 'class Lost extends Error { kind: string; constructor(m: string) { super(m); this.name = "Lost"; this.kind = m; } }\nconst TOOLS = { a: 1 };\nconst has = (name: string) => Object.prototype.hasOwnProperty.call(TOOLS, name) && Array.prototype.slice.call([1]).length === 1;\n')],
+    ["where a member that is no function has the name of its method", DESK("() => n + room.seats() + at.seats", "class Room { items = new Map(); seats() { return this.items.size; } }\nconst room = new Room();\nconst at = { seats: 1 };\n")],
+    ["where a method that is taken off its object asks for no cache", DESK("() => n + seats.length", "class Room { n = 1; seats() { return this.n; } }\nconst { seats } = new Room();\n")],
+    ["where a value of any type is read by its index", DESK("() => n + room.seats() + LIST[n]", "class Room { items = new Map(); seats() { return this.items.size; } }\nconst room = new Room();\nconst LIST: any = [1, 2, 3, 4, 5, 6, 7];\n")],
     ["where an arrow function in a method of a class says it", DESK("() => n + room.seats()", "class Room { n = [1]; seats() { return this.n.map((x) => x + this.n.length)[0]!; } }\nconst room = new Room();\n")],
   ])("%s: converts", async (_, source) => void expect(await converts(source)).toContain("items: Map<ItemId, Item>"));
   it.each<[string, string]>([
@@ -403,10 +407,89 @@ ${f("const desk = newDesk(ids.length);\n  const out: unknown[] = [];\n  for (con
     ["the same, by a name that is worked out", DESK("(new Room() as any)[KEY]", `class Room { items = new Map(); count() { return ${COUNT}; } }\nconst KEY = ["count"].join("");\n`)],
     ["the same, by a pattern with such a name", DESK("count", `class Room { items = new Map(); count() { return ${COUNT}; } }\nconst KEY = ["count"].join("") as "count";\nconst { [KEY]: count } = new Room();\n`)],
     ["where a method of a class is taken off its prototype", DESK("Object.values(Object.getOwnPropertyDescriptors(Room.prototype))[1]!.value", `class Room { items = new Map(); count() { return ${COUNT}; } }\n`)],
+    ["where one is taken off by a value of any type", DESK("(new Room() as any).count", `class Room { items = new Map(); count() { return ${COUNT}; } }\n`)],
+    ["where one is, off the prototype of an object", DESK('(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(new Room()), "count") as any).value', `class Room { items = new Map(); count() { return ${COUNT}; } }\n`)],
+    ["where one is, off a class that has a name of the language", DESK("Object.prototype.count", `class Object { items = new Map(); count() { return ${COUNT}; } }\n`)],
+    ["where one hands `this` on", DESK("new Room().count", `class Room { items = new Map(); count() { return sizeOf(this); } }\nconst sizeOf = (o: any) => [...o.items.values()].filter((p: any) => p instanceof Promise).length;\n`)],
+    ["where one asks by a name that is worked out", DESK("new Room().count", `class Room { items = new Map(); count() { return ${COUNT.replace("this.items", '(this as any)[["items"].join("")]')}; } }\n`)],
     ["where a function in a method of a class says it", DESK("new Room().of()", `class Room { of() { return function (this: any) { return ${COUNT}; }; } }\n`)],
     ["where a field of a class is a function that says it", DESK("new Room().of", `class Room { of = function (this: any) { return ${COUNT}; }; }\n`)],
     ["where a getter of a class gives one that is bound to nothing", DESK("new Room().count", `class Room { get of() { return this.count; } items = new Map(); count() { return ${COUNT}; } }\n`)],
   ])("%s: stays", (_, source) => stays(source, /`desk\.count\(\)` \(a\.ts:\d+\) uses it where the analysis does not look/));
+});
+
+describe("an object of loads, each kept by a function that is given it", () => {
+  // (`items` may hold `null` or a load that fails, by `id`; `logs` is read again after a write.)
+  const ONCE = "const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; return () => (p ??= load()); };\n";
+  const TYPE = "type Shown = { rows: Map<string, Promise<boolean>> };\ntype Desk = { items: () => Promise<Item[]>; logs: () => Promise<Named[]>; shown: Shown };\ntype Named = { _id: string; name: string };\nconst NONE: Named[] = [];\n";
+  const LOADS = `const newShown = (): Shown => ({ rows: new Map() });
+async function itemsOf(ctx: QueryCtx) { return (await ctx.db.query("items").collect()) as Item[]; }
+async function logsOf(ctx: QueryCtx) { return (await ctx.db.query("logs").collect()) as Named[]; }
+async function open(ctx: QueryCtx, id: ItemId) { const d = await ctx.db.get(id); return d !== null; }
+function isShown(ctx: QueryCtx, id: ItemId, o: { cache: Shown }): Promise<boolean> {
+  const hit = o.cache.rows.get(id);
+  if (hit) return hit;
+  const p = open(ctx, id);
+  o.cache.rows.set(id, p);
+  return p;
+}
+`;
+  const BACK = "{ items: once(async () => await itemsOf(ctx)), logs: once(async () => (ids.length ? await logsOf(ctx) : NONE)), shown: newShown() }";
+  const DESK = (back = BACK, before = ONCE, top = "") => `${TYPE}${top}${LOADS}function newDesk(ctx: QueryCtx, ids: ItemId[]): Desk {\n  ${before}  return ${back};\n}\n`;
+  const HELP = `async function namesOf(ctx: QueryCtx, desk: Desk) {
+  const out: string[] = [];
+  for (const d of await desk.items()) if (await isShown(ctx, d._id, { cache: desk.shown })) out.push(d.name);
+  return [...out, (await desk.logs()).length];
+}
+`;
+  const USE = "const desk = newDesk(ctx, ids);\n  const first = await namesOf(ctx, desk);\n  await log(ctx, \"new\");\n  for (const k of ids) if (await isShown(ctx, k, { cache: desk.shown })) await ctx.db.patch(k, { name: \"other\" });\n  const [items, logs] = await Promise.all([desk.items(), desk.logs()]);\n  return [first, items.map((d) => d.name), logs.length, await namesOf(ctx, desk)];";
+  it.each<[string, string]>([
+    ["in an object with a cache, in handlers and in helpers", `${DESK()}${HELP}${f(USE)}`],
+    ["the same, by a function at module level", `${DESK(BACK, "", ONCE)}${HELP}${f(USE)}`],
+    ["the same, declared as a function", `${DESK(BACK, "", "function once<T>(load: () => Promise<T>) { let p: Promise<T> | undefined; return () => (p ??= load()); }\n")}${HELP}${f(USE)}`],
+    ["the same, which asks with an `if`", `${DESK(BACK, "const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; return () => { if (!p) p = load(); return p; }; };\n")}${HELP}${f(USE)}`],
+    ["which is not kept", `${DESK(BACK, "const once = <T>(load: () => Promise<T>) => () => load();\n")}${HELP}${f(USE)}`],
+    ["written out, each with a variable of its own", `${DESK("{ items: () => (a ??= itemsOf(ctx)), logs: () => (b ??= logsOf(ctx)), shown: newShown() }", "let a: Promise<Item[]> | undefined;\n  let b: Promise<Named[]> | undefined;\n")}${HELP}${f(USE)}`],
+    ["taken out of the object in a helper", `${DESK()}${HELP.replace("desk: Desk", "{ items, logs, shown }: Desk").replaceAll("desk.", "")}${f(USE)}`],
+    ["of an object in another", `${DESK()}${HELP.replace("desk: Desk", "{ desk }: { desk: Desk }")}${f(USE.replaceAll("namesOf(ctx, desk)", "namesOf(ctx, { desk })"))}`],
+    ["made by the helper where it is not given", `${DESK()}${HELP.replace("desk: Desk)", "o: { desk?: Desk }): Promise<any[]>").replace("const out", "const desk = o.desk ?? newDesk(ctx, []);\n  const out")}${f(USE.replaceAll("namesOf(ctx, desk)", "namesOf(ctx, ids.length ? { desk } : {})"))}`],
+    ["which may be missing, and of a part of its type", `${DESK()}${HELP.replace("desk: Desk)", "desk?: Pick<Desk, \"items\" | \"logs\" | \"shown\">)").replace("const out", "if (!desk) return [];\n  const out")}${f(USE)}`],
+    ["handed on by a helper that calls itself", `${DESK()}${HELP.replace("(ctx: QueryCtx, desk: Desk)", "(ctx: QueryCtx, desk: Desk, again = 1): Promise<any[]>").replace("const out", "if (again) return await namesOf(ctx, desk, again - 1);\n  const out")}${f(USE)}`],
+    ["one of two objects", `${DESK()}${HELP}${f(USE.replace("const desk = newDesk(ctx, ids);", "const [a, b] = [newDesk(ctx, ids), newDesk(ctx, [])];\n  const desk = ids.length ? a : b;"))}`],
+    ["whose loads share the cache", `${DESK(BACK.replace("shown: newShown()", "shown").replace("await logsOf(ctx)", "((await isShown(ctx, ids[0]!, { cache: shown })) ? await logsOf(ctx) : NONE)"), `${ONCE}  const shown = newShown();\n`)}${HELP}${f(USE)}`],
+    ["whose load gives `null`, which counts as loaded", `type Desk = { last: () => Promise<{ name: string } | null> };
+${ONCE}async function lastOf(ctx: QueryCtx) { return (await ctx.db.query("logs").first()) as { name: string } | null; }
+const newDesk = (ctx: QueryCtx): Desk => ({ last: once(async () => await lastOf(ctx)) });
+async function told(desk: Desk) { return (await desk.last())?.name ?? "none"; }
+${f('const desk = newDesk(ctx);\n  const first = await told(desk);\n  await log(ctx, "new");\n  return [first, await told(desk), ids.length];')}`],
+    ["whose load gives 0, which counts as loaded", `type Desk = { count: () => Promise<number> };
+${ONCE}const newDesk = (ctx: QueryCtx): Desk => ({ count: once(async (): Promise<number> => (await ctx.db.query("logs").collect()).length) });
+async function told(desk: Desk) { return await desk.count(); }
+${f('const desk = newDesk(ctx);\n  const first = await told(desk);\n  await log(ctx, "new");\n  return [first, await told(desk), ids.length];')}`],
+  ])("%s: converts", async (_, source) => void expect(await converts(source)).not.toMatch(/Promise/));
+  const OTHER = "const other = async (): Promise<Item[]> => { await new Promise((r) => setTimeout(r, 1)); return []; };\n";
+  it.each<[string, string, RegExp]>([
+    ["given a load that waits for something else", `${OTHER}${DESK(BACK.replace("async () => await itemsOf(ctx)", "other"))}${HELP}${f(USE)}`, /`other` \(a\.ts:\d+\), an async function/],
+    ["where one of two objects has such a load", `${OTHER}${DESK()}${HELP}${f(USE.replace("const desk = newDesk(ctx, ids);", "const desk: Desk = ids.length ? newDesk(ctx, ids) : { ...newDesk(ctx, ids), items: other };"))}`, /`other` \(a\.ts:\d+\), an async function/],
+    ["where a call gives a helper another object", `${OTHER}${DESK()}${HELP}${f(USE.replace("return [", "await namesOf(ctx, { ...desk, items: other });\n  return ["))}`, /`other` \(a\.ts:\d+\), an async function/],
+    ["set to another one later", `${OTHER}${DESK()}${HELP}${f(USE.replace("const first", "if (!ids.length) desk.items = other;\n  const first"))}`, /`desk\.items\(\)`, a Promise/],
+    ["set to another one in a helper", `${OTHER}${DESK()}function quiet(d: Desk) { d.items = other; }\n${HELP}${f(USE.replace("const first", "if (!ids.length) quiet(desk);\n  const first"))}`, /`desk\.items\(\)`, a Promise/],
+    ["set to another one with `Object.assign`", `${OTHER}${DESK()}${HELP}${f(USE.replace("const first", "if (!ids.length) Object.assign(desk, { items: other });\n  const first"))}`, /`desk\.items\(\)`, a Promise|where the analysis does not look/],
+    ["set to another one by a method of the object", `${OTHER}${DESK(BACK.replace("shown: newShown()", "shown: newShown(), quiet() { this.items = other; }")).replace("shown: Shown };", "shown: Shown; quiet(): void };")}${HELP}${f(USE.replace("const first", "if (!ids.length) desk.quiet();\n  const first"))}`, /`desk\.items\(\)`, a Promise|where the analysis does not look/],
+    ["in an object that a package is given", `import { log as send } from "./other";\n${DESK()}${HELP}${f(USE.replace("const first", "send(desk);\n  const first"))}`, /`desk\.items\(\)`, a Promise|where the analysis does not look/],
+    ["by a function that is given its load in a way that is not seen", `${DESK(BACK.replace("once(async () => await itemsOf(ctx))", "[once].pop()!(async () => await itemsOf(ctx))"))}${HELP}${f(USE)}`, /a Promise|not every call/],
+    ["by a function that puts another in the place of its load", `${OTHER}${DESK(BACK, "const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; if (!ids.length) load = other as any; return () => (p ??= load()); };\n")}${HELP}${f(USE)}`, /./],
+    ["whose load gives `undefined`, which is loaded again", `type Desk = { last: () => Promise<string | undefined> };
+${ONCE}async function lastOf(ctx: QueryCtx) { const d = (await ctx.db.query("logs").first()) as { name: string } | null; return d?.name; }
+const newDesk = (ctx: QueryCtx): Desk => ({ last: once(async () => await lastOf(ctx)) });
+async function told(desk: Desk) { return (await desk.last()) ?? "none"; }
+${f('const desk = newDesk(ctx);\n  const first = await told(desk);\n  await log(ctx, "new");\n  return [first, await told(desk), ids.length];')}`, /`undefined`/],
+    ["whose failure is caught, and which is asked for again", `type Desk = { one: () => Promise<Item> };
+${ONCE}const newDesk = (ctx: QueryCtx, id: ItemId): Desk => ({ one: once(async () => await sure(ctx, id)) });
+async function told(desk: Desk) { try { return (await desk.one()).name; } catch (e) { return e; } }
+${f("const desk = newDesk(ctx, id);\n  const first = await told(desk);\n  return [first === (await told(desk)), ids.length];")}`, /caught/],
+    ["one of which writes what another reads, both at once", `${DESK(BACK.replace("async () => await itemsOf(ctx)", 'async () => { await log(ctx as MutationCtx, "a"); return await itemsOf(ctx); }'))}${HELP}${f("const desk = newDesk(ctx, ids);\n  const [items, logs] = await Promise.all([desk.items(), desk.logs()]);\n  return [items.length, logs.length, id];")}`, /beside `desk\.logs\(\)`/],
+  ])("%s: stays", (_, source, why) => stays(source, why));
 });
 
 describe("a closure of a function that stays, with a cache", () => {

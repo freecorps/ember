@@ -990,6 +990,10 @@ export class Database {
    */
   private targets(callee: ts.Expression): FnNode[] | undefined {
     const x = skipOuter(callee);
+    // (`desk.seats()`, of an object that is followed from where it is written to here, and that nothing changes: no name says it)
+    return this.byName(x) ?? (ts.isPropertyAccessExpression(x) && this.a.mayBeOwn(x) ? this.a.callers.records.calledAt(x) : undefined);
+  }
+  private byName(x: ts.Expression): FnNode[] | undefined {
     const f = this.functionOf(x);
     const handed = f ? undefined : this.a.handedTo(x); // (`fn(x)`, of a function that is given it by all that call it)
     if (handed?.length) return handed;
