@@ -181,7 +181,13 @@ const isLeaf = (n: Node): n is Leaf => "field" in n;
 function walk(ns: Node[] | undefined, visit: (n: Leaf) => void): void { for (const n of ns ?? []) if (isLeaf(n)) visit(n); else walk(n.nodes, visit); }
 `;
   const SAME = "function same(x: object, y: object) { const l = x as Record<string, unknown>; const r = y as Record<string, unknown>; for (const k of new Set([...Object.keys(l), ...Object.keys(r)])) if (JSON.stringify(l[k]) !== JSON.stringify(r[k])) return false; return true; }";
+  // A note of texts, of which a copy waits in what the ctx has.
+  const NOTE = `type Note = { shelf?: string; of: "books" | "loans"; id: string; part?: "one" | "all" };
+async function plan(ctx: any, note: Note) { await enter(note, ctx.waiting); }
+async function enter(note: Note, waiting: { later?: Map<string, Note> }) { const key = JSON.stringify([note.of, note.id]); if (waiting.later) waiting.later.set(key, { ...note, part: note.part ?? "all" }); }`;
   const TOLD: Record<string, Case> = {
+    "texts of it in a note, of which a copy is kept": { body: 'const row = change.newDoc ?? change.oldDoc; await plan(ctx, { shelf: row.shelf, of: "loans", id: change.id }); print(change.newDoc);', more: NOTE },
+    "texts of it in a copy of such a note": { body: 'const first: Note = { shelf: change.newDoc.shelf, of: "loans", id: change.id }; await plan(ctx, { ...first, part: "one" }); print(change.newDoc);', more: NOTE },
     "a part, by a helper": { body: "print(part(change.oldDoc)) === print(part(change.newDoc));", more: "const skip = [\"seen\"]; function part(row: object): object { if (!skip.length) return row; const copy: Record<string, unknown> = { ...row }; for (const k of skip) delete copy[k]; return copy; }" },
     "by the type of its table": { body: 'sum("books", change.newDoc); print(change.newDoc);', more: 'const weight = (b: { count: number }) => b.count * 2; function sum(table: string, row: object) { switch (table) { case "books": { const b = row as unknown as Doc<"books">; return b.title ? { shelf: b.shelf, sums: { weight: weight(b) } } : null; } default: return null; } }' },
     "compared, member by member": { body: "same(change.oldDoc, change.newDoc); String(change.newDoc); print(change.newDoc);", more: SAME },
@@ -198,6 +204,12 @@ function walk(ns: Node[] | undefined, visit: (n: Leaf) => void): void { for (con
     "by the callback of another walk": { body: "walk(change.newDoc.meta?.nodes, () => {}); print(change.newDoc);", more: `${WALK}export function other(ns: Node[]) { walk(ns, (n: any) => { @ }); }`, put: "n.client = late();" },
     "by a callback of a package": { body: "walk(change.newDoc.meta?.nodes, () => {}); @ print(change.newDoc);", more: `import { fillIn } from "some-tools";\n${WALK}`, put: "walk(change.newDoc.meta?.nodes, fillIn);" },
     "whole, in notes on the ctx": { body: "const note = ctx.notes.get(change.id); @ print(change.newDoc);", put: "note.last = change.newDoc;" },
+    "whole, in a note of which a copy is kept": { body: 'await plan(ctx, { of: "loans", id: change.id@ }); print(change.newDoc);', more: NOTE.replace("part?:", "row?: object; part?:"), put: ", row: change.newDoc" },
+    "whole, for a text of such a note": { body: 'await plan(ctx, { of: "loans", id: change.id@ }); print(change.newDoc);', more: NOTE, put: ", shelf: change.newDoc" },
+    "whole, by a name, for a text of such a note": { body: 'const row = change.newDoc; await plan(ctx, { of: "loans", id: change.id@ }); print(change.newDoc);', more: NOTE, put: ", shelf: row" },
+    "a list of it in such a note, by a spread": { body: 'const row = change.newDoc as { shelf: string; tags: string[] }; await plan(ctx, { shelf: "a", @of: "loans", id: change.id }); print(change.newDoc);', more: NOTE, put: "...row, " },
+    "a list of it in such a note, by a name of a wider type": { body: 'const wide = { of: "loans" as const, id: change.id@ }; await plan(ctx, wide); print(change.newDoc);', more: NOTE, put: ", row: change.newDoc" },
+    "a list of it in such a note, by another caller": { body: 'const wide = { of: "loans" as const, id: change.id, row: change.newDoc }; await plan(ctx, { of: "loans", id: change.id }); @ print(change.newDoc);', more: NOTE, put: "await plan(ctx, wide);" },
     "by another trigger": { body: "print(change.newDoc);", more: 'triggers.register("books", async (_ctx: any, change: any) => { @ });', put: "change.newDoc.client = late();" },
   };
   it("but what the app puts something else in", () => {

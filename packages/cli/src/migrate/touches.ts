@@ -1743,6 +1743,7 @@ export class Database {
         return flow(p);
       }
       if (ts.isConditionalExpression(p)) return p.condition === e ? undefined : flow(p);
+      if (ts.isSpreadAssignment(p) && this.isOfTexts(e as ts.Expression)) return; // (a copy has nothing of it that can be changed)
       if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isSpreadAssignment(p)) return flow(p.parent);
       if (ts.isArrayLiteralExpression(p) || ts.isSpreadElement(p) || ts.isAwaitExpression(p)) return flow(p);
       if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === e)) all.back.push(e as ts.Expression);
@@ -1781,6 +1782,34 @@ export class Database {
     return all.every((x) => !!x) ? all.flat() : undefined;
   }
   private readonly filled = new Map<ts.Node, Fills>();
+  /**
+   * Whether `e` names an object that has texts and numbers and nothing else: its type says so, and it is written out, member by
+   * member, wherever it comes from (`queue(ctx, { table, id: change.id })`). What came by a spread, or by a wider type, may have
+   * a member that the type of `e` does not name.
+   */
+  private isOfTexts(e: ts.Expression, seen = new Set<ts.Node>()): boolean {
+    const { checker } = this.a;
+    const isText = (t: ts.Type): boolean => this.parts(t).every(isValue);
+    const x = skipOuter(e);
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    const isTyped = partsOf(checker.getTypeAtLocation(x)).every((t) => isValue(t) || (!isOpen(t) && !t.getCallSignatures().length && !checker.getIndexInfosOfType(t).length && t.getProperties().length > 0 && t.getProperties().every((m) => isText(checker.getTypeOfSymbol(m)))));
+    if (!d || !isTyped || this.a.reassigned(d as ts.Declaration)) return false;
+    if (seen.has(d)) return true;
+    seen.add(d);
+    // (A member of a row that has no type is what the type it is put under says it is. A whole row is not.)
+    const isTextOf = (y: ts.Expression): boolean => {
+      const t = checker.getTypeAtLocation(y);
+      const m = skipOuter(y);
+      return isText(t) || (!!(t.flags & ts.TypeFlags.Any) && ts.isPropertyAccessExpression(m) && !["newDoc", "oldDoc"].includes(m.name.text));
+    };
+    const isWritten = (y: ts.Expression | undefined): boolean => {
+      const o = y && skipOuter(y);
+      if (!o || !ts.isObjectLiteralExpression(o)) return !!o && this.isOfTexts(o, seen);
+      return o.properties.every((p) => (ts.isPropertyAssignment(p) ? !ts.isComputedPropertyName(p.name) && nameOf(p.name) !== "__proto__" && isTextOf(p.initializer) : ts.isShorthandPropertyAssignment(p) ? isText(checker.getTypeAtLocation(p.name)) : ts.isSpreadAssignment(p) && this.isOfTexts(p.expression, seen)));
+    };
+    const from = ts.isVariableDeclaration(d) ? this.valuesIn(d) : ts.isParameter(d) && !d.initializer ? this.callsOf(d)?.map((c) => c.x) : undefined;
+    return !!from?.length && from.every(isWritten);
+  }
   /** A list of texts, an object of numbers: nothing that is put in it can be changed there. */
   private isFlat(t: ts.Type): boolean {
     const { checker } = this.a;
