@@ -238,17 +238,17 @@ describe("from a commit to the bucket", () => {
     const lane = () => s.driver.exec("SELECT attempts, next_at, hung, last_error FROM _ember_gidx_lanes WHERE index_id = ? AND b = ?", index, b).rows;
     const { call } = w.send(s, index, b)!;
     s.source.failed(call, "no answer", () => 5000);
-    expect(s.source.refusedLate(call, "busy", 3000)).toBe(true);
+    expect(s.source.refusedLate(index, b, "busy", 3000)).toBe(true);
     expect(lane()).toEqual([{ attempts: 1, next_at: 5000, hung: 0, last_error: "busy" }]);
     // It is no hung one any more: nothing to say twice.
-    expect(s.source.refusedLate(call, "busy", 9000)).toBe(false);
+    expect(s.source.refusedLate(index, b, "busy", 9000)).toBe(false);
     s.source.failed(w.send(s, index, b)!.call, "no answer", () => 6000);
-    expect([s.source.refusedLate(call, "busy", 9000), lane()]).toEqual([true, [{ attempts: 2, next_at: 9000, hung: 0, last_error: "busy" }]]);
+    expect([s.source.refusedLate(index, b, "busy", 9000), lane()]).toEqual([true, [{ attempts: 2, next_at: 9000, hung: 0, last_error: "busy" }]]);
     s.source.failed(w.send(s, index, b)!.call, "no answer", () => 7000);
     const next = w.send(s, index, b)!;
-    expect(s.source.refusedLate(call, "busy", 9000)).toBe(false);
+    expect(s.source.refusedLate(index, b, "busy", 9000)).toBe(false);
     w.answer(next, w.receive(next));
-    expect(s.source.refusedLate(call, "busy", 9000)).toBe(false);
+    expect(s.source.refusedLate(index, b, "busy", 9000)).toBe(false);
   });
 
   test("a lane that failed and has nothing left to say is no work: its page went with a restart, and the row is gone", () => {

@@ -469,7 +469,7 @@ describe("a call that does not come back (#706)", () => {
       await sleep(600);
       return pass();
     });
-    // The 16 had the whole time, so they hang. They hold no connection any more after it.
+    // The 16 had the whole time, so they hang. They hold no connection any more after it: what those cost that still do is in gidx-model/sender.ts.
     Object.assign(INDEX_SENDER, { firstMs: 300, timeoutMs: 300, openMs: 300 });
     await run(org, "put", { addresses: some });
     await until(async () => expect((await said(org)).failing).toBe(16));
@@ -546,9 +546,9 @@ describe("a call that does not come back (#706)", () => {
     await run(org, "put", { addresses: some });
     await until(async () => expect(await lane()).toEqual([{ hung: 0, last_error: "DirectoryBusy: busy" }]));
     await until(async () => expect(await claims(other)).toEqual([org]));
-    // What the bucket asked for, and no wait for one of the 16.
+    // What the bucket asked for, and then at most until the first of the 16 are over, which hold every slot: not in turn with them.
     const waited = at[2]! - at[1]!;
-    expect([waited >= 690, waited < 700 + 600]).toEqual([true, true]);
+    expect([waited >= 690, waited < 700 + INDEX_SENDER.timeoutMs + 600]).toEqual([true, true]);
   });
 
   it("a run writes so many points at most", async () => {
@@ -771,7 +771,7 @@ describe("held back", () => {
     await run(org, "put", { addresses: [a] });
     await run(org, "put", { addresses: [addr("b")] });
     await sleep(50);
-    expect(said.mock.calls.filter(([m]) => String(m).includes("EMBER_DIRECTORY_SECRET"))).toHaveLength(1);
+    expect(said.mock.calls.filter(([m]) => String(m).includes(`${org}: EMBER_DIRECTORY_SECRET`))).toHaveLength(1);
     expect([await waiting(org), (await shardStub(org).gidxArm(org)).done]).toEqual([2, { [IX]: 0 }]);
     vars.EMBER_DIRECTORY_SECRET = SECRET;
     await evictDurableObject(shardStub(org));

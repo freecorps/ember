@@ -155,8 +155,9 @@ export class IndexSender {
   /**
    * The last call of each lane that got no answer in its time. `cut`: after `firstMs`. Such a bucket may be slow and well, so its
    * lane does not wait for a slot of those that hang. In memory: a lane is one that hangs to the next instance, and to an older version of the runtime.
+   * `open` only tells the call from a later one: the call itself may have 1 MiB of keys, and must not stay in memory until the lane's next one ends.
    */
-  private readonly given = new Map<string, { call: GidxCall; cut: boolean }>();
+  private readonly given = new Map<string, { open: Open; cut: boolean }>();
   /** Every call that has not settled. */
   private readonly open = new Set<Open>();
   /** Buckets whose last answer took longer than `firstMs`, and none less than `wellMs` since. */
@@ -362,7 +363,7 @@ export class IndexSender {
 
   private canSend(): boolean {
     if (this.host.sendsAs() === null) return false;
-    if (!this.secret && !this.toldNoSecret) console.error("ember: EMBER_DIRECTORY_SECRET is not set: the changes of global indexes wait in this shard, and no lookup is answered");
+    if (!this.secret && !this.toldNoSecret) console.error(`ember: ${this.host.sendsAs()}: EMBER_DIRECTORY_SECRET is not set: the changes of global indexes wait in this shard, and no lookup is answered`);
     this.toldNoSecret = !this.secret;
     return !!this.secret;
   }
@@ -523,10 +524,15 @@ export class IndexSender {
     const ms = first ? Math.min(INDEX_SENDER.firstMs, INDEX_SENDER.timeoutMs) : INDEX_SENDER.timeoutMs;
     try {
       // The time counts from here: also the key's import may never settle.
-      const over = new Promise<never>((_, no) => (timer = setTimeout(() => ((late = true), no(new Error(`no answer in ${ms / 1000} s`))), ms)));
-      const answer = this.messages(b, calls).then((m) => (late ? over : this.host.send(b, m)));
-      this.listen(b, calls, answer, open, began);
+      // No error is made in the timer: the answer's promise would keep it, and its stack this function's variables, with all keys of the call.
+      const over = new Promise<null>((r) => (timer = setTimeout(() => ((late = true), r(null)), ms)));
+      const answer = this.messages(b, calls).then((m) => {
+        if (late) throw new Error("given up before it was sent");
+        return this.host.send(b, m);
+      });
+      this.listen(b, calls.map((c) => c.index), answer, open, began);
       const r = await Promise.race([answer, over]);
+      if (!r) throw new Error(`no answer in ${ms / 1000} s`);
       if (Date.now() - began <= INDEX_SENDER.wellMs) this.slow.delete(b);
       out = r.ok ? { replies: r.replies } : { error: `${r.code}: ${r.message}`, afterMs: (r as { retryAfterMs?: number }).retryAfterMs ?? 0, reason: "refused" };
     } catch (e) {
@@ -555,14 +561,14 @@ export class IndexSender {
     for (const c of calls) this.given.delete(gidxLane(c.index, c.b));
     if ("replies" in out) for (const [i, c] of calls.entries()) if (out.replies[i]!.ok && group.again.has(c)) this.toldOf(c.index).retried++;
     for (const { c, error, reason, attempts } of failures) {
-      if (reason === "time-out") this.given.set(gidxLane(c.index, c.b), { call: c, cut: ms < INDEX_SENDER.timeoutMs });
+      if (reason === "time-out") this.given.set(gidxLane(c.index, c.b), { open, cut: ms < INDEX_SENDER.timeoutMs });
       this.toldOf(c.index).lastFailure = { at: now, reason, bucket: b, error };
       if (spent.points++ < INDEX_SENDER.runPoints) recordDeliveryEvent(this.host.env as Record<string, unknown>, { shard: this.host.sendsAs()!, index: s.indexes.find((x) => x.id === c.index)!.name, bucket: b, reason, errorCode: error.slice(0, error.indexOf(":")), attempts, durationMs: now - began });
     }
   }
 
-  /** Until the call settles, also after its time: it holds a connection, and a bucket that refused it has to hear of the lane again soon (§3.5). */
-  private listen(b: number, calls: readonly GidxCall[], answer: ReturnType<IndexSenderHost["send"]>, open: Open, began: number): void {
+  /** Until the call settles, also after its time: it holds a connection, and a bucket that refused it has to hear of the lane again soon (§3.5). `indexes`: of its calls, which it must not hold. */
+  private listen(b: number, indexes: readonly string[], answer: ReturnType<IndexSenderHost["send"]>, open: Open, began: number): void {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const over = () => {
       if (timer !== undefined) clearTimeout(timer);
@@ -572,7 +578,7 @@ export class IndexSender {
       (r) => {
         over();
         if (Date.now() - began > INDEX_SENDER.firstMs) this.slow.add(b);
-        if (open.given) this.refusedLate(b, calls, r);
+        if (open.given) this.refusedLate(b, indexes, r, open);
       },
       over,
     );
@@ -581,18 +587,18 @@ export class IndexSender {
   }
 
   /** An answer after its call was given up. Only a refusal says something new, and only while the lane has sent nothing since: it is one that a bucket refused, not one that hangs. */
-  private refusedLate(b: number, calls: readonly GidxCall[], r: Awaited<ReturnType<IndexSenderHost["send"]>>): void {
+  private refusedLate(b: number, indexes: readonly string[], r: Awaited<ReturnType<IndexSenderHost["send"]>>, open: Open): void {
     if (this.host.sendsAs() === null) return;
     const now = Date.now();
     let refused = false;
-    for (const [i, c] of calls.entries()) {
-      const lane = gidxLane(c.index, c.b);
-      if (this.given.get(lane)?.call !== c) continue;
+    for (const [i, index] of indexes.entries()) {
+      const lane = gidxLane(index, b);
+      if (this.given.get(lane)?.open !== open) continue;
       const reply = r.ok ? r.replies[i]! : null;
       const error = r.ok ? (reply && !reply.ok && (reply.why === "old" || reply.why === "secret") ? REFUSED[reply.why] : null) : `${r.code}: ${r.message}`;
-      if (error === null || !this.alone(() => this.source!.refusedLate(c, error, r.ok ? 0 : now + ((r as { retryAfterMs?: number }).retryAfterMs ?? 0)))) continue;
+      if (error === null || !this.alone(() => this.source!.refusedLate(index, b, error, r.ok ? 0 : now + ((r as { retryAfterMs?: number }).retryAfterMs ?? 0)))) continue;
       this.given.delete(lane);
-      this.toldOf(c.index).lastFailure = { at: now, reason: "refused", bucket: b, error };
+      this.toldOf(index).lastFailure = { at: now, reason: "refused", bucket: b, error };
       refused = true;
     }
     if (refused) this.kick();

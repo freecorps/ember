@@ -1,5 +1,8 @@
 // What buckets that hang, refuse or are slow cost the others (docs/design/routing.md §3.3, #706), in the simulation of sender-sim.ts:
 // `bun run --cwd packages/runtime test:model:gidx-sender`. The clock is the simulation's, so every number is the same at each run.
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { GidxSource } from "../../../server/src/index.ts";
 import { INDEX_SENDER } from "../../src/index-sender.ts";
 import { world, type Does, type World } from "./sender-sim.ts";
 
@@ -22,7 +25,7 @@ const healthy = (hung: number, hold: number) =>
       await w.until(1000 * i + 500);
       w.commit(100 + (i % 20));
     }
-    await w.until(150_000);
+    await w.until(400_000);
     const t = range(20, 100).flatMap((b) => w.took(b)).sort((x, y) => x - y);
     if (t.length !== 90) throw new Error(`${90 - t.length} commits never arrived`);
     return [t[44]!, t[80]!, t[89]!, t.reduce((x, y) => x + y, 0) / 90].map(s);
@@ -35,6 +38,16 @@ const BEFORE: Array<[hung: number, hold: number, was: number[]]> = [
 for (const [hung, hold, was] of BEFORE) {
   const now = await healthy(hung, hold);
   for (const [i, of] of ["p50", "p90", "slowest", "mean"].entries()) check(`${hung} hung for ${hold / 1000} s: ${of} of the healthy`, now[i]!, was[i]!);
+}
+
+// Where they are slower than before #706, which is accepted (routing.md §3.3 has the table): the limits are what they are now.
+const SLOWER: Array<[hung: number, hold: number, now: number[]]> = [
+  [8, 5000, [0.06, 0.68, 8.56, 0.57]], [10, 5000, [0.06, 0.8, 9.56, 0.63]], [12, 5000, [0.06, 5.62, 14.56, 1.32]], [24, 5000, [0.06, 20.68, 25.56, 4.69]],
+  [16, 16_000, [41.62, 87.74, 98.04, 45.36]], [24, 16_000, [82.86, 124.74, 133.56, 79.73]], [10, 20_000, [23.74, 48.8, 57.74, 24.36]], [12, 20_000, [30.68, 65.28, 70.16, 34.54]], [16, 20_000, [64.04, 99.56, 109.86, 65.46]], [24, 20_000, [95.28, 131.52, 139.98, 91.2]],
+];
+for (const [hung, hold, most] of SLOWER) {
+  const now = await healthy(hung, hold);
+  for (const [i, of] of ["p50", "p90", "slowest", "mean"].entries()) check(`slower than before, ${hung} hung for ${hold / 1000} s: ${of} of the healthy`, now[i]!, most[i]!);
 }
 
 /** The next call to `b` after its first: seconds from when that one's answer, `ms` after it, came. */
@@ -55,6 +68,19 @@ for (const hung of [22, 150]) {
   });
   // §3.5: the bucket says `complete: false` for 120 s after it refused.
   check(`refused after 3 s, behind ${hung} that hang: the next call`, gap, 2);
+}
+// The gap of §3.5: the shard restarts after it gave the call up and before the refusal, which nobody hears, so the lane is one that hangs.
+for (const [hung, most] of [[22, 90], [30, 130]] as const) {
+  const gap = await world({ connections: 6, does: (b, n) => (b < 255 ? HANG : n === 1 ? { ms: 3000, what: "shed" } : WELL) }, async (w) => {
+    w.commit(...range(hung));
+    await w.until(1);
+    w.commit(255);
+    while (!w.arrivals.some((a) => a.b === 255)) await w.until(w.now() + 100);
+    await w.until(w.arrivals.find((a) => a.b === 255)!.at + 2500);
+    w.restart();
+    return next(w, 255, 3000);
+  });
+  check(`refused after 3 s, behind ${hung} that hang, and a restart in between: the next call`, gap, most);
 }
 for (const n of [31, 50]) {
   const gap = await world({ does: (b, k) => (b < 255 ? { ms: 1900, what: "shed" } : k === 1 ? HANG : WELL) }, async (w) => {
@@ -79,4 +105,23 @@ check(
   }),
   61,
 );
+// A call may carry 1 MiB of keys. Its lane waits here for its next one, and the call itself, which has not settled, is needed no more.
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as () => void;
+const { call } = GidxSource.prototype;
+const made: Array<WeakRef<object>> = [];
+GidxSource.prototype.call = function (this: GidxSource, ...a) {
+  const c = call.apply(this, a);
+  if (c) made.push(new WeakRef(c));
+  return c;
+};
+const kept = await world({ does: () => HANG }, async (w) => {
+  w.commit(1);
+  await w.until(INDEX_SENDER.firstMs + 100);
+  gc();
+  if (made.length !== 1) throw new Error(`${made.length} calls`);
+  return made.filter((c) => c.deref()).length;
+});
+GidxSource.prototype.call = call;
+check("a call that was given up: still in memory", kept, 0);
 if (failed) throw new Error(`${failed} checks failed`);

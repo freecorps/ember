@@ -370,7 +370,23 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
      finds a connection free. When calls to buckets that hang hold 5 of them, a lane that was cut off is tried again no sooner than if it had had its 10 s, and only 2
      lanes without an answer are tried at once; when all 6 are taken, a call that was given up after 2 s still counts among the 8 for the rest of its 10 s. All this is the pace from before #706.
      In a simulation of the sender in which such a call holds its connection for 12 to 20 s (`test:model:gidx-sender`), the median, the p90, the slowest and the mean of commits
-     to buckets that are well were no worse than before it, with 3 to 12 buckets that hang. The one exception found: 12 buckets for 20 s each, where the median was 31 s before and is now, and the p90 went from 55 to 65 s.
+     to buckets that are well were no worse than before it, with 3 to 12 buckets that hang, except in the cases of this table (seconds, one commit a second; all of them are in the simulation, with these numbers as limits):
+
+     | Buckets that hang, and for how long each call to them | p50 before → now | p90 before → now |
+     |---|---|---|
+     | 8 for 5 s | 0.1 → 0.1 | 0.1 → 0.7 |
+     | 10 for 5 s | 0.1 → 0.1 | 0.1 → 0.8 |
+     | 12 for 5 s | 0.1 → 0.1 | 0.7 → 5.6 |
+     | 24 for 5 s | 0.1 → 0.1 | 16 → 21 |
+     | 16 for 16 s | 39 → 42 | 80 → 88 |
+     | 24 for 16 s | 67 → 83 | 109 → 125 |
+     | 10 for 20 s | 11 → 24 | 34 → 49 |
+     | 12 for 20 s | 31 → 31 | 55 → 65 |
+     | 16 for 20 s | 43 → 64 | 76 → 100 |
+     | 24 for 20 s | 81 → 95 | 119 → 132 |
+
+     At 12 s, 16 and 24 are mostly faster than before (p50 17 → 8 and 42 → 21, p90 61 → 54 and 105 → 97). With 5 s, a bucket's second attempt is one call more that takes a connection: 24 calls reached the 12 buckets
+     in the first 30 s, where 20 did. **This is accepted:** most of these cases were slow before, too, in the two that were not the p90 stays under 1 s, and what the shorter time is for, a few buckets that hang, is as it should be.
    - Which lanes were cut off, and which buckets are slow, is **in memory**. After a restart a lane that was cut off is a hung one, as for an older runtime.
 
    The alarm starts such a run and does not wait for it, since the platform runs no other alarm meanwhile and jobs would
@@ -464,7 +480,7 @@ source left from earlier epochs are void. A new tenant's first contact says so a
   ordinary case, not a rare restart. It is written up to 30 s later than needed, and again only once that margin is used up, so a
   bucket that sheds all the time writes it once in 30 s; an index is therefore not complete for 120 to 150 s. What is left is
   exception (a) of §4: the second call gets no answer, though the bucket answers lookups; the bucket refused a first call only after the shard had given it up (2 s),
-  and the shard restarted in between, so that nobody heard of it and the lane is a hung one (22 buckets that hang before it: 90 s until the next call, 30: 130 s, simulated); other lanes that were refused go before
+  and the shard restarted in between, so that nobody heard of it and the lane is a hung one (22 buckets that hang before it: 90 s until the next call, 30: 130 s, both checked in `test:model:gidx-sender`); other lanes that were refused go before
   it and then hang, 10 s for every 6 of them; or the shard cannot run.
 - **The cursor** names the bucket's `inc`, the last source of the page, and 6 bytes of the key's digest. With another key, or made up,
   it is `InvalidCursor`: the page would pass over the claimants below that source and still say `complete: true`. A bucket that lost its data numbers its sources

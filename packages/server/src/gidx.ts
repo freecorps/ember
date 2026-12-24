@@ -524,12 +524,12 @@ export class GidxSource {
   }
 
   /**
-   * The bucket refused `call`, and said so after the lane had been told that it `failed` without an answer: it is no lane that hangs, and
+   * The bucket refused a call of this lane, and said so after the lane had been told that it `failed` without an answer: it is no lane that hangs, and
    * waits until `from` at least. Whether that was so: not when another call of the lane is under way.
    */
-  refusedLate(call: GidxCall, error: string, from: number): boolean {
-    if (this.inFlight.has(gidxLane(call.index, call.b))) return false;
-    return this.exec("UPDATE _ember_gidx_lanes SET hung = 0, next_at = max(next_at, ?), last_error = ? WHERE index_id = ? AND b = ? AND next_at > 0 AND hung = 1 RETURNING 1 AS x", from, error, call.index, call.b).length > 0;
+  refusedLate(index: string, b: number, error: string, from: number): boolean {
+    if (this.inFlight.has(gidxLane(index, b))) return false;
+    return this.exec("UPDATE _ember_gidx_lanes SET hung = 0, next_at = max(next_at, ?), last_error = ? WHERE index_id = ? AND b = ? AND next_at > 0 AND hung = 1 RETURNING 1 AS x", from, error, index, b).length > 0;
   }
 
   // ---- the resend (§3.6)
