@@ -1,7 +1,7 @@
 // The world of the tests of global indexes' builds and commands (#248 slice 2c): the fake Cloudflare account and its node:sqlite
 // D1, with a Worker whose index buckets are the engine's own (`GidxBucket`) and whose shards say what each test makes them say.
 import { DeployLease } from "../src/deploy-lease.ts";
-import { type BuildRun, finishBuilds, type GidxArmAnswer, type IndexBuild, readBuilds, recordLive, recordRemoval, servedVersions, startBuilds } from "../src/global-indexes.ts";
+import { type BuildRun, finishBuilds, type GidxArmAnswer, type IndexBuild, type IndexRef, readBuilds, recordLive, recordRemoval, servedVersions, startBuilds } from "../src/global-indexes.ts";
 import { D1Registry } from "../src/registry.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { fakeIndexBuckets } from "./fake-index-buckets.ts";
@@ -30,6 +30,9 @@ export async function world() {
     check: "check",
     /** The live version's global indexes. */
     indexes: [A] as Array<{ id: string; name: string }>,
+    projections: [] as Array<{ id: string; name: string; shard: string; version: number }>,
+    /** What the shards say of those. */
+    owed: (_shard: string): object[] => [],
     /** Instead of the Worker's answer to a lookup. */
     lookup: (_: Record<string, unknown>): object => ({ claimants: [], cursor: null, complete: true }),
     api: {} as Record<string, () => unknown>, features: [] as string[],
@@ -45,7 +48,7 @@ export async function world() {
     if (path === "inspect") {
       const shard = new URL(String(input)).searchParams.get("shard")!;
       if (live.down.has(shard)) return Response.json({ ok: false, error: { code: "Unavailable", message: "no answer" } }, { status: 503 });
-      return Response.json({ ok: true, shard: { globalIndexes: live.mute.has(shard) ? [] : live.indexes.map((i) => ({ index: i.name, rows: live.rows.has(shard), waiting: live.waiting })) } });
+      return Response.json({ ok: true, shard: { globalIndexes: live.mute.has(shard) ? [] : live.indexes.map((i) => ({ index: i.name, rows: live.rows.has(shard), waiting: live.waiting })), projections: live.owed(shard) } });
     }
     const body = JSON.parse(String(init?.body ?? "{}"));
     if (path === "directory/arm") {
@@ -57,7 +60,7 @@ export async function world() {
     if (path.startsWith("directory/") && (await live.done["global:main"]?.() as Partial<GidxArmAnswer> | undefined)?.blocked === "layout_secret") return Response.json({ ok: false, error: { code: "not_bucketed", message: "its layout secret (EMBER_DIR_LAYOUT) is missing" } }, { status: 409 });
     if (path === "directory/lookup") return Response.json({ ok: true, ...live.lookup(body) });
     if (path !== "directory/buckets") return Response.json({ ok: false }, { status: 404 });
-    return buckets.answer(body, { get check() { return live.check; }, indexes: live.indexes });
+    return buckets.answer(body, { get check() { return live.check; }, indexes: live.indexes, projections: live.projections });
   }) as typeof fetch;
   const target = { url: BASE, adminToken: "admin", fetch: fetchImpl };
   const waits: number[] = [];
@@ -88,7 +91,7 @@ export async function world() {
       return x.deployments ? { deployments: x.deployments.slice(0, n) } : x;
     } } as never, WORKER, since);
   const lease = (by = "deploy") => DeployLease.acquire(exec, "chat", "prod", by, now);
-  const start = async (...indexes: Array<{ id: string; name: string; above?: number }>): Promise<IndexBuild[]> => {
+  const start = async (...indexes: Array<IndexRef & { above?: number }>): Promise<IndexBuild[]> => {
     const l = await lease();
     try {
       return await startBuilds({ exec, lease: l, target, sleep, indexes });

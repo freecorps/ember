@@ -1,6 +1,6 @@
 # Projections: `defineProjection`
 
-Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **and B2**, the runtime and `emberTest` (contracts.md "Projections"). No deploy announces a projection yet (B3). Costs are *expected* until measured.
+Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **B2**, the runtime and `emberTest`, **and B3**, `ember deploy`, `ember dev` and `ember index` (contracts.md "Projections"). Costs are *expected* until measured.
 
 A projection keeps one small computed row per tenant where a console can list and sort them, without reading every tenant.
 
@@ -87,7 +87,7 @@ loses the mark, and holds another nonce of its own by then: the call is `held` a
 | writes lost, and nobody noticed | the row is ahead | the next change finds out (`behind`), or the next build |
 | bucket lost | rows missing | `complete: false` until the walk asked every shard |
 | `version` raised, or a projection added | a new build | the walk marks every shard, idle ones too |
-| a version without the projection, then one with it | the state has no build | sent again. A version that `ember deploy` did not put in service is the gap of routing.md §3.7, found by the same rule (B3) |
+| a version without the projection, then one with it | the state has no build | sent again. A version that `ember deploy` did not put in service is the gap of routing.md §3.7, found by the same rule |
 | projection removed | old rows | withdrawn, then swept |
 | tenant deleted: its rows | its row, **in clear**, for a window and a call | the shard says "no row"; `forget` deletes it at once |
 | tenant deleted: its shard's storage | its row, **in clear** | `forget` deletes it; else the next build finds no shard for it |
@@ -149,8 +149,11 @@ in one object about twice the ≈ 1,000 a second that `catalog.md` takes as its 
 - `GidxBucket.ready` does not say that work is owed for the rows of a projection that a build left behind: the index bucket arms its alarm after every operation of the CLI (B2, done).
 - What `receive` wrote has to be committed also when it refuses the call: it may have made the bucket's own nonce, which the shard names next. So a refusal is an answer, never an exception (B2, done).
 - `ProjectionSource.rolledBack` goes on the driver's rollback, of a savepoint too (B2, done).
-- **Any change of `version` needs a build of its own, a lower one too** (B3). Without one no answer is wrong, but it is not complete until each shard has started with the new version by itself.
-- `ember index forget` looks at `known` and `busy`, which have to see projections: an app with projections and without a global index has tenants to forget too (B3).
-- `inspect` and the operator's side show the names of the failing shards (`failingShards`) and each one's last error (`lag`), and the app's answers show neither.
+- **Any change of `version` needs a build of its own, a lower one too** (B3, done). Without one no answer is wrong, but it is not complete until each shard has started with the new version by itself.
+- `ember index forget` looks at `known` and `busy`, which have to see projections: an app with projections and without a global index has tenants to forget too (B3, done).
+- `inspect` and the operator's side show the names of the failing shards (`failingShards`) and each one's last error (`lag`), and the app's answers show neither (B3, done).
+
+**The refusal of P7**, as built (B3): a `version` number that got a build in an environment stands there for one shape (`manifest.digest`: `value`, `from`, `shard`, `orderBy`), for good. So going back to a lower `version` with its old shape is a new build, and with another one it is refused. The number counts from when the build got its
+number, not from when a version went live: after a deploy that failed in between, a changed shape needs a higher `version` although no row was sent.
 
 The dashboard's screen goes to #333. A thread list (`to: "org:…"`) comes after B4: when `to` changes, the row in the old target has to go.
