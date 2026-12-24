@@ -339,13 +339,32 @@ export class Held {
   /**
    * The outermost function around `n`, where what it does with `n` does not count once it stays as it is, for Ember refuses to
    * run it: it is a query, a mutation or a trigger, or one that whoever calls it has to wait for (`isWaited`). Undefined
-   * where an action may run it, which waits for it as it did, or not every call of it is seen.
+   * where an action may run it, which waits for it as it did, or not every call of it is seen. (Of a helper that is no candidate,
+   * and so stays async whatever it does: `isLeftBy`.)
    */
   decided(n: ts.Node): FnNode | undefined {
     let f: FnNode | undefined;
     for (let g = fnOf(n); g; g = fnOf(g)) if (this.a.candidates.has(g)) f = g;
     const c = f && this.a.candidates.get(f);
-    return f && c && !c.pure && !c.mixed && !this.a.callers.unseen(f) && this.isWaited(f) ? f : undefined;
+    if (f) return c && !c.pure && !c.mixed && !this.a.callers.unseen(f) && this.isWaited(f) ? f : undefined;
+    for (let g = fnOf(n); g; g = fnOf(g)) f = g;
+    return f && this.isLeftBy(f, new Set()) ? f : undefined;
+  }
+  /**
+   * Whether nothing that Ember runs reaches `f`, which is no candidate: it has no ctx, and stays as it was written. It is `async`,
+   * or says that it gives a Promise, and all that calls it, of which there is some, stays async already (it waits for that
+   * Promise, or for something else), up to queries, mutations and triggers. Where one drops the Promise it may be synchronous.
+   */
+  private isLeftBy(f: FnNode, seen: Set<FnNode>): boolean {
+    if (seen.has(f)) return true; // (by its other callers)
+    seen.add(f);
+    const calls = (isAsync(f) || promiseReturn(f)) && !(f as ts.FunctionDeclaration).asteriskToken && !this.a.callers.isRegistered(f) && !this.a.callers.unseen(f) ? this.callsTo(f) : undefined;
+    return !!calls?.length && calls.every((call) => {
+      let g: FnNode | undefined;
+      for (let x = fnOf(call); x; x = fnOf(x)) g = x;
+      const c = g && this.a.candidates.get(g);
+      return !!g && (c ? !c.pure && !c.mixed && !this.a.sync.has(g) && !this.a.callers.unseen(g) && this.isWaited(g) : this.isLeftBy(g, seen));
+    });
   }
   private readonly waited = new Map<FnNode, boolean>();
   /**

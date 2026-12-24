@@ -1295,3 +1295,36 @@ ${f('const run: Run = { asked: new Map(), isOpen: false }; const said: string[] 
     stays(source, why);
   });
 });
+
+describe("a load that a helper of no ctx waits for, which stays async for what a package does", () => {
+  const MEMO = `import { grade } from "some-grader";
+type Run = { items: Map<ItemId, Promise<Item>> };
+function itemOf(ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> { const hit = run.items.get(id); if (hit) return hit; const p = sure(ctx, id); run.items.set(id, p); return p; }
+async function rated(rules: string[], input: { item: () => Promise<Item> }): Promise<boolean> { const about = { item: () => input.item() }; return await grade(rules, async (r: string) => (await about.item()).name === r); }
+`;
+  const LOOP = f('const run: Run = { items: new Map() }; const out: string[] = []; for (const k of [...ids, id]) { try { out.push((await itemOf(ctx, run, k)).name); } catch (e) { out.push((e as Error).message); } await ctx.db.patch("items:b" as ItemId, { name: "late" }); } return out;');
+  const app = (body: string, more = "", kind = "query") => `${MEMO}${more}${LOOP}export const g = ${kind}({ args: {}, handler: async (ctx: QueryCtx, { ids, id }: { ids: ItemId[]; id: ItemId }) => { const run: Run = { items: new Map() }; void ids; ${body} } });\n`;
+  const ASK = 'rated(["a"], { item: () => itemOf(ctx, run, id) })';
+  it.each<[string, string]>([
+    ["by the query itself", app(`return await ${ASK};`)],
+    ["for each of a list", app('return await Promise.all(ids.map((k) => rated(["a"], { item: () => itemOf(ctx, run, k) })));')],
+    ["by another such helper", app('return await both({ item: () => itemOf(ctx, run, id) });', 'async function both(input: { item: () => Promise<Item> }) { return (await rated(["a"], input)) && (await rated(["b"], input)); }\n')],
+  ])("and is waited for %s: that one stays, and the load is kept for the others", async (_, source) => {
+    const { out, why, kept } = run(source);
+    expect(why).toMatch(/query g stays async because it awaits/);
+    expect(why).not.toMatch(/itemOf stays async|mutation f stays async/);
+    expect(kept).toMatch(/in Convex `\S+` keeps the failed load/);
+    expect(out).toMatch(/export const g = query\(\{ args: \{\}, handler: async \(ctx/);
+    await same(source, out);
+  });
+  it.each<[string, string]>([
+    ["an action has it too", `${app(`return await ${ASK};`)}export const act = action({ args: {}, handler: async (ctx, { id }: { id: ItemId }) => { const run: Run = { items: new Map() }; return await rated(["a"], { item: () => itemOf(ctx as unknown as QueryCtx, run, id) }); } });\n`],
+    ["one that calls it drops its Promise", app("late({ item: () => itemOf(ctx, run, id) }); return 1;", 'function late(input: { item: () => Promise<Item> }): number { void rated(["a"], input); return 1; }\n')],
+    ["not every call of it is seen", app(`return await ${ASK};`, "export const TOOLS: Record<string, unknown> = {};\n(TOOLS as any)[String(Math.random())] = rated;\n")],
+    ["it is handed on as a value", app(`return await ${ASK};`, 'import { retry } from "some-tools";\nexport const again = retry(rated);\n')],
+  ])("and %s: nothing of it converts", (_, source) => {
+    const { out, why } = run(source);
+    expect(why).toMatch(/mutation f stays async because it awaits `itemOf`/);
+    expect(out).not.toContain("keep(");
+  });
+});
