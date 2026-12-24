@@ -80,7 +80,9 @@ const places: Record<string, () => <R>(f: (db: Db) => R) => R> = {
   "the engine": () => setup().tx,
   "a mutation run on the client": () => {
     const reader = overlayReader({ scan: () => [], get: () => null }, schema);
-    return (f) => runLocalMutation(m(({ db }) => f(db)) as any, {}, { schema, reader }).value as any;
+    // (Each run in a millisecond of its own: the ids of a run come from its time, unless a seed is given.)
+    let clock = 1_700_000_000_000;
+    return (f) => runLocalMutation(m(({ db }) => f(db)) as any, {}, { schema, reader, now: (clock += 1) }).value as any;
   },
 };
 
