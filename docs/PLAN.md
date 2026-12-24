@@ -56,7 +56,7 @@ ember/                     (monorepo, MIT)
     cli           ember init/dev/codegen/deploy/logs/data/export/import/env/restore/shards
   apps/
     dashboard     dashboard (data, logs, per-shard size, crons, deploys)
-    examples/     chat, todo, files-auth-jobs, email-lite   (✅ all exist; workerd tests, covered by `bun run check`)
+    examples/     chat, todo, files-auth-jobs, email-lite, webhooks   (✅ all exist; tests covered by `bun run check`)
 ```
 
 **Distribution (npm):** `@freecorps` scope, names `@freecorps/ember-<package>` (`ember-values`, `ember-server`, `ember-runtime`, `ember-client`, `ember-react`, `ember-react-query`, `ember-convex-compat`, `ember-react-native`, `ember-offline`, `ember-push`, `ember-expo-push`, `ember-auth`, `ember-rate-limit`, `ember-workflows`, `ember-migrations`, `ember-workpool`, `ember-email`, `ember-agent`, `ember-presence`, `ember-flags`, `ember-webhooks`, `ember-expo-updates`, `ember-sentry`, `ember-cli`), all on the same version. Each package publishes `dist/` (ESM + `.d.ts`; `tsc`, and the CLI as an esbuild bundle). In the repo, the `@freecorps/ember-source` export condition points to `src/*.ts`, so tests, typecheck, and `ember dev` run without a build. The release process (`docs/RELEASING.md`) stages copies in `.release/`: pins `workspace:*` to the release version, strips the condition, and publishes with `npm publish --provenance` from a `v*` tag. `apps/*` are private.

@@ -3,6 +3,7 @@ dist/
 .tsbuild/
 .release/
 .wrangler/
+.ember/
 .dev.vars*
 .env*
 *.log
