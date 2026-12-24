@@ -22,6 +22,14 @@ interface Effect {
   more?: Files;
 }
 const box = (act: string, pre = ""): Effect => ({ pre: `${BOX}${pre}`, act, look: "box.n" });
+const SERVER = `import type { Doc, Id } from "./dataModel";
+interface Query { collect(): Promise<Doc<"docs">[]>; first(): Promise<Doc<"docs"> | null> }
+export interface GenericDatabaseReader { query(t: "docs"): Query; system: { query(t: string): Query; stats: { isReady: boolean } } }
+export interface QueryCtx { db: { query(t: "docs"): Query; get(id: Id<"docs">): Promise<Doc<"docs"> | null> }; auth: { getUserIdentity(): Promise<{ subject: string } | null> } }
+export interface MutationCtx extends QueryCtx {}
+export declare const query: (f: { args: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;
+export declare const mutation: typeof query;
+`;
 const log = (act: string, pre: string): Effect => ({ pre: `${LOG}${pre}`, act, look: "LOG.n" });
 /** Functions made of what they are given: `make(LOG)` has one that changes `LOG`, and one that reads it. */
 const MAKE = "function make(at: { n: number }) { return { hit: () => { at.n++; }, hits: () => at.n }; }\n";
@@ -258,6 +266,7 @@ const EFFECTS: Record<string, Effect> = {
   "a `Proxy` that a constructor gives for what is a row in the end": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\nclass Base { constructor() { return new Proxy(this, ${TRAPS}); } save(): void {} }\nclass Model extends Base { _id = "docs:a" as Row["_id"]; title = "a"; }\nrows.push(new Model());\n`),
   "a `Proxy` that is given an id later": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\ninterface Titled { title: string; save(): void }\nconst watch = <T extends object>(x: T): T => new Proxy(x, ${TRAPS});\nrows.push(Object.assign(watch<Titled>({ title: "a", save() {} }), { _id: "docs:a" as Row["_id"] }));\n`),
   "an accessor that a function puts on what has an id too": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\ninterface Titled { title: string; save(): void }\nfunction count(x: Titled) { Object.defineProperty(x, "title", { get: () => { LOG.n++; return "a"; } }); }\nconst made = { _id: "docs:a" as Row["_id"], title: "a", save() {} };\ncount(made);\nrows.push(made);\n`),
+  "a `Proxy` of a database of the app's own that has an id": { ...log("void rows[0]!.title;", `import type { GenericDatabaseReader } from "./_generated/server";\ninterface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\nclass Shelf implements GenericDatabaseReader { _id = "docs:a" as Row["_id"]; title = "a"; query(): any {} system: any = {}; }\nconst watch = (db: GenericDatabaseReader): GenericDatabaseReader => new Proxy<GenericDatabaseReader>(db, ${TRAPS});\nrows.push(watch(new Shelf()) as unknown as Row);\n`), more: { "_generated/server.d.ts": SERVER } },
   "a `Proxy` of a list, by a number": log("void names[0];", `const names = new Proxy(["a"], ${TRAPS});\n`),
   "a `Proxy` of a list, gone over": log("for (const x of names) void x;", `const names = new Proxy(["a"], ${TRAPS});\n`),
   "a `Proxy`, in a field of a class": log("new Uses().ask();", `${CLIENT}class Uses { inner = client; ask() { return this.inner.name; } }\n`),
@@ -479,14 +488,6 @@ const LIMITS = 'export const MAX = 5;\nexport const NAMES = ["a", "b"];\nexport 
 const MODEL = `import type { GenericId } from "convex/values";
 export type Id<T extends string> = GenericId<T>;
 export type Doc<T extends string> = { _id: Id<T>; _creationTime: number; body: string; tags?: string[] };
-`;
-const SERVER = `import type { Doc, Id } from "./dataModel";
-interface Query { collect(): Promise<Doc<"docs">[]>; first(): Promise<Doc<"docs"> | null> }
-export interface GenericDatabaseReader { query(t: "docs"): Query; system: { query(t: string): Query; stats: { isReady: boolean } } }
-export interface QueryCtx { db: { query(t: "docs"): Query; get(id: Id<"docs">): Promise<Doc<"docs"> | null> }; auth: { getUserIdentity(): Promise<{ subject: string } | null> } }
-export interface MutationCtx extends QueryCtx {}
-export declare const query: (f: { args: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;
-export declare const mutation: typeof query;
 `;
 /** Beside them, an app that has every one of those forms, of names that none of them asks for. */
 const NOISE = `let n = 0;

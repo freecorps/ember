@@ -80,8 +80,9 @@ export const rename = mutation({ handler: async (ctx: MutationCtx, { id }: { id:
 };
 
 const SERVER = `type Reader = { get(id: string): Promise<unknown> };
-export type QueryCtx = { db: Reader };
-export type MutationCtx = { db: Reader & { insert(table: string, doc: object): Promise<string> } };
+type Runs = { runQuery(ref: unknown, args: object): Promise<any> };
+export type QueryCtx = Runs & { db: Reader };
+export type MutationCtx = Runs & { db: Reader & { insert(table: string, doc: object): Promise<string> } };
 export declare const mutation: (def: { args?: object; handler: (ctx: MutationCtx, args: any) => unknown }) => unknown;
 `;
 const HEAD = `import { mutation, type MutationCtx, type QueryCtx } from "./_generated/server";
@@ -114,6 +115,13 @@ function memoized<T>(ctx: QueryCtx, key: string, load: () => Promise<T>): Promis
 }
 ${Array.from({ length: n }, (_, i) => `const known${i} = (ctx: QueryCtx, id: Id) => memoized(ctx, \`item${i}:\${id}\`, async () => (await sure(ctx, id)).name);\n`).join("")}${chain(n)}${handlers(n, "mutation", (i) => `const out: string[] = []; for (const k of ids) { try { out.push(await known${i}(ctx, k)); } catch (e) { out.push((e as Error).message); } } await ctx.db.insert("logs", { name: out.join() });`)}`;
 
+/** The same as `caught`, in an app that gives the ctx to a package in `n` places. */
+const given = (n: number) => `import { allows } from "some-limits";\n${caught(n).replaceAll("=> { try {", "=> { if (!allows(ctx)) return 0; try {")}`;
+/** `n` helpers that take one member of the ctx, beside `n` objects, casts and calls that might bring another one. */
+const parts = (n: number) => `${HEAD}${Array.from({ length: n }, (_, i) => `interface Box${i} { id: Id; at: number }
+async function names${i}(ctx: { runQuery: QueryCtx["runQuery"] }, box: Box${i}) { const rows: { name: string }[] = await ctx.runQuery("names", { id: box.id }); return rows.length + box.at; }
+`).join("")}${handlers(n, "mutation", (i) => `const box = { ...{ id }, at: ids.length } as Box${i}; const n = await names${i}(ctx, box); if (n > 99) return n;`)}${chain(1)}`;
+
 /** The nodes visited, the names resolved and the types asked for by a run on an app of `n` modules. */
 function work(n: number, source?: (n: number) => string): { nodes: number; names: number; types: number; manual: string[]; out: string } {
   const dir = join(TMP, `migrate-scale-${process.pid}-${n}`, "convex");
@@ -121,6 +129,8 @@ function work(n: number, source?: (n: number) => string): { nodes: number; names
   if (source) {
     mkdirSync(join(dir, "_generated"));
     writeFileSync(join(dir, "_generated/server.d.ts"), SERVER);
+    mkdirSync(join(dir, "../node_modules/some-limits"), { recursive: true });
+    writeFileSync(join(dir, "../node_modules/some-limits/index.d.ts"), "export declare function allows(ctx: unknown): boolean;\n");
     writeFileSync(join(dir, "a.ts"), source(n));
   } else {
     writeFileSync(join(dir, "helpers.ts"), HELPERS);
@@ -151,6 +161,8 @@ describe("the codemod's work", () => {
   });
   it.each<[string, (n: number) => string, RegExp]>([
     ["caught calls, each before the same chain of helpers", caught, /runAll\(/g],
+    ["caught calls, in an app that gives the ctx to a package (which stay)", given, /await Promise\.all\(ids\.map/g],
+    ["helpers that take one member of the ctx", parts, /\nfunction names\d+\(ctx/g],
     ["loads of one memo that are caught, each before the same chain of helpers", memos, /= mutation\(\{ args: \{\}, handler: \(ctx/g],
   ])("grows with the %s", (_, source, done) => {
     work(1, source);

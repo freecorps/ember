@@ -818,12 +818,13 @@ export class Database {
   /**
    * Whether `row` is a row of a table, and `other` a database of Convex, which is none. Asked for since a row of a table that is
    * a type parameter, `{ [x: string]: any; _id: Id<T> }`, has every member. (Nothing else is known to be no row by its type: a
-   * class with a method, of which the constructor traps `this`, may be extended by one that has an `_id`.)
+   * class with a method, of which the constructor traps `this`, may be extended by one that has an `_id`. So may a database
+   * that the app makes itself.)
    */
   private isRowBeside(row: ts.Type, other: ts.Type): boolean {
     const id = row.getProperty("_id");
     if (!id || id.flags & ts.SymbolFlags.Optional || !this.a.checker.getTypeOfSymbol(id).getProperty("__tableName") || row.getCallSignatures().length) return false;
-    return DATABASE.test(other.symbol?.name ?? "") && !!other.symbol.declarations?.length && other.symbol.declarations.every((d) => OF_SERVER.test(d.getSourceFile().fileName));
+    return DATABASE.test(other.symbol?.name ?? "") && !!other.symbol.declarations?.length && other.symbol.declarations.every((d) => OF_SERVER.test(d.getSourceFile().fileName)) && !this.modelsOf(other).some((m) => !!m.getProperty("_id"));
   }
   private readonly models = new Map<ts.Type, readonly ts.Type[]>();
   private kinds: ReadonlySet<ts.Type> | undefined;
