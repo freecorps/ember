@@ -24,11 +24,11 @@ function runtimeAt(name: string, ember: Record<string, unknown>) {
 }
 
 describe("the runtime's global-index marker", () => {
-  it("is read from the bundled runtime, and this repository's does not have it yet (slices 2b and 2c)", () => {
+  it("is read from the bundled runtime, and this repository's has it", () => {
     const [withIt, without] = [runtimeAt("with", { globalIndexes: 1 }), runtimeAt("without", { dueIndexes: 1 })];
     expect([runtimeGlobalIndexes(withIt, withIt), runtimeGlobalIndexes(without, without)]).toEqual([1, null]);
     const repo = JSON.parse(readFileSync(join(import.meta.dirname, "../../runtime/package.json"), "utf8")) as { ember: object };
-    expect(repo.ember).not.toHaveProperty("globalIndexes");
+    expect(repo.ember).toMatchObject({ globalIndexes: 1 });
   });
 
   it("is required by a schema with { global: true }, and only by one", () => {
@@ -46,12 +46,13 @@ describe("the runtime's global-index marker", () => {
     const code = "export default { fetch() { return new Response('ok') } }";
     const run = (globalIndexes: number | null) =>
       deploy(projectFrom(dir, config), {
-        env: "prod", token: "t", accountId: "acc", fetch: cf.fetchImpl, adminToken: "admin", log: () => {},
+        env: "prod", token: "t", accountId: "acc", fetch: cf.fetchImpl, adminToken: "admin", log: () => {}, sleep: async () => {},
         prebuilt: { build: { code, entry: "entry.mjs", outFile: "index.js", bytes: code.length, sha256: "f".repeat(64), auth: null, directoryProtocol: 1, globalIndexes }, hasCrons: false, schemaVersion: "a".repeat(64), schema: schema as never },
       });
     await expect(run(null)).rejects.toThrow(/declares global indexes/);
     expect(cf.calls.filter((c) => c.method !== "GET")).toEqual([]);
-    await run(1);
+    // Uploaded. No Worker answers here, so the index gets no build (deploy-global-indexes.test.ts has one).
+    await expect(run(1)).rejects.toThrow("the new code is live and works, but identities.by_email has no build yet");
     expect(cf.calls.filter((c) => c.method === "PUT").map((c) => c.path)).toContain("/workers/scripts/ember-chat-prod");
   });
 });
