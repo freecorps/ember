@@ -15,6 +15,8 @@ const said = (r: Awaited<ReturnType<typeof app>>["r"]) => r.findings.filter((f) 
 
 describe("ember migrate convex: definitions", () => {
   const FOUND: Record<string, [source: string, files?: Record<string, string>]> = {
+    made: [`const make = () => ${RUN};\nexport const q = query({ ${ARGS}, handler: make() });`],
+    madeOfData: [`const make = (o: { word: string; all: string[] }) => async (ctx: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); return o.word; };\nexport const q = query({ ${ARGS}, handler: make({ word: "secret", all: ["a"] }) });`],
     constant: [`const def = { ${ARGS}, handler: ${RUN} };\nexport const q = query(def);`],
     after: [`export const q = query({ ...{}, ${ARGS}, handler: ${RUN} });`],
     cast: [`const def = { ${ARGS}, async handler(ctx: any) { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); return "secret"; } } as const;\nexport const q = query(def as any);`],
@@ -38,7 +40,8 @@ describe("ember migrate convex: definitions", () => {
     variable: [`let def = { ${ARGS}, handler: ${RUN} };\nexport const q = query(def);`, "definition is `def`"],
     spread: [`const base = { handler: ${RUN} };\nexport const q = query({ ...base, ${ARGS} });`, "definition is `{ ...base, args: { id: v.id(\"docs\") } }`"],
     store: [`const store = new Map<string, any>();\nstore.set("read", ${RUN});\nexport const q = query({ ${ARGS}, handler: store.get("read") });\nexport const act = action({ ${ARGS}, handler: async (ctx) => await store.get("read")(ctx) });`, 'handler is `store.get("read")`'],
-    made: [`const make = () => ${RUN};\nexport const q = query({ ${ARGS}, handler: make() });`, "handler is `make()`"],
+    made: [`const make = () => { if (Date.now() > 0) return ${RUN}; return async () => "open"; };\nexport const q = query({ ${ARGS}, handler: make() });`, "handler is `make()`"],
+    madeOfOne: [`const logged = (f: any) => (ctx: any) => f(ctx);\nexport const q = query({ ${ARGS}, handler: logged(${RUN}) });`, "handler is `logged(async (ctx: any) => { if (!(await ctx.auth…`"],
     // What an object has after its `handler` may have another one, and that is what runs.
     after: [`const base = { handler: ${RUN} };\nexport const q = query({ ${ARGS}, handler: async () => "open", ...base });`, "definition is `{ args: { id: v.id(\"docs\") }, handler: async () =…`"],
     afterMade: [`const make = (): any => ({ handler: ${RUN} });\nexport const q = query({ ${ARGS}, handler: async () => "open", ...make() });`, "definition is `{ args: { id: v.id(\"docs\") }, handler: async () =…`"],
@@ -49,10 +52,10 @@ describe("ember migrate convex: definitions", () => {
     memberInit: [`const BOOKS = { read: async (_: any): Promise<string> => "open", init() { this.read = ${RUN}; } };\nBOOKS.init();\nexport const q = query({ ${ARGS}, handler: BOOKS.read });`, "handler is `BOOKS.read`"],
     memberInitOutside: [`function init(this: any) { this.read = ${RUN}; }\nconst BOOKS = { read: async (_: any): Promise<string> => "open", init };\nBOOKS.init();\nexport const q = query({ ${ARGS}, handler: BOOKS.read });`, "handler is `BOOKS.read`"],
     // (A Promise with one more member is one.)
-    tagged: [`interface Tagged<T> extends Promise<T> { tag: string }\nconst make = (): ((ctx: any) => Tagged<string>) => (${RUN}) as any;\nexport const q = query({ ${ARGS}, handler: make() });`, "handler is `make()`"],
-    taggedBoth: [`const make = (): ((ctx: any) => Promise<string> & { tag: string }) => (${RUN}) as any;\nexport const q = query({ ${ARGS}, handler: make() });`, "handler is `make()`"],
+    tagged: [`interface Tagged<T> extends Promise<T> { tag: string }\nconst held: Record<string, any> = { run: ${RUN} };\nconst run: (ctx: any) => Tagged<string> = held["ru" + "n"];\nexport const q = query({ ${ARGS}, handler: run });`, "handler is `run`"],
+    taggedBoth: [`const held: Record<string, any> = { run: ${RUN} };\nconst run: (ctx: any) => Promise<string> & { tag: string } = held["ru" + "n"];\nexport const q = query({ ${ARGS}, handler: run });`, "handler is `run`"],
     // An asynchronous function has these types too.
-    ...Object.fromEntries(["void", "object", "{}", "{} | null", "unknown", "string | {}", "{ title?: string }", "{ toString(): string }"].map((t) => [`typed ${t}`, [`const make = (): ((ctx: any) => ${t}) => (${RUN}) as any;\nexport const q = query({ ${ARGS}, handler: make() });`, "handler is `make()`"] as [string, string]])),
+    ...Object.fromEntries(["void", "object", "{}", "{} | null", "unknown", "string | {}", "{ title?: string }", "{ toString(): string }"].map((t) => [`typed ${t}`, [`const held: Record<string, any> = { run: ${RUN} };\nconst run: (ctx: any) => ${t} = held["ru" + "n"];\nexport const q = query({ ${ARGS}, handler: run });`, "handler is `run`"] as [string, string]])),
   };
   it.each(Object.entries(LOST))("says that it did not find: %s", async (name, [source, what]) => {
     const a = await app(`definition-lost-${name.replace(/\W/g, (x) => x.charCodeAt(0).toString(16))}`, `${HEAD}${source}\n`);
