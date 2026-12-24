@@ -1414,7 +1414,7 @@ export function classifyCrons(a: Analysis): CronReport[] {
     const written = new Set(r.writes.flatMap((w) => w.table ?? (w.target && r.source(w.target)?.query.table) ?? []));
     if (why.length) return global(why[0]!);
     if (subset) return global(subset);
-    if (reads.size > 1 && [...written].some((t) => !r.queries.some((q) => q.table === t && !q.limited))) return global(`a read model over ${code(reads)} (#249)`);
+    if (reads.size > 1 && [...written].some((t) => !r.queries.some((q) => q.table === t && !q.limited))) return global(`a read model over ${code(reads)}. If that is a row per tenant, \`defineProjection\` keeps it without a cron: docs/migrate-from-convex.md "A cron that counts for every tenant"`);
     const whole = new Set(r.queries.filter((q) => q.index === undefined).map((q) => q.table));
     if (r.clock && whole.size) return global(`no index range on Date.now(): it reads ${code(whole)} whole (if it compares a time in code, an index on that field makes it a due index)`);
     return global(r.cut ? "it reaches too many functions to be read statically" : "no index range on Date.now()");

@@ -1,6 +1,6 @@
 # Projections: `defineProjection`
 
-Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **B2**, the runtime and `emberTest`, **B3**, `ember deploy`, `ember dev` and `ember index` (contracts.md "Projections"), **and B4**, the named target of §2.1 (`packages/server/src/projection-{hop,feed,target}.ts`, `packages/runtime/src/projection-puller.ts`; its types in `packages/cli/src/codegen/index.ts`, its status in `ember index status`). Costs are *expected* until measured.
+Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **B2**, the runtime and `emberTest`, **B3**, `ember deploy`, `ember dev` and `ember index` (contracts.md "Projections"), **and B4**, the named target of §2.1 (`packages/server/src/projection-{hop,feed,target}.ts`, `packages/runtime/src/projection-puller.ts`; its types in `packages/cli/src/codegen/index.ts`, its status in `ember index status`). Of **B5**, the counters cron as a fixture (`packages/testing/test/counters-cron.test.ts`) and the migration guide; the run on Cloudflare is open. Costs are *expected* until measured.
 
 A projection keeps one small computed row per tenant where a console can list and sort them, without reading every tenant.
 

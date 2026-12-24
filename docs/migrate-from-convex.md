@@ -274,7 +274,7 @@ What an entry has, and the options of each function, is in `packages/cli/src/mig
 | Sweep (`due-index`, manual) | an index range that ends at the clock (`q.eq("state", "leased").lt("leaseExpiresAt", Date.now())`), in the handler or in what it calls, runs or schedules, over rows the handler then writes or hands on | the `.index(...).due(...)` lines (literal equalities as `where`, a subtracted constant as `after`, `.take(n)` as `batch`, the cron's period as `coalesceMs`, at most 1 h) and the handler over `dueArgs(table)`; when it does I/O per row, an action's job as the lease (`{ leaseJob }`) |
 | Scan (`due-index`, to review) | the same comparison in the `.filter()` of a full scan | the index to add, then the same |
 | Per-tenant schedule (`due-schedule`, manual) | runs or schedules a function for every row of a table of tenants (`.collect()`, or pages the function continues itself), with that row's id or the field that names the tenant | a settings row per tenant with its next run, `.due()` on it, and a handler that sets the next time from the cron's schedule (`nextCronMatch(parseCron(...), now, "UTC")`) |
-| Kept on `global:main` | everything else | nothing: one line says why (no range on `Date.now()`, a window ahead of now, a retention read from a row or a tenant's policy, a read model over several tables, an equality that is not a literal, a handler that was not found...) |
+| Kept on `global:main` | everything else | nothing: one line says why (no range on `Date.now()`, a window ahead of now, a retention read from a row or a tenant's policy, a read model over several tables ("A cron that counts for every tenant" below), an equality that is not a literal, a handler that was not found...) |
 
 How a handler is read:
 
@@ -285,6 +285,37 @@ How a handler is read:
 A fan-out that skips rows in code is still a per-tenant schedule; a skip by the tenant's local hour becomes the next time in that row's own time zone, and the suggestion says so. What the codemod could not read (a schedule that is not a literal, an argument that is not one) is left as a hole that does not compile, or that throws when the module loads, never as a default.
 
 An index has one `.due()`, so a second sweep over it gets a copy of the index. Convex's `lt` also matches rows where an optional field is absent, and `.due()` never delivers those: the suggestion says so when it applies. A handler is read statically and nothing is guessed: check the crons listed under "Crons kept on global:main" too, above all in an app that builds its functions or index ranges dynamically.
+
+**A cron that counts for every tenant.** A platform console often has a table of counters per tenant, and a cron that goes over all the tenants, counts in each and writes them. The codemod keeps such a cron on `global:main` (a read model over several tables), where it reads one shard. In Ember it is a [projection](design/projections.md), and there is no cron:
+
+```ts
+// ember/projections.ts
+export const orgStats = defineProjection("orgStats", {   // from ./_generated/server
+  from: ["members", "orders", "invoices"],               // a change in one of them computes the tenant's row again
+  shard: "org",
+  version: 1,                                            // raise it when `map` changes meaning
+  value: v.object({ staff: v.number(), revenue: v.number(), overdue: v.number() }),
+  orderBy: ["overdue"],
+  map: ({ db }) => ({
+    staff: db.query("members").withIndex("by_active", (q) => q.eq("active", true)).collect().length,
+    revenue: db.aggregate("orders", "byStatus").get(["done"])?.sum.total ?? 0,
+    overdue: db.aggregate("invoices", "byStatus").get(["overdue"])?.count ?? 0,
+  }),
+});
+// ember.config.ts: defineApp({ projections: [orgStats] })
+```
+
+| In the cron | In the projection |
+|---|---|
+| goes over the tenants, page by page, and starts again where it stopped | nothing: each shard sends its own row, 5 s after its first change (`debounceMs`). An idle tenant costs nothing |
+| the tenant's id in every index range (`q.eq("orgId", org._id)`) | nothing: `map` runs in the tenant's shard |
+| counts by reading the rows | the same, or an `.aggregate()` where a tenant has many. `map` has a query's limits |
+| compares a date with `Date.now()` | **`map` has no clock**, since nothing would run it when a date passes. `.due()` on the date's index writes the change (`status: "overdue"`), and that change is projected |
+| a row of zeros for a tenant without rows | no row |
+| a query over the table of counters | `ctx.directory.projection(orgStats).list({ orderBy: "overdue", order: "desc" })` in an internal action. For a page that stays live, `to: "global:main"` with `maxRows` (up to 10,000 tenants) and an ordinary query over `projection:orgStats` with `shard: "global"` |
+| the button that counts one tenant again | nothing; after a changed `map`, a higher `version` counts every tenant again at the next deploy |
+
+Whoever reads a projection reads every tenant: check the operator first. It needs the shard catalog in the bucket layout, as every new environment has. `packages/testing/test/counters-cron.test.ts` has such a cron and its projection side by side, and holds that random histories leave both with the same rows.
 
 ## Better Auth
 
