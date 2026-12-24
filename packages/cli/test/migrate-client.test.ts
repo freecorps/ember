@@ -87,6 +87,9 @@ describe("moves", () => {
     ["mocks", `vi.mock("convex/react", () => ({ useQuery: vi.fn(), useMutation() {} })); jest.mock("convex/react"); vi.unmock("convex/react");`],
     ["a mock over the real one", `vi.mock("convex/react", async (importOriginal) => { const actual = await importOriginal(); return { ...actual, useQuery: vi.fn() }; });`],
     ["a mock over the real one, in place", `vi.mock("convex/react", async () => ({ ...(await vi.importActual("convex/react")), useQuery: vi.fn() }));`],
+    ["a mock with the mark of a module", `vi.mock("convex/react", () => ({ __esModule: true, useQuery: vi.fn() }));`],
+    ["a mock with functions that return", `vi.mock("convex/react", () => { const useQuery = () => { return 1; }; return { useQuery }; });`],
+    ["import() for its effect", `await import("convex/react"); import("convex/react");`],
     ["a mock named by an import()", `vi.mock(import("convex/react"), () => ({ useQuery: vi.fn() }));`],
   ])("%s", (_, source) => {
     expect(one(source)).toMatchObject({ out: source.replace(/convex\/react/g, `${COMPAT}/react`), items: [] });
@@ -132,6 +135,12 @@ describe("moves", () => {
     expect(r.text("src/a.ts")).toBe('import { mine } from "ember/react";\nimport { api } from "ember/_generated/api";\n');
   });
 
+  test("a folder of the app's own called `convex`, by an alias, is no package of Convex's", () => {
+    const source = 'import { mine } from "convex/react";\n';
+    const r = run({ "tsconfig.json": '{ "compilerOptions": { "paths": { "convex/*": ["./src/cx/*"] } } }', "src/cx/react.ts": "export const mine = 1;", "src/a.ts": source });
+    expect([r.text("src/a.ts"), r.items]).toEqual([source, []]);
+  });
+
   test("only the names of modules change, whatever else is in the file", () => {
     const source = `// import { useQuery } from "convex/react";\r\nimport {useQuery} from 'convex/react' // é\r\nconst s = "convex/react", o = { from: "convex/react" };\r\n`;
     expect(one(source).out).toBe(source.replace("from 'convex/react' //", `from '${COMPAT}/react' //`));
@@ -152,7 +161,7 @@ describe("moves", () => {
   test("a second run changes nothing", () => {
     const r = run({ "src/a.tsx": 'import { useQuery } from "convex/react";\nimport { api } from "../convex/_generated/api";\nconst c = new ConvexReactClient(import.meta.env.VITE_CONVEX_URL);\n' });
     const again = migrateClient({ cwd: r.cwd });
-    expect([again.files, again.packages, again.written]).toEqual([[], [], []]);
+    expect([again.files, again.packages, again.written, again.findings]).toEqual([[], [], [], r.findings]);
   });
 });
 
@@ -164,6 +173,8 @@ describe("leaves to a person", () => {
     ["a namespace that goes somewhere as a whole", `import * as C from "convex/react"; use(C);`, "1 review whole-module", true],
     ["`export *`", `export * from "convex/react";`, "1 review whole-module", true],
     ["import() that goes somewhere as a whole", `const p = import("convex/react");`, "1 review whole-module", true],
+    ["import() with the rest of it", `const { useQuery, ...rest } = await import("convex/react");`, "1 review whole-module", true],
+    ["a mock that gives one thing or another", `vi.mock("convex/react", () => { if (on) return { useSubscription: 1 }; return { useQuery: 1 }; });`, "1 manual mock", false],
     ["a mock that gives a name Ember does not have", `vi.mock("convex/react", () => ({ useSubscription: 1 }));`, "1 manual mock", false],
     ["a mock that cannot be read", `vi.mock("convex/react", () => fakes);`, "1 manual mock", false],
     ["a mock with something spread into it", `vi.mock("convex/react", () => ({ ...fakes, useQuery: 1 }));`, "1 manual mock", false],
