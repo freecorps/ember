@@ -14,6 +14,7 @@ import {
   defineTxnState,
   internalMutation,
   internalQuery,
+  mergeStreams,
   mutation,
   paginationOptsValidator,
   query,
@@ -113,6 +114,12 @@ const messages = {
     args: { channel: v.string(), paginationOpts: paginationOptsValidator },
     handler: (ctx: Q, { channel, paginationOpts }: { channel: string; paginationOpts: any }) =>
       ctx.db.query("messages").withIndex("by_channel", (q: any) => q.eq("channel", channel)).order("desc").paginate(paginationOpts),
+  }),
+  /** The messages of several channels as one list, newest first, by pages (`mergeStreams`). */
+  feed: query({
+    args: { channels: v.array(v.string()), paginationOpts: paginationOptsValidator },
+    handler: (ctx: Q, { channels, paginationOpts }: { channels: string[]; paginationOpts: any }) =>
+      mergeStreams(channels.map((c) => ctx.db.query("messages").withIndex("by_channel", (q: any) => q.eq("channel", c)).order("desc")), []).paginate(paginationOpts),
   }),
   search: query({
     args: { q: v.string(), channel: v.optional(v.string()) },

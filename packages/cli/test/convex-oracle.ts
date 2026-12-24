@@ -102,7 +102,8 @@ export async function oracle(dir: string): Promise<Oracle> {
         withIndex(name: string, range?: (q: unknown) => unknown) {
           const own = schema.tables[table]![" indexes"]().find((x) => x.indexDescriptor === name)?.fields ?? BUILT_IN[name];
           if (!own) throw new Error(`no index ${table}.${name}`);
-          fields = own;
+          // (Every index ends with these two, and a page of a stream starts from them.)
+          fields = [...new Set([...own, "_creationTime", "_id"])];
           if (range) isIn = inRange(fields, range);
           return q;
         },
