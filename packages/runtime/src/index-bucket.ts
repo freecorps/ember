@@ -37,9 +37,14 @@ export type GidxOp =
   | { op: "ready"; index: string; build: number; inc: string; check: string }
   | { op: "withdraw"; index: string; upTo: number }
   | { op: "remove"; index: string; upTo: number }
-  | { op: "forget"; shard: string };
+  | { op: "forget"; shard: string }
+  | { op: "inspect"; index: string }
+  | { op: "known"; shard: string };
 
-export type GidxOpAnswer = boolean | ReturnType<GidxBucket["announce"]>;
+/** The operations that write nothing, so a bucket needs no open layout for them, and keeps none. */
+export const readsOnly = (o: { op: string }): boolean => o.op === "inspect" || o.op === "known";
+
+export type GidxOpAnswer = boolean | ReturnType<GidxBucket["announce"]> | ReturnType<GidxBucket["inspect"]>;
 
 export type GidxReceiveArgs = DirLayoutArgs & { calls: GidxMessage[] };
 export type GidxLookupArgs = DirLayoutArgs & GidxLookup;
@@ -144,9 +149,12 @@ export class IndexBucket extends DirectoryObject {
       if (o.op === "announce") return this.gidx.announce(o.index, o.build, o.check, o.since);
       if (o.op === "ready") return this.gidx.ready(o.index, o.build, o.inc, o.check);
       if (o.op === "forget") return this.gidx.forget(o.shard);
+      if (o.op === "inspect") return this.gidx.inspect(o.index);
+      if (o.op === "known") return this.gidx.known(o.shard);
       return o.op === "remove" ? this.gidx.remove(o.index, o.upTo) : this.gidx.withdraw(o.index, o.upTo);
     };
-    const answers = a.ops.length ? this.write(a, () => a.ops.map(run)) : [];
+    // One that nobody wrote to keeps no layout because somebody looked.
+    const answers = a.ops.some((o) => !readsOnly(o)) ? this.write(a, () => a.ops.map(run)) : a.ops.map(run);
     return { ok: true, answers, busy: this.gidx.erasing() };
   }
 
