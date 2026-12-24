@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider, QueryObserver, dehydrate, hydrate, useMutation, useQuery } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmberClient, FUNCTION_SHARD, anyApi, makeFunctionReference, memorySnapshotCache, unsafeRef, type FunctionReference } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
@@ -887,6 +887,106 @@ describe('subscribeTo: "cached"', () => {
     expect([server.subscriptionCount("org:other"), server.subscriptionCount(SHARD)]).toEqual([1, 0]);
     expect(await queryClient.fetchQuery({ queryKey: key, queryFn: (ctx) => eqc.fetch(ctx.queryKey), staleTime: 0 })).toBe(0);
     ember.close();
+  });
+
+  describe("a `fromAuth` query hydrated before anybody named its function", () => {
+    let n = 0;
+    const jwt = (sub: string, org: string) => `x.${Buffer.from(JSON.stringify({ sub, org, exp: 4_000_000_000, n: ++n })).toString("base64url")}.y`;
+    const claims = (t: string) => JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string; org: string };
+    /** Hydrated from the server's read in org a, by ana. */
+    function hydrated(defaultShard?: string, meta = true) {
+      // (A name nobody used yet.)
+      const fn = `notes:mine${++n}`;
+      const server = new FakeEmberServer({
+        ident: true,
+        verify: (t) => ({ subject: claims(t).sub, claims: { org: claims(t).org } }),
+        queries: {
+          // As the runtime: the claim's shard, or refused.
+          [fn]: (_db, _args, ctx) => {
+            if (ctx.shard !== `org:${(ctx.identity as unknown as { claims?: { org?: string } } | null)?.claims?.org}`) throw new FakeFunctionError("WrongShard", "wrong shard");
+            return `${ctx.shard} ${ctx.identity!.subject}`;
+          },
+        },
+        mutations: {},
+      });
+      const token = { now: jwt("ana", "a") };
+      const ember = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, auth: () => token.now, onError: () => {}, ...(defaultShard && { defaultShard }), backoff: { initialMs: 5, maxMs: 10 } });
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const eqc = new EmberQueryClient(ember, { ssr: false, subscribeTo: "cached" }).connect(queryClient);
+      const ref = makeFunctionReference<"query", Record<string, never>, string>(fn);
+      (ref as unknown as Record<symbol, unknown>)[FUNCTION_SHARD] = { kind: "org", fromClaim: "org" };
+      const key: EmberQueryKey = ["ember", null, fn, {}];
+      const from = new QueryClient({ defaultOptions: { queries: { queryKeyHashFn: emberQueryKeyHashFn } } });
+      from.setQueryData(key, "of the server");
+      if (meta) from.setQueryData(emberHydrationKey(key), { shard: "org:a", version: 1, epoch: "e", ik: "anon", fp: "of another value" });
+      hydrate(queryClient, dehydrate(from));
+      const options = () => emberQuery(ref, {});
+      const mount = () => new QueryObserver(queryClient, options()).subscribe(() => {});
+      const state = () => [queryClient.getQueryState(key)?.status, queryClient.getQueryData(key)];
+      const move = (how: string) => {
+        token.now = jwt(how === "setAuth, bob" ? "bob" : "ana", "b");
+        if (how === "the source") return (ember as unknown as { reauthAll(): Promise<void> }).reauthAll();
+        ember.setAuth(() => token.now);
+      };
+      return { server, ember, queryClient, eqc, key, options, mount, state, move };
+    }
+    const moves = [["the source", "ana"], ["setAuth, the same user", "ana"], ["setAuth, bob", "bob"]] as const;
+
+    it.each(moves.flatMap(([how, who]) => [[how, who, undefined], [how, who, "org:default"]] as const))("mounted, then the token's org changes (%s): it follows the claim (%s, default shard %s)", async (how, who, defaultShard) => {
+      const x = hydrated(defaultShard);
+      await waitFor(() => expect(x.state()).toEqual(["success", "org:a ana"]));
+      const off = x.mount();
+      await x.move(how);
+      await waitFor(() => expect(x.state()).toEqual(["success", `org:b ${who}`]));
+      expect([x.server.subscriptionCount("org:a"), x.server.subscriptionCount("org:b"), x.eqc.subscriptionCount]).toEqual([0, 1, 1]);
+      off();
+      x.ember.close();
+    });
+
+    it.each(moves)("the org changes first (%s), and then it mounts: the same (%s)", async (how, who) => {
+      const x = hydrated();
+      await waitFor(() => expect(x.state()).toEqual(["success", "org:a ana"]));
+      await x.move(how);
+      await new Promise((r) => setTimeout(r, 20));
+      const off = x.mount();
+      await waitFor(() => expect(x.state()).toEqual(["success", `org:b ${who}`]));
+      off();
+      x.ember.close();
+    });
+
+    it("restored with nothing that says where it was read: the client's default shard until its function is named", async () => {
+      const x = hydrated("org:default", false);
+      await waitFor(() => expect(x.server.subscriptionCount("org:default")).toBe(1));
+      const off = x.mount();
+      await waitFor(() => expect(x.state()).toEqual(["success", "org:a ana"]));
+      expect(x.server.subscriptionCount("org:default")).toBe(0);
+      off();
+      x.ember.close();
+    });
+
+    it("a loader that names the function moves it too, and only once", async () => {
+      const x = hydrated();
+      await waitFor(() => expect(x.state()).toEqual(["success", "org:a ana"]));
+      await x.move("the source");
+      const subscribe = vi.spyOn(x.ember, "subscribe");
+      const load = () => x.queryClient.fetchQuery({ ...x.options(), staleTime: 0 });
+      expect(await load()).toBe("org:b ana");
+      expect(await load()).toBe("org:b ana");
+      x.mount()();
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect([x.server.subscriptionCount("org:a"), x.server.subscriptionCount("org:b")]).toEqual([0, 1]);
+      x.ember.close();
+    });
+
+    it("refetched by a key that nobody's `emberQuery` built, and removed while it waits: read where the server read it", async () => {
+      const x = hydrated("org:default");
+      await Promise.resolve();
+      expect(x.eqc.subscriptionCount).toBe(1);
+      const read = x.eqc.fetch(x.key);
+      x.queryClient.removeQueries({ queryKey: x.key });
+      expect(await read).toBe("org:a ana");
+      x.ember.close();
+    });
   });
 });
 

@@ -288,7 +288,11 @@ const DEFAULT_UNSUBSCRIBE_GRACE_MS = 5_000;
 interface Live {
   off: () => void;
   query: Query<any, any, any, any>;
-  /** Where the server read it, when nothing else says how it is routed. */
+  /**
+   * No reference of its function was seen yet, so its shard is a guess: where the server read it (`shard`), else the
+   * client's default one. The first reference seen decides instead (`reroute`).
+   */
+  guessed?: boolean;
   shard?: ShardOptions | undefined;
   /**
    * The query's `queryFn`s waiting for its first value (an observer's fetch, a `refetch`/`fetchQuery` racing it): the
@@ -486,6 +490,7 @@ export class EmberQueryClient {
       return this.client.fetchForHydration(ref, args, named).then((h) => (qc ? keepMeta(qc, key, h) : h.value));
     }
     const l = byKey && this.live.get(byKey.query.queryHash) === byKey ? byKey : this.live.get(hashOf());
+    if (l) this.reroute(l, key);
     const opts = named ?? l?.shard;
     const now = this.client.localQueryResult(ref, args, opts);
     // After an identity change, until the subscription hands over a new snapshot: what it holds (or is about to show
@@ -583,9 +588,11 @@ export class EmberQueryClient {
   }
 
   private watch(query: Query<any, any, any, any>): void {
-    if (this.ssr || this.live.has(query.queryHash)) return;
+    if (this.ssr) return;
     const key = this.keyOf(query.queryKey);
     if (!key || key[3] === "skip") return;
+    const followed = this.live.get(query.queryHash);
+    if (followed) return this.reroute(followed, key);
     const { fn, args, opts: named } = this.target(key);
     const hash = query.queryHash;
     // A value rendered on the server: the subscription starts from it (resume) instead of downloading it again.
@@ -605,13 +612,33 @@ export class EmberQueryClient {
     this.live.set(hash, live);
     this.liveByKey.set(query.queryKey, live);
     const ref = knownRef(key, query);
-    // Hydrated before any `emberQuery` of the function was called here (`"cached"` follows it at once): nothing says how
-    // it is routed but where the server read it.
-    const opts = named ?? (!ref && meta ? (live.shard = { shard: meta.shard }) : undefined);
-    const off = this.client.subscribe(ref ?? unsafeRef<"query">(fn), args, opts, (s) => this.push(hash, s));
+    if (!ref && !named) {
+      live.guessed = true;
+      // Hydrated before any `emberQuery` of the function was called here (`"cached"` follows it at once).
+      if (meta) live.shard = { shard: meta.shard };
+    }
+    this.follow(live, key, ref);
+  }
+
+  /** Subscribes `live`, in place of the subscription it has. */
+  private follow(live: Live, key: EmberQueryKey, ref: QueryRef | undefined): void {
+    const { fn, args, opts } = this.target(key);
+    const hash = live.query.queryHash;
+    const before = live.off;
+    const off = this.client.subscribe(ref ?? unsafeRef<"query">(fn), args, opts ?? live.shard, (s) => this.push(hash, s));
+    before();
     // That value may have made a cache listener remove the query (`unwatch` ran the placeholder): let go at once.
     if (this.live.get(hash) === live) live.off = off;
     else off();
+  }
+
+  /** A guessed shard gives way to what the function's reference says, once there is one (the token's claim, say). */
+  private reroute(live: Live, key: EmberQueryKey): void {
+    const ref = live.guessed && knownRef(key, live.query);
+    if (!ref) return;
+    live.guessed = false;
+    live.shard = undefined;
+    this.follow(live, key, ref);
   }
 
   /** The query's `emberHydrationKey` entry, found by hash (the args are not encoded again). */
@@ -639,7 +666,8 @@ export class EmberQueryClient {
     l.fetching = undefined;
     const key = waiting[0]!.key;
     const { args, opts } = this.target(key);
-    const p = this.fetchOnce(refFor(key, l.query), args, opts);
+    const ref = knownRef(key, l.query);
+    const p = this.fetchOnce(ref ?? unsafeRef<"query">(key[2]), args, opts ?? (ref ? undefined : l.shard));
     for (const f of waiting) p.then(f.resolve, f.reject);
   }
 
