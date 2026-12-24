@@ -31,7 +31,7 @@ const only = (value: Value, takes = `only \`${JSON.stringify(value)}\``): Rule =
 /** By the Convex package and the option's name, wherever it is in what is given. A function that is given for one is no value: refused. */
 const VALUES: Readonly<Record<string, Readonly<Record<string, Rule>>>> = {
   "@convex-dev/workpool": { maxParallelism: whole(1000), maxAttempts: whole(Number.MAX_SAFE_INTEGER), base: { takes: "a number from 1 up", is: (v) => typeof v === "number" && v >= 1 } },
-  "@convex-dev/rate-limiter": { rate: { ...from(0, "a number from 0 up"), isAnyNumber: true }, period: { ...above(0, "a number above 0"), isAnyNumber: true }, capacity: from(0, "a number from 0 up"), shards: only(1), applyUpdates: only("transactionally") },
+  "@convex-dev/rate-limiter": { rate: { ...from(0, "a number from 0 up"), isAnyNumber: true }, period: { ...above(0, "a number above 0"), isAnyNumber: true }, capacity: { ...from(0, "a number from 0 up"), isAnyNumber: true }, shards: only(1), applyUpdates: only("transactionally") },
   "@convex-dev/migrations": { batchSize: { ...whole(4096), isLoose: true }, defaultBatchSize: { ...whole(4096), isLoose: true } },
   "@convex-dev/agent": { vectorSearch: only(false), textSearch: only(false, "only `false`, unless the component is installed with `{ config: { search: true } }`") },
 };
@@ -293,8 +293,8 @@ function isGood(checker: ts.TypeChecker, t: ts.Type, rule: Rule): boolean {
   if (t.flags & ts.TypeFlags.BooleanLiteral) return rule.is(checker.typeToString(t) === "true");
   return t.isLiteral() && typeof t.value !== "object" && rule.is(t.value);
 }
-/** A number of which no more is known (never `any`), or one of a union that the rule takes. */
-const isNumber = (t: ts.Type, rule: Rule): boolean => (t.isUnion() ? t.types.every((x) => isNumber(x, rule)) : t.isNumberLiteral() ? rule.is(t.value) : !!(t.flags & ts.TypeFlags.NumberLike));
+/** A number of which no more is known (never `any`), or one of a union that the rule takes; or none (`capacity?: number`), which the entry takes as Convex does. */
+const isNumber = (t: ts.Type, rule: Rule): boolean => (t.isUnion() ? t.types.every((x) => isNumber(x, rule)) : t.isNumberLiteral() ? rule.is(t.value) : !!(t.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.Undefined)));
 /** A number, a text: what is read of it changes nothing. */
 const isPlain = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isPlain) : !!(t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
 const isLiteral = (e: ts.Expression): boolean => {
