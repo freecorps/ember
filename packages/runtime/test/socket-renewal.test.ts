@@ -9,7 +9,7 @@ import { setEmberConfig } from "../src/config.ts";
 import type { Identity } from "../src/engine-types.ts";
 import { connect as dial, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
 import type { Attachment, Shard } from "../src/shard.ts";
-import type { TokenChecks } from "../src/token-checks.ts";
+import { TokenChecks } from "../src/token-checks.ts";
 import type { ClientMessage, ServerMessage } from "../src/protocol.ts";
 import { config } from "./worker.ts";
 
@@ -21,6 +21,8 @@ interface Session {
   /** The session's own end (seconds). */
   ends?: number;
   gone?: boolean;
+  /** The last answer about it, as the hook gave it. */
+  gave?: Identity;
 }
 const sessions = new Map<string, Session>();
 /** Every look at a token, and what it waits for. */
@@ -35,7 +37,7 @@ const verify = async (token: string): Promise<Identity | null> => {
   await gate;
   if (down) throw new Error("injected: the Auth object cannot be reached");
   if (!s || s.gone) return null;
-  return { subject: "ann", claims, exp: Math.min(Date.now() / 1000 + s.ttl, s.ends ?? Infinity) };
+  return (s.gave = { subject: "ann", claims, exp: Math.min(Date.now() / 1000 + s.ttl, s.ends ?? Infinity) });
 };
 
 type Ctx = { auth: { getUserIdentity(): Identity | null }; db: { insert(t: string, d: unknown): unknown; query(t: string): { collect(): Array<{ body: string }> } } };
@@ -203,6 +205,50 @@ describe("before the end of the identity", () => {
     expect(asked.length).toBe(2);
   });
 
+  it("the socket keeps an identity of its own: what the hook does to the one it gave changes nothing", async () => {
+    const shard = newShard();
+    const token = session();
+    const c = await open(shard, token);
+    await sub(c, "l");
+    await pass(shard, "due");
+    await commit(shard, "traffic");
+    await until(async () => (await attachments(shard))[0]!.renew! > 1, "renewed");
+    sessions.get(token)!.gave!.claims!.org = "changed later";
+    add(c, "m1");
+    expect(await answer(c, "m1")).toMatchObject({ ok: true, value: "a" });
+  });
+
+  it("an answer older than the socket's own, still good for another socket, is not taken", async () => {
+    const shard = newShard();
+    const token = session({ org: "a" }, 30);
+    const first = await open(shard, token);
+    await sub(first, "l");
+    await pass(shard, "due");
+    // Its answer ends in 30 s; the sockets here hold theirs for 60 s after `pass`.
+    asked = [];
+    await inside(shard, (i, st) => {
+      for (const ws of st.getWebSockets()) {
+        const att = ws.deserializeAttachment() as Attachment;
+        i.saveAttachment(ws, { ...att, identity: { ...att.identity!, exp: Date.now() / 1000 + 5 } });
+      }
+    });
+    await commit(shard, "traffic");
+    await until(async () => (await attachments(shard))[0]!.renew! > 1, "renewed");
+    first.ws.close();
+    sessions.set(token, { claims: { org: "b" }, ttl: HOUR });
+    const second = await open(shard, token);
+    await sub(second, "l");
+    asked = [];
+    await pass(shard, "due");
+    await commit(shard, "more");
+    await second.waitFor(is("patch"));
+    add(second, "m1");
+    expect(await answer(second, "m1")).toMatchObject({ ok: true, value: "b" });
+    add(second, "m2");
+    expect(await answer(second, "m2")).toMatchObject({ ok: true, value: "b" });
+    expect(asked).toEqual([]);
+  });
+
   it("the Auth object out of reach: nothing is lost while the identity holds, and it is not asked at every frame", async () => {
     const shard = newShard();
     const c = await open(shard, session());
@@ -263,6 +309,25 @@ describe("after the end of the identity", () => {
     // The two sockets, their patches and all these frames: one look at the token.
     expect(asked).toEqual([token]);
     expect([...c.frames, ...d.frames].filter((m) => m.t === "authExpired" || m.t === "err")).toEqual([]);
+  });
+
+  it("channels too: a join and a message wait for the answer", async () => {
+    const shard = newShard();
+    const token = session();
+    const c = await open(shard, token);
+    await pass(shard, "end");
+    const other = await open(shard, session());
+    other.send({ t: "join", ch: "room:1", ref: 1 } as ClientMessage);
+    await other.waitFor((m) => m.t === "joined");
+    const release = held();
+    c.send({ t: "join", ch: "room:1", ref: 1 } as ClientMessage);
+    c.send({ t: "pub", ch: "room:1", data: "hi" } as ClientMessage);
+    await until(() => asked.length === 3, "asked");
+    expect(c.frames).toEqual([]);
+    release();
+    await c.waitFor((m) => m.t === "joined");
+    await other.waitFor((m) => m.t === "msg");
+    expect(c.frames.filter((m) => m.t === "left" || m.t === "err")).toEqual([]);
   });
 
   it("the claim that names the shard changed: `WrongShard`, and no value under the new identity", async () => {
@@ -421,6 +486,30 @@ describe("after the end of the identity", () => {
     expect(await wrote(shard)).toEqual([]);
   });
 
+  it("a revocation that reaches only what the check says: remembered, the access ends; not remembered, the token is asked again", async () => {
+    for (const forMs of [60_000, 0]) {
+      const shard = newShard();
+      const token = session();
+      const c = await open(shard, token);
+      await sub(c, "l");
+      asked = [];
+      const release = held();
+      await pass(shard, "end");
+      // Joined an organization, is asked about, and is out of it again before the answer comes.
+      sessions.get(token)!.claims = { org: "b" };
+      add(c, "m1");
+      await until(() => asked.length === 1, "asked");
+      if (!forMs) sessions.get(token)!.claims = { org: "a" };
+      expect(await shardStub(shard).revokeSockets(shard, { claim: "org", value: "b" }, { forMs })).toEqual({ sockets: 0 });
+      release();
+      if (forMs) {
+        expect(await c.waitFor(is("authExpired"))).toEqual({ t: "authExpired", revoked: true });
+        expect(await answer(c, "m1")).toMatchObject({ ok: false, error: { code: "auth_expired" } });
+      } else expect(await answer(c, "m1")).toMatchObject({ ok: true, value: "a" });
+      expect(asked.length).toBe(2);
+    }
+  });
+
   it("another session's token, sent while the check runs, is not written over by it", async () => {
     const shard = newShard();
     const c = await open(shard, session({ org: "a" }));
@@ -485,6 +574,21 @@ it("by the clock: an identity of a second goes on for longer, on one socket", as
   expect(asked.length).toBeGreaterThanOrEqual(3);
   expect(asked.length).toBeLessThanOrEqual(8);
 }, 15_000);
+
+it("many sessions at once: so many calls at a time, and a failed one gives its place on", async () => {
+  let [now, most] = [0, 0];
+  const checks = new TokenChecks(async (token) => {
+    most = Math.max(most, ++now);
+    await sleep(5);
+    now--;
+    if (token === "t1") throw new Error("injected");
+    return { subject: token };
+  });
+  checks.limits.concurrent = 3;
+  const answers = await Promise.all(Array.from({ length: 12 }, (_, i) => checks.early(`t${i}`, 0)));
+  expect(answers.map((x) => x?.identity?.subject ?? null)).toEqual(Array.from({ length: 12 }, (_, i) => (i === 1 ? null : `t${i}`)));
+  expect(most).toBe(3);
+});
 
 describe("who is not asked about", () => {
   it("a hook that does not say `renews`: `exp` ends the token, and nothing is asked", async () => {

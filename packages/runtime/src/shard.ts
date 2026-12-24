@@ -8243,7 +8243,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * mutations again. Nothing that it still sent here runs.
    */
   private closeToRetry(ws: WebSocket, att: Attachment, why: string): void {
-    this.dropHeld(ws, att.sid);
     this.closeForGood(ws, att, 1013, why);
   }
 
