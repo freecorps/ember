@@ -46,9 +46,9 @@ const functions = {
     edit: internalMutation({ args: {}, handler: (ctx) => void dbOf(ctx).insert(table(), { shard: "org:x", sum: 1 }) }),
   },
 };
-const deploy = (p: ProjectionDefinition, build = 1) => {
+const deploy = (p: ProjectionDefinition, build = 1, limits: { bytesWritten?: number } = {}) => {
   current = p;
-  createEmberWorker({ ...config, schema, functions, triggers: undefined, app: defineApp({ projections: [p] }) } as unknown as EmberConfig);
+  createEmberWorker({ ...config, schema, functions, triggers: undefined, app: defineApp({ projections: [p], limits }) } as unknown as EmberConfig);
   vars.EMBER_GIDX = JSON.stringify({ [p.manifest.id]: build });
 };
 /** The next call boots it with the version that is deployed. One that nobody called yet does that anyway. */
@@ -245,6 +245,25 @@ describe("what goes wrong", () => {
     const told = notices((_projs, pass) => pass());
     await sleep(2_500);
     expect([pulls.mock.calls.length, told.mock.calls.length]).toEqual([0, 0]);
+  });
+
+  it("a page that is over the app's limits blames no tenant: the status says `failing` with the limit's name until the app raises it", async () => {
+    const error = quiet("error");
+    const tenants = together(6);
+    for (const s of tenants) await run(s);
+    await until(async () => expect(await status()).toMatchObject([{ rows: 6, complete: true }]));
+    // It reads the bucket from the beginning, all six in one page.
+    const anew = () => sql(shardStub(HUB), "DELETE FROM _ember_proj_targets");
+    await anew();
+    deploy(current, 1, { bytesWritten: 100 });
+    await restart();
+    const b = partitionOf(tenants[0]!, N);
+    await until(async () => expect(await status()).toMatchObject([{ rows: 0, invalid: { n: 0, shards: [] }, failing: [{ b, error: expect.stringMatching(/^TooManyBytesWritten: .*limit 100/) }], complete: false }]));
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/TooManyBytesWritten/));
+    expect(error).not.toHaveBeenCalledWith(expect.stringMatching(/cannot take the row/));
+    deploy(current);
+    await restart();
+    await until(async () => expect(await status()).toMatchObject([{ rows: 6, failing: [], complete: true }]));
   });
 
   it("a bucket that heard late that the `global:main` before has no table goes on for the one that has", async () => {

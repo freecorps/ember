@@ -220,6 +220,9 @@ const COUNTER_TEXT: Record<LimitCounter, { what: string; error: string; fix: str
   bytesWritten: { what: "bytes written", error: "TooManyBytesWritten", fix: "split the work into scheduled batches" },
 };
 
+/** Whether the error is one of a counter of the whole call. `DocumentTooLarge` is about one document. */
+export const isTransactionLimit = (code: string): boolean => LIMIT_COUNTERS.some((k) => COUNTER_TEXT[k].error === code);
+
 /**
  * The warning for each counter at or above 70% of its limit (`fractions` from `usageFractions`, or the peaks the
  * dashboard reads from Analytics Engine). The same text in `ember dev` and the dashboard.
