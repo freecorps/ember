@@ -168,6 +168,101 @@ describe("mergeStreams", () => {
     expect(hits("notes", inside, "ana", "b")).toBe(false);
   });
 
+  // Exactly up to the last row that decided the answer, and to the end when nothing is left.
+  test.each(["asc", "desc"] as const)("is run again by a write at the end of what it read, and not by one past it (%s)", (order) => {
+    // Rows at 0, 10, ... 50, in the order they are read; `at(3)` is the fourth.
+    const at = (i: number) => (order === "asc" ? i : 5 - i) * 10;
+    const cases: Array<[string, (m: any, cursor: string) => unknown, inside: number, outside: number | null]> = [
+      ["first", (m) => m.first(), 0, 1],
+      ["take(3)", (m) => m.take(3), 2, 3],
+      // (`unique` looks at a second one, and `paginate` at one past the page.)
+      ["a page", (m) => m.paginate({ numItems: 2, cursor: null }), 2, 3],
+      ["the next page", (m, cursor) => m.paginate({ numItems: 2, cursor }), 4, 5],
+      ["collect", (m) => m.collect(), 5, null],
+      ["take(9)", (m) => m.take(9), 5, null],
+      ["the last page, full", (m, cursor) => m.paginate({ numItems: 4, cursor }), 5, null],
+    ];
+    for (const [name, read, inside, outside] of cases) {
+      const hits = (write: (s: ReturnType<typeof setup>, ids: string[]) => { changes: unknown }) => {
+        const s = setup();
+        const rows = [0, 1, 2, 3, 4, 5].map((i) => s.add(TABLES[i % 3]!, at(i)).id);
+        const cursor = (s.page(order, { numItems: 2, cursor: null }).value as Page).continueCursor;
+        const index = createMatchIndex<string>(schema);
+        index.set("q", s.run((ctx) => read(s.merged(order)(ctx), cursor)).readSet);
+        return index.match(write(s, rows).changes as never).exact.has("q");
+      };
+      const past = order === "asc" ? 1 : -1;
+      expect(hits((s, ids) => s.remove(ids[inside]!) as never), `${name}: the last row read goes`).toBe(true);
+      for (const t of TABLES) {
+        expect(hits((s) => s.add(t, at(inside) - past).change as never), `${name}: before it, ${t}`).toBe(true);
+        expect(hits((s) => s.add(t, at(inside) + past * (outside === null ? 500 : 1)).change as never), `${name}: after it, ${t}`).toBe(outside === null);
+      }
+      if (outside !== null) expect(hits((s, ids) => s.remove(ids[outside]!) as never), `${name}: the row past it goes`).toBe(false);
+    }
+  });
+
+  // Against a model that sorts and filters all the rows: what is read, and that a write which changes it is told.
+  test("random streams, budgets and writes", () => {
+    const r = rng(0xb00c);
+    const pick = <T>(xs: readonly T[]): T => xs[r(xs.length)]!;
+    let [cuts, changed, quiet] = [0, 0, 0];
+    for (let seed = 0; seed < 250; seed++) {
+      const s = setup();
+      const put = (at: number) => s.add(pick(["loans", "loans", "fines"] as const), at);
+      for (let i = r(22); i > 0; i--) put(r(12));
+      const order = pick(["asc", "desc"] as const);
+      const streams = Array.from({ length: 1 + r(4) }, () => ({ table: pick(["loans", "loans", "fines"] as const), lo: pick([0, 0, 3, 6]), hi: pick([99, 99, 9, 5]), not: pick([null, null, "lt", "gt", "neq"] as const), x: r(12) }));
+      const keeps = (f: (typeof streams)[number], d: { table: string; at: number }) => d.table === f.table && d.at >= f.lo && d.at <= f.hi && (!f.not || (f.not === "lt" ? d.at < f.x : f.not === "gt" ? d.at > f.x : d.at !== f.x));
+      const model = () => ids([...s.live.values()].filter((d) => streams.some((f) => keeps(f, d))).sort((a, b) => compareBytes(s.place(a), s.place(b)) * (order === "asc" ? 1 : -1)));
+      const merge = (ctx: Ctx) =>
+        mergeStreams(
+          streams.map((f) => {
+            const q = (ctx.db.query(f.table as "loans").withIndex("by_reader", (x) => x.eq("reader", "ana").gte("at", f.lo).lte("at", f.hi)) as any).order(order);
+            return f.not ? q.filter((x: any) => x[f.not!](x.field("at"), f.x)) : q;
+          }),
+          ["at"],
+        );
+      const what = JSON.stringify({ seed, order, streams });
+      // Whole, in part, and in pages of any size and budget.
+      const n = r(9);
+      expect(ids(s.run((ctx) => merge(ctx).collect()).value as Row[]), what).toEqual(model());
+      expect(ids(s.run((ctx) => merge(ctx).take(n)).value as Row[]), what).toEqual(model().slice(0, n));
+      const got: string[] = [];
+      const pages: Array<{ cursor: string | null; endCursor: string }> = [];
+      for (let cursor: string | null = null, i = 0; ; i++) {
+        expect(i, what).toBeLessThan(200);
+        const opts = { numItems: 1 + r(6), cursor, ...pick([{}, { maximumRowsRead: 1 + r(6) }, { maximumBytesRead: 1 + r(400) }]) };
+        const p = s.run((ctx) => merge(ctx).paginate(opts)).value as Page;
+        got.push(...ids(p.page));
+        if (!p.isDone && p.page.length < opts.numItems) cuts++;
+        pages.push({ cursor, endCursor: p.continueCursor });
+        if (p.isDone) break;
+        cursor = p.continueCursor;
+      }
+      expect(got, what).toEqual(model());
+      // Each write is at the end of what was read, or next to it. When the answer changes, the write is in what it read.
+      const pin = pick(pages);
+      const reads: Array<(ctx: Ctx) => unknown> = [(ctx) => merge(ctx).take(n), (ctx) => merge(ctx).first(), (ctx) => merge(ctx).collect(), (ctx) => merge(ctx).paginate({ numItems: 1 + n, cursor: pin.cursor }), (ctx) => merge(ctx).paginate({ numItems: 1 + n, ...pin })];
+      const read = pick(reads);
+      for (let i = 0; i < 12; i++) {
+        const before = s.run(read);
+        const index = createMatchIndex<string>(schema);
+        index.set("q", before.readSet);
+        const docs = [before.value ?? []].flat().flatMap((x) => ("page" in (x as object) ? (x as Page).page : [x as Row]));
+        const near = docs.at(-1)?.at ?? r(12);
+        const all = [...s.live.values()].sort((a, b) => a.at - b.at);
+        const next = all.filter((d) => Math.abs(d.at - near) < 2);
+        const write = next.length && r(2) ? s.remove(pick(next)._id) : put(Math.max(0, near + r(3) - 1)).change;
+        const isSame = JSON.stringify(s.run(read).value) === JSON.stringify(before.value);
+        const isTold = index.match(write.changes as never).exact.has("q");
+        if (!isSame) expect(isTold, `${what} ${read} ${i}`).toBe(true);
+        isSame ? isTold || quiet++ : changed++;
+      }
+    }
+    // (All of it did happen.)
+    expect([cuts > 100, changed > 500, quiet > 500]).toEqual([true, true, true]);
+  });
+
   test("reads the rows of the page and little more", () => {
     const s = setup();
     for (let i = 0; i < 300; i++) s.add(TABLES[i % 3]!, i);
@@ -240,6 +335,50 @@ describe("mergeStreams", () => {
         }
   });
 
+  // The filter of one drops the row, and the page may not end there before the other's copy of it is out.
+  test("a page that ends early skips no document that another stream has", () => {
+    for (const [limits, opts] of [[{}, { maximumBytesRead: 1 }], [{}, { maximumRowsRead: 1 }], [{}, { maximumRowsRead: 3 }], [{ bytesRead: 700 }, {}]] as const)
+      for (const order of ["asc", "desc"] as const)
+        for (const first of [0, 1]) {
+          const s = setup(limits);
+          for (let i = 0; i < 12; i++) s.add("loans", i);
+          const got: number[] = [];
+          for (let cursor: string | null = null, i = 0; ; i++) {
+            expect(i).toBeLessThan(40);
+            const p = s.run((ctx) => {
+              const loans = () => ctx.db.query("loans").withIndex("by_reader", (q) => q.eq("reader", "ana")).order(order);
+              const none = loans().filter((q) => q.lt(q.field("at"), 0));
+              return mergeStreams(first ? [none, loans()] : [loans(), none], ["at"]).paginate({ numItems: 40, cursor, ...opts });
+            }).value as Page;
+            got.push(...p.page.map((d) => d.at));
+            if (p.isDone) break;
+            cursor = p.continueCursor;
+          }
+          expect(got, JSON.stringify([limits, opts, order, first])).toEqual(order === "asc" ? [...Array(12).keys()] : [...Array(12).keys()].reverse());
+        }
+  });
+
+  test("maximumRowsRead is shared by the streams, so a page has about as many rows as it may read", () => {
+    const s = setup();
+    for (let i = 0; i < 300; i++) s.add(TABLES[i % 3]!, i);
+    const got = [50, 20, 500].map((maximumRowsRead) => {
+      let [pages, read] = [0, 0];
+      for (let cursor: string | null = null; ; ) {
+        const r = s.page("asc", { numItems: 50, cursor, maximumRowsRead });
+        const p = r.value as Page;
+        pages++;
+        read += (r as unknown as { usage: { documentsRead: number } }).usage.documentsRead;
+        if (p.isDone) return { maximumRowsRead, pages, read };
+        cursor = p.continueCursor;
+      }
+    });
+    expect(got).toEqual([
+      { maximumRowsRead: 50, pages: 7, read: 318 },
+      { maximumRowsRead: 20, pages: 18, read: 351 },
+      { maximumRowsRead: 500, pages: 6, read: 558 },
+    ]);
+  });
+
   // (An empty page tells whether there is more, and loses nothing: of one query, and of several.)
   test("a page of no rows passes none, whatever ends it", () => {
     const s = setup();
@@ -287,6 +426,9 @@ describe("mergeStreams", () => {
     fails(() => mergeStreams([], ["at"])).toThrow(/takes a list of queries/);
     fails((ctx) => { const q = loans(ctx); mergeStreams([q, q], ["at"]); }).toThrow(/only be run once/);
     fails((ctx) => { const m = mergeStreams([loans(ctx)], ["at"]); m.first(); m.first(); }).toThrow(/only be run once/);
+    for (const q of [(ctx: Ctx) => mergeStreams([loans(ctx)], ["at"]), loans]) fails((ctx) => { const m = q(ctx); m.paginate({ numItems: 1, cursor: "e" }); m.first(); }).toThrow(/only be run once/);
+    fails((ctx) => mergeStreams([loans(ctx)], ["at"]).paginate({ numItems: 1, cursor: "m" })).toThrow(/Invalid pagination cursor/);
+    fails((ctx) => loans(ctx).paginate({ numItems: 1, cursor: "k" })).toThrow(/Invalid pagination cursor/);
     s.add("loans", 1);
     s.add("loans", 2);
     fails((ctx) => mergeStreams([loans(ctx)], ["at"]).unique()).toThrow(/more than one/);

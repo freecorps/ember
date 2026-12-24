@@ -269,7 +269,8 @@ const page = mergeStreams(
 - **A document that two of the queries have** is returned once.
 - **Cursor:** one place in the order, for all the queries: the last document's `orderBy` values, `_creationTime` and `_id`. A document inserted between two pages is on the right side of it, whichever query it belongs to. The same queries and `orderBy` must be given for the next page. It is not a cursor of `paginate` on a query, and neither accepts the other's. `endCursor`, `maximumRowsRead` and `maximumBytesRead` work as in `paginate`, so the clients' paginated hooks work unchanged.
 - **Reactivity:** each range is recorded as read up to the place where the page ends, so a write past it, in any of the queries, re-runs nothing.
-- **Rows read:** for a page of `N` from `k` queries, `N + 1`, what each query read ahead (first `max(8, 2(N + 1) / k)` rows, then never more than the page still lacks, or 8), and what `.filter()` drops.
+- **Rows read:** for a page of `N` from `k` queries, `N + 1`, what each query read ahead (first `max(8, 2(N + 1) / k)` rows, and with `maximumRowsRead` at most its share of it; then never more than the page still lacks, or 8), and what `.filter()` drops.
+- **A page that ends early** (`maximumRowsRead`, `maximumBytesRead`) skips no document: the next one goes on from the last place that no query has more of.
 
 ## Cross-shard replication (`@freecorps/ember-server` ⇄ `@freecorps/ember-runtime`) — PLAN §22
 

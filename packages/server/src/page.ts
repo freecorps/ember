@@ -8,7 +8,8 @@ import type { PaginationOptions } from "./query.ts";
 /** `tag`: whose cursor it is ("k" a query's, "m" `mergeStreams`'): neither takes the other's. */
 export const encodeCursor = (key: Uint8Array, tag = "k"): string => tag + bytesToBase64(key, true);
 export function decodeCursor(c: string, tag = "k"): Uint8Array {
-  if (typeof c !== "string" || c[0] !== tag) throw new EmberError("InvalidCursor", "Invalid pagination cursor");
+  // (No place is empty: one that were would mean the start in one direction, and the end in the other.)
+  if (typeof c !== "string" || c[0] !== tag || c.length < 2) throw new EmberError("InvalidCursor", "Invalid pagination cursor");
   try {
     return base64ToBytes(c.slice(1));
   } catch {

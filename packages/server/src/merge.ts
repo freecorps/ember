@@ -124,7 +124,10 @@ class Merged {
   }
   paginate(opts: PaginationOptions): PaginationResult<Doc> {
     checkPage(opts);
-    if (opts.cursor === END_CURSOR) return { page: [], isDone: true, continueCursor: END_CURSOR };
+    if (opts.cursor === END_CURSOR) {
+      this.consume();
+      return { page: [], isDone: true, continueCursor: END_CURSOR };
+    }
     const after = opts.cursor ? decodeCursor(opts.cursor, MERGE) : undefined;
     const end = opts.endCursor && opts.endCursor !== END_CURSOR ? decodeCursor(opts.endCursor, MERGE) : undefined;
     const budget = pageBudget(this.streams[0]!.env.usage, opts);
@@ -136,34 +139,43 @@ class Merged {
     return { page: docs, isDone: !opts.endCursor || opts.endCursor === END_CURSOR, continueCursor: opts.endCursor ?? END_CURSOR };
   }
 
+  private consume(): void {
+    if (this.consumed) throw new EmberError("QueryError", "A query can only be run once");
+    this.consumed = true;
+  }
+
   /**
    * The next `want` documents of all the ranges, in order. Each range is recorded as read up to one place, that of the
    * last row the merge looked at: a row read ahead of it decided nothing.
    */
   private run(want: number, after?: Uint8Array, until?: Uint8Array, budget?: PageBudget): { docs: Doc[]; places: Uint8Array[]; cut?: Uint8Array } {
-    if (this.consumed) throw new EmberError("QueryError", "A query can only be run once");
-    this.consumed = true;
+    this.consume();
     const sources = this.streams.map((s) => new Source(s, after, until));
     const { asc } = this.streams[0]!;
     const docs: Doc[] = [];
     const places: Uint8Array[] = [];
     /** The place of the last row looked at. */
     let last: Uint8Array | undefined;
+    /**
+     * The last place that no range has more of. (Where a filter dropped a row, another range may have the same document
+     * and keep it: that place is not done before the next one is reached, and a page may not end there.)
+     */
+    let settled: Uint8Array | undefined;
     let cut: Uint8Array | undefined;
     let stopped = want === 0;
     let scanned = 0;
-    const first = Math.min(want, Math.max(8, Math.ceil((2 * want) / sources.length)));
+    const first = Math.min(want, 1024, Math.max(8, Math.ceil((2 * want) / sources.length)), Math.max(1, Math.floor((budget?.rows ?? Infinity) / sources.length)));
     while (!stopped) {
       let next: Source | undefined;
       for (const s of sources) {
         if (s.at >= s.rows.length && !s.ended) {
           // As many as a filter-less merge may still need, at most; a first batch shares them among the ranges.
-          let n = s.rows.length ? Math.min(s.s.filter ? 128 : 1024, Math.max(8, want - docs.length)) : Math.min(first, 1024);
+          let n = s.rows.length ? Math.min(s.s.filter ? 128 : 1024, Math.max(8, want - docs.length)) : first;
           if (budget && budget.rows - scanned < n) {
             n = budget.rows - scanned;
-            // `maximumRowsRead` reached: the page ends at the last row looked at. (Not before one: it would never go on.)
-            if (n < 1 && last) {
-              cut = last;
+            // `maximumRowsRead` reached: the page ends here. (Not before it has passed one place: it would never go on.)
+            if (n < 1 && settled) {
+              cut = settled;
               break;
             }
             n = Math.max(1, Math.floor(n));
@@ -178,7 +190,7 @@ class Merged {
       const place = next.place()!;
       const { env, filter } = next.s;
       next.at++;
-      const before = last;
+      if (last && compareBytes(last, place) !== 0) settled = last;
       last = place;
       if (!(row.match ?? passes(filter, row.doc))) {
         if (env.profile) env.profile.filteredOut++;
@@ -188,8 +200,9 @@ class Merged {
       if (places.length && compareBytes(places.at(-1)!, place) === 0) continue;
       const bytes = row.bytes?.() ?? 0;
       if (budget) {
+        // (It ends after the last document it has, as a page of one query does.)
         if (bytes > budget.bytes && docs.length) {
-          cut = before!;
+          cut = places.at(-1)!;
           break;
         }
         budget.bytes -= bytes;
@@ -197,6 +210,7 @@ class Merged {
       if (env.usage) readBytes(env.usage, bytes);
       docs.push(row.doc);
       places.push(place);
+      settled = place;
       stopped = docs.length >= want;
     }
     const upTo = stopped || cut ? (cut ?? last) : undefined;
