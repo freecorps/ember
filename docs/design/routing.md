@@ -1000,7 +1000,9 @@ The Cloudflare run gets its plan, cost and pass criteria approved first, as ever
 | A forged, expired or rotated-out token is refused in the Worker without a Durable Object request | 1a, counting stubs; also wrong purpose, wrong `bind`, wrong kind, each byte flipped, and every shorter length |
 | The 6 app-minted patterns route by the token alone; the 3 provider patterns through the directory | 1b (`packages/testing/test/token-patterns.test.ts`; the invitation over the real Auth object in `examples/files-auth-jobs`) and 2d (`packages/testing/test/provider-patterns.test.ts`, one test per pattern) |
 | An entry appears after an insert, moves on an update, disappears on a delete; crash and resync tests match `.replicated()` | §4, §5 |
-| One directory write per indexed write, measured | 2b (§3.10) |
+| One directory write per indexed write, measured | 2b (§3.10, `packages/runtime/test/index-sender.test.ts` "the cost"): one delivery per indexed write. In the bucket one entry for an insert or a delete, plus the batch's mark; for a key that moves two entries, plus the mark |
+
+None of them is about latency. #228's target of p99 under 1 s from commit to lookup is not met yet (§6, #705).
 
 ## 8. What others may build on, and what stays out
 
