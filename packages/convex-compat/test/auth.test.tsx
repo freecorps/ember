@@ -156,6 +156,7 @@ describe("setAuth", () => {
 
   test.each([false, true])("one shard takes every token and another refuses every one (revoked: %s): a bounded number is asked for by force, and the first goes on", async (revoked) => {
     vi.useFakeTimers({ now: 1_000_000_000_000 });
+    const whoami = ref<FunctionReference<"mutation", "public", Record<string, never>, string | null>>("items:whoami");
     let shard: string | undefined;
     const bad = () => shard === "org:1";
     const s = makeServer({ query: true, ident: true, mutations: { "items:whoami": (_db, _args, ctx) => ctx.identity?.subject ?? null }, verify: (t) => (!revoked && bad() ? null : { subject: subjectOf(t).sub, exp: 4e9 }), revoked: () => revoked && bad() });
@@ -178,10 +179,10 @@ describe("setAuth", () => {
     const steps = [0, 1, 3, 7, 15, 31, 63];
     expect(forced.map((t) => Math.round((t - 1e12) / 1000))).toEqual(steps);
     expect([who, calls(onChange), calls(onRefresh).at(-1)]).toEqual([{ [HOME]: "ana", "org:1": null }, [true], false]);
-    expect(await client.mutation(ref<FunctionReference<"mutation", "public", Record<string, never>, string | null>>("items:whoami"))).toBe("ana");
+    expect(await client.mutation(whoami)).toBe("ana");
     // A write in the shard that refuses waits. It never goes as nobody.
     const there = vi.fn();
-    client.ember.mutation(ref<typeof api.add>("items:whoami") as never, {} as never, { shard: "org:1" } as never).then(there, there);
+    client.ember.mutation(whoami, {}, { shard: "org:1" }).then(there, there);
     await vi.advanceTimersByTimeAsync(120_000);
     expect([calls(there), forced.length]).toEqual([[], steps.length]);
     // The same again for a socket that comes back, however often it does.
