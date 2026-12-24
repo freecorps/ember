@@ -6,7 +6,8 @@
 //   the `_ember_auth_user_sev` row naming the queue it travels in (this shard, its outbox `seq`).
 // - **Delivery** (`drainTargets`): per target app shard, in order, never parked: a target that fails backs off (up to
 //   the outbox's cap) and is retried for as long as its rows exist, and holds only its own rows. The app shard answers
-//   the highest `seq` it recorded from this shard; the rows up to it go. A send past its timeout is a failure. Every
+//   the highest `seq` it recorded from this shard; the rows up to it go. A send past its timeout is a failure, and the
+//   pass goes on without one that takes longer than a second (`slow-sends.ts`, #597). Every
 //   delivery carries the outbox's lineage epoch (#396), which the app shard's mark belongs to; the rows go only when
 //   the mark is a row just sent, with the key recorded there (the self-check: else the numbering went backwards under
 //   one epoch, and a newer epoch is minted), and a refused epoch is minted past.
@@ -15,6 +16,7 @@
 // - **The restore audit** (`auditUsers`): one page at a time, under a ceiling (review A M2).
 
 import type { InboxAnswer, InboxDelivery, InboxLineage, SyncRowArgs } from "./auth-inbox.ts";
+import { keepOpen, settled, within as answeredWithin, type Late, type Settled } from "./slow-sends.ts";
 
 /** A user's state on its home (`@freecorps/ember-auth`'s `SyncRead`): its row and `uver`, or its delete (`uver` while the meta tombstone lasts). */
 export type AppSyncRead = { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null };
@@ -184,9 +186,8 @@ function within(rows: Record<string, unknown>[], max: number): Record<string, un
 /** Targets never tried since they last answered that one pass sends to: past them another pass follows at once. */
 export const DRAIN_FRESH = 300;
 /**
- * Targets that failed before that one pass tries again, so they never use up a pass. They still hold it: a pass ends when
- * every call has answered or timed out, so shards that hang delay the next pass, and with it the ones that answer, by the
- * send's timeout.
+ * Targets that failed before that one pass tries again, so they never use up a pass. All of them are under way at once: a
+ * pass waits for those that hang once, as long as for one send (`Late.waitMs`).
  */
 export const DRAIN_RETRIES = 100;
 /**
@@ -223,11 +224,16 @@ export async function drainTargets<A extends { key: string } = SyncRowArgs>(o: {
   warnAfter: number;
   send: (target: string, rows: Array<{ pseq: number; fn: string; args: A }>, lineage?: InboxLineage) => Promise<SendAnswer>;
   /**
-   * A send slower than this counts as a failed attempt (review A m5): a slow target backs off like a failing one and
-   * never holds the pass, so the others' next pass, past their own acknowledgement. Its late answer is not waited for (a
-   * re-send at or below the app shard's mark is a duplicate there).
+   * A send slower than this is a failed attempt (review A m5), whose answer no longer counts (a re-send at or below the app
+   * shard's mark is a duplicate there).
    */
   timeoutMs?: number;
+  /**
+   * #597: the pass goes on without a send slower than `waitMs`, written down as failed and next due past its timeout, so
+   * one send per target is ever out whose answer counts. The answer confirms the rows of its own send, by `seq`, and only
+   * under the lineage it was sent under (`current`).
+   */
+  late?: Late & { current(): boolean };
   /** Rows acknowledged and sends failed in this pass, added to (`drain`'s report). */
   counts?: { delivered: number; failed: number };
   /**
@@ -254,33 +260,59 @@ export async function drainTargets<A extends { key: string } = SyncRowArgs>(o: {
   const retries = pace.retry > now ? [] : due(`"next_at" > 0 AND "next_at" <= ${Number(now)}`, DRAIN_RETRIES);
   const failed = new Set<Head>();
   const deliver = async (h: Head, target: string, rows: Record<string, unknown>[]) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const deliveries = rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as A }));
-      const sent = o.lineage === undefined ? o.send(target, deliveries) : o.send(target, deliveries, o.lineage);
-      const answer = o.timeoutMs === undefined ? await sent : await Promise.race([sent, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
-      const a = acknowledged(rows, answer);
-      if ("why" in a) {
-        o.onEnd?.(a);
-        return;
+    const started = o.now();
+    const attempts = Number(h.attempts) + 1;
+    const lost = (err: string, at: number) => o.tx(() => sql.exec(`UPDATE ${table} SET attempts = ?, next_at = ?, last_error = ? WHERE seq = ?`, attempts, at, err.slice(0, 500), h.seq));
+    const take = (r: Settled<SendAnswer>) => {
+      try {
+        if (!r.ok) throw r.error;
+        const a = acknowledged(rows, r.value);
+        if ("why" in a) return o.onEnd?.(a);
+        const ack = a.ack;
+        if (o.counts) o.counts.delivered += rows.filter((x) => Number(x.seq) <= ack).length;
+        o.tx(() => {
+          sql.exec(`DELETE FROM ${table} WHERE shard = ? AND seq <= ?`, target, ack);
+          sql.exec(`UPDATE ${table} SET attempts = 0, next_at = 0, last_error = NULL WHERE seq = (SELECT MIN(seq) FROM ${table} WHERE shard = ?) AND (attempts > 0 OR next_at > 0)`, target);
+        });
+      } catch (e) {
+        fails(e instanceof Error ? e.message : String(e), o.now() + o.delay(attempts));
       }
-      const ack = a.ack;
-      if (o.counts) o.counts.delivered += rows.filter((r) => Number(r.seq) <= ack).length;
-      o.tx(() => {
-        sql.exec(`DELETE FROM ${table} WHERE shard = ? AND seq <= ?`, target, ack);
-        sql.exec(`UPDATE ${table} SET attempts = 0, next_at = 0, last_error = NULL WHERE seq = (SELECT MIN(seq) FROM ${table} WHERE shard = ?) AND (attempts > 0 OR next_at > 0)`, target);
-      });
-    } catch (e) {
-      failed.add(h);
-      if (o.counts) o.counts.failed++;
-      const err = e instanceof Error ? e.message : String(e);
-      const attempts = Number(h.attempts) + 1;
-      if (attempts === o.warnAfter) console.warn(`ember: auth ${queue.label} to ${target} has failed ${attempts} times (retried, never parked): ${err}`);
-      o.tx(() => sql.exec(`UPDATE ${table} SET attempts = ?, next_at = ?, last_error = ? WHERE seq = ?`, attempts, o.now() + o.delay(attempts), err.slice(0, 500), h.seq));
-    } finally {
-      // Undefined: no timeout was asked for (or the send threw before one started), so there is no timer to clear.
-      if (timer !== undefined) clearTimeout(timer);
-    }
+    };
+    const fails = (err: string, at: number) => {
+      if (!failed.has(h)) {
+        failed.add(h);
+        if (o.counts) o.counts.failed++;
+        if (attempts === o.warnAfter) console.warn(`ember: auth ${queue.label} to ${target} has failed ${attempts} times (retried, never parked): ${err}`);
+      }
+      lost(err, at);
+    };
+    const sent = settled(async () => {
+      const deliveries = rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as A }));
+      return o.lineage === undefined ? o.send(target, deliveries) : o.send(target, deliveries, o.lineage);
+    });
+    const timeout = o.timeoutMs ?? Infinity;
+    const wait = Math.min(o.late?.waitMs ?? Infinity, timeout);
+    const answer = wait === Infinity ? await sent : await answeredWithin(sent, wait);
+    if (answer) return take(answer);
+    const { late } = o;
+    if (!late || wait === timeout) return fails(`no answer within ${wait} ms`, o.now() + o.delay(attempts));
+    fails(`no answer within ${wait} ms`, started + timeout + o.delay(attempts));
+    const rest = async () => {
+      const r = await answeredWithin(sent, started + timeout - o.now());
+      if (!r || !late.current()) return;
+      take(r);
+      await late.then(nextDue());
+    };
+    keepOpen(late.open, started + timeout, `auth ${queue.label} to ${target}`, rest());
+  };
+  // When the next pass is due (null: nothing queued).
+  const nextDue = (): number | null => {
+    const left = (when: string) => sql.exec(`SELECT MIN("next_at") AS m FROM "${table}" WHERE "next_at" < ${BEHIND} AND ${when}`).toArray()[0]?.m as number | null;
+    const at = [
+      [left(`"next_at" = 0`), pace.fresh],
+      [left(`"next_at" > 0`), pace.retry],
+    ].flatMap(([m, from]) => (m === null ? [] : [Math.max(Number(m), from!)]));
+    return at.length ? Math.min(...at) : null;
   };
   const flying = new Set<Promise<void>>();
   let bytes = 0;
@@ -302,12 +334,7 @@ export async function drainTargets<A extends { key: string } = SyncRowArgs>(o: {
   const spaced = (heads: Head[], limit: number) => (heads.length === limit && heads.filter((h) => failed.has(h)).length * 2 > limit ? o.now() + DRAIN_SPACING_MS : 0);
   pace.fresh = spaced(fresh, DRAIN_FRESH);
   if (pace.retry <= now) pace.retry = spaced(retries, DRAIN_RETRIES);
-  const left = (when: string) => sql.exec(`SELECT MIN("next_at") AS m FROM "${table}" WHERE "next_at" < ${BEHIND} AND ${when}`).toArray()[0]?.m as number | null;
-  const at = [
-    [left(`"next_at" = 0`), pace.fresh],
-    [left(`"next_at" > 0`), pace.retry],
-  ].flatMap(([m, from]) => (m === null ? [] : [Math.max(Number(m), from!)]));
-  return at.length ? Math.min(...at) : null;
+  return nextDue();
 }
 
 /** Targets an announcement sends to per pass (each a bounded call, all at once). */
@@ -320,7 +347,8 @@ export const ANNOUNCE_PAGE = 50;
  * at its next row; a `first` epoch, adopted with the mark kept, is refused there when the mark is above the tip (a
  * restore to a point before the shard's first epoch: then it mints again, `self-check`). A target that fails or does not
  * answer in time is answered in `failed`: the caller keeps it and retries it with `only` (#396 re-check, residual 3), since
- * an app shard this shard sends nothing more to would otherwise never learn the epoch. Answers the cursor of the next page
+ * an app shard this shard sends nothing more to would otherwise never learn the epoch. One slower than `late.waitMs` is
+ * answered there too, and `late.told` hears of its answer when it comes before the timeout (#597). Answers the cursor of the next page
  * (null: done; with `only`, always null) and the targets that failed.
  */
 export async function announceLineage(o: {
@@ -333,6 +361,7 @@ export async function announceLineage(o: {
   lineage: InboxLineage;
   send: (target: string, rows: [], lineage: InboxLineage) => Promise<SendAnswer>;
   timeoutMs: number;
+  late?: Omit<Late, "then"> & { current(): boolean; told(target: string): Promise<void> | void };
   onEnd?: (end: LineageEnd) => void;
   limit?: number;
   /** Retries: these targets only (no page, no cursor). */
@@ -351,19 +380,29 @@ export async function announceLineage(o: {
   }
   await Promise.all(
     targets.map(async (target) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        // Its rows waiting here bring it the epoch themselves; a `tip` above them would read as rows it lost.
-        if (exactTip && o.sql.exec(`SELECT 1 FROM ${table} WHERE "shard" = ? LIMIT 1`, target).toArray().length) return;
-        const tip = Number(o.sql.exec(`SELECT MAX("pseq") AS p FROM "${sev}" WHERE "target" = ? ${mine(o.source)}`, target).toArray()[0]?.p ?? 0);
-        const answer = await Promise.race([o.send(target, [], { ...o.lineage, tip }), new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
+      // Its rows waiting here bring it the epoch themselves; a `tip` above them would read as rows it lost.
+      if (exactTip && o.sql.exec(`SELECT 1 FROM ${table} WHERE "shard" = ? LIMIT 1`, target).toArray().length) return;
+      const tip = Number(o.sql.exec(`SELECT MAX("pseq") AS p FROM "${sev}" WHERE "target" = ? ${mine(o.source)}`, target).toArray()[0]?.p ?? 0);
+      const judge = (answer: SendAnswer) => {
         if (typeof answer === "object" && "refused" in answer) o.onEnd?.(answer.refused === "rewound" ? { why: "self-check" } : { why: "refused", above: answer.epoch });
-      } catch (e) {
-        failed.push(target);
-        console.warn(`ember: auth ${label}: announcing lineage ${o.lineage.epoch} to ${target} failed (retried with a backoff): ${e instanceof Error ? e.message : String(e)}`);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
+      };
+      const { late } = o;
+      const started = Date.now();
+      const wait = Math.min(late?.waitMs ?? Infinity, o.timeoutMs);
+      const sent = settled(() => o.send(target, [], { ...o.lineage, tip }));
+      const r = await answeredWithin(sent, wait);
+      if (r?.ok) return judge(r.value);
+      failed.push(target);
+      const why = r ? (r.error instanceof Error ? r.error.message : String(r.error)) : `no answer within ${wait} ms`;
+      console.warn(`ember: auth ${label}: announcing lineage ${o.lineage.epoch} to ${target} failed (retried with a backoff): ${why}`);
+      if (r || !late || wait === o.timeoutMs) return;
+      const rest = async () => {
+        const answer = await answeredWithin(sent, started + o.timeoutMs - Date.now());
+        if (!answer?.ok || !late.current()) return;
+        judge(answer.value);
+        await late.told(target);
+      };
+      keepOpen(late.open, started + o.timeoutMs, `auth ${label}, the lineage's announcement to ${target}`, rest());
     }),
   );
   return { after: !o.only && targets.length === limit ? targets.at(-1)! : null, failed };
