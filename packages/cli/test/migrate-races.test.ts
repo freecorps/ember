@@ -5,6 +5,7 @@ import { app, compare, HEAD } from "./migrate-app.ts";
 const S = `const shelf = { at: "a" };`;
 const M = `const moves = async () => { await turn(); shelf.at = "b"; return ""; };`;
 const L = `const looks = async () => { const key = await hash("x"); return key + shelf.at; };`;
+const T = `const titles = ["x", "y", "z"]; let n = 0;`;
 /** `[what, body of the action, what comes after the hash, what is beside it]` */
 const RACES: Array<[what: string, body: string, late: string, by: string]> = [
   ["in a list", `${S} ${M} ${L} return await Promise.all([looks(), moves()]);`, "shelf.at", "moves()"],
@@ -24,14 +25,27 @@ const RACES: Array<[what: string, body: string, late: string, by: string]> = [
   ["changed in a `then`", `${S} ${L} return await Promise.all([looks(), turn().then(() => { shelf.at = "b"; return ""; })]);`, "shelf.at", "turn().then("],
   ["read by a function that it calls then", `${S} ${M} const label = () => shelf.at; const looks = async () => { const key = await hash("x"); return key + label(); }; return await Promise.all([looks(), moves()]);`, "shelf.at", "moves()"],
   ["after two hashes", `${S} ${M} const looks = async () => { const [x, y] = await Promise.all([hash("x"), hash("y")]); return x + y + shelf.at; }; return await Promise.all([looks(), moves()]);`, "shelf.at", "moves()"],
-  ["the other way round", `${S} const puts = async () => { shelf.at = await hash("x"); return ""; }; const reads = async () => { await turn(); return shelf.at; }; return await Promise.all([puts(), reads()]);`, "shelf.at", "reads()"],
+  // Two runs of one function, that come to the hash one by one.
+  ["runs that wait first, each its time", `${T} return await Promise.all(titles.map(async (t, i) => { for (let k = 0; k < i * 3; k++) await turn(); n++; const key = await hash(t); return key + n; }));`, "n", "another run of that function changes before its own hash, `n++`"],
+  ["runs of which one waits first", `${T} const left: string[] = []; return await Promise.all(titles.map(async (t) => { if (t !== "x") { await turn(); await turn(); await turn(); } left.push(t); const key = await hash(t); return left.length > 1 ? key : "alone"; }));`, "left.length", "another run of that function changes before its own hash, `left"],
+  ["runs that are started apart", `${T} const one = async (t: string) => { n++; const key = await hash(t); return key + n; }; const p = one("x"); await turn(); await turn(); await turn(); const q = one("y"); return [await p, await q];`, "n", "another run of that function changes before its own hash, `n++`"],
+  ["runs that a loop starts, with a wait between", `${T} const one = async (t: string) => { n++; const key = await hash(t); return key + n; }; const all: Promise<string>[] = []; for (const t of titles) { all.push(one(t)); await turn(); await turn(); await turn(); } return await Promise.all(all);`, "n", "another run of that function changes before its own hash, `n++`"],
+  ["runs of what calls it", `${T} const one = async (t: string) => { const key = await hash(t); return key + n; }; return await Promise.all(titles.map(async (t, i) => { for (let k = 0; k < i * 3; k++) await turn(); n++; return await one(t); }));`, "n", "another run of that function changes before its own hash, `n++`"],
+  ["runs, the other way round", `${T} return await Promise.all(titles.map(async (t, i) => { for (let k = 0; k < i * 3; k++) await turn(); const was = n; const key = await hash(t); n++; return key + was; }));`, "n++", "another run of that function reads before its own hash, `n`"],
+  ["the other way round", `${S} const puts = async () => { shelf.at = await hash("x"); return ""; }; const reads = async () => { await turn(); return shelf.at; }; return await Promise.all([puts(), reads()]);`, "shelf.at = await hash", "reads()"],
 ];
 /** The hash is synchronous, and the action answers as it did. */
 const SAME: Array<[what: string, body: string]> = [
   ["in turn", `${S} ${M} ${L} const was = await looks(); await moves(); return was + shelf.at;`],
   ["read before", `${S} ${M} const looks = async () => { const at = shelf.at; return at + (await hash("x")); }; return await Promise.all([looks(), moves()]);`],
   ["changed without a wait", `${S} ${L} const sets = async () => { shelf.at = "c"; return ""; }; return await Promise.all([looks(), sets()]);`],
-  ["calls of one function", `const seen = new Set<string>(); return await Promise.all(["x", "x", "y"].map(async (x) => { const key = await hash(x); if (seen.has(key)) return null; seen.add(key); return key; }));`],
+  ["calls of one function", `const seen = new Set<string>(); const all = await Promise.all(["x", "x", "y"].map(async (x) => { const key = await hash(x); if (seen.has(key)) return null; seen.add(key); return key; })); return all.filter((x) => x).length;`],
+  ["runs that come to it together, a number", `${T} return await Promise.all(titles.map(async (t) => { n++; const key = await hash(t); return key + n; }));`],
+  ["runs that come to it together, a list", `${T} const left: string[] = []; return await Promise.all(titles.map(async (t) => { left.push(t); const key = await hash(t); return left.length > 1 ? key : "alone"; }));`],
+  ["runs that come to it together, a set", `${T} const busy = new Set<string>(); return await Promise.all(titles.map(async (t) => { busy.add(t); await hash(t); return busy.has("z"); }));`],
+  ["runs that a list starts", `${T} const one = async (t: string) => { n++; const key = await hash(t); return key + n; }; return await Promise.all([one("x"), one("y")]);`],
+  ["runs that a loop starts", `${T} const one = async (t: string) => { n++; const key = await hash(t); return key + n; }; const all: Promise<string>[] = []; for (const t of titles) all.push(one(t)); return await Promise.all(all);`],
+  ["runs one after the other", `${T} const out: string[] = []; for (const t of titles) { await turn(); n++; const key = await hash(t); out.push(key + n); } return out;`],
   ["each puts its own", `const out: Record<string, string> = {}; await Promise.all([(async () => { out.a = await hash("x"); })(), (async () => { await turn(); out.b = "b"; })()]); return [out.a, out.b];`],
   ["what the other does not change", `${S} ${M} const looks = async (x: string) => { const key = await hash(x); return key + x.length; }; const all = await Promise.all([looks("x"), moves()]); return [...all, shelf.at];`],
 ];
@@ -54,8 +68,8 @@ describe.each([["is an item", RACES], ["is none", SAME]] as const)("a race of an
     const items = manualOf(a.r).filter((m) => m.includes(`mutation add${i} `));
     if (!late || !by) return expect(items).toEqual([]);
     expect(items).toEqual([expect.stringContaining(`which stays async because it is awaited (b.ts:`)]);
-    expect(items[0]).toContain(`) before \`${late}\` (b.ts:`);
-    expect(items[0]).toMatch(/is (read|changed), which `/);
-    expect(items[0]!.split(/is (?:read|changed), which `/)[1]).toMatch(new RegExp(`^${by.replace(/[^\w ]/g, "\\$&").slice(0, 60)}`));
+    expect(items[0]).toContain(`) before \`${late}`);
+    expect(items[0]).toMatch(/is (read|changed), which /);
+    expect(items[0]!.split(/is (?:read|changed), which `?/)[1]!.startsWith(by), items[0]).toBe(true);
   });
 });

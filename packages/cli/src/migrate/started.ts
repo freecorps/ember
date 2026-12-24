@@ -314,8 +314,10 @@ export class StartedCalls {
     const { a } = this;
     const race = root.pure && !root.mixed && a.total.hashes(root.node) ? this.races.of(n) : undefined;
     if (!race) return;
-    const [late, by] = [race.late, race.by].map((x) => `\`${norm(x, 60)}\` (${a.where(x)})`);
-    this.add(root, n, "is awaited", `(${a.where(n)}) before ${late} ${race.isRead ? "is read, which" : "is changed, which"} ${by}, beside it, ${race.isRead ? "changes" : "reads"}: WebCrypto took longer than a call that waits for little, and once synchronous nothing is waited for, so this comes sooner. ${race.isRead ? "Read it before the `await`" : "Change it before the `await`"}, or await the two calls in turn`, n);
+    const at = (x: ts.Node): string => `\`${norm(x, 60)}\` (${a.where(x)})`;
+    const [does, other] = race.isRead ? ["read", "changes"] : ["changed", "reads"];
+    const by = race.before ? `another run of that function ${other} before its own hash, ${at(race.before)}: they come to it one by one, and ` : `${at(race.by)}, beside it, ${other}: `;
+    this.add(root, n, "is awaited", `(${a.where(n)}) before ${at(race.late)} is ${does}, which ${by}WebCrypto took longer than a call that waits for little, and once synchronous nothing is waited for, so this comes sooner. ${race.isRead ? "Read" : "Change"} it before the \`await\`, or await the ${race.before ? "runs" : "two calls"} in turn`, n);
   }
   /** `asyncMap(ids, f)` of convex-helpers, `Array.from(ids, f)`: the call that `f`, at `at`, is given to, and that calls it for each. */
   private madeBy(at: ts.Node): ts.CallExpression | undefined {
