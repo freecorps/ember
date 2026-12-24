@@ -10,7 +10,7 @@ import { CLI_ROOT } from "../source.ts";
 import { type ClientOptions, findLayout, type Layout, moduleOf, posix, readJson, Resolver } from "./find.ts";
 import { MODULES } from "./names.ts";
 import { renderReport } from "./report.ts";
-import { applyEdits, type Context, type Edit, type FileResult, type Finding, rewriteFile } from "./rewrite.ts";
+import { applyEdits, type Context, type Edit, type Finding, rewriteFile } from "./rewrite.ts";
 
 export type { ClientOptions } from "./find.ts";
 export type { Finding } from "./rewrite.ts";
@@ -37,6 +37,8 @@ export interface ClientResult {
 
 /** What makes a package talk to Convex, or need its provider, when it stays. */
 const TALKS = /^convex\/|^@convex-dev\/|^convex-helpers\/react/;
+/** What checks the code, and is no part of the app. */
+const LINT_CONFIG = /(^|\/)\.?(eslint|prettier|stylelint|knip|commitlint|lint-staged)[\w.-]*$/;
 const JS_CONFIG = /(^|\/)[\w.-]+\.config\.[cm]?[jt]sx?$/;
 /** A module or folder of Convex's in a config: `convex/react`, `./convex`, `@convex-dev/agent`. */
 const IN_CONFIG = /(["'`])((?:[^"'`\n]*\/)?@?convex(?:\/[^"'`\n]*)?|@convex-dev\/[^"'`\n]*)\1/;
@@ -63,32 +65,48 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
     return p;
   };
 
-  for (const path of layout.code) {
+  const read = layout.code.map((path) => {
     const source = readFileSync(path, "utf8");
-    const r: FileResult = rewriteFile(path, source, cx);
+    return { path, source, r: rewriteFile(path, source, cx) };
+  });
+  // A package with functions of its own that uses none of ours is another app: its hooks belong to its own backend.
+  const others = new Map(layout.foreign.map((dir) => [resolver.packageJson(join(dir, "x")), dir]));
+  for (const at of [undefined, resolver.packageJson(join(convexDir, "x")), resolver.packageJson(join(emberDir, "x")), ...read.flatMap(({ path, r }) => (r.ours ? [resolver.packageJson(path)] : []))]) others.delete(at);
+  for (const [at, dir] of others) findings.push({ file: name(at!), line: 1, severity: "review", code: "other-app", message: `another app, with its own functions in \`${name(dir)}\`: left as it is. Convert it on its own, with \`--convex\`` });
+  const otherApp = (path: string) => others.has(resolver.packageJson(path));
+
+  const olds = new Set<string>();
+  for (const { path, source, r } of read) {
+    if (otherApp(path)) continue;
     const p = packageOf(path);
+    const config = JS_CONFIG.test(posix(path));
     for (const n of r.needs) p.needs.add(n);
     for (const m of r.moved) p.moved.add(m);
-    for (const m of r.stayed) if (TALKS.test(m)) p.stays.add(m);
+    if (!config) for (const m of r.stayed) if (TALKS.test(m)) p.stays.add(m);
     for (const [w, line] of r.wrappers) {
       if (!p.wrappers.has(w)) r.findings.push({ line, severity: "manual", code: "wrapper", message: `\`${w}\` works with Convex's own client (it depends on \`convex\`): it does not see Ember's` });
       p.wrappers.add(w);
       p.stays.add(w);
     }
-    if (JS_CONFIG.test(posix(path))) r.findings.push(...inConfig(source));
+    if (config) r.findings.push(...inConfig(source, LINT_CONFIG.test(posix(path)) ? "review" : "manual"));
+    const old = r.needs.size ? resolver.ignoresExports(path) : undefined;
+    if (old && !olds.has(old)) findings.push({ file: name(old), line: 1, severity: "manual", code: "config", message: "its `moduleResolution` does not read the `exports` of a package, and `tsc` finds no module of Ember's: set it to `bundler`" });
+    if (old) olds.add(old);
     findings.push(...r.findings.sort((a, b) => a.line - b.line).map((f) => ({ file: name(path), ...f })));
     if (!r.edits.length) continue;
     files.push({ file: name(path), imports: r.edits.length });
     out.push({ path, text: applyEdits(source, r.edits) });
   }
   for (const path of layout.other) {
-    const source = readFileSync(path, "utf8");
+    if (otherApp(path)) continue;
+    // (Code that a page shows, and does not run.)
+    const source = readFileSync(path, "utf8").replace(path.endsWith(".mdx") ? /^([ \t]*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\2/gm : /$^/, (m) => m.replace(/[^\n]/g, ""));
     const line = source.split("\n").findIndex((l) => OTHER_IMPORT.test(l));
     if (line < 0) continue;
     findings.push({ file: name(path), line: line + 1, severity: "manual", code: "not-edited", message: "imports from Convex: this command does not edit such files, move its imports by hand" });
     packageOf(path).stays.add(name(path));
   }
-  for (const path of layout.json) findings.push(...inJson(path, layout).map((f) => ({ file: name(path), ...f })));
+  for (const path of layout.json) if (!otherApp(path)) findings.push(...inJson(path, layout).map((f) => ({ file: name(path), ...f })));
 
   const added: ClientResult["packages"] = [];
   for (const [path, p] of packages) {
@@ -152,10 +170,10 @@ function uploadFunctions({ convexDir, emberDir }: Layout): Set<string> {
 }
 
 /** Modules and folders of Convex's in a bundler's, a test runner's or Metro's config. */
-function inConfig(source: string): Omit<Finding, "file">[] {
+function inConfig(source: string, severity: Finding["severity"] = "manual"): Omit<Finding, "file">[] {
   return source.split("\n").flatMap((l, i) => {
     const m = /^\s*(import|export)\b.*\bfrom\b|\brequire\s*\(|^\s*(\/\/|\*)/.test(l) ? null : IN_CONFIG.exec(l);
-    return m ? [{ line: i + 1, severity: "manual" as const, code: "config", message: `\`${m[2]}\` in a config: the clients import from Ember now` }] : [];
+    return m ? [{ line: i + 1, severity, code: "config", message: `\`${m[2]}\` in a config: the clients import from Ember now` }] : [];
   });
 }
 

@@ -37,6 +37,7 @@ export interface Layout {
 const CODE = /\.[cm]?[jt]sx?$/;
 const OTHER = /\.(vue|svelte|astro|mdx)$/;
 const JSON_CONFIG = /(^|\/)([tj]sconfig[^/]*\.json|\.babelrc(\.json)?|babel\.config\.json)$/;
+const SERVER = /^(\..*)\/_generated\/server(\.\w+)?$/;
 const SKIPPED = new Set(["node_modules", "dist", "build", "out", "coverage"]);
 
 /** With no link in it, also when the end of it does not exist. */
@@ -84,13 +85,20 @@ export function findLayout(options: ClientOptions): Layout {
   const functionsAbove = (dir: string): string | undefined => {
     for (let d = dir; inside(cwd, d) || d === dir; d = dirname(d)) {
       let is = functions.get(d);
-      if (is === undefined) functions.set(d, (is = ["server.js", "server.d.ts", "server.ts"].some((f) => existsSync(join(d, "_generated", f)))));
+      if (is === undefined) functions.set(d, (is = imported.has(d) || ["server.js", "server.d.ts", "server.ts"].some((f) => existsSync(join(d, "_generated", f)))));
       if (is) return d;
       if (d === dirname(d)) break;
     }
     return undefined;
   };
+  /** The code that says where `_generated/server` is: it may be in no commit. */
+  const imported = new Set<string>();
   const files = [...new Set((options.src?.length ? options.src : ["."]).flatMap((s) => filesBelow(at(s))))].sort();
+  for (const f of files) {
+    const source = CODE.test(f) && !f.split(sep).includes("node_modules") ? readFileSync(f, "utf8") : "";
+    // (A text may hold such an import too, and is none.)
+    if (source.includes("_generated/server")) for (const i of ts.preProcessFile(source, true, true).importedFiles) if (SERVER.test(i.fileName)) imported.add(resolve(dirname(f), SERVER.exec(i.fileName)![1]!));
+  }
   const foreign = new Set<string>();
   const client = files.filter((f) => {
     if (inside(convexDir, f) || inside(emberDir, f) || f.split(sep).includes("node_modules")) return false;
@@ -154,6 +162,13 @@ export class Resolver {
     }
     this.configs.set(dir, found);
     return found;
+  }
+
+  /** The config that `file` is checked with, if it says that packages are looked up without their `exports`. */
+  ignoresExports(file: string): string | undefined {
+    const set = this.options(dirname(file)).flatMap((o) => (o.moduleResolution === undefined ? [] : [o.moduleResolution]));
+    if (!set.length || !set.every((k) => k === ts.ModuleResolutionKind.Node10 || k === ts.ModuleResolutionKind.Classic)) return undefined;
+    for (let d = dirname(file); ; d = dirname(d)) for (const n of ["tsconfig.json", "jsconfig.json"]) if (existsSync(join(d, n))) return join(d, n);
   }
 
   /** The file that `specifier` means in `file`. */

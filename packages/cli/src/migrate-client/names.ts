@@ -74,6 +74,7 @@ export const NAME_HINTS: Readonly<Record<string, string>> = {
   ConvexClient: "use `EmberClient` of `@freecorps/ember-client`",
   BaseConvexClient: "use `EmberClient` of `@freecorps/ember-client`",
   usePaginatedQuery_experimental: "use `usePaginatedQuery`",
+  WithoutSystemFields: "write `Omit<Doc<\"table\">, \"_id\" | \"_creationTime\">`",
   convexToJson: "use `encodeJson` of `@freecorps/ember-client`",
   jsonToConvex: "use `decodeJson` of `@freecorps/ember-client`",
 };

@@ -180,6 +180,9 @@ describe("leaves to a person", () => {
     ["an address in a template", "fetch(`https://${name}.convex.site/hook`);", "1 manual address", false],
     ["an address in a pattern", String.raw`const own = /\.convex\.cloud$/;`, "1 manual address", false],
     ["an environment variable", `const url = import.meta.env.VITE_CONVEX_URL;`, "1 review env", false],
+    ["an environment variable taken apart", `const { VITE_CONVEX_URL: url } = import.meta.env;`, "1 review env", false],
+    ["an address from the server's data", `const url = data.ENV.CONVEX_URL;`, "1 review env", false],
+    ["another setting of Convex's", `const key = process.env.CONVEX_DEPLOY_KEY;`, "1 review env", false],
     ["an error by its name", `if (e.name === "ConvexError") show(e.data);`, "1 manual error-text", false],
     ["an error by its text", `const m = e.message.replace(/^\\[CONVEX .*\\] /, "");`, "1 manual error-text", false],
     ["an upload", `const url = await convex.mutation(api.files.makeUrl);`, "1 manual upload", false],
@@ -196,6 +199,14 @@ describe("leaves to a person", () => {
   test("the address given to a client", () => {
     const x = one(`import { ConvexReactClient } from "convex/react";\nnew ConvexReactClient(url);\nnew ConvexReactClient("http://127.0.0.1:3210");\nnew ConvexReactClient(process.env.NEXT_PUBLIC_CONVEX_URL!);\n`);
     expect(x.items).toEqual(["2 review address", "3 review address", "4 review env"]);
+    // By a name of the app's own: nothing else says it.
+    expect(one(`import { ConvexReactClient } from "convex/react";\nnew ConvexReactClient(CONVEX_URL);\n`).items).toEqual(["2 review address"]);
+  });
+
+  test("a constant with Convex in its name is no setting", () => {
+    expect(one("if (state === State.SETTING_UP_CONVEX_PROJECT) show();").items).toEqual([]);
+    const { findings } = one("const id = process.env.CONVEX_CLIENT_ID;");
+    expect(findings[0]!.message).toBe("`CONVEX_CLIENT_ID` is a setting of Convex's: see what reads it");
   });
 
   test("backend code outside the functions folder: the file stays whole", () => {
@@ -206,6 +217,53 @@ describe("leaves to a person", () => {
   test("another functions folder: its files are not read, and an import of it is an item", () => {
     const r = run({ "other/convex/_generated/server.js": "", "other/convex/_generated/api.d.ts": "export declare const api: any;", "other/convex/a.ts": 'import { v } from "convex/values";', "src/a.ts": 'import { api } from "../other/convex/_generated/api";' });
     expect([r.foreign, r.items, r.files]).toEqual([["other/convex"], ["src/a.ts:1 manual other-app"], []]);
+  });
+
+  const other = { "other/package.json": '{ "name": "other", "dependencies": { "convex": "1" } }', "other/tsconfig.json": '{ "compilerOptions": { "paths": { "@c/*": ["./convex/*"] } } }', "other/vite.config.ts": 'export default { include: ["convex/react"] };', "other/A.vue": 'import { x } from "convex/react";' };
+  const hooks = 'import { useQuery } from "convex/react";\n';
+  test.each([
+    ["with its `_generated`", { "other/convex/_generated/server.js": "", "other/convex/_generated/api.d.ts": "export declare const api: any;" }],
+    ["whose `_generated` is in no commit", { "other/convex/a.ts": 'import { v } from "convex/values";', "other/convex/lib/b.ts": 'import { query } from "../_generated/server";' }],
+  ])("another app of the repository, %s: left whole, and said once", (_, functions) => {
+    const r = run({ ...other, ...functions, "other/src/a.ts": hooks, "other/src/b.ts": 'import { api } from "../convex/_generated/api";', "src/a.ts": hooks });
+    expect([r.foreign, r.items, r.files, r.mixed]).toEqual([["other/convex"], ["other/package.json:1 review other-app"], [{ file: "src/a.ts", imports: 1 }], []]);
+    expect(r.packages.map((p) => p.file)).toEqual(["package.json"]);
+  });
+
+  test("a text that shows an import of `_generated/server` makes no functions folder", () => {
+    const r = run({ "other/package.json": '{ "name": "other", "dependencies": { "convex": "1" } }', "other/src/prompt.ts": 'export const prompt = `\nimport { query } from "./_generated/server";\n`;', "other/src/a.ts": hooks });
+    expect([r.foreign, r.items, r.files.map((f) => f.file)]).toEqual([[], [], ["other/src/a.ts"]]);
+  });
+
+  test("a package with functions of its own that uses ours too is a client of ours", () => {
+    const r = run({ "other/package.json": '{ "name": "other", "dependencies": { "convex": "1" } }', "other/convex/_generated/server.js": "", "other/src/a.ts": hooks, "other/src/b.ts": 'import { api } from "../../convex/_generated/api";' });
+    expect([r.items, r.files.map((f) => f.file)]).toEqual([[], ["other/src/a.ts", "other/src/b.ts"]]);
+  });
+
+  test("a config whose module resolution knows no `exports`: once, and not where nothing moves", () => {
+    const old = '{ "extends": "./base.json" }';
+    const files = { "tsconfig.json": old, "base.json": '{ "compilerOptions": { "moduleResolution": "node" } }', "src/a.ts": hooks, "src/b.ts": hooks };
+    expect(run(files).items).toEqual(["tsconfig.json:1 manual config"]);
+    expect(run({ ...files, "src/a.ts": "export {};", "src/b.ts": 'import { api } from "../convex/_generated/api";' }).items).toEqual([]);
+    expect(run({ ...files, "base.json": '{ "compilerOptions": { "moduleResolution": "Bundler" } }' }).items).toEqual([]);
+    // (Vite's: the root has none of its own, the app's says bundler.)
+    expect(run({ ...files, "tsconfig.json": '{ "files": [], "references": [{ "path": "./app.json" }] }', "app.json": '{ "compilerOptions": { "moduleResolution": "bundler" } }' }).items).toEqual([]);
+  });
+
+  test("half moved: only for what holds a client", () => {
+    const stays = (source: string, path = "src/b.ts") => run({ "src/a.ts": hooks, [path]: source }).mixed.flatMap((m) => m.stays);
+    expect(stays('import "@convex-dev/design/shared.css";')).toEqual([]);
+    expect(stays('import type { Thing } from "@convex-dev/thing/react";\nimport { type Other } from "@convex-dev/thing";\nexport type { X } from "@convex-dev/thing";\ntype Y = import("@convex-dev/thing").Y;')).toEqual([]);
+    expect(stays('import plugin from "@convex-dev/eslint-plugin";', "eslint.config.js")).toEqual([]);
+    expect(stays('import { useThing, type Thing } from "@convex-dev/thing/react";')).toEqual(["@convex-dev/thing/react"]);
+    expect(stays('import thing, { type Thing } from "@convex-dev/thing";')).toEqual(["@convex-dev/thing"]);
+    expect(stays('import "@convex-dev/thing";')).toEqual(["@convex-dev/thing"]);
+  });
+
+  test("the code that a page shows is not the page's own", () => {
+    const shown = "# Use\n\n```ts\nimport { useQuery } from \"convex/react\";\n```\n";
+    expect(run({ "docs/a.mdx": shown }).items).toEqual([]);
+    expect(run({ "docs/a.mdx": `${shown}\nimport { Board } from "../convex/board";\n` }).items).toEqual(["docs/a.mdx:7 manual not-edited"]);
   });
 
   test("a package that works with Convex's client: once in each package of the app", () => {
@@ -220,8 +278,9 @@ describe("leaves to a person", () => {
       "src/B.svelte": '<script>\nimport { x } from "./x";\n</script>',
       "vite.config.ts": 'import { x } from "x";\nexport default { optimizeDeps: { include: ["convex/react"] } };',
       "babel.config.json": '{\n "alias": { "db": "./convex" } }',
+      "eslint.config.js": 'export default [{ ignores: ["convex/_generated"] }];',
     });
-    expect(r.items.sort()).toEqual(["babel.config.json:2 manual config", "src/A.vue:2 manual not-edited", "vite.config.ts:2 manual config"]);
+    expect(r.items.sort()).toEqual(["babel.config.json:2 manual config", "eslint.config.js:1 review config", "src/A.vue:2 manual not-edited", "vite.config.ts:2 manual config"]);
   });
 });
 

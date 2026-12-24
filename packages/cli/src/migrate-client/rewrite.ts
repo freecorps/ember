@@ -22,9 +22,11 @@ export interface Edit {
 export interface FileResult {
   edits: Edit[];
   findings: Omit<Finding, "file">[];
-  /** Modules of Convex's that the file imports from Ember now, and those it goes on importing. */
+  /** Modules of Convex's that the file imports from Ember now, and those whose code it goes on using. */
   moved: Set<string>;
   stayed: Set<string>;
+  /** It uses the functions folder that was converted. */
+  ours: boolean;
   needs: Set<string>;
   /** Packages that work with Convex's own client, with the line that imports each. */
   wrappers: Map<string, number>;
@@ -43,6 +45,8 @@ interface Use {
   mock?: boolean;
   /** Has to stay: why. */
   stays?: string;
+  /** Gone at run time. */
+  types?: boolean;
 }
 
 const text = (n: ts.Node | undefined): string | undefined => (n && (ts.isIdentifier(n) || ts.isStringLiteralLike(n)) ? n.text : undefined);
@@ -142,15 +146,16 @@ function usesOf(sf: ts.SourceFile): { uses: Use[]; computed: ts.Node[] } {
       const b = c?.namedBindings;
       const named = b && ts.isNamedImports(b) ? b.elements.map((e) => (e.propertyName ?? e.name).text) : [];
       const whole = b && ts.isNamespaceImport(b) ? namespaceNames(b.name) : [];
-      add(n.moduleSpecifier, whole && [...(c?.name ? ["default"] : []), ...named, ...whole]);
+      const types = !!c?.isTypeOnly || (!c?.name && !!b && ts.isNamedImports(b) && b.elements.length > 0 && b.elements.every((e) => e.isTypeOnly));
+      add(n.moduleSpecifier, whole && [...(c?.name ? ["default"] : []), ...named, ...whole], { types });
     } else if (ts.isExportDeclaration(n) && n.moduleSpecifier) {
       const c = n.exportClause;
-      add(n.moduleSpecifier, c && ts.isNamedExports(c) ? c.elements.map((e) => (e.propertyName ?? e.name).text) : undefined);
+      add(n.moduleSpecifier, c && ts.isNamedExports(c) ? c.elements.map((e) => (e.propertyName ?? e.name).text) : undefined, { types: n.isTypeOnly });
     } else if (ts.isImportEqualsDeclaration(n) && ts.isExternalModuleReference(n.moduleReference)) add(n.moduleReference.expression, namespaceNames(n.name));
     else if (ts.isImportTypeNode(n) && ts.isLiteralTypeNode(n.argument)) {
       let q = n.qualifier;
       while (q && ts.isQualifiedName(q)) q = q.left;
-      add(n.argument.literal, q ? [q.text] : []);
+      add(n.argument.literal, q ? [q.text] : [], { types: true });
     } else if (ts.isModuleDeclaration(n) && ts.isStringLiteral(n.name)) add(n.name, [], { stays: "it declares types into the module: declare them into the one that takes its place" });
     else if (ts.isCallExpression(n)) {
       const f = n.expression;
@@ -188,7 +193,7 @@ const CLIENTS = new Set(["ConvexReactClient", "ConvexHttpClient", "ConvexClient"
 
 export function rewriteFile(file: string, source: string, cx: Context): FileResult {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, /\.[cm]?tsx?$/.test(file) ? (file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS) : ts.ScriptKind.JSX);
-  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), needs: new Set(), wrappers: new Map() };
+  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), ours: false, needs: new Set(), wrappers: new Map() };
   const find = (n: ts.Node, severity: Severity, code: string, message: string) => {
     const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
     if (!r.findings.some((f) => f.line === line && f.code === code && f.message === message)) r.findings.push({ line, severity, code, message });
@@ -202,6 +207,12 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
     const theirs = module === undefined && isConvex(specifier) && (resolved === undefined || /[/\\]node_modules[/\\]/.test(resolved));
     return { ...u, specifier, resolved, module, theirs };
   });
+
+  r.ours = known.some((u) => u.module !== undefined || (u.resolved !== undefined && cx.resolver.ofEmber(u.resolved)));
+  /** Goes on using it: its types and its stylesheets hold no client. */
+  const stay = (u: (typeof known)[number]) => {
+    if (!u.types && !/\.(css|scss|less|svg|png|json)$/.test(u.specifier)) r.stayed.add(u.specifier);
+  };
 
   const backend = known.filter((u) => u.module === "_generated/server" || (u.theirs && u.specifier === "convex/server" && u.names.some((n) => BACKEND.has(n))));
   if (backend.length && !known.some((u) => u.theirs && CLIENT_MODULES.has(u.specifier))) {
@@ -230,14 +241,14 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
       }
       if (u.module === "_generated/server") {
         find(u.node, "manual", "backend", `\`${u.specifier}\` is for backend code, and stays`);
-        r.stayed.add(u.specifier);
+        stay(u);
         continue;
       }
       if (!to) {
         if (u.theirs) {
           const why = LEFT.find(([m]) => m.test(u.specifier))?.[1];
           find(u.node, "manual", "module", `\`${u.specifier}\` stays: ${why ?? "nothing of Ember's takes its place by name"}`);
-          if (u.specifier !== "convex") r.stayed.add(u.specifier);
+          if (u.specifier !== "convex") stay(u);
         } else find(u.node, "manual", "unresolved", `\`${u.specifier}\` stays: no import of \`${u.module}\` in the Ember functions folder resolves from here. If an alias or a package's \`exports\` leads to the Convex folder, make one that leads to Ember's`);
         continue;
       }
@@ -256,7 +267,7 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
     } else if (u.resolved === undefined && /(^|\/)_generated\/(api|dataModel|server)(\.js)?$/.test(u.specifier)) find(u.node, "manual", "unresolved", `\`${u.specifier}\` stays: it resolves to no file. Install the dependencies first, and give \`tsconfig.json\` the aliases that the bundler has`);
     else if (u.resolved !== undefined && /[/\\]_generated[/\\](api|dataModel|server)\.[a-z.]+$/.test(u.resolved) && !cx.resolver.ofEmber(u.resolved)) {
       find(u.node, "manual", "other-app", `\`${u.specifier}\` stays: it is of another functions folder than the one that was converted`);
-      r.stayed.add(u.specifier);
+      stay(u);
     } else if (/^(@[^/]+\/)?[a-z0-9]/i.test(u.specifier) && !u.specifier.startsWith("@freecorps/")) {
       const name = packageOf(u.specifier);
       if (!r.wrappers.has(name) && cx.resolver.dependsOnConvex(name, file)) r.wrappers.set(name, sf.getLineAndCharacterOfPosition(u.node.getStart(sf)).line + 1);
@@ -278,25 +289,36 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
     const before = name !== undefined && (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) ? chain(n.expression) : undefined;
     return before && [...before, name!];
   };
+  /** `VITE_CONVEX_URL`: by its own name, or by where it is read. */
+  const setting = (n: ts.Node, name: string | undefined, from: readonly string[] | undefined) => {
+    if (name === undefined || !/CONVEX/.test(name)) return;
+    if (/CONVEX\w*_(URL|SITE|ORIGIN|HOST|ADDRESS|ENDPOINT)(_|$)/.test(name)) find(n, "review", "env", `\`${name}\` has to hold the address of the Ember app wherever this runs`);
+    else if (from?.some((p) => /^env$/i.test(p))) find(n, "review", "env", `\`${name}\` is a setting of Convex's: see what reads it`);
+  };
   const visit = (n: ts.Node): void => {
     if (specifiers.has(n)) return;
     const literal = ts.isStringLiteralLike(n) || ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n) || ts.isRegularExpressionLiteral(n) || ts.isJsxText(n) ? n.text : undefined;
     if (literal !== undefined) for (const [re, code, message] of TEXTS) if (re.test(ts.isRegularExpressionLiteral(n) ? literal.replace(/\\/g, "") : literal)) find(n, "manual", code, message);
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
-      const name = ts.isPropertyAccessExpression(n) ? n.name.text : text(n.argumentExpression);
-      if (name !== undefined && /CONVEX/.test(name)) find(n, "review", "env", `\`${name}\` has to hold the address of the Ember app wherever this runs`);
       const path = chain(n);
+      setting(n, ts.isPropertyAccessExpression(n) ? n.name.text : text(n.argumentExpression), n.expression.getText(sf).split("."));
       if (path && path.length > 2 && cx.uploads.has(`${path.slice(1, -1).join("/")}:${path.at(-1)}`)) {
         find(n, "manual", "upload", `\`${path.join(".")}\` gives an upload ticket on Ember, not a URL to POST to: \`convex.ember.files.upload(file, { mutation: ${path.join(".")} })\` does the whole upload`);
         return;
       }
     }
-    if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && clients.has(n.expression.text) && n.arguments?.[0]) {
-      const a = n.arguments[0];
-      const said = /CONVEX|\.convex\.(cloud|site)/.test(a.getText(sf)) || (n.expression.text === "ConvexQueryClient" && !ts.isStringLiteralLike(a));
-      if (!said) find(a, "review", "address", `\`${a.getText(sf).slice(0, 60)}\` has to be the address of the Ember app`);
+    if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent)) {
+      const of = n.parent.parent;
+      setting(n, text(n.propertyName ?? n.name), ts.isVariableDeclaration(of) ? of.initializer?.getText(sf).split(".") : undefined);
     }
     ts.forEachChild(n, visit);
+    if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && clients.has(n.expression.text) && n.arguments?.[0]) {
+      const a = n.arguments[0];
+      const line = (pos: number) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+      const [from, to] = [line(a.getStart(sf)), line(a.getEnd())];
+      const said = r.findings.some((f) => (f.code === "env" || f.code === "address") && f.line >= from && f.line <= to) || (n.expression.text === "ConvexQueryClient" && !ts.isStringLiteralLike(a));
+      if (!said) find(a, "review", "address", `\`${a.getText(sf).slice(0, 60)}\` has to be the address of the Ember app`);
+    }
   };
   visit(sf);
   r.findings.sort((a, b) => a.line - b.line);
