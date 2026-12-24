@@ -43,7 +43,7 @@ function run(source: string) {
   return { out, why: said((x) => x.severity === "manual"), review: said((x) => x.severity === "review"), kept: said((x) => x.code === "kept-load") };
 }
 const builder = Object.assign((def: unknown): unknown => def, { use: (): unknown => builder });
-const HELPERS = { "./_generated/server": { query: builder, mutation: builder, internalMutation: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder } };
+const HELPERS = { "convex-helpers": { asyncMap: async (list: any, f: any) => Promise.all([...(await list)].map(f)) }, "./_generated/server": { query: builder, mutation: builder, internalMutation: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder } };
 /** What `go` gives when `Math.random` gives the same numbers, in turn, to each run: one that draws another time, or in another order, answers otherwise. */
 function rolled<T>(go: () => T): T {
   let n = 0;
@@ -885,6 +885,7 @@ async function firstOf(ctx: QueryCtx, run: Run): Promise<Item> {
     ["in a helper, whose caller catches it", app("[1]", { after: `await quiet(ctx, run, ids); ${LATE}`, more: `async function all(ctx: QueryCtx, run: Run, ids: ItemId[]) { await Promise.all(${EACH}); }\nasync function quiet(ctx: QueryCtx, run: Run, ids: ItemId[]) { try { await all(ctx, run, ids); } catch {} }\n` }), "runAll(ids.map((k) => () => itemOf(ctx, run, k)))"],
     ["whose second step reads what nothing writes afterwards", app(EACH, { load: "two", more: 'async function two(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await sure(ctx, id); const all = await ctx.db.query("logs").collect(); return { ...d, name: d.name + all.length }; }\n' }), "runAll(ids.map((k) => () => itemOf(ctx, run, k)))"],
     ["behind a builder whose `onSuccess` writes something else", app(EACH, { kind: "own", more: 'const own = customMutation(mutation, { args: {}, input: async (ctx: MutationCtx) => ({ ctx: {}, args: {}, onSuccess: async () => { await log(ctx, "done"); } }) });\n' }), "runAll(ids.map((k) => () => itemOf(ctx, run, k)))"],
+    ["by the `asyncMap` of convex-helpers", app(`all`).replace("await Promise.all(all)", "await asyncMap(ids, (k) => itemOf(ctx, run, k))").replace("type Run", 'import { asyncMap } from "convex-helpers";\ntype Run'), "runAll(Array.from(ids, (k) => () => itemOf(ctx, run, k)))"],
   ])("%s: keeps", async (_, source, all) => {
     expect(await converts(source, KEPT)).toContain(all);
   });
@@ -911,7 +912,8 @@ async function firstOf(ctx: QueryCtx, run: Run): Promise<Item> {
     ["and who asks later whether one is there", app(EACH, { last: 'if (run.items.has("items:c")) out.push("there"); ' }), /asks whether one is there|is not known|finds, and once/],
     ["in a list that is made before", app("all", { more: "" }).replace("try { const got", `const all = ${EACH}; try { const got`), /has several, and a failure is caught|without waiting for/],
     ["one of which may fail before there is a Promise", app("ids.map((k) => early(ctx, run, k))", { more: 'function early(ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> { if (id === "items:x") throw new Error("early"); return itemOf(ctx, run, id); }\n' }), /may throw before it is a Promise/],
-    ["that are given to a package", app(EACH).replace("Promise.all(", "allOf(").replace("type Run", 'import { allOf } from "some-lists";\ntype Run'), /not all that waits for|has several/],
+    ["by an `asyncMap`, one of which writes", app(`all`).replace("await Promise.all(all)", "await asyncMap(ids, async (k) => { const d = await itemOf(ctx, run, k); await log(ctx, d.name); return d; })").replace("type Run", 'import { asyncMap } from "convex-helpers";\ntype Run'), /an element writes|one may write|an element changes/],
+    ["that are given to a package", app(EACH).replace("Promise.all(", "allOf(").replace("type Run", 'import { allOf } from "some-lists";\ntype Run'), /not all that waits for `\S+.*` \(\S+\) is seen: what `allOf\(.*` \(\S+\) does with it is not followed/],
   ])("%s: stays", (_, source, why) => {
     stays(source, why);
   });

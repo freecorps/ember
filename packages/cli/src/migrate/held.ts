@@ -1037,10 +1037,11 @@ export class Held {
     const { started, callers } = this.a;
     let x: ts.Node = outer(list);
     while (ts.isSpreadElement(x.parent) || ts.isArrayLiteralExpression(x.parent) || (ts.isConditionalExpression(x.parent) && x.parent.condition !== x)) x = outer(ts.isSpreadElement(x.parent) ? x.parent.parent : (x.parent as ts.Expression));
-    const n = x.parent;
-    if (!ts.isCallExpression(n) || this.a.promiseStatic(n) !== "all" || n.arguments.length !== 1 || n.arguments[0] !== x) return "the list is not made in the `Promise.all`";
+    const each = ts.isCallExpression(x) ? this.a.asyncMapOf(x)?.fn : undefined; // (a `Promise.all` in itself)
+    const n = each ? x : x.parent;
+    if (!ts.isCallExpression(n) || (!each && (this.a.promiseStatic(n) !== "all" || n.arguments.length !== 1 || n.arguments[0] !== x))) return "the list is not made in the `Promise.all`";
     const plan: RunAll = { elements: [], callbacks: [] };
-    const bad = this.thunks(n.arguments[0]!, plan);
+    const bad = each ? this.thunk(each, plan) : this.thunks(n.arguments[0]!, plan);
     if (bad) return bad;
     const later = noEffects();
     for (const y of [...plan.elements, ...plan.callbacks.map((c) => this.a.callbackOf(c.fn)!)]) {
@@ -1410,11 +1411,11 @@ export class Held {
   }
   /**
    * The lists that `n` is one of several in, there or in a caller: `[known(ctx, a), known(ctx, b)]`, `ids.map((id) => …)`.
-   * Undefined when it goes where they are not all seen: `list.push(known(ctx, id))`.
+   * The first place that is not followed when it goes where they are not all seen: `list.push(known(ctx, id))`.
    */
-  listsOf(n: ts.Expression): ts.Expression[] | undefined {
+  listsOf(n: ts.Expression): ts.Expression[] | ts.Node {
     const lists = new Set<ts.Expression>();
-    for (const c of this.catchers(n, new Set(), [], lists)) if (c.unseen) return undefined;
+    for (const c of this.catchers(n, new Set(), [], lists)) if (c.unseen) return c.node;
     return [...lists];
   }
   /** The functions that `n` runs itself. */
@@ -1942,9 +1943,9 @@ export class Held {
     const f = ts.isCallExpression(x) && !x.questionDotToken ? this.a.started.only((x as ts.CallExpression).expression) : undefined;
     return depth < 4 && !!f?.body && ts.isBlock(f.body) && !this.a.references.hasKin(f) && !isAsync(f) && !(f as ts.FunctionDeclaration).asteriskToken && rethrows(f.body, (y) => this.onlyThrows(y, depth + 1));
   }
-  /** A call that hands on the error of what it is given: an array's methods, `Promise.all`. */
+  /** A call that hands on the error of what it is given: an array's methods, `Promise.all`, the `asyncMap` of convex-helpers. */
   private passes(call: ts.CallExpression): boolean {
-    if (this.a.promiseStatic(call) === "all" || this.a.promiseStatic(call) === "resolve") return true;
+    if (this.a.promiseStatic(call) === "all" || this.a.promiseStatic(call) === "resolve" || this.a.asyncMapOf(call)) return true;
     const c = skipOuter(call.expression);
     return ts.isPropertyAccessExpression(c) && PASSES_ERRORS.test(c.name.text) && !this.a.functionOf(c);
   }
