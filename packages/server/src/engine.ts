@@ -2,7 +2,7 @@
 // mutations (capturing row changes and scheduled jobs), group-commits batches, migrates the schema, and decides
 // whether a commit's changes can affect a recorded read set.
 
-import { encodeJsonStable, ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toSqlValue, valueSize, validate, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
+import { encodeJsonStable, ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toJSONValue, toSqlValue, valueSize, validate, type JSONValue, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
@@ -18,6 +18,7 @@ import {
   TOKEN_FIELDS,
   type IdentityTrack,
   checkShard,
+  type OperatorCheck,
   failApi,
   flattenFunctions,
   getFunctionName,
@@ -32,6 +33,7 @@ import {
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { answerOf, handOver } from "./hand-over.ts";
+import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { Importer } from "./importer.ts";
@@ -52,6 +54,8 @@ import {
   type E2eeAllow,
   type PlanOptions,
 } from "./migrate.ts";
+import { gidxKeyOf } from "./gidx.ts";
+import { PROJECTION_VALUE_BYTES, type ProjectionCtx, type ProjectionDefinition } from "./projection.ts";
 import { QueryImpl, rowBytes, sqlPluginQuery, sqlScan, sqlValueBytes, type QueryEnv, type QueryProfile, type TableRuntime } from "./query.ts";
 import type { AnyDataModel, PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
 import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
@@ -142,6 +146,8 @@ export interface CreateEngineOptions {
    * `MAX_ID_SKEW_MS` ahead are always refused.
    */
   maxIdAgeMs?: number;
+  /** Operator mode for an identity without a short-lived token (`OPERATOR_TOKEN_S`): a test harness, whose identities have none. */
+  anyOperatorToken?: boolean;
 }
 
 /** `usage`: what the call used against the limits it ran with (nested calls included). */
@@ -356,8 +362,32 @@ export type FunctionInfo = {
 /** Queries the runtime gates per caller (`phase: "authorize"`) before sharing the handler's result. */
 const gated = (fn: AnyRegisteredFunction): boolean => fn.type === "query" && (!!fn.authorize || fn.shard?.fromClaim !== undefined);
 
-/** The claim that a `fromAuth` function's caller must hold, with its shard's kind; undefined for any other function. */
-const claimOf = (fn: AnyRegisteredFunction): string | undefined => (fn.shard?.fromClaim === undefined ? undefined : `${fn.shard.kind}\u0000${fn.shard.fromClaim}`);
+/**
+ * The claim that a `fromAuth` function's caller must hold, with its shard's kind, and the operators it lets in (one part
+ * each, sorted); undefined for any other function.
+ */
+const claimOf = (fn: AnyRegisteredFunction): string | undefined => {
+  const s = fn.shard;
+  if (s?.fromClaim === undefined) return undefined;
+  const member = `${s.kind}\u0000${s.fromClaim}`;
+  const op = s.operator;
+  if (!op) return member;
+  let c = operatorClaims.get(op);
+  if (c === undefined) operatorClaims.set(op, (c = [member, ...op.in.map((x) => JSON.stringify([op.claim, x])).sort()].join("\u0000\u0000")));
+  return c;
+};
+const operatorClaims = new WeakMap<object, string>();
+
+/**
+ * Whether one of the checks `by` lets nobody in whom the check `claim` would refuse: the same claim, and no operator that
+ * `claim` does not have. A function that lets no operator in is not opened to one by the query that calls it.
+ */
+const covered = (claim: string, by: readonly string[] | undefined): boolean => {
+  if (!by) return false;
+  if (by.includes(claim)) return true;
+  const all = claim.split("\u0000\u0000");
+  return by.some((b) => b.split("\u0000\u0000").every((part) => all.includes(part)));
+};
 
 type Tx = { exec(sql: string, ...params: SqlValue[]): SqlRow[] };
 type TxState = ReturnType<EngineImpl["tx"]>;
@@ -435,7 +465,14 @@ export interface Engine {
   backfillStep(limit?: number): BackfillProgress;
   /** Whether a db index of `table` is ready: not staged (being backfilled after a schema change, `IndexNotReady`). */
   indexReady(table: string, index: string): boolean;
+  /** Whether the shard holds anything of the app's: without it, `fromAuth` lets no operator in. */
+  occupied(): boolean;
   runQuery(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: RunQueryOptions): QueryResult;
+  /**
+   * A projection's `map` over the committed state (docs/design/projections.md): its value as JSON, and the key of each field
+   * that lists are ordered by. Throws as a query does, and when `map` read a table that `from` does not name.
+   */
+  runProjection(p: ProjectionDefinition): { value: JSONValue; order: Record<string, Uint8Array> };
   /**
    * `lateCtx`: asked when the mutation ends without an error. True: its ctx goes on working, each write on its own, with no version and no
    * change record. For `emberTest`'s `t.run(async (ctx) => ...)` only: never on a real shard (#518).
@@ -787,6 +824,7 @@ class EngineImpl implements Engine {
     this.authShards = o.authShards ?? 1;
     this.tokenKeys = o.tokens ?? (() => tokenKeys([]));
     this.jobs = o.scheduledFunctions;
+    this.operatorCheck = { occupied: () => this.occupied(), ...(o.anyOperatorToken ? { anyToken: true } : {}) };
     this.scopes = scopesOf(o.schema);
     this.compact = (o.tableStorage ?? "compact") === "compact";
     this.compactFormat = o.compactFormat;
@@ -988,6 +1026,10 @@ class EngineImpl implements Engine {
     return s;
   }
 
+  /** (In a component, a table of the app's is one too: `phys` refuses it.) */
+  private isTableFirst(scope: Scope, args: IArguments, most: 2 | 3): boolean {
+    return isTableFirst(args, most, (t) => scope.tables.has(t) || this.tables.has(t));
+  }
   /** A logical table name of `scope` -> its physical name. */
   private phys(scope: Scope, table: string): string {
     const t = typeof table === "string" ? scope.tables.get(table) : undefined;
@@ -1224,11 +1266,14 @@ class EngineImpl implements Engine {
     };
     const scoped = this.scoped(scope);
     const { usage } = tx;
+    const named = (args: IArguments, most: 2 | 3) => this.isTableFirst(scope, args, most);
+    const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.tableOfId(id) === this.phys(scope, t));
     const db = {
       // `databaseQueries`: each `get`, each `query(...)` and each `sql` statement the function asks for.
-      get: (id: string): Doc | null => {
+      // `get(id)` or `get(table, id)`, as Convex tells them apart (table-first.ts).
+      get(id: string): Doc | null {
         usage.databaseQueries++;
-        return getById(id);
+        return getById(named(arguments, 2) ? idIn("get", arguments, 2) : id);
       },
       query: (logical: string) => {
         alive(tx);
@@ -1674,6 +1719,27 @@ class EngineImpl implements Engine {
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, cur.doc, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
+    const named = (args: IArguments, most: 2 | 3) => this.isTableFirst(scope, args, most);
+    const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.tableOfId(id) === this.phys(scope, t));
+    const patchOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
+      const cur = getRaw(id);
+      if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
+      if (cur.t.hasFiles) atomic(() => patchRaw(cur, id, value));
+      else patchRaw(cur, id, value);
+    });
+    const replaceOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
+      const cur = getRaw(id);
+      if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
+      if (cur.t.hasFiles) atomic(() => replaceRaw(cur, id, value));
+      else replaceRaw(cur, id, value);
+    });
+    const deleteOne = (id: string): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
+      const cur = getRaw(id);
+      if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
+      wroteDocument(tx.usage, 0);
+      tx.exec(`DELETE FROM ${q(cur.t.name)} WHERE "_rowid" = ?`, Number(cur.row._rowid));
+      record(cur.t.name, id, cur.doc, null, Number(cur.row._rowid));
+    });
     const write = {
       ...db,
       // `insert(table, (id) => doc)`: the document is built from its id (fields that need it, such as a job
@@ -1747,25 +1813,18 @@ class EngineImpl implements Engine {
         return typeof value === "function" || this.tables.get(table)?.hasFiles ? atomic(op) : op();
       },
       // Tables with file fields: the row and its refcounts in one savepoint (see insert).
-      patch: (id: string, value: unknown) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
-        const cur = getRaw(id);
-        if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-        if (cur.t.hasFiles) atomic(() => patchRaw(cur, id, value));
-        else patchRaw(cur, id, value);
-      }),
-      replace: (id: string, value: unknown) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
-        const cur = getRaw(id);
-        if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-        if (cur.t.hasFiles) atomic(() => replaceRaw(cur, id, value));
-        else replaceRaw(cur, id, value);
-      }),
-      delete: (id: string) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
-        const cur = getRaw(id);
-        if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-        wroteDocument(tx.usage, 0);
-        tx.exec(`DELETE FROM ${q(cur.t.name)} WHERE "_rowid" = ?`, Number(cur.row._rowid));
-        record(cur.t.name, id, cur.doc, null, Number(cur.row._rowid));
-      }),
+      // Each takes the table first too, as in Convex: `patch(table, id, value)`.
+      patch(id: string, value: unknown): void {
+        if (named(arguments, 3)) patchOne(idIn("patch", arguments, 3), arguments[2]);
+        else patchOne(id, value);
+      },
+      replace(id: string, value: unknown): void {
+        if (named(arguments, 3)) replaceOne(idIn("replace", arguments, 3), arguments[2]);
+        else replaceOne(id, value);
+      },
+      delete(id: string): void {
+        deleteOne(named(arguments, 2) ? idIn("delete", arguments, 2) : id);
+      },
       // The replication applier only (replica.ts): a `.replicated()` row arriving with the source's `_id`/`_creationTime`.
       ...(replica
         ? {
@@ -1896,6 +1955,30 @@ class EngineImpl implements Engine {
     };
   }
 
+  private readonly operatorCheck: OperatorCheck;
+  private isOccupied = false;
+  /** A mutation is running: a row that it, or one before it in its batch, wrote may be undone. */
+  private mutating = false;
+
+  /**
+   * Whether this shard holds a row of one of the app's tables or of Better Auth's copies (`auth:*`), but not of those that
+   * `global:main` sends to every shard, nor of a component's. What tells the shard of a tenant from one that somebody only
+   * named, which is enough to register it in the catalog. A yes is remembered for this engine's life, unless it was seen
+   * while a mutation ran; a no is asked again.
+   */
+  occupied(): boolean {
+    if (this.isOccupied) return true;
+    const copy = this.shardName() !== REPLICATED_SOURCE;
+    for (const name of this.scopes.root.tables.values()) {
+      if (copy && this.tables.get(name)?.manifest.replicated) continue;
+      if (this.driver.exec(`SELECT 1 AS x FROM "${name}" LIMIT 1`).rows.length) {
+        this.isOccupied = !this.mutating;
+        return true;
+      }
+    }
+    return false;
+  }
+
   private authOf(ctx: AuthCtx | undefined, scope: Scope, db: Record<string, unknown>, track?: IdentityTrack) {
     return authApi(ctx?.identity ?? null, track, (identity) => this.signedInUser(identity, scope, db as unknown as DatabaseReader<AnyDataModel>));
   }
@@ -1944,6 +2027,33 @@ class EngineImpl implements Engine {
     return { value, readSet, usage: tx.usage };
   }
 
+  runProjection(p: ProjectionDefinition): { value: JSONValue; order: Record<string, Uint8Array> } {
+    this.ensureMigrated();
+    const name = `projection ${p.name}`;
+    const tx = this.tx([]);
+    const touched = new Set<string>();
+    let value: unknown;
+    try {
+      const { db } = this.reader(tx, touched);
+      value = deterministicSection("projection", p.name, () => p.map({ db } as unknown as ProjectionCtx));
+    } finally {
+      tx.ended = name;
+    }
+    if (isThenable(value)) {
+      Promise.resolve(value).catch(() => {});
+      throw new EmberError("AsyncHandler", `${name}: map returned a Promise: it must be synchronous`);
+    }
+    // An aggregate is read from tables of its own, which change with its table's commits.
+    const named = new Set(p.manifest.from.flatMap((t) => [t, ...(this.table(t).aggregates ?? []).map((a) => aggregateTable(t, a.name))]));
+    for (const t of touched) if (!named.has(t)) throw new EmberError("InvalidFunction", `${name}: map read ${t}, which from does not name: its changes would not make the row due`);
+    const r = validate(p.value, value, this.scoped(this.scopes.root).validate);
+    if (!r.ok) throw new EmberError("ValidationError", `${name}: map returned another value than declared: ${r.path}: ${r.message}`, { path: r.path });
+    const json = toJSONValue(value);
+    const bytes = new TextEncoder().encode(JSON.stringify(json)).length;
+    if (bytes > PROJECTION_VALUE_BYTES) throw new EmberError("ValidationError", `${name}: map returned ${bytes} bytes as JSON (limit ${PROJECTION_VALUE_BYTES})`);
+    return { value: json, order: Object.fromEntries(p.manifest.orderBy.map((f) => [f, gidxKeyOf([(value as Record<string, unknown>)[f]])])) };
+  }
+
   /** Runs a query handler on a (possibly shared) transaction: top-level, or nested in a query / mutation. */
   private query(
     fnName: string,
@@ -1974,7 +2084,7 @@ class EngineImpl implements Engine {
     // Unless a query around this one declares the same claim: that check gave the only answer this one could give, so
     // it is not repeated, and the caller's result stays one for everyone (#575).
     const claim = claimOf(fn);
-    const vouched = claim !== undefined && st.vouched?.includes(claim) === true;
+    const vouched = claim !== undefined && covered(claim, st.vouched);
     if (phase !== "handler" && claim !== undefined) {
       if (vouched) st.relied?.add(claim);
       else if (st.track) {
@@ -1982,7 +2092,9 @@ class EngineImpl implements Engine {
         if (TOKEN_FIELDS.has(fn.shard!.fromClaim!)) markTokenRead(st.track);
       }
     }
-    checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { claims: phase !== "handler" && !vouched });
+    // An operator goes on in operator mode, here and in every call from here: also in the handler phase, which checks nothing.
+    const auth = checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { ...this.operatorCheck, now: st.now, claims: phase !== "handler" && !vouched, track: st.track });
+    if (auth !== st.auth) st = { ...st, auth };
     if (phase === "authorize" && !fn.authorize) return undefined;
     const scope = this.scopeOf(fnName);
     const { db } = this.reader(st.tx, st.touched, scope, st.profile);
@@ -2043,7 +2155,7 @@ class EngineImpl implements Engine {
     if (gated(fn)) this.query(name, fn, handOver(args), inner, "authorize");
     const key = NestedQueryMemo.key(name, args);
     const hit = memo.get(key);
-    if (hit && hit.relied.every((c) => st.vouched?.includes(c))) {
+    if (hit && hit.relied.every((c) => covered(c, st.vouched))) {
       memo.hits++;
       for (const c of hit.relied) st.relied?.add(c);
       if (st.tx.readSet) for (const e of hit.readSet) st.tx.readSet.push(e);
@@ -2064,7 +2176,7 @@ class EngineImpl implements Engine {
       // What the nested run read is the caller's too.
       if (track.read && st.track) st.track.read = true;
       if (st.touched) for (const t of touched) st.touched.add(t);
-      if (own !== undefined) relied.delete(own);
+      if (own !== undefined) for (const c of relied) if (covered(c, [own])) relied.delete(c);
       for (const c of relied) st.relied?.add(c);
     }
     if (!track.read && st.tx.readSet) memo.set(key, value, st.tx.readSet.slice(from), touched, [...relied]);
@@ -2213,10 +2325,12 @@ class EngineImpl implements Engine {
     // The module-level env (env.ts): only `publicEnv` vars, for the handler, its nested calls and triggers.
     let value: unknown;
     let late = false;
+    this.mutating = true;
     try {
       value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
       late = lateCtx?.() === true;
     } finally {
+      this.mutating = false;
       const u = st.tx.usage;
       this.batchBytes += u.bytesRead + u.bytesWritten + u.scheduledFunctionArgsBytes;
       // (One that threw, in a flush for example, rolls back: its ctx never goes on.)
@@ -2230,7 +2344,8 @@ class EngineImpl implements Engine {
     const shape = fn.e2ee ? this.e2eeArgs(fnName, fn, args) : fn.args;
     args = withDefaults(shape, args ?? {});
     this.checkArgs(fnName, shape, args);
-    checkShard(fnName, fn.shard, this.shardName(), args, st.auth);
+    const auth = checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { ...this.operatorCheck, now: st.now });
+    if (auth !== st.auth) st = { ...st, auth };
     // The replication applier (replica.ts) alone may write replica tables; its triggers' ctx may not. It runs in a
     // scope that also sees component tables, so a component's `.replicated()` table is copied like an app's.
     const applier = isReplicaApplier(fn);

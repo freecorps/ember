@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { ColoCache } from "./colo.ts";
 import { installModuleEnv } from "./module-env.ts";
-import { claimKey, encodeParts, rowDiffJson, valueDiffJson, type EncodedValue } from "@freecorps/ember-values";
+import { claimKey, encodeParts, rowDiffJson, unverifiedJwtPayload, valueDiffJson, type EncodedValue } from "@freecorps/ember-values";
 import {
   createMatchIndex,
   errorInfo,
@@ -16,6 +16,7 @@ import {
   shardKindOf,
   type ReplicaApplyResult,
   newQueryProfile,
+  outsideIdentity,
   ownIdentity,
   type IdentityTrack,
   type QueryProfile,
@@ -86,6 +87,7 @@ import {
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
+import { renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -128,7 +130,8 @@ import { GATE_ATTEMPT_MS, RegistrationGate, type GateOutcome } from "./directory
 import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
 import { IndexSender, type IndexInspection } from "./index-sender.ts";
-import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs } from "./index-bucket.ts";
+import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs, type ProjectionReadArgs, type ProjectionReceiveArgs } from "./index-bucket.ts";
+import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
@@ -302,14 +305,17 @@ const JOB_GC_MAX = 20_000;
  */
 const RUNNING_RECOVERY_MS = 5 * 60_000;
 const MAX_ATTACHMENT_BYTES = 16_000;
+/** What may wait behind a socket's renewal (`Shard.renew`): over it the socket is closed, and its client sends all of it again. */
+const MAX_WAITING_FRAMES = 256;
+const MAX_WAITING_BYTES = 1024 * 1024;
 /** A client is told that its identity does not fit in its socket (`Shard.saveAttachment`): never run with a part of it (#541). */
 const IDENTITY_TOO_LARGE = { code: "unauthenticated", message: "the identity does not fit in this WebSocket: its claims and the channels the socket is in share 16 KB. Make the claims smaller, leave channels, or call over HTTP" };
 /**
  * `a` with the fields that must fit at any later time, whatever else is there: `hold` (`gateSettled`), `tok`
- * (`markTokenSids`) and an `exp` (`revokeSockets`). What an attachment is measured by, so writing one never makes one too
- * large.
+ * (`markTokenSids`), an `exp` (`endAccess`) and a later `renew`. What an attachment is measured by, so writing one never
+ * makes one too large.
  */
-const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number.MAX_SAFE_INTEGER, identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
+const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number.MAX_SAFE_INTEGER, ...(a.renew === undefined ? {} : { renew: Number.MAX_SAFE_INTEGER }), identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
 /**
  * An identity as a socket keeps it: it always has the key `claims`, `undefined` when the app's hook gave none (a
  * structured clone keeps it, JSON leaves it out). A clone, since the app's `verify` may keep, and change, the one it gave;
@@ -620,6 +626,12 @@ export interface Attachment {
    * only): a boot that finds it lost them to an eviction, so it cuts the socket and closes it at the period's end.
    */
   hold?: number;
+  /**
+   * The identity's `exp` only says how long the token's answer holds (`EmberAuthHook.renews`): the shard asks about
+   * `token` again from this time on (ms), when the socket has traffic. 0: it ended, and frames or patches wait for the
+   * answer; a boot that finds it lost them, so it closes the socket.
+   */
+  renew?: number;
 }
 
 /** Options of the `mutation` RPC. */
@@ -825,6 +837,8 @@ export interface ShardInspection {
   due: DueInspection[];
   /** The global indexes: what waits for the index buckets, and what this shard is done with (docs/design/routing.md §3.9). */
   globalIndexes: IndexInspection[];
+  /** The projections of this kind of shard: what is owed, and why it was not sent (docs/design/projections.md). */
+  projections: ProjectionInspection[];
 }
 
 /**
@@ -1117,6 +1131,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private due!: DueIndexes;
   /** The global indexes' changes, on their way to the index buckets (index-sender.ts, #248). */
   private gidx!: IndexSender;
+  /** The rows of the app's projections, on their way to an index bucket (projection-sender.ts, #249). */
+  private proj!: ProjectionSender;
   private version = 0;
   private epoch = "";
   private shardName: string | null = null;
@@ -1127,6 +1143,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Gates of queries with `authorize`, per (fn, args, identity). */
   private readonly gates = new Map<string, GateEntry>();
   private readonly chains = new Map<string, Promise<void>>();
+  /** What the opaque tokens of this shard's sockets answer now: one check per token (#651). */
+  private readonly tokenChecks = new TokenChecks(async (token, renewal) => {
+    const identity = await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal });
+    return identity ? outsideIdentity(identity) : null;
+  }, () => [...this.attachments.values()].map((a) => a.token));
+  /** Sids whose identity still holds and is being asked about again: nothing waits for it. */
+  private readonly renewingEarly = new Set<string>();
+  /** Sids whose identity ended and is being asked about again (`renew`), with what came in meanwhile. */
+  private readonly renewing = new Map<string, { done: Promise<void>; frames: number; bytes: number }>();
   /** Read-set index over `queries` (interval structure per (table, index); PLAN §4). */
   private index!: MatchIndex<string>;
   /** fn -> every table any run of it touched: a failing query is re-run only on commits to these. */
@@ -1656,6 +1681,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.shardName = this.getMeta("shard");
     this.due = this.openDue();
     this.gidx = this.openIndexSender();
+    this.proj = this.openProjections();
     this.refused = null;
 
     let migrated = false;
@@ -1677,6 +1703,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             // rollback left unmaintained (§5.1). With the migration: the next boot sees none, and would not do it.
             this.due.resetStore();
             this.due.migrated(from, schemaVersion, Date.now(), [...(this.metaCache?.keys() ?? [])]);
+            // The same for the rows that the global indexes and the projections have sent, or were sending, of these tables.
+            this.gidx.rewritten();
+            this.proj.rewritten(null);
             // The bucket's report (catalog §7.1, F11): due once after each migration, at `migrated_at + hash(name) mod
             // 1 h`, and with it: nothing would report this schema after a cut between them. A brand-new shard learns its
             // name with its first request: its report is due at the spread's end, and rides on its first registration
@@ -1726,6 +1755,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.epoch = epoch;
     if (!this.refused) this.gidx.boot(migrated);
+    if (!this.refused && this.shardName) this.proj.boot();
 
     if (migrated && !trial) await this.recordBookmark("migrate");
     if (migrated) this.ctx.waitUntil(this.reportCatalog(true));
@@ -1743,7 +1773,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // overdue jobs would wait for it, and with `now` the kills would follow each other at once. Nothing is written: an
     // alarm turn arms as it ends, and any other instance at its first request (`unarmed`), both from every table.
     else if (this.storedAlarm !== null) {
-      if (backfill || this.due.active || this.gidx.active) this.armEarlier(backfill);
+      if (backfill || this.due.active || this.gidx.active || this.proj.active) this.armEarlier(backfill);
       else if (this.spentAlarm()) this.writeAlarm(Date.now());
     }
     // Cached or not: an isolate can outlive the kill that ended the platform's last retry (on Cloudflare 8 of 60 CPU kills
@@ -1815,7 +1845,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       driver: this.driver,
       manifest: this.cfg.schema.manifest,
       env: this.env,
-      sendsAs: () => (this.refused || this.readOnlyStop || this.restoring !== null || this.accepting ? null : this.shardName),
+      sendsAs: () => this.sendsAs(),
       version: () => this.version,
       epoch: () => this.epoch,
       layout: () => this.openLayout(),
@@ -1827,12 +1857,47 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       send: (b, a) => (gidxStub(this.env, b) as unknown as Shard).gidxReceive(a),
       keepAlive: (p) => this.ctx.waitUntil(p),
     });
-    const { due } = this;
-    this.driver.onRollback = !due.active && !gidx.active ? null : () => {
+    this.hookRollback(this.due, gidx, this.proj);
+    return gidx;
+  }
+
+  /** What a transaction that rolls back takes from the memory of those who wrote in it. */
+  private hookRollback(due: DueIndexes, gidx: IndexSender, proj: ProjectionSender | undefined): void {
+    this.driver.onRollback = !due.active && !gidx.active && !proj?.active ? null : () => {
       if (due.active) due.rolledBack();
       if (gidx.active) gidx.rolledBack();
+      if (proj?.active) proj.rolledBack();
     };
-    return gidx;
+  }
+
+  /** The projections of this kind of shard: opened again once a new shard has its name. */
+  private openProjections(): ProjectionSender {
+    const proj = new ProjectionSender({
+      driver: this.driver,
+      env: this.env,
+      projections: this.cfg.app?.projections ?? [],
+      name: () => this.shardName,
+      sendsAs: () => this.sendsAs(),
+      version: () => this.version,
+      epoch: () => this.epoch,
+      layout: () => this.openLayout(),
+      getMeta: (k) => this.getMeta(k),
+      setMeta: (k, v) => this.setMeta(k, v),
+      deleteMeta: (k) => this.deleteMeta(k),
+      armedAt: () => this.storedAlarm,
+      arm: () => this.armAlarm(),
+      sync: () => this.ctx.storage.sync(),
+      run: (p) => this.engine.runProjection(p),
+      send: (b, a) => (gidxStub(this.env, b) as unknown as Shard).projReceive(a),
+      keepAlive: (p) => this.ctx.waitUntil(p),
+    });
+    this.hookRollback(this.due, this.gidx, proj);
+    return proj;
+  }
+
+  /** The shard's name while it may tell the index buckets anything. */
+  private sendsAs(): string | null {
+    return this.refused || this.readOnlyStop || this.restoring !== null || this.accepting ? null : this.shardName;
   }
 
   /**
@@ -1849,9 +1914,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.getMeta("dir_registered") !== null ? (this.dirLayoutMemo ?? null) : null;
   }
 
-  /** The proof is there: the shard's global indexes start, with all its rows to send. */
+  /** The proof is there: the shard's global indexes start, with all its rows to send, and so do its projections. */
   private indexesOpened(): void {
-    if (!this.gidx?.closed || this.refused || this.readOnlyStop || !this.openLayout()) return;
+    if (!(this.gidx?.closed || this.proj?.active) || this.refused || this.readOnlyStop || !this.openLayout()) return;
+    if (this.proj.nextAt(Date.now()) !== null) this.armAlarm();
+    if (!this.gidx.closed) {
+      this.opening?.done();
+      this.opening = null;
+      return;
+    }
     try {
       const gidx = this.openIndexSender();
       gidx.boot(false);
@@ -1877,7 +1948,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * waits for the start alone, not for what else follows a registration. Without an answer the alarm asks again.
    */
   private async openIndexes(ms: number): Promise<void> {
-    if (!this.gidx.closed || this.refused || this.readOnlyStop || !this.bucketLayout()) return;
+    if (!(this.gidx.closed || this.proj.mustOpen) || this.refused || this.readOnlyStop || !this.bucketLayout()) return;
     this.openAgainAt = Date.now() + OPEN_INDEXES_RETRY_MS;
     if (!this.opening) {
       let done = () => {};
@@ -1885,7 +1956,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     const asked = this.isReplicatedSource ? this.askRootWhetherOpen() : this.registerInCatalog(false);
     await withTimeout(Promise.race([asked, this.opening.started]), ms, `the shard catalog, asked for ${this.shardName}'s global indexes,`).catch((e: unknown) => console.error("ember: shard catalog", e));
-    if (this.gidx.mustOpen) this.armAlarm();
+    if (this.mustOpen) this.armAlarm();
+  }
+
+  /** What the index buckets have of this shard may be wrong, or is late, and it does not know of an open layout. */
+  private get mustOpen(): boolean {
+    return this.gidx.mustOpen || this.proj.mustOpen;
   }
 
   /** At the end of a boot, and once a new shard has its name. Without a global index nothing asks, and no marker is written again. */
@@ -1893,7 +1969,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.shardName || this.refused || this.readOnlyStop) return;
     // A new `global:main` has just learned its name.
     if (this.isReplicatedSource) this.indexesOpened();
-    if (this.gidx.mustOpen || (this.isReplicatedSource && this.gidx.closed)) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
+    if (this.mustOpen || (this.isReplicatedSource && this.gidx.closed)) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
   }
 
   /**
@@ -1912,8 +1988,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   private indexCandidate(now: number): number[] {
-    const at = this.gidx.mustOpen && this.bucketLayout() ? (this.openAgainAt ??= now + OPEN_INDEXES_RETRY_MS) : this.gidx.nextAt(now);
-    return at === null ? [] : [at];
+    const opens = this.mustOpen && this.bucketLayout() ? (this.openAgainAt ??= now + OPEN_INDEXES_RETRY_MS) : null;
+    return [opens, this.gidx.nextAt(now), this.proj.nextAt(now)].filter((at) => at !== null);
   }
 
   /**
@@ -1941,6 +2017,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.engine = create({ schema: this.cfg.schema, functions: this.cfg.functions, driver: this.driver, now: () => Date.now(), random: Math.random, storage: this.storageOpts });
     this.due = this.openDue();
     this.gidx = this.openIndexSender();
+    this.proj = this.openProjections();
     this.index = createMatchIndex<string>(this.cfg.schema);
     this.refused = err;
     // The choke point: from here on the driver runs single SELECTs only, so a write no check below foresaw throws this
@@ -1961,6 +2038,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       try {
         const att = ws.deserializeAttachment() as Attachment | null;
         if (claimsCut(att)) this.closeSignedOut(ws, att!);
+        // The mutations it held are gone, and nothing here will answer them.
+        else if (att?.renew === 0) this.closeToRetry(ws, att, "ember: interrupted");
         else this.send(ws, { t: "err", code: err.code, message: err.message });
       } catch {
         // a closing socket
@@ -2004,6 +2083,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const att = ws.deserializeAttachment() as Attachment | null;
       if (!att?.sid) continue;
       if (claimsCut(att)) this.closeSignedOut(ws, att);
+      else if (att.renew === 0) this.closeToRetry(ws, att, "ember: interrupted");
       else live.set(att.sid, { ws, att });
     }
     for (const [sid, { ws, att }] of live) {
@@ -2406,6 +2486,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.setMeta("shard", name);
     if (this.getMeta("catalog_due") !== null) this.ctx.waitUntil(this.reportCatalog(true));
     this.catalogBoot();
+    if (!this.refused) {
+      this.proj = this.openProjections();
+      this.proj.boot();
+    }
     this.indexesBoot();
   }
 
@@ -3470,6 +3554,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async gidxLookup(a: GidxLookupArgs): Promise<ReturnType<IndexBucket["lookup"]>> {
     const d = this.dirFor({ kind: "gidx", b: a.b });
     return d instanceof IndexBucket ? d.lookup(a) : d;
+  }
+
+  /** Index bucket RPC (docs/design/projections.md §2): a shard's rows of the projections that are due. */
+  async projReceive(a: ProjectionReceiveArgs): Promise<ReturnType<IndexBucket["receiveRows"]>> {
+    const d = this.dirFor({ kind: "gidx", b: a.b });
+    return d instanceof IndexBucket ? d.receiveRows(a) : d;
+  }
+
+  /** Index bucket RPC (docs/design/projections.md §2): the rows of some shards, or a page of all of them. */
+  async projRead(a: ProjectionReadArgs): Promise<ReturnType<IndexBucket["readRows"]>> {
+    const d = this.dirFor({ kind: "gidx", b: a.b });
+    return d instanceof IndexBucket ? d.readRows(a) : d;
   }
 
   /** Index bucket RPC (docs/design/routing.md §3.7, §3.8): builds, removals and `forget`. */
@@ -5023,11 +5119,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * True when the socket's identity has expired (checked at patch time): its patches stop, and it is told
-   * `authExpired` once until it sends `auth`.
+   * `authExpired` once until it sends `auth`. One that the shard renews itself (`Attachment.renew`) is told nothing: it
+   * gets every value again after that.
    */
   private expiredSocket(sid: string): boolean {
     const att = this.attachments.get(sid);
-    if (!att || !(isExpired(att.identity) || this.isRevoked(att.identity))) return false;
+    if (!att) return false;
+    const revoked = this.isRevoked(att.identity);
+    if (!revoked && att.renew !== undefined) {
+      const ws = this.sockets.get(sid);
+      const over = isExpired(att.identity);
+      if (ws && over) void this.renew(ws, sid);
+      else if (ws) this.renewEarly(ws, att);
+      return over;
+    }
+    if (!revoked && !isExpired(att.identity)) return false;
     if (!this.expiredNotified.has(sid)) {
       this.expiredNotified.add(sid);
       const ws = this.sockets.get(sid);
@@ -5271,6 +5377,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.logReplicatedWrite(changes, now);
       this.due.onChanges(changes);
       this.gidx.onChanges(changes, v, now);
+      this.proj.onChanges(changes, now);
       // One upsert per commit: the ring slot of version v replaces version v - ring (and carries the version, the
       // socket mutations' outcomes and the pending acks).
       const ring = this.ringColumns(v, outcomes, now);
@@ -5416,7 +5523,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             // maintenance, a due time. A commit that touched none of them cannot move the alarm (5 SQL reads saved per
             // commit); the first one after a wake always arms (`lastArmed` unknown). With the rows, and before
             // `publish` re-runs subscriptions, where a kill would keep a job and lose its alarm.
-            if (jobs.length + cancelled.length > 0 || files || this.touchesExternal(all) || this.maintNew || this.bcastNew || cmds > 0 || this.due.needsArm || this.gidx.needsArm || this.lastArmed === undefined) this.armInside();
+            if (jobs.length + cancelled.length > 0 || files || this.touchesExternal(all) || this.maintNew || this.bcastNew || cmds > 0 || this.due.needsArm || this.gidx.needsArm || this.proj.needsArm || this.lastArmed === undefined) this.armInside();
             // Only an outcome to keep (nothing written, or an error): one write needs no guard. After the arm, which may write
             // (`armInside`): the guard is then open, and this counts for nothing.
             if (!all.length && !jobs.length && !cancelled.length && inTable.length === 1) this.driver.guard.loneWrite();
@@ -5894,7 +6001,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // but the shard keeps an alarm for them (§6.2): the deploy that fixes the schema wakes no shard whose bindings it
     // leaves as they were, so without one a row would wait for the next request.
     if (!this.refused) for (const at of this.due.candidates(now)) candidates.push(Math.max(at, now));
-    else if (this.due.active || this.gidx.active) candidates.push(now + REFUSED_ALARM_MS);
+    else if (this.due.active || this.gidx.active || this.proj.active) candidates.push(now + REFUSED_ALARM_MS);
     if (!this.refused) candidates.push(...this.indexCandidate(now));
     return candidates;
   }
@@ -7402,9 +7509,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Before the alarm is armed: what the send recorded (a backoff, an `onComplete` job) is what it is armed from.
     if (commands) await commands;
     this.alarmBudget = null;
+    // The rows of projections that are due, for a second at most: the platform runs this turn again if `map` kills it.
+    await this.proj.turn(retry);
     // Not awaited: the platform runs no alarm while this one goes on, and a resend is long. The arm below stands behind it.
     this.gidx.endTurn();
-    if (this.openAgainAt !== null && this.openAgainAt <= Date.now() && this.gidx.mustOpen) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
+    if (this.openAgainAt !== null && this.openAgainAt <= Date.now() && this.mustOpen) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
     // The turn's own arm replaces whatever it, or a call meanwhile, armed.
     this.lastArmed = undefined;
     this.storedAlarm = null;
@@ -7786,7 +7895,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const pair = new WebSocketPair();
     const server = pair[1];
     const sid = crypto.randomUUID();
-    if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
+    if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}), ...this.renewOf(token, identity) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
     this.ctx.acceptWebSocket(server, [`sid:${sid}`]);
     this.sockets.set(sid, server);
     if (this.refused) this.send(server, { t: "err", code: this.refused.code, message: this.refused.message });
@@ -7871,6 +7980,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.unarmed) this.armUnarmed();
     const att = this.attachmentOf(ws);
     this.eph.touch(att.sid);
+    const waiting = this.renewing.get(att.sid);
+    if (waiting && att.renew === 0 && (++waiting.frames > MAX_WAITING_FRAMES || (waiting.bytes += typeof data === "string" ? data.length : data.byteLength) > MAX_WAITING_BYTES)) {
+      return this.closeToRetry(ws, att, "ember: too much waits for the session's check");
+    }
     // Serialize handling per socket: `hello` may await token verification.
     const prev = this.chains.get(att.sid) ?? Promise.resolve();
     const pulling = this.pullGate();
@@ -7912,6 +8025,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.send(ws, { t: "err", code: "no_hello", message: "send hello first" });
       return;
     }
+    // An identity that the shard renews itself: the frame runs under the renewed one, in its place.
+    if (att.renew !== undefined && (msg.t === "sub" || msg.t === "mut" || msg.t === "q" || msg.t === "join" || msg.t === "pub")) {
+      if (att.token) this.tokenChecks.used(att.token);
+      while (att.renew !== undefined && isExpired(att.identity) && !this.isRevoked(att.identity)) {
+        await this.renew(ws, att.sid);
+        // Closed meanwhile, by either side: the frame was not answered, so its client sends it again.
+        if (this.cut.has(ws) || this.sockets.get(att.sid) !== ws) return;
+        att = this.attachmentOf(ws);
+      }
+      this.renewEarly(ws, att);
+    }
     // An expired (or revoked) token never runs anything anonymously: the frame is refused until the client sends `auth`.
     if ((msg.t === "sub" || msg.t === "mut" || msg.t === "q") && (isExpired(att.identity) || this.isRevoked(att.identity))) {
       const error = { code: "auth_expired", message: "the token expired; send {t:\"auth\"} with a fresh one" };
@@ -7939,6 +8063,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         let verified: Identity | null = null;
         if (msg.token !== undefined) {
           const v = await this.verifyToken(msg.token);
+          if (v.unavailable) return this.closeUnavailable(ws);
           verified = v.identity;
           if (!verified) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
         }
@@ -7947,7 +8072,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const identity = verified ?? current.identity;
         const token = verified ? msg.token : current.token;
         // What this hello negotiates replaces what an earlier one did (a hello racing another past the check above).
-        const { token: _old, ack: _ack, rum: _rum, ...prevAtt } = current;
+        const { token: _old, ack: _ack, rum: _rum, renew: renewAt, ...prevAtt } = current;
+        const renew = verified ? this.renewOf(token, verified) : renewAt !== undefined ? { renew: renewAt } : {};
         const rowdiff = msg.features?.includes("rowdiff") === true;
         const vdiff = msg.features?.includes("vdiff") === true;
         const ident = msg.features?.includes("ident") === true;
@@ -7956,11 +8082,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const zframe = msg.features?.includes("zframe") === true && zframeSupported();
         const rum = msg.features?.includes("rum") === true;
         const ephemeral = msg.features?.includes("ephemeral") === true;
-        att = { ...prevAtt, ...(rum ? { rum: true as const } : {}), identity, clientId: msg.clientId, hello: true, ...(identity && token ? { token } : {}), ...(rowdiff ? { rowdiff: true as const } : {}), ...(vdiff ? { vdiff: true as const } : {}), ...(ident ? { ident: true as const } : {}), ...(batch ? { batch: true as const } : {}), ...(acks ? { ack: true as const } : {}), ...(zframe ? { zframe: true as const } : {}), ...(ephemeral ? { eph: prevAtt.eph ?? { m: memberId(), ch: [] } } : {}) };
+        att = { ...prevAtt, ...(rum ? { rum: true as const } : {}), identity, clientId: msg.clientId, hello: true, ...(identity && token ? { token } : {}), ...renew, ...(rowdiff ? { rowdiff: true as const } : {}), ...(vdiff ? { vdiff: true as const } : {}), ...(ident ? { ident: true as const } : {}), ...(batch ? { batch: true as const } : {}), ...(acks ? { ack: true as const } : {}), ...(zframe ? { zframe: true as const } : {}), ...(ephemeral ? { eph: prevAtt.eph ?? { m: memberId(), ch: [] } } : {}) };
         if (!this.saveAttachment(ws, att)) {
           // Refused as an invalid token is (the client knows that it runs signed out), never cut to what fits (#541).
           this.identityRefused(ws, att);
-          const { token: _drop, ...rest } = att;
+          const { token: _drop, renew: _renew, ...rest } = att;
           att = { ...rest, identity: null };
           this.saveAttachment(ws, att);
         }
@@ -8022,21 +8148,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.eph.publish(ws, att.sid, msg.ch, msg.data, msg.ref);
         return;
       case "mut": {
-        const ctx: AuthCtx = { identity: att.identity };
         const mid = msg.mid;
         // Per user, not per claims as the query results are (#570): a retry after the claims changed must find the outcome
         // of the first try, else the mutation runs twice. Only its own client can name it (`clientId`, `mid`).
         const dedup = { identity: identityKey(att.identity), clientId: att.clientId ?? "", mid: qidKey(mid) };
         const answer = (o: MutationOutcome) => this.send(ws, o.ok ? { t: "mres", mid, ok: true, value: o.value, version: o.version } : { t: "mres", mid, ok: false, error: o.error });
-        const denied = this.checkCallable(msg.fn, "mutation") ?? (await this.checkSensitive(msg.fn, att));
-        if (denied) return answer("revoked" in denied ? this.refusal(dedup) : { ok: false, error: denied });
+        const live = this.checkCallable(msg.fn, "mutation") ?? (await this.checkSensitive(msg.fn, att));
+        if ("code" in live) return answer("revoked" in live ? this.refusal(dedup) : { ok: false, error: live });
         // A cut socket (catalog §5, BB1): its held mutations were removed, so nothing it sent after them may commit
         // before the client resends them, whatever the gate state now. No `mres`, nothing queued.
         if (this.cut.has(ws)) return;
         this.enqueue({
           fn: msg.fn,
           args: msg.args,
-          ctx,
+          ctx: live,
           dedup,
           origin: { sid: att.sid, mid },
           ...(att.ack ? { acks: true as const } : {}),
@@ -8052,54 +8177,151 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         let identity: Identity | null = null;
         if (msg.token !== null) {
           const v = await this.verifyToken(msg.token);
+          if (v.unavailable) return this.closeUnavailable(ws);
           identity = v.identity;
           if (!identity) {
             this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
             return;
           }
         }
-        const { token: _old, ...prevAtt } = ws.deserializeAttachment() as Attachment;
-        // Attached acks are mids, keyed by the socket's identity when read back (`rebuildRegistry`, `applyRing`): under
-        // another identity they would name that identity's outcomes. Their full keys stay in `pendingAcks` and land in
-        // the next ring row; a hibernation before it loses them, which only spills those outcomes.
-        if (prevAtt.acks && identityKey(prevAtt.identity) !== identityKey(identity)) delete prevAtt.acks;
-        // A renewal (same identity and claims, a later `exp`) while every patch reached the socket: its values are
-        // current and every entry and gate it reads stays the same, so only the token changes (no re-run, no snaps).
-        // A subscription that did read a field of the token is the exception (`renewed`).
-        const renewal = sameIdentityClaims(prevAtt.identity, identity) && !this.expiredNotified.has(att.sid) && !isExpired(prevAtt.identity) && !this.isRevoked(prevAtt.identity);
-        att = { ...prevAtt, identity, ...(msg.token !== null ? { token: msg.token } : {}) };
-        if (!this.saveAttachment(ws, att)) {
-          // The client already takes this socket for the new identity's: neither the one before nor an anonymous one may
-          // run its frames. Its next socket sends the token in `hello`, whose refusal tells it that it runs signed out.
-          this.identityRefused(ws, att);
-          this.closeSignedOut(ws, prevAtt);
-          return;
-        }
-        this.expiredNotified.delete(att.sid);
-        if (renewal) {
-          // Dormant subscriptions stay dormant: their values are as current as the live ones'.
-          this.stats.authRenewals++;
-          this.renewed(ws, prevAtt);
-          return;
-        }
-        // Its channels are authorized again under the new identity (feature "ephemeral").
-        this.eph.reauth(ws, att.sid);
-        // Not a renewal: a frame still being compressed for this socket (feature "zframe") holds values of the identity
-        // before; its `snap`/`patch` are dropped unsent (as on a revocation), and the fresh snaps below replace them.
-        if (this.zsending.has(ws)) this.zcut.set(ws, (this.zcut.get(ws) ?? 0) + 1);
-        // Identity changed: every subscription of this socket is re-evaluated under the new identity (the dormant ones
-        // run first, so each has its entry to re-bind from).
-        this.warmDormant(Infinity, att.sid);
-        for (const sub of [...(this.subs.get(att.sid)?.values() ?? [])]) {
-          const old = this.queries.get(sub.key);
-          this.detach(att.sid, sub.qid);
-          const { entry, gate } = this.bind(att.sid, sub.qid, old?.fn ?? "", old?.args ?? {}, identity);
-          this.sendSnap(ws, att, sub.qid, entry, gate);
-        }
-        this.markTokenSids();
+        this.takeIdentity(ws, identity, msg.token ?? undefined, this.renewOf(msg.token ?? undefined, identity));
         return;
       }
     }
+  }
+
+  /** The socket goes on under `identity`: the one of an `auth` frame (null: signed out), or its own token's, renewed. */
+  private takeIdentity(ws: WebSocket, identity: Identity | null, token: string | undefined, renew: Pick<Attachment, "renew">): void {
+    const { token: _old, renew: _renew, ...prevAtt } = this.attachmentOf(ws);
+    const { sid } = prevAtt;
+    // Attached acks are mids, keyed by the socket's identity when read back (`rebuildRegistry`, `applyRing`): under
+    // another identity they would name that identity's outcomes. Their full keys stay in `pendingAcks` and land in
+    // the next ring row; a hibernation before it loses them, which only spills those outcomes.
+    if (prevAtt.acks && identityKey(prevAtt.identity) !== identityKey(identity)) delete prevAtt.acks;
+    // A renewal (same identity and claims, a later `exp`) while every patch reached the socket: its values are
+    // current and every entry and gate it reads stays the same, so only the token changes (no re-run, no snaps).
+    // A subscription that did read a field of the token is the exception (`renewedInPlace`).
+    const renewal = sameIdentityClaims(prevAtt.identity, identity) && !this.expiredNotified.has(sid) && !isExpired(prevAtt.identity) && !this.isRevoked(prevAtt.identity);
+    const att: Attachment = { ...prevAtt, identity, ...(token !== undefined ? { token } : {}), ...renew };
+    if (!this.saveAttachment(ws, att)) {
+      // The client already takes this socket for the new identity's: neither the one before nor an anonymous one may
+      // run its frames. Its next socket sends the token in `hello`, whose refusal tells it that it runs signed out.
+      this.identityRefused(ws, att);
+      this.closeSignedOut(ws, prevAtt);
+      return;
+    }
+    this.expiredNotified.delete(sid);
+    if (renewal) {
+      // Dormant subscriptions stay dormant: their values are as current as the live ones'.
+      this.stats.authRenewals++;
+      this.renewedInPlace(ws, prevAtt);
+      return;
+    }
+    // Its channels are authorized again under the new identity (feature "ephemeral").
+    this.eph.reauth(ws, sid);
+    // Not a renewal: a frame still being compressed for this socket (feature "zframe") holds values of the identity
+    // before; its `snap`/`patch` are dropped unsent (as on a revocation), and the fresh snaps below replace them.
+    if (this.zsending.has(ws)) this.zcut.set(ws, (this.zcut.get(ws) ?? 0) + 1);
+    // Identity changed: every subscription of this socket is re-evaluated under the new identity (the dormant ones
+    // run first, so each has its entry to re-bind from).
+    this.warmDormant(Infinity, sid);
+    for (const sub of [...(this.subs.get(sid)?.values() ?? [])]) {
+      const old = this.queries.get(sub.key);
+      this.detach(sid, sub.qid);
+      const { entry, gate } = this.bind(sid, sub.qid, old?.fn ?? "", old?.args ?? {}, identity);
+      this.sendSnap(ws, att, sub.qid, entry, gate);
+    }
+    this.markTokenSids();
+  }
+
+  /** Whether, and from when, the shard asks about `token` again (`Attachment.renew`). A JWT says itself when it ends. */
+  private renewOf(token: string | undefined, identity: Identity | null): Pick<Attachment, "renew"> {
+    if (!token || identity?.exp === undefined || !this.cfg.auth?.renews?.() || unverifiedJwtPayload(token)) return {};
+    return { renew: renewalTime(identity.exp) };
+  }
+
+  private asker(ws: WebSocket, sid: string, token: string, { subject, claims }: Identity): Asker {
+    const id = claims?.sid;
+    return {
+      renewal: () => ({ subject, ...(typeof id === "string" ? { sid: id } : {}) }),
+      waits: () => this.sockets.get(sid) === ws && this.attachmentOf(ws).token === token,
+    };
+  }
+
+  /** In the last part of an identity's life: its token is asked about again behind the traffic, and nothing waits. */
+  private renewEarly(ws: WebSocket, { sid, renew, token, identity }: Attachment): void {
+    if (!renew || renew > Date.now() || !token || !identity?.exp || this.renewingEarly.has(sid)) return;
+    const asked = this.tokenChecks.early(token, identity.exp, this.asker(ws, sid, token, identity));
+    if (!asked) return;
+    this.renewingEarly.add(sid);
+    const done = asked.then((answer) => {
+      this.renewingEarly.delete(sid);
+      if (answer) this.renewed(ws, sid, token, answer);
+    });
+    this.ctx.waitUntil(done.catch((e: unknown) => console.error(`ember: ${this.shardName ?? "?"}: a socket's renewal failed: ${messageOf(e)}`)));
+  }
+
+  /**
+   * The identity ended, but its token may not have: nothing is delivered and no frame runs until the token has answered,
+   * then every value is sent again. Once per socket at a time. No answer in time (`TokenChecks.limits`): the socket is
+   * closed, so its client reconnects, shows that it does, and sends again what was not answered.
+   */
+  private renew(ws: WebSocket, sid: string): Promise<void> {
+    let w = this.renewing.get(sid);
+    if (!w) {
+      w = { frames: 0, bytes: 0, done: Promise.resolve() };
+      this.renewing.set(sid, w);
+      // Not in this turn: a commit's delivery may be walking this socket's subscriptions.
+      w.done = Promise.resolve()
+        .then(() => this.renewOver(ws, sid))
+        .catch((e: unknown) => {
+          console.error(`ember: ${this.shardName ?? "?"}: a socket's renewal failed: ${messageOf(e)}`);
+          this.closeToRetry(ws, this.attachmentOf(ws), "ember: the session could not be renewed");
+        })
+        .finally(() => this.renewing.delete(sid));
+      this.ctx.waitUntil(w.done);
+    }
+    return w.done;
+  }
+
+  private async renewOver(ws: WebSocket, sid: string): Promise<void> {
+    if (this.sockets.get(sid) !== ws) return;
+    this.flushSubs(ws);
+    const att = this.attachmentOf(ws);
+    const { token, identity } = att;
+    // Stored first: an eviction loses what waits here, and the boot must know (`rebuildRegistry`). Ended for good, too: with
+    // a clock that is set back it would hold again, and what was not delivered would be missing.
+    if (!token || !identity || !this.saveAttachment(ws, { ...att, renew: 0, identity: { ...identity, exp: 0 } })) return this.closeToRetry(ws, att, "ember: the session could not be renewed");
+    const answer = await this.tokenChecks.insist(token, this.asker(ws, sid, token, identity));
+    if (answer) this.renewed(ws, sid, token, answer);
+    else if (this.sockets.get(sid) === ws && this.attachmentOf(ws).token === token) this.closeToRetry(ws, this.attachmentOf(ws), "ember: the session could not be checked");
+  }
+
+  /** The token of `ws` answered: the socket goes on under that identity, or without one when the session is gone. */
+  private renewed(ws: WebSocket, sid: string, token: string, { identity, renewAt }: Checked): void {
+    if (this.sockets.get(sid) !== ws || this.cut.has(ws)) return;
+    this.flushSubs(ws);
+    const att = this.attachmentOf(ws);
+    // Another token since (`auth`), or none (`revokeSockets`).
+    if (att.token !== token || !att.identity) return;
+    if (!identity || this.isRevoked(identity) || this.isRevoked(att.identity)) return this.endAccess(ws, att, this.isRevoked(identity ?? att.identity));
+    // Never back to an answer older than the socket's own: it only waits for the next one.
+    if (!isExpired(att.identity) && identity.exp !== undefined && identity.exp <= (att.identity.exp ?? 0)) {
+      if (!this.saveAttachment(ws, { ...att, renew: renewAt })) this.closeSignedOut(ws, att);
+      return;
+    }
+    this.takeIdentity(ws, kept(identity), token, identity.exp === undefined ? {} : { renew: renewAt });
+  }
+
+  /** Expired from now on: its patches stop and its frames are refused until a fresh token arrives (`auth`). */
+  private endAccess(ws: WebSocket, att: Attachment, revoked: boolean): void {
+    // A frame still being compressed for it (feature "zframe") was produced before: dropped, never sent after this.
+    if (this.zsending.has(ws)) this.zcut.set(ws, (this.zcut.get(ws) ?? 0) + 1);
+    const { token: _token, renew: _renew, ...rest } = att;
+    // A mark that cannot be kept (an older runtime's attachment with no room for it): the socket goes, not the revocation.
+    if (!this.saveAttachment(ws, { ...rest, identity: att.identity && { ...att.identity, exp: 0 } })) return this.closeSignedOut(ws, att);
+    this.expiredNotified.add(att.sid);
+    this.send(ws, { t: "authExpired", ...(revoked ? { revoked: true as const } : {}) });
   }
 
   /** Tells the client, and the operator's log, that an identity does not fit in its socket. */
@@ -8108,12 +8330,34 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.send(ws, { t: "err", ...IDENTITY_TOO_LARGE });
   }
 
-  /** Closes a socket whose identity may not be used any more. Nothing that it still sent runs. */
+  /**
+   * Closes a socket so that its client reconnects (1013: with a backoff), subscribes anew and sends its unanswered
+   * mutations again. Nothing that it still sent here runs.
+   */
+  private closeToRetry(ws: WebSocket, att: Attachment, why: string): void {
+    this.closeForGood(ws, att, 1013, why);
+  }
+
+  /**
+   * The token of a `hello` or an `auth` could not be checked: the client is told so, and closed with 1013, which every
+   * release of it answers by coming back later with the same session. Going on would be as nobody, or as the one before.
+   */
+  private closeUnavailable(ws: WebSocket): void {
+    this.send(ws, { t: "err", code: "auth_unavailable", message: "the token could not be checked: retry" });
+    this.closeToRetry(ws, this.attachmentOf(ws), "ember: the token could not be checked");
+  }
+
+  /** Closes a socket whose identity may not be used any more. */
   private closeSignedOut(ws: WebSocket, att: Attachment): void {
+    this.closeForGood(ws, att, 4401, "ember: sign in again");
+  }
+
+  /** Nothing that `ws` still sent runs. */
+  private closeForGood(ws: WebSocket, att: Attachment, code: number, why: string): void {
     this.cut.add(ws);
     // Stored, not only in `cut`: the object may be evicted before the close is done. No `hello`: no frame runs at all.
     this.putAttachment(ws, { sid: att.sid, identity: null, clientId: att.clientId, hello: false });
-    this.closeNow(ws, 4401, "ember: sign in again");
+    this.closeNow(ws, code, why);
     this.dropSocket(att.sid);
   }
 
@@ -8122,7 +8366,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * token. They run again under the new one, and those that changed are sent. The dormant ones of a socket that has any
    * (`tok`) run first: which they are is not known after a wake.
    */
-  private renewed(ws: WebSocket, prev: Attachment): void {
+  private renewedInPlace(ws: WebSocket, prev: Attachment): void {
     const { sid, identity } = this.attachmentOf(ws);
     const cold = new Set<string>();
     // One token has a field that the other lacks: a function may have seen its name (`callerId`).
@@ -8155,17 +8399,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * revocation are immediate, not after the JWT's 5 minutes). Anonymous sockets run them anonymously. A check that
    * cannot be made (the hook threw: the session store out of reach) refuses the mutation as `auth_unavailable`, not as
    * an ended session (#424): nothing runs, and the client may send it again.
+   * What the mutation runs with: for a `sensitive` one the identity just checked, as over HTTP, so a role that is gone
+   * counts at once (#651), and so does a revocation that reaches it by a claim that the socket's own does not have. The
+   * socket keeps its own, and its subscriptions theirs, until its next token or renewal.
    */
-  private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | null> {
-    if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return null;
+  private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | AuthCtx> {
+    if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return { identity: att.identity };
     const hook = this.cfg.auth;
     if (!att.token || !hook) return { code: "reauth_required", message: `${fn} is sensitive, and the claims of the identity leave this socket no room for its token (16 KB): call it over HTTP, or make the claims smaller` };
     let fresh: Identity | null = null;
     try {
       const verified = (async () => hook.verify(att.token!, { sensitive: true, waitUntil: this.waitUntil }))();
-      const revoked = await this.revokedWhile(att.identity, verified);
+      const revoked = await this.revokedWhile(att.identity, verified, (now) => now ?? null);
       if (revoked) return revoked;
       fresh = (await verified) ?? null;
+      if (fresh) fresh = outsideIdentity(fresh);
     } catch (e) {
       const message = messageOf(e);
       console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);
@@ -8173,7 +8421,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return { code: "auth_unavailable", message: "the session could not be checked: retry" };
     }
     if (!fresh || fresh.subject !== att.identity.subject) return { code: "unauthenticated", message: "the session is no longer valid" };
-    return null;
+    return { identity: kept(fresh) };
   }
 
   /** The auth hook's background work (the JWKS refresh after its TTL) outlives the event that started it. */
@@ -8181,18 +8429,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * A verified, unexpired, unrevoked identity, or null; `revoked` when a remembered revocation (`revokeSockets`) refused
-   * it (#217 b4: the refusal says so, and the client asks for a fresh token).
+   * it (#217 b4: the refusal says so, and the client asks for a fresh token); `unavailable` when it could not be checked
+   * (the hook threw), which says nothing about the token (#424).
    */
-  private async verifyToken(token: string): Promise<{ identity: Identity | null; revoked: boolean }> {
+  private async verifyToken(token: string): Promise<{ identity: Identity | null; revoked: boolean; unavailable?: true }> {
     const hook = this.cfg.auth;
     if (!hook) return { identity: null, revoked: false };
     try {
-      const identity = (await hook.verify(token, { waitUntil: this.waitUntil })) ?? null;
+      const verified = (await hook.verify(token, { waitUntil: this.waitUntil })) ?? null;
+      const identity = verified && outsideIdentity(verified);
       if (isExpired(identity)) return { identity: null, revoked: false };
       if (this.isRevoked(identity)) return { identity: null, revoked: true };
       return { identity: identity && kept(identity), revoked: false };
-    } catch {
-      return { identity: null, revoked: false };
+    } catch (e) {
+      console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
+      return { identity: null, revoked: false, unavailable: true };
     }
   }
 
@@ -8617,6 +8868,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.driver.exec("DELETE FROM _ember_revoked WHERE k = ?", revokeKey(match));
     }
     this.revocations = null;
+    this.tokenChecks.forget((identity) => revokeMatches(match, identity));
     this.refuseWaiting(match, opts.close === true);
     let reached = 0;
     for (const ws of this.ctx.getWebSockets()) {
@@ -8630,36 +8882,30 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.dropSocket(att.sid);
         continue;
       }
-      // Expired from now on: its patches stop and its frames are refused until a fresh token arrives (`auth`). A frame
-      // still being compressed for it (feature "zframe") was produced before: dropped, never sent after this.
-      if (this.zsending.has(ws)) this.zcut.set(ws, (this.zcut.get(ws) ?? 0) + 1);
-      const { token: _drop, ...rest } = att;
-      const expired: Attachment = { ...rest, identity: { ...att.identity, exp: 0 } };
-      // A mark that cannot be kept (an older runtime's attachment with no room for it): the socket goes, not the revocation.
-      if (!this.saveAttachment(ws, expired)) {
-        this.closeSignedOut(ws, att);
-        continue;
-      }
-      this.expiredNotified.add(att.sid);
-      this.send(ws, { t: "authExpired", revoked: true });
+      this.endAccess(ws, att, true);
     }
     return { sockets: reached };
   }
 
-  /** Calls whose identity is good and that wait for something before they are queued: `refuseWaiting` marks those it reaches. */
-  private readonly arriving = new Set<{ identity: Identity; revoked?: true }>();
+  /** Calls whose identity is good and that wait for something before they are queued: the revocations that came meanwhile. */
+  private readonly arriving = new Set<RevokeMatch[]>();
 
-  /** Waits for `p`: the refusal when `identity` was revoked meanwhile, whether or not the revocation is remembered. */
-  private async revokedWhile(identity: Identity | null, p: Promise<unknown>): Promise<ReturnType<typeof revokedError> | null> {
+  /**
+   * Waits for `p`: the refusal when `identity` was revoked meanwhile, whether or not the revocation is remembered. `next`:
+   * the identity that the call goes on with, when `p` says it: refused for the same, and for a revocation from before.
+   */
+  private async revokedWhile<T>(identity: Identity | null, p: Promise<T>, next?: (value: T) => Identity | null): Promise<ReturnType<typeof revokedError> | null> {
     if (!identity) return p.then(() => null);
-    const call: { identity: Identity; revoked?: true } = { identity };
-    this.arriving.add(call);
+    const meanwhile: RevokeMatch[] = [];
+    this.arriving.add(meanwhile);
+    let then: Identity | null;
     try {
-      await p;
+      const value = await p; // on a line of its own: as an argument of `next?.()` it is skipped when there is no `next`
+      then = next?.(value) ?? null;
     } finally {
-      this.arriving.delete(call);
+      this.arriving.delete(meanwhile);
     }
-    return call.revoked ? revokedError() : null;
+    return this.isRevoked(then) || meanwhile.some((m) => revokeMatches(m, identity) || (then !== null && revokeMatches(m, then))) ? revokedError() : null;
   }
 
   /** A revoked identity's answer to a mutation: the outcome of one that had run already (sent again, its answer lost), else the refusal. */
@@ -8674,7 +8920,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * they were queued. The same mutation sent under another identity keeps its place.
    */
   private refuseWaiting(match: RevokeMatch, close: boolean): void {
-    for (const call of this.arriving) if (revokeMatches(match, call.identity)) call.revoked = true;
+    for (const meanwhile of this.arriving) meanwhile.push(match);
     const refused = (p: Pending) => p.ctx.identity !== null && revokeMatches(match, p.ctx.identity);
     const waiting = this.pending.filter(refused);
     if (!waiting.length) return;
@@ -8729,6 +8975,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.checkRevoked(identity);
   }
 
+  /** `Engine.occupied`, for the Worker before it runs an operator's action here. A refused shard runs nothing: no. */
+  async holdsRows(shard: string): Promise<boolean> {
+    this.setShardName(shard);
+    return !this.refused && this.engine.occupied();
+  }
+
   /** The refusal for a revoked identity on an RPC call (HTTP and actions pass identities the Worker verified). */
   private checkRevoked(identity: Identity | null): { code: string; message: string; revoked?: true } | null {
     return this.isRevoked(identity) ? revokedError() : null;
@@ -8775,7 +9027,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * RPC, the walk of a global index's build (docs/design/routing.md §3.7): wakes the shard, which goes on with what it owes, and says per index
+   * RPC, the walk of a build of a global index or a projection (docs/design/routing.md §3.7): wakes the shard, which goes on with what it owes, and says per
    * id which build it is done with (0: not with this one yet), and what keeps it from sending. A refused shard is done with none.
    */
   async gidxArm(shard: string): Promise<GidxArmAnswer> {
@@ -8784,8 +9036,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     await this.openIndexes(GATE_ATTEMPT_MS);
     this.gidx.kick();
     if (this.lastArmed === undefined) this.armEarlier(false);
-    const blocked = this.gidx.closed ? (this.isReplicatedSource && this.catalogMoved && !this.bucketLayout() ? "layout_secret" : "not_open") : this.gidx.unkeyed ? "directory_secret" : null;
-    return { done: this.gidx.done(), refused: null, ...(blocked ? { blocked } : {}) };
+    const blocked = this.gidx.closed || this.proj.mustOpen ? (this.isReplicatedSource && this.catalogMoved && !this.bucketLayout() ? "layout_secret" : "not_open") : this.gidx.unkeyed ? "directory_secret" : null;
+    return { done: { ...this.gidx.done(), ...this.proj.done() }, refused: null, ...(blocked ? { blocked } : {}) };
   }
 
   /** RPC (admin `GET /api/_ember/due`, due-indexes.md §10): the due bindings, what is due now and what is held back. */
@@ -8916,6 +9168,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ephemeral: { ...this.eph.counts(), ...this.eph.stats },
       due: ahead || this.refused ? [] : this.due.inspect(),
       globalIndexes: ahead || this.refused ? [] : this.gidx.inspect(),
+      projections: ahead || this.refused ? [] : this.proj.inspect(),
     };
   }
 
@@ -9012,7 +9265,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (this.restoring === RESTORE_RESERVED) {
         this.restoring = null;
         // A post-restore fence or a report the reservation held (II2) is retried now that it ended, and so are the index deliveries.
-        if ((this.reportsLive() && (this.reports.refenceAt() !== null || this.reports.dueAt() !== null)) || this.gidx.nextAt(Date.now()) !== null) this.armAlarm();
+        if ((this.reportsLive() && (this.reports.refenceAt() !== null || this.reports.dueAt() !== null)) || this.indexCandidate(Date.now()).length) this.armAlarm();
       }
     }
   }
@@ -9342,6 +9595,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
         this.setMeta("epoch", epoch);
         this.gidx.restored(epoch);
+        this.proj.restored(epoch);
         this.setRestoreOutcome(info.nonce, { stage: "applied", at, bookmark: info.bookmark, undo: info.undo, label: info.label });
         // Rule 2a (catalog §7.1, FF2): every restored shard in the `buckets` layout fences its reports again.
         if (this.reportsLive()) this.reports.owe(info.nonce);
@@ -9392,23 +9646,31 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   // ------------------------------------------------------------------ import (admin: `ember import`, contracts "Importing from Convex")
 
-  /** Runs an import step; a failure comes back as `{ ok: false }` (`ImportConflict`, `ValidationError`, ...). */
-  private importOp<T>(shard: string, write: boolean, fn: () => T): FileResult<T> {
+  /**
+   * Runs an import step; a failure comes back as `{ ok: false }` (`ImportConflict`, `ValidationError`, ...). `arm`: whether
+   * what it wrote needs the alarm, set in the same transaction.
+   */
+  private importOp<T>(shard: string, write: boolean, fn: () => T, arm?: () => boolean): FileResult<T> {
     this.setShardName(shard);
     if (this.refused) return { ok: false, code: this.refused.code, message: this.refused.message };
     try {
       if (!write) return { ok: true, value: fn() };
       // The rows and the epoch together: a client must never resume from a version that no longer describes the data.
       const epoch = crypto.randomUUID();
+      if (arm) this.beforeArmInside();
       const value = this.driver.transaction(() => {
         const out = fn();
         this.setMeta("epoch", epoch);
         this.gidx.carry(this.epoch, epoch);
+        this.proj.carry(this.epoch, epoch);
+        if (arm?.()) this.armInside();
         return out;
       });
+      this.insideEnded(true);
       this.resetForImport(epoch);
       return { ok: true, value };
     } catch (e) {
+      this.insideEnded(false);
       const { code, message } = errorInfo(e);
       return { ok: false, code, message };
     }
@@ -9447,7 +9709,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const gated = await this.importGate(shard);
     if (gated) return gated;
     const r = this.importOp(shard, true, () => this.engine.importer.begin(o));
-    if (r.ok) this.holdDue();
+    if (r.ok) this.holdForImport();
     if (r.ok && !this.refused) this.gidx.rewritten();
     // The tables are in classic storage from here on.
     this.due.resetStore();
@@ -9457,48 +9719,61 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * An import's call (due-indexes.md §6.4): the due bindings wait for its end, or 15 minutes after its last call. Their
-   * handlers read tables a later batch may bring: a missing reference must not look like a deleted one.
+   * handlers read tables a later batch may bring: a missing reference must not look like a deleted one. The projections
+   * wait too (`ProjectionSender.holdForImport`).
    */
-  private holdDue(): void {
-    if (!this.refused) this.due.holdForImport(Date.now());
+  private holdForImport(): void {
+    if (this.refused) return;
+    this.due.holdForImport(Date.now());
+    this.proj.holdForImport();
   }
 
   async importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<FileResult<ImportBatchResult & { deleted: number }>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
-    this.holdDue();
+    this.holdForImport();
     // `global:main`'s `.replicated()` tables (#371): a batch logs its changes as a commit does (both layouts deliver them
     // from the log), inside its transaction, so the migration's pause and the pull layout's cap refuse it whole.
     let logged = false;
     const log = this.replicated.has(o.table) && this.isReplicatedSource;
     // A due binding with entries or a marker applies its write rules (due-indexes.md §5.4); its minimum is read again.
     const dueRules = !this.refused && this.due.importNeedsChanges(o.table);
-    // A global index's pairs, as a commit writes them. A step that has some takes a version, which its changes have no
+    // A global index's pairs and a projection's mark, as a commit writes them. A step that has some takes a version, which its changes have no
     // record of: the boot reads it from the meta row.
     const indexed = this.gidx.covers(o.table);
+    const projected = this.proj.covers(o.table);
     let touched = false;
-    const onChanges = log || dueRules || indexed ? (changes: RowChange[]) => {
+    const onChanges = log || dueRules || indexed || projected ? (changes: RowChange[]) => {
       if (log) logged = this.logReplicatedWrite(changes, Date.now(), false) || logged;
       if (dueRules) this.due.onChanges(changes);
       if (indexed) touched = this.gidx.onChanges(changes, this.version + 1, Date.now()) || touched;
+      if (projected && changes.length) {
+        this.proj.onChanges(changes, Date.now());
+        touched = true;
+      }
     } : undefined;
+    // The push drain or the publisher's turn, as after a commit that logged; or what waits for the import's end.
+    const arm = () => logged || this.due.needsArm || (projected && this.proj.nextAt(Date.now()) !== null);
     const out = this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) }) : { written: 0, invalid: [] };
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };
       if (touched) this.setMeta("version", String(this.version + 1));
+      this.due.dropCaches(o.table);
       return { ...r, deleted: d.deleted };
-    });
+    }, arm);
     if (out.ok && touched) this.version++;
-    // The push drain or the publisher's turn, as after a commit that logged.
-    this.due.dropCaches(o.table);
-    if (logged || this.due.needsArm) this.armAlarm();
+    if (!out.ok) {
+      // The hold was renewed all the same.
+      this.due.dropCaches(o.table);
+      if (this.due.needsArm) this.armAlarm();
+    }
     return out;
   }
 
   async importFiles(shard: string, rows: ImportFileRow[]): Promise<FileResult<{ written: number }>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
-    this.holdDue();
+    this.holdForImport();
     const r = this.importOp(shard, true, () => this.engine.importer.files(rows));
     if (this.due.needsArm) this.armAlarm();
     return r;
@@ -9507,17 +9782,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Derived state after the batches; staged indexes are filled by the alarm's backfill. */
   async importFinish(shard: string): Promise<FileResult<ImportFinishResult>> {
     const r = this.importOp(shard, true, () => {
+      const written = this.engine.importer.touched();
       const out = this.engine.importer.finish();
       // With the staged indexes: nothing else would fill them.
       if (out.staged.length) this.setMeta("backfill", "1");
+      // The aggregates are other ones now, also where a row was sent since the last batch: after a pause longer than the hold.
+      this.proj.rewritten(written);
+      this.proj.releaseImport();
+      // Failed, it is called again: the rows still wait for it.
+      this.due.resetStore();
+      this.due.releaseImport();
+      this.lastArmed = undefined;
+      this.resetAlarmCache();
       return out;
-    });
-    this.due.resetStore();
-    // Failed, it is called again: the rows still wait for it.
-    if (r.ok) this.due.releaseImport();
-    this.lastArmed = undefined;
-    this.resetAlarmCache();
-    this.armAlarm();
+    }, () => true);
+    if (!r.ok) {
+      this.due.resetStore();
+      this.lastArmed = undefined;
+      this.resetAlarmCache();
+      this.armAlarm();
+    }
     this.kickOutbox();
     return r;
   }
@@ -9718,6 +10002,8 @@ export const SHARD_ENTRY_POINTS = [
   "gidxReceive",
   "gidxLookup",
   "gidxManage",
+  "projReceive",
+  "projRead",
   "dirRootEvidence",
   "registerShard",
   "dirStart",
@@ -9758,6 +10044,7 @@ export const SHARD_ENTRY_POINTS = [
   "authSessionEvents",
   "authSessionSkip",
   "checkIdentity",
+  "holdsRows",
   "enqueueJob",
   "cancelJob",
   "dueArm",
@@ -9823,7 +10110,7 @@ const isCapError = (e: unknown): boolean => e instanceof EmberError && (e.code =
 /** `ember replicas migrate`'s pause refused the commit (`refuseIfPaused`): nothing ran, a job waits uncharged (A-M1). */
 const isPauseError = (e: unknown): e is EmberError => e instanceof EmberError && e.code === "Unavailable" && (e.data as UnavailableData | undefined)?.reason === "maintenance";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
-export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirReport", "dirReportFence", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared", "dirCheckOccupancy", "gidxReceive", "gidxLookup", "gidxManage"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
+export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirReport", "dirReportFence", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared", "dirCheckOccupancy", "gidxReceive", "gidxLookup", "gidxManage", "projReceive", "projRead"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
 Shard.guardAppEntryPoints(SHARD_ENTRY_POINTS.filter((n) => !(DIR_ENTRY_POINTS as readonly string[]).includes(n)));
 Shard.recordDirectoryEntryPoints(DIR_ENTRY_POINTS);

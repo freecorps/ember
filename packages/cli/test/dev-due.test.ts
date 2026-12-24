@@ -111,6 +111,7 @@ it("a reload that adds a binding wakes the local shards: a row already due in an
   await call("mutation", "tasks:add", { at: Date.now() - 1 }, "room:idle");
   schema('.due("at", internal.tasks.done)');
   await session.reload("code");
+  await session.idle();
   // Nobody calls the shard until well after: its first call would boot it, and a boot arms.
   await new Promise((r) => setTimeout(r, 2_000));
   const asked = Date.now();

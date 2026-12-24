@@ -12,6 +12,7 @@ import { TABLE_SEP } from "./components.ts";
 import { EmberError } from "./errors.ts";
 import type { MutationCtx, TableNamesIn } from "./functions.ts";
 import type { AnyDataModel, GenericDataModel, SchemaManifest } from "./schema.ts";
+import type { AnyClaims } from "./types.ts";
 
 /** One write of a row, as triggers see it (the same shape as convex-helpers' `Change`). */
 export type Change<D extends { _id: unknown } = { _id: string; [k: string]: unknown }> =
@@ -23,14 +24,14 @@ export type Change<D extends { _id: unknown } = { _id: string; [k: string]: unkn
  * What a trigger gets: a mutation ctx over the app's tables (writes fire triggers too), sharing the mutation's
  * transaction, identity, `now` and seeded `random`.
  */
-export type TriggerCtx<DM extends GenericDataModel = AnyDataModel> = Omit<MutationCtx<DM>, "component">;
+export type TriggerCtx<DM extends GenericDataModel = AnyDataModel, Claims = AnyClaims> = Omit<MutationCtx<DM, Claims>, "component">;
 
 /** A trigger of table `T`. Synchronous (a Promise is refused with `AsyncHandler`); a throw aborts the write. */
-export type Trigger<DM extends GenericDataModel, T extends TableNamesIn<DM>> = (ctx: TriggerCtx<DM>, change: Change<DM[T]["document"]>) => void;
+export type Trigger<DM extends GenericDataModel, T extends TableNamesIn<DM>, Claims = AnyClaims> = (ctx: TriggerCtx<DM, Claims>, change: Change<DM[T]["document"]>) => void;
 
 /** `defineTriggers` input: one trigger or a list (run in order) per app table. */
-export type TriggersInput<DM extends GenericDataModel> = {
-  [T in TableNamesIn<DM>]?: Trigger<DM, T> | ReadonlyArray<Trigger<DM, T>>;
+export type TriggersInput<DM extends GenericDataModel, Claims = AnyClaims> = {
+  [T in TableNamesIn<DM>]?: Trigger<DM, T, Claims> | ReadonlyArray<Trigger<DM, T, Claims>>;
 };
 
 const TRIGGERS = Symbol.for("ember.triggers");
@@ -66,7 +67,7 @@ export interface TriggersDefinition {
   readonly tables: Readonly<Record<string, ReadonlyArray<(ctx: unknown, change: Change) => void>>>;
 }
 
-export type DefineTriggers<DM extends GenericDataModel> = (triggers: TriggersInput<DM>) => TriggersDefinition;
+export type DefineTriggers<DM extends GenericDataModel, Claims = AnyClaims> = (triggers: TriggersInput<DM, Claims>) => TriggersDefinition;
 
 /** Untyped; `_generated/server` re-exports it typed with the app's DataModel. */
 export const defineTriggers: DefineTriggers<AnyDataModel> = (input) => triggersOf(input);

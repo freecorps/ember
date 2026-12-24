@@ -8,7 +8,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { constants as vmConstants, runInThisContext } from "node:vm";
-import { cronList, setEnvSource, type EnvSource } from "@freecorps/ember-server";
+import { cronList, type AppDefinition, type EnvSource, type ProjectionManifest, setEnvSource } from "@freecorps/ember-server";
 import * as esbuild from "esbuild";
 import type { AuthStaticSettings } from "@freecorps/ember-auth";
 import { authTodoRecorder, authTodosLeft, explainAuthTodos, type AuthTodo, type AuthTodoRecorder } from "./auth-todo.ts";
@@ -101,6 +101,21 @@ export function globalRuntimeProblem(schema: { tables?: Record<string, unknown> 
   return `schema.ts declares global indexes ({ global: true } on ${names.join(", ")}), but the bundled @freecorps/ember-runtime does not keep them (its package.json has no "ember": { "globalIndexes" }): the directory would never learn of a row, and no lookup would work. Upgrade @freecorps/ember-runtime to a version with global indexes, or remove the option.`;
 }
 
+/** The same for projections (#249, docs/design/projections.md): `"ember": { "projections": n }`. Null: none. */
+export function runtimeProjections(projectDir: string, cliRoot: string = CLI_ROOT): number | null {
+  const p = packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.projections;
+  return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
+}
+
+/** `dueRuntimeProblem`, for `defineApp({ projections })`: a runtime without them would keep no row. */
+export function projectionRuntimeProblem(projections: ReadonlyArray<{ name: string }>, support: number | null | undefined): string | null {
+  if ((support ?? 0) >= 1 || !projections.length) return null;
+  return `ember.config.ts names projections (${projections.map((p) => p.name).join(", ")}), but the bundled @freecorps/ember-runtime does not keep them (its package.json has no "ember": { "projections" }): no row would ever be sent. Upgrade @freecorps/ember-runtime to a version with projections, or remove them from defineApp.`;
+}
+
+/** The projections of the evaluated app. `composeApp` checked them. */
+export const projectionsOf = (loaded: Pick<LoadedProject, "app"> | undefined): ProjectionManifest[] => ((loaded?.app as AppDefinition | undefined)?.projections ?? []).map((p) => p.manifest);
+
 /**
  * Whether the bundled `@freecorps/ember-runtime` copies subscriptions (#235; its package.json
  * `"ember": { "subscriptionReplica": 1 }`): an older one's resync of an organization leaves them out, which deletes them
@@ -110,7 +125,7 @@ export function runtimeSubscriptionReplica(projectDir: string, cliRoot: string =
   return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.subscriptionReplica === 1;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown } };
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown; projections?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
@@ -270,7 +285,7 @@ export type AuthMode =
       /** ember/auth.config.ts subscribes to session events (`ember.replicate.events.session`, #235). */
       sessionEvents?: boolean;
     }
-  | { kind: "remote"; from: string; sessionLookup?: import("./config.ts").SessionLookupConfig }
+  | { kind: "remote"; from: string; sessionLookup?: import("./config.ts").SessionLookupConfig; sessionsWithoutClaims?: true; issuer?: string }
   | null;
 
 export function authModeOf(project: Project, files: Pick<ProjectFiles, "authConfig">, env?: string): AuthMode {
@@ -280,8 +295,10 @@ export function authModeOf(project: Project, files: Pick<ProjectFiles, "authConf
     if (s.turnstile) throw new Error(`ember.json auth.turnstile protects this project's own sign-up/sign-in: with auth.from (SSO) set it on the identity project`);
     // A project name is resolved to its URL by `ember deploy` (registry, sso.ts); other commands need the URL.
     if (!/^https?:\/\//.test(s.from)) throw new Error(`auth.from "${s.from}" is a project name: \`ember deploy\` resolves it through the account registry; for ${env ?? "this command"} set environments.${env ?? "<env>"}.auth.from to the identity project's URL`);
-    return { kind: "remote", from: s.from, ...(s.sessionLookup ? { sessionLookup: s.sessionLookup } : {}) };
+    return { kind: "remote", from: s.from, ...(s.sessionLookup ? { sessionLookup: s.sessionLookup } : {}), ...(s.sessionsWithoutClaims ? { sessionsWithoutClaims: true as const } : {}), ...(s.issuer !== undefined ? { issuer: s.issuer } : {}) };
   }
+  if (s.issuer !== undefined) throw new Error(`ember.json auth.issuer is the issuer of auth.from's JWTs: set auth.from too (this project's own is auth.url)`);
+  if (s.sessionsWithoutClaims) throw new Error(`ember.json auth.sessionsWithoutClaims is about the session tokens of auth.from: set auth.from too`);
   if (s.sessionLookup) {
     throw new Error(`ember.json auth.sessionLookup checks sessions of auth.from's JWTs: set auth.from too (a project with its own auth checks sessions in its Auth DO)`);
   }
@@ -318,6 +335,7 @@ export function workerEntrySource(
 ): string {
   const outboxOpts = (a: Extract<AuthMode, { kind: "local" }>) => `{ shard: ${JSON.stringify(a.syncShard)}${replicate ? `, replicate: ${JSON.stringify(replicate)}` : ""} }`;
   // Only with `users:sync` (the outbox's function): without it every user write would journal rows nobody reads.
+  const origin = (a: Extract<AuthMode, { kind: "remote" }>) => (a.issuer === undefined ? "" : `, issuer: ${JSON.stringify(a.issuer)}`) + (a.sessionsWithoutClaims ? ", sessionsWithoutClaims: true" : "");
   const sync = (a: Extract<AuthMode, { kind: "local" }>) => (a.profileSync === false ? "" : ", onUserChange: outbox.onUserChange");
   if (!files.schema) throw new Error("ember/schema.ts is missing (it must `export default defineSchema(...)`)");
   const lazyMods = files.modules.filter((m) => lazy.has(m.path));
@@ -356,9 +374,9 @@ export function workerEntrySource(
               ? [
                   `// sensitive functions: the session (sid) is checked at ${auth.sessionLookup.url} (ember.json auth.sessionLookup, PLAN §22 L14);`,
                   `// secret ${auth.sessionLookup.secretEnv ?? SESSION_LOOKUP_SECRET_DEFAULT} (\`ember env set\`).`,
-                  `const auth = remoteAuth({ from: ${JSON.stringify(auth.from)}, sessionLookup: ${JSON.stringify(auth.sessionLookup)} });`,
+                  `const auth = remoteAuth({ from: ${JSON.stringify(auth.from)}, sessionLookup: ${JSON.stringify(auth.sessionLookup)}${origin(auth)} });`,
                 ]
-              : [`const auth = remoteAuth({ from: ${JSON.stringify(auth.from)} });`]),
+              : [`const auth = remoteAuth({ from: ${JSON.stringify(auth.from)}${origin(auth)} });`]),
           ]
         : ["const auth = undefined;"];
   const lines = [
@@ -786,6 +804,8 @@ export interface WorkerBuild {
   dueIndexes?: number | null;
   /** The bundled runtime's global-index support (`runtimeGlobalIndexes`); null or absent: none (`globalRuntimeProblem`). */
   globalIndexes?: number | null;
+  /** The bundled runtime's support for projections (`runtimeProjections`); null or absent: none (`projectionRuntimeProblem`). */
+  projections?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
   /** `ember.shards` > 1 (#217 c6d) as the Worker's static settings embed it; absent at N = 1. */
@@ -979,6 +999,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     replicasLayout: runtimeReplicasLayout(project.dir),
     dueIndexes: runtimeDueIndexes(project.dir),
     globalIndexes: runtimeGlobalIndexes(project.dir),
+    projections: runtimeProjections(project.dir),
     metafile: result.metafile,
     ...(local?.settings?.shards ? { authShards: { n: local.settings.shards, ...(local.settings.locationHint ? { locationHint: local.settings.locationHint } : {}) } } : {}),
   };

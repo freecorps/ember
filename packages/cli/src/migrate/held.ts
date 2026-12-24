@@ -13,6 +13,7 @@
 // is judged by started.ts alone.
 import ts from "typescript";
 import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { dbTable } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
@@ -392,8 +393,8 @@ export class Held {
       const keep = "Let the error end the call, or keep the failure yourself";
       if (caught && !isNext) return `${it}, ${caught}, starts what \`${name}\` holds, and is waited for elsewhere${first ? ` (${this.a.where(first)})` : ""}. Once synchronous the error is thrown where it starts: start it and await it in the same \`try\``;
       const differs = (why: string): string => `${it}, ${caught}: in Convex \`${name}\` keeps the failed load and answers the next one that asks with the same error, and once synchronous it is loaded again, which may answer something else (${why}). ${keep}`;
-      const by_ = caught && loud ? this.writtenAfter(start, ends, kept, loud) : undefined;
-      if (by_) return differs(by_);
+      const written = caught && loud ? this.writtenAfter(start, ends, kept, loud) : undefined;
+      if (written) return differs(written);
       const twins = [start, ...starts.filter((x) => x !== start && this.isTwin(x, start))];
       const other = sees.find((n) => !this.isAsk(n) || !twins.some((t) => this.isBeside(n, t)));
       if (caught && other) return `${it}, ${caught}: in Convex \`${name}\` keeps the failed load, which line ${this.a.line(other)} finds, and once synchronous nothing is kept. ${keep}`;
@@ -1171,7 +1172,7 @@ export class Held {
       return each ? (plain((list as ts.CallExpression & { expression: ts.PropertyAccessExpression }).expression.expression) ?? to(each)) : list;
     }
     if (["resolve", "reject"].includes(this.a.promiseStatic(x) ?? "")) return first(x.arguments, plain);
-    if (this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x)) {
+    if (this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x) || this.a.components.turnCtx(x)) {
       for (let y: ts.Expression | undefined = x; y && ts.isCallExpression(y); ) {
         const at = first(y.arguments, (z) => (isFnNode(z) ? this.asksOf(z) : plain(z)));
         if (at) return at;
@@ -1948,6 +1949,13 @@ export class Held {
         else if (x !== "auth" && x !== "meta") return everything();
         return out;
       }
+      const component = this.a.components.touches(n);
+      if (component) {
+        if (component.what === "*") return everything();
+        out.reads.add(component.what);
+        if (component.writes) out.writes.add(component.what);
+        return out;
+      }
       if (this.a.auth?.classify(n)?.k === "sync") {
         out.reads.add("*");
         return out;
@@ -1982,21 +1990,7 @@ export class Held {
   }
   /** The table of `ctx.db.<op>(...)`: named by its first argument, or by the type of the id. */
   private tableOf(op: string, args: readonly ts.Expression[]): string {
-    const a = args[0];
-    if (!a) return "*";
-    const x = skipOuter(a);
-    // (`patch("items", id, …)`; of `patch(id, …)` a literal is the id.)
-    if (ts.isStringLiteralLike(x) && (op === "insert" || op === "query" || args.length > (op === "get" || op === "delete" ? 1 : 2))) return x.text;
-    if (op === "insert" || op === "query") return "*";
-    const t = this.a.checker.getTypeAtLocation(x);
-    const names = new Set<string>();
-    for (const p of t.isUnion() ? t.types : [t]) {
-      const s = p.getProperty("__tableName");
-      const n = s && this.a.checker.getTypeOfSymbolAtLocation(s, x);
-      if (!n?.isStringLiteral()) return "*";
-      names.add(n.value);
-    }
-    return names.size === 1 ? [...names][0]! : "*";
+    return dbTable(this.a.checker, op, args) ?? "*";
   }
 
   private readonly laters = new Map<FnNode, Effects>();

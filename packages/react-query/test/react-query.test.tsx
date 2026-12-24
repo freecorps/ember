@@ -1,11 +1,11 @@
 import { QueryClient, QueryClientProvider, QueryObserver, dehydrate, hydrate, useMutation, useQuery } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmberClient, FUNCTION_SHARD, anyApi, makeFunctionReference, memorySnapshotCache, unsafeRef, type FunctionReference } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
-import { EmberQueryClient, emberHydrationKey, emberMutation, emberMutationFn, emberQuery, emberQueryKeyHashFn, prefetchEmberQuery } from "../src/index.ts";
+import { EmberQueryClient, emberHydrationKey, emberMutation, emberMutationFn, emberQuery, emberQueryKeyHashFn, prefetchEmberQuery, type EmberQueryClientOptions, type EmberQueryKey } from "../src/index.ts";
 
 const SHARD = "org:acme";
 const api = anyApi as unknown as {
@@ -15,13 +15,14 @@ const api = anyApi as unknown as {
   };
 };
 
-function setup(gcTime = 5 * 60_000, opts: { ident?: boolean; unsubscribeGraceMs?: number } = {}) {
-  const { unsubscribeGraceMs, ...serverOpts } = opts;
+function setup(gcTime = 5 * 60_000, opts: { ident?: boolean } & EmberQueryClientOptions = {}) {
+  const { unsubscribeGraceMs, subscribeTo, readKey, ssr, ...serverOpts } = opts;
   const server = new FakeEmberServer({
     ...serverOpts,
     queries: {
       "messages:list": (db, { channel }) => db.where<{ body: string }>("messages", "channel", channel).map((m) => m.body),
       "messages:docs": (db, { channel }) => db.where("messages", "channel", channel),
+      "messages:elsewhere": (db) => db.all("messages").length,
       "messages:blob": () => ({ n: 7n, bytes: new Uint8Array([1, 2, 3]) }),
       "boom:q": () => {
         throw new FakeFunctionError("nope", "exploded");
@@ -39,7 +40,7 @@ function setup(gcTime = 5 * 60_000, opts: { ident?: boolean; unsubscribeGraceMs?
     backoff: { initialMs: 5, maxMs: 10 },
   });
   const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime, retry: false } } });
-  const eqc = new EmberQueryClient(ember, unsubscribeGraceMs === undefined ? {} : { unsubscribeGraceMs }).connect(queryClient);
+  const eqc = new EmberQueryClient(ember, { ...(unsubscribeGraceMs === undefined ? {} : { unsubscribeGraceMs }), ...(subscribeTo ? { subscribeTo } : {}), ...(readKey ? { readKey } : {}), ...(ssr === undefined ? {} : { ssr }) }).connect(queryClient);
   const wrap = (ui: React.ReactNode) => render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>);
   return { server, ember, queryClient, eqc, wrap };
 }
@@ -812,6 +813,274 @@ describe("identity change (CWE-524): observed queries keep nothing of the previo
     expect(queryClient.getQueryData(key)).toBeUndefined();
     await waitFor(() => expect(screen.getByTestId("secret").textContent).toBe("secret of ana"));
     expect(server.httpRequests.slice(before).map((r) => r.authorization)).toContain(`Bearer ${jwt("ana")}`);
+    ember.close();
+  });
+});
+
+describe('subscribeTo: "cached"', () => {
+  const q = emberQuery(api.messages.list, { channel: "a" });
+
+  it("a query is live from ensureQueryData on, without an observer, until it leaves the cache", async () => {
+    const { server, ember, queryClient, eqc } = setup(undefined, { subscribeTo: "cached", unsubscribeGraceMs: 0 });
+    expect(await queryClient.ensureQueryData(q)).toEqual([]);
+    expect(eqc.subscriptionCount).toBe(1);
+    server.mutateDirect(SHARD, "messages:send", { channel: "a", body: "hi" });
+    await waitFor(() => expect(queryClient.getQueryData(q.queryKey)).toEqual(["hi"]));
+    // An observer comes and goes: the same subscription.
+    const off = new QueryObserver(queryClient, q).subscribe(() => {});
+    off();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(eqc.subscriptionCount).toBe(1);
+    expect(server.open(SHARD)[0]!.sent.filter((m) => m !== "ping" && m.t === "sub")).toHaveLength(1);
+    queryClient.removeQueries({ queryKey: q.queryKey });
+    expect(eqc.subscriptionCount).toBe(0);
+    await waitFor(() => expect(server.subscriptionCount()).toBe(0));
+    ember.close();
+  });
+
+  it("what the QueryClient held before `connect` is live too; one hydrated and removed at once is not", async () => {
+    const { ember, queryClient, eqc } = setup(undefined, { subscribeTo: "cached" });
+    const from = new QueryClient();
+    from.setQueryDefaults(q.queryKey, { queryKeyHashFn: emberQueryKeyHashFn });
+    from.setQueryData(q.queryKey, ["old"]);
+    hydrate(queryClient, dehydrate(from));
+    queryClient.removeQueries({ queryKey: q.queryKey });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(eqc.subscriptionCount).toBe(0);
+    const second = new EmberQueryClient(ember, { subscribeTo: "cached" }).connect(from);
+    expect(second.subscriptionCount).toBe(1);
+    await waitFor(() => expect(from.getQueryData(q.queryKey)).toEqual([]));
+    from.clear();
+    ember.close();
+  });
+
+  it("the default subscribes to nothing without an observer", async () => {
+    const { ember, queryClient, eqc } = setup();
+    await queryClient.ensureQueryData(q);
+    expect(eqc.subscriptionCount).toBe(0);
+    ember.close();
+  });
+
+  it("a hydrated query resumes from its value, before a component observes it", async () => {
+    const first = setup(undefined, { ident: true });
+    await prefetchEmberQuery(first.queryClient, first.ember, api.messages.list, { channel: "a" });
+    const state = dehydrate(first.queryClient);
+    const { ember, queryClient } = setup(undefined, { subscribeTo: "cached" });
+    const handed: unknown[] = [];
+    ember.hydrate = ((...h: unknown[]) => void handed.push(...h)) as never;
+    hydrate(queryClient, state);
+    await waitFor(() => expect(handed).toMatchObject([{ fn: "messages:list", value: [] }]));
+    // What it resumed from is used up: the query alone is left.
+    expect(queryClient.getQueryCache().getAll().map((x) => x.queryKey[0])).toEqual(["ember"]);
+    first.ember.close();
+    ember.close();
+  });
+
+  it("a hydrated query of a function nobody named here yet is the shard's it was read from, refetched too", async () => {
+    const from = new QueryClient({ defaultOptions: { queries: { queryKeyHashFn: emberQueryKeyHashFn } } });
+    const key: EmberQueryKey = ["ember", null, "messages:elsewhere", {}];
+    from.setQueryData(key, 7);
+    from.setQueryData(emberHydrationKey(key), { shard: "org:other", version: 1, epoch: "e", ik: "anon", fp: "of another value" });
+    const { server, ember, queryClient, eqc } = setup(undefined, { subscribeTo: "cached" });
+    hydrate(queryClient, dehydrate(from));
+    await waitFor(() => expect(queryClient.getQueryData(key)).toBe(0));
+    expect([server.subscriptionCount("org:other"), server.subscriptionCount(SHARD)]).toEqual([1, 0]);
+    expect(await queryClient.fetchQuery({ queryKey: key, queryFn: (ctx) => eqc.fetch(ctx.queryKey), staleTime: 0 })).toBe(0);
+    ember.close();
+  });
+
+  describe("a `fromAuth` query hydrated before anybody named its function", () => {
+    let n = 0;
+    const jwt = (sub: string, org: string) => `x.${Buffer.from(JSON.stringify({ sub, org, exp: 4_000_000_000, n: ++n })).toString("base64url")}.y`;
+    const claims = (t: string) => JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string; org: string };
+    /** Hydrated from the server's read in org a, by ana. */
+    function hydrated(defaultShard?: string, meta = true) {
+      // (A name nobody used yet.)
+      const fn = `notes:mine${++n}`;
+      const server = new FakeEmberServer({
+        ident: true,
+        verify: (t) => ({ subject: claims(t).sub, claims: { org: claims(t).org } }),
+        queries: {
+          // As the runtime: the claim's shard, or refused.
+          [fn]: (_db, _args, ctx) => {
+            if (ctx.shard !== `org:${(ctx.identity as unknown as { claims?: { org?: string } } | null)?.claims?.org}`) throw new FakeFunctionError("WrongShard", "wrong shard");
+            return `${ctx.shard} ${ctx.identity!.subject}`;
+          },
+        },
+        mutations: {},
+      });
+      const token = { now: jwt("ana", "a") };
+      const ember = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, auth: () => token.now, onError: () => {}, ...(defaultShard && { defaultShard }), backoff: { initialMs: 5, maxMs: 10 } });
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const eqc = new EmberQueryClient(ember, { ssr: false, subscribeTo: "cached" }).connect(queryClient);
+      const ref = makeFunctionReference<"query", Record<string, never>, string>(fn);
+      (ref as unknown as Record<symbol, unknown>)[FUNCTION_SHARD] = { kind: "org", fromClaim: "org" };
+      const key: EmberQueryKey = ["ember", null, fn, {}];
+      const from = new QueryClient({ defaultOptions: { queries: { queryKeyHashFn: emberQueryKeyHashFn } } });
+      from.setQueryData(key, "of the server");
+      if (meta) from.setQueryData(emberHydrationKey(key), { shard: "org:a", version: 1, epoch: "e", ik: "anon", fp: "of another value" });
+      hydrate(queryClient, dehydrate(from));
+      const options = () => emberQuery(ref, {});
+      const mount = () => new QueryObserver(queryClient, options()).subscribe(() => {});
+      const state = () => [queryClient.getQueryState(key)?.status, queryClient.getQueryData(key)];
+      const move = (how: string) => {
+        token.now = jwt(how === "setAuth, bob" ? "bob" : "ana", "b");
+        if (how === "the source") return (ember as unknown as { reauthAll(): Promise<void> }).reauthAll();
+        ember.setAuth(() => token.now);
+      };
+      return { server, ember, queryClient, eqc, key, options, mount, state, move };
+    }
+    const moves = [["the source", "ana"], ["setAuth, the same user", "ana"], ["setAuth, bob", "bob"]] as const;
+
+    it.each(moves.flatMap(([how, who]) => [[how, who, undefined], [how, who, "org:default"]] as const))("mounted, then the token's org changes (%s): it follows the claim (%s, default shard %s)", async (how, who, defaultShard) => {
+      const x = hydrated(defaultShard);
+      await waitFor(() => expect(x.state()).toEqual(["success", "org:a ana"]));
+      const off = x.mount();
+      await x.move(how);
+      await waitFor(() => expect(x.state()).toEqual(["success", `org:b ${who}`]));
+      expect([x.server.subscriptionCount("org:a"), x.server.subscriptionCount("org:b"), x.eqc.subscriptionCount]).toEqual([0, 1, 1]);
+      off();
+      x.ember.close();
+    });
+
+    it.each(moves)("the org changes first (%s), and then it mounts: the same (%s)", async (how, who) => {
+      const x = hydrated();
+      await waitFor(() => expect(x.state()).toEqual(["success", "org:a ana"]));
+      await x.move(how);
+      await new Promise((r) => setTimeout(r, 20));
+      const off = x.mount();
+      await waitFor(() => expect(x.state()).toEqual(["success", `org:b ${who}`]));
+      off();
+      x.ember.close();
+    });
+
+    it("restored with nothing that says where it was read: the client's default shard until its function is named", async () => {
+      const x = hydrated("org:default", false);
+      await waitFor(() => expect(x.server.subscriptionCount("org:default")).toBe(1));
+      const off = x.mount();
+      await waitFor(() => expect(x.state()).toEqual(["success", "org:a ana"]));
+      expect(x.server.subscriptionCount("org:default")).toBe(0);
+      off();
+      x.ember.close();
+    });
+
+    it("a loader that names the function moves it too, and only once", async () => {
+      const x = hydrated();
+      await waitFor(() => expect(x.state()).toEqual(["success", "org:a ana"]));
+      await x.move("the source");
+      const subscribe = vi.spyOn(x.ember, "subscribe");
+      const load = () => x.queryClient.fetchQuery({ ...x.options(), staleTime: 0 });
+      expect(await load()).toBe("org:b ana");
+      expect(await load()).toBe("org:b ana");
+      x.mount()();
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect([x.server.subscriptionCount("org:a"), x.server.subscriptionCount("org:b")]).toEqual([0, 1]);
+      x.ember.close();
+    });
+
+    it("refetched by a key that nobody's `emberQuery` built, and removed while it waits: read where the server read it", async () => {
+      const x = hydrated("org:default");
+      await Promise.resolve();
+      expect(x.eqc.subscriptionCount).toBe(1);
+      const read = x.eqc.fetch(x.key);
+      x.queryClient.removeQueries({ queryKey: x.key });
+      expect(await read).toBe("org:a ana");
+      x.ember.close();
+    });
+  });
+});
+
+describe("readKey: queries under keys of another format", () => {
+  type Key = readonly ["convexQuery", string, Record<string, unknown> | "skip"];
+  /** Counts how often it is asked. */
+  function format() {
+    let asked = 0;
+    const readKey = (key: readonly unknown[]): EmberQueryKey | undefined => {
+      asked++;
+      const [tag, name, args] = key as Key;
+      return tag === "convexQuery" ? emberQuery(unsafeRef<"query">(name), args).queryKey : undefined;
+    };
+    return { readKey, asked: () => asked };
+  }
+  const key = (channel: string): Key => ["convexQuery", "messages:list", { channel }];
+
+  it("they load and stay live under their own key; other keys are left alone", async () => {
+    const f = format();
+    const { server, ember, queryClient, eqc, wrap } = setup(undefined, { readKey: f.readKey });
+    const options = { queryKey: key("a"), queryFn: (ctx: { queryKey: readonly unknown[] }) => eqc.fetch(ctx.queryKey) as Promise<string[]>, staleTime: Infinity };
+    function Show() {
+      return <div data-testid="x">{useQuery(options).data?.join() ?? "loading"}</div>;
+    }
+    wrap(<Show />);
+    await waitFor(() => expect(screen.getByTestId("x").textContent).toBe(""));
+    act(() => void server.mutateDirect(SHARD, "messages:send", { channel: "a", body: "hi" }));
+    await waitFor(() => expect(screen.getByTestId("x").textContent).toBe("hi"));
+    expect(queryClient.getQueryData(key("a"))).toEqual(["hi"]);
+    const n = f.asked();
+    act(() => void server.mutateDirect(SHARD, "messages:send", { channel: "a", body: "there" }));
+    await waitFor(() => expect(screen.getByTestId("x").textContent).toBe("hi,there"));
+    expect(f.asked()).toBe(n);
+    expect(await queryClient.fetchQuery({ queryKey: ["mine", 1], queryFn: () => "mine" })).toBe("mine");
+    expect(eqc.subscriptionCount).toBe(1);
+    await expect(eqc.fetch(["mine", 1])).rejects.toThrow(/not an ember query key/);
+    ember.close();
+  });
+
+  it("bigint and bytes hash, whatever the order of the args; skip is not subscribed", async () => {
+    const { ember, queryClient, eqc } = setup(undefined, { readKey: format().readKey, subscribeTo: "cached" });
+    const of = (args: Record<string, unknown> | "skip") => ["convexQuery", "messages:blob", args];
+    expect(eqc.hashKey(of({ b: 1n, a: new Uint8Array([1]) }))).toBe(eqc.hashKey(of({ a: new Uint8Array([1]), b: 1n })));
+    expect(eqc.hashKey(of({ a: 1n }))).not.toBe(eqc.hashKey(of({ a: 1 })));
+    expect(eqc.hashKey(["mine", { b: 1, a: 2 }])).toBe(eqc.hashKey(["mine", { a: 2, b: 1 }]));
+    queryClient.setQueryData(of("skip"), null);
+    expect(eqc.subscriptionCount).toBe(0);
+    // The QueryClient hashes them so by itself; an equal key read meanwhile waits for the same subscription.
+    let subscribed = 0;
+    const subscribe = ember.subscribe.bind(ember) as (...a: unknown[]) => () => void;
+    ember.subscribe = ((...a: unknown[]) => (subscribed++, subscribe(...a))) as never;
+    const both = await Promise.all([queryClient.fetchQuery({ queryKey: of({ a: 1n }), queryFn: (ctx) => eqc.fetch(ctx.queryKey) }), eqc.fetch(of({ a: 1n }))]);
+    expect(both).toEqual(Array(2).fill({ n: 7n, bytes: new Uint8Array([1, 2, 3]) }));
+    expect([subscribed, eqc.subscriptionCount]).toEqual([1, 1]);
+    ember.close();
+  });
+
+  it("sign-out leaves nothing of them, as with ember keys", async () => {
+    const { ember, queryClient, eqc } = setup(undefined, { readKey: format().readKey });
+    ember.setAuth(() => "user:ana:4000000000");
+    await queryClient.fetchQuery({ queryKey: key("a"), queryFn: (ctx) => eqc.fetch(ctx.queryKey) });
+    queryClient.setQueryData(["mine"], 1);
+    ember.clearAuth();
+    expect(queryClient.getQueryCache().getAll().map((x) => x.queryKey[0])).toEqual(["mine"]);
+    ember.close();
+  });
+
+  it("an observed one shows nothing of the previous identity, as with ember keys", async () => {
+    const { server, ember, queryClient, eqc } = setup(undefined, { readKey: format().readKey });
+    server.mutateDirect(SHARD, "messages:send", { channel: "a", body: "hi" });
+    ember.setAuth(() => "user:ana:4000000000");
+    const seen: unknown[] = [];
+    const off = new QueryObserver<unknown>(queryClient, { queryKey: key("a"), queryFn: (ctx) => eqc.fetch(ctx.queryKey), staleTime: Infinity }).subscribe((r) => seen.push(r.data));
+    await waitFor(() => expect(seen.at(-1)).toEqual(["hi"]));
+    ember.setAuth(() => "user:bob:4000000000");
+    expect(queryClient.getQueryData(key("a"))).toBeUndefined();
+    await waitFor(() => expect(seen.at(-1)).toBeUndefined());
+    await waitFor(() => expect(seen.at(-1)).toEqual(["hi"]));
+    off();
+    ember.close();
+  });
+
+  it("on a server they are fetched over HTTP, and the browser resumes from them", async () => {
+    const server = setup(undefined, { ident: true, readKey: format().readKey, ssr: true });
+    await server.queryClient.prefetchQuery({ queryKey: key("a"), queryFn: (ctx) => server.eqc.fetch(ctx.queryKey) });
+    expect(server.server.history).toHaveLength(0);
+    const { ember, queryClient } = setup(undefined, { readKey: format().readKey });
+    const handed: unknown[] = [];
+    ember.hydrate = ((...h: unknown[]) => void handed.push(...h)) as never;
+    hydrate(queryClient, dehydrate(server.queryClient));
+    const off = new QueryObserver(queryClient, { queryKey: key("a"), staleTime: Infinity }).subscribe(() => {});
+    expect(handed).toMatchObject([{ fn: "messages:list", args: { channel: "a" }, value: [] }]);
+    off();
+    server.ember.close();
     ember.close();
   });
 });

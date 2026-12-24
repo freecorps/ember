@@ -112,13 +112,14 @@ export const REPLICATED_MODEL_PATHS = [
 
 /**
  * The global indexes' model check (#248, docs/design/routing.md §4; `bun run --cwd packages/runtime test:model:gidx`):
- * the model, the checker it shares with the catalog's, and the file whose protocol it describes.
+ * the model, the checker it shares with the catalog's, and the file whose protocol it describes. And the projections'
+ * (#249, `test:model:projections`), in the same row: that model runs the code of projection-rules.ts itself.
  */
 export const GIDX_MODEL_PATHS = [
-  /^packages\/runtime\/test\/gidx-model\//,
+  /^packages\/runtime\/test\/(gidx|projection)-model\//,
   /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
   /^packages\/runtime\/package\.json$/,
-  /^packages\/server\/src\/gidx\.ts$/,
+  /^packages\/server\/src\/(gidx|projection-rules)\.ts$/,
 ];
 
 /**

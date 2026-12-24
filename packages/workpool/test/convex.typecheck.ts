@@ -1,5 +1,5 @@
 // The types of `/convex`, as Convex's: checked by `tsc -b`, never run.
-import { v, type ActionCtx, type FunctionReference, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
+import { v, type ActionCtx, type AnyDataModel, type FunctionReference, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { vOnCompleteArgs, Workpool, type OnCompleteArgs, type RunResult, type Status, type WorkId, type WorkpoolComponent } from "../src/convex.ts";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -26,6 +26,29 @@ assert<Equal<typeof inAction, Promise<WorkId>>>();
 assert<Equal<typeof batch, WorkId[]>>();
 assert<Equal<typeof state, Status>>();
 assert<Equal<typeof states, Promise<Status[]>>>();
+
+// As codegen writes the references of `vOnCompleteArgs(v.object({ … }))` and of `vOnCompleteArgs()`.
+type Any = ReturnType<typeof JSON.parse>;
+type Generated<C> = C & { workId: string; result: { kind: "success"; returnValue?: Any } | { kind: "failed"; error: string; errorData?: Any } | { kind: "canceled" } };
+declare const ofContext: FunctionReference<"mutation", "internal", Generated<{ context: { docId: string } }>, null>;
+declare const ofNone: FunctionReference<"mutation", "internal", Generated<{ context?: Any }>, null>;
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofContext, context: { docId: "d" } });
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofNone, context: 1 });
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofNone });
+// @ts-expect-error the onComplete takes another context
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofContext, context: { docId: 1 } });
+// Those whose validator would refuse what the pool gives them.
+type Finished = Generated<unknown>["result"];
+declare const noContext: FunctionReference<"mutation", "internal", { workId: string; result: Finished }, null>;
+declare const noReturnValue: FunctionReference<"mutation", "internal", { workId: string; context?: Any; result: { kind: "success" } | { kind: "failed"; error: string } | { kind: "canceled" } }, null>;
+declare const untyped: FunctionReference<"mutation", "internal", Any, null>;
+// @ts-expect-error the onComplete takes no context
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: noContext, context: { docId: "d" } });
+// @ts-expect-error nor when it is given none, as in Convex's types
+pool.enqueueMutationBatch(m, write, [{ n: 1 }], { onComplete: noContext });
+// @ts-expect-error the onComplete's success has no returnValue
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: noReturnValue });
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: untyped, context: 1 });
 
 // @ts-expect-error the arguments are the function's
 pool.enqueueAction(m, summarize, { docId: 1 });
@@ -57,3 +80,7 @@ pool.defineOnComplete({ handler: async () => {} });
 
 const args = vOnCompleteArgs(v.string());
 assert<Equal<NonNullable<(typeof args)["type"]>["context"], string>>();
+
+// A helper of the app takes the app's own `MutationCtx`, whose claims are typed (`_generated/claims.d.ts`).
+declare function note(ctx: MutationCtx<AnyDataModel, { sid: string; org?: string }>): null;
+pool.defineOnComplete({ handler: (ctx) => note(ctx) });

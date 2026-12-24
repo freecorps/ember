@@ -2,7 +2,8 @@
  * `verify(token)` for the Ember Worker (PLAN §9):
  *   (a) short-lived JWT (jwt plugin, EdDSA) verified locally against a cached JWKS
  *       (embedded at deploy + refreshed on unknown `kid` / TTL);
- *   (b) signed cookie-cache value (`<project>.session_data`) verified locally with the secret;
+ *   (b) signed cookie-cache value (`<project>.session_data`) verified locally with the secret (never with `ember.claims`:
+ *       the cache has none of them, so (c));
  *   (c) opaque session token → authoritative lookup in the Auth DO (or the identity project).
  * `sensitive` forces (c) for every token kind, so a revoked session is rejected immediately.
  *
@@ -25,9 +26,20 @@ export type SessionInfo = {
   name?: string;
   emailVerified?: boolean;
   org?: string | null;
+  /**
+   * Only from the Auth DO of an app with `ember.claims` (#651): every claim that a JWT minted from this session now would
+   * carry, registered names aside, the ones above included (the app may replace or remove them).
+   */
+  claims?: Record<string, unknown>;
 };
 
-export type SessionQuery = { token: string } | { sessionId: string } | { headers: [string, string][] };
+/**
+ * `renewal`: a credential that was accepted is asked about again, by the id of its session or API key (`TokenRenewal`). Its
+ * `extend` is the credential itself when its client is there: a session is then looked up by it, as in a request of its own,
+ * which may extend the session. A key never is (that would count a use): the Auth object tells the one id from the other.
+ * Without a lookup by id (`lookupBySessionId: false`) it goes with the token, for the lookup to compare.
+ */
+export type SessionQuery = { token: string; renewal?: { sid?: string; used: boolean } } | { sessionId: string; renewal?: { extend?: string } } | { headers: [string, string][] };
 
 /**
  * A Better Auth session as its API answers it (`get-session`, the session/user rows) → `SessionInfo`. The body may
@@ -85,9 +97,15 @@ export interface VerifierConfig {
   /** Decoder for (b) (`verify.ts` passes Better Auth's); without one a cookie cache is treated as absent. */
   readCookieCache?: CookieCacheReader;
   /** (c) authoritative lookup. */
-  lookup: (q: SessionQuery) => Promise<SessionInfo | null>;
+  lookup: (q: SessionQuery, o: { sensitive: boolean }) => Promise<SessionInfo | null>;
   /** Treat every verify as sensitive (always (c)). */
   sensitive?: boolean;
+  /**
+   * The app has `ember.claims`: (b) is not used, since a cookie cache has none of what it returns (#651). A cached session
+   * is looked up instead, as for `sensitive`. The value is how long, in seconds, what a session token answered may be used
+   * (`ember.jwtTtl`): its identity ends then, or with the session, as a JWT minted now would.
+   */
+  appClaims?: number;
   /** Can the lookup resolve `{ sessionId }`? (false for SSO: sensitive + JWT fails closed, unless `sessionCheck`). */
   lookupBySessionId?: boolean;
   /**
@@ -109,6 +127,11 @@ export type VerifyOptions = {
    * cached keys keep verifying and an unknown `kid` still fetches on demand.
    */
   waitUntil?: (p: Promise<unknown>) => void;
+  /**
+   * A socket's token is asked about again (`EmberAuthHook.renews`), and this is whose it was. It is checked by its id, as a
+   * JWT minted from it is: an API key is not used up by it, and a session is extended only if its client `used` the socket.
+   */
+  renewal?: { subject: string; sid?: string; used: boolean };
 };
 export type VerifyResult = { identity: Identity; via: AuthVia };
 
@@ -142,13 +165,16 @@ export function classifyToken(token: string): TokenKind {
   return "session-token";
 }
 
-const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined): Identity => {
-  const claims: Record<string, unknown> = { sid: s.sessionId };
-  if (s.email !== undefined) claims.email = s.email;
-  if (s.name !== undefined) claims.name = s.name;
-  if (s.emailVerified !== undefined) claims.emailVerified = s.emailVerified;
-  if (s.org) claims.org = s.org;
-  const id: Identity = { subject: s.userId, exp: Math.floor(s.expiresAt / 1000), claims };
+/** `until`: the latest `exp` it may have (`VerifierConfig.appClaims`). */
+const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined, until = Infinity): Identity => {
+  const claims: Record<string, unknown> = { ...s.claims, ...(s.sessionId ? { sid: s.sessionId } : {}) };
+  if (!s.claims) {
+    if (s.email !== undefined) claims.email = s.email;
+    if (s.name !== undefined) claims.name = s.name;
+    if (s.emailVerified !== undefined) claims.emailVerified = s.emailVerified;
+    if (s.org) claims.org = s.org;
+  }
+  const id: Identity = { subject: s.userId, exp: Math.min(Math.floor(s.expiresAt / 1000), until), claims };
   if (issuer) id.issuer = issuer;
   return id;
 };
@@ -396,11 +422,14 @@ export function createVerifier(cfg: VerifierConfig) {
   if (cfg.audience) verifyOpts.audience = cfg.audience;
   const verifyJwt = (token: string, waitUntil?: (p: Promise<unknown>) => void) => cacheOf(token).verifyJwt(token, verifyOpts, waitUntil);
 
-  async function fromSession(q: SessionQuery, expectUser?: string): Promise<VerifyResult | null> {
-    const s = await cfg.lookup(q);
+  async function fromSession(q: SessionQuery, sensitive: boolean, expectUser?: string): Promise<VerifyResult | null> {
+    // From before the question: what is said may be as old as that, and a slow answer must not outlast a newer one.
+    const asked = now();
+    const s = await cfg.lookup(q, { sensitive });
     if (!s || s.expiresAt <= now()) return null;
     if (expectUser !== undefined && s.userId !== expectUser) return null;
-    return { identity: sessionIdentity(s, cfg.issuer), via: "session" };
+    const until = cfg.appClaims === undefined ? undefined : Math.floor(asked / 1000) + cfg.appClaims;
+    return { identity: sessionIdentity(s, cfg.issuer, until), via: "session" };
   }
 
   async function cookieCachePayload(headers: Headers, secure: boolean | "both") {
@@ -417,7 +446,7 @@ export function createVerifier(cfg: VerifierConfig) {
   async function fromCookieCache(headers: Headers, secure: boolean | "both", sensitive: boolean): Promise<VerifyResult | null | undefined> {
     const p = await cookieCachePayload(headers, secure);
     if (!p) return undefined;
-    if (sensitive) return fromSession({ sessionId: p.session.id }, p.user.id);
+    if (sensitive || cfg.appClaims) return fromSession({ sessionId: p.session.id }, sensitive, p.user.id);
     const org = p.session.activeOrganizationId;
     return {
       identity: sessionIdentity(
@@ -453,9 +482,11 @@ export function createVerifier(cfg: VerifierConfig) {
           if (!alive) return null;
         } else {
           if (cfg.lookupBySessionId === false) return null;
-          const live = await fromSession({ sessionId: payload.sid }, payload.sub);
+          const live = await fromSession({ sessionId: payload.sid }, true, payload.sub);
           // The session is live, but the token still says when it was issued: a shard's revocation reads it.
           if (live && typeof payload.iat === "number") live.identity.iat = payload.iat;
+          // So it ends with the token too: who may do what by `ember.claims` is never vouched for beyond it.
+          if (live && cfg.appClaims && typeof payload.exp === "number") live.identity.exp = Math.min(live.identity.exp ?? payload.exp, payload.exp);
           return live;
         }
       }
@@ -472,7 +503,9 @@ export function createVerifier(cfg: VerifierConfig) {
       const headers = new Headers({ cookie: `${cfg.cookie.prefix}.session_data=${token}` });
       return (await fromCookieCache(headers, false, sensitive)) ?? null;
     }
-    return fromSession({ token });
+    const { renewal } = o;
+    if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, sensitive, renewal.subject);
+    return fromSession({ token, ...(renewal && cfg.lookupBySessionId === false ? { renewal } : {}) }, sensitive, renewal?.subject);
   }
 
   /**
@@ -488,14 +521,16 @@ export function createVerifier(cfg: VerifierConfig) {
     // Only the cookie-cache variant(s) the request carries are decoded (none: no work at all).
     // (No "=" in the name: a chunked cache is `<name>.0=`, `<name>.1=`…)
     const name = `${cfg.cookie.prefix}.session_data`;
-    if (cookie.includes(name)) {
+    const hasToken = cookie.includes(`${cfg.cookie.prefix}.session_token=`);
+    // `ember.claims`: the session cookie next to the cache says which session it is, as when there is no cache.
+    if (cookie.includes(name) && !(cfg.appClaims && hasToken)) {
       const secure = cookie.includes(`__Secure-${name}`);
       const plain = cookie.split(";").some((c) => c.trimStart().startsWith(name));
       const cached = await fromCookieCache(request.headers, secure && plain ? "both" : secure, sensitive);
       if (cached !== undefined) return cached;
     }
-    if (!cookie.includes(`${cfg.cookie.prefix}.session_token=`)) return null;
-    return fromSession({ headers: [["cookie", cookie]] });
+    if (!hasToken) return null;
+    return fromSession({ headers: [["cookie", cookie]] }, sensitive);
   }
 
   return {

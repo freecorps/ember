@@ -38,8 +38,13 @@ interface ValidatorBase<T, Opt extends Optionality, FieldPaths extends string, D
   readonly defaultValue?: unknown;
   /** A copy with a description. */
   describe(text: string): this;
-  /** Phantom: never set at runtime. */
-  readonly type?: T;
+  /**
+   * For TypeScript alone, as in Convex: the type of the values (`typeof loan.type`), with `undefined` for an optional one.
+   * Never there at runtime.
+   */
+  readonly type: [Opt, D] extends ["optional", false] ? T | undefined : T;
+  /** Phantom: the type of the values, whether it is optional or not (`Infer`). */
+  readonly __type?: T;
   /** Phantom: dotted paths into this value (objects only), for index field typing. */
   readonly fieldPaths?: FieldPaths;
   /** Phantom: has a default. */
@@ -204,7 +209,7 @@ export type ArrayValidator<T> = VArray<T[]>;
 export type ObjectValidator<F extends PropertyValidators, Opt extends Optionality = "required"> = VObject<ObjectType<F>, F, Opt>;
 
 export type GenericValidator = Validator<any, Optionality, any, boolean>;
-export type Infer<V extends GenericValidator> = V extends { readonly type?: infer T } ? T : never;
+export type Infer<V extends GenericValidator> = V extends { readonly __type?: infer T } ? T : never;
 /** What callers pass for `V`: like `Infer`, but fields of (nested) `v.object`s with a `.default()` are optional. */
 export type InferInput<V extends GenericValidator> = V extends { readonly kind: "object"; readonly fields: infer F extends PropertyValidators } ? ObjectInputType<F> : Infer<V>;
 export type PropertyValidators = Record<string, GenericValidator>;

@@ -36,6 +36,7 @@ import { rewriteComponentDue } from "./due.ts";
 import { checkGlobalIndexes, rewriteComponentGlobal } from "./global-index.ts";
 import type { ActionCtx } from "./functions.ts";
 import { checkChannels, type ChannelsConfig } from "./channels.ts";
+import { checkProjections, type ProjectionDefinition } from "./projection.ts";
 import { checkDashboardShape, mountDashboard, prefixDashboard, resolveDashboard, type DashboardManifest, type DashboardSpec, type DashboardSpecInput } from "./dashboard.ts";
 
 /** Separator of physical table names: `<component>$<table>`. Never valid in an app table name. */
@@ -319,6 +320,8 @@ export interface AppDefinition<Components extends Record<string, AnyComponentDef
    * no row, no version.
    */
   readonly channels: Readonly<ChannelsConfig>;
+  /** The app's projections (`defineProjection`, contracts.md "Projections"). */
+  readonly projections: readonly ProjectionDefinition[];
   /** The app's own dashboard screens (`defineApp({ dashboard })`); its refs are resolved by `composeApp`. */
   readonly dashboard: DashboardSpecInput | undefined;
   /** `defineApp({ onError })`: told of every unhandled function error (off when not given). */
@@ -386,6 +389,8 @@ export function defineApp<const Env extends PropertyValidators = {}>(
     dashboard?: DashboardSpecInput;
     /** Ephemeral channels sockets may join (contracts.md "Feature `ephemeral`"). */
     channels?: ChannelsConfig;
+    /** One small computed row per shard, where an action can list them (`defineProjection`, contracts.md "Projections"). */
+    projections?: readonly ProjectionDefinition[];
     /**
      * Told of every unhandled function error (not `defineErrors` errors, not validation/auth refusals), wherever it
      * happened; it never changes the caller's result, and its own failures are only logged. Off when not given.
@@ -399,6 +404,9 @@ export function defineApp<const Env extends PropertyValidators = {}>(
   const limits = checkLimits(opts.limits, "defineApp");
   const storage = checkStorage(opts.storage);
   const channels = checkChannels(opts.channels);
+  // Against the schema, and each other: `composeApp`.
+  if (opts.projections !== undefined && !Array.isArray(opts.projections)) throw new Error("defineApp: projections must be an array of what defineProjection(name, options) returns");
+  const projections = Object.freeze([...(opts.projections ?? [])]);
   if (opts.onError !== undefined && typeof opts.onError !== "function") throw new Error("defineApp: onError must be a function ((report, env) => void | Promise<void>)");
   const onError = opts.onError;
   const publicEnv = checkPublicEnv(opts.publicEnv, env);
@@ -417,6 +425,7 @@ export function defineApp<const Env extends PropertyValidators = {}>(
       limits,
       storage,
       channels,
+      projections,
       dashboard,
       onError,
       use(c: AnyComponentDefinition, opts: InstallOptions<unknown> = {}) {
@@ -770,6 +779,7 @@ export function hookShard(shard: string | ((config: any) => string) | undefined,
  * app's own (same manifest, same hash), so existing deployments are not migrated.
  */
 export function composeApp(input: { schema: SchemaDefinition<any, any>; functions?: unknown; app?: AppDefinition<any> | null; http?: HttpRouter | null }): ComposedApp {
+  checkProjections(input.app?.projections ?? [], input.schema.manifest);
   const appFns = flattenFunctions(input.functions ?? {});
   for (const name of appFns.keys()) {
     if (name.startsWith("@") || name.startsWith("&")) throw new Error(`Function name ${name}: "@" and "&" are reserved for components and handles`);

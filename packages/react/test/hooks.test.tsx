@@ -7,7 +7,7 @@ import { EmberClient, anyApi, unsafeRef, type FunctionReference } from "@freecor
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
-import { EmberProvider, useConnectionState, useMutation, usePaginatedQuery, useQuery, useQuerySnapshot, useSuspenseQuery, type PaginationResult } from "../src/index.ts";
+import { EmberProvider, useConnectionState, useMutation, usePaginatedQuery, useQueries, useQuery, useQuerySnapshot, useSuspenseQuery, type PaginationResult } from "../src/index.ts";
 
 const SHARD = "org:acme";
 
@@ -258,7 +258,133 @@ describe("useConnectionState", () => {
   });
 });
 
+describe("useQueries", () => {
+  type Requests = Record<string, { query: typeof api.messages.list; args: { channel: string } }>;
+  const boom = unsafeRef<"query">("boom:q");
+  /** Renders `of(names)`; `seen` has the object of each render. */
+  function mount(of: (channels: string[]) => Requests, first: string[]) {
+    const s = setup();
+    const seen: Array<Record<string, unknown>> = [];
+    let set!: (names: string[]) => void;
+    function Many() {
+      const [channels, setChannels] = useState(first);
+      set = setChannels;
+      seen.push(useQueries(of(channels)));
+      return null;
+    }
+    const view = s.wrap(<Many />);
+    return { ...s, view, seen, last: () => seen.at(-1)!, set: (names: string[]) => act(() => set(names)) };
+  }
+  const lists = (channels: string[]): Requests => Object.fromEntries(channels.map((channel) => [channel, { query: api.messages.list, args: { channel } }]));
+
+  it("each entry loads by itself and follows its query; an inline map keeps its subscriptions and the object it gave", async () => {
+    const { server, client, seen, last, set } = mount(lists, ["a", "b"]);
+    expect(seen[0]).toEqual({ a: undefined, b: undefined });
+    await waitFor(() => expect(last()).toEqual({ a: [], b: [] }));
+    act(() => void server.mutateDirect(SHARD, "messages:send", { channel: "a", body: "hi" }));
+    await waitFor(() => expect(last()).toEqual({ a: ["hi"], b: [] }));
+    const before = last();
+    set(["a", "b"]);
+    expect(last()).toBe(before);
+    expect(server.open(SHARD)[0]!.sent.filter((m) => m !== "ping" && m.t === "sub")).toHaveLength(2);
+    client.close();
+  });
+
+  it("entries come and go: the ones that stay show their value at once and are not subscribed again", async () => {
+    const { server, client, view, seen, last, set } = mount(lists, ["a", "b"]);
+    await waitFor(() => expect(last()).toEqual({ a: [], b: [] }));
+    const n = seen.length;
+    set(["b", "c"]);
+    // From the first render with the new map: nothing of the one before.
+    expect(seen[n]).toEqual({ b: [], c: undefined });
+    await waitFor(() => expect(last()).toEqual({ b: [], c: [] }));
+    const channels = () => server.open(SHARD)[0]!.sent.flatMap((m) => (m !== "ping" && m.t === "sub" ? [m.args.channel] : []));
+    expect(channels()).toEqual(["a", "b", "c"]);
+    await waitFor(() => expect(server.subscriptionCount()).toBe(2));
+    set([]);
+    expect(last()).toEqual({});
+    await waitFor(() => expect(server.subscriptionCount()).toBe(0));
+    view.unmount();
+    client.close();
+  });
+
+  it("another name, query, argument, shard or client is another request", async () => {
+    const [one, two] = [setup(), setup()];
+    for (const [s, tag] of [[one, "1"], [two, "2"]] as const) for (const shard of [SHARD, "org:other"]) for (const channel of ["a", "b"]) s.server.mutateDirect(shard, "messages:send", { channel, body: `${tag}:${shard}:${channel}` });
+    let got: unknown;
+    function Many({ request, name }: { request: { query: typeof api.messages.list; args: { channel: string }; shard?: string }; name: string }) {
+      got = useQueries({ [name]: request });
+      return null;
+    }
+    const ui = (client: EmberClient, name: string, channel: string, shard?: string, query = api.messages.list) => (
+      <EmberProvider client={client}>
+        <Many name={name} request={{ query, args: { channel }, ...(shard ? { shard } : {}) }} />
+      </EmberProvider>
+    );
+    const view = render(ui(one.client, "x", "a"));
+    const shows = (value: unknown) => waitFor(() => expect(got).toEqual(value));
+    await shows({ x: ["1:org:acme:a"] });
+    view.rerender(ui(one.client, "y", "a"));
+    await shows({ y: ["1:org:acme:a"] });
+    view.rerender(ui(one.client, "y", "b"));
+    await shows({ y: ["1:org:acme:b"] });
+    view.rerender(ui(one.client, "y", "b", "org:other"));
+    await shows({ y: ["1:org:other:b"] });
+    view.rerender(ui(two.client, "y", "b", "org:other"));
+    await shows({ y: ["2:org:other:b"] });
+    view.rerender(ui(two.client, "y", "b", "org:other", boom as never));
+    await shows({ y: expect.objectContaining({ code: "nope" }) });
+    one.client.close();
+    two.client.close();
+  });
+
+  it("an error is the value of its entry, and does not reach the others nor an error boundary", async () => {
+    // One the server answers, and one of the call itself (arguments that are no object).
+    const { client, last } = mount(() => ({ ok: { query: api.messages.list, args: { channel: "a" } }, bad: { query: boom as never, args: {} as never }, call: { query: api.messages.list, args: [] as never } }), []);
+    await waitFor(() => expect(last().ok).toEqual([]));
+    await waitFor(() => expect(last().bad).toBeInstanceOf(Error));
+    expect(last()).toMatchObject({ bad: { code: "nope", message: "exploded" }, call: { code: "bad_args" } });
+    client.close();
+  });
+
+  it("the same query under two names is one subscription; a shard of its own is another", async () => {
+    const { server, client, wrap } = setup();
+    server.mutateDirect("org:other", "messages:send", { channel: "a", body: "there" });
+    let got: unknown;
+    function Many() {
+      const query = api.messages.list;
+      const args = { channel: "a" };
+      got = useQueries({ x: { query, args }, y: { query, args }, z: { query, args, shard: "org:other" } });
+      return null;
+    }
+    wrap(<Many />);
+    await waitFor(() => expect(got).toEqual({ x: [], y: [], z: ["there"] }));
+    expect([server.subscriptionCount(SHARD), server.subscriptionCount("org:other")]).toEqual([1, 1]);
+    client.close();
+  });
+});
+
 describe("usePaginatedQuery", () => {
+  it("other args start with the initialNumItems of that render; it alone changing does nothing", async () => {
+    const { server, client, wrap } = setup();
+    for (const channel of ["p", "q"]) for (let i = 0; i < 9; i++) server.mutateDirect(SHARD, "messages:post", { channel, n: i });
+    let set!: (x: { channel: string; n: number }) => void;
+    function Feed() {
+      const [{ channel, n }, setIt] = useState({ channel: "p", n: 2 });
+      set = setIt;
+      return <div data-testid="f">{usePaginatedQuery(api.messages.feed, { channel }, { initialNumItems: n }).results.map((r) => r.n).join()}</div>;
+    }
+    wrap(<Feed />);
+    const shows = (x: string) => waitFor(() => expect(screen.getByTestId("f").textContent).toBe(x));
+    await shows("8,7");
+    act(() => set({ channel: "p", n: 5 }));
+    await new Promise((r) => setTimeout(r, 20));
+    await shows("8,7");
+    act(() => set({ channel: "q", n: 3 }));
+    await shows("8,7,6");
+    client.close();
+  });
+
   it("loads pages by cursor and reports status", async () => {
     const { server, client, wrap } = setup();
     for (let i = 1; i <= 5; i++) server.mutateDirect(SHARD, "messages:send", { channel: "p", body: `m${i}` });

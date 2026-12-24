@@ -5,6 +5,8 @@ import { shapeAtPath, validate, type Shape } from "@freecorps/ember-values";
 import { EmberError } from "./errors.ts";
 import { globalIndexesOf, gidxCursor, gidxKeyOf, type GidxIndex } from "./gidx.ts";
 import type { DirectoryReader, GlobalIndexPage } from "./global-index.ts";
+import type { ProjectionDefinition } from "./projection.ts";
+import { projectionReader, type ProjectionReaderOptions } from "./projection-read.ts";
 import type { AnyDataModel, SchemaManifest } from "./schema.ts";
 
 export type DirectoryReaderOptions = {
@@ -17,6 +19,7 @@ export type DirectoryReaderOptions = {
   digest(index: GidxIndex, key: Uint8Array): Promise<Uint8Array>;
   /** One page of one bucket. Throws when it has no answer: never an empty page. */
   ask(index: GidxIndex, key: Uint8Array, dk: Uint8Array, cursor: string | null): Promise<GlobalIndexPage>;
+  projections: Omit<ProjectionReaderOptions, "forbidden">;
 };
 
 type Known = GidxIndex & { shapes: Array<Shape | undefined> };
@@ -52,5 +55,6 @@ export function directoryReader(o: DirectoryReaderOptions): DirectoryReader<AnyD
     if (cursor !== null && (typeof cursor !== "string" || !gidxCursor(cursor, dk))) throw new EmberError("InvalidCursor", "ctx.directory.lookup: not a cursor of a lookup of this key");
     return o.ask(index, bytes, dk, cursor);
   };
-  return { lookup } as unknown as DirectoryReader<AnyDataModel>;
+  const projection = <Value, Order extends string>(p: ProjectionDefinition<string, Value, Order>) => projectionReader(p, { ...o.projections, forbidden: o.forbidden });
+  return { lookup, projection } as unknown as DirectoryReader<AnyDataModel>;
 }

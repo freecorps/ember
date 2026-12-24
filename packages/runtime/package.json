@@ -53,7 +53,8 @@
     "sessionEvents": 1,
     "subscriptionReplica": 1,
     "dueIndexes": 1,
-    "globalIndexes": 1
+    "globalIndexes": 1,
+    "projections": 1
   },
   "scripts": {
     "test": "vitest run --passWithNoTests",
@@ -62,7 +63,8 @@
     "test:model:job": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings test/directory-model/job.ts",
     "test:model:f": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings --max-old-space-size=6144 test/directory-model/run.ts",
     "test:model:replicated": "node --experimental-transform-types --no-warnings test/replicated-model/job.ts",
-    "test:model:gidx": "node --experimental-transform-types --no-warnings test/gidx-model/job.ts"
+    "test:model:gidx": "node --experimental-transform-types --no-warnings test/gidx-model/job.ts",
+    "test:model:projections": "node --experimental-transform-types --no-warnings test/projection-model/job.ts"
   },
   "dependencies": {
     "@freecorps/ember-values": "workspace:*",

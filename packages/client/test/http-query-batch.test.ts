@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import type { FakeEmberServer } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD } from "./helpers.ts";
-import { unsafeRef } from "../src/index.ts";
+import { unsafeRef, watchAuth } from "../src/index.ts";
 
 const list = unsafeRef<"query">("messages:list");
 const count = unsafeRef<"query">("messages:count");
@@ -254,3 +254,18 @@ describe("HTTP queries of one turn go out as one batch per shard", () => {
     client.close();
   });
 });
+
+it("a batch whose every entry is refused is no acceptance of the token: refused once, and told once", async () => {
+  const server = messagesServer({ queryBatch: true, revoked: () => true });
+  const client = makeClient(server, { auth: () => "user:ana", onError: () => {} });
+  const w = watchAuth(client);
+  const states: string[] = [];
+  w.subscribe(() => states.push(w.getSnapshot().status));
+  const ask = () => client.query(unsafeRef<"query">("users:me"), {}, { transport: "http" }).catch((e: { code: string }) => e.code);
+  await ask();
+  expect(w.getSnapshot()).toEqual({ status: "refused", refreshing: false });
+  states.length = 0;
+  expect(await Promise.all([ask(), ask()])).toEqual(["unauthenticated", "unauthenticated"]);
+  expect(states).toEqual([]);
+  client.close();
+}, 15_000);

@@ -26,6 +26,7 @@ import {
   type AnyDataModel,
   type FunctionReference,
   type GenericDataModel,
+  type AppClaims,
   type QueryCtx,
 } from "@freecorps/ember-server";
 import { checkConfig, DAY, refill, takeChecked, type RateLimitConfig as Config, type RateLimitState } from "./algorithms.ts";
@@ -116,7 +117,8 @@ function emberConfig(name: string, c: AnyConfig): Config {
   if (maxReserved !== undefined) out.maxReserved = maxReserved;
   if (out.kind === "fixed window" && typeof c.start === "number") out.start = c.start;
   try {
-    checkConfig(out);
+    // (0 tokens is a rate and a capacity in Convex: a limit that never fills again, or that never allows.)
+    checkConfig({ ...out, rate: rate === 0 ? 1 : rate, ...(capacity === 0 ? { capacity: 1 } : {}) });
   } catch (e) {
     throw invalid((e as Error).message);
   }
@@ -179,7 +181,8 @@ function decide(ctx: ReadCtx, a: Bucket & { count?: number | undefined; reserve?
   checkCount(a.name, count, reserve ? capacity + (b.config.maxReserved ?? Infinity) : capacity);
   const { result, state } = takeChecked(b.config, b.prev, ctx.now, count, reserve);
   const retryAfter = result.retryAfter;
-  if (retryAfter !== undefined && !Number.isFinite(retryAfter)) throw invalid(`Rate limit ${a.name} count ${count} is too large to track.`);
+  // (With a rate of 0 the tokens never come: `Infinity`, as in Convex.)
+  if (b.config.rate > 0 && retryAfter !== undefined && !Number.isFinite(retryAfter)) throw invalid(`Rate limit ${a.name} count ${count} is too large to track.`);
   if (retryAfter && a.throws) throw new AppError("RateLimited", `Rate limit ${a.name} exceeded; retry in ${retryAfter} ms`, { kind: "RateLimited", name: a.name, retryAfter }, 429);
   return { ...b, state, status: result };
 }
@@ -279,7 +282,7 @@ type Options<Limits, Name, Args> = Name extends keyof Limits ? [options?: Limite
 type ValueOptions = { key?: string | undefined; /** No effect (one shard). */ sampleShards?: number };
 type HookOptions<DataModel extends GenericDataModel> = {
   /** The bucket's key, or how to get it (synchronous, PLAN D6); a key sent by the client is refused without a function. */
-  key?: string | ((ctx: QueryCtx<DataModel>, keyFromClient?: string) => string);
+  key?: string | ((ctx: QueryCtx<DataModel, AppClaims>, keyFromClient?: string) => string);
   sampleShards?: number;
 };
 type Given = { config?: RateLimitConfig; [option: string]: unknown };
@@ -325,7 +328,7 @@ export class RateLimiter<Limits extends Record<string, RateLimitConfig> = Record
         returns: valueReturns,
         handler: (ctx, args) => {
           if (args.key && !keyOrFn) throw invalid("To allow client-provided key, provide a `key` function in the hook options.");
-          const key = typeof keyOrFn === "function" ? keyOrFn(ctx as unknown as QueryCtx<DataModel>, args.key) : keyOrFn;
+          const key = typeof keyOrFn === "function" ? keyOrFn(ctx as unknown as QueryCtx<DataModel, AppClaims>, args.key) : keyOrFn;
           return ctx.runQuery(this.component.lib.getValue, this.args(args.name ?? name, { ...rest, ...defined(args), key } as Given) as never);
         },
       }),

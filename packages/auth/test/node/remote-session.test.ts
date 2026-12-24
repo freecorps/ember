@@ -13,8 +13,12 @@ describe("session lookup: deadline and cache", () => {
   it("one deadline covers the request and the answer's body (a slow body after a slow response fails closed)", async () => {
     const lines: string[] = [];
     let signal: AbortSignal | undefined;
+    let onSent = () => {};
+    const sent = new Promise<void>((r) => (onSent = r));
+    vi.useFakeTimers();
     const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       signal = init?.signal ?? undefined;
+      onSent();
       await sleep(60);
       const body = new ReadableStream<Uint8Array>({
         async start(c) {
@@ -26,9 +30,17 @@ describe("session lookup: deadline and cache", () => {
       return new Response(body, { status: 200 });
     }) as unknown as typeof globalThis.fetch;
     const s = createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 100 }, { fetch, env: () => ({}), log: (l) => void lines.push(l) });
-    const t0 = Date.now();
-    await expect(s.check(claims("s1"))).rejects.toMatchObject({ code: "AuthUnavailable" });
-    expect(Date.now() - t0).toBeLessThan(115 + 50);
+    try {
+      const t0 = Date.now();
+      const said = s.check(claims("s1")).then(() => "an answer", (e: { code?: string }) => [e.code, Date.now() - t0]);
+      // (The request is signed first, by WebCrypto, which takes real time: the clock stands still until it is sent.)
+      await sent;
+      await vi.advanceTimersByTimeAsync(300);
+      // The response came at 60 ms, and its body would have at 120.
+      expect(await said).toEqual(["AuthUnavailable", 100]);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(signal?.aborted).toBe(true);
     expect(lines.at(-1)).toMatch(/session lookup \(https:\/\/origin\.test\/s\) failed: .*; sensitive call denied/);
     // Within the deadline: answered.
@@ -36,6 +48,15 @@ describe("session lookup: deadline and cache", () => {
     expect(await createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 100 }, { fetch: quick, env: () => ({}) }).check(claims("s1"))).toBe(true);
     // A fractional timeout works (`AbortSignal.timeout` refuses one in Node).
     expect(await createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 100.5 }, { fetch: quick, env: () => ({}) }).check(claims("s1"))).toBe(true);
+  });
+
+  it("a redirect is not followed: the signed request goes nowhere else, and the lookup failed", async () => {
+    const lines: string[] = [];
+    const fetch = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(null, { status: 307, headers: { location: "https://elsewhere.test/s" } }));
+    const s = createSessionCheck({ url: "https://origin.test/s", secret: "k" }, { fetch: fetch as unknown as typeof globalThis.fetch, env: () => ({}), log: (l) => void lines.push(l) });
+    await expect(s.check(claims("s1"))).rejects.toMatchObject({ code: "AuthUnavailable" });
+    expect(lines).toEqual([expect.stringMatching(/HTTP 307, a redirect, which is not followed: set sessionLookup\.url/)]);
+    expect(fetch.mock.calls.map(([, init]) => init?.redirect)).toEqual(["manual"]);
   });
 
   it("a quick answer leaves no deadline timer pending (a cleared timer, not an uncancellable AbortSignal.timeout)", async () => {

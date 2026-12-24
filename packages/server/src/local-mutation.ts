@@ -19,6 +19,7 @@ import { EmberError } from "./errors.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { authApi, failApi, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import type { ForeignIds } from "./foreignIds.ts";
+import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idMicros, isMaxIdAge, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, type E2eeWritePlan } from "./e2ee.ts";
 import { shapeHasFiles } from "./files.ts";
@@ -262,8 +263,31 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     return { table: t, doc };
   };
   let lastCreationTime = o.lastCreationTime ?? 0;
+  const named = (args: IArguments, most: 2 | 3) => isTableFirst(args, most, (t) => Object.hasOwn(m.tables, t));
+  const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, table, (x, t) => (tableOfId(x) ?? (acceptId(x) ? t : undefined)) === t);
+  const patch = (id: string, value: unknown): void => {
+    const cur = current(id);
+    const { _id, _creationTime, ...old } = cur.doc;
+    const fields: Record<string, unknown> = { ...old };
+    for (const [k, x] of Object.entries(checkFields(value, cur.doc, cur.table, true))) {
+      if (x === undefined) delete fields[k];
+      else fields[k] = x;
+    }
+    checkDoc(cur.table, fields);
+    layer.put(cur.table, normalize(cur.table, _id as string, _creationTime as number, fields));
+  };
+  const replace = (id: string, value: unknown): void => {
+    const cur = current(id);
+    const fields = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.table)).filter(([, x]) => x !== undefined));
+    checkDoc(cur.table, fields);
+    layer.put(cur.table, normalize(cur.table, cur.doc._id as string, cur.doc._creationTime as number, fields));
+  };
+  const remove = (id: string): void => layer.remove(current(id).table, id);
   const db = {
-    get: getById,
+    // Each takes the table first too, as the engine's: `get(table, id)`, `patch(table, id, value)`.
+    get(id: string): Doc | null {
+      return getById(named(arguments, 2) ? idIn("get", arguments, 2) : id);
+    },
     query: (name: string) => QueryImpl.of(env, table(name)),
     normalizeId: (name: string, id: string) => (tableOfId(id) === name ? id : null),
     aggregate: () => {
@@ -338,26 +362,16 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
         throw e;
       }
     },
-    patch: (id: string, value: unknown) => {
-      const cur = current(id);
-      const { _id, _creationTime, ...old } = cur.doc;
-      const fields: Record<string, unknown> = { ...old };
-      for (const [k, x] of Object.entries(checkFields(value, cur.doc, cur.table, true))) {
-        if (x === undefined) delete fields[k];
-        else fields[k] = x;
-      }
-      checkDoc(cur.table, fields);
-      layer.put(cur.table, normalize(cur.table, _id as string, _creationTime as number, fields));
+    patch(id: string, value: unknown): void {
+      if (named(arguments, 3)) patch(idIn("patch", arguments, 3), arguments[2]);
+      else patch(id, value);
     },
-    replace: (id: string, value: unknown) => {
-      const cur = current(id);
-      const fields = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.table)).filter(([, x]) => x !== undefined));
-      checkDoc(cur.table, fields);
-      layer.put(cur.table, normalize(cur.table, cur.doc._id as string, cur.doc._creationTime as number, fields));
+    replace(id: string, value: unknown): void {
+      if (named(arguments, 3)) replace(idIn("replace", arguments, 3), arguments[2]);
+      else replace(id, value);
     },
-    delete: (id: string) => {
-      const cur = current(id);
-      layer.remove(cur.table, id);
+    delete(id: string): void {
+      remove(named(arguments, 2) ? idIn("delete", arguments, 2) : id);
     },
     increment: (id: string, field: string, delta: number | bigint): number | bigint => {
       if (typeof field !== "string" || !field || field.startsWith("_") || field.includes(".")) {
@@ -375,7 +389,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
         if (x !== undefined && typeof x !== "number") throw new EmberError("ValidationError", `increment(): ${field} is not a number`);
         next = ((x as number | undefined) ?? 0) + delta;
       }
-      db.patch(id, { [field]: next });
+      patch(id, { [field]: next });
       return next;
     },
   };

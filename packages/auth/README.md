@@ -45,8 +45,8 @@ const user = ctx.auth.require();         // throws Unauthenticated when signed o
 The claims are typed from this file: `ember codegen` prints `ClaimsOf<typeof authConfig>` in
 `ember/_generated/claims.d.ts`, and `./_generated/server` types `ctx.auth` and `fromAuth` with it. They are Better
 Auth's (`sid`, `email`, `name`, `emailVerified`), `org?` with the `organization()` plugin, and what `ember.claims`
-returns, optional (only a JWT carries those; an identity from a session token or the session cookie has Better
-Auth's alone):
+returns, optional. They are the same whichever credential the caller sent (a JWT, a session token, the session cookie,
+an API key):
 
 ```ts
 export default defineAuth({
@@ -56,7 +56,33 @@ export default defineAuth({
 // ctx.auth.require().claims?.role: "admin" | "member" | undefined; fromAuth("tenant"): a type error
 ```
 
-A custom claim that reuses a built-in name (`email`) replaces it in the JWT (`ember.claims` is spread last), so that
+`ember.claims` runs in the `Auth` object: when a JWT is minted, and in every check of a session (a call with a session
+token, a cookie or an API key, and each `sensitive` one). A JWT keeps what it was minted with until it expires (5 minutes
+by default); a check of the session gives the claims of now. When the function throws, no JWT is minted and a check
+answers 503 `auth_unavailable`: a caller never runs without the claims. An `APIError` of your own is no exception (only
+`/token` answers with it): to keep a user out, end the session or ban the user, or return a claim that your functions
+refuse. The function has `ember.fetchTimeoutMs` as a whole (10 s by default), then it counts as a throw. What it returns
+is JSON, as in a JWT: a `Date` becomes a string, a function or a `bigint` is a throw. In an app with `ember.claims` a request with
+only cookies costs one `Auth` call, since Better Auth's cookie cache does not have them; send the JWT to save it. A
+WebSocket has the claims of its token until that token's next one, and one opened with a session token or an API key
+has its shard ask for them again before `ember.jwtTtl` is over: either way a changed claim counts within `jwtTtl`
+(`sensitive` mutations go by the claims of now). That costs an `Auth` call per token and shard each `jwtTtl` while the
+socket has traffic. It is no use of an API key, and it extends a session only when the client itself sent something
+since the last time: a tab that only listens does not keep its session alive (one that sends a JWT does, since it asks
+`/token` for the next one). A custom `verify` hook around this one has to pass its second argument on, and `renews` too:
+without `renews` a socket opened with a session token ends after `jwtTtl`, and its client has no other token to send. While the `Auth` object cannot answer, such a socket goes on
+until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, a session
+token is exchanged for a JWT at the origin's `/token` at each check, so it has the claims of the origin's JWTs.
+An API key that the api-key plugin keeps in its own `customStorage` cannot be asked about by its id: its socket ends
+after `jwtTtl` with `auth_expired`. Exchange such a key for JWTs at `/token` and connect with those.
+
+**`ember.claims` must not call this app with the session it is given** (`session.token`, its cookie). That call needs the
+very claims the function is making, so each waits for the other, until the time above is over: nobody gets a token. Read
+what you need from the user or the session (`user.additionalFields`, which a function writes through
+`ctx.authCommands` or `ctx.authAdmin`), or call an HTTP route of the app that takes a secret of its own instead of the
+session.
+
+A custom claim that reuses a built-in name (`email`) replaces it (`ember.claims` is spread last), so that
 name is typed as either value (`string | number` for `email: 123`).
 Registered JWT names (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) returned by `ember.claims` are dropped: Ember
 sets them itself (under `ember dev` it says so once).
@@ -369,10 +395,32 @@ migrated, and that secret fields are hidden.
 
 - `ember.json` `auth.from` points a project at another project's auth (SSO): no `Auth` object there, tokens are
   verified through the issuer's JWKS.
+  A session token needs the origin's `/api/auth/token`, where it is exchanged for a JWT. An origin that has JWTs of its
+  own making and no such route: its session tokens are refused (401). Serve the route or send the JWT, or set
+  `auth.sessionsWithoutClaims: true` if no function goes by a claim that only the JWTs have.
+  - **An issuer of its own** (`jwt.issuer`, or another hostname than `auth.from`'s): set `auth.issuer` in `ember.json` to
+    the `iss` of its JWTs.
+  - **Rate limits at the origin.** Every check of a session token is a request to its `/token` from a few of Cloudflare's
+    addresses, so a limit per address counts all users as one. An Ember origin exempts `/token` and `/get-session`. A
+    plain Better Auth one needs `rateLimit: { customRules: { "/token": false, "/get-session": false } }`.
+  - **Redirects**: one is followed, to the same scheme, host and port (a slash at the end). To another address none is,
+    but for `/jwks`: `auth.from` is the address that answers, not one that leads there.
+  - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
+- **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with
+  `input: false`; `ember codegen` refuses one that a user can write (not a value made from another one:
+  `user.tier === "staff" ? "support" : null` is not seen, so make sure that no user can write `tier`). The role is in
+  the token, so who loses it keeps it until the token ends (at most one hour, 5 minutes by default), and `auth/revoke`
+  does not cut their sockets at once. Change the role first, then revoke: `sensitive` calls are refused from then on,
+  the rest at the latest when the token ends. With `ember.refresh` in mode `"worker"`, a role that is not in a column
+  of the user or the session (a list in the code, another table) can go into new tokens for up to `reconfirmAfter`
+  (24 h): raise `claimsVersion` when it changes
+  ([`operator-routing.md`](https://github.com/freecorps/ember/blob/main/docs/design/operator-routing.md)).
 - `sensitive: true` mutations and actions recheck the session in the `Auth` object, so a signed-out session is refused
-  even with a JWT that has not expired.
+  even with a JWT that has not expired. They run with the claims of now, over HTTP and on a socket alike. With
+  `remoteAuth({ sessionLookup })` and a JWT only the session is checked: the claims are the JWT's, as old as it is. A
+  session token goes by the claims of now there too.
 - `verify`, `verifySensitive`, `verifyRequest` and their `*Detailed` forms (of `emberAuth`, `emberAuthLazy` and
   `remoteAuth`) answer null for an invalid token and **throw** (`code: "AuthUnavailable"`) when the token could not be
   checked: the `Auth` object, the origin or the signing keys out of reach. The Ember Worker answers that 503

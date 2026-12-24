@@ -222,6 +222,12 @@ export interface AuthStaticSettings {
   baseURL?: string;
   cookieStrategy: "jwe" | "compact";
   /**
+   * How long, in seconds, the claims of `ember.claims` may be used (`ember.jwtTtl`, or its default where that is an
+   * absolute time); false in a config without them. With them the Worker takes no identity from a cookie cache, which
+   * lacks them (#651). Absent from a build by an older CLI, where nobody knows: it acts as with them.
+   */
+  appClaims?: number | false;
+  /**
    * The oauth-provider plugin is on: it answers the issuer metadata (`/.well-known/openid-configuration`,
    * `/.well-known/oauth-authorization-server`) at the origin's root, outside `basePath`, where OAuth clients look for it.
    */
@@ -286,6 +292,12 @@ export function isAuthPath(path: string, s: AuthStaticSettings): boolean {
   return s.issuerMetadata === true && ISSUER_METADATA_PATHS.has(path);
 }
 
+/** `AuthStaticSettings.appClaims`: `ember.jwtTtl` in seconds; a time that is no lifetime (a number, one in the past) counts as the default. */
+const claimsTtl = (jwtTtl: unknown): number => {
+  const s = jwtTtlSeconds(jwtTtl);
+  return s !== null && s > 0 ? s : jwtTtlSeconds(undefined)!;
+};
+
 /** From a resolved Better Auth config (`EmberAuthConfig`, the value form). */
 export function staticSettingsOfResolved(config: {
   basePath?: string | undefined;
@@ -295,7 +307,7 @@ export function staticSettingsOfResolved(config: {
   plugins?: readonly { id?: unknown }[] | undefined;
   emailAndPassword?: { password?: { hash?: unknown; verify?: unknown } | undefined } | undefined;
   advanced?: { ipAddress?: unknown } | undefined;
-  ember?: { passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined } | undefined;
+  ember?: { claims?: unknown; passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined } | undefined;
 }): AuthStaticSettings {
   const pw = config.emailAndPassword?.password;
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
@@ -311,6 +323,7 @@ export function staticSettingsOfResolved(config: {
     basePath: authBasePath(config.basePath),
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
     cookieStrategy: config.session?.cookieCache?.strategy === "jwe" ? "jwe" : "compact",
+    appClaims: config.ember?.claims ? claimsTtl(config.ember.jwtTtl) : false,
     ...(config.plugins?.some((p) => p?.id === "oauth-provider") ? { issuerMetadata: true as const } : {}),
     // `userPasswordHooks`: the config's hooks are used only when it gives both.
     worker: {
@@ -330,6 +343,8 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     a.basePath === b.basePath &&
     a.baseURL === b.baseURL &&
     a.cookieStrategy === b.cookieStrategy &&
+    // An older CLI's settings do not say (the Worker then acts as with them, which is right for both).
+    (a.appClaims === undefined || b.appClaims === undefined || a.appClaims === b.appClaims) &&
     a.issuerMetadata === b.issuerMetadata &&
     // An older CLI's settings have no `worker` (that isolate then loads the config for the Worker's own work).
     (a.worker === undefined || b.worker === undefined || JSON.stringify(a.worker) === JSON.stringify(b.worker)) &&
@@ -380,6 +395,7 @@ export function makeVerifier(o: {
     },
     cookie: { secret: secretOf(o.settings, o.env), prefix: o.project, strategy: o.config.cookieStrategy },
     lookup: (q) => o.stub(q).lookupSession(q),
+    ...(o.config.appClaims === false ? {} : { appClaims: typeof o.config.appClaims === "number" ? o.config.appClaims : jwtTtlSeconds(undefined)! }),
     ...(o.settings.sensitive !== undefined ? { sensitive: o.settings.sensitive } : {}),
   });
 }

@@ -15,17 +15,18 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { isAPIError } from "better-auth/api";
 import { getCookieCache } from "better-auth/cookies";
-import { getAuthTables } from "better-auth/db";
+import { getAuthTables, parseSessionOutput, parseUserOutput } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
 import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
 import { doubledMembers } from "./import-members.ts";
 import { organizationGuardDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
-import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
+import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type AuthSession, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
+import { appClaimsOf, type AppClaims } from "./app-claims.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
-import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { isDisabledAuthPath, workerRefreshOffReason } from "./disabled-paths.ts";
 import { baseSecretOf, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, parseJwksEnv, rotatedSecretsOf, secretOf, staticIssuer, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
@@ -465,6 +466,8 @@ export interface EmberAuth {
    * reach, #424). A caller that is not the Ember Worker fails closed on that throw (a 500 unless it answers 503 itself).
    */
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
+  /** `EmberAuthHook.renews`: true with `ember.claims`, whose session identities end after `ember.jwtTtl` (#651). */
+  renews(): boolean;
   /** Always the authoritative DO lookup (revocation-exact). Null or `AuthUnavailable`, as `verify`. */
   verifySensitive(token: string): Promise<Identity | null>;
   /** The request's bearer, cookie cache or session cookie. Null or `AuthUnavailable`, as `verify`. */
@@ -697,10 +700,29 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   // `ember.fetchTimeoutMs`: Better Auth's init and every call into it run in this scope (`fetch-timeout.ts`).
   const fetchTimeoutMs = fetchTimeoutOf(config);
   const bounded = <T>(fn: () => T): T => withFetchTimeout(fetchTimeoutMs, fn);
+  /**
+   * What a JWT minted from this session would carry, or null without `ember.claims` (the caller's own answer then, at no
+   * cost). A claims function that throws (or runs out of time, `app-claims.ts`) throws here too: could not check (#424),
+   * never an identity without its claims, which a deny check would let through.
+   */
+  const claimed = async (info: SessionInfo | null, session: unknown, mintClaims: ReturnType<typeof sessionClaims> | null): Promise<SessionInfo | null> => {
+    if (!info || !mintClaims) return info;
+    try {
+      return { ...info, claims: await mintClaims(session as AuthSession) };
+    } catch (e) {
+      // Never as thrown: an `APIError` of the app's would read as Better Auth refusing the credential.
+      const why = e instanceof Error ? e.message : String(e);
+      // A function that checks a session of its own fails with that check: said once.
+      throw new Error(why.startsWith("auth: ember.claims failed: ") ? why : `auth: ember.claims failed: ${why}`, { cause: e });
+    }
+  };
 
   class Auth extends DurableObject<AuthEnv> implements AuthRpc {
     readonly auth: AuthInstance;
     readonly options: BetterAuthOptions;
+    /** The app's `ember.claims`, and what a JWT of now would carry (`claimed`); neither without it. */
+    readonly #appClaims: AppClaims | undefined = appClaimsOf(config);
+    readonly #mintClaims = this.#appClaims ? sessionClaims(config, undefined, this.#appClaims) : null;
     /** `user` fields that never leave the DO (`hidden.ts`). */
     private hiddenUser: ReadonlySet<string> = new Set();
     /** Better Auth's database hooks (`plugin-hooks.ts`): what the Auth commands write through (#235). */
@@ -903,6 +925,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       this.options = resolveAuthOptions(config, {
         project: settings.project,
         secret: baseSecretOf(settings, env),
+        ...(this.#appClaims ? { appClaims: this.#appClaims } : {}),
         ...(rotatedOf(env).length ? { secrets: [...rotatedOf(env), { version: 0, value: baseSecretOf(settings, env) }] } : {}),
         ...(baseURL ? { baseURL } : {}),
         // Every `jwks` key Ember inserts moves the front (first) or the mark (serial: appended) when it may (#298).
@@ -1772,7 +1795,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const res = await this.#handle(request, plan, opts);
       // §9's status (#407): every 503 an Auth shard answers (AUTH_BUSY, AuthRemoteUnavailable) is counted.
       if (res.status === 503 && typeof this.#shard === "number") this.#busy++;
-      return res;
+      // Better Auth leaves it out: a cache in front that goes by the URL would give one person's JWT to the next (#651).
+      if (res.status !== 200 || !request.url.includes("/token") || new URL(request.url).pathname.replace(/\/+$/, "") !== `${basePath}/token` || res.headers.has("cache-control")) return res;
+      const headers = new Headers(res.headers);
+      headers.set("cache-control", "no-store");
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
     }
 
     async #handle(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions | undefined): Promise<Response> {
@@ -2475,9 +2502,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if ("sessionId" in q) {
         const refused = this.#misrouted(lookupShard(q), "lookupSession");
         if (refused) throw refused;
+        const extend = q.renewal?.extend;
+        if (extend !== undefined && this.#hasSession(q.sessionId)) {
+          const s = await this.lookupSession({ token: extend });
+          return s?.sessionId === q.sessionId ? s : null;
+        }
         // §9's status: a lookup by session id is a `sensitive` check (an Auth shard's rate, in memory).
         if (typeof this.#shard === "number") this.#sensitive.note(Date.now());
-        const n = this.names();
+        // An app may read keys from the bearer by itself (`customAPIKeyGetter`), without `apiKeys`: such a key was accepted.
+        const keys = apiKeyHeader !== null || (!!q.renewal && !!this.options.plugins?.some((p) => p.id === "api-key"));
+        const n = this.#mintClaims ? null : this.names();
         if (n) {
           // The session row and its user in one statement (`adapter.findOne` + `findUserById`).
           const { session: s, user: u } = n;
@@ -2491,7 +2525,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             )
             .toArray()[0];
           if (!row) {
-            if (!apiKeyHeader) return null;
+            if (!keys) return null;
             return bounded(() =>
               this.#routed(
                 () => this.apiKeyById(q.sessionId),
@@ -2514,10 +2548,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             async () => {
               const ctx = await this.auth.$context;
               const session = await ctx.adapter.findOne({ model: "session", where: [{ field: "id", value: q.sessionId }] });
-              if (!session) return apiKeyHeader ? this.apiKeyById(q.sessionId) : null;
+              if (!session) return keys ? this.apiKeyById(q.sessionId) : null;
               if (new Date(session.expiresAt).getTime() <= Date.now()) return null;
               const user = await ctx.internalAdapter.findUserById(session.userId);
-              return user ? toSessionInfo({ session, user }) : null;
+              if (!user) return null;
+              // As `/token` hands them to `ember.claims`: without the fields that the schema never returns.
+              return claimed(toSessionInfo({ session, user }), this.#mintClaims && { session: parseSessionOutput(ctx.options, session), user: parseUserOutput(ctx.options, user) }, this.#mintClaims);
             },
             (f) => {
               throw f;
@@ -2546,6 +2582,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       );
     }
 
+    #hasSession(id: string): boolean {
+      const t = this.names()?.session;
+      return !!t && this.#db.sql.exec(`SELECT 1 FROM ${qi(t.name)} WHERE ${qi(t.col("id")!)} = ?`, id).toArray().length > 0;
+    }
+
     async #lookupSession(q: Exclude<SessionQuery, { sessionId: string }>): Promise<SessionInfo | null> {
       const refused = this.#misrouted(lookupShard(q), "lookupSession");
       if (refused) throw refused;
@@ -2565,11 +2606,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Better Auth's refusal of the credential (an `APIError` below 500: an invalid or rate-limited API key) is no
       // session; anything else (storage, a 5xx) could not check it (#424): thrown, so the caller fails closed with a
       // 503, never a 401.
-      const s = await this.session(headers).catch((e: unknown) => {
+      // A lookup by cookies gives nobody the renewed cookie, so it does not extend the session either: the browser would
+      // lose a cookie that is older than its session, and `/get-session` would see nothing to renew.
+      const s = await this.session(headers, "headers" in q).catch((e: unknown) => {
         if (isAPIError(e) && e.statusCode < 500) return null;
         throw e;
       });
-      return toSessionInfo(s);
+      return claimed(toSessionInfo(s), s, this.#mintClaims);
     }
 
     /**
@@ -2577,9 +2620,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * has it: never `auth.api.getSession`, which `customSession` reshapes to what the app answers clients. The query
      * flag is for the request hooks: an app `hooks.before` that calls `getSessionFromCtx(ctx)` resolves the session
      * first (with the cookie cache, unless the query says no) and the endpoint's own read returns what it found.
+     * `asIs`: the read does not extend the session.
      */
-    private async session(headers: Headers): Promise<{ user?: { id?: string } } | null> {
-      return (await this.auth.api[EMBER_SESSION_ENDPOINT]!({ headers, query: { disableCookieCache: true } })) as { user?: { id?: string } } | null;
+    private async session(headers: Headers, asIs = false): Promise<{ user?: { id?: string } } | null> {
+      return (await this.auth.api[EMBER_SESSION_ENDPOINT]!({ headers, query: { disableCookieCache: true, ...(asIs ? { disableRefresh: true } : {}) } })) as { user?: { id?: string } } | null;
     }
 
     /** A JWT minted from an API key carries the key id as `sid`: live while the key exists, is enabled and unexpired. */
@@ -2594,7 +2638,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const user = await ctx.internalAdapter.findUserById(key.referenceId);
       if (!user) return null;
       // No session row: the identity is valid for one JWT lifetime past this check (or until the key expires).
-      return toSessionInfo({ session: { id: key.id, expiresAt: Math.min(exp, Date.now() + 5 * 60_000) }, user });
+      const info = toSessionInfo({ session: { id: key.id, expiresAt: Math.min(exp, Date.now() + 5 * 60_000) }, user });
+      // The session that the api-key plugin makes up for the key, and the JWT is minted from. The key itself and the
+      // request it came with are not known here.
+      const now = new Date();
+      const lasts = key.expiresAt ? new Date(exp) : new Date(now.getTime() + (ctx.options.session?.expiresIn || 604_800));
+      return claimed(info, { user, session: { id: key.id, token: "", userId: key.referenceId, userAgent: null, ipAddress: null, createdAt: now, updatedAt: now, expiresAt: lasts } }, this.#mintClaims);
     }
 
     /**
@@ -2833,7 +2882,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Read before the delete (catalog §7.2, W22): the values the user's tokens may carry, for the runtime's derived
       // revoke targets. `org` only on one Auth DO: at N > 1 a user's memberships live on their organizations' shards.
       // `ember.claims` runs over the same session rows, as the token mint runs it (an override is derived as minted).
-      const appClaims = (config as EmberAuthConfig).ember?.claims;
+      // With a count of its own: in the user's line, whoever is signed out could keep it from being answered.
+      const appClaims = appClaimsOf(config);
       const known = await revokeClaims(adapter, o.userId, { orgs: !layout && (this.options.plugins ?? []).some((p) => p.id === "organization"), ...(appClaims ? { appClaims } : {}) });
       return { ...(await revokeSessions(adapter, o)), ...(known ? { claims: known.claims, ...(known.partial.length ? { partial: known.partial } : {}) } : {}) };
     }
@@ -2989,6 +3039,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     fetchGated: (request: Request, env?: AuthEnv, ctx?: WaitUntil, rateLimitChecked?: boolean) => fetchHandler(request, env, true, ctx, rateLimitChecked),
     /** `EmberAuthHook.verify`: JWT → cookie-cache value → session token. */
     verify: (token: string, o?: VerifyOptions): Promise<Identity | null> => getVerifier().verify(token, o),
+    renews: () => staticSettings.appClaims !== false,
     verifySensitive: (token: string) => getVerifier().verify(token, { sensitive: true }),
     verifyRequest: (request: Request, o?: VerifyOptions) => getVerifier().verifyRequest(request, o),
     verifyDetailed: (token: string, o?: VerifyOptions): Promise<VerifyResult | null> => getVerifier().verifyDetailed(token, o),

@@ -1,6 +1,6 @@
 // The same call made again at a prompt, over `/convex`. The first part is the public `retryReply.test.ts` of
 // @convex-dev/agent 0.7.14 (src/vercel/client, commit 3d2a7be81464cb9bdde693d64dd5cc155547b554; Convex, Inc., Apache License
-// 2.0, ./convex-example/LICENSE) on this package's harness, its assertions as they are. Not here: what asks for approval,
+// 2.0, ./convex-example/LICENSE) on this package's harness, its assertions as they are. What asks for approval is in `convex-approvals.test.ts`. Not here:
 // what an ended stream still lists, `failPendingSteps`, and the keys saved by an earlier beta of theirs. The second part is this entry's own.
 import { actionGeneric, componentsOf, defineApp, defineSchema, mutationGeneric, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
 import { generateText, Output, type JSONValue, type ToolSet } from "ai";

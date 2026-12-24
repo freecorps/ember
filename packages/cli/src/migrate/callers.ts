@@ -120,10 +120,6 @@ export class Callers {
   private runsKnown(fn: FnNode | undefined): boolean {
     return !!fn && this.units.has(fn) && !this.registered.has(fn) && !this.unitOf(fn) && !this.unknown.has(fn);
   }
-  /** Whether a builder runs it: a handler, or the `input` of one that the app makes. */
-  isRegistered(fn: FnNode): boolean {
-    return this.registered.has(fn);
-  }
   /** Whether it is an `input`: what it returns as `ctx` is on that of each handler. */
   isInput(fn: FnNode): boolean {
     return this.inputs.has(fn);
@@ -198,6 +194,7 @@ export class Callers {
           const of = mw && skipOuter((ts.isIdentifier(skipOuter(mw)) && this.a.constInit(skipOuter(mw) as ts.Identifier)) || mw);
           if (input && of && ts.isCallExpression(of) && this.a.importOf(of.expression)?.name === "customCtx") this.onlyCtx.add(input);
         } else {
+          add(this.a.components.callback(n)?.fn, n);
           if (this.registersTrigger(n)) add(n.arguments[1] && this.a.functionOf(n.arguments[1]), n);
           // (Ember's own, in an app that was converted: `defineTriggers({ … })`.)
           const r = this.a.importOf(n.expression);
@@ -207,6 +204,10 @@ export class Callers {
       ts.forEachChild(n, visit);
     };
     visit(sf);
+  }
+  /** Whether a builder, or what registers a trigger, is given it: it runs it. */
+  isRegistered(fn: FnNode): boolean {
+    return this.registered.has(fn);
   }
   /** A reference that is what registers `fn`: in the call that does, not in a function there. */
   registers(r: ts.Node, fn: FnNode): boolean {
@@ -327,8 +328,8 @@ export class Callers {
    * Whether the ctx a call is made on is that of a function written where it is registered (`query({ handler: async (ctx)
    * => … })`): nothing else has that function, so its ctx is a query's or a mutation's.
    */
-  isOwnCtx(call: ts.CallExpression): boolean {
-    let e: ts.Expression = call;
+  isOwnCtx(call: ts.Expression): boolean {
+    let e = call;
     for (let i = 0; i < 20; i++) {
       e = skipOuter(e);
       if (ts.isCallExpression(e) || ts.isPropertyAccessExpression(e)) {

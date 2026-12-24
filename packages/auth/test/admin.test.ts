@@ -127,7 +127,7 @@ describe("revokeClaims: what the runtime derives revoke targets from (catalog §
     expect([over?.claims.org?.length, over?.claims.org?.includes(`o${REVOKE_CLAIM_ROWS}`), over?.partial]).toEqual([REVOKE_CLAIM_ROWS, false, ["org"]]);
   });
 
-  it("ember.claims runs over the same session rows: overrides and custom claims are derived as minted; it throwing is nothing known, sessions not read whole leave every claim partial", async () => {
+  it("ember.claims runs over the same session rows: overrides and custom claims are derived as minted; where it throws, and with sessions not read whole, every claim it may override is partial", async () => {
     const { adapter } = fakeAdapter({ user: [user("u1", "ana@x.test", "Ana")], member: [member("u1", "o1")], session: [withOrg(session("s1", "u1", 1), "o1"), withOrg(session("s2", "u1", 1), "o2")] });
     const seen: unknown[] = [];
     const appClaims = (s: { session: Record<string, unknown>; user: Record<string, unknown> }) => {
@@ -139,7 +139,16 @@ describe("revokeClaims: what the runtime derives revoke targets from (catalog §
       partial: [],
     });
     expect(seen).toEqual([["s1", "ana@x.test"], ["s2", "ana@x.test"]]);
-    expect(await revokeClaims(adapter, "u1", { orgs: true, appClaims: () => Promise.reject(new Error("boom")) })).toBeUndefined();
+    // It throws: what does not come from it is given all the same, and only a claim of its own is not known. Asked once.
+    let asked = 0;
+    const base = { email: ["ana@x.test"], name: ["Ana"], emailVerified: [], sid: ["s1", "s2"], org: ["o1", "o2"] };
+    expect(await revokeClaims(adapter, "u1", { orgs: true, appClaims: () => (asked++, Promise.reject(new Error("boom"))) })).toEqual({ claims: base, partial: ["email", "emailVerified", "name", "org"] });
+    expect(asked).toBe(1);
+    // It throws for the second session: the first one's values stay, known in part.
+    expect(await revokeClaims(adapter, "u1", { orgs: true, appClaims: (async (s: { session: Record<string, unknown> }) => { if (s.session.id === "s2") throw new Error("boom"); return { org: "slug-o1", tier: 3 }; }) as never })).toEqual({
+      claims: { ...base, org: ["o1", "o2", "slug-o1"], tier: ["3"] },
+      partial: ["email", "emailVerified", "name", "org", "tier"],
+    });
     // Sessions not read whole (Mira 4863898164): an unread session may override any claim, so the values known are
     // derived and every claim is partial, never complete; nothing is dropped to underived.
     expect(await revokeClaims(failing(adapter, "session"), "u1", { orgs: true, appClaims: () => ({}) })).toEqual({

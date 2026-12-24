@@ -170,7 +170,7 @@ flowchart LR
 | Package | Description |
 |---|---|
 | [`@freecorps/ember-client`](packages/client) | Sync client: WebSocket protocol, optimistic updates, offline queue, multi-tab sync, ephemeral channels, and client plugins |
-| [`@freecorps/ember-react`](packages/react) | React hooks: `EmberProvider`, `useQuery`, `useMutation`, `useAction`, `usePaginatedQuery` |
+| [`@freecorps/ember-react`](packages/react) | React hooks: `EmberProvider`, `useQuery`, `useQueries`, `useMutation`, `useAction`, `usePaginatedQuery` |
 | [`@freecorps/ember-react-query`](packages/react-query) | `emberQuery()` adapter for TanStack Query |
 | [`@freecorps/ember-offline`](packages/offline) | Offline-first storage adapters (IndexedDB, OPFS SQLite-Wasm with FTS5, `expo-sqlite`, TinyBase), local query engine, and multi-tab coordination |
 | [`@freecorps/ember-react-native`](packages/react-native) | Expo / React Native integration: AppState + NetInfo connectivity, AsyncStorage queue, SecureStore auth, push registration |
@@ -188,7 +188,7 @@ flowchart LR
 | Package | Description |
 |---|---|
 | [`@freecorps/ember-email`](packages/email) | Transactional & inbound email via Cloudflare Email Service + Email Routing: templates, suppressions, threads, attachments, DNS setup (`/cloudflare`), and zero-access inbound (`/e2ee`) |
-| [`@freecorps/ember-agent`](packages/agent) | AI agent component: threads, streamed deltas over WebSocket, tool calls, usage tracking, React hooks (`/react`), and zero-access history (`/e2ee`) |
+| [`@freecorps/ember-agent`](packages/agent) | AI agent component: threads, streamed deltas over WebSocket, tool calls, usage tracking, React hooks (`/react`), zero-access history (`/e2ee`), and the names and types of `@convex-dev/agent` (`/convex`) |
 | [`@freecorps/ember-presence`](packages/presence) | Real-time presence, typing indicators, and cursors over ephemeral shard channels (0 DB writes) + encrypted rooms (`/e2ee`) |
 | [`@freecorps/ember-push`](packages/push) | Push delivery from actions: Expo Push, direct APNs (HTTP/2) & FCM v1, device registry, and end-to-end encrypted envelopes (`/sender`) |
 | [`@freecorps/ember-sentry`](packages/sentry) | Sentry Envelope API-compatible error tracking (official SDKs work as-is): 0 DO rows at ingest, Queue batching, pure-JS sourcemap symbolication, R2 archives, alerts, E2EE scrubbing |
@@ -196,10 +196,10 @@ flowchart LR
 | [`@freecorps/ember-audit`](packages/audit) | Transactional audit log via `defineTriggers` with field-level diffs, redaction, E2EE redactors, and daily R2 archival |
 | [`@freecorps/ember-flags`](packages/flags) | Feature flags & remote config in a `.replicated()` table evaluated locally in every shard (0 RTT), plus `/eval` and `/react` |
 | [`@freecorps/ember-webhooks`](packages/webhooks) | Outbound webhooks (Standard Webhooks HMAC, key rotation, backoff retries, circuit breaker, DLQ, replay) + receiver verification (`/verify`) |
-| [`@freecorps/ember-workpool`](packages/workpool) | Bounded-concurrency job pools for actions & mutations with backoff retries, transactional `onComplete`, and reactive status |
+| [`@freecorps/ember-workpool`](packages/workpool) | Bounded-concurrency job pools for actions & mutations with backoff retries, transactional `onComplete`, reactive status, and the names and types of `@convex-dev/workpool` (`/convex`) |
 | [`@freecorps/ember-workflows`](packages/workflows) | Durable multi-step workflows running on the shard scheduler |
-| [`@freecorps/ember-rate-limit`](packages/rate-limit) | Transactional token-bucket and fixed-window rate limiting inside mutations |
-| [`@freecorps/ember-migrations`](packages/migrations) | Batched, resumable data migrations across shards with dry-run, cursor tracking, reactive status, and `ember migrations` CLI |
+| [`@freecorps/ember-rate-limit`](packages/rate-limit) | Transactional token-bucket and fixed-window rate limiting inside mutations, and the names and types of `@convex-dev/rate-limiter` (`/convex`) |
+| [`@freecorps/ember-migrations`](packages/migrations) | Batched, resumable data migrations across shards with dry-run, cursor tracking, reactive status, `ember migrations` CLI, and the names and types of `@convex-dev/migrations` (`/convex`) |
 
 ### Tooling, Testing & Dashboard
 

@@ -602,7 +602,8 @@ describe("what a module-level variable keeps of the database", () => {
     ["the same, of documents", `function memoize(load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null>) {\n  const cache = new Map<ItemId, Item | null>();\n  return async (ctx: QueryCtx, id: ItemId) => {\n    if (!cache.has(id)) cache.set(id, await load(ctx, id));\n    return cache.get(id)!;\n  };\n}\nconst cached = memoize(item);\n${q("  return await cached(ctx, id);")}`, /`cache` \(a\.ts:25\), which outlives a call, and `cache\.set\(id, await load\(ctx, id\)\)` \(a\.ts:27\) may change it/],
   ])("%s: the function stays async, so Ember refuses it", (_, source, why) => {
     const r = run(source);
-    expect(r.out).toBe(source);
+    // (`item` is synchronous, and the type of a function that is given it says so.)
+    expect(r.out).toBe(source.replace("(load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null>)", "(load: (ctx: QueryCtx, id: ItemId) => Item | null)"));
     expect(r.why).toMatch(why);
     expect(r.why).toMatch(SHARDS);
   });
