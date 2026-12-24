@@ -121,12 +121,16 @@ export const made: Named[] = [{ run: twice(async () => (await fetch("https://cov
     const { r, errors } = await convert("casts", {
       "fns.ts": `${HEAD}
 async function byId(ctx: QueryCtx, id: Id<"loans">) { return await ctx.db.get(id); }
+async function first(ctx: QueryCtx, id: Id<"loans">) { return (await ctx.db.get(id)) ?? undefined; }
+async function loose(ctx: QueryCtx, id: Id<"loans">): Promise<any> { return await ctx.db.get(id); }
 async function cover(id: string) { return await (await fetch("https://covers.test/" + id)).text(); }
 export async function describe(ctx: QueryCtx, id: Id<"loans">) {
   const loan = await (byId(ctx, id) as Promise<Doc<"loans">>);
   const again: Promise<Doc<"loans"> | null> = byId(ctx, id);
   const text = cover(loan.book) as Promise<string>;
-  return [loan.reader, (await again)?.due, await text];
+  const same = first(ctx, id) as Promise<Doc<"loans"> | undefined> | undefined;
+  const plain: Promise<any> = loose(ctx, id);
+  return [loan.reader, (await again)?.due, await text, (await same)?.due, await plain];
 }
 `,
     });
@@ -134,6 +138,9 @@ export async function describe(ctx: QueryCtx, id: Id<"loans">) {
     expect(r.outputs["fns.ts"]).toContain('byId(ctx, id) as Doc<"loans">)');
     expect(r.outputs["fns.ts"]).toContain('const again: Doc<"loans"> | null = byId(ctx, id);');
     expect(r.outputs["fns.ts"]).toContain("cover(loan.book) as Promise<string>;");
+    // (What `tsc` takes as it was is left: the function's own text stays.)
+    expect(r.outputs["fns.ts"]).toContain('first(ctx, id) as Promise<Doc<"loans"> | undefined> | undefined;');
+    expect(r.outputs["fns.ts"]).toContain("const plain: Promise<any> = loose(ctx, id);");
   });
 
   it("a query given as an AsyncIterable, or as a stream of convex-helpers, is one of Ember's", async () => {

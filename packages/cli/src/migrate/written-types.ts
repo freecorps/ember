@@ -114,7 +114,10 @@ export class WrittenTypes {
     return out;
   }
 
-  /** `load(ctx) as Promise<Loan>`, `const p: Promise<Loan> = load(ctx)`, in a function that stays async, of a `load` that is synchronous now. */
+  /**
+   * `load(ctx) as Promise<Loan>`, `const p: Promise<Loan> = load(ctx)`, in a function that stays async, of a `load` that is synchronous
+   * now. The text of such a function is left as it was, so only a type that `tsc` would refuse there, and did not before.
+   */
   private held(e: ts.Expression, t: ts.TypeNode): TypeEdit | undefined {
     const at = promiseOf(t);
     const x = skipOuter(e);
@@ -122,9 +125,20 @@ export class WrittenTypes {
     const fn = this.a.functionOf(x.expression);
     if (fn ? !this.a.becomesSync(fn) : this.a.classify(x).k !== "sync") return undefined;
     for (let n: ts.Node = x; n.parent; n = n.parent) if (isFnNode(n) && this.a.sync.has(n)) return undefined; // (edited with its function)
+    if (this.isStillRight(x, t)) return undefined;
     return { at, parts: [[at.typeArguments![0]!.getStart(), at.typeArguments![0]!.end]], what: "Promise<T> → T" };
   }
 
+  /** Whether `tsc` takes the value that a call gives now for the type that was written of its Promise: `any`, the `undefined` of both. */
+  private isStillRight(x: ts.CallExpression, t: ts.TypeNode): boolean {
+    const { checker } = this.a;
+    const now = checker.getAwaitedType(checker.getTypeAtLocation(x));
+    const written = checker.getTypeFromTypeNode(t);
+    if (!now || !ts.isAsExpression(t.parent)) return !!now && checker.isTypeAssignableTo(now, written);
+    // (A cast is taken when one of the types that the value may have fits.)
+    const parts = (y: ts.Type) => (y.isUnion() ? y.types : [y]);
+    return parts(now).some((y) => checker.isTypeAssignableTo(y, written)) || parts(written).some((y) => checker.isTypeAssignableTo(y, now));
+  }
   /** The declaration of the function that a value is, by its type. */
   private signatureOf(e: ts.Expression | ts.ShorthandPropertyAssignment): ts.SignatureDeclaration | ts.JSDocSignature | undefined {
     const { checker } = this.a;
