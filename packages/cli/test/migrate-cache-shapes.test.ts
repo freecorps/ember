@@ -55,22 +55,22 @@ function rolled<T>(go: () => T): T {
   return r;
 }
 /** What the converted function answers and writes against the original: rows that are there, that are missing, that are asked for twice. */
-async function same(source: string, out: string, name = "f"): Promise<void> {
+async function same(source: string, out: string, name = "f", helpers: Record<string, unknown> = HELPERS): Promise<void> {
   const rows = { items: ["a", "b", "c"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })), logs: [] };
   for (const ids of [["items:a", "items:a", "items:b"], ["items:x", "items:x", "items:c"], ["items:c", "items:x", "items:a"], []])
     for (const id of ["items:x", "items:b"]) {
-      const kept = rolled(() => runEmber(load(out, name, HELPERS), { ids, id }, rows));
-      expect(kept).toEqual(await rolled(() => runConvex(load(HEAD + source, name, HELPERS), { ids, id }, rows)));
+      const kept = rolled(() => runEmber(load(out, name, helpers), { ids, id }, rows));
+      expect(kept).toEqual(await rolled(() => runConvex(load(HEAD + source, name, helpers), { ids, id }, rows)));
     }
 }
 /** `f` converts, with nothing left to do, and is the `same`. */
-async function converts(source: string, keeps?: RegExp): Promise<string> {
+async function converts(source: string, keeps?: RegExp, helpers?: Record<string, unknown>): Promise<string> {
   const { out, why, kept } = run(source);
   expect(why).toBe("");
   if (keeps) expect(kept).toMatch(keeps);
   else expect(kept).toBe("");
   expect(out).toMatch(/export const f = \w+\(\{ (args: \{\}, )?handler: (go|\(ctx)/);
-  await same(source, out);
+  await same(source, out, "f", helpers);
   return out;
 }
 /** What would answer otherwise as a cache of results, for the reason `why`: it holds what `keep` gives, and does what the original does. */
@@ -1092,5 +1092,73 @@ async function name(ctx: MutationCtx, id: ItemId) { await ctx.db.patch(id, { nam
     ["and the object goes to a package", app(`const box: Box = { ctx, seen: [] }; ${PUT} keepAll(box); return box;`, 'import { keepAll } from "some-lists";\n'), /to code that is not followed/],
   ])("%s: stays", (_, source, why) => {
     stays(source, why);
+  });
+});
+
+describe("a ctx with a run on it, put in a field of an object that is written there", () => {
+  /** Builders that do put on the ctx what they are told to: Convex's, and the middleware it becomes. */
+  type Def = { handler: (ctx: object, args: unknown) => unknown };
+  const mutation = Object.assign((def: Def) => def, { use: (by: Def) => (def: Def) => ({ handler: (ctx: object, args: unknown) => def.handler({ ...ctx, ...(by.handler(ctx, args) as { ctx: object }).ctx }, args) }) });
+  const customMutation = (_: unknown, by: { input: (ctx: object) => Promise<{ ctx: object }> }) => (def: Def) => ({ handler: async (ctx: object, args: unknown) => def.handler({ ...ctx, ...(await by.input(ctx)).ctx }, args) });
+  const BUILDERS = { "./_generated/server": { mutation, query: mutation, internalMutation: mutation }, "convex-helpers/server/customFunctions": { customMutation } };
+  const RUN = `type Tour = { items: Map<string, Promise<Item | null>>; names: string[] };
+const newTour = (): Tour => ({ items: new Map(), names: [] });
+const own = customMutation(mutation, { args: {}, input: async () => ({ ctx: { tour: newTour() }, args: {} }) });
+async function read(ctx: MutationCtx, id: ItemId): Promise<Item | null> { return (await ctx.db.get(id)) as Item | null; }
+async function itemOf(ctx: MutationCtx, id: ItemId) {
+  const run = (ctx as { tour?: Tour }).tour;
+  if (!run) return await read(ctx, id);
+  let p = run.items.get(id);
+  if (!p) { p = read(ctx, id); run.items.set(id, p); }
+  const d = await p;
+  if (d) run.names.push(d.name);
+  return d;
+}
+async function lend(ctx: MutationCtx, id: ItemId) {
+  const d = await itemOf(ctx, id);
+  if (!d) throw new Error("none");
+  await ctx.db.insert("logs", { name: d.name });
+  if (d.name === "b") throw new Error("bad");
+}
+`;
+  const WATCH = `const watch = <T extends object>(on: T, names: readonly string[]): T => new Proxy(on, { get(o, k, r) {
+    const f = Reflect.get(o, k, r);
+    if (typeof k !== "string" || !names.includes(k) || typeof f !== "function") return f;
+    return (...a: unknown[]) => { box.wrote = true; return f.apply(o, a); };
+  } });`;
+  const PUT = 'box.ctx = { ...ctx, db: watch(ctx.db, ["insert", "patch"]) };';
+  const app = (body: string, more = "", use = "await lend(w.ctx, k);") => `${RUN}type Box = { wrote: boolean; ctx: MutationCtx };
+${more}function watched(ctx: MutationCtx) {
+  ${body}
+  return box;
+}
+${f(`const said: unknown[] = []; for (const k of [...ids, id]) { const w = watched(ctx); try { ${use} } catch (e) { said.push(w.wrote ? "wrote" : String(e)); } await ctx.db.patch("items:b" as ItemId, { name: "late" }); } return [said, (await itemOf(ctx, id))?.name, (ctx as { tour?: Tour }).tour?.names];`, "own")}`;
+  it.each<[string, string]>([
+    ["in the literal", app("const box = { wrote: false, ctx: { ...ctx } };")],
+    ["after it", app(`const box = { wrote: false, ctx }; ${WATCH} ${PUT}`)],
+    ["after it, where it has a type", app(`const box: Box = { wrote: false, ctx }; ${WATCH} ${PUT}`)],
+    ["after it, the same one", app("const box = { wrote: true, ctx }; box.ctx = ctx;")],
+    ["after it, in a branch", app(`const box = { wrote: false, ctx }; ${WATCH} if (!box.wrote) ${PUT}`)],
+    ["after it, and taken out by its name", app(`const box = { wrote: false, ctx }; ${WATCH} ${PUT}`, "", "const { ctx: inner } = w; await lend(inner, k);")],
+  ])("%s: converts", async (_, source) => {
+    expect(await converts(source, /keeps the failed load/, BUILDERS)).toContain("items: Map<string, Kept<Item | null>>");
+  });
+  const PLAIN = "box.ctx = { ...ctx };";
+  it.each<[string, string]>([
+    ["of an object that it is given", app("const box = { wrote: false, ctx }; fill(box, ctx);", `function fill(box: Box, ctx: MutationCtx) { ${PLAIN} }\n`)],
+    ["of one that a name may hold another in place of", app(`let box = { wrote: false, ctx }; ${PLAIN}`)],
+    ["of one that a function gives", app(`const box = empty(ctx); ${PLAIN}`, "const empty = (ctx: MutationCtx): Box => ({ wrote: false, ctx });\n")],
+    ["of one under another name", app("const box = { wrote: false, ctx }; const other = box; other.ctx = { ...ctx };")],
+    ["by a computed name", app('const box = { wrote: false, ctx }; const at = "ctx" as const; box[at] = { ...ctx };')],
+    ["in a function in it", app(`const box = { wrote: false, ctx }; const put = () => { ${PLAIN} }; put();`)],
+    ["that the literal does not have", app(`const box = { wrote: false } as Box; ${PLAIN}`)],
+    ["that has a setter of its own", app(`const box: Box = { wrote: false, get ctx() { return ctx; }, set ctx(v) { others.push(v); } }; ${PLAIN}`, "const others: MutationCtx[] = [];\n")],
+    ["beside a method that reads the object by any name", app(`const box = { wrote: false, ctx, of(k: string) { return (this as any)[k]; } }; ${PLAIN}`)],
+    ["by `Object.assign`", app("const box = { wrote: false, ctx }; Object.assign(box, { ctx: { ...ctx } });")],
+  ])("%s: stays", (_, source) => {
+    const r = run(source);
+    expect(r.why).toMatch(/where the analysis does not look/);
+    expect(r.out).toContain("items: Map<string, Promise<Item | null>>");
+    expect(r.out).toMatch(/export const f = own\(\{ handler: async/);
   });
 });
