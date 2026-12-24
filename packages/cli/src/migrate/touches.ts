@@ -118,6 +118,13 @@ const TO_JSON = ["toJSON"];
 const SAME = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.CommaToken, ts.SyntaxKind.InKeyword]);
 /** What is a view of the buffer that it is made of. */
 const VIEW = /^(DataView|(Big)?(Int|Uint|Float)\d+(Clamped)?Array)$/;
+/** Convex's types of a database, and of `ctx.db.table(…)`, and where they are declared. */
+const DATABASE = /^(Generic|Base)(Database|Table)(Reader|Writer)(WithTable)?$/;
+const OF_SERVER = /\/node_modules\/convex\/|\/_generated\/server\.d\.ts$/;
+/** The packages of which it is known what they do with a ctx: ask it, and keep nothing. */
+const KEEPS_NONE = /^(convex|convex-helpers|@convex-dev\/.*|@freecorps\/ember.*)$/;
+/** `@acme/limits/server` is of `@acme/limits`. */
+const moduleName = (spec: string): string | undefined => (spec.startsWith(".") ? undefined : /^(@[^/]+\/)?[^/]+/.exec(spec)?.[0]);
 /** Everything there is, by a name. */
 const GLOBAL = new Set(["globalThis", "global", "window", "self"]);
 /** What lets a read of an object run code of the app that is not found by its name. */
@@ -809,15 +816,14 @@ export class Database {
     return has(a, b) || has(b, a) || this.modelsOf(b).some((m) => fits(m, a));
   }
   /**
-   * Whether `row` is a row of a table, and `other` cannot be one: a function, or what has to have a method (a database), which is
-   * no data. Asked for since a row of a table that is a type parameter, `{ [x: string]: any; _id: Id<T> }`, has every member.
+   * Whether `row` is a row of a table, and `other` a database of Convex, which is none. Asked for since a row of a table that is
+   * a type parameter, `{ [x: string]: any; _id: Id<T> }`, has every member. (Nothing else is known to be no row by its type: a
+   * class with a method, of which the constructor traps `this`, may be extended by one that has an `_id`.)
    */
   private isRowBeside(row: ts.Type, other: ts.Type): boolean {
     const id = row.getProperty("_id");
     if (!id || id.flags & ts.SymbolFlags.Optional || !this.a.checker.getTypeOfSymbol(id).getProperty("__tableName") || row.getCallSignatures().length) return false;
-    if (other.getProperty("_id")) return false;
-    const isMethod = (q: ts.Symbol): boolean => !(q.flags & ts.SymbolFlags.Optional) && !row.getProperty(q.name) && this.a.checker.getTypeOfSymbol(q).getCallSignatures().length > 0;
-    return other.getCallSignatures().length > 0 || other.getProperties().some(isMethod);
+    return DATABASE.test(other.symbol?.name ?? "") && !!other.symbol.declarations?.length && other.symbol.declarations.every((d) => OF_SERVER.test(d.getSourceFile().fileName));
   }
   private readonly models = new Map<ts.Type, readonly ts.Type[]>();
   private kinds: ReadonlySet<ts.Type> | undefined;
@@ -1155,6 +1161,7 @@ export class Database {
       const [, member, op] = segs;
       if (member === "auth" || op === "normalizeId") return;
       if ((member === "db" || member === "innerDb") && op && segs.length === 3) {
+        if (a.passesOn.has(x)) return; // (what `ctx.db.insert("logs", …)` asked for, which is counted there)
         const t = this.tableOf(x as ts.CallExpression);
         if (t === ALL) own.unknown ??= x;
         if (READS.has(op)) return void own.reads.add(t);
@@ -1702,6 +1709,87 @@ export class Database {
     }
     for (const f of seen) if (!this.keeping.has(f)) this.keeping.set(f, null);
     return this.keeping.get(n) ?? undefined;
+  }
+  /**
+   * The first place in `n`, or in what it runs, that has something of a package that may keep a ctx (`keepers`): `held().run` of
+   * one that was given it by `hold(ctx)`. `isLater`: any use counts; before, only a call that gives more than data.
+   */
+  ofKeeper(n: ts.Node, isLater: boolean): ts.Node | undefined {
+    if (!this.keepers.size) return undefined;
+    const seen = new Set<ts.Node>([n]);
+    for (const f of seen) {
+      const visit = (x: ts.Node): ts.Node | undefined => {
+        if (ts.isTypeNode(x)) return undefined;
+        const isCall = ts.isCallExpression(x) || ts.isNewExpression(x);
+        const by = isCall ? this.packageBy(x) : isLater && ts.isIdentifier(x) ? this.packageAt(x) : undefined;
+        if (by && this.keepers.has(by) && (isLater || !(ts.isExpressionStatement(outerOf(ts.isAwaitExpression(outerOf(x).parent) ? outerOf(x).parent : x).parent) || this.isPlainData(x as ts.Expression)))) return x;
+        return ts.forEachChild(x, visit);
+      };
+      const at = visit(f);
+      if (at) return at;
+      for (const g of this.ownOf(f).runs) seen.add(g);
+    }
+    return undefined;
+  }
+  /** The packages that a call of the app gives a ctx, or `ctx.db`, but for those whose code is known: they keep none. */
+  private get keepers(): ReadonlySet<string> {
+    if (this.kept) return this.kept;
+    const all = (this.kept = new Set<string>());
+    const visit = (x: ts.Node): void => {
+      if (ts.isTypeNode(x)) return;
+      const path = ts.isIdentifier(x) ? this.partOf(x) : undefined;
+      if (path) {
+        let e = outerOf(x) as ts.Expression;
+        while (ts.isPropertyAccessExpression(e.parent) && e.parent.expression === e) e = outerOf(e.parent) as ts.Expression;
+        // (`run(() => ctx)` gives it too. `ctx.db.get(id)` is a call of its own.)
+        let up: ts.Node = e;
+        while (up.parent && !ts.isCallExpression(up.parent) && !ts.isNewExpression(up.parent) && !ts.isStatement(up.parent)) up = up.parent;
+        if (up.parent && (ts.isCallExpression(up.parent) || ts.isNewExpression(up.parent)) && up.parent.expression !== up && !this.isPlainData(e)) {
+          const by = this.packageBy(up.parent);
+          if (by) all.add(by);
+        }
+      }
+      ts.forEachChild(x, visit);
+    };
+    this.a.eachFile(visit);
+    return all;
+  }
+  private kept: Set<string> | undefined;
+  /** The package that a call is of: by what it declares, or by the name that it begins with. Undefined also for one whose code is known. */
+  private packageBy(x: ts.CallExpression | ts.NewExpression): string | undefined {
+    const d = this.a.checker.getResolvedSignature(x)?.declaration;
+    const of = d && this.packageOf(d);
+    if (of) return KEEPS_NONE.test(of) ? undefined : of;
+    let e = skipOuter(x.expression);
+    while (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isCallExpression(e) || ts.isAwaitExpression(e)) e = skipOuter(e.expression);
+    return ts.isIdentifier(e) ? this.packageAt(e) : undefined;
+  }
+  /** The package that a name is of: an import, also through the app's own files, or a `const` that is made with one. */
+  private packageAt(x: ts.Identifier, seen = new Set<ts.Node>()): string | undefined {
+    const { a } = this;
+    const p = x.parent;
+    if ((ts.isPropertyAccessExpression(p) || ts.isPropertyAssignment(p)) && p.name === x) return undefined;
+    const d = a.declOf(x);
+    const from = a.symbolOf(x)?.declarations?.[0];
+    let of = d && this.packageOf(d);
+    if (!of && !d) {
+      const spec = from && (ts.isImportSpecifier(from) ? from.parent.parent.parent : ts.isNamespaceImport(from) ? from.parent.parent : ts.isImportClause(from) ? from.parent : undefined)?.moduleSpecifier;
+      of = a.exportOf(x)?.module ?? (spec && ts.isStringLiteral(spec) && !a.moduleOf(spec) ? spec.text : undefined);
+      of = of && moduleName(of);
+    }
+    if (of) return KEEPS_NONE.test(of) ? undefined : of;
+    const home = d && (ts.isVariableDeclaration(d) || ts.isBindingElement(d)) ? ownerOf(d) : undefined;
+    if (!home || !ts.isVariableDeclaration(home) || !home.initializer || seen.has(home)) return undefined;
+    seen.add(home);
+    const visit = (y: ts.Node): string | undefined => (ts.isTypeNode(y) ? undefined : ((ts.isIdentifier(y) ? this.packageAt(y, seen) : undefined) ?? ts.forEachChild(y, visit)));
+    return visit(home.initializer);
+  }
+  /** The package that has a declaration: `@acme/limits`. */
+  private packageOf(d: ts.Node): string | undefined {
+    if (this.isLibrary(d)) return undefined;
+    for (let m = d.parent as ts.Node | undefined; m; m = m.parent) if (ts.isModuleDeclaration(m) && ts.isStringLiteral(m.name)) return moduleName(m.name.text);
+    const [, name] = /.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(d.getSourceFile().fileName) ?? [];
+    return name;
   }
   private readonly keeping = new Map<ts.Node, ts.Node | null>();
   /** The first place in `n` itself; `to`: the functions that it gives the ctx to are added. */

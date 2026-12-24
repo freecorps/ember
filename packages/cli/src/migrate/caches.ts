@@ -219,6 +219,19 @@ export class Caches {
     const { Undefined, Null, Void, Never, StringLike, NumberLike, BigIntLike, BooleanLike, ESSymbolLike } = ts.TypeFlags;
     return this.parts(t).every((p) => (p.isIntersection() ? p.types.some((q) => this.isPlain(q)) : !!(p.flags & (Undefined | Null | Void | Never | StringLike | NumberLike | BigIntLike | BooleanLike | ESSymbolLike))));
   }
+  /** Whether what is read under a computed name is plain by its type, and goes to no function of the app, which may ask it for more. */
+  private isUsedPlain(e: ts.Expression | ts.BindingName, depth = 0): boolean {
+    const { a } = this;
+    if (!this.isPlain(a.checker.getTypeAtLocation(e))) return false;
+    const goes = (x: ts.Expression): boolean => {
+      const at = outer(x);
+      const p = at.parent;
+      if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== at) return !a.functionOf(p.expression)?.body && !ts.isNewExpression(p) ? !a.checker.getResolvedSignature(p)?.declaration : true;
+      return ts.isVariableDeclaration(p) && p.initializer === at && !this.isUsedPlain(p.name, depth + 1);
+    };
+    if (ts.isBindingElement(e.parent) || ts.isVariableDeclaration(e.parent)) return depth > 8 || !ts.isIdentifier(e) || !a.references.of(e.parent).some((r) => ts.isExpression(r) && goes(r));
+    return !goes(e as ts.Expression);
+  }
   /** Whether a type says nothing of what it has: `any`, `object`, `{}`, a `T`, one with an index. */
   private isOpen(t: ts.Type): boolean {
     return this.parts(t).some((p) => !!(p.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.NonPrimitive | ts.TypeFlags.Instantiable)) || !!p.getStringIndexType() || (!!(p.flags & ts.TypeFlags.Object) && !p.getProperties().length && !p.getCallSignatures().length));
@@ -668,7 +681,7 @@ export class Caches {
         }
         const name = keyIn(el);
         if (name === undefined) return lost(el);
-        if (key === ANY ? this.isPlain(a.checker.getTypeAtLocation(el.name)) : name !== key) continue;
+        if (key === ANY ? this.isUsedPlain(el.name) : name !== key) continue;
         named = key !== ANY;
         bound(el, rest);
       }
@@ -797,7 +810,7 @@ export class Caches {
       const m = p.name.text;
       if (isField(path[0])) {
         const rest = path.slice(1);
-        if (path[0] === ANY ? this.isPlain(a.checker.getTypeAtLocation(p)) : m !== path[0]) return this.asksOther(p) ? lost(outer(p).parent) : undefined;
+        if (path[0] === ANY ? this.isUsedPlain(p) : m !== path[0]) return this.asksOther(p) ? lost(outer(p).parent) : undefined;
         if (!first(p, path)) return;
         known.add(p.name);
         if (c.slot && !rest.length) return slotUse(p);
