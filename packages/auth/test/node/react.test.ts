@@ -33,6 +33,7 @@ function fake(first: Session = PENDING) {
         () => PENDING,
       ),
     async $fetch(path, options) {
+      expect(options?.redirect).toBe("manual"); // (what another address answers is no token: #731)
       asked.push(options?.query ? [path, options.query] : path);
       return (await (answers.shift() ?? (() => ({ data: { token: jwt("s1") } })))(options?.query)) as { data?: unknown };
     },

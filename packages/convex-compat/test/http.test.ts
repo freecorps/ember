@@ -31,7 +31,7 @@ describe("ConvexHttpClient", () => {
     try {
       for (const fetch of [redirects, undefined]) {
         const c = new ConvexHttpClient("https://ember.test", { logger: false, auth: jwt("ana"), ...(fetch && { fetch }) });
-        await expect(c.query(api.me)).rejects.toMatchObject({ code: "bad_response" });
+        await expect(c.query(api.me)).rejects.toMatchObject({ code: "bad_response", message: "HTTP 307: a redirect to https://elsewhere.test, not an answer of Ember's" });
         await expect(c.mutation(api.add, { list: "a", n: 1 })).rejects.toMatchObject({ code: "bad_response", outcome: "unknown" });
       }
     } finally {

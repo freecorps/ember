@@ -89,7 +89,7 @@ async function send(build: () => SentryEvent): Promise<string | null> {
     const id = e.event_id ?? eventId();
     const body = serializeEnvelope({ event_id: id, sent_at: new Date().toISOString(), sdk: { name: "ember-sentry.client", version: "1" } }, [{ header: { type: "event" }, payload: { ...e, event_id: id } }]);
     // text/plain keeps it a simple CORS request (no preflight), like the official SDKs.
-    const res = await (c.o.fetch ?? fetch)(c.dsn.url, { method: "POST", body: body as BodyInit, headers: { "content-type": "text/plain;charset=UTF-8" }, keepalive: body.length < 60_000 });
+    const res = await (c.o.fetch ?? fetch)(c.dsn.url, { method: "POST", body: body as BodyInit, headers: { "content-type": "text/plain;charset=UTF-8" }, keepalive: body.length < 60_000, redirect: "manual" });
     return res.ok ? id : null;
   } catch {
     return null;

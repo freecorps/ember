@@ -386,6 +386,17 @@ describe("uploadEncryptedFile", () => {
     expect(ref).toMatchObject({ v: 1, id: "_storage_small", name: "secret-plans.png", type: "image/png", size: 5000 });
   });
 
+  it("follows no redirect with the upload's token or a part", async () => {
+    const f = fakeStorage();
+    const plain = bytes(10 * CHUNK, 12);
+    const o = { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, partAttempts: 1 };
+    const seen = new Map<string, unknown>();
+    await uploadEncryptedFile(f.client, pieces(plain, 999), { ...o, fetch: ((url: string, i?: RequestInit) => (seen.set(new URL(url).pathname, i?.redirect), f.fetchImpl(url, i))) as typeof fetch });
+    expect([...seen]).toEqual([["/api/storage/multipart", "manual"], ["/part", "manual"]]);
+    const redirects = (async () => new Response(null, { status: 307, headers: { location: "https://elsewhere.test" } })) as unknown as typeof fetch;
+    await rejectsWith(uploadEncryptedFile(f.client, pieces(plain, 999), { ...o, fetch: redirects }), "E2eeInvalidInput", { what: "upload" });
+  });
+
   it("above the threshold: multipart from a stream, parts in flight bounded, a 503 part retried with the same bytes", async () => {
     const f = fakeStorage({ partSize: 4096, failPart: 3 });
     const plain = bytes(40 * CHUNK + 3, 12);

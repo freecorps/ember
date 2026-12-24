@@ -556,6 +556,7 @@ export function fetchFileRange(url: string, ref: E2eeFileRef, start: number, end
     start,
     end,
     async (from, to) => {
+      // (Redirects are followed: the request carries no more than the URL, and the bytes are checked against `ref`.)
       const res = await doFetch(url, { headers: { range: `bytes=${from}-${to - 1}` }, ...(o.signal ? { signal: o.signal } : {}) });
       if (res.status !== 206 && res.status !== 200) {
         await res.body?.cancel().catch(() => undefined);
@@ -809,7 +810,9 @@ function fireTeardown(...steps: Array<Promise<unknown> | undefined>): void {
 }
 
 async function multipart(client: EncryptedFilesClient, source: Source, sealOpts: SealFileOptions, o: UploadEncryptedFileOptions, meta: { name?: string; type?: string; thumb?: E2eeThumbnail }): Promise<E2eeFileRef> {
-  const doFetch = o.fetch ?? globalThis.fetch.bind(globalThis);
+  const send = o.fetch ?? globalThis.fetch.bind(globalThis);
+  // The upload's token goes to the address of the ticket and to no other: a redirect is a refusal (never `ok`).
+  const doFetch = (url: string, init: RequestInit) => send(url, { ...init, redirect: "manual" });
   const s = sealFileStream(source, sealOpts);
   const total = s.file.sealedSize;
   // Bound: `EmberClient.mutation` is a class method that reads `this` (CodeRabbit r4733696655; a closure fake hid it).

@@ -33,7 +33,7 @@
  * every session slide), or an answer for a session signed out or switched away while it was in flight. Answers that
  * start a session (sign-in, sign-up, impersonation) are never re-issues.
  */
-import type { EmberClient } from "@freecorps/ember-client";
+import { redirected, type EmberClient } from "@freecorps/ember-client";
 import { base64ToBytes } from "@freecorps/ember-values";
 import { loadAsyncStorage, type AsyncStorageLike } from "./modules.ts";
 import { defaultTokenStore, type TokenStore } from "./storage.ts";
@@ -60,6 +60,7 @@ export interface EmberAuthClientOptions {
   basePath?: string;
   /** Default: SecureStore on iOS/Android, localStorage on web. */
   tokenStore?: TokenStore;
+  /** Default `globalThis.fetch`. One of your own has to pass `init.redirect` on (no redirect is followed). */
   fetch?: typeof fetch;
   /**
    * `Origin` header for state-changing calls. Better Auth rejects untrusted origins; native apps have none, so the
@@ -321,7 +322,8 @@ export class EmberAuthClient {
     // The grant goes on `/token` and `/get-session` (G9); `fresh` sends `none` (the DO path), once this server sent a grant.
     const grantValue = (path !== "/token" && path !== "/get-session") || this.grantHeaderOff ? null : init.fresh ? (this.grantSeen ? "none" : null) : this.grant;
     if (grantValue) headers["x-ember-grant"] = grantValue;
-    const send = () => this.fetchImpl(this.base + path + qs, { method, headers, ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
+    const url = this.base + path + qs;
+    const send = () => this.fetchImpl(url, { method, headers, redirect: "manual", ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }) });
     let res: Response;
     try {
       res = await send();
@@ -332,6 +334,9 @@ export class EmberAuthClient {
       delete headers["x-ember-grant"];
       res = await send();
     }
+    // Before anything of it is read: another address may have answered, with a session of its own.
+    const redirect = redirected(res, url, !this.opts.fetch);
+    if (redirect) throw new AuthError(res.status, "REDIRECTED", `auth: ${path} answered ${redirect}`);
     const text = await res.text();
     let data: any = null;
     try {
