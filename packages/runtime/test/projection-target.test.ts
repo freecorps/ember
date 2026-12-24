@@ -307,7 +307,7 @@ describe("what goes wrong", () => {
     await shows([[a, 9]]);
   });
 
-  it("a restore of global:main empties the table in the restore's own transaction and reads the buckets again, without who was erased since", async () => {
+  it("a restore of global:main shows nobody who was erased since: from its first start in this isolate, and after the restore's own transaction", async () => {
     const [a, gone] = [fresh(), fresh()];
     await run(a);
     await run(gone, "put", { amount: 7 });
@@ -321,11 +321,37 @@ describe("what goes wrong", () => {
     // What a restore to before the erase leaves.
     const cols = Object.keys(old[0]!);
     await sql(shardStub(HUB), "DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'");
-    await sql(shardStub(HUB), `INSERT INTO "${table()}" (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...Object.values(old[0]!));
-    await restart();
+    const back = () => sql(shardStub(HUB), `INSERT OR REPLACE INTO "${table()}" (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...Object.values(old[0]!));
+    // Each start before the restore is finished: the caller can be gone, and the object can start more than once.
+    for (let i = 0; i < 2; i++) {
+      await back();
+      await restart();
+      expect((await top()).map(([s]) => s)).not.toContain(gone);
+    }
+    // One that this isolate knows nothing of (it began in another one) is emptied by the restore's own transaction.
+    await back();
     await shardStub(HUB).restoreFinish(HUB, { nonce: p.nonce, instance: p.instance, rows: p.rows, undo: p.undo, bookmark: mark, label: "t" });
     expect((await top()).map(([s]) => s)).not.toContain(gone);
     await shows([[a, 1]]);
+    await until(async () => expect(await status()).toMatchObject([{ rows: 1, complete: true }]));
+    // It is over: the next start keeps the table.
+    await restart();
+    expect(await top()).toEqual([[a, 1]]);
+  });
+
+  it("a restore that never applied empties the table once and no more", async () => {
+    const a = fresh();
+    await run(a);
+    await shows([[a, 1]]);
+    await runInDurableObject(shardStub(HUB), (_i, s) => void ((s.storage as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => "undo"));
+    const mark = (await shardStub(HUB).bookmarks(HUB))[0]!.bookmark;
+    const p = await shardStub(HUB).restorePrepare(HUB, mark, "t");
+    await restart();
+    const finish = () => runInDurableObject(shardStub(HUB), (i: Shard) => i.restoreFinish(HUB, { nonce: p.nonce, instance: p.instance, rows: p.rows, undo: p.undo, bookmark: mark, label: "t" }).then(() => "done", (e: Error) => e.message));
+    expect(await finish()).toContain("restore_not_scheduled");
+    await until(async () => expect(await status()).toMatchObject([{ rows: 1, complete: true }]));
+    await restart();
+    expect(await top()).toEqual([[a, 1]]);
   });
 
   it("`forget` answers once the table has let go of the tenant, and says which bucket is not done when global:main cannot be asked", async () => {
