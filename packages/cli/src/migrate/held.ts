@@ -472,16 +472,29 @@ export class Held {
     for (const c of this.a.caches.all) for (const s of c.starts) for (const e of this.begun(s.e)) out.add(fnOf(e)!);
     return out;
   }
-  /** Whether running `n` may start a load that a cache keeps for others. */
+  /** Whether running `n` may start a load that a cache, or a variable of a function around, keeps for others. */
   startsLoad(n: ts.CallExpression): boolean {
     const homes = this.homes;
-    if (!homes.size) return false;
     const seen = new Set<ts.Node>(this.own(n).runs);
     for (const f of seen) {
-      if (homes.has(f)) return true;
+      if (homes.has(f) || (isFnNode(f) && this.fillsSlot(f))) return true;
       for (const g of this.own(f).runs) seen.add(g);
     }
     return false;
+  }
+  private readonly fills = new Map<FnNode, boolean>();
+  /** `() => (p ??= load(ctx))`: whether `f` puts a Promise in a variable that is not its own. */
+  private fillsSlot(f: FnNode): boolean {
+    let hit = this.fills.get(f);
+    if (hit !== undefined) return hit;
+    hit = false;
+    forEachDirect(f, (n) => {
+      if (hit || !ts.isBinaryExpression(n) || !GIVES.has(n.operatorToken.kind)) return;
+      const d = this.a.declOf(skipOuter(n.left));
+      hit = !!d && ts.isVariableDeclaration(d) && !!fnOf(d) && fnOf(d) !== f && this.isKept(d) && this.isPromise(d);
+    });
+    this.fills.set(f, hit);
+    return hit;
   }
   /** The calls that start what `e` holds, through the variables it was held in. */
   begun(e: ts.Expression, depth = 0): ts.Expression[] {

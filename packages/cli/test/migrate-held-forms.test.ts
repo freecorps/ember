@@ -140,12 +140,14 @@ const STAYS: Record<string, string> = {
   madeOf: "  const log: string[] = [];\n  const hit = mkOf(log);\n  const go = async () => {\n    hit();\n    return 1;\n  };\n  return await Promise.all([reads(ctx, id, log), go()]);",
   // A mark: who finds it does not wait for the load.
   marked: "  const seen = new Map<ItemId, Promise<void>>();\n  const walk = async (k: ItemId): Promise<void> => {\n    const d = (await ctx.db.get(k)) as Item | null;\n    if (d && !seen.has(d.to)) {\n      const next = walk(d.to);\n      seen.set(d.to, next);\n      await next;\n    }\n  };\n  await walk(id);\n  return seen.size;",
+  slotDropped: "  let p: Promise<Item | null> | undefined;\n  const get = () => (p ??= friend(ctx, id));\n  void get();\n  await ctx.db.patch(B, { n: 50 });\n  return await get();",
 };
 /** The same parts, in a form that is shown to be safe: each converts. */
 const CONVERTS: Record<string, string> = {
   cacheOf: `${cached("item", "Item | null")}  return await Promise.all(ids.map((k) => load(k)));`,
   cacheOne: `${cached("friend", "Item | null")}  const d = await load(id);\n  const e = await load(B);\n  return [d, e, await load(id)];`,
   slot: "  let p: Promise<Item | null> | undefined;\n  const get = () => (p ??= item(ctx, id));\n  return [await get(), await get()];",
+  slotRead: "  let p: Promise<Item | null> | undefined;\n  const get = () => (p ??= item(ctx, id));\n  await get();\n  await ctx.db.patch(B, { n: 50 });\n  return await get();",
   caught: '  try {\n    await Promise.all(ids.map((k) => ctx.db.delete(k)));\n  } catch {\n    return "caught";\n  }\n  return "all";',
   caughtAsync: '  try {\n    await Promise.all(ids.map(async (k) => ctx.db.insert("logs", { v: JSON.parse(k === id ? "{" : "1") })));\n  } catch {\n    return "caught";\n  }\n  return "all";',
 };
