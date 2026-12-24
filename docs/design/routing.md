@@ -408,7 +408,7 @@ source left from earlier epochs are void. A new tenant's first contact says so a
   `more`, so 5,000 rows of one tenant are one claimant; the shard's own index has the rest. A page looks at up to 100
   shards. It can be empty and still have a `cursor` (the shards it looked at had only void entries). A handler that must
   not miss one reads to the end, and passes the cursor to a scheduled action before Cloudflare's limit of 1,000 Durable
-  Object calls per invocation. The docs' example does.
+  Object calls per invocation. The example does (`examples/webhooks`).
 
 ### 3.5 Lookup: authority, staleness, limits
 
@@ -965,7 +965,7 @@ In workerd, with an object killed at the step, each ending in invariant 2:
 | **2a** | `gidx.ts` (source and bucket, pure), the model, schema option, types, codegen. Deploys refuse the option until 2c | ≈ 900 + 1,000 |
 | **2b** | Runtime, in three parts. **2b1**: the index buckets' role, admission, the alarm. **2b2**: the shard's side: drain, restore, import, accept; nothing is sent until the layout is open (§3.2). **2b3**: first the limits by work, below; then `ctx.directory`. Crash tests, singleton guard rows | ≈ 1,000 + 1,300 |
 | **2c** | CLI, in three parts. **2c1**: the admin endpoints; the registry's numbers, the deploy lock, the calls to the buckets and the walk (§3.7), which no command uses yet. **2c2**: `ember deploy`: the directory secret, builds and removals, its last step under the lock, `ember dev`; the runtime's marker, which ends the refusal of 2a. **2c3**: `ember index status, lookup, ready, forget`, `ember deploy --rebuild-index` and the operator's docs (`packages/cli/README.md`, "Global indexes"); the dashboard after it, if at all | ≈ 1,300 + 1,100 |
-| **2d** | Docs, a webhook example, the Cloudflare run, the criteria one by one | ≈ 200 + 300 |
+| **2d** | Docs, a webhook example (`examples/webhooks`), the three provider patterns (`packages/testing/test/provider-patterns.test.ts`), the Cloudflare run, the criteria one by one | ≈ 200 + 300 |
 
 **The limits had to count work before anything outside could cause a lookup** (the first part of 2b3, from the review of
 2b1): counted by requests, a page of 100 claimants took 8 to 10 ms and 300 statements, so whoever got one key claimed in 100
@@ -998,7 +998,7 @@ The Cloudflare run gets its plan, cost and pass criteria approved first, as ever
 | Criterion | Shown by |
 |---|---|
 | A forged, expired or rotated-out token is refused in the Worker without a Durable Object request | 1a, counting stubs; also wrong purpose, wrong `bind`, wrong kind, each byte flipped, and every shorter length |
-| The 6 app-minted patterns route by the token alone; the 3 provider patterns through the directory | 1b (`packages/testing/test/token-patterns.test.ts`; the invitation over the real Auth object in `examples/files-auth-jobs`) and 2d, one test per pattern |
+| The 6 app-minted patterns route by the token alone; the 3 provider patterns through the directory | 1b (`packages/testing/test/token-patterns.test.ts`; the invitation over the real Auth object in `examples/files-auth-jobs`) and 2d (`packages/testing/test/provider-patterns.test.ts`, one test per pattern) |
 | An entry appears after an insert, moves on an update, disappears on a delete; crash and resync tests match `.replicated()` | §4, §5 |
 | One directory write per indexed write, measured | 2b (§3.10) |
 

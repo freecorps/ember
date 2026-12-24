@@ -121,6 +121,8 @@ export function resolveTriggers(manifest: Pick<SchemaManifest, "tables">, input:
           : `known tables: ${appTables.join(", ") || "none"}`;
       throw new EmberError("InvalidTrigger", `defineTriggers: ${JSON.stringify(table)} is not a table of the app (${why})`);
     }
+    // One that throws would hold the rows of every shard back, and emptying the table runs none.
+    if (manifest.tables[table]!.projection) throw new EmberError("InvalidTrigger", `defineTriggers: ${JSON.stringify(table)} is the table of a projection, which has no triggers: put one on the tables that it reads`);
     if (fns.length)
       out.set(
         table,

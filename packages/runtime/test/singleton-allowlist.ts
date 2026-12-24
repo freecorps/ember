@@ -94,4 +94,10 @@ export const ALLOWED_BUCKETS = {
       "in an app with a global index, global:main with the layout secret and without its record of `open` (a restore to before it, a marker from a runtime that stored no record beside it, or a migration under way) asks the root whether the layout is open: once per boot, in `restoreFinish` and in the walk of an index's build; at most once a minute while its index entries may be wrong. The answer `open` is stored, and no later boot asks (routing.md §3.2, catalog.md §4.6)",
     removedBy: "by design (#248)",
   },
+  projectionNotice: {
+    expect: { counts: { global: 1, system: 0, auth: 0 }, calls: ["global.projNotice"] },
+    reason:
+      "in an app with a projection whose `to` is `global:main`: an index bucket whose rows changed tells `global:main`, which then asks it for them. From the bucket's alarm alone, off every ack path and in no operation's scope; at most one a second from each bucket, whatever the number of tenants that changed and of projections, so at most the number of index buckets a second in all; at most one a minute from a bucket that `global:main` does not come to; none when no row changed",
+    removedBy: "by design (#249, docs/design/projections.md §2.1)",
+  },
 } satisfies Record<string, { expect: Calls; reason: string; removedBy: string }>;
