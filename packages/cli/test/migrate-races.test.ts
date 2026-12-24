@@ -165,3 +165,34 @@ describe.each([["is an item", RACES], ["is none", SAME]] as const)("a race of an
     expect(items[0]!.split(/is (?:read|changed), which `?/)[1]!.startsWith(by), items[0]).toBe(true);
   });
 });
+
+/** A helper that gets a synchronous copy for mutations: actions call the original, which awaits the same hash (#716). */
+describe("a race of the original of a helper that has a copy", () => {
+  const more = (i: number, looks: string) => `async function keyed${i}(ctx: MutationCtx | ActionCtx, s: { at: string }) { const key = await hash${i}("x"); const at = s.at; const who = await ctx.auth.getUserIdentity(); return key + at + (who?.subject ?? ""); }
+export const see${i} = mutation({ args: { id: v.id("docs") }, handler: async (ctx: MutationCtx) => await keyed${i}(ctx, { at: "m" }) });
+export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (ctx: ActionCtx): Promise<any> => { ${S} ${M} ${looks} } });\n`;
+  const all = [
+    "return await Promise.all([keyed0(ctx, shelf), moves()]);",
+    "return [await keyed1(ctx, shelf), await moves(), await keyed1(ctx, shelf)];",
+    "return await Promise.all([keyed2(ctx, { at: \"c\" }), moves()]);",
+  ];
+  let a: Awaited<ReturnType<typeof app>>;
+  let out: Awaited<ReturnType<typeof compare>>;
+  beforeAll(async () => {
+    a = await app("races-copy", `${HEAD}const encoder = new TextEncoder();\nconst turn = () => Promise.resolve();\n${all.map((x, i) => PRE(i) + more(i, x)).join("")}`);
+    out = await compare(a, all.flatMap((_, i) => [{ fn: `ask${i}`, kind: "action" as const }, { fn: `see${i}`, kind: "mutation" as const }]), ["ana"]);
+  });
+  it("is an item, and nothing becomes synchronous", () => {
+    const items = manualOf(a.r).filter((m) => m.includes("hash0"));
+    expect(items.join("\n")).toContain("before `s.at` (b.ts:");
+    expect(items.join("\n")).toContain("is read, which `moves()`");
+    expect(out.ask0!.converted).toEqual(out.ask0!.original);
+    expect(a.r.outputs["b.ts"]).not.toContain("keyed0Sync");
+  });
+  it.each([["in turn", 1], ["of an object of its own", 2]] as const)("is none: %s", (_, i) => {
+    expect(manualOf(a.r).filter((m) => m.includes(`hash${i}`) || m.includes(`keyed${i}`))).toEqual([]);
+    expect(a.r.outputs["b.ts"]).toContain(`keyed${i}Sync`);
+    expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);
+    expect(out[`see${i}`]!.converted).toEqual(out[`see${i}`]!.original);
+  });
+});

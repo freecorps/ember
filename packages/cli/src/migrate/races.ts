@@ -216,11 +216,12 @@ export class Races {
     return undefined;
   }
 
-  /** Every call of `f`: also `list.map(f)`, which gives a list of them. */
+  /** Every call of `f` in what waits: also `list.map(f)`, which gives a list of them. (One in what is synchronous now is of the copy of `f`.) */
   private readonly callsOf = kept((f: FnNode): ts.CallExpression[] =>
     this.a.callers.records.ends(f).flatMap(({ at }) => {
       const x = outerOf(at).parent;
-      return ts.isCallExpression(x) ? [x] : [];
+      const home = homeOf(x);
+      return ts.isCallExpression(x) && !(home && this.a.becomesSync(home)) ? [x] : [];
     }),
   );
   /** Whether `f` is what the call runs, or one of those that it may run, and not something that it is given. */
