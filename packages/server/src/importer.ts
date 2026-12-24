@@ -19,7 +19,7 @@ import { parseId } from "./ids.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./layout.ts";
 import { classicTables, toClassic } from "./migrate.ts";
-import { jsonChunks, recountFiles, restageIndex } from "./rebuild.ts";
+import { jsonChunks, recountFiles, restageIndex, type MissingFiles } from "./rebuild.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
 import type { Doc, RowChange } from "./types.ts";
@@ -30,7 +30,8 @@ const TOUCHED_META = "import_touched";
 export type ImportInvalid = { index: number; id: string | null; message: string };
 export type ImportBatchResult = { written: number; invalid: ImportInvalid[] };
 export type ImportFileRow = { id: string; sha256: string; size: number; contentType: string | null; createdAt: number };
-export type ImportFinishResult = { staged: Array<{ table: string; index: string }>; refcounts: number | null };
+/** `missingFiles`: files that documents of the shard name and that it does not have. Absent when there is none, when nothing was counted, and from an older runtime. */
+export type ImportFinishResult = { staged: Array<{ table: string; index: string }>; refcounts: number | null; missingFiles?: MissingFiles };
 export type ImportHashPage = { count: number; sum: string; next: number | null };
 export type ImportExportPage = { docs: unknown[]; next: number | null };
 export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[] };
@@ -254,7 +255,9 @@ export class Importer {
   /**
    * The files that written documents name, when the import does not bring them too (`--only`, a delta): `finish()` counts
    * the reference, but the collector's turn may come before it. One that the collector already holds refuses the batch,
-   * as in `files()`: its object is about to be deleted. A file without a row is none of this call's: it may still come.
+   * as in `files()`: its object is about to be deleted. A file without a row is none of this call's: it may still come, and
+   * `finish()` says which did not. One that a document names here and no document does at `finish()` stays for good: it
+   * waits for the collector no more, and `finish()` starts the wait only of a file whose count goes down to 0.
    */
   private keepFiles(ids: ReadonlySet<string>): void {
     if (!ids.size) return;
@@ -353,9 +356,10 @@ export class Importer {
           staged.push({ table, index: index.name });
         }
       }
-      const refcounts = files ? recountFiles(this.d.driver, this.d.manifest) : null;
+      let missingFiles: MissingFiles | undefined;
+      const refcounts = files ? recountFiles(this.d.driver, this.d.manifest, undefined, (f) => (missingFiles = f)) : null;
       this.d.driver.exec(`DELETE FROM "_ember_meta" WHERE key = ?`, TOUCHED_META);
-      return { staged, refcounts };
+      return { staged, refcounts, ...(missingFiles ? { missingFiles } : {}) };
     });
     this.d.refresh();
     return out;

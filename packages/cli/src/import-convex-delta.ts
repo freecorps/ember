@@ -17,7 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { encodeJson } from "@freecorps/ember-values";
 import { convexTableNumber, type ForeignIds, type ImportDoc } from "@freecorps/ember-server";
 import type { Project } from "./config.ts";
-import { AdminClient, loadImport, makePipeline, type ImportTarget, type RouteStore } from "./import-convex.ts";
+import { AdminClient, finishImport, loadImport, makePipeline, type ImportTarget, type RouteStore } from "./import-convex.ts";
 import { checkCredentialUrl } from "./secure-url.ts";
 
 export interface ConvexDeltaOptions {
@@ -193,6 +193,8 @@ class Uploader {
   private foreign: ForeignIds;
   private readonly strict: boolean;
   private readonly log: (l: string) => void;
+  /** What each shard's last `finish` said of files it does not have. */
+  private readonly missing = new Map<string, string | null>();
 
   constructor(admin: AdminClient, foreign: ForeignIds, strict: boolean, log: (l: string) => void) {
     this.admin = admin;
@@ -263,7 +265,12 @@ class Uploader {
   }
 
   async finish(): Promise<void> {
-    for (const shard of [...this.touched].sort()) await this.admin.call("POST", "/api/_ember/import/finish", { shard });
+    for (const shard of [...this.touched].sort()) {
+      const missing = await finishImport(this.admin, shard);
+      // With `--watch` each round ends here: said again only when it changed.
+      if (missing && this.missing.get(shard) !== missing) this.log(`warning: ${missing}`);
+      this.missing.set(shard, missing);
+    }
     this.touched.clear();
   }
 }

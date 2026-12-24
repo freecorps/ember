@@ -304,6 +304,33 @@ describe("engine import", () => {
     expect(store.gcBegin(Date.now()).map((x) => x.id)).toEqual([]);
   });
 
+  test("`finish` says which files the documents name and the shard does not have", () => {
+    const { engine, driver } = setup();
+    const store = new FileStore((q, ...p) => driver.exec(q, ...p).rows, { shard: () => "org:acme" });
+    const o1 = orgId();
+    const files = Array.from({ length: 8 }, fileId).sort();
+    const doc = (file?: string) => ({ _id: taskId(), _creationTime: 1, orgId: o1, title: "a", points: 1, done: false, file });
+    const row = (id: string, i: number) => ({ id, sha256: String(i).repeat(64), size: 10, contentType: null, createdAt: 1 });
+    engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });
+    // Two documents that name one file count it once.
+    const docs = [...files, files[0]].map(doc);
+    engine.importer.documents("tasks", docs);
+    engine.importer.files([row(files[1]!, 1)]);
+    expect(engine.importer.finish()).toMatchObject({ refcounts: 8, missingFiles: { count: 7, ids: [files[0], ...files.slice(2, 6)] } });
+    engine.importer.files(files.map(row));
+    expect(engine.importer.finish()).not.toHaveProperty("missingFiles");
+    // A document with F, and again with G before `finish`: F stays, with no reference and no wait for the collector (contracts.md).
+    const [f, g] = files as [string, string];
+    engine.importer.delete("tasks", docs.map((d) => d._id));
+    engine.importer.finish();
+    const last = doc(f);
+    engine.importer.documents("tasks", [last]);
+    engine.importer.documents("tasks", [{ ...last, file: g }]);
+    engine.importer.finish();
+    expect(driver.exec("SELECT id, refcount, zero_since FROM _files WHERE id IN (?, ?) ORDER BY id", f, g).rows).toEqual([{ id: f, refcount: 0, zero_since: null }, { id: g, refcount: 1, zero_since: null }]);
+    expect(store.gcBegin(Date.now() + 1e10).map((x) => x.id).sort()).toEqual(files.slice(2));
+  });
+
   test("the verify hash is order-independent and matches one computed from the source documents", () => {
     const { engine } = setup();
     engine.importer.begin({ foreignIds, tables: ["orgs", "tasks"] });

@@ -15,7 +15,7 @@ import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { isProjectionTable, type ForeignIds, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
 import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
-import { AdminClient, type ImportTarget } from "./import-convex.ts";
+import { AdminClient, finishImport, type ImportTarget } from "./import-convex.ts";
 import { ZipReader, ZipWriter } from "./zip.ts";
 
 export const EXPORT_FORMAT = "ember-export";
@@ -187,7 +187,8 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
         if (rows.length) await admin.call("POST", "/api/_ember/import/files", { shard: s.name, rows });
         r.files += rows.length;
       }
-      await admin.call("POST", "/api/_ember/import/finish", { shard: s.name });
+      const missing = await finishImport(admin, s.name);
+      if (missing) log(`warning: ${missing}`);
       state.finished.push(s.name);
       save();
       log(`${s.name}: ${r.documents} documents, ${r.files} files`);
