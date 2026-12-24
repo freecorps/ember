@@ -24,11 +24,11 @@
 //   (test/directory-acceptance-boots.test.ts). Every measure starts with every bucket awake and its boot's re-assertion
 //   awaited (`wakeBuckets`), so a wake is in a window only where a test makes one (explicitly evicted).
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { action, bucketOf, defineSchema, defineShard, defineTable, dueArgs, internalMutation, mutation, query, tmpKey, unsafeRef, v, type ActionCtx, type E2eeEnvelope, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { action, bucketOf, defineApp, defineProjection, defineSchema, defineShard, defineTable, dueArgs, internalMutation, mutation, partitionOf, query, tmpKey, unsafeRef, v, type ActionCtx, type E2eeEnvelope, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { DIR_TEST_FLAG, dirTest } from "../src/directory.ts";
-import { ActionRunner, createEmberWorker, shardStub as publicShardStub, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, type Shard, type ShardApi, type VectorizeLike } from "../src/index.ts";
+import { ActionRunner, createEmberWorker, shardStub as publicShardStub, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, Shard, type ShardApi, type VectorizeLike } from "../src/index.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import { countedStub, SINGLETON_HOOK, singletonCallsBetween, singletonScope, singletonScopesAvailable, singletonTotals } from "../src/singletons.ts";
 import { shardStub as runtimeShardStub, singletonStub } from "../src/stubs.ts";
@@ -826,6 +826,78 @@ describe("singleton guard: a due index", () => {
     expect(times(later), "delivered before the measure").toBe(0);
     expect(await singletonCalls(() => until(() => times(later), (x) => x === 1, 15_000)), "cold").toEqual(NONE);
   }, 45_000);
+});
+
+/** The orgs whose `map` ran, one entry a run. */
+let mapped = 0;
+const TARGET = "guardTotals";
+const targetProjection = defineProjection(TARGET, {
+  from: ["totals" as never],
+  shard: "org",
+  version: 1,
+  debounceMs: 1_000,
+  value: v.object({ n: v.number() }),
+  to: "global:main",
+  maxRows: 100,
+  map: ({ db }) => (mapped++, { n: (db as unknown as { query(t: string): { collect(): unknown[] } }).query("totals").collect().length }),
+});
+const targetConfig: EmberConfig = {
+  ...base,
+  app: defineApp({ projections: [targetProjection] }),
+  schema: defineSchema({ tables: { totals: defineTable({ n: v.number() }), notes: defineTable({ n: v.number() }) } }),
+  functions: {
+    totals: {
+      add: mutation({ args: { table: v.string() }, handler: (ctx: MutationCtx, a: { table: string }) => void (ctx.db as unknown as LeaseDb).insert(a.table, { n: 1 }) }),
+      read: query({ args: {}, handler: (ctx: QueryCtx) => (ctx.db as unknown as { query(t: string): { collect(): Array<{ shard: string; n: number }> } }).query(`projection:${TARGET}`).collect().map((r) => [r.shard, r.n]) }),
+    },
+  },
+};
+
+describe.runIf(BUCKETS)("singleton guard: a projection with a named target", () => {
+  const vars = env as unknown as { EMBER_GIDX: string | undefined };
+  const was = vars.EMBER_GIDX;
+  beforeAll(() => {
+    vars.EMBER_GIDX = JSON.stringify({ [targetProjection.manifest.id]: 1 });
+  });
+  afterAll(() => {
+    vars.EMBER_GIDX = was;
+    setEmberConfig(config);
+  });
+
+  it(`N tenants of one bucket that change in one second are one call, from the bucket (${ALLOWED_BUCKETS.projectionNotice.removedBy}); 0 while nothing changes, and for a commit that changes no row`, async () => {
+    createEmberWorker(targetConfig); // shards constructed from here on run this config
+    const add = async (shard: string, table = "totals") => expect(await shardStub(shard).mutation(shard, "totals:add", { table }, null)).toMatchObject({ ok: true });
+    // Not `stub.query` of the measure: it is no singleton stub, so it is not counted.
+    const read = async () => new Map((((await shardStub("global:main").query("global:main", "totals:read", {}, null)) as unknown as { value: Array<[string, number]> }).value));
+    const orgs: string[] = [];
+    for (let i = 0; orgs.length < 6; i++) if (partitionOf(`org:guard-target-${i}`, N) === 3) orgs.push(`org:guard-target-${i}`);
+    await shardStub("global:main").inspect();
+    await evictDurableObject(shardStub("global:main"));
+    const all = (n: number) => until(read, (m) => orgs.every((o) => m.get(o) === n), 20_000);
+    for (const o of orgs) await add(o);
+    await all(1);
+    await sleep(2_500);
+
+    const idle = await singletonCalls(() => sleep(2_500));
+    expect(idle, "idle").toEqual(NONE);
+    mapped = 0;
+    // The rows get to the bucket together, however slow the machine is: "in one second" is then no matter of luck.
+    const real = Shard.prototype.projReceive;
+    let come = 0;
+    let open = () => {};
+    const together = new Promise<void>((r) => (open = r));
+    const barrier = vi.spyOn(Shard.prototype, "projReceive").mockImplementation(async function (this: Shard, a) {
+      if (++come === orgs.length) open();
+      await together;
+      return real.call(this, a);
+    });
+    expect(await singletonCalls(async () => { await Promise.all(orgs.map((o) => add(o))); await all(2); await sleep(2_500); }), "one second").toEqual(ALLOWED_BUCKETS.projectionNotice.expect);
+    barrier.mockRestore();
+    expect(mapped).toBe(orgs.length);
+    expect(await singletonCalls(async () => { await Promise.all(orgs.map((o) => add(o, "notes"))); await sleep(2_500); }), "no row").toEqual(NONE);
+    await Promise.all([evict(orgs[0]!), evictDurableObject(shardStub("global:main"))]);
+    expect(await singletonCalls(async () => { await read(); await add(orgs[0]!, "notes"); await sleep(1_500); }), "cold").toEqual(NONE);
+  }, 60_000);
 });
 
 describe("singleton guard: an index outbox flush", () => {

@@ -69,7 +69,8 @@ if (plan.test_replicated_model) {
 }
 if (plan.test_gidx_model) {
   testTasks.push({ label: "test:model:gidx (@freecorps/ember-runtime, global index model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:gidx"], weight: 15, slots: 2 });
-  testTasks.push({ label: "test:model:projections (@freecorps/ember-runtime, projection model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:projections"], weight: 5, slots: 1 });
+  // In parts, as in CI: each is held under 2 minutes.
+  for (const part of ["1/2", "2/2"]) testTasks.push({ label: `test:model:projections ${part} (@freecorps/ember-runtime, projection model)`, cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:projections", part], weight: 5, slots: 1 });
 }
 if (plan.test_auth || plan.test_auth_model) {
   testTasks.push({ label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 12, slots: 2 });

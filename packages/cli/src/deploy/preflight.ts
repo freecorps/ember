@@ -265,7 +265,7 @@ async function askShard(o: PreflightOptions & { headers?: Record<string, string>
   }
 }
 
-const DESTRUCTIVE = new Set(["dropColumn", "dropIndex", "rebuildTable"]);
+const DESTRUCTIVE = new Set(["dropColumn", "dropIndex", "rebuildTable", "dropTable"]);
 
 function describeStep(s: PreflightStep): string {
   const what = [s.table, s.field ?? s.index].filter(Boolean).join(".");

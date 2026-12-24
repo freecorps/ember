@@ -442,6 +442,8 @@ export type TableManifest = {
   indexes: IndexSpec[];
   /** A replica table (replica.ts): written only by its source's deliveries, read-only for app code. */
   replica?: { source: string };
+  /** With `replica`, the table of a projection's named target (projection-target.ts): rows of another `version` or value are none of this table's. */
+  projection?: { id: string; version: number; digest: string };
   /**
    * `.replicated()` (replica.ts): an app table written in `global:main` and copied to the shards of `to` (absent: every
    * kind), read-only there.

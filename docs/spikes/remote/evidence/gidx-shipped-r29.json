@@ -1,0 +1,418 @@
+{
+ "mode": "remote",
+ "startedAt": "2026-12-24T15:59:32.218Z",
+ "worker": "ember-bench-gidx-262ae1-run",
+ "checks": [
+  {
+   "q": "steady",
+   "rule": "from before the write is sent to the answer that has the row: p99 under 1 s, and every probe found",
+   "ok": false,
+   "got": {
+    "fromSend": {
+     "n": 1200,
+     "p50": 259,
+     "p99": 1009,
+     "max": 6293
+    },
+    "fromAck": {
+     "n": 1200,
+     "p50": 117,
+     "p99": 417,
+     "max": 6160
+    },
+    "notFound": 0
+   }
+  },
+  {
+   "q": "steady",
+   "rule": "30 s after the last write, a lookup of each row finds it in its tenant and in no other",
+   "ok": true,
+   "got": {
+    "n": 13200,
+    "missing": 0,
+    "missingComplete": 0,
+    "others": 0,
+    "incomplete": 0,
+    "errors": 0
+   }
+  },
+  {
+   "q": "steady",
+   "rule": "and none of those lookups says complete without the row",
+   "ok": true,
+   "got": {
+    "n": 13200,
+    "missing": 0,
+    "missingComplete": 0,
+    "others": 0,
+    "incomplete": 0,
+    "errors": 0
+   }
+  },
+  {
+   "q": "burst",
+   "rule": "from before the write is sent to the answer that has the row: p99 under 1 s, and every probe found",
+   "ok": true,
+   "got": {
+    "fromSend": {
+     "n": 2019,
+     "p50": 270,
+     "p99": 493,
+     "max": 742
+    },
+    "fromAck": {
+     "n": 2019,
+     "p50": 126,
+     "p99": 302,
+     "max": 594
+    },
+    "notFound": 0
+   }
+  },
+  {
+   "q": "burst",
+   "rule": "30 s after the last write, a lookup of each row finds it in its tenant and in no other",
+   "ok": true,
+   "got": {
+    "n": 52019,
+    "missing": 0,
+    "missingComplete": 0,
+    "others": 0,
+    "incomplete": 0,
+    "errors": 0
+   }
+  },
+  {
+   "q": "burst",
+   "rule": "and none of those lookups says complete without the row",
+   "ok": true,
+   "got": {
+    "n": 52019,
+    "missing": 0,
+    "missingComplete": 0,
+    "others": 0,
+    "incomplete": 0,
+    "errors": 0
+   }
+  }
+ ],
+ "invalid": [],
+ "deploys": [
+  {
+   "message": "the app with its global index",
+   "log": [
+    "  registry: created D1 database ember-bench-gidx-262ae1-registry",
+    "deploy ember-bench-gidx-262ae1-run: create (new DO classes: Shard, System)",
+    "  bundle 983.4 KiB (main module 38.5 KiB + 15 chunks) sha256 ced7d0744ad4",
+    "  instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload",
+    "  directory: a new environment, born bucketed (N = 32, incarnation i19445946350316be5f59)",
+    "  directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i19445946350316be5f59:born), EMBER_INSTANCE_ID from the registry",
+    "  global indexes: items.by_key is built: it is new",
+    "  global indexes: this deploy goes live twice, with the same code: first without the build, since every index bucket has to hear of a build before a version names it, then with it. The Durable Objects restart both times. Until the build ends, a lookup that finds nobody says complete: false",
+    "  uploaded ember-bench-gidx-262ae1-run (created Shard, System)",
+    "  deployed 60b0a83a@100%",
+    "  cron triggers: none",
+    "  registry: recorded bench-gidx-262ae1/run",
+    "\nember-bench-gidx-262ae1-run → <url>",
+    "waiting for shards to migrate (schema 53fff42692dc)...",
+    "  shards ready: global:main",
+    "  deployed 0b1b176b@100% (the second of this deploy, with the builds it began)",
+    "waiting for shards to migrate (schema 53fff42692dc)...",
+    "  shards ready: global:main",
+    "  global indexes: items.by_key: complete (1 shard asked)"
+   ]
+  }
+ ],
+ "inventory": {
+  "workers": [
+   "ember-bench-gidx-262ae1-run"
+  ],
+  "queues": [],
+  "buckets": [],
+  "d1": [
+   "ember-bench-gidx-262ae1-registry"
+  ],
+  "namespaces": [
+   "ember-bench-gidx-262ae1-run/Shard",
+   "ember-bench-gidx-262ae1-run/System"
+  ]
+ },
+ "steady": {
+  "offeredPerSecond": 100,
+  "acceptedPerSecond": [
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   99,
+   101,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100,
+   99,
+   98,
+   95,
+   92,
+   90,
+   98,
+   122,
+   104,
+   100,
+   99,
+   102,
+   99,
+   101,
+   101,
+   97,
+   97,
+   106,
+   99,
+   100,
+   101,
+   99,
+   100,
+   99,
+   94,
+   87,
+   116,
+   104,
+   89,
+   111,
+   100,
+   101,
+   100,
+   99,
+   100,
+   101,
+   99,
+   100,
+   101,
+   100,
+   100,
+   100,
+   100,
+   99,
+   97,
+   97,
+   96,
+   98,
+   112,
+   100,
+   100,
+   100,
+   100,
+   100,
+   101,
+   100,
+   100,
+   100,
+   95,
+   105,
+   100,
+   100,
+   100,
+   100,
+   100,
+   100
+  ],
+  "accepted": 12000,
+  "left": 0,
+  "lateSeconds": 96,
+  "colos": [
+   "VCP"
+  ],
+  "probes": 1200,
+  "notFound": 0,
+  "commitToLookup": {
+   "fromSend": {
+    "n": 1200,
+    "p50": 259,
+    "p99": 1009,
+    "max": 6293
+   },
+   "fromAck": {
+    "n": 1200,
+    "p50": 117,
+    "p99": 417,
+    "max": 6160
+   }
+  },
+  "lookupMs": {
+   "n": 1278,
+   "p50": 117,
+   "p99": 289,
+   "max": 4392
+  },
+  "lookupErrors": 0,
+  "completeWithoutTheRow": {
+   "probes": 14,
+   "lastMsAfterAck": 6020
+  },
+  "sweep": {
+   "afterMs": 30007,
+   "tookMs": 35455,
+   "n": 13200,
+   "missing": 0,
+   "missingComplete": 0,
+   "others": 0,
+   "incomplete": 0,
+   "errors": 0
+  },
+  "rowsWrittenByTenants": 166857,
+  "estimateOfTenants": 176400,
+  "loadAverage": [
+   17,
+   16,
+   14
+  ]
+ },
+ "budget": {
+  "engineTenantsSteady": 166857,
+  "written": 265102,
+  "planned": 305900,
+  "factor": 1,
+  "burstEstimate": 455400,
+  "total": 720502,
+  "ceiling": 900000
+ },
+ "burst": {
+  "offeredPerSecond": 5000,
+  "acceptedPerSecond": [
+   5000,
+   5000,
+   5000,
+   5000,
+   5000,
+   5000,
+   5000,
+   5000,
+   5000,
+   5000
+  ],
+  "accepted": 50000,
+  "left": 0,
+  "lateSeconds": 0,
+  "colos": [
+   "VCP"
+  ],
+  "probes": 2019,
+  "notFound": 0,
+  "commitToLookup": {
+   "fromSend": {
+    "n": 2019,
+    "p50": 270,
+    "p99": 493,
+    "max": 742
+   },
+   "fromAck": {
+    "n": 2019,
+    "p50": 126,
+    "p99": 302,
+    "max": 594
+   }
+  },
+  "lookupMs": {
+   "n": 2054,
+   "p50": 126,
+   "p99": 300,
+   "max": 343
+  },
+  "lookupErrors": 0,
+  "completeWithoutTheRow": {
+   "probes": 34,
+   "lastMsAfterAck": 250
+  },
+  "sweep": {
+   "afterMs": 30000,
+   "tookMs": 135927,
+   "n": 52019,
+   "missing": 0,
+   "missingComplete": 0,
+   "others": 0,
+   "incomplete": 0,
+   "errors": 0
+  },
+  "rowsWrittenByTenants": 293066,
+  "estimateOfTenants": 299133,
+  "loadAverage": [
+   7,
+   8,
+   11
+  ]
+ },
+ "billed": {
+  "rowsWritten": 807616,
+  "rowsRead": 9515770
+ },
+ "teardown": {
+  "at": "2026-12-24T16:27:12.071Z",
+  "before": {
+   "workers": [
+    "ember-bench-gidx-262ae1-run"
+   ],
+   "queues": [],
+   "buckets": [],
+   "d1": [
+    "ember-bench-gidx-262ae1-registry"
+   ],
+   "namespaces": [
+    "ember-bench-gidx-262ae1-run/Shard",
+    "ember-bench-gidx-262ae1-run/System"
+   ]
+  },
+  "after": {
+   "workers": [],
+   "queues": [],
+   "buckets": [],
+   "d1": [],
+   "namespaces": []
+  },
+  "gone": true
+ }
+}

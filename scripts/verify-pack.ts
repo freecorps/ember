@@ -93,6 +93,11 @@ import { usePresence } from "@freecorps/ember-presence/react";
 import { useFlag } from "@freecorps/ember-flags/react";
 import { connect, embedPage, type DashboardBridge } from "@freecorps/ember-dashboard-sdk";
 import { EmberProvider, useMutation, useQuery } from "@freecorps/ember-react";
+import { ConvexProviderWithAuth, ConvexReactClient, useQuery as useConvexQuery, usePaginatedQuery } from "@freecorps/ember-convex-compat/react";
+import { ConvexHttpClient } from "@freecorps/ember-convex-compat/browser";
+import { ConvexQueryClient, convexQuery } from "@freecorps/ember-convex-compat/react-query";
+import type { FunctionArgs, FunctionReturnType } from "@freecorps/ember-convex-compat/server";
+import { ConvexError } from "@freecorps/ember-convex-compat/values";
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
 import { api } from "../ember/_generated/api";
 
@@ -109,6 +114,8 @@ export const smooth = (t: string): [string, { isStreaming: boolean }] => useSmoo
 export const online = (): readonly { user: string | null; state: { name: string } | undefined }[] => usePresence<{ name: string }>("room:1").members;
 export const fresh = (): boolean => useFlag("newCheckout", false);
 export const embedded = (): Promise<number> => { const dash: DashboardBridge = connect(); return dash.query<number>("lib:count", {}); };
+export const useGeneralAsOnConvex = (): FunctionReturnType<typeof api.messages.count> | undefined => useConvexQuery(api.messages.count, { channel: "general" } satisfies FunctionArgs<typeof api.messages.count>);
+export const convexNames = [ConvexProviderWithAuth, ConvexReactClient, usePaginatedQuery, ConvexHttpClient, ConvexQueryClient, convexQuery, ConvexError] as const;
 export const page: string = embedPage({ title: "t", script: "EmberDashboard.connect()" });
 `;
 const CONSUMER_ERR = `import { useQuery } from "@freecorps/ember-react";
@@ -313,6 +320,11 @@ try {
        if (se.sentry?.name !== "sentry" || typeof se.parseEnvelope !== "function" || typeof se.symbolicate !== "function" || typeof se.sentryErrorReporter !== "function" || typeof sc.init !== "function" || typeof sc.captureException !== "function") throw new Error("missing sentry exports");
        const env = se.parseEnvelope(se.serializeEnvelope({ event_id: "a" }, [{ header: { type: "event" }, payload: { message: "m" } }]));
        if (env.items.length !== 1 || env.items[0].header.type !== "event") throw new Error("sentry envelope round trip");`,
+    ),
+    nodeCheck(
+      "convex-compat on node: every entry",
+      `const [r, q, b, s, v] = await Promise.all(["react", "react-query", "browser", "server", "values"].map((e) => import("@freecorps/ember-convex-compat/" + e)));
+       if (typeof r.ConvexReactClient !== "function" || typeof r.useQueries !== "function" || typeof q.ConvexQueryClient !== "function" || typeof b.ConvexHttpClient !== "function" || typeof s.getFunctionName !== "function" || !(new v.ConvexError("x") instanceof v.ConvexError)) throw new Error("missing convex-compat exports");`,
     ),
     nodeCheck(
       "analytics + audit on node: components, the analytics client, SQL builders, the audit diff",

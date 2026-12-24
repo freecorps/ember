@@ -33,7 +33,7 @@ export type ImportFileRow = { id: string; sha256: string; size: number; contentT
 export type ImportFinishResult = { staged: Array<{ table: string; index: string }>; refcounts: number | null };
 export type ImportHashPage = { count: number; sum: string; next: number | null };
 export type ImportExportPage = { docs: unknown[]; next: number | null };
-export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number };
+export type ImportMeta = { foreignIds: ForeignIds | null; classicTables: string[]; tables: Array<{ name: string; rows: number }>; files: number; /** Tables of projections that have rows here. They are left out: the rows are other shards', and come back by themselves. */ projections?: string[] };
 /**
  * Called inside a batch's transaction, after its writes, with one change per document it changed (`before`/`after` as
  * stored; a document written again unchanged is left out), when there is one. A throw rolls the whole batch back. The
@@ -173,6 +173,7 @@ export class Importer {
 
   private appTable(table: string) {
     const t = this.d.manifest.tables[table];
+    if (t?.projection) throw new EmberError("ValidationError", `${table} is the table of a projection: its rows are not imported. They come back by themselves, from the index buckets`);
     if (!t || table.includes("$")) throw new EmberError("ValidationError", `Unknown table ${JSON.stringify(table)} (only app tables are imported)`);
     return t;
   }
@@ -364,11 +365,12 @@ export class Importer {
     for (const s of FILES_DDL) this.d.driver.exec(s);
     const have = new Set(this.rows(`SELECT name FROM sqlite_master WHERE type = 'table'`).map((r) => String(r.name)));
     const tables = Object.keys(this.d.manifest.tables)
-      .filter((t) => !t.includes("$") && have.has(t))
+      .filter((t) => !t.includes("$") && !this.d.manifest.tables[t]!.projection && have.has(t))
       .sort()
       .map((name) => ({ name, rows: Number(this.rows(`SELECT count(*) AS n FROM ${q(name)}`)[0]!.n) }));
     const files = Number(this.rows(`SELECT count(*) AS n FROM ${q(FILES_TABLE)} WHERE "state" = 'ready'`)[0]!.n);
-    return { foreignIds: parseForeignIds(this.meta(FOREIGN_IDS_META)) ?? null, classicTables: [...classicTables(this.d.driver)].sort(), tables, files };
+    const projections = Object.keys(this.d.manifest.tables).filter((t) => this.d.manifest.tables[t]!.projection && have.has(t) && this.rows(`SELECT 1 AS x FROM ${q(t)} LIMIT 1`).length);
+    return { foreignIds: parseForeignIds(this.meta(FOREIGN_IDS_META)) ?? null, classicTables: [...classicTables(this.d.driver)].sort(), tables, files, ...(projections.length ? { projections } : {}) };
   }
 
   /**

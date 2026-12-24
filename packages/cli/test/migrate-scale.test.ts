@@ -129,6 +129,16 @@ ${Array.from({ length: 30 }, (_, k) => `  const s${k} = await l0_${(i + k) % n}(
   return [both, seen, all];
 } });
 `).join("")}`;
+/** A mutation with `n` shelves that hold each other, through what fills them and what is picked of them, and `n` pairs of writes that are started together over some of them. */
+const linked = (n: number) => `${ITEMS}type Shelf = { at: string; next?: Shelf; all: Shelf[] };
+function fill(of: Shelf, by: Shelf, last: Shelf) { of.next = by; of.all.push(last, pick(by)); }
+function pick(of: Shelf): Shelf { return of.next ?? of.all[0] ?? of; }
+export const f = mutation({ args: {}, handler: async (ctx: MutationCtx, { id }: { id: Id }) => {
+${Array.from({ length: n }, (_, i) => `  const s${i}: Shelf = { at: "a", all: [] };\n`).join("")}${Array.from({ length: n }, (_, i) => `  fill(s${i}, s${(i + 1) % n}, pick(s${(i + 2) % n}));
+  s${i}.all.push(s${(i + 3) % n}, pick(s${(i + 5) % n}));
+  const note${i} = async () => { const { name } = await sure(ctx, id); pick(s${i}).at = name; await ctx.db.insert("notes", { name }); };
+`).join("")}${Array.from({ length: n }, (_, i) => `  await Promise.all([note${i}(), note${(i + 1) % n}()]);\n`).join("")}} });
+`;
 interface Work {
   nodes: number;
   names: number;
@@ -203,6 +213,13 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
   it("grows with the calls that a hash is far below, in twelve layers of helpers", () => {
     const [small, large] = [8, 32].map((n) => workOf({ "a.ts": hashes(n) }, 20_000_000)) as [Work, Work];
     expect([small, large].map((w) => w.manual.length)).toEqual([0, 0]);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+    expect(large.types / small.types).toBeLessThan(5);
+  });
+  it("grows with the objects that hold each other, however many ways lead from one to another", () => {
+    const [small, large] = [6, 24].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": linked(n) }, 2_000_000)) as [Work, Work];
+    expect([small, large].map((w) => w.manual.length)).toEqual([1, 1]);
     expect(large.nodes / small.nodes).toBeLessThan(5);
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
