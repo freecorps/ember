@@ -23,6 +23,10 @@ const convert = (body: string, more = "") => {
 };
 const MAY = `const may = checks(ctx);`;
 const ASK = `return await may.book(row);`;
+const OTHERS = `function others(): Checks { return { book: far, shelf: far }; }`;
+const RUN = `async function run(may: Checks, row: Book) { return await may.book(row); }`;
+const ASK_O = `return o.may ? await o.may.book(row) : null;`;
+const ANOTHER = /whose function may be another: an object that goes by the same type has its own/;
 /** `[what, body, what is declared beside it]` */
 const WRITTEN: Array<[what: string, body: string, more?: string]> = [
   ["by its name", `${MAY} may.book = far; ${ASK}`],
@@ -42,10 +46,29 @@ const WRITTEN: Array<[what: string, body: string, more?: string]> = [
   ["at module level", `return await RULES.book(row);`, `RULES.book = far;`],
   ["of a class", `const desk = new Desk(ctx); desk.book = far; return await desk.book(row);`],
 ];
+/** Of another object, which goes by the same type: the item names what runs, or that object where it is not known. */
+const ANOTHERS: Array<[what: string, item: RegExp, body: string, more?: string]> = [
+  ["of another factory that gives the same type", /`far`/, `const may = others(); ${ASK}`, OTHERS],
+  ["of one of two factories", /`far`/, `const may = key === "book" ? checks(ctx) : others(); ${ASK}`, OTHERS],
+  ["of an object that a helper is given by that type", /`run`/, `return await run(others(), row);`, `${OTHERS}\n${RUN}`],
+  ["of an object that has the type of a constant", /`far`/, `const may: typeof RULES = { book: far }; ${ASK}`],
+  ["of a type that may be missing", /`far`/, `const may = perhaps()!; ${ASK}`, `function perhaps(): Checks | undefined { return { book: far, shelf: far }; }`],
+  ["of an object that is put in an option", ANOTHER, `const o: { may?: Checks } = {}; o.may = { book: far, shelf: far }; ${ASK_O}`],
+  ["of an object with a name, that is put in an option", ANOTHER, `const mine = { book: far, shelf: far }; const o: { may?: Checks } = {}; o.may = mine; ${ASK_O}`],
+  ["of an option of another type, that is handed on whole", ANOTHER, `const mine = { may: { book: far, shelf: far } }; const o: { may?: Checks } = {}; Object.assign(o, mine); const all: { may?: Checks }[] = []; all.push(mine); for (const one of all) if (one.may) return await one.may.book(row); ${ASK_O}`],
+  ["of what is not known, by a cast", ANOTHER, `const may = JSON.parse("{}") as Checks; ${ASK}`],
+  ["of one of two that the checker takes for one, beside what is not known", ANOTHER, `const may = key === "book" ? checks(ctx) : row.open ? mine() : loose(); ${ASK}`, `function mine() { return { book: far, shelf: far }; }\nfunction loose(): Checks { return JSON.parse("{}"); }`],
+  ["of what a function that is handed over gives", /`by`/, `return await by(others, row);`, `${OTHERS}\nasync function by(make: () => Checks, row: Book) { return await make().book(row); }`],
+  ["of a list", /`each`/, `return await each([others()], row);`, `${OTHERS}\nasync function each(all: Checks[], row: Book) { for (const may of all) if (await may.book(row)) return true; return false; }`],
+];
 const KEPT: Array<[what: string, body: string, more?: string]> = [
   ["none", `${MAY} ${ASK}`],
   ["another member", `${MAY} may.shelf = far; ${ASK}`],
   ["another object that has the name", `const other: { book?: unknown } = {}; other.book = row; ${MAY} ${ASK}`],
+  ["another object of the type of one that is not called", `const other: typeof RULES = { book: far }; ${MAY} return [await may.book(row), typeof other];`],
+  ["an object that has its own type", `const own = { book: async (b: Book) => b.open }; ${MAY} return [await may.book(row), await own.book(row)];`],
+  ["one that is given the same", `const o: { may?: Checks } = { may: checks(ctx) }; ${ASK_O}`],
+  ["one of a list of the same", `for (const may of [checks(ctx), checks(ctx)]) if (await may.book(row)) return true; return false;`],
   ["a record of what is not known", `const out: Record<string, any> = {}; out[key] = row; Object.assign(out, { book: row }); ${MAY} return [await may.book(row), Object.keys(out).length];`],
 ];
 
@@ -55,9 +78,15 @@ describe("a function of an object that is given another", () => {
     expect(manual).toContainEqual(expect.stringMatching(/^query ask stays async because it awaits `(may|desk|RULES)\.book\(row\)`, whose function is assigned again/));
     expect(out).toMatch(/await (may|desk|RULES)\.book\(row\)/);
   });
+  it.each(ANOTHERS)("stays awaited: %s", (_, item, body, more) => {
+    const { out, manual } = convert(body, more);
+    expect(manual).toContainEqual(expect.stringMatching(/^query ask stays async because /));
+    expect(manual.join("\n")).toMatch(item);
+    expect(out).toMatch(/await \w+(\.may|\(\))?\.book\(row\)/);
+  });
   it.each(KEPT)("converts: %s", (_, body, more) => {
     const { out, manual } = convert(body, more);
     expect(manual).toEqual([]);
-    expect(out).not.toMatch(/await (may|desk)\./);
+    expect(out).not.toMatch(/await (o\.)?(may|desk)\./);
   });
 });

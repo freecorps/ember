@@ -685,8 +685,9 @@ export class Analysis {
     const d = ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) ? this.declOf(ts.isPropertyAccessExpression(x) ? x.name : x) : undefined;
     if (!d || !this.inProject(d)) return k;
     if (isFnNode(d) && !this.fnOfDecl(d)) return { k: "promise", why: `\`${this.nameOf(d)}\` (${this.where(d)}), whose declaration has no body: what runs is not seen`, root: { kind: "async-function", at: e, decl: d } };
-    const again = this.reassigned(d) ? d : this.memberWrites.of(d);
-    return again ? { ...k, why: `\`${norm(e, 60)}\`, whose function is assigned again (${this.where(again)})`, io: false } : k;
+    const again = this.reassigned(d) ? { at: d } : this.memberWrites.of(d);
+    const what = again?.isAnother ? "whose function may be another: an object that goes by the same type has its own" : "whose function is assigned again";
+    return again ? { ...k, why: `\`${norm(e, 60)}\`, ${what} (${this.where(again.at)})`, io: false } : k;
   }
   private readonly others = new Map<ts.PropertyAccessExpression, readonly FnNode[]>();
   /**

@@ -91,8 +91,10 @@ const STAYS: Record<string, { code: string; item: RegExp }> = {
       ["of a copy with one of its own", "const may = { ...rules(ctx, 'ana'), lent: far };"],
       ["of an object that may be another", "let may = rules(ctx, 'ana'); if (ids.length) may = { lent: far, named: far };"],
     ] as const).map(([what, body]) => [`a member of what a factory gives, ${what}`, { code: `${RULES}\n${allowed(RULE)}\nfunction swap(of: Rules) { of.lent = far; }\n${query(`${body} return await allowed(ctx, ids, 1, may.lent);`)}`, item: /see stays async/ }]),
+  ),
+  ...Object.fromEntries(
     // (One of them hands over what the type names; the other, of the same type, what does I/O.)
-    ...[allowed('Rules["lent"]'), called(allowed('Rules["lent"]'))].map((by, i): [string, { code: string; item: RegExp }] => [
+    [allowed('Rules["lent"]'), called(allowed('Rules["lent"]'))].map((by, i): [string, { code: string; item: RegExp }] => [
       `a member of an object that another factory gives by the same type${i ? ", called there" : ""}`,
       { code: `${RULES}\nfunction others(): Rules { return { lent: far, named: far }; }\n${by}\n${query("const may = rules(ctx, 'ana'); return await allowed(ctx, ids, 1, may.lent);")}${query("const may = others(); return await allowed(ctx, ids, 1, may.lent);", "other")}`, item: /see stays async.*other stays async/s },
     ]),
@@ -109,8 +111,11 @@ const STAYS: Record<string, { code: string; item: RegExp }> = {
   ...Object.fromEntries(
     ([
       ["that is given one with I/O", "given: { may?: Rules } = {}", "{ may: { lent: far, named: far } }"],
+      ["that is given one with I/O later", "given: { may?: Rules } = {}", "o", "const o: { may?: Rules } = {}; o.may = { lent: far, named: far };"],
+      ["that is given one with I/O that has a name", "given: { may?: Rules } = {}", "o", "const mine = { lent: far, named: far }; const o: { may?: Rules } = {}; o.may = mine;"],
+      ["that is given one that is not known", "given: { may?: Rules } = {}", "JSON.parse(ids[0])"],
       ["that has one with I/O when it is not given", "given: { may?: Rules } = { may: { lent: far, named: far } }", "{}"],
-    ] as const).map(([what, given, arg]) => [`an object that is an option, ${what}`, { code: `${RULES}\nasync function lent(ctx: QueryCtx, ids: string[], ${given}) { const may = given.may ?? rules(ctx, "ana"); let n = 0; for (const x of ids) if (await may.lent(x)) n++; return n; }\n${query(`await lent(ctx, ids, ${arg});`)}`, item: /see stays async/ }]),
+    ] as Array<[what: string, given: string, arg: string, first?: string]>).map(([what, given, arg, first = ""]) => [`an object that is an option, ${what}`, { code: `${RULES}\nasync function lent(ctx: QueryCtx, ids: string[], ${given}) { const may = given.may ?? rules(ctx, "ana"); let n = 0; for (const x of ids) if (await may.lent(x)) n++; return n; }\n${query(`${first} await lent(ctx, ids, ${arg});`)}`, item: /see stays async/ }]),
   ),
   "of a helper that is called where nothing is seen": { code: `${BATCH}\nexport const tools: any = { inBatches };\n${query(`return await tools.inBatches(ids, ${READ});`)}`, item: /see stays async/ },
 };

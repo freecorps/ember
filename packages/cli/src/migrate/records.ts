@@ -681,7 +681,7 @@ class Walk {
 
 const isIn = (n: ts.Node, outer: ts.Node): boolean => n.getSourceFile() === outer.getSourceFile() && n.pos >= outer.pos && n.end <= outer.end;
 const isIndex = (k: Key | undefined): boolean => typeof k === "string" && /^\d+$/.test(k);
-const isLogicalWrite = (n: ts.Node): boolean => ts.isBinaryExpression(n) && [ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken].includes(n.operatorToken.kind);
+export const isLogicalWrite = (n: ts.Node): boolean => ts.isBinaryExpression(n) && [ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken].includes(n.operatorToken.kind);
 const COMPARES = new Set([ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.InKeyword, ts.SyntaxKind.InstanceOfKeyword]);
 /** A name, as text to compare. */
 const keyText = (k: Key): string => (typeof k === "string" ? `.${k}` : k === ANY ? "*" : k === ITEM ? "[]" : "**");
