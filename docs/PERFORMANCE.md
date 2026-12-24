@@ -374,9 +374,40 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 
 - **The schema check is not what a wake pays.** With an unchanged schema it takes 0 to 2 ms at every size. At 271 tables the engine (tables, codecs, functions) is 5 to 10 ms of the wake, and what comes before the constructor 6 to 7.
 - **Evaluating the Worker is the largest part of a start with 271 tables**, and it is paid once per isolate, by whichever request comes first.
-- **A deploy that changes the schema is paid by each shard's first request.** Creating or altering tables is 98 of the 123 ms, and 362 of the 452 ms of a new shard. The new indexes were not built by that wake: the first query on one answered `IndexNotReady` in 24 of 24 shards at every size (#503).
+- **A deploy that changes the schema is paid by each shard's first request.** Creating or altering tables is 98 of the 123 ms, and 362 of the 452 ms of a new shard. The new indexes were not built by that wake: the first query on one answered `IndexNotReady` in 24 of 24 shards at every size. Since #503 it answers ("Small indexes in the migration" below).
 - **The two slow rows are the least certain.** In an earlier run of the same bench on the same laptop, with the largest app, a new shard took 303 ms and the wake after the deploy 357.
 - **What the pre-warm does about it** (#243): the Worker wakes the tenant's shard when it hands out a JWT, in `waitUntil`. The wake is as long as before, but it runs while the token travels to the client and the first query comes back. A laptop has no network for the wake to hide behind, so what a user gains was measured on Cloudflare ([R30](spikes/remote/prewarm-shipped-r30.md), a small app, one place in South America, shards in eastern North America). A new client that learns its shard from the token gets its first value 14 ms sooner (95 % interval 4 to 25): the cold penalty goes from 65 to 51 ms. It is **not halved**. A client that knows its shard gains nothing: its penalty is 6 to 7 ms either way.
+
+## Small indexes in the migration (#503, local)
+
+> The engine in a Durable Object (workerd through Miniflare, SQLite on disk), one run under the heavy lock (load average 17 at the start, so a busy laptop). A shard with rows, then `migrate()` to a schema with new indexes, with the runtime's budget (2,000 rows, 2 MiB over all the indexes) and without it. Milliseconds, median (range) of 7. "Durable" is until the storage confirmed the commit, with the mark that is stored before a build. Command: `bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/index-build.ts`; evidence: `docs/spikes/local-bench/evidence/index-build.json`.
+
+| New index over | every index staged | built by the migration | durable |
+|---|---|---|---|
+| 1 row | 1 (1–2) | 2 (1–2) | 1 → 2 |
+| 100 small rows | 1 (0–1) | 3 (2–3) | 1 → 3 |
+| 1,995 small rows (the budget in rows) | 2 (1–2) | 26 (23–45) | 3 → 31 |
+| 950 rows of 1 KB (the budget in bytes) | 1 (1–2) | 14 (13–16) | 2 → 18 |
+| 250 rows of 4 KB | 1 (1–2) | 9 (8–13) | 1 → 15 |
+| 1 row of 1 MB | 1 (1–2) | 3 (3–3) | 2 → 7 |
+| 1,995 small rows, a key of 16 numbers | 2 (2–3) | 51 (50–68) | 3 → 59 |
+| 950 rows, a key of 1 KB | 2 (1–2) | 58 (54–90) | 2 → 103 |
+| 59 rows, 16 indexes with a key of 1 KB each | 5 (5–6) | 76 (66–93) | 6 → 106 |
+| 1,875 small rows, aggregate with a group each, 1 `min`/`max` field | 1 (1–8) | 54 (48–86) | 1 → 64 |
+| 397 small rows, aggregate of 8 fields (`sum`, `min` and `max`) | 1 (1–7) | 42 (34–77) | 2 → 46 |
+| 114 small rows, aggregate of 30 fields | 1 (1–2) | 44 (40–66) | 2 → 45 |
+| 838 small rows, aggregate of 30 sums | 1 (1–1) | 49 (41–76) | 1 → 54 |
+| 135 rows, aggregate of 8 fields, groups of 1 KB | 1 (1–9) | 68 (63–79) | 1 → 78 |
+| 1,995 small rows, search | 1 (1–2) | 12 (12–14) | 2 → 14 |
+| 90 rows of 4 KB, search | 1 (1–2) | 24 (22–29) | 1 → 27 |
+| 9 rows of 4 KB, trigram search | 1 (1–2) | 14 (12–15) | 1 → 14 |
+| 100 tables of 1 row | 81 (77–96) | 110 (106–126) | 82 → 113 |
+
+- **The most a full budget adds is some 70 ms** to the request that wakes the shard, once per deploy that adds an index: the median of 16 indexes with a key of 1 KB each. An ordinary index adds up to some 25. The target was 100 ms. Until the build is durable it is 106 ms at most. (100 tables take longer, but 82 of those 113 ms are the migration without any build.) Two shapes cost more than their weight says, and may pass 100 ms: an aggregate over text of 1 KB with no `min`/`max` or with text that JSON escapes (11 to 12 times the CPU of a plain index with a short key, 1.5 times the dearest case measured here), and hundreds of tables of a row each, most of it the migration's own cost.
+- **A full budget costs a kind up to some three times a plain index of short keys** (76 ms at most, 26 for that one) in the shapes of the table, because the kinds count differently (`IndexKind.buildWeight`): fewer rows of the dear ones fit. A byte counts 2 times for a plain index, whose key may be most of the row, 5 for search and 50 for trigrams. An aggregate counts by the rows it writes, one for each `min`/`max` field and one for the group. Before those two weights were raised, 443 rows in groups of 1 KB took 275 ms and 1,995 keys of 1 KB took 142 (`RUNS=3`, load average 16, not kept as evidence).
+- **The first query after the deploy answers.** The bench of "A cold shard" on this version (an index more on 5 tables of 200 rows; `evidence/cold-shard-503.json`, `STARTS=2`): the first query on a new index answered in 24 of 24 shards at each of the three app sizes, where all of them gave `IndexNotReady` before. The wake that migrates took 20 (17–24), 29 (23–41) and 79 ms (63–108) with 5, 27 and 271 tables. The earlier run had 19, 26 and 123 under a higher load, so the two do not show what the build costs; the table above does.
+- **Past the budget nothing changes**: three times the rows takes 4 ms with and without it, and 30 rows of 1 MB take 11 against 9.
+- **Not measured:** the same on Cloudflare. An earlier try on a busy laptop (load average 22; its evidence was not kept) had plain indexes at 1.5 to 2 times these numbers, and search far noisier, above the target (158 to 272 ms).
 
 ## Reproducing
 
