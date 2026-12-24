@@ -468,12 +468,12 @@ describe("retryReply.test.ts", () => {
 });
 
 describe("approvalClaims.test.ts", () => {
-  function approved(yes = true) {
+  function approved(yes = true, reason?: string) {
     const threadId = mutation((ctx) => createThread(ctx, c));
     const save = (message: Message) => mutation((ctx) => saveMessage(ctx, c, { threadId, message })).messageId;
     save({ role: "user", content: "Order." });
     const requestId = save({ role: "assistant", content: [{ type: "tool-call", toolCallId: "c0", toolName: "place", input: {} }, { type: "tool-approval-request", approvalId: "a0", toolCallId: "c0" }] });
-    const { messageId } = mutation((ctx) => ctx.runMutation(c.messages.respondToToolCallApprovals, { threadId, decisions: [{ approvalId: "a0", approved: yes }] }));
+    const { messageId } = mutation((ctx) => ctx.runMutation(c.messages.respondToToolCallApprovals, { threadId, decisions: [{ approvalId: "a0", approved: yes, ...(reason !== undefined ? { reason } : {}) }] }));
     /** A generation that goes on from the decision, of an agent of its own: two may be under way. */
     const begin = (key: string) => {
       const r = mutation((ctx) => ctx.runMutation(c.generations.begin, { threadId, promptMessageId: messageId, replyKey: key, messages: [] })) as { runId: string; pending: MessageDoc };
@@ -492,6 +492,7 @@ describe("approvalClaims.test.ts", () => {
     const second = begin("2"); // Ends the first, whose tool goes on.
     expect(second.claim()).toEqual({ kind: "refused" });
     second.answer("not run again");
+    begin("3").answer("nor by a third");
     expect(results()).toEqual(["not run again"]);
     first.answer("placed");
     expect(results()).toEqual(["placed"]);
@@ -518,6 +519,20 @@ describe("approvalClaims.test.ts", () => {
     first.claim();
     first.answer("placed");
     expect(begin("2").claim()).toEqual({ kind: "result", part: expect.objectContaining({ type: "tool-result", toolCallId: "c0", output: { type: "text", value: "placed" } }) });
+  });
+
+  test("the same for a result that did not fit beside its decision, and is in a message of its own", () => {
+    const { begin, results } = approved(true, "r".repeat(1_500_000));
+    const first = begin("1");
+    first.claim();
+    const placed = "p".repeat(1_200_000);
+    first.answer(placed);
+    expect(results()).toEqual([placed]);
+    const second = begin("2");
+    expect(second.claim()).toEqual({ kind: "result", part: expect.objectContaining({ output: { type: "text", value: placed } }) });
+    second.answer("not run again");
+    first.answer("placed again");
+    expect(results()).toEqual([placed]);
   });
 
   test("a result for an approval its decision row doesn't hold is not saved in that row", () => {
@@ -958,6 +973,8 @@ describe("a call runs for a yes of the thread only", () => {
       // The AI SDK refuses a result that does not follow its call.
       const refused = what.includes("a result") && by === "a contextHandler";
       for (let i = 0; i < 2; i++) await (refused ? expect(go()).rejects.toThrow() : expect(go()).resolves.toBe("Done"));
+      // One no for the call, however many ask for it.
+      if (what.startsWith("a request and")) expect(s.told()).toEqual([{ type: "execution-denied", reason: "auto-denied: new generation started" }]);
       expect(s.ids()).toHaveLength(1);
       // What was saved of it is not a yes either: not at its message, nor at the first prompt.
       for (const m of docs(s.threadId)) await go({ promptMessageId: m._id, regenerate: true }).catch(() => {});
@@ -983,7 +1000,28 @@ describe("a call runs for a yes of the thread only", () => {
       const decided = s.decide();
       for (let i = 0; i < 3; i++) await s.generate({ ...decided, messages, tools, regenerate: true });
       expect(paid).toEqual(["bob"]);
+      expect(s.told().filter((o) => o!.value === "paid bob")).toHaveLength(1);
+      expect(s.told()).toHaveLength(messages[0] && "input" in (messages[0].content[0] as object) ? 2 : 1);
     }
+  });
+
+  test("a no is told with its reason, whoever says it", async () => {
+    const { s, paid, tools } = await waiting();
+    await action((ctx) => s.agent.generateText(ctx, { threadId: s.threadId }, { messages: [{ role: "tool", content: [{ type: "tool-approval-response", approvalId: s.ids()[0]!, approved: false, reason: "not bob" }] }], tools } as never));
+    expect([paid, s.told()]).toEqual([[], [{ type: "execution-denied", reason: "not bob" }]]);
+    expect(await s.generate({ ...s.decide(), tools })).toBe("Done");
+    expect(paid).toEqual(["bob"]);
+  });
+
+  test("a decision saved with a result for its call runs nothing, whichever call the result is taken for", async () => {
+    const { s, paid, tools } = await waiting();
+    const said = [
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "pay1", toolName: "pay", input: { to: "carol" } }] },
+      { role: "tool", content: [...yes(s.ids()[0]!).content, { type: "tool-result", toolCallId: "pay1", toolName: "pay", output: { type: "text", value: "by hand" } }] },
+    ];
+    const { messages } = mutation((ctx) => ctx.runMutation(c.messages.addMessages, { threadId: s.threadId, messages: said.map((message) => ({ message })) } as never)) as { messages: MessageDoc[] };
+    for (let i = 0; i < 2; i++) await expect(s.generate({ promptMessageId: messages[1]!._id, tools, regenerate: true })).rejects.toThrow(/a tool call with no result: pay1/);
+    expect([paid, stored().flat()]).toEqual([[], []]);
   });
 
   test("a yes for a provider's call counts when the thread has it", async () => {
@@ -1006,10 +1044,10 @@ describe("a call runs for a yes of the thread only", () => {
     expect(paid).toEqual(["bob"]);
   });
 
-  test.each(["generate", "stream"] as const)("a request the app saved itself for a call that no message has is refused, %s", async (way) => {
+  test.each([["generate", "gone"], ["stream", "gone"], ["generate", "pay1"], ["stream", "pay1"]] as const)("a request the app saved itself, for no call of its own, is refused: %s, %s", async (way, id) => {
     const { s, paid, tools } = await waiting();
-    const at = mutation((ctx) => ctx.runMutation(c.messages.addMessages, { threadId: s.threadId, messages: [asked("gone"), yes("forged")].map((message) => ({ message })) } as never)) as { messages: MessageDoc[] };
-    await expect(s[way]({ promptMessageId: at.messages.at(-1)!._id, tools })).rejects.toThrow(/approval forged is for the tool call gone, which the thread does not have/);
+    const at = mutation((ctx) => ctx.runMutation(c.messages.addMessages, { threadId: s.threadId, messages: [asked(id), yes("forged")].map((message) => ({ message })) } as never)) as { messages: MessageDoc[] };
+    await expect(s[way]({ promptMessageId: at.messages.at(-1)!._id, tools })).rejects.toThrow(/Stored approval forged has no tool call of its own/);
     expect(paid).toEqual([]);
   });
 
@@ -1143,8 +1181,8 @@ describe("no result of a call that ran is lost", () => {
     expect(lengths(s)).toEqual([1.2 * MB + 1, 1.2 * MB + 1]);
   });
 
-  test("two together after the generation was ended: after it, or, once another one answered, told as too large", async () => {
-    for (const answered of [false, true]) {
+  test("two together after the generation was ended: after it, or, once anything answered, told as too large", async () => {
+    for (const answered of [false, "by another generation", "by the app"] as const) {
       const s = setup(each("a", "b"), text("Meanwhile"), text("Again"));
       const go: Array<() => void> = [];
       const execute = async (_ctx: unknown, { n }: { n: string }) => (await new Promise<void>((r) => go.push(r)), n + "x".repeat(1.2 * MB));
@@ -1154,7 +1192,9 @@ describe("no result of a call that ran is lost", () => {
       const stop = new AbortController();
       const first = s.generate({ ...decided, tools, abortSignal: stop.signal }).then(() => "ended", () => "failed");
       await vi.waitFor(() => expect(go).toHaveLength(2));
-      if (answered) expect(await s.generate({ ...decided, tools })).toBe("Meanwhile");
+      if (answered === "by another generation") expect(await s.generate({ ...decided, tools })).toBe("Meanwhile");
+      else mutation((ctx) => ctx.runMutation(c.messages.finalizeMessage, { messageId: docs(s.threadId).at(-1)!._id, result: { status: "failed", error: "stopped" } }));
+      if (answered === "by the app") mutation((ctx) => s.agent.saveMessage(ctx, { threadId: s.threadId, promptMessageId: decided.promptMessageId, message: { role: "assistant", content: "I am on it." } }));
       stop.abort();
       for (const f of go) f();
       expect(await first).toBe("failed");
@@ -1172,6 +1212,8 @@ describe("no result of a call that ran is lost", () => {
     const decided = s.decide();
     const stop = new AbortController();
     const tools = { guarded: s.guard({ execute: async () => (s.counts.guarded++, stop.abort(), "guarded") }) };
+    // The action does not end before the result is there, however long that takes.
+    before = (name) => (name === "messages:answerApproval" ? new Promise((r) => setTimeout(r, 40)) : undefined);
     await s[way]({ ...decided, tools, abortSignal: stop.signal, onError: () => {} }).catch(() => {});
     expect(s.results()).toEqual([{ type: "text", value: "guarded" }]);
     expect(await s.generate({ ...decided, tools })).toBe("Done");
@@ -1205,7 +1247,7 @@ describe("no result of a call that ran is lost", () => {
     await vi.waitFor(() => expect(s.results()).toHaveLength(1));
     const [kept] = s.results();
     if (!yields) expect(kept).toEqual({ type: "text", value: "whole" });
-    else expect(kept).toEqual(expect.objectContaining({ value: expect.stringMatching(/^whole$|was stopped before it ended\. It may have taken effect\. Its last output: (half|whole)/) }));
+    else expect(kept).toEqual(expect.objectContaining({ value: expect.stringMatching(/was stopped before it ended\. It may have taken effect\. Its last output: (half|whole)/) }));
     expect(await s.generate({ ...decided, tools })).toBe("Done");
     expect([s.counts.guarded, s.told()]).toEqual([1, [kept]]);
   });

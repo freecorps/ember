@@ -232,8 +232,6 @@ export function continuationContext(messages: ModelMessage[], approvalIds: Reado
     if (!first) asked.set(p.approvalId!, p);
   }
   const requests = new Set(asked.keys());
-  const called = new Set(stored.flatMap(partsOf).flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : [])));
-  for (const id of approvalIds) if (!called.has(asked.get(id)?.toolCallId)) throw bad(`Stored approval ${id} is for the tool call ${asked.get(id)?.toolCallId}, which the thread does not have`);
   const storedOwners = owners(stored);
   const kept = new Map<string, { part: Part; role: string }>();
   const isProviders = (id: string) => !!kept.get(`tool-call:${id}`)?.part.providerExecuted;
@@ -289,6 +287,8 @@ export function continuationContext(messages: ModelMessage[], approvalIds: Reado
     if (answered.has(id) || used.has(id)) continue;
     (approvalIds.has(id) && kept.has(`tool-approval-response:${id}`) ? runs : waits).add(id);
   }
+  // Saved by the app: a step asks for its own calls.
+  for (const id of runs) if (!kept.has(`tool-call:${id}`)) throw bad(`Stored approval ${id} has no tool call of its own: ${asked.get(id)!.toolCallId} is not in the thread, or another request is for it`);
   // A result goes right after its call, whatever the handler put between them: some providers refuse it anywhere else.
   const results = new Map<string, ModelMessage>();
   for (const [i, m] of messages.entries()) {
