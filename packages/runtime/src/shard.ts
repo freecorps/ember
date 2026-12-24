@@ -101,6 +101,7 @@ import {
   ANON,
   DEFAULT_CREATE_ENGINE,
   compactFormatOf,
+  indexBuildBudgetOf,
   SYSTEM,
   getEmberConfig,
   identityKey,
@@ -137,7 +138,7 @@ import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type 
 import { GATE_ATTEMPT_MS, RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
-import { INDEX_BUILD_BUDGET, INDEX_BUILD_MARK } from "./index-budget.ts";
+import { INDEX_BUILD_MARK } from "./index-budget.ts";
 import { IndexSender, type IndexInspection } from "./index-sender.ts";
 import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs, type ProjectionReadArgs, type ProjectionReceiveArgs } from "./index-bucket.ts";
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
@@ -1702,6 +1703,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // them for good, and this is every start until then.
     if (restoredInIsolate.has(idKey)) this.driver.transaction(() => forgetProjectionTargets(this.driver));
 
+    const indexBuildBudget = indexBuildBudgetOf(this.cfg);
     this.engine = create({
       schema: this.cfg.schema,
       functions: this.cfg.functions,
@@ -1718,7 +1720,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // `defineApp({ limits })` (PLAN §3): the project's limits; each function may set its own.
       ...(this.cfg.app?.limits ? { limits: this.cfg.app.limits } : {}),
       // #503: a new index over few rows is ready for the request that wakes the shard.
-      ...(this.cfg.indexBuildBudget === false ? {} : { indexBuildBudget: this.cfg.indexBuildBudget ?? INDEX_BUILD_BUDGET }),
+      ...(indexBuildBudget ? { indexBuildBudget } : {}),
       // `defineApp({ storage: { compactFormat } })` / `createEmberWorker({ compactFormat })`: the format of new tables.
       ...this.compactFormatOpt(),
       // `ember deploy --allow-e2ee-migration | --allow-e2ee-downgrade` (docs/design/e2ee.md §7.1): bound to its schema.

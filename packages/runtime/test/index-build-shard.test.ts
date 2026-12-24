@@ -4,13 +4,14 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { createEngine, defineSchema, defineTable, mutationGeneric, v } from "@freecorps/ember-server";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { getEmberConfig, setEmberConfig, type EmberConfig } from "../src/config.ts";
+import { getEmberConfig, indexBuildBudgetOf, setEmberConfig, type EmberConfig } from "../src/config.ts";
 import { INDEX_BUILD_BUDGET, INDEX_BUILD_MARK } from "../src/index-budget.ts";
 import { forgetVerifiedInIsolate } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { functionsV2, schemaV2 } from "./app.ts";
+import { createEmberWorker } from "../src/worker.ts";
 import { api, shardStub } from "./helpers.ts";
-import { config } from "./worker.ts";
+import { config, input } from "./worker.ts";
 
 type Budget = EmberConfig["indexBuildBudget"];
 /** The next deploy (`by_priority` is new), under a budget; undefined: the default. */
@@ -80,6 +81,29 @@ describe("a new index on a small shard (#503)", () => {
     expect(await marks(config)).toEqual([]);
     expect(await marks(v2(undefined))).toEqual([schemaV2.manifest.version]);
     expect(await marks(v2(undefined))).toEqual([]);
+  });
+
+  it("a mark of another version does not count: the kill was another build's", async () => {
+    const shard = "idx503:other-mark";
+    expect((await api("mutation", { fn: "messages:send", args: { channel: "m", body: "m" }, shard })).body.ok).toBe(true);
+    const put = (version: string) => runInDurableObject(shardStub(shard), (_i, s) => void s.storage.sql.exec("INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?)", INDEX_BUILD_MARK, version));
+    await put("another version");
+    setEmberConfig(v2(undefined));
+    await evictDurableObject(shardStub(shard));
+    expect((await api("query", { fn: "messages:byPriority", args: { min: 0 }, shard })).body).toMatchObject({ ok: true, value: [] });
+    expect((await shardStub(shard).inspect()).stats.backfillSteps).toBe(0);
+    expect(await mark(shard)).toEqual([]);
+  });
+
+  it("the budget is two whole numbers or false: createEmberWorker refuses the rest, and names the option", () => {
+    expect(indexBuildBudgetOf({})).toEqual(INDEX_BUILD_BUDGET);
+    expect(indexBuildBudgetOf({ indexBuildBudget: false })).toBeUndefined();
+    expect(indexBuildBudgetOf({ indexBuildBudget: { rows: 0, bytes: 5 } })).toEqual({ rows: 0, bytes: 5 });
+    const bytes = 1_000;
+    for (const bad of [{ rows: Infinity, bytes }, { rows: 2000.5, bytes }, { rows: -1, bytes }, { rows: NaN, bytes }, { rows: 1e18, bytes }, { rows: "5", bytes }, { rows: 5n, bytes }, { rows: 2_000 }, { bytes }, { rows: 5, bytes: Infinity }, {}, 2_000, true, null]) {
+      expect(() => createEmberWorker({ ...input, indexBuildBudget: bad as never }), String(bad)).toThrow(/createEmberWorker: indexBuildBudget must be false or \{ rows, bytes \}, both whole numbers from 0 \(got /);
+    }
+    expect(() => indexBuildBudgetOf({ indexBuildBudget: { rows: 2000.5 } as never })).toThrow("(got { rows: 2000.5, bytes: undefined })");
   });
 
   it("a table over the budget costs the migration one row more than the budget, whatever its size", async ({ annotate }) => {

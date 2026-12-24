@@ -188,7 +188,7 @@ export default defineSchema({
 
 ## 6. Pluggable indexes
 
-Plugin API ✅ (spike): `defineIndexKind({ builder, ddl, backfill, query, matchesChange, types })`, typed via interface augmentation.
+Plugin API ✅ (spike): `defineIndexKind({ builder, ddl, backfill, buildWeight, query, matchesChange, types })`, typed via interface augmentation.
 
 | Plugin | Where | Usage | Reactive | Status |
 |---|---|---|---|---|

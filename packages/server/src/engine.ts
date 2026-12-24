@@ -910,7 +910,29 @@ class EngineImpl implements Engine {
   /** What a schema change does, and the indexes it builds itself. */
   private plan(build = true): { plan: MigrationPlan; indexes: IndexBuild[] } {
     const plan = this.planMigration();
-    return { plan, indexes: build && this.indexBuildBudget ? smallIndexes(this.driver, plan, this.manifest, this.kinds, this.indexBuildBudget) : [] };
+    const budget = build && this.indexBuildBudget;
+    return { plan, indexes: budget ? this.smallIndexes(plan, budget) : [] };
+  }
+
+  /**
+   * None when the look at the tables fails, whatever the error: every index is staged, as without a budget, and the shard
+   * opens. In a savepoint, which cannot be rolled back if SQLite ended the caller's transaction: that error goes on.
+   */
+  private smallIndexes(plan: MigrationPlan, budget: IndexBuildBudget): IndexBuild[] {
+    let failed: { error: unknown } | undefined;
+    try {
+      return this.driver.transaction(() => {
+        try {
+          return smallIndexes(this.driver, plan, this.manifest, this.kinds, budget);
+        } catch (error) {
+          failed = { error };
+          throw error;
+        }
+      });
+    } catch (e) {
+      if (!failed || failed.error !== e) throw e;
+      return [];
+    }
   }
 
   migrate(o?: { build?: boolean }): MigrationReport {

@@ -4,7 +4,25 @@
 import { describe, expect, test } from "vitest";
 import { createNodeSqliteDriver, type NodeSqliteDriver } from "../src/testing.ts";
 import { aiSearchIndexKind } from "../src/aiSearch.ts";
-import { createEngine, defineSchema, defineTable, mutationGeneric, queryGeneric, v, type IndexBuildBudget, type QueryCtx } from "../src/index.ts";
+import {
+  composeApp,
+  createEngine,
+  defineApp,
+  defineComponent,
+  defineIndexKind,
+  defineProjection,
+  defineSchema,
+  defineTable,
+  internalMutationGeneric,
+  mutationGeneric,
+  preflightMigration,
+  queryGeneric,
+  v,
+  withProjectionTables,
+  type IndexBuildBudget,
+  type QueryCtx,
+} from "../src/index.ts";
+import { registerApplier } from "../src/replica.ts";
 import { prng } from "./fixtures.ts";
 
 const BUDGET: IndexBuildBudget = { rows: 1_000, bytes: 1_000_000 };
@@ -226,5 +244,130 @@ describe("indexes that a migration builds itself (#503)", () => {
     expect(engine.migrate().staged).toEqual([]);
     expect(sql.filter((s) => s.includes("pragma_table_xinfo"))).toHaveLength(names.length);
     expect(sql.filter((s) => /^SELECT value FROM "_ember_meta" WHERE key = 'manifest'/.test(s))).toHaveLength(1);
+  });
+
+  test("an aggregate counts by what it writes: a row for its group and one for each min/max field", () => {
+    const f = Array.from({ length: 20 }, (_, i) => `n${i}`);
+    const table = () => defineTable({ shop: v.string(), ...Object.fromEntries(f.map((k) => [k, v.number()])) } as Record<string, any>) as any;
+    const left = (rows: number, config: object) => {
+      const driver = filled({ t: table() }, { t: Array.from({ length: rows }, (_, i) => ({ shop: `s${i}`, ...Object.fromEntries(f.map((k, j) => [k, i * j])) })) });
+      return staged(open(defineSchema({ tables: { t: table().aggregate("g", config) } }), driver, { rows: 100, bytes: 1_000_000 }).driver).length;
+    };
+    const one = { by: ["shop"], sum: ["n0"], min: ["n0"], max: ["n0"] };
+    const nine = { by: ["shop"], sum: ["n0"], min: f.slice(0, 5), max: f.slice(4, 9) };
+    // 95 rows, as for a plain index; nine fields write ten rows for each document, five times as many: 19.
+    expect([left(95, one), left(96, one)]).toEqual([0, 1]);
+    expect([left(19, nine), left(20, nine)]).toEqual([0, 1]);
+  });
+
+  test("a look that fails stages every index and the migration goes on; a kind's weight that is no number fits nothing", () => {
+    const next = defineSchema({ tables: { t: defineTable(fields).index("by_shop", ["shop"]).index("by_amount", ["amount"]) } });
+    for (const [budget, fails] of [
+      [{ rows: Number.POSITIVE_INFINITY, bytes: 1_000_000 }, false],
+      [{ rows: 1_000.5, bytes: 1_000_000 }, false],
+      [{ rows: 1_000 } as IndexBuildBudget, false],
+      [BUDGET, true],
+    ] as const) {
+      for (const ask of [true, false]) {
+        const driver = filled({ t: defineTable(fields) }, { t: docs(3) });
+        const exec = driver.exec;
+        if (fails) driver.exec = (sql, ...p) => (sql.includes("octet_length") ? (() => { throw new Error("no such function: octet_length"); })() : exec.call(driver, sql, ...p));
+        const engine = createEngine({ schema: next, driver, indexBuildBudget: budget });
+        if (ask) expect(engine.buildsIndexes()).toBe(false);
+        expect(engine.migrate().staged).toHaveLength(2);
+        expect(engine.backfillStep().done).toBe(false);
+        expect(engine.backfillStep().done).toBe(true);
+      }
+    }
+    const kind = (rows: unknown) => defineIndexKind({ kind: "odd", method: "oddIndex", parse: (name) => ({ kind: "odd", name, fields: ["body"] }), ddl: () => [], backfill: () => `SELECT ?1, ?2`, buildWeight: () => ({ rows: rows as number, bytes: 1 }) });
+    for (const [rows, left] of [[1, 0], [Number.NaN, 1], [undefined, 1]] as const) {
+      const to = defineSchema({ tables: { t: (defineTable(fields) as any).oddIndex("odd", {}) }, indexKinds: [kind(rows)] } as never);
+      expect(staged(open(to, filled({ t: defineTable(fields) }, { t: docs(3) }), BUDGET).driver)).toHaveLength(left);
+    }
+  });
+
+  test("a look that ended the caller's transaction is not passed over", () => {
+    const driver = filled({ t: defineTable(fields) }, { t: docs(3) });
+    const exec = driver.exec;
+    driver.exec = (sql, ...p) => {
+      if (!sql.includes("octet_length")) return exec.call(driver, sql, ...p);
+      exec.call(driver, "ROLLBACK");
+      throw new Error("disk I/O error");
+    };
+    const engine = createEngine({ schema: defineSchema({ tables: { t: defineTable(fields).index("by_shop", ["shop"]) } }), driver, indexBuildBudget: BUDGET });
+    expect(() => driver.transaction(() => engine.migrate())).toThrow(/no such savepoint/);
+    driver.exec = exec;
+    expect(driver.exec(`SELECT 1 AS x FROM sqlite_master WHERE name = 't__by_shop'`).rows).toEqual([]);
+  });
+
+  describe("every kind of table", () => {
+    const now = () => 1_700_000_000_000;
+    const ready = (schema: any, driver: NodeSqliteDriver, table: string, index: string, shard = "global:main", app?: { functions: object; list: string }) => {
+      const engine = createEngine({ schema, functions: (app?.functions ?? {}) as never, driver, now, shardName: () => shard, indexBuildBudget: BUDGET });
+      const report = engine.migrate();
+      expect(report.steps).toContainEqual(expect.objectContaining({ op: "createIndex", table, index, staged: true }));
+      expect(report.staged).toEqual([]);
+      return engine.runQuery(app?.list ?? Q((db) => db.query(table).withIndex(index).collect()), {}).value as Rows;
+    };
+
+    test("a component's", () => {
+      const of = (index: boolean) => {
+        const t = defineTable({ k: v.string() });
+        const c = defineComponent({ name: "c", schema: defineSchema({ tables: { items: index ? t.index("by_k", ["k"]) : t } }), functions: { lib: { put: mutationGeneric((ctx: any) => ctx.db.insert("items", { k: "x" })), list: Q((db) => db.query("items").withIndex("by_k").collect()) } } });
+        return composeApp({ schema: defineSchema({ tables: { own: defineTable({ a: v.string() }) } }), functions: {}, app: defineApp().use(c) });
+      };
+      const [from, to] = [of(false), of(true)];
+      const driver = createNodeSqliteDriver();
+      const engine = createEngine({ schema: from.schema as never, functions: from.functions as never, driver, now });
+      engine.migrate();
+      engine.runMutation("@c/lib:put", {});
+      expect(ready(to.schema, driver, "c$items", "by_k", "global:main", { functions: to.functions, list: "@c/lib:list" })).toMatchObject([{ k: "x" }]);
+    });
+
+    test("one with a global index: the shard's own index is a plain one", () => {
+      const to = defineSchema({ tables: { t: defineTable(fields).index("by_shop", ["shop"], { global: true }) } });
+      expect(ready(to, filled({ t: defineTable(fields) }, { t: docs(5) }), "t", "by_shop", "org:a")).toHaveLength(5);
+    });
+
+    /** Its rows are written by `_ember:*` functions only, here by one of the test. */
+    const copied = (schema: any, table: string, doc: object, shard: string) => {
+      const driver = createNodeSqliteDriver();
+      const put = registerApplier(internalMutationGeneric({ args: {}, handler: (ctx: any) => ctx.db.insert(table, doc) }) as never);
+      const engine = createEngine({ schema, functions: { "_ember:put": put } as never, driver, now, shardName: () => shard });
+      engine.migrate();
+      engine.runMutation("_ember:put", {});
+      return driver;
+    };
+
+    test.each(["global:main", "org:a"])("a .replicated() one, in %s", (shard) => {
+      const plain = defineSchema({ tables: { t: defineTable(fields).replicated() } });
+      const to = defineSchema({ tables: { t: defineTable(fields).index("by_shop", ["shop"]).replicated() } });
+      expect(ready(to, copied(plain, "t", docs(1)[0]!, shard), "t", "by_shop", shard)).toHaveLength(1);
+    });
+
+    // Never an index over rows that are there: another `orderBy` is another version of the projection, whose table starts empty.
+    test("a projection's named target, whose `orderBy` gets a field more, is made anew: nothing to build, nothing staged", () => {
+      const base = defineSchema({ tables: { orders: defineTable({ amount: v.number() }) } });
+      const of = (orderBy: string[]) =>
+        withProjectionTables(base as never, [defineProjection("top", { from: ["orders"], shard: "org", version: 1, value: v.object({ n: v.number(), m: v.number() }), orderBy, map: () => ({ n: 0, m: 0 }), to: "global:main", maxRows: 100 } as never) as never]);
+      const engine = createEngine({ schema: of(["n", "m"]) as never, driver: copied(of(["n"]), "projection:top", { shard: "org:a", n: 1, m: 2 }, "global:main"), now, shardName: () => "global:main", indexBuildBudget: BUDGET });
+      expect(engine.buildsIndexes()).toBe(false);
+      expect(engine.migrate()).toMatchObject({ staged: [], steps: [{ op: "rebuildTable", table: "projection:top" }] });
+      expect(engine.runQuery(Q((db) => db.query("projection:top").withIndex("by_m").collect())).value).toEqual([]);
+    });
+  });
+
+  test("a classic table is converted by the migration that builds its index, else after the backfill, as the preflight says", () => {
+    const to = defineSchema({ tables: { t: defineTable(fields).index("by_shop", ["shop"]) } });
+    for (const [budget, compacted] of [[BUDGET, ["t"]], [undefined, undefined]] as const) {
+      const driver = createNodeSqliteDriver();
+      const classic = createEngine({ schema: defineSchema({ tables: { t: defineTable(fields) } }), driver, tableStorage: "classic" });
+      classic.migrate();
+      insert({ engine: classic }, "t", docs(3));
+      const said = () => preflightMigration(driver, to.manifest, to.indexKinds as never, { compact: true }) as { conversions: unknown };
+      expect(said().conversions).toEqual([{ table: "t", skipped: "it gets new indexes first: converted by the same migration if that builds them, else once their backfill is done" }]);
+      expect(open(to, driver, budget).report.compacted).toEqual(compacted);
+      if (!budget) expect(said().conversions).toEqual([{ table: "t", skipped: "an index backfill is in progress (converted once it is done)" }]);
+    }
   });
 });

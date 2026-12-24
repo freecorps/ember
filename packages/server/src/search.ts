@@ -177,7 +177,7 @@ export const searchIndexKind = defineIndexKind<SearchIndexConfig, (q: Builder) =
   },
 
   // Measured on DO SQLite (docs/spikes/local-bench/index-build.ts): FTS5 tokenises some 10 MB/s, 1 MB/s as trigrams.
-  buildWeight: (spec) => (config(spec).tokenizer === "trigram" ? 50 : 5),
+  buildWeight: (spec) => ({ rows: 1, bytes: config(spec).tokenizer === "trigram" ? 50 : 5 }),
 
   backfill(layout, spec) {
     const col = q(config(spec).searchField);

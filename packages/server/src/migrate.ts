@@ -39,7 +39,7 @@ import {
 import { isCompactV3Sql, STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
 import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
-import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
+import { AGGREGATE_KIND, aggregateBuildWeight, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
 import { forgetTargetSql, isProjectionTable } from "./projection-target.ts";
 import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE, sourceFamilySql } from "./replica.ts";
@@ -1133,16 +1133,17 @@ export function smallIndexes(driver: SqlDriver, plan: MigrationPlan, next: Schem
     const { table, index } = step;
     const spec = next.tables[table]?.indexes.find((i) => i.name === index);
     const kind = spec && kinds.get(spec.kind);
-    const weight = spec && (spec.kind === "db" || spec.kind === AGGREGATE_KIND ? 1 : kind?.buildWeight?.(spec));
-    const size = weight === undefined ? null : sizeOf(table);
-    return size ? [{ table, index, rows: size.rows + INDEX_COST, bytes: size.bytes * weight! }] : [];
+    const weight = spec && (spec.kind === "db" ? { rows: 1, bytes: 1 } : spec.kind === AGGREGATE_KIND ? aggregateBuildWeight(spec as AggregateSpec) : kind?.buildWeight?.(spec));
+    const size = weight ? sizeOf(table) : null;
+    return size ? [{ table, index, rows: size.rows * weight!.rows + INDEX_COST, bytes: size.bytes * weight!.bytes }] : [];
   });
   const share = (x: { rows: number; bytes: number }) => x.rows / budget.rows + x.bytes / budget.bytes;
   const left = { ...budget };
   return small
     .sort((a, b) => share(a) - share(b))
     .filter((x) => {
-      if (x.rows > left.rows || x.bytes > left.bytes) return false;
+      // Not `>`: a kind's weight that is no number fits nothing.
+      if (!(x.rows <= left.rows && x.bytes <= left.bytes)) return false;
       left.rows -= x.rows;
       left.bytes -= x.bytes;
       return true;

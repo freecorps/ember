@@ -119,13 +119,15 @@ function plan(driver: SqlDriver, m: SchemaManifest, kinds: ReadonlyMap<string, I
 /** What `compactTables` would look at after this migration (the conversion itself is only tried by `migrate()`). */
 function conversions(driver: SqlDriver, m: SchemaManifest, pinned: ReadonlySet<string>, staged: Array<{ table: string }>): Array<{ table: string; skipped?: string }> {
   const cur = introspect(driver);
-  const busy = new Set([...stagedIndexes(driver).map((x) => x.table), ...staged.map((x) => x.table)]);
+  const busy = new Set(stagedIndexes(driver).map((x) => x.table));
+  const added = new Set(staged.map((x) => x.table));
   const out: Array<{ table: string; skipped?: string }> = [];
   for (const [table, t] of Object.entries(m.tables)) {
     const have = cur.tables.get(table);
     if (!have || have.storage.compact || t.replicated) continue;
     if (pinned.has(table)) out.push({ table, skipped: "pinned to classic storage (imported ids)" });
     else if (busy.has(table)) out.push({ table, skipped: "an index backfill is in progress (converted once it is done)" });
+    else if (added.has(table)) out.push({ table, skipped: "it gets new indexes first: converted by the same migration if that builds them, else once their backfill is done" });
     else {
       const n = rowsUpTo(driver, table, COMPACT_MAX_ROWS + 1);
       out.push(n > COMPACT_MAX_ROWS ? { table, skipped: `more than ${COMPACT_MAX_ROWS} rows` } : { table });
