@@ -1,7 +1,7 @@
 // `ember migrate convex-client` on small invented apps: one test for each form of an import that it moves, and one for
 // each thing it leaves to a person.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, describe, expect, test, vi } from "vitest";
@@ -159,7 +159,8 @@ describe("moves", () => {
   });
 
   test("both folders are one (`migrate convex --in-place`): only the packages move", () => {
-    const r = run({ "src/a.ts": 'import { api } from "../convex/_generated/api";\nimport { useQuery } from "convex/react";\n' }, { ember: "convex" });
+    const r = run({ "tsconfig.json": '{ "compilerOptions": { "paths": { "@convex/*": ["./convex/*"] } } }', "src/a.ts": 'import { api } from "../convex/_generated/api";\nimport { useQuery } from "convex/react";\n' }, { ember: "convex" });
+    expect(r.items).toEqual([]);
     expect(r.text("src/a.ts")).toBe(`import { api } from "../convex/_generated/api";\nimport { useQuery } from "${COMPAT}/react";\n`);
   });
 
@@ -272,6 +273,7 @@ describe("leaves to a person", () => {
     expect(run({ ...files, "base.json": '{ "compilerOptions": { "moduleResolution": "Bundler" } }' }).items).toEqual([]);
     // (Vite's: the root has none of its own, the app's says bundler.)
     expect(run({ ...files, "tsconfig.json": '{ "files": [], "references": [{ "path": "./app.json" }] }', "app.json": '{ "compilerOptions": { "moduleResolution": "bundler" } }' }).items).toEqual([]);
+    expect(run({ ...files, "tsconfig.json": '{ "files": [], "references": [{ "path": "./app.json" }, { "path": "./base.json" }] }', "app.json": '{ "compilerOptions": { "moduleResolution": "bundler" } }' }).items).toEqual([]);
   });
 
   test("half moved: only for what holds a client", () => {
@@ -294,6 +296,19 @@ describe("leaves to a person", () => {
     const r = run({ ".gitignore": "node_modules", "node_modules/kit/package.json": '{ "name": "kit", "peerDependencies": { "convex": "*" } }', "node_modules/plain/package.json": '{ "name": "plain" }', "src/a.ts": 'import "plain";\nimport { x } from "kit/react";\nimport { y } from "kit";', "src/b.ts": 'import { useQuery } from "convex/react";\nimport { x } from "kit";' });
     expect(r.items).toEqual(["src/a.ts:2 manual wrapper"]);
     expect(r.mixed).toEqual([{ package: ".", stays: ["kit"] }]);
+  });
+
+  test("a package of the workspace is the app's own code, whatever it depends on", () => {
+    const cwd = app({ "ui/package.json": '{ "name": "ui", "dependencies": { "convex": "1" } }', "ui/index.ts": "export const x = 1;", "src/a.ts": 'import { x } from "ui";' });
+    mkdirSync(join(cwd, "node_modules"));
+    symlinkSync(join(cwd, "ui"), join(cwd, "node_modules/ui"));
+    expect(migrateClient({ cwd, dryRun: true }).findings).toEqual([]);
+  });
+
+  test("half moved is said of a client, not of values and types", () => {
+    const stays = 'import { useThing } from "@convex-dev/thing/react";\n';
+    expect(run({ "src/a.ts": `${stays}import { v } from "convex/values";\nimport { getFunctionName } from "convex/server";` }).mixed).toEqual([]);
+    expect(run({ "src/a.ts": `${stays}import { ConvexHttpClient } from "convex/browser";` }).mixed).toHaveLength(1);
   });
 
   test("files with code inside, and configs", () => {
@@ -321,6 +336,7 @@ describe("the run", () => {
   test.each([
     ["empty dependencies", '{ "dependencies": {} }'],
     ["none at all", '{ "name": "a" }'],
+    ["no `convex`: not among those of development", '{ "devDependencies": { "x": "1" }, "dependencies": { "y": "1" } }'],
     ["after the last one", '{ "dependencies": { "@aa/a": "1" } }'],
     ["one of Ember's there already", `{ "dependencies": { "@freecorps/ember-react-query": "0.9.1", "convex": "1", "zod": "1" } }`],
   ])("`package.json`: %s", (_, text) => {
@@ -368,6 +384,10 @@ describe("the run", () => {
     put(cwd, { "src/d.ts": 'import { useQuery } from "convex/react";\n' });
     expect(() => migrateClient({ cwd })).toThrow("src/d.ts");
     expect(migrateClient({ cwd, force: true }).written).toHaveLength(1);
+    // By its own name, in a folder that is new too, and when git is told not to look at it.
+    put(cwd, { "src/new/e.ts": 'import { useQuery } from "convex/react";\n', "node_modules/f.ts": "", "gen/g.ts": 'import { useQuery } from "convex/react";\n', "gen/.gitignore": "*" });
+    expect(() => migrateClient({ cwd })).toThrow("src/new/e.ts");
+    expect(() => migrateClient({ cwd, src: ["gen/g.ts"] })).toThrow("gen/g.ts");
   });
 
   test("no git: refused without --force. What git ignores is not read", () => {
