@@ -5,6 +5,7 @@
 // nothing to say. Both only look at the conversion; what changes an answer runs in test/migrate-started.test.ts.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ModuleState } from "../src/migrate/module-state.ts";
+import { load, runConvex, runEmber } from "./convex-sim.ts";
 import { type Files, migrateFiles } from "./migrate-oracle.ts";
 
 const HEAD = 'import { mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";\n';
@@ -781,6 +782,18 @@ ${more}`,
     "_generated/server.d.ts": APIS,
   });
   const isSync = (files: Files) => /export const f = query\(\{ args: \{\}, handler: \(ctx/.test(migrateFiles(files).outputs["a.ts"] ?? "");
+  /** `handler` with a `ctx.auth`, which asks as `ctx.db` does (one step in Convex, at once in Ember), and may fail. */
+  const signedIn = (handler: ReturnType<typeof load>, fails: boolean): ReturnType<typeof load> => (ctx: any, args) => {
+    const end = () => {
+      if (fails) throw new Error("no identity");
+      return null;
+    };
+    const getUserIdentity = () => {
+      const asked: unknown = ctx.db.get("docs:a");
+      return asked instanceof Promise ? asked.then(end) : end();
+    };
+    return handler({ ...ctx, auth: { getUserIdentity } }, args);
+  };
   const DB = "GenericDatabaseReader";
   it.each<[string, Files]>([
     ["the database", app(DB)],
@@ -791,8 +804,16 @@ ${more}`,
     ["the database, which a function is given by a cast of one", app(DB, { more: `export const made = (db: ${DB}, use: (db: ${DB}) => void) => use(db as any);\n` })],
     ["the database, which is given another member", app(DB, { more: 'function mark(x: any, k: "seen" | "at") { x[k] = 1; x.n = 2; Reflect.set(x, "m", 3); }\nmark(mine.of, "at");\n' })],
     ["the database, where an object written there is given an id", app(DB, { more: "export function made(k: string) { const out: Record<string, unknown> = {}; out[k] = 1; out._id = k; return out; }\nmade(\"a\");\n" })],
-  ])("%s: it is a row, which that is not", (_, files) => {
+  ])("%s: it is a row, which that is not", async (_, files) => {
     expect(isSync(files)).toBe(true);
+    // (`a.ts` against the original. `p.ts` is not run: `mine` is only declared, for what it would have is Convex's. What `f` reads is a row, which no `Proxy` of `p.ts` is of.)
+    const out = migrateFiles(files).outputs["a.ts"]!;
+    const rows = { docs: ["a", "b"].map((name, i) => ({ _id: `docs:${name}`, _creationTime: i, body: name, shelf: `shelf ${name}` })) };
+    for (const [fails, gives] of [[false, { value: [["shelf a", "shelf b"], ["shelf a", "shelf b"]] }], [true, { error: "no identity" }]] as const) {
+      const answer = await runConvex(signedIn(load(files["a.ts"]!, "f"), fails), {}, rows);
+      expect(answer).toMatchObject(gives);
+      expect(runEmber(signedIn(load(out, "f"), fails), {}, rows)).toEqual(answer);
+    }
   });
   const given = (body: string, x = "any") => app(DB, { more: `function mark(x: ${x}, k: string) { ${body} }\nmark(mine.of, "a");\n` });
   it.each<[string, Files]>([

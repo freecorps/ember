@@ -57,7 +57,7 @@ function run(source: string) {
   return { out: r.outputs["a.ts"] ?? HEAD + source, why: said((x) => x.severity === "manual"), kept: said((x) => x.code === "kept-load") };
 }
 const builder = Object.assign((def: unknown): unknown => def, { use: (): unknown => builder });
-const HELPERS = { "./_generated/server": { query: builder, mutation: builder, action: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder }, "convex-helpers/server/triggers": { Triggers: class {} }, "some-errors": { told: (e: unknown, seen: unknown[]) => (seen.includes(e) ? seen.indexOf(e) : seen.push(e) + 100) } };
+const HELPERS = { "./_generated/server": { query: builder, mutation: builder, action: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder }, "convex-helpers/server/triggers": { Triggers: class {} }, "convex/values": { ConvexError: class extends Error {} }, "some-errors": { told: (e: unknown, seen: unknown[]) => (seen.includes(e) ? seen.indexOf(e) : seen.push(e) + 100) } };
 /** The converted `f` against the original: rows that are there, that are missing, that are asked for twice. */
 async function converts(source: string, keeps?: RegExp): Promise<string> {
   const { out, why, kept } = run(source);
@@ -246,33 +246,52 @@ export function hidden<Ctx, Args extends unknown[], R>(handler: (ctx: Ctx, ...ar
   return async (ctx: Ctx, ...args: Args) => { ${first}const got = await handler(${hands}, ...args); await labelsOf(${cast} as Parameters<typeof labelsOf>[0], []); return got; };
 }\n`;
   const plain = f("return await labelsOf(ctx, ids);", "query");
-  it.each<[string, string]>([
+  /** `f` answers as the original where the query gives its rows (`gives` of their names), where it fails, and where nothing is asked for (but for `known`: what is known to differ there). */
+  const compared = async (source: string, out: string, gives: (names: string[]) => unknown, known?: string): Promise<void> => {
+    const refs = "const refs = { byIds: (db, { ids = [] }) => ids.map((id) => { const d = db.get(id); if (!d) throw new Error('no item ' + id); return d; }) }";
+    const ready = (code: string) => {
+      expect(code.split("const refs = { byIds: {} as unknown }")).toHaveLength(2);
+      return load(code.replace("const refs = { byIds: {} as unknown }", refs), "f", HELPERS);
+    };
+    const rows = { items: ["a", "b"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })) };
+    for (const [ids, answers] of [[["items:b", "items:a"], { value: gives(["b", "a"]) }], [["items:a", "items:x"], { error: "no item items:x" }], [[], { value: gives([]) }]] as const) {
+      if (!ids.length && known) continue;
+      const answer = await runConvex(ready(HEAD + source), { ids }, rows);
+      expect(answer).toMatchObject(answers);
+      expect(runEmber(ready(out), { ids }, rows)).toEqual(answer);
+    }
+  };
+  it.each<[string, string, ((names: string[]) => unknown)?, string?]>([
     ["an object that has the ctx's own", RUNS + f("return await labelsOf({ runQuery: ctx.runQuery }, ids);", "query")],
     ["a copy of the ctx", RUNS + f("return await labelsOf({ ...ctx, runQuery: ctx.runQuery }, ids);", "query")],
     ["the ctx of a helper", `${RUNS}async function named(ctx: Pick<QueryCtx, "runQuery">, ids: ItemId[]) { return await labelsOf(ctx, ids); }\n${f("return await named(ctx, ids);", "query")}`],
     ["the ctx that an object has", `${RUNS}async function named(i: { ctx: QueryCtx; ids: ItemId[] }) { return await labelsOf(i.ctx, i.ids); }\n${f("return await named({ ctx, ids });", "query")}`],
-    ["a list of ctxs, that is made there", `${RUNS}${f("const all: QueryCtx[] = [ctx]; const out: unknown[] = []; for (const c of all) out.push(await labelsOf(c, ids)); return out;", "query")}`],
-    ["an error of the app's that has a name of its own", `import { ConvexError } from "convex/values";\n${RUNS}class Missing extends ConvexError<string> { constructor(what: string) { super(what); this.name = "Missing"; } }\n${f('if (!ids.length) throw new Missing("ids"); return await labelsOf(ctx, ids);', "query")}`],
+    ["a list of ctxs, that is made there", `${RUNS}${f("const all: QueryCtx[] = [ctx]; const out: unknown[] = []; for (const c of all) out.push(await labelsOf(c, ids)); return out;", "query")}`, (names) => [names]],
+    // (Not compared where the app's own error is thrown: a class that extends `ConvexError` loses its message and its data, on main too. That is a finding of its own, #238.)
+    ["an error of the app's that has a name of its own", `import { ConvexError } from "convex/values";\n${RUNS}class Missing extends ConvexError<string> { constructor(what: string) { super(what); this.name = "Missing"; } }\n${f('if (!ids.length) throw new Missing("ids"); return await labelsOf(ctx, ids);', "query")}`, (names) => names, "the error without ids has no message and no data: `AppError` takes `(code, message, data)`, where `ConvexError` takes `(data)`"],
     ["a copy of the ctx with members of the app's, none of that name", `${RUNS}const more = () => ({ seen: [] as string[], at: 1 });\n${f("return await labelsOf({ ...ctx, ...more() }, ids);", "query")}`],
     ["a ctx that has no member that the parameter may have", `${RUNS}async function told(ctx: { runMutation: MutationCtx["runMutation"] }) { await ctx.runMutation(refs.byIds, {}); }
 async function mid(c: { runQuery: QueryCtx["runQuery"]; runMutation?: MutationCtx["runMutation"] }, ids: ItemId[]) { return await labelsOf(c, ids); }
 export const g = mutation({ args: {}, handler: async (ctx) => { await told(ctx); } });\n${f("return await mid(ctx, ids);", "query")}`],
     ["the ctx of a function that wraps a handler and hands it on", RUNS + WRAP() + f("return await labelsOf(ctx, ids);", "query")],
     ["what a function gives of the ctx that it is given", `${RUNS}function same<T>(x: T): T { return x; }\n${f("return await labelsOf(same(ctx), ids);", "query")}`],
-    ["a list of any, and an object of any that is made there", `${RUNS}${f("const out: any = {}; for (const k of ids) out[k] = 1; const rows: any[] = await labelsOf(ctx, ids); return rows.map((r) => [r, out]);", "query")}`],
+    ["a list of any, and an object of any that is made there", `${RUNS}${f("const out: any = {}; for (const k of ids) out[k] = 1; const rows: any[] = await labelsOf(ctx, ids); return rows.map((r) => [r, out]);", "query")}`, (names) => names.map((name) => [name, Object.fromEntries(names.map((x) => [`items:${x}`, 1]))])],
     ["a ctx in an object of its own kind, and in what that has", `${RUNS}type Near = { ctx: QueryCtx; more?: Near };\ntype Far = { ctx: QueryCtx; more?: Far; at?: number };\nasync function mid(i: Near, ids: ItemId[]) { return await labelsOf(i.ctx, ids); }\n${f("const far: Far = { ctx, more: { ctx } }; return await mid(far, ids);", "query")}`],
-    ["a class and a cast that have no such member", `${RUNS}class Names { all: string[] = []; add(n: any) { this.all.push(n as string); } }\n${f("const n = new Names(); n.add((ctx as { by?: string }).by); return [n.all, await labelsOf(ctx, ids)];", "query")}`],
-  ])("only %s: converts", (_, source) => {
+    ["a class and a cast that have no such member", `${RUNS}class Names { all: string[] = []; add(n: any) { this.all.push(n as string); } }\n${f("const n = new Names(); n.add((ctx as { by?: string }).by); return [n.all, await labelsOf(ctx, ids)];", "query")}`, (names) => [[undefined], names]],
+  ])("only %s: converts", async (_, source, gives = (names) => names, known) => {
     const { out, why } = run(source);
     expect(why).toBe("");
     expect(out).toContain("export function labelsOf(");
+    await compared(source, out, gives, known);
   });
-  it("the ctx of a builder of the app that wraps each handler: converts, and the builder has its own item", () => {
-    const { out, why } = run(`${RUNS}${WRAP()}type Def = { args?: object; handler: (ctx: unknown, args: unknown) => Promise<unknown> };
+  it("the ctx of a builder of the app that wraps each handler: converts, and the builder has its own item", async () => {
+    const source = `${RUNS}${WRAP()}type Def = { args?: object; handler: (ctx: unknown, args: unknown) => Promise<unknown> };
 function wrapping<B>(builder: B): B { const build = builder as unknown as (d: unknown) => unknown; return ((d: unknown) => build({ ...(d as Def), handler: hidden((d as Def).handler) })) as unknown as B; }
-export const wrapped = wrapping(query);\nexport const g = wrapped({ args: {}, handler: async (ctx: QueryCtx) => await ctx.db.get("a") });\n${f("return await labelsOf(ctx, ids);", "query")}`);
+export const wrapped = wrapping(query);\nexport const g = wrapped({ args: {}, handler: async (ctx: QueryCtx) => await ctx.db.get("a") });\n${f("return await labelsOf(ctx, ids);", "query")}`;
+    const { out, why } = run(source);
     expect(why).toMatch(/^wrapping gives back the function builder it is given[^\n]*$/);
     expect(out).toContain("export function labelsOf(");
+    await compared(source, out, (names) => names);
   });
   // (Its type is no ctx's then. What the call of `ctx.runQuery` runs is found all the same: the function that each caller gives.)
   it.each<[string, string, RegExp]>([
@@ -285,18 +304,7 @@ export const wrapped = wrapping(query);\nexport const g = wrapped({ args: {}, ha
     expect(said).toMatch(why);
     expect(out).toContain("export function labelsOf(");
     expect(out).toMatch(/export const f = query\(\{ args: \{\}, handler: \(ctx/);
-    // (Where the query gives its rows, and where it fails.)
-    const refs = "const refs = { byIds: (db, { ids = [] }) => ids.map((id) => { const d = db.get(id); if (!d) throw new Error('no item ' + id); return d; }) }";
-    const ready = (code: string) => {
-      expect(code.split("const refs = { byIds: {} as unknown }")).toHaveLength(2);
-      return load(code.replace("const refs = { byIds: {} as unknown }", refs), "f", HELPERS);
-    };
-    const rows = { items: ["a", "b"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })) };
-    for (const [ids, gives] of [[["items:b", "items:a"], { value: ["b", "a"] }], [["items:a", "items:x"], { error: "no item items:x" }], [[], { value: [] }]] as const) {
-      const answer = await runConvex(ready(HEAD + RUNS + source), { ids }, rows);
-      expect(answer).toMatchObject(gives);
-      expect(runEmber(ready(out), { ids }, rows)).toEqual(answer);
-    }
+    await compared(RUNS + source, out, (names) => names);
   });
   // (Each as before this rule: the type is no ctx's, and the helper stays async with what calls it.)
   it.each<[string, string]>([

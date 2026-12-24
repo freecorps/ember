@@ -1503,3 +1503,13 @@ describe("how much was read so far, beside a read", () => {
     await converts(f(`${USED} return await Promise.all([ctx.db.get(id), used()]);`, "query"));
   });
 });
+
+describe("a method that is asked what it changes while that is being read, for it calls itself on an object that it makes", () => {
+  // (`fill` keeps the object that it is given, and writes to what the cart within it kept: the object that this call was given.)
+  it("what it writes to is what another call reads: stays, where it would answer 0 for 1", async () => {
+    const source = `class Cart { kept?: { n: number }; fill(at: { n: number }, deep: boolean): void { const inner = new Cart(); if (deep) inner.fill(at, false); if (inner.kept) inner.kept.n = 1; this.kept = at; } }
+${f("const box = { n: 0 }; const mark = async () => { await ctx.db.get(id); new Cart().fill(box, true); }; const see = async () => { await ctx.db.get(id); await ctx.db.get(id); return box.n; }; return await Promise.all([see(), mark()]);", "query")}`;
+    stays(source, /it calls `see\(\)` beside `mark\(\)`, and one reads or changes what the other writes/);
+    expect(await runConvex(load(HEAD + source, "f", HELPERS), { ids: [], id: "items:b" }, { items: [] })).toMatchObject({ value: [1, undefined] });
+  });
+});

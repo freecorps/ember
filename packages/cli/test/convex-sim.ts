@@ -4,7 +4,7 @@
 // nothing moves, then the first step of the queue runs (with the reads right behind it), and so on until the queue is
 // empty, after the handler has answered too. A rejection nobody handles ends the function.
 import { createRequire } from "node:module";
-import { deepFreeze, keep, runAll, syncRun, syncValue, syncValues } from "@freecorps/ember-server";
+import { AppError, deepFreeze, keep, notMigrated, runAll, syncRun, syncValue, syncValues } from "@freecorps/ember-server";
 import type tsTypes from "typescript";
 
 const ts = createRequire(import.meta.url)("typescript") as typeof tsTypes;
@@ -63,7 +63,7 @@ export function load(source: string, name: string, modules: Record<string, unkno
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const exports: Record<string, { handler: Handler }> = {};
   const builder = (def: unknown) => def;
-  const require = (id: string) => modules[id] ?? (id === "@freecorps/ember-server" ? { deepFreeze, keep, runAll, syncValue, syncValues } : undefined) ?? { query: builder, mutation: builder, internalMutation: builder, internalQuery: builder, action: builder };
+  const require = (id: string) => modules[id] ?? (id === "@freecorps/ember-server" ? { AppError, deepFreeze, keep, notMigrated, runAll, syncValue, syncValues } : undefined) ?? { query: builder, mutation: builder, internalMutation: builder, internalQuery: builder, action: builder };
   new Function("exports", "require", js)(exports, require);
   return exports[name]!.handler;
 }
