@@ -103,6 +103,7 @@ function addParts(out: UIPart[], d: Doc<unknown>, text: string) {
   const isReply = m.role === "assistant" || m.role === "tool";
   if (isReply && d.reasoning && !content.some((p) => p.type === "reasoning" || p.type === "redacted-reasoning")) out.push({ type: "reasoning", text: d.reasoning, state, ...metadata() });
   if (m.role === "system" || (text && !content.length)) out.push({ type: "text", text, state, ...metadata() });
+  const decided = new Set(content.flatMap((p) => (p.type === "tool-approval-response" ? [p.approvalId] : [])));
   for (const stored of content) {
     const p = modelPart(stored) as Fields;
     switch (p.type) {
@@ -131,7 +132,7 @@ function addParts(out: UIPart[], d: Doc<unknown>, text: string) {
         break;
       }
       case "tool-result":
-        joinPart(out, resultPart(p, typeOf(stored), metadata(p).providerMetadata));
+        joinPart(out, resultPart(p, typeOf(stored), metadata(p).providerMetadata), decided);
         break;
       case "tool-approval-request":
         joinPart(out, ofApproval(p.toolCallId, "approval-requested", requestOf(p)));

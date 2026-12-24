@@ -2,7 +2,7 @@
 // already answers it, as `@convex-dev/agent` 0.7.14 puts them together. In an action.
 import { EmberError } from "@freecorps/ember-server";
 import type { ModelMessage } from "ai";
-import { assertAnswered, continuationContext, denyUnresolved, partsOf, withoutApprovals, type Part } from "./approvals.ts";
+import { assertAnswered, continuationContext, denyUnresolved, partsOf, usesOf, withoutApprovals, type Part } from "./approvals.ts";
 import type { Decided } from "./claims.ts";
 import type { AgentComponent } from "./component.ts";
 import { defined, type ReadsCtx } from "./client.ts";
@@ -43,12 +43,10 @@ const refused = (what: string) => new EmberError("ValidationError", `agent: ${wh
 
 /** `docs` without the tool calls that have no result and asked for no approval, and the results that have no call. */
 export function filterOutOrphanedToolMessages(docs: MessageDoc[]): MessageDoc[] {
-  const ids = (...types: string[]) => new Set(docs.flatMap((d) => partsOf(d.message).flatMap((p) => (types.includes(p.type) ? [p.toolCallId] : []))));
-  const calls = ids("tool-call");
-  const results = ids("tool-result", "tool-approval-request");
-  return docs.flatMap((d) => {
+  const { of } = usesOf(docs.map((d) => d.message));
+  return docs.flatMap((d, i) => {
     const parts = partsOf(d.message);
-    const kept = parts.filter((p) => (p.type === "tool-call" ? results.has(p.toolCallId) : p.type !== "tool-result" || calls.has(p.toolCallId)));
+    const kept = parts.filter((p, j) => (p.type === "tool-call" ? of[i]![j]!.answered || of[i]![j]!.requests.length > 0 : p.type !== "tool-result" || of[i]![j]));
     if (kept.length === parts.length) return [d];
     return kept.length ? [{ ...d, message: { ...d.message, content: kept } as Message }] : [];
   });
@@ -133,10 +131,11 @@ function continuation(at: MessageDoc, docs: MessageDoc[]): { approvalIds: Set<st
   const results = new Set(parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : [])));
   const inOrder = docs.filter((d) => d.order === at.order);
   const request = inOrder.findLast((d) => {
-    const asked = d.stepOrder < at.stepOrder && d.message?.role === "assistant" ? partsOf(d.message).filter((p) => p.type === "tool-approval-request") : [];
-    return answers.size ? asked.some((p) => answers.has(p.approvalId)) : asked.length > 0 && partsOf(d.message).some((p) => p.type === "tool-call" && results.has(p.toolCallId));
+    if (d.stepOrder >= at.stepOrder || d.message?.role !== "assistant") return false;
+    // An output is for the last call with its id, whether its step asked for approvals too or not.
+    return partsOf(d.message).some((p) => (answers.size ? p.type === "tool-approval-request" && answers.has(p.approvalId) : p.type === "tool-call" && results.has(p.toolCallId)));
   });
-  if (!request && !answers.size) return undefined;
+  if (!answers.size && !partsOf(request?.message).some((p) => p.type === "tool-approval-request")) return undefined;
   const asked = partsOf(request?.message).filter((p) => p.type === "tool-approval-request");
   const approvalIds = new Set(asked.map((p) => p.approvalId!));
   if (!request || [...answers].some((id) => !approvalIds.has(id!))) throw new EmberError("ValidationError", "agent: Approval continuation requires one complete request message");

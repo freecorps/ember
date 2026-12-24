@@ -4,10 +4,12 @@
 // `clientTools.test.ts`, the approvals of `retryReply.test.ts`, and of `approvalClaims.test.ts` what is not of a turn or a
 // mutation tool that runs with its step. The last part is this entry's own: a tool that runs once, whatever dies.
 import { actionGeneric, componentsOf, defineApp, defineSchema, mutationGeneric, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
-import { generateText, Output, tool, type LanguageModelUsage, type ToolSet } from "ai";
+import { generateText, Output, tool, type LanguageModelUsage, type ModelMessage, type ToolSet } from "ai";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod/v4";
 import { abortStream, Agent, agent as component, createThread, createTool, fetchContextMessages, isStepCount, listMessages, listStreams, listUIMessages, mockModel, saveMessage, stepCountIs, type AgentComponent, type AgentOptions, type Message, type MessageDoc, type MockLanguageModel, type MockModelArgs } from "../src/convex.ts";
+import { assertAnswered, denyUnresolved, isWaiting, stepWaits } from "../src/convex/approvals.ts";
+import { toUIMessages } from "../src/convex/ui.ts";
 import { harness } from "./harness.ts";
 
 type Content = NonNullable<MockModelArgs["content"]>;
@@ -1022,7 +1024,12 @@ describe("a call runs for a yes of the thread only", () => {
       { role: "tool", content: [...yes(s.ids()[0]!).content, { type: "tool-result", toolCallId: "pay1", toolName: "pay", output: { type: "text", value: "by hand" } }] },
     ];
     const { messages } = mutation((ctx) => ctx.runMutation(c.messages.addMessages, { threadId: s.threadId, messages: said.map((message) => ({ message })) } as never)) as { messages: MessageDoc[] };
-    for (let i = 0; i < 2; i++) await expect(s.generate({ promptMessageId: messages[1]!._id, tools, regenerate: true })).rejects.toThrow(/a tool call with no result: pay1/);
+    for (let i = 0; i < 2; i++) {
+      expect(await s.generate({ promptMessageId: messages[1]!._id, tools, regenerate: true })).toBe("Done");
+      // Of the call that was decided beside it; the other one has none, and is left out.
+      expect(s.prompts.at(-1)!.flatMap((m) => (m.role === "assistant" ? m.content : [])).map((p) => p.input)).toEqual([{ to: "bob" }]);
+      expect(s.told()).toEqual([{ type: "text", value: "by hand" }]);
+    }
     expect([paid, stored().flat()]).toEqual([[], []]);
   });
 
@@ -1421,4 +1428,188 @@ test("a request behind more text than one call can read says so", async () => {
   for (let i = 0; i < 25; i++) mutation((ctx) => saveMessage(ctx, c, { threadId: s.threadId, prompt: "x".repeat(200_000) }));
   expect(() => s.decide(true, approvalId)).toThrow(/^agent: Approval request \S+ was not found in the last \d\d messages of thread \S+, which is as much as one call can read$/);
   expect(() => s.decide(true, approvalId)).not.toThrow(/last 100 messages/);
+});
+
+describe("a provider that uses its ids again: an id is of the last call with it, not of every one", () => {
+  beforeEach(() => void vi.spyOn(console, "warn").mockImplementation(() => {}));
+  const ID = "call_0";
+  const pays = (...to: string[]): Content => to.flatMap((x) => call("pay", ID, JSON.stringify({ to: x })));
+  /** `asks`: the calls that wait for the user. */
+  function start(asks: string[], ...outputs: Content[]) {
+    const paid: string[] = [];
+    const tools = { pay: createTool({ inputSchema: z.object({ to: z.string() }), needsApproval: async (_ctx, { to }) => asks.includes(to), execute: async (_ctx, { to }) => (paid.push(to), `paid ${to}`) }), ask: createTool({ inputSchema: z.object({}) }), lookup: createTool({ inputSchema: z.object({}), execute: async () => "found" }) };
+    const s = setup(...outputs);
+    return { s, paid, tools };
+  }
+  /** Each call the model was given last, with the result that is in the very next message: a provider pairs them so. */
+  const pairs = (s: ReturnType<typeof setup>) =>
+    s.prompts.at(-1)!.flatMap((m, i, all) =>
+      m.role !== "assistant" ? [] : (m.content as Array<Part & { input: { to?: string } }>).filter((p) => p.type === "tool-call").map((p) => {
+        const said = all[i + 1]?.role === "tool" ? (all[i + 1].content as Part[]).filter((r) => r.type === "tool-result" && r.toolCallId === p.toolCallId) : [];
+        return [p.input.to ?? p.toolName, said.map((r) => r.output!.value ?? r.output!.type).join(" and ")];
+      }),
+    );
+  /** What each call shows. */
+  const shown = (s: ReturnType<typeof setup>) => ui(s.threadId).flatMap((m) => m.parts as unknown as Array<Part & { input?: { to: string }; output?: unknown; state: string }>).filter((p) => p.type === "tool-pay").map((p) => [p.input?.to, p.state, p.output]);
+  const ways = ["generateText", "streamText"] as const;
+  const goer = (s: ReturnType<typeof setup>, tools: ToolSet, way: (typeof ways)[number]) => (args: object, by = s.agent) => action(async (ctx) => await (await by[way](ctx, { threadId: s.threadId }, { ...args, tools, onError: () => {} } as never)).text);
+  const DENIED = "execution-denied";
+
+  describe.each(ways)("%s", (way) => {
+    test("the first is never answered: the thread goes on, and the model is told that the first was denied", async () => {
+      const { s, paid, tools } = start(["ann"], pays("ann"), pays("bob"), text("B"), text("C"), text("D"));
+      const go = goer(s, tools, way);
+      await go(s.at);
+      expect(await go({ prompt: "b" })).toBe("B");
+      expect(pairs(s)).toEqual([["ann", DENIED], ["bob", "paid bob"]]);
+      for (const prompt of ["c", "d"]) {
+        expect(await go({ prompt })).toBe(prompt.toUpperCase());
+        expect(pairs(s)).toEqual([["ann", DENIED], ["bob", "paid bob"]]);
+      }
+      expect(paid).toEqual(["bob"]);
+      expect(shown(s)).toEqual([["ann", "approval-requested", undefined], ["bob", "output-available", "paid bob"]]);
+    });
+
+    test.each([[true, "paid ann", ["bob", "ann"]], [false, DENIED, ["bob"]]] as const)("the first is answered after the second ran, with %s: each has its own result", async (approved, said, all) => {
+      const { s, paid, tools } = start(["ann"], pays("ann"), pays("bob"), text("B"), text("A"), text("C"));
+      const go = goer(s, tools, way);
+      await go(s.at);
+      await go({ prompt: "b" });
+      const at = s.decide(approved);
+      expect(await go(at)).toBe("A");
+      expect(await go(at)).toBe("A");
+      expect(paid).toEqual(all);
+      expect(await go({ prompt: "c" })).toBe("C");
+      expect(pairs(s)).toEqual([["ann", said], ["bob", "paid bob"]]);
+      expect(shown(s)).toEqual([["ann", approved ? "output-available" : "output-denied", approved ? "paid ann" : undefined], ["bob", "output-available", "paid bob"]]);
+    });
+
+    test.each([[["ann", "bob"]], [["bob", "ann"]]])("both ask and both are open: the thread goes on, and then %j are approved, each once", async (order) => {
+      const { s, paid, tools } = start(["ann", "bob"], pays("ann"), pays("bob"), text("C"), text("1"), text("2"), text("D"));
+      const go = goer(s, tools, way);
+      await go(s.at);
+      await go({ prompt: "b" });
+      expect(await go({ prompt: "c" })).toBe("C");
+      expect(pairs(s)).toEqual([["ann", DENIED], ["bob", DENIED]]);
+      const ids = Object.fromEntries(s.ids().map((id, i) => [["ann", "bob"][i]!, id]));
+      for (const to of order) await go(s.decide(true, ids[to]!));
+      expect(paid).toEqual(order);
+      await go({ prompt: "d" });
+      expect(pairs(s)).toEqual([["ann", "paid ann"], ["bob", "paid bob"]]);
+    });
+
+    test("the model goes on from the approved call with its id once more", async () => {
+      const { s, paid, tools } = start(["ann"], pays("ann"), pays("bob"), text("B"), pays("carol"), text("Done"));
+      const go = goer(s, tools, way);
+      await go(s.at);
+      await go({ prompt: "b" });
+      expect(await go(s.decide())).toBe("Done");
+      expect(paid).toEqual(["bob", "ann", "carol"]);
+      expect(pairs(s)).toEqual([["ann", "paid ann"], ["carol", "paid carol"]]);
+    });
+
+    // The answer of one agent ends a UI message, so what the other one's decision adds is in the next: as with ids of their own.
+    const OWN = ["call_a", "call_b"] as const;
+    const payAs = (id: string, to: string) => call("pay", id, JSON.stringify({ to }));
+    test.each([[["ann", "bob"]], [["bob", "ann"]]])("two agents answer one prompt, both ask, and %j are approved", async (order) => {
+      const run = async ([a, b]: readonly [string, string]) => {
+        const { s, paid, tools } = start(["ann", "bob"], payAs(a, "ann"), payAs(b, "bob"), text("1"), text("2"), text("C"));
+        const go = goer(s, tools, way);
+        await go(s.at);
+        await go(s.at, s.make("b"));
+        const ids = Object.fromEntries(s.ids().map((id, i) => [["ann", "bob"][i]!, id]));
+        for (const to of order) await go(s.decide(true, ids[to]!));
+        expect(paid).toEqual(order);
+        expect(await go({ prompt: "c" })).toBe("C");
+        expect(pairs(s)).toEqual([["ann", "paid ann"], ["bob", "paid bob"]]);
+        return shown(s);
+      };
+      expect(await run([ID, ID])).toEqual(await run(OWN));
+    });
+    test("two agents answer one prompt, one asks and the other's call runs: the yes is for the first", async () => {
+      const run = async ([a, b]: readonly [string, string]) => {
+        const { s, paid, tools } = start(["ann"], payAs(a, "ann"), payAs(b, "bob"), text("B"), text("1"), text("C"));
+        const go = goer(s, tools, way);
+        await go(s.at);
+        await go(s.at, s.make("b"));
+        await go(s.decide());
+        expect(paid).toEqual(["bob", "ann"]);
+        expect(await go({ prompt: "c" })).toBe("C");
+        expect(pairs(s)).toEqual([["ann", "paid ann"], ["bob", "paid bob"]]);
+        return shown(s);
+      };
+      expect(await run([ID, ID])).toEqual(await run(OWN));
+    });
+
+    test("a call that waits for an output of the app, never sent, is left out: a later one with its id does not keep it", async () => {
+      const { s, tools } = start([], call("ask", ID), call("lookup", ID), text("B"), text("C"));
+      const go = goer(s, tools, way);
+      await go(s.at);
+      expect(await go({ prompt: "b" })).toBe("B");
+      expect(await go({ prompt: "c" })).toBe("C");
+      expect(pairs(s)).toEqual([["lookup", "found"]]);
+      // By its id alone, which is of the later one by now.
+      const before = docs(s.threadId);
+      expect(() => mutation((ctx) => s.agent.addToolOutput(ctx, { threadId: s.threadId, tool: "ask", toolCallId: ID, output: "x" } as never))).toThrow(`Tool call ${ID} was already handled`);
+      expect(docs(s.threadId)).toEqual(before);
+    });
+  });
+
+  test("a prompt's reply made again takes its own answer with it, and leaves the other agent's", async () => {
+    for (const again of ["ann", "bob"]) {
+      const { s, tools } = start(["ann", "bob"], pays("ann"), pays("bob"), text("1"), text("2"), text("New"), text("C"));
+      const go = goer(s, tools, "generateText");
+      const b = s.make("b");
+      await go(s.at);
+      await go(s.at, b);
+      const [ann, bob] = s.ids();
+      await go(s.decide(true, ann!));
+      await go(s.decide(true, bob!), b);
+      expect(await go({ ...s.at, regenerate: true }, again === "ann" ? s.agent : b)).toBe("New");
+      const left = again === "ann" ? "bob" : "ann";
+      expect(shown(s)).toEqual([[left, "output-available", `paid ${left}`]]);
+      expect(await go({ prompt: "c" })).toBe("C");
+      expect(pairs(s)).toEqual([[left, `paid ${left}`]]);
+    }
+  });
+
+  /** Two calls with the id, that ask for A and B, and what came after them. */
+  describe("what a result is of, when both calls wait or were decided", () => {
+    const asks = (approvalId: string, to: string) => ({ role: "assistant", content: [{ type: "tool-call", toolCallId: ID, toolName: "pay", input: { to } }, { type: "tool-approval-request", approvalId, toolCallId: ID }] });
+    const yes = (approvalId: string) => ({ type: "tool-approval-response", approvalId, approved: true });
+    const paidTo = (to: string) => ({ type: "tool-result", toolCallId: ID, toolName: "pay", output: { type: "text", value: `paid ${to}` } });
+    const tool = (...content: object[]) => ({ role: "tool", content });
+    const both = [asks("A", "ann"), asks("B", "bob")];
+    /** What each call has in the tool messages right after it, and what it shows. */
+    const read = (rows: object[]) => {
+      const given = denyUnresolved([...rows, { role: "user", content: "c" }] as ModelMessage[]);
+      const told = given.flatMap((m, i) => (m.role === "assistant" ? [given.slice(i + 1, given.findIndex((x, k) => k > i && x.role !== "tool")).flatMap((x) => x.content as Part[]).filter((p) => p.type === "tool-result").map((p) => p.output!.value ?? p.output!.type).join(" and ")] : []));
+      const parts = toUIMessages(rows.map((message, i) => ({ _id: `m${i}`, _creationTime: i, threadId: "t", order: 0, stepOrder: i, tool: true, status: "success", message })) as never).flatMap((m) => m.parts as unknown as Array<Part & { state: string }>);
+      return [told, parts.filter((p) => p.type === "tool-pay").map((p) => p.output ?? p.state)];
+    };
+    test("a result apart from its decision is of the call that was decided, not of the one that waits", () => {
+      const rows = [...both, tool(yes("A")), tool(paidTo("ann"))];
+      expect(read(rows)).toEqual([["paid ann", DENIED], ["paid ann", "approval-requested"]]);
+      expect(stepWaits(rows).approvals).toEqual(new Map([["B", ID]]));
+    });
+    test("a result beside a decision is of that call, also when the other one was decided", () => {
+      const rows = [...both, tool(yes("B")), tool(yes("A"), paidTo("ann")), tool(paidTo("bob"))];
+      expect(read(rows)).toEqual([["paid ann", "paid bob"], ["paid ann", "paid bob"]]);
+      expect(isWaiting(stepWaits(rows))).toBe(false);
+    });
+    test("what the AI SDK acts on keeps its result, or the tool would run again", () => {
+      const last = tool(yes("A"), paidTo("ann"));
+      const given = [asks("A", "ann"), asks("B", "bob"), tool(paidTo("bob")), last] as ModelMessage[];
+      expect(denyUnresolved(given).at(-1)).toEqual(last);
+    });
+    test("a result before its call is not made good: the AI SDK refuses it", () => {
+      const given = [tool(paidTo("ann")), asks("A", "ann"), { role: "user", content: "c" }] as ModelMessage[];
+      expect(denyUnresolved(given)).toEqual(given);
+    });
+    test("a call that goes on without a result is refused, also when a later one with its id has one", () => {
+      const calls = both.map(({ role, content }) => ({ role, content: content.slice(0, 1) }));
+      expect(() => assertAnswered([...calls, tool(paidTo("bob"))] as ModelMessage[])).toThrow(`Continuation context has a tool call with no result: ${ID}`);
+      expect(() => assertAnswered([calls[0], tool(paidTo("ann")), calls[1], tool(paidTo("bob"))] as ModelMessage[])).not.toThrow();
+    });
+  });
 });

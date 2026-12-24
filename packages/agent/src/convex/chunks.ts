@@ -77,19 +77,22 @@ const STAGE: Record<string, number> = { "input-streaming": 0, "input-available":
 const stageOf = (p: Fields) => STAGE[String(p.state)] ?? 0;
 type Approval = Fields & { id: string };
 /**
- * The part that `p`, which says more of a tool call, belongs to: the one with its approval, else the last of its call
- * that has no result yet. A page may hold a request without its call, whose tool it does not say, and a decision without
+ * The part that `p`, which says more of a tool call, belongs to: the one with its approval, else of those of its call
+ * without a result the last one that was decided in its message (`beside`: approval ids), the last that does not wait
+ * for the user, or the last. A page may hold a request without its call, whose tool it does not say, and a decision without
  * its request, known by the approval's id alone. -1: none.
  */
-export function ownerOf(parts: readonly UIPart[], p: UIPart): number {
-  const id = (p.approval as Approval | undefined)?.id;
-  const at = id ? parts.findIndex((x) => isToolPart(x) && (x.approval as Approval | undefined)?.id === id) : -1;
+export function ownerOf(parts: readonly UIPart[], p: UIPart, beside?: ReadonlySet<unknown>): number {
+  const approvalOf = (x: UIPart) => (x.approval as Approval | undefined)?.id;
+  const id = approvalOf(p);
+  const at = id ? parts.findIndex((x) => isToolPart(x) && approvalOf(x) === id) : -1;
   if (at >= 0 || !p.toolCallId) return at;
-  return parts.findLastIndex((x) => isToolPart(x) && x.toolCallId === p.toolCallId && (!toolNameOf(p) || toolNameOf(x) === toolNameOf(p)) && stageOf(x) < 5);
+  const open = parts.flatMap((x, i) => (isToolPart(x) && x.toolCallId === p.toolCallId && (!toolNameOf(p) || toolNameOf(x) === toolNameOf(p)) && stageOf(x) < 5 ? [i] : []));
+  return open.findLast((i) => beside?.has(approvalOf(parts[i]!))) ?? open.findLast((i) => parts[i]!.state !== "approval-requested") ?? open.at(-1) ?? -1;
 }
 /** Adds `p` to `parts`: laid over the part it belongs to, which keeps what it is, its approval's id and the later state. */
-export function joinPart(parts: UIPart[], p: UIPart): void {
-  const i = ownerOf(parts, p);
+export function joinPart(parts: UIPart[], p: UIPart, beside?: ReadonlySet<unknown>): void {
+  const i = ownerOf(parts, p, beside);
   if (i < 0) return void parts.push(p);
   const owner = parts[i]!;
   const { type: _, toolName: _n, toolCallId: _c, state, approval, ...rest } = p;

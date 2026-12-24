@@ -564,6 +564,7 @@ What is not as in Convex:
 | One id for a call that the provider runs and for one of your tools, in what a generation reads, with an approval | the yes is for whichever comes last | the yes counts for neither, also when both are the thread's: the model is told that the call was denied |
 | An approval request in a message that `searchOtherThreads` finds | the model's messages have it | left out: an approval is of its own thread |
 | The user's own yes to a request of the thread, given as `prompt` or `messages` | the AI SDK runs the tool | the same as above: the call is denied for this once, and still waits. Answer with `approveToolCall`, and go on from its `messageId` |
+| A call id used again by a later step (a provider that begins at `call_0` each time) | a result is of every call with its id: once one of them was never answered, every later generation of the thread fails with `AI_MissingToolResultsError` | each call has its own result: one never answered is told to the model as denied, and a decision that comes late runs its own call |
 | A step that uses one call id twice, for calls that ask | the AI SDK runs the last one, for a yes to either | runs neither: the model reads an error that says so, and can call again |
 | An approved tool's result, when the call is aborted or fails before the model is asked | lost, and the tool is not run again | saved |
 | An approved call in a generation with `saveMessages: "none"` | the AI SDK runs the tool, each time | does not run: nothing could be written of it. The model is told that it was denied |
