@@ -1,7 +1,7 @@
 # A TanStack Start app of Convex + Better Auth
 
-`src/` is the client of `examples/tanstack` in [`get-convex/better-auth`](https://github.com/get-convex/better-auth)
-at `e6bbde4e` (Convex, Inc., Apache License 2.0, [LICENSE](LICENSE)), before any codemod: it imports from `convex` and
+`src/` is the client of `examples/tanstack` in [`convex/better-auth`](https://github.com/convex/better-auth)
+at `e6bbde4ee1498c298799976919d9efbf1a09e723` (version 0.13.1; Convex, Inc., Apache License 2.0, [LICENSE](LICENSE)), before any codemod: it imports from `convex` and
 `@convex-dev/*`.
 
 - As they are there: `src/router.tsx`, `src/lib/`, `src/routes/_authed.tsx`, `src/routes/sign-in.tsx`,
