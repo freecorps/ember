@@ -1,0 +1,49 @@
+{
+  "mode": "local",
+  "at": "2026-12-24T19:21:05.673Z",
+  "compatibilityDate": "2026-10-01",
+  "status": 200,
+  "result": {
+    "asked": {
+      "visitor": true,
+      "cf": true,
+      "x-real-ip": "FORGED"
+    },
+    "binding": {
+      "cf-connecting-ip": "visitor",
+      "x-real-ip": "none",
+      "x-forwarded-for": "none",
+      "true-client-ip": "none",
+      "cf": false
+    },
+    "internet": {
+      "cf-connecting-ip": "visitor",
+      "x-real-ip": "none",
+      "x-forwarded-for": "none",
+      "true-client-ip": "none",
+      "cf": true
+    },
+    "mistaken": {
+      "cf-connecting-ip": "visitor",
+      "x-real-ip": "none",
+      "x-forwarded-for": "none",
+      "true-client-ip": "none",
+      "cf": true
+    },
+    "raw": {
+      "cf-connecting-ip": "visitor",
+      "x-real-ip": "none",
+      "x-forwarded-for": "none",
+      "true-client-ip": "none",
+      "cf": true
+    },
+    "rawRealIp": {
+      "cf-connecting-ip": "visitor",
+      "x-real-ip": "FORGED",
+      "x-forwarded-for": "none",
+      "true-client-ip": "none",
+      "cf": true
+    },
+    "gzip": "plain"
+  }
+}
