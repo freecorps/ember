@@ -2178,7 +2178,9 @@ export class Analysis {
   }
   /** Whether a type is that of what a helper runs: it is written again with the helper, or with its copy. */
   isHelpersOwn(d: ts.Node): boolean {
-    return ts.isParameter(d.parent) && !!this.candidates.get(d.parent.parent as FnNode)?.callbacks?.includes(d.parent);
+    const c = ts.isParameter(d.parent) ? this.candidates.get(d.parent.parent as FnNode) : undefined;
+    // (One that makes a function of it, `memoize(load)`, and stays as it is: its type is any other.)
+    return !!c?.callbacks?.includes(d.parent as ts.ParameterDeclaration) && (!c.isLoader || this.becomesSync(c.node) || this.twins.has(c.node));
   }
   /** The files of the app. */
   sources(): ts.SourceFile[] {
@@ -2355,7 +2357,8 @@ export class Analysis {
   }
   /** Whether `fn` is one that gets a synchronous copy, or is in one. */
   isMixed(fn: FnNode): boolean {
-    for (let x = this.candidates.get(fn); x; x = x.parent) if (x.mixed) return true;
+    // (By where it is written, as its edits are: one that is given a `ctx` of its own has no `parent`.)
+    for (let f: FnNode | undefined = fn; f; f = homeOf(f)) if (this.candidates.get(f)?.mixed) return true;
     return false;
   }
   /** Whether `n` is in a function that is synchronous in the output, or has a copy that is. */
@@ -2539,8 +2542,27 @@ export class Analysis {
   /** What a call of `f` is by what is known of `f`; undefined for a function that never waited (its type says). */
   private callOf(f: FnNode, e: ts.CallExpression, depth: number): Klass | undefined {
     const c = this.candidateOf(f);
-    if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
+    if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.ofLoader(c, depth) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
     return isAsync(f) || promiseReturn(f) || this.candidates.get(f)?.callbacks || this.hashStays(f) ? { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } : undefined;
+  }
+  /**
+   * What keeps from being synchronous what a function gives that runs what it is given: `io()` of `const io = once(() => fetch(url))`.
+   * Which of its calls made this one is not followed, so each of them counts.
+   */
+  private ofLoader(c: Candidate, depth: number): Klass | undefined {
+    // (By where it is written: one that is given a `ctx` too, `(load) => (ctx) => load(ctx)`, is a helper in its own right.)
+    for (let f = homeOf(c.node); f; f = homeOf(f)) {
+      const by = this.candidates.get(f);
+      if (!by?.isLoader) continue;
+      const calls = depth > 6 ? undefined : this.callsOf(by.node);
+      const what = `what \`${by.name}\` (${this.where(by.node)}) gives`;
+      if (!calls) return { k: "promise", why: `${what}, and not every call of it can be followed`, root: { kind: "async-function", at: by.node, decl: by.node } };
+      for (const call of calls) {
+        const b = this.callbacksBlock(call, by, depth + 1);
+        if (b) return { ...b, why: `${what}, made at ${this.where(call)} by ${b.why}` };
+      }
+    }
+    return undefined;
   }
   /** The same of what a function gives that runs what it is given, and that has to stay as it is: `once(() => loadSeats(ctx))`. */
   private inLoader(f: FnNode): Klass | undefined {
