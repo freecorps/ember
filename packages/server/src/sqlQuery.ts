@@ -199,17 +199,28 @@ function closeParen(toks: Tok[], open: number): number {
   return bad("unbalanced parentheses");
 }
 
-/** CTE names declared by `WITH` clauses anywhere in the statement (lower-cased). */
-function cteNames(toks: Tok[]): Set<string> {
-  const names = new Set<string>();
+/**
+ * The names (lower-cased) that `WITH` clauses declare, and between which tokens each one is known: from the clause to the
+ * end of its statement, which is the end of the parentheses around it. Outside, the name is a table's.
+ */
+function cteScopes(toks: Tok[]): Map<string, Array<[from: number, to: number]>> {
+  const scopes = new Map<string, Array<[number, number]>>();
+  /** The parentheses open at `i`. */
+  const open: number[] = [];
   for (let i = 0; i < toks.length; i++) {
+    if (isPunct(toks[i], "(")) open.push(i);
+    else if (isPunct(toks[i], ")")) open.pop();
     if (!isWord(toks[i], "WITH")) continue;
+    const to = open.length ? closeParen(toks, open.at(-1)!) : toks.length;
     let j = i + 1;
     if (isWord(toks[j], "RECURSIVE")) j++;
     for (;;) {
       const t = toks[j];
       if (!isIdent(t)) break;
-      names.add(identName(t).toLowerCase());
+      const name = identName(t).toLowerCase();
+      const there = scopes.get(name);
+      if (there) there.push([i, to]);
+      else scopes.set(name, [[i, to]]);
       j++;
       if (isPunct(toks[j], "(")) j = closeParen(toks, j) + 1;
       if (!isWord(toks[j], "AS")) break;
@@ -222,7 +233,7 @@ function cteNames(toks: Tok[]): Set<string> {
       j++;
     }
   }
-  return names;
+  return scopes;
 }
 
 export type CompiledSql = { sql: string; params: SqlValue[]; tables: string[] };
@@ -317,7 +328,7 @@ function compileWith(strings: readonly string[], values: readonly unknown[], byL
     bad("template values must be whole SQL values (not inside string literals or identifiers); a literal ? is not allowed");
   }
 
-  const ctes = cteNames(toks);
+  const ctes = cteScopes(toks);
   const read = new Set<string>();
 
   // Walk FROM / JOIN sources, tracking per-depth whether we are in a FROM clause (for comma joins).
@@ -345,7 +356,7 @@ function compileWith(strings: readonly string[], values: readonly unknown[], byL
         continue;
       }
       const lower = name.toLowerCase();
-      if (ctes.has(lower)) continue;
+      if (ctes.get(lower)?.some(([from, to]) => from < i && i < to)) continue;
       const table = byLower.get(lower);
       if (!table) bad(`unknown table ${JSON.stringify(name)} (only tables of the schema can be read)`);
       read.add(table!);

@@ -71,8 +71,8 @@ socket has traffic. It is no use of an API key, and it extends a session only wh
 since the last time: a tab that only listens does not keep its session alive (one that sends a JWT does, since it asks
 `/token` for the next one). A custom `verify` hook around this one has to pass its second argument on, and `renews` too:
 without `renews` a socket opened with a session token ends after `jwtTtl`, and its client has no other token to send. While the `Auth` object cannot answer, such a socket goes on
-until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, only the origin's
-JWTs have its claims.
+until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, a session
+token is exchanged for a JWT at the origin's `/token` at each check, so it has the claims of the origin's JWTs.
 An API key that the api-key plugin keeps in its own `customStorage` cannot be asked about by its id: its socket ends
 after `jwtTtl` with `auth_expired`. Exchange such a key for JWTs at `/token` and connect with those.
 
@@ -395,6 +395,17 @@ migrated, and that secret fields are hidden.
 
 - `ember.json` `auth.from` points a project at another project's auth (SSO): no `Auth` object there, tokens are
   verified through the issuer's JWKS.
+  A session token needs the origin's `/api/auth/token`, where it is exchanged for a JWT. An origin that has JWTs of its
+  own making and no such route: its session tokens are refused (401). Serve the route or send the JWT, or set
+  `auth.sessionsWithoutClaims: true` if no function goes by a claim that only the JWTs have.
+  - **An issuer of its own** (`jwt.issuer`, or another hostname than `auth.from`'s): set `auth.issuer` in `ember.json` to
+    the `iss` of its JWTs.
+  - **Rate limits at the origin.** Every check of a session token is a request to its `/token` from a few of Cloudflare's
+    addresses, so a limit per address counts all users as one. An Ember origin exempts `/token` and `/get-session`. A
+    plain Better Auth one needs `rateLimit: { customRules: { "/token": false, "/get-session": false } }`.
+  - **Redirects**: one is followed, to the same scheme, host and port (a slash at the end). To another address none is,
+    but for `/jwks`: `auth.from` is the address that answers, not one that leads there.
+  - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with
@@ -408,7 +419,8 @@ migrated, and that secret fields are hidden.
   ([`operator-routing.md`](https://github.com/freecorps/ember/blob/main/docs/design/operator-routing.md)).
 - `sensitive: true` mutations and actions recheck the session in the `Auth` object, so a signed-out session is refused
   even with a JWT that has not expired. They run with the claims of now, over HTTP and on a socket alike. With
-  `remoteAuth({ sessionLookup })` only the session is checked: the claims are the JWT's.
+  `remoteAuth({ sessionLookup })` and a JWT only the session is checked: the claims are the JWT's, as old as it is. A
+  session token goes by the claims of now there too.
 - `verify`, `verifySensitive`, `verifyRequest` and their `*Detailed` forms (of `emberAuth`, `emberAuthLazy` and
   `remoteAuth`) answer null for an invalid token and **throw** (`code: "AuthUnavailable"`) when the token could not be
   checked: the `Auth` object, the origin or the signing keys out of reach. The Ember Worker answers that 503
