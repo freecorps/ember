@@ -84,3 +84,13 @@ it.each([
   for (const k of Object.keys(uses)) expect(out[`${k}Fn`]!.converted[0], a.text).toEqual({ error: expect.stringMatching(/denied|returned a Promise/) });
   expect(a.r.findings.filter((f) => f.code === "async-handler" && f.severity === "manual")).toHaveLength(3);
 }, 60_000);
+
+it("a helper for both kinds of `ctx`, by the type of the constant it is in, has its copy named in the report", async () => {
+  const text = `${HEAD}type Check = (ctx: QueryCtx | ActionCtx, by: string) => Promise<string>;
+export const who: Check = async (ctx, by) => { const x = await ctx.auth.getUserIdentity(); if (!x) throw new Error("denied"); return by; };
+export const readFn = query({ args: { id: v.id("docs") }, handler: async (ctx) => await who(ctx, "a") });
+export const actFn = action({ args: {}, handler: async (ctx) => await who(ctx, "b") });\n`;
+  const a = await app("both-by-type", text, {}, true);
+  expect(a.r.notConverted).toEqual([]);
+  expect(a.r.findings.filter((f) => f.code === "sync-twin").map((f) => f.message)).toEqual([expect.stringContaining("who takes a ctx of queries/mutations and of actions (`ctx`): `whoSync`")]);
+});
