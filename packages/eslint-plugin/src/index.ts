@@ -179,11 +179,13 @@ function collectAliases(program: unknown): Aliases {
   return aliases;
 }
 
-/** What a function is to Ember: a builder's handler / `authorize`, a middleware, or a trigger. */
-type Role = { builder: Builder; role: "handler" | "authorize" | "middleware" | "trigger" };
+/** What a function is to Ember: a builder's handler / `authorize`, a middleware, a trigger, or a projection's `map`. */
+type Role = { builder: Builder; role: "handler" | "authorize" | "middleware" | "trigger" | "map" };
 
 const parentOf = (n: unknown): unknown => (n as { parent?: unknown }).parent;
 const TRIGGERS_BUILDER: Builder = { kind: "mutation", visibility: "internal", name: "defineTriggers" };
+/** Its `map` runs as a query does, without a clock at all. */
+const PROJECTION_BUILDER: Builder = { kind: "query", visibility: "internal", name: "defineProjection" };
 const TXN_STATE_BUILDER: Builder = { kind: "mutation", visibility: "internal", name: "defineTxnState" };
 /** `name(...)`, called by its own name. */
 const isCallOf = (n: unknown, name: string): n is Extract<Node, { type: "CallExpression" }> => is(n, "CallExpression") && is(n.callee, "Identifier") && n.callee.name === name;
@@ -203,6 +205,7 @@ function roleOf(fn: Fn, aliases: Aliases): Role | null {
     if (isCallOf(call, "defineTriggers") && call.arguments[0] === obj) return { builder: TRIGGERS_BUILDER, role: "trigger" };
     // defineTxnState("name", { create, flush }): both run inside the mutation, as a trigger does.
     if (isCallOf(call, "defineTxnState") && call.arguments[1] === obj && (key === "create" || key === "flush")) return { builder: TXN_STATE_BUILDER, role: "trigger" };
+    if (isCallOf(call, "defineProjection") && call.arguments[1] === obj && key === "map") return { builder: PROJECTION_BUILDER, role: "map" };
     if (key !== "handler" && key !== "authorize") return null;
     field = key;
     arg = obj;
@@ -294,11 +297,12 @@ const RANDOM = new Set(["Math.random", "crypto.randomUUID", "crypto.getRandomVal
 const noNondeterministicInSync: Rule = {
   meta: {
     type: "problem",
-    docs: { description: "No clock or randomness of the runtime in queries, mutations and triggers: use `ctx.now` / `ctx.random()`", url: `${DOCS}#no-nondeterministic-in-sync` },
+    docs: { description: "No clock or randomness of the runtime in queries, mutations, triggers and projections: use `ctx.now` / `ctx.random()`", url: `${DOCS}#no-nondeterministic-in-sync` },
     messages: {
       clock: "`{{call}}` in a {{kind}}: use `ctx.now` (the function's time, fixed for the whole run, so re-runs and client replays see the same value).",
       randomMutation: "`{{call}}` in a {{kind}}: use `ctx.random()` (seeded per mutation, so the client's optimistic run and the server agree; ids come from `ctx.db.insert`).",
       randomQuery: "`{{call}}` in a {{kind}}: a query must give the same result for the same data (its result is cached, shared and re-run on every change). Take the value as an argument, or draw it in a mutation with `ctx.random()`.",
+      projection: "`{{call}}` in a projection's map: its row is computed again only when a table of `from` changes, so it would stay as it was at that moment. Compute it from the rows, or store the moment in one.",
     },
     schema: [],
   },
@@ -309,6 +313,7 @@ const noNondeterministicInSync: Rule = {
       const r = enclosingRole(context, node, aliases());
       if (!r || (r.builder.kind !== "query" && r.builder.kind !== "mutation")) return;
       const kind = r.builder === TXN_STATE_BUILDER ? "defineTxnState" : r.role === "trigger" ? "trigger" : r.role === "middleware" ? `${r.builder.kind} middleware` : r.builder.name;
+      if (r.role === "map") return context.report({ node, messageId: "projection", data: { call } });
       const messageId = what === "clock" ? "clock" : r.builder.kind === "query" ? "randomQuery" : "randomMutation";
       context.report({ node, messageId, data: { call, kind } });
     };
