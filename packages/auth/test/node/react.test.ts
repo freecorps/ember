@@ -1,0 +1,173 @@
+// @vitest-environment happy-dom
+/** `@freecorps/ember-auth/react`: the token that a page came with, then the session's own. */
+import { act, cleanup, render } from "@testing-library/react";
+import { createElement, StrictMode, useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { renderToString } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EmberAuthProvider, useBetterAuthToken, type BetterAuthReactClient, type BetterAuthToken } from "../../src/react.ts";
+
+type Session = { data: { session: Record<string, unknown>; user: Record<string, unknown> } | null; isPending: boolean };
+const session = (id: string, more: { session?: object; user?: object } = {}): Session => ({ data: { session: { id, userId: "u", ...more.session }, user: { id: "u", ...more.user } }, isPending: false });
+const NONE: Session = { data: null, isPending: false };
+const PENDING: Session = { data: null, isPending: true };
+let made = 0;
+const jwt = (sid: string, seconds = 300) => `h.${btoa(JSON.stringify({ sid, n: ++made, exp: Math.floor(Date.now() / 1000) + seconds })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "")}.s`;
+
+/** Better Auth's React client, with its answers to `/token`. */
+function fake(first: Session = PENDING) {
+  let now = first;
+  const listeners = new Set<() => void>();
+  const answers: ((query: unknown) => unknown)[] = [];
+  const asked: unknown[] = [];
+  const client: BetterAuthReactClient = {
+    useSession: () =>
+      useSyncExternalStore(
+        (l) => (listeners.add(l), () => void listeners.delete(l)),
+        () => now,
+        () => PENDING,
+      ),
+    async $fetch(path, options) {
+      asked.push(options?.query ? [path, options.query] : path);
+      return (await (answers.shift() ?? (() => ({ data: { token: jwt("s1") } })))(options?.query)) as { data?: unknown };
+    },
+  };
+  return { client, asked, answers, set: (s: Session) => act(() => ((now = s), listeners.forEach((l) => l()))) };
+}
+
+let seen: BetterAuthToken[] = [];
+const last = () => seen.at(-1)!;
+function Probe({ auth, token }: { auth: BetterAuthReactClient; token?: string | null }): ReactNode {
+  const state = useBetterAuthToken(auth, token);
+  seen.push(state);
+  return `${state.isLoading ? "loading" : state.isAuthenticated ? "in" : "out"}`;
+}
+afterEach(() => {
+  cleanup();
+  seen = [];
+  vi.useRealTimers();
+});
+
+describe("useBetterAuthToken", () => {
+  it("starts signed in from the page's token, as the server rendered it, and asks for none while it lasts", async () => {
+    const auth = fake();
+    const token = jwt("s1");
+    expect(renderToString(createElement(Probe, { auth: auth.client, token }))).toBe("in");
+    render(createElement(Probe, { auth: auth.client, token }));
+    expect(seen.every((s) => s.isAuthenticated && !s.isLoading)).toBe(true);
+    const source = last().fetchToken;
+    expect(await source()).toBe(token);
+    // The session itself, loaded: the same source, so the client does not start again.
+    auth.set(session("s1", { session: { expiresAt: 1 } }));
+    auth.set(session("s1", { session: { expiresAt: 2, updatedAt: 3 } }));
+    expect(last().fetchToken).toBe(source);
+    expect(await source()).toBe(token);
+    expect(auth.asked).toEqual([]);
+  });
+
+  it("without one it waits for the session, then asks once for all who want it", async () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client }));
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+    auth.set(session("s1"));
+    expect(last()).toMatchObject({ isLoading: false, isAuthenticated: true });
+    const [a, b] = await Promise.all([last().fetchToken(), last().fetchToken()]);
+    expect([a === b, await last().fetchToken(), auth.asked]).toEqual([true, a, ["/token"]]);
+  });
+
+  it("asks again when the token is about to end, and when the server refused it", async () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: jwt("s1", 20) }));
+    const second = await last().fetchToken();
+    expect(auth.asked).toEqual(["/token"]);
+    const third = await last().fetchToken({ fresh: true });
+    expect(auth.asked).toEqual(["/token", ["/token", { disableCookieCache: true }]]);
+    expect([second === third, await last().fetchToken()]).toEqual([false, third]);
+  });
+
+  it("a plain answer that comes after a fresh one does not replace it", async () => {
+    const auth = fake(session("s1"));
+    render(createElement(Probe, { auth: auth.client }));
+    const [old, fresh] = [jwt("s1"), jwt("s1")];
+    let answer!: (x: unknown) => void;
+    auth.answers.push(() => new Promise((r) => (answer = r)), () => ({ data: { token: fresh } }));
+    const plain = last().fetchToken();
+    expect(await last().fetchToken({ fresh: true })).toBe(fresh);
+    answer({ data: { token: old } });
+    await plain;
+    expect(await last().fetchToken()).toBe(fresh);
+  });
+
+  it("a page's token of another session is dropped when the session is here", async () => {
+    const auth = fake();
+    const token = jwt("s1");
+    render(createElement(Probe, { auth: auth.client, token }));
+    const source = last().fetchToken;
+    auth.set(session("s2"));
+    expect(last().fetchToken).not.toBe(source);
+    expect(await last().fetchToken()).not.toBe(token);
+  });
+
+  it("another organization is another token; the session's times are not", async () => {
+    const auth = fake(session("s1", { session: { activeOrganizationId: "a" } }));
+    render(createElement(Probe, { auth: auth.client }));
+    const source = last().fetchToken;
+    const token = await source();
+    auth.set(session("s1", { session: { activeOrganizationId: "b" } }));
+    expect(last().fetchToken).not.toBe(source);
+    expect(await last().fetchToken()).not.toBe(token);
+  });
+
+  it("signed out: nobody, and a component mounted later does not start from the page's token again", () => {
+    const auth = fake();
+    const token = jwt("s1");
+    const { unmount } = render(createElement(Probe, { auth: auth.client, token }));
+    auth.set(NONE);
+    expect(last()).toMatchObject({ isLoading: false, isAuthenticated: false });
+    unmount();
+    auth.set(PENDING);
+    render(createElement(Probe, { auth: auth.client, token }));
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+  });
+
+  it("a session that ended gives null; a server that could not say, an error without the answer's text", async () => {
+    const auth = fake(session("s1"));
+    render(createElement(Probe, { auth: auth.client }));
+    auth.answers.push(() => ({ data: null, error: { status: 401 } }), () => ({ data: null, error: { status: 503, message: "s3cret" } }), () => ({ data: {} }));
+    expect(await last().fetchToken()).toBeNull();
+    await expect(last().fetchToken()).rejects.toThrow(/^auth: \/token answered 503$/);
+    await expect(last().fetchToken()).rejects.toThrow(/^auth: \/token gave no token$/);
+  });
+});
+
+describe("EmberAuthProvider", () => {
+  const log: string[] = [];
+  const target = () => ({ setAuth: vi.fn((_: unknown) => void log.push("setAuth")), clearAuth: vi.fn(() => void log.push("clearAuth")) });
+  function Child() {
+    useEffect(() => void log.push("child"), []);
+    return null;
+  }
+  afterEach(() => void (log.length = 0));
+
+  it.each([false, true])("the client has the token before the children subscribe, and gets a source once for a session (StrictMode: %s)", (strict) => {
+    const auth = fake();
+    const client = target();
+    const tree = createElement(EmberAuthProvider, { client, authClient: auth.client, initialToken: jwt("s1") }, createElement(Child));
+    render(strict ? createElement(StrictMode, null, tree) : tree);
+    expect(log.slice(0, 2)).toEqual(["setAuth", "child"]);
+    auth.set(session("s1"));
+    expect(client.setAuth).toHaveBeenCalledTimes(1);
+    auth.set(session("s2"));
+    expect(client.setAuth).toHaveBeenCalledTimes(2);
+    auth.set(NONE);
+    expect(client.clearAuth).toHaveBeenCalledTimes(1);
+    auth.set(session("s2"));
+    expect(client.setAuth).toHaveBeenCalledTimes(3);
+  });
+
+  it("leaves the client alone while nobody knows, and when nobody was ever signed in", () => {
+    const auth = fake();
+    render(createElement(EmberAuthProvider, { client: target(), authClient: auth.client }, createElement(Child)));
+    auth.set(NONE);
+    expect(log).toEqual(["child"]);
+  });
+});
