@@ -67,7 +67,10 @@ only cookies costs one `Auth` call, since Better Auth's cookie cache does not ha
 WebSocket has the claims of its token until that token's next one, and one opened with a session token or an API key
 has its shard ask for them again before `ember.jwtTtl` is over: either way a changed claim counts within `jwtTtl`
 (`sensitive` mutations go by the claims of now). That costs an `Auth` call per token and shard each `jwtTtl` while the
-socket has traffic, and for an API key a use of the key. While the `Auth` object cannot answer, such a socket goes on
+socket has traffic. It is no use of an API key, and it extends a session only when the client itself sent something
+since the last time: a tab that only listens does not keep its session alive (one that sends a JWT does, since it asks
+`/token` for the next one). A custom `verify` hook around this one has to pass its second argument on, and `renews` too:
+without `renews` a socket opened with a session token ends after `jwtTtl`, and its client has no other token to send. While the `Auth` object cannot answer, such a socket goes on
 until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, only the origin's
 JWTs have its claims.
 

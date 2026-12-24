@@ -86,7 +86,7 @@ import {
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
 import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
-import { renewalTime, TokenChecks, type Checked } from "./token-checks.ts";
+import { renewalTime, TokenChecks, type Asker, type Checked } from "./token-checks.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -1138,7 +1138,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly gates = new Map<string, GateEntry>();
   private readonly chains = new Map<string, Promise<void>>();
   /** What the opaque tokens of this shard's sockets answer now: one check per token (#651). */
-  private readonly tokenChecks = new TokenChecks(async (token) => (await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil })) ?? null);
+  private readonly tokenChecks = new TokenChecks(async (token, renewal) => (await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal })) ?? null);
+  /** The sockets whose client sent something since they last asked about their token (`TokenRenewal.used`). */
+  private readonly used = new WeakSet<WebSocket>();
   /** Sids whose identity still holds and is being asked about again: nothing waits for it. */
   private readonly renewingEarly = new Set<string>();
   /** Sids whose identity ended and is being asked about again (`renew`), with what came in meanwhile. */
@@ -1977,6 +1979,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       try {
         const att = ws.deserializeAttachment() as Attachment | null;
         if (claimsCut(att)) this.closeSignedOut(ws, att!);
+        // The mutations it held are gone, and nothing here will answer them.
+        else if (att?.renew === 0) this.closeToRetry(ws, att, "ember: interrupted");
         else this.send(ws, { t: "err", code: err.code, message: err.message });
       } catch {
         // a closing socket
@@ -7899,7 +7903,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const att = this.attachmentOf(ws);
     this.eph.touch(att.sid);
     const waiting = this.renewing.get(att.sid);
-    if (waiting && (++waiting.frames > MAX_WAITING_FRAMES || (waiting.bytes += typeof data === "string" ? data.length : data.byteLength) > MAX_WAITING_BYTES)) {
+    if (waiting && att.renew === 0 && (++waiting.frames > MAX_WAITING_FRAMES || (waiting.bytes += typeof data === "string" ? data.length : data.byteLength) > MAX_WAITING_BYTES)) {
       return this.closeToRetry(ws, att, "ember: too much waits for the session's check");
     }
     // Serialize handling per socket: `hello` may await token verification.
@@ -7945,6 +7949,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     // An identity that the shard renews itself: the frame runs under the renewed one, in its place.
     if (att.renew !== undefined && (msg.t === "sub" || msg.t === "mut" || msg.t === "q" || msg.t === "join" || msg.t === "pub")) {
+      this.used.add(ws);
       while (att.renew !== undefined && isExpired(att.identity) && !this.isRevoked(att.identity)) {
         await this.renew(ws, att.sid);
         // Closed meanwhile, by either side: the frame was not answered, so its client sends it again.
@@ -8157,10 +8162,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return { renew: renewalTime(identity.exp) };
   }
 
+  private asker(ws: WebSocket, sid: string, token: string, { subject, claims }: Identity): Asker {
+    const id = claims?.sid;
+    return {
+      renewal: () => ({ subject, ...(typeof id === "string" ? { sid: id } : {}), used: this.used.delete(ws) }),
+      waits: () => this.sockets.get(sid) === ws && this.attachmentOf(ws).token === token,
+    };
+  }
+
   /** In the last part of an identity's life: its token is asked about again behind the traffic, and nothing waits. */
   private renewEarly(ws: WebSocket, { sid, renew, token, identity }: Attachment): void {
     if (!renew || renew > Date.now() || !token || !identity?.exp || this.renewingEarly.has(sid)) return;
-    const asked = this.tokenChecks.early(token, identity.exp);
+    const asked = this.tokenChecks.early(token, identity.exp, this.asker(ws, sid, token, identity));
     if (!asked) return;
     this.renewingEarly.add(sid);
     const done = asked.then((answer) => {
@@ -8197,10 +8210,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.sockets.get(sid) !== ws) return;
     this.flushSubs(ws);
     const att = this.attachmentOf(ws);
-    const { token } = att;
-    // Stored first: an eviction loses what waits here, and the boot must know (`rebuildRegistry`).
-    if (!token || !this.saveAttachment(ws, { ...att, renew: 0 })) return this.closeToRetry(ws, att, "ember: the session could not be renewed");
-    const answer = await this.tokenChecks.insist(token);
+    const { token, identity } = att;
+    // Stored first: an eviction loses what waits here, and the boot must know (`rebuildRegistry`). Ended for good, too: with
+    // a clock that is set back it would hold again, and what was not delivered would be missing.
+    if (!token || !identity || !this.saveAttachment(ws, { ...att, renew: 0, identity: { ...identity, exp: 0 } })) return this.closeToRetry(ws, att, "ember: the session could not be renewed");
+    const answer = await this.tokenChecks.insist(token, this.asker(ws, sid, token, identity));
     if (answer) this.renewed(ws, sid, token, answer);
     else if (this.sockets.get(sid) === ws && this.attachmentOf(ws).token === token) this.closeToRetry(ws, this.attachmentOf(ws), "ember: the session could not be checked");
   }
@@ -8774,7 +8788,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.driver.exec("DELETE FROM _ember_revoked WHERE k = ?", revokeKey(match));
     }
     this.revocations = null;
-    this.tokenChecks.forget();
+    this.tokenChecks.forget((identity) => revokeMatches(match, identity));
     this.refuseWaiting(match, opts.close === true);
     let reached = 0;
     for (const ws of this.ctx.getWebSockets()) {

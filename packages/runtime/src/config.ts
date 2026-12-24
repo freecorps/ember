@@ -63,6 +63,20 @@ export interface EmberAuthVerifyOptions {
    * workerd does not cancel it when the response ends.
    */
   waitUntil?: (p: Promise<unknown>) => void;
+  /** Set when a socket's token is asked about again (`EmberAuthHook.renews`): see {@link TokenRenewal}. */
+  renewal?: TokenRenewal;
+}
+
+/**
+ * Whose the token was when its socket showed it: a hook may check that session, or API key, by its id. The shard asks on its
+ * own, so such a check is no use of a key and, unless `used`, no sign that anybody is there (it does not extend a session).
+ */
+export interface TokenRenewal {
+  subject: string;
+  /** The identity's `sid`: the session, or the API key. */
+  sid?: string;
+  /** The client sent something since its socket last asked. */
+  used: boolean;
 }
 
 /** `emberAuth(...)` / `remoteAuth(...)` from `@freecorps/ember-auth/worker` satisfy this. */

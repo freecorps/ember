@@ -3,13 +3,14 @@
 // Auth object is a map (`sessions`); packages/auth/test/plugins/claims.test.ts has the real one, and
 // packages/client/test/workerd/renewal.workerd.test.ts the real client.
 import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineApp, defineSchema, defineTable, fromAuth, mutation, query, v } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
+import type { TokenRenewal } from "../src/config.ts";
 import type { Identity } from "../src/engine-types.ts";
 import { connect as dial, hello, is, shardStub, sleep, type Client } from "./helpers.ts";
 import type { Attachment, Shard } from "../src/shard.ts";
-import { TokenChecks } from "../src/token-checks.ts";
+import { TokenChecks, type Asker } from "../src/token-checks.ts";
 import type { ClientMessage, ServerMessage } from "../src/protocol.ts";
 import { config } from "./worker.ts";
 
@@ -27,11 +28,14 @@ interface Session {
 const sessions = new Map<string, Session>();
 /** Every look at a token, and what it waits for. */
 let asked: string[] = [];
+/** Whose each of them said the token was. */
+let known: (TokenRenewal | undefined)[] = [];
 let gate: Promise<unknown> | null = null;
 let down = false;
 let renews: boolean | undefined = true;
-const verify = async (token: string): Promise<Identity | null> => {
+const verify = async (token: string, o?: { renewal?: TokenRenewal }): Promise<Identity | null> => {
   asked.push(token);
+  known.push(o?.renewal);
   const s = sessions.get(token);
   const claims = { ...s?.claims };
   await gate;
@@ -72,7 +76,7 @@ afterAll(() => {
 const logged = vi.spyOn(console, "error").mockImplementation(() => {});
 beforeEach(() => {
   logged.mockClear();
-  [asked, gate, down, renews] = [[], null, false, true];
+  [asked, known, gate, down, renews] = [[], [], null, false, true];
 });
 
 let n = 0;
@@ -139,7 +143,7 @@ describe("before the end of the identity", () => {
     for (const period of [1, 2]) {
       await pass(shard, "due");
       // A period later: what the last check said is due again too.
-      await inside(shard, (i) => i.tokenChecks.forget());
+      await inside(shard, (i) => i.tokenChecks.forget(() => true));
       await commit(shard, "two");
       for (const c of clients) await c.waitFor(is("patch"));
       await until(async () => (await attachments(shard)).every((a) => a.renew! > 1), "every socket renewed");
@@ -504,10 +508,65 @@ describe("after the end of the identity", () => {
       release();
       if (forMs) {
         expect(await c.waitFor(is("authExpired"))).toEqual({ t: "authExpired", revoked: true });
+        // No value of what it says was sent on the way.
+        expect(c.frames.filter(is("snap"))).toEqual([]);
         expect(await answer(c, "m1")).toMatchObject({ ok: false, error: { code: "auth_expired" } });
       } else expect(await answer(c, "m1")).toMatchObject({ ok: true, value: "a" });
       expect(asked.length).toBe(2);
     }
+  });
+
+  it("the revocations of others do not hold a check up", async () => {
+    const shard = newShard();
+    const c = await open(shard, session());
+    asked = [];
+    const release = held();
+    await pass(shard, "end");
+    add(c, "m1");
+    await until(() => asked.length === 1, "asked");
+    for (let i = 0; i < 3; i++) await shardStub(shard).revokeSockets(shard, { claim: "sid", value: `other${i}` });
+    release();
+    expect(await answer(c, "m1")).toMatchObject({ ok: true });
+    expect(asked.length).toBe(1);
+  });
+
+  it("signed out while a check hangs: its frames wait for nothing, however many they are", async () => {
+    const shard = newShard();
+    const c = await open(shard, session());
+    await sub(c, "l");
+    const release = held();
+    await pass(shard, "end");
+    await commit(shard, "traffic");
+    await until(async () => (await attachments(shard))[0]?.renew === 0, "waits");
+    c.send({ t: "auth", token: null });
+    await c.waitFor<Snap>(is("snap", (m) => m.qid === "l"));
+    for (let i = 0; i < 270; i++) {
+      c.send({ t: "q", qid: `q${i}`, fn: "app:org", args: {} });
+      expect(await c.waitFor(is("qres", (m) => m.qid === `q${i}`))).toMatchObject({ ok: true });
+    }
+    release();
+  });
+
+  it("a clock set back while a socket waits: the patch that it did not get is made up for", async () => {
+    const shard = newShard();
+    const token = session({ org: "a" }, 60);
+    const c = await open(shard, token);
+    await sub(c, "l");
+    const release = held();
+    const real = Date.now;
+    const [att] = (await attachments(shard)) as [Attachment];
+    const ahead = att.identity!.exp! * 1000 - real() + 5;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + ahead);
+    try {
+      await commit(shard, "missed");
+      await until(async () => (await attachments(shard))[0]?.renew === 0, "waits");
+    } finally {
+      clock.mockRestore();
+    }
+    // An end before the one it had, too: that one is over all the same.
+    sessions.get(token)!.ttl = 30;
+    release();
+    expect((await c.waitFor<Snap>(is("snap", (m) => m.qid === "l"))).value).toEqual(["missed"]);
   });
 
   it("another session's token, sent while the check runs, is not written over by it", async () => {
@@ -546,6 +605,23 @@ describe("after the end of the identity", () => {
     expect(await wrote(shard)).toEqual(["m1", "boot"]);
   });
 
+  it("the same, and the next boot is by a runtime that refuses the shard, whose tables are newer: closed too", async () => {
+    const shard = newShard();
+    const c = await open(shard, session());
+    const d = await open(shard, session());
+    await sub(c, "l");
+    await inside(shard, (_i, st) => {
+      const ws = st.getWebSockets().find((x) => (x.deserializeAttachment() as Attachment).token === `sess${n - 1}`)!;
+      ws.serializeAttachment({ ...(ws.deserializeAttachment() as Attachment), renew: 0 });
+      st.storage.sql.exec("UPDATE _ember_rt_meta SET v = '99' WHERE k = 'rt_schema'");
+    });
+    const code = closing(c);
+    await evictDurableObject(shardStub(shard));
+    await shardStub(shard).status(shard);
+    expect(await code).toBe(1013);
+    expect(await d.waitFor(is("err"))).toMatchObject({ code: "RuntimeSchemaTooNew" });
+  });
+
   it("an eviction with nothing waiting: the renewal goes on after the wake", async () => {
     const shard = newShard();
     const c = await open(shard, session());
@@ -575,6 +651,73 @@ it("by the clock: an identity of a second goes on for longer, on one socket", as
   expect(asked.length).toBeLessThanOrEqual(8);
 }, 15_000);
 
+const asker = (waits = () => true): Asker => ({ renewal: () => ({ subject: "ann", used: false }), waits });
+
+describe("a line of checks (`TokenChecks`), on a clock of the test's own", () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+  const SECOND = 1_000;
+
+  it("4,000 tokens at once and an Auth object that answers in 200 ms: each has its answer, however long the line", async () => {
+    let calls = 0;
+    const checks = new TokenChecks(async (token) => (calls++, await sleep(200), { subject: token, exp: Date.now() / 1000 + HOUR }));
+    const answers = Promise.all(Array.from({ length: 4_000 }, (_, i) => checks.insist(`t${i}`, asker())));
+    await vi.advanceTimersByTimeAsync(49 * SECOND);
+    expect(calls).toBeGreaterThan(3_900);
+    await vi.advanceTimersByTimeAsync(2 * SECOND);
+    expect((await answers).filter((a) => a?.identity).length).toBe(4_000);
+    expect(calls).toBe(4_000);
+  });
+
+  it("an Auth object that does not answer: nobody waits for much longer than one alone would", async () => {
+    const from = Date.now();
+    const checks = new TokenChecks(() => new Promise(() => undefined));
+    const ends = Promise.all(Array.from({ length: 4_000 }, (_, i) => checks.insist(`t${i}`, asker()).then((a) => (expect(a).toBeNull(), Date.now() - from))));
+    await vi.advanceTimersByTimeAsync(120 * SECOND);
+    // 30 s, and the calls that were under way.
+    expect(Math.max(...(await ends))).toBeLessThanOrEqual(40 * SECOND);
+    expect((checks as unknown as { busy: number }).busy).toBe(0);
+  });
+
+  it("a check that nobody waits for any more is not made, nor made again", async () => {
+    const calls: string[] = [];
+    const checks = new TokenChecks(async (token) => {
+      calls.push(token);
+      await sleep(200);
+      if (token === "again") throw new Error("injected");
+      return { subject: token };
+    });
+    checks.limits.concurrent = 1;
+    let there = true;
+    const first = checks.insist("first", asker());
+    const gone = checks.insist("gone", asker(() => false));
+    const both = [checks.insist("both", asker(() => false)), checks.insist("both", asker())];
+    const again = checks.insist("again", asker(() => there));
+    await vi.advanceTimersByTimeAsync(700);
+    there = false;
+    await vi.advanceTimersByTimeAsync(60 * SECOND);
+    expect([await first, await gone, await again].map((a) => a?.identity?.subject)).toEqual(["first", undefined, undefined]);
+    expect((await Promise.all(both)).map((a) => a?.identity?.subject)).toEqual(["both", "both"]);
+    expect(calls).toEqual(["first", "both", "again"]);
+  });
+});
+
+it("the hook is told whose the token was, and whether the client sent something since its last check", async () => {
+  const shard = newShard();
+  const c = await open(shard, session({ org: "a", sid: "s1" }));
+  known = [];
+  await pass(shard, "end");
+  await commit(shard, "x"); // nothing of the client's, and no subscription: nothing to ask for
+  expect(known).toEqual([]);
+  await sub(c, "l");
+  await until(() => known.length === 1, "asked");
+  await pass(shard, "end");
+  await inside(shard, (i) => i.tokenChecks.forget(() => true));
+  await commit(shard, "y");
+  await until(() => known.length === 2, "asked again");
+  expect(known).toEqual([{ subject: "ann", sid: "s1", used: true }, { subject: "ann", sid: "s1", used: false }]);
+});
+
 it("many sessions at once: so many calls at a time, and a failed one gives its place on", async () => {
   let [now, most] = [0, 0];
   const checks = new TokenChecks(async (token) => {
@@ -585,7 +728,7 @@ it("many sessions at once: so many calls at a time, and a failed one gives its p
     return { subject: token };
   });
   checks.limits.concurrent = 3;
-  const answers = await Promise.all(Array.from({ length: 12 }, (_, i) => checks.early(`t${i}`, 0)));
+  const answers = await Promise.all(Array.from({ length: 12 }, (_, i) => checks.early(`t${i}`, 0, asker())));
   expect(answers.map((x) => x?.identity?.subject ?? null)).toEqual(Array.from({ length: 12 }, (_, i) => (i === 1 ? null : `t${i}`)));
   expect(most).toBe(3);
 });
