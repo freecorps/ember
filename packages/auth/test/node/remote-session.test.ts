@@ -13,6 +13,7 @@ describe("session lookup: deadline and cache", () => {
   it("one deadline covers the request and the answer's body (a slow body after a slow response fails closed)", async () => {
     const lines: string[] = [];
     let signal: AbortSignal | undefined;
+    vi.useFakeTimers();
     const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       signal = init?.signal ?? undefined;
       await sleep(60);
@@ -26,9 +27,15 @@ describe("session lookup: deadline and cache", () => {
       return new Response(body, { status: 200 });
     }) as unknown as typeof globalThis.fetch;
     const s = createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 100 }, { fetch, env: () => ({}), log: (l) => void lines.push(l) });
-    const t0 = Date.now();
-    await expect(s.check(claims("s1"))).rejects.toMatchObject({ code: "AuthUnavailable" });
-    expect(Date.now() - t0).toBeLessThan(115 + 50);
+    try {
+      const t0 = Date.now();
+      const said = s.check(claims("s1")).then(() => "an answer", (e: { code?: string }) => [e.code, Date.now() - t0]);
+      await vi.advanceTimersByTimeAsync(300);
+      // The response came at 60 ms, and its body would have at 120.
+      expect(await said).toEqual(["AuthUnavailable", 100]);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(signal?.aborted).toBe(true);
     expect(lines.at(-1)).toMatch(/session lookup \(https:\/\/origin\.test\/s\) failed: .*; sensitive call denied/);
     // Within the deadline: answered.
