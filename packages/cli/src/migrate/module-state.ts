@@ -12,7 +12,7 @@
 // @freecorps/ember-server), so a write that was not seen throws (`caught`: where a `try` has what it throws, which has an item of its own).
 import ts from "typescript";
 import { inType, isAsync, isFnNode, keyOf, LOGICAL, LOGICAL_ASSIGN, paramsOf, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
-import { outer } from "./held.ts";
+import { isNull, outer, SAME } from "./held.ts";
 import { isTest } from "./references.ts";
 
 /** One that is refused: `at`, where it is declared; `use`, the first use that is not known to be safe; `refs`, all that name it; `whole`, where its module or its class is taken whole. */
@@ -34,6 +34,8 @@ interface Home {
   /** What a package made: a method that is not known is refused only when it may keep something. */
   isPackages?: boolean | undefined;
 }
+/** The names that a test has found to be something: by a member of them that it read, or since it is true. */
+type Found = Map<ts.Declaration, "read" | "true">;
 interface Query {
   seen: Map<ts.Node, Set<string>>;
   back: Set<string>;
@@ -50,6 +52,13 @@ interface Query {
   named: boolean;
 }
 type Summary = Omit<Query, "seen">;
+/** What is known so far of a function's answer, the round it was looked at last, and how much of it there was when it was first read in that round. */
+interface Asked {
+  sum: Summary;
+  round: number;
+  read: string | undefined;
+}
+const sizeOf = (s: Summary): string => [s.use, s.write, s.call, s.caught, s.named].map((x) => (x ? 1 : 0)).join("") + [s.back.size, s.loads.size, s.own.size, [...s.own.values()].filter((x) => x.caught).length].join();
 /** Whether each parameter of a function is given only what is the app's own data. */
 type Given = ReadonlyMap<ts.Node, boolean>;
 type Declared = ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement;
@@ -88,7 +97,10 @@ const VALUE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.B
 
 export class ModuleState {
   private readonly a: Analysis;
-  private readonly params = new Map<ts.Node, Map<string, Summary | null>>();
+  private readonly params = new Map<ts.Node, Map<string, Summary>>();
+  /** Those that are being found, and the round they are asked in: 0 when none is (`summary`). */
+  private readonly asked = new Map<ts.Node, Map<string, Asked>>();
+  private round = 0;
   private readonly onlyAtLoad = new Map<FnNode, boolean>();
   private readonly called = new Map<FnNode, boolean>();
   /** The regular expressions of the module that remember where they were: `/x/g`. */
@@ -175,6 +187,7 @@ export class ModuleState {
       if (use) return at(use);
       if (!init) return undefined;
     }
+    if (init && !whole.length && !this.a.references.exposed(d) && this.isMark(d, init, refs)) return undefined;
     const written = refs.filter((r) => isTarget(r) && !this.isAtLoad(r, home));
     const once = written.length ? this.madeOnce(d, refs) : undefined;
     if (written.length && !once) return at(outer(written[0]!).parent);
@@ -208,6 +221,104 @@ export class ModuleState {
       else if (!isNamed(x) && !(ts.isNewExpression(p) && p.expression === x) && !(ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword)) out.push(x);
     }
     return out;
+  }
+  /**
+   * `let warned = false`, which decides nothing but whether `console.warn` is called: `if (many && !warned) { warned = true;
+   * console.warn("…"); }`, `if (warned) return;` before the same at the end of a function that gives nothing. It holds a
+   * constant whoever wrote it, and what it leaves out is a line of the log: no answer, no row and no failure depends on it.
+   */
+  private isMark(d: ts.NamedDeclaration, init: ts.Expression, refs: readonly ts.Expression[]): boolean {
+    const isConstantValue = (e: ts.Expression): boolean => [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(skipOuter(e).kind) || ts.isNumericLiteral(skipOuter(e)) || ts.isStringLiteral(skipOuter(e));
+    const isSet = (r: ts.Expression): boolean => {
+      const p = outer(r).parent;
+      return ts.isBinaryExpression(p) && p.left === outer(r) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && isConstantValue(p.right) && ts.isExpressionStatement(p.parent);
+    };
+    // (A test, or an argument of `console`, that cannot fail or leave anything: literals, names, and a member of a name that
+    // the test has just found, as `isPlain` says; in a test, what asks one of these whether it is there or the same.)
+    const isIdle = (e: ts.Expression, at: ts.Node, found: Found): boolean => this.a.held.isPlain(e, at, (x) => ts.isPropertyAccessExpression(x) && !this.a.references.isGetter(x) && this.isFound(x.expression, found));
+    const isAsked = (e: ts.Expression, at: ts.Node, found: Found): boolean => {
+      const x = skipOuter(e);
+      const to = (y: ts.Expression): boolean => isAsked(y, at, found);
+      if (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.ExclamationToken) return to(x.operand);
+      if (ts.isBinaryExpression(x) && (LOGICAL.has(x.operatorToken.kind) || SAME.has(x.operatorToken.kind))) return to(x.left) && to(x.right);
+      return isIdle(x, at, found);
+    };
+    const isQuiet = (s: ts.Statement, at: ts.Node, found: Found = new Map()): boolean => {
+      if (ts.isBlock(s)) return s.statements.every((x) => isQuiet(x, at, found));
+      if (!ts.isExpressionStatement(s)) return false;
+      const e = skipOuter(s.expression);
+      if (ts.isBinaryExpression(e)) return refs.some((r) => outer(r) === e.left && isSet(r));
+      return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && this.isGlobal(e.expression) && e.arguments.every((x) => isIdle(x, at, found));
+    };
+    /**
+     * The names, never given another value, that are something once `e` was asked: whatever it answered, since a member of it was read (`d!.name.length > 1`),
+     * or, with `isTrue`, since it is true (`d && !told`, `d !== null` of what `ctx.db` gave).
+     */
+    const finds = (e: ts.Expression, to: Found, isTrue: boolean): void => {
+      const x = skipOuter(e);
+      const find = (y: ts.Expression, how: "read" | "true"): unknown => ((d) => d && !this.a.reassigned(d) && to.get(d) !== "read" && to.set(d, how))(this.declared(y));
+      if (isTrue) find(x, "true");
+      if (ts.isPropertyAccessExpression(x) && !x.questionDotToken) find(x.expression, "read"), finds(x.expression, to, false);
+      else if (ts.isPrefixUnaryExpression(x)) {
+        const y = skipOuter(x.operand);
+        const isTwice = [x, y].every((z) => ts.isPrefixUnaryExpression(z) && z.operator === ts.SyntaxKind.ExclamationToken);
+        finds(isTwice ? (y as ts.PrefixUnaryExpression).operand : y, to, isTrue && isTwice); // (`!!d && !told`)
+      }
+      else if (ts.isBinaryExpression(x)) {
+        const op = x.operatorToken.kind;
+        const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
+        const other = isNull(x.left) ? x.right : isNull(x.right) ? x.left : undefined;
+        if (isTrue && other && (op === ts.SyntaxKind.ExclamationEqualsToken || (op === ts.SyntaxKind.ExclamationEqualsEqualsToken && this.isOfDb(other)))) find(other, "true");
+        finds(x.left, to, isTrue && isAnd);
+        if (!LOGICAL.has(op) || (isTrue && isAnd)) finds(x.right, to, isTrue && isAnd);
+      }
+    };
+    const isTold = (r: ts.Expression): boolean => {
+      let x: ts.Expression = outer(r);
+      const found: Found = new Map();
+      for (let p = x.parent; ; x = outer(p as ts.Expression), p = x.parent) {
+        const op = ts.isBinaryExpression(p) ? p.operatorToken.kind : undefined;
+        const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
+        // (`!(d && !told)`, `(d && !told) || on`: it no longer says that `d` is something.)
+        if (!ts.isIfStatement(p) && !isAnd) for (const [y, how] of found) if (how === "true") found.delete(y);
+        if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) continue;
+        // (What comes after it in the test runs or not by what it says.)
+        if (ts.isBinaryExpression(p) && (isAnd || op === ts.SyntaxKind.BarBarToken) && (p.right === x || isAsked(p.right, p, found))) {
+          const other = p.right === x ? p.left : p.right;
+          // (`d!.name.length > 1 && !told`: that is read whoever asks.)
+          if ((p.right === x || isAnd) && !mentions(other, (n) => ts.isCallExpression(n) || ts.isNewExpression(n) || (ts.isExpression(n) && writeOf(n) !== undefined))) finds(other, found, isAnd);
+          continue;
+        }
+        break;
+      }
+      const s = x.parent;
+      if (!ts.isIfStatement(s) || s.expression !== x || s.elseStatement) return false;
+      if (isQuiet(s.thenStatement, s, found)) return true;
+      const f = fnOf(s);
+      const only = ts.isBlock(s.thenStatement) && s.thenStatement.statements.length === 1 ? s.thenStatement.statements[0]! : s.thenStatement;
+      if (!ts.isReturnStatement(only) || only.expression || !f?.body || s.parent !== f.body || (f as ts.FunctionDeclaration).asteriskToken) return false;
+      const all = (f.body as ts.Block).statements;
+      return all.slice(all.indexOf(s) + 1).every((y) => isQuiet(y, s));
+    };
+    let v: ts.Node = d;
+    while (!ts.isSourceFile(v) && !ts.isVariableStatement(v)) v = v.parent;
+    return ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && ts.isVariableStatement(v) && ts.isSourceFile(v.parent) && isConstantValue(init) && refs.every((r) => isSet(r) || (!isTarget(r) && isTold(r)));
+  }
+  /** What a name was declared as; undefined for anything else. */
+  private declared(e: ts.Expression): ts.Declaration | undefined {
+    const x = skipOuter(e);
+    return ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+  }
+  private isFound(e: ts.Expression, found: Found): boolean {
+    const d = this.declared(e);
+    return !!d && found.has(d);
+  }
+  /** `const d = await ctx.db.get(id)`, `.first()`, `.unique()`, with no type said: a row, or \`null\`. */
+  private isOfDb(e: ts.Expression): boolean {
+    const d = this.declared(e);
+    const init = d && ts.isVariableDeclaration(d) && !d.type && ts.isIdentifier(d.name) && !this.a.reassigned(d) && d.initializer;
+    const x = init && ts.isAwaitExpression(init) ? init.expression : undefined;
+    return !!x && ts.isCallExpression(x) && (this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x)) && /\.(get|first|unique)$/.test(x.expression.getText());
   }
   private firstOf(refs: readonly ts.Expression[], home: Home, d: ts.Node): Query {
     const q = newQuery();
@@ -600,18 +711,46 @@ export class ModuleState {
       visit(f); // (that of an arrow is the instance's it was made in)
     });
   }
+  /**
+   * A function that calls itself, by a closure or by another function too, does with what it is given what the rest of it
+   * does, whatever the depth: such a call has the answer so far, which begins with nothing, and all are asked again until
+   * none has grown since it was read (a way back is one more place to look at). Each answer that is kept is whole.
+   */
   private summary(of: ts.Node, key: string, look: (q: Query) => void): Summary {
-    const known = this.params.get(of) ?? new Map<string, Summary | null>();
-    this.params.set(of, known);
-    const hit = known.get(key);
-    if (hit) return hit;
-    if (hit === null) return { back: new Set(), loads: new Set(), own: new Map(), named: false, use: of }; // (it calls itself)
-    known.set(key, null);
-    const q = newQuery();
-    look(q);
-    const { seen: _, ...sum } = q; // (`seen` holds every node that was met)
-    known.set(key, sum);
-    return sum;
+    const known = this.params.get(of)?.get(key);
+    if (known) return known;
+    const isFirst = this.round === 0;
+    if (isFirst) this.round = 1;
+    const open = this.asked.get(of) ?? new Map<string, Asked>();
+    this.asked.set(of, open);
+    const it: Asked = open.get(key) ?? { sum: { back: new Set(), loads: new Set(), own: new Map(), named: false }, round: 0, read: undefined };
+    open.set(key, it);
+    const ask = (): Summary => {
+      if (it.round < this.round) {
+        it.round = this.round;
+        it.read = undefined;
+        const q = newQuery();
+        look(q);
+        const { seen: _, ...sum } = q; // (`seen` holds every node that was met)
+        it.sum = sum;
+      }
+      it.read ??= sizeOf(it.sum); // (the first is the least of the round)
+      return it.sum;
+    };
+    if (!isFirst) return ask();
+    try {
+      const all = (): Asked[] => [...this.asked.values()].flatMap((m) => [...m.values()]);
+      for (;;) {
+        ask();
+        if (all().every((x) => x.round < this.round || x.read === sizeOf(x.sum))) break;
+        if (++this.round > 50) return { ...it.sum, use: it.sum.use ?? of }; // (not known to end: refused)
+      }
+      for (const [n, m] of this.asked) for (const [k, x] of m) if (x.round === this.round) this.params.set(n, (this.params.get(n) ?? new Map<string, Summary>()).set(k, x.sum));
+    } finally {
+      this.asked.clear();
+      this.round = 0;
+    }
+    return it.sum;
   }
 
   // ------------------------------------------------------------------------------------------ what can be frozen

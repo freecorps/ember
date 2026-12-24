@@ -639,6 +639,14 @@ export class StartedCalls {
   isAtOnce(n: ts.Expression): boolean {
     return this.db.isAtOnce(n);
   }
+  /** Whether `n` only reads, and what it reads besides tables cannot be changed. */
+  onlyReads(n: ts.Expression): boolean {
+    return this.db.isRead(n) && !this.db.of(n).sees.size;
+  }
+  /** Whether what `x` runs may write a table that `n` reads. */
+  isWrittenBy(n: ts.Expression, x: ts.Node): boolean {
+    return clash(this.db.of(n), { reads: new Set(), writes: this.db.of(isFnNode(x) ? (x.body ?? x) : x).writes, changes: new Map(), sees: new Set() });
+  }
   /** Why it matters when `n` runs; undefined: it only reads, and nothing changes what it reads. */
   whyNot(n: ts.Expression): string | undefined {
     const does = this.db.of(n);
@@ -661,7 +669,14 @@ export class StartedCalls {
       if (ts.isSourceFile(f)) return void out.push(undefined); // (what the module calls as it loads may keep it)
       const c = isFnNode(f) ? this.a.candidates.get(f) : undefined;
       // (A query cannot write, whatever it calls.)
-      if (c?.role === "handler") return c.kind === "query" ? undefined : void out.push(c.node);
+      if (c?.role === "handler") {
+        if (c.kind !== "query") out.push(c.node);
+        // (`mutation({ handler: go })`: and who calls `go` by its name.)
+        const calls = this.a.held.callsTo(c.node);
+        if (!calls) out.push(undefined);
+        for (const x of calls ?? []) climb(runOf(x));
+        return;
+      }
       const up = runOf(f);
       if (isFnNode(up)) return climb(up);
       const uses = isFnNode(f) ? this.a.usesOf(f) : null;

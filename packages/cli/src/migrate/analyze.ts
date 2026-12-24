@@ -935,6 +935,9 @@ export class Analysis {
     const c = this.candidateOf(f);
     if (!c) {
       const action = this.actionHandlers.has(f) || this.insideAction(f) || this.takesAction(f);
+      // (A closure of one that stays: `const get = (id) => …` in an async function that an action may call too.)
+      const around = action || isAsync(f) || promiseReturn(f) ? undefined : homeOf(f);
+      if (around) return this.runs(around, seen);
       return action || isAsync(f) || promiseReturn(f) ? { k: "promise", why: action ? `\`${this.nameOf(f)}\` (${this.where(f)}), code of an action, whose loads stay Promises: give it a cache of its own` : this.asyncFnWhat(f), root: { kind: "async-function", at: f, decl: f } } : undefined;
     }
     if (!this.sync.has(f)) return { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
