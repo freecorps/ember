@@ -4,5 +4,5 @@ import { sourceResolve } from "../../vitest.shared.mjs";
 export default defineConfig({
   ...sourceResolve,
   // Property-style inbox tests run thousands of mutations: generous when CI runs every suite at once.
-  test: { environment: "node", testTimeout: 60_000 },
+  test: { include: ["test/*.test.ts"], environment: "node", testTimeout: 60_000 },
 });

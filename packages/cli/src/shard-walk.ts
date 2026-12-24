@@ -3,7 +3,7 @@
 // what the registry keeps, is the caller's.
 
 import { createHash } from "node:crypto";
-import { compareCodePoints } from "@freecorps/ember-server";
+import { compareCodePoints, partitionOf } from "@freecorps/ember-server";
 import { AdminApiError } from "./shards.ts";
 
 /** Calls in flight at once: a shard that hangs holds one of them, not the walk. */
@@ -30,11 +30,16 @@ const realSleep: Sleep = (ms) => new Promise<void>((r) => setTimeout(r, ms));
  */
 export type NotDone = { error: string; old?: true; refused?: true; working?: true };
 
-/** The catalog's names up to a walk's cursor, without `global:main`. */
-export type SeenShards = { n: number; digest: string };
+/** Names per digest of `SeenShards`, about, and the most digests: what the registry keeps of 1M shards is 32 KB. */
+const GROUP = 32;
+const GROUPS = 2_048;
+/** The characters of one digest: 96 bits. */
+const DIGEST = 16;
+/** The catalog's names up to a walk's cursor, without `global:main`: a digest of each group, one after the other. A name's group is its hash's. */
+export type SeenShards = string;
 /**
- * How far a walk that did not finish went: every shard up to `after` is done, except `failed`. It holds only while the
- * catalog has the very same names up to there (`seen`): one that is new among them was never asked.
+ * How far a walk that did not finish went: every shard up to `after` is done, except `failed`. It holds for the groups that
+ * have the very same names up to there (`seen`): one that is new in a group was never asked, and nobody can say which it is.
  */
 export type WalkProgress = { after: string | null; failed: string[]; seen: SeenShards | null };
 
@@ -126,23 +131,38 @@ async function paced(items: readonly string[], rate: number, run: (item: string,
 }
 
 /**
- * The progress worth keeping: at most `cap` names. With more shards to ask again, the walk goes on from the last one
- * whose name fits. `global:main` is left out: every walk asks it first.
+ * The progress worth keeping: at most `cap` names. `rest`: the others, whose groups have to count as changed. The cursor stays:
+ * the shards that failed are asked last, so a walk that went back to them and was cut each time would never end. While more than
+ * `cap` go on failing, their groups are asked again by each run, so runs that are cut short may advance no more until some are repaired.
+ * `global:main` is left out: every walk asks it first.
  */
-export function keptProgress(after: string | null, failed: Iterable<string>, cap = FAILED_KEPT): Pick<WalkProgress, "after" | "failed"> {
+export function keptProgress(after: string | null, failed: Iterable<string>, cap = FAILED_KEPT): Pick<WalkProgress, "after" | "failed"> & { rest: string[] } {
   const left = [...failed].filter((s) => s !== "global:main" && after !== null && compareCodePoints(s, after) <= 0).sort(compareCodePoints);
-  return left.length <= cap ? { after, failed: left } : { after: left[cap - 1]!, failed: left.slice(0, cap) };
+  return { after, failed: left.slice(0, cap), rest: left.slice(cap) };
 }
 
-const seenUpTo = (names: Iterable<string>, after: string): SeenShards => {
-  const upTo = [...names].filter((s) => compareCodePoints(s, after) <= 0).sort(compareCodePoints);
-  return { n: upTo.length, digest: createHash("sha256").update(JSON.stringify(upTo)).digest("hex") };
+const upTo = (names: Iterable<string>, after: string) => [...names].filter((s) => compareCodePoints(s, after) <= 0).sort(compareCodePoints);
+const digestsOf = (names: readonly string[], groups = Math.min(GROUPS, Math.ceil(names.length / GROUP) || 1)): SeenShards => {
+  const by = Array.from({ length: groups }, (): string[] => []);
+  for (const s of names) by[partitionOf(s, groups)]!.push(s);
+  return by.map((g) => createHash("sha256").update(JSON.stringify(g)).digest("base64url").slice(0, DIGEST)).join("");
 };
-/** `seen` of a stored progress; null: it is not there, as in one that an older CLI wrote. */
-export function seenIn(x: unknown): SeenShards | null {
-  const { n, digest } = (x && typeof x === "object" ? x : {}) as Record<string, unknown>;
-  return typeof n === "number" && typeof digest === "string" ? { n, digest } : null;
-}
+/** `seen` without the groups of `names`: no group has this digest, so the next walk asks for theirs again. */
+const without = (seen: SeenShards, names: Iterable<string>): SeenShards => {
+  const by = seen.match(new RegExp(`.{${DIGEST}}`, "g"))!;
+  for (const s of names) by[partitionOf(s, by.length)] = ".".repeat(DIGEST);
+  return by.join("");
+};
+/** `seen` of a stored progress; null: it is not there, as in one that another version of the CLI wrote. */
+export const seenIn = (x: unknown): SeenShards | null => (typeof x === "string" && x.length > 0 && x.length % DIGEST === 0 ? x : null);
+/** Of `names` (sorted), those whose group is not what it was: a name is new in it, or gone. */
+const changedSince = (seen: SeenShards | null, names: readonly string[]): string[] => {
+  if (seenIn(seen) === null) return [...names];
+  const groups = seen!.length / DIGEST;
+  const now = digestsOf(names, groups);
+  const same = (g: number) => now.slice(g * DIGEST, (g + 1) * DIGEST) === seen!.slice(g * DIGEST, (g + 1) * DIGEST);
+  return names.filter((s) => !same(partitionOf(s, groups)));
+};
 
 /** Asks every shard but `global:main`, `rate` a second, then again those that are not done. */
 export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
@@ -169,17 +189,17 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
   settle("global:main", o.main);
 
   let after = o.from?.after ?? null;
-  if (after !== null) {
-    const now = seenUpTo(known, after);
-    if (now.n !== o.from!.seen?.n || now.digest !== o.from!.seen.digest) {
-      o.log?.(`  ${o.label}: the shards up to where the last walk stopped are not the same ones any more: starting from the first`);
-      after = null;
-    }
-  }
+  const passed = after === null ? [] : upTo(known, after);
+  const again = after === null ? [] : changedSince(o.from!.seen, passed);
+  if (again.length) o.log?.(`  ${o.label}: the shards up to where the last walk stopped are not the same ones any more: ${again.length < passed.length ? `asking ${again.length} of those ${passed.length} again` : "starting from the first"}`);
+  if (again.length === passed.length) after = null;
   const left = after === null ? all : all.filter((s) => compareCodePoints(s, after!) > 0);
   // A shard deleted since is not asked again.
-  const before = after === null ? [] : (o.from?.failed ?? []).filter((s) => known.has(s) && compareCodePoints(s, after!) <= 0);
-  for (const s of before) failed.set(s, { error: "not asked again yet" });
+  const before = after === null ? [] : [...new Set((o.from?.failed ?? []).filter((s) => known.has(s) && compareCodePoints(s, after!) <= 0))];
+  const changed = after === null ? [] : again.filter((s) => !before.includes(s));
+  for (const s of [...before, ...changed]) failed.set(s, { error: "not asked again yet" });
+  /** Of `changed`, those that did not answer yet: their groups are kept as changed, not their names, which may be more than fit. */
+  const pending = new Set(changed);
 
   let saving: Promise<void> = Promise.resolve();
   let unsaved: Error | null = null;
@@ -187,12 +207,18 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
   let unread = false;
   const save = () => {
     if (!o.save || incomplete.length || unread) return;
-    const kept = keptProgress(after, failed.keys());
-    const p = { ...kept, seen: kept.after === null ? null : seenUpTo(known, kept.after) };
+    const { rest, ...kept } = keptProgress(after, [...failed.keys()].filter((s) => !pending.has(s)));
+    const owed = [...pending, ...rest];
+    // In the same groups as before while some of them are owed: in others their names would be among many more.
+    const before = o.from?.seen ?? null;
+    const groups = owed.length && seenIn(before) !== null ? before!.length / DIGEST : undefined;
+    const p = { ...kept, seen: kept.after === null ? null : without(digestsOf(upTo(known, kept.after), groups), owed) };
     saving = saving.then(() => o.save!(p)).then(() => void (unsaved = null), (e: unknown) => void (unsaved = e as Error));
   };
   try {
-    const queue = [...left, ...before];
+    // `changed` first: a walk that is stopped again must not find more of them than this one did. Those that failed before last: many of
+    // them in a row would look like a version that no shard answers under.
+    const queue = [...changed, ...left, ...before];
     if (queue.length > rate) o.log?.(`  ${o.label}: ${o.doing} ${queue.length} shards, about ${Math.ceil(queue.length / rate)} s at ${rate}/s`);
     // `after` moves over the shards answered so far without a gap: those after one still in flight are asked again.
     const answered = new Set<number>();
@@ -203,11 +229,12 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
     const finishedAtStart = finished;
     await paced(queue, rate, async (shard, i) => {
       await ask(shard);
+      pending.delete(shard);
       n++;
       const f = failed.get(shard);
       if (f && !f.old && !f.working) down++;
       answered.add(i);
-      while (answered.delete(gapless)) if (gapless++ < left.length) after = left[gapless - 1]!;
+      while (answered.delete(gapless)) if (gapless++ >= changed.length && gapless <= changed.length + left.length) after = left[gapless - 1 - changed.length]!;
       if (n % (rate * REPORT_S) === 0 && n < queue.length) {
         o.log?.(`  ${o.label}: ${n} of ${queue.length} shards asked${failed.size ? `, ${failed.size} not ${o.done}` : ""}`);
         save();

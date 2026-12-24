@@ -55,6 +55,9 @@ export interface CfClientOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** `withinMs`: the whole call, retries included, ends by then. One that did not answer may still be applied later. */
+export type CfCallOptions = { withinMs?: number };
+
 export class CfClient {
   readonly accountId: string;
   private readonly token: string;
@@ -71,10 +74,12 @@ export class CfClient {
   }
 
   /** `path` is relative to /accounts/{id} unless it starts with "/zones" or "/user". */
-  async request<T = any>(method: string, path: string, body?: unknown): Promise<CfResponse<T>> {
+  async request<T = any>(method: string, path: string, body?: unknown, o: CfCallOptions = {}): Promise<CfResponse<T>> {
     const url = `${CF_API}${/^\/(zones|user)\b/.test(path) ? "" : `/accounts/${this.accountId}`}${path}`;
     const label = `${method} ${path}`;
     let earlierUnknown = false;
+    const until = o.withinMs === undefined ? Infinity : Date.now() + o.withinMs;
+    const retry = (attempt: number, ms: number) => attempt < this.retries && Date.now() + ms < until;
     for (let attempt = 0; ; attempt++) {
       const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
       let payload: BodyInit | undefined;
@@ -85,20 +90,24 @@ export class CfClient {
       }
       let res: Response;
       try {
-        res = await this.fetchImpl(url, { method, headers, ...(payload === undefined ? {} : { body: payload }) });
+        res = await this.fetchImpl(url, { method, headers, ...(payload === undefined ? {} : { body: payload }), ...(until === Infinity ? {} : { signal: AbortSignal.timeout(Math.max(1, until - Date.now())) }) });
       } catch (e) {
-        if (attempt < this.retries) {
+        const ms = backoff(attempt);
+        if (retry(attempt, ms)) {
           earlierUnknown = true;
-          await this.sleep(backoff(attempt));
+          await this.sleep(ms);
           continue;
         }
         throw new Error(`${label}: ${(e as Error).message}`);
       }
-      if ((res.status === 429 || res.status >= 500) && attempt < this.retries) {
-        if (res.status >= 500) earlierUnknown = true;
+      if (res.status === 429 || res.status >= 500) {
         const retryAfter = Number(res.headers.get("retry-after"));
-        await this.sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt));
-        continue;
+        const ms = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt);
+        if (retry(attempt, ms)) {
+          if (res.status >= 500) earlierUnknown = true;
+          await this.sleep(ms);
+          continue;
+        }
       }
       const text = await res.text();
       let json: any;
@@ -112,8 +121,8 @@ export class CfClient {
   }
 
   /** Like `request`, but throws CloudflareApiError when the call failed. */
-  async call<T = any>(method: string, path: string, body?: unknown): Promise<T> {
-    const r = await this.request<T>(method, path, body);
+  async call<T = any>(method: string, path: string, body?: unknown, o: CfCallOptions = {}): Promise<T> {
+    const r = await this.request<T>(method, path, body, o);
     if (!r.success) throw new CloudflareApiError(`${method} ${path}`, r.status, r.errors, r.earlierUnknown);
     return r.result;
   }
