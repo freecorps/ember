@@ -4,72 +4,9 @@
  */
 import { env, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { EmberClient, memorySnapshotCache, unsafeRef, watchPaginatedQuery, type QuerySnapshot, type WebSocketLike } from "../../src/index.ts";
-
-/** WHATWG-style socket over `SELF.fetch` + `Upgrade: websocket` (workerd's `WebSocketPair` client end). */
-class SelfWebSocket implements WebSocketLike {
-  /** Every socket opened, with the frames the client sent and received on it. */
-  static log: SelfWebSocket[] = [];
-  readonly sent: any[] = [];
-  readonly received: any[] = [];
-  readyState = 0;
-  onopen: ((ev: any) => void) | null = null;
-  onmessage: ((ev: { data: unknown }) => void) | null = null;
-  onclose: ((ev: any) => void) | null = null;
-  onerror: ((ev: any) => void) | null = null;
-  private ws: WebSocket | null = null;
-
-  constructor(url: string) {
-    SelfWebSocket.log.push(this);
-    SELF.fetch(url.replace(/^ws/, "http"), { headers: { Upgrade: "websocket" } }).then(
-      (res) => {
-        const ws = res.webSocket;
-        if (!ws || this.readyState !== 0) return this.closed(1006);
-        ws.accept();
-        this.ws = ws;
-        this.readyState = 1;
-        ws.addEventListener("message", (e) => {
-          if (e.data !== "pong") this.received.push(JSON.parse(e.data as string));
-          this.onmessage?.({ data: e.data });
-        });
-        ws.addEventListener("close", (e) => this.closed(e.code));
-        ws.addEventListener("error", (e) => this.onerror?.(e));
-        this.onopen?.({});
-      },
-      () => this.closed(1006),
-    );
-  }
-
-  private closed(code: number): void {
-    if (this.readyState === 3) return;
-    this.readyState = 3;
-    this.onclose?.({ code });
-  }
-
-  send(data: string): void {
-    if (data !== "ping") this.sent.push(JSON.parse(data));
-    this.ws!.send(data);
-  }
-
-  /** The connection drops (network): the client sees a close and reconnects. */
-  drop(): void {
-    try {
-      this.ws?.close(1000, "drop");
-    } catch {
-      /* already closed */
-    }
-    this.closed(1006);
-  }
-
-  close(code = 1000, reason = ""): void {
-    this.readyState = 3;
-    try {
-      this.ws?.close(code, reason);
-    } catch {
-      /* already closed */
-    }
-  }
-}
+import { EmberClient, memorySnapshotCache, unsafeRef, watchPaginatedQuery, type QuerySnapshot } from "../../src/index.ts";
+import { SelfWebSocket } from "./socket.ts";
+import { auth } from "./worker.ts";
 
 type Row = { _id: string; body: string; channel: string; n?: bigint; blob?: Uint8Array };
 
@@ -362,5 +299,64 @@ describe("EmberClient over a real WebSocket in workerd", () => {
     await expect.poll(() => seen.at(-1)).toBe("carol");
     expect(SelfWebSocket.log).toHaveLength(2);
     client.close();
+  });
+
+  it("a token that cannot be checked (#651): the client stays signed in, keeps what it has cached, and comes back by itself", async () => {
+    const shard = `org:it-${crypto.randomUUID()}`;
+    const cache = memorySnapshotCache();
+    const errors: string[] = [];
+    const tokenOf = (sub: string) => `x.${btoa(JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + 300 })).replace(/=+$/, "")}.good`;
+    const open = () =>
+      new EmberClient({
+        url: "http://ember",
+        WebSocket: SelfWebSocket,
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => SELF.fetch(input as any, init as any)) as typeof fetch,
+        connectivity: null,
+        defaultShard: shard,
+        heartbeat: false,
+        httpFirst: false,
+        snapshotCache: cache,
+        backoff: { initialMs: 5, maxMs: 20 },
+        auth: () => tokenOf("alice"),
+        onError: (e) => errors.push(e.code),
+      });
+    const watch = (client: EmberClient) => {
+      const seen: unknown[] = [];
+      client.subscribe(unsafeRef("auth:whoami"), {}, {}, (s: QuerySnapshot<unknown>) => s.value !== undefined && seen.push(s.value));
+      return seen;
+    };
+    const first = open();
+    const before = watch(first);
+    await expect.poll(() => before.at(-1)).toBe("alice");
+    first.close();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      auth.down = true;
+      const client = open();
+      const seen = watch(client);
+      await expect.poll(() => errors.length).toBeGreaterThan(2);
+      expect(new Set(errors)).toEqual(new Set(["auth_unavailable"]));
+      expect(client.connectionState().shards[shard]).not.toBe("open");
+      expect(seen).toEqual(["alice"]);
+      const sent = client.mutation(unsafeRef("messages:send"), { channel: "c", body: "hi" });
+      auth.down = false;
+      await expect.poll(() => client.connectionState().shards[shard]).toBe("open");
+      await sent;
+      // A new token on the open socket, unchecked for a while: the same.
+      auth.down = true;
+      const n = errors.length;
+      client.setAuth(() => tokenOf("alice2"));
+      await expect.poll(() => errors.length).toBeGreaterThan(n);
+      auth.down = false;
+      await expect.poll(() => seen.at(-1)).toBe("alice2");
+      // Never as nobody.
+      expect(new Set(seen)).toEqual(new Set(["alice", "alice2"]));
+      const rows = (await client.query(unsafeRef("messages:list"), { channel: "c" })) as Array<{ author: string }>;
+      expect(rows.map((r) => r.author)).toEqual(["alice"]);
+      client.close();
+    } finally {
+      auth.down = false;
+      vi.restoreAllMocks();
+    }
   });
 });

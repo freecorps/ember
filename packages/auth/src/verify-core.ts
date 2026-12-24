@@ -508,7 +508,7 @@ export function createVerifier(cfg: VerifierConfig) {
     const name = `${cfg.cookie.prefix}.session_data`;
     const hasToken = cookie.includes(`${cfg.cookie.prefix}.session_token=`);
     // `ember.claims`: the session cookie next to the cache says which session it is, as when there is no cache.
-    if (cookie.includes(name) && !(cfg.appClaims && !sensitive && hasToken)) {
+    if (cookie.includes(name) && !(cfg.appClaims && hasToken)) {
       const secure = cookie.includes(`__Secure-${name}`);
       const plain = cookie.split(";").some((c) => c.trimStart().startsWith(name));
       const cached = await fromCookieCache(request.headers, secure && plain ? "both" : secure, sensitive);

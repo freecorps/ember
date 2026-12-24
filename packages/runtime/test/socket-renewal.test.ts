@@ -101,7 +101,7 @@ async function open(shard: string, token: string, features = ["ident", "ephemera
   return c;
 }
 const closing = (c: Client) => new Promise<number>((r) => c.ws.addEventListener("close", (e) => r(e.code)));
-type Snap = Extract<ServerMessage, { t: "snap" }>;
+type Snap = Extract<ServerMessage, { t: "snap" }> & { value?: unknown };
 async function sub(c: Client, qid: string, fn = "app:list") {
   c.send({ t: "sub", qid, fn, args: {} });
   return (await c.waitFor<Snap>(is("snap", (m) => m.qid === qid))).value;
@@ -526,6 +526,6 @@ for (const frame of ["hello", "auth"] as const) {
     const code = closing(c);
     c.send((frame === "hello" ? { t: "hello", clientId: "c1", protocol: 1, token: session() } : { t: "auth", token: session() }) as ClientMessage);
     expect(await code).toBe(1013);
-    expect(c.frames).toEqual([]);
+    expect(c.frames).toEqual([expect.objectContaining({ t: "err", code: "auth_unavailable" })]);
   });
 }

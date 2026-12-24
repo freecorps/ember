@@ -204,6 +204,12 @@ export function emberAuthLazy(
       // build did not see. The full path is the reference; say so loudly.
       if (known) {
         const s = auth.staticSettings;
+        if (known.appClaims === undefined) {
+          console.warn(
+            "ember: the build's auth settings do not say whether the app has ember.claims (an ember CLI older than #651 built them): every request with cookies asks the Auth object for its session, " +
+              "as for an app that has them. Rebuild and redeploy with the current CLI",
+          );
+        }
         if (!sameStaticSettings(s, known)) {
           active = null;
           verifier = null;
@@ -521,7 +527,8 @@ export function emberAuthLazy(
       return send(forward, env, ctx, plan, r.shard, r.opts);
     },
     verify: async (token, o) => (await getVerifier()).verify(token, o),
-    renews: () => (loaded ? loaded.renews() : active ? active.appClaims !== undefined : true),
+    // As the verifier in use (`getVerifier`): the build's settings while they hold, then the config's.
+    renews: () => (active ? active.appClaims !== false : loaded ? loaded.renews() : true),
     verifySensitive: async (token) => (await getVerifier()).verify(token, { sensitive: true }),
     verifyRequest: async (request, o) => (await getVerifier()).verifyRequest(request, o),
     verifyDetailed: async (token, o) => (await getVerifier()).verifyDetailed(token, o),

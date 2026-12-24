@@ -222,10 +222,11 @@ export interface AuthStaticSettings {
   baseURL?: string;
   cookieStrategy: "jwe" | "compact";
   /**
-   * The config has `ember.claims`: the Worker takes no identity from a cookie cache, which lacks them (#651). In seconds,
-   * how long they may be used: `ember.jwtTtl`, or its default where that is an absolute time.
+   * How long, in seconds, the claims of `ember.claims` may be used (`ember.jwtTtl`, or its default where that is an
+   * absolute time); false in a config without them. With them the Worker takes no identity from a cookie cache, which
+   * lacks them (#651). Absent from a build by an older CLI, where nobody knows: it acts as with them.
    */
-  appClaims?: number;
+  appClaims?: number | false;
   /**
    * The oauth-provider plugin is on: it answers the issuer metadata (`/.well-known/openid-configuration`,
    * `/.well-known/oauth-authorization-server`) at the origin's root, outside `basePath`, where OAuth clients look for it.
@@ -322,7 +323,7 @@ export function staticSettingsOfResolved(config: {
     basePath: authBasePath(config.basePath),
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
     cookieStrategy: config.session?.cookieCache?.strategy === "jwe" ? "jwe" : "compact",
-    ...(config.ember?.claims ? { appClaims: claimsTtl(config.ember.jwtTtl) } : {}),
+    appClaims: config.ember?.claims ? claimsTtl(config.ember.jwtTtl) : false,
     ...(config.plugins?.some((p) => p?.id === "oauth-provider") ? { issuerMetadata: true as const } : {}),
     // `userPasswordHooks`: the config's hooks are used only when it gives both.
     worker: {
@@ -342,7 +343,8 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     a.basePath === b.basePath &&
     a.baseURL === b.baseURL &&
     a.cookieStrategy === b.cookieStrategy &&
-    a.appClaims === b.appClaims &&
+    // An older CLI's settings do not say (the Worker then acts as with them, which is right for both).
+    (a.appClaims === undefined || b.appClaims === undefined || a.appClaims === b.appClaims) &&
     a.issuerMetadata === b.issuerMetadata &&
     // An older CLI's settings have no `worker` (that isolate then loads the config for the Worker's own work).
     (a.worker === undefined || b.worker === undefined || JSON.stringify(a.worker) === JSON.stringify(b.worker)) &&
@@ -393,7 +395,7 @@ export function makeVerifier(o: {
     },
     cookie: { secret: secretOf(o.settings, o.env), prefix: o.project, strategy: o.config.cookieStrategy },
     lookup: (q) => o.stub(q).lookupSession(q),
-    ...(o.config.appClaims ? { appClaims: o.config.appClaims } : {}),
+    ...(o.config.appClaims === false ? {} : { appClaims: typeof o.config.appClaims === "number" ? o.config.appClaims : jwtTtlSeconds(undefined)! }),
     ...(o.settings.sensitive !== undefined ? { sensitive: o.settings.sensitive } : {}),
   });
 }

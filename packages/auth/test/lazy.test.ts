@@ -53,12 +53,13 @@ describe("emberAuthLazy", () => {
 
   it("static settings come from the config (value form) and not from the function form", () => {
     expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: 300, worker: { hasher: "default" } });
-    expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", worker: { hasher: "default" } });
-    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", worker: { hasher: "default" } });
+    expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, worker: { hasher: "default" } });
+    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, worker: { hasher: "default" } });
     expect(authStaticSettings(defineAuth({ basePath: "/auth", baseURL: "https://x.test", session: { cookieCache: { enabled: true, strategy: "jwe" } } }))).toEqual({
       basePath: "/auth",
       baseURL: "https://x.test",
       cookieStrategy: "jwe",
+      appClaims: false,
       worker: { hasher: "default" },
     });
     // What the Worker's own /api/auth work needs: the config's password hooks (both, as `userPasswordHooks`) and ipAddress.
@@ -417,6 +418,29 @@ describe("emberAuthLazy", () => {
     expect(spy.mock.calls.some((c) => String(c[0]).includes("resolved differently at runtime"))).toBe(true);
     expect((await a.verifyRequestDetailed(cookie()))?.via).toBe("cookie-cache");
     spy.mockRestore();
+  });
+
+  it("a build from a CLI older than #651 (it does not say whether there is `ember.claims`): no cookie cache is taken, and the log says why", async () => {
+    const [warn, error] = [vi.spyOn(console, "warn").mockImplementation(() => {}), vi.spyOn(console, "error").mockImplementation(() => {})];
+    try {
+      const cookie = () => new Request(`${ORIGIN}/x`, { headers: { cookie: alice.cookieHeader() } });
+      for (const [now, app] of [[known, config], [plainStatic, plainConfig]] as const) {
+        const { appClaims, ...older } = now;
+        expect(appClaims).toBe(app === config ? 300 : false);
+        const { a, loads } = fresh(older, {}, app);
+        // A Worker that only verifies never loads the config, so nothing tells it.
+        expect((await a.verifyRequestDetailed(cookie()))?.via).toBe("session");
+        expect(loads.impl).toBe(0);
+        await a.load();
+        expect(warn.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringMatching(/do not say whether the app has ember\.claims \(an ember CLI older than #651/)]);
+        expect(error.mock.calls.filter((c) => String(c[0]).startsWith("ember: "))).toEqual([]);
+        expect((await a.verifyRequestDetailed(cookie()))?.via).toBe("session");
+        warn.mockClear();
+      }
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it("a build from a CLI older than #358 (no disabledPaths in the static settings) is reported as that, not as an env read", async () => {
