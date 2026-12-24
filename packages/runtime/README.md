@@ -45,9 +45,10 @@ export default {
 - Bindings: `SHARD` (Durable Object `Shard`, SQLite, required), `SYSTEM` (Durable Object `System`, for crons),
   `EMBER_ACTIONS` (Queue for action jobs; without it they run in the shard's alarm), `EMBER_FILES` (R2, for
   `ctx.storage`), `EMBER_IMAGES`, `EMBER_REGISTRY` (D1 catalog, optional).
-- Variables: `EMBER_PROJECT`, `EMBER_ENV`, `EMBER_STORAGE_SECRET`, `EMBER_TOKEN_SECRET` (for `ctx.tokens`: a secret of at least
-  32 bytes, never a var; `ember deploy` generates it, and with a `wrangler.jsonc` of your own you set it; under
-  `wrangler dev`, in `.dev.vars`),
+- Variables: `EMBER_PROJECT`, `EMBER_ENV`, `EMBER_STORAGE_SECRET` (for file download URLs without R2 S3
+  credentials) and `EMBER_TOKEN_SECRET` (for `ctx.tokens`): each a secret of at least 32 bytes, never a var;
+  `ember deploy` generates them, and with a `wrangler.jsonc` of your own you set them, under `wrangler dev` in
+  `.dev.vars` (without one, what it signs is refused),
   `EMBER_PUBLIC_URL`, `EMBER_ADMIN_TOKEN` and a few optional ones; the full table is in contracts.md.
 - Schema migrations run on each shard's first wake, as with `ember deploy`. What `ember deploy` would provision (the
   actions Queue, the D1 catalog) goes into your `wrangler.jsonc` by hand.

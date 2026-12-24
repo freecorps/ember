@@ -17,5 +17,5 @@
   "r2_buckets": [{ "binding": "EMBER_FILES", "bucket_name": "ember-files-auth-jobs-test-files" }],
   // What `ember dev` sets for the Auth DO, the secret and the public URL that pins the JWT issuer, and the key of
   // `ctx.tokens` that `ember deploy` generates.
-  "vars": { "EMBER_TOKEN_SECRET": "test-token-secret-test-token-secret-0123", "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787" }
+  "vars": { "EMBER_STORAGE_SECRET": "test-storage-secret-test-storage-secret-0123", "EMBER_TOKEN_SECRET": "test-token-secret-test-token-secret-0123", "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787" }
 }
