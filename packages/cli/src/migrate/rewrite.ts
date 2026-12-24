@@ -268,6 +268,7 @@ export class FileRewriter {
         const from = n.parent.parent;
         if (ts.isVariableDeclaration(from) && from.initializer && this.a.ctxPath(skipOuter(from.initializer))?.join(".") === "ctx.db") this.dbTable(n, "table");
       }
+      else if (ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression) && n.argumentExpression.text === "table" && this.a.ctxPath(n.expression)?.join(".") === "ctx.db") this.dbTable(n, "table");
       else if (ts.isClassLike(n)) this.errorClass(n);
       else if (isFnNode(n)) this.hookType(n);
       else if (ts.isIdentifier(n) || ts.isPropertyAccessExpression(n)) this.helperArgs(n);
@@ -395,6 +396,10 @@ export class FileRewriter {
     const db = ts.isPropertyAccessExpression(sys) ? sys.expression : undefined;
     const ctx = db && ts.isPropertyAccessExpression(db) && db.name.text === "db" ? db.expression : undefined;
     const op = segs[3];
+    if (op === "table") {
+      this.find(n, "manual", "system-table", `\`${this.text(n).slice(0, 60)}\`: Ember has no ctx.db.system, nor \`table()\`; use ctx.storage.getMetadata(id) or ctx.scheduler.get(id)`);
+      return;
+    }
     if (!ctx) {
       this.find(n, "manual", "system-table", `\`${this.text(n).slice(0, 60)}\`: Ember has no ctx.db.system; use ctx.storage.getMetadata(id) or ctx.scheduler.get(id) (needs ctx, not just db)`);
       return;
