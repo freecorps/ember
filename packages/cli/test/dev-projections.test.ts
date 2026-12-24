@@ -14,7 +14,7 @@ let session: DevSession | null = null;
 let lines: string[] = [];
 const write = (file: string, text: string) => writeFileSync(join(dir, "ember", file), text);
 /** `value`: what the row has beside `n`. */
-const projections = (o: { version: number; extra?: string; map?: string }) => write("projections.ts", `import { v } from "@freecorps/ember-server";
+const projections = (o: { version: number; extra?: string; /** `map` fails for a shard with so many rows. */ fails?: number }) => write("projections.ts", `import { v } from "@freecorps/ember-server";
 import { defineProjection } from "./_generated/server";
 export const summary = defineProjection("summary", {
   from: ["boxes"], shard: "room", version: ${o.version}, debounceMs: 1_000, orderBy: ["n"],
@@ -22,6 +22,7 @@ export const summary = defineProjection("summary", {
   map: (ctx) => {
     const boxes = ctx.db.query("boxes").collect();
     if (boxes.some((b) => b.address === "bad")) throw new Error("an address that map cannot read");
+    if (boxes.length === ${o.fails ?? -1}) throw new Error("a count that map cannot read");
     return { n: boxes.length${o.extra ? `, extra: "${o.extra}"` : ""} };
   },
 });
@@ -114,4 +115,13 @@ it("a restart keeps the build; a `map` that fails is counted, and its shard says
   expect(ready).toBe(build);
   expect(formatShardReport(await inspectShard(target(), "room:c"))).toMatch(/projection {2}summary: done; failed \d+ times? \(counted as failing\), next at .*: an address that map cannot read/);
   expect(formatShardReport(await inspectShard(target(), "room:a"))).toContain("projection  summary: done; its row is sent");
+}, 120_000);
+
+it("the rows of another shape go before the build that replaces them, and a build with a `map` that fails is not called complete", async () => {
+  lines = [];
+  projections({ version: 2, extra: "y", fails: 2 });
+  await reload();
+  // Under the same `version`, a row of before would be shown as one of the new shape.
+  await until([{ shard: "room:a", value: { n: 1, extra: "y" } }], { complete: false, failing: 2 });
+  expect(said().slice(1)).toEqual([expect.stringMatching(/^warning: projections: summary is built, but `map` fails in room:b, room:c, which have no row of this version/)]);
 }, 120_000);

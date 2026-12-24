@@ -9,7 +9,7 @@ import { runtimeCatalog } from "./catalog.ts";
 import { DirectoryLayoutError, type Project } from "./config.ts";
 import { DIRECTORY_SECRET, indexRefs, shapeProblem } from "./deploy/global-indexes.ts";
 import type { DevDirectory } from "./dev-directory.ts";
-import { announce, askShard, giveReady, GIDX_VAR, incompleteText, incsDigest, type IndexBuild, type IndexRef, nounOf, type ProjectionRef, removeIndexes, WalkStop } from "./global-indexes.ts";
+import { announce, askShard, giveReady, GIDX_VAR, incompleteText, incsDigest, type IndexBuild, type IndexRef, nounOf, type ProjectionRef, removeIndexes, rowlessOf, rowlessText, WalkStop } from "./global-indexes.ts";
 import { untilLive, walkShards } from "./shard-walk.ts";
 import type { AdminTarget } from "./shards.ts";
 
@@ -95,7 +95,10 @@ export class DevIndexes {
       const open = this.builds.filter((b) => this.state.indexes[b.id]!.ready !== b.build);
       if (!open.length) return;
       const shards = await this.finish(target, open);
-      log(`${nounOf(open)}: ${names(open)}: complete (${shards} shard${shards === 1 ? "" : "s"} asked)`);
+      const rowless = await rowlessOf({ target }, open);
+      const whole = open.filter((b) => !rowless.some((x) => x.name === b.name));
+      if (whole.length) log(`${nounOf(whole)}: ${names(whole)}: complete (${shards} shard${shards === 1 ? "" : "s"} asked)`);
+      for (const x of rowless) log(`warning: projections: ${rowlessText(x)}`);
     } catch (e) {
       log(`warning: ${nounOf(this.indexes)}: a build did not end (${(e as Error).message}): ${incompleteText(this.indexes)}. The next reload goes on with it`);
     }

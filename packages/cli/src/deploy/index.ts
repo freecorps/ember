@@ -247,12 +247,12 @@ export interface DeployResult {
 
 /**
  * `ember deploy`'s exit code: 1 for a dry run that found a schema rollback without --allow-schema-rollback, and for a deploy
- * whose `--rebuild-index` (`rebuilt`) did not end with every one of those indexes built and complete.
+ * whose `--rebuild-index` (`rebuilt`) did not end with every one of those indexes built and complete, or did not learn it.
  */
 export function deployExitCode(r: Pick<DeployResult, "schemaHistory" | "indexes" | "dryRun">, rebuilt: readonly string[] = []): 0 | 1 {
   if (r.schemaHistory?.status === "rollback" && !r.schemaHistory.allowed) return 1;
   const { outcome, built = [] } = r.indexes ?? {};
-  return !r.dryRun && rebuilt.length && !rebuilt.every((name) => (outcome?.state === "ready" && built.some((b) => b.name === name)) || ((outcome?.state === "overtaken" || outcome?.state === "incomplete") && outcome.complete?.includes(name))) ? 1 : 0;
+  return !r.dryRun && rebuilt.length && !rebuilt.every((name) => !outcome?.rowless?.some((x) => x.name === name) && ((outcome?.state === "ready" && built.some((b) => b.name === name)) || ((outcome?.state === "overtaken" || outcome?.state === "incomplete") && outcome.complete?.includes(name)))) ? 1 : 0;
 }
 
 /**

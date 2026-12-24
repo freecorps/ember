@@ -39,9 +39,12 @@ export function fakeIndexBuckets(n: number) {
       const answer = (b: number) => {
         if (w.dead.has(b)) return { b, error: `index bucket ${b}: no answer` };
         const { bucket: x, projections: p } = at(b);
-        const failing = (index: string) => { const f = p.failingShards(index, 6); return f.length ? { failing: f } : {}; };
+        const inspect = (index: string) => {
+          const [i, v] = [x.inspect(index), o.projections?.find((y) => y.id === index)?.version];
+          return i && v !== undefined ? { ...i, ...p.standing(index, v, 6) } : i;
+        };
         if (!ops.length && w.sweeps) x.work(1_000);
-        const run = (op: any) => op.op === "announce" ? x.announce(op.index, op.build, op.projection ? "" : check!, op.since) : op.op === "ready" ? x.ready(op.index, op.build, op.incs[b - from], op.projection ? "" : check!) : op.op === "inspect" ? x.inspect(op.index) && { ...x.inspect(op.index), ...failing(op.index) } : op.op === "known" ? x.known(op.shard) || p.knows(op.shard) : op.op === "forget" ? [p.forget(op.shard, 0), x.forget(op.shard)].includes(true) : op.op === "remove" ? x.remove(op.index, op.upTo) : x.withdraw(op.index, op.upTo);
+        const run = (op: any) => op.op === "announce" ? x.announce(op.index, op.build, op.projection ? "" : check!, op.since) : op.op === "ready" ? x.ready(op.index, op.build, op.incs[b - from], op.projection ? "" : check!) : op.op === "inspect" ? inspect(op.index) : op.op === "known" ? x.known(op.shard) || p.knows(op.shard) : op.op === "forget" ? [p.forget(op.shard, 0), x.forget(op.shard)].includes(true) : op.op === "remove" ? x.remove(op.index, op.upTo) : x.withdraw(op.index, op.upTo);
         return { b, answers: ops.map(run), busy: x.erasing() };
       };
       return Response.json({ ok: true, n, incarnation: "i1", check, indexes: o.indexes ?? [], projections: o.projections ?? [], buckets: Array.from({ length: end - from }, (_, i) => answer(from + i)), next: end < n ? end : null });

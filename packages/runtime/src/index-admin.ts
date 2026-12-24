@@ -32,7 +32,7 @@ export interface IndexAdminDeps {
   json(body: unknown, status?: number): Response;
 }
 
-/** An operation as the CLI sends it: without the secret's check value (`projection`: there is none, its rows are in clear), and `ready` names each bucket's own `inc`, in the page's order. */
+/** An operation as the CLI sends it: without the secret's check value (`projection`: there is none, its rows are in clear) and the `version` that this Worker reads, and `ready` names each bucket's own `inc`, in the page's order. */
 type PageOp = Exclude<GidxOp, { op: "ready" | "announce" }> | { op: "announce"; index: string; build: number; since: number; projection: boolean } | { op: "ready"; index: string; build: number; incs: string[]; projection: boolean };
 
 /** One bucket of `POST directory/buckets`. `busy`: what was removed or forgotten is still being deleted. */
@@ -110,12 +110,18 @@ async function buckets(body: Record<string, unknown>, { env, manifest, projectio
     if (refused) return error(409, "directory_not_open", refused);
   }
   const check = secret ? (await digestsOf(secret)).check : null;
+  const toOp = (o: PageOp, i: number): GidxOp => {
+    if (o.op === "ready") return { op: "ready", index: o.index, build: o.build, inc: o.incs[i]!, check: o.projection ? "" : check! };
+    if (o.op === "announce") return { op: "announce", index: o.index, build: o.build, since: o.since, check: o.projection ? "" : check! };
+    const p = o.op === "inspect" && projections.find((x) => x.manifest.id === o.index);
+    return p ? { op: "inspect", index: p.manifest.id, version: p.manifest.version } : o;
+  };
   const answers = await Promise.all(
     Array.from({ length: end - from }, async (_, i): Promise<GidxBucketAnswer> => {
       const b = from + i;
       const args: GidxManageArgs = {
         b, p: DIR_PROTOCOL, n: layout.n, incarnation: layout.incarnation,
-        ops: (ops as PageOp[]).map((o): GidxOp => (o.op === "ready" ? { op: "ready", index: o.index, build: o.build, inc: o.incs[i]!, check: o.projection ? "" : check! } : o.op === "announce" ? { op: "announce", index: o.index, build: o.build, since: o.since, check: o.projection ? "" : check! } : o)),
+        ops: (ops as PageOp[]).map((o) => toOp(o, i)),
       };
       try {
         const r = await withTimeout((gidxStub(env, b) as unknown as { gidxManage(a: GidxManageArgs): Promise<ReturnType<IndexBucket["manage"]>> }).gidxManage(args), BUCKET_TIMEOUT_MS, `index bucket ${b}`);

@@ -7,7 +7,7 @@
 // back. The registry keeps, for each index, the last number of a build and of a removal, and what the buckets answered.
 
 import { createHash } from "node:crypto";
-import { shardKindOf } from "@freecorps/ember-server";
+import { compareCodePoints, shardKindOf } from "@freecorps/ember-server";
 import type { CfClient } from "./deploy/cf.ts";
 import { DeployLease, leaseArgs, LEASED } from "./deploy-lease.ts";
 import type { RegistryExec } from "./directory-registry.ts";
@@ -137,7 +137,7 @@ async function recordAccepted(exec: RegistryExec, lease: DeployLease, b: IndexBu
 // ------------------------------------------------------------------ the buckets
 
 /** What a bucket says of an index (runtime `inspect`): `holding`: shards that said more is coming; `shed`: not complete before then. */
-export type BucketIndex = { build: number; ready: number; since: number; check: string | null; shed: number; holding: string[]; /** Some of a projection's shards whose `map` fails, and whether each has a row of before. */ failing?: Array<{ shard: string; value: boolean }> };
+export type BucketIndex = { build: number; ready: number; since: number; check: string | null; shed: number; holding: string[]; /** Of a projection of the version that answered, some of the shards without a row of its `version`, each of which keeps every list from being complete, and of those that keep one of before while their `map` fails. */ without?: string[]; failing?: string[] };
 type BucketAnswer = { b: number; answers: Array<boolean | { inc: string; least: number } | BucketIndex | null>; busy: boolean };
 type BucketsPage = { n: number; incarnation: string; check: string | null; indexes: IndexRef[]; projections?: Array<{ id: string; name: string; shard: string; version: number }>; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
 /** The global indexes and the projections of the version that answered. */
@@ -305,6 +305,30 @@ export async function inspectBuckets(o: BucketCaller, ids: readonly string[]): P
   return { n: r.n, check: r.check, indexes: r.indexes, missed: r.missed, error: r.error, at: [...r.answers.values()].map((a) => a.answers as Array<BucketIndex | null>) };
 }
 
+/** A projection that is built, and whose lists say `complete: false` all the same: `shards` have no row, since their `map` fails. `unknown`: why nobody can say whether there are more. */
+export type Rowless = { name: string; shards: string[]; unknown?: string };
+
+/** Of the projections among `refs`, whose builds just got their `ready`, those that are not complete. Never throws. */
+export async function rowlessOf(o: BucketCaller, refs: readonly IndexRef[]): Promise<Rowless[]> {
+  const asked = refs.filter((r) => r.projection);
+  if (!asked.length) return [];
+  try {
+    const seen = await inspectBuckets(o, asked.map((r) => r.id));
+    return asked.flatMap(({ name }, i) => {
+      const shards = seen.at.flatMap((a) => a[i]?.without ?? []).sort(compareCodePoints);
+      return shards.length || seen.error !== null ? [{ name, shards, ...(seen.error === null ? {} : { unknown: `${seen.missed.length} of ${seen.n} index buckets did not answer: ${seen.error}` }) }] : [];
+    });
+  } catch (e) {
+    return asked.map(({ name }) => ({ name, shards: [], unknown: (e as Error).message }));
+  }
+}
+
+/** What the operator reads instead of "complete". */
+export const rowlessText = (r: Rowless): string =>
+  r.shards.length
+    ? `${r.name} is built, but \`map\` fails in ${r.shards.slice(0, 5).join(", ")}${r.shards.length > 5 ? ", ..." : ""}, which ha${r.shards.length === 1 ? "s" : "ve"} no row of this version: every list says complete: false until it works there`
+    : `${r.name} is built, and nobody could say whether \`map\` fails in a shard (${r.unknown})`;
+
 /** Whether a bucket (`x`: what it says of the index) has the last build of `r` as `ready`; one that lost its data does not. */
 export const countsIn = (x: BucketIndex | null, r: BuildRecord, check: string | null): boolean => x !== null && r.build > 0 && x.ready >= r.build && x.since <= r.build && x.check === checkOf(r, check);
 
@@ -413,7 +437,8 @@ export interface BuildRun extends BucketCaller {
   log(line: string): void;
 }
 
-export type BuildOutcome =
+export type BuildOutcome = { /** Of the builds that ended, by this run or another: not complete all the same. */ rowless?: Rowless[] } & BuildEnd;
+type BuildEnd =
   /** `accepted`: the shards whose rows are missing, accepted now or by an earlier run. */
   | { state: "ready"; shards: number; accepted?: string[] }
   /** `complete`: those of `builds` that another run has ended meanwhile. To be run again: it goes on where it stopped, and asks again the shards whose names are among others than then. `offered`: `report.failed` can be accepted now. */
@@ -427,7 +452,7 @@ const WALK_RATE = 50;
 const WORKING_WAIT_MS = 10 * 60_000;
 const BLOCKED = {
   layout_secret: "global:main runs without the layout secret (EMBER_DIR_LAYOUT), although its catalog has moved to the buckets: it records nothing and its rows reach no global index",
-  directory_secret: "the Worker has no EMBER_DIRECTORY_SECRET, so no shard can send its rows",
+  directory_secret: "the Worker has no EMBER_DIRECTORY_SECRET, so no shard can send its rows to a global index",
   not_open: "the shard's catalog is not open yet",
 } as const;
 
@@ -455,8 +480,10 @@ export async function askShard(target: AdminTarget, builds: readonly IndexBuild[
     const has = a.done[b.id];
     if (has !== undefined && has > b.build) throw new WalkStop(`${b.name}: ${shard} is done with the build ${has}, later than ${b.build}`, { build: b, above: has });
   }
-  if (a.blocked === "layout_secret" || a.blocked === "directory_secret") throw new WalkStop(BLOCKED[a.blocked]);
-  if (a.blocked) return { error: BLOCKED[a.blocked], working: true };
+  // A projection's rows are in clear, and go without the secret.
+  const blocked = a.blocked === "directory_secret" && builds.every((b) => b.projection) ? undefined : a.blocked;
+  if (blocked === "layout_secret" || blocked === "directory_secret") throw new WalkStop(BLOCKED[blocked]);
+  if (blocked) return { error: BLOCKED[blocked], working: true };
   const without = builds.filter((b) => a.done[b.id] === undefined);
   if (without.length) return { error: `still on a version without ${without.map((b) => b.name).join(", ")}`, old: true };
   const working = builds.filter((b) => a.done[b.id]! < b.build);
@@ -475,6 +502,12 @@ const spent = (b: IndexBuild, why: string, above = b.build): BuildOutcome => ({ 
  * complete without those rows, and only a removal takes it back.
  */
 export async function finishBuilds(o: BuildRun): Promise<BuildOutcome> {
+  const r = await endBuilds(o);
+  const rowless = await rowlessOf(o, r.state === "ready" ? o.builds : r.state === "restart" ? [] : o.builds.filter((b) => r.complete?.includes(b.name)));
+  return rowless.length ? { ...r, rowless } : r;
+}
+
+async function endBuilds(o: BuildRun): Promise<BuildOutcome> {
   let r: BuildOutcome;
   try {
     r = await walkBuilds(o);
@@ -606,7 +639,7 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
     const mine = o.builds.filter((_, i) => !without[i]!.has(shard));
     // `global:main` also says that the version is live.
     if (!mine.length && shard !== "global:main") return null;
-    // A shard of another kind has no row, and was not woken to say so.
+    // A shard of another kind has no row, and is not woken to say so.
     if (shard !== "global:main" && mine.every((b) => b.projection && b.projection.shard !== shardKindOf(shard))) return null;
     const r = await askShard(o.target, mine, shard);
     if (!mine.length) return r?.old ? r : null;
@@ -622,8 +655,11 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
   let report: ShardWalkReport;
   try {
     const main = await untilLive(ask, o.sleep);
+    const whole = environmentShards(o);
+    // Projections alone: the shards of other kinds are left out before the walk paces its calls, and are none of its first ones, all of which may fail.
+    const kinds = o.builds.every((b) => b.projection) ? new Set(o.builds.map((b) => b.projection!.shard)) : null;
     report = await walkShards({
-      ...environmentShards(o), label: nounOf(o.builds), doing: "asking", done: "done", main, ask, from, overtaken,
+      ...whole, ...(kinds ? { catalog: async () => (await whole.catalog()).filter((s) => kinds.has(shardKindOf(s))) } : {}), label: nounOf(o.builds), doing: "asking", done: "done", main, ask, from, overtaken,
       rate: o.rate ?? WALK_RATE, workingMs: o.workingMs ?? WORKING_WAIT_MS, save: async (p) => void (await record(p)), log: o.log,
       ...(o.sleep ? { sleep: o.sleep } : {}), ...(o.now ? { now: o.now } : {}),
     });

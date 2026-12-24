@@ -3,7 +3,7 @@
 // `global-indexes.ts` and `deploy/global-indexes.ts`: `status` asks the deploy's own rule (`whyNew`), so it says what the
 // next deploy would do.
 
-import { shardKindOf } from "@freecorps/ember-server";
+import { compareCodePoints, shardKindOf } from "@freecorps/ember-server";
 import { heldLock } from "./deploy-lease.ts";
 import { layoutSecretMissing, whyNew } from "./deploy/global-indexes.ts";
 import { preflightSupport } from "./deploy/preflight.ts";
@@ -49,8 +49,8 @@ export type IndexStatus = {
   /** Every shard accepted as missing (`ember index ready --accept-missing --yes`), and every one that the last `--accept-missing` listed. */
   accepted: string[];
   offered: string[];
-  /** Of a projection. `failing`: some of the shards whose `map` fails, and whether each has a row of before. Those without one keep it from being complete. */
-  projection?: { version: number; shard: string; failing: Array<{ shard: string; value: boolean }> };
+  /** Of a projection, some of its shards: `without` have no row of `version`, and each keeps it from being complete; `failing` keep one of before while their `map` fails. */
+  projection?: { version: number; shard: string; without: string[]; failing: string[] };
   /** The command that goes on from here. */
   next: string | null;
 };
@@ -97,7 +97,7 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
     const at = seen.at.map((a) => a[i] ?? null);
     const s: IndexStatus = { index, id, state: "incomplete", build: r?.build ?? 0, why: [], stale: 0, holding: [...new Set(at.flatMap((x) => x?.holding ?? []))], accepted: r?.accepted ?? [], offered: r?.offered ?? [], next: null };
     const p = seen.indexes.find((x) => x.id === id)?.projection ?? r?.projection;
-    if (p) s.projection = { version: p.version, shard: p.shard, failing: at.flatMap((x) => x?.failing ?? []) };
+    if (p) s.projection = { version: p.version, shard: p.shard, without: at.flatMap((x) => x?.without ?? []).sort(compareCodePoints), failing: at.flatMap((x) => x?.failing ?? []).sort(compareCodePoints) };
     if (!seen.indexes.some((x) => x.id === id)) {
       if (!r || r.removed < r.build) s.why.push("the version in service does not have it: a rollback, or a deploy made outside this CLI"), (s.next = deploy);
       else if (r.erased >= r.removed) continue;
@@ -131,10 +131,10 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
         s.next ??= `ember shards inspect ${s.holding[0]} --env ${o.env}`;
       }
       const shed = Math.max(0, ...at.map((x) => x?.shed ?? 0));
-      const without = s.projection?.failing.filter((f) => !f.value) ?? [];
+      const without = s.projection?.without ?? [];
       if (without.length) {
-        s.why.push(`map fails in shards that have no row: ${some(without.map((f) => f.shard))}`);
-        s.next ??= `ember shards inspect ${without[0]!.shard} --env ${o.env}`;
+        s.why.push(`map fails in shards that have no row of version ${s.projection!.version}: ${some(without)}`);
+        s.next ??= `ember shards inspect ${without[0]} --env ${o.env}`;
       }
       if (shed > now) s.why.push(`an index bucket refused a delivery; complete again at ${new Date(shed).toISOString()}, unless it refuses another`);
     }
@@ -162,7 +162,7 @@ export function statusLines(s: IndexesStatus, env: string): string[] {
     const build = x.build ? ` (build ${x.build})` : "";
     out.push(x.state === "complete" ? `${x.index}: complete${build}${x.accepted.length ? `, without the rows of ${plural(x.accepted.length, "shard")} that ${x.accepted.length === 1 ? "was" : "were"} accepted as missing: ${someOf(x.accepted)}` : ""}` : `${x.index}: ${x.state === "incomplete" ? "not complete" : x.state}${build}: ${x.why[0]}`);
     for (const w of x.why.slice(1)) out.push(`    also: ${w}`);
-    const old = x.projection?.failing.filter((f) => f.value).map((f) => f.shard) ?? [];
+    const old = x.projection?.failing ?? [];
     if (old.length) out.push(`    map fails in shards that keep a row of before: ${some(old)}. ember shards inspect ${old[0]} --env ${env} says why`);
     if (x.stale && !(x.state === "building" && x.accepted.length)) out.push(`    ${plural(x.stale, "index bucket")} still ${x.stale === 1 ? "calls" : "call"} its ${x.projection ? "answers" : "lookups"} complete, although rows may be missing. To end that now: ember index ready ${x.index} --env ${env}`);
     if (x.state === "building" && x.holding.length) out.push(`    still sending: ${some(x.holding)}`);
@@ -264,12 +264,13 @@ async function finishOpen(o: Parameters<typeof indexReady>[0], open: readonly Bu
   const names = open.map((r) => r.name).join(", ");
   const r = await finishBuilds({ ...o, builds: open.map(({ id, name, build, projection }) => ({ id, name, build, ...(projection ? { projection } : {}) })), ...(o.acceptMissing ? { accept: o.yes ? "yes" : "offer" } : {}) });
   if (r.state === "ready") {
-    o.log(`${names}: complete (${plural(r.shards, "shard")} asked)${r.accepted ? `, without the rows of ${plural(r.accepted.length, "shard")}: ${someOf(r.accepted, 20)}` : ""}`);
+    // What is not complete all the same is said by the status, which `indexReady` reads next.
+    o.log(`${names}: ${r.rowless ? "built" : "complete"} (${plural(r.shards, "shard")} asked)${r.accepted ? `, without the rows of ${plural(r.accepted.length, "shard")}: ${someOf(r.accepted, 20)}` : ""}`);
     if (r.accepted) o.log(`    ${open[0]!.projection ? "An answer may say complete: true without them" : "A lookup may say that nobody has a key that one of them has"}. Each sends its rows by itself once it works again`);
     return true;
   }
   const ended = (r.state !== "restart" && r.complete) || [];
-  if (ended.length) o.log(`${ended.join(", ")}: another run completed ${ended.length > 1 ? "them" : "it"}${r.state === "overtaken" ? ` (${r.why})` : ""}`);
+  if (ended.length) o.log(`${ended.join(", ")}: another run ${r.rowless ? "built" : "completed"} ${ended.length > 1 ? "them" : "it"}${r.state === "overtaken" ? ` (${r.why})` : ""}`);
   const left = open.filter((x) => !ended.includes(x.name)).map((x) => x.name);
   if (!left.length) return true;
   o.log(`${left.join(", ")}: not complete: ${r.why}. ${r.lookups ?? `Until then ${incompleteText(open)}`}`);

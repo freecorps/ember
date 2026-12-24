@@ -205,7 +205,7 @@ describe("projections", () => {
     const w = await world();
     const r = await w.run([], {}, [summary()]);
     const { build, projection } = (await w.record(SUMMARY))!;
-    expect(w.events).toEqual(["live none", "announce summary", `live summary=${build}`, "announce summary", "ready summary"]);
+    expect(w.events).toEqual(["live none", "announce summary", `live summary=${build}`, "announce summary", "ready summary", "inspect summary"]);
     expect(projection).toEqual({ version: 1, shard: "org", shapes: { 1: summary().digest } });
     expect(w.cf.secretsOf(WORKER).has("EMBER_DIRECTORY_SECRET")).toBe(false);
     expect(w.buckets.bucket(0).inspect(SUMMARY)).toMatchObject({ build, ready: build, check: "" });
@@ -263,6 +263,73 @@ describe("projections", () => {
     await w.run([]);
     await w.run([], {}, [summary()]);
     expect((await w.record(SUMMARY))!.projection!.version).toBe(1);
+  });
+
+  it("a build that ended with shards whose `map` fails is not called complete, and --rebuild-index exits 1", async () => {
+    const w = await world();
+    const failing = (version: number, ...shards: string[]) => {
+      const build = Number(w.buildsOf(w.serving()[0]!)[SUMMARY]);
+      const at = w.buckets.projections(3);
+      for (const shard of shards) {
+        const call = { proj: SUMMARY, shard, build, version, v: w.clock.now, says: "failing" as const };
+        const r = at.receive({ ...call, nonce: "a", was: null }, 0);
+        if (!r.ok && r.why === "held") at.receive({ ...call, nonce: "b", was: r.nonce }, 0);
+      }
+    };
+    w.live.arm = () => (failing(1, "org:a", "org:b"), {});
+    const run = () => w.run([], { rebuildIndexes: ["summary"] }, [summary()]);
+    await w.run([], {}, [summary()]);
+    expect(w.said()).toContain("  warning: projections: summary is built, but `map` fails in org:a, org:b, which have no row of this version: every list says complete: false until it works there. ember index status --env prod says more");
+    expect(w.said()).not.toContain("summary: complete");
+    const r = await run();
+    expect(r.indexes!.outcome).toMatchObject({ state: "ready", rowless: [{ name: "summary", shards: ["org:a", "org:b"] }] });
+    expect([deployExitCode(r, ["summary"]), deployExitCode(r)]).toEqual([1, 0]);
+    // An index that was built with it is complete.
+    const both = await w.run([ORDERS], { rebuildIndexes: ["summary"] }, [summary()]);
+    expect(w.said()).toMatch(/global indexes: orders\.by_ref: complete.*\n  warning: projections: summary is built, but/);
+    expect([deployExitCode(both, [ORDERS]), deployExitCode(both, [ORDERS, "summary"])]).toEqual([0, 1]);
+    // Nobody can say.
+    w.live.arm = () => ({});
+    w.buckets.before = (b) => void (b.ops[0]?.op === "inspect" && w.buckets.dead.add(5));
+    expect(deployExitCode(await run(), ["summary"])).toBe(1);
+    expect(w.said()).toContain("nobody could say whether `map` fails in a shard (1 of 32 index buckets did not answer: index bucket 5: no answer)");
+  });
+
+  it("the buckets hear of the build of a `version` once the Worker answers with that version", async () => {
+    const w = await world();
+    await w.run([], {}, [summary()]);
+    const [was, next] = [summary(), summary({ version: 2 })];
+    let polls = 0;
+    const at: number[] = [];
+    w.live.onLive = async (apply) => { const r = await apply(); if (!polls) w.live.projections = [was]; return r; };
+    w.buckets.before = (b) => {
+      if (!b.ops.length && ++polls === 3) w.live.projections = [next];
+      if (b.ops[0]?.op === "announce") at.push(w.live.projections[0]!.version);
+    };
+    await w.run([], {}, [next]);
+    expect(polls).toBeGreaterThan(3);
+    expect(at.every((v) => v === 2)).toBe(true);
+  });
+
+  it("a registry that lost its rows is no reason to leave a projection's in the buckets: the version in service names the build", async () => {
+    const w = await world();
+    await w.run([], {}, [summary()]);
+    const { build } = (await w.record(SUMMARY))!;
+    expect(w.buckets.ready(SUMMARY, build)).toBe(N);
+    w.sql("DELETE FROM gidx_builds"), w.sql("DELETE FROM proj_versions");
+    // The Worker in service has the name.
+    Object.defineProperty(w.live, "projections", { get: () => (w.buildsOf(w.serving()[0]!)[SUMMARY] ? [summary()] : []), set: () => {} });
+    const r = await w.run([]);
+    expect(w.events).toEqual(["withdraw summary", "live none", "remove summary"]);
+    expect(r.indexes).toMatchObject({ removed: ["summary"], built: [] });
+    expect(w.said()).toContain("  projections: summary is not in the app any more");
+    expect(w.buckets.ready(SUMMARY, build)).toBe(0);
+    // One that has none goes live also when Cloudflare does not say it.
+    const none = await world();
+    await none.run([]);
+    none.live.list = () => [];
+    expect(await none.run([])).not.toHaveProperty("indexes");
+    expect(none.lines.join("\n")).toContain("warning: nobody could say whether the version in service has a projection");
   });
 
   it("what a deploy does not allow is said for it: --gradual, the global layout, a runtime without them, and a name to rebuild that is not there", async () => {

@@ -477,7 +477,7 @@ describe("what the CLI asks (admin API)", () => {
     const b = partitionOf(org, N);
     const ask = async (op: object) => (await post("buckets", { from: b, limit: 1, ops: [op] })).buckets[0]!.answers[0];
     const [known, look] = [{ op: "known", shard: org }, { op: "inspect", index: current.manifest.id }];
-    await until(async () => expect(await ask(look)).toMatchObject({ build: 1, ready: 1, check: "", failing: [{ shard: org, value: false }] }));
+    await until(async () => expect(await ask(look)).toMatchObject({ build: 1, ready: 1, check: "", without: [org], failing: [] }));
     expect(await inspect(org)).toMatchObject([{ failing: true, attempts: expect.any(Number), lastError: "no sum of 1", rows: true }]);
     // Done with the build all the same: one tenant cannot keep it from its end.
     expect(await arm(org)).toBe(1);
@@ -488,7 +488,25 @@ describe("what the CLI asks (admin API)", () => {
     await run(org);
     await sent(org, 1);
     expect([await ask({ op: "forget", shard: org }), await ask(known), await ask({ op: "forget", shard: org })]).toEqual([true, false, false]);
-    expect(await ask(look)).not.toHaveProperty("failing");
+    expect(await ask(look)).toMatchObject({ without: [], failing: [] });
+  });
+
+  it("a row of the `version` before, which a shard keeps while the new `map` fails, is no row for the one in service", async () => {
+    quiet();
+    await ready();
+    const org = fresh();
+    await run(org);
+    await sent(org, 1);
+    const index = current.manifest.id;
+    const ask = async () => (await post("buckets", { from: partitionOf(org, N), limit: 1, ops: [{ op: "inspect", index }] })).buckets[0]!.answers[0];
+    expect(await ask()).toMatchObject({ without: [], failing: [] });
+    deploy(projection(current.manifest.name, { version: 2 }), 2);
+    await ready(2);
+    broken = () => true;
+    await evictDurableObject(shardStub(org));
+    await until(async () => expect(await arm(org)).toBe(2));
+    expect(await ask()).toMatchObject({ ready: 2, without: [org], failing: [] });
+    expect(await read("list", {})).toMatchObject({ rows: [], complete: false, failing: 1 });
   });
 });
 

@@ -33,8 +33,8 @@ export const GIDX_SHED_MS = INDEX_SENDER.retryMs + INDEX_SENDER.fallbackMs + 3 *
 export const GIDX_SHED_STEP_MS = 30_000;
 /** Rows per alarm turn of a sweep or a removal. */
 const WORK_ROWS = 1000;
-/** Shards that a bucket names in `inspect`, as the indexes' `holding`. */
-const FAILING_NAMED = 6;
+/** Shards of each kind that a bucket names in `inspect`, as the indexes' `holding`. */
+const STANDING_NAMED = 6;
 
 /** What the CLI tells a bucket (§3.7, §3.8). Answers as `GidxBucket`'s methods do. */
 export type GidxOp =
@@ -44,14 +44,14 @@ export type GidxOp =
   | { op: "remove"; index: string; upTo: number }
   /** From the indexes, and from every projection that the bucket knows. */
   | { op: "forget"; shard: string }
-  /** Of a projection too (`failing`: some of the shards whose `map` fails, and whether they have a value of before). */
-  | { op: "inspect"; index: string }
+  /** `version`: of a projection, whose answer also has some of the shards without a row of it, and some that keep one while their `map` fails (`standing`). */
+  | { op: "inspect"; index: string; version?: number }
   | { op: "known"; shard: string };
 
 /** The operations that write nothing, so a bucket needs no open layout for them, and keeps none. */
 export const readsOnly = (o: { op: string }): boolean => o.op === "inspect" || o.op === "known";
 
-export type GidxOpAnswer = boolean | ReturnType<GidxBucket["announce"]> | (ReturnType<GidxBucket["inspect"]> & { failing?: ReturnType<ProjectionBucket["failingShards"]> }) | null;
+export type GidxOpAnswer = boolean | ReturnType<GidxBucket["announce"]> | (ReturnType<GidxBucket["inspect"]> & Partial<ReturnType<ProjectionBucket["standing"]>>) | null;
 
 export type GidxReceiveArgs = DirLayoutArgs & { calls: GidxMessage[] };
 export type GidxLookupArgs = DirLayoutArgs & GidxLookup;
@@ -187,8 +187,7 @@ export class IndexBucket extends DirectoryObject {
       }
       if (o.op === "inspect") {
         const x = this.gidx.inspect(o.index);
-        const failing = x ? this.projections.failingShards(o.index, FAILING_NAMED) : [];
-        return x && failing.length ? { ...x, failing } : x;
+        return x && o.version !== undefined ? { ...x, ...this.projections.standing(o.index, o.version, STANDING_NAMED) } : x;
       }
       if (o.op === "known") return this.gidx.known(o.shard) || this.projections.knows(o.shard);
       return o.op === "remove" ? this.gidx.remove(o.index, o.upTo) : this.gidx.withdraw(o.index, o.upTo);

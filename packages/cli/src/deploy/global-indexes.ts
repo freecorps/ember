@@ -7,7 +7,7 @@ import { compareCodePoints, globalIndexesOf, type ProjectionManifest, type Schem
 import { DeployLease } from "../deploy-lease.ts";
 import { deploymentsWith, latestVersion, onlyOwn, type OwnDeployments, putLive } from "../directory-losses.ts";
 import type { RegistryExec } from "../directory-registry.ts";
-import { type BuildOutcome, type BuildRecord, finishBuilds, type GidxArmAnswer, GIDX_VAR, incompleteText, type IndexBuild, type IndexRef, nounOf, NOT_LISTED, refsOf, readBuilds, recordLive, recordRemoval, removeIndexes, type ServedVersion, servedVersions, startBuilds, withdrawReady } from "../global-indexes.ts";
+import { type BuildOutcome, type BuildRecord, finishBuilds, type GidxArmAnswer, GIDX_VAR, incompleteText, type IndexBuild, type IndexRef, nounOf, NOT_LISTED, refsOf, readBuilds, recordLive, recordRemoval, removeIndexes, rowlessText, type ServedVersion, servedVersions, startBuilds, withdrawReady } from "../global-indexes.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "../shards.ts";
 import { CloudflareApiError, type CfClient } from "./cf.ts";
 
@@ -148,13 +148,22 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   const hadSecret = o.exists && o.secrets.includes(DIRECTORY_SECRET);
   const read = async () => {
     const records = await readBuilds(exec, project, env);
-    // The secret tells an environment whose registry forgot its indexes.
-    if (!indexes.length && !records.size && !hadSecret) return null;
+    if (!o.exists && !indexes.length && !records.size) return null;
     if (!o.exists) return { records, deployment: null, serving: [] as ServedVersion[], served: new Map<string, ServedVersion[] | null>(), doubts: new Map<string, string | null>(), unsure: null };
     const since = [...new Set([...records.values()].flatMap((r) => r.liveSince ?? []))];
     // An answer that says nothing of the past must not keep a deploy from going live: the indexes are built again.
     let unsure: string | null = null;
-    const s = await servedVersions(o.client, o.worker, since).catch((e: unknown) => ((unsure = (e as Error).message), servedVersions(o.client, o.worker, [])));
+    // One that has none of them, for all that its app, its registry and its secrets say, goes live also when this cannot be read.
+    const none = !indexes.length && !records.size && !hadSecret;
+    const s = await servedVersions(o.client, o.worker, since)
+      .catch((e: unknown) => ((unsure = (e as Error).message), servedVersions(o.client, o.worker, [])))
+      .catch((e: unknown) => {
+        if (!none) throw e;
+        log(`  warning: nobody could say whether the version in service has a projection that this deploy takes out (${(e as Error).message}). If it has one, its rows stay in the index buckets: deploy again`);
+        return null;
+      });
+    // The registry may have lost what it knew. The secret, or a build that a version in service names, tells it.
+    if (!s || (none && s.serving.every((v) => !Object.keys(v.builds).length))) return null;
     return { records, deployment: s.deployment, serving: s.serving, served: new Map(since.map((id, i) => [id, s.versions[i] ?? null])), doubts: new Map(since.map((id, i) => [id, s.doubts?.[i] ?? null])), unsure };
   };
   const seen = await read();
@@ -194,7 +203,10 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   // What may be complete in the buckets, or is named by a version in service, and will not be by the first version of this one.
   const wanted = new Set(report.kept.map((b) => b.id));
   const known = new Map<string, IndexRef>();
-  for (const v of serving) for (const id of Object.keys(v.builds)) known.set(id, records.get(id) ?? indexes.find((i) => i.id === id) ?? { id, name: id });
+  const lost = serving.some((v) => Object.keys(v.builds).some((id) => !records.has(id) && !indexes.some((i) => i.id === id)));
+  // Only the Worker in service has their names then.
+  const named = lost && target ? await adminRequest<Parameters<typeof refsOf>[0]>(target, "POST", "/api/_ember/directory/buckets", { limit: 1, ops: [] }).then(refsOf, () => []) : [];
+  for (const v of serving) for (const id of Object.keys(v.builds)) known.set(id, records.get(id) ?? [...indexes, ...named].find((i) => i.id === id) ?? { id, name: id });
   for (const r of records.values()) if (r.build > r.removed) known.set(r.id, r);
   const removals = [...known.values()].filter((i) => !wanted.has(i.id)).sort((a, b) => compareCodePoints(a.name, b.name));
   const dropped = removals.filter((r) => !indexes.some((i) => i.id === r.id));
@@ -394,7 +406,11 @@ export const layoutSecretMissing = (env: string) =>
   `warning: global indexes: global:main runs without EMBER_DIR_LAYOUT, although its shard catalog has moved to the buckets. Until the secret is back it sends nothing to the index buckets, and a lookup may say complete: true without what it wrote. Look at the registry's record with \`ember shards directory status --env ${env}\`, then deploy again: the deploy sends the secret`;
 
 /** What the operator reads at the end of a build that ran. */
-export function outcomeLines(builds: readonly IndexBuild[], r: BuildOutcome, env: string): string[] {
+export function outcomeLines(builds: readonly IndexBuild[], { rowless = [], ...r }: BuildOutcome, env: string): string[] {
+  if (rowless.length) {
+    const rest = builds.filter((b) => !rowless.some((x) => x.name === b.name));
+    return [...(rest.length ? outcomeLines(rest, r, env) : []), ...rowless.map((x) => `  warning: projections: ${rowlessText(x)}. ember index status --env ${env} says more`)];
+  }
   const ended = r.state === "overtaken" || r.state === "incomplete" ? builds.filter((b) => r.complete?.includes(b.name)) : [];
   if (ended.length) return [`  ${nounOf(ended)}: ${list(ended)}: complete, by ${r.state === "overtaken" ? `a later deploy (${r.why})` : "another run"}`, ...(ended.length < builds.length ? outcomeLines(builds.filter((b) => !ended.includes(b)), { ...r, complete: [] } as BuildOutcome, env) : [])];
   const what = list(builds);
