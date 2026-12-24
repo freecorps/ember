@@ -276,7 +276,6 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
   for (const n of computed) find(n, "manual", "computed", "the name of a module of Convex's is put together at run time: it stays");
   for (const d of sf.typeReferenceDirectives) if (isConvex(d.fileName)) r.findings.push({ line: sf.getLineAndCharacterOfPosition(d.pos).line + 1, severity: "manual", code: "module", message: `\`/// <reference types="${d.fileName}" />\` stays` });
 
-  const specifiers = new Set<ts.Node>(uses.map((u) => u.node));
   /** Constructors of Convex's clients, by the name they have here. */
   const clients = new Set<string>();
   for (const s of sf.statements) {
@@ -296,13 +295,12 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
     else if (from?.some((p) => /^env$/i.test(p))) find(n, "review", "env", `\`${name}\` is a setting of Convex's: see what reads it`);
   };
   const visit = (n: ts.Node): void => {
-    if (specifiers.has(n)) return;
     const literal = ts.isStringLiteralLike(n) || ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n) || ts.isRegularExpressionLiteral(n) || ts.isJsxText(n) ? n.text : undefined;
     if (literal !== undefined) for (const [re, code, message] of TEXTS) if (re.test(ts.isRegularExpressionLiteral(n) ? literal.replace(/\\/g, "") : literal)) find(n, "manual", code, message);
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
       const path = chain(n);
       setting(n, ts.isPropertyAccessExpression(n) ? n.name.text : text(n.argumentExpression), n.expression.getText(sf).split("."));
-      if (path && path.length > 2 && cx.uploads.has(`${path.slice(1, -1).join("/")}:${path.at(-1)}`)) {
+      if (path && cx.uploads.has(`${path.slice(1, -1).join("/")}:${path.at(-1)}`)) {
         find(n, "manual", "upload", `\`${path.join(".")}\` gives an upload ticket on Ember, not a URL to POST to: \`convex.ember.files.upload(file, { mutation: ${path.join(".")} })\` does the whole upload`);
         return;
       }

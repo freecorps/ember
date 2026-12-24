@@ -125,6 +125,18 @@ describe("moves", () => {
     expect(r.text("src/a.ts")).toBe('import { api } from "@ember/_generated/api";\n');
   });
 
+  test("the same name leads elsewhere: not that one", () => {
+    const paths = '{ "compilerOptions": { "paths": { "@convex/*": ["./convex/*"], "@ember/*": ["./src/other/*"] } } }';
+    const r = run({ "tsconfig.json": paths, "src/other/_generated/api.ts": "export const api = 1;", "src/a.ts": 'import { api } from "@convex/_generated/api";\n' });
+    expect(r.text("src/a.ts")).toBe('import { api } from "../ember/_generated/api";\n');
+  });
+
+  test("an alias from another package: no relative path out of the package", () => {
+    const source = 'import { api } from "@convex/_generated/api";\n';
+    const r = run({ "web/package.json": '{ "name": "web" }', "web/tsconfig.json": '{ "compilerOptions": { "paths": { "@convex/*": ["../convex/*"] } } }', "web/a.ts": source });
+    expect([r.text("web/a.ts"), r.items]).toEqual([source, ["web/a.ts:1 manual unresolved", "web/tsconfig.json:1 review alias"]]);
+  });
+
   test("the paths of a config that `tsconfig.json` references, and of one it extends", () => {
     const files = { "tsconfig.json": '{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }', "tsconfig.app.json": '{ "extends": "./tsconfig.base.json" }', "tsconfig.base.json": '{ // aliases\n "compilerOptions": { "paths": { "#/*": ["./*"] } } }' };
     expect(run({ ...files, "src/a.ts": 'import { api } from "#/convex/_generated/api";\n' }).text("src/a.ts")).toBe('import { api } from "#/ember/_generated/api";\n');
@@ -174,11 +186,12 @@ describe("leaves to a person", () => {
     ["`export *`", `export * from "convex/react";`, "1 review whole-module", true],
     ["import() that goes somewhere as a whole", `const p = import("convex/react");`, "1 review whole-module", true],
     ["import() with the rest of it", `const { useQuery, ...rest } = await import("convex/react");`, "1 review whole-module", true],
-    ["a mock that gives one thing or another", `vi.mock("convex/react", () => { if (on) return { useSubscription: 1 }; return { useQuery: 1 }; });`, "1 manual mock", false],
+    ["a mock that gives one thing or another", `vi.mock("convex/react", () => { if (on) return { useQuery: 1 }; return { useSubscription: 1 }; });`, "1 manual mock", false],
     ["a mock that gives a name Ember does not have", `vi.mock("convex/react", () => ({ useSubscription: 1 }));`, "1 manual mock", false],
     ["a mock that cannot be read", `vi.mock("convex/react", () => fakes);`, "1 manual mock", false],
     ["a mock with something spread into it", `vi.mock("convex/react", () => ({ ...fakes, useQuery: 1 }));`, "1 manual mock", false],
     ["types declared into the module", `declare module "convex/react" { interface X {} }`, "1 manual declare", false],
+    ["a reference to its types", `/// <reference types="convex/react" />`, "1 manual module", false],
     ["convex/nextjs", `import { fetchQuery } from "convex/nextjs";`, "1 manual module", false],
     ["convex/react-clerk", `import { ConvexProviderWithClerk } from "convex/react-clerk";`, "1 manual module", false],
     ["convex/react-auth0", `import { ConvexProviderWithAuth0 } from "convex/react-auth0";`, "1 manual module", false],
@@ -278,7 +291,7 @@ describe("leaves to a person", () => {
   });
 
   test("a package that works with Convex's client: once in each package of the app", () => {
-    const r = run({ ".gitignore": "node_modules", "node_modules/kit/package.json": '{ "name": "kit", "peerDependencies": { "convex": "*" } }', "node_modules/plain/package.json": '{ "name": "plain" }', "src/a.ts": 'import "plain";\nimport { x } from "kit/react";', "src/b.ts": 'import { useQuery } from "convex/react";\nimport { x } from "kit";' });
+    const r = run({ ".gitignore": "node_modules", "node_modules/kit/package.json": '{ "name": "kit", "peerDependencies": { "convex": "*" } }', "node_modules/plain/package.json": '{ "name": "plain" }', "src/a.ts": 'import "plain";\nimport { x } from "kit/react";\nimport { y } from "kit";', "src/b.ts": 'import { useQuery } from "convex/react";\nimport { x } from "kit";' });
     expect(r.items).toEqual(["src/a.ts:2 manual wrapper"]);
     expect(r.mixed).toEqual([{ package: ".", stays: ["kit"] }]);
   });
