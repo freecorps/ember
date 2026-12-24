@@ -33,6 +33,7 @@ export {
   type RetryBehavior,
   type RunOutcome,
   type WorkResult,
+  type WorkState,
   type WorkStatus,
   type WorkpoolInstallConfig,
   type WorkpoolStats,

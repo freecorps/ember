@@ -63,9 +63,9 @@ export type OnCompleteArgs<Context = unknown, Returns = unknown> = { workId: str
 
 /** The args of an `onComplete` mutation: `internalMutation({ args: vOnCompleteArgs(v.object({ ... })), handler })`. */
 export function vOnCompleteArgs<Context extends GenericValidator = VUnsafeAny, Return extends GenericValidator = VUnsafeAny>(context?: Context, runResult?: Return) {
-  // The optional `any`s are typed as required, as in Convex: a handler reads `context` whether or not one was given.
-  const any = v.optional(v.unsafeAny()) as unknown;
-  return v.object({ workId: vWorkId, context: context ?? (any as Context), result: vRunResult(runResult ?? (any as Return)) });
+  // The optional fields are typed as required, as in Convex: a handler reads `context` whether or not one was given.
+  const anything = v.optional(v.unsafeAny()) as unknown;
+  return v.object({ workId: vWorkId, context: context ?? (anything as Context), result: vRunResult(runResult ?? (anything as Return)) });
 }
 /** `vOnCompleteArgs(<your context's validator>)`. */
 export const vOnComplete = vOnCompleteArgs(v.unsafeAny());
