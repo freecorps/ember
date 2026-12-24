@@ -1683,78 +1683,52 @@ export class Database {
    * are caught may run the same.
    */
   keepsCtx(n: ts.Node): ts.Node | undefined {
-    const hit = this.keeping.get(n);
+    return this.firstOf(n, this.keeping, (f, to) => this.firstKept(f, to));
+  }
+  /** The first place that `first` finds in `n` or in what it runs, with what it adds to that. The answer of each function is kept in `known`. */
+  private firstOf(n: ts.Node, known: Map<ts.Node, ts.Node | null>, first: (f: ts.Node, to: Set<ts.Node>) => ts.Node | undefined): ts.Node | undefined {
+    const hit = known.get(n);
     if (hit !== undefined) return hit ?? undefined;
     const seen = new Set<ts.Node>([n]);
     const by = new Map<ts.Node, ts.Node[]>();
     const bad: ts.Node[] = [];
     for (const f of seen) {
-      let at = this.keeping.get(f);
+      let at = known.get(f);
       if (at === undefined) {
         const to = new Set<ts.Node>(this.ownOf(f).runs);
-        at = this.firstKept(f, to) ?? null;
+        at = first(f, to) ?? null;
         for (const g of to) {
           by.set(g, [...(by.get(g) ?? []), f]);
           seen.add(g);
         }
       }
       if (at) {
-        this.keeping.set(f, at);
+        known.set(f, at);
         bad.push(f);
       }
     }
-    for (const g of bad) for (const f of by.get(g) ?? []) if (!this.keeping.get(f)) {
-      this.keeping.set(f, this.keeping.get(g)!);
+    for (const g of bad) for (const f of by.get(g) ?? []) if (!known.get(f)) {
+      known.set(f, known.get(g)!);
       bad.push(f);
     }
-    for (const f of seen) if (!this.keeping.has(f)) this.keeping.set(f, null);
-    return this.keeping.get(n) ?? undefined;
+    for (const f of seen) if (!known.has(f)) known.set(f, null);
+    return known.get(n) ?? undefined;
   }
   /**
-   * The first place in `n`, or in what it runs, that has something of a package that may keep a ctx (`keepers`): `held().run` of
-   * one that was given it by `hold(ctx)`. `isLater`: any use counts; before, only a call that gives more than data.
+   * The first place in `n`, or in what it runs, that has something of a package whose code is not known. It may keep what it is
+   * given, before that is on the ctx too, and give it to another package.
    */
-  ofKeeper(n: ts.Node, isLater: boolean): ts.Node | undefined {
-    if (!this.keepers.size) return undefined;
-    const seen = new Set<ts.Node>([n]);
-    for (const f of seen) {
+  ofPackage(n: ts.Node): ts.Node | undefined {
+    return this.firstOf(n, this.packaged, (f) => {
       const visit = (x: ts.Node): ts.Node | undefined => {
         if (ts.isTypeNode(x)) return undefined;
-        const isCall = ts.isCallExpression(x) || ts.isNewExpression(x);
-        const by = isCall ? this.packageBy(x) : isLater && ts.isIdentifier(x) ? this.packageAt(x) : undefined;
-        if (by && this.keepers.has(by) && (isLater || !(ts.isExpressionStatement(outerOf(ts.isAwaitExpression(outerOf(x).parent) ? outerOf(x).parent : x).parent) || this.isPlainData(x as ts.Expression)))) return x;
-        return ts.forEachChild(x, visit);
+        const by = ts.isCallExpression(x) || ts.isNewExpression(x) ? this.packageBy(x) : ts.isIdentifier(x) ? this.packageAt(x) : undefined;
+        return by ? x : ts.forEachChild(x, visit);
       };
-      const at = visit(f);
-      if (at) return at;
-      for (const g of this.ownOf(f).runs) seen.add(g);
-    }
-    return undefined;
+      return visit(f);
+    });
   }
-  /** The packages that a call of the app gives a ctx, or `ctx.db`, but for those whose code is known: they keep none. */
-  private get keepers(): ReadonlySet<string> {
-    if (this.kept) return this.kept;
-    const all = (this.kept = new Set<string>());
-    const visit = (x: ts.Node): void => {
-      if (ts.isTypeNode(x)) return;
-      const path = ts.isIdentifier(x) ? this.partOf(x) : undefined;
-      if (path) {
-        let e = outerOf(x) as ts.Expression;
-        while (ts.isPropertyAccessExpression(e.parent) && e.parent.expression === e) e = outerOf(e.parent) as ts.Expression;
-        // (`run(() => ctx)` gives it too. `ctx.db.get(id)` is a call of its own.)
-        let up: ts.Node = e;
-        while (up.parent && !ts.isCallExpression(up.parent) && !ts.isNewExpression(up.parent) && !ts.isStatement(up.parent)) up = up.parent;
-        if (up.parent && (ts.isCallExpression(up.parent) || ts.isNewExpression(up.parent)) && up.parent.expression !== up && !this.isPlainData(e)) {
-          const by = this.packageBy(up.parent);
-          if (by) all.add(by);
-        }
-      }
-      ts.forEachChild(x, visit);
-    };
-    this.a.eachFile(visit);
-    return all;
-  }
-  private kept: Set<string> | undefined;
+  private readonly packaged = new Map<ts.Node, ts.Node | null>();
   /** The package that a call is of: by what it declares, or by the name that it begins with. Undefined also for one whose code is known. */
   private packageBy(x: ts.CallExpression | ts.NewExpression): string | undefined {
     const d = this.a.checker.getResolvedSignature(x)?.declaration;
