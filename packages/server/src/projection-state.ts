@@ -468,8 +468,9 @@ export class ProjectionBucket {
   standing(proj: string, version: number, limit: number): { without: string[]; failing: string[] } {
     const heard = this.registry.index(proj);
     if (!heard) return { without: [], failing: [] };
-    const kept = this.exec("SELECT shard, version FROM _ember_proj WHERE ix = ? AND failing > 0 AND failing = 1 AND build >= ? LIMIT ?", heard.ix, heard.ready, limit);
-    return { without: this.without(heard, version, limit), failing: kept.filter((r) => Number(r.version) === version).map((r) => r.shard as string) };
+    // `+`: only the shards that fail are read, not every row of the version.
+    const kept = this.exec("SELECT shard FROM _ember_proj WHERE ix = ? AND failing > 0 AND failing = 1 AND build >= ? AND +version = ? LIMIT ?", heard.ix, heard.ready, version, limit);
+    return { without: this.without(heard, version, limit), failing: kept.map((r) => r.shard as string) };
   }
 
   /**

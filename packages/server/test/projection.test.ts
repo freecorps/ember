@@ -862,6 +862,20 @@ describe("a tenant whose `map` fails is not left out in silence (P11)", () => {
     w.close();
   });
 
+  it("one that keeps its row is named among many that keep one of another `version`", () => {
+    const w = new World(8);
+    for (const s of w.shards) s.put(1);
+    w.drain();
+    for (const s of w.shards.slice(0, 7)) s.broken = SECRET;
+    expect(w.walk(w.deploy(V2))).toBe(true);
+    const last = w.shards[7]!;
+    last.broken = SECRET;
+    last.put(1);
+    for (let n = 0; n < 8; n++) turn(w, last);
+    expect(w.bucket.standing(ID, 2, 6)).toMatchObject({ without: { length: 6 }, failing: ["org:7"] });
+    w.close();
+  });
+
   it("one that the bucket was told to forget says it again", () => {
     const w = new World();
     const [s] = w.shards as [Shard];
