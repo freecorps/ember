@@ -610,8 +610,8 @@ type Row<DM extends Tables, T extends keyof DM> = T extends keyof DM ? { [x: str
 export type Change<DM extends Tables, T extends keyof DM> = { id: Id<T> } & ({ operation: "insert"; oldDoc: null; newDoc: Row<DM, T> } | { operation: "delete"; oldDoc: Row<DM, T>; newDoc: null });
 export declare class Triggers<DM extends Tables> { register<T extends keyof DM>(table: T, f: (ctx: any, change: Change<DM, T>) => Promise<void>): void; wrapDB: <C>(ctx: C) => C }
 `;
-  const generic = (body: string) => {
-    const files = app("", { more: 'type Data = { books: { document: { shelf: string } }; shelves: { document: { shelf: string } } };\n', register: `const TABLES = ["books", "shelves", "logs"] as const;\nfunction follow<T extends "books" | "shelves">(table: T) {\n  triggers.register(table, async (ctx, change) => { const d = change.newDoc ?? change.oldDoc; if (!d) return; ${body} });\n}\nfor (const t of TABLES) if (t !== "logs") follow(t);` });
+  const generic = (body: string, more = "") => {
+    const files = app("", { more: `${more}${'type Data = { books: { document: { shelf: string } }; shelves: { document: { shelf: string } } };\n'}`, register: `const TABLES = ["books", "shelves", "logs"] as const;\nfunction follow<T extends "books" | "shelves">(table: T) {\n  triggers.register(table, async (ctx, change) => { const d = change.newDoc ?? change.oldDoc; if (!d) return; ${body} });\n}\nfor (const t of TABLES) if (t !== "logs") follow(t);` });
     return { ...files, "fn.ts": files["fn.ts"].replace("Triggers<any>", "Triggers<Data>"), "../node_modules/convex-helpers/server/triggers.d.ts": TYPED };
   };
   it("of a table that a loop gives the function that registers it: it is a row, too", () => {
@@ -622,6 +622,73 @@ export declare class Triggers<DM extends Tables> { register<T extends keyof DM>(
   it("of such a table, which is given what a `Proxy` may be: stays not known", () => {
     const { why, out } = mark(generic("(d as any).meta = mailer(); await ctx.db.patch(d.shelf, { name: change.id });"));
     expect(why).toMatch(/what an element changes is not known, by `/);
+    expect(out).not.toContain("runAll(");
+  });
+  // What a trigger makes of such a row, and a `Proxy` of the app that may be of anything.
+  const ANYTHING = 'export const lazy = <T extends object>(make: () => T): T => new Proxy({} as T, { get: (_t, k) => Reflect.get(make(), k) });\nexport const card = lazy(() => ({ shelf: "a" }));\n';
+  const made = (body: string, more = "", register?: string) => {
+    const files = generic(body, more);
+    if (register) files["fn.ts"] = files["fn.ts"].replace("const TABLES", `${register}\nconst TABLES`);
+    return { ...files, "fn.ts": files["fn.ts"].replace("import { mailer }", "import { card, mailer }"), "p.ts": P + ANYTHING, "a.ts": APP.replace("{ _id: string; shelf", "{ _id: string; _creationTime: number; shelf") };
+  };
+  const NOTE = 'async function note(ctx: MutationCtx, to: { shelf: string; of?: string }) { await ctx.db.insert("logs", { name: to.shelf + (to.of ?? "") }); }\n';
+  const TEXT = `const SKIP = ["seen", "count"] as const;
+function textOf(doc: object | null) {
+  if (!doc) return "";
+  const copy: Record<string, unknown> = { ...doc };
+  for (const k of SKIP) delete copy[k];
+  return JSON.stringify(copy);
+}
+`;
+  const DUE = `type Due = { shelf: string };
+function put(all: Map<string, Due>, d: Due) { all.set(d.shelf, d); }
+async function apply(db: MutationCtx["db"], d: Due, now: number) { await db.insert("logs", { name: d.shelf + now }); }
+`;
+  const EACH = 'for (const x of all.values()) if (x.shelf) await apply(ctx.innerDb, x, Date.now());';
+  const SAME = 'if (textOf(change.oldDoc) === textOf(change.newDoc)) return; await ctx.db.insert("logs", { name: d.shelf });';
+  const MAP = "const all = new Map<string, Due>();";
+  it.each<[string, Record<string, string>]>([
+    ["is read, by `||`", made('const e = change.newDoc || change.oldDoc; if (e) await ctx.db.insert("logs", { name: e.shelf });')],
+    ["is read, by `? :`", made('const e = change.newDoc ? change.newDoc : change.oldDoc; if (e) await ctx.db.insert("logs", { name: e.shelf });')],
+    ["gives a member to a helper, in an object", made("await note(ctx, { shelf: d.shelf, of: change.id });", NOTE)],
+    ["gives it in an object that has a name", made("const to = { shelf: d.shelf, of: change.id }; await note(ctx, to);", NOTE)],
+    ["gives it to a helper of a helper", made("await twice(ctx, { shelf: d.shelf });", `${NOTE}async function twice(ctx: MutationCtx, to: { shelf: string }) { await note(ctx, to); await note(ctx, { ...to, of: "b" }); }\n`)],
+    ["is copied, without some of its members, to be compared", made(SAME, TEXT)],
+    ["is put in a `Map` that is made there", made(`${MAP} all.set(d.shelf, d); ${EACH}`, DUE)],
+    ["is put in a `Map` by a helper that is given it", made(`${MAP} for (const e of [change.oldDoc, change.newDoc]) if (e) put(all, e); ${EACH}`, DUE)],
+    ["is put in a `Map` as an object of its members", made(`${MAP} put(all, { shelf: d.shelf }); ${EACH}`, DUE)],
+    ["is put in a list", made("const all: Due[] = []; all.push(d); for (const x of all) await apply(ctx.innerDb, x, 1);", DUE)],
+    ["is scheduled", made('await ctx.scheduler.runAfter(0, "a:m" as any, { id: change.id, shelf: d.shelf }); await ctx.db.insert("logs", { name: d.shelf });')],
+  ])("of such a table, which %s: it is a row, too", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).not.toMatch(/not known/);
+    expect(out).toContain("runAll(rows.filter(");
+  });
+  it.each<[string, Record<string, string>]>([
+    ["gives a helper an object that has a `Proxy`", made("await note(ctx, { shelf: d.shelf, of: card as any });", NOTE.replace("to.of ??", "(to.of as any)?.shelf ??"))],
+    ["gives a helper an object, and another call gives it a `Proxy`", made("await note(ctx, { shelf: d.shelf }); await note(ctx, card);", NOTE)],
+    ["gives a helper an object that has an accessor", made("await note(ctx, { get shelf() { return card.shelf; } });", NOTE)],
+    ["gives a helper an object that has another prototype", made("await note(ctx, { __proto__: card, of: d.shelf } as any);", NOTE)],
+    ["gives a helper an object that a `Proxy` is put in later", made("const to: any = { of: d.shelf }; to.shelf = card; await note(ctx, to);", NOTE.replace("to.shelf +", "(to.shelf as any).shelf +"))],
+    ["gives a helper an object that a package is given too", made("const to = { shelf: d.shelf }; install(to); await note(ctx, to);", `import { install } from "watch-rows";\n${NOTE}`)],
+    ["gives a helper an object that `Object.setPrototypeOf` is given too", made("const to = { shelf: d.shelf }; Object.setPrototypeOf(to, card); await note(ctx, to);", NOTE)],
+    ["gives a helper that a package may call", made("await note(ctx, { shelf: d.shelf }); install(note);", `import { install } from "watch-rows";\n${NOTE}`)],
+    ["gives a helper that puts a `Proxy` in it", made("await note(ctx, { shelf: d.shelf });", NOTE.replace("{ await", "{ (to as any).shelf = card; await"))],
+    ["is copied with a `Proxy` in the copy", made(SAME, TEXT.replace("for (const k", "copy.more = card; for (const k"))],
+    ["is copied by a function that a `Proxy` is given to", made(`textOf(card); ${SAME}`, TEXT)],
+    ["is copied over a `Proxy`", made(SAME, TEXT.replace("{ ...doc }", "{ ...card, ...doc }"))],
+    ["is put in a `Map` that has a `Proxy` too", made(`${MAP} put(all, d); all.set("b", card); ${EACH}`, DUE)],
+    ["is put in a `Map` by a helper that is given a `Proxy` too", made(`${MAP} put(all, d); put(all, card); ${EACH}`, DUE)],
+    ["is put in a `Map` that starts with something", made(`const all = new Map<string, Due>([["b", card]]); put(all, d); ${EACH}`, DUE)],
+    ["is put in a `Map` that a package is given", made(`${MAP} put(all, d); install(all); ${EACH}`, `import { install } from "watch-rows";\n${DUE}`)],
+    ["is put in a `Map` of another file's", { ...made(`put(all, d); ${EACH}`, `export const all = new Map<string, Due>();\n${DUE}`), "b.ts": 'import { all } from "./fn";\nimport { card } from "./p";\nall.set("b", card);\n' }],
+    ["is taken out of a `Map`, and given a `Proxy`", made(`${MAP} put(all, d); for (const x of all.values()) (x as any).meta = card; ${EACH}`, DUE)],
+    ["is taken out of a `Map` by its key, and given a `Proxy`", made(`${MAP} put(all, d); (all.get(d.shelf) as any).meta = card; await ctx.db.patch(d.shelf, { name: "t" });`, DUE)],
+    ["is taken out of a `Map` by a helper, and given a `Proxy`", made(`${MAP} put(all, d); spoil(all); ${EACH}`, `${DUE}function spoil(all: Map<string, Due>) { all.forEach((x) => { (x as any).meta = card; }); }\n`)],
+    ["is put in a list that another one is spread in", made("const all: Due[] = []; all.push(d); all.push(...[card]); for (const x of all) await apply(ctx.innerDb, x, 1);", DUE)],
+  ])("of such a table, which %s: stays not known", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).toMatch(/what an element changes is not known, by `|but an element changes `put\(all, d\)`/);
     expect(out).not.toContain("runAll(");
   });
   it.each<[string, Record<string, string>]>([

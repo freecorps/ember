@@ -214,7 +214,7 @@ describe("a memo kept by `ctx.db`, whose failed load is caught", () => {
   it.each(both([
     ["written by the other elements of a list", f(`const out: string[] = []; await Promise.all(ids.map(async (k) => { try { out.push((await known(ctx, k)).name); } catch { ${PUT} } })); return out;`)],
   ]))("%s: stays", (_, source) => {
-    stays(source, /it reads a table that \w+ \(a\.ts:\d+\) writes.*but not here: .* has several, which in Convex go on by turns/);
+    stays(source, /mutation f stays async .* has several, which in Convex go on by turns, and one may write what another one loads/);
   });
 });
 
@@ -335,11 +335,10 @@ describe("what a mutation writes, that does not run once the load has failed", (
     await keeps(ONE + source, /it reads a table that \w+ \(a\.ts:\d+\) writes/);
   });
   it.each<[string, string, RegExp]>([
-    ["before the load, by the next element of a list", f('const out: string[] = []; await Promise.all(ids.map(async (k) => { if (k !== id) await ctx.db.patch(id, { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } })); return out;'), /which in Convex go on by turns/],
-    ["before the load, by the next element that a function is given, by its name", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } await Promise.all(ids.map(one)); return out;'), /which in Convex go on by turns/],
-    ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;'), /what each of them runs is not seen/],
+    ["before the load, by the next element of a list", f('const out: string[] = []; await Promise.all(ids.map(async (k) => { if (k !== id) await ctx.db.patch(id, { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } })); return out;'), /mutation f stays async .* has several, which in Convex go on by turns/],
+    ["before the load, by the next element that a function is given, by its name", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } await Promise.all(ids.map(one)); return out;'), /mutation f stays async .* has several, which in Convex go on by turns/],
+    ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;'), /it reads a table that \w+ \(a\.ts:\d+\) writes.*but not here: .* has several.*what each of them runs is not seen/],
   ])("%s: stays", (_, source, why) => {
-    stays(ONE + source, /it reads a table that \w+ \(a\.ts:\d+\) writes.*but not here: .* has several/);
     stays(ONE + source, why);
   });
   it("by who calls a query's function, a method of a class: stays", () => {
