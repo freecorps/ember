@@ -82,15 +82,16 @@
     "@cloudflare/vitest-plugin": "^1.5.1",
     "@cloudflare/workers-types": "^5.20261104.1",
     "@freecorps/ember-client": "workspace:*",
+    "@freecorps/ember-e2ee": "workspace:*",
     "@freecorps/ember-rate-limit": "workspace:*",
     "@freecorps/ember-react": "workspace:*",
     "@freecorps/ember-runtime": "workspace:*",
+    "@freecorps/ember-testing": "workspace:*",
     "@testing-library/react": "^16.3.3",
     "@types/react": "19",
     "happy-dom": "^21.0.4",
     "react": "19",
     "react-dom": "19",
-    "wrangler": "^4.157.0",
-    "@freecorps/ember-e2ee": "workspace:*"
+    "wrangler": "^4.157.0"
   }
 }

@@ -23,7 +23,7 @@
  *   // in a mutation (atomic with it): const id = workflow.start(ctx, internal.onboarding.onboard, { domain });
  *   // later: workflow.sendEvent(ctx, id, "dns-verified", { ok: true }); workflow.status(ctx, id) (reactive)
  */
-import { createFunctionHandle, internalActionGeneric, v, type FunctionReference, type RegisteredAction } from "@freecorps/ember-server";
+import { functionHandleFrom, internalActionGeneric, v, type FunctionReference, type RegisteredAction } from "@freecorps/ember-server";
 import type { ArgsType, ArgsValidator } from "@freecorps/ember-server";
 import { replay, type JournalEntry, type Outcome, type RetryPolicy, type WorkflowStep } from "./replay.ts";
 import type { WorkflowStatus, WorkflowSummary } from "./component.ts";
@@ -99,14 +99,14 @@ export class WorkflowManager {
     const argsValidator = def.args === undefined ? v.unsafeAny() : "shape" in (def.args as object) && typeof (def.args as any).validate === "function" ? (def.args as any) : v.object(def.args as any);
     return internalActionGeneric({
       args: { workflowId: v.string(), args: argsValidator, journal: v.array(v.unsafeAny()) },
-      handler: async (_ctx, input: { workflowId: string; args: any; journal: JournalEntry[] }) =>
-        replay(def.handler as any, { workflowId: input.workflowId, args: input.args, journal: input.journal, ...(this.options.defaultRetry ? { defaultRetry: this.options.defaultRetry } : {}) }),
+      handler: async (ctx, input: { workflowId: string; args: any; journal: JournalEntry[] }) =>
+        replay(def.handler as any, { workflowId: input.workflowId, args: input.args, journal: input.journal, handle: (name) => functionHandleFrom(ctx, name), ...(this.options.defaultRetry ? { defaultRetry: this.options.defaultRetry } : {}) }),
     }) as unknown as WorkflowDefinition<ArgsType<A>, R>;
   }
 
-  private startArgs(workflow: WorkflowRef<any>, args: unknown, o: StartOptions) {
-    const a: { driver: string; args: unknown; onComplete?: string; context?: unknown } = { driver: createFunctionHandle(workflow as any), args: args ?? {} };
-    if (o.onComplete) a.onComplete = createFunctionHandle(o.onComplete as any);
+  private startArgs(ctx: object, workflow: WorkflowRef<any>, args: unknown, o: StartOptions) {
+    const a: { driver: string; args: unknown; onComplete?: string; context?: unknown } = { driver: functionHandleFrom(ctx, workflow as any), args: args ?? {} };
+    if (o.onComplete) a.onComplete = functionHandleFrom(ctx, o.onComplete as any);
     if (o.context !== undefined) a.context = o.context;
     return a;
   }
@@ -116,7 +116,7 @@ export class WorkflowManager {
   start<A>(ctx: AsyncCtx, workflow: WorkflowRef<A>, args: A, opts?: StartOptions): Promise<string>;
   start(ctx: SyncCtx | AsyncCtx, workflow: WorkflowRef<any>, args: unknown, opts: StartOptions = {}): string | Promise<string> {
     if (!ctx.runMutation) throw new Error("workflow.start needs a mutation or action ctx");
-    return ctx.runMutation(this.component.lib.start, this.startArgs(workflow, args, opts));
+    return ctx.runMutation(this.component.lib.start, this.startArgs(ctx, workflow, args, opts));
   }
 
   status(ctx: SyncCtx, id: string): WorkflowStatus | null;

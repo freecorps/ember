@@ -21,7 +21,7 @@
  */
 import {
   AppError,
-  createFunctionHandle,
+  functionHandleFrom,
   defineComponent,
   EmberError,
   getFunctionName,
@@ -248,15 +248,9 @@ const nameOf = (ref: MigrationFunctionReference | string) => {
   const name = getFunctionName(ref as MigrationFunctionReference);
   return name.startsWith("&") ? name.slice(1) : name;
 };
-/**
- * A migration's name and handle. In a component it is the component's own function, so the handle has its install path:
- * without it, it would name the app's function of that name.
- */
+/** A migration's name and handle: in a component, of the component's own function. */
 function target(ctx: object, ref: MigrationFunctionReference | string) {
-  const own = (ctx as { component?: { name: string } }).component?.name;
-  const raw = getFunctionName(ref as MigrationFunctionReference);
-  const path = own && !raw.startsWith("&") ? own.split("/").map((p) => `@${p}/`).join("") : "";
-  return { name: nameOf(ref), fnHandle: createFunctionHandle(`${path && "&"}${path}${raw}`) as string };
+  return { name: nameOf(ref), fnHandle: functionHandleFrom(ctx, ref) as string };
 }
 
 /** What a `runner` answers: Convex's report, with Ember's commands. */

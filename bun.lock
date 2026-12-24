@@ -233,6 +233,7 @@
         "@freecorps/ember-rate-limit": "workspace:*",
         "@freecorps/ember-react": "workspace:*",
         "@freecorps/ember-runtime": "workspace:*",
+        "@freecorps/ember-testing": "workspace:*",
         "@testing-library/react": "^16.3.3",
         "@types/react": "19",
         "happy-dom": "^21.0.4",
@@ -771,6 +772,9 @@
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
+      },
+      "devDependencies": {
+        "@freecorps/ember-testing": "workspace:*",
       },
     },
     "packages/workpool": {
