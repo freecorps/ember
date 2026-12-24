@@ -76,6 +76,12 @@ Commands:
                                           First checks the libraries the functions import (and package.json) against
                                           what runs in an Ember action (workerd + nodejs_compat) and warns; --strict
                                           fails, converting nothing, when a function imports one that does not run
+  migrate convex-client [--src dir]... [--convex convex] [--ember ember] [--dry-run] [--check] [--force] [--report file.md] [--json file.json]
+                                          After migrate convex and codegen: moves the clients' imports to
+                                          @freecorps/ember-convex-compat and to the Ember functions folder, in
+                                          place, and lists what it does not know. Without --src: everything here
+                                          but the functions folders. Refuses files with uncommitted changes
+                                          (--force). --check writes nothing and fails while anything is left
   mcp [--allow-env name ...] [--allow-run name ...]
                                           MCP server on stdio for coding agents: tools schema, functions, types,
                                           codegen (the code on disk), run, data, shards (the running \`ember dev\` by
@@ -758,6 +764,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
     case "migrate": {
+      if (rest[0] === "convex-client") return (await import("./migrate-client/command.ts")).migrateClientCommand(rest);
       const { migrateCommand } = await import("./migrate/command.ts");
       return migrateCommand(rest);
     }

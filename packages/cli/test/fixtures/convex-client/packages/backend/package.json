@@ -1,0 +1,6 @@
+{
+  "name": "@notes/backend",
+  "dependencies": {
+    "convex": "1.52.0"
+  }
+}

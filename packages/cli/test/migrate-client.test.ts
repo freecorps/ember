@@ -1,0 +1,326 @@
+// `ember migrate convex-client` on small invented apps: one test for each form of an import that it moves, and one for
+// each thing it leaves to a person.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterAll, describe, expect, test, vi } from "vitest";
+import { migrateClientCommand } from "../src/migrate-client/command.ts";
+import { type ClientOptions, migrateClient } from "../src/migrate-client/index.ts";
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), "ember-migrate-client-")));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const COMPAT = "@freecorps/ember-convex-compat";
+let n = 0;
+type Files = Record<string, string>;
+const put = (dir: string, files: Files) => {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
+};
+/** What every app here has: both functions folders. */
+const BACKEND: Files = {
+  "package.json": '{\n  "name": "app",\n  "dependencies": {\n    "convex": "^1.52.0",\n    "react": "19"\n  }\n}\n',
+  "tsconfig.json": '{ "compilerOptions": { "paths": { "@/*": ["./src/*"], "~/*": ["./*"] } } }',
+  "convex/_generated/api.d.ts": "export declare const api: any;",
+  "convex/_generated/server.d.ts": "export declare const query: any;",
+  "convex/_generated/dataModel.d.ts": "export type Id<T> = string;",
+  "convex/lib/format.ts": "export const format = (x: string) => x;",
+  "convex/lib/index.ts": "export const all = 1;",
+  "convex/files.ts": 'import { mutation } from "./_generated/server";\nexport const makeUrl = mutation({ handler: (ctx) => ctx.storage.generateUploadUrl() });\n',
+  "ember/_generated/api.d.ts": "export declare const api: any;",
+  "ember/lib/format.ts": "export const format = (x: string) => x;",
+  "ember/lib/index.ts": "export const all = 1;",
+};
+function app(files: Files, git = false): string {
+  const dir = join(root, `app${n++}`);
+  put(dir, { ...BACKEND, ...files });
+  if (git) commit(dir);
+  return dir;
+}
+function commit(dir: string) {
+  const run = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: dir, stdio: "ignore" });
+  run("init", "-q");
+  run("add", "-A");
+  run("commit", "-qm", "x", "--no-gpg-sign");
+}
+const run = (files: Files, options: ClientOptions = {}) => {
+  const cwd = app(files);
+  const r = migrateClient({ cwd, force: true, ...options });
+  return { ...r, cwd, text: (path: string) => readFileSync(join(cwd, path), "utf8"), items: r.findings.map((f) => `${f.file}:${f.line} ${f.severity} ${f.code}`) };
+};
+/** One file of the client: what it becomes, and its items. */
+const one = (source: string, path = "src/a.tsx") => {
+  const r = run({ [path]: source });
+  return { out: r.text(path), items: r.findings.map((f) => `${f.line} ${f.severity} ${f.code}`), findings: r.findings, r };
+};
+
+describe("moves", () => {
+  test.each([
+    ["convex/react", `${COMPAT}/react`, "useQuery"],
+    ["convex/browser", `${COMPAT}/browser`, "ConvexHttpClient"],
+    ["convex/server", `${COMPAT}/server`, "getFunctionName"],
+    ["convex/values", `${COMPAT}/values`, "ConvexError"],
+    ["@convex-dev/react-query", `${COMPAT}/react-query`, "convexQuery"],
+    ["@convex-dev/agent/react", "@freecorps/ember-agent/convex/react", "useUIMessages"],
+  ])("%s", (from, to, name) => {
+    expect(one(`import { ${name} } from "${from}";\n`)).toMatchObject({ out: `import { ${name} } from "${to}";\n`, items: [] });
+  });
+
+  test.each([
+    ["types", `import type { Watch, ReactMutation as M } from "convex/react";`],
+    ["a type among values", `import { useQuery, type Watch } from 'convex/react';`],
+    ["another name for it", `import { useQuery as live } from "convex/react"; live;`],
+    ["a namespace", `import * as C from "convex/react"; C.useQuery; type W = C.Watch<1>; const a = <C.Authenticated />;`],
+    ["for its effect", `import "convex/react";`],
+    ["exports", `export { useQuery, type Watch as W } from "convex/react";`],
+    ["import()", `const { useQuery } = await import("convex/react");`],
+    ["import() and a member", `const q = (await import("convex/react")).useQuery;`],
+    ["import().then", `import("convex/react").then(({ useQuery }) => useQuery); import("convex/react").then((m) => m.useAction);`],
+    ["a module held whole", `const C = await import("convex/react"); C.useQuery;`],
+    ["require()", `const { useQuery } = require("convex/react"); const q = require("convex/react").useQuery;`],
+    ["import = require()", `import C = require("convex/react"); C.useQuery;`],
+    ["an import type", `type C = import("convex/react").ConvexReactClient; type M = typeof import("convex/react");`],
+    ["a template with nothing in it", "const { useQuery } = await import(`convex/react`);"],
+    ["mocks", `vi.mock("convex/react", () => ({ useQuery: vi.fn(), useMutation() {} })); jest.mock("convex/react"); vi.unmock("convex/react");`],
+    ["a mock over the real one", `vi.mock("convex/react", async (importOriginal) => { const actual = await importOriginal(); return { ...actual, useQuery: vi.fn() }; });`],
+    ["a mock over the real one, in place", `vi.mock("convex/react", async () => ({ ...(await vi.importActual("convex/react")), useQuery: vi.fn() }));`],
+    ["a mock named by an import()", `vi.mock(import("convex/react"), () => ({ useQuery: vi.fn() }));`],
+  ])("%s", (_, source) => {
+    expect(one(source)).toMatchObject({ out: source.replace(/convex\/react/g, `${COMPAT}/react`), items: [] });
+  });
+
+  test.each([
+    ["src/a.ts", "../convex/_generated/api", "../ember/_generated/api"],
+    ["src/a.ts", "../convex/_generated/api.js", "../ember/_generated/api.js"],
+    ["src/deep/er/a.ts", "../../../convex/_generated/api", "../../../ember/_generated/api"],
+    ["a.ts", "./convex/_generated/api", "./ember/_generated/api"],
+    ["src/a.ts", "~/convex/_generated/api", "~/ember/_generated/api"],
+    ["src/a.ts", "../convex/lib/format", "../ember/lib/format"],
+    ["src/a.ts", "../convex/lib/format.ts", "../ember/lib/format.ts"],
+    ["src/a.ts", "../convex/lib", "../ember/lib"],
+    ["src/a.ts", "../convex/lib/index", "../ember/lib/index"],
+  ])("a module of the functions folder, from %s: %s", (path, from, to) => {
+    expect(one(`import * as m from "${from}"; m.api;\n`, path)).toMatchObject({ out: `import * as m from "${to}"; m.api;\n`, items: [] });
+  });
+
+  test("the types of `dataModel`, a mock of `api`, and an export of the whole of it", () => {
+    const source = `import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";\nvi.mock("../convex/_generated/api", () => ({ api: {} }));\nexport { api } from "../convex/_generated/api";\n`;
+    expect(one(source)).toMatchObject({ out: source.replaceAll("../convex/", "../ember/"), items: [] });
+  });
+
+  test("an alias that only the Convex folder has: a relative path in the same package, and an item for the alias", () => {
+    const r = run({ "tsconfig.json": '{\n  "compilerOptions": {\n    "paths": {\n      "@convex/*": ["./convex/*"]\n    }\n  }\n}', "src/a.ts": 'import { api } from "@convex/_generated/api";\nimport { format } from "@convex/lib/format";\n' });
+    expect(r.text("src/a.ts")).toBe('import { api } from "../ember/_generated/api";\nimport { format } from "../ember/lib/format";\n');
+    expect(r.items).toEqual(["tsconfig.json:4 review alias"]);
+  });
+
+  test("an alias for each folder: the other alias", () => {
+    const r = run({ "tsconfig.json": '{ "compilerOptions": { "baseUrl": ".", "paths": { "@convex/*": ["convex/*"], "@ember/*": ["ember/*"] } } }', "src/a.ts": 'import { api } from "@convex/_generated/api";\n' });
+    expect(r.text("src/a.ts")).toBe('import { api } from "@ember/_generated/api";\n');
+  });
+
+  test("the paths of a config that `tsconfig.json` references, and of one it extends", () => {
+    const files = { "tsconfig.json": '{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }', "tsconfig.app.json": '{ "extends": "./tsconfig.base.json" }', "tsconfig.base.json": '{ // aliases\n "compilerOptions": { "paths": { "#/*": ["./*"] } } }' };
+    expect(run({ ...files, "src/a.ts": 'import { api } from "#/convex/_generated/api";\n' }).text("src/a.ts")).toBe('import { api } from "#/ember/_generated/api";\n');
+  });
+
+  test("`baseUrl`: `convex/react` may be the app's own file, and `convex/_generated/api` is one", () => {
+    const r = run({ "tsconfig.json": '{ "compilerOptions": { "baseUrl": "." } }', "convex/react.ts": "export const mine = 1;", "ember/react.ts": "export const mine = 1;", "src/a.ts": 'import { mine } from "convex/react";\nimport { api } from "convex/_generated/api";\n' });
+    expect(r.text("src/a.ts")).toBe('import { mine } from "ember/react";\nimport { api } from "ember/_generated/api";\n');
+  });
+
+  test("only the names of modules change, whatever else is in the file", () => {
+    const source = `// import { useQuery } from "convex/react";\r\nimport {useQuery} from 'convex/react' // é\r\nconst s = "convex/react", o = { from: "convex/react" };\r\n`;
+    expect(one(source).out).toBe(source.replace("from 'convex/react' //", `from '${COMPAT}/react' //`));
+  });
+
+  test("both folders are one (`migrate convex --in-place`): only the packages move", () => {
+    const r = run({ "src/a.ts": 'import { api } from "../convex/_generated/api";\nimport { useQuery } from "convex/react";\n' }, { ember: "convex" });
+    expect(r.text("src/a.ts")).toBe(`import { api } from "../convex/_generated/api";\nimport { useQuery } from "${COMPAT}/react";\n`);
+  });
+
+  test("the Convex folder is gone already", () => {
+    const cwd = app({ "src/a.ts": 'import { api } from "../convex/_generated/api";\nimport { format } from "../convex/lib/format";\n' });
+    rmSync(join(cwd, "convex"), { recursive: true });
+    expect(migrateClient({ cwd, force: true }).findings).toEqual([]);
+    expect(readFileSync(join(cwd, "src/a.ts"), "utf8")).toBe('import { api } from "../ember/_generated/api";\nimport { format } from "../ember/lib/format";\n');
+  });
+
+  test("a second run changes nothing", () => {
+    const r = run({ "src/a.tsx": 'import { useQuery } from "convex/react";\nimport { api } from "../convex/_generated/api";\nconst c = new ConvexReactClient(import.meta.env.VITE_CONVEX_URL);\n' });
+    const again = migrateClient({ cwd: r.cwd });
+    expect([again.files, again.packages, again.written]).toEqual([[], [], []]);
+  });
+});
+
+describe("leaves to a person", () => {
+  test.each([
+    ["a name that Ember does not have: the import moves, and fails until it is replaced", `import { useQuery, usePaginatedQuery_experimental } from "convex/react";`, "1 manual name", true],
+    ["one of a namespace", `import * as C from "convex/browser"; new C.ConvexClient("x");`, "1 manual name", true],
+    ["a default import", `import convex from "convex/react";`, "1 manual name", true],
+    ["a namespace that goes somewhere as a whole", `import * as C from "convex/react"; use(C);`, "1 review whole-module", true],
+    ["`export *`", `export * from "convex/react";`, "1 review whole-module", true],
+    ["import() that goes somewhere as a whole", `const p = import("convex/react");`, "1 review whole-module", true],
+    ["a mock that gives a name Ember does not have", `vi.mock("convex/react", () => ({ useSubscription: 1 }));`, "1 manual mock", false],
+    ["a mock that cannot be read", `vi.mock("convex/react", () => fakes);`, "1 manual mock", false],
+    ["a mock with something spread into it", `vi.mock("convex/react", () => ({ ...fakes, useQuery: 1 }));`, "1 manual mock", false],
+    ["types declared into the module", `declare module "convex/react" { interface X {} }`, "1 manual declare", false],
+    ["convex/nextjs", `import { fetchQuery } from "convex/nextjs";`, "1 manual module", false],
+    ["convex/react-clerk", `import { ConvexProviderWithClerk } from "convex/react-clerk";`, "1 manual module", false],
+    ["convex/react-auth0", `import { ConvexProviderWithAuth0 } from "convex/react-auth0";`, "1 manual module", false],
+    ["convex-helpers", `import { useQuery } from "convex-helpers/react/cache";`, "1 manual module", false],
+    ["Better Auth's component", `import { ConvexBetterAuthProvider } from "@convex-dev/better-auth/react";`, "1 manual module", false],
+    ["its TanStack Start part", `import { convexBetterAuthReactStart } from "@convex-dev/better-auth/react-start";`, "1 manual module", false],
+    ["another component", `import { useThing } from "@convex-dev/thing/react";`, "1 manual module", false],
+    ["a name put together at run time", "const m = await import(`convex/${name}`);", "1 manual computed", false],
+    ["an address", `const url = "https://happy-animal-123.convex.cloud";`, "1 manual address", false],
+    ["an address in a template", "fetch(`https://${name}.convex.site/hook`);", "1 manual address", false],
+    ["an address in a pattern", String.raw`const own = /\.convex\.cloud$/;`, "1 manual address", false],
+    ["an environment variable", `const url = import.meta.env.VITE_CONVEX_URL;`, "1 review env", false],
+    ["an error by its name", `if (e.name === "ConvexError") show(e.data);`, "1 manual error-text", false],
+    ["an error by its text", `const m = e.message.replace(/^\\[CONVEX .*\\] /, "");`, "1 manual error-text", false],
+    ["an upload", `const url = await convex.mutation(api.files.makeUrl);`, "1 manual upload", false],
+    ["`_generated/server`, in a client", `import "convex/react"; import { query } from "../convex/_generated/server";`, "1 manual backend", true],
+    ["a name that `api` does not have", `import { components } from "../convex/_generated/api";`, "1 manual name", true],
+    ["a file that is in no Ember folder", `import { makeUrl } from "../convex/files";`, "1 manual unresolved", false],
+    ["an alias that nothing here knows", `import { api } from "@acme/backend/_generated/api";`, "1 manual unresolved", false],
+  ])("%s", (_, source, item, moves) => {
+    const x = one(source);
+    expect(x.items).toEqual([item]);
+    expect(x.out !== source).toBe(moves);
+  });
+
+  test("the address given to a client", () => {
+    const x = one(`import { ConvexReactClient } from "convex/react";\nnew ConvexReactClient(url);\nnew ConvexReactClient("http://127.0.0.1:3210");\nnew ConvexReactClient(process.env.NEXT_PUBLIC_CONVEX_URL!);\n`);
+    expect(x.items).toEqual(["2 review address", "3 review address", "4 review env"]);
+  });
+
+  test("backend code outside the functions folder: the file stays whole", () => {
+    const source = `import { v } from "convex/values";\nimport { defineTable } from "convex/server";\n`;
+    expect(one(source)).toMatchObject({ out: source, items: ["2 review backend"] });
+  });
+
+  test("another functions folder: its files are not read, and an import of it is an item", () => {
+    const r = run({ "other/convex/_generated/server.js": "", "other/convex/_generated/api.d.ts": "export declare const api: any;", "other/convex/a.ts": 'import { v } from "convex/values";', "src/a.ts": 'import { api } from "../other/convex/_generated/api";' });
+    expect([r.foreign, r.items, r.files]).toEqual([["other/convex"], ["src/a.ts:1 manual other-app"], []]);
+  });
+
+  test("a package that works with Convex's client: once in each package of the app", () => {
+    const r = run({ ".gitignore": "node_modules", "node_modules/kit/package.json": '{ "name": "kit", "peerDependencies": { "convex": "*" } }', "node_modules/plain/package.json": '{ "name": "plain" }', "src/a.ts": 'import "plain";\nimport { x } from "kit/react";', "src/b.ts": 'import { useQuery } from "convex/react";\nimport { x } from "kit";' });
+    expect(r.items).toEqual(["src/a.ts:2 manual wrapper"]);
+    expect(r.mixed).toEqual([{ package: ".", stays: ["kit"] }]);
+  });
+
+  test("files with code inside, and configs", () => {
+    const r = run({
+      "src/A.vue": '<script setup>\nimport { api } from "../convex/_generated/api";\n</script>',
+      "src/B.svelte": '<script>\nimport { x } from "./x";\n</script>',
+      "vite.config.ts": 'import { x } from "x";\nexport default { optimizeDeps: { include: ["convex/react"] } };',
+      "babel.config.json": '{\n "alias": { "db": "./convex" } }',
+    });
+    expect(r.items.sort()).toEqual(["babel.config.json:2 manual config", "src/A.vue:2 manual not-edited", "vite.config.ts:2 manual config"]);
+  });
+});
+
+describe("the run", () => {
+  const files = { "src/a.tsx": 'import { useQuery } from "convex/react";\nimport { convexQuery } from "@convex-dev/react-query";\n' };
+
+  test("the packages an app needs go into the `package.json` that has `convex`, in its order and formatting", () => {
+    const r = run({ ...files, "package.json": '{\n\t"name": "app",\n\t"files": ["a", "b"],\n\t"devDependencies": {\n\t\t"@types/react": "19",\n\t\t"convex": "1"\n\t},\n\t"dependencies": {}\n}\n' });
+    const version = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+    expect(r.text("package.json")).toBe(`{\n\t"name": "app",\n\t"files": ["a", "b"],\n\t"devDependencies": {\n\t\t"${COMPAT}": "^${version}",\n\t\t"@freecorps/ember-react-query": "^${version}",\n\t\t"@types/react": "19",\n\t\t"convex": "1"\n\t},\n\t"dependencies": {}\n}\n`);
+    expect(r.packages).toEqual([{ file: "package.json", added: [COMPAT, "@freecorps/ember-react-query"] }]);
+  });
+
+  test.each([
+    ["empty dependencies", '{ "dependencies": {} }'],
+    ["none at all", '{ "name": "a" }'],
+    ["after the last one", '{ "dependencies": { "@aa/a": "1" } }'],
+    ["one of Ember's there already", `{ "dependencies": { "@freecorps/ember-react-query": "0.9.1", "convex": "1", "zod": "1" } }`],
+  ])("`package.json`: %s", (_, text) => {
+    const r = run({ ...files, "package.json": text });
+    const now = JSON.parse(r.text("package.json")) as { dependencies: Record<string, string> };
+    expect(Object.keys(now.dependencies)).toEqual(expect.arrayContaining([COMPAT, "@freecorps/ember-react-query"]));
+    if (text.includes("0.9.1")) expect(now.dependencies[COMPAT]).toBe("0.9.1");
+  });
+
+  test("a workspace: each client's own `package.json`, `--src` for some of them, and the half-moved ones first in the report", () => {
+    const r = {
+      "backend/convex/_generated/server.d.ts": "",
+      "backend/convex/_generated/api.d.ts": "export declare const api: any;",
+      "backend/ember/_generated/api.d.ts": "export declare const api: any;",
+      "backend/package.json": '{ "name": "@acme/backend" }',
+      "web/package.json": '{ "dependencies": { "convex": "1" } }',
+      "web/a.tsx": 'import { useQuery } from "convex/react";\nimport { ConvexProviderWithClerk } from "convex/react-clerk";\nimport { api } from "../backend/convex/_generated/api";\n',
+      "mobile/package.json": '{ "dependencies": { "convex": "1" } }',
+      "mobile/a.tsx": 'import { useQuery } from "convex/react";\n',
+    };
+    const all = run(r, { convex: "backend/convex" });
+    expect(all.files.map((f) => f.file)).toEqual(["mobile/a.tsx", "web/a.tsx"]);
+    expect(all.packages.map((p) => p.file)).toEqual(["mobile/package.json", "web/package.json"]);
+    expect(all.text("web/a.tsx")).toContain('from "../backend/ember/_generated/api"');
+    expect(all.mixed).toEqual([{ package: "web", stays: ["convex/react-clerk"] }]);
+    expect(all.report.indexOf("half moved")).toBeLessThan(all.report.indexOf("Needs a decision"));
+    expect(run(r, { convex: "backend/convex", src: ["mobile"] }).files.map((f) => f.file)).toEqual(["mobile/a.tsx"]);
+  });
+
+  test("`convex.json` and `ember.json` say where the functions are", () => {
+    const r = run({ "convex.json": '{ "functions": "server/db/" }', "ember.json": '{ "functionsDir": "server/fn" }', "server/db/_generated/server.js": "", "server/db/x.ts": "export const x = 1;", "server/fn/x.ts": "export const x = 1;", "server/fn/_generated/api.js": "", "src/a.ts": 'import { api } from "../server/db/_generated/api";\nimport { x } from "../server/db/x";\n' });
+    expect(r.text("src/a.ts")).toBe('import { api } from "../server/fn/_generated/api";\nimport { x } from "../server/fn/x";\n');
+  });
+
+  test("files with uncommitted changes: refused, only if they would be edited, and before anything is written", () => {
+    const cwd = app({ ...files, "src/b.ts": 'import { useQuery } from "convex/react";\n', "src/c.ts": "let a;\n", ".gitignore": "node_modules" }, true);
+    put(cwd, { "src/c.ts": "let b;\n" });
+    put(cwd, { "src/b.ts": 'import { useAction } from "convex/react";\n' });
+    expect(() => migrateClient({ cwd })).toThrow(/1 of the files to edit has uncommitted changes[^]*src\/b\.ts/);
+    expect(readFileSync(join(cwd, "src/a.tsx"), "utf8")).toBe(files["src/a.tsx"]);
+    expect(migrateClient({ cwd, dryRun: true })).toMatchObject({ written: [], files: [{ file: "src/a.tsx", imports: 2 }, { file: "src/b.ts", imports: 1 }] });
+    put(cwd, { "src/b.ts": 'import { useQuery } from "convex/react";\n' });
+    expect(migrateClient({ cwd }).written).toHaveLength(3);
+    // One that git has never seen has no way back either.
+    put(cwd, { "src/d.ts": 'import { useQuery } from "convex/react";\n' });
+    expect(() => migrateClient({ cwd })).toThrow("src/d.ts");
+    expect(migrateClient({ cwd, force: true }).written).toHaveLength(1);
+  });
+
+  test("no git: refused without --force. What git ignores is not read", () => {
+    const cwd = app(files);
+    expect(() => migrateClient({ cwd })).toThrow("no git repository");
+    const ignored = app({ ".gitignore": "gen", "gen/a.ts": 'import { useQuery } from "convex/react";\n' }, true);
+    expect(migrateClient({ cwd: ignored }).files).toEqual([]);
+  });
+
+  test("before the backend was converted: refused, and a dry run goes on", () => {
+    const cwd = app({ "src/a.ts": 'import { api } from "../convex/_generated/api";\nimport { format } from "../convex/lib/format";\n' }, true);
+    rmSync(join(cwd, "ember"), { recursive: true });
+    expect(() => migrateClient({ cwd })).toThrow("run `ember migrate convex` and `ember codegen` first");
+    expect(migrateClient({ cwd, dryRun: true })).toMatchObject({ findings: [], files: [{ file: "src/a.ts", imports: 2 }] });
+    rmSync(join(cwd, "convex"), { recursive: true });
+    expect(() => migrateClient({ cwd, dryRun: true })).toThrow("no functions folder");
+  });
+
+  test("the command: --check writes nothing and fails while anything is left, --json and --report", () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const cwd = app(files, true);
+    const at = vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    const report = join(cwd, "r.md");
+    const args = ["convex-client", "--report", report];
+    try {
+      expect(migrateClientCommand([...args, "--check"])).toBe(1);
+      expect(readFileSync(join(cwd, "src/a.tsx"), "utf8")).toBe(files["src/a.tsx"]);
+      expect(migrateClientCommand([...args, "--json", join(cwd, "r.json")])).toBe(0);
+      expect(JSON.parse(readFileSync(join(cwd, "r.json"), "utf8"))).toMatchObject({ files: [{ file: "src/a.tsx", imports: 2 }], findings: [] });
+      expect(readFileSync(report, "utf8")).toContain("`package.json` got `@freecorps/ember-convex-compat`");
+      expect(migrateClientCommand([...args, "--check"])).toBe(0);
+      expect(() => migrateClientCommand(["convex-client", "--native"])).toThrow("not there yet");
+      expect(() => migrateClientCommand(["convex-client", "src"])).toThrow("usage");
+    } finally {
+      for (const m of [log, error, at]) m.mockRestore();
+    }
+  });
+});
