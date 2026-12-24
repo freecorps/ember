@@ -2806,29 +2806,29 @@ export class EmberClient {
   mutation<M extends MutationReference>(ref: M, ...rest: ArgsAndOptions<M, MutationOptions<M["_args"]>>): Promise<M["_returnType"]> {
     const [args, opts] = rest as unknown as [M["_args"] | undefined, MutationOptions<M["_args"]> | undefined];
     if (this.closed) return Promise.reject(new EmberError("closed", "client closed"));
-    // `fromAuth` before the token is known: queued once it is, on the shard of its claim then (kept if it changes later).
-    if (this.awaitsToken(ref, opts)) {
-      let a: Record<string, unknown>;
-      try {
-        // (Copied before the wait: the object is the caller's.)
-        a = copyArgs(toArgs(args));
-      } catch (e) {
-        return Promise.reject(e);
-      }
-      return this.fetchToken()
-        .catch(() => null)
-        .then(() => this.enqueueMutation(ref, a as M["_args"], opts));
-    }
-    return this.enqueueMutation(ref, args, opts);
-  }
-
-  private enqueueMutation<M extends MutationReference>(ref: M, args: M["_args"] | undefined, opts: MutationOptions<M["_args"]> | undefined): Promise<M["_returnType"]> {
-    if (this.closed) return Promise.reject(new EmberError("closed", "client closed"));
-    let shard: string;
     let a: Record<string, unknown>;
     try {
-      // The arguments as they are now: the frame may go out much later (offline), and the object is the caller's.
-      a = copyArgs(toArgs(args));
+      // The arguments as they are now: the frame may go out much later (a token to wait for, offline), and the object
+      // is the caller's. Not of args the plugin made: it finds what it knows of them by the object (`ownsArgs`).
+      a = toArgs(args);
+      if (!this.px?.ownsArgs?.(a)) a = copyArgs(a);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    // `fromAuth` before the token is known: queued once it is, on the shard of its claim then (kept if it changes later).
+    if (this.awaitsToken(ref, opts)) {
+      return this.fetchToken()
+        .catch(() => null)
+        .then(() => this.enqueueMutation(ref, a, opts));
+    }
+    return this.enqueueMutation(ref, a, opts);
+  }
+
+  /** Queues a call with `a` itself, never a copy: `mutation()` made one, and a plugin's `retry` gives args it marked. */
+  private enqueueMutation<M extends MutationReference>(ref: M, a: Record<string, unknown>, opts: MutationOptions<M["_args"]> | undefined): Promise<M["_returnType"]> {
+    if (this.closed) return Promise.reject(new EmberError("closed", "client closed"));
+    let shard: string;
+    try {
       this.checkArgs(getFunctionName(ref), a);
       shard = this.shardOf(opts, ref, a);
     } catch (e) {

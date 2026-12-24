@@ -85,6 +85,12 @@ export interface ClientPlugin {
    * queued while it was refused.
    */
   retry?(mutation: { readonly fn: string; readonly shard: string; readonly args: Record<string, unknown> }, error: Error): Promise<Record<string, unknown>> | undefined;
+  /**
+   * Whether the plugin made `args` (the object `mutation()` was called with) and knows something of that very object.
+   * The client queues it as it is; of any other object it queues a copy, since the caller may change it later. (What
+   * `retry` gives is always queued as it is.) @internal
+   */
+  ownsArgs?(args: Record<string, unknown>): boolean;
   /** The value the app sees for `value` (or a promise of it). */
   result?(value: unknown, call: ClientPluginCall): unknown;
   /** `host` is the client the event is about (the one `attach` gave): after `close` it is never used again. */
@@ -150,6 +156,7 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
       const t = ps.filter((p) => p.mutationArgs);
       return t.length === 1 ? t[0]!.retry?.(m, e) : undefined;
     },
+    ownsArgs: (a) => ps.some((p) => p.ownsArgs?.(a)),
     restoredArgs: (a, c) => rev.reduce<Record<string, unknown> | undefined>((x, p) => (x && p.restoredArgs ? p.restoredArgs(x, c) : x), a),
     result: (v, c) => pipe(v, rev.map((p) => (x: unknown) => (p.result ? p.result(x, c) : x))),
     session: (e, h) => ps.forEach((p) => p.session?.(e, h)),
