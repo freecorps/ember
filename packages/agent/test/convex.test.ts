@@ -184,6 +184,8 @@ test("the users with threads, page by page", () => {
   // A page pinned by its end takes the users that came between.
   thread({ userId: "aa" });
   expect(page({ numItems: 2, cursor: null, endCursor: first.continueCursor })).toEqual({ page: ["a", "aa", "b"], isDone: false, continueCursor: "b" });
+  // Also when nobody is left in it: it ends where it did.
+  expect(page({ numItems: 2, cursor: "c", endCursor: "d" })).toEqual({ page: [], isDone: false, continueCursor: "d" });
 });
 
 // ---------------------------------------------------------------------------------------------- orders of messages

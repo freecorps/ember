@@ -242,7 +242,7 @@
         "react": "19",
         "react-dom": "19",
         "wrangler": "^4.157.0",
-        "zod": "4",
+        "zod": "^4.6.6",
       },
       "peerDependencies": {
         "@freecorps/ember-e2ee": "workspace:^",
