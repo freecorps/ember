@@ -5,7 +5,7 @@ import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm,
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_PART_SIZE, fileKey, proxySigner, s3Signer, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
-import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleStorageRequest } from "../src/files.ts";
+import { DEV_STORAGE_SECRET, actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleStorageRequest } from "../src/files.ts";
 import { fileSignerFromEnv, type R2EventMessage, type Shard } from "../src/index.ts";
 import { schemaRefused } from "./app.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
@@ -159,7 +159,7 @@ describe("files: the headers a stored file is served with (proxy mode)", () => {
     expect((await headersOf(await get({ contentType: "text/plain" }))).disposition).toBeNull();
     expect((await headersOf(await get({ contentType: "image/png", download: "a.png" }))).disposition).toBe(`attachment; filename="a.png"; filename*=UTF-8''a.png`);
     const set = (k: string, v: string) => (u: URL) => (u.searchParams.set(k, v), u);
-    const expired = proxySigner({ secret: (env as unknown as { EMBER_STORAGE_SECRET: string }).EMBER_STORAGE_SECRET }).getUrl(key, { now: 0, expiresIn: 1 });
+    const expired = proxySigner({ secret: DEV_STORAGE_SECRET }).getUrl(key, { now: 0, expiresIn: 1 });
     const missing = signer.getUrl(fileKey("org:headers", "d".repeat(64)), { now: Date.now(), expiresIn: 60 });
     const answers = [await get({}, set("ct", "text/html")), await SELF.fetch(abs(expired)), await SELF.fetch(abs(missing)), await SELF.fetch(abs(missing), { method: "DELETE" }), await SELF.fetch("http://ember/api/storage/none")];
     expect(await Promise.all(answers.map(headersOf))).toEqual([403, 403, 404, 405, 404].map((status) => ({ status, type: "application/json", disposition: null, policy })));
