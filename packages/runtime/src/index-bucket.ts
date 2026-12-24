@@ -19,6 +19,8 @@ import { INDEX_SENDER } from "./index-sender.ts";
 export const GIDX_LIMITS = { lookups: 400, deliveries: 500, upserts: 400, reads: 200 } as const;
 /** A lookup beyond its first unit, known once it ran: a shard with many void entries of the key costs rows, not sources. */
 const lookupUnits = (w: { sources: number; rowsRead: number }): number => Math.floor(w.sources / 10 + w.rowsRead / 1000);
+/** The same for a read of projections: while a new `version` builds, a list passes the rows of the old one. */
+const readUnits = (w: { sent: number; rowsRead: number }): number => Math.floor(w.sent / 25 + w.rowsRead / 1000);
 const deliveryUnits = (calls: ReadonlyArray<{ pairs: readonly unknown[] }>): number => Math.max(1, Math.ceil(calls.reduce((n, c) => n + c.pairs.length, 0) / 50 + calls.length / 8));
 /**
  * After a delivery that was shed, or refused as `old` or `secret`, the indexes it named are not complete for this long: that
@@ -163,8 +165,9 @@ export class IndexBucket extends DirectoryObject {
   readRows(a: ProjectionReadArgs): DirAnswer<ProjectionPage> {
     const bad = this.check(a) ?? this.busy("reads", 1);
     if (bad) return bad;
+    const before = this.projections.rowsRead;
     const page = askProjectionBucket(this.projections, a.q, dirNow());
-    this.reads.charge(Math.floor(page.rows.length / 25));
+    this.reads.charge(readUnits({ sent: page.rows.length, rowsRead: this.projections.rowsRead - before }));
     return { ok: true, ...page };
   }
 

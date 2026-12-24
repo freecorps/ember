@@ -10,7 +10,8 @@ import { dirTest } from "../src/directory.ts";
 import type { EmberConfig } from "../src/index.ts";
 import { GIDX_LIMITS, type GidxOp, type ProjectionReadArgs } from "../src/index-bucket.ts";
 import { shedUntil } from "../src/index-reader.ts";
-import { PROJECTION_SENDER } from "../src/projection-sender.ts";
+import { DUE_IMPORT_HOLD_MS } from "../src/due.ts";
+import { PROJECTION_SENDER, ProjectionSender } from "../src/projection-sender.ts";
 import { Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { gidxStub } from "../src/stubs.ts";
@@ -22,13 +23,13 @@ const N = 16;
 const L = { p: DIR_PROTOCOL, n: N, incarnation: "inc-1" };
 const vars = env as unknown as { EMBER_GIDX: string | undefined };
 
-const schema = defineSchema({ tables: { orders: defineTable({ amount: v.number() }), notes: defineTable({ body: v.string() }) } });
-type Db = { insert(t: string, d: unknown): string; delete(id: string): void; query(t: string): { collect(): Array<{ _id: string; amount: number }> } };
+const schema = defineSchema({ tables: { orders: defineTable({ amount: v.number() }).aggregate("total", { by: [], sum: ["amount"] }), notes: defineTable({ body: v.string() }) } });
+type Db = { insert(t: string, d: unknown): string; delete(id: string): void; query(t: string): { collect(): Array<{ _id: string; amount: number }> }; aggregate(t: string, name: string): { get(key: unknown[]): { sum: { amount: number } } } };
 /** Shards whose `map` throws, by the sum of their orders; and the runs so far, by that sum. */
 let broken = (_sum: number): boolean => false;
 let runs: number[] = [];
 /** One projection a test: a bucket keeps what other tests sent. */
-const projection = (name: string, o: { version?: number; debounceMs?: number } = {}) =>
+const projection = (name: string, o: { version?: number; debounceMs?: number; aggregate?: boolean } = {}) =>
   defineProjection(name, {
     from: ["orders" as never],
     shard: "org",
@@ -37,7 +38,8 @@ const projection = (name: string, o: { version?: number; debounceMs?: number } =
     value: v.object({ sum: v.number() }),
     orderBy: ["sum"],
     map: ({ db }) => {
-      const sum = (db as unknown as Db).query("orders").collect().reduce((n, r) => n + r.amount, 0);
+      const d = db as unknown as Db;
+      const sum = o.aggregate ? d.aggregate("orders", "total").get([]).sum.amount : d.query("orders").collect().reduce((n, r) => n + r.amount, 0);
       runs.push(sum);
       if (broken(sum)) throw new Error(`no sum of ${sum}`);
       return { sum };
@@ -53,9 +55,9 @@ const functions = {
 };
 let current: ProjectionDefinition;
 let app: EmberConfig;
-const deploy = (p: ProjectionDefinition | null, build = 1) => {
+const deploy = (p: ProjectionDefinition | null, build = 1, tables: object = schema) => {
   if (p) current = p;
-  app = { ...config, schema, functions, triggers: undefined, app: defineApp({ projections: p ? [p] : [] }) } as unknown as EmberConfig;
+  app = { ...config, schema: tables, functions, triggers: undefined, app: defineApp({ projections: p ? [p] : [] }) } as unknown as EmberConfig;
   setEmberConfig(app);
   vars.EMBER_GIDX = JSON.stringify(p && build ? { [p.manifest.id]: build } : {});
 };
@@ -74,7 +76,7 @@ const ready = (build = 1) =>
     }),
   );
 
-type Inner = { alarm(i?: object): Promise<void>; driver: { transaction<T>(fn: () => T): T }; proj: { restored(e: string): void }; epoch: string; storedAlarm: number | null };
+type Inner = { alarm(i?: object): Promise<void>; driver: { transaction<T>(fn: () => T): T }; proj: { restored(e: string): void; host: { sync(): Promise<void> } }; epoch: string; storedAlarm: number | null };
 const inside = <T>(name: string, fn: (i: Inner, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(name), (i: Shard, s) => fn(i as unknown as Inner, s));
 const state = (name: string) => inside(name, (_i, s) => s.storage.sql.exec("SELECT due, attempts, error, held, done, build FROM _ember_proj_state").toArray()[0]);
 const run = async (name: string, fn = "put", args: object = { amount: 1 }) => {
@@ -102,6 +104,8 @@ const network = (on: (a: Parameters<Receive>[0], pass: () => ReturnType<Receive>
     return on(a, () => real.call(this, a));
   });
 };
+const begin = async (org: string) => expect(await shardStub(org).importBegin(org, { tables: ["orders"] })).toMatchObject({ ok: true });
+const batch = async (org: string, amount: number) => expect(await shardStub(org).importBatch(org, { table: "orders", docs: [{ _id: makeId("orders", 5, Math.random), _creationTime: 5, amount }] })).toMatchObject({ ok: true });
 const quiet = () => vi.spyOn(console, "error").mockImplementation(() => undefined);
 
 beforeEach(() => {
@@ -193,12 +197,101 @@ describe("from a commit to the list", () => {
     await sent(org, 2);
   });
 
-  it("an import's rows are in the next one, and a restore sends the row again", async () => {
+  it("an import: no `map` runs before its end, also over a restart, and then it reads the aggregates that the end built again", async () => {
+    deploy(projection(own(), { aggregate: true }));
+    await ready();
+    const [had, empty, other] = [fresh(), fresh(), fresh()];
+    await run(had);
+    await sent(had, 1);
+    await run(other);
+    await sent(other, 1);
+    for (const org of [had, empty]) {
+      await begin(org);
+      await batch(org, 40);
+    }
+    // One commit in a shard that is being imported waits with it.
+    await run(had, "put", { amount: 2 });
+    runs = [];
+    await sleep(1_500);
+    for (const org of [had, empty]) await evictDurableObject(shardStub(org));
+    await batch(had, 60);
+    await sleep(1_500);
+    expect([runs, await sumOf(had), await sumOf(empty)]).toEqual([[], 1, null]);
+    // The alarm that is there is for the hold's end.
+    expect(await inside(had, (i) => i.storedAlarm! - Date.now())).toBeGreaterThan(DUE_IMPORT_HOLD_MS / 2);
+    quiet();
+    for (const org of [had, empty]) expect(await shardStub(org).importFinish(org)).toMatchObject({ ok: true });
+    await sent(had, 103);
+    await sent(empty, 40);
+    expect(await inside(had, (_i, s) => s.storage.sql.exec("SELECT k FROM _ember_rt_meta WHERE k = 'projections_import_until'").toArray())).toEqual([]);
+    expect(await read("list", {})).toMatchObject({ complete: true, failing: 0 });
+  });
+
+  it("an import that nobody ends holds them for 15 minutes after its last call, and its late end sends the right value", async () => {
+    deploy(projection(own(), { aggregate: true }));
     const org = fresh();
     await run(org);
     await sent(org, 1);
-    expect(await shardStub(org).importBegin(org, { tables: ["orders"] })).toMatchObject({ ok: true });
-    expect(await shardStub(org).importBatch(org, { table: "orders", docs: [{ _id: makeId("orders", 5, Math.random), _creationTime: 5, amount: 9 }] })).toMatchObject({ ok: true });
+    await begin(org);
+    await batch(org, 100);
+    await inside(org, (_i, s) => void s.storage.sql.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'projections_import_until'", String(Date.now() - 1)));
+    await evictDurableObject(shardStub(org));
+    await inside(org, (i) => i.alarm());
+    // As the shard's own queries see it: the rows are there, and the aggregate is not built.
+    await sent(org, 1);
+    quiet();
+    expect(await shardStub(org).importFinish(org)).toMatchObject({ ok: true });
+    await sent(org, 101);
+  });
+
+  it("an import that begins between two steps of a run stops it before `map`, and one that rolls back leaves neither mark nor alarm", async () => {
+    const org = fresh();
+    await run(org);
+    await sent(org, 1);
+    let began = false;
+    await inside(org, (i) => {
+      const { host } = i.proj;
+      const sync = host.sync;
+      host.sync = async () => {
+        host.sync = sync;
+        await sync();
+        began = (await (i as unknown as Shard).importBegin(org, { tables: ["orders"] })).ok;
+      };
+    });
+    runs = [];
+    await run(org);
+    await until(() => expect(began).toBe(true));
+    await sleep(300);
+    expect([runs, await sumOf(org)]).toEqual([[], 1]);
+    expect(await shardStub(org).importFinish(org)).toMatchObject({ ok: true });
+    await sent(org, 2);
+    const before = await state(org);
+    const alarm = await inside(org, (i) => i.storedAlarm);
+    expect(await shardStub(org).importBatch(org, { table: "orders", strict: true, docs: [{ _id: "none" }] })).toMatchObject({ ok: false });
+    expect([await state(org), await inside(org, (i) => i.storedAlarm)]).toEqual([before, alarm]);
+  });
+
+  it("a migration marks its rows in its own transaction: a cut before the boot goes on loses nothing", async () => {
+    const org = fresh();
+    await run(org);
+    await sent(org, 1);
+    const { held } = (await state(org))!;
+    const p = current;
+    deploy(p, 1, defineSchema({ tables: { orders: defineTable({ amount: v.number(), extra: v.optional(v.string()) }).aggregate("total", { by: [], sum: ["amount"] }), notes: defineTable({ body: v.string() }) } }));
+    // What the boot does after the migration's transaction never happens.
+    const cut = vi.spyOn(ProjectionSender.prototype, "boot").mockImplementation(() => undefined);
+    await evictDurableObject(shardStub(org));
+    expect((await state(org))!.done).toBe(0);
+    expect(cut).toHaveBeenCalled();
+    cut.mockRestore();
+    await evictDurableObject(shardStub(org));
+    await until(async () => expect(await state(org)).toMatchObject({ due: null, done: 1 }));
+    expect((await state(org))!.held).not.toBe(held);
+  });
+
+  it("a restore sends the row again", async () => {
+    const org = fresh();
+    await run(org, "put", { amount: 10 });
     await sent(org, 10);
     const { held } = (await state(org))!;
     await inside(org, (i) => i.driver.transaction(() => i.proj.restored(i.epoch)));
@@ -382,6 +475,31 @@ describe("the bucket", () => {
     await expect(read("list", {})).rejects.toMatchObject({ code: "Unavailable", data: { reason: "directory", retryAfterMs: expect.any(Number) } });
     expect(await at.gidxLookup({ ...L, b, index: "x", dk: new Uint8Array(16), build: 1, check: "s" })).toMatchObject({ ok: true });
     expect(await at.gidxReceive({ ...L, b, calls: [] })).toMatchObject({ ok: true });
+  });
+
+  it("a read is charged by the rows it reads: a list for a `version` that is still being built passes those of the old one", async () => {
+    dirTest.now = () => 2_000_000;
+    await ready();
+    const a = fresh();
+    const b = bucketOf(a);
+    const at = gidxStub(env as never, b);
+    expect(await at.projReceive({ ...L, b, shard: a, calls: [row(a, 1)] })).toMatchObject({ ok: true });
+    await runInDurableObject(at, (_i: Shard, s) => {
+      const { ix } = s.storage.sql.exec("SELECT ix FROM _ember_gidx_indexes WHERE index_id = ?", current.manifest.id).one();
+      s.storage.sql.exec(
+        `WITH RECURSIVE i(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM i WHERE x < 30000)
+         INSERT INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone, failing) SELECT ?, 'org:old-' || x, 'a', 1, 1, 1, '{"sum":1}', '[]', 1, NULL, 0 FROM i`,
+        ix!,
+      );
+    });
+    const list = (version: number) => reads(at).projRead({ ...L, b, q: { proj: current.manifest.id, build: 1, version, order: null, desc: false, after: null, limit: 10 } });
+    const taken = async (version: number, now: number) => {
+      dirTest.now = () => now;
+      for (let n = 0; ; n++) if (n === 300 || !(await list(version)).ok) return n;
+    };
+    // One unit each, and 30 more for the 30,000 rows.
+    expect(await taken(1, 3_000_000)).toBe(GIDX_LIMITS.reads);
+    expect(await taken(2, 4_000_000)).toBe(Math.ceil(GIDX_LIMITS.reads / 31));
   });
 
   it("the alarm deletes the rows of shards that a finished build did not find", async () => {

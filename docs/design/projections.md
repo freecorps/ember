@@ -23,7 +23,7 @@ export const orgSummary = defineProjection("orgSummary", {
 | P1 | **One row per source shard goes to buckets**, not to `global:main`. Upserts of every active tenant into one object is the load that #218 removed from the catalog. Read from actions with `ctx.directory.projection(orgSummary).get / getMany / list`; every answer says `complete`, as `ctx.directory.lookup`. |
 | P2 | **A named target is the second form, and part of #249** (B4): `to: "global:main"` first. Its rows are an ordinary read-only table, read reactively. This is what the issue's first criterion and its DX contract ask for, for a **bounded** number of rows: `maxRows` is enforced at the target, and a source that is refused shows the error in `inspect`. |
 | P3 | `map` reads the shard's state, not a change: one run covers many changes. It is synchronous and read-only, with a query's limits and **no clock**. "Overdue" has to come from a row that changes (`.due()`, #247), or it goes stale with no write to show it. |
-| P4 | A read of a table that `from` does not name throws: it would go stale silently. So does a read of `env`, a public var too, and the ESLint rule for clocks and randomness covers `map`. A `.replicated()` table is refused in `from`: one change to it would make every shard send its row. |
+| P4 | A read of a table that `from` does not name throws: it would go stale silently. So does a read of `env`, a public var too, and the ESLint rule for clocks and randomness covers `map`, and `fetch()` too, whose request would go out at every run. A `.replicated()` table is refused in `from`: one change to it would make every shard send its row. |
 | P5 | What is sent is the whole value with the commit's version, never an increment. A repeated or late call changes nothing. |
 | P6 | The window opens at the **first** change and does not move. One that every write pushes back would never end in a shard that writes all the time. |
 | P7 | A changed `map` is announced by raising `version`: a digest of the bundled code would change with the minifier. **A deploy refuses a changed `value` shape, `from`, `shard` or `orderBy` without a higher `version`**, since it can see those (`manifest.digest`). |
@@ -80,6 +80,8 @@ loses the mark, and holds another nonce of its own by then: the call is `held` a
 | after the target wrote, answer lost | mark | the same or a newer value again |
 | `map` throws | mark and the error | writes go on; retried with backoff; the old row stays, counted as `failing`; without one, `complete: false` |
 | `map` kills the isolate | an overdue mark | a boot that finds one over 1 s late, or one that failed before, counts the attempt, on disk, before it runs `map`, and backs off; if the bucket has no row, it is told first |
+| an import | marks from its batches | **no `map` runs until `importFinish`**, or 15 minutes after the import's last call (meta `projections_import_until`, as the due indexes' hold): a batch writes rows and not the aggregates, so `map` would get a wrong number and no error. The end marks, in its own transaction, every projection that reads an imported table |
+| a migration | tables that may be written again | marked in the migration's transaction |
 | the clock was ahead at a commit | a mark far in the future | a boot caps it at a minute, or the window if that is longer |
 | source restored, also to before it had the projection | a new nonce, marked dirty | calls of the old nonce are `held` |
 | writes lost, and nobody noticed | the row is ahead | the next change finds out (`behind`), or the next build |
@@ -126,7 +128,8 @@ The publisher stays the right tool for a projection **to every shard**; that is 
 | a start that finds a mark over 1 s late, or one that failed | 1 row more |
 | `get` | 1 call |
 | `getMany`, 200 tenants | up to 32 calls, one per bucket |
-| `list`, a page | up to 32 calls |
+| `list`, a page | up to 32 calls. In each bucket the rows shown, and as many places in the order: 28 rows read for a page of 10 by a field and 17 by name, whatever the projection has (measured with 30,000 rows in the bucket, `projection-rows.test.ts`) |
+| `list` for a `version` that is still being built | it passes the rows of the old one to find its own: at worst, while none was sent, 60,008 rows read by a field in a bucket with 30,000, and half of that by name. The bucket admits 200 units of reads a second, and a read takes 1 and one more per 1,000 rows read: 4 such calls a second, 7 by name, and then `DirectoryBusy` |
 
 A shard that changes in every window all month: about $2.20 with 5 s, $0.19 with 60 s. 10,000 of them make 2,000 upserts a second: 63 per bucket with 32 buckets, and
 in one object about twice the ≈ 1,000 a second that `catalog.md` takes as its ceiling, which is why P1 is what it is.

@@ -183,7 +183,6 @@ export class IndexSender {
         s.broken(this.host.epoch());
         this.host.deleteMeta(BROKEN);
       }
-      if (migrated) s.rewind();
     });
   }
 
@@ -198,7 +197,7 @@ export class IndexSender {
     this.source?.carry(from, to);
   }
 
-  /** The tables an import converted to another format. */
+  /** The tables may be in another format: in a migration's transaction, and after an import converted them. */
   rewritten(): void {
     if (this.active) this.write(() => this.source!.rewind());
   }

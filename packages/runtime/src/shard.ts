@@ -1701,6 +1701,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             // rollback left unmaintained (§5.1). With the migration: the next boot sees none, and would not do it.
             this.due.resetStore();
             this.due.migrated(from, schemaVersion, Date.now(), [...(this.metaCache?.keys() ?? [])]);
+            // The same for the rows that the global indexes and the projections have sent, or were sending, of these tables.
+            this.gidx.rewritten();
+            this.proj.rewritten(null);
             // The bucket's report (catalog §7.1, F11): due once after each migration, at `migrated_at + hash(name) mod
             // 1 h`, and with it: nothing would report this schema after a cut between them. A brand-new shard learns its
             // name with its first request: its report is due at the spread's end, and rides on its first registration
@@ -1750,7 +1753,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.epoch = epoch;
     if (!this.refused) this.gidx.boot(migrated);
-    if (!this.refused && this.shardName) this.proj.boot(migrated);
+    if (!this.refused && this.shardName) this.proj.boot();
 
     if (migrated && !trial) await this.recordBookmark("migrate");
     if (migrated) this.ctx.waitUntil(this.reportCatalog(true));
@@ -1878,6 +1881,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       layout: () => this.openLayout(),
       getMeta: (k) => this.getMeta(k),
       setMeta: (k, v) => this.setMeta(k, v),
+      deleteMeta: (k) => this.deleteMeta(k),
       armedAt: () => this.storedAlarm,
       arm: () => this.armAlarm(),
       sync: () => this.ctx.storage.sync(),
@@ -2482,7 +2486,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.catalogBoot();
     if (!this.refused) {
       this.proj = this.openProjections();
-      this.proj.boot(false);
+      this.proj.boot();
     }
     this.indexesBoot();
   }
@@ -9639,24 +9643,31 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   // ------------------------------------------------------------------ import (admin: `ember import`, contracts "Importing from Convex")
 
-  /** Runs an import step; a failure comes back as `{ ok: false }` (`ImportConflict`, `ValidationError`, ...). */
-  private importOp<T>(shard: string, write: boolean, fn: () => T): FileResult<T> {
+  /**
+   * Runs an import step; a failure comes back as `{ ok: false }` (`ImportConflict`, `ValidationError`, ...). `arm`: whether
+   * what it wrote needs the alarm, set in the same transaction.
+   */
+  private importOp<T>(shard: string, write: boolean, fn: () => T, arm?: () => boolean): FileResult<T> {
     this.setShardName(shard);
     if (this.refused) return { ok: false, code: this.refused.code, message: this.refused.message };
     try {
       if (!write) return { ok: true, value: fn() };
       // The rows and the epoch together: a client must never resume from a version that no longer describes the data.
       const epoch = crypto.randomUUID();
+      if (arm) this.beforeArmInside();
       const value = this.driver.transaction(() => {
         const out = fn();
         this.setMeta("epoch", epoch);
         this.gidx.carry(this.epoch, epoch);
         this.proj.carry(this.epoch, epoch);
+        if (arm?.()) this.armInside();
         return out;
       });
+      this.insideEnded(true);
       this.resetForImport(epoch);
       return { ok: true, value };
     } catch (e) {
+      this.insideEnded(false);
       const { code, message } = errorInfo(e);
       return { ok: false, code, message };
     }
@@ -9695,7 +9706,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const gated = await this.importGate(shard);
     if (gated) return gated;
     const r = this.importOp(shard, true, () => this.engine.importer.begin(o));
-    if (r.ok) this.holdDue();
+    if (r.ok) this.holdForImport();
     if (r.ok && !this.refused) this.gidx.rewritten();
     // The tables are in classic storage from here on.
     this.due.resetStore();
@@ -9705,16 +9716,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * An import's call (due-indexes.md §6.4): the due bindings wait for its end, or 15 minutes after its last call. Their
-   * handlers read tables a later batch may bring: a missing reference must not look like a deleted one.
+   * handlers read tables a later batch may bring: a missing reference must not look like a deleted one. The projections
+   * wait too (`ProjectionSender.holdForImport`).
    */
-  private holdDue(): void {
-    if (!this.refused) this.due.holdForImport(Date.now());
+  private holdForImport(): void {
+    if (this.refused) return;
+    this.due.holdForImport(Date.now());
+    this.proj.holdForImport();
   }
 
   async importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<FileResult<ImportBatchResult & { deleted: number }>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
-    this.holdDue();
+    this.holdForImport();
     // `global:main`'s `.replicated()` tables (#371): a batch logs its changes as a commit does (both layouts deliver them
     // from the log), inside its transaction, so the migration's pause and the pull layout's cap refuse it whole.
     let logged = false;
@@ -9735,23 +9749,28 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         touched = true;
       }
     } : undefined;
+    // The push drain or the publisher's turn, as after a commit that logged; or what waits for the import's end.
+    const arm = () => logged || this.due.needsArm || (projected && this.proj.nextAt(Date.now()) !== null);
     const out = this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) }) : { written: 0, invalid: [] };
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };
       if (touched) this.setMeta("version", String(this.version + 1));
+      this.due.dropCaches(o.table);
       return { ...r, deleted: d.deleted };
-    });
+    }, arm);
     if (out.ok && touched) this.version++;
-    // The push drain or the publisher's turn, as after a commit that logged.
-    this.due.dropCaches(o.table);
-    if (logged || this.due.needsArm || (projected && this.proj.nextAt(Date.now()) !== null)) this.armAlarm();
+    if (!out.ok) {
+      // The hold was renewed all the same.
+      this.due.dropCaches(o.table);
+      if (this.due.needsArm) this.armAlarm();
+    }
     return out;
   }
 
   async importFiles(shard: string, rows: ImportFileRow[]): Promise<FileResult<{ written: number }>> {
     const gated = await this.importGate(shard);
     if (gated) return gated;
-    this.holdDue();
+    this.holdForImport();
     const r = this.importOp(shard, true, () => this.engine.importer.files(rows));
     if (this.due.needsArm) this.armAlarm();
     return r;
@@ -9760,17 +9779,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Derived state after the batches; staged indexes are filled by the alarm's backfill. */
   async importFinish(shard: string): Promise<FileResult<ImportFinishResult>> {
     const r = this.importOp(shard, true, () => {
+      const written = this.engine.importer.touched();
       const out = this.engine.importer.finish();
       // With the staged indexes: nothing else would fill them.
       if (out.staged.length) this.setMeta("backfill", "1");
+      // The aggregates are other ones now, also where a row was sent since the last batch: after a pause longer than the hold.
+      this.proj.rewritten(written);
+      this.proj.releaseImport();
+      // Failed, it is called again: the rows still wait for it.
+      this.due.resetStore();
+      this.due.releaseImport();
+      this.lastArmed = undefined;
+      this.resetAlarmCache();
       return out;
-    });
-    this.due.resetStore();
-    // Failed, it is called again: the rows still wait for it.
-    if (r.ok) this.due.releaseImport();
-    this.lastArmed = undefined;
-    this.resetAlarmCache();
-    this.armAlarm();
+    }, () => true);
+    if (!r.ok) {
+      this.due.resetStore();
+      this.lastArmed = undefined;
+      this.resetAlarmCache();
+      this.armAlarm();
+    }
     this.kickOutbox();
     return r;
   }

@@ -5,6 +5,7 @@
 import { DIR_PROTOCOL, partitionOf, ProjectionSource, shardKindOf, type DirLayoutRecord, type ProjectionCall, type ProjectionDefinition, type ProjectionReply, type ProjectionValue } from "@freecorps/ember-server";
 import { withTimeout } from "./directory-merge.ts";
 import type { DirAnswer } from "./directory.ts";
+import { DUE_IMPORT_HOLD_MS } from "./due.ts";
 import type { ProjectionReceiveArgs } from "./index-bucket.ts";
 import { backoffMs, buildsOf, Pause } from "./index-sender.ts";
 import type { DoSqlDriver } from "./sql-driver.ts";
@@ -21,6 +22,8 @@ export const PROJECTION_SENDER = {
 
 /** Meta: the shard has the table of the marks. */
 const NOTED = "projections";
+/** Meta: until when an import that is under way holds them (`holdForImport`). */
+const IMPORT = "projections_import_until";
 
 export type ProjectionSenderHost = {
   driver: DoSqlDriver;
@@ -37,6 +40,7 @@ export type ProjectionSenderHost = {
   layout(): DirLayoutRecord | null;
   getMeta(k: string): string | null;
   setMeta(k: string, v: string): void;
+  deleteMeta(k: string): void;
   armedAt(): number | null;
   arm(): void;
   /** What the turn wrote is on disk once it resolves. */
@@ -56,6 +60,8 @@ export class ProjectionSender {
   private fallback = 0;
   /** An alarm turn waits for the run: it arms, not the run's end. */
   private inTurn = false;
+  /** `IMPORT`, once it was read. */
+  private importUntil: number | null | undefined;
   /** The last commit left a mark. */
   private marked = false;
   /** Something threw that is not `map`: a table that cannot be read or written. */
@@ -92,23 +98,60 @@ export class ProjectionSender {
     if (this.host.getMeta(NOTED) === null) this.host.setMeta(NOTED, "1");
   }
 
-  /** At every boot of a shard that has its name, and when it gets it, before a commit. `migrated`: the tables may have been rewritten. */
-  boot(migrated: boolean): void {
+  /** At every boot of a shard that has its name, and when it gets it, before a commit. */
+  boot(): void {
     if (!this.concerned) return;
     this.host.driver.transaction(() => {
       this.note();
       this.source.open(this.host.epoch(), Date.now());
-      if (migrated) this.source.rewritten(null, Date.now());
     });
+  }
+
+  /** In the transaction that changed the tables without a commit: a migration (null: any may be another), or an import's end. */
+  rewritten(tables: ReadonlySet<string> | null): void {
+    if (this.active) this.source.rewritten(tables, Date.now());
+  }
+
+  /**
+   * At every call of an import: no `map` runs until its end, or 15 minutes after its last call. Its batches write rows and
+   * not the aggregates, which `importFinish` builds again: until then `map` would get a wrong number and no error.
+   */
+  holdForImport(): void {
+    if (this.active) this.host.setMeta(IMPORT, String((this.importUntil = Date.now() + DUE_IMPORT_HOLD_MS)));
+  }
+
+  /** In the transaction of an import's end. */
+  releaseImport(): void {
+    if (this.importHold === null) return;
+    this.host.deleteMeta(IMPORT);
+    this.importUntil = null;
+  }
+
+  private get importHold(): number | null {
+    if (this.importUntil === undefined) this.importUntil = ((v) => (v === null ? null : Number(v)))(this.host.getMeta(IMPORT));
+    return this.importUntil;
+  }
+
+  /** When something is to run (null: never), whatever the shard may send. */
+  private dueAt(): number | null {
+    const at = this.source.nextAt();
+    return at === null ? null : Math.max(at, this.importHold ?? 0);
+  }
+
+  /** The shard may run `map` and send. */
+  private get free(): boolean {
+    return this.host.sendsAs() !== null && (this.importHold ?? 0) <= Date.now();
   }
 
   /** A transaction, or a part of one, rolled back: the marks it made are gone (`DoSqlDriver.onRollback`). */
   rolledBack(): void {
     this.source.rolledBack();
+    this.importUntil = undefined;
   }
 
   /** In the transaction of a restore's end. */
   restored(epoch: string): void {
+    this.importUntil = undefined;
     if (!this.concerned) return;
     this.note();
     this.source.broken(epoch, Date.now());
@@ -131,7 +174,7 @@ export class ProjectionSender {
 
   /** The commit left a mark, and no alarm is due by the end of its window. */
   get needsArm(): boolean {
-    const due = this.marked ? this.source.nextAt() : null;
+    const due = this.marked ? this.dueAt() : null;
     if (due === null) return false;
     const at = this.host.armedAt();
     return at === null || at > due;
@@ -148,7 +191,7 @@ export class ProjectionSender {
   nextAt(now: number): number | null {
     if (!this.active || this.host.sendsAs() === null || !this.layout) return null;
     if (this.running) return this.fallback > now ? this.fallback : (this.fallback = now + PROJECTION_SENDER.fallbackMs);
-    const at = this.source.nextAt();
+    const at = this.dueAt();
     return at === null ? null : Math.max(at, this.pause.until);
   }
 
@@ -206,7 +249,9 @@ export class ProjectionSender {
 
   /** What is due now, up to the first one that may have ended an isolate: it goes last, and the next time first and alone. */
   private begin(): string[] {
-    if (this.host.sendsAs() === null) return [];
+    if (!this.free) return [];
+    // The hold of an import that nobody ended.
+    this.releaseImport();
     const ids: string[] = [];
     for (;;) {
       const next = this.host.driver.transaction(() => this.source.begin(Date.now()));
@@ -217,7 +262,8 @@ export class ProjectionSender {
   }
 
   private map(id: string): ProjectionCall | null {
-    if (this.host.sendsAs() === null) return this.source.forgetRuns(), null;
+    // An import may have begun since `begin`.
+    if (!this.free) return this.source.forgetRuns(), null;
     const p = this.own.get(id)!;
     return this.host.driver.transaction(() =>
       this.source.call(id, this.host.version(), Date.now(), () => {
