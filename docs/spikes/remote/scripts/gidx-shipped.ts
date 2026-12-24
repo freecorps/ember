@@ -4,6 +4,7 @@
 //
 //   bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/gidx-shipped.ts local    # `ember dev`, a small load
 //   bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/gidx-shipped.ts remote   # FreeCorps account
+//   ... gidx-shipped.ts plan      # the remote deploy's dry run: it reads the account and creates nothing
 //   ... gidx-shipped.ts destroy   # the teardown alone (idempotent)
 //
 // `remote` always tears down before it exits, after an error or a signal too. The run's name and admin token are in
@@ -20,7 +21,7 @@ import { dev, type DevSession } from "../../../../packages/cli/src/dev.ts";
 import { init } from "../../../../packages/cli/src/init.ts";
 
 const MODE = process.argv[2] ?? "";
-if (!["local", "remote", "destroy"].includes(MODE)) throw new Error("usage: gidx-shipped.ts local|remote|destroy");
+if (!["local", "plan", "remote", "destroy"].includes(MODE)) throw new Error("usage: gidx-shipped.ts local|plan|remote|destroy");
 const LOCAL = MODE === "local";
 const TMP = join(import.meta.dir, "../../../../packages/cli/.tmp");
 const STATE = join(TMP, "ember-bench-gidx-state.json");
@@ -107,7 +108,7 @@ export default defineSchema({
   tables: {
     /** \`at\`: the clock of the commit. */
     items: defineTable({ key: v.string(), phase: v.string(), at: v.number() }).index("by_key", ["key"], { global: true }),
-    ticks: defineTable({ at: v.union(v.number(), v.null()), left: v.number(), rows: v.number(), phase: v.string() }).index("by_at", ["at"]).due("at", internal.bench.tick, { batch: 1 }),
+    ticks: defineTable({ at: v.union(v.number(), v.null()), left: v.number(), rows: v.number(), phase: v.string(), late: v.number() }).index("by_at", ["at"]).due("at", internal.bench.tick, { batch: 1 }),
   },
 });
 `;
@@ -118,22 +119,30 @@ const APP = `import { EmberError, v } from "@freecorps/ember-server";
 import { internal } from "./_generated/api";
 import { dueArgs, internalAction, internalMutation, internalQuery } from "./_generated/server";
 
-/** One second of a tenant's load, then the next, a second after this one was due: a late turn does not slow the load down. */
+/**
+ * One second of a tenant's load, then the next, a second after this one was due: a late turn does not slow the load down. One that
+ * is more than a second late writes the seconds it missed too (\`late\`): a row left at a time that has passed would be put off, with a backoff.
+ */
 export const tick = internalMutation({ args: dueArgs("ticks"), handler: (ctx, { ids }) => {
   for (const id of ids) {
-    const { at, left, rows, phase } = ctx.db.get(id)!;
-    for (let j = 0; j < rows; j++) ctx.db.insert("items", { key: \`\${phase}:\${ctx.shard}:\${left}:\${j}\`, phase, at: ctx.now });
-    ctx.db.patch(id, { at: left > 1 ? at! + 1_000 : null, left: left - 1 });
+    const { at, left, rows, phase, late } = ctx.db.get(id)!;
+    let [next, n] = [at!, left];
+    do {
+      for (let j = 0; j < rows; j++) ctx.db.insert("items", { key: \`\${phase}:\${ctx.shard}:\${n}:\${j}\`, phase, at: ctx.now });
+      [next, n] = [next + 1_000, n - 1];
+    } while (n > 0 && next <= ctx.now + 20);
+    ctx.db.patch(id, { at: n > 0 ? next : null, left: n, late: late + left - n - 1 });
   }
 } });
-export const start = internalMutation({ shard: "org", args: { at: v.number(), seconds: v.number(), rows: v.number(), phase: v.string() }, handler: (ctx, { at, seconds, rows, phase }) => void ctx.db.insert("ticks", { at, left: seconds, rows, phase }) });
+export const start = internalMutation({ shard: "org", args: { at: v.number(), seconds: v.number(), rows: v.number(), phase: v.string() }, handler: (ctx, { at, seconds, rows, phase }) => void ctx.db.insert("ticks", { at, left: seconds, rows, phase, late: 0 }) });
 export const put = internalMutation({ shard: "org", args: { key: v.string(), phase: v.string() }, handler: (ctx, a) => void ctx.db.insert("items", { ...a, at: ctx.now }) });
 export const keys = internalQuery({ shard: "org", args: { phase: v.string() }, handler: (ctx, { phase }) => ctx.db.query("items").collect().filter((i) => i.phase === phase).map((i) => i.key) });
-/** Rows of the load (no probes) by the second of their commit, and what is still to come. */
+/** Rows of the load (no probes) by the second of their commit, what is still to come, and the seconds that a late turn wrote with its own. */
 export const load = internalQuery({ shard: "org", args: { phase: v.string() }, handler: (ctx, { phase }) => {
   const seconds: Record<string, number> = {};
   for (const i of ctx.db.query("items").collect()) if (i.phase === phase && i.key.startsWith(phase + ":")) seconds[Math.floor(i.at / 1_000)] = (seconds[Math.floor(i.at / 1_000)] ?? 0) + 1;
-  return { seconds, left: ctx.db.query("ticks").collect().reduce((a, t) => a + t.left, 0) };
+  const ticks = ctx.db.query("ticks").collect();
+  return { seconds, left: ticks.reduce((a, t) => a + t.left, 0), late: ticks.reduce((a, t) => a + (t.phase === phase ? t.late : 0), 0) };
 } });
 export const loads = internalAction({ args: { phase: v.string() }, handler: async (ctx, a) => await ctx.shards.fanOut("org", internal.bench.load, a, { concurrency: 32 }) as unknown[] });
 
@@ -214,6 +223,7 @@ function writeProject() {
   if (account) cfg.account = account;
   cfg.metrics = { enabled: false };
   cfg.dashboard = false;
+  cfg.environments = { [ENV]: {} };
   writeFileSync(join(ROOT, "ember.json"), JSON.stringify(cfg, null, 2) + "\n");
   writeFileSync(join(ROOT, "ember/schema.ts"), SCHEMA);
   writeFileSync(join(ROOT, "ember/bench.ts"), APP);
@@ -257,12 +267,12 @@ const spread = (xs: readonly number[]) => ({ n: xs.length, p50: pct(xs, 50), p99
 
 /** The rows of a phase's load by the second of their commit, over every tenant. */
 async function committed(phase: string) {
-  const all = (await run(MAIN, "loads", { phase })) as Array<{ shard: string; ok: boolean; value: { seconds: Record<string, number>; left: number }; error?: unknown }>;
+  const all = (await run(MAIN, "loads", { phase })) as Array<{ shard: string; ok: boolean; value: { seconds: Record<string, number>; left: number; late: number }; error?: unknown }>;
   const bad = all.filter((r) => !r.ok);
   if (bad.length) throw new Error(`${bad.length} shards did not answer: ${JSON.stringify(bad[0])}`);
   const seconds = new Map<number, number>();
   for (const r of all) for (const [s, n] of Object.entries(r.value.seconds)) seconds.set(Number(s), (seconds.get(Number(s)) ?? 0) + n);
-  return { seconds, left: all.reduce((a, r) => a + r.value.left, 0) };
+  return { seconds, left: all.reduce((a, r) => a + r.value.left, 0), late: all.reduce((a, r) => a + r.value.late, 0) };
 }
 
 const writtenBy = async (orgs: readonly string[]) => {
@@ -350,13 +360,13 @@ async function phase(p: Phase) {
     for (const k of Object.keys(swept) as Array<keyof typeof swept>) swept[k] += r[k];
   });
   const sweepMs = Date.now() - from;
-  const { seconds, left } = await committed(p.name);
+  const { seconds, left, late } = await committed(p.name);
   const perSecond = Array.from({ length: p.seconds }, (_, i) => seconds.get(at / 1_000 + i) ?? 0);
   const all = [...seconds.values()].reduce((a, n) => a + n, 0);
   const [bySend, byAck] = [spread(probes.map((x) => x.fromSend)), spread(probes.map((x) => x.fromAck))];
   const early = probes.filter((x) => x.early > 0).map((x) => x.earlyMs);
   const got = {
-    offeredPerSecond: rate, acceptedPerSecond: perSecond, accepted: all, left, colos: [...colos].sort(), probes: probes.length, notFound: probes.filter((x) => !x.found).length,
+    offeredPerSecond: rate, acceptedPerSecond: perSecond, accepted: all, left, lateSeconds: late, colos: [...colos].sort(), probes: probes.length, notFound: probes.filter((x) => !x.found).length,
     commitToLookup: { fromSend: bySend, fromAck: byAck }, lookupMs: spread(lookups), lookupErrors: errors,
     completeWithoutTheRow: { probes: early.length, lastMsAfterAck: early.length ? Math.max(...early) : null },
     sweep: { afterMs: from - end, tookMs: sweepMs, ...swept },
@@ -492,6 +502,17 @@ if (LOCAL) {
   process.exit(passed() ? 0 : 1);
 }
 
+if (MODE === "plan") {
+  await connect();
+  writeProject();
+  try {
+    const r = await deploy(loadProject(ROOT), { env: ENV, adminToken: st.adminToken, registryName: REGISTRY, token, dryRun: true, log: (l) => say(`  deploy: ${l}`) });
+    say("the deploy's dry run went through; rows can be counted:", { bindings: r.plan.metadata.bindings.length, resourcesOfThisRun: names(await listed(OURS)), billed: await billedRows() });
+  } finally {
+    rmSync(ROOT, { recursive: true, force: true });
+  }
+  process.exit(0);
+}
 if (MODE === "destroy") process.exit((await teardown()) ? 0 : 1);
 
 // remote

@@ -13,7 +13,8 @@ Driver and app: [`scripts/gidx-shipped.ts`](scripts/gidx-shipped.ts) (`local | r
 
 **The app.** One shard kind `org` (`locationHint: "enam"`) with a table `items`, whose `key` has a global index. A table with a
 due index makes the load inside the shards: each tenant writes its rows once a second, and arms the next second from the time
-this one was due, so a late turn does not slow the load down. The driver sends no request per write. All data is synthetic.
+this one was due, so a late turn does not slow the load down. A turn that is more than a second late writes the seconds it missed in
+its own commit; the run counts them, and the rules on the load below judge what that does to the rate. The driver sends no request per write. All data is synthetic.
 
 | Phase | Tenants | Load | Probes |
 |---|---|---|---|
@@ -91,6 +92,13 @@ signal too, and it is verified by listing Workers, queues, buckets, databases an
 
 **Duration and cost.** About 25 minutes, much of it waiting for that count, one `ember deploy` (two versions, since it builds an index). At list price, as if nothing of
 the plan's allowance were left: 775,000 rows written are $0.78, and the requests, rows read and duration a few cents more. Under $1.
+
+**The first attempt (2026-12-24) was invalid, before anything was deployed.** The CLI refused the driver's own project file, which did
+not declare the environment that it deploys to ([`evidence/gidx-shipped-r29-attempt1.json`](evidence/gidx-shipped-r29-attempt1.json)):
+nothing was created, and no row written. The driver now declares it, and `gidx-shipped.ts plan` runs the deploy's dry run on the
+account. The next local check, on a busy laptop, was invalid too: a turn that ran more than a second late left its row at a time
+that had passed, which Ember puts off with a backoff (`left due`, due-indexes.md), so the load fell behind for good. The load
+app now writes the missed seconds at once, as said above. Phases and pass rules are the same.
 
 **Local check.** `gidx-shipped.ts local` runs the same app and rules against `ember dev` with a small load
 ([`evidence/gidx-shipped-r29-local.json`](evidence/gidx-shipped-r29-local.json): all pass). It checks the driver and gives the rows,

@@ -1,0 +1,27 @@
+{
+ "mode": "remote",
+ "startedAt": "2026-12-24T15:51:57.413Z",
+ "worker": "ember-bench-gidx-f72bd7-run",
+ "checks": [],
+ "invalid": [
+  "ConfigError: Unknown environment \"run\". Known: prod, dev\n    at resolveEnv (<path>    at deployOnce (<path>    at deploy (<path>    at doDeploy (<path>    at <path>    at processTicksAndRejections (native:7:39)"
+ ],
+ "teardown": {
+  "at": "2026-12-24T15:52:28.762Z",
+  "before": {
+   "workers": [],
+   "queues": [],
+   "buckets": [],
+   "d1": [],
+   "namespaces": []
+  },
+  "after": {
+   "workers": [],
+   "queues": [],
+   "buckets": [],
+   "d1": [],
+   "namespaces": []
+  },
+  "gone": true
+ }
+}

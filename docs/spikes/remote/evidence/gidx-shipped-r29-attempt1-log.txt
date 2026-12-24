@@ -1,0 +1,10 @@
+[2026-12-24T15:52:08.233Z] INVALID: ConfigError: Unknown environment "run". Known: prod, dev
+    at resolveEnv (<path>
+    at deployOnce (<path>
+    at deploy (<path>
+    at doDeploy (<path>
+    at <path>
+    at processTicksAndRejections (native:7:39)
+[2026-12-24T15:52:16.157Z] teardown: before {"workers":[],"queues":[],"buckets":[],"d1":[],"namespaces":[]}
+[2026-12-24T15:52:28.762Z] teardown verified by listing: no ember-bench-gidx-f72bd7-* resource is left {"workers":[],"queues":[],"buckets":[],"d1":[],"namespaces":[]}
+[2026-12-24T15:52:28.764Z] remote: NOT every check passed (or the run is invalid)
