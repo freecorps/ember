@@ -134,7 +134,7 @@ function modelContentPart(p: Fields): unknown {
   return p;
 }
 
-function modelPart(p: Fields): unknown {
+export function modelPart(p: Fields): unknown {
   const own = (x: Fields) => defined({ type: p.type, ...x, providerOptions: p.providerOptions, providerMetadata: p.providerMetadata });
   switch (p.type) {
     case "text":
