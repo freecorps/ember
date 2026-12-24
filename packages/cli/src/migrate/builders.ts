@@ -23,6 +23,7 @@
 
 import ts from "typescript";
 import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { dbArgs, dbTable } from "./db-call.ts";
 import { replacedMember } from "./own-ctx.ts";
 import { BUILDERS, CUSTOM_BUILDERS, isServerModule, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
@@ -761,7 +762,7 @@ export function innerUses(a: Analysis, fn: FnNode): InnerUses | undefined {
     const name = `db.${x.parent.name.text}`;
     const call = outer(x.parent).parent;
     if (!WRITES.has(name) || !ts.isCallExpression(call) || skipOuter(call.expression) !== x.parent) return reads.has(x.parent.name.text);
-    tables.add(tableOf(call, name) ?? tableByType(a, call));
+    tables.add(dbTable(a.checker, x.parent.name.text, call.arguments));
     return true;
   };
   /** A name that holds it. */
@@ -1221,7 +1222,7 @@ class Reader {
     }
     const call = queryChain(at.parent);
     if (!call) return bad();
-    if (WRITES.has(name)) this.written.add(tableOf(at.parent, name) ?? tableByType(this.a, at.parent));
+    if (WRITES.has(name)) this.written.add(dbTable(this.a.checker, name.slice("db.".length), at.parent.arguments));
     if (WRITES.has(name) && !fires && !this.isUntriggered(at.parent, name)) this.reasons.add(HOW.writes(norm(at.parent, 60)));
     const other = WRITES.has(name) && typeof fires === "object" ? this.firesOther(at.parent, name, fires) : undefined;
     if (other) this.reasons.add(HOW.writesOther(norm(at.parent, 60), other));
@@ -1232,13 +1233,13 @@ class Reader {
   private isUntriggered(call: ts.CallExpression, name: string): boolean {
     const tables = triggeredTables(this.a);
     if (!tables) return false;
-    const table = tableOf(call, name);
+    const table = tableOf(this.a, call, name);
     return !tables.size || (table !== undefined && !tables.has(table));
   }
 
   /** The table of a write that has a trigger of another `Triggers` than the one that wraps its `db`; one that is not known may. */
   private firesOther(call: ts.CallExpression, name: string, by: ts.VariableDeclaration): string | undefined {
-    const table = tableOf(call, name) ?? tableByType(this.a, call);
+    const table = dbTable(this.a.checker, name.slice("db.".length), call.arguments);
     return this.a.triggerRegistrations.find((r) => !r.registry.declarations?.includes(by) && (table === undefined || r.table === table))?.table;
   }
 
@@ -1331,16 +1332,10 @@ const promiseAll = (n: ts.Node): boolean =>
 /** Whether `n` is written in `of`. */
 const isWithin = (n: ts.Node, of: ts.Node): boolean => n === of || (!!n.parent && isWithin(n.parent, of));
 /** The table a write names: `db.insert("t", doc)`, `db.patch("t", id, doc)`. */
-function tableOf(call: ts.CallExpression, name: string): string | undefined {
-  const table = call.arguments.length > (name === "db.insert" || name === "db.delete" ? 1 : 2) ? skipOuter(call.arguments[0]!) : undefined;
-  return table && ts.isStringLiteralLike(table) ? table.text : undefined;
-}
-/** The table of the id a write is given, by its type: `Id<"books">`. */
-function tableByType(a: Analysis, call: ts.CallExpression): string | undefined {
-  const [id] = call.arguments;
-  const s = id && a.checker.getTypeAtLocation(id).getProperty("__tableName");
-  const t = s && a.checker.getTypeOfSymbolAtLocation(s, id);
-  return t?.isStringLiteral() ? t.value : undefined;
+function tableOf(a: Analysis, call: ts.CallExpression, name: string): string | undefined {
+  const { table } = dbArgs(a.checker, name.slice("db.".length), call.arguments);
+  const x = table && skipOuter(table);
+  return x && ts.isStringLiteralLike(x) ? x.text : undefined;
 }
 /** A declaration outside every function. */
 export function isTopLevel(d: ts.Node): boolean {

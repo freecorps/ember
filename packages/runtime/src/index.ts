@@ -143,6 +143,7 @@ export type {
   ResolvedCron,
   EmberAuthHook,
   EmberAuthVerifyOptions,
+  TokenRenewal,
   EmberConfig,
   ReplicasConfig,
   ReplicationSourceRpc,

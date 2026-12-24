@@ -1,6 +1,6 @@
 // `ember dev` end to end in Miniflare: one incremental esbuild context for the session's Worker bundles, and the
 // watchers on ember/, .dev.vars (new values, no rebuild) and ember.json (config loaded again, rebuilt).
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildWorker, createWorkerBuildContext } from "../src/build.ts";
@@ -124,6 +124,25 @@ describe("ember dev", () => {
     await logged(/ember\.json: reloaded/, from);
     await session.idle();
     rmSync(join(dir, "backend"), { recursive: true, force: true });
+  });
+
+  it("idle() waits for a reload that is still in the watcher's debounce (#673)", async () => {
+    const file = "saved-just-now.ts";
+    const saved = new Promise<void>((r) => {
+      const w = watch(join(dir, "ember"), { recursive: true }, (_event, f) => {
+        if (String(f) !== file) return;
+        w.close();
+        r();
+      });
+    });
+    const { builds } = session.stats;
+    writeFileSync(join(dir, "ember", file), "export const saved = 1;\n");
+    await saved;
+    // The session's own watcher hears it at the same time as this one.
+    await new Promise((r) => setTimeout(r, 25));
+    expect(session.stats.builds).toBe(builds);
+    await session.idle();
+    expect(session.stats.builds).toBe(builds + 1);
   });
 });
 

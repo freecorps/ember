@@ -109,6 +109,21 @@ afterEach(() => {
 });
 
 describe("convexTest: the basics", () => {
+  it("ctx.db.get(table, id) and the writes with the table first, in a function and in t.run (#662)", async () => {
+    const notes = {
+      read: query({ args: { id: v.id("messages") }, handler: (ctx, { id }) => ctx.db.get("messages", id)?.body ?? null }),
+      edit: mutation({ args: { id: v.id("messages"), body: v.string() }, handler: (ctx, { id, body }) => void ctx.db.patch("messages", id, { body }) }),
+      wrong: mutation({ args: { id: v.any() }, handler: (ctx, { id }) => void ctx.db.delete("tasks", id as never) }),
+    };
+    const t = convexTest(schema, { notes });
+    const id = await t.run((ctx) => ctx.db.insert("messages", { author: "ana", body: "a" }));
+    await t.mutation(unsafeRef<"mutation">("notes:edit"), { id, body: "b" });
+    expect(await t.query(unsafeRef<"query">("notes:read"), { id })).toBe("b");
+    await expect(t.mutation(unsafeRef<"mutation">("notes:wrong"), { id })).rejects.toThrow(/is not an id of tasks/);
+    await expect(t.run((ctx) => ctx.db.get("tasks", id as never))).rejects.toThrow(/is not an id of tasks/);
+    expect(await t.run((ctx) => ctx.db.get("messages", id))).toMatchObject({ body: "b" });
+  });
+
   it("mutations and queries, as convex-test's first example", async () => {
     const t = convexTest(schema, modules);
     await t.mutation(api.messages.send, { body: "Hi!", author: "Sarah" });

@@ -99,6 +99,18 @@ createTool({ args: q1, handler: async () => 1 });
 // @ts-expect-error a mutation or an execute
 createTool({ inputSchema: q1, execute: async () => 1, mutation: c.threads.updateThread });
 
+// Approvals: answered in a mutation, or an action.
+is<Equal<ReturnType<typeof bot.approveToolCall<MutationCtx>>, { messageId: string }>>();
+is<Equal<ReturnType<typeof bot.denyToolCall<ActionCtx>>, Promise<{ messageId: string }>>>();
+bot.respondToToolCallApprovals(m, { threadId: "t", decisions: [{ approvalId: "a", approved: false, reason: "no" }] });
+bot.addToolOutput(m, { threadId: "t", tool: "find", toolCallId: "c", output: 1 });
+bot.addToolOutput(m, { threadId: "t", tool: "find", toolCallId: "c", state: "output-error", errorText: "no" });
+// @ts-expect-error a query answers nothing
+bot.approveToolCall(q, { threadId: "t", approvalId: "a" });
+// @ts-expect-error no durable turns
+bot.approveToolCall(m, { threadId: "t", approvalId: "a", generate: {} });
+createTool({ inputSchema: q1, needsApproval: async (ctx, input) => (ctx satisfies { threadId?: string }, input satisfies { q: string }, true), execute: async () => 1 });
+
 // Streams: an option of a call of `streamText` only.
 void bot.streamText(a, { threadId: "t" }, { prompt: "x" }, { saveStreamDeltas: { chunking: /x/, throttleMs: 1, sendSources: true, returnImmediately: true } });
 // @ts-expect-error not of one that does not stream

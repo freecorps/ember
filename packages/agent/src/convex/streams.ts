@@ -67,6 +67,10 @@ export function openStream(ctx: Ctx, at: { thread: string; order: number; stepOr
   return { name: endOf(id), id };
 }
 export const theStream = streamAt;
+/** The first step of a stream is at another place of its order now. */
+export function moveStream(ctx: Ctx, id: string | undefined, stepOrder: number) {
+  if (id !== undefined && streamAt(ctx, id)) (ctx.db as unknown as { patch(id: string, doc: Partial<Stream>): void }).patch(id, { stepOrder });
+}
 export const streamMessage = (s: Stream): StreamMessage => ({ streamId: s._id, status: "streaming", format: "UIMessageChunk", order: s.order, stepOrder: s.stepOrder, ...s.by });
 
 /** Adds a delta. One made again, its answer lost, adds nothing. False: the stream has ended. */

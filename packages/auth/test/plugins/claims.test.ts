@@ -111,12 +111,112 @@ it("a sensitive mutation goes by the claims of now, on a socket as over HTTP; th
     expect(await s.run("mutation", "mutationRouteSensitive")).toMatchObject({ code: "WrongShard" });
     expect(await http("mutation", "mutationDenySensitive", "org:gold", token)).toMatchObject({ message: "banned" });
     expect(await http("action", "actionDenySensitive", "org:gold", token)).toMatchObject({ message: "banned" });
-    // Not sensitive: what the socket was opened with, until its next token.
+    // Not sensitive: what the socket was opened with, until its next token or renewal.
     expect((await s.run("mutation", "mutationAllow")).value.tier).toBe("gold");
     s.close();
   }
   expect((await http("query", "queryDeny", "org:gold", u.jwt)).value.tier).toBe("gold");
   expect(await http("query", "queryDeny", "org:gold", u.sessionToken)).toMatchObject({ message: "banned" });
+});
+
+/** Time passes for the sockets of `shard`: into the last part of what their identities hold (`due`), or past it. */
+const pass = (shard: string, to: "due" | "end") =>
+  runInDurableObject(env.SHARD.get(env.SHARD.idFromName(shard)), (i, st) => {
+    for (const ws of st.getWebSockets()) {
+      const att = ws.deserializeAttachment() as { renew?: number; identity: object };
+      if (att.renew !== undefined) (i as unknown as { saveAttachment(ws: WebSocket, att: object): boolean }).saveAttachment(ws, { ...att, renew: 1, identity: { ...att.identity, exp: to === "end" ? 1 : Date.now() / 1000 + 60 } });
+    }
+  });
+
+it.each(["due", "end"] as const)("a claim that changed reaches a socket on a session token or an API key when its identity is %s, with no new token", async (to) => {
+  const u = await credentials("gold");
+  for (const token of [u.sessionToken, u.all["API key"]]) {
+    ember.tiers.set(u.user.id, "gold");
+    const shard = `org:gold-${crypto.randomUUID()}`;
+    const s = await open(shard, token);
+    expect((await s.run("query", "queryAllow")).value.tier).toBe("gold");
+    ember.tiers.set(u.user.id, "silver");
+    expect((await s.run("mutation", "mutationDeny")).value.tier).toBe("gold");
+    await pass(shard, to);
+    // Behind the traffic while the identity holds; with the frame waiting once it does not.
+    const first = await s.run("mutation", "mutationDeny");
+    if (to === "end") expect(first.value.tier).toBe("silver");
+    for (const end = Date.now() + 5000; (await s.run("mutation", "mutationDeny")).value.tier !== "silver"; await sleep(5)) if (Date.now() > end) throw new Error("not renewed");
+    expect(await s.run("mutation", "mutationAllow")).toMatchObject({ message: "gold only" });
+    // The subscription ran again under the new claims.
+    expect(await s.take((f) => f.t === "err" && f.qid === 1)).toMatchObject({ message: "gold only" });
+    s.close();
+  }
+});
+
+it("a session that ended is told to its socket at the renewal, and a JWT is never asked about", async () => {
+  const u = await credentials("gold");
+  const shard = `org:gold-${crypto.randomUUID()}`;
+  const [s, j] = [await open(shard, u.sessionToken), await open(shard, u.jwt)];
+  await runInDurableObject(env.SHARD.get(env.SHARD.idFromName(shard)), (_i, st) => expect(st.getWebSockets().map((ws) => (ws.deserializeAttachment() as { renew?: number }).renew !== undefined).sort()).toEqual([false, true]));
+  await runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), (_o, st: DurableObjectState) => void st.storage.sql.exec(`DELETE FROM "session" WHERE "userId" = ?`, u.user.id));
+  expect((await s.run("mutation", "mutationAllow")).value.tier).toBe("gold");
+  await pass(shard, "end");
+  expect(await s.run("mutation", "mutationAllow")).toMatchObject({ code: "auth_expired" });
+  await s.take((f) => f.t === "authExpired");
+  expect((await j.run("mutation", "mutationAllow")).value.tier).toBe("gold");
+  s.close();
+  j.close();
+});
+
+it("a socket on an API key, period after period, is no use of the key: its limits are those of its requests", async () => {
+  const auth = <T>(f: (sql: SqlStorage) => T) => runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), (_o, s: DurableObjectState) => f(s.storage.sql));
+  for (const remaining of [null, 3]) {
+    const { c, user } = await signedUp("claims");
+    ember.tiers.set(user.id, "gold");
+    const { key, id } = (await c.req("/api/auth/api-key/create", { body: { name: "ci" } })).json as { key: string; id: string };
+    // The plugin's own limit is 10 uses a day; with `remaining` it deletes a key that is used up.
+    if (remaining) await auth((sql) => void sql.exec(`UPDATE "apikey" SET "rateLimitEnabled" = 0, "remaining" = ? WHERE id = ?`, remaining, id));
+    const shard = `org:gold-${crypto.randomUUID()}`;
+    const s = await open(shard, key);
+    const uses = () => auth((sql) => sql.exec(`SELECT "requestCount", "remaining", "lastRequest" FROM "apikey" WHERE id = ?`, id).toArray()[0]);
+    const before = await uses();
+    expect(before).toBeDefined();
+    const period = async () => {
+      await runInDurableObject(env.SHARD.get(env.SHARD.idFromName(shard)), (i) => (i as unknown as { tokenChecks: { forget(f: () => boolean): void } }).tokenChecks.forget(() => true));
+      await pass(shard, "end");
+      return s.run("mutation", "mutationDeny");
+    };
+    for (let i = 0; i < 15; i++) expect((await period()).value?.tier).toBe("gold");
+    expect(await uses()).toEqual(before);
+    // What ends the key ends the socket's access.
+    await auth((sql) => void sql.exec(`UPDATE "apikey" SET "enabled" = 0 WHERE id = ?`, id));
+    expect(await period()).toMatchObject({ code: "auth_expired" });
+    s.close();
+  }
+});
+
+it("a renewal extends the session when its client sent something, and not for the commits of others", async () => {
+  const { user, sessionToken } = await signedUp("claims");
+  const shard = `org:gold-${crypto.randomUUID()}`;
+  const s = await open(shard, sessionToken);
+  await s.run("query", "queryDeny");
+  const auth = <T>(f: (sql: SqlStorage) => T) => runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), (_o, st: DurableObjectState) => f(st.storage.sql));
+  const shardOf = <T>(f: (i: any) => T) => runInDurableObject(env.SHARD.get(env.SHARD.idFromName(shard)), (i) => f(i));
+  // Of seven days: Better Auth extends a session that is a day old.
+  const ends = new Date(Date.now() + 5 * 86_400_000).toISOString();
+  await auth((sql) => void sql.exec(`UPDATE "session" SET "expiresAt" = ? WHERE "userId" = ?`, ends, user.id));
+  const end = () => auth((sql) => Date.parse(String(sql.exec(`SELECT "expiresAt" FROM "session" WHERE "userId" = ?`, user.id).toArray()[0]!.expiresAt)));
+  const renewed = async (by: () => Promise<unknown>) => {
+    await shardOf((i) => i.tokenChecks.forget(() => true));
+    await pass(shard, "end");
+    await by();
+    const over = await shardOf((i) => [...i.renewing.values()].map((w: { done: Promise<void> }) => w.done));
+    await shardOf(() => Promise.all(over)).catch(() => {});
+  };
+  // What the client sent before this counts for the first one.
+  await renewed(() => s.run("mutation", "mutationDeny"));
+  await auth((sql) => void sql.exec(`UPDATE "session" SET "expiresAt" = ? WHERE "userId" = ?`, ends, user.id));
+  await renewed(() => shardOf((i) => void i.expiredSocket([...i.sockets.keys()][0])));
+  expect(await end()).toBe(Date.parse(ends));
+  await renewed(() => s.run("mutation", "mutationDeny"));
+  expect(await end()).toBeGreaterThan(Date.parse(ends) + 86_400_000);
+  s.close();
 });
 
 it("ember.claims failing: 503 auth_unavailable, and nothing runs without the claims", async () => {
