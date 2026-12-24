@@ -403,7 +403,9 @@ migrated, and that secret fields are hidden.
   - **Rate limits at the origin.** Every check of a session token is a request to its `/token` from a few of Cloudflare's
     addresses, so a limit per address counts all users as one. An Ember origin exempts `/token` and `/get-session`. A
     plain Better Auth one needs `rateLimit: { customRules: { "/token": false, "/get-session": false } }`.
-  - **Redirects are not followed**: `auth.from` is the address that answers, not one that leads there.
+  - **Redirects**: one is followed, to the same scheme, host and port (a slash at the end). To another address none is,
+    but for `/jwks`: `auth.from` is the address that answers, not one that leads there.
+  - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with

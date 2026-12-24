@@ -40,13 +40,40 @@ export interface SsoSettings {
   env?: AuthEnv;
 }
 
-/** How long an origin without `/token` is taken to have none, and the same JWKS as when it was last asked (none, or some). */
-const NO_TOKEN_ROUTE_MS = 60_000;
+/** How long an origin's word on whether it has keys is used. While it has none, its `/token` that was not there is not asked. */
+const JWKS_MS = 60_000;
+/** After so long of nothing but 404s from `/token`, what was seen of it and of the origin's JWTs no longer counts. */
+const GONE_MS = 15 * 60_000;
 /** The life of an identity whose JWT says none, and the longest one of an identity that comes from no JWT. */
 const NO_EXP_MS = 300_000;
-/** How long the origin has for one answer, and how long that may be. */
-const ORIGIN_MS = 10_000;
+/**
+ * How long one check has, whatever it asks of the origin. Under the 10 s that a socket's renewal has (`attemptMs` in the
+ * runtime's token-checks.ts): given up there, it would not hear what the origin says, and why it could not check.
+ */
+const CHECK_MS = 8_000;
+/** How long an answer of the origin may be. */
 const ORIGIN_BYTES = 1 << 20;
+
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Where a redirect of `url` leads, when a credential may go there too: the same scheme, host and port, as for a slash at
+ * the end. With what `url` asks. Null: no redirect, or one to another address.
+ */
+function sameOrigin(r: Response, url: string): string | null {
+  const location = REDIRECTS.has(r.status) ? r.headers.get("location") : null;
+  if (location === null) return null;
+  const from = new URL(url);
+  let to: URL;
+  try {
+    to = new URL(location, from);
+  } catch {
+    return null;
+  }
+  if (to.protocol !== from.protocol || to.host !== from.host || to.username || to.password) return null;
+  for (const [k, v] of from.searchParams) to.searchParams.set(k, v);
+  return to.href;
+}
 
 /** A body as JSON; undefined when it is none, or longer than `ORIGIN_BYTES`. */
 async function jsonOf(r: Response): Promise<unknown> {
@@ -84,29 +111,39 @@ export function remoteAuth(sso: SsoSettings) {
   const sessions = sso.sessionLookup
     ? createSessionCheck(sso.sessionLookup, { fetch: doFetch as typeof fetch, env: () => sso.env ?? (workerEnv as unknown as AuthEnv) })
     : null;
-  /**
-   * One question to the origin, the answer to a 200 read whole (`body` undefined: not JSON). Not there in `ORIGIN_MS`: could
-   * not check. A redirect is an answer, not followed: with a compatibility date before 2025-09-01 the credential would go
-   * along to another host.
-   */
-  const ask = async (path: string, headers: Record<string, string> = {}): Promise<{ status: number; body: unknown }> => {
+  /** `work`, unless it is not over at `end`: then the check could not be made. */
+  const inTime = async <T>(route: string, end: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> => {
     const stop = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     // Cleared after the answer: a timer left behind would keep a Durable Object from hibernating.
     const late = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(authUnavailable(`${base}${path.split("?")[0]} gave no answer within ${ORIGIN_MS} ms`));
+        reject(authUnavailable(`${base}${route} gave no answer in time: a check has ${CHECK_MS} ms`));
         stop.abort();
-      }, ORIGIN_MS);
+      }, Math.max(0, end - Date.now()));
     });
-    const answer = async () => {
-      const r = await doFetch(`${base}${path}`, { signal: stop.signal, redirect: "manual", headers });
-      if (r.status === 200) return { status: 200, body: await jsonOf(r) };
-      r.body?.cancel().catch(() => undefined);
-      return { status: r.status, body: undefined };
-    };
-    return Promise.race([late, answer()]).finally(() => clearTimeout(timer));
+    return Promise.race([late, work(stop.signal)]).finally(() => clearTimeout(timer));
   };
+  /**
+   * One question to the origin, the answer to a 200 read whole (`body` undefined: not JSON). With a credential, one redirect
+   * is followed, to the same scheme, host and port. Any other is an answer: with a compatibility date before 2025-09-01
+   * the credential would go along to another host.
+   */
+  const ask = (route: string, end: number, query = "", headers?: Record<string, string>): Promise<{ status: number; body: unknown }> =>
+    inTime(route, end, async (signal) => {
+      const url = `${base}${route}${query}`;
+      const init: RequestInit = { signal, redirect: headers ? "manual" : "follow", ...(headers ? { headers } : {}) };
+      const drop = (x: Response) => void x.body?.cancel().catch(() => undefined);
+      let r = await doFetch(url, init);
+      const next = headers ? sameOrigin(r, url) : null;
+      if (next !== null) {
+        drop(r);
+        r = await doFetch(next, init);
+      }
+      if (r.status === 200) return { status: 200, body: await jsonOf(r) };
+      drop(r);
+      return { status: r.status, body: undefined };
+    });
   let limited = false;
   /** An answer that says nothing about the token: only a 401 and `null` do. */
   const unsaid = (route: string, status: number): Error => {
@@ -114,43 +151,50 @@ export function remoteAuth(sso: SsoSettings) {
       limited = true;
       console.error(`ember: ${base}${route} answers HTTP 429: its rate limit counts the checks of session tokens made here, all from a few addresses. Exempt ${route} there (README, "Worth knowing")`);
     }
-    return authUnavailable(`${route.slice(1)} at ${base} answered HTTP ${status}${status >= 300 && status < 400 ? ", a redirect, which is not followed: set auth.from to the address that it leads to" : ""}`);
+    return authUnavailable(`${route.slice(1)} at ${base} answered HTTP ${status}${status >= 300 && status < 400 ? ", a redirect. One is followed, to the same scheme, host and port: set auth.from to the address that answers" : ""}`);
   };
   /**
    * `use`: whether the check counts as a use of the session, which may extend it. `n`: a cache in front of the origin that
    * goes by the URL alone never has one person's answer for another.
    */
-  const question = (route: string, token: string, use: boolean) =>
-    ask(`${route}?disableCookieCache=true${use ? "" : "&disableRefresh=true"}&n=${crypto.randomUUID()}`, {
+  const question = (route: string, token: string, use: boolean, end: number) =>
+    ask(route, end, `?disableCookieCache=true${use ? "" : "&disableRefresh=true"}&n=${crypto.randomUUID()}`, {
       authorization: `Bearer ${token}`,
       // An Ember origin that refreshes in the Worker then mints from the session as it is now, not from a grant.
       ...(route === "/token" ? { "x-ember-grant": "none" } : {}),
     });
-  /** `/token` has answered for a token, and a JWT has verified here: from then on a 404 is a moment's (a deploy). */
+  /**
+   * A JWT from `/token` has verified here, and any JWT has: from then on a 404 there is a moment's (a deploy), until there was
+   * nothing else for `GONE_MS`. Not on a refusal: anything on the way can answer a 401.
+   */
   let served = false;
   let jwtSeen = false;
-  let noRouteUntil = 0;
+  /** The first 404 of `/token` since it last answered anything else. */
+  let goneSince: number | null = null;
+  const gone = () => goneSince !== null && Date.now() - goneSince >= GONE_MS;
+  /** What `/jwks` last said: whether the origin has keys. */
+  let jwts: { are: boolean; until: number } | null = null;
   /** The JWT that the origin mints for this session token now; "none": it has no such route; null: it refused the token. */
-  const exchange = async (token: string, use: boolean): Promise<string | "none" | null> => {
-    if (!served && !jwtSeen && Date.now() < noRouteUntil) return "none";
-    const r = await question("/token", token, use);
-    if ((r.status === 404 || r.status === 405) && !served) {
-      noRouteUntil = Date.now() + NO_TOKEN_ROUTE_MS;
+  const exchange = async (token: string, use: boolean, end: number): Promise<string | "none" | null> => {
+    // Only once the origin said that it has no keys: one 404 alone may be a moment's.
+    if (!served && !jwtSeen && jwts?.are === false && Date.now() < jwts.until) return "none";
+    const r = await question("/token", token, use, end);
+    if (r.status === 404 || r.status === 405) {
+      goneSince ??= Date.now();
+      if (gone()) served = jwtSeen = false;
+      if (served) throw unsaid("/token", r.status);
       return "none";
     }
-    if (r.status === 401 || (r.status === 200 && r.body === null)) {
-      served = true;
-      return null;
-    }
+    goneSince = null;
+    if (r.status === 401 || (r.status === 200 && r.body === null)) return null;
     if (r.status !== 200) throw unsaid("/token", r.status);
     const jwt = (r.body as { token?: unknown } | undefined)?.token;
     if (typeof jwt !== "string" || classifyToken(jwt) !== "jwt") throw authUnavailable(`token at ${base} answered no JWT`);
-    served = true;
     return jwt;
   };
   /** What the origin's `get-session` says of this session token; null: no session. */
-  const sessionOf = async (token: string, use: boolean): Promise<SessionInfo | null> => {
-    const r = await question("/get-session", token, use);
+  const sessionOf = async (token: string, use: boolean, end: number): Promise<SessionInfo | null> => {
+    const r = await question("/get-session", token, use, end);
     if (r.status === 401) return null;
     if (r.status !== 200) throw unsaid("/get-session", r.status);
     // A 200 the origin's get-session would not answer (not JSON, or neither null nor a session): could not check.
@@ -160,20 +204,20 @@ export function remoteAuth(sso: SsoSettings) {
     if (!info) throw authUnavailable(`get-session at ${base} answered a malformed session`);
     return info;
   };
-  const keysOf = async (): Promise<JSONWebKeySet | null> => {
-    const r = await ask("/jwks");
+  const keysOf = async (end = Date.now() + CHECK_MS): Promise<JSONWebKeySet | null> => {
+    const r = await ask("/jwks", end);
     if (r.status === 404 || r.status === 405) return null;
     if (r.status !== 200) throw unsaid("/jwks", r.status);
     if (!Array.isArray((r.body as { keys?: unknown } | null | undefined)?.keys)) throw authUnavailable(`jwks at ${base} answered no key set`);
     return r.body as JSONWebKeySet;
   };
   /** Whether JWTs of an origin without `/token` are accepted here: then a session token cannot stand for one. */
-  let jwts: { are: boolean; until: number } | null = null;
-  const hasJwts = async (): Promise<boolean> => {
-    if (sso.jwks || verifier.jwks()?.keys.length) return true;
+  const hasJwts = async (end: number): Promise<boolean> => {
+    // The keys that were fetched once say nothing of an origin whose `/token` is gone for good: it may have dropped both.
+    if (sso.jwks || (!gone() && verifier.jwks()?.keys.length)) return true;
     if (jwts && Date.now() < jwts.until) return jwts.are;
-    const are = !!(await keysOf())?.keys.length;
-    jwts = { are, until: Date.now() + NO_TOKEN_ROUTE_MS };
+    const are = !!(await keysOf(end))?.keys.length;
+    jwts = { are, until: Date.now() + JWKS_MS };
     return are;
   };
   const told = new Set<string>();
@@ -183,8 +227,8 @@ export function remoteAuth(sso: SsoSettings) {
     console.error(message);
   };
   /** An origin without `/token`: whether its sessions are taken all the same. */
-  const withoutToken = async (): Promise<boolean> => {
-    if (sso.sessionsWithoutClaims || !(await hasJwts())) return true;
+  const withoutToken = async (end: number): Promise<boolean> => {
+    if (sso.sessionsWithoutClaims || !(await hasJwts(end))) return true;
     tell(
       "no-token",
       `ember: session tokens of ${sso.from} are refused: it issues JWTs, but ${base}/token does not exist (HTTP 404), so what claims a session's JWT has cannot be told. ` +
@@ -224,28 +268,35 @@ export function remoteAuth(sso: SsoSettings) {
     lookup: async (q, { sensitive }) => {
       if (!("token" in q)) return null;
       const asked = Date.now();
+      const end = asked + CHECK_MS;
       const use = q.renewal?.used ?? true;
-      const [jwt, atOnce] = await Promise.all([exchange(q.token, use), sensitive ? sessionOf(q.token, use) : undefined]);
+      const [jwt, atOnce] = await Promise.all([exchange(q.token, use, end), sensitive ? sessionOf(q.token, use, end) : undefined]);
       if (atOnce === null) return null;
-      if (jwt === "none" && !(await withoutToken())) return null;
+      if (jwt === "none" && !(await withoutToken(end))) return null;
       // Better Auth's `/token` says 401 too when it cannot read its sessions: `get-session` tells the two apart.
-      const live = atOnce ?? (jwt === null || jwt === "none" ? await sessionOf(q.token, use) : undefined);
+      const live = atOnce ?? (jwt === null || jwt === "none" ? await sessionOf(q.token, use, end) : undefined);
       if (live === null) return null;
       if (jwt === null) throw authUnavailable(`token at ${base} refused a session that its get-session has`);
-      /** The session is the one that is meant: the socket's, and the one that `get-session` spoke of. */
-      const isIt = (sid: string | undefined, userId: string) => {
-        if (live && (live.userId !== userId || (sid !== undefined && live.sessionId !== sid))) throw authUnavailable(`token and get-session at ${base} answered about two sessions`);
-        if (sid !== undefined && q.renewal?.sid !== undefined && q.renewal.sid !== sid) throw authUnavailable(`${base} answered about another session than the socket's`);
+      /**
+       * The session is the one that is meant: the socket's, and the one that `get-session` spoke of. A JWT without `sid` is not
+       * compared, and no user ever is: a `sub` may be another name of theirs (Better Auth's `jwt.getSubject`). The two are then
+       * trusted as what they are, two answers of one origin to one token.
+       */
+      const isIt = (sid: string | undefined) => {
+        if (sid === undefined) return;
+        if (live && live.sessionId !== sid) throw authUnavailable(`token and get-session at ${base} answered about two sessions`);
+        if (q.renewal?.sid !== undefined && q.renewal.sid !== sid) throw authUnavailable(`${base} answered about another session than the socket's`);
       };
       if (jwt === "none") {
-        isIt(live!.sessionId, live!.userId);
+        isIt(live!.sessionId);
         return { ...live!, expiresAt: Math.min(live!.expiresAt, asked + NO_EXP_MS) };
       }
-      const v = await verifier.verify(jwt, { sensitive: false });
+      const v = await inTime("/jwks", end, () => verifier.verify(jwt, { sensitive: false }));
       if (!v) throw notValid(jwt);
+      served = true;
       const { sid, ...claims } = v.claims ?? {};
       const id = typeof sid === "string" && sid ? sid : undefined;
-      isIt(id, v.subject);
+      isIt(id);
       return { userId: v.subject, sessionId: id ?? "", expiresAt: v.exp === undefined ? asked + NO_EXP_MS : v.exp * 1000, claims };
     },
     ...(sessions ? { sessionCheck: sessions.check } : {}),

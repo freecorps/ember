@@ -189,15 +189,19 @@ describe("made-up origins", () => {
     }
   });
 
-  it("what it sends: no redirect followed, no grant, an address of its own each time, and no use of a session that nobody used", async () => {
+  it("what it sends: no redirect followed blindly, no grant, an address of its own each time, and no use of a session that nobody used", async () => {
     const { auth, sent } = origin({ token: async () => Response.json({ token: await mint({ sid: "s1" }) }), "get-session": () => session(), jwks: keys });
     await auth.verify("opaque", { sensitive: true });
     const n = sent.length;
     expect(sent.map((r) => r.url.pathname).sort()).toEqual(["/api/auth/get-session", "/api/auth/jwks", "/api/auth/token"]);
     await auth.verify("opaque", { sensitive: true, renewal: { subject: "u1", sid: "s1", used: false } });
     for (const [i, { url, init }] of sent.entries()) {
+      if (url.pathname.endsWith("/jwks")) {
+        // It carries no credential.
+        expect([init.redirect, init.headers]).toEqual(["follow", undefined]);
+        continue;
+      }
       expect(init.redirect).toBe("manual");
-      if (url.pathname.endsWith("/jwks")) continue;
       expect(url.searchParams.get("disableCookieCache")).toBe("true");
       expect(url.searchParams.get("disableRefresh")).toBe(i < n ? null : "true");
       expect(new Headers(init.headers).get("authorization")).toBe("Bearer opaque");
@@ -230,6 +234,136 @@ describe("made-up origins", () => {
     expect(id!.exp).toBeLessThan(Date.now() / 1000 + 301);
   });
 
+  const gone = () => new Response("no such route", { status: 404 });
+  /** With a clock that the test moves; the promises are real. */
+  const atTimes = async (run: () => Promise<void>) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await run();
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it("one 404 of `/token` in a fresh isolate counts for that check alone, unless the origin says that it has no keys", () =>
+    atTimes(async () => {
+      let up = false;
+      const { auth, asked } = origin({ token: async () => (up ? Response.json({ token: await mint({ tier: "x" }) }) : gone()), "get-session": () => session(), jwks: keys });
+      expect(await auth.verify("opaque")).toBeNull();
+      up = true;
+      expect(await auth.verify("opaque", { renewal: { subject: "u1", used: true } })).toMatchObject({ claims: { tier: "x" } });
+      expect(asked.filter((r) => r === "token")).toHaveLength(2);
+      // Nor is one passed over when the app takes sessions without claims: its keys were never asked for.
+      up = false;
+      const { auth: said } = origin({ token: async () => (up ? Response.json({ token: await mint({ tier: "x" }) }) : gone()), "get-session": () => session(), jwks: keys }, { sessionsWithoutClaims: true });
+      expect((await said.verify("opaque"))!.claims).not.toHaveProperty("tier");
+      up = true;
+      expect(await said.verify("opaque")).toMatchObject({ claims: { tier: "x" } });
+    }));
+
+  it("one stray 401 of `/token` does not make an origin without it one that has it", async () => {
+    for (const stray of [() => new Response("no", { status: 401 }), () => Response.json(null), async () => Response.json({ token: await mint({}, { iss: "https://other.test" }) })]) {
+      let first = true;
+      const { auth } = origin({ token: () => (first ? ((first = false), stray()) : gone()), "get-session": () => session() });
+      await auth.verify("opaque").catch(() => undefined);
+      expect(await auth.verify("opaque")).toMatchObject({ subject: "u1", claims: { sid: "s1" } });
+    }
+  });
+
+  it("an origin that drops `/token` for good: after 15 minutes of 404s its keys are asked for again", () =>
+    atTimes(async () => {
+      let up = true;
+      let has = true;
+      const { auth } = origin({ token: async () => (up ? Response.json({ token: await mint() }) : gone()), "get-session": () => session(), jwks: () => (has ? keys() : gone()) });
+      const minutes = (n: number) => vi.advanceTimersByTime(n * 60_000);
+      const unchecked = () => expect(auth.verify("opaque")).rejects.toMatchObject({ code: "AuthUnavailable" });
+      expect(await auth.verify("opaque")).toMatchObject({ subject: "u1" });
+      up = false;
+      await unchecked();
+      minutes(14);
+      await unchecked();
+      // Anything else in between, and the time begins again.
+      up = true;
+      expect(await auth.verify("opaque")).not.toBeNull();
+      up = false;
+      minutes(2);
+      await unchecked();
+      minutes(16);
+      // It has keys: refused, as in an isolate that never saw its `/token`.
+      expect(await auth.verify("opaque")).toBeNull();
+      // It has none any more: its sessions are all there is, whatever keys this isolate still has.
+      has = false;
+      minutes(2);
+      expect(await auth.verify("opaque")).toMatchObject({ subject: "u1", claims: { sid: "s1", email: "u@x.test" } });
+      // And it can have one again.
+      up = has = true;
+      minutes(2);
+      expect((await auth.verify("opaque"))!.claims).toEqual({});
+    }));
+
+  it("one redirect to the same scheme, host and port is followed, as it was asked; no other", async () => {
+    const answers = { "/api/auth/token": async () => Response.json({ token: await mint({ sid: "s1" }) }), "/api/auth/get-session": () => session() };
+    const asked = async (from: string, to: (path: string, query: string) => string | null, status = 308) => {
+      const sent: { url: URL; init: RequestInit }[] = [];
+      const auth = remoteAuth({
+        from,
+        issuer: HERE,
+        jwks: { keys: [jwk] },
+        fetch: (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+          const url = new URL(String(input));
+          sent.push({ url, init });
+          const first = answers[url.pathname as keyof typeof answers];
+          if (!first) return answers[url.pathname.replace(/\/$/, "") as keyof typeof answers]();
+          const location = to(url.pathname, url.search);
+          return new Response(null, { status, headers: location === null ? {} : { location } });
+        }) as typeof fetch,
+      });
+      return { said: await auth.verify("opaque", { sensitive: true }).then((id) => id?.subject, (e: { code?: string; message: string }) => e.message), sent };
+    };
+    const good: [string, (path: string, query: string) => string][] = [
+      ["a path", (p, q) => `${p}/${q}`],
+      ["the whole address", (p, q) => `${HERE}${p}/${q}`],
+      ["its port said", (p, q) => `${HERE}:443${p}/${q}`],
+      ["the query left out", (p) => `${p}/`],
+      ["another query", (p) => `${p}/?disableCookieCache=false&more=1`],
+    ];
+    for (const [name, to] of good) {
+      for (const status of [301, 302, 303, 307, 308]) {
+        const { said, sent } = await asked(HERE, to, status);
+        expect(said, name).toBe("u1");
+        expect(sent, name).toHaveLength(4);
+        for (const second of sent.filter((r) => r.url.pathname.endsWith("/"))) {
+          const { url, init } = sent.find((r) => `${r.url.pathname}/` === second.url.pathname)!;
+          expect(second.url.origin).toBe(HERE);
+          for (const [k, v] of url.searchParams) expect(second.url.searchParams.get(k), `${name} ${k}`).toBe(v);
+          expect([second.init.redirect, second.init.method, second.init.headers]).toEqual(["manual", undefined, init.headers]);
+        }
+      }
+    }
+    const bad: [string, string, (path: string) => string | null, status?: number][] = [
+      ["another port", HERE, (p) => `${HERE}:8443${p}/`],
+      ["another host", HERE, (p) => `https://elsewhere.test${p}/`],
+      ["a host below it", HERE, (p) => `https://a.origin.test${p}/`],
+      ["http from https", HERE, (p) => `http://origin.test${p}/`],
+      ["https from http", "http://origin.test", (p) => `${HERE}${p}/`],
+      ["no scheme, another host", HERE, (p) => `//elsewhere.test${p}/`],
+      ["backslashes", HERE, (p) => `\\\\elsewhere.test${p}/`],
+      ["a user", HERE, (p) => `https://user:pass@origin.test${p}/`],
+      ["what looks like the host, as a user", HERE, (p) => `https://origin.test@elsewhere.test${p}/`],
+      ["another scheme with the same origin", HERE, (p) => `blob:${HERE}${p}/`],
+      ["no address", HERE, () => "http://["],
+      ["none", HERE, () => null],
+      ["a second one", HERE, (p) => p],
+      ["not a redirect", HERE, (p) => `${p}/`, 300],
+    ];
+    for (const [name, from, to, status] of bad) {
+      const { said, sent } = await asked(from, to, status);
+      expect(said, name).toMatch(/^AuthUnavailable: .*HTTP 30\d, a redirect.*set auth\.from/);
+      expect(sent.length, name).toBe(name === "a second one" ? 4 : 2);
+      expect(new Set(sent.map((r) => r.url.origin)), name).toEqual(new Set([from]));
+    }
+  });
+
   it("an issuer that is not the origin of `from`: the error names it and the setting", async () => {
     const iss = "https://issuer.test";
     const routes = { token: async () => Response.json({ token: await mint({}, { iss }) }), jwks: keys };
@@ -238,16 +372,17 @@ describe("made-up origins", () => {
     expect(await origin(routes, { issuer: iss }).auth.verify("opaque")).toMatchObject({ subject: "u1", issuer: iss });
   });
 
-  it("answers about two sessions or two users: could not check", async () => {
+  it("answers about two sessions: could not check", async () => {
     const of = (sid: string | undefined, live: () => Response) => origin({ token: async () => Response.json({ token: await mint(sid ? { sid } : {}) }), "get-session": live, jwks: keys }).auth;
-    for (const auth of [of("s1", () => session("s2")), of(undefined, () => session("s1", "u2"))]) await expect(auth.verify("opaque", { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
-    expect(await of(undefined, () => session()).verify("opaque", { sensitive: true })).toMatchObject({ subject: "u1" });
+    await expect(of("s1", () => session("s2")).verify("opaque", { sensitive: true })).rejects.toMatchObject({ code: "AuthUnavailable" });
+    // Its `sub` may be another name of the same user (`jwt.getSubject`), so nothing is compared without a `sid`.
+    for (const sid of ["s1", undefined]) expect(await of(sid, () => session("s1", "row-1")).verify("opaque", { sensitive: true })).toMatchObject({ subject: "u1" });
     const renewal = { subject: "u1", sid: "s2", used: true };
     await expect(of("s1", () => session()).verify("opaque", { renewal })).rejects.toMatchObject({ code: "AuthUnavailable" });
     await expect(origin({ "get-session": () => session() }).auth.verify("opaque", { renewal })).rejects.toMatchObject({ code: "AuthUnavailable" });
   });
 
-  it("an origin that hangs has ten seconds, then it could not check; its headers alone are no answer", async () => {
+  it("a check has eight seconds, then it could not check; its headers alone are no answer", async () => {
     vi.useFakeTimers();
     try {
       const never = () => new Promise<Response>(() => undefined);
@@ -255,11 +390,21 @@ describe("made-up origins", () => {
       const good = async () => Response.json({ token: await mint() });
       for (const routes of [{ token: never }, { token: half }, { "get-session": never }, { token: good, "get-session": never }, { "get-session": () => session(), jwks: never }]) {
         const said = origin(routes).auth.verify("opaque", { sensitive: "get-session" in routes }).then(() => "an answer", (e: { code?: string }) => e.code);
-        await vi.advanceTimersByTimeAsync(9_900);
+        await vi.advanceTimersByTimeAsync(7_900);
         expect(await Promise.race([said, Promise.resolve("waiting")]), JSON.stringify(Object.keys(routes))).toBe("waiting");
         await vi.advanceTimersByTimeAsync(200);
         expect(await said).toBe("AuthUnavailable");
       }
+      // One deadline for all that it asks: each answer in time alone, but not together. A renewal has 10 s.
+      const slow = (r: () => Response | Promise<Response>) => () => new Promise<Response>((ok) => setTimeout(() => ok(r()), 5_000));
+      const refused = () => new Response("no", { status: 401 });
+      for (const routes of [{ token: slow(refused), "get-session": slow(() => Response.json(null)) }, { token: slow(good), jwks: slow(keys) }, { "get-session": () => session(), jwks: slow(() => Response.redirect(HERE)), token: slow(() => new Response("", { status: 404 })) }]) {
+        const began = Date.now();
+        const said = origin(routes).auth.verify("opaque").then(() => "an answer", (e: { code?: string }) => [e.code, Date.now() - began]);
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(await said, JSON.stringify(Object.keys(routes))).toEqual(["AuthUnavailable", 8_000]);
+      }
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }

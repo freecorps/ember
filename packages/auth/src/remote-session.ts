@@ -122,7 +122,7 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
       if (res.status !== 200) {
         // Bounded too: a cancel that never settles must not hold the lookup (and its inflight entry) forever.
         await d.within(res.body?.cancel() ?? Promise.resolve()).catch(() => undefined);
-        return fail(`HTTP ${res.status}`);
+        return fail(`HTTP ${res.status}${res.status >= 300 && res.status < 400 ? ", a redirect, which is not followed: set sessionLookup.url to the address that answers" : ""}`);
       }
       const answer = parseSessionLookupAnswer(await d.within(res.json() as Promise<unknown>).catch(() => null));
       return answer ?? fail("the answer is not { active: boolean }");
