@@ -57,7 +57,7 @@ export type WorkItem = {
   runAfter?: number;
   convex?: { excludeKinds?: Array<WorkResult["kind"]> };
 };
-type EnqueueArgs = { items: WorkItem[]; maxParallelism?: number; retentionMs?: number; reclaimIntervalMs?: number };
+type EnqueueArgs = { items: WorkItem[]; whole?: boolean; maxParallelism?: number; retentionMs?: number; reclaimIntervalMs?: number };
 
 /** What `components.<name>` of the workpool component looks like (structural: any install name works). */
 export interface WorkpoolComponentApi {

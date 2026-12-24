@@ -67,7 +67,10 @@ only cookies costs one `Auth` call, since Better Auth's cookie cache does not ha
 WebSocket has the claims of its token until that token's next one, and one opened with a session token or an API key
 has its shard ask for them again before `ember.jwtTtl` is over: either way a changed claim counts within `jwtTtl`
 (`sensitive` mutations go by the claims of now). That costs an `Auth` call per token and shard each `jwtTtl` while the
-socket has traffic, and for an API key a use of the key. While the `Auth` object cannot answer, such a socket goes on
+socket has traffic. It is no use of an API key, and it extends a session only when the client itself sent something
+since the last time: a tab that only listens does not keep its session alive (one that sends a JWT does, since it asks
+`/token` for the next one). A custom `verify` hook around this one has to pass its second argument on, and `renews` too:
+without `renews` a socket opened with a session token ends after `jwtTtl`, and its client has no other token to send. While the `Auth` object cannot answer, such a socket goes on
 until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, a session
 token is exchanged for a JWT at the origin's `/token` at each check, so it has the claims of the origin's JWTs.
 
@@ -392,6 +395,15 @@ migrated, and that secret fields are hidden.
   verified through the issuer's JWKS.
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
+- **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with
+  `input: false`; `ember codegen` refuses one that a user can write (not a value made from another one:
+  `user.tier === "staff" ? "support" : null` is not seen, so make sure that no user can write `tier`). The role is in
+  the token, so who loses it keeps it until the token ends (at most one hour, 5 minutes by default), and `auth/revoke`
+  does not cut their sockets at once. Change the role first, then revoke: `sensitive` calls are refused from then on,
+  the rest at the latest when the token ends. With `ember.refresh` in mode `"worker"`, a role that is not in a column
+  of the user or the session (a list in the code, another table) can go into new tokens for up to `reconfirmAfter`
+  (24 h): raise `claimsVersion` when it changes
+  ([`operator-routing.md`](https://github.com/freecorps/ember/blob/main/docs/design/operator-routing.md)).
 - `sensitive: true` mutations and actions recheck the session in the `Auth` object, so a signed-out session is refused
   even with a JWT that has not expired. They run with the claims of now, over HTTP and on a socket alike. With
   `remoteAuth({ sessionLookup })` and a JWT only the session is checked: the claims are the JWT's, as old as it is. A

@@ -54,6 +54,21 @@ describe("an Ember origin", () => {
     for (const sensitive of [false, true]) expect(await sso.verify(u.token, { sensitive })).toBeNull();
   });
 
+  it("a socket's renewal goes by the token too: there is no asking by the session's id", async () => {
+    const u = await signedUp();
+    const first = (await sso.verify(u.token))!;
+    claimsSwitch.claims = () => ({ tier: "banned" });
+    for (const used of [false, true]) {
+      asked.length = 0;
+      const again = await sso.verify(u.token, { renewal: { subject: first.subject, sid: first.claims!.sid as string, used } });
+      expect(again).toMatchObject({ subject: first.subject, claims: { tier: "banned", sid: first.claims!.sid } });
+      expect(again!.exp).toBeGreaterThanOrEqual(first.exp!);
+      expect(asked).toEqual(["/api/auth/token"]);
+    }
+    expect((await u.at("/sign-out", "POST")).status).toBe(200);
+    expect(await sso.verify(u.token, { renewal: { subject: first.subject, sid: first.claims!.sid as string, used: true } })).toBeNull();
+  });
+
   it("`ember.claims` failing there: could not check, never an identity without them", async () => {
     const u = await signedUp();
     claimsSwitch.claims = () => { throw new Error("injected"); };

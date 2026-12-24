@@ -1043,9 +1043,9 @@ export class FileRewriter {
     const regs = this.a.triggerRegistrations.filter((r) => r.call.getSourceFile() === sf).sort((x, y) => at(x) - at(y));
     const used = new Set<string>();
     const registries = new Set<ts.Symbol>();
+    this.dropRegistryExports();
     const looped: string[] = [];
     for (const r of regs) {
-      registries.add(r.registry);
       const stmt = r.call.parent;
       const fnExpr = r.call.arguments[1] && skipOuter(r.call.arguments[1]);
       if (!stmt || !(r.loop || (ts.isExpressionStatement(stmt) && stmt.parent === sf)) || !r.fn || !fnExpr || !isFnNode(fnExpr)) {
@@ -1121,16 +1121,49 @@ export class FileRewriter {
       this.addImport(`${this.prefix}_generated/server`, "TriggerCtx", true);
       if (paramsOf(fn).length > 1 && !isLoose) this.addImport(`${this.prefix}_generated/server`, "Change", true);
     }
-    // The registry itself goes once nothing else uses it.
+    // The registry itself goes once nothing else uses it, in any file.
+    for (const r of this.a.triggerRegistrations) {
+      const by = r.registry.valueDeclaration;
+      if (by?.getSourceFile() === sf && (r.call.getSourceFile() === sf || this.goes(by))) registries.add(r.registry);
+    }
     for (const s of registries) {
       const d = s.valueDeclaration;
       const stmt = d?.parent?.parent;
       if (!d || !stmt || !ts.isVariableStatement(stmt) || stmt.declarationList.declarations.length !== 1) continue;
-      if (this.refsOutside(s, stmt)) {
+      if (!this.goes(d) || this.refsOutside(s, stmt)) {
         this.find(d, "manual", "trigger", "the convex-helpers Triggers object is used beyond register/wrapDB: port those uses to ember/triggers.ts by hand");
         continue;
       }
       this.deleteLine(stmt);
+    }
+  }
+
+  /** Whether every use of a `Triggers`, in any file, is one that is converted. */
+  private goes(d: ts.Declaration): boolean {
+    return ts.isVariableDeclaration(d) && this.a.registrationsMove(d);
+  }
+  /** `export { triggers, guarded } from "./registry"`: without the `Triggers` that is there no more. */
+  private dropRegistryExports(): void {
+    const gone = new Set(this.a.triggerRegistrations.flatMap((r) => r.registry.valueDeclaration ?? []).filter((d) => this.goes(d)));
+    if (!gone.size) return;
+    const { sf, a } = this;
+    for (const st of sf.statements) {
+      const xs = ts.isExportDeclaration(st) && st.exportClause && ts.isNamedExports(st.exportClause) ? st.exportClause.elements : [];
+      const isGone = xs.map((x) => {
+        const s = a.checker.getExportSpecifierLocalTargetSymbol(x);
+        const of = s && (s.flags & ts.SymbolFlags.Alias ? a.checker.getAliasedSymbol(s) : s).valueDeclaration;
+        return !!of && gone.has(of);
+      });
+      if (!isGone.includes(true)) continue;
+      if (!isGone.includes(false)) this.deleteLine(st);
+      else
+        for (let i = 0, j = 0; i < xs.length; i = j + 1) {
+          for (j = i; isGone[j + 1] === isGone[i] && j + 1 < xs.length; ) j++;
+          if (!isGone[i]) continue;
+          if (j + 1 < xs.length) this.e.replace(xs[i]!.getStart(sf), xs[j + 1]!.getStart(sf), "");
+          else this.e.replace(xs[i - 1]!.end, xs[j]!.end, "");
+        }
+      this.count("an export of a Triggers removed");
     }
   }
 

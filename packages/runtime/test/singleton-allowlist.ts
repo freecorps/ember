@@ -32,7 +32,7 @@ export const ALLOWED = {
   },
   sessionCheck: {
     expect: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.lookupSession"] },
-    reason: "a bearer token that is not a JWT (a session token) is looked up in the Auth DO, on every request that carries one",
+    reason: "a bearer token that is not a JWT (a session token) is looked up in the Auth DO, on every request that carries one; for a socket on one, in an app with ember.claims, again by its shard: once per token and `ember.jwtTtl` while it has traffic (#651)",
     removedBy: "by design (D-b3); one Auth DO at N = 1, the token's Auth shard at N > 1 (#217 c)",
   },
   jwksFetch: {

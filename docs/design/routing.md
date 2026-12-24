@@ -423,7 +423,8 @@ source left from earlier epochs are void. A new tenant's first contact says so a
   answers 503, and the provider tries again. A void source is left out because its shard may have forgotten the lane,
   and then nobody would ever take its `more` back (an index removed and added again; 2a).
 - **`[]` with `complete: true` means "not now", not "no such tenant":** a commit of the last seconds may still be on its
-  way. How late, per index, is in `ember index status`; a failing drain also shows in that shard's `inspect`. A handler
+  way. `ember index status` names shards that say more is coming, and `ember shards inspect <shard>` how much waits there, since when, and
+  whether its calls fail. A handler
   for which a lost event matters lets the provider retry, or runs the provider's own resync when the mailbox is added.
 - **What `complete: true` does not cover** (exceptions (a) to (c) of §4; contracts.md "`ctx.directory`" says it to the app).
   A claimant is a candidate: its shard may have lost the key since, until a delivery says so. And these rows can be missing:
@@ -431,7 +432,8 @@ source left from earlier epochs are void. A new tenant's first contact says so a
   - what a restore changed, until each bucket has the shard's new opening (b). `global:main`, restored to before the migration,
     first needs the root's answer that the layout is open, and sends nothing until then;
   - what was written by a version that does not know of the index, deployed outside the CLI, or in `global:main` by one
-    without its layout secret, until a version with it runs again (c);
+    without its layout secret, until a version with it runs again (c); and until a rebuild, if the deployment of such a version
+    was deleted from Cloudflare's list and a newer version names the same build (§3.7);
   - what an operator told the buckets to forget, and confirmed writes that the platform lost, until a rebuild (c).
 - **A bucket that shed a delivery, or answered `old` or `secret` to one, says `complete: false`** for that index until 120 s
   after the last one, since the refused batch may be the first news of a backlog. By then the shard has tried again: its wait
@@ -519,7 +521,12 @@ job in progress starts over from the first row (2b).
 
 **A shard that lost writes the platform had confirmed**, with no new epoch, is noticed only if it delivers below its
 mark. If it has moved past the mark by then, an entry can be missing or stale. It takes a storage incident, since a batch
-leaves only after the state it describes is durable (Cloudflare's output gate). After one, run `ember index rebuild`.
+leaves only after the state it describes is durable (Cloudflare's output gate). After one, deploy with `--rebuild-index`.
+
+**A bucket that lost all it had** has no `ready`, so none of its lookups is complete until a rebuild, also once some shards
+have sent it their rows again. **One that lost only its last confirmed writes** keeps its `ready`, and an entry can be missing
+while `complete` is true (exception (c) of §4). That too takes a storage incident, since `ember restore` refuses a bucket, and
+nothing shows it, `ember index status` included: after an incident, rebuild.
 
 ### 3.7 Builds: a new index, a removed one, a lost bucket
 
@@ -553,7 +560,11 @@ the index later has a higher one. The record stays, also if the deploy then fail
 - **The list shows no sign that a deployment was deleted from it.** Anybody with the account's rights can delete any but the newest, and the
   list does not say so. What the CLI sees is what came next: the same version went live a second time, or an older one than was in service.
   Then nobody can say what was between, and the index is built again. A rollback between two versions with the same build costs a build for the
-  same reason; the steps of a gradual deploy and a changed secret do not.
+  same reason; the steps of a gradual deploy and a changed secret do not. **What the CLI does not see:** a deleted deployment after which a
+  *newer* version went live. The list then looks like one where nothing was deleted. If the deleted deployment was a rollback to a version
+  without the index, and the newer version names the same build, the index keeps that build, and `complete: true` misses what was written
+  during the rollback. It takes two acts by hand outside the CLI, and nothing that can be read tells of it: exception (c) of §4. Whoever did
+  that deploys with `--rebuild-index`.
 - The Worker has the directory secret, and its check value is the one that `ready` was given with. If the Worker does not
   say its check value, that alone is no reason: a lookup compares it as well.
 
@@ -637,8 +648,18 @@ the index later has a higher one. The record stays, also if the deploy then fail
    since has another `inc` or none and refuses, and the CLI starts over with the next number, since the shards already
    said they are done with this one. From `ready` on, the sources that did not call since the build began are void:
    their shards have no rows for this bucket.
-5. A shard that cannot finish (a refused migration) keeps the index incomplete. The deploy names it. After reading the
-   list an operator can run `ember index ready <index> --accept-missing --yes`.
+5. A shard that cannot finish (a refused migration) keeps the index incomplete. The deploy names it, and `ember index ready
+   <index>` goes on without a deploy once it is repaired. If that cannot be soon, an operator can complete the index without
+   those shards, in two steps. `ember index ready <index> --accept-missing` asks every shard that is left, shows and records those
+   that are not done, and accepts none; above 500 it records nothing, since nobody reads such a list. The same with `--yes` accepts
+   the ones recorded, and nothing if another one is not done by then. It takes only shards that were asked, never a
+   catalog that may miss some, nor a version without the index. **The names are in the registry (`gidx_accepted`) before the first bucket gets its `ready`**:
+   from that call on a lookup may be `complete` without their rows, also if the command dies or a bucket does not answer. So
+   until every bucket has it, `status` and every later run say that they were accepted and in how many of the N buckets that holds,
+   and any later run, or deploy, finishes it without asking those shards. If the build can no longer end, because a bucket lost its data
+   for example, the registry records a removal, as for a version without the index, and `ready` is taken back in every bucket: those that
+   have it would go on answering `complete` without the accepted rows. The names belong to one build: a new one accepts nobody. Their
+   sources are void from then on, also for keys they had sent before, until each works again and sends its rows by itself.
 
 **A version without the index** writes rows and tells nobody, so `ready` must not survive it. Before such a version
 takes any traffic, a gradual split included, the CLI records the removal and withdraws `ready` in every bucket, with a
@@ -665,8 +686,9 @@ of the older code, or `wrangler rollback` or the Cloudflare dashboard, which the
 If a rollback made outside the CLI is also undone outside it, Cloudflare's list of deployments is all that shows it. While
 a build is under way, the CLI reads that list before `ready` (step 4). **Once the index is `ready`, nobody looks until the next
 `ember deploy`**, which builds the index again: until then, what shards wrote during the rollback without the index, and have not
-sent since, is missing while `complete` is true. So **deploy, or run `ember index rebuild` (2c3), after any rollback made
-outside the CLI**, as with `ember due arm`.
+sent since, is missing while `complete` is true. So **deploy after any rollback made outside the CLI**, as with `ember due arm`.
+`ember index status` finds it too and says so, but changes nothing; `ember index ready` takes `ready` back at once, for when the
+deploy has to wait.
 
 **Nothing from before a removal counts once the index is back** (`since`, 2a). A bucket answers `old` to a call that
 names a build below it, and changes nothing: not a batch that comes late, nor a first opening, nor a shard that still
@@ -723,9 +745,11 @@ nothing of it. That is why `ready` asks Cloudflare and not the registry (step 4)
 the traffic on one, keeps the index incomplete and the CLI says to deploy again. A call that lands even later, after a whole
 walk, is a rollback made outside the CLI, with the same remedy.
 
-**A lost bucket, or any doubt:** `ember index rebuild <index> --yes` starts a new build of the whole index. Like
-`reregister` (catalog.md §4.3), it deploys the running version again with the new var, which restarts every Durable
-Object.
+**A lost bucket, or any doubt:** `ember deploy --rebuild-index <index>` starts a new build of the whole index. No deploy finds a
+bucket that lost its data by itself; `ember index status` does. It is a flag of the deploy and no command of its own, because that is
+what it does: it puts the checkout in service, twice, as any build does. A command that promised the code in service could not
+keep that: the CLI has no copy of the bundle, and the same sources give another one after any change of the settings or of the CLI. A name that
+the schema does not have is an error before anything is uploaded. With the flag, a deploy exits 1 unless every index it names is complete at its end.
 
 **While a build runs, `complete` is false in all N buckets**, and handlers answer 503 for keys they do not find: about
 33 minutes per 100,000 shards at 50/s. A changed secret starts one at the next deploy. The docs say so.
@@ -738,6 +762,22 @@ remove the name, `ember index forget <shard> --yes` makes each index bucket end 
 a nonce nobody has, `floor = ep`, `more` off. Its entries are void at once. If the shard does write again, it is
 answered `behind` or `unknown`, and resends what it has. The sweep deletes the entries and then the source's row, which
 holds the tenant's name. The command waits for it and says when it ended.
+
+**Only for a shard without rows** (2c3). `forget` takes a shard's entries out of buckets that are `ready`, and nothing makes the
+shard send them again until it writes to the index, so for one that has rows a lookup would say `complete: true` and miss them. The command
+asks the shard first (`rows` in `inspect`: a table with a global index is not empty) and refuses one that has some; no flag forces
+it, since an operator who wants a tenant gone deletes its rows. A shard that does not answer, refuses its data, or is not in the
+catalog (asking it would create it) cannot say, and that is the case the command exists for as well. The prompt then says that a lookup may
+miss keys that are there, and how to repair it: a write of the shard to the index, or a rebuild. Before it says that the name is gone the
+command asks every bucket again (`known`): a shard that wrote meanwhile is in use. A shard without rows whose deletions are still queued
+(`waiting`) is refused as well, since it would make the buckets know it again.
+
+A row can also be written after the first question and reach a bucket before that bucket forgets. The shard has its answer and sends the row
+no more, so lookups miss it. So the command asks for rows once more at its end, however it ended, and if there are some it names
+`ember deploy --rebuild-index` and exits 1. Only a write between the first question and the bucket's `forget` can cause this; no message exists that makes a shard send again.
+
+A tenant of a kind that the schema dropped can be forgotten too: the buckets still know it, although no shard of it can be asked. Nothing records who was forgotten, so `ember index
+status` does not show it.
 
 **A limit** (2a). Once `forget`'s sweep has ended, the bucket has no source for the shard. A *first* opening that was
 under way during the whole of it is accepted then, and what it says stays until the shard writes there again: a false
@@ -774,8 +814,10 @@ buckets as for shards.
 - **An operator asks, and cannot browse:** `ember index lookup <index> '["google","a@b.example"]'` through the admin API.
   The key goes in a `POST` body, never in a URL, an error, a `last_error` or the audit log, which records that a lookup
   was made. In the dashboard it takes the admin role.
-- **`ember index status`** and the dashboard show per index: entries, build, completeness and which sources hold it back
-  and since when, lag, void entries left to sweep, and shards that are failing to deliver. A shard's `inspect` has
+- **`ember index status`** shows per index: its build, whether it is complete, why not and the command that goes on, some of the
+  shards that hold it back, and those accepted as missing. It does not count entries, since that would read every one of them,
+  and it does not know the lag of all shards, since each knows its own. It also says when `global:main` runs without the layout secret and
+  when a deploy holds the lock. A shard's `inspect` has
   `globalIndexes`: per index the build it is done with and the env's, the pairs that wait and since when, and how many
   lanes fail, with an error of one.
 - **`EMBER_DIRECTORY_SECRET`** is generated by the deploy and is not rotated by `ember keys rotate`: a new secret means
@@ -838,6 +880,9 @@ lag, and `t.directory.failNext(n)` (which exists) also covers lookups.
    in an outbox whose backlog the bucket has not been told of; (b) a broken history whose openings are not yet
    acknowledged; (c) what an operator accepted as missing or told the buckets to forget, a rollback made outside
    the CLI, and confirmed writes the platform lost (§3.6).
+   Every deploy, walk and `ember index status` finds such a rollback in Cloudflare's list of deployments, but for one: `complete` can be wrong,
+   until a rebuild, when somebody rolled back outside the CLI to a version without the index, deleted that deployment
+   from the list, and a newer version that names the same build went live.
 5. No lookup and no delivery calls a singleton.
 6. No failure of a bucket delays or fails a mutation.
 7. With no further event but restarts, every resend that is owed ends, and `complete` becomes true.
@@ -919,7 +964,7 @@ In workerd, with an object killed at the step, each ending in invariant 2:
 | **1b** | CLI: secret at deploy, `keys rotate --tokens`; docs; invitations in `examples/files-auth-jobs` | ≈ 250 + 350 |
 | **2a** | `gidx.ts` (source and bucket, pure), the model, schema option, types, codegen. Deploys refuse the option until 2c | ≈ 900 + 1,000 |
 | **2b** | Runtime, in three parts. **2b1**: the index buckets' role, admission, the alarm. **2b2**: the shard's side: drain, restore, import, accept; nothing is sent until the layout is open (§3.2). **2b3**: first the limits by work, below; then `ctx.directory`. Crash tests, singleton guard rows | ≈ 1,000 + 1,300 |
-| **2c** | CLI, in three parts. **2c1**: the admin endpoints; the registry's numbers, the deploy lock, the calls to the buckets and the walk (§3.7), which no command uses yet. **2c2**: `ember deploy`: the directory secret, builds and removals, its last step under the lock, `ember dev`; the runtime's marker, which ends the refusal of 2a. **2c3**: `ember index status, lookup, rebuild, ready, forget` and the operator's docs; the dashboard after it, if at all | ≈ 1,300 + 1,100 |
+| **2c** | CLI, in three parts. **2c1**: the admin endpoints; the registry's numbers, the deploy lock, the calls to the buckets and the walk (§3.7), which no command uses yet. **2c2**: `ember deploy`: the directory secret, builds and removals, its last step under the lock, `ember dev`; the runtime's marker, which ends the refusal of 2a. **2c3**: `ember index status, lookup, ready, forget`, `ember deploy --rebuild-index` and the operator's docs (`packages/cli/README.md`, "Global indexes"); the dashboard after it, if at all | ≈ 1,300 + 1,100 |
 | **2d** | Docs, a webhook example, the Cloudflare run, the criteria one by one | ≈ 200 + 300 |
 
 **The limits had to count work before anything outside could cause a lookup** (the first part of 2b3, from the review of

@@ -12,6 +12,7 @@
  * no Better Auth in its bundle. `verify.ts` is this with the decoder wired in.
  */
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JSONWebKeySet, type JWTPayload } from "jose";
+import { isSessionTokenShape } from "./routing.ts";
 import type { Identity } from "./types.ts";
 
 export type AuthVia = "jwt" | "cookie-cache" | "session";
@@ -121,6 +122,11 @@ export type VerifyOptions = {
    * cached keys keep verifying and an unknown `kid` still fetches on demand.
    */
   waitUntil?: (p: Promise<unknown>) => void;
+  /**
+   * A socket's token is asked about again (`EmberAuthHook.renews`), and this is whose it was. It is checked by its id, as a
+   * JWT minted from it is: an API key is not used up by it, and a session is extended only if its client `used` the socket.
+   */
+  renewal?: { subject: string; sid?: string; used: boolean };
 };
 export type VerifyResult = { identity: Identity; via: AuthVia };
 
@@ -412,10 +418,12 @@ export function createVerifier(cfg: VerifierConfig) {
   const verifyJwt = (token: string, waitUntil?: (p: Promise<unknown>) => void) => cacheOf(token).verifyJwt(token, verifyOpts, waitUntil);
 
   async function fromSession(q: SessionQuery, sensitive: boolean, expectUser?: string): Promise<VerifyResult | null> {
+    // From before the question: what is said may be as old as that, and a slow answer must not outlast a newer one.
+    const asked = now();
     const s = await cfg.lookup(q, { sensitive });
     if (!s || s.expiresAt <= now()) return null;
     if (expectUser !== undefined && s.userId !== expectUser) return null;
-    const until = cfg.appClaims === undefined ? undefined : Math.floor(now() / 1000) + cfg.appClaims;
+    const until = cfg.appClaims === undefined ? undefined : Math.floor(asked / 1000) + cfg.appClaims;
     return { identity: sessionIdentity(s, cfg.issuer, until), via: "session" };
   }
 
@@ -490,6 +498,8 @@ export function createVerifier(cfg: VerifierConfig) {
       const headers = new Headers({ cookie: `${cfg.cookie.prefix}.session_data=${token}` });
       return (await fromCookieCache(headers, false, sensitive)) ?? null;
     }
+    const { renewal } = o;
+    if (renewal?.sid && cfg.lookupBySessionId !== false && !(renewal.used && isSessionTokenShape(token))) return fromSession({ sessionId: renewal.sid }, sensitive, renewal.subject);
     return fromSession({ token }, sensitive);
   }
 

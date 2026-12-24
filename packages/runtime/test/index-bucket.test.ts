@@ -27,7 +27,7 @@ const opening = (shard: string, key: number, ids: string[], o: Partial<GidxMessa
 const receive = async (b: number, ...calls: GidxMessage[]) => stub(b).gidxReceive({ ...L, b, calls });
 const lookup = async (b: number, key: number, build = 1) => stub(b).gidxLookup({ ...L, b, index: IX, dk: dk(key), build, check: "s" });
 const manage = async (b: number, ...ops: GidxOp[]) => stub(b).gidxManage({ ...L, b, ops });
-const incOf = (x: GidxOpAnswer): string => (x as Exclude<GidxOpAnswer, boolean>).inc;
+const incOf = (x: GidxOpAnswer): string => (x as { inc: string }).inc;
 /** The bucket is ready for build 1. */
 async function ready(b: number, build = 1): Promise<void> {
   const a = await manage(b, { op: "announce", index: IX, build, check: "s", since: 0 });

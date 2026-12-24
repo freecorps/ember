@@ -1,6 +1,7 @@
 // What an opaque token (a session token, an API key) answers now, asked once for every socket that holds it (#651,
 // docs/design/contracts.md "Renewal"). Memory only: a new instance asks again.
 import type { Identity } from "@freecorps/ember-server";
+import type { TokenRenewal } from "./config.ts";
 
 /** An answer: the identity the token has now, or null when it is not valid any more. `renewAt`: when its sockets ask again (ms). */
 export interface Checked {
@@ -8,8 +9,21 @@ export interface Checked {
   renewAt: number;
 }
 
+/** A socket that asks. */
+export interface Asker {
+  /** Read as a check begins. */
+  renewal: () => TokenRenewal;
+  /** Whether it still waits: a check that nobody waits for any more is not begun. */
+  waits: () => boolean;
+}
+
 interface Check {
-  running?: Promise<Checked | null> | undefined;
+  askers: Set<Asker>;
+  /** When the check that runs, or the last one, had its place. */
+  began: number;
+  /** Since when it is insisted on. */
+  since?: number | undefined;
+  running?: Promise<Checked | null | undefined> | undefined;
   insisting?: Promise<Checked | null> | undefined;
   answer?: Checked | undefined;
   failedAt?: number | undefined;
@@ -38,35 +52,42 @@ export class TokenChecks {
    */
   readonly limits = { concurrent: 16, attemptMs: 10_000, insistMs: 30_000, quietMs: 5_000, firstWaitMs: 500, maxWaitMs: 8_000 };
   private readonly checks = new Map<string, Check>();
-  private readonly queue: Array<() => void> = [];
+  private readonly line: Array<{ since: number; waits: () => boolean; turn: (go: boolean) => void }> = [];
   private busy = 0;
-  private generation = 0;
+  private answeredAt = 0;
+  /** Per call in flight, the revocations since it began. */
+  private readonly revoked = new Set<Array<(identity: Identity) => boolean>>();
   private prunedAt = 0;
 
   /** `verify` as the auth hook has it: null for an invalid token, a throw when it could not be checked. */
-  constructor(private readonly verify: (token: string) => Promise<Identity | null>) {}
+  constructor(private readonly verify: (token: string, renewal: TokenRenewal) => Promise<Identity | null>) {}
 
   /** For an identity that still holds until `exp` (seconds): one try, shared; null right away when the last one just failed. */
-  early(token: string, exp: number): Promise<Checked | null> | null {
+  early(token: string, exp: number, by: Asker): Promise<Checked | null> | null {
     const c = this.of(token);
     const known = this.known(c);
     if (known) return Promise.resolve(known);
     if (c.failedAt !== undefined && Date.now() - c.failedAt < this.limits.quietMs) return null;
-    return this.ask(token, c, exp);
+    c.askers.add(by);
+    return this.ask(token, c, by, this.limits.attemptMs, exp).then((a) => a ?? null).finally(() => c.askers.delete(by));
   }
 
-  /** For an identity that ended: tries until there is an answer; null when there was none for `insistMs`. */
-  insist(token: string): Promise<Checked | null> {
+  /**
+   * For an identity that ended: tries until there is an answer. Null when its own tries had none for
+   * `insistMs`, or nobody's had. A line that moves is waited for, however long it is.
+   */
+  insist(token: string, by: Asker): Promise<Checked | null> {
     const c = this.of(token);
     const known = this.known(c);
     if (known) return Promise.resolve(known);
-    return (c.insisting ??= this.untilAnswered(token, c).finally(() => (c.insisting = undefined)));
+    c.askers.add(by);
+    return (c.insisting ??= this.untilAnswered(token, c, by).finally(() => (c.insisting = c.since = undefined))).finally(() => c.askers.delete(by));
   }
 
-  /** A revocation: no answer from before it counts, not even one on its way. */
-  forget(): void {
-    this.generation++;
-    for (const c of this.checks.values()) c.answer = undefined;
+  /** A revocation: no answer from before it counts for an identity it reaches, not even one on its way. */
+  forget(reaches: (identity: Identity) => boolean): void {
+    for (const r of this.revoked) r.push(reaches);
+    for (const c of this.checks.values()) if (c.answer?.identity && reaches(c.answer.identity)) c.answer = undefined;
   }
 
   private of(token: string): Check {
@@ -78,7 +99,7 @@ export class TokenChecks {
       }
     }
     let c = this.checks.get(token);
-    if (!c) this.checks.set(token, (c = {}));
+    if (!c) this.checks.set(token, (c = { askers: new Set(), began: 0 }));
     return c;
   }
 
@@ -86,21 +107,50 @@ export class TokenChecks {
     return c.answer && Date.now() < c.answer.renewAt ? c.answer : null;
   }
 
-  private ask(token: string, c: Check, exp = 0): Promise<Checked | null> {
-    return (c.running ??= this.attempt(token, c, exp).finally(() => (c.running = undefined)));
+  private waits(c: Check): boolean {
+    return [...c.askers].some((a) => a.waits());
   }
 
-  private async attempt(token: string, c: Check, exp: number): Promise<Checked | null> {
-    if (this.busy >= this.limits.concurrent) await new Promise<void>((r) => this.queue.push(r));
-    else this.busy++;
+  /** Nobody had an answer in the `insistMs` of someone who waits `since` then. */
+  private silent(since = Date.now()): boolean {
+    return Date.now() - Math.max(this.answeredAt, since) >= this.limits.insistMs;
+  }
+
+  /** Undefined: it was not begun (`place`). */
+  private ask(token: string, c: Check, by: Asker, ms: number, exp = 0): Promise<Checked | null | undefined> {
+    return (c.running ??= this.attempt(token, c, by, ms, exp).finally(() => (c.running = undefined)));
+  }
+
+  /** A place among the calls in flight. False: nobody waits for it any more, or nobody had an answer for `insistMs`. */
+  private place(c: Check): Promise<boolean> | true {
+    if (this.busy >= this.limits.concurrent) return new Promise((turn) => this.line.push({ since: c.since ?? Date.now(), waits: () => this.waits(c), turn }));
+    this.busy++;
+    return true;
+  }
+
+  /** The place goes to the next in line, or is free again. */
+  private leave(): void {
+    for (let next; (next = this.line.shift()); ) {
+      const go = next.waits() && !this.silent(next.since);
+      next.turn(go);
+      if (go) return;
+    }
+    this.busy--;
+  }
+
+  private async attempt(token: string, c: Check, by: Asker, ms: number, exp: number): Promise<Checked | null | undefined> {
+    if (!(await this.place(c))) return undefined;
+    c.began = Date.now();
+    const renewal = by.renewal();
     try {
       for (;;) {
-        const generation = this.generation;
-        const said = await within(this.verify(token).then((identity) => ({ identity })), this.limits.attemptMs);
+        const revoked: Array<(identity: Identity) => boolean> = [];
+        this.revoked.add(revoked);
+        const said = await within(this.verify(token, renewal).then((identity) => ({ identity })), c.began + ms - Date.now()).finally(() => this.revoked.delete(revoked));
         if (!said) throw new Error("no answer in time");
         const { identity } = said;
-        if (generation !== this.generation) continue;
-        const now = Date.now();
+        const now = (this.answeredAt = Date.now());
+        if (identity && revoked.some((reaches) => reaches(identity))) continue;
         const live = identity && !(identity.exp !== undefined && identity.exp * 1000 <= now) ? identity : null;
         const until = live?.exp;
         // No later end than the one it had: the token itself ends then, and asking again before that changes nothing.
@@ -112,22 +162,23 @@ export class TokenChecks {
       c.failedAt = Date.now();
       return null;
     } finally {
-      // The place goes to the next in line, or is free again.
-      const next = this.queue.shift();
-      if (next) next();
-      else this.busy--;
+      this.leave();
     }
   }
 
-  private async untilAnswered(token: string, c: Check): Promise<Checked | null> {
-    const until = Date.now() + this.limits.insistMs;
+  private async untilAnswered(token: string, c: Check, by: Asker): Promise<Checked | null> {
+    // Its time runs from when a try has its place: that many others ask too says nothing about the `Auth` object.
+    let left = this.limits.insistMs;
+    c.since = Date.now();
     for (let wait = this.limits.firstWaitMs; ; wait = Math.min(wait * 2, this.limits.maxWaitMs)) {
-      const left = until - Date.now();
-      if (left <= 0) return null;
-      const answer = await within(this.ask(token, c), left);
-      if (answer) return answer;
-      const pause = Math.min(Math.max(0, until - Date.now()), wait * (0.5 + Math.random() / 2));
-      await new Promise((r) => setTimeout(r, pause));
+      const from = Date.now();
+      const answer = await this.ask(token, c, by, Math.min(this.limits.attemptMs, left));
+      if (answer !== null) return answer ?? null;
+      left -= Date.now() - Math.max(from, c.began);
+      const pause = Math.min(left, wait * (0.5 + Math.random() / 2));
+      if (pause > 0) await new Promise((r) => setTimeout(r, pause));
+      left -= pause;
+      if (left <= 0 || !this.waits(c) || this.silent(c.since)) return null;
     }
   }
 }
