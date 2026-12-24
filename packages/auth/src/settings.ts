@@ -11,6 +11,7 @@ import type { AuthEnv, EmberAuthConfig, EmberAuthFactory } from "./define.ts";
 import type { PasswordRule } from "./password-rules.ts";
 import type { TurnstileIpAddressOptions } from "./turnstile.ts";
 import { disabledPathsOf, workerRefreshOffReason, type DisabledPaths } from "./disabled-paths.ts";
+import { DEFAULT_PREWARM, prewarmOf, type PrewarmOption } from "./minted.ts";
 import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session-static.ts";
 import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
 import { authBasePath } from "./types.ts";
@@ -259,6 +260,8 @@ export interface AuthStaticSettings {
    */
   shards?: number;
   locationHint?: string;
+  /** `ember.prewarm` (#243, `minted.ts`), its default included. Absent only from an older CLI's build: not known, and nothing is woken. */
+  prewarm?: PrewarmOption;
 }
 
 export interface AuthWorkerSettings {
@@ -307,7 +310,7 @@ export function staticSettingsOfResolved(config: {
   plugins?: readonly { id?: unknown }[] | undefined;
   emailAndPassword?: { password?: { hash?: unknown; verify?: unknown } | undefined } | undefined;
   advanced?: { ipAddress?: unknown } | undefined;
-  ember?: { claims?: unknown; passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined } | undefined;
+  ember?: { claims?: unknown; passwordRules?: Record<string, PasswordRule> | undefined; refresh?: unknown; jwtTtl?: unknown; shards?: number | undefined; locationHint?: string | undefined; prewarm?: unknown } | undefined;
 }): AuthStaticSettings {
   const pw = config.emailAndPassword?.password;
   const ipAddress = ipAddressOf(config.advanced?.ipAddress);
@@ -334,6 +337,7 @@ export function staticSettingsOfResolved(config: {
     ...(refresh ? { refresh } : {}),
     ...(disabledPaths === null || disabledPaths.length ? { disabledPaths } : {}),
     ...(shards > 1 ? { shards, ...(hint ? { locationHint: hint } : {}) } : {}),
+    prewarm: prewarmOf(config.ember?.prewarm, "auth") ?? DEFAULT_PREWARM,
   };
 }
 
@@ -352,7 +356,9 @@ export function sameStaticSettings(a: AuthStaticSettings, b: AuthStaticSettings)
     (a.refresh === undefined || b.refresh === undefined || JSON.stringify(a.refresh) === JSON.stringify(b.refresh)) &&
     // #358: compared as they are (an older CLI's settings carry none): a config that disables a path the build did not
     // know about loads the full path, which reads them from the config.
-    JSON.stringify(a.disabledPaths === undefined ? [] : a.disabledPaths) === JSON.stringify(b.disabledPaths === undefined ? [] : b.disabledPaths)
+    JSON.stringify(a.disabledPaths === undefined ? [] : a.disabledPaths) === JSON.stringify(b.disabledPaths === undefined ? [] : b.disabledPaths) &&
+    // An older CLI's settings do not say (nothing is woken until the config is loaded).
+    (a.prewarm === undefined || b.prewarm === undefined || JSON.stringify(a.prewarm) === JSON.stringify(b.prewarm))
   );
 }
 

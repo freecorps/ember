@@ -501,6 +501,12 @@ migrated, and that secret fields are hidden.
   - **Redirects**: one is followed, to the same scheme, host and port (a slash at the end). To another address none is,
     but for `/jwks`: `auth.from` is the address that answers, not one that leads there.
   - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).
+- **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
+  wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
+  awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.
+  A tab that stays open renews its JWT every `jwtTtl` (5 minutes by default), and each time is one such request.
+  Set `ember: { prewarm: { tenant: "tenantId" } }` (shard kind: claim) when your tenant is not the `org` claim in the
+  `org` shard, or `ember: { prewarm: false }` to turn it off.
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with

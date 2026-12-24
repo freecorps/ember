@@ -312,7 +312,8 @@ export class StartedCalls {
     const each = made ? (this.a.asyncMapOf(made) ? undefined : "from") : methodOf(call as ts.CallExpression, e.at);
     if (each && SETTLES.has(each)) return; // (`x.then(f)`: what that gives is asked there.)
     this.judge(call as ts.CallExpression, each, by && !stays ? rootOf(by) : root, gives);
-    if (!by || stays) this.sooner(root, call as ts.CallExpression);
+    // (Actions call the original of one that gets a copy, which waits as it did.)
+    if (!by || stays || a.isMixed(by.node)) this.sooner(root, call as ts.CallExpression);
   }
   /** `const key = await hash(title); return key + shelf.at`, in a function that stays async, beside a call that changes `shelf` (races.ts). */
   private sooner(root: Candidate, n: ts.CallExpression): void {
