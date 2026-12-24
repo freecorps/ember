@@ -27,7 +27,7 @@ export const INDEX_SENDER = {
 };
 
 /** After `attempts` failures in a row: 1 s doubled each time up to 60 s, less up to a fifth. */
-const backoffMs = (attempts: number): number => Math.min(INDEX_SENDER.retryMs, 1000 * 2 ** Math.min(attempts - 1, 6)) * (1 - Math.random() / 5);
+export const backoffMs = (attempts: number): number => Math.min(INDEX_SENDER.retryMs, 1000 * 2 ** Math.min(attempts - 1, 6)) * (1 - Math.random() / 5);
 
 const REFUSED = {
   old: "old: this version's build is from before the index was removed",
@@ -38,7 +38,7 @@ const REFUSED = {
 const BROKEN = "gidx_broken";
 
 /** What threw, and the wait until it is tried again: in memory, since nothing may be writable. */
-class Pause {
+export class Pause {
   private times = 0;
   until = 0;
   threw(): void {

@@ -1,6 +1,6 @@
 # Projections: `defineProjection`
 
-Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`). No runtime uses it yet. Costs are *expected* until measured.
+Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **and B2**, the runtime and `emberTest` (contracts.md "Projections"). No deploy announces a projection yet (B3). Costs are *expected* until measured.
 
 A projection keeps one small computed row per tenant where a console can list and sort them, without reading every tenant.
 
@@ -143,9 +143,9 @@ in one object about twice the ≈ 1,000 a second that `catalog.md` takes as its 
 
 **For B2 and B3, found in B1's review:**
 
-- `GidxBucket.ready` does not say that work is owed for the rows of a projection that a build left behind: B2 arms the alarm after it.
-- What `receive` wrote has to be committed also when it refuses the call: it may have made the bucket's own nonce, which the shard names next. So a refusal is an answer, never an exception.
-- `ProjectionSource.rolledBack` goes on the driver's rollback, of a savepoint too.
+- `GidxBucket.ready` does not say that work is owed for the rows of a projection that a build left behind: the index bucket arms its alarm after every operation of the CLI (B2, done).
+- What `receive` wrote has to be committed also when it refuses the call: it may have made the bucket's own nonce, which the shard names next. So a refusal is an answer, never an exception (B2, done).
+- `ProjectionSource.rolledBack` goes on the driver's rollback, of a savepoint too (B2, done).
 - **Any change of `version` needs a build of its own, a lower one too** (B3). Without one no answer is wrong, but it is not complete until each shard has started with the new version by itself.
 - `ember index forget` looks at `known` and `busy`, which have to see projections: an app with projections and without a global index has tenants to forget too (B3).
 - `inspect` and the operator's side show the names of the failing shards (`failingShards`) and each one's last error (`lag`), and the app's answers show neither.

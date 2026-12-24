@@ -522,7 +522,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       bcast.push({ seq: bcast.length + 1, table: c.table, id: c.id, op: c.after ? "upsert" : "delete", ...(c.after ? { doc: structuredClone(c.after) as Record<string, unknown> } : {}) });
     }
   };
-  const globalIndexes = new HarnessDirectory(schema.manifest, now);
+  const globalIndexes = new HarnessDirectory(schema.manifest, now, options.app?.projections);
   const jobs: Array<Job & { shard: string }> = [];
   /** Every job scheduled so far and its state, for `ctx.scheduler.get/list` (kept for the whole test). */
   const history = new Map<string, ScheduledFunction & { shard: string }>();
@@ -603,7 +603,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       });
       e.migrate();
       engines.set(shard, e);
-      globalIndexes.opened(shard, driver);
+      globalIndexes.opened(shard, driver, e);
       if (!touched.has(shard)) touched.set(shard, now());
     }
     return e;
@@ -919,6 +919,15 @@ export function emberTest(options: EmberTestOptions): EmberTest {
             for (let w; (w = runs.wait("ctx.directory.lookup")); ) await w;
             failRead("the index bucket did not answer");
             return globalIndexes.ask(index, key, dk, cursor);
+          },
+          projections: {
+            ...globalIndexes.reads,
+            projections: scope.length ? [] : (options.app?.projections ?? []),
+            ask: async (b, q) => {
+              for (let w; (w = runs.wait("ctx.directory.projection")); ) await w;
+              failRead("the index bucket did not answer");
+              return globalIndexes.readRows(b, q);
+            },
           },
         }),
         images: unsupported("ctx.images"),
