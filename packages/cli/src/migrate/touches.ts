@@ -1830,39 +1830,46 @@ export class Database {
     const at = calls.find((c) => c.writes && !c.isEven) ?? (calls.length > 1 ? calls[calls.length - 1] : undefined);
     return at ? [{ read: at.x, table: what === ALL ? components.touches(at.x)!.what : what, isWrite: at.writes }] : [];
   }
-  /** Whether all that come to `n` in `f` have waited as often: each wait before it is one that all of them do, for what is done at once. */
+  /**
+   * Whether all that come to the call `n` in `f` have waited as often when it is made: each wait before it, its arguments' too, is one
+   * that all of them do, for what is done at once.
+   */
   private isEven(n: ts.Node, f: FnNode): boolean {
-    const own = (x: ts.Node): boolean => {
-      for (; x !== f.body; x = x.parent) if (isFnNode(x) || ts.isIterationStatement(x, false)) return false;
-      return true;
-    };
-    if (!own(n)) return false;
+    for (let x = n; x !== f.body; x = x.parent) if (isFnNode(x) || ts.isIterationStatement(x, false)) return false;
     const isAlways = (x: ts.Node): boolean => {
       for (let c = x; c !== f.body; c = c.parent) {
         const p = c.parent;
-        if (n.pos >= p.pos && n.end <= p.end) {
-          // (What `n` is in too: of an `if`, its condition is before either branch.)
-          if (ts.isTryStatement(p) && c === p.tryBlock) return false;
-          continue;
-        }
-        if (isFnNode(p) || ts.isIterationStatement(p, false) || ts.isTryStatement(p) || ts.isCatchClause(p) || ts.isCaseOrDefaultClause(p)) return false;
-        if (ts.isIfStatement(p) && c !== p.expression) return false;
-        if (ts.isConditionalExpression(p) && c !== p.condition) return false;
-        if (ts.isBinaryExpression(p) && c === p.right && SKIPS.has(p.operatorToken.kind)) return false;
-        if ((ts.isCallExpression(p) || ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.questionDotToken && c !== p.expression) return false;
+        // (What `n` is in too: of an `if`, its condition is before either branch.)
+        if (p === f.body || (n.pos >= p.pos && n.end <= p.end) ? ts.isTryStatement(p) && c === p.tryBlock : !runs(p, c)) return false;
       }
       return true;
     };
     let ok = true;
     const visit = (x: ts.Node): void => {
-      if (!ok || x.pos >= n.end || x === n) return;
+      if (!ok || x.pos >= n.end) return;
       if (ts.isForOfStatement(x) && x.awaitModifier) return void (ok = false);
-      if (ts.isAwaitExpression(x) && x.end <= n.pos) ok = isAlways(x) && (this.isAtOnce(x.expression) || this.a.components.isSame(x.expression, x.expression));
+      // (`break find;`: over what is between.)
+      if (ts.isBreakOrContinueStatement(x) && x.label) return void (ok = false);
+      if (ts.isAwaitExpression(x) && !(n.pos >= x.pos && n.end <= x.end)) ok = isAlways(x) && (this.isAtOnce(x.expression) || this.a.components.isSame(x.expression, x.expression));
       if (!isFnNode(x) || (n.pos >= x.pos && n.end <= x.end)) ts.forEachChild(x, visit);
     };
     visit(f.body!);
     return ok;
   }
+}
+/** Whether `p` always does its part `c`, where it is done: these forms alone. */
+function runs(p: ts.Node, c: ts.Node): boolean {
+  if (ts.isBlock(p) || ts.isVariableStatement(p) || ts.isVariableDeclarationList(p) || ts.isExpressionStatement(p) || ts.isReturnStatement(p) || ts.isThrowStatement(p)) return true;
+  if (ts.isVariableDeclaration(p)) return c === p.initializer;
+  if (ts.isIfStatement(p) || ts.isSwitchStatement(p)) return c === p.expression;
+  if (ts.isConditionalExpression(p)) return c === p.condition;
+  // (`[first = await next()] = all`: only where there is none.)
+  if (ts.isBinaryExpression(p)) return c === p.left || (!SKIPS.has(p.operatorToken.kind) && (p.operatorToken.kind !== ts.SyntaxKind.EqualsToken || ts.isExpressionStatement(outerOf(p).parent)));
+  if (ts.isCallExpression(p) || ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) return c === p.expression || !(p.flags & ts.NodeFlags.OptionalChain);
+  return (
+    ts.isParenthesizedExpression(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p) || ts.isNonNullExpression(p) || ts.isAwaitExpression(p) || ts.isNewExpression(p) || ts.isPrefixUnaryExpression(p) ||
+    ts.isTypeOfExpression(p) || ts.isVoidExpression(p) || ts.isTemplateExpression(p) || ts.isTemplateSpan(p) || ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p) || ts.isPropertyAssignment(p) || ts.isSpreadAssignment(p) || ts.isSpreadElement(p)
+  );
 }
 const SKIPS: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken]);
 /** `row`, or `_id` of `{ _id, ...rest }`. */

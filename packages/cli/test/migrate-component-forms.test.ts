@@ -54,6 +54,8 @@ export const pool = pools[0]!;
     changed: `let late = new Migrations(components.migrations); export const changed = late.define(${spec});`,
     key: `const K = "migrateOne"; export const key = moves.define({ table: "loans", [K]: ${MOVE} } as any);`,
     after: `const more = { migrateOne: ${MOVE} }; export const after = moves.define({ table: "loans", migrateOne: async () => {}, ...more } as any);`,
+    fixed: `class Steps { static async late(ctx: any) { await ctx.db.insert("notes", { text: "x" }); } } export const fixed = moves.define({ table: "loans", migrateOne: Steps.late });`,
+    ended: `class Ends { async done(ctx: any) { await ctx.db.insert("notes", { text: "x" }); } } const ends = new Ends(); export const ended = pool.defineOnComplete({ handler: ends.done });`,
     given: `const o: any = JSON.parse("{}"); export const given = kit.moves.define(o);`,
   };
   /** Not of a component: they have the names alone. */
@@ -84,6 +86,7 @@ import { Workpool } from "@convex-dev/workpool";
 const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "fixed window", rate: 1, period: 60000, start: 0 } });
 const pool = new Workpool(components.noticePool, {});
 const take = async (ctx: MutationCtx) => (await limiter.limit(ctx, "ask")).ok;
+const named = async (ctx: MutationCtx, key: string) => (await limiter.limit(ctx, "ask", { key })).ok;
 const slow = async (ctx: MutationCtx, k: string) => { if (k === "a") await ctx.db.query("notes").first(); return take(ctx); };
 export const note = internalMutation({ args: { text: v.string() }, handler: async (ctx, { text }) => { await ctx.db.insert("notes", { text }); } });
 export const noted = internalMutation({ args: { workId: v.string(), context: v.optional(v.any()), result: v.any() }, handler: async () => {} });
@@ -96,6 +99,12 @@ export const noted = internalMutation({ args: { workId: v.string(), context: v.o
     looped: over("looped", `{ let n = 0; for (const _ of [1, 2]) if (await take(ctx)) n++; return n; }`),
     caught: over("caught", `{ try { await ctx.db.query("notes").first(); } catch { return null; } return (await limiter.limit(ctx, "ask")).ok; }`),
     skipped: over("skipped", `{ const n = k === "a" && (await ctx.db.query("notes").first()); return [n, (await limiter.limit(ctx, "ask")).ok]; }`),
+    // (A wait in the arguments of the call itself, of the helper that makes it, as a default; and a jump over one.)
+    argument: over("argument", `(await limiter.limit(ctx, "ask", { key: k === "a" ? (await ctx.db.query("notes").first())?.text : k })).ok`),
+    handed: over("handed", `await named(ctx, k === "b" ? k : ((await ctx.db.query("notes").first())?.text ?? "b"))`),
+    defaulted: over("defaulted", `{ const { text = (await ctx.db.query("notes").first())?.text ?? "b" } = k === "a" ? {} : { text: k }; return (await limiter.limit(ctx, "ask", { key: text })).ok; }`),
+    jumped: over("jumped", `{ find: { if (k === "b") break find; await ctx.db.query("notes").first(); } return (await limiter.limit(ctx, "ask")).ok; }`),
+    chained: over("chained", `{ (k === "a" ? [k] : undefined)?.push((await ctx.db.query("notes").first())?.text ?? ""); return (await limiter.limit(ctx, "ask")).ok; }`),
     enqueued: over("enqueued", `await pool.enqueueMutation(ctx, internal.a.note, { text: k }, k === "a" ? { onComplete: internal.a.noted } : {})`),
   };
   const even = {
@@ -103,6 +112,8 @@ export const noted = internalMutation({ args: { workId: v.string(), context: v.o
     whole: over("whole", `limiter.limit(ctx, "ask")`),
     after: over("after", `{ const n = await ctx.db.query("notes").first(); if (n) return null; return (await limiter.limit(ctx, "ask")).ok; }`),
     given: over("given", `await take(ctx)`),
+    always: over("always", `(await limiter.limit(ctx, "ask", { key: (await ctx.db.query("notes").first())?.text ?? k })).ok`),
+    chosen: over("chosen", `{ if ((await ctx.db.query("notes").first()) && k === "a") return null; const names = [\`${"$"}{(await ctx.db.query("notes").first())?.text}\`]; return names.length ? (await limiter.limit(ctx, "ask", { key: "chosen" })).ok : null; }`),
     alike: over("alike", `await pool.enqueueMutation(ctx, internal.a.note, { text: k }, { onComplete: internal.a.noted })`),
   };
   const file = lines(LIMITER, { ...byTurns, ...even });
@@ -117,7 +128,7 @@ export const noted = internalMutation({ args: { workId: v.string(), context: v.o
   test("those with no item do what they did", async () => {
     expect((await check(a.dir)).diagnostics).toEqual([]);
     const t = await load(a.dir, ["a"]);
-    expect(await t.mutation(api.a.once, {})).toEqual([true, false]);
+    for (const name of ["once", "always", "chosen"]) expect(await t.mutation(api.a[name], {}), name).toEqual(name === "always" ? [true, true] : [true, false]);
   });
   test("two enqueues beside each other keep their order only when both wait as often", () => {
     const two = lines(LIMITER, Object.fromEntries(Object.entries({
@@ -230,6 +241,38 @@ describe("the component itself", () => {
     expect(file.hit(manual, "a.ts", "convex-component")).toEqual([...Object.keys(wrong), "pattern"].sort());
     expect(manual.find((m) => m.includes("lib.status"))).toContain("has no such function, or one with other arguments or another result");
     expect(manual.find((m) => m.includes("`logLevel`"))).toContain("the option `logLevel` of `components.noticePool.lib.cancel`");
+  });
+});
+
+describe("the component under another name", () => {
+  const ASKED = `import { query } from "./_generated/server";\nimport { v } from "convex/values";\n`;
+  const ask = (from: string, name: string) => `${ASKED}${from}\nexport const state = query({ args: { id: v.string() }, handler: async (ctx, { id }) => await ctx.runQuery(${name}.noticePool.lib.status, { id }) });\n`;
+  const { manual } = convert("other-names", {
+    "own.ts": ask(`import { components as parts } from "./_generated/api";`, "parts"),
+    "whole.ts": ask(`import * as gen from "./_generated/api";`, "gen.components"),
+    // Through modules of the app.
+    "on.ts": `export { components } from "./_generated/api";\nexport { components as parts } from "./_generated/api";\n`,
+    "onOwn.ts": ask(`import { components } from "./on";`, "components"),
+    "onNamed.ts": ask(`import { parts as p } from "./on";`, "p"),
+    "star.ts": `export * from "./_generated/api";\n`,
+    "onStar.ts": ask(`import { components } from "./star";`, "components"),
+    // Handed on in a way that is not followed: an item there.
+    "plain.ts": `import { components } from "./_generated/api";\nexport { components };\n`,
+    "again.ts": `import { components } from "./_generated/api";\nexport { components as parts };\n`,
+    "object.ts": `import { components } from "./_generated/api";\nexport const all = { components };\n`,
+    "default.ts": `import { components } from "./_generated/api";\nexport default components;\n`,
+    "space.ts": `export * as gen from "./_generated/api";\n`,
+    "taken.ts": `import * as gen from "./_generated/api";\nexport const { components: parts } = gen;\n`,
+    "loaded.ts": `export const parts = async () => (await import("./_generated/api")).components;\n`,
+    // Another thing of that name, and the other names of the module.
+    "others.ts": `import * as gen from "./_generated/api";\nimport { internal } from "./_generated/api";\nconst components = { noticePool: { lib: { status: 1 } } };\nexport const one = () => [components.noticePool.lib.status, gen.internal, internal];\nexport const two = (gen: { components: { noticePool: number } }) => gen.components.noticePool;\n`,
+  });
+
+  test("is followed, and where it is handed on it is an item", () => {
+    const files = (what: string) => [...new Set(manual.filter((m) => m.includes(what)).map((m) => m.slice(0, m.indexOf(":"))))].sort();
+    expect(files("has no such function")).toEqual(["onNamed.ts", "onOwn.ts", "onStar.ts", "own.ts", "whole.ts"]);
+    expect(files("what is read of it is not followed")).toEqual(["again.ts", "default.ts", "loaded.ts", "object.ts", "plain.ts", "space.ts", "taken.ts"]);
+    expect(files("")).toHaveLength(12);
   });
 });
 

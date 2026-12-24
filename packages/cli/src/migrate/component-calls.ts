@@ -150,7 +150,7 @@ export function componentCalls(a: Analysis, installs: readonly EmberInstall[]): 
   if (!byName.size) return;
   const options = new ComponentOptions(a);
   const lost = (at: ts.Node, what = "what is read of it is not followed"): void => a.find(at, "manual", "convex-component", `\`${norm(at, 60)}\`: ${what}, and Ember's components do not have all the functions of Convex's. Write the whole path of the function where it is called, \`ctx.runQuery(components.<name>.<module>.<function>, args)\``);
-  const use = (id: ts.Identifier): void => {
+  const use = (id: ts.Expression): void => {
     const segs: string[] = [];
     let e: ts.Expression = id;
     for (; ts.isPropertyAccessExpression(e.parent) && e.parent.expression === e; e = e.parent) segs.push(e.parent.name.text);
@@ -182,13 +182,47 @@ export function componentCalls(a: Analysis, installs: readonly EmberInstall[]): 
     if (shape === undefined) return a.find(e, "manual", "convex-component", `\`${e.getText()}\`: the component of ${main.module} has no such function, or one with other arguments or another result. ${readme(main)}`);
     if (!options.ofFunction(at as ts.Expression, main, `components.${segs.join(".")}`, shape)) lost(e, "what calls it is not followed");
   };
+  const isIt = (of: { module: string; name: string } | undefined): boolean => of?.name === "components" && /(^|\/)_generated\/(api|server)(\.js)?$/.test(of.module);
   a.eachFile((sf) => {
-    if (!sf.text.includes("components")) return;
+    // (Under any name, also through modules of the app that export it again, or as a member of a whole module.)
+    const names = new Map<string, "itself" | "module">();
+    for (const d of sf.statements) {
+      const c = ts.isImportDeclaration(d) && ts.isStringLiteral(d.moduleSpecifier) && !d.importClause?.isTypeOnly ? d.importClause : undefined;
+      if (!c) continue;
+      const from = (c.parent as ts.ImportDeclaration).moduleSpecifier;
+      if (c.name && isIt(a.moduleOf(from) && a.originOf(from, "default"))) names.set(c.name.text, "itself");
+      const b = c.namedBindings;
+      if (b && ts.isNamespaceImport(b)) {
+        if (isIt(a.originOf(from, "components"))) names.set(b.name.text, "module");
+      } else for (const x of b?.elements ?? []) if (!x.isTypeOnly && isIt(a.originOf(from, (x.propertyName ?? x.name).text))) names.set(x.name.text, "itself");
+    }
+    /** What a name is here, unless it is one of an inner scope. */
+    const isOf = (n: ts.Identifier): "itself" | "module" | undefined => {
+      const d = names.has(n.text) ? a.symbolOf(n)?.declarations?.[0] : undefined;
+      return d && (ts.isImportSpecifier(d) || ts.isNamespaceImport(d) || ts.isImportClause(d)) ? names.get(n.text) : undefined;
+    };
     const visit = (n: ts.Node): void => {
       if (ts.isImportDeclaration(n) || ts.isTypeNode(n)) return;
-      const isName = ts.isIdentifier(n) && n.text === "components" && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n);
-      const from = isName ? a.importOf(n) : undefined;
-      if (from?.name === "components" && /(^|\/)_generated\/(api|server)(\.js)?$/.test(from.module)) use(n as ts.Identifier);
+      // (`export { components }`: a name that this module gives on. `export * as all`, and one of two `export *`, are not followed.)
+      if (ts.isExportDeclaration(n)) {
+        const c = n.exportClause;
+        if (n.isTypeOnly) return;
+        if (n.moduleSpecifier) {
+          const isWhole = c ? ts.isNamespaceExport(c) : sf.statements.filter((x) => ts.isExportDeclaration(x) && !x.exportClause).length > 1;
+          if (isWhole && isIt(a.originOf(n.moduleSpecifier, "components"))) lost(n);
+        } else if (c && ts.isNamedExports(c)) for (const x of c.elements) if (!x.isTypeOnly && names.has((x.propertyName ?? x.name).text)) lost(x);
+        return;
+      }
+      const loaded = loadedAt(n);
+      if (loaded !== undefined && ts.isCallExpression(n) && sf.text.includes("components") && isIt(a.originOf(n.arguments[0]!, "components"))) lost(n);
+      const isMember = ts.isIdentifier(n) && ((ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) || (ts.isPropertyAssignment(n.parent) && n.parent.name === n));
+      const what = ts.isIdentifier(n) && !isMember ? isOf(n) : undefined;
+      if (what === "itself") use(n as ts.Identifier);
+      if (what === "module") {
+        const p = n.parent;
+        if (!ts.isPropertyAccessExpression(p)) lost(ts.isExpression(p) && !ts.isCallExpression(p) ? p : n);
+        else if (isIt(a.exportOf(p))) use(p);
+      }
       ts.forEachChild(n, visit);
     };
     visit(sf);
@@ -351,7 +385,9 @@ export class ComponentCalls {
     const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
     // (`key: "all"`: a text.)
     if (!value || ts.isStringLiteralLike(skipOuter(value))) return undefined;
-    return { name: member, kind, at: value, fn: this.a.functionOf(value) };
+    const fn = this.a.functionOf(value);
+    // (A method of a class stays as it is, and so does what calls it.)
+    return { name: member, kind, at: value, fn: fn && ts.isClassLike(fn.parent) ? undefined : fn };
   }
 
   classify(e: ts.CallExpression): Klass | undefined {
