@@ -704,6 +704,7 @@ const cached = memoize(item);
 ${q("  const own = memoize(item);\n  return [await own(ctx, id), await cached(ctx, id)];")}`;
     const r = run(source);
     expect(r.why).toMatch(SHARDS);
-    expect(r.out).toBe(source);
+    // (But for the type of what is given `item`, which is synchronous now.)
+    expect(r.out).toBe(source.replace("(load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null>)", "(load: (ctx: QueryCtx, id: ItemId) => Item | null)"));
   });
 });
