@@ -566,7 +566,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     } catch {
       recordPrewarmEvent(env, shard, "failed");
     } finally {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
     }
   };
   /** The kinds a shard of this app can have: the schema's or, when it declares none, those its functions name. */
