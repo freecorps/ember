@@ -194,7 +194,7 @@ describe("ember migrate convex: the crons of the fixture", () => {
 
   it("says why a cron stays on global:main", () => {
     const why = (name: string) => cron(name).reason;
-    expect(why("usage rollup")).toBe("a read model over `orgs`, `users` (#249)");
+    expect(why("usage rollup")).toBe('a read model over `orgs`, `users`. If that is a row per tenant, `defineProjection` keeps it without a cron: docs/migrate-from-convex.md "A cron that counts for every tenant"');
     expect(why("ping")).toBe("no index range on Date.now()");
     expect(why("upcoming events")).toContain("a `gt` bound on `startsAt`");
     expect(why("expiring soon")).toContain("a time ahead of now");
