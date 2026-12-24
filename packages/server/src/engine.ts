@@ -989,11 +989,11 @@ class EngineImpl implements Engine {
     return s;
   }
 
-  /** A logical table name of `scope` -> its physical name. */
   /** (In a component, a table of the app's is one too: `phys` refuses it.) */
   private isTableFirst(scope: Scope, args: IArguments, most: 2 | 3): boolean {
     return isTableFirst(args, most, (t) => scope.tables.has(t) || this.tables.has(t));
   }
+  /** A logical table name of `scope` -> its physical name. */
   private phys(scope: Scope, table: string): string {
     const t = typeof table === "string" ? scope.tables.get(table) : undefined;
     if (!t) throw new EmberError("ValidationError", `Unknown table ${JSON.stringify(table)}`);
