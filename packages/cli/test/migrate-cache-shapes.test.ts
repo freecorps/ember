@@ -26,11 +26,24 @@ async function log(ctx: MutationCtx, name: string) {
 const ARGS = "{ ids, id }: { ids: ItemId[]; id: ItemId }";
 const f = (body: string, kind = "mutation", name = "f") => `export const ${name} = ${kind}({ handler: async (ctx: ${kind === "query" ? "QueryCtx" : "MutationCtx"}, ${ARGS}) => {\n  ${body}\n} });\n`;
 let seq = 0;
-function run(source: string) {
+/** The types of the ctx, for what is asked of a row's type. (Without them it is `any`.) */
+const TYPED = `type Row = { _id: string; _creationTime: number; name: string };
+type Reader = { get(id: string): Promise<Row | null>; query(table: string): { collect(): Promise<Row[]> } };
+export type QueryCtx = { db: Reader };
+export type MutationCtx = { db: Reader & { insert(table: string, doc: object): Promise<string>; patch(id: string, doc: object): Promise<null>; delete(id: string): Promise<null> } };
+export declare const query: (def: { args?: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;
+export declare const mutation: (def: { args?: object; handler: (ctx: MutationCtx, args: any) => unknown }) => unknown;
+export declare const internalMutation: typeof mutation;
+`;
+function run(source: string, types?: string) {
   const dir = join(TMP, `migrate-cache-shapes-${process.pid}-${seq++}`, "convex");
   const file = join(dir, "a.ts");
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, HEAD + source);
+  if (types) {
+    mkdirSync(join(dir, "_generated"));
+    writeFileSync(join(dir, "_generated/server.d.ts"), types);
+  }
   writeFileSync(join(dir, "../package.json"), "{}");
   let r: MigrateResult;
   try {
@@ -64,8 +77,8 @@ async function same(source: string, out: string, name = "f", helpers: Record<str
     }
 }
 /** `f` converts, with nothing left to do but `item`, and is the `same`. */
-async function converts(source: string, keeps?: RegExp, helpers?: Record<string, unknown>, item = /^$/): Promise<string> {
-  const { out, why, kept } = run(source);
+async function converts(source: string, keeps?: RegExp, helpers?: Record<string, unknown>, item = /^$/, types?: string): Promise<string> {
+  const { out, why, kept } = run(source, types);
   expect(why).toMatch(item);
   if (keeps) expect(kept).toMatch(keeps);
   else expect(kept).toBe("");
@@ -94,8 +107,8 @@ async function staysAlone(source: string, why: RegExp): Promise<void> {
   await same(more, out, "g");
 }
 /** What stays async, which Ember refuses to run, with an item that says why. */
-function stays(source: string, why: RegExp): void {
-  const r = run(source);
+function stays(source: string, why: RegExp, types?: string): void {
+  const r = run(source, types);
   expect(r.why).toMatch(why);
   expect(r.out).toMatch(/export const f = \w+\(\{ (args: \{\}, )?handler: (go|async)/);
 }
@@ -1337,5 +1350,57 @@ async function rated(rules: string[], input: { item: () => Promise<Item> }): Pro
     const { out, why } = run(source);
     expect(why).toMatch(/mutation f stays async because it awaits `itemOf`/);
     expect(out).not.toContain("keep(");
+  });
+});
+
+describe("a load that goes on beside what comes after it, and changes variables of its own runs", () => {
+  /** `known` waits for something else before it waits for its load, so the load may change nothing that is there outside of it. */
+  const app = (of: string, more = "") => {
+    // (What a load is given counts as read: the caller's `trip`, only where it has to do with it.)
+    const [given, trip] = of.includes("trip.") ? ["trip", "trip: Trip"] : ["id", "id: ItemId"];
+    return `type Trip = { counts: Map<string, Promise<number>>; names: Set<string> };
+const rowsOf = async (ctx: QueryCtx, table: "items" | "logs") => await ctx.db.query(table).collect();
+async function known(ctx: QueryCtx, trip: Trip, id: ItemId): Promise<number> { const hit = trip.counts.get(id); if (hit) return await hit; const p = count(ctx, ${given}); trip.counts.set(id, p); await ctx.db.get(id); return await p; }
+async function count(ctx: QueryCtx, ${trip}): Promise<number> { const { names, cut } = await namesOf(ctx, ${given}); return cut ? -names.size : names.size; }
+${more}async function namesOf(ctx: QueryCtx, ${trip}): Promise<{ names: Set<string>; cut: boolean }> {
+  ${of}
+}
+${f("const trip: Trip = { counts: new Map(), names: new Set() }; const out: unknown[] = []; for (const k of [...ids, id]) out.push(await known(ctx, trip, k)); return [out, trip.names.size];", "query")}`;
+  };
+  const OWN = "const names = new Set<string>(); let cut = false;";
+  const ADD = "for (const r of rows) { if (names.size > 1) { cut = true; break; } names.add(r.name); }";
+  const END = "return { names, cut };";
+  it.each<[string, string]>([
+    ["by functions in it, one after the other", app(`${OWN} const all = async () => { const rows = await rowsOf(ctx, "items"); ${ADD} }; const more = async () => { const rows = await rowsOf(ctx, "logs"); ${ADD} }; await all(); await more(); ${END}`)],
+    ["by one that another one in it calls", app(`${OWN} async function all(table: "items" | "logs") { for (const r of await rowsOf(ctx, table)) put(r.name); } const put = (name: string) => { cut = names.has(name); names.add(name); }; await all("items"); await all("logs"); ${END}`)],
+    ["by what is run for each of a list", app(`${OWN} const rows = await rowsOf(ctx, "items"); rows.forEach((r) => { if (names.has(r.name)) cut = true; names.add(r.name); }); ${END}`)],
+    ["by what is run for each of a list, all waited for", app(`${OWN} const tables = ["items", "logs"] as const; await Promise.all(tables.map(async (table) => { for (const r of await rowsOf(ctx, table)) names.add(r.name); })); ${END}`)],
+  ])("%s: converts", async (_, source) => {
+    await converts(source, undefined, undefined, undefined, TYPED);
+  });
+  const LATER = /starts what `trip\.counts` holds, and it is waited for later \(a\.ts:\d+\): it changes something/;
+  const ALL = `const all = async () => { const rows = await rowsOf(ctx, "items"); ${ADD} };`;
+  it.each<[string, string]>([
+    ["of the caller's", app(`const names = trip.names; let cut = false; ${ALL} await all(); ${END}`)],
+    ["of the caller's, or its own", app(`const names = trip.names ?? new Set<string>(); let cut = false; ${ALL} await all(); ${END}`)],
+    ["of its own, that are given the caller's later", app(`let names = new Set<string>(); let cut = false; const take = () => { names = trip.names; }; ${ALL} take(); await all(); ${END}`)],
+    ["in a list of its own that has the caller's", app(`${OWN} const by = new Map([["a", trip.names]]); const all = async () => { for (const r of await rowsOf(ctx, "items")) by.get("a")!.add(r.name); }; await all(); ${END}`)],
+    ["of its own, which the caller is given while it goes on", app(`${OWN} trip.names = names; ${ALL} await all(); ${END}`)],
+    ["by a function that it gives back", app(`${OWN} ${ALL} await all(); return { names, cut, more: () => { cut = true; } } as { names: Set<string>; cut: boolean };`)],
+    ["by a function that one that it gives back calls", app(`${OWN} const put = () => { cut = true; }; ${ALL} await all(); put(); return { names, cut, more: () => put() } as { names: Set<string>; cut: boolean };`)],
+    ["by a function that it gives to another", app(`${OWN} ${ALL} await all(); run(() => { cut = true; }); ${END}`, "const run = (go: () => void) => { go(); };\n")],
+    ["of a function that gave back what changes them", app(`const c = counter(); for (const r of await rowsOf(ctx, "items")) c.put(r.name); return { names: c.names, cut: c.isCut() };`, "const counter = () => { const names = new Set<string>(); let cut = false; return { names, put: (x: string) => { cut = names.has(x); names.add(x); }, isCut: () => cut }; };\n")],
+  ])("variables %s: stays", (_, source) => {
+    stays(source, LATER, TYPED);
+  });
+  it("a variable of the function that starts it: stays", () => {
+    const source = `${f('const counts = new Map<string, Promise<number>>(); let cut = false; const count = async () => { const all = async () => { for (const r of await ctx.db.query("items").collect()) cut = r.name === "b"; }; await all(); return cut ? 1 : 0; }; const known = async (k: ItemId) => { const hit = counts.get(k); if (hit) return await hit; const p = count(); counts.set(k, p); await ctx.db.get(k); return await p; }; const out: unknown[] = []; for (const k of ids) out.push([await known(k), cut]); return out;', "query")}`;
+    stays(source, /starts what `counts` holds, and it is waited for later \(a\.ts:\d+\): it changes something \(`cut = false`/, TYPED);
+  });
+  it.each<[string, string]>([
+    ["are not waited for", app(`${OWN} ${ALL} void all(); ${END}`)],
+    ["may still go on when a failure is caught", app(`${OWN} ${ALL} const bad = async () => { cut = true; await sure(ctx, "items:x" as ItemId); }; try { await Promise.all([bad(), all()]); } catch { cut = false; } ${END}`)],
+  ])("functions in it that %s: stays", (_, source) => {
+    stays(source, /namesOf stays async/, TYPED);
   });
 });

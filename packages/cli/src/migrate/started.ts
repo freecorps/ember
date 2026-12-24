@@ -712,10 +712,10 @@ export class StartedCalls {
     return at ? `\`${norm(at, 50)}\` (${this.a.where(at)})` : "";
   }
   /** What `n` changes, as an item says it: the place that is not known, a table, a variable. */
-  private what(n: ts.Node): string {
+  private what(n: ts.Node, does = this.db.of(n)): string {
     const at = this.unknownIn(n);
     if (at) return `, or may: what ${at} does is not known`;
-    const { writes, changes } = this.db.of(n);
+    const { writes, changes } = does;
     const [table] = writes;
     const [d] = changes.keys();
     return table !== undefined ? ` (it writes \`${table}\`)` : d && typeof d !== "string" ? ` (\`${norm(d, 50)}\`, ${this.a.where(d)})` : "";
@@ -760,8 +760,8 @@ export class StartedCalls {
   }
   /** Why it matters when `n` runs; undefined: it only reads, and nothing changes what it reads. */
   whyNot(n: ts.Expression): string | undefined {
-    const does = this.db.of(n);
-    if (!this.db.isRead(n)) return `it changes something${this.what(n)}`;
+    const does = this.db.outside(n);
+    if (does.writes.size || does.changes.size) return `it changes something${this.what(n, does)}`;
     if (does.sees.size) return "it reads what may be changed";
     if (!does.reads.size) return undefined;
     for (const by of this.writers(n)) {

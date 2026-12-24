@@ -203,6 +203,8 @@ const STILL = new Set(
     .split(" ")
     .map((k) => ts.SyntaxKind[k as keyof typeof ts.SyntaxKind]),
 );
+/** The methods of a list that run what they are given before they give anything. */
+const AT_ONCE = new Set(["map", "forEach", "flatMap", "filter", "find", "findIndex", "some", "every", "reduce", "sort", "toSorted"]);
 const isShared = (x: ReadonlySet<string>, y: ReadonlySet<string>): boolean => (x.size > 0 && y.has(ALL)) || (y.size > 0 && x.has(ALL)) || [...x].some((t) => y.has(t));
 const change = (to: Map<Held, string>, what: Held, how: string): unknown => to.set(what, (to.get(what) ?? how) === how ? how : "");
 const isChanged = (x: Touches, y: Touches): boolean =>
@@ -485,6 +487,69 @@ export class Database {
   isRead(n: ts.Node): boolean {
     const { writes, changes } = this.of(n);
     return !writes.size && !changes.size;
+  }
+  /**
+   * What `n` changes and reads that may be there outside of its run. `of` has no more a variable that a function below changes
+   * itself; this leaves out one that a function in it changes too (`const lent = async () => { … cut = true; … }; await lent();`).
+   */
+  outside(n: ts.Node): Touches {
+    const all = this.of(n);
+    const is = (d: Held): boolean => typeof d === "string" || !this.isOfRun(d, n);
+    return { ...all, changes: new Map([...all.changes].filter(([d]) => is(d))), sees: new Set([...all.sees].filter(is)) };
+  }
+  /**
+   * Whether each run of a function below `n` has a `d` of its own, that ends with it: a variable that holds nothing but what was
+   * made there, and every function in it that names `d` is only run there, and waited for (`staysIn`).
+   */
+  private isOfRun(d: ts.Node, n: ts.Node): boolean {
+    const f = this.fnAround(d);
+    if (!f || !isFnNode(f) || !f.body || f.asteriskToken || this.isIn(n, f)) return false;
+    let is = this.ofRun.get(d);
+    if (is === undefined) {
+      const { a } = this;
+      is =
+        ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && ts.isVariableDeclarationList(d.parent) &&
+        (isValue(a.checker.getTypeAtLocation(d.name)) || this.isOwn(d.name, f.body, true)) &&
+        a.refsOf(d).every((r) => this.staysIn(r, f, new Set()));
+      this.ofRun.set(d, is);
+    }
+    return is;
+  }
+  private readonly ofRun = new Map<ts.Node, boolean>();
+  /**
+   * Whether the functions of `f` that `r` is in run only while `f` does: one with a name that is only called (`await lent()`),
+   * or one written in `rows.map(…)`. One that may wait is waited for there, alone or in a `Promise.all`.
+   */
+  private staysIn(r: ts.Node, f: ts.Node, seen: Set<ts.Node>): boolean {
+    const g = this.fnAround(r);
+    if (g === f || (g && seen.has(g))) return true;
+    if (!g || !isFnNode(g) || g.asteriskToken) return false;
+    seen.add(g);
+    const by = outerOf(g).parent;
+    const name = ts.isFunctionDeclaration(g) ? g : ts.isVariableDeclaration(by) && ts.isIdentifier(by.name) ? by : undefined;
+    if (name) {
+      return !this.a.reassigned(name) && (ts.isFunctionDeclaration(name) ? this.a.references.of(name) : this.a.refsOf(name)).every((x) => {
+        const call = outerOf(x).parent;
+        return ts.isCallExpression(call) && call.expression === outerOf(x) && (!this.mayWait(g) || this.isWaited(call, false)) && this.staysIn(call, f, seen);
+      });
+    }
+    const callee = ts.isCallExpression(by) && by.arguments[0] === outerOf(g) ? skipOuter(by.expression) : undefined;
+    if (!callee || !ts.isPropertyAccessExpression(callee) || !this.isLibrary(this.a.checker.getResolvedSignature(by as ts.CallExpression)?.declaration)) return false;
+    return (this.mayWait(g) ? callee.name.text === "map" && this.isWaited(by as ts.CallExpression, true) : AT_ONCE.has(callee.name.text)) && this.staysIn(by, f, seen);
+  }
+  private mayWait(g: FnNode): boolean {
+    const { checker } = this.a;
+    const by = checker.getSignatureFromDeclaration(g);
+    const gives = by && checker.getReturnTypeOfSignature(by);
+    return isAsync(g) || !gives || isOpen(gives) || (gives.isUnion() ? gives.types : [gives]).some((t) => !isValue(t) && (isOpen(t) || !!checker.getPropertyOfType(checker.getApparentType(t), "then")));
+  }
+  /** Whether the function around `n` waits for it before it ends: `await n`, `return n`, `await Promise.all([n, …])`. (`isList`: `n` is a list of them.) */
+  private isWaited(n: ts.Expression, isList: boolean): boolean {
+    const x = outerOf(n);
+    const p = x.parent;
+    if (ts.isArrayLiteralExpression(p) && !isList) return this.isWaited(p, true);
+    if (ts.isCallExpression(p) && isList && p.arguments[0] === x && this.a.promiseStatic(p) === "all") return this.isWaited(p, false);
+    return !isList && (ts.isAwaitExpression(p) || ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x));
   }
   /** Whether what it does is gone when `fn` throws: it only changes what `fn` declares. */
   isGoneWith(n: ts.Node, fn: ts.Node): boolean {
