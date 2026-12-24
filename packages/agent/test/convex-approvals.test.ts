@@ -372,8 +372,8 @@ function setup(...outputs: (Content | Error)[]) {
   };
   return s;
 }
-/** The claims of each message that asked, as its row has them. */
-const stored = () => h.sql('SELECT "_json" FROM "agent$messageDetails"').flatMap((r) => { const { approvals } = JSON.parse(r._json as string); return approvals ? [approvals as object[]] : []; });
+/** The claims of each message that asked. */
+const stored = () => h.sql('SELECT "_json" FROM "agent$approvalClaims"').map((r) => (JSON.parse(r._json as string) as { claims: object[] }).claims);
 const STARTED = { type: "error-text", value: "This approved call was started by an earlier generation that saved no result, so it was not run again. It may have taken effect." };
 
 describe("retryReply.test.ts", () => {
@@ -518,7 +518,7 @@ describe("approvalClaims.test.ts", () => {
     begin("1").claim();
     mutation((ctx) => ctx.runMutation(c.threads.deleteAllForThreadIdAsync, { threadId }));
     await h.tick();
-    for (const t of ["messages", "messageDetails"]) expect(h.sql(`SELECT * FROM "agent$${t}"`)).toEqual([]);
+    for (const t of ["messages", "messageDetails", "approvalClaims"]) expect(h.sql(`SELECT * FROM "agent$${t}"`)).toEqual([]);
   });
 });
 
@@ -848,7 +848,7 @@ describe("nothing of an approval stays behind", () => {
     await s.generate({ promptMessageId: messageId, tools: { pay } });
     return s;
   }
-  const rows = () => ["messages", "messageDetails"].flatMap((t) => h.sql(`SELECT * FROM "agent$${t}"`));
+  const rows = () => ["messages", "messageDetails", "approvalClaims"].flatMap((t) => h.sql(`SELECT * FROM "agent$${t}"`));
   test("a claim says none of what was asked", async () => {
     await filled();
     expect(stored()).toEqual([[{ approvalId: expect.any(String), run: expect.any(String) }]]);

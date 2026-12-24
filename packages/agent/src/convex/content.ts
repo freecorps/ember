@@ -241,9 +241,12 @@ function fromEmberPart(p: MessagePart, url: (file: string) => string | null): Fi
 /**
  * What `parts` lack of a message's content. Each entry is about the part at `at` of the content: with `own`, a part
  * `parts` do not have; without, the fields that part has and Ember's does not. No text is there twice: an `output`
- * without its `value` has the result of Ember's part.
+ * without its `value` has the result of Ember's part. `approvals`: the requests and decisions, each at its place once
+ * the others are there. Apart, as an earlier release refuses to show a message that has one among its `parts`; that
+ * release reads this one as if it had none, and keeps them when it changes something else of it.
  */
-export type Overlay = { form?: "text" | "parts"; parts?: Array<{ at: number; own?: true; part: Fields }> };
+export type Overlay = { form?: "text" | "parts"; parts?: Array<{ at: number; own?: true; part: Fields }>; approvals?: Array<{ at: number; part: Fields }> };
+const isApproval = (p: Fields) => String(p.type).startsWith("tool-approval-");
 
 export const same = (a: unknown, b: unknown) => encodeJsonStable(a) === encodeJsonStable(b);
 /** The form Convex gives a content of only one text: a string, but for the assistant's. */
@@ -251,7 +254,9 @@ const defaultForm = (role: string, content: readonly Fields[]) => (role === "sys
 
 /** A stored message as Ember's parts, and what they lack (undefined: nothing). */
 export function splitContent(m: Message): { parts: MessagePart[]; overlay?: Overlay } {
-  const content = (typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content) as Fields[];
+  const all = (typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content) as Fields[];
+  const content = all.filter((p) => !isApproval(p));
+  const approvals = all.flatMap((part, at) => (isApproval(part) ? [{ at, part }] : []));
   const parts: MessagePart[] = [];
   const over: NonNullable<Overlay["parts"]> = [];
   content.forEach((p, at) => {
@@ -267,7 +272,7 @@ export function splitContent(m: Message): { parts: MessagePart[]; overlay?: Over
     if (Object.keys(extra).length) over.push({ at, part: extra });
   });
   const form = typeof m.content === "string" ? "text" : "parts";
-  const overlay: Overlay = { ...(form !== defaultForm(m.role, content) ? { form } : {}), ...(over.length ? { parts: over } : {}) };
+  const overlay: Overlay = { ...(form !== defaultForm(m.role, content) ? { form } : {}), ...(over.length ? { parts: over } : {}), ...(approvals.length ? { approvals } : {}) };
   return { parts, ...(Object.keys(overlay).length ? { overlay } : {}) };
 }
 
@@ -290,5 +295,6 @@ export function joinContent(role: string, parts: readonly MessagePart[], overlay
     content.push({ ...back, ...o?.part, ...(output ? { output: back.output } : {}) });
   }
   const form = overlay.form ?? defaultForm(role, content);
+  for (const { at, part } of overlay.approvals ?? []) content.splice(at, 0, part);
   return (form === "text" ? textOf(content as unknown as MessagePart[]) : content) as Message["content"];
 }

@@ -17,7 +17,7 @@ type Kept = Pick<MessageDoc, "providerMetadata" | "sources" | "warnings" | "reas
 };
 type Details = { content?: Overlay; fields?: Kept };
 /** `of`: the content they belong to (`contentKey`). */
-type StoredDetails = Details & { of: string; approvals?: Claim[] };
+type StoredDetails = Details & { of: string };
 /** An approved call that a generation began to run. */
 type Claim = { approvalId: string; run: string };
 
@@ -27,20 +27,26 @@ const schema = defineSchema({
     /**
      * What a message has besides its row, for the messages that have any. No index: the row's `_id` is the message's
      * with this table's prefix, so a read of it never waits for a backfill after a rollback. `v.any()`: what they hold
-     * may grow, the table's shape does not. `of`: `contentKey` of the message they were written for. `approvals`: on a
-     * message that asked for some, which of its calls a generation began to run (`Claim`), and none of what they say.
-     * There from the start, if empty: a release that does not know it drops it with the row it writes, and then nobody
-     * can tell what ran, so nothing runs (`claimApproval`).
+     * may grow, the table's shape does not. `of`: `contentKey` of the message they were written for. No other
+     * column: an earlier release refuses its own schema while a row has one it does not know.
      */
-    messageDetails: defineTable({ of: v.string(), content: v.optional(v.any()), fields: v.optional(v.any()), approvals: v.optional(v.any()) }),
+    messageDetails: defineTable({ of: v.string(), content: v.optional(v.any()), fields: v.optional(v.any()) }),
+    /**
+     * Of each message that asked for approvals, which of its calls a generation began to run, and none of what they say.
+     * Its `_id` is the message's too. Written with the message, so that its absence says that nobody can tell what ran,
+     * and nothing runs (`claimApproval`). A release that does not know the table leaves it as it is.
+     */
+    approvalClaims: defineTable({ claims: v.array(v.object({ approvalId: v.string(), run: v.string() })) }),
     ...streamTables,
   },
 });
-// A helper of the main component takes this one's ctx: it has its tables and one more.
+// A helper of the main component takes this one's ctx: it has its tables and more.
 type Db = { get(id: string): StoredDetails | null; insert(table: "messageDetails", doc: StoredDetails, options: { id: string }): string; replace(id: string, doc: StoredDetails): void; delete(id: string): void };
 const detailsDb = (ctx: ReadCtx) => ctx.db as unknown as Db;
 const detailsId = (message: string) => sibling(message, "messageDetails");
 const messageId = (details: string) => sibling(details, "messages");
+const claimsDb = (ctx: ReadCtx) => ctx.db as unknown as { get(id: string): { _id: string; claims: Claim[] } | null; insert(table: "approvalClaims", doc: { claims: Claim[] }, options: { id: string }): string; patch(id: string, doc: { claims: Claim[] }): void; delete(id: string): void };
+const claimsId = (message: string) => sibling(message, "approvalClaims");
 /**
  * What a message says, as a short text. A component that does not know the details (the main entry's, an earlier
  * release's) may write another content in the row (`retry`, a seal): the details of the one before are then nobody's.
@@ -109,7 +115,7 @@ function docOf(ctx: ReadCtx, m: Row, d: Details | null = detailsOf(ctx, m)): Mes
 
 const threadDoc = (t: main.ThreadDoc): ThreadDoc => defined({ _id: t._id as string, _creationTime: t._creationTime, userId: t.userId, title: t.title, summary: t.summary, status: t.status }) as ThreadDoc;
 
-const asks = ({ content }: { content?: Overlay | undefined }): boolean => !!content?.parts?.some((o) => o.part.type === "tool-approval-request");
+const asks = ({ content }: { content?: Overlay | undefined }): boolean => !!content?.approvals?.some((o) => o.part.type === "tool-approval-request");
 /** Writes (or removes) what `m` has besides its row, as the row is now. */
 function writeDetails(ctx: Ctx, m: Row, { content, fields }: Details, known = true) {
   const db = detailsDb(ctx);
@@ -117,10 +123,10 @@ function writeDetails(ctx: Ctx, m: Row, { content, fields }: Details, known = tr
   const more = { ...(content ? { content } : {}), ...(fields && Object.keys(fields).length ? { fields } : {}) };
   const there = known ? db.get(at) : null;
   if (!Object.keys(more).length) return void (there && db.delete(at));
-  const approvals = there && asks(there) ? there.approvals : [];
-  const doc = { of: contentKey(m), ...more, ...(approvals && asks({ content }) ? { approvals } : {}) };
-  if (there) return db.replace(at, doc);
+  const doc = { of: contentKey(m), ...more };
   try {
+    if (asks({ content }) && !(known && claimsDb(ctx).get(claimsId(m._id)))) claimsDb(ctx).insert("approvalClaims", { claims: [] }, { id: claimsId(m._id) });
+    if (there) return db.replace(at, doc);
     db.insert("messageDetails", doc, { id: at });
   } catch (e) {
     if (!(e instanceof Error) || !/maxIdAgeMs/.test(e.message)) throw e;
@@ -419,6 +425,8 @@ function savedBefore(ctx: ReadCtx, t: Row["thread"], a: { order: number; runId: 
 function deleteDetails(ctx: Ctx, m: Row) {
   const at = detailsId(m._id);
   if (detailsDb(ctx).get(at)) detailsDb(ctx).delete(at);
+  const claims = claimsId(m._id);
+  if (m.role === "assistant" && claimsDb(ctx).get(claims)) claimsDb(ctx).delete(claims);
 }
 /** A message and all it has. Its generation, if any, stops: its job is cancelled, its next write finds no message. */
 function deleteMessage(ctx: Ctx, m: Row) {
@@ -616,7 +624,7 @@ function keeping(ctx: Ctx, messageId: string, threadId: string, seal: boolean | 
 const threadId = v.string();
 const deleteThreadArgs = { threadId, limit: v.optional(v.number().int().min(1)) };
 
-const vPurged = v.union(v.literal("messageDetails"), v.literal("streams"), v.literal("streamChunks"));
+const vPurged = v.union(v.literal("messageDetails"), v.literal("streams"), v.literal("streamChunks"), v.literal("approvalClaims"));
 const functions = {
   lib: {
     ...lib,
@@ -955,10 +963,9 @@ const functions = {
         if (!decision || decision.thread !== mine.thread || !said.some((p) => p.type === "tool-approval-request" && p.approvalId === a.approvalId && p.toolCallId === a.toolCallId) || !decisionsOf(ctx, decision).some((p) => p.approvalId === a.approvalId && p.approved)) throw bad(`no approval ${a.approvalId} of call ${a.toolCallId} was found`);
         const part = (contentOf(ctx, decision) as unknown as Array<{ type: string; toolCallId?: string }>).find((p) => p.type === "tool-result" && p.toolCallId === a.toolCallId);
         if (part) return { kind: "result", part };
-        const db = detailsDb(ctx);
-        const { _id, ...d } = db.get(detailsId(a.requestId)) as StoredDetails & { _id: string };
-        if (!d.approvals || d.approvals.some((x) => x.approvalId === a.approvalId)) return { kind: "refused" };
-        db.replace(_id, { ...d, approvals: [...d.approvals, { approvalId: a.approvalId, run: linkOf(a).run }] });
+        const row = claimsDb(ctx).get(claimsId(a.requestId));
+        if (!row || row.claims.some((x) => x.approvalId === a.approvalId)) return { kind: "refused" };
+        claimsDb(ctx).patch(row._id, { claims: [...row.claims, { approvalId: a.approvalId, run: linkOf(a).run }] });
         return { kind: "run" };
       },
     }),
@@ -971,7 +978,7 @@ const functions = {
       args: { threadId, runId: v.string(), pendingId: v.string(), requestId: v.string(), results: v.array(v.object({ approvalId: v.string(), messageId: v.string(), part: vToolResultPart })) },
       handler: (ctx, a): { stopped?: string } => {
         const t = thread(ctx, a.threadId);
-        const claims = detailsDb(ctx).get(detailsId(a.requestId))?.approvals ?? [];
+        const claims = claimsDb(ctx).get(claimsId(a.requestId))?.claims ?? [];
         for (const { approvalId, messageId, part } of a.results) {
           const m = message(ctx, messageId);
           if (!t || m?.thread !== t._id || !decisionsOf(ctx, m).some((p) => p.approvalId === approvalId)) continue; // deleted
@@ -1153,8 +1160,8 @@ function whyStopped(ctx: ReadCtx, streamId: string): string {
 }
 
 /** The tables only this entry's component knows, in the order they are purged. */
-const PURGED = ["messageDetails", "streams", "streamChunks"] as const;
-type Purged = { messageDetails: StoredDetails; streams: { thread: string }; streamChunks: { stream: string } };
+const PURGED = ["messageDetails", "streams", "streamChunks", "approvalClaims"] as const;
+type Purged = { messageDetails: StoredDetails; streams: { thread: string }; streamChunks: { stream: string }; approvalClaims: object };
 type Purge = { cursor: string; all: boolean; table?: (typeof PURGED)[number] | undefined };
 /** Deletes a row, with `all` or when nothing needs it. False: it stays. */
 const purged: { [T in keyof Purged]: (ctx: Ctx, row: Purged[T] & { _id: string }, all: boolean) => boolean } = {
@@ -1175,6 +1182,11 @@ const purged: { [T in keyof Purged]: (ctx: Ctx, row: Purged[T] & { _id: string }
   streamChunks(ctx, c) {
     if (theStream(ctx, c.stream)) return false;
     deleteChunks(ctx, [c._id]);
+    return true;
+  },
+  approvalClaims(ctx, c, all) {
+    if (!all && message(ctx, messageId(c._id))) return false;
+    claimsDb(ctx).delete(c._id);
     return true;
   },
 };
