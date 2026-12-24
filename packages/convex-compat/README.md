@@ -19,8 +19,9 @@ npm install @freecorps/ember-convex-compat
 | `convex/server`, in a client | `@freecorps/ember-convex-compat/server` |
 | `convex/values`, in a client | `@freecorps/ember-convex-compat/values` |
 | `@convex-dev/react-query` | `@freecorps/ember-convex-compat/react-query` (with `@freecorps/ember-react-query` and `@tanstack/react-query` installed) |
+| `@convex-dev/better-auth/react`, `/react-start` and `/client/plugins` | `@freecorps/ember-convex-compat/better-auth/react`, `/better-auth/react-start` and `/better-auth/client/plugins` (with `@freecorps/ember-auth` installed) |
 
-Names, options and types are those of `convex` 1.52.0 and `@convex-dev/react-query` 0.1.0. The backend's own imports
+Names, options and types are those of `convex` 1.52.0, `@convex-dev/react-query` 0.1.0 and `@convex-dev/better-auth` 0.13.1. The backend's own imports
 (`defineSchema`, `query`, `mutation`) are the work of `ember migrate convex`, not of this package. `ember migrate convex-client` moves the clients' imports
 to the table's right side, and lists what it does not know.
 
@@ -48,6 +49,18 @@ function Messages({ channel }: { channel: string }) {
 
 Everything Convex has no name for is one step away: `convex.ember` is the `EmberClient`, its options go in
 `new ConvexReactClient(url, { ember: { ... } })`, and the hooks of `@freecorps/ember-react` work below `ConvexProvider`.
+
+## The address
+
+Convex answers a page on any origin. Ember's WebSocket does too, but its HTTP API (`/api/query`, `/api/mutation`,
+`/api/action`) sends no CORS headers, so a browser refuses its answers to a page on another origin. From such a page:
+
+- Queries, mutations and signing in work: they go over the socket.
+- **An action, and any call of a `ConvexHttpClient`, fails.** On a server, or in React Native, both work.
+
+For an app that calls them from the browser, serve Ember from the page's own origin: routes of the web app's domain
+(`/api/*` and `/ws`) that lead to Ember's Worker, or a proxy, as Vite's in development. On TanStack Start a server
+function with `fetchAuthAction` does it too.
 
 ## Shards
 
@@ -83,6 +96,35 @@ has confirmed it. What an app can see of that:
 - Another `fetchAccessToken` for the same user (the same issuer and subject in the token) changes nothing on the screen.
 - When another user signs in, or the user signs out, a query on the screen is `undefined` until the server answered.
   Convex shows the value of the user before until then.
+
+## Better Auth
+
+An app with `@convex-dev/better-auth` keeps `ConvexBetterAuthProvider`, `AuthBoundary`, `convexClient()` and, on TanStack
+Start, `convexBetterAuthReactStart` with `getToken`, `handler`, `fetchAuthQuery`, `fetchAuthMutation` and
+`fetchAuthAction`. They stand on [`@freecorps/ember-auth`](../auth), whose README ("TanStack Start") says how the web
+app's address, its caches and the visitor's IP address have to be set. Three things are the app's to do:
+
+1. **`src/start.ts`** needs `keepTokenPrivate` among its request middleware, or a page with a visitor's token may be
+   cached. Without it a call for a signed-in visitor is an error in development, and a warning in production:
+
+   ```ts
+   import { keepTokenPrivate } from "@freecorps/ember-auth/react-start";
+   import { createMiddleware, createStart } from "@tanstack/react-start";
+
+   export const startInstance = createStart(() => ({ requestMiddleware: [createMiddleware().server(keepTokenPrivate)] }));
+   ```
+2. **`convexUrl` and `convexSiteUrl`** are both the address of the Ember app. An address of Convex is refused.
+3. **On Cloudflare**, give `convexBetterAuthReactStart` a service binding: `fetch: (request) => env.EMBER.fetch(request)`.
+
+What is not the same as in Convex:
+
+- **When the token cannot be had** (Ember is out of reach, a 5xx), `getToken()` and the `fetchAuth` functions throw, and
+  the provider asks again. Convex takes the visitor for signed out in both places.
+- `jwtCache` and `cookiePrefix` have no effect. The token is asked for once for each page.
+- `authClient.convex.token()` asks Ember's `/token`. `authClient.convex.jwks()` and the OpenID configuration are not there,
+  and the user of a session has no `userId` field of Convex's.
+- The web app has to answer `/api/auth/*` itself, with `handler`. There is no plugin for a client on another domain than
+  its auth server's (`crossDomainClient`), and `ConvexBetterAuthProvider` does not read the `?ott=` of one.
 
 ## Differences
 
@@ -141,6 +183,8 @@ An import of one of these fails to build:
   `CommitTsPlaceholder`, `VCommitTs`, `VFunction`, and the types `AsObjectValidator`, `ObjectFieldType`,
   `ValidatorJSON`, `RecordKeyValidatorJSON` and `RecordValueValidatorJSON`.
 - `convex/server`: what a backend uses.
+- `@convex-dev/better-auth/client/plugins`: `crossDomainClient`, `getCookie` and `getSetCookie`; the type
+  `AuthClientWithCrossDomain` of `@convex-dev/better-auth/react`; and the entry `/nextjs`.
 - `convex/react-clerk`, `convex/react-auth0` (use `ConvexProviderWithAuth` with the provider's own hook) and
   `convex/nextjs`.
 - `setAdminAuth` of the clients.

@@ -100,6 +100,9 @@ import { ConvexHttpClient } from "@freecorps/ember-convex-compat/browser";
 import { ConvexQueryClient, convexQuery } from "@freecorps/ember-convex-compat/react-query";
 import type { FunctionArgs, FunctionReturnType } from "@freecorps/ember-convex-compat/server";
 import { ConvexError } from "@freecorps/ember-convex-compat/values";
+import { ConvexBetterAuthProvider, type AuthClient } from "@freecorps/ember-convex-compat/better-auth/react";
+import { convexBetterAuthReactStart } from "@freecorps/ember-convex-compat/better-auth/react-start";
+import { convexClient } from "@freecorps/ember-convex-compat/better-auth/client/plugins";
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
 import { api } from "../ember/_generated/api";
 
@@ -119,6 +122,8 @@ export const embedded = (): Promise<number> => { const dash: DashboardBridge = c
 export const useGeneralAsOnConvex = (): FunctionReturnType<typeof api.messages.count> | undefined => useConvexQuery(api.messages.count, { channel: "general" } satisfies FunctionArgs<typeof api.messages.count>);
 export const start = [EmberAuthProvider, emberAuthReactStart, keepTokenPrivate] as const;
 export const convexNames = [ConvexProviderWithAuth, ConvexReactClient, usePaginatedQuery, ConvexHttpClient, ConvexQueryClient, convexQuery, ConvexError] as const;
+export type ConvexAuthClient = AuthClient;
+export const convexAuth = [ConvexBetterAuthProvider, convexBetterAuthReactStart, convexClient] as const;
 export const page: string = embedPage({ title: "t", script: "EmberDashboard.connect()" });
 `;
 const CONSUMER_ERR = `import { useQuery } from "@freecorps/ember-react";
@@ -327,6 +332,8 @@ try {
     nodeCheck(
       "convex-compat on node: every entry",
       `const [r, q, b, s, v] = await Promise.all(["react", "react-query", "browser", "server", "values"].map((e) => import("@freecorps/ember-convex-compat/" + e)));
+       const [ba, bs, bp] = await Promise.all(["react", "react-start", "client/plugins"].map((e) => import("@freecorps/ember-convex-compat/better-auth/" + e)));
+       if (typeof ba.AuthBoundary !== "function" || typeof bs.convexBetterAuthReactStart({ convexUrl: "https://x.test", convexSiteUrl: "https://x.test" }).handler !== "function" || bp.convexClient().id !== "convex") throw new Error("missing convex-compat/better-auth exports");
        if (typeof r.ConvexReactClient !== "function" || typeof r.useQueries !== "function" || typeof q.ConvexQueryClient !== "function" || typeof b.ConvexHttpClient !== "function" || typeof s.getFunctionName !== "function" || !(new v.ConvexError("x") instanceof v.ConvexError)) throw new Error("missing convex-compat exports");`,
     ),
     nodeCheck(
