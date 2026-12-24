@@ -946,11 +946,11 @@ export function stateReadsItems(a: Analysis): void {
   follow(a, {
     start: (fn) => void starts.add(fn),
     lost: (name, keeps, isRun) => {
-      if (isRun) for (const [key, names] of away) if (!keeps.has(key)) names.add(`${name}, whose \`ctx\` goes where it is not followed`);
+      if (isRun) for (const [key, names] of away) if (!keeps.has(key)) names.add(`${name}${CTX_LOST}`);
     },
     // (One of the builder's own has none that is not found: `strayUse`.)
     unread: (name, kind, _fires, isRun) => {
-      if (isRun) for (const names of away.values()) names.add(`${name}, whose handler is not followed`);
+      if (isRun) for (const names of away.values()) names.add(`${name}${UNREAD}`);
       if (kind !== "mutation") outside.add(name);
     },
     other: (name, kind) => {
@@ -970,11 +970,15 @@ export function stateReadsItems(a: Analysis): void {
     const { reads } = readsOfState(a, s.key);
     for (const r of reads) if (!told.has(r)) without.push(`what calls ${a.where(r)}, which is not seen`);
     // (One whose `ctx` goes out of sight may come to a read in a function that others call.)
-    if (reads.some((r) => !ts.findAncestor(r, (n) => starts.has(n)))) without.push(...[...away.get(s.key)!].filter((n) => !without.some((w) => n.startsWith(w))));
+    if (reads.some((r) => !ts.findAncestor(r, (n) => starts.has(n)))) without.push(...oneReason(away.get(s.key)!).filter((n) => !without.some((w) => n.startsWith(w))));
     if (!without.length) continue;
     a.find(reads.find((r) => !told.has(r)) ?? s.at, "manual", "txn-state", `\`ctx.${s.key}\` was there only in what is built with the builder that made it, and \`ctx.txn.get(${s.name})\` is there in every mutation. So where the code does without it (\`?.\`, \`if (ctx.${s.key})\`, a parameter that may be missing), it now has it, and ${s.flush ? "what it puts there is flushed" : "keeps what it puts there"}: ${list(without)}. ${without.some((w) => [...outside].some((n) => w.startsWith(n))) ? "A query or an action among them has no `ctx.txn`, and fails if it comes to one. " : ""}Decide what these do`);
   }
 }
+const CTX_LOST = ", whose `ctx` goes where it is not followed";
+const UNREAD = ", whose handler is not followed";
+/** One reason for each function: a handler that is not followed says it all, also where a part of it was read (`logged(async (ctx) => …)`). */
+const oneReason = (names: ReadonlySet<string>): string[] => [...names].filter((n) => !n.endsWith(CTX_LOST) || !names.has(n.slice(0, -CTX_LOST.length) + UNREAD));
 const list = (xs: readonly string[]) => `${xs.slice(0, 40).join(", ")}${xs.length > 40 ? `, and ${xs.length - 40} more` : ""}`;
 
 /** A name that is read as a value (not one that is declared, a key, or a member's). */
