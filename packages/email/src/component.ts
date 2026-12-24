@@ -18,7 +18,7 @@
  * All the component's state lives in ONE shard (`config.shard`, default `global:main`): the queue and email()
  * hooks write there, so app code that calls `send` must run on that shard too.
  */
-import { componentBuilders, cronJobs, defineComponent, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
+import { componentBuilders, cronJobs, defineComponent, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, runQueryAsGiven, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
 import { rateLimit } from "@freecorps/ember-rate-limit";
 import {
   bareMessageId,
@@ -2983,8 +2983,8 @@ function inboundArgs(route: { mailbox: string; tag: string | null }, message: { 
   };
 }
 
-/** What the zero-access key query answers: the mailbox's key, an explicit "in clear", or null (no key). */
-type ZeroAccessKey = Parameters<InboundSealer>[0]["key"] | { sealed: false } | null;
+/** What the zero-access key query answers: the mailbox's key, an explicit "in clear", or null (no key); undefined: it returned nothing. */
+type ZeroAccessKey = Parameters<InboundSealer>[0]["key"] | { sealed: false } | null | undefined;
 
 /**
  * Zero-access (`config.zeroAccess`): the app's key query for the mailbox; with a key, the content sealed before
@@ -2996,9 +2996,14 @@ async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, b
   const za = c.zeroAccess!;
   let answer: ZeroAccessKey;
   try {
-    answer = (await ctx.runQuery(unsafeRef<"query">(za.key), { mailbox })) as ZeroAccessKey;
+    // (`undefined` when it, or a query that it calls, returned nothing: refused below, not the `null` of "no key", #616.)
+    answer = (await runQueryAsGiven(ctx, unsafeRef<"query">(za.key), { mailbox })) as ZeroAccessKey;
   } catch (e) {
     console.error(`ember email: the zero-access key query failed for mailbox ${mailbox}: ${(e as Error).message}: message refused`);
+    return "refuse";
+  }
+  if (answer === undefined) {
+    console.error(`ember email: the zero-access key query for mailbox ${mailbox}, or a query that it calls, returned nothing (a forgotten \`return\`?): message refused. Return a key, \`null\` (no key) or \`{ sealed: false }\` (in clear) from each of them`);
     return "refuse";
   }
   if (answer && typeof answer === "object" && "sealed" in answer) {

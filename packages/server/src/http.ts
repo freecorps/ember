@@ -6,6 +6,7 @@
 import { encodeJson, decodeJson, v, validate, withDefaults, type GenericValidator, type ObjectShape, type ObjectType, type PropertyValidators, type Shape } from "@freecorps/ember-values";
 import { MAX_HTTP_BODY_BYTES, readLimitedText } from "./body.ts";
 import { errorInfo, isAppError, isEmberError, isErrorFactory, type AnyErrorFactory } from "./errors.ts";
+import { answerOf } from "./hand-over.ts";
 import { IS_FUNCTION, type ActionCtx, type RegisteredHttpAction } from "./functions.ts";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD";
@@ -268,7 +269,7 @@ function typedRoute(r: AnyTypedRoute): HttpRoute {
       }
       const out = await r.handler(ctx, { params: p, query: qv, body: b as never, request } as Parameters<AnyTypedRoute["handler"]>[1]);
       if (out instanceof Response) return out;
-      const value = out === undefined ? null : out;
+      const value = answerOf(out);
       if (returns) {
         const rr = validate(returns, value);
         if (!rr.ok) throw new HttpError(500, { code: "ValidationError", message: `Invalid return value of ${r.method} ${r.path}: ${rr.path}: ${rr.message}` });

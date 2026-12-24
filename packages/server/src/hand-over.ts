@@ -1,6 +1,19 @@
 // What crosses from one function to another (#614): a copy, as in Convex. Neither side sees what the other changes in it
 // afterwards, nor may it change an object of the module that came with it, which the calls of every shard of the isolate share.
 
+/** What a function answers (#616): one that returns nothing answers `null`, to every caller, as in Convex. */
+export const answerOf = (value: unknown): unknown => (value === undefined ? null : value);
+
+/**
+ * @internal `ctx.runQuery(fn, args)` of a component's action, whose `null` is one that the app wrote: `undefined` when the
+ * query, or one that it calls, returned nothing and the answer came out as `null`. For a security check in which `null` is
+ * an answer the app chose (no key: store in clear) and a forgotten `return` is not: that one must refuse. The app's code
+ * sees no difference: the queries nested in the run answer `null` for nothing, as to everyone, so what it decides by that
+ * is what it decides anywhere else. Only for a component's action: the app's own `ctx.runQuery` ignores it.
+ */
+export const runQueryAsGiven = (ctx: { runQuery: unknown }, fn: unknown, args: unknown): Promise<unknown> =>
+  (ctx.runQuery as (fn: unknown, args: unknown, o: { asGiven: true }) => Promise<unknown>)(fn, args, { asGiven: true });
+
 /** The parts of an identity whose token fields are accessors that note the read (`watched`, functions.ts). */
 export const WATCHED = new WeakSet<object>();
 

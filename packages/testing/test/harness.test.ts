@@ -42,6 +42,20 @@ const until = async (cond: () => boolean, what: string, ms = 5_000) => {
   }
 };
 
+it("a function that returns nothing answers null, to the test and to an action", async () => {
+  const nothing = () => {};
+  const fns = {
+    q: query({ handler: nothing }),
+    m: mutation({ handler: nothing }),
+    a: action({ handler: async () => {} }),
+    all: action({ handler: async (ctx) => [await ctx.runQuery(unsafeRef<"query">("fns:q")), await ctx.runMutation(unsafeRef<"mutation">("fns:m")), await ctx.runAction(unsafeRef<"action">("fns:a"))] }),
+  };
+  const api = anyApi as unknown as ApiFromModules<{ fns: typeof fns }>;
+  const t = emberTest({ schema: defineSchema({}), modules: { fns } });
+  const got: null[] = [await t.query(api.fns.q), await t.mutation(api.fns.m), await t.action(api.fns.a)];
+  expect([got, await t.action(api.fns.all)]).toEqual([[null, null, null], [null, null, null]]);
+});
+
 describe("ctx.storage in actions and HTTP actions", () => {
   const schema = defineSchema({
     shards: { org: defineShard({ key: v.string() }) },

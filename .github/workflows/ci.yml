@@ -144,7 +144,7 @@ jobs:
           key: ${{ steps.npm-cache.outputs.cache-primary-key }}
 
   test_runtime:
-    name: test (runtime ${{ matrix.shard }}/5)
+    name: test (runtime ${{ matrix.shard }}/7)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_runtime != 'false' }}
     runs-on: ubuntu-latest
@@ -152,11 +152,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/5
+      - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/7
 
   # The shard catalog's model check (docs/design/catalog.md §12.1): Node, pure state machines, `a1`, `b`, `a2`, `a2-bugs`,
   # `a2-facets` and `g` run in parallel via packages/runtime/test/directory-model/job.ts (each held under 2 minutes). Gated on its own paths
