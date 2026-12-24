@@ -45,9 +45,9 @@ const messages = {
   } }),
   /** `ctx.scheduler.get` in a query (L7). */
   job: query({ args: { id: v.string() }, handler: (ctx, { id }) => ctx.scheduler.get(id) }),
-  /** Its own job, as a scheduled mutation sees it. */
+  /** Its own job, as a scheduled mutation sees it by its id (the last line of the log). */
   self: internalMutation({ args: {}, handler: (ctx) => {
-    const [j] = ctx.scheduler.list({ state: "inProgress" });
+    const j = ctx.scheduler.get((ctx.db.query("log").order("desc").first() as { what: string }).what);
     ctx.db.insert("log", { what: `${j!.name} ${j!.attempts}` });
   } }),
   orgAction: action({ shard: "org", errors: [errors.TooLong], handler: async (ctx): Promise<number> => ctx.fail.TooLong({ max: 1 }) }),
@@ -63,7 +63,7 @@ describe("emberTest: ctx.scheduler.get / list", () => {
     await t.finishScheduled();
     expect(await t.query(api.messages.job, { id: j!.id })).toMatchObject({ state: { kind: "success" }, completedTime: j!.runAt, attempts: 1 });
     // Charged when it ends, as in the runtime: a job on its first run has had none.
-    await t.run((ctx) => void ctx.scheduler.runAfter(0, unsafeRef<"mutation">("messages:self"), {}));
+    await t.run((ctx) => void ctx.db.insert("log", { what: ctx.scheduler.runAfter(0, unsafeRef<"mutation">("messages:self"), {}) }));
     await t.finishScheduled();
     expect((await t.query(api.messages.log)).at(-1)).toBe("messages:self 0");
     const id = await t.run((ctx) => ctx.scheduler.runAfter(1000, unsafeRef<"mutation">("messages:audit"), { what: "x" }));

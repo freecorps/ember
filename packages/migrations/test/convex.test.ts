@@ -25,7 +25,7 @@ import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import * as esbuild from "esbuild";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { Migrations, migrations, runToCompletion, type MigrationArgs, type MigrationFunctionReference, type MigrationsComponent } from "../src/convex.ts";
+import { Migrations, migrations, runToCompletion, type MigrationArgs, type MigrationFunctionReference, type MigrationsComponent, type MigrationStatus } from "../src/convex.ts";
 import { STEP_BATCHES } from "../src/component.ts";
 import { Migrations as MainMigrations, type MigrationStatus as MainStatus } from "../src/index.ts";
 
@@ -143,6 +143,8 @@ const owner = defineComponent({
           return ownMigrations.runOne(ctx as never, ref("wrote"));
         },
       }),
+      nope: own.mutation({ args: {}, handler: (ctx): unknown => ownMigrations.runOne(ctx as never, ref("nope")) }),
+      statuses: own.mutation({ args: {}, handler: (ctx): unknown => ownMigrations.getStatus(ctx as never, {}) }),
       texts: own.query({ args: {}, handler: (ctx): string[] => ctx.db.query("log").collect().map((r) => r.text) }),
     },
   },
@@ -184,6 +186,19 @@ describe("a run", () => {
     probe.seen = [];
     expect(h.mutate((ctx) => m.runOne(ctx, ref("plan"), { cursor: cursor! }))).toMatchObject({ processed: 2, isDone: true, state: "success" });
     expect(probe.seen).toEqual([2, 3]);
+  });
+
+  test("the stored cursor, given back, is a resume: the counters go on", () => {
+    h.seed(7);
+    const one = (cursor?: string | null) => h.mutate((ctx) => ctx.runMutation(unsafeRef<"mutation">("@migrations/lib:migrate"), { name: "defs:plan", fnHandle: "&defs:plan", batchSize: 2, oneBatchOnly: true, dryRun: false, ...(cursor !== undefined ? { cursor } : {}) }) as MigrationStatus);
+    const first = one();
+    h.advance(10);
+    const second = one(first.cursor);
+    expect(second).toMatchObject({ processed: 4, latestStart: T0 });
+    expect(probe.seen).toEqual([0, 1, 2, 3]);
+    // Another cursor, or null, starts over from there.
+    expect(one(first.cursor)).toMatchObject({ processed: 2, latestStart: T0 + 10 });
+    expect(one(null)).toMatchObject({ processed: 2, latestStart: T0 + 10 });
   });
 
   test("one that is running is left alone, with reset too", () => {
@@ -234,7 +249,17 @@ describe("a run", () => {
     h.seed(1);
     for (const batchSize of [0, -1, 1.5]) expect(() => h.mutate((ctx) => m.runOne(ctx, ref("plan"), { batchSize }))).toThrow(/batchSize must be/);
     expect(() => h.mutate((ctx) => m.runOne(ctx, ref("nope")))).toThrow("Can't find function defs:nope");
+    // In a component, whose functions have its install path.
+    expect(() => h.mutate((ctx) => ctx.runMutation(unsafeRef<"mutation">("@owner/lib:nope"), {}))).toThrow("Can't find function defs:nope");
     expect(h.read((ctx) => m.getStatus(ctx, {}))).toEqual([]);
+    expect(h.mutate((ctx) => ctx.runMutation(unsafeRef<"mutation">("@owner/lib:statuses"), {}))).toEqual([]);
+  });
+
+  test("a batchSize of define or defaultBatchSize that no run could use throws there", () => {
+    for (const batchSize of [0, 2.5, 5000]) {
+      expect(() => m.define({ table: "orgs", batchSize, migrateOne: () => {} })).toThrow(/batchSize must be an integer in 1\.\.4096/);
+      expect(() => new Migrations(m.component, { defaultBatchSize: batchSize })).toThrow(/batchSize must be an integer in 1\.\.4096/);
+    }
   });
 
   test("an async migrateOne is refused by name, and nothing of it is written", () => {

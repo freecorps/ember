@@ -146,7 +146,8 @@ const convexFunctions = {
           const r = byName(ctx, name);
           if (isLive(ctx, r)) return statusOf(ctx, name, r);
         }
-        const cursor = a.reset ? null : a.cursor;
+        // The stored cursor, given back, is a resume, as in Convex: the counters go on. `null` always starts over.
+        const cursor = a.reset ? null : a.cursor && a.cursor === byName(ctx, a.name)?.cursor ? undefined : a.cursor;
         const batchSize = a.batchSize ?? null;
         if (a.dryRun) {
           const row = byName(ctx, a.name);
@@ -174,7 +175,8 @@ const convexFunctions = {
         const row = begin(ctx, { name: a.name, fn: a.fnHandle, batchSize, next: chain, ...(chain.length ? { chain: { batchSize, ...(a.reset ? { reset: true as const } : {}) } } : {}), ...(cursor !== undefined ? { cursor } : {}) }, false);
         if (row.status !== "done") {
           runStep(ctx, row._id, row.run, only ? "only" : "first");
-          const missing = `FunctionNotFound: Function ${a.name} not found`;
+          // Of the handle: in a component it has the install path, which the name does not.
+          const missing = `FunctionNotFound: Function ${a.fnHandle.slice(1)} not found`;
           if (ctx.db.get(row._id)?.lastError === missing) throw new EmberError("FunctionNotFound", `Can't find function ${a.name}: the name should match the module and the export ("migrations:setPlan")`);
         }
         return get(ctx, a.name);
@@ -308,7 +310,9 @@ export class Migrations<
       /** The app's schema: types the tables. `customRange` works without it. */
       schema?: Schema;
     },
-  ) {}
+  ) {
+    checkBatchSize(options?.defaultBatchSize);
+  }
 
   /** `foo` with `migrationsLocationPrefix: "bar/baz:"` is `bar/baz:foo`. */
   private prefixed(name: string): string {
@@ -364,6 +368,7 @@ export class Migrations<
     /** No effect: a mutation is synchronous, so its documents go one after the other. */
     parallelize?: boolean;
   }): RegisteredMutation<"internal", MigrationArgs, MigrationResult> {
+    checkBatchSize(ownBatchSize);
     const each: MigrateOne = (ctx, doc) => {
       let patch: unknown;
       try {
@@ -460,7 +465,7 @@ export function runToCompletion<Ctx extends WritesCtx>(
     if (s.error) throw new Error(s.error);
     return s.isDone || s.state === "inProgress" ? s : null;
   };
-  // From the second batch on the cursor is the stored one: given again, it would count from zero.
+  // From the second batch on it goes on from the stored cursor.
   const first = step(opts.cursor);
   if (!isPromise(first)) {
     let s = over(first as MigrationStatus);

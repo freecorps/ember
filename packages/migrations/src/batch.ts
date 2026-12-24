@@ -69,16 +69,20 @@ export function runBatch(ctx: MutationCtx<AnyDataModel>, query: { paginate: Orde
     const writes = tracked.writes;
     const patch = migrateOne(tracked.ctx, doc);
     const wrote = tracked.writes !== writes;
+    let before: unknown = doc;
     let after: unknown;
     let didChange: boolean;
     if (patch && typeof patch === "object" && Object.keys(patch).length) {
-      // Against the document as `migrateOne` left it, when it wrote too: its patch comes after its writes.
-      const patched = differs((wrote && (ctx.db.get(doc._id as never) as Doc | null)) || doc, patch as Record<string, unknown>);
+      // Against the stored document, never `doc`: `migrateOne` may have built its patch by changing `doc` in place, and
+      // an earlier document's writes may have changed this one since the page was read. One read, for the write it saves.
+      const stored = ctx.db.get(doc._id as never) as Doc | null;
+      const patched = !stored || differs(stored, patch as Record<string, unknown>);
       if (patched) {
         tracked.writes++;
         ctx.db.patch(doc._id as never, patch as never);
       }
-      after = wrote || (a.dryRun && patched) ? ctx.db.get(doc._id as never) : doc;
+      if (!wrote) before = stored;
+      after = wrote || (a.dryRun && patched) ? ctx.db.get(doc._id as never) : stored;
       didChange = wrote ? !sameValue(doc, after) : patched;
     } else if (tracked.writes === 0) {
       after = doc;
@@ -90,7 +94,7 @@ export function runBatch(ctx: MutationCtx<AnyDataModel>, query: { paginate: Orde
     }
     if (didChange) {
       changed++;
-      if (a.dryRun && samples.length < SAMPLES) samples.push({ _id: doc._id, before: doc, after: after ?? null });
+      if (a.dryRun && samples.length < SAMPLES) samples.push({ _id: doc._id, before, after: after ?? null });
     }
   }
   return { page, changed, samples };

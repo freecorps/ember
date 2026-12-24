@@ -281,8 +281,9 @@ describe("migrations component", () => {
     expect(run(defs.noop)).toEqual({ get: 0, patch: 0, changed: 0 });
     // A migration that writes elsewhere for every document still compares each one (it may have written it).
     expect(run(defs.audit)).toEqual({ get: 5, patch: 0, changed: 0 });
-    // Patches returned: applied, never re-read (outside a dry run), as before.
-    expect(run(defs.addPlan)).toEqual({ get: 0, patch: 5, changed: 5 });
+    // A returned patch is compared with the stored document, one read each: `migrateOne` may have changed the one it was
+    // given, or an earlier one of the batch written it. The read costs a fraction of the write it can save.
+    expect(run(defs.addPlan)).toEqual({ get: 5, patch: 5, changed: 5 });
     // A nested mutation counts once it returns; one that throws (caught) wrote nothing: the fast path stays.
     expect(run(defs.bestEffort)).toEqual({ get: 5, patch: 0, changed: 0 });
     const failing = () => {
