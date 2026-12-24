@@ -217,7 +217,7 @@ flowchart LR
 
 ## Exemplos
 
-Cada exemplo traz um backend `ember/` completo, uma página Vite + React em `web/` (exceto `email-lite` e `webhooks`) e testes de integração executados por `bun run check`.
+Cada exemplo traz um backend `ember/` completo, uma página Vite + React em `web/` (`src/` no `tanstack-start`; nenhuma em `email-lite` e `webhooks`) e testes de integração executados por `bun run check`.
 
 | Exemplo | Destaques |
 |---|---|
@@ -225,6 +225,7 @@ Cada exemplo traz um backend `ember/` completo, uma página Vite + React em `web
 | [`examples/todo`](examples/todo) | Índices compostos, filtros reativos, storage offline IndexedDB, queries locais e fila de mutations offline |
 | [`examples/files-auth-jobs`](examples/files-auth-jobs) | Login e organizações com Better Auth, uploads pré-assinados no R2 (`v.file()`), jobs agendados, índices de vencimento (`.due()`) e crons |
 | [`examples/e2ee`](examples/e2ee) | Organização cifrada ponta a ponta: sigchains, vault/lock, docs `.e2ee()`, arquivos `EMBERF2` no R2, compartilhamento O(1), email zero-access, busca híbrida cifrada e pareamento |
+| [`examples/tanstack-start`](examples/tanstack-start) | TanStack Start com Better Auth: a página é renderizada no servidor já como o visitante e segue ao vivo no navegador, sem baixar os dados de novo |
 | [`examples/email-lite`](examples/email-lite) | App mínimo demonstrando `@freecorps/ember-email` |
 | [`examples/webhooks`](examples/webhooks) | Webhook de um provedor que não diz o tenant: um índice global e `ctx.directory.lookup` levam ao shard da organização, que confere |
 | [`apps/example-expo`](apps/example-expo) | App de chat Expo / React Native com login, fila offline e notificações push |

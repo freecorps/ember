@@ -117,8 +117,6 @@ describe("the page that a token was given to is nobody else's", () => {
   });
 
   it("a token asked for when the headers are gone: an error in development, one warning in production", async () => {
-    const { setResponseHeader } = await import("@tanstack/react-start/server");
-    void setResponseHeader;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const late = async () => {
       let ask!: () => Promise<string | undefined>;

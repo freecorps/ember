@@ -1,6 +1,7 @@
 /** The web app's server of `@freecorps/ember-auth/react-start`, a visitor's browser, and Start's store of the request. */
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
+import "@tanstack/start-server-core/request-response";
 import { expect } from "vitest";
 import { emberAuthReactStart, keepTokenPrivate, type EmberAuthReactStartOptions } from "../src/react-start.ts";
 import { ORIGIN, rnd, worker } from "./helpers.ts";
@@ -13,7 +14,6 @@ export const PASSWORD = "correct horse battery";
 type StartEvent = { request: Request; requestUrl: URL; responseState?: { headers: Headers } };
 /** `f` as Start runs the code of a page, below the app's request middleware unless `guarded` is false. */
 export async function inPage<T>(request: Request, f: () => Promise<T>, guarded = true): Promise<{ value: T; headers: Headers }> {
-  await import("@tanstack/react-start/server");
   const events = (globalThis as Record<symbol, unknown>)[Symbol.for("tanstack-start:event-storage")] as { run<R>(event: StartEvent, f: () => R): R };
   const event: StartEvent = { request, requestUrl: new URL(request.url) };
   const headers = () => event.responseState?.headers ?? new Headers();

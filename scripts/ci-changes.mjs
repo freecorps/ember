@@ -210,6 +210,7 @@ export const DEDICATED_TEST_PACKAGES = new Set([
   "@freecorps/ember-auth",
   "@freecorps/ember-e2ee",
   "@freecorps/ember-example-e2ee",
+  "@freecorps/ember-example-tanstack-start",
   "@freecorps/ember-offline",
   "@freecorps/ember-dashboard",
 ]);
@@ -218,6 +219,7 @@ export const BROWSER_PACKAGES = [
   "@freecorps/ember-offline",
   "@freecorps/ember-dashboard",
   "@freecorps/ember-e2ee",
+  "@freecorps/ember-example-tanstack-start",
 ];
 
 /**

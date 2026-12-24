@@ -43,6 +43,7 @@ const WORKSPACE_WEIGHTS: Record<string, { weight: number; workerd?: boolean; slo
   "@freecorps/ember-expo-updates": { weight: 30, workerd: true },
   "@freecorps/ember-example-files-auth-jobs": { weight: 37, workerd: true },
   "@freecorps/ember-example-e2ee": { weight: 40, workerd: true },
+  "@freecorps/ember-example-tanstack-start": { weight: 20, workerd: true },
   "@freecorps/ember-offline": { weight: 25, workerd: true },
   "@freecorps/ember-dashboard": { weight: 25, workerd: true },
   "@freecorps/ember-client": { weight: 20 },

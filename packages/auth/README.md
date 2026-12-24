@@ -99,8 +99,75 @@ On the client, any Better Auth client works against `/api/auth/*`; `@freecorps/e
 | `@freecorps/ember-auth/lazy` | `emberAuthLazy`: what the generated Worker uses, so Better Auth and `auth.config.ts` load only in the `Auth` object and on `/api/auth/*` |
 | `@freecorps/ember-auth/remote` | `remoteAuth` alone, with no Better Auth in its import graph: what the generated Worker uses for SSO (`auth.from`) |
 | `@freecorps/ember-auth/plugins` | re-export of `better-auth/plugins` |
+| `@freecorps/ember-auth/react-start` | `emberAuthReactStart`, `keepTokenPrivate`: a TanStack Start app's server ([below](#tanstack-start)) |
+| `@freecorps/ember-auth/react` | `EmberAuthProvider`, `useBetterAuthToken`: the browser's tokens from a Better Auth React client |
 | `@freecorps/ember-auth/reserved-tables` | `RESERVED_AUTH_TABLES`, `isReservedAuthTable`: the table names an app may not use with auth, with no Better Auth in its import graph: what `ember codegen` and `ember migrate convex` share |
 | `@freecorps/ember-auth/session-lookup` | `signSessionLookup` / `verifySessionLookupRequest`: the origin side of the signed session check a backend you are moving away from answers |
+
+## TanStack Start
+
+Pages rendered on the server as their visitor, and live in the browser without a second download. The whole app is
+[`examples/tanstack-start`](https://github.com/freecorps/ember/tree/main/examples/tanstack-start); its four pieces are:
+
+```ts
+// src/lib/auth-server.ts
+import { emberAuthReactStart } from "@freecorps/ember-auth/react-start";
+export const { getToken, handler } = emberAuthReactStart({
+  url: process.env.EMBER_URL!, // Ember's Worker
+  fetch: (request) => env.EMBER.fetch(request), // on Cloudflare: a service binding to it (see "The visitor's address")
+});
+
+// src/routes/api/auth/$.ts: the web app's own /api/auth/*, sent on to Ember
+export const Route = createFileRoute("/api/auth/$")({ server: { handlers: { ANY: ({ request }) => handler(request) } } });
+
+// src/start.ts: required, and the first of the list (see "Caches")
+export const startInstance = createStart(() => ({ requestMiddleware: [createMiddleware().server(keepTokenPrivate)] }));
+
+// src/routes/__root.tsx
+const getAuth = createServerFn({ method: "GET" }).handler(async () => (await getToken()) ?? null);
+// beforeLoad: const token = await getAuth(); on the server, ember.setAuth(() => token); return { token }
+// component:  <EmberProvider client={ember}><EmberAuthProvider client={ember} authClient={authClient} initialToken={token}>
+```
+
+- **`getToken()`** gives the token of the page's visitor, `undefined` when nobody is signed in. It sends the page's
+  cookie (and a bearer) to Ember's `/token`, once for each page. When Ember cannot say who the visitor is (out of reach, a
+  5xx), it throws: a signed-in visitor is not sent to the sign-in page by a network error.
+- **`handler`** sends what is below `basePath` to Ember, and nothing else. Cookies and redirects come back as they are, and
+  Better Auth checks the `Origin` of each call as it does without the web app in between.
+- **`EmberAuthProvider`** starts from the page's token, so the socket opens as the visitor that the page was rendered for
+  and the values in it are not downloaded again. After that it asks `/token` itself. `EmberClient` must be made without
+  `auth`, and `EmberQueryClient` without `subscribeTo: "cached"`, which would subscribe before the token is there.
+
+**Which address is whose.** Visitors only see the web app's address. Put it in `trustedOrigins`, and in `ember.json` as
+`"auth": { "url": "https://app.example.com" }`: links in mails and OAuth callbacks are made from it, and their cookies
+have to be set there. (`ember deploy` then reads the JWT keys through the web app. If that is not up yet, it warns, and the
+next deploy does it.)
+
+**Caches.** The visitor's token is in the page, so a cache that keeps the page gives one visitor's session to another. A
+page (or a server function's answer) with a token leaves with `Cache-Control: private, no-store`, and `no-store` in the
+two headers that CDNs read first (`CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`). `keepTokenPrivate` writes them
+last, over any `s-maxage` of a route, a loader or a middleware after it. Without it `getToken()` throws, and so it does once
+the page's headers are sent (a deferred loader); with `NODE_ENV=production` each is one warning instead, and the token is
+given. Do not cache pages by a rule of the CDN that ignores these headers. A page without a token keeps its own headers.
+
+**The token's life.** 5 minutes (`ember.jwtTtl`), wherever it is. A page that was being rendered when its visitor signed
+out in another tab still has a token that works until it ends, as every token of that session does; `sensitive` functions
+refuse it at once.
+
+**The session's life.** Better Auth extends a session when it is used and a day has passed since the last time
+(`session.updateAge`), with a new cookie. `getToken()` never does, since that cookie would not reach the browser. The
+browser's own `/get-session` does (`authClient.useSession()`, which `EmberAuthProvider` uses), on the first page of the day.
+
+**The visitor's address** is what Better Auth's rate limits count by, and what `session.ipAddress` and Turnstile get.
+
+- Over a service binding (`fetch` above), the handler sends on the `cf-connecting-ip` that Cloudflare's edge wrote on the
+  visitor's request, and no address that the visitor could have written. Cloudflare's documentation says nothing of this
+  header over a service binding; it does arrive on Miniflare. Check `session.ipAddress` once after your first deploy.
+- Without a binding, it is not sent, and all visitors count as one: 3 sign-ins per 10 s for everybody together. See
+  "Server-to-server callers" in [Better Auth plugins](#better-auth-plugins) for the ways out, and
+  [#723](https://github.com/freecorps/ember/issues/723). If your `fetch` goes over the internet instead of a binding, the
+  header is Cloudflare's to write ([its rules](https://developers.cloudflare.com/fundamentals/reference/http-headers/)):
+  the address may be wrong, never one that a visitor chose.
 
 ## Better Auth's data in your functions
 
