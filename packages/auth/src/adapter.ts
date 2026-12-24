@@ -16,6 +16,7 @@ import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
 import { APIError } from "better-auth/api";
 import { SSO_PROVIDER_ID_IN_USE, tableSpecs, usesNumericIds } from "./ddl.ts";
+import { organizationRefusal, signInAsMember } from "./one-member.ts";
 import { notRoutable } from "./routing.ts";
 import type { InnerAdapter, Router } from "./shards/router.ts";
 
@@ -27,10 +28,13 @@ export type ExecResult = {
   changes?: number;
 };
 /**
- * `ssoGuardDDL`'s refusal (#408): an `ssoProvider` row whose providerId accounts still use. Answered as `/sso/register`
- * answers a providerId that another provider row holds (422), with its own code; any other error is rethrown as is.
+ * A guard trigger's refusal, as Better Auth's endpoints answer it; any other error is rethrown as is.
+ * - `organizationGuardDDL` (#611, #605): a second `member` row for a person, a `team` moved to another organization.
+ * - `ssoGuardDDL` (#408): an `ssoProvider` row whose providerId accounts still use. Answered as `/sso/register`
+ *   answers a providerId that another provider row holds (422), with its own code.
  */
-function ssoRefusal(e: unknown): never {
+function guardRefusal(e: unknown): never {
+  organizationRefusal(e);
   if (e instanceof Error && e.message.includes(SSO_PROVIDER_ID_IN_USE)) {
     throw new APIError("UNPROCESSABLE_ENTITY", { code: SSO_PROVIDER_ID_IN_USE, message: "This providerId is still used by linked accounts or by another sign-in method; choose another providerId" });
   }
@@ -182,7 +186,7 @@ export function joinedReads(
 
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 
-const toSqlValue = (v: unknown): SqlValue => {
+export const toSqlValue = (v: unknown): SqlValue => {
   if (v === undefined || v === null) return null;
   if (typeof v === "boolean") return v ? 1 : 0;
   if (typeof v === "bigint") return Number(v);
@@ -498,7 +502,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             try {
               ({ rows } = step ? await keyed(async () => step(), async (x) => x.exec(sql, params)) : await exec.exec(sql, params));
             } catch (e) {
-              ssoRefusal(e);
+              guardRefusal(e);
             }
             if (rows[0]) config.onCreate?.(model, rows[0]);
             return rows[0] as any;
@@ -556,7 +560,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
               ));
             } catch (e) {
               // The `upd` trigger's refusal answers as the create's (Mira 4933252189).
-              ssoRefusal(e);
+              guardRefusal(e);
             }
             return (rows[0] ?? null) as any;
           },
@@ -575,7 +579,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
                 [...entries.map(([, v]) => toSqlValue(v)), ...w.params],
               ));
             } catch (e) {
-              ssoRefusal(e);
+              guardRefusal(e);
             }
             return rowsWritten;
           },
@@ -649,12 +653,14 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
     return (o) => {
       const adapter = joinedReads(wholeTableReads(factory(o), o), config.router?.joining, config.router?.needsJoin);
       const around = config.placement?.aroundCreate;
-      if (!around) return adapter;
       const create = adapter.create;
       type Create = DBAdapter<BetterAuthOptions>["create"];
-      adapter.create = function (this: DBAdapter<BetterAuthOptions>, args: Parameters<Create>[0]) {
-        return around(args.model, args.data as Record<string, unknown>, (data) => create.call(this, data === args.data ? args : { ...args, data }));
-      } as Create;
+      const placed = around
+        ? (function (this: DBAdapter<BetterAuthOptions>, args: Parameters<Create>[0]) {
+            return around(args.model, args.data as Record<string, unknown>, (data) => create.call(this, data === args.data ? args : { ...args, data }));
+          } as Create)
+        : create;
+      adapter.create = signInAsMember(adapter, placed);
       return adapter;
     };
   };

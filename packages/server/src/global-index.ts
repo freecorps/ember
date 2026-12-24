@@ -95,16 +95,23 @@ export function checkGlobalIndexes(tables: SchemaManifest["tables"]): void {
 export type WithGlobal<Ext, N extends string, F, G> = [G] extends [true] ? Ext & { global: Record<N, F> } : Ext;
 type GlobalOf<T> = T extends { ext: { global: infer G } } ? G : never;
 
-/** The global indexes of a data model, as a lookup names them: `"<table>.<index>"`. */
-export type GlobalIndexName<DM extends GenericDataModel> = {
-  [T in keyof DM & string]: [GlobalOf<DM[T]>] extends [never] ? never : `${T}.${keyof GlobalOf<DM[T]> & string}`;
-}[keyof DM & string];
+/**
+ * The global indexes of a data model, as a lookup names them: `"<table>.<index>"`. Any string without a data model (a helper
+ * typed with the plain `ActionCtx`): the lookup itself checks the name.
+ */
+export type GlobalIndexName<DM extends GenericDataModel> = string extends keyof DM
+  ? string
+  : {
+      [T in keyof DM & string]: [GlobalOf<DM[T]>] extends [never] ? never : `${T}.${keyof GlobalOf<DM[T]> & string}`;
+    }[keyof DM & string];
 
 /** A tuple only while `F` is a type parameter. */
 type ValuesOf<Doc, F> = { readonly [K in keyof F]: Exclude<FieldTypeFromPath<Doc, F[K] & string>, undefined> };
 
 /** The key of a lookup: a value for every field of the index, in order (a missing field has no entry). */
-export type GlobalIndexKey<DM extends GenericDataModel, Name extends string> = Name extends `${infer T}.${infer I}`
+export type GlobalIndexKey<DM extends GenericDataModel, Name extends string> = string extends keyof DM
+  ? readonly unknown[]
+  : Name extends `${infer T}.${infer I}`
   ? T extends keyof DM
     ? GlobalOf<DM[T]> extends infer G
       ? I extends keyof G
@@ -128,7 +135,11 @@ export type GlobalIndexPage<Table extends string = string> = {
   claimants: GlobalIndexClaimant<Table>[];
   /** Where the next page starts; null when this one is the last. A page can be empty and still have one. */
   cursor: string | null;
-  /** False: a claimant may be missing (a build or a resend is running). It has to be true on every page read. */
+  /**
+   * False: a claimant may be missing (a build or a resend is running). It has to be true on every page read. True covers what the
+   * index has heard of: not a commit of the last seconds, nor a shard that was restored just now or cannot
+   * send (contracts.md "`ctx.directory`" has the list). So no claimant means "not now", never "no such tenant".
+   */
   complete: boolean;
 };
 
