@@ -393,6 +393,9 @@ migrated, and that secret fields are hidden.
 
 - `ember.json` `auth.from` points a project at another project's auth (SSO): no `Auth` object there, tokens are
   verified through the issuer's JWKS.
+  A session token needs the origin's `/api/auth/token`, where it is exchanged for a JWT. An origin that has JWTs of its
+  own making and no such route: its session tokens are refused (401). Serve the route or send the JWT, or set
+  `auth.sessionsWithoutClaims: true` if no function goes by a claim that only the JWTs have.
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with
