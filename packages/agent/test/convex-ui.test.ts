@@ -78,9 +78,16 @@ describe("a tool's part", () => {
     expect(tools(docs[0]!, docs[2]!, docs[3]!)).toEqual([[1, undefined], [2, "two"]]);
     expect(tools(...docs.slice(0, 2), doc(0, 4, result("c", text("again"))))).toEqual([[1, "one"], [undefined, "again"]]);
   });
-  test("a dynamic tool, as Convex marks one, is a part like the others", () => {
-    const convex = { convexAgent: { dynamic: true } }; // `withToolDetails` in its streaming/toolDetails.ts
-    expect(partsOf(doc(0, 0, call("c", {}, { providerOptions: convex })), doc(0, 1, result("c", { type: "text", value: "x" }, { providerOptions: convex })))[1]).toMatchObject({ type: "tool-find", state: "output-available", output: "x" });
+  test("a dynamic tool (MCP) is a `dynamic-tool` with its name, by the mark Convex saves in the part", () => {
+    const mark = { providerOptions: { convexAgent: { dynamic: true } } }; // `withToolDetails` in its streaming/toolDetails.ts
+    const text = { type: "text", value: "x" };
+    const shown = { type: "dynamic-tool", toolName: "find", toolCallId: "c" };
+    expect(partsOf(doc(0, 0, call("c", { q: 1 }, mark)), doc(0, 1, result("c", text, mark)))[1]).toEqual({ ...shown, input: { q: 1 }, state: "output-available", output: "x" });
+    expect(partsOf(doc(0, 1, result("c", text, mark)))).toEqual([{ ...shown, state: "output-available", output: "x" }]); // its call in another page
+    expect(partsOf(doc(0, 0, { ...call("c", {}, { providerOptions: { ...mark.providerOptions, ...signed("s") } }) }))[1]).toMatchObject({ type: "dynamic-tool", callProviderMetadata: signed("s") });
+    // The call says what it is, whatever its result does.
+    expect(partsOf(doc(0, 0, call("c", {}, mark)), doc(0, 1, result("c", text)))[1]).toMatchObject({ type: "dynamic-tool", output: "x" });
+    expect(partsOf(doc(0, 0, call("c")), doc(0, 1, result("c", text, mark)))[1]).toEqual({ type: "tool-find", toolCallId: "c", input: {}, state: "output-available", output: "x" });
   });
   test("has the title, the metadata and the two sides' provider metadata", () => {
     const docs = [doc(0, 0, call("c", {}, { title: "Find", toolMetadata: { a: 1 }, providerExecuted: true, providerOptions: signed("call") })), doc(0, 1, result("c", { type: "text", value: "x" }, { providerOptions: signed("result") }))];
@@ -155,6 +162,26 @@ test("a saved thread: the AI SDK takes its UI messages, and makes of them what t
   // Their order is not the same: as in Convex, only a call starts a step, so the SDK puts the last text before the result.
   const parts = (all: ReturnType<typeof docsToModelMessages>) => all.flatMap((m) => (m.content as Array<{ type: string; text?: string; input?: unknown; output?: unknown }>).map((p) => JSON.stringify([p.type, p.text ?? p.input ?? p.output]))).sort();
   expect(parts(await convertToModelMessages(listed.page))).toEqual(parts(docsToModelMessages(docs.page)));
+});
+
+test("a saved dynamic tool keeps its mark, which the model does not get", () => {
+  const id = run((ctx) => createThread(ctx, c));
+  const options = { convexAgent: { dynamic: true }, ...signed("s") };
+  const messages = [user("x"), call("c1", {}, { providerOptions: options }), result("c1", { type: "text", value: "y" }, { providerOptions: { convexAgent: { dynamic: true } } })];
+  run((ctx) => void saveMessages(ctx, c, { threadId: id, messages }));
+  const args = { threadId: id, paginationOpts: { numItems: 10, cursor: null } };
+  expect(run((ctx) => listUIMessages(ctx, c, args)).page[1]!.parts[1]).toMatchObject({ type: "dynamic-tool", toolName: "find", output: "y", callProviderMetadata: signed("s") });
+  const docs = run((ctx) => listMessages(ctx, c, args)).page.reverse();
+  expect(docs.map((d) => d.message)).toMatchObject(messages);
+  const [, sent, answered] = docsToModelMessages(docs).map((m) => (m.content as Array<{ providerOptions?: unknown }>)[0]);
+  expect([sent!.providerOptions, "providerOptions" in answered!]).toEqual([signed("s"), false]);
+});
+
+test("redacted reasoning goes to the model with its data", () => {
+  const id = run((ctx) => createThread(ctx, c));
+  run((ctx) => void saveMessages(ctx, c, { threadId: id, messages: [user("x"), says([{ type: "redacted-reasoning", data: "secret", providerOptions: { anthropic: { a: 1 } } }, { type: "text", text: "y" }])] }));
+  const docs = run((ctx) => listMessages(ctx, c, { threadId: id, paginationOpts: { numItems: 10, cursor: null } })).page.reverse();
+  expect(docsToModelMessages(docs)[1]!.content).toEqual([{ type: "reasoning", text: "", providerOptions: { anthropic: { a: 1, redactedData: "secret" } } }, { type: "text", text: "y" }]);
 });
 
 test("a page that ends between a call and its result shows each side, in its own", () => {

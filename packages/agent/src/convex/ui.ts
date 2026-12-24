@@ -4,7 +4,7 @@ import type { PaginationOpts, PaginationResult } from "@freecorps/ember-server";
 import type { UIMessage as AIUIMessage, UIDataTypes, UITools } from "ai";
 import type { AgentComponent } from "./component.ts";
 import { listMessages, whenDone, type Out, type ReadsCtx } from "./client.ts";
-import { base64, extractText, joinText, modelPart, sorted, storedMessage } from "./content.ts";
+import { base64, extractText, isDynamic, joinText, modelPart, sorted, storedMessage } from "./content.ts";
 import type { MessageDoc, MessageStatus, ProviderMetadata, SourcePart } from "./validators.ts";
 
 type Fields = Record<string, unknown>;
@@ -66,16 +66,22 @@ const sourcePart = (s: SourcePart | NonNullable<MessageDoc["sources"]>[number]):
     ? { type: "source-url", url: s.url, sourceId: s.id, providerMetadata: s.providerMetadata, title: s.title }
     : { type: "source-document", mediaType: s.mediaType, sourceId: s.id, title: s.title, filename: s.filename, providerMetadata: s.providerMetadata };
 
+/** The type of a call's or a result's part, from the saved one. */
+const typeOf = (p: Fields): Fields => (isDynamic(p) ? { type: "dynamic-tool", toolName: p.toolName } : { type: `tool-${p.toolName}` });
+const toolOf = (p: Fields) => (p.type === "dynamic-tool" ? p.toolName : String(p.type).startsWith("tool-") ? String(p.type).slice(5) : undefined);
 /** Lays a result over its call: the last one with its id and tool that has no result yet. Alone when it is in another page. */
 function addResult(parts: Fields[], result: Fields) {
-  const i = parts.findLastIndex((p) => p.type === result.type && p.toolCallId === result.toolCallId && p.state !== "output-available" && p.state !== "output-error");
+  const i = parts.findLastIndex((p) => toolOf(p) === toolOf(result) && p.toolCallId === result.toolCallId && p.state !== "output-available" && p.state !== "output-error");
   if (i < 0) parts.push(result);
-  else parts[i] = { ...parts[i], ...result };
+  else {
+    const { type: _, toolName: _n, ...rest } = result; // what kind of tool it is, its call says
+    parts[i] = { ...parts[i], ...rest };
+  }
 }
 
-function resultPart(p: Fields, providerMetadata: unknown): Fields {
+function resultPart(p: Fields, kind: Fields, providerMetadata: unknown): Fields {
   const { type, value, reason } = p.output as { type: string; value?: unknown; reason?: string };
-  const part = { type: `tool-${p.toolName}`, toolCallId: p.toolCallId };
+  const part = { ...kind, toolCallId: p.toolCallId };
   if (type === "execution-denied") return { ...part, state: "output-denied", approval: defined({ id: "", approved: false, reason }) };
   const out = { ...part, output: value, ...(providerMetadata ? { resultProviderMetadata: providerMetadata } : {}) };
   if (!p.isError && !type.startsWith("error-")) return { ...out, state: "output-available" };
@@ -122,11 +128,11 @@ function addParts(out: Fields[], d: Doc<unknown>, text: string) {
       case "tool-call": {
         const mine = d.streaming ? own(p) : metadata(p).providerMetadata;
         out.push({ type: "step-start" });
-        out.push({ type: `tool-${p.toolName}`, title: stored.title, toolMetadata: stored.toolMetadata, toolCallId: p.toolCallId, input: p.input, providerExecuted: p.providerExecuted, state: d.streaming ? "input-streaming" : "input-available", callProviderMetadata: mine });
+        out.push({ ...typeOf(stored), title: stored.title, toolMetadata: stored.toolMetadata, toolCallId: p.toolCallId, input: p.input, providerExecuted: p.providerExecuted, state: d.streaming ? "input-streaming" : "input-available", callProviderMetadata: mine });
         break;
       }
       case "tool-result":
-        addResult(out, resultPart(p, metadata(p).providerMetadata));
+        addResult(out, resultPart(p, typeOf(stored), metadata(p).providerMetadata));
     }
   }
   if (isReply) for (const s of d.sources ?? []) out.push(sourcePart(s));

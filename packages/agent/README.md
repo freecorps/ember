@@ -373,7 +373,6 @@ What is not as in Convex:
 | Tool approval parts | saved | refused, until approvals are here |
 | A file's bytes in a message | over 64 KB, moved to file storage by an action | stay in the message, up to the document limit (2 MiB; over it, `DocumentTooLarge`). Store a large file yourself and save its URL |
 | A file saved as base64, in a UI message | its `url` is the bare base64 | a `data:` URL |
-| A dynamic tool (MCP), in a UI message | `dynamic-tool` with its `toolName` | `tool-<name>`, as any other |
 | A tool error of JSON with a `bigint`, in a UI message | `toUIMessages` throws | the bigint as digits in `errorText` |
 | A text of a message | up to 1 MiB in all | the same in practice: a row holds it twice, within 2 MiB |
 | Tool arguments and results with a field that starts with `$` | kept as text | refused: `Field names may not start with '$'` |

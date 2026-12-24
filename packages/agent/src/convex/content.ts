@@ -5,7 +5,7 @@ import { encodeJsonStable, validate } from "@freecorps/ember-values";
 import { EmberError } from "@freecorps/ember-server";
 import type { ModelMessage } from "ai";
 import { textOf, type MessagePart } from "../component.ts";
-import { vToolResultOutput, type Message, type MessageContentPart, type MessageDoc, type ToolResultOutput } from "./validators.ts";
+import { vToolResultOutput, type Message, type MessageContentPart, type MessageDoc, type ProviderOptions, type ToolResultOutput } from "./validators.ts";
 
 type Fields = Record<string, unknown>;
 export type AnyMessage = ModelMessage | Message;
@@ -134,8 +134,19 @@ function modelContentPart(p: Fields): unknown {
   return p;
 }
 
+/** Whether a saved call or result is of a dynamic tool (MCP): Convex marks it in the part's options. */
+export const isDynamic = (p: Fields): boolean => ((p.providerOptions as ProviderOptions | undefined)?.convexAgent as Fields | undefined)?.dynamic === true;
+/** The options of a saved part as the model gets them: without what is not for it (`isDynamic`). */
+function sentOptions(options: ProviderOptions | undefined): ProviderOptions | undefined {
+  if (!options?.convexAgent) return options;
+  const { convexAgent, ...others } = options;
+  const { dynamic: _, toolMetadata: _m, toolMetadataEncoding: _e, ...rest } = convexAgent as Fields;
+  const kept = Object.keys(rest).length ? { ...others, convexAgent: rest } : others;
+  return Object.keys(kept).length ? (kept as ProviderOptions) : undefined;
+}
+
 export function modelPart(p: Fields): unknown {
-  const own = (x: Fields) => defined({ type: p.type, ...x, providerOptions: p.providerOptions, providerMetadata: p.providerMetadata });
+  const own = (x: Fields) => defined({ type: p.type, providerOptions: sentOptions(p.providerOptions as ProviderOptions | undefined), providerMetadata: p.providerMetadata, ...x });
   switch (p.type) {
     case "text":
     case "reasoning":
