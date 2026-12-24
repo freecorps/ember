@@ -135,13 +135,18 @@ describe("localOptimisticUpdates", () => {
     const list = watch<Msg[]>("messages:list", { channel: "a" });
     await until(() => list.last()?.status === "success");
     for (const ws of srv.fake.open(SHARD)) ws.holdIncoming();
+    // (A clock of its own: rows of two mutations sent in one millisecond have no order between them.)
+    let at = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => at);
+    cleanups.push(() => clock.mockRestore());
     const args = { channel: "a", bodies: ["x", "y"] };
     const p = c.mutation(unsafeRef("messages:sendAll"), args);
     p.catch(() => {}); // (the server of these tests has no such function)
     const bodies = () => list.last().value!.map((m) => m.body);
     await until(() => list.last().optimistic);
     expect(bodies()).toEqual(["first", "second", "x", "y"]);
-    // Another pending mutation: the first runs again, over the confirmed value.
+    // Another pending mutation, a millisecond later: the first runs again, over the confirmed value.
+    at++;
     const q = c.mutation(unsafeRef("messages:send"), { channel: "a", body: "z" });
     await until(() => bodies().includes("z"));
     expect(bodies()).toEqual(["first", "second", "x", "y", "z"]);
