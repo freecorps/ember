@@ -187,8 +187,8 @@ describe("moves", () => {
     test.each([
       ["exports", '{\n  "name": "@acme/db",\n  "exports": { "./*": "./convex/_generated/*.d.ts" }\n}', "@acme/db/api", 3],
       ["main", '{\n  "name": "@acme/db",\n  "main": "./convex/_generated/api"\n}', "@acme/db", 3],
-    ])("a package, by its `%s`", (_, json, specifier, line) => {
-      const cwd = app({ "package.json": json, "web/package.json": '{ "name": "web" }', "web/a.ts": `import { api, components } from "${specifier}";\n`, "web/b.ts": `import { api } from "${specifier}";\n` });
+    ])("a package, by its `%s`, and not an alias that takes any name and leads elsewhere", (_, json, specifier, line) => {
+      const cwd = app({ "package.json": json, "web/package.json": '{ "name": "web" }', "web/tsconfig.json": '{ "compilerOptions": { "paths": { "*": ["./types/*"] } } }', "web/a.ts": `import { api, components } from "${specifier}";\n`, "web/b.ts": `import { api } from "${specifier}";\n` });
       mkdirSync(join(cwd, "web/node_modules/@acme"), { recursive: true });
       symlinkSync(cwd, join(cwd, "web/node_modules/@acme/db"));
       const r = migrateClient({ cwd, dryRun: true });
