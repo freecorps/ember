@@ -17,7 +17,7 @@ let report: { claims: Claims; kinds: Record<string, string> } | null = null;
 const auth: EmberAuthHook = {
   verify: () => null,
   fetch(request, _env, ctx, minted) {
-    if (!new URL(request.url).pathname.startsWith("/api/auth/")) return null;
+    if (!new URL(request.url).pathname.includes("/api/auth/")) return null; // mounted: the public path, mount included
     const r = report;
     if (r) ctx!.waitUntil(Promise.resolve().then(() => minted?.(r.claims, r.kinds)));
     return Response.json({ token: "jwt" });
@@ -27,7 +27,7 @@ const tables = { notes: defineTable({ text: v.string() }) };
 const list = (shard: "org" | "room") => query({ shard: shard === "org" ? { org: fromAuth("org") } : { room: "id" }, args: { id: v.string() }, handler: () => [] } as never);
 const declared = defineSchema({ shards: { org: defineShard({ key: v.string() }) }, tables });
 /** A Worker isolate of its own: what it reached lately is its own. */
-const isolate = (app: { schema: typeof declared; functions: Record<string, Record<string, unknown>> } = { schema: declared, functions: {} }) => createEmberWorker({ ...app, auth } as never);
+const isolate = (app: { schema: typeof declared; functions: Record<string, Record<string, unknown>>; basePath?: string } = { schema: declared, functions: {} }) => createEmberWorker({ ...app, auth } as never);
 afterAll(() => setEmberConfig(config as EmberConfig));
 afterEach(() => {
   report = null;
@@ -122,6 +122,39 @@ describe("pre-warm at a JWT handed out (#243)", () => {
     };
     expect([await by("org"), await by("room")]).toEqual([["org:k1"], []]);
     expect(said).not.toHaveBeenCalled();
+  });
+
+  it("an app mounted under a path wakes them too", async () => {
+    const org = orgId();
+    const r = await ask(isolate({ schema: declared, functions: {}, basePath: "/ember" }), { org }, ORG, { path: "/ember/api/auth/token" });
+    await r.settled();
+    expect(r).toMatchObject({ status: 200, body: { token: "jwt" }, woken: [`org:${org}`] });
+  });
+
+  it("the wake is the request's own (`ctx.waitUntil`), which lasts until it is over; the answer does not", async () => {
+    let end!: () => void;
+    const r = await ask(isolate(), { org: "slow" }, ORG, { warm: () => new Promise<void>((ok) => (end = ok)) });
+    expect(r).toMatchObject({ status: 200, body: { token: "jwt" } });
+    let over = false;
+    const settled = r.settled().then(() => (over = true));
+    for (let i = 0; i < 20; i++) await new Promise((ok) => setTimeout(ok, 0));
+    expect([r.woken, over]).toEqual([["org:slow"], false]);
+    end();
+    await settled;
+  });
+
+  it("the pre-warm of a caller's own token says nothing when it fails: the caller chose the name", async () => {
+    const points: unknown[][] = [];
+    setMetricsSink({ writeDataPoint: (p) => void points.push((p?.blobs ?? []) as unknown[]) });
+    const w = isolate({ schema: declared, functions: { notes: { list: list("org") } } });
+    const r = await ask(w, null, ORG, {
+      path: "/api/query",
+      warm: () => Promise.reject(new Error("overloaded")),
+      init: { method: "POST", headers: { authorization: "Bearer junkjunkjunkjunk", "content-type": "application/json" }, body: JSON.stringify({ fn: "notes:list", args: { id: "x" }, shard: "org:anything" }) },
+    });
+    await r.settled();
+    expect([r.status, r.woken]).toEqual([401, ["org:anything"]]);
+    expect(JSON.stringify(points)).not.toContain("anything");
   });
 
   it("a wake that fails changes nothing of the answer and is counted, not logged; so is one that hangs", async () => {

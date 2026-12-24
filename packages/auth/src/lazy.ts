@@ -537,8 +537,8 @@ export function emberAuthLazy(
     Auth,
     async fetch(request, env = getEnv(), ctx, minted) {
       const response = await serve(request, env, ctx);
-      // The settings in use by now: the config's, once this isolate loaded it and they differ from the build's.
-      const s = active ?? loaded?.staticSettings;
+      // The config's own settings once this isolate loaded it: the build's may not have the option, or another value.
+      const s = loaded?.staticSettings ?? active;
       if (s) tellMinted(request, response, s.basePath, s.prewarm, ctx, minted);
       return response;
     },

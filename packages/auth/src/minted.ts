@@ -16,9 +16,9 @@ export type PrewarmOption = false | Readonly<Record<string, string>>;
 /** Told the claims of a JWT that this answer hands out, and `ember.prewarm`'s shard kinds with the claim of each. */
 export type Minted = (claims: Record<string, unknown>, kinds: Readonly<Record<string, string>>) => void;
 
-const DEFAULT: Readonly<Record<string, string>> = Object.freeze({ org: "org" });
-/** As `SHARD_KIND` of `@freecorps/ember-server`. */
-const KIND = /^[a-z][a-z0-9_-]{0,39}$/i;
+export const DEFAULT_PREWARM: Readonly<Record<string, string>> = Object.freeze({ org: "org" });
+/** The kind of a shard name, as the runtime reads one (`SHARD_RE`, shard-name.ts): another would be accepted here and never woken. */
+const KIND = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 /** A valid `ember.prewarm`, or undefined (the default); anything else throws, so a typo never turns it on or off. */
 export function prewarmOf(x: unknown, who: string): PrewarmOption | undefined {
@@ -37,7 +37,7 @@ export function fromB64url(s: string): Uint8Array {
   return Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), (ch) => ch.charCodeAt(0));
 }
 
-/** A JWT's payload (not verified: whoever answered it signed it in this answer), or null. */
+/** A JWT's payload, read and not verified, or null. */
 export function jwtPayload(jwt: unknown): Record<string, unknown> | null {
   if (typeof jwt !== "string") return null;
   const part = jwt.split(".")[1];
@@ -63,21 +63,31 @@ export async function answerToken(path: string, response: Response): Promise<unk
 /**
  * Tells `minted` the claims of the JWT that `response` hands out, after the answer (`ctx.waitUntil`; without one, never):
  * that JWT's own claims, and nothing of the request. Not told: `?disableCookieCache=true`, another deployment's check of
- * a session (`remoteAuth`), whose shards are not here.
+ * a session (`remoteAuth`), whose shards are not here. `prewarm` undefined: not known (settings that an older CLI built),
+ * so nothing is told.
+ *
+ * The token is read, not verified. It is what Better Auth or the Worker signed, unless a hook of the app writes the answer's
+ * `token` itself: that app then decides what is woken. A wake gives no access and answers nothing, and anyone can cause one
+ * already, by calling a shard with a token that is about to be refused.
+ *
+ * Never throws: the answer, with its cookies, does not depend on it.
  */
 export function tellMinted(request: Request, response: Response | null, basePath: string, prewarm: PrewarmOption | undefined, ctx: WaitUntil | undefined, minted: Minted | undefined): void {
-  if (!minted || prewarm === false || response?.status !== 200 || request.method !== "GET" || typeof ctx?.waitUntil !== "function") return;
-  const url = new URL(request.url);
-  const route = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) : url.pathname;
-  if (!mintsJwt(route, response) || url.searchParams.get("disableCookieCache") === "true") return;
-  ctx.waitUntil(
-    // The body is cloned before this returns: the answer is still unread.
-    answerToken(route, response)
-      .then((jwt) => {
-        const payload = jwtPayload(jwt);
-        if (payload) minted(withoutRegisteredClaims(payload).claims, prewarm ?? DEFAULT);
-      })
-      // Nothing of a pre-warm reaches the answer.
-      .catch(() => undefined),
-  );
+  if (!minted || !prewarm || response?.status !== 200 || request.method !== "GET" || typeof ctx?.waitUntil !== "function") return;
+  try {
+    const url = new URL(request.url);
+    const route = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) : url.pathname;
+    if (!mintsJwt(route, response) || url.searchParams.get("disableCookieCache") === "true") return;
+    ctx.waitUntil(
+      // The body is cloned before this returns: the answer is still unread.
+      answerToken(route, response)
+        .then((jwt) => {
+          const payload = jwtPayload(jwt);
+          if (payload) minted(withoutRegisteredClaims(payload).claims, prewarm);
+        })
+        .catch(() => undefined),
+    );
+  } catch {
+    // No pre-warm, then.
+  }
 }

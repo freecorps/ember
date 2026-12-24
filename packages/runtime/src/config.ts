@@ -108,7 +108,8 @@ export interface EmberAuthHook {
    * Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. `ctx`: the request's,
    * for work that outlives the answer (`ember.refresh`'s background feed refreshes). `minted` (#243): call it, in
    * `ctx.waitUntil`, with the claims of a JWT that this answer hands out and the shard kinds to wake, each with its claim
-   * (`{ org: "org" }`). Only with claims the hook itself signed or had signed: they name the shard.
+   * (`{ org: "org" }`). The claims name the shard, and nobody verifies them again: pass those of the token in the
+   * answer, never anything of the request. A wake gives no access and answers nothing.
    */
   fetch?(request: Request, env: EmberEnv, ctx?: { waitUntil(p: Promise<unknown>): void }, minted?: (claims: Record<string, unknown>, kinds: Readonly<Record<string, string>>) => void): Promise<Response | null | undefined> | Response | null | undefined;
   /**

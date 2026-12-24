@@ -555,9 +555,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (at !== undefined && now - at < WARM_TTL_MS) return;
     if (contacted.size >= WARM_CACHE_MAX) contacted.clear();
     contacted.set(shard, now);
-    ctx.waitUntil(wake(env, shard));
+    // Whoever sent the token chose the shard's name: a wake that fails leaves it nowhere.
+    ctx.waitUntil(stub(env, shard).warm(shard).catch(() => undefined));
   };
-  /** Wakes a shard. Never throws and never waits past `WAKE_MS`: a wake that failed or hangs is counted (`recordPrewarmEvent`). */
+  /** Wakes the shard of a JWT handed out. Never throws and never waits past `WAKE_MS`: a wake that failed or hangs is counted (`recordPrewarmEvent`). */
   const wake = async (env: EmberEnv, shard: string): Promise<void> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -574,7 +575,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   const unknownKinds = new Set<string>();
   /**
    * #243: an auth answer hands out a JWT with these claims, so the tenant's shard is woken before the client asks for it:
-   * `kinds` (`ember.prewarm`) says which. The claims are the token's, never the request's. `global` is not among them (D16).
+   * `kinds` (`ember.prewarm`) says which. The claims are those of the token in the answer, read and not verified. `global` is not among them (D16).
    */
   const mintedFor = (env: EmberEnv, ctx: ExecutionContext) => (claims: Record<string, unknown>, wanted: Readonly<Record<string, string>>): void => {
     ownKinds ??= kinds ?? new Set([...(fns ??= flattenFunctions(config.functions)).values()].flatMap((f) => ("shard" in f && f.shard ? [f.shard.kind] : [])));
