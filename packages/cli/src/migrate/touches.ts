@@ -1316,7 +1316,43 @@ export class Database {
     const isText = (t: ts.Type): boolean => !!(t.flags & ts.TypeFlags.StringLike) || (t.isIntersection() && t.types.some(isText));
     if (!partsOf(checker.getTypeOfSymbol(id)).every(isText)) return false;
     if (!CAPABILITY.test(other.symbol?.name ?? "") || !other.symbol.declarations?.length || !other.symbol.declarations.every((d) => OF_SERVER.test(d.getSourceFile().fileName))) return false;
-    return !other.getProperties().some((q) => row.getProperty(q.name)) && !this.takesId(other) && !this.modelsOf(other).some((m) => !!m.getProperty("_id"));
+    return !other.getProperties().some((q) => row.getProperty(q.name)) && !this.takesId(other) && !this.modelsOf(other).some((m) => !!m.getProperty("_id")) && !this.mayBeGiven(other.symbol.name);
+  }
+  private rowLike: ReadonlySet<string> | undefined;
+  /**
+   * Whether the app gives a value that may be a row (one of any type, one that has any member, one that has an `_id`) where
+   * Convex's `name` (`GenericDatabaseReader`) is asked for, or says by a cast that it is one: `watch(row as any)`,
+   * `watch(JSON.parse(text))`. So too where a ctx is asked for, which has one.
+   */
+  private mayBeGiven(name: string): boolean {
+    const { checker, program } = this.a;
+    const kindOf = (t: ts.Type): string | undefined => {
+      const s = t.symbol ?? t.aliasSymbol;
+      return s && CAPABILITY.test(s.name) && s.declarations?.every((d) => OF_SERVER.test(d.getSourceFile().fileName)) ? /Database|Table|Scheduler|Storage|Auth/.exec(s.name)?.[0] : undefined;
+    };
+    if (!this.rowLike) {
+      const all = new Set<string>();
+      const give = (e: ts.Expression, to: ts.Type | undefined): void => {
+        const kinds = to ? this.parts(to).filter((p) => !isValue(p)).flatMap((p) => [kindOf(p), ...["db", "scheduler", "storage", "auth"].map((k) => { const q = isOpen(p) ? undefined : p.getProperty(k); return q && kindOf(checker.getNonNullableType(checker.getTypeOfSymbol(q))); })]).filter((k) => k !== undefined && !all.has(k)) : [];
+        if (!kinds.length || this.a.ctxPath(e)) return;
+        const isRowLike = (p: ts.Type): boolean => this.isAnything(p) || (!isValue(p) && (!!p.getProperty("_id") || checker.getIndexInfosOfType(p).length > 0));
+        if (this.parts(checker.getTypeAtLocation(skipOuter(e))).some(isRowLike)) for (const k of kinds) all.add(k!);
+      };
+      const visit = (n: ts.Node): void => {
+        if (ts.isCallExpression(n) || ts.isNewExpression(n)) n.arguments?.forEach((e) => (ts.isSpreadElement(e) ? undefined : give(e, checker.getContextualType(e))));
+        else if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) give(n.expression, checker.getTypeFromTypeNode(n.type));
+        else if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isPropertyDeclaration(n) || ts.isPropertyAssignment(n)) && n.initializer) give(n.initializer, checker.getContextualType(n.initializer));
+        else if (ts.isShorthandPropertyAssignment(n)) give(n.name, checker.getContextualType(n.name));
+        else if (ts.isReturnStatement(n) && n.expression) give(n.expression, checker.getContextualType(n.expression));
+        else if (ts.isArrowFunction(n) && !ts.isBlock(n.body)) give(n.body, checker.getContextualType(n.body));
+        else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) give(n.right, checker.getTypeAtLocation(n.left));
+        else if (ts.isArrayLiteralExpression(n)) n.elements.forEach((e) => (ts.isSpreadElement(e) ? undefined : give(e, checker.getContextualType(e))));
+        ts.forEachChild(n, visit);
+      };
+      for (const sf of program.getSourceFiles()) if (this.isSeen(sf)) visit(sf);
+      this.rowLike = all;
+    }
+    return this.rowLike.has(/Database|Table|Scheduler|Storage|Auth/.exec(name)?.[0] ?? "");
   }
   private ids: readonly ts.Type[] | undefined;
   /** Whether what is a `t` may be given an `_id`, by that name or by one that is not known: `x._id = id`, `Reflect.set(x, key, id)`. */

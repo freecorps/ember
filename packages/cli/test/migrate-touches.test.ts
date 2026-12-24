@@ -788,6 +788,7 @@ ${more}`,
     ["the storage", app("StorageReader")],
     ["the auth", app("Auth")],
     ["the database, and an id of a table", app(DB, { card: 'type Card = { [x: string]: any; _id: string & { __tableName: "docs" } };' })],
+    ["the database, which a function is given by a cast of one", app(DB, { more: `export const made = (db: ${DB}, use: (db: ${DB}) => void) => use(db as any);\n` })],
     ["the database, which is given another member", app(DB, { more: 'function mark(x: any, k: "seen" | "at") { x[k] = 1; x.n = 2; Reflect.set(x, "m", 3); }\nmark(mine.of, "at");\n' })],
     ["the database, where an object written there is given an id", app(DB, { more: "export function made(k: string) { const out: Record<string, unknown> = {}; out[k] = 1; out._id = k; return out; }\nmade(\"a\");\n" })],
   ])("%s: it is a row, which that is not", (_, files) => {
@@ -809,6 +810,19 @@ ${more}`,
     ["a database that is given an id by a descriptor", given('Object.defineProperty(x, "_id", { value: k });', DB)],
     ["a database that is given an id by `Object.assign`", given("Object.assign(x, { _id: k });", DB)],
     ["a database that is given an id on its way", app(DB, { more: '(mine as any).of._id = "a";\n' })],
+    ...(
+      [
+        ["a row that goes by it, by a cast", `use(row as unknown as ${DB});`],
+        ["a row that goes by it, by `any`", "use(row as any);"],
+        ["what is read of a text", 'use(JSON.parse("{}"));'],
+        ["an object with a name that is worked out", 'use({ ["_" + "id"]: 1 } as any);'],
+        ["what has more of any type in it", "const more: any = row; use({ ...more });"],
+        ["any, by a name", `const more: any = row; const to: ${DB} = more; use(to);`],
+        ["any, that is put in a member", `const more: any = row; const box: { of: ${DB} } = { of: more }; use(box.of);`],
+        ["any, that a function gives", `const more: any = row; const make = (): ${DB} => more; use(make());`],
+        ["any, for what has a database", `const more: any = row; const from = (c: { db: ${DB} }) => use(c.db); from(more);`],
+      ] as const
+    ).map(([what, body]): [string, Files] => [what, app(DB, { more: `export function made(row: { _id: string; at: number }, use: (db: ${DB}) => void) { ${body} }\n` })]),
     ["a class of the app that is a database and has an id", app(DB, { more: `export class Model implements ${DB} { _id = "a"; query(): any { return this; } system: any; }\n` })],
   ])("%s: stays not known", (_, files) => {
     expect(isSync(files)).toBe(false);
