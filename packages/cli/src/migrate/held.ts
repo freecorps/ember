@@ -15,7 +15,7 @@ import ts from "typescript";
 import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { dbTable } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
-import { notOneLoad, type Actor, type Keys, type Other, type Start } from "./one-load.ts";
+import { isOwn, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
 export interface Effects {
@@ -113,6 +113,8 @@ interface Load {
 interface Kept {
   starts: ReadonlyArray<{ e: ts.Expression; key?: ts.Expression }>;
   home: FnNode | undefined;
+  /** The cache; none of a variable that holds one load. */
+  of?: Cache;
 }
 export interface Hazard {
   node: ts.Node;
@@ -439,7 +441,8 @@ export class Held {
    */
   ofCache(c: Cache, keeps = false): string | undefined {
     const starts = c.starts.flatMap((s) => this.begun(s.e).map((e) => ({ e, ...(s.key ? { key: s.key } : {}) })));
-    return this.tells(c.name, starts.map((s) => s.e), c.takes, c.sees, { starts, home: c.fields.size ? undefined : this.madeIn(c.at) }, keeps);
+    this.askedOf.delete(c); // (once more, by what is known now)
+    return this.tells(c.name, starts.map((s) => s.e), c.takes, c.sees, { starts, home: c.fields.size ? undefined : this.madeIn(c.at), of: c }, keeps);
   }
   /** The function of which each run has a map of its own: `const cache = new Map()` there, and in no field (`isStill`). */
   private madeIn(at: ts.Node): FnNode | undefined {
@@ -478,10 +481,14 @@ export class Held {
       const first = ends.find((e) => !started.isNext(start, [e])) ?? ends[0];
       if (!isNext && loud && !started.isAtOnce(start)) return `${it} starts what \`${name}\` holds, and it is waited for later${first ? ` (${this.a.where(first)})` : ""}: ${loud}, and in Convex it goes on beside what comes after it. Once synchronous it ends at the call: await it where it is started`;
       const by = this.swallowed(start) ?? ends.map((e) => this.swallowed(e)).find((x) => x);
-      const caught = by && `whose failure ${ts.isTryStatement(by) || ts.isCallExpression(by) ? "is" : "may be"} caught at ${this.a.where(by)}`;
+      const saysCaught = (by: ts.Node | undefined) => by && `whose failure ${ts.isTryStatement(by) || ts.isCallExpression(by) ? "is" : "may be"} caught at ${this.a.where(by)}`;
+      const early = saysCaught(by);
       const keep = "Let the error end the call, or keep the failure yourself";
-      if (caught && !isNext) return `${it}, ${caught}, starts what \`${name}\` holds, and is waited for elsewhere${first ? ` (${this.a.where(first)})` : ""}. Once synchronous the error is thrown where it starts: start it and await it in the same \`try\``;
+      if (early && !isNext) return `${it}, ${early}, starts what \`${name}\` holds, and is waited for elsewhere${first ? ` (${this.a.where(first)})` : ""}. Once synchronous the error is thrown where it starts: start it and await it in the same \`try\``;
       if (keeps) continue;
+      // (A `catch` that never meets this cache again: it was made under it, and is gone.)
+      const again = by && kept?.of ? [start, ...ends].map((e) => this.meets(e, kept.of!)).find((x) => x) : by;
+      const caught = saysCaught(again);
       const differs = (why: string): string => `${it}, ${caught}: in Convex \`${name}\` keeps the failed load and answers the next one that asks with the same error, and once synchronous it is loaded again, which may answer something else (${why}). ${keep}`;
       const written = caught && loud ? this.writtenAfter(start, ends, kept, loud) : undefined;
       if (written) return differs(written);
@@ -492,6 +499,41 @@ export class Held {
       if (why) return differs(why);
     }
     return undefined;
+  }
+  private readonly askedOf = new Map<Cache, { asked: Asked[]; own: Map<ts.Node, boolean> }>();
+  /**
+   * Where the failure of `n` may be caught by code that comes to the cache `c` again (`swallowed`, for that cache). It does not
+   * where all that is run there asks a cache of its own, made there and gone with it (`isOwn`, one-load.ts), and `n` writes
+   * nothing: what the loads past the failure write in Convex would be seen after it.
+   */
+  meets(n: ts.Expression, c: Cache): ts.Node | undefined {
+    if (!this.swallowed(n)) return undefined;
+    if (c.fail || c.problem || c.resets || c.puts.length || c.top) return this.swallowed(n);
+    if (this.a.started.touches(n).writes.size) return this.swallowed(n);
+    for (const x of this.catchers(n)) {
+      const { node } = x;
+      const on = ts.isTryStatement(node) ? node.tryBlock : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined;
+      if (x.unseen || x.handed || !on || !this.isOwnIn(on, c)) return node;
+    }
+    return undefined;
+  }
+  private isOwnIn(at: ts.Node, c: Cache): boolean {
+    let of = this.askedOf.get(c);
+    if (!of) {
+      const slot = c.slot && ts.isIdentifier(c.slot.name) ? c.slot.name.text : undefined;
+      // (`memo.pending`, `memo[id]`, `memo.names.get(id)`, `memo.names.set(id, p)`.)
+      const on = (n: ts.Node): ts.Expression | undefined => {
+        const x = ts.isBinaryExpression(n) ? skipOuter(n.left) : ts.isExpression(n) ? skipOuter(n) : n;
+        const to = ts.isCallExpression(x) ? skipOuter(x.expression) : x;
+        return ts.isPropertyAccessExpression(to) || ts.isElementAccessExpression(to) ? to.expression : undefined;
+      };
+      const all = new Set<ts.Node>([...c.starts.map((s) => s.set), ...c.takes, ...c.asks, ...c.sees]);
+      of = { asked: [...all].map((n) => ({ at: n, on: on(n), slot })), own: new Map() };
+      this.askedOf.set(c, of);
+    }
+    let is = of.own.get(at);
+    if (is === undefined) of.own.set(at, (is = isOwn(this.a, this.keys(), of.asked, { at, runs: new Set() })));
+    return is;
   }
   /**
    * Whether `e` gives a Promise whatever happens: a call on the ctx, of an `async` function, or of one of which each `return` does.
@@ -733,6 +775,8 @@ export class Held {
   }
   /** Why what calls that go on by turns get from such a cache or variable goes by who asks first (one-load.ts); undefined: it does not. */
   notOneLoad(of: Cache | ts.VariableDeclaration, x: Actor, y: Actor): Other | undefined {
+    // (Each asks one of its own: `ids.map((id) => scope(ctx, id))`, of which each call makes a memo.)
+    if (!("kind" in of) && !of.top && !of.puts.length && (this.isOwnIn(x.at, of) || (x !== y && this.isOwnIn(y.at, of)))) return undefined;
     const starts: Start[] =
       "kind" in of
         ? this.leavesOf(of)!.filter((e) => !isNull(e) && !isUndefined(e)).map((e) => ({ e, on: of }))
@@ -742,12 +786,14 @@ export class Held {
             const on = to && (ts.isPropertyAccessExpression(to) || ts.isElementAccessExpression(to)) ? to.expression : undefined;
             return this.begun(s.e).map((e) => ({ e, ...(s.key ? { key: s.key } : {}), ...(on ? { on } : {}) }));
           });
+    return notOneLoad(this.a, this.keys(), starts, this.peeksAt(of), x, y);
+  }
+  private keys(): Keys {
     const partsOf = (e: ts.Expression): Part[] | undefined => {
       const parts = this.partsOf(e, new Map());
       return parts && joined(parts);
     };
-    const keys: Keys = { partsOf, isClear: (parts) => isClear(parts, this.a), shapeOf: (parts) => parts.map((p) => (typeof p === "string" ? JSON.stringify(p) : shapeOf(p, this.a))).join("+"), isApart, namesIn: (n) => this.namesIn(n, true), randomIn: (n) => this.randomIn(n, true) };
-    return notOneLoad(this.a, keys, starts, this.peeksAt(of), x, y);
+    return { partsOf, isClear: (parts) => isClear(parts, this.a), shapeOf: (parts) => parts.map((p) => (typeof p === "string" ? JSON.stringify(p) : shapeOf(p, this.a))).join("+"), isApart, namesIn: (n) => this.namesIn(n, true), randomIn: (n) => this.randomIn(n, true) };
   }
   /** Where such a cache or variable is asked for an entry, and that is not loaded there when there is none: `cache.has(id) ? "asked" : "not yet"`. */
   private peeksAt(of: Cache | ts.VariableDeclaration): ts.Node[] {

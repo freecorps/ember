@@ -182,7 +182,7 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     if (all && ts.isCallExpression(all) && a.promiseStatic(all) === "all") {
       const to = outerOf(all).parent;
       if (!ts.isAwaitExpression(to) && !ts.isReturnStatement(to) && !(ts.isArrowFunction(to) && to.body === outerOf(all))) return `${at(all)} is not waited for there`;
-      if ((p as ts.ArrayLiteralExpression).elements.length > 1 && held.swallowed(all)) return `${at(all)} waits for more than that entry, and its failure is caught: the others would not be read`;
+      if ((p as ts.ArrayLiteralExpression).elements.length > 1 && held.meets(all, c)) return `${at(all)} waits for more than that entry, and its failure is caught: the others would not be read`;
       return read(x, true);
     }
     return `${at(p)} does more with an entry than to wait for it`;
@@ -205,12 +205,12 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
       const isBeside = (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && eachOf(l)!.some((f) => started.isWrittenBy(x, f)));
       const why = isBeside ? `${at(l)} has several, which in Convex go on by turns, and one may write what another one loads` : undefined;
       if (why && !stay(l, why)) return why;
-      if (!why && held.swallowed(l)) among.set(l, [...(among.get(l) ?? []), x]);
+      if (!why && held.meets(l, c)) among.set(l, [...(among.get(l) ?? []), x]);
     }
   for (const [l, loads] of among) {
     if (isOff(l)) continue;
     const all = held.keptAll(l, loads);
-    const by = `${at(l)} has several, and a failure is caught (${a.where(held.swallowed(l)!)}): the ones past it would not be loaded`;
+    const by = `${at(l)} has several, and a failure is caught (${a.where(held.meets(l, c)!)}): the ones past it would not be loaded`;
     if (typeof all === "string") {
       const why = `${by}, and \`runAll\` cannot load them, for ${all}`;
       if (!stay(l, why)) return why;

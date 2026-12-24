@@ -17,7 +17,7 @@
 // Not `Date.now()`: Ember has no clock that stands still for a whole run everywhere (in `ember dev` it goes on). Whether a member
 // is written meanwhile is asked by who compares two calls (`clash`, touches.ts), as for everything else that they read.
 import ts from "typescript";
-import { isFnNode, isGiven, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { inType, isAsync, isFnNode, isGiven, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { fnOf, isIn, type Part } from "./held.ts";
 
 /** A name that what is followed goes by, and the member of it: `reach`, `.ids`. */
@@ -87,6 +87,19 @@ export interface Actor {
 export interface Other {
   why: string;
   so: string;
+}
+/** Where a cache is asked, or filled: what holds the entry there. `slot`: the field that holds the one entry (`pending?: Promise<T>`). */
+export interface Asked {
+  at: ts.Node;
+  on: ts.Expression | undefined;
+  slot: string | undefined;
+}
+/**
+ * Whether all that `x` runs asks a cache that is made there, on each way down to it, and that is gone when `x` ends: nobody who
+ * comes later, or is beside it, finds what was kept. Of a `try`: its `catch` never meets that cache again.
+ */
+export function isOwn(a: Analysis, keys: Keys, asked: readonly Asked[], x: Actor): boolean {
+  return new OneLoad(a, keys, x).isOwn(asked);
 }
 /** Whether what `x` and `y` (or the items that both are) get from a cache goes by who asks first; `looks`: where it is asked for what is not loaded there. */
 export function notOneLoad(a: Analysis, keys: Keys, starts: readonly Start[], looks: readonly ts.Node[], x: Actor, y: Actor): Other | undefined {
@@ -171,14 +184,169 @@ class OneLoad {
   private isCalled(f: FnNode): boolean {
     const hit = this.called.get(f);
     if (hit !== undefined) return hit;
-    this.called.set(f, false); // (by itself)
-    const is = this.a.callers.records.ends(f).some((e) => !e.call || this.isRun(e.at));
-    this.called.set(f, is);
+    // (All that may lead to it, before any says no: two that call each other are both run when one is.)
+    const all = new Set([f]);
+    const isFrom = (n: ts.Node): boolean => {
+      for (let p: ts.Node | undefined = n; p; p = p.parent) {
+        if (p === this.by.at || this.by.runs.has(p)) return true;
+        if (!isFnNode(p) || p === n) continue;
+        const known = this.called.get(p);
+        if (known === undefined) all.add(p);
+        return known ?? false;
+      }
+      return false;
+    };
+    let is = false;
+    for (const g of all) if ((is = this.a.callers.records.ends(g).some((e) => !e.call || isFrom(e.at)))) break;
+    if (is) this.called.set(f, true);
+    else for (const g of all) this.called.set(g, false);
     return is;
   }
   /** Whether the calls run `f`. */
   private isActive(f: FnNode): boolean {
     return !!f.body && this.isRun(f.body);
+  }
+
+  // --------------------------------------------------------------------------------- a cache of their own
+  // What is not listed here is from outside, or leaves.
+
+  isOwn(asked: readonly Asked[]): boolean {
+    const here = asked.filter((x) => this.isRun(x.at));
+    return here.length > 0 && here.every((x) => !!x.on && this.isMade(x.on, "", x.slot));
+  }
+  private readonly making = new Map<string, boolean>();
+  /** Whether what `e` is, or has at `path`, is a new cache each time that the calls come there, or nothing. */
+  private isMade(e: ts.Expression, path: string, slot: string | undefined): boolean {
+    const x = skipOuter(e);
+    const to = (y: ts.Expression): boolean => this.isMade(y, path, slot);
+    if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return true;
+    if (this.isEmpty(x, path, slot)) return true;
+    if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
+    if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && to(x.left) && to(x.right);
+    if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.name) && !this.a.references.isGetter(x) && this.isMade(x.expression, `.${x.name.text}${path}`, slot);
+    if (ts.isObjectLiteralExpression(x) && path) {
+      const at = this.select(x, path);
+      return !!at && at !== x && this.isMade(at, "", slot);
+    }
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    const top = d && this.topOf({ d, path });
+    if (!top) return false;
+    // (A name of a function that has the calls in it is from before them, but one that is declared in them.)
+    const f = fnOf(top.d);
+    if (!f || this.isSetAgain(top.d) || !(isIn(top.d, this.by.at) || (this.isActive(f) && !isIn(this.by.at, f)))) return false;
+    const key = `${top.d.getSourceFile().fileName}:${top.d.pos}${top.path}`;
+    const hit = this.making.get(key);
+    if (hit !== undefined) return hit;
+    // (`walk(memo, depth - 1)`, in itself.)
+    this.making.set(key, true);
+    const is = this.keeps(top.d, top.path) && (ts.isParameter(top.d) ? this.isGivenNew(top.d, f, top.path, slot) : ts.isVariableDeclaration(top.d) && !!top.d.initializer && this.isMade(top.d.initializer, top.path, slot));
+    this.making.set(key, is);
+    return is;
+  }
+  /** Whether each of the calls that they make of `f` gives its parameter `d` a new one, or nothing, for which its default is one. */
+  private isGivenNew(d: ts.ParameterDeclaration, f: FnNode, path: string, slot: string | undefined): boolean {
+    if (d.dotDotDotToken || this.a.callers.isRegistered(f) || usesArguments(f) || f.asteriskToken || (d.initializer && !this.isMade(d.initializer, path, slot))) return false;
+    const i = paramsOf(f).indexOf(d);
+    return this.a.callers.records.ends(f).every(({ at, call }) => {
+      if (!call) return false;
+      if (!this.isRun(at)) return true;
+      const c = outerOf(at).parent;
+      if (!ts.isCallExpression(c) || c.expression !== outerOf(at) || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
+      return !c.arguments[i] || this.isMade(c.arguments[i]!, path, slot);
+    });
+  }
+  /** Whether `e` makes one with nothing in it: `new Map()`, `{}`, or a function that returns one written there. (Not `{ ...memo }`, `new Map(memo)`.) */
+  private isEmpty(e: ts.Expression, path: string, slot: string | undefined, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (ts.isCallExpression(x)) {
+      const f = depth < 4 ? this.a.functionOf(x.expression) : undefined;
+      const all = f && !f.asteriskToken && !isAsync(f) ? this.a.returnsOf(f) : [];
+      return all.length > 0 && all.every((r) => !!r && this.isEmpty(r, path, slot, depth + 1));
+    }
+    if (path) {
+      const at = ts.isObjectLiteralExpression(x) ? this.select(x, path) : undefined;
+      return !!at && at !== x && this.isEmpty(at, "", slot, depth);
+    }
+    if (ts.isNewExpression(x)) return !x.arguments?.length && ts.isIdentifier(x.expression) && /^(Weak)?Map$/.test(x.expression.text) && !this.a.inProjectDecl(x.expression);
+    if (!ts.isObjectLiteralExpression(x)) return false;
+    return x.properties.every((p) => {
+      const name = !ts.isSpreadAssignment(p) && !ts.isComputedPropertyName(p.name) ? keyOf(p.name) : undefined;
+      if (slot === undefined || name === undefined || name === "__proto__") return false;
+      return name !== slot || (ts.isPropertyAssignment(p) && (p.initializer.kind === ts.SyntaxKind.NullKeyword || !isGiven(p.initializer)));
+    });
+  }
+
+  private readonly kept = new Map<string, boolean>();
+  /** Whether what the variable or the parameter `d` has at `path` stays in the call: it is asked there, or handed to a function that keeps it so. */
+  private keeps(d: ts.Declaration, path: string): boolean {
+    const { name } = d as ts.NamedDeclaration;
+    if (name && ts.isObjectBindingPattern(name)) return this.keepsIn(name, path);
+    const key = `${d.getSourceFile().fileName}:${d.pos}${path}`;
+    const hit = this.kept.get(key);
+    if (hit !== undefined) return hit;
+    this.kept.set(key, true);
+    const home = fnOf(d);
+    const is = !!name && ts.isIdentifier(name) && !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || (this.isHeld(r, home) && this.stays(r, path)));
+    this.kept.set(key, is);
+    return is;
+  }
+  /** `{ memo, at }`: the names that a pattern gives to what is at `path`. */
+  private keepsIn(name: ts.BindingName, path: string): boolean {
+    if (!path || !ts.isObjectBindingPattern(name)) return false;
+    return name.elements.every((el) => {
+      const key = el.dotDotDotToken ? undefined : keyOf(el.propertyName ?? el.name);
+      if (key === undefined) return false;
+      if (path !== `.${key}` && !path.startsWith(`.${key}.`)) return true;
+      const rest = path.slice(key.length + 1);
+      return ts.isIdentifier(el.name) ? this.keeps(el, rest) : this.keepsIn(el.name, rest);
+    });
+  }
+  /** Whether each function around `n`, in `home`, is only called in `home`: what it has from there goes nowhere with it. */
+  private isHeld(n: ts.Node, home: FnNode, seen = new Set<FnNode>()): boolean {
+    for (let g = fnOf(n); g && g !== home; g = fnOf(g)) {
+      if (seen.has(g)) continue;
+      seen.add(g);
+      if (!isIn(g, home) || !this.a.callers.records.ends(g).every((e) => e.call && isIn(e.at, home) && this.isHeld(e.at, home, seen))) return false;
+    }
+    return true;
+  }
+  /** Whether the value of `e`, which has the cache at `path`, stays there too. */
+  private stays(e: ts.Node, path: string): boolean {
+    const x = outerOf(e);
+    const p = x.parent;
+    if (ts.isPropertyAccessExpression(p) && p.expression === x) {
+      const name = `.${p.name.text}`;
+      const isCalled = ts.isCallExpression(outerOf(p).parent) && (outerOf(p).parent as ts.CallExpression).expression === outerOf(p);
+      // (`memo.names.get(id)`, `memo.pending ??= …`: an entry. A method of the app's has the object as its `this`.)
+      if (!path) return !isCalled || !this.a.inProjectDecl(p.name as ts.Identifier);
+      if (path === name || path.startsWith(`${name}.`)) return !isCalled && this.stays(p, path.slice(name.length));
+      return !isCalled;
+    }
+    if (ts.isElementAccessExpression(p) && p.expression === x) return !path;
+    if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isVariableDeclarationList(p.parent) && !!(p.parent.flags & ts.NodeFlags.Const) && this.keeps(p, path);
+    if (ts.isParameter(p) && p.initializer === x) return this.keeps(p, path);
+    if (ts.isIfStatement(p) || ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p)) return true;
+    if (ts.isConditionalExpression(p)) return p.condition === x || this.stays(p, path);
+    if (ts.isBinaryExpression(p)) {
+      const op = p.operatorToken.kind;
+      if ([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken].includes(op)) return true;
+      return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(op) && this.stays(p, path);
+    }
+    if (ts.isShorthandPropertyAssignment(p)) return this.stays(p.parent, `.${p.name.text}${path}`);
+    if (ts.isPropertyAssignment(p) && p.initializer === x) {
+      const name = keyOf(p.name);
+      return name !== undefined && this.stays(p.parent, `.${name}${path}`);
+    }
+    // (Of the object that has it. Of the cache itself, it takes what is in it.)
+    if (ts.isSpreadAssignment(p)) return !!path && this.stays(p.parent, path);
+    if (!ts.isCallExpression(p) || p.expression === x) return false;
+    const i = p.arguments.indexOf(x as ts.Expression);
+    const fns = i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : this.a.callers.records.calledAt(p.expression);
+    return !!fns?.every((f) => {
+      const d = paramsOf(f)[i];
+      if (usesArguments(f) || paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken)) return false;
+      return !d || (ts.isIdentifier(d.name) ? this.keeps(d, path) : this.keepsIn(d.name, path));
+    });
   }
 
   /** Whether two ways may come to one entry. */
