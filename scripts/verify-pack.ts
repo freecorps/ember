@@ -93,6 +93,8 @@ import { usePresence } from "@freecorps/ember-presence/react";
 import { useFlag } from "@freecorps/ember-flags/react";
 import { connect, embedPage, type DashboardBridge } from "@freecorps/ember-dashboard-sdk";
 import { EmberProvider, useMutation, useQuery } from "@freecorps/ember-react";
+import { EmberAuthProvider } from "@freecorps/ember-auth/react";
+import { emberAuthReactStart, keepTokenPrivate } from "@freecorps/ember-auth/react-start";
 import { ConvexProviderWithAuth, ConvexReactClient, useQuery as useConvexQuery, usePaginatedQuery } from "@freecorps/ember-convex-compat/react";
 import { ConvexHttpClient } from "@freecorps/ember-convex-compat/browser";
 import { ConvexQueryClient, convexQuery } from "@freecorps/ember-convex-compat/react-query";
@@ -115,6 +117,7 @@ export const online = (): readonly { user: string | null; state: { name: string 
 export const fresh = (): boolean => useFlag("newCheckout", false);
 export const embedded = (): Promise<number> => { const dash: DashboardBridge = connect(); return dash.query<number>("lib:count", {}); };
 export const useGeneralAsOnConvex = (): FunctionReturnType<typeof api.messages.count> | undefined => useConvexQuery(api.messages.count, { channel: "general" } satisfies FunctionArgs<typeof api.messages.count>);
+export const start = [EmberAuthProvider, emberAuthReactStart, keepTokenPrivate] as const;
 export const convexNames = [ConvexProviderWithAuth, ConvexReactClient, usePaginatedQuery, ConvexHttpClient, ConvexQueryClient, convexQuery, ConvexError] as const;
 export const page: string = embedPage({ title: "t", script: "EmberDashboard.connect()" });
 `;

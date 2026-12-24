@@ -269,6 +269,13 @@ describe("ci-changes", () => {
     expect(r.test_auth).toBe(false);
   });
 
+  test("a change of the auth package runs the TanStack Start example, in the browser job and nowhere else", () => {
+    const r = detectChanges(["packages/auth/src/react-start.ts"], workspaces);
+    expect(r.test_browser).toBe(true);
+    expect(r.browser_packages.split(" ")).toContain("@freecorps/ember-example-tanstack-start");
+    expect(r.rest_packages.split(" ")).not.toContain("@freecorps/ember-example-tanstack-start");
+  });
+
   test("an apps/dashboard change triggers browser, cli (bundles dashboard), pack, and files-auth-jobs", () => {
     const r = detectChanges(["apps/dashboard/src/worker.ts"], workspaces);
     expect(r.all).toBe(false);
