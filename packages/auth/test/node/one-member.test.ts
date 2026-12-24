@@ -5,6 +5,7 @@
  * - `update` and `updateMany` of the adapter, which no command and no endpoint of Better Auth reaches with these fields.
  * (Better Auth's own endpoints and the commands: test/plugins/one-member.test.ts.)
  */
+import { DatabaseSync } from "node:sqlite";
 import { runWithEndpointContext, runWithTransaction } from "@better-auth/core/context";
 import { sso } from "@better-auth/sso";
 import { organization } from "better-auth/plugins";
@@ -31,13 +32,14 @@ describe.each([1, 2])("N = %i", (n) => {
     const c: Cluster = await cluster(n, n === 1 ? { config, plain: true } : { config, router: {} });
     const owner = await c.call(O, "signUpEmail", { body: { email: "owner@example.com", password: PASSWORD, name: "Owner" }, returnHeaders: true });
     const cookie = owner.headers.getSetCookie().map((s: string) => s.split(";")[0]).join("; ");
-    const org = (await c.call(O, "createOrganization", { body: { name: "Corp", slug: "corp" }, headers: new Headers({ cookie }) })) as { id: string };
+    const organizationOf = async (slug: string) => (await c.call(O, "createOrganization", { body: { name: "Corp", slug }, headers: new Headers({ cookie }) })) as { id: string };
+    const org = await organizationOf("corp");
     const person = async (email: string) => ((await c.call(H, "signUpEmail", { body: { email, password: PASSWORD, name: "Person" } })) as { user: { id: string } }).user.id;
     const members = (user: string) => c.shards[O]!.store.peek(`SELECT "id", "role" FROM "member" WHERE "userId" = ? AND "organizationId" = ?`, user, org.id);
     const adapter = async (i: number) => ((await c.shards[i]!.auth.$context) as unknown as { adapter: Adapter }).adapter;
     const join = (userId: string) => c.call(O, "addMember", { body: { userId, organizationId: org.id, role: "admin" } });
     const row = (userId: string, role = "member") => ({ model: "member", data: { organizationId: org.id, userId, role, createdAt: new Date() } });
-    return { c, org, providers, person, members, adapter, join, row };
+    return { c, org, organizationOf, providers, person, members, adapter, join, row };
   }
 
   it.each(n === 1 ? [0] : [0, 1])("an SSO sign-in on shard %i while somebody adds them: signed in, the member they were made", async (acsShard) => {
@@ -83,8 +85,23 @@ describe.each([1, 2])("N = %i", (n) => {
     const where = [{ field: "id", value: idB }];
     for (const op of ["update", "updateMany"] as const) await expect(db[op]({ model: "member", where, update: { userId: a, role: "member" } }), op).rejects.toMatchObject({ status: "BAD_REQUEST", body: ALREADY });
     expect([w.members(a), w.members(b)]).toEqual([[{ id: idA, role: "admin" }], [{ id: idB, role: "admin" }]]);
+    // Into another organization they are in already, by the organization alone; into one they are not in, it is their only row there.
+    const [taken, free] = [(await w.organizationOf("taken")).id, (await w.organizationOf("free")).id];
+    await db.create({ model: "member", data: { ...w.row(b).data, organizationId: taken } });
+    for (const op of ["update", "updateMany"] as const) await expect(db[op]({ model: "member", where, update: { organizationId: taken } }), op).rejects.toMatchObject({ status: "BAD_REQUEST", body: ALREADY });
+    for (const to of [free, w.org.id]) await db.update({ model: "member", where, update: { organizationId: to } });
     for (const op of ["update", "updateMany"] as const) await db[op]({ model: "member", where, update: { userId: b, organizationId: w.org.id, role: op } });
     expect(w.members(b)).toEqual([{ id: idB, role: "updateMany" }]);
+  });
+
+  it("the triggers look a person up by the user's index, whichever of the two is newer: never through an organization's members", () => {
+    const [query] = oneMemberDDL({ plugins: [organization()] }).flatMap((stmt) => [...stmt.matchAll(/EXISTS \((SELECT 1 .*?)\);/g)].map((m) => m[1]!.replace(/NEW\."\w+"/g, "?")));
+    for (const columns of [["organizationId", "userId"], ["userId", "organizationId"]]) {
+      const db = new DatabaseSync(":memory:");
+      db.exec(`CREATE TABLE "member" ("id" TEXT PRIMARY KEY, "organizationId" TEXT, "userId" TEXT)`);
+      for (const c of columns) db.exec(`CREATE INDEX "by_${c}" ON "member" ("${c}")`);
+      expect(db.prepare(`EXPLAIN QUERY PLAN ${query}`).all("u", "o")).toMatchObject([{ detail: expect.stringContaining("USING INDEX by_userId") }]);
+    }
   });
 
   it("no organization plugin (any more): no trigger", () => {
