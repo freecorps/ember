@@ -8,7 +8,7 @@
 import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { bearer, jwt, magicLink, organization } from "better-auth/plugins";
-import { acceptOnce, refuseMember } from "./accept-invitation.ts";
+import { acceptOnce, cleanRefusal, refuseMember } from "./accept-invitation.ts";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
@@ -480,7 +480,7 @@ function rebuildOrganization(p: BetterAuthPlugin, refAdd: ShardHooks["refAdd"]):
   const over: OrganizationOptions = { get organizationHooks() { return hooks(); } };
   if ("sendInvitationEmail" in o) wrapped(over, "sendInvitationEmail", () => o.sendInvitationEmail, (send) => deferSend(send, o));
   const rebuilt = organization(overlay(o, over));
-  return rebuiltPlugin(p, rebuilt);
+  return rebuiltPlugin(p, { ...rebuilt, endpoints: { ...rebuilt.endpoints, acceptInvitation: cleanRefusal(rebuilt.endpoints.acceptInvitation) } });
 }
 
 /**

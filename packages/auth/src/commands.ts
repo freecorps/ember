@@ -429,6 +429,9 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     if (c.model === "teamMember" && c.op === "update" && (c.data.teamId !== undefined || c.data.userId !== undefined)) {
       return new Permanent("CommandRefused", "a teamMember row is never moved to another team or user: delete it and create the new one");
     }
+    if (c.model === "team" && c.op === "update" && c.data.organizationId !== undefined) {
+      return new Permanent("CommandRefused", "a team row is never moved to another organization: delete it and create the new one");
+    }
     const tables = getAuthTables(options);
     const no = refusal(a, source, c, tables, hiddenFieldsOf(c.model, tables[c.model]?.fields ?? {}, deps.hiddenUserFields));
     if (no) return no;

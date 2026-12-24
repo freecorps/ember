@@ -19,6 +19,7 @@ import { getAuthTables } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
 import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
+import { oneMemberDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
@@ -1289,14 +1290,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       // sso (#408): a provider's accounts go with its row and a providerId in use is not taken again; N = 1 only.
       const sso = layout ? ssoGuardDropDDL() : ssoGuardDDL(this.options);
+      // One `member` row per person and organization (#611), on every Auth shard: each holds its organizations' members.
+      const members = oneMemberDDL(this.options);
       // Session events (#235): the journal and its triggers only while the app subscribes (the runtime's outbox drops the
       // table of a subscription that ended).
       const session = this.#sessionSource && sessionSub ? sessionJournalDDL(this.options, sessionSub.kinds) : sessionJournalDropDDL();
-      if (triggersCurrent(sql, [...user, ...replica, ...sso, ...session])) return;
+      if (triggersCurrent(sql, [...user, ...replica, ...sso, ...members, ...session])) return;
       transaction(() => { for (const stmt of session) sql.exec(stmt); });
       if (user.length) transaction(() => { for (const stmt of user) sql.exec(stmt); });
       transaction(() => { for (const stmt of replica) sql.exec(stmt); });
-      transaction(() => { for (const stmt of sso) sql.exec(stmt); });
+      transaction(() => { for (const stmt of [...sso, ...members]) sql.exec(stmt); });
     }
 
     /**

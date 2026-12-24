@@ -19,6 +19,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { APIError } from "better-auth/api";
 import { ORG_USER_REFS, type SqlLike } from "../ddl.ts";
+import { isAlreadyAMember } from "../one-member.ts";
 import { AUTH_NOT_ROUTABLE, bucketOfTag, listTooDeep, notRoutable, place, shardOf, type PlaceKey } from "../routing.ts";
 import { LIST_DEPTH, sqliteOrder } from "./admin.ts";
 import { boundTo, keyOf, ownerOf, type KeySpec } from "./directory.ts";
@@ -1705,6 +1706,9 @@ export function createRouter(h: RouterHost) {
         try {
           await value(d.shard, d.op);
         } catch (e) {
+          // #611: the person is a member already, which is all this create was for. Not a failure of what committed here,
+          // and the writes after it still go.
+          if (d.op.op === "create" && (d.op.args.modelKey ?? d.op.args.model) === "member" && isAlreadyAMember(e)) continue;
           console.error(`ember: auth ${AUTH_PARTIAL_COMMIT}: a ${d.op.op} of ${d.op.args.modelKey ?? d.op.args.model} on Auth shard ${d.shard}, deferred after the commit on shard ${self}, failed: ${e instanceof Error ? e.message : String(e)}`);
           const err = routerError(AUTH_PARTIAL_COMMIT, `a write to Auth shard ${d.shard} failed after shard ${self} committed`);
           r.failure = err;

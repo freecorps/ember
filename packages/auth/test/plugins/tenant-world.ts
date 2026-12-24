@@ -73,5 +73,17 @@ export function tenantWorld(N: number) {
       session: await session(user, id, team),
     };
   }
-  return { stub, at, on, idOn, to, update, remove, rowOf, answer, code, applied, make, rowsOf, session, userOn, tenant };
+  /** A second row of a member, as a database from before #611 may hold: written with the guard's triggers away for a moment. */
+  const double = async (member: string) => {
+    const [k, twin] = [at(member), idOn(at(member))];
+    await runInDurableObject(stub(k), (_i, s) => {
+      const { sql } = s.storage;
+      const guards = sql.exec(`SELECT "name", "sql" FROM sqlite_master WHERE "type" = 'trigger' AND substr("name", 1, 18) = '_ember_one_member_'`).toArray();
+      for (const g of guards) sql.exec(`DROP TRIGGER "${String(g.name)}"`);
+      sql.exec(`INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") SELECT ?, "organizationId", "userId", "role", "createdAt" FROM "member" WHERE "id" = ?`, twin, member);
+      for (const g of guards) sql.exec(String(g.sql));
+    });
+    return twin;
+  };
+  return { double, stub, at, on, idOn, to, update, remove, rowOf, answer, code, applied, make, rowsOf, session, userOn, tenant };
 }
