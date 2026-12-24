@@ -5,9 +5,10 @@ import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsV
 import { decodeJson, encodeJson, encodeJsonStable } from "@freecorps/ember-values";
 import * as main from "../component.ts";
 import { DELETE_BATCH, deleteSome, fitting, internalMutation, message, mustThread, mutation, query, thread, type Ctx, type ReadCtx } from "../component.ts";
+import { LOOKUP, planAnswers, stepWaits } from "./approvals.ts";
 import { extractText, isTool, joinContent, sortedByThread, splitContent, storedMessage, type Overlay } from "./content.ts";
-import { append, deleteChunks, endStream, heartbeat, listDeltas, openStream, rearm, sibling, stepSaved, streamMessage, streamTables, theStream, timedOut } from "./streams.ts";
-import { vMessage, vMessagePatch, vMessageStatus, vMessageWithMetadata, vProviderOptions, vThreadStatus, type Message, type MessageDoc, type MessageStatus, type MessageWithMetadata, type StreamDelta, type StreamMessage, type ThreadDoc, type Usage } from "./validators.ts";
+import { append, deleteChunks, endStream, heartbeat, listDeltas, moveStream, openStream, rearm, sibling, stepSaved, streamMessage, streamTables, theStream, timedOut } from "./streams.ts";
+import { vMessage, vMessagePatch, vMessageStatus, vMessageWithMetadata, vProviderOptions, vThreadStatus, vToolResultOutput, vToolResultPart, type Message, type MessageDoc, type MessageStatus, type MessageWithMetadata, type StreamDelta, type StreamMessage, type ThreadDoc, type Usage } from "./validators.ts";
 
 type Row = main.MessageDoc;
 /** The fields of a doc that are not the row's: as they were saved. */
@@ -17,6 +18,8 @@ type Kept = Pick<MessageDoc, "providerMetadata" | "sources" | "warnings" | "reas
 type Details = { content?: Overlay; fields?: Kept };
 /** `of`: the content they belong to (`contentKey`). */
 type StoredDetails = Details & { of: string };
+/** An approved call that a generation began to run. `at`: the message with its result, once that is saved. */
+type Claim = { approvalId: string; run: string; at?: string | undefined };
 
 const schema = defineSchema({
   tables: {
@@ -24,17 +27,26 @@ const schema = defineSchema({
     /**
      * What a message has besides its row, for the messages that have any. No index: the row's `_id` is the message's
      * with this table's prefix, so a read of it never waits for a backfill after a rollback. `v.any()`: what they hold
-     * may grow, the table's shape does not. `of`: `contentKey` of the message they were written for.
+     * may grow, the table's shape does not. `of`: `contentKey` of the message they were written for. No other
+     * column: an earlier release refuses its own schema while a row has one it does not know.
      */
     messageDetails: defineTable({ of: v.string(), content: v.optional(v.any()), fields: v.optional(v.any()) }),
+    /**
+     * Of each message that asked for approvals, which of its calls a generation began to run, and none of what they say.
+     * Its `_id` is the message's too. Written with the message, so that its absence says that nobody can tell what ran,
+     * and nothing runs (`claimApproval`). A release that does not know the table leaves it as it is.
+     */
+    approvalClaims: defineTable({ claims: v.array(v.object({ approvalId: v.string(), run: v.string(), at: v.optional(v.string()) })) }),
     ...streamTables,
   },
 });
-// A helper of the main component takes this one's ctx: it has its tables and one more.
+// A helper of the main component takes this one's ctx: it has its tables and more.
 type Db = { get(id: string): StoredDetails | null; insert(table: "messageDetails", doc: StoredDetails, options: { id: string }): string; replace(id: string, doc: StoredDetails): void; delete(id: string): void };
 const detailsDb = (ctx: ReadCtx) => ctx.db as unknown as Db;
 const detailsId = (message: string) => sibling(message, "messageDetails");
 const messageId = (details: string) => sibling(details, "messages");
+const claimsDb = (ctx: ReadCtx) => ctx.db as unknown as { get(id: string): { _id: string; claims: Claim[] } | null; insert(table: "approvalClaims", doc: { claims: Claim[] }, options: { id: string }): string; patch(id: string, doc: { claims: Claim[] }): void; delete(id: string): void };
+const claimsId = (message: string) => sibling(message, "approvalClaims");
 /**
  * What a message says, as a short text. A component that does not know the details (the main entry's, an earlier
  * release's) may write another content in the row (`retry`, a seal): the details of the one before are then nobody's.
@@ -42,6 +54,11 @@ const messageId = (details: string) => sibling(details, "messages");
 function contentKey(m: Row): string {
   const s = encodeJsonStable([m.role, m.parts, m.status, m.error ?? null, m.model ?? null, m.provider ?? null, m.finishReason ?? null, m.usage ?? null, m.sealedAt ?? null]);
   return `${stableHash(s).toString(36)}-${s.length.toString(36)}`;
+}
+/** Why a generation has ended, if it has: its open row (`pendingId`) is not its own any more. */
+function stoppedOf(ctx: Ctx, { pendingId, runId }: { pendingId: string; runId: string }): { stopped?: string } {
+  const m = message(ctx, pendingId);
+  return m && main.owned(ctx, m._id, runId) ? {} : { stopped: m?.error ?? "The generation has ended" };
 }
 function detailsOf(ctx: ReadCtx, m: Row): Details | null {
   const d = detailsDb(ctx).get(detailsId(m._id));
@@ -98,16 +115,19 @@ function docOf(ctx: ReadCtx, m: Row, d: Details | null = detailsOf(ctx, m)): Mes
 
 const threadDoc = (t: main.ThreadDoc): ThreadDoc => defined({ _id: t._id as string, _creationTime: t._creationTime, userId: t.userId, title: t.title, summary: t.summary, status: t.status }) as ThreadDoc;
 
+const asks = ({ content }: { content?: Overlay | undefined }): boolean => !!content?.approvals?.some((o) => o.part.type === "tool-approval-request");
 /** Writes (or removes) what `m` has besides its row, as the row is now. */
 function writeDetails(ctx: Ctx, m: Row, { content, fields }: Details, known = true) {
   const db = detailsDb(ctx);
   const at = detailsId(m._id);
   const more = { ...(content ? { content } : {}), ...(fields && Object.keys(fields).length ? { fields } : {}) };
-  const there = known && db.get(at) !== null;
+  const there = known ? db.get(at) : null;
   if (!Object.keys(more).length) return void (there && db.delete(at));
   const doc = { of: contentKey(m), ...more };
-  if (there) return db.replace(at, doc);
   try {
+    // Not again for one that asked before: if its claims are gone, nobody can tell what was begun, and nothing is.
+    if (asks({ content }) && !(there && asks(there)) && !claimsDb(ctx).get(claimsId(m._id))) claimsDb(ctx).insert("approvalClaims", { claims: [] }, { id: claimsId(m._id) });
+    if (there) return db.replace(at, doc);
     db.insert("messageDetails", doc, { id: at });
   } catch (e) {
     if (!(e instanceof Error) || !/maxIdAgeMs/.test(e.message)) throw e;
@@ -229,14 +249,37 @@ function openFirst(ctx: Ctx, t: Row["thread"], at: At, who: Who, link: Link, str
 }
 const callsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : []));
 const resultsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : []));
-/** The calls of a step that wait for the app: nothing in it answers them, and the provider does not run them (its details say which). */
-function waitingCalls(ctx: ReadCtx, m: Row): Set<string> {
-  const results = resultsOf(m);
-  const open = new Set(callsOf(m).filter((id) => !results.includes(id)));
-  if (!open.size) return open;
-  const content = joinContent(m.role, m.parts, detailsOf(ctx, m)?.content, () => null);
-  for (const p of typeof content === "string" ? [] : (content as Array<{ toolCallId?: string; providerExecuted?: boolean }>)) if (p.providerExecuted) open.delete(p.toolCallId!);
-  return open;
+/** The content of a row, for its parts: no URL of a file. */
+const contentOf = (ctx: ReadCtx, m: Row) => joinContent(m.role, m.parts, detailsOf(ctx, m)?.content, () => null);
+type Decision = { type: string; approvalId: string; approved: boolean };
+/** The decisions a tool message has: Ember's parts say nothing of them. */
+const decisionsOf = (ctx: ReadCtx, m: Row): Decision[] => (m.role === "tool" ? (contentOf(ctx, m) as unknown as Decision[]).filter((p) => p.type === "tool-approval-response") : []);
+type ResultPart = { type: string; toolCallId?: string };
+const resultIn = (ctx: ReadCtx, m: Row | null, toolCallId: string) => (m ? (contentOf(ctx, m) as unknown as ResultPart[]).find((p) => p.type === "tool-result" && p.toolCallId === toolCallId) : undefined);
+/**
+ * Where a result goes that does not fit in the message with its decision: before what its generation is about to say, or
+ * after all when it has ended. Not after what another one said since: a provider wants a result before that.
+ */
+function placeOfResult(ctx: Ctx, decision: Row, a: { pendingId: string; runId: string }): number {
+  const last = lastOf(ctx, decision.thread, decision.order)!.stepOrder;
+  const open = message(ctx, a.pendingId);
+  if (open && open.order === decision.order && main.owned(ctx, open._id, a.runId)) {
+    ctx.db.patch(open._id, { stepOrder: last + 1 });
+    moveStream(ctx, streamOf(open), last + 1);
+    return open.stepOrder;
+  }
+  const since = rowsWithin(ctx, () => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", decision.thread).eq("order", decision.order).gt("stepOrder", decision.stepOrder)));
+  for (let next = since.next(); ; next = since.next()) {
+    if (next.done ? !next.value : next.value.role !== "tool" && next.value.status !== "failed") throw new EmberError("DocumentTooLarge", "agent: the result does not fit in the message with the decision, and the thread went on after it");
+    if (next.done) return last + 1;
+  }
+}
+const approval = (id: string) => `approval ${id}`;
+/** What a step waits for the app to send, by what answers it: a result of a call, a decision. */
+function waitingFor(ctx: ReadCtx, m: Row): Set<string> {
+  if (!callsOf(m).some((id) => !resultsOf(m).includes(id))) return new Set();
+  const { approvals, outputs } = stepWaits([{ content: contentOf(ctx, m) }]);
+  return new Set([...outputs, ...approvals.values(), ...[...approvals.keys()].map(approval)]);
 }
 
 /** What a look at a prompt's answers keeps free of the read budget, in documents: for what follows it in the transaction. */
@@ -256,7 +299,7 @@ function* rowsWithin(ctx: ReadCtx, range: () => OrderedQuery<main.MessagesInfo>)
   }
 }
 /** What is kept of a row that comes after a reply: enough to tell whether it answers a call of it. */
-type Later = { to: string; app: boolean; calls: string[]; results: string[] };
+type Later = { to: string; app: boolean; calls: string[]; /** The calls and approvals it answers. */ answers: string[] };
 /**
  * A look at a prompt's answers that one transaction could not end: the generation's action goes on with it (`begin`).
  * `top`: the last message of the order when it began; another one there now, and the look begins again. `ids`: what is to
@@ -273,7 +316,7 @@ const answers = (ctx: ReadCtx, prompt: Row) => (from: number, to: number, order:
 
 /**
  * The finished reply `key` to a prompt, if there is one: its last good step, when the model does not go on from it, as
- * it does from a tool's result, or once a call the app answers has its result. Read from the newest row.
+ * it does from a tool's result, or once a call the app answers has its result, or its decision. Read from the newest row.
  *
  * A result the app saved is for the last call before it with its id, whichever reply that call is of; saved with the
  * call's message as its `promptMessageId`, for that one.
@@ -290,14 +333,14 @@ function finishedReply(ctx: ReadCtx, prompt: Row, key: string, look: Look): { re
     if (m.status !== "success") continue;
     const l = linkOf(m);
     if (l.key !== key || l.to !== prompt._id) {
-      later.push({ to: l.to, app: !l.run, calls: callsOf(m), results: resultsOf(m) });
+      later.push({ to: l.to, app: !l.run, calls: callsOf(m), answers: [...resultsOf(m), ...decisionsOf(ctx, m).map((p) => approval(p.approvalId))] });
       continue;
     }
     if (m.role !== "assistant") return { reply: null };
-    const waiting = waitingCalls(ctx, m);
+    const waiting = waitingFor(ctx, m);
     if (!waiting.size) return { reply: m };
     for (const x of later.reverse()) {
-      if (x.to === m._id ? x.calls.length + x.results.length > 0 : x.app && (!x.to || x.to === prompt._id) && x.results.some((id) => waiting.has(id))) return { reply: null };
+      if (x.to === m._id ? x.calls.length + x.answers.length > 0 : x.app && (!x.to || x.to === prompt._id) && x.answers.some((id) => waiting.has(id))) return { reply: null };
       for (const id of x.calls) waiting.delete(id);
     }
     return { reply: m };
@@ -339,7 +382,7 @@ function replyChain(ctx: ReadCtx, prompt: Row, { key, plain }: Whose, look: Look
     if (goes && (m.role !== "tool" || l.run)) last = m._id;
   }
   const end = last === undefined ? null : message(ctx, last);
-  const ends = upTo !== undefined || (end?.role === "assistant" && !waitingCalls(ctx, end).size);
+  const ends = upTo !== undefined || (end?.role === "assistant" && !waitingFor(ctx, end).size);
   return { chain: ends ? [...chain] : [], upTo: after };
 }
 
@@ -403,6 +446,8 @@ function savedBefore(ctx: ReadCtx, t: Row["thread"], a: { order: number; runId: 
 function deleteDetails(ctx: Ctx, m: Row) {
   const at = detailsId(m._id);
   if (detailsDb(ctx).get(at)) detailsDb(ctx).delete(at);
+  const claims = claimsId(m._id);
+  if (claimsDb(ctx).get(claims)) claimsDb(ctx).delete(claims);
 }
 /** A message and all it has. Its generation, if any, stops: its job is cancelled, its next write finds no message. */
 function deleteMessage(ctx: Ctx, m: Row) {
@@ -600,7 +645,7 @@ function keeping(ctx: Ctx, messageId: string, threadId: string, seal: boolean | 
 const threadId = v.string();
 const deleteThreadArgs = { threadId, limit: v.optional(v.number().int().min(1)) };
 
-const vPurged = v.union(v.literal("messageDetails"), v.literal("streams"), v.literal("streamChunks"));
+const vPurged = v.union(v.literal("messageDetails"), v.literal("streams"), v.literal("streamChunks"), v.literal("approvalClaims"));
 const functions = {
   lib: {
     ...lib,
@@ -897,6 +942,102 @@ const functions = {
       },
     }),
 
+    /**
+     * Saves the answers of the app to one step: decisions on its approval requests, and outputs of the calls it left to
+     * the app. All in one message, after the last one of the step's order, or none.
+     */
+    respondToToolCallApprovals: mutation({
+      args: {
+        threadId,
+        agentName: v.optional(v.string()),
+        decisions: v.array(v.object({ approvalId: v.string(), approved: v.boolean(), reason: v.optional(v.string()) })),
+        outputs: v.optional(v.array(v.object({ toolCallId: v.string(), toolName: v.string(), output: vToolResultOutput }))),
+      },
+      handler: (ctx, a): { messageId: string } => {
+        const t = mustThread(ctx, a.threadId);
+        const rows = rowsWithin(ctx, () => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", t._id)).order("desc"));
+        function* read() {
+          for (let n = 0; n < LOOKUP; n++) {
+            const { value: m, done } = rows.next();
+            if (done) return m;
+            yield { id: m._id as string, order: m.order, role: m.role, status: STATUS[m.status], content: contentOf(ctx, m) };
+          }
+          return true;
+        }
+        const { requestId, content } = planAnswers(read(), { decisions: a.decisions, outputs: a.outputs ?? [] }, a.threadId);
+        const { messages } = save(ctx, defined({ threadId: a.threadId, agentName: a.agentName, promptMessageId: requestId, messages: [{ message: { role: "tool", content } as unknown as Message }] }) as SaveArgs);
+        return { messageId: messages[0]!._id };
+      },
+    }),
+    /**
+     * Before a generation runs an approved call: `run`, and no other will; `result`: the one it has already; `refused`:
+     * one began to run it and saved no result, or none can tell. `stopped`: this generation has ended, and runs nothing.
+     */
+    claimApproval: mutation({
+      args: { threadId, runId: v.string(), pendingId: v.string(), requestId: v.string(), messageId: v.string(), approvalId: v.string(), toolCallId: v.string() },
+      handler: (ctx, a): { kind: "run" } | { kind: "refused" } | { kind: "result"; part: unknown } | { stopped: string } => {
+        const { stopped } = stoppedOf(ctx, a);
+        if (stopped !== undefined) return { stopped };
+        const mine = message(ctx, a.pendingId)!;
+        const request = message(ctx, a.requestId);
+        const decision = message(ctx, a.messageId);
+        const said = request?.thread === mine.thread ? (contentOf(ctx, request) as unknown as Array<Decision & { toolCallId?: string }>) : [];
+        if (!decision || decision.thread !== mine.thread || !said.some((p) => p.type === "tool-approval-request" && p.approvalId === a.approvalId && p.toolCallId === a.toolCallId) || !decisionsOf(ctx, decision).some((p) => p.approvalId === a.approvalId && p.approved)) throw bad(`no approval ${a.approvalId} of call ${a.toolCallId} was found`);
+        const row = claimsDb(ctx).get(claimsId(a.requestId));
+        const claim = row?.claims.find((x) => x.approvalId === a.approvalId);
+        const part = resultIn(ctx, message(ctx, claim?.at ?? ""), a.toolCallId) ?? resultIn(ctx, decision, a.toolCallId);
+        if (part) return { kind: "result", part };
+        if (!row || claim) return { kind: "refused" };
+        claimsDb(ctx).patch(row._id, { claims: [...row.claims, { approvalId: a.approvalId, run: linkOf(a).run }] });
+        return { kind: "run" };
+      },
+    }),
+    /**
+     * Saves the result of an approved or denied call, before the model is given it: in the message with its decision, or
+     * in one of its own when they do not fit together. The first one stays, but that of the generation that ran the call
+     * takes the place of what another put there, once. Also what a generation that has ended ran is saved; it is told
+     * (`stopped`), and calls no model. Throws, and nothing is saved, when the result fits nowhere.
+     */
+    answerApproval: mutation({
+      args: { threadId, runId: v.string(), pendingId: v.string(), requestId: v.string(), approvalId: v.string(), messageId: v.string(), part: vToolResultPart },
+      handler: (ctx, a): { stopped?: string } => {
+        const m = message(ctx, a.messageId);
+        const row = claimsDb(ctx).get(claimsId(a.requestId));
+        const claim = row?.claims.find((x) => x.approvalId === a.approvalId);
+        const { run } = linkOf(a);
+        const has = !!resultIn(ctx, m, a.part.toolCallId);
+        const saved = claim?.at !== undefined && !!resultIn(ctx, message(ctx, claim.at), a.part.toolCallId);
+        // Deleted, or answered.
+        if (m?.thread !== a.threadId || !decisionsOf(ctx, m).some((p) => p.approvalId === a.approvalId) || saved || (has && claim?.run !== run)) return stoppedOf(ctx, a);
+        const put = (own: boolean) => ctx.runMutation(unsafeRef<"mutation">("messages:_putResult"), { ...a, own }) as string;
+        let at: string;
+        try {
+          at = put(false);
+        } catch (error) {
+          if (has) throw error;
+          at = put(true);
+        }
+        if (row && (claim?.run === run || at !== m._id)) claimsDb(ctx).patch(row._id, { claims: [...row.claims.filter((x) => x !== claim), { approvalId: a.approvalId, run: claim?.run ?? run, at }] });
+        return stoppedOf(ctx, a);
+      },
+    }),
+    /** `answerApproval`, one of its two ways; the message it is in. In a transaction of its own: the other one follows it. */
+    _putResult: internalMutation({
+      args: { threadId, runId: v.string(), pendingId: v.string(), requestId: v.string(), approvalId: v.string(), messageId: v.string(), part: vToolResultPart, own: v.boolean() },
+      handler: (ctx, a): string => {
+        const m = message(ctx, a.messageId)!;
+        const saying = (content: unknown[]) => storedMessage({ role: "tool", content } as unknown as Message);
+        if (a.own) return insertRow(ctx, m.thread, { order: m.order, stepOrder: placeOfResult(ctx, m, a) }, rowOf({ message: saying([a.part]) } as MessageWithMetadata, m), { to: linkOf(m).to || a.requestId })._id;
+        const content = contentOf(ctx, m) as unknown as ResultPart[];
+        const at = content.findIndex((p) => p.type === "tool-result" && p.toolCallId === a.part.toolCallId);
+        const { parts, overlay } = splitContent(saying(at < 0 ? [...content, a.part] : content.with(at, a.part as ResultPart)));
+        const { fields } = detailsOf(ctx, m) ?? {};
+        ctx.db.patch(m._id, { parts, text: main.textOf(parts) });
+        writeDetails(ctx, ctx.db.get(m._id)!, { ...(overlay ? { content: overlay } : {}), ...(fields ? { fields } : {}) });
+        return m._id;
+      },
+    }),
+
     listMessagesByThreadId: query({
       args: {
         threadId,
@@ -1063,8 +1204,8 @@ function whyStopped(ctx: ReadCtx, streamId: string): string {
 }
 
 /** The tables only this entry's component knows, in the order they are purged. */
-const PURGED = ["messageDetails", "streams", "streamChunks"] as const;
-type Purged = { messageDetails: StoredDetails; streams: { thread: string }; streamChunks: { stream: string } };
+const PURGED = ["messageDetails", "streams", "streamChunks", "approvalClaims"] as const;
+type Purged = { messageDetails: StoredDetails; streams: { thread: string }; streamChunks: { stream: string }; approvalClaims: object };
 type Purge = { cursor: string; all: boolean; table?: (typeof PURGED)[number] | undefined };
 /** Deletes a row, with `all` or when nothing needs it. False: it stays. */
 const purged: { [T in keyof Purged]: (ctx: Ctx, row: Purged[T] & { _id: string }, all: boolean) => boolean } = {
@@ -1085,6 +1226,11 @@ const purged: { [T in keyof Purged]: (ctx: Ctx, row: Purged[T] & { _id: string }
   streamChunks(ctx, c) {
     if (theStream(ctx, c.stream)) return false;
     deleteChunks(ctx, [c._id]);
+    return true;
+  },
+  approvalClaims(ctx, c, all) {
+    if (!all && message(ctx, messageId(c._id))) return false;
+    claimsDb(ctx).delete(c._id);
     return true;
   },
 };
