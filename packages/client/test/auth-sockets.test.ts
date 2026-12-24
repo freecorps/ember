@@ -216,8 +216,7 @@ describe("a source that answers for someone else, with no setAuth", () => {
     // It settles: nothing is asked or opened any more.
     expect([n, s.history.length]).toEqual([asked, opened]);
     expect(asked).toBeLessThanOrEqual(8);
-    // A socket whose hello was refused starts over once per later token; no other does.
-    expect(opened).toBeLessThanOrEqual(12);
+    expect(opened).toBe(6);
     if (w.getSnapshot().status === "authenticated") expect(new Set(s.open().map((x) => x.identity?.subject)).size).toBe(1);
     c.close();
   });
@@ -293,7 +292,8 @@ describe("a token the server refused", () => {
       else x.c.subscribe(me, {}, { shard: "org:other" }, () => {});
       await until(() => x.shown.at(-1) === "ana");
       await until(() => x.status() === "authenticated");
-      expect(x.s.history.length).toBe(other === "call" ? 2 : 3);
+      // On the same socket: no mutation waits for its answer.
+      expect(x.s.history.length).toBe(other === "call" ? 1 : 2);
       x.c.close();
     }
   });

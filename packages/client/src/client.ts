@@ -1633,10 +1633,12 @@ export class EmberClient {
     if (this.authFetcher && !this.tokenKnown) return;
     const token = this.token;
     const again = conn.tokenRefused === true && token !== null && token !== this.refused;
-    if (again && !conn.identity && !conn.opaque && !this.pending.some((p) => p.record.shard === conn.shard && !p.held && p.sentAuthSeq >= 0)) {
-      // It runs signed out, and `auth` has no answer: a new `hello` does, so what waits for this identity goes out only
-      // once the server took it. With this very token (the source is not asked again): one attempt per token.
-      return this.restart(conn);
+    if (again && !conn.identity && !conn.opaque) {
+      const waiting = this.pending.filter((p) => p.record.shard === conn.shard);
+      // It runs signed out, mutations wait for this identity, and an `auth` has no answer: refused as well, they would
+      // run as nobody after it. A new `hello` has one: they go out once it is ready, as whom it took. With this very
+      // token (the source is not asked again), so one attempt per token. (Not while one that was sent has no answer.)
+      if (waiting.length && waiting.every((p) => p.held)) return this.restart(conn);
     }
     const moved = accessKey(conn.lastToken ?? null) !== accessKey(token);
     if (again || moved || (renew && conn.lastToken !== token)) {
