@@ -88,8 +88,8 @@ The role is in the token, so **who loses it keeps it until the token ends**: 5 m
 
 - **A token without `exp`, or that lives longer than one hour, opens nothing.** The caller gets `WrongShard`; the shard's log says why, once. Codegen refuses a longer `ember.jwtTtl` when an
   operator function exists.
-- **A session token has the life of its session** (days), so it makes no operator until its identity ends sooner than that (#651, second part). The Ember client gets a JWT and is not concerned. For a caller
-  with a session token or the session cookie: ask `/token` for a JWT.
+- **A session token or the session cookie** opens the same shards as a JWT. Its session lasts for days, but what it said is good for `ember.jwtTtl` only (#651): the role is asked about at each call over HTTP, and on a socket the shard asks
+  again before that time is over. With remote auth it has the session's own life and none of the origin's claims, so it opens nothing: send the JWT.
 - **With `ember.refresh` in mode `"worker"`, "one hour at most" holds only for a role in a column of the user or the session.** There the Worker makes new tokens from the claims of an earlier one for as long as the
   Auth object's feed shows no change of that user or session. The feed sees the columns of those two rows, less `ignoreColumns`. **A role from a list in the code of `ember.claims`, from another table, or from an ignored column can go into
   new tokens for up to `reconfirmAfter`, 24 hours by default, after it was taken away.** Codegen refuses an ignored column that it sees decide the claim, and warns when it sees no column decide it. If the role has to come from elsewhere,
@@ -97,7 +97,7 @@ The role is in the token, so **who loses it keeps it until the token ends**: 5 m
 - **An API key** of the user, with `enableSessionForAPIKeys`, opens the same shards and gets tokens with the same claims for as long as the key exists, and `auth/revoke` ends sessions, not keys. Sent as it is, the key is asked about at
   each call, so a role that is gone counts at once; a token that it got ends at its `exp`.
 - **Impersonation** (the admin plugin): the session is the other user's, with their claims. Staff who act as a customer are no operator. Whoever acts as a member of staff is one, and `act` stays on the identity if `ember.claims` issues it.
-- **A socket** ends at the `exp` of its token unless the client renews it. A renewed token with other claims makes every subscription ask again.
+- **A socket** ends at the `exp` of its token unless the client renews it (the shard, for a session token). A renewed token with other claims makes every subscription ask again.
 - **`auth/revoke` does not cut an operator's sockets at once** (`POST /api/_ember/auth/revoke`, admin token). It finds the shards of a user by their claims, and an operator's shards are in none. The
   session ends, so no new token is issued, and the sockets end **at the latest at the token's `exp`**. With `ember.refresh` in mode `"worker"` a token can still be renewed for `feedMaxAge` + 1 s
   (11 s by default) after the revocation, so add that. An operator that must go now: also call `POST /api/_ember/auth/revoke-sockets` (admin token) with the shards you know of.

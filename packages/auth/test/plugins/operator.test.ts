@@ -47,9 +47,13 @@ it("a JWT opens a tenant's shard, `sensitive` too: the session's days do not cou
   expect(await everyWay(tenant, jwt)).toEqual([expect.anything(), "unauthenticated", "unauthenticated"]);
 });
 
-it("a session token lives for days and opens nothing; an API key is asked about at each call, and outlives the sessions", async () => {
+it("a session token and an API key are asked about at each call; the key outlives the sessions", async () => {
   const s = await staff();
+  // The session lasts for days; what its token said, for minutes.
+  expect(await everyWay(tenant, s.sessionToken)).toEqual([asStaff, asStaff, asStaff]);
+  ember.tiers.delete(s.user.id);
   expect(await everyWay(tenant, s.sessionToken)).toEqual(["WrongShard", "WrongShard", "WrongShard"]);
+  ember.tiers.set(s.user.id, "staff");
   const { key, id } = (await s.c.req("/api/auth/api-key/create", { body: { name: "ci" } })).json as { key: string; id: string };
   await authSql(`UPDATE "apikey" SET "rateLimitEnabled" = 0 WHERE id = ?`, id);
   // (Better Auth's made-up session of a key ends minutes later.)

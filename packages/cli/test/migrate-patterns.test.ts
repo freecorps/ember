@@ -348,7 +348,7 @@ export const b = mutation({
     const text = r.outputs["a.ts"]!;
     // Inside a declaration the expression form keeps the binding (only an expression statement becomes a try statement).
     expect(text).toContain("const kept = (() => { try { return ctx.db.get(id as never); } catch { return (() => null)(); } })();\n    if (!kept) return null;");
-    expect(text).toContain("const n = ((x) => String(x))(syncValue(((d) => d?.n)(ctx.db.get(id as never))));");
+    expect(text).toContain('const n = ((x) => String(x))(syncValue(((d) => d?.n)(ctx.db.get("t", id as never))));');
     expect(text).toContain("try { ctx.db.delete(id as never); } catch (error2: any) { ((e) => console.log(e, error))(error2); }");
     expect(text).toContain('return (() => { try { return ctx.db.get(id as never); } finally { (() => console.log("done"))(); } })();');
     expect(manual(r)).toEqual([]);

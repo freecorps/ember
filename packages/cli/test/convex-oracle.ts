@@ -80,11 +80,17 @@ export async function oracle(dir: string): Promise<Oracle> {
   let tables: Record<string, Row[]> = {};
   let next = 0;
   const find = (id: string) => tables[id.split("|")[0]!]?.find((r) => r._id === id);
+  /** `get(table, id)`: Convex's client tells the longer form by what is there, and its server refuses an id of another table. */
+  const idOf = (a: string, b?: string): string => {
+    if (b === undefined && !a.includes("|")) throw new Error(`Unable to decode ID: "${a}"`);
+    if (b !== undefined && !b.startsWith(`${a}|`)) throw new Error(`expected to be an Id<"${a}">, got Id<"${b.split("|")[0]}"> instead`);
+    return b ?? a;
+  };
   const db = {
     normalizeId: (table: string, id: string) => (id.startsWith(`${table}|`) ? id : null),
     async get(a: string, b?: string) {
       await later();
-      const row = find(b ?? a);
+      const row = find(idOf(a, b));
       return row ? { ...row } : null;
     },
     query(table: string) {
@@ -149,15 +155,25 @@ export async function oracle(dir: string): Promise<Oracle> {
     },
     async patch(a: string, b: string | object, c?: object) {
       await later();
-      const row = find(c ? (b as string) : a);
+      const row = find(c ? idOf(a, b as string) : idOf(a));
       if (!row) throw new Error("missing");
       const was = Object.entries(c ?? b).map(([k, to]) => [k, to, k in row, row[k]] as const);
       did(() => was.forEach(([k, to, had, value]) => row[k] === to && (had ? (row[k] = value) : delete row[k])));
       Object.assign(row, c ?? b);
     },
+    async replace(a: string, b: string | object, c?: object) {
+      await later();
+      const row = find(c ? idOf(a, b as string) : idOf(a));
+      if (!row) throw new Error("missing");
+      const to: Record<string, unknown> = { ...((c ?? b) as object), _id: row._id, _creationTime: row._creationTime };
+      const was = [...new Set([...Object.keys(row), ...Object.keys(to)])].map((k) => [k, to[k], k in row, row[k]] as const);
+      did(() => was.forEach(([k, now, had, value]) => row[k] === now && (had ? (row[k] = value) : delete row[k])));
+      for (const k of Object.keys(row)) if (!(k in to)) delete row[k];
+      Object.assign(row, to);
+    },
     async delete(a: string, b?: string) {
       await later();
-      const id = b ?? a;
+      const id = idOf(a, b);
       const t = id.split("|")[0]!;
       const at = (tables[t] ?? []).findIndex((r) => r._id === id);
       if (at < 0) return;
@@ -204,7 +220,7 @@ export async function oracle(dir: string): Promise<Oracle> {
             throw e;
           }
         };
-        return { db: { ...db, insert: issued(own.insert), patch: issued(own.patch), delete: issued(own.delete) }, auth, storage: {}, scheduler: {}, runQuery: nested, runMutation: nested };
+        return { db: { ...db, insert: issued(own.insert), patch: issued(own.patch), replace: issued(own.replace), delete: issued(own.delete) }, auth, storage: {}, scheduler: {}, runQuery: nested, runMutation: nested };
       };
       // An action's `ctx` has no `db`.
       const ctx = fn.isQuery || fn.isMutation ? ctxOf({}) : { auth, storage: {}, scheduler: {} };

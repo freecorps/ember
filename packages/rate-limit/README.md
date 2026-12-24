@@ -104,7 +104,7 @@ What is not as in Convex:
 | In a query or a mutation | every call returns a Promise | every call returns its value (Ember's are synchronous); in an action, a Promise. A hook's `key` function is synchronous too |
 | A limit | for the whole deployment | exact **per shard** (see "Limits" below) |
 | `shards`, `applyUpdates: "asynchronously"` | spread a busy limit's writes | refused, by type and with an error: a limit has one row per name and key, always exact. `shards: 1` and `"transactionally"` are accepted; `sampleShards` has no effect |
-| `rate: 0` | never allows | refused: `rate`, `period` and `capacity` are positive |
+| A negative `rate` or `capacity`, a `period` that is not above 0 | not checked | refused. `rate: 0` is as in Convex: what there is at first (`capacity`), and no more |
 | `retryAfter` | may be a fraction of a ms | rounded up to a whole ms |
 | The start of a fixed window with no `start` | random, another after each `reset` | derived from the name and the key, the same after a `reset` |
 | `key: ""` | a key of its own | the same as no key |

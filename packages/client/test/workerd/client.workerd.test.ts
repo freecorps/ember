@@ -4,73 +4,9 @@
  */
 import { env, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { EmberClient, memorySnapshotCache, unsafeRef, watchPaginatedQuery, type QuerySnapshot, type WebSocketLike } from "../../src/index.ts";
+import { EmberClient, memorySnapshotCache, unsafeRef, watchPaginatedQuery, type QuerySnapshot } from "../../src/index.ts";
+import { SelfWebSocket } from "./socket.ts";
 import { auth } from "./worker.ts";
-
-/** WHATWG-style socket over `SELF.fetch` + `Upgrade: websocket` (workerd's `WebSocketPair` client end). */
-class SelfWebSocket implements WebSocketLike {
-  /** Every socket opened, with the frames the client sent and received on it. */
-  static log: SelfWebSocket[] = [];
-  readonly sent: any[] = [];
-  readonly received: any[] = [];
-  readyState = 0;
-  onopen: ((ev: any) => void) | null = null;
-  onmessage: ((ev: { data: unknown }) => void) | null = null;
-  onclose: ((ev: any) => void) | null = null;
-  onerror: ((ev: any) => void) | null = null;
-  private ws: WebSocket | null = null;
-
-  constructor(url: string) {
-    SelfWebSocket.log.push(this);
-    SELF.fetch(url.replace(/^ws/, "http"), { headers: { Upgrade: "websocket" } }).then(
-      (res) => {
-        const ws = res.webSocket;
-        if (!ws || this.readyState !== 0) return this.closed(1006);
-        ws.accept();
-        this.ws = ws;
-        this.readyState = 1;
-        ws.addEventListener("message", (e) => {
-          if (e.data !== "pong") this.received.push(JSON.parse(e.data as string));
-          this.onmessage?.({ data: e.data });
-        });
-        ws.addEventListener("close", (e) => this.closed(e.code));
-        ws.addEventListener("error", (e) => this.onerror?.(e));
-        this.onopen?.({});
-      },
-      () => this.closed(1006),
-    );
-  }
-
-  private closed(code: number): void {
-    if (this.readyState === 3) return;
-    this.readyState = 3;
-    this.onclose?.({ code });
-  }
-
-  send(data: string): void {
-    if (data !== "ping") this.sent.push(JSON.parse(data));
-    this.ws!.send(data);
-  }
-
-  /** The connection drops (network): the client sees a close and reconnects. */
-  drop(): void {
-    try {
-      this.ws?.close(1000, "drop");
-    } catch {
-      /* already closed */
-    }
-    this.closed(1006);
-  }
-
-  close(code = 1000, reason = ""): void {
-    this.readyState = 3;
-    try {
-      this.ws?.close(code, reason);
-    } catch {
-      /* already closed */
-    }
-  }
-}
 
 type Row = { _id: string; body: string; channel: string; n?: bigint; blob?: Uint8Array };
 
