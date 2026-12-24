@@ -110,28 +110,38 @@ describe("workpool", () => {
   });
 });
 
-const pool = new Workpool(components.bigPool, {});
-test.each(["query", "mutation", "action"] as const)("preserves ConvexError data in the %s completion callback", async (functionType) => {
-  vi.useFakeTimers();
-  const t = initConvexTest();
-  const data = { code: "INVALID", count: 7 };
-  const options = { onComplete: internal.errorData.onComplete, context: null };
-  await t.run((ctx) => {
-    switch (functionType) {
-      case "query":
-        return pool.enqueueQuery(ctx, internal.errorData.failingQuery, { data }, options);
-      case "mutation":
-        return pool.enqueueMutation(ctx, internal.errorData.failingMutation, { data }, options);
-      case "action":
-        return pool.enqueueAction(ctx, internal.errorData.failingAction, { data }, { ...options, retry: { maxAttempts: 2, initialBackoffMs: 1, base: 1 } });
-    }
+describe("errorData", () => {
+  const pool = new Workpool(components.bigPool, {});
+  let t: ReturnType<typeof initConvexTest>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    t = initConvexTest();
   });
-  await t.finishAllScheduledFunctions(vi.runAllTimers);
-  const events = (await t.run((ctx) => ctx.db.query("data").take(4))) as unknown as Array<{ misc: { kind: string; error?: unknown } }>;
-  expect(events.map(({ misc }) => misc.kind)).toEqual(functionType === "action" ? ["attempt", "attempt", "failed"] : ["failed"]);
-  const result = events[events.length - 1]!.misc;
-  expect(result).toMatchObject({ kind: "failed", errorData: data });
-  expect(typeof result.error).toBe("string");
-  t.close();
-  vi.useRealTimers();
+
+  afterEach(() => {
+    t.close();
+    vi.useRealTimers();
+  });
+
+  test.each(["query", "mutation", "action"] as const)("preserves ConvexError data in the %s completion callback", async (functionType) => {
+    const data = { code: "INVALID", count: 7 };
+    const options = { onComplete: internal.errorData.onComplete, context: null };
+    await t.run((ctx) => {
+      switch (functionType) {
+        case "query":
+          return pool.enqueueQuery(ctx, internal.errorData.failingQuery, { data }, options);
+        case "mutation":
+          return pool.enqueueMutation(ctx, internal.errorData.failingMutation, { data }, options);
+        case "action":
+          return pool.enqueueAction(ctx, internal.errorData.failingAction, { data }, { ...options, retry: { maxAttempts: 2, initialBackoffMs: 1, base: 1 } });
+      }
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const events = (await t.run((ctx) => ctx.db.query("data").take(4))) as unknown as Array<{ misc: { kind: string; error?: unknown } }>;
+    expect(events.map(({ misc }) => misc.kind)).toEqual(functionType === "action" ? ["attempt", "attempt", "failed"] : ["failed"]);
+    const result = events[events.length - 1]!.misc;
+    expect(result).toMatchObject({ kind: "failed", errorData: data });
+    expect(typeof result.error).toBe("string");
+  });
 });

@@ -5,6 +5,7 @@ import * as esbuild from "esbuild";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, test } from "vitest";
 import { DEFAULT_RETRY_BEHAVIOR, isNonRetryableError, NonRetryableError, vOnCompleteArgs, Workpool, workpool, type OnCompleteArgs, type RetryOption, type WorkId, type WorkpoolComponent, type WorkpoolOptions } from "../src/convex.ts";
+import { DEFAULT_RECLAIM_INTERVAL_MS } from "../src/index.ts";
 import { harness, T0 } from "./harness.ts";
 
 type Done = FunctionReference<"mutation", "internal", OnCompleteArgs>;
@@ -243,6 +244,24 @@ test("status: running while it runs, pending with its attempts while a retry wai
   expect(seen).toEqual([0, 1, 2].map((previousAttempts) => ({ state: "running", previousAttempts })));
   op = (ctx) => pool().statusBatch(ctx, [id, "nope" as WorkId]);
   expect(h.query("api:query")).toEqual([{ state: "finished" }, { state: "finished" }]);
+});
+
+// Convex's `statusHandler` (lib.ts, 0.5.1) looks at no job: "Assume it's in progress", until its recovery gives the item a result.
+test.each([
+  ["failed", { kind: "failed", error: "worker crashed" }],
+  ["ended without a report", { kind: "success" }],
+  ["was canceled", { kind: "canceled" }],
+  ["is gone", null],
+] as const)("status: an item whose job %s is running until the pool reclaims it, then pending for its retry", async (_, state) => {
+  const stuck = [...Array(2)].map((_, i) => mutate((ctx) => pool().enqueueAction(ctx, act, { label: `${i}` }, { retry: i === 0 && { maxAttempts: 2, initialBackoffMs: 0, base: 2 } })));
+  for (const [id, e] of h.history) if (e.job.fn.endsWith("lib:run")) h.setJob(id, state);
+  expect(stuck.map(status)).toEqual([0, 1].map(() => ({ state: "running", previousAttempts: 0 })));
+  h.advance(DEFAULT_RECLAIM_INTERVAL_MS);
+  const tick = h.pendingJobs().find((j) => j.fn.endsWith("lib:tick"))!;
+  h.mutate(tick.fn, {});
+  expect(stuck.map(status)).toEqual([{ state: "pending", previousAttempts: 1 }, { state: "finished" }]);
+  await settle();
+  expect(runs).toEqual(["0"]);
 });
 
 test("a batch past what one enqueue takes, in one mutation; an empty one", () => {
