@@ -431,6 +431,15 @@ describe("ember migrate convex: one cron at a time", () => {
   const wheres = (c: CronReport) => c.suggestions.flatMap((s) => s.schema.split("\n").filter((l) => l.startsWith(".due(")).map((l) => /where: (\{.*?\})/.exec(l)?.[1]));
   const byKind = (kind: string, bound = "Date.now()") => `ctx.db.query("items").withIndex("by_kind_at", (q) => q.eq("kind", ${kind}).lt("at", ${bound})).collect()`;
 
+  it("a write with the table first, also in a variable, is one of the row (#662)", () => {
+    const over = (write: string) => handler(`const ITEMS = "items" as const;\n${mutation(`for (const i of await ${DUE}.collect()) await ctx.db.${write};`)}`);
+    const said = (c: CronReport) => ({ class: c.class, due: c.suggestions.map((s) => [s.schema, s.notes]) });
+    const alone = said(over("delete(i._id)"));
+    expect(alone.class).toBe("sweep");
+    for (const write of ['delete("items", i._id)', "delete(ITEMS, i._id)", "delete(args.table, i._id)"]) expect(said(over(write)), write).toEqual(alone);
+    expect(said(over("patch(ITEMS, i._id, { at: 0 })"))).toEqual(said(over("patch(i._id, { at: 0 })")));
+  });
+
   it("a loop over constants, however it is written", () => {
     const both = ['{ kind: "a" }', '{ kind: "b" }'];
     expect(wheres(handler(`const KINDS = ["a", "b"];\n${mutation(`for (const kind of KINDS) for (const i of await ${byKind("kind")}) await ctx.db.delete(i._id);`)}`))).toEqual(both);
