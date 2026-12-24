@@ -410,6 +410,8 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
       files.push({ file: f, status: "skipped", changes: {}, note: "only Better Auth's setup: it is in ember/auth.config.ts now", ...(from ? { from } : {}) });
       continue;
     }
+    // (Where all that it exported went away, what still imports it needs a module: TS2306.)
+    if (text !== null && ts.isExternalModule(sf) && !ts.isExternalModule(ts.createSourceFile(file, text, ts.ScriptTarget.Latest))) text = `${text.trim() ? `${text.trimEnd()}\n` : ""}export {};\n`;
     // (A copy has to be written, and an import that only changed its path is a change.)
     const moved = outside.texts.has(f);
     files.push({ file: f, status: text === null && !moved ? "unchanged" : "converted", changes: { ...Object.fromEntries(rw.counts), ...(moved ? { "import paths": 1 } : {}) }, ...(from ? { from } : {}) });
@@ -418,6 +420,8 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   }
   if (threw.size) throw new FileError(threw);
   lostModules();
+  // (In the order Convex registers the triggers, which is the one it runs them in.)
+  let order: string[] = [];
   inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => {
     a.reportBlocked();
     streamItems(a);
@@ -430,6 +434,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     dbUsesItem(a);
     claimsItem(a);
     unconvertedItems(a);
+    if (st.triggers.length) order = new Loads(a).inOrder(new Set(a.triggerRegistrations.map((r) => r.call.getSourceFile()))).map((sf) => rel(sf.fileName).replace(CODE, ""));
   });
   const generated = (f: string, text: string, changes: Record<string, number> = {}) => {
     outputs.set(f, text);
@@ -474,8 +479,6 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     files.push({ file: f, status: "generated", changes: { "error codes": errors.length } });
   }
   if (st.triggers.length) {
-    // (In the order Convex registers them, which is the one it runs them in.)
-    const order = new Loads(a).inOrder(new Set(a.triggerRegistrations.map((r) => r.call.getSourceFile()))).map((sf) => rel(sf.fileName).replace(CODE, ""));
     st.triggers.sort((x, y) => order.indexOf(x.module) - order.indexOf(y.module));
     const existing = all.find((f) => /^triggers\.(ts|js)$/.test(f));
     if (existing) {

@@ -12,6 +12,7 @@ const add = (body: string, by = "guarded") => `export const add = ${by}({ args: 
 
 const LEND = `const lendOne = async (body: string) => { await ctx.db.insert("docs", { body }); };`;
 const ATTEMPT = `const attempt = async (f: () => Promise<any>) => { try { return await f(); } catch { return null; } };\n`;
+const STEPS = `async function* steps(ctx: MutationCtx, list = ["bad"]) { for (const body of list) yield await ctx.db.insert("docs", { body }); }\n`;
 const ITEM = /and the mutation go(es)? on\b/;
 let n = 0;
 const run = async (b: string, value?: unknown, files: Record<string, string> = {}) => {
@@ -45,6 +46,11 @@ describe("a write to a table with a trigger, whose error is caught", () => {
     ["by a member of what a function made", setup() + `const repoOf = (ctx: MutationCtx) => ({ put: async () => { ${PUT} } });\n` + add(`const repo = repoOf(ctx); try { await repo.put(); } catch {}`)],
     ["by a closure given to `map`", setup() + add(`${LEND} try { await Promise.all(["good", "bad"].map(lendOne)); } catch {}`)],
     ["by a closure in `map`, whose Promises have a name", setup() + add(`const all = ["bad"].map(async (body) => { await ctx.db.insert("docs", { body }); }); try { await Promise.all(all); } catch {}`)],
+    ["by a generator that has a name", setup() + STEPS + add(`const it = steps(ctx); try { for await (const x of it) void x; } catch {}`)],
+    ["by one that is read by hand", setup() + STEPS + add(`const it = steps(ctx); try { await it.next(); } catch {}`)],
+    ["by one of the handler", setup() + add(`async function* own() { ${PUT} yield 1; } const it = own(); try { for await (const x of it) void x; } catch {}`)],
+    ["by one that another hands on", setup() + STEPS + `async function* all(ctx: MutationCtx) { const it = steps(ctx); yield* it; }\nconst typed = (ctx: MutationCtx): AsyncIterable<unknown> => all(ctx);\n` + add(`const it = typed(ctx); try { for await (const x of it) void x; } catch {}`)],
+    ["by one that yields the Promise", setup() + add(`async function* own() { yield ctx.db.insert("docs", { body: "bad" }); } const it = own(); try { for await (const x of it) void x; } catch {}`)],
     ["in the function of a builder over the one that wraps", setup() + `const over = customMutation(guarded, customCtx(async (ctx: any) => { try { ${PUT} } catch {} return {}; }) as any);\n` + add("", "over"), 1],
     ["in the function of a builder that wraps", setup() + `const over = customMutation(mutation, customCtx(async (ctx: any) => { const own = triggers.wrapDB(ctx); try { await own.db.insert("docs", { body: "bad" }); } catch {} return {}; }) as any);\n` + add("", "over"), 1],
     ["with `wrapDB` in the handler", setup() + add(`try { await triggers.wrapDB(ctx).db.insert("docs", { body: "bad" }); } catch {}`, "mutation")],
@@ -60,6 +66,7 @@ describe("a write to a table with a trigger, whose error is caught", () => {
     ["nor what calls the closure", setup() + add(`${LEND} try { args.id.toString(); } catch {} await lendOne("bad");`)],
     ["nor what it is given to", setup() + `const twice = async (f: () => Promise<any>) => { await f(); return await f(); };\n` + add(`try { args.id.toString(); } catch {} await twice(() => ctx.db.insert("docs", { body: "bad" }));`)],
     ["nor where its Promises are awaited", setup() + add(`try { args.id.toString(); } catch {} await Promise.all(["bad"].map((body) => ctx.db.insert("docs", { body })));`)],
+    ["nor where a generator is read", setup() + add(`async function* own() { ${PUT} yield 1; } const it = own(); const all: any[] = []; try { args.id.toString(); } catch {} for await (const x of it) all.push(x);`)],
     ["another call of the helper is caught", setup() + ATTEMPT + add(`await attempt(async () => null); ${PUT}`)],
     ["a mutation that this one runs", setup() + `export const inner = guarded({ args: {}, handler: async (ctx: any) => { ${PUT} return 1; } } as any);\n` + `import { anyApi } from "convex/server";\n` + add(`try { await ctx.runMutation(anyApi.b.inner, {}); } catch {}`), 1],
     ["a `catch` that calls what always throws", setup() + `function fail(e: unknown): never { throw e; }\n` + add(`try { ${PUT} } catch (e) { fail(e); }`)],
@@ -91,6 +98,18 @@ describe("a write to a table with a trigger, whose error is caught", () => {
     const { items, differs } = await run(`import { attempt } from "./attempt";\n${setup()}${add(`await attempt(() => ctx.db.insert("docs", { body: "bad" }));`)}`, 1, { "attempt.ts": `export ${ATTEMPT}` });
     expect(differs).toBe(true);
     expect(items.map((f) => f.message)).toEqual([expect.stringMatching(/is caught \(attempt\.ts:1\).*: `add` /)]);
+  }, 60_000);
+  it.each([
+    ["a function", `await quietly(() => put(ctx));`],
+    ["a class", `await new Job(() => put(ctx)).run();`],
+    ["what it made", `await line.add(() => put(ctx));`],
+    ["what the app made of it", `await own.add(async () => { await put(ctx); });`],
+  ])("a package may catch it, in an app that never does: %s", async (_, body) => {
+    const kit = "export const quietly = async (f) => { try { await f(); } catch {} };\nexport class Job { constructor(f) { this.f = f; } run() { return quietly(this.f); } }\nexport class Line { add(f) { return quietly(f); } }\nexport const line = new Line();\n";
+    const files = { "../node_modules/line-up/package.json": JSON.stringify({ name: "line-up", version: "0.0.0", type: "module", main: "index.js" }), "../node_modules/line-up/index.js": kit };
+    const { items, differs } = await run(`import { Job, Line, line, quietly } from "line-up";\nconst own = new Line();\n${setup()}${helper(PUT)}${add(body)}`, 1, files);
+    expect(differs).toBe(true);
+    expect(items).toMatchObject([{ severity: "manual", message: expect.stringContaining("its error goes where it is not followed") }]);
   }, 60_000);
   it.each([
     ["a class has it", `class Repo { ctx: any; constructor(ctx: any) { this.ctx = ctx; } async put() { await this.ctx.db.insert("docs", { body: "bad" }); } }\n`, `const repo = new Repo(ctx); try { await repo.put(); } catch {}`],

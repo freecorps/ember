@@ -912,7 +912,7 @@ function follow(a: Analysis, watch: Watch): void {
     const every = new Set(states.map((s) => s.key));
     // (The write of a trigger only puts what it runs in line: an error of that comes out of the write of the mutation.)
     if (!watch.fired) a.each(a.triggerRegistrations, (r) => r.call, (r) => void (r.fn && start(r.fn, r.call, true, every)));
-    a.each(flushes, (f) => f.fn, (f) => start(f.fn, f.fn, true, every, f.at));
+    if (flushes.length) a.each(flushes, (f) => f.fn, (f) => start(f.fn, f.fn, true, every, f.at));
   }
   a.followed = before;
 }
@@ -1021,10 +1021,24 @@ function guardsOf(a: Analysis): ts.Node[] {
   a.eachFile(visit);
   return out;
 }
-/** Whether a value is given to a function that is not the app's. */
+/** Whether a value is given to a function that is not the app's: `limit(f)`, `new Job(f)`, `queue.add(f)`, where a package made `queue`. */
 function isOfPackage(a: Analysis, at: ts.Node): boolean {
-  const call = ts.findAncestor(at, ts.isCallExpression);
-  return !!call && call.expression !== at && !!a.importOf(call.expression) && !a.functionOf(call.expression);
+  const call = ts.findAncestor(at, (n) => ts.isCallExpression(n) || ts.isNewExpression(n)) as ts.CallExpression | ts.NewExpression | undefined;
+  if (!call || !call.arguments?.some((x) => x.pos <= at.pos && at.end <= x.end) || a.functionOf(call.expression)) return false;
+  let of = skipOuter(call.expression);
+  if (a.importOf(of)) return true;
+  for (let depth = 0; depth < 20; depth++) {
+    if (ts.isPropertyAccessExpression(of) || ts.isCallExpression(of) || ts.isNewExpression(of) || ts.isAwaitExpression(of)) of = skipOuter(of.expression);
+    else if (!ts.isIdentifier(of)) return false;
+    else {
+      const from = a.importOf(of);
+      if (from && !from.module.startsWith(".")) return true;
+      const made = a.constInit(of);
+      if (!made) return false;
+      of = skipOuter(made);
+    }
+  }
+  return false;
 }
 
 const reached = new WeakMap<Analysis, Map<ts.Node, string>>();

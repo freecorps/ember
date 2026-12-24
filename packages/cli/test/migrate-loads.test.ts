@@ -3,6 +3,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { build } from "esbuild";
+import ts from "typescript";
 import { afterAll, describe, expect, it } from "vitest";
 import { migrateConvex } from "../src/migrate/index.ts";
 import { convexGenerated } from "./convex-oracle.ts";
@@ -138,6 +139,15 @@ describe("triggers registered in more files than the one of the `Triggers`", () 
     expect(holes(await compare(a, [{ fn: "add", kind: "mutation" }]))).toEqual({});
     expect(a.r.outputs["barrel.ts"] ?? files["barrel.ts"]).toMatch(barrel);
     expect(Object.values(a.r.outputs).join("\n")).not.toMatch(/\btriggers\b(?!\.ts)/);
+  }, 60_000);
+  it.each<[how: string, files: Record<string, string>]>([
+    ["the `Triggers` alone", { "far.ts": `import { Triggers } from "convex-helpers/server/triggers";\nexport const triggers = new Triggers<any>();\n`, "registry.ts": REGISTRY.replace(`import { Triggers } from "convex-helpers/server/triggers";`, `import { triggers } from "./far";`).replace(/export const triggers .*\n/, "") + registers(), "barrel.ts": `export * from "./far";\nexport const MAX = 3;\n` }],
+    ["an export of them alone", { "registry.ts": REGISTRY + registers(), "far.ts": `export { triggers } from "./registry";\n`, "barrel.ts": `export * from "./far";\nexport const MAX = 3;\n` }],
+  ])("a file that had only that is still a module: %s", async (_, files) => {
+    const { r, dir } = await app(`loads-${++n}`, `${HEAD}import { MAX } from "./barrel";\nexport const add = mutation({ args: { id: v.id("docs") }, handler: async () => MAX });\n`, files);
+    expect(r.outputs["far.ts"]).toBe("export {};\n");
+    const program = ts.createProgram([join(dir, "ember/barrel.ts")], { noEmit: true, skipLibCheck: true, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler });
+    expect(ts.getPreEmitDiagnostics(program, program.getSourceFile(join(dir, "ember/barrel.ts"))).map((d) => ts.flattenDiagnosticMessageText(d.messageText, " "))).toEqual([]);
   }, 60_000);
   it("the file that is ember/triggers.ts and one that registers there load each other: an item", () => {
     const at = (files: Record<string, string>) => {

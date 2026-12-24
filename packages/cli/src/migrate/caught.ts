@@ -86,7 +86,7 @@ export class Catches {
       for (const e of this.a.callers.records.ends(fn)) {
         const call = e.at.parent;
         const isGiven = ts.isCallExpression(call) && call.expression !== e.at;
-        if (e.call || (isGiven && this.a.asyncMapOf(call)?.fn === skipOuter(e.at as ts.Expression))) from(call as ts.CallExpression, holds(this.a.checker, call));
+        if (e.call || (isGiven && this.a.asyncMapOf(call)?.fn === skipOuter(e.at as ts.Expression))) from(call as ts.CallExpression, holds(this.a.checker, call) || !!(fn as ts.FunctionExpression).asteriskToken);
         else if (!starts || !ts.findAncestor(e.at, (x) => starts.has(x))) lost(e.at);
       }
     };
@@ -104,7 +104,7 @@ export class Catches {
         if (ts.isReturnStatement(q) || ts.isArrayLiteralExpression(q) || ts.isSpreadElement(q)) continue;
         if (ts.isConditionalExpression(q) && q.condition !== p) continue;
         if (ts.isBinaryExpression(q) && PASSES.has(q.operatorToken.kind)) continue;
-        if (ts.isPropertyAccessExpression(q) && ["then", "catch", "finally"].includes(q.name.text)) continue;
+        if (ts.isPropertyAccessExpression(q) && ["then", "catch", "finally", "next"].includes(q.name.text)) continue;
         if (ts.isCallExpression(q)) {
           if (q.expression === p || ["all", "resolve", "allSettled"].includes(this.a.promiseStatic(q) ?? "")) continue;
           const callee = skipOuter(q.expression);
@@ -113,7 +113,9 @@ export class Catches {
           uses(this.a.declOf(list));
         } else if (ts.isVariableDeclaration(q) && ts.isIdentifier(q.name)) uses(q);
         else if (ts.isBinaryExpression(q) && q.operatorToken.kind === ts.SyntaxKind.EqualsToken && q.right === p && ts.isIdentifier(skipOuter(q.left))) uses(this.a.declOf(skipOuter(q.left) as ts.Identifier));
-        else if (ts.isForOfStatement(q) && q.expression === p && ts.isVariableDeclarationList(q.initializer) && ts.isIdentifier(q.initializer.declarations[0]!.name)) uses(q.initializer.declarations[0]);
+        else if (ts.isForOfStatement(q) && q.expression === p && ts.isVariableDeclarationList(q.initializer) && ts.isIdentifier(q.initializer.declarations[0]!.name)) {
+          if (holds(this.a.checker, q.initializer.declarations[0]!.name)) uses(q.initializer.declarations[0]);
+        } else if (ts.isYieldExpression(q) && isAsync(q)) waits = false; // (An `async function*` awaits what it yields.)
         else if (!(ts.isAwaitExpression(q) || ts.isExpressionStatement(q) || ts.isVoidExpression(q) || ts.isIfStatement(q) || ts.isPrefixUnaryExpression(q) || ts.isConditionalExpression(q))) return lost(p);
         // (Here it is awaited, or goes on by a name; once synchronous it is thrown here.)
         waits = false;
@@ -127,12 +129,13 @@ export class Catches {
 const PASSES = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.CommaToken]);
 /** `(x)`, `x as T`, `x!`: what it is around. */
 const skipped = (n: ts.Node): ts.Node | undefined => (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n) || ts.isSatisfiesExpression(n) || ts.isTypeAssertionExpression(n) ? n.expression : undefined);
-/** Whether what a call gives is a Promise or has one: in a list, or a member. (A function in it is followed by itself.) */
+const isAsync = (n: ts.Node): boolean => !!((ts.getCombinedModifierFlags(ts.findAncestor(n, isFnNode) as ts.Declaration)) & ts.ModifierFlags.Async);
+/** Whether what a call gives is a Promise or has one: in a list, or a member; or what an `async function*` gives, which throws once it is read. (A function in it is followed by itself.) */
 function holds(checker: ts.TypeChecker, n: ts.Node, t = checker.getTypeAtLocation(n), depth = 0): boolean {
   if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) return true;
   if (t.isUnionOrIntersection() && !(t.flags & ts.TypeFlags.Intersection)) return t.types.some((x) => holds(checker, n, x, depth));
   if (!(t.flags & ts.TypeFlags.Object)) return false;
-  if (t.getProperty("then")) return true;
+  if (t.getProperty("then") || t.getProperties().some((p) => p.name.startsWith("__@asyncIterator"))) return true;
   if (checker.isArrayType(t) || checker.isTupleType(t)) return checker.getTypeArguments(t as ts.TypeReference).some((x) => holds(checker, n, x, depth));
   return depth < 2 && t.getProperties().some((p) => holds(checker, n, checker.getTypeOfSymbolAtLocation(p, n), depth + 1));
 }
