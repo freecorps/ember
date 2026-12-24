@@ -278,7 +278,7 @@ export class RefreshPath {
   }
 
   /**
-   * Forwards an auth request to the Auth DO: `GET /token` first tries the Worker (§2.3), and so does `GET /get-session`
+   * Forwards an auth request to the Auth DO: `GET /token` first tries the Worker (§2.3; not with `disableCookieCache=true`), and so does `GET /get-session`
    * with no query string when the app's static settings allow it (get-session-worker.md G1, G5). A `/get-session` the
    * Worker can never serve is one plain DO call with no admission (M3): the path off, a `POST`, a query string, no
    * static issuer, an API key request (one of the api-key plugin's headers, or any request when it has a
@@ -321,7 +321,9 @@ export class RefreshPath {
             ...(routing.bodyFields !== undefined ? { bodyFields: routing.bodyFields } : {}),
           }
         : {};
-    if (never || request.method !== "GET" || (route !== "/token" && !gs)) {
+    // `?disableCookieCache=true` asks for the session as it is now (`remoteAuth`, #651): one plain DO call too.
+    const now = route === "/token" && url.searchParams.get("disableCookieCache") === "true";
+    if (never || now || request.method !== "GET" || (route !== "/token" && !gs)) {
       const r = await this.#o.stub(env).handle(request, plan, routing ? { ...pickRouting(), refresh: false } : { refresh: false });
       return (via ? await via(request, env) : this).answer(r, request, env);
     }
@@ -679,7 +681,7 @@ export class RefreshPath {
     const next: GrantPayload = { ...g, seq: E.head, at: E.at, iat };
     const grant = await signGrant(feed.kg, feed.kid, next);
     // `/get-session`: Better Auth's non-sliding answer (get-session-worker.md §1.3), its JWT plugin's headers included.
-    const headers = new Headers(gs ? { "content-type": "application/json", "cache-control": "no-store", pragma: "no-cache", "set-auth-jwt": jwt, "access-control-expose-headers": "set-auth-jwt" } : { "content-type": "application/json" });
+    const headers = new Headers(gs ? { "content-type": "application/json", "cache-control": "no-store", pragma: "no-cache", "set-auth-jwt": jwt, "access-control-expose-headers": "set-auth-jwt" } : { "content-type": "application/json", "cache-control": "no-store" });
     headers.set(SET_GRANT_HEADER, grant);
     // The cookie transport (b7): the grant cookie, and `session_data` re-issued with a fresh `maxAge`, or created from
     // the body (G3, G10). With the cookie cache off, a `/get-session` expires the `session_data` it carried.

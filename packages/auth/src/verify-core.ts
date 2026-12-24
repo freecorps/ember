@@ -37,8 +37,9 @@ export type SessionInfo = {
  * `renewal`: a credential that was accepted is asked about again, by the id of its session or API key (`TokenRenewal`). Its
  * `extend` is the credential itself when its client is there: a session is then looked up by it, as in a request of its own,
  * which may extend the session. A key never is (that would count a use): the Auth object tells the one id from the other.
+ * Without a lookup by id (`lookupBySessionId: false`) it goes with the token, for the lookup to compare.
  */
-export type SessionQuery = { token: string } | { sessionId: string; renewal?: { extend?: string } } | { headers: [string, string][] };
+export type SessionQuery = { token: string; renewal?: { sid?: string; used: boolean } } | { sessionId: string; renewal?: { extend?: string } } | { headers: [string, string][] };
 
 /**
  * A Better Auth session as its API answers it (`get-session`, the session/user rows) → `SessionInfo`. The body may
@@ -504,7 +505,7 @@ export function createVerifier(cfg: VerifierConfig) {
     }
     const { renewal } = o;
     if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, sensitive, renewal.subject);
-    return fromSession({ token }, sensitive, renewal?.subject);
+    return fromSession({ token, ...(renewal && cfg.lookupBySessionId === false ? { renewal } : {}) }, sensitive, renewal?.subject);
   }
 
   /**

@@ -26,6 +26,11 @@ export interface AuthSettings {
    * has none of the claims that only those JWTs have, so they are refused unless this is true (#651).
    */
   sessionsWithoutClaims?: boolean;
+  /**
+   * With `from`: the issuer (`iss`) of the origin's JWTs, when it is not the origin of `from`: Better Auth's `jwt.issuer`, or
+   * the origin served under another hostname than its own. A credential of another issuer is refused (#651).
+   */
+  issuer?: string;
   /** Public URL of this deployment (JWT issuer, Better Auth `baseURL`). Default: the workers.dev URL. */
   url?: string;
   /** Shard that receives `internal.users.sync` (profile sync outbox). Default "global:main". */
@@ -276,6 +281,7 @@ export function validateConfig(raw: unknown, where = CONFIG_FILE): EmberConfigFi
       if (extra.length) fail(`${at}.sessionLookup: unknown key ${extra[0]}`);
     }
     if (o.sessionsWithoutClaims !== undefined && typeof o.sessionsWithoutClaims !== "boolean") fail(`${at}.sessionsWithoutClaims must be a boolean`);
+    if (o.issuer !== undefined && (typeof o.issuer !== "string" || !/^\S{1,2048}$/.test(o.issuer))) fail(`${at}.issuer must be the issuer of auth.from's JWTs, as in their "iss"`);
     if (o.syncShard !== undefined && (typeof o.syncShard !== "string" || !/^[A-Za-z][A-Za-z0-9_]{0,63}:\S{1,190}$/.test(o.syncShard)))
       fail(`${at}.syncShard must be a shard name <kind>:<key>`);
     if (o.turnstile !== undefined && typeof o.turnstile !== "boolean") {

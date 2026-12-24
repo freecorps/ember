@@ -114,6 +114,8 @@ export function createSessionCheck(settings: SessionLookupSettings, deps: Sessio
             method: "POST",
             headers: { "content-type": "application/json", [SESSION_LOOKUP_HEADER]: await signSessionLookup(body, secret, now()) },
             body,
+            // A redirect fails the lookup: the signed request goes to `url` and nowhere else.
+            redirect: "manual",
             signal: d.signal,
           }))(),
       );

@@ -398,6 +398,12 @@ migrated, and that secret fields are hidden.
   A session token needs the origin's `/api/auth/token`, where it is exchanged for a JWT. An origin that has JWTs of its
   own making and no such route: its session tokens are refused (401). Serve the route or send the JWT, or set
   `auth.sessionsWithoutClaims: true` if no function goes by a claim that only the JWTs have.
+  - **An issuer of its own** (`jwt.issuer`, or another hostname than `auth.from`'s): set `auth.issuer` in `ember.json` to
+    the `iss` of its JWTs.
+  - **Rate limits at the origin.** Every check of a session token is a request to its `/token` from a few of Cloudflare's
+    addresses, so a limit per address counts all users as one. An Ember origin exempts `/token` and `/get-session`. A
+    plain Better Auth one needs `rateLimit: { customRules: { "/token": false, "/get-session": false } }`.
+  - **Redirects are not followed**: `auth.from` is the address that answers, not one that leads there.
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with

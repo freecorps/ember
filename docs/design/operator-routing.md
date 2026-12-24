@@ -104,7 +104,7 @@ The role is in the token, so **who loses it keeps it until the token ends**: 5 m
   (11 s by default) after the revocation, so add that. An operator that must go now: also call `POST /api/_ember/auth/revoke-sockets` (admin token) with the shards you know of.
 - **`sensitive: true`** on a mutation or an action asks for the live session at each call, and decides by **its** claims, not by the token's (#651): a role or a session that is gone counts at once.
   **Not with remote auth and a JWT:** the project has no `ember.claims` of its own to ask, so its `sessionLookup` says whether the session is alive, and the role is the token's until its `exp`. A session token is
-  exchanged at each call, so its role is the one of now.
+  exchanged at each call for a JWT that the origin makes from the session as it is then, so its role is the one of now.
 
 **Runbook: to take the role away from somebody**
 

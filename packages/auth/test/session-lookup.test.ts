@@ -241,7 +241,7 @@ describe("remoteAuth({ sessionLookup })", () => {
     }
   });
 
-  it("a session token's lookup at the origin: a 5xx or 429 could not check it (AuthUnavailable), any other refusal is no session", async () => {
+  it("a session token's lookup at the origin: only a 401 or null is no session, anything else could not check it (AuthUnavailable)", async () => {
     let status = 503;
     const asked: string[] = [];
     const origin = (async (input: RequestInfo | URL) => {
@@ -250,11 +250,12 @@ describe("remoteAuth({ sessionLookup })", () => {
     }) as typeof globalThis.fetch;
     const auth = remoteAuth({ from: ORIGIN, jwks: { keys: [jwk] }, fetch: origin });
     await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
-    status = 429;
-    await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
-    for (status of [401, 403, 200]) expect(await auth.verify("opaque-session-token")).toBeNull();
-    expect(new Set(asked)).toEqual(new Set(["/api/auth/token"]));
-    expect(asked).toHaveLength(5);
+    for (status of [429, 403]) await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
+    expect(asked).toEqual(["/api/auth/token", "/api/auth/token", "/api/auth/token"]);
+    asked.length = 0;
+    for (status of [401, 200]) expect(await auth.verify("opaque-session-token")).toBeNull();
+    // Better Auth's `/token` says 401 too when it cannot read its sessions, so `get-session` is asked.
+    expect(asked).toEqual(["/api/auth/token", "/api/auth/get-session", "/api/auth/token", "/api/auth/get-session"]);
   });
 
   it("a 200 the origin's get-session would not answer (not JSON, neither null nor a session) could not check the token; a token no header can carry is invalid unasked", async () => {

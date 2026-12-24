@@ -38,6 +38,13 @@ describe("session lookup: deadline and cache", () => {
     expect(await createSessionCheck({ url: "https://origin.test/s", secret: "k", timeoutMs: 100.5 }, { fetch: quick, env: () => ({}) }).check(claims("s1"))).toBe(true);
   });
 
+  it("a redirect is not followed: the signed request goes nowhere else, and the lookup failed", async () => {
+    const fetch = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response(null, { status: 307, headers: { location: "https://elsewhere.test/s" } }));
+    const s = createSessionCheck({ url: "https://origin.test/s", secret: "k" }, { fetch: fetch as unknown as typeof globalThis.fetch, env: () => ({}), log: () => {} });
+    await expect(s.check(claims("s1"))).rejects.toMatchObject({ code: "AuthUnavailable" });
+    expect(fetch.mock.calls.map(([, init]) => init?.redirect)).toEqual(["manual"]);
+  });
+
   it("a quick answer leaves no deadline timer pending (a cleared timer, not an uncancellable AbortSignal.timeout)", async () => {
     vi.useFakeTimers();
     const timeout = vi.spyOn(AbortSignal, "timeout");
