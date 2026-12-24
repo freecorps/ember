@@ -443,8 +443,8 @@ export const REPLICA_JOURNAL_TABLE = "_ember_replica_journal";
  */
 export const REPLICA_RESYNC_EVENT = "resync";
 
-/** Models whose writes the replication triggers journal (PLAN §22 L3). */
-export const REPLICATED_MODELS = ["organization", "member", "invitation", "team", "teamMember", "user"] as const;
+/** Models whose writes the replication triggers journal (PLAN §22 L3); `subscription` only when the app asks (#235). */
+export const REPLICATED_MODELS = ["organization", "member", "invitation", "team", "teamMember", "user", "subscription"] as const;
 
 const replicaTrigger = (model: string, what: string) => `"${REPLICA_JOURNAL_TABLE}_${model}_${what}"`;
 
@@ -452,7 +452,7 @@ const replicaTrigger = (model: string, what: string) => `"${REPLICA_JOURNAL_TABL
 export function replicaJournalDropDDL(): string[] {
   const out: string[] = [];
   for (const m of REPLICATED_MODELS) for (const w of ["ins", "upd", "del"]) out.push(`DROP TRIGGER IF EXISTS ${replicaTrigger(m, w)}`);
-  out.push(`DROP TRIGGER IF EXISTS ${replicaTrigger("team", "bdel")}`);
+  for (const m of ["team", "organization"]) out.push(`DROP TRIGGER IF EXISTS ${replicaTrigger(m, "bdel")}`);
   return out;
 }
 
@@ -469,13 +469,19 @@ export function replicaJournalDropDDL(): string[] {
  *   *before* the delete (`team_bdel`), since the cascaded rows can no longer find their team;
  * - `copy` (N Auth shards, #217 c5b2, §6.5): the member-user copy table. A user's replica row then comes from the copy
  *   on the org's home, never from the user table: the copy's `rep` (D-94: exactly the spec's user fields) changing
- *   journals the user, and the user table journals nothing (its home is not where its orgs' replicas come from).
+ *   journals the user, and the user table journals nothing (its home is not where its orgs' replicas come from);
+ * - `subscriptions` (`ember.replicate.subscription`, #235): the stripe plugin's rows whose `referenceId` is an
+ *   organization of this database when they are written. A user's writes no journal row, so it never reaches a shard. A
+ *   subscription older than its organization (an import) is journaled by the organization's insert; and since Better Auth
+ *   keeps the ended subscriptions of an organization it deletes, their deletes are journaled before it (`organization_bdel`).
  */
-export function replicaJournalDDL(options: BetterAuthOptions, copy: string | null = null): string[] {
+export function replicaJournalDDL(options: BetterAuthOptions, copy: string | null = null, subscriptions = false): string[] {
   const specs = new Map(tableSpecs(options).map((t) => [t.key, t]));
   const org = specs.get("organization");
   const member = specs.get("member");
   if (!org || !member) throw new Error("auth: ember.replicate.organization needs the organization() plugin in auth.config.ts");
+  const subscription = subscriptions ? specs.get("subscription") : undefined;
+  if (subscriptions && !subscription) throw new Error("auth: ember.replicate.subscription needs the stripe() plugin with subscription.enabled in auth.config.ts");
   const col = (t: TableSpec, field: string) => q(t.columns.find((c) => c.field === field)?.name ?? field);
   const now = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
   const J = `"${REPLICA_JOURNAL_TABLE}"`;
@@ -485,8 +491,9 @@ export function replicaJournalDDL(options: BetterAuthOptions, copy: string | nul
     // `row_id`, `org`, `user_id` without a type: numeric ids stay numbers.
     `CREATE TABLE IF NOT EXISTS ${J} (seq INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, row_id NOT NULL, event TEXT NOT NULL, org, user_id, at INTEGER NOT NULL)`,
     // Replication just turned on (first time, or again after being off: the previous boot left no triggers): writes
-    // made meanwhile were never journaled, so the journal asks the runtime for a resync of every organization.
-    `INSERT INTO ${J} (model, row_id, event, org, user_id, at) SELECT '*', '*', '${REPLICA_RESYNC_EVENT}', NULL, NULL, ${now} WHERE NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = '${replicaTrigger("organization", "ins").slice(1, -1)}')`,
+    // made meanwhile were never journaled, so the journal asks the runtime for a resync of every organization. Each kind
+    // of trigger is looked for: a version from before `subscriptions` drops the organization's and leaves the others.
+    `INSERT INTO ${J} (model, row_id, event, org, user_id, at) SELECT '*', '*', '${REPLICA_RESYNC_EVENT}', NULL, NULL, ${now} WHERE ${(subscription ? ["organization", "subscription"] : ["organization"]).map((m) => `NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = '${replicaTrigger(m, "ins").slice(1, -1)}')`).join(" OR ")}`,
     ...replicaJournalDropDDL(),
   ];
   const trigger = (model: string, what: "ins" | "upd" | "del" | "bdel", t: TableSpec, body: string[]) => {
@@ -506,9 +513,21 @@ export function replicaJournalDDL(options: BetterAuthOptions, copy: string | nul
     ]);
     trigger(model, "del", t, [values(model, "OLD", "delete", o("OLD"), u("OLD"))]);
   };
-  trigger("organization", "ins", org, [values("organization", "NEW", "upsert", `NEW.${q("id")}`, "NULL")]);
+  const reference = subscription && col(subscription, "referenceId");
+  /** Every subscription of the organization `row`, by the index on `referenceId`. */
+  const subscriptionsOf = (event: string, row: string) =>
+    subscription ? [`INSERT INTO ${J} (model, row_id, event, org, user_id, at) SELECT 'subscription', ${q("id")}, '${event}', ${row}.${q("id")}, NULL, ${now} FROM ${q(subscription.name)} WHERE ${reference} = ${row}.${q("id")}`] : [];
+  trigger("organization", "ins", org, [values("organization", "NEW", "upsert", `NEW.${q("id")}`, "NULL"), ...subscriptionsOf("upsert", "NEW")]);
   trigger("organization", "upd", org, [values("organization", "NEW", "upsert", `NEW.${q("id")}`, "NULL")]);
   trigger("organization", "del", org, [values("organization", "OLD", "delete", `OLD.${q("id")}`, "NULL")]);
+  if (subscription) {
+    trigger("organization", "bdel", org, subscriptionsOf("delete", "OLD"));
+    const own = (event: string, row: string, and = "") =>
+      `INSERT INTO ${J} (model, row_id, event, org, user_id, at) SELECT 'subscription', ${row}.${q("id")}, '${event}', ${row}.${reference}, NULL, ${now} WHERE EXISTS (SELECT 1 FROM ${q(org.name)} WHERE ${q("id")} = ${row}.${reference})${and}`;
+    trigger("subscription", "ins", subscription, [own("upsert", "NEW")]);
+    trigger("subscription", "upd", subscription, [own("delete", "OLD", ` AND OLD.${reference} IS NOT NEW.${reference}`), own("upsert", "NEW")]);
+    trigger("subscription", "del", subscription, [own("delete", "OLD")]);
+  }
   scoped("member", "userId");
   scoped("invitation", null);
   scoped("team", null);

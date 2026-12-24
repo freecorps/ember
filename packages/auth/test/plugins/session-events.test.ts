@@ -267,19 +267,23 @@ describe.each(HOSTS)("$name", (h) => {
 
   // At N = 2 a user's home is drawn: each Auth shard once, since a call it is asked below belongs to shard 0.
   it.each(h.n === 1 ? [0] : [0, 1])("a `to` that fails holds the events, not the sign-in, and they come in order once it answers (Auth object %i)", async (home) => {
+    // Drawn while `to` answers: a user held on the other object would still wait there in the next test.
+    let u = await signUp(h);
+    while (homeOf(h, u.userId) !== home) u = await signUp(h);
+    const k = home;
+    await got(SHARD, u.userId, 1);
+    for (let i = 0; i < h.n; i++) await drained(h, i);
     let bad = true;
     sessionWorld.to = (host) => {
       if (bad) throw new Error("no such shard yet");
       return `sess:${host}`;
     };
-    let u = await signUp(h);
-    while (homeOf(h, u.userId) !== home) u = await signUp(h);
-    const k = home;
+    await call(h, "/sign-in/email", { email: u.email, password });
     const second = await call(h, "/sign-in/email", { email: u.email, password });
     const status = () => inDO(authOf(h, k), (i) => i.authStatus!() as Promise<{ sessionEvents: { journal: number; convert: { failures: number; error: string } | null } }>);
     const s = await until(status, (x) => (x.sessionEvents.convert?.failures ?? 0) >= 2);
     expect(s.sessionEvents).toMatchObject({ journal: 2, convert: { error: "no such shard yet" } });
-    expect(await events(SHARD, u.userId)).toEqual([]);
+    expect(await events(SHARD, u.userId)).toHaveLength(1);
     // An alarm for something else does not try it before its backoff.
     const tries = await inDO(authOf(h, k), async (i, s) => {
       const key = `SELECT value FROM _ember_replication_meta WHERE key = 'session_convert'`;
@@ -297,17 +301,17 @@ describe.each(HOSTS)("$name", (h) => {
     });
     expect(tries).toBe(0);
     bad = false;
-    const e = await got(SHARD, u.userId, 2);
-    expect(e[0]!.session!.createdAt as number).toBeLessThanOrEqual(e[1]!.session!.createdAt as number);
+    const e = await got(SHARD, u.userId, 3);
+    expect(e[1]!.session!.createdAt as number).toBeLessThanOrEqual(e[2]!.session!.createdAt as number);
     expect(second.json.user.id).toBe(u.userId);
     expect((await until(status, (x) => x.sessionEvents.convert === null)).sessionEvents.journal).toBe(0);
   });
 
   it("a `to` that names a shard kind the app does not declare holds them too: the alarm knows the app's kinds", async ({ onTestFinished }) => {
-    // This file's app declares no kind, so any is taken.
-    const real = Object.getOwnPropertyDescriptor(schema, "manifest")!;
-    onTestFinished(() => void Object.defineProperty(schema, "manifest", real));
-    Object.defineProperty(schema, "manifest", { value: { ...schema.manifest, shards: { sess: {} } }, configurable: true, enumerable: true, writable: true });
+    // This file's app declares no kind, so any is taken. The Worker's schema, with the replica tables, shares this object.
+    const kinds = schema.manifest.shards as Record<string, unknown>;
+    onTestFinished(() => void delete kinds.sess);
+    kinds.sess = {};
     sessionWorld.to = () => "undeclared:x";
     const u = await signUp(h);
     const status = () => inDO(authOf(h, homeOf(h, u.userId)), (i) => i.authStatus!() as Promise<{ sessionEvents: { journal: number; convert: { error: string } | null } }>);
@@ -316,7 +320,7 @@ describe.each(HOSTS)("$name", (h) => {
     await got(SHARD, u.userId, 1);
   });
 
-  it("an alarm that cannot be set does not fail the call that wrote: it is logged, and the next call sends the event", async () => {
+  it("an alarm that cannot be set does not fail the call that wrote: it is logged, and the next call sends the event", async ({ onTestFinished }) => {
     const u = await signUp(h);
     const k = homeOf(h, u.userId);
     await got(SHARD, u.userId, 1);
@@ -329,6 +333,7 @@ describe.each(HOSTS)("$name", (h) => {
         st.setAlarm = async () => Promise.reject(new Error("no alarm today"));
       });
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    onTestFinished(() => void log.mockRestore());
     await swap(true);
     try {
       const second = await call(h, "/sign-in/email", { email: u.email, password });
@@ -459,7 +464,7 @@ describe("one Auth DO", () => {
   afterAll(() => subscribe(SHARD, null));
   beforeEach(() => void ((sessionWorld.to = () => SHARD), (sessionWorld.off = false)));
 
-  it("a subscription turned off leaves no table and no row; on again, it numbers from 1 under a newer epoch and the app shard asks for its users", async () => {
+  it("a subscription turned off leaves no table and no row; on again, it numbers from 1 under a newer epoch and the app shard asks for its users", async ({ onTestFinished }) => {
     const u = await signUp(h);
     await got(SHARD, u.userId, 1);
     await drained(h, 0);
@@ -469,6 +474,7 @@ describe("one Auth DO", () => {
     await inDO(stub, (_i, s) => { for (const q of sessionJournalDropDDL()) s.storage.sql.exec(q); });
     sessionWorld.off = true;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    onTestFinished(() => void warn.mockRestore());
     const warned = () => warn.mock.calls.map((c) => String(c[0])).filter((m) => /auth session events are/.test(m)).map((m) => /are (off|on again)/.exec(m)![1]);
     // The class of this test always has the triggers' DDL; the wrap is what runs without.
     await evictDurableObject(stub);

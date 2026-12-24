@@ -6,6 +6,8 @@ export const schema = defineSchema({
     // What `internal.users.sync` received, as is (the tests check no hidden field ever arrives), and the outbox row's
     // key (`<event>:<id>:recovered:<seq>` for a change the alarm recovered from the journal instead of a hook).
     profiles: defineTable({ userId: v.string(), event: v.string(), key: v.string(), fields: v.array(v.string()), user: v.any() }).index("by_user", ["userId"]),
+    // What the trigger on `auth:subscription` saw (#235, `subscriptions.test.ts`).
+    subscriptionLog: defineTable({ reference: v.string(), change: v.any() }),
     // Auth commands (#235, `commands.test.ts`): one row per run of `commandDone`, a command's `onComplete`.
     // Session events (#235, `session-events.test.ts`), as the subscriber got them.
     sessionEvents: defineTable({ userId: v.string(), event: v.any() }).index("by_user", ["userId"]),
@@ -30,6 +32,12 @@ export { onSession } from "./session-events-world.ts";
 export const sessionEvents = query({
   args: { userId: v.string() },
   handler: (ctx, { userId }) => ctx.db.query("sessionEvents").withIndex("by_user", (q) => q.eq("userId", userId)).collect().map((r) => r.event),
+});
+
+/** What an organization's shard holds of its subscriptions, and what the trigger on them saw (#235, `subscriptions.test.ts`). */
+export const subscriptions = query({
+  args: {},
+  handler: (ctx) => ({ rows: ctx.db.query("auth:subscription" as never).collect() as unknown[], log: ctx.db.query("subscriptionLog").collect().map((r) => r.change as unknown) }),
 });
 
 /** `authOutbox()`'s default target (`internal.users.sync`). */

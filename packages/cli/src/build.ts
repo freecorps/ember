@@ -101,7 +101,16 @@ export function globalRuntimeProblem(schema: { tables?: Record<string, unknown> 
   return `schema.ts declares global indexes ({ global: true } on ${names.join(", ")}), but the bundled @freecorps/ember-runtime does not keep them (its package.json has no "ember": { "globalIndexes" }): the directory would never learn of a row, and no lookup would work. Upgrade @freecorps/ember-runtime to a version with global indexes, or remove the option.`;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; globalIndexes?: unknown } };
+/**
+ * Whether the bundled `@freecorps/ember-runtime` copies subscriptions (#235; its package.json
+ * `"ember": { "subscriptionReplica": 1 }`): an older one's resync of an organization leaves them out, which deletes them
+ * from its shard.
+ */
+export function runtimeSubscriptionReplica(projectDir: string, cliRoot: string = CLI_ROOT): boolean {
+  return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.subscriptionReplica === 1;
+}
+
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
@@ -890,6 +899,9 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
   if (auth?.kind === "local" && local?.sessionEvents) {
     if (!runtimeSessionEvents(project.dir)) throw new Error("auth: ember.replicate.events needs an @freecorps/ember-runtime that delivers session events (#235): update it; nothing was built");
     auth = { ...auth, sessionEvents: true };
+  }
+  if ((local?.replicate as { tables?: Array<{ model: string }> } | null | undefined)?.tables?.some((t) => t.model === "subscription") && !runtimeSubscriptionReplica(project.dir)) {
+    throw new Error("auth: ember.replicate.subscription needs an @freecorps/ember-runtime that copies subscriptions (#235): update it; nothing was built");
   }
   // #217 c6d: N > 1 needs the object form (the build embeds N), an auth package that embeds it and a runtime that runs it.
   const asked = auth?.kind === "local" && loaded ? shardsAsked(loaded.authConfig) : 1;

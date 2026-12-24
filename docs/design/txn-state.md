@@ -1,6 +1,6 @@
 # Transaction state, converted builders and merged streams (#240)
 
-Status: **accepted**, with the answers in §5. A1 and A2 are implemented; B and C are not. Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
+Status: **accepted**, with the answers in §5. A1, A2 and B are implemented; C is not. Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
 (`c556b7ab`) or read in convex-helpers' source.
 
 Many Convex apps build their own `mutation` with convex-helpers: `customMutation` for the permission check, `Triggers.wrapDB` for
@@ -73,7 +73,7 @@ key is absent: a cast, an annotation or an overload can hide a `db`.
 | The identity | Whether there is one, `subject` and `issuer`, followed through constants, parameters, object and array literals and the functions that return it. Where it is lost (`JSON.stringify(who)`, a function that may be another, `arguments`): refused. `email`, `name` and `emailVerified` are read under `claims`, where every Ember token has them: `who.email` becomes `who.claims?.email` when the ctx is one that Convex made (the first parameter of a registered function, through helpers whose every call passes one; never an object of the app, `{ ...ctx, auth }`), every use of the identity and of its aliases is a read by name, a presence check or an argument of the global `console`, the code does not tell `null` from `undefined`, nothing in the app writes to a member `auth` or `getUserIdentity` of any object (nor may, by a computed name or `Object.assign`), and the app's `ember.claims` is written out in place and returns none of the three. Otherwise all its claims stay, with the item. The other claims are the app's, so `if (who.banned) throw` (or `"banned" in who`) would let everyone in: refused |
 | `args` | `{ name: validator }`, a `const` that is one, or `SessionIdArg` (written out as `v.string()`) |
 | The handlers, when `args` is not empty | convex-helpers takes a builder's arguments away before the handler; in Ember they stay. So every function built with it is in sight, declares none of them, and reads its arguments by name, those not among them |
-| `customCtx(triggers.wrapDB)` | Convex's own `mutation`, when each use of that `Triggers` is `wrapDB` or a top-level `register("table", (ctx, change) => ...)` whose function converts, only reads through `innerDb` and reads no other claim. The report has one item for the app, whatever form `wrapDB` has: it names the functions that write, or may write, to a table with a trigger without `wrapDB` (`trigger-writes.ts`), since there the trigger runs only in Ember. Manual when there is one, or when two `Triggers` have the same table; else a review item. It also says that Ember fires no trigger for a write that changes nothing |
+| `customCtx(triggers.wrapDB)` | Convex's own `mutation`, when each use of that `Triggers` is `wrapDB` or a top-level `register("table", (ctx, change) => ...)` whose function converts, only reads through `innerDb` and reads no other claim. The report has one item for the app, whatever form `wrapDB` has: it names the functions that write, or may write, to a table with a trigger without `wrapDB` (`trigger-writes.ts`), since there the trigger runs only in Ember. In Convex a write runs the triggers of the `Triggers` that wraps its `db`, and in Ember those of all: with more than one, it also names the functions and the triggers whose writes reach a table of another (a builder that does so itself, or in a flush, refuses). Manual when there is one, or when two `Triggers` have the same table; else a review item. It also says that Ember fires no trigger for a write that changes nothing |
 | A builder made from itself | `const d = e; const e = d;`, or two builders each built on the other: refused, with an item. The chain is walked without recursion, so its length has no limit |
 | What is seen | A `Triggers`, a `const` or a builder in a module that is taken whole (`import()`, `export * as`, a namespace used as a value) refuses. A file outside the functions folder is read when the app imports it |
 
@@ -140,8 +140,9 @@ Inline object or named `const`, in the same file or imported from another conver
 | `customCtxAndArgs({ args, input })` | As the object form |
 | `customMutation(customA, B)`: a wrapper on a wrapper | `a.use(B)`. Order is the same: A's `input`, then B's |
 | `triggers.wrapDB(ctx)`, as `db` or spread | `ctx`: Ember fires triggers on every write. Where something may keep it (a name, an argument, a list), `{ ...ctx }`: convex-helpers gives an object of its own too, so a member that is set on one of the two is not on the other. Its `db` is another object there as well, with an `insert`, a `patch`, a `replace` and a `delete` of its own; Ember has the one `ctx.db`, and a copy of it would share those four. So an app that wraps gets one manual item (`trigger-builder`) that names each use of a `db` that is not plain. Plain are: a method called on it, also through a constant; a name, or a parameter of a function of the app, whose every use is plain; and what convex-helpers only reads through (`relationships`, `rowLevelSecurity`, `pagination`, `stream`, `validators`; of `rowLevelSecurity` the second argument alone, since its rules get the first). A write to it, a comparison, and any other place it is put (a member, a setter, a list, what a function answers, a class, a package) is named there and not followed further, so this names more than it must. Not seen: a package that is given the whole `ctx`, and a `db` found by enumerating a `ctx` (`Object.values(ctx)`) or by a key that is not known, where nothing says that it is a `ctx`. Other fields added in the same place stay. Every `return` must wrap: a mix refuses, and so does `{ ...triggers.wrapDB(ctx), ...ctx }`, whose `db` is the plain one |
-| `ctx.innerDb` reads, in a trigger | `ctx.db`, synchronous: the two read the same. A trigger that may write through it, or hands it on, refuses every write to its table until B |
-| `ctx.innerDb` writes, in a trigger | `ctx.db`, and the flag of "`innerDb` writes" below. With B, which has the engine side |
+| `ctx.innerDb` reads, in a trigger | `ctx.db`, synchronous: the two read the same. A trigger that hands it on refuses every write to its table |
+| `ctx.innerDb` writes, in a trigger | `ctx.db`, and the flag of "`innerDb` writes" below |
+| `{ ...ctx, touched }` in `wrapDB`, for the triggers to fill | A `defineTxnState` (§3 "Codemod mapping"). When nothing else is left of the builder, it is its base |
 | `returns` | Unchanged |
 
 The arguments keep A1's rule: a builder is a stub when a handler (or `onSuccess`) uses its whole `args`, or when it and a function built with it declare
@@ -173,7 +174,8 @@ to: in convex-helpers a write through the plain `ctx.db` fires none, in Ember ev
 
 One trap: a trigger that reads a field the builder added (`triggers.wrapDB({ ...ctx, viewer })`, then `ctx.viewer` in the trigger).
 Ember's triggers also run in jobs and dashboard edits, and get a plain `TriggerCtx`. Such a trigger is converted to **throw**, not to
-read `undefined`, until it is rewritten. With B, the builder puts the value in a slot and the trigger reads it from there.
+read `undefined`, until it is rewritten. A value that needs nothing of the call becomes a slot
+(§3). One read from it, such as `viewer`, does not: the trigger reads it itself (`ctx.auth`), or the builder puts it in a slot by hand.
 
 The same for who is calling: a trigger gets the `auth` of the `ctx` that was wrapped, and in Ember always the one of who calls. When the app may have put another there (`ctx.auth = system`, `wrapDB({ ...ctx, auth })`, a helper whose callers are not all seen) and the trigger uses `ctx.auth`, the trigger refuses, with a manual item.
 
@@ -205,9 +207,10 @@ The codemod decides per table, over the writes the app's triggers make, those in
 | --- | --- |
 | All through `innerDb` | `ctx.db`, and `nested: false` on each of the app's triggers of `t` |
 | All through the wrapped `ctx.db`, or `t` has no trigger | `ctx.db`, no flag |
-| Some of each | Manual item naming the calls |
-| Table not known | Counts as a write to every table with triggers |
-| `innerDb` in a flush or a handler, on a table with triggers | Manual item naming the call |
+| Some of each | Manual: the trigger that writes through `innerDb` refuses every write to its table, and its item names `t` |
+| Table not known (no name, and an id whose type is not `Id<"t">`), or what a builder added to `ctx` that is more than data (`ctx.put(...)`) | Counts as a write to every table with triggers |
+| `innerDb` in a flush | The builder is a stub |
+| `innerDb` in a handler | The function stays async and has a manual item naming the call |
 
 ## 3. B: `defineTxnState`
 
@@ -221,12 +224,13 @@ ctx.txn.get(searchRun).add(id);   // in handlers, .use(), triggers, flushes
 ```
 
 `create` runs on the first `get` in a transaction. `flush` is optional: without it the slot only carries values. Slots are known by
-object identity; two with one name throw at definition. A query has no `ctx.txn`.
+object identity; two with one name throw `InvalidTxnState` at the second one's first use, not at definition: a module evaluated twice (codegen, a hot
+reload) defines each slot twice, and only one of them ever runs. A query has no `ctx.txn`.
 
 ### Where the flush runs
 
 Inside `mutate()`, after the handler, its `onSuccess` hooks and the `returns` check, before the mutation's result is built. Used slots
-flush by `order`, then by name.
+flush by `order`, then by name. Slots of one order may fill each other while they flush: they are one step.
 
 | Subject | Behaviour |
 | --- | --- |
@@ -257,10 +261,77 @@ flush by `order`, then by name.
 
 ### Codemod mapping
 
-An object made in the builder's `input`, put on `ctx`, filled by triggers and written out in `onSuccess` becomes a slot when its
-creation needs nothing from `ctx` and `onSuccess` calls one function on it. Several become slots with `order` 1, 2, 3 in the order
-`onSuccess` flushes them. Reads of `ctx.<name>` become `ctx.txn.get(<name>)`. A condition between flushes, or a flush that uses the
-mutation's `args` or `result`, is manual. The builder is then a stub, by A1's rule.
+`states.ts`. A value of the literal given to `wrapDB` that a trigger reads becomes a slot when the whole builder is in these forms. Each is a
+list of what is accepted, and anything else refuses.
+
+- **What makes it is a value of the language and nothing else**: literals (strings, numbers, booleans, `null`, arrays and objects of them, with
+  no spread and no computed key), `new Set/Map/Array(...)` of such, or a call without arguments of a function whose whole body is one `return` of
+  those, and so on down. A name of the module, an operator, a class of the app, or one statement more in the function refuses: a slot is made on
+  the first `get`, not when `input` runs, so what else that code does would run at another time or not at all.
+- **The literal given to `wrapDB`** is `...ctx`, keys written out, and spreads of an object whose keys are known and are none of these. `input`
+  uses the value there and in `onSuccess` only.
+- **`input` is a function that only builders use.** One with a name that other code calls (`(await withRuns(ctx)).ctx`, a helper for tests) refuses:
+  what is written through that `ctx` is flushed there only if the caller runs `onSuccess`, and in Ember always. Its type may be used.
+- **`onSuccess` does nothing but flush**, each value once, one after the other, always: `await reindex(ctx, touched)`, there or in a function that
+  only does that. `return` counts as the last statement of a function, never in a loop or a block. A condition, a call that is not awaited, a flush that
+  uses `args` or `result`, `Promise.all` or any other work refuses. Several become slots with `order` 1, 2, 3 in the order they are flushed.
+- **A check of one value after its flush stays**: `if (touched.size > 100) throw new Error("...")` goes, word for word, to the end of that slot's
+  `flush`. It asks about that value alone (its `size`, `length` or fields against literals, or a function whose whole body is that), and must not hold for a
+  value that nothing used, which Ember does not flush. Any other check refuses. None is deleted.
+- **A flush reads nothing of `ctx` that a builder added**, but for the slots: it gets the `ctx` of every mutation.
+- **No flush uses what was flushed**, itself or through the triggers its writes run: in Convex what is added then is never written out, and in Ember
+  every such call fails with `TxnStateFlushed`. It refuses with a check after both or without one, and the item names the value and the flush.
+- **The builder under it has no `onSuccess`**: convex-helpers runs that one after this one's, and in Ember every flush is last. One in a builder over it
+  is right as it is.
+- **Every `ctx.touched` in the app is a read**, and becomes `ctx.txn.get(touchedState)`. An assignment, `const { touched } = ctx`, `const { ...rest } = ctx` and then
+  `rest.touched`, `ctx["touched"]`, or one whose object may be that `ctx` and is not known to be, refuses. By its type it may be when that asks for nothing
+  the `ctx` does not have (`{ touched?: Set<string> }`), in any file that the app's functions import: a type is only ever a reason to refuse. An object of the app that a helper
+  may take for the `ctx` (`note({ touched: new Set() } as LoanCtx)`) refuses too. A helper's `ctx` loses it from its type: `Omit<LoanCtx, "touched">`.
+- **A `ctx` that has it is in sight wherever it goes**, whatever any type says of it. The `ctx` of each function built with it, of the builders over it, of the triggers and of the
+  flushes is followed, through other names, spreads, objects, lists and what functions return; a name that may be one of several is all of them. A use is one of those reads,
+  another member's name, or an argument of functions that are all known and followed. `k in ctx`, `for (k in ctx)`, `Object.keys(ctx)`, `Reflect.get`, `ctx[k]`,
+  `list.push(ctx)`, `TOOLS.get("note")(ctx)`, `Promise.resolve(ctx).then(...)`, `note.call(ctx)`, a copy that may have another value in its place (`{ ...ctx, ...more() }`), a handler that is
+  not found or may be another, a definition in a file that is not converted and a builder that is handed on refuse: there the value may be asked for without a read that is rewritten.
+- **A file that is not converted has no reads.** A module outside the functions folder that the codemod does not copy (it imports nothing of Convex) keeps its `ctx.touched`, so
+  a builder whose `ctx` comes to one refuses: type its parameter with Convex's `MutationCtx`, or move it into the folder.
+- **A package may be given it when it only takes it**: `await limiter.limit(ctx, "lend")`. All of this must be seen in the package's own types and in the app (`packages/cli/src/migrate/packaged.ts`):
+  - Its declared return type is plain data, promises of that or `void`: no `any`, `unknown`, `object`, type parameter, function or class at any depth.
+  - The parameter that gets the `ctx` names one of Convex's members (`{ runMutation: ... }`), and neither the value's own name (`{ db, touched? }`) nor any name (an index signature).
+  - All else that it is given is safe. That is told by the value, never by its type: a type is a lower bound, and a `{ name: string }` may have a callback too, through a parameter, a return type, a type parameter,
+    a subclass or a cast. Safe is:
+    - a primitive, by its type. One with more on it is only that when the rest names no function: an id is, `string & { onHit: ... }` is not;
+    - a literal, with safe values in it: an object without accessors, a list, one of two (`a ? {...} : {...}`), or a function that cannot tell a `ctx` from data;
+    - a `const` of such a literal, or a function of the app of that kind, that nothing else touches. Each use of it reads a primitive of it (`LIMITS.rate`), calls it when it is a function, or gives it to the same
+      package. An assignment to a member, `Object.assign`, `Object.defineProperty`, another name for it, a function of the app or another package that gets it, a list or a `return` refuse;
+    - what Convex generates (`components.limiter`, `internal.books.lend`), and the `ctx`;
+    - what the same package made (`new Limiter(...)`, what its calls answer), when nothing of the app is put on it.
+    What a call answers may go anywhere when it is plain data, the call gets the `ctx` and all else it gets is written in place (`limiter.limit(ctx, "lend")`), and nothing that the
+    app gave the package has its type. Of any other call it may be an object that the package holds (`wrap(options)`, `last()`), and the app may put a function on it later: read its members.
+    Everything else refuses: a call, a `let` or a parameter that is no primitive, an instance of a class, an object of another package.
+  - What the call is on is the package's own: its import, or what it made, in a `const`.
+  - And that is so of every call of that package in the app, in any file. A function of the package that is used as a value (`hooks.forEach(onHit)`), an instance in an object, a field or a parameter, a class
+    of it that is extended, and its module taken whole refuse too: there a call may not be seen. The modules of `convex-helpers` count one by one.
+  - A function that cannot tell a `ctx` from data: `new Aggregate(components.books, { sortKey: (book) => book._creationTime })`. Whatever its parameters are declared as, it is read as if each were, or held, the
+    `ctx`: it may read members by any other name, choose, calculate, and call the language's own methods and functions of the app that do no more. The value's name, a computed key, a list of members, `this`,
+    `arguments`, putting anything outside itself, or a call that is not known, and it is not safe (`packages/cli/src/migrate/blind.ts`).
+  - This refuses more than it must. The item says what converts it: each thing in place, or in a constant that nothing else uses.
+- **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; a call that gets the `ctx` and answers an object that the package holds, with more on it than it was given (`last(ctx): Stamped`); a function of the app that one package was given and passes to another package; a value that comes from `any` or `unknown` and is typed as a text, a number or
+  an enum, but is an object when it runs; and a `ctx` that the app makes up from entries and casts
+  (`Object.fromEntries([["touched", ...]]) as LoanCtx`), beside a real one.
+
+Three things change, and the items say them. Every mutation has the slot, also one built without this builder. A value that nothing used is not flushed, where
+`onSuccess` ran each time. And when the trigger that fills it throws and the handler catches that, Convex goes on, and Ember undoes the write and fails with
+`TxnStateRolledBack`: a write that may fill one inside a `try` with a `catch` is a `manual` item with the functions that do it.
+
+The first matters where code asks for the value: a helper with an optional field (`ctx.touched?.add(id)`, `if (ctx.touched) ... else ...`,
+`ctx.touched ?? new Set()`) or an optional argument. In Convex a mutation built without the builder had none, in Ember it has one, and it is
+flushed. The codemod follows each mutation's `ctx` into the app's functions. One that comes to such a read and is built without the builder is
+named in a `manual` item, and so is a read whose callers it does not see. When the read is in a function that others call, the item also names those that may come
+to it: a mutation, a query or an action whose `ctx` goes where it is not followed, or whose handler is not written in place or may be another (`handler: logged(...)`,
+`mutation(def)`, `{ handler, ...base }`); what is defined through a builder that is used for more than a definition or another builder (`{ m: mutation }`, `[mutation]`,
+`test ? internalQuery : mutation`, `wrap(mutation)`); and a function given to a package, which may run it in a mutation of its own (`new Pool(..., { onComplete })`). What a package is given and is not safe, as above, may
+have such a function, and so may what a function of the package is called with where it is used as a value: both are named. The item about
+triggers that now also run for functions built without `wrapDB` names the same ones. A query or an action has no `ctx.txn`, so it fails there; one that is seen to come to the read makes the builder a stub.
 
 The accumulators may also be one literal record, with a loop over it:
 
@@ -272,7 +343,7 @@ const start = () => Object.fromEntries(Object.keys(RUNS).map((k) => [k, RUNS[k].
 
 Each key becomes a slot, with `order` its place in the record. The codemod recognizes the record of `{ create, flush }` (through an identity helper or
 not), the function that creates one of each, spread into the ctx given to `wrapDB`, and the loop in `onSuccess`. The app's own "gained work after its
-flush" check goes away: `TxnStateFlushed` is that check. Triggers that read `ctx.search` and hand it to a helper read `ctx.txn.get(search)`.
+flush" check (`if (RUNS[k].pending(ctx[k])) throw ...`, in a loop too) stays at the end of each slot's `flush`. Triggers that read `ctx.search` and hand it to a helper read `ctx.txn.get(search)`.
 If the loop cannot be proven to flush each key once and in order, the builder is a stub and its item says to write the slots by hand.
 
 ## 4. C: `mergeStreams`
