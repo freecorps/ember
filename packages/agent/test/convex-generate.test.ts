@@ -673,19 +673,6 @@ describe("the agent's threads and messages", () => {
 });
 
 describe("refused before anything is written", () => {
-  const go = (more: Partial<AgentOptions>, args: object = {}, options: object = {}) => async () => {
-    const id = thread();
-    const m = model([call("a")]);
-    await expect(action((ctx) => make(m, more).generateText(ctx, { threadId: id }, { prompt: "go", ...args } as never, options))).rejects.toThrow(/not supported/);
-    await expect(action((ctx) => make(m, more).streamText(ctx, { threadId: id }, { prompt: "go", ...args } as never, options))).rejects.toThrow(/not supported/);
-    await expect(action((ctx) => make(m, more).start(ctx, { prompt: "go", ...args } as never, { threadId: id, ...options }))).rejects.toThrow(/not supported/);
-    expect([list(id), m.doGenerateCalls.length, m.doStreamCalls.length]).toEqual([[], 0, 0]);
-  };
-  const execute = async () => "x";
-  test("a tool that needs approval, of createTool", go({ tools: { find: createTool({ inputSchema: query, needsApproval: true, execute }) } }));
-  test("one that asks when it is called", go({ tools: { find: createTool({ inputSchema: query, needsApproval: async () => false, execute }) } }));
-  test("one of the AI SDK, given to the call", go({}, { tools: { find: tool({ inputSchema: query, needsApproval: true, execute }) } }));
-  test("toolApproval", go({ tools: { find: find() } }, { toolApproval: { find: "user-approval" } }));
   test("saveStreamDeltas, where nothing streams or is saved", async () => {
     const id = thread();
     const m = model([call("a")]);

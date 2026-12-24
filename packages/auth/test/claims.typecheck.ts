@@ -12,7 +12,7 @@ type Session = { sid: string; email: string; name: string; emailVerified: boolea
 const plain = defineAuth({ emailAndPassword: { enabled: true } });
 assert<Equal<ClaimsOf<typeof plain>, Session>>();
 
-// The organization plugin adds the active organization; `ember.claims` adds its own, optional (only JWTs carry them).
+// The organization plugin adds the active organization; `ember.claims` adds its own, optional (a JWT from before a deploy lacks a new one).
 const full = defineAuth({
   plugins: [organization()],
   ember: { claims: (s) => ({ role: (s.user.role === "admin" ? "admin" : "member") as "admin" | "member", plan: 1 }) },

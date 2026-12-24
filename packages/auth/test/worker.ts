@@ -5,7 +5,7 @@ import { emberAuthLazy, type EmberAuthLazy } from "../src/lazy.ts";
 import { withInternalRefreshForTests, withRotationDelayForTests } from "../src/refresh/test-flag.ts";
 import { withTestShards, type AuthDeadline, type RouteTrace } from "../src/shards/flag.ts";
 import { authStub } from "../src/stub.ts";
-import { defineAuth, resolveAuthConfig, type EmberAuthConfig } from "../src/define.ts";
+import { defineAuth, resolveAuthConfig, type AuthSession, type EmberAuthConfig } from "../src/define.ts";
 import { authStaticSettings, secretOf, staticIssuer, staticSettingsOfResolved } from "../src/settings.ts";
 import { shardedRefresh } from "../src/refresh/worker-path.ts";
 import type { RemoteAnswer, RemoteOp } from "../src/shards/router.ts";
@@ -738,6 +738,33 @@ export const skewAuth = emberAuth(skewConfig, { project: "acme", binding: "AUTH_
 export const skewLazy = emberAuthLazy(async () => ({ default: skewConfig }), { project: "acme", binding: "AUTH_SKEW", env: skewEnv as never, static: authStaticSettings(skewConfig)! });
 export const SkewAuth = skewAuth.Auth;
 
+/** The test config with no `ember.claims`: an app that pays nothing for them (#651), in its own object (`AUTH_PLAIN`). */
+export const plainConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(config, e as Record<string, unknown>) as EmberAuthConfig;
+  const { claims: _claims, ...ember } = c.ember ?? {};
+  return { ...c, ember } as EmberAuthConfig;
+});
+export const plainAuth = emberAuth(plainConfig, { project: "acme", binding: "AUTH_PLAIN", apiKeys: true });
+export const PlainAuth = plainAuth.Auth;
+/** The same Worker side over `Auth`'s object, whose cookies it signs alike: how a Worker without `ember.claims` verifies them. */
+export const plainVerifier = emberAuth(plainConfig, { project: "acme" });
+export const plainStatic = staticSettingsOfResolved(resolveAuthConfig(plainConfig, env as unknown as Record<string, unknown>));
+
+/** `ember.claims` as a test sets it (test/claims.test.ts), on one Auth object and on two Auth shards. */
+export const claimsSwitch: { claims: (s: AuthSession) => Record<string, unknown> | Promise<Record<string, unknown>> } = { claims: () => ({}) };
+const claimsConfig = (shards: { shards: number; locationHint: string } | undefined) =>
+  defineAuth({
+    emailAndPassword: { enabled: true },
+    rateLimit: { enabled: false },
+    user: { additionalFields: { role: { type: "string", required: false, input: false }, note: { type: "string", required: false, input: false, returned: false } } },
+    plugins: [organization(), emberApiKey({ enableSessionForAPIKeys: true })],
+    ember: { claims: (s) => claimsSwitch.claims(s), fetchTimeoutMs: 100, ...shards },
+  });
+export const claimsAuth = emberAuth(claimsConfig(undefined), { project: "acme", binding: "AUTH_CLAIMS", apiKeys: true });
+export const ClaimsAuth = claimsAuth.Auth;
+export const claimsShardsAuth = emberAuth(claimsConfig({ shards: 2, locationHint: "weur" }), { project: "acme", binding: "AUTH_CLAIMS_SHARDS", apiKeys: true });
+export const ClaimsShardsAuth = claimsShardsAuth.Auth;
+
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
 export const pwUserEvents: { event: string; user: Record<string, unknown> }[] = [];
 
@@ -846,6 +873,7 @@ export default {
       : which === "shards-rl" ? shardsRlAuth
       : which === "rerun" ? rerunAuth
       : request.headers.get("x-lazy") === "1" ? lazyAuth
+      : request.headers.get("x-auth") === "plain" ? plainAuth
       : auth;
     const handled = await a.fetch(request);
     if (handled) return handled;

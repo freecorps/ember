@@ -73,6 +73,9 @@ export const ember = {
    */
   readSession: false,
   sessionReads: 0,
+  /** `ember.claims`' `tier` of a user, and the error it throws while set (#651, `claims.test.ts`). */
+  tiers: new Map<string, string>(),
+  claimsFail: undefined as string | undefined,
   /** Set: the app's `user` hooks (`databaseHooks`), which run inside a write's transaction (#235's command tests). */
   userHook: null as null | ((op: "create" | "update" | "delete", user: Record<string, unknown>, ctx: unknown) => Promise<false | void>),
 };
@@ -103,10 +106,15 @@ export default defineAuth((env) => ({
   ember: {
     fetchTimeoutMs: FETCH_TIMEOUT_MS,
     // Who is really acting: an admin impersonating a user (RFC 8693 `act`), and anonymous users, visible to ctx.auth.
-    claims: ({ session, user }) => ({
-      ...(typeof session.impersonatedBy === "string" ? { act: { sub: session.impersonatedBy } } : {}),
-      ...(user.isAnonymous === true ? { anon: true } : {}),
-    }),
+    claims: ({ session, user }) => {
+      if (ember.claimsFail) throw new Error(ember.claimsFail);
+      const tier = ember.tiers.get(user.id);
+      return {
+        ...(typeof session.impersonatedBy === "string" ? { act: { sub: session.impersonatedBy } } : {}),
+        ...(user.isAnonymous === true ? { anon: true } : {}),
+        ...(tier === undefined ? {} : { tier }),
+      };
+    },
   },
   databaseHooks: {
     user: {

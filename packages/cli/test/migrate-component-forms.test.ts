@@ -54,6 +54,8 @@ export const pool = pools[0]!;
     changed: `let late = new Migrations(components.migrations); export const changed = late.define(${spec});`,
     key: `const K = "migrateOne"; export const key = moves.define({ table: "loans", [K]: ${MOVE} } as any);`,
     after: `const more = { migrateOne: ${MOVE} }; export const after = moves.define({ table: "loans", migrateOne: async () => {}, ...more } as any);`,
+    fixed: `class Steps { static async late(ctx: any) { await ctx.db.insert("notes", { text: "x" }); } } export const fixed = moves.define({ table: "loans", migrateOne: Steps.late });`,
+    ended: `class Ends { async done(ctx: any) { await ctx.db.insert("notes", { text: "x" }); } } const ends = new Ends(); export const ended = pool.defineOnComplete({ handler: ends.done });`,
     given: `const o: any = JSON.parse("{}"); export const given = kit.moves.define(o);`,
   };
   /** Not of a component: they have the names alone. */
@@ -84,6 +86,7 @@ import { Workpool } from "@convex-dev/workpool";
 const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "fixed window", rate: 1, period: 60000, start: 0 } });
 const pool = new Workpool(components.noticePool, {});
 const take = async (ctx: MutationCtx) => (await limiter.limit(ctx, "ask")).ok;
+const named = async (ctx: MutationCtx, key: string) => (await limiter.limit(ctx, "ask", { key })).ok;
 const slow = async (ctx: MutationCtx, k: string) => { if (k === "a") await ctx.db.query("notes").first(); return take(ctx); };
 export const note = internalMutation({ args: { text: v.string() }, handler: async (ctx, { text }) => { await ctx.db.insert("notes", { text }); } });
 export const noted = internalMutation({ args: { workId: v.string(), context: v.optional(v.any()), result: v.any() }, handler: async () => {} });
@@ -96,6 +99,12 @@ export const noted = internalMutation({ args: { workId: v.string(), context: v.o
     looped: over("looped", `{ let n = 0; for (const _ of [1, 2]) if (await take(ctx)) n++; return n; }`),
     caught: over("caught", `{ try { await ctx.db.query("notes").first(); } catch { return null; } return (await limiter.limit(ctx, "ask")).ok; }`),
     skipped: over("skipped", `{ const n = k === "a" && (await ctx.db.query("notes").first()); return [n, (await limiter.limit(ctx, "ask")).ok]; }`),
+    // (A wait in the arguments of the call itself, of the helper that makes it, as a default; and a jump over one.)
+    argument: over("argument", `(await limiter.limit(ctx, "ask", { key: k === "a" ? (await ctx.db.query("notes").first())?.text : k })).ok`),
+    handed: over("handed", `await named(ctx, k === "b" ? k : ((await ctx.db.query("notes").first())?.text ?? "b"))`),
+    defaulted: over("defaulted", `{ const { text = (await ctx.db.query("notes").first())?.text ?? "b" } = k === "a" ? {} : { text: k }; return (await limiter.limit(ctx, "ask", { key: text })).ok; }`),
+    jumped: over("jumped", `{ find: { if (k === "b") break find; await ctx.db.query("notes").first(); } return (await limiter.limit(ctx, "ask")).ok; }`),
+    chained: over("chained", `{ (k === "a" ? [k] : undefined)?.push((await ctx.db.query("notes").first())?.text ?? ""); return (await limiter.limit(ctx, "ask")).ok; }`),
     enqueued: over("enqueued", `await pool.enqueueMutation(ctx, internal.a.note, { text: k }, k === "a" ? { onComplete: internal.a.noted } : {})`),
   };
   const even = {
@@ -103,6 +112,8 @@ export const noted = internalMutation({ args: { workId: v.string(), context: v.o
     whole: over("whole", `limiter.limit(ctx, "ask")`),
     after: over("after", `{ const n = await ctx.db.query("notes").first(); if (n) return null; return (await limiter.limit(ctx, "ask")).ok; }`),
     given: over("given", `await take(ctx)`),
+    always: over("always", `(await limiter.limit(ctx, "ask", { key: (await ctx.db.query("notes").first())?.text ?? k })).ok`),
+    chosen: over("chosen", `{ if ((await ctx.db.query("notes").first()) && k === "a") return null; const names = [\`${"$"}{(await ctx.db.query("notes").first())?.text}\`]; return names.length ? (await limiter.limit(ctx, "ask", { key: "chosen" })).ok : null; }`),
     alike: over("alike", `await pool.enqueueMutation(ctx, internal.a.note, { text: k }, { onComplete: internal.a.noted })`),
   };
   const file = lines(LIMITER, { ...byTurns, ...even });
@@ -117,7 +128,7 @@ export const noted = internalMutation({ args: { workId: v.string(), context: v.o
   test("those with no item do what they did", async () => {
     expect((await check(a.dir)).diagnostics).toEqual([]);
     const t = await load(a.dir, ["a"]);
-    expect(await t.mutation(api.a.once, {})).toEqual([true, false]);
+    for (const name of ["once", "always", "chosen"]) expect(await t.mutation(api.a[name], {}), name).toEqual(name === "always" ? [true, true] : [true, false]);
   });
   test("two enqueues beside each other keep their order only when both wait as often", () => {
     const two = lines(LIMITER, Object.fromEntries(Object.entries({
@@ -157,7 +168,6 @@ const pool = new Workpool(components.noticePool, {});
     hook: `new Agent(components.agent, { name: "Guide", languageModel: model, onSaveMessages: async () => {} });`,
     spread: `new Agent(components.agent, { name: "Guide", ...outside });`,
     search: `new Agent(components.agent, { name: "Guide", languageModel: model, contextOptions: { searchOptions: { limit: 3, vectorSearch: true } } });`,
-    approval: `createTool({ description: "x", inputSchema: outside, needsApproval: async () => true, execute: async () => "" });`,
     member: [`const own = { ask: { kind: "fixed window", rate: 1, period: MINUTE, shards: 3 } } as const;`, limiter("{ ask: own.ask }")],
     paused: `new Workpool(components.noticePool, { maxParallelism: 0 });`,
     fromEnv: `new Workpool(components.noticePool, { maxParallelism: Number(process.env.JOBS) });`,
@@ -178,6 +188,8 @@ const pool = new Workpool(components.noticePool, {});
     kept: say(`{ threadId, prompt: "x", agentName: "Guide", metadata: { status: "success" } }`),
     maybe: say(`{ threadId, prompt: "x", ...(threadId ? { userId: "u" } : {}) }`),
     tool: `createTool({ description: "x", inputSchema: outside, needsApproval: false, execute: async () => "" });`,
+    approval: `createTool({ description: "x", inputSchema: outside, needsApproval: async () => true, execute: async () => "" });`,
+    policy: `async (ctx: any) => { const { thread } = await guide.continueThread(ctx, { threadId: "t" }); await thread.streamText({ prompt: "x", toolApproval: { lend: "user-approval" } } as any); };`,
     stream: `async (ctx: any) => { const { thread } = await guide.continueThread(ctx, { threadId: "t" }); await thread.streamText({ prompt: "x" }, { saveStreamDeltas: true }); };`,
   };
   /** `[what comes before it, the value]` */
@@ -192,6 +204,38 @@ const pool = new Workpool(components.noticePool, {});
     expect(of("`embeddingModel` of `Agent`")).toContain("@freecorps/ember-agent/convex does not take it");
     expect(of("maxParallelism: 0")).toContain("takes a whole number from 1 to 1000");
     expect(of("maxParallelism: Number")).toContain("is not read here, and @freecorps/ember-workpool/convex takes a whole number from 1 to 1000");
+  });
+});
+
+describe("the answers to a tool call that waits for one", () => {
+  const TOP = `${HEAD}import { Agent, type ToolCallApprovalDecision } from "@convex-dev/agent";
+declare const model: any;
+const guide = new Agent(components.agent, { name: "Guide", languageModel: model });
+`;
+  const ids = `args: { threadId: v.string(), approvalId: v.string() }`;
+  const answers = {
+    yes: `export const yes = mutation({ ${ids}, handler: async (ctx, a) => { const { messageId } = await guide.approveToolCall(ctx, a); await ctx.db.insert("notes", { text: messageId }); return messageId; } });`,
+    no: `export const no = mutation({ ${ids}, handler: async (ctx, { threadId, approvalId }) => (await guide.denyToolCall(ctx, { threadId, approvalId, reason: "too dear" })).messageId });`,
+    all: `const respond = async (ctx: MutationCtx, threadId: string, decisions: ToolCallApprovalDecision[]) => await guide.respondToToolCallApprovals(ctx, { threadId, decisions }); export const all = mutation({ ${ids}, handler: async (ctx, a) => { await respond(ctx, a.threadId, [{ approvalId: a.approvalId, approved: true }]); } });`,
+  };
+  const goesOn = {
+    yesOn: `export const yesOn = mutation({ ${ids}, handler: async (ctx, a) => { await guide.approveToolCall(ctx, { ...a, generate: true }); } });`,
+    noOn: `export const noOn = mutation({ ${ids}, handler: async (ctx, a) => { await guide.denyToolCall(ctx, { ...a, generate: { handler: internal.a.go } }); } });`,
+    allOn: `export const allOn = mutation({ ${ids}, handler: async (ctx, { threadId, approvalId }) => { await guide.respondToToolCallApprovals(ctx, { threadId, decisions: [{ approvalId, approved: false }], generate: true }); } });`,
+  };
+  const file = lines(TOP, { ...answers, ...goesOn });
+  const a = convert("approvals", { "a.ts": file.text });
+
+  test("are synchronous, and of the types of the entry", async () => {
+    for (const line of a.out("a.ts").split("\n").filter((l) => /export const (yes|no|all) /.test(l))) expect(line).not.toMatch(/async|await/);
+    // (`generate` alone is an error: of each of its lines, and of no other.)
+    const at = (l: string) => `a.ts:${a.out("a.ts").split("\n").findIndex((x) => x.startsWith(`export const ${l} `)) + 1}`;
+    const { diagnostics } = await check(a.dir);
+    expect(diagnostics.filter((d) => !d.includes("'./_generated/api'")).map((d) => /^a\.ts:\d+/.exec(d)?.[0])).toEqual(["yesOn", "noOn", "allOn"].map(at));
+  });
+  test("`generate`, which goes on by itself in Convex and is refused here, is an item", () => {
+    expect(file.hit(a.manual, "a.ts", "convex-component")).toEqual(Object.keys(goesOn).sort());
+    expect(a.manual.find((m) => m.includes("Agent.approveToolCall"))).toContain("`generate`");
   });
 });
 
@@ -230,6 +274,38 @@ describe("the component itself", () => {
     expect(file.hit(manual, "a.ts", "convex-component")).toEqual([...Object.keys(wrong), "pattern"].sort());
     expect(manual.find((m) => m.includes("lib.status"))).toContain("has no such function, or one with other arguments or another result");
     expect(manual.find((m) => m.includes("`logLevel`"))).toContain("the option `logLevel` of `components.noticePool.lib.cancel`");
+  });
+});
+
+describe("the component under another name", () => {
+  const ASKED = `import { query } from "./_generated/server";\nimport { v } from "convex/values";\n`;
+  const ask = (from: string, name: string) => `${ASKED}${from}\nexport const state = query({ args: { id: v.string() }, handler: async (ctx, { id }) => await ctx.runQuery(${name}.noticePool.lib.status, { id }) });\n`;
+  const { manual } = convert("other-names", {
+    "own.ts": ask(`import { components as parts } from "./_generated/api";`, "parts"),
+    "whole.ts": ask(`import * as gen from "./_generated/api";`, "gen.components"),
+    // Through modules of the app.
+    "on.ts": `export { components } from "./_generated/api";\nexport { components as parts } from "./_generated/api";\n`,
+    "onOwn.ts": ask(`import { components } from "./on";`, "components"),
+    "onNamed.ts": ask(`import { parts as p } from "./on";`, "p"),
+    "star.ts": `export * from "./_generated/api";\n`,
+    "onStar.ts": ask(`import { components } from "./star";`, "components"),
+    // Handed on in a way that is not followed: an item there.
+    "plain.ts": `import { components } from "./_generated/api";\nexport { components };\n`,
+    "again.ts": `import { components } from "./_generated/api";\nexport { components as parts };\n`,
+    "object.ts": `import { components } from "./_generated/api";\nexport const all = { components };\n`,
+    "default.ts": `import { components } from "./_generated/api";\nexport default components;\n`,
+    "space.ts": `export * as gen from "./_generated/api";\n`,
+    "taken.ts": `import * as gen from "./_generated/api";\nexport const { components: parts } = gen;\n`,
+    "loaded.ts": `export const parts = async () => (await import("./_generated/api")).components;\n`,
+    // Another thing of that name, and the other names of the module.
+    "others.ts": `import * as gen from "./_generated/api";\nimport { internal } from "./_generated/api";\nconst components = { noticePool: { lib: { status: 1 } } };\nexport const one = () => [components.noticePool.lib.status, gen.internal, internal];\nexport const two = (gen: { components: { noticePool: number } }) => gen.components.noticePool;\n`,
+  });
+
+  test("is followed, and where it is handed on it is an item", () => {
+    const files = (what: string) => [...new Set(manual.filter((m) => m.includes(what)).map((m) => m.slice(0, m.indexOf(":"))))].sort();
+    expect(files("has no such function")).toEqual(["onNamed.ts", "onOwn.ts", "onStar.ts", "own.ts", "whole.ts"]);
+    expect(files("what is read of it is not followed")).toEqual(["again.ts", "default.ts", "loaded.ts", "object.ts", "plain.ts", "space.ts", "taken.ts"]);
+    expect(files("")).toHaveLength(12);
   });
 });
 
