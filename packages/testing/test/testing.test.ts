@@ -142,6 +142,28 @@ describe("emberTest", () => {
     expect((await expectError(t.action(api.messages.orgAction, {}, { shard: "org:x" }), api.messages.orgAction, "TooLong")).data).toEqual({ max: 1 });
   });
 
+  it("an operator of fromAuth: queries, mutations and actions on the shard they name, and only where there is a tenant", async () => {
+    const open = { org: fromAuth("org", { operator: { claim: "platformRole", in: ["support"] } }) } as const;
+    const staff = {
+      add: mutation({ shard: open, args: { what: v.string() }, handler: (ctx, { what }) => void ctx.db.insert("log", { what }) }),
+      who: query({ shard: open, handler: (ctx) => [ctx.auth.operator?.value ?? null, ctx.auth.getUserIdentity()?.claims?.org ?? null] }),
+      act: action({ shard: open, handler: async (ctx): Promise<unknown> => [ctx.auth.operator?.value ?? null, await ctx.runQuery(unsafeRef<"query">("staff:who"))] }),
+    };
+    const t = emberTest({ schema, modules: { messages, staff } });
+    const on = { shard: "org:a" };
+    const [add, who, act] = [unsafeRef<"mutation">("staff:add"), unsafeRef<"query">("staff:who"), unsafeRef<"action">("staff:act")];
+    // No `exp` to write in a test; `operator` cannot be given.
+    const oz = t.withIdentity({ subject: "oz", claims: { org: "home", platformRole: "support" } });
+    const eve = t.withIdentity({ subject: "eve", claims: { org: "home" }, operator: { claim: "platformRole", value: "support" } } as never);
+    await expect(oz.query(who, {}, on)).rejects.toMatchObject({ code: "WrongShard" });
+    await expect(oz.action(act, {}, on)).rejects.toMatchObject({ code: "WrongShard" });
+    await t.withIdentity({ subject: "ana", claims: { org: "a" } }).mutation(add, { what: "x" });
+    await oz.mutation(add, { what: "y" }, on);
+    expect(await oz.query(who, {}, on)).toEqual(["support", null]);
+    expect(await oz.action(act, {}, on)).toEqual(["support", ["support", null]]);
+    for (const p of [eve.query(who, {}, on), eve.action(act, {}, on)]) await expect(p).rejects.toMatchObject({ code: "WrongShard" });
+  });
+
   it("withIdentity claims route fromAuth functions to the claim's shard", async () => {
     const t = emberTest({ schema, modules: { messages } });
     const a = t.withIdentity({ subject: "ana", claims: { org: "a" } });

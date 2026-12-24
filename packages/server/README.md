@@ -60,7 +60,10 @@ export const send = mutation({
   `@freecorps/ember-values`).
 - **Functions**: `query`, `mutation`, `action`, their `internal*` variants and `httpAction` / `httpRouter` (typed
   routes with `params`, `query`, `body`, `returns`). Options include `args`, `returns`, `errors` and `shard`
-  (`shard: "org"`, `shard: { org: "orgId" }` or `shard: { org: fromAuth("org") }` to route by a token claim). Import
+  (`shard: "org"`, `shard: { org: "orgId" }` or `shard: { org: fromAuth("org") }` to route by a token claim;
+  `fromAuth("org", { operator: { claim: "platformRole", in: ["support"] } })` also lets staff who are no member run it on a
+  shard they name, with `ctx.auth.operator` set and the claims of their own organization absent:
+  [`operator-routing.md`](https://github.com/freecorps/ember/blob/main/docs/design/operator-routing.md)). Import
   them from `./_generated/server` in an app so `ctx.db` is typed.
 - **Errors**: `defineErrors({ Code: { data?, message?, status? } })`; thrown errors reach clients typed.
 - **Scheduling and triggers**: `ctx.scheduler.runAfter` / `runAt` in mutations and actions, `cronJobs()` in

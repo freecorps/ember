@@ -39,6 +39,7 @@ export const send = mutation({
 
 `{ table, docId, op: "insert" | "update" | "delete" | "log", actor, at, diff?, action?, data?, truncated?, omitted? }`
 
+- `operator`: `<claim>=<value>` when an operator of `fromAuth(claim, { operator })` made the change, who is no member of the shard; absent otherwise.
 - `actor`: the identity subject of the mutation, or `"system"` (jobs, crons, the dashboard). `at`: the mutation's
   `ctx.now`.
 - `diff`: `{ <field>: { from?, to? } }` with only the audited fields that changed (an insert has every field as `to`,

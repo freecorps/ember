@@ -371,6 +371,12 @@ migrated, and that secret fields are hidden.
   verified through the issuer's JWKS.
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
+- **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with
+  `input: false`; `ember codegen` refuses one that a user can write. The role is in the token, so who loses it keeps it
+  until the token ends (at most one hour, 5 minutes by default), and `auth/revoke` does not cut their sockets at once.
+  Change the role first, then revoke: `sensitive` calls are refused from then on, the rest at the latest when the token
+  ends. `sensitive` checks that the session is alive, not that the user still has the role
+  ([`operator-routing.md`](https://github.com/freecorps/ember/blob/main/docs/design/operator-routing.md)).
 - `sensitive: true` mutations and actions recheck the session in the `Auth` object, so a signed-out session is refused
   even with a JWT that has not expired.
 - `verify`, `verifySensitive`, `verifyRequest` and their `*Detailed` forms (of `emberAuth`, `emberAuthLazy` and
