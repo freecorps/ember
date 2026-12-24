@@ -42,13 +42,15 @@ const schema = defineSchema({
     /**
      * One row per audited write (`op` insert/update/delete: `table` and `docId` of the document, `diff` of its audited
      * fields) or app event (`op` "log": `action`, `docId` = the target, `data`). `actor`: the identity subject of the
-     * mutation, or "system" (jobs, crons, the dashboard).
+     * mutation, or "system" (jobs, crons, the dashboard). `operator`: what let them in when they were no member here
+     * (`ctx.auth.operator`), as `<claim>=<value>`.
      */
     entries: defineTable({
       table: v.string(),
       docId: v.string(),
       op: vOp,
       actor: v.string(),
+      operator: v.optional(v.string()),
       at: v.number(),
       diff: v.optional(v.any()),
       action: v.optional(v.string()),
@@ -147,6 +149,10 @@ type QCtx = ComponentCtx<typeof schema, Config>["query"];
 type MCtx = ComponentCtx<typeof schema, Config>["mutation"];
 
 const actorOf = (ctx: QCtx | MCtx) => ctx.auth.getUserIdentity()?.subject ?? SYSTEM_ACTOR;
+const operatorOf = (ctx: MCtx) => {
+  const o = ctx.auth.operator;
+  return o ? { operator: `${o.claim}=${o.value}` } : {};
+};
 const prefixOf = (ctx: { component: { name: string; config: Config } }) => (ctx.component.config?.prefix ?? `audit/${ctx.component.name}`).replace(/\/+$/, "");
 const retainDaysOf = (c: Config) => Math.max(0, c?.retainDays ?? DEFAULT_RETAIN_DAYS);
 const batchSizeOf = (c: Config) => Math.max(1, Math.min(MAX_BATCH_SIZE, Math.floor(c?.batchSize ?? DEFAULT_BATCH_SIZE)));
@@ -167,6 +173,7 @@ export type AuditEntry = {
   docId: string;
   op: AuditOp;
   actor: string;
+  operator?: string;
   at: number;
   diff?: Record<string, { from?: unknown; to?: unknown }>;
   action?: string;
@@ -661,6 +668,7 @@ export const functions = {
           docId: a.docId,
           op: a.op,
           actor: actorOf(ctx),
+          ...operatorOf(ctx),
           at: ctx.now,
           diff: a.diff,
           ...(a.truncated ? { truncated: true } : {}),
@@ -676,6 +684,7 @@ export const functions = {
           docId: a.target ?? "",
           op: "log",
           actor: a.actor ?? actorOf(ctx),
+          ...operatorOf(ctx),
           at: ctx.now,
           action: a.action,
           ...(a.data !== undefined ? { data: a.data } : {}),
