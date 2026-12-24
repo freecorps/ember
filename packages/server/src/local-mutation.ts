@@ -16,6 +16,7 @@ import type { SchemaManifest } from "./schema.ts";
 import { writeShapeOf } from "./variants.ts";
 import { indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
+import { handOver } from "./hand-over.ts";
 import { authApi, failApi, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import type { ForeignIds } from "./foreignIds.ts";
 import { idMicros, isMaxIdAge, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
@@ -158,7 +159,8 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   const { tableOfId, acceptId } = localIds(m, o.foreignIds, (t, id) => o.reader.get(t, id));
   // `mutation({ e2ee })`: the same args check as the engine (e2ee.ts).
   const argsShape = fn.e2ee ? localE2eeArgs(fn, o.schema.manifest, args) : fn.args;
-  const a = withDefaults(argsShape, args ?? {});
+  // (A copy: a pending mutation runs again over each new state, with the arguments that are also to be sent.)
+  const a = withDefaults(argsShape, handOver(args ?? {}));
   const ra = validate(argsShape, a, { tableOfId, acceptId });
   if (!ra.ok) throw new EmberError("ValidationError", `Invalid arguments: ${ra.path}: ${ra.message}`, { path: ra.path, issues: [{ path: ra.path, message: ra.message }] });
   const now = o.now ?? Date.now();
@@ -245,7 +247,8 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   };
   const normalize = (name: string, id: string, ct: number, fields: Record<string, unknown>): Doc => {
     const doc: Record<string, unknown> = { _id: id, _creationTime: ct };
-    for (const f of table(name).layout.fieldOrder) if (fields[f] !== undefined) doc[f] = fields[f];
+    // (Copies: the handler may change its objects after it wrote them.)
+    for (const f of table(name).layout.fieldOrder) if (fields[f] !== undefined) doc[f] = handOver(fields[f]);
     return doc as Doc;
   };
   const current = (id: string): { table: string; doc: Doc } => {

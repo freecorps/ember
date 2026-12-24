@@ -197,6 +197,7 @@ export {
   type DirLayoutRecord,
 } from "./directory.ts";
 export * from "./engine.ts";
+export { handOver } from "./hand-over.ts";
 export * from "./scheduled.ts";
 export * from "./limits.ts";
 export {
