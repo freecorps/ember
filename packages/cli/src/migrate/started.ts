@@ -637,6 +637,11 @@ export class StartedCalls {
   changesOf(n: ts.Node): Iterable<ts.Node | string> {
     return this.db.of(n).changes.keys();
   }
+  /** What `n` runs of which it is not known what it does: the first such place, to name. */
+  unknownIn(n: ts.Node): string {
+    const at = this.db.of(isFnNode(n) ? (n.body ?? n) : n).unknown;
+    return at ? `\`${norm(at, 50)}\` (${this.a.where(at)})` : "";
+  }
   /** Whether Convex does `n` whole where it is called too: a call on the ctx. Only its error comes later. */
   isAtOnce(n: ts.Expression): boolean {
     return this.db.isAtOnce(n);

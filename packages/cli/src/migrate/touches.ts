@@ -44,6 +44,8 @@ export interface Touches {
   /** What is changed, and how: `add` (to a `Set`) and `=true` come out the same in any order, `push` in another order, "" does not. */
   changes: Map<Held, string>;
   sees: Set<Held>;
+  /** The first place of which it is not known what it does. */
+  unknown?: ts.Node | undefined;
 }
 /** A function, a constructor or an accessor. */
 type Runs = FnNode | ts.ConstructorDeclaration | ts.AccessorDeclaration;
@@ -179,15 +181,19 @@ export class Database {
       for (const t of own.writes) all.writes.add(t);
       for (const [d, how] of own.changes) change(all.changes, d, how);
       for (const d of own.sees) all.sees.add(d);
+      all.unknown ??= own.unknown;
       for (const y of own.runs) seen.add(y); // (a `Set` goes on to what is added)
     }
     const left = this.leftBy(n, seen);
     if (left.size) {
       const isLost = (d: Held): boolean => typeof d !== "string" && (left.has(d) || (ts.isParameter(ownerOf(d)) && left.has(ownerOf(d).parent)));
-      for (const [d, how] of [...all.changes]) if (isLost(d)) this.toMaker(n, d as ts.Node, how, all.changes);
+      for (const [d, how] of [...all.changes]) if (isLost(d)) {
+        this.toMaker(n, d as ts.Node, how, all.changes);
+        if (all.changes.has("any")) all.unknown ??= d as ts.Node;
+      }
       if ([...all.sees].some(isLost)) all.sees.add("any");
     }
-    this.given(n, all.changes, seen);
+    this.given(n, all, seen);
     this.known.set(n, all);
     return all;
   }
@@ -250,7 +256,8 @@ export class Database {
     return ts.isCallExpression(x.parent) && x.parent.expression !== x && !!this.targets(x.parent.expression)?.some((g) => g.body === body);
   }
   /** What is changed of a parameter of a function in `seen` is changed of what its calls there give it. */
-  private given(n: ts.Node, changes: Map<Held, string>, seen: ReadonlySet<ts.Node>): void {
+  private given(n: ts.Node, all: Touches, seen: ReadonlySet<ts.Node>): void {
+    const { changes } = all;
     const next = [...changes];
     const done = new Map<Held, string>();
     const callsOf = new Map<ts.Node, Array<{ in_: ts.Node; c: Call }>>();
@@ -270,6 +277,7 @@ export class Database {
           else if (ts.isExpression(e)) this.changed(e, how, to, in_, true);
           else change(to, e, "");
         }
+      if (to.has("any")) all.unknown ??= typeof d === "string" ? undefined : d;
       for (const [y, as] of to) {
         change(changes, y, as);
         next.push([y, as]);
@@ -394,7 +402,9 @@ export class Database {
     if (hit) return hit;
     const own: Own = { reads: new Set(), writes: new Set(), changes: new Map(), sees: new Set(), runs: [], calls: [] };
     this.own.set(n, own);
+    let at: ts.Node = n;
     const all = (): void => {
+      own.unknown ??= at;
       own.reads.add(ALL);
       own.writes.add(ALL);
       own.changes.set("any", "");
@@ -402,6 +412,7 @@ export class Database {
     const { checker } = this.a;
     const read = (on: ts.Expression | ts.Declaration, name: string | undefined, t = checker.getTypeAtLocation(on), isWhole = true): void => this.access("get", on, name, t, own, all, undefined, isWhole);
     const visit = (x: ts.Node): void => {
+      at = x;
       if (ts.isHeritageClause(x) && x.token === ts.SyntaxKind.ExtendsKeyword) return x.types.forEach((y) => visit(y.expression));
       if (ts.isExpressionWithTypeArguments(x)) return visit(x.expression); // (`tools.id<string>`)
       if (ts.isTypeNode(x) || ts.isInterfaceDeclaration(x) || ts.isTypeAliasDeclaration(x) || ts.isTypeParameterDeclaration(x) || (ts.isToken(x) && !STILL.has(x.kind) && x.parent && !ts.isExpression(x))) return; // (`async`, `?.`, `=>`: no code)
@@ -1112,6 +1123,7 @@ export class Database {
       if (member === "auth" || op === "normalizeId") return;
       if ((member === "db" || member === "innerDb") && op && segs.length === 3) {
         const t = this.tableOf(x as ts.CallExpression);
+        if (t === ALL) own.unknown ??= x;
         if (READS.has(op)) return void own.reads.add(t);
         own.writes.add(t);
         if (op !== "insert") own.reads.add(t); // (which of two that write one row is the last)
@@ -1155,7 +1167,10 @@ export class Database {
       const on = isStatic ? (["assign", "freeze", "seal", "preventExtensions"].includes(name) ? x.arguments?.[0] : undefined) : FILLS_ARGUMENT.has(name) ? x.arguments?.[x.arguments.length - 1] : (of ?? x.arguments?.[0]);
       if ((name === "test" || name === "exec") && of && !this.isStateless(of)) return this.changed(of, "", own.changes, n);
       if (isPure(name) || isStatic && !on || ts.isNewExpression(x)) return;
-      if (!on) return void own.changes.set("any", "");
+      if (!on) {
+        own.unknown ??= x;
+        return void own.changes.set("any", "");
+      }
       const isAlone = ts.isExpressionStatement(outerOf(x).parent);
       this.changed(on, isAlone && name === "add" && this.isSet(on) ? "add" : isAlone && name === "push" && this.isArray(on) ? "push" : "", own.changes, n);
       return;
@@ -1601,7 +1616,10 @@ export class Database {
     }
     if (!ts.isIdentifier(x)) return all(); // (`[a, b] = ...`)
     const d = this.a.declOf(x);
-    if (!d) own.changes.set("any", "");
+    if (!d) {
+      own.unknown ??= x;
+      own.changes.set("any", "");
+    }
     else if (!this.isIn(d, n) && !isGiven(d, n)) change(own.changes, d, how);
   }
   /** The object that `e` gives is changed, or (`deep`) a part of it: whose it may be, when it is not `n`'s own. */

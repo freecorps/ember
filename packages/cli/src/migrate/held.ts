@@ -971,7 +971,8 @@ export class Held {
       if (counts) return `an element changes \`${norm(counts, 40)}\` (line ${this.a.line(counts)}), which the ones still running in Convex had not changed yet when the failure was caught`;
     }
     for (const x of parts) {
-      if ([...this.a.started.changesOf(isFnNode(x) ? x.body! : x)].some((d) => typeof d === "string")) return "what an element changes is not known, and the ones still running in Convex had not changed it yet when the failure was caught";
+      const by = this.a.started.unknownIn(x);
+      if ([...this.a.started.changesOf(isFnNode(x) ? x.body! : x)].some((d) => typeof d === "string")) return `what an element changes is not known${by ? `, by ${by}` : ""}, and the ones still running in Convex had not changed it yet when the failure was caught`;
       const at = this.early(x);
       if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)}), which in Convex keeps the ones after it from starting. Make the function \`async\``;
     }
