@@ -340,12 +340,28 @@ export class StartedCalls {
     if (ts.isArrowFunction(p) && p.body === y) return { at: p.body, by: p };
     return ts.isReturnStatement(p) && isFnNode(fn) && !(fn as ts.FunctionDeclaration).asteriskToken ? { at: p, by: fn } : undefined;
   }
+  /**
+   * `await Promise.all([hash(book), fetch(url)])`: whether `n` is an item, or a list of them, of a `Promise.all`. It takes values, so
+   * where the call cannot fail nothing tells its value from its Promise, whatever is beside it.
+   */
+  private isItem(n: ts.Node, isList: boolean): boolean {
+    const y = isList ? outerOf(n) : wholeOf(n);
+    const p = y.parent;
+    if (ts.isArrayLiteralExpression(p) && !isList) return this.isItem(p, true);
+    if (ts.isSpreadElement(p) && isList && ts.isArrayLiteralExpression(p.parent)) return this.isItem(p.parent, true);
+    return isList && ts.isCallExpression(p) && this.a.promiseStatic(p) === "all" && p.arguments[0] === y;
+  }
+  private isTotal(n: ts.CallExpression, isList: boolean): boolean {
+    const f = isList ? this.eachIn(n) : this.a.functionOf(skipOuter(n.expression));
+    return !!f && this.a.total.is(f);
+  }
   /** `each`: the method of a list that calls it for each. */
   private judge(n: ts.CallExpression, each: string | undefined, root: Candidate, gives: Map<FnNode, Candidate>): void {
     if (this.judged.has(n)) return;
     this.judged.add(n);
     const isList = !!each;
     if (each && !this.isMap(n)) return this.eachOf(root, n, each);
+    if (this.isItem(n, isList) && this.isTotal(n, isList)) return;
     const wait = this.waitOf(n, isList);
     if (wait) return this.waited(root, n, n, wait, gives);
     const y = isList ? outerOf(n) : wholeOf(n);

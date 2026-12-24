@@ -20,6 +20,7 @@ import { Awaits } from "./awaits.ts";
 import { Callers } from "./callers.ts";
 import { Caches, MODULE_WHY } from "./caches.ts";
 import { ComponentCalls } from "./component-calls.ts";
+import { Total } from "./total.ts";
 import type { State } from "./module-state.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
@@ -82,7 +83,8 @@ export interface Twin {
 }
 
 /** What a WebCrypto call becomes: `sha256(data)`, `hmacSha256(key, data)`, or the raw key bytes (`importKey`). */
-type CryptoPlan = { fn: "sha256" | "hmacSha256" | "key"; args: ts.Expression[] };
+/** `buffer`: the result is read in another way than as bytes, and has to be an ArrayBuffer. */
+type CryptoPlan = { fn: "sha256" | "hmacSha256" | "key"; args: ts.Expression[]; buffer?: boolean };
 
 /** What `make` gives, made when it is first asked for. */
 export function lazy<T>(make: () => T): () => T {
@@ -340,8 +342,11 @@ function fresh(base: string, texts: string[]): string {
 }
 /** Why a WebCrypto call stays a Promise. */
 function cryptoWhy(method: string, call: ts.CallExpression): string {
-  const what = `\`crypto.subtle.${method}(${call.arguments[0] ? `${norm(call.arguments[0], 30)}, …` : ""})\``;
-  return `${what} (WebCrypto is asynchronous: \`sha256\` and \`hmacSha256\` replace only an awaited SHA-256 digest or HMAC-SHA-256 signature of bytes, whose result is read through \`new Uint8Array(…)\`)`;
+  const [first] = call.arguments;
+  const what = `\`crypto.subtle.${method}(${first ? `${norm(first, 30)}, …` : ""})\``;
+  const other = method === "digest" ? ["SHA-1", "SHA-384", "SHA-512", "MD5"].find((name) => isAlgo(first, name)) : undefined;
+  if (other) return `${what} (WebCrypto is asynchronous, and Ember has no synchronous ${other}, only \`sha256\`: hash in an action, and give what it answers to a mutation)`;
+  return `${what} (WebCrypto is asynchronous: \`sha256\` and \`hmacSha256\` replace only a SHA-256 digest or an HMAC-SHA-256 signature, of what is typed as bytes, that is awaited or returned there)`;
 }
 /** `check(ctx as any)`, or the use itself: `RULES`. */
 export const useText = (at: ts.Node): string => {
@@ -453,6 +458,7 @@ export class Analysis {
   readonly held = new Held(this);
   /** Caches of them, and what module-level variables keep of the database. */
   readonly components = new ComponentCalls(this);
+  readonly total = new Total(this);
   readonly caches = new Caches(this, this.held);
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
@@ -1762,35 +1768,50 @@ export class Analysis {
   private awaitsCrypto(fn: FnNode): boolean {
     let hit = false;
     forEachDirect(fn, (n) => {
-      if (!hit && ts.isAwaitExpression(n)) {
-        const x = skipOuter(n.expression);
-        hit = ts.isCallExpression(x) && !!this.subtleMethod(x) && !!this.cryptoPlan(x);
-      }
+      const x = hit ? undefined : (n as ts.Node) === fn.body && ts.isExpression(n) ? skipOuter(n) : (ts.isAwaitExpression(n) || ts.isReturnStatement(n)) && n.expression ? skipOuter(n.expression) : undefined;
+      if (x && ts.isCallExpression(x)) hit = !!this.subtleMethod(x) && !!this.cryptoPlan(x);
     });
     return hit;
   }
-  /**
-   * Every reference to `fn` in the project is a call whose result only reaches an `await` (directly, as an element of
-   * an awaited `Promise.all([...])`, or returned by an async function), so making it synchronous changes no caller.
-   */
+  /** Whether nothing that uses `fn` in the project tells its value from its Promise (`asPromise`), so making it synchronous changes no caller. */
   private awaitedOnly(fn: FnNode): boolean {
-    const refs = this.refsTo(fn);
-    const awaited = (call: ts.Expression): boolean => {
+    return this.asPromise(fn) === undefined;
+  }
+  /**
+   * The first use of `fn` that may tell its value from its Promise; null when its uses cannot all be found. The others are a call whose
+   * result, itself or in a branch (`own ? hash(own) : undefined`), is awaited, returned by an async function, or an item of the list of
+   * a `Promise.all`: one that is written there, or what `list.map((x) => hash(x))` or `list.map(hash)` gives. (Whether the calls beside
+   * it there see a difference is asked once it is synchronous: `StartedCalls`.)
+   */
+  asPromise(fn: FnNode): ts.Identifier | null | undefined {
+    const isItem = (list: ts.Node): boolean => {
+      const u = upParens(list);
+      const p = u.parent;
+      if (ts.isSpreadElement(p)) return ts.isArrayLiteralExpression(p.parent) && isItem(p.parent);
+      return ts.isCallExpression(p) && this.promiseStatic(p) === "all" && p.arguments[0] === u;
+    };
+    const awaited = (call: ts.Node): boolean => {
       if (awaitOf(call)) return true;
       const u = upParens(call);
       const p = u.parent;
-      if (ts.isArrayLiteralExpression(p)) {
-        const all = upParens(p).parent;
-        return ts.isCallExpression(all) && this.promiseStatic(all) === "all" && all.arguments[0] === upParens(p) && !!awaitOf(all);
-      }
+      if (ts.isConditionalExpression(p) && p.condition !== u) return awaited(p);
+      if (ts.isArrayLiteralExpression(p)) return isItem(p);
       let home: ts.Node | undefined = p;
       if (ts.isReturnStatement(p)) while (home && !isFnNode(home)) home = home.parent;
-      return !!home && isFnNode(home) && (ts.isReturnStatement(p) || home.body === u) && isAsync(home);
+      if (!home || !isFnNode(home) || !(ts.isReturnStatement(p) || home.body === u)) return false;
+      return isAsync(home) || mapped(home);
     };
-    return !!refs && refs.every((r) => {
+    /** Given to the `map` of a list. */
+    const mapped = (f: ts.Node): boolean => {
+      const u = upParens(f);
+      const to = u.parent;
+      return ts.isCallExpression(to) && to.arguments[0] === u && ts.isPropertyAccessExpression(to.expression) && to.expression.name.text === "map" && !ts.isOptionalChain(to) && this.isArray(to.expression.expression) && isItem(to);
+    };
+    const refs = this.refsTo(fn);
+    return refs && refs.find((r) => {
       const callee = ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r;
       const call = upParens(callee).parent;
-      return ts.isCallExpression(call) && upParens(call.expression) === upParens(callee) && awaited(call);
+      return !(ts.isCallExpression(call) && upParens(call.expression) === upParens(callee) ? awaited(call) : mapped(callee));
     });
   }
 
@@ -2393,8 +2414,8 @@ export class Analysis {
    * `sha256(bytes)`; `importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, ...)` held in a const used only as the
    * key of `sign("HMAC", key, bytes)` in the same function → the bytes, and the signature → `hmacSha256(key, bytes)`.
    * What WebCrypto refuses stays refused: an empty key by a check after it (`cryptoEdits`), one that may not sign here.
-   * Only where the value changes nothing: the inputs are typed as bytes, and the result (a Uint8Array instead of an
-   * ArrayBuffer) is read only through `new Uint8Array(x)` or `x.byteLength`, directly or through a const.
+   * The inputs are typed as bytes. The result is a Uint8Array instead of an ArrayBuffer: where it is not read only through
+   * `new Uint8Array(x)` or `x.byteLength`, directly or through a const, it is its `.buffer`, which is those 32 bytes.
    */
   cryptoPlan(call: ts.CallExpression): CryptoPlan | null {
     const hit = this.cryptoPlans.get(call);
@@ -2403,15 +2424,34 @@ export class Analysis {
     let plan: CryptoPlan | null = null;
     const m = this.subtleMethod(call);
     if (m === "digest") {
-      if (a.length === 2 && isAlgo(a[0], "SHA-256") && this.isBytes(a[1]!) && this.bufferUsesOk(awaitOf(call))) plan = { fn: "sha256", args: [a[1]!] };
+      if (a.length === 2 && this.isAlgo(a[0], "SHA-256") && this.isBytes(a[1]!) && this.isWaited(call)) plan = { fn: "sha256", args: [a[1]!], ...(this.bufferUsesOk(awaitOf(call)) ? {} : { buffer: true }) };
     } else if (m === "sign") {
       const key = this.signOk(call) ? this.hmacKeyImport(skipOuter(a[1]!) as ts.Identifier) : undefined;
-      if (key && this.keyUsesOk(key)) plan = { fn: "hmacSha256", args: [a[1]!, a[2]!] };
+      if (key && this.keyUsesOk(key)) plan = { fn: "hmacSha256", args: [a[1]!, a[2]!], ...(this.bufferUsesOk(awaitOf(call)) ? {} : { buffer: true }) };
     } else if (m === "importKey") {
       if (this.hmacImportOk(call) && this.keyUsesOk(call)) plan = { fn: "key", args: [a[1]!] };
     }
     this.cryptoPlans.set(call, plan);
     return plan;
+  }
+  /** `"SHA-256"`, `{ name: "SHA-256" }`, or a `const` of the text. */
+  private isAlgo(e: ts.Expression | undefined, name: string): boolean {
+    const x = e && skipOuter(e);
+    const init = x && ts.isIdentifier(x) ? this.constInit(x) : undefined;
+    return isAlgo(init && ts.isStringLiteralLike(skipOuter(init)) ? init : x, name);
+  }
+  /** A list by its type, whose `map` is the language's own. */
+  private isArray(e: ts.Expression): boolean {
+    const t = this.checker.getTypeAtLocation(e);
+    return (t.isUnion() ? t.types : [t]).every((x) => this.checker.isArrayType(x) || this.checker.isTupleType(x));
+  }
+  /** Awaited there, or returned by an async function: who calls that awaits it. */
+  private isWaited(call: ts.CallExpression): boolean {
+    if (awaitOf(call)) return true;
+    const u = upParens(call);
+    let home: ts.Node = u.parent;
+    if (ts.isReturnStatement(home)) while (!isFnNode(home) && !ts.isSourceFile(home)) home = home.parent;
+    return isFnNode(home) && (ts.isReturnStatement(u.parent) || home.body === u) && isAsync(home);
   }
   /** Typed as bytes (Uint8Array, Buffer); in the report's typeless mode, built as bytes (`new Uint8Array`, `.encode(...)`). */
   private isBytes(e: ts.Expression, depth = 0): boolean {
@@ -2467,7 +2507,7 @@ export class Analysis {
       if (!ts.isPropertyAssignment(p)) return false;
       const k = propName(p);
       if (k === "name") name = ts.isStringLiteralLike(p.initializer) && p.initializer.text.toUpperCase() === "HMAC";
-      else if (k === "hash") hash = isAlgo(p.initializer, "SHA-256");
+      else if (k === "hash") hash = this.isAlgo(p.initializer, "SHA-256");
       else return false; // `length` (a truncated key) or anything else
     }
     const uses = skipOuter(a[4]!);
@@ -2496,7 +2536,7 @@ export class Analysis {
   /** `await crypto.subtle.sign("HMAC", key, bytes)` read as bytes, the key a plain name (its import is checked apart). */
   private signOk(call: ts.CallExpression): boolean {
     const a = call.arguments;
-    return this.subtleMethod(call) === "sign" && a.length === 3 && isAlgo(a[0], "HMAC") && ts.isIdentifier(skipOuter(a[1]!)) && this.isBytes(a[2]!) && this.bufferUsesOk(awaitOf(call));
+    return this.subtleMethod(call) === "sign" && a.length === 3 && this.isAlgo(a[0], "HMAC") && ts.isIdentifier(skipOuter(a[1]!)) && this.isBytes(a[2]!) && this.isWaited(call);
   }
   /** The `importKey` call a key name is the const of. */
   private hmacKeyImport(id: ts.Identifier): ts.CallExpression | undefined {
@@ -2950,6 +2990,39 @@ export class Analysis {
   isActionOnly(f: FnNode): boolean {
     return f.parameters.some((p) => this.ctxType(p.type)?.kinds.has("action"));
   }
+  /**
+   * Of an async function that awaits nothing but hashes (or others like it): what keeps it as it is, there or in one of those. A call
+   * that has no synchronous form, or the use that would see its value where its Promise was.
+   */
+  hashStays(f: FnNode, seen: ReadonlySet<FnNode> = new Set()): { why: string; root: NonNullable<Klass["root"]> } | undefined {
+    const c = this.candidates.get(f);
+    if (seen.has(f) || !isAsync(f) || this.takesAction(f)) return undefined;
+    if (c) {
+      const [own] = c.pure && !this.sync.has(f) ? this.ownBlocks(f) : [];
+      return own?.klass.root && { why: `stays async because it ${own.verb} ${own.klass.why}`, root: own.klass.root };
+    }
+    let out: ReturnType<Analysis["hashStays"]>;
+    let isHash = true;
+    let any = false;
+    forEachDirect(f, (n) => {
+      if (ts.isForOfStatement(n) && n.awaitModifier) isHash = false;
+      const x = ts.isAwaitExpression(n) ? skipOuter(n.expression) : ts.isCallExpression(n) && this.subtleMethod(n) ? n : undefined;
+      if (!x) return;
+      any = true;
+      const method = this.subtleMethod(x);
+      const own = ts.isCallExpression(x) && !method ? this.functionOf(skipOuter(x.expression)) : undefined;
+      if (method && !this.cryptoPlan(x as ts.CallExpression)) out ??= { why: `awaits ${cryptoWhy(method, x as ts.CallExpression)}`, root: { kind: "promise-method", at: (x as ts.CallExpression).expression } };
+      else if (own && !(this.candidates.get(own)?.pure && this.sync.has(own))) {
+        const inner = this.hashStays(own, new Set(seen).add(f));
+        if (inner) out ??= { why: `awaits \`${this.nameOf(own)}\` (${this.where(own)}), which ${inner.why}`, root: inner.root };
+        else isHash = false;
+      } else if (!method && !own) isHash = false;
+    });
+    if (!any || !isHash || out) return isHash ? out : undefined;
+    const use = this.asPromise(f);
+    if (use === null) return { why: "only hashes, and is exported in a way that hides who calls it (a default export, or under another name)", root: { kind: "async-function", at: f, decl: f } };
+    return use && { why: `only hashes, and has a use that is not known to do the same with its value as with its Promise: \`${useText(use)}\` (${this.where(use)}). Await that call where it is`, root: { kind: "started-promise", at: outerOf(use).parent } };
+  }
   /** An async function outside the candidates, named with why it stays so. */
   asyncFnWhat(f: FnNode): string {
     const action = this.isActionOnly(f);
@@ -2957,6 +3030,8 @@ export class Analysis {
     const c = this.candidates.get(f);
     const b = c?.callbacks && !this.sync.has(f) ? firstBlocker(c) : undefined;
     if (b && !b.via) return `\`${this.nameOf(f)}\` (${this.where(f)}), which stays async because it ${b.why}`;
+    const hash = this.hashStays(f);
+    if (hash) return `\`${this.nameOf(f)}\` (${this.where(f)}), which ${hash.why}`;
     const used = this.callers.unseen(f);
     return `\`${this.nameOf(f)}\` (${this.where(f)}), ${action ? "an action-only function (it takes an ActionCtx)" : used ? `an async function that is not a database helper: ${OTHERS} (${this.useWhat(f)})` : "an async function that is not a database helper"}`;
   }
@@ -3464,7 +3539,7 @@ export class Analysis {
     }
     e.replace(n.getStart(sf), x.getStart(sf), `${imp(EMBER_SERVER, plan.fn)}(`);
     if (y) e.replace(x.end, y.getStart(sf), ", ");
-    e.replace((y ?? x).end, n.end, ")");
+    e.replace((y ?? x).end, n.end, plan.buffer ? ").buffer" : ")");
     count(plan.fn === "sha256" ? "crypto.subtle.digest(SHA-256) → sha256" : "crypto.subtle.sign(HMAC) → hmacSha256");
   }
 

@@ -23,7 +23,7 @@ export function hex(bytes: Uint8Array): string {
   return s;
 }
 
-export function hmacSha256(key: Uint8Array | string, message: Uint8Array | string): Uint8Array {
+export function hmacSha256(key: Uint8Array | string, message: Uint8Array | string): Uint8Array<ArrayBuffer> {
   let k = typeof key === "string" ? enc.encode(key) : key;
   const m = typeof message === "string" ? enc.encode(message) : message;
   if (k.length > 64) k = sha256(k);

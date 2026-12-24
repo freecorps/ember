@@ -118,6 +118,9 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
   /** The root a classification names (its key, label and, when located, its place). */
   const rootOf = (hint: NonNullable<Klass["root"]>): RootRef => {
     const { kind, at } = hint;
+    // (One that only hashes: the call, or the use, that keeps it as it is.)
+    const hash = kind === "async-function" && hint.decl ? a.hashStays(hint.decl) : undefined;
+    if (hash && hash.root.decl !== hint.decl) return rootOf(hash.root);
     if (kind === "async-function" && hint.decl) return a.callers.unseen(hint.decl) && !a.isActionOnly(hint.decl) ? callerRoot(hint.decl) : fnRoot(kind, hint.decl);
     const e = ts.isExpression(at) ? skipOuter(at) : at;
     let label: string;

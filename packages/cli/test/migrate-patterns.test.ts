@@ -766,7 +766,7 @@ export const m = mutation(async (ctx) => {
     expect(r.findings.filter((f) => f.code === "sync-helper").map((f) => f.line)).toEqual([4, 8, 11, 16]);
   });
 
-  it("negative: another algorithm, an ArrayBuffer read otherwise or returned, a key used elsewhere: stay async, named", () => {
+  it("another algorithm and a key used elsewhere stay async, named; an ArrayBuffer that is returned, or read otherwise, is `.buffer`", () => {
     const r = snippet({
       "a.ts": `${HEAD}export async function sha1(bytes: Uint8Array) {
   return new Uint8Array(await crypto.subtle.digest("SHA-1", bytes));
@@ -787,12 +787,15 @@ export const m = mutation(async (ctx) => [await sha1(new Uint8Array(1)), await r
 export const direct = mutation(async (ctx) => new Uint8Array(await crypto.subtle.digest("SHA-512", new Uint8Array(1))));
 `,
     });
-    expect(r.outputs["a.ts"] ?? "").not.toContain("sha256(");
-    expect(r.outputs["a.ts"] ?? "").not.toContain("hmacSha256");
-    expect(r.findings.filter((f) => f.code === "sync-helper")).toEqual([]);
+    const text = r.outputs["a.ts"]!;
+    expect(text).toContain("export function raw(bytes: Uint8Array) {\n  return sha256(bytes).buffer;");
+    expect(text).toContain("export function arr(bytes: Uint8Array) {\n  const d = sha256(bytes).buffer;");
+    expect(text.match(/sha256\(/g)).toHaveLength(2);
+    expect(text).not.toContain("hmacSha256");
+    expect(r.findings.filter((f) => f.code === "sync-helper").map((f) => f.line)).toEqual([6, 9]);
     const handlers = r.findings.filter((f) => f.code === "async-handler").map((f) => f.message);
-    expect(handlers[0]).toContain("`sha1` (a.ts:3), an async function that is not a database helper");
-    expect(handlers[1]).toContain('awaits `crypto.subtle.digest("SHA-512", …)` (WebCrypto is asynchronous: `sha256` and `hmacSha256` replace only an awaited SHA-256 digest');
+    expect(handlers[0]).toContain('`sha1` (a.ts:3), which awaits `crypto.subtle.digest("SHA-1", …)` (WebCrypto is asynchronous, and Ember has no synchronous SHA-1');
+    expect(handlers[1]).toContain('awaits `crypto.subtle.digest("SHA-512", …)` (WebCrypto is asynchronous, and Ember has no synchronous SHA-512');
   });
 
   describe("what WebCrypto refuses, the converted code refuses with the same error", () => {
@@ -898,7 +901,7 @@ export const act = action(async (ctx) => hex(new Uint8Array(1)).then((n) => n + 
 `,
     });
     expect(r.outputs["a.ts"] ?? "").toContain("export async function hex(bytes: Uint8Array) {\n  return new Uint8Array(await crypto.subtle.digest");
-    expect(r.findings.find((f) => f.code === "async-handler")!.message).toContain("`hex` (a.ts:3), an async function");
+    expect(r.findings.find((f) => f.code === "async-handler")!.message).toContain("`hex` (a.ts:3), which only hashes, and has a use that is not known to do the same with its value as with its Promise: `hex(new Uint8Array(1))` (a.ts:7)");
   });
 });
 
