@@ -1,4 +1,5 @@
-// A nested `ctx.runQuery`/`ctx.runMutation` hands over copies, as in Convex: of its arguments, and of what it returns.
+// A nested `ctx.runQuery`/`ctx.runMutation` hands over copies, as in Convex: of its arguments, and of what it returns; and
+// `ctx.scheduler` keeps one of a job's arguments.
 // Without them a function that sorts what it got would change it for its caller, and a caller that changes a result would
 // change the constant it came from, which the calls of every shard of the isolate share.
 import { beforeEach, describe, expect, test } from "vitest";
@@ -102,6 +103,53 @@ describe("a nested call hands over copies", () => {
       expect(ALL.rows).toEqual(start());
     });
   }
+
+  // A job's arguments are encoded with the commit, after the handler: what it changes in between is not the job's.
+  test.each([["the app's", "m:spoil"], ["a component's", "@desk/lib:spoil"]])("%s job has the arguments it was scheduled with, by `runAfter` and by `runAt`", (_, name) => {
+    const ref = makeFunctionReference<"mutation">(`${name}M`);
+    const e = engineOf({
+      ...functions,
+      top: mutationGeneric({
+        handler: (ctx) => {
+          const args = { shelves: start(), gone: undefined };
+          const ids = [ctx.scheduler.runAfter(0, ref, args as Row), ctx.scheduler.runAt(5, ref, args as Row)];
+          args.shelves.pop();
+          args.shelves[0]!.tags.push("mine");
+          // Nor by what `get` and `list` say of it.
+          for (const j of [...ids.map((id) => ctx.scheduler.get(id)!), ...ctx.scheduler.list()]) (j.args as Row).shelves[0]!.tags.push("read");
+          return ids.map((id) => ctx.scheduler.get(id)!.args);
+        },
+      }),
+    });
+    const { value, scheduled } = e.runMutation("m:top", {});
+    expect(value).toEqual([{ shelves: start() }, { shelves: start() }]);
+    expect(scheduled.map((j) => [j.fn, j.args])).toStrictEqual([[`${name}M`, { shelves: start() }], [`${name}M`, { shelves: start() }]]);
+  });
+
+  test("a job that a component schedules has the arguments it was scheduled with", () => {
+    const own = componentBuilders();
+    const bell = defineComponent({
+      name: "bell",
+      functions: {
+        lib: {
+          ring: own.mutation({ args: { shelves: SHELVES }, handler: spoil }),
+          act: own.action({ args: { shelves: SHELVES }, handler: async () => null }),
+          later: own.mutation({
+            args: { shelves: SHELVES },
+            handler: (ctx, a) => {
+              for (const f of ["lib:ring", "lib:act"]) ctx.scheduler.runAfter(0, makeFunctionReference<"mutation">(f), a);
+              a.shelves.length = 0;
+              return null;
+            },
+          }),
+        },
+      },
+    });
+    const { schema, functions } = composeApp({ schema: defineSchema({ tables: {} }), functions: { m: { top: mutationGeneric({ handler: (ctx) => ctx.runMutation(makeFunctionReference<"mutation">("@bell/lib:later"), { shelves: start() }) }) } }, app: defineApp().use(bell) });
+    const e = createEngine({ schema, functions, driver: createNodeSqliteDriver() });
+    e.migrate();
+    expect(e.runMutation("m:top", {}).scheduled.map((j) => [j.fn, j.kind, j.args])).toEqual([["@bell/lib:ring", "mutation", { shelves: start() }], ["@bell/lib:act", "action", { shelves: start() }]]);
+  });
 
   test("a member that is `undefined` is not there, as in Convex: with a memo or not", () => {
     const e = engineOf({
