@@ -5,7 +5,7 @@
 
 import { heldLock } from "./deploy-lease.ts";
 import { layoutSecretMissing, whyNew } from "./deploy/global-indexes.ts";
-import { erasingBuckets, finishBuilds, forgetInBuckets, type GidxArmAnswer, inspectBuckets, readBuilds, type Served } from "./global-indexes.ts";
+import { type BucketIndex, type BuildRecord, erasingBuckets, finishBuilds, forgetInBuckets, type GidxArmAnswer, inspectBuckets, readBuilds, type Served } from "./global-indexes.ts";
 import type { RegistryExec } from "./directory-registry.ts";
 import { FAILED_KEPT } from "./shard-walk.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
@@ -24,6 +24,10 @@ export interface IndexCommand {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const some = (names: readonly string[], k = 5) => `${names.slice(0, k).join(", ")}${names.length > k ? ", ..." : ""}`;
+/** Whether a bucket (`x`: what it says of the index) has the last build of `r` as `ready`; one that lost its data does not. */
+const counts = (x: BucketIndex | null, r: BuildRecord, check: string | null) => x !== null && r.build > 0 && x.ready >= r.build && x.since <= r.build && x.check === check;
+const lostIn = (n: number, build: number) => `${plural(n, "index bucket")} ${n === 1 ? "does" : "do"} not have the build ${build} any more: ${n === 1 ? "it" : "they"} lost ${n === 1 ? "its" : "their"} data`;
+const rebuildIt = (index: string, env: string) => `ember index rebuild ${index} --env ${env} --yes`;
 const place = (o: Pick<IndexCommand, "project" | "env">) => `${o.project}/${o.env}`;
 
 // ------------------------------------------------------------------ status
@@ -82,11 +86,10 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
     }
     const served = r?.liveSince ? (live.versions[since.indexOf(r.liveSince)] ?? null) : null;
     const spent = whyNew(r, served, { secret: seen.check !== null, check: seen.check, unsure });
-    const counts = (x: (typeof at)[number]) => x !== null && r !== undefined && r.build > 0 && x.ready >= r.build && x.since <= r.build && x.check === seen.check;
     if (spent) {
       s.why.push(spent);
       s.next = deploy;
-      s.stale = at.filter(counts).length;
+      s.stale = r ? at.filter((x) => counts(x, r, seen.check)).length : 0;
     } else if (r!.ready !== r!.build) {
       const w = r!.walk;
       s.state = "building";
@@ -94,10 +97,10 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
       s.next = `ember index ready ${index} --env ${o.env}`;
     } else {
       s.accepted = r!.walk?.failed ?? [];
-      const lost = at.filter((x) => !counts(x)).length;
+      const lost = at.filter((x) => !counts(x, r!, seen.check)).length;
       if (lost) {
-        s.why.push(`${plural(lost, "index bucket")} ${lost === 1 ? "does" : "do"} not have the build ${r!.build} any more: ${lost === 1 ? "it" : "they"} lost ${lost === 1 ? "its" : "their"} data`);
-        s.next = `ember index rebuild ${index} --env ${o.env} --yes`;
+        s.why.push(lostIn(lost, r!.build));
+        s.next = rebuildIt(index, o.env);
       }
       if (s.holding.length) {
         s.why.push(`shards that are still sending: ${some(s.holding)}`);
@@ -184,18 +187,30 @@ export async function indexReady(o: IndexCommand & { index?: string; acceptMissi
   const s = await o.served(since);
   const open = asked.filter((r) => {
     const served = r.liveSince === null ? null : s.versions[since.indexOf(r.liveSince)];
-    if (r.ready !== r.build || r.removed > r.build || !served?.every((v) => v.builds[r.id] === r.build)) return true;
-    o.log(`${r.name}: the build ${r.build} is complete already${r.walk?.failed.length ? `, but for ${plural(r.walk.failed.length, "shard")} accepted as missing` : ""}`);
-    return false;
+    return r.ready !== r.build || r.removed > r.build || !served?.every((v) => v.builds[r.id] === r.build);
   });
-  if (!open.length) return true;
+  // The registry says that these got their `ready`. A bucket that lost its data since has it no more, and no walk gives it back.
+  const given = asked.filter((r) => !open.includes(r));
+  let complete = true;
+  const seen = given.length ? await inspected(o, given.map((r) => r.id)) : null;
+  for (const [i, r] of given.entries()) {
+    const lost = seen!.at.filter((a) => !counts(a[i] ?? null, r, seen!.check)).length;
+    if (!lost && !seen!.missed.length) {
+      o.log(`${r.name}: the build ${r.build} is complete already${r.walk?.failed.length ? `, but for ${plural(r.walk.failed.length, "shard")} accepted as missing` : ""}`);
+      continue;
+    }
+    complete = false;
+    if (lost) o.log(`${r.name}: not complete: ${lostIn(lost, r.build)}\n    next: ${rebuildIt(r.name, o.env)}`);
+    else o.log(`${r.name}: ${plural(seen!.missed.length, "index bucket")} did not answer (${some(seen!.missed.map(String), 8)}): ${seen!.error}. Run this again`);
+  }
+  if (!open.length) return complete;
   const names = open.map((r) => r.name).join(", ");
   const r = await finishBuilds({ ...o, builds: open.map(({ id, name, build }) => ({ id, name, build })), acceptMissing: o.acceptMissing === true && o.yes === true });
   if (r.state === "ready") {
     o.log(`${names}: complete (${plural(r.shards, "shard")} asked)${r.accepted ? `, without the rows of ${plural(r.accepted.length, "shard")}:` : ""}`);
     for (const f of r.accepted ?? []) o.log(`    ${f.shard}: ${f.error}`);
     if (r.accepted) o.log("    A lookup may say that nobody has a key that one of them has. Each sends its rows by itself once it works again");
-    return true;
+    return complete;
   }
   o.log(`${names}: not complete: ${r.why}. ${"lookups" in r && r.lookups ? r.lookups : "Until then a lookup that finds nobody says complete: false"}`);
   if (r.state !== "incomplete") return o.log(`    next: ember deploy --env ${o.env}`), false;

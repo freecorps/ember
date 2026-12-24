@@ -134,6 +134,17 @@ describe("ember index ready", () => {
     expect(w.live.asked).toEqual([]);
   });
 
+  it("does not call an index complete whose bucket lost its data or does not answer", async () => {
+    const w = await complete();
+    w.buckets.dead.add(9);
+    expect(await indexReady(deps(w))).toBe(false);
+    expect(w.lines).toEqual([expect.stringMatching(/orders\.by_ref: 1 index bucket did not answer \(9\).*Run this again/)]);
+    w.buckets.dead.clear();
+    w.lose(7);
+    expect(await indexReady(deps(w))).toBe(false);
+    expect(w.lines.at(-1)).toBe(`orders.by_ref: not complete: 1 index bucket does not have the build ${w.build} any more: it lost its data\n    next: ember index rebuild orders.by_ref --env prod --yes`);
+  });
+
   it("--accept-missing lists the shards and accepts none without --yes; with it the index is complete, and says without whom", async () => {
     const w = await building("room:a", "room:b");
     w.live.done["room:b"] = () => ({ refused: { code: "MigrationRefused", message: "no" } });
