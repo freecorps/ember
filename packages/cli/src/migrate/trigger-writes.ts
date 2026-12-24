@@ -13,7 +13,7 @@
 
 import { isBuiltin } from "node:module";
 import ts from "typescript";
-import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 import { addersOf, appStates, chainFns, isMadeWith, keepsOf, otherUses, runsWith, TRIGGER_CTX, triggerReads, writtenBy } from "./builders.ts";
 import { componentRuns } from "./callers.ts";
@@ -1015,11 +1015,23 @@ function mayBeOf(a: Analysis, call: ts.CallExpression, method: string, tables: R
 /** `const B = { m: mutation }`, `test ? query : internalQuery`: what is defined with a builder that is not followed is not converted, nor said to be. */
 export function heldBuildersItems(a: Analysis): void {
   const told = new Set<ts.Node>();
+  // `let build = customQuery(…)`, only called: each function it builds converts, or has an item of its own (`builtByAssigned`).
+  const isOnlyCalled = (by: ts.Node, kind: BuilderKind): boolean => {
+    const name = ts.isVariableDeclaration(by) ? by.name : ts.isBinaryExpression(by) && ts.isExpressionStatement(by.parent) ? skipOuter(by.left) : undefined;
+    const d = name && ts.isIdentifier(name) ? a.declOf(name) : undefined;
+    const uses = d && ts.isVariableDeclaration(d) ? a.usesOf(d) : undefined;
+    return !!uses?.every((r) => {
+      const x = outerOf(r);
+      if (writeOf(x as ts.Expression)) return true;
+      const call = x.parent;
+      return ts.isCallExpression(call) && call.expression === x && (a.builderKind(x as ts.Expression) === kind || (a.reassigned(d!) && !!a.handlerOf(call)));
+    });
+  };
   for (const u of otherUses(a)) {
     const by = u.at.parent;
     // (What a package of Convex's own is given a builder for has its item.)
     const module = ts.isCallExpression(by) || ts.isNewExpression(by) ? a.importOf(by.expression)?.module : undefined;
-    if (u.kind === "action" || told.has(by) || /^(convex|convex-helpers|@convex-dev)(\/|$)/.test(module ?? "") || (u.builder && runsWith(a, u.builder).refuses)) continue;
+    if (u.kind === "action" || told.has(by) || /^(convex|convex-helpers|@convex-dev)(\/|$)/.test(module ?? "") || (u.builder && runsWith(a, u.builder).refuses) || isOnlyCalled(by, u.kind)) continue;
     told.add(by);
     const what = ts.isVariableDeclaration(by) || ts.isSourceFile(by.parent) ? u.at : by;
     a.find(u.at, "manual", "unread-handler", `\`${norm(what, 60)}\`: where this ${u.kind} builder goes was not followed, so what is defined with it was not converted. Ember runs queries and mutations synchronously (PLAN D6), so a handler that is still async fails on every call with "returned a Promise". Call the builder by its name where each function is defined, and run the codemod again`);

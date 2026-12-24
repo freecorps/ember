@@ -84,6 +84,17 @@ describe("ember migrate convex: a builder that is not called by its name", () =>
     expect((await compare(a, [{ fn: "q", kind: "query" }])).q).toEqual({ original: RIGHT, converted: ASYNC });
     expect(said(a.r)).toEqual([["manual", `\`${which}\`: where this query builder goes was not followed`]]);
   }, 60_000);
+  // (`codes`: of each item it has.)
+  it.each<[string, string, codes: string[]]>([
+    ["and is only called", `let B = query;\nexport const q = B({ ${ARGS}, handler: ${RUN} });`, ["async-handler"]],
+    ["and is set again", `let B: any = customQuery(query, { args: {}, input: async () => ({ ctx: {}, args: {} }) });\nB = customQuery(query, { args: {}, input: async () => ({ ctx: {}, args: {} }) });\nexport const q = B({ ${ARGS}, handler: ${RUN} });`, ["custom-builder"]],
+    ["and is set again, with a handler that is not found", `const run: any = { f: ${RUN} };\nlet B: any = customQuery(query, { args: {}, input: async () => ({ ctx: {}, args: {} }) });\nB = customQuery(query, { args: {}, input: async () => ({ ctx: {}, args: {} }) });\nexport const q = B({ ${ARGS}, handler: run.f });`, ["unread-handler", "unread-handler"]],
+    ["and is kept in an object too", `let B = query;\nconst all = { B };\nexport const q = all.B({ ${ARGS}, handler: ${RUN} });`, ["unread-handler"]],
+  ])("says it once for one in a `let`: %s", async (name, source, codes) => {
+    const a = await app(`builder-let-${name.replace(/\W+/g, "-")}`, `${HEAD}${source}\n`);
+    expect((await compare(a, [{ fn: "q", kind: "query" }])).q).toEqual({ original: RIGHT, converted: ASYNC });
+    expect(a.r.findings.filter((f) => f.severity === "manual").map((f) => f.code)).toEqual(codes);
+  }, 60_000);
   it("says nothing of an action's", async () => {
     const a = await app("builder-action", `${HEAD}const B = { m: action };\nexport const act = B.m({ ${ARGS}, handler: ${RUN} });\n`);
     expect((await compare(a, [{ fn: "act", kind: "action" }])).act).toEqual({ original: RIGHT, converted: RIGHT });
