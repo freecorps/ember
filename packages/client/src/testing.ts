@@ -659,6 +659,8 @@ export class FakeEmberServer {
         }
         const k = JSON.stringify(msg.qid);
         const existing = ws.subs.get(k);
+        // (As the runtime: not registered.)
+        if (!this.opts.queries?.[msg.fn]) return this.send(ws, { t: "err", code: "FunctionNotFound", message: `Function ${msg.fn} not found`, qid: msg.qid });
         // Re-subscribing an errored qid re-runs it; a healthy duplicate is a client bug.
         if (existing && !existing.error) return this.send(ws, { t: "err", code: "duplicate_qid", message: "qid already subscribed", qid: msg.qid });
         const sub: SubState = { qid: msg.qid, fn: msg.fn, args: msg.args, json: "", reads: null, value: null, error: null };

@@ -1,7 +1,7 @@
 // Who a call and a socket run as when the token source changes its mind, against the real Shard (`test/auth-sockets.test.ts`
 // and `test/http-mutation.test.ts` have every case on the fake one).
-import { SELF } from "cloudflare:test";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { env, SELF } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EmberClient, memorySnapshotCache, mutateOverHttp, unsafeRef, watchAuth, type EmberClientOptions, type QuerySnapshot } from "../../src/index.ts";
 import { SelfWebSocket } from "./socket.ts";
 import { auth } from "./worker.ts";
@@ -10,7 +10,7 @@ const whoami = unsafeRef<"query">("auth:whoami");
 const list = unsafeRef<"query">("messages:list");
 const send = unsafeRef<"mutation">("messages:send");
 /** A JWT the client can read; `bad`: refused by the server. */
-const jwt = (sub: string, exp = 4_000_000_000, verdict: "good" | "bad" = "good") => `x.${btoa(JSON.stringify({ sub, exp }))}.${verdict}`;
+const jwt = (sub: string, exp = 4_000_000_000, verdict: "good" | "bad" = "good", more: { iat?: number; jti?: number } = {}) => `x.${btoa(JSON.stringify({ sub, exp, ...more }))}.${verdict}`;
 
 let shard: string;
 let clients: EmberClient[] = [];
@@ -90,7 +90,7 @@ it.each([["bob", "bob"], [null, null]])("a source that goes from ana to %s with 
   expect(x.who.slice(x.who.lastIndexOf("ana") + 1)).not.toContain("ana");
   for (const [id, , e] of set.mock.calls) expect([id.includes("ana"), e.value]).toEqual(e.value === "ana" ? [true, "ana"] : [false, value]);
   const [first] = SelfWebSocket.log;
-  expect(first!.sent.flat().filter((m) => m.t === "auth")).toEqual([{ t: "auth", token }]);
+  expect(first!.sent.flat().filter((m) => m.t === "auth")).toEqual([...(token ? [{ t: "auth", token: null }] : []), { t: "auth", token }]);
   expect(SelfWebSocket.log).toHaveLength(2);
   if (to) {
     await x.c.mutation(send, say);
@@ -129,8 +129,8 @@ it("a refused hello, then a newer token from another shard's socket: this one si
   await expect.poll(() => x.who.filter((w) => w === "ana").length).toBe(2);
   expect(x.status()).toBe("authenticated");
   expect(await authors()).toEqual(["ana"]);
-  // One more socket for the one that was refused, and no other.
-  expect(SelfWebSocket.log).toHaveLength(3);
+  // On the socket that was refused.
+  expect(SelfWebSocket.log).toHaveLength(2);
 });
 
 it("a session token: the shard renews it with nothing of the client's; ended, the socket is refused until the source has another", async () => {
@@ -156,4 +156,78 @@ it("a session token: the shard renews it with nothing of the client's; ended, th
   await x.c.mutation(send, { channel: "c", body: "bea's" });
   expect((await authors()).slice(n)).toContain("bea");
   expect(SelfWebSocket.log).toHaveLength(1);
+});
+
+const revoke = (subject: string) => {
+  const ns = (env as unknown as { SHARD: DurableObjectNamespace<import("@freecorps/ember-runtime").Shard> }).SHARD;
+  return ns.get(ns.idFromName(shard)).revokeSockets(shard, { subject });
+};
+const OLD = { iat: Math.floor(Date.now() / 1000) - 60 };
+
+describe.each(["setAuth", "the source"])("ana, then bob by %s, whose token is refused", (how) => {
+  it.each([
+    ["plain", null],
+    ["revoked", "bob"],
+    ["revoked, then plain", null],
+  ])("%s: nothing of ana's is shown, cached or written as bob's", async (refusal, end) => {
+    if (refusal !== "plain") await revoke("bob");
+    const bobs = jwt("bob", undefined, refusal === "plain" ? "bad" : "good", OLD);
+    const fresh = jwt("bob", undefined, end ? "good" : "bad", { iat: Math.floor(Date.now() / 1000) + 5, jti: 2 });
+    let token = jwt("ana");
+    const source = (o?: { fresh?: boolean }) => (o?.fresh ? fresh : token);
+    const cache = memorySnapshotCache();
+    const set = vi.spyOn(cache, "set");
+    const x = make(source as () => string, { snapshotCache: cache });
+    x.watch();
+    await expect.poll(() => x.who.at(-1)).toBe("ana");
+    token = bobs;
+    if (how === "setAuth") x.c.setAuth(source);
+    else await (x.c as unknown as { reauthAll(): Promise<void> }).reauthAll();
+    // In the same turn, and once the shard has refused the first token.
+    const writes = [code(x.c.mutation(send, say))];
+    await new Promise((r) => setTimeout(r, 30));
+    writes.push(code(x.c.mutation(send, say)));
+    await expect.poll(() => [x.status(), x.who.at(-1)]).toEqual([end ? "authenticated" : "refused", end]);
+    if (end) expect(await Promise.all(writes)).toEqual(["ran", "ran"]);
+    else await new Promise((r) => setTimeout(r, 50));
+    expect(await authors()).toEqual(end ? ["bob", "bob"] : []);
+    expect(x.who.slice(x.who.lastIndexOf("ana") + 1)).toEqual(["loading", end]);
+    for (const [id, , e] of set.mock.calls) expect(id).toBe(e.value === null ? "anon" : `u\u0000\u0000${String(e.value)}`);
+    expect(SelfWebSocket.log).toHaveLength(1);
+  });
+});
+
+it("no subscription: a write that follows a sign-in on the open socket waits for the shard's word, and runs as bob", async () => {
+  const x = make(() => jwt("ana"));
+  await x.c.mutation(send, say);
+  x.c.setAuth(() => jwt("bob"));
+  await x.c.mutation(send, say);
+  expect(await authors()).toEqual(["ana", "bob"]);
+  expect(SelfWebSocket.log[0]!.sent.flat().map((m) => m.t).filter((t) => t !== "ack")).toEqual(["hello", "mut", "sub", "auth", "auth", "sub", "mut"]);
+  expect(SelfWebSocket.log).toHaveLength(1);
+});
+
+it("session tokens: a write of ann's is not sent again, over HTTP or on the socket, with the next session's token", async () => {
+  const session = (name: string) => `sess:${name}-${shard}`;
+  for (const name of ["ann", "bea"]) auth.sessions.set(session(name), { subject: name, ttl: 60 });
+  let token = session("ann");
+  const x = make(() => token);
+  await x.c.query(whoami, {});
+  auth.sessions.delete(session("ann"));
+  token = session("bea");
+  expect(await code(mutateOverHttp(x.c, send, say))).toEqual(["unauthenticated", "rejected"]);
+  expect(await authors()).toEqual([]);
+
+  // Refused on the socket, with nothing newer: what was called then is not the next one's either.
+  token = session("ann");
+  const y = make(() => token);
+  y.watch();
+  await expect.poll(() => y.status()).toBe("refused");
+  const held = code(y.c.mutation(send, say));
+  token = session("bea");
+  await (y.c as unknown as { reauthAll(): Promise<void> }).reauthAll();
+  expect(await held).toEqual(["identity_changed", undefined]);
+  expect(await authors()).toEqual([]);
+  await y.c.mutation(send, say);
+  expect(await authors()).toEqual(["bea"]);
 });

@@ -58,7 +58,7 @@ export function httpOutcome(status: number, error: WireErrorLike | undefined): O
  *   Ember's (`network_error`, `bad_response`, a gateway's own error, a shard that failed on the way) rejects with
  *   `outcome: "unknown"`: it may have run, and only the app can know whether to call again. With `outcome: "rejected"`
  *   nothing was written. The one case it is sent again by itself is a token refused before anything ran, with a newer
- *   token of the same identity.
+ *   one when both are JWTs of the same user (another kind of token does not say whose it is: it rejects).
  * - It runs as who called it, or not at all: `identity_changed` when someone else signed in (or nobody is) before it was
  *   sent, `auth_failed` when the token source fails with no token still good. Both are `"rejected"`.
  * - It is not stored nor queued offline, keeps no order with other calls (`await` the one before), and runs no

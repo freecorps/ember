@@ -193,7 +193,11 @@ describe("offline StorageAdapter", () => {
   });
 
   it("signed out, a queued mutation waits; the same identity signing back in sends it; discardPending drops the rest", async () => {
-    const server = messagesServer();
+    const by: unknown[] = [];
+    const server = messagesServer({
+      verify: (t) => ({ subject: (JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string }).sub }),
+      mutations: { "messages:send": (db, { channel, body }, ctx) => (by.push(ctx.identity?.subject ?? null), db.insert("messages", { channel, body })) },
+    });
     const store = new FakeStore();
     const net = connectivity(true);
     const ada = () => jwt({ sub: "ada", iss: "me" });
@@ -212,6 +216,7 @@ describe("offline StorageAdapter", () => {
     // Ada again: it goes out.
     c.setAuth(ada);
     await p;
+    expect(by).toEqual(["ada"]);
     expect(server.rows(SHARD, "messages").map((r) => r.body)).toEqual(["later"]);
 
     // Queued again, then discarded: never sent, the caller is told.

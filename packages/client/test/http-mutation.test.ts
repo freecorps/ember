@@ -94,6 +94,34 @@ describe("mutateOverHttp", () => {
     }
   });
 
+  it("tokens that do not say whose they are: never sent, nor sent again, with another one", async () => {
+    for (const call of [mutateOverHttp, (c: EmberClient) => c.action(unsafeRef<"action">("a:a"), {})] as Array<(c: EmberClient, ref: typeof send, args: object) => Promise<unknown>>) {
+      const token = { now: "ann" };
+      const { c, sent } = client([json(refusal("unauthenticated"), 401), json({ ok: true, value: 1 }), json({ ok: true, value: 2 })], { auth: () => token.now });
+      await (c as unknown as { reauthAll(): Promise<void> }).reauthAll();
+      const refused = call(c, send, {});
+      token.now = "bea";
+      await expect(refused).rejects.toMatchObject({ code: "unauthenticated" });
+      expect(sent.map((s) => s.authorization)).toEqual(["Bearer ann"]);
+      // The source has answered with the other one already; from here on it is hers.
+      expect(await call(c, send, {})).toBe(1);
+      expect(sent.at(-1)!.authorization).toBe("Bearer bea");
+      // Replaced between the call and its request.
+      (c as unknown as { token: string }).token = "ann";
+      const late = call(c, send, {});
+      (c as unknown as { token: string }).token = "bea";
+      if (call === mutateOverHttp) {
+        await expect(late).rejects.toMatchObject({ code: "identity_changed", outcome: "rejected" });
+        expect(sent).toHaveLength(2);
+      } else {
+        // An action's request is made in the turn of the call: as ann, who called it.
+        await late;
+        expect(sent.at(-1)!.authorization).toBe("Bearer ann");
+      }
+      c.close();
+    }
+  });
+
   it("sends the arguments as they were at the call", async () => {
     let give!: (t: string) => void;
     const token = new Promise<string>((r) => (give = r));

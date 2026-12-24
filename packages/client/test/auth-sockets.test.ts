@@ -2,7 +2,7 @@
 // open socket gets it before `watchAuth` says so, nothing of the user before is shown or stored as the next one's, and
 // no source, however it answers, makes the client reconnect in a loop.
 import { describe, expect, it, vi } from "vitest";
-import { EmberClient, MemoryPendingStorage, memorySnapshotCache, unsafeRef, watchAuth, type EmberClientOptions, type QueryUpdate, type StorageAdapter } from "../src/index.ts";
+import { EmberClient, MemoryPendingStorage, memorySnapshotCache, unsafeRef, watchAuth, type ConnectivityEvent, type EmberClientOptions, type QueryUpdate, type StorageAdapter } from "../src/index.ts";
 import type { FakeServerOptions, FakeSocket } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
@@ -271,18 +271,18 @@ describe("a token the server refused", () => {
     x.c.close();
   });
 
-  it("refused each time: one socket per token, the held mutation never runs as nobody, and no loop", async () => {
+  it("refused each time: one `auth` per token, the held mutation never runs as nobody, and no loop", async () => {
     const x = await refused();
     void x.c.mutation(send, { channel: "a", body: "held" }).catch(() => {});
     for (let i = 1; i <= 3; i++) {
       x.token.now = jwt("ana", { bad: true, jti: i });
       await ask(x.c);
-      await until(() => x.s.history.length === 1 + i && x.status() === "refused" && x.socket()?.subs.size === 1);
+      await until(() => frames(x.socket(), "auth").length === i && x.status() === "refused");
     }
     // The same one again: nothing to try.
     await ask(x.c);
     await tick(50);
-    expect([x.s.history.length, by(x.s)]).toEqual([4, []]);
+    expect([x.s.history.length, frames(x.socket(), "auth").length, by(x.s)]).toEqual([1, 3, []]);
     x.c.close();
   });
 
@@ -406,6 +406,290 @@ describe("a source that fails while the token runs out", () => {
     expect(w.getSnapshot()).toEqual({ status: "authenticated", refreshing: false });
     c.close();
   }, 10_000);
+});
+
+describe("answers of the shard that cross with another change", () => {
+  const opaqueServer = (o: FakeServerOptions = {}) => server({ verify: (t) => (t.startsWith("bad") ? null : { subject: t.split("-")[0]! }), ...o });
+
+  /** ana on the socket, whose answers are held from now on. */
+  async function held(s = server(), now = jwt("ana"), opts: Partial<EmberClientOptions> = {}) {
+    const x = open(s, now, opts);
+    x.watch();
+    await until(() => x.shown.at(-1) === "ana");
+    x.socket().hold();
+    const states: string[] = [];
+    x.w.subscribe(() => states.push(x.status()));
+    return { ...x, s, states };
+  }
+
+  it.each([
+    ["bob's first token", jwt("bob", { bad: true })],
+    ["a renewal of ana's", jwt("ana", { bad: true })],
+    ["bob's first token, then nobody", jwt("bob", { bad: true }), null],
+  ])("%s, refused after bob's next one went out: that one is not refused", async (_, ...tokens) => {
+    const x = await held();
+    for (const t of [...tokens, jwt("bob", { jti: 2 })]) {
+      x.token.now = t;
+      await ask(x.c);
+    }
+    const sent = x.c.mutation(send, { channel: "a", body: "x" });
+    x.socket().release();
+    await sent;
+    await until(() => x.shown.at(-1) === "bob");
+    expect([x.status(), by(x.s), x.states.includes("refused"), x.errors]).toEqual(["authenticated", ["bob"], false, []]);
+    x.c.close();
+  });
+
+  it("ana's session expires as bob signs in: bob's token is asked for once, and not refused", async () => {
+    let asked = 0;
+    const x = await held(server(), undefined, { auth: () => (asked++, jwt("ana")) });
+    x.s.expireAuth(SHARD);
+    asked = 0;
+    x.c.setAuth(() => (asked++, jwt("bob")));
+    await tick(3);
+    x.socket().release();
+    await until(() => x.shown.at(-1) === "bob");
+    await tick(5);
+    expect([asked, x.status(), x.errors]).toEqual([1, "authenticated", []]);
+    x.c.close();
+  });
+
+  it("the token refused is not the newest any more: the socket gets that one", async () => {
+    const x = await held(server({ verify: (t) => (t === jwt("bob", { jti: 1 }) ? null : verify(t)) }));
+    x.token.now = jwt("bob", { jti: 1 });
+    await ask(x.c);
+    // The same user's: only the other shard's socket says it.
+    x.token.now = jwt("bob", { jti: 2 });
+    x.c.subscribe(me, {}, { shard: "org:other" }, () => {});
+    await until(() => x.s.open("org:other")[0]?.identity?.subject === "bob");
+    expect(frames(x.socket(), "auth")).toHaveLength(2);
+    x.socket().release();
+    await until(() => x.shown.at(-1) === "bob");
+    expect([x.status(), x.states.includes("refused")]).toEqual(["authenticated", false]);
+    x.c.close();
+  });
+
+  it("revoked, with the fresh token still to come: a subscription made meanwhile gets nothing of nobody's; given up, it does", async () => {
+    vi.useFakeTimers();
+    try {
+      let bobs = "revoked";
+      const s = server({ verify: (t) => ({ subject: t.split("-")[0]! }), revoked: (t) => t.endsWith("revoked") });
+      const x = open(s, "ana-1");
+      x.watch();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(x.shown.at(-1)).toBe("ana");
+      x.token.now = "x";
+      x.c.setAuth(() => `bob-${bobs}`);
+      await vi.advanceTimersByTimeAsync(500);
+      const late: unknown[] = [];
+      x.c.subscribe(mine, {}, {}, (v) => void late.push(v.status === "success" ? v.value : v.status));
+      await vi.advanceTimersByTimeAsync(300);
+      expect([late, x.shown.at(-1)]).toEqual([[], "loading"]);
+      // 63 s of the same answer: signed out on this socket.
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect([late, x.shown.at(-1), x.status()]).toEqual([["nobody 0"], null, "refused"]);
+      bobs = "2";
+      await ask(x.c);
+      await vi.advanceTimersByTimeAsync(5);
+      expect([late.at(-1), x.shown.at(-1), x.status()]).toEqual(["bob 0", "bob", "authenticated"]);
+      x.c.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("one-shot queries while the shard has not said who the socket is go over HTTP: never nobody's value for a refused bob", async () => {
+    const s = server({ query: true });
+    const x = open(s, jwt("ana"));
+    await x.c.mutation(send, { channel: "a", body: "x" });
+    x.token.now = jwt("bob", { bad: true });
+    x.socket().hold();
+    await ask(x.c);
+    expect(await x.c.query(me, {}).catch((e: { code: string }) => e.code)).toBe("unauthenticated");
+    x.c.close();
+  });
+
+  it("another opaque token of the same source: the socket serves queries again once the shard took it", async () => {
+    const s = opaqueServer({ query: true });
+    const x = open(s, "ana-1");
+    await x.c.mutation(send, { channel: "a", body: "x" });
+    x.token.now = "ana-2";
+    await ask(x.c);
+    expect(await x.c.query(me, {})).toBe("ana");
+    await tick(3);
+    const http = s.httpRequests.length;
+    expect(await x.c.query(me, {})).toBe("ana");
+    expect(s.httpRequests).toHaveLength(http);
+    x.c.close();
+  });
+
+  it("opaque tokens: signed out, the value of the user before leaves the screen at once", async () => {
+    const x = await held(opaqueServer(), "ana-1");
+    x.c.clearAuth();
+    expect(x.shown.at(-1)).toBe("loading");
+    x.c.close();
+  });
+
+  it("opaque tokens: a write called under one that was refused for good is not the next one's", async () => {
+    const s = opaqueServer();
+    const x = open(s, "ana-1");
+    x.watch();
+    await until(() => x.shown.at(-1) === "ana");
+    const code = (p: Promise<unknown>) => p.then(() => "ran", (e: { code: string }) => e.code);
+    x.token.now = "bad-ana";
+    await ask(x.c);
+    const before = code(x.c.mutation(send, { channel: "a", body: "x" }));
+    await until(() => x.status() === "refused");
+    const after = code(x.c.mutation(send, { channel: "a", body: "x" }));
+    x.token.now = "bob-1";
+    await ask(x.c);
+    expect([await before, await after, by(s)]).toEqual(["identity_changed", "identity_changed", []]);
+    await x.c.mutation(send, { channel: "a", body: "x" });
+    expect(by(s)).toEqual(["bob"]);
+    x.c.close();
+  });
+});
+
+describe("a source that takes long, or fails", () => {
+  const soon = (s: number) => Math.floor(Date.now() / 1000) + s;
+  const http = { url: "https://ember.test", WebSocket: null, connectivity: null, defaultShard: SHARD } as const;
+
+  it("a renewal that hangs past `exp`: refreshing, and the listeners hear when it passes", async () => {
+    let n = 0;
+    const exp = soon(2);
+    const c = new EmberClient({ ...http, auth: () => (n++ ? new Promise<string>(() => {}) : jwt("ana", { exp })) });
+    const w = watchAuth(c);
+    const told: unknown[] = [];
+    w.subscribe(() => told.push([w.getSnapshot(), Date.now() >= exp * 1000]));
+    await until(() => told.length === 2, 4000);
+    expect(told).toEqual([
+      [{ status: "authenticated", refreshing: false }, false],
+      [{ status: "authenticated", refreshing: true }, true],
+    ]);
+    c.close();
+  });
+
+  it("no timer is left once nobody listens, or the client is closed", async () => {
+    vi.useFakeTimers();
+    try {
+      const c = new EmberClient({ ...http, refreshAuthBeforeExpiryMs: false, auth: () => jwt("ana", { exp: soon(100) }) });
+      const w = watchAuth(c);
+      const off = w.subscribe(() => {});
+      await vi.advanceTimersByTimeAsync(5);
+      expect(vi.getTimerCount()).toBe(1);
+      off();
+      expect(vi.getTimerCount()).toBe(0);
+      w.subscribe(() => {});
+      expect(vi.getTimerCount()).toBe(1);
+      c.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["hidden", "background", "foreground"],
+    ["offline", "offline", "online"],
+  ] as const)("the retries of a source that fails wait while the page is %s, and one goes as soon as it is back", async (_, gone, back) => {
+    vi.useFakeTimers();
+    try {
+      let emit!: (e: ConnectivityEvent) => void;
+      let n = 0;
+      let down = false;
+      const c = new EmberClient({
+        ...http,
+        connectivity: { subscribe: (e) => ((emit = e), () => {}) },
+        onError: () => {},
+        auth: () => {
+          n++;
+          if (down) throw new Error("no network");
+          return jwt("ana", { exp: down ? 0 : EXP, jti: n, ...(n === 1 ? { exp: soon(40) } : {}) });
+        },
+      });
+      const w = watchAuth(c);
+      w.subscribe(() => {});
+      await vi.advanceTimersByTimeAsync(1);
+      down = true;
+      emit(gone);
+      await vi.advanceTimersByTimeAsync(60_000);
+      // The renewal itself, and no retry of it.
+      expect(n).toBe(2);
+      expect(w.getSnapshot()).toEqual({ status: "authenticated", refreshing: true });
+      down = false;
+      emit(back);
+      await vi.advanceTimersByTimeAsync(1);
+      expect([n, w.getSnapshot()]).toEqual([3, { status: "authenticated", refreshing: false }]);
+      c.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("queries go out all the same, and onError hears of each failure once", async () => {
+    const s = server({ queryBatch: true });
+    const errors: string[] = [];
+    let down = true;
+    const c = makeClient(s, {
+      onError: (e) => errors.push(`${e.code}: ${e.message}`),
+      auth: async () => {
+        await tick(2);
+        if (down) throw new Error("the provider is down");
+        return jwt("ana");
+      },
+    });
+    const ask = () => c.query(me, {}, { transport: "http" });
+    const said = "auth_failed: the auth token could not be fetched, so a query was sent signed out: the provider is down";
+    expect(await Promise.all([ask(), ask(), c.query(mine, {}, { shard: "org:other" })])).toEqual([null, null, "nobody 0"]);
+    expect(errors).toEqual([said]);
+    expect(await ask()).toBeNull();
+    expect(errors).toEqual([said, said]);
+    down = false;
+    expect(await ask()).toBe("ana");
+    expect(errors).toHaveLength(2);
+    c.close();
+  });
+
+  it("a write called while a new source fails waits, runs as who it then says, and is stored as theirs", async () => {
+    const s = server();
+    const put: unknown[] = [];
+    const pendingStorage = new MemoryPendingStorage();
+    const keep = pendingStorage.put.bind(pendingStorage);
+    pendingStorage.put = (r) => (put.push(r.identity?.subject ?? null), keep(r));
+    const x = open(s, jwt("ana"), { storage: pendingStorage });
+    x.watch();
+    await until(() => x.shown.at(-1) === "ana");
+    let down = true;
+    x.c.setAuth(() => {
+      if (down) throw new Error("offline");
+      return jwt("bob");
+    });
+    const sent = x.c.mutation(send, { channel: "a", body: "x" });
+    await tick(20);
+    expect([by(s), put]).toEqual([[], [null]]);
+    down = false;
+    // Nobody asks: the source is tried again for it.
+    await sent;
+    expect([by(s), put]).toEqual([["bob"], [null, "bob"]]);
+    x.c.close();
+  }, 10_000);
+
+  it("a token that HTTP takes and a socket refuses is not sent to the socket at every call", async () => {
+    const s = server();
+    const ok = (async () => new Response('{"ok":true,"value":1}')) as unknown as typeof fetch;
+    const x = open(s, jwt("ana", { bad: true }), { fetch: ok });
+    x.watch();
+    await until(() => x.status() === "refused");
+    const seen: string[] = [];
+    x.w.subscribe(() => seen.push(x.status()));
+    for (let i = 0; i < 10; i++) {
+      await x.c.query(me, {}, { transport: "http" });
+      await tick(3);
+    }
+    // Once (the refusal may have been the moment's), then not before a while.
+    expect([frames(x.socket(), "auth").length, seen]).toEqual([1, ["authenticated", "refused"]]);
+    x.c.close();
+  });
 });
 
 it("a listener that throws is reported, and neither the token nor the other listeners are lost", async () => {
