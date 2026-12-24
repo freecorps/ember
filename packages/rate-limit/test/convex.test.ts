@@ -131,8 +131,43 @@ describe("limit and check", () => {
     const with_ = (o: object) => () => s.mutate((ctx) => new RateLimiter(component).limit(ctx, "x", { config: { kind: "token bucket", rate: 5, period: SECOND, ...o } as never }));
     expect(with_({ shards: 10 })).toThrow(/Rate limit x: shards is not supported/);
     expect(with_({ applyUpdates: "asynchronously" })).toThrow(/Rate limit x: applyUpdates "asynchronously" is not supported/);
-    expect(with_({ rate: 0 })).toThrow(/rate must be a positive number/);
+    for (const o of [{ rate: -1 }, { rate: Number.NaN }, { rate: Infinity }]) expect(with_(o)).toThrow(/rate must be a positive number/);
+    expect(with_({ capacity: -1 })).toThrow(/capacity must be a positive finite number/);
+    for (const period of [0, -1]) expect(with_({ period })).toThrow(/period must be a positive number/);
     expect(with_({ shards: 1, applyUpdates: "transactionally", start: null })()).toEqual({ ok: true });
+  });
+});
+
+// What Convex's `_checkRateLimitInternal` and `validateRequest` answer (0.5.0).
+describe.each(["token bucket", "fixed window"] as const)("a rate of 0, as of a plan that has none: %s", (kind) => {
+  const config = (o: object = {}): RateLimitConfig => ({ kind, rate: 0, period: MINUTE, ...o });
+  const l = new RateLimiter(component);
+
+  test("nothing is allowed; a reservation is, for never", () => {
+    for (const c of [config(), config({ capacity: 0 }), config({ rate: 5, capacity: 0 })]) {
+      expect(() => s.read((ctx) => l.check(ctx, "z", { config: c }))).toThrow("Rate limit z count 1 exceeds 0.");
+      expect(() => s.mutate((ctx) => l.limit(ctx, "z", { config: c, throws: true }))).toThrow("Rate limit z count 1 exceeds 0.");
+      expect(s.mutate((ctx) => l.limit(ctx, "z", { config: c, count: 0 }))).toEqual({ ok: true });
+    }
+    expect(s.mutate((ctx) => l.limit(ctx, "r", { config: config(), reserve: true, throws: false }))).toEqual({ ok: true, retryAfter: Infinity });
+    expect(s.mutate((ctx) => l.limit(ctx, "m", { config: config({ maxReserved: 1 }), reserve: true }))).toEqual({ ok: true, retryAfter: Infinity });
+    expect(s.mutate((ctx) => l.limit(ctx, "m", { config: config({ maxReserved: 1 }), reserve: true }))).toEqual({ ok: false, retryAfter: Infinity });
+    expect(isRateLimitError(thrown(() => s.mutate((ctx) => l.limit(ctx, "t", { config: config(), reserve: true, throws: true }))))).toBe(true);
+  });
+
+  test("a capacity is given once: the row stays, and is let go again with a rate", () => {
+    const limit = (o: object = {}) => s.mutate((ctx) => l.limit(ctx, "once", { config: config({ capacity: 2, ...o }) }));
+    expect([limit(), limit(), limit()]).toEqual([{ ok: true }, { ok: true }, { ok: false, retryAfter: Infinity }]);
+    s.advance(400 * DAY);
+    expect(limit()).toEqual({ ok: false, retryAfter: Infinity });
+    expect(s.rows()).toMatchObject([{ value: 0, expiresAt: null }]);
+    expect(calculateRateLimit({ value: 0, ts: T0 }, config({ capacity: 2 }), T0 + DAY, 1)).toMatchObject({ value: -1, retryAfter: Infinity });
+    s.mutate((ctx) => l.credit(ctx, "once", { config: config({ capacity: 2 }) }));
+    expect([limit().ok, limit().ok]).toEqual([true, false]);
+    s.advance(MINUTE);
+    expect(limit({ rate: 1 })).toEqual({ ok: true });
+    s.advance(2 * DAY);
+    expect(s.rows()).toEqual([]);
   });
 });
 

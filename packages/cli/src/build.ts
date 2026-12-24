@@ -270,7 +270,7 @@ export type AuthMode =
       /** ember/auth.config.ts subscribes to session events (`ember.replicate.events.session`, #235). */
       sessionEvents?: boolean;
     }
-  | { kind: "remote"; from: string; sessionLookup?: import("./config.ts").SessionLookupConfig }
+  | { kind: "remote"; from: string; sessionLookup?: import("./config.ts").SessionLookupConfig; sessionsWithoutClaims?: true; issuer?: string }
   | null;
 
 export function authModeOf(project: Project, files: Pick<ProjectFiles, "authConfig">, env?: string): AuthMode {
@@ -280,8 +280,10 @@ export function authModeOf(project: Project, files: Pick<ProjectFiles, "authConf
     if (s.turnstile) throw new Error(`ember.json auth.turnstile protects this project's own sign-up/sign-in: with auth.from (SSO) set it on the identity project`);
     // A project name is resolved to its URL by `ember deploy` (registry, sso.ts); other commands need the URL.
     if (!/^https?:\/\//.test(s.from)) throw new Error(`auth.from "${s.from}" is a project name: \`ember deploy\` resolves it through the account registry; for ${env ?? "this command"} set environments.${env ?? "<env>"}.auth.from to the identity project's URL`);
-    return { kind: "remote", from: s.from, ...(s.sessionLookup ? { sessionLookup: s.sessionLookup } : {}) };
+    return { kind: "remote", from: s.from, ...(s.sessionLookup ? { sessionLookup: s.sessionLookup } : {}), ...(s.sessionsWithoutClaims ? { sessionsWithoutClaims: true as const } : {}), ...(s.issuer !== undefined ? { issuer: s.issuer } : {}) };
   }
+  if (s.issuer !== undefined) throw new Error(`ember.json auth.issuer is the issuer of auth.from's JWTs: set auth.from too (this project's own is auth.url)`);
+  if (s.sessionsWithoutClaims) throw new Error(`ember.json auth.sessionsWithoutClaims is about the session tokens of auth.from: set auth.from too`);
   if (s.sessionLookup) {
     throw new Error(`ember.json auth.sessionLookup checks sessions of auth.from's JWTs: set auth.from too (a project with its own auth checks sessions in its Auth DO)`);
   }
@@ -318,6 +320,7 @@ export function workerEntrySource(
 ): string {
   const outboxOpts = (a: Extract<AuthMode, { kind: "local" }>) => `{ shard: ${JSON.stringify(a.syncShard)}${replicate ? `, replicate: ${JSON.stringify(replicate)}` : ""} }`;
   // Only with `users:sync` (the outbox's function): without it every user write would journal rows nobody reads.
+  const origin = (a: Extract<AuthMode, { kind: "remote" }>) => (a.issuer === undefined ? "" : `, issuer: ${JSON.stringify(a.issuer)}`) + (a.sessionsWithoutClaims ? ", sessionsWithoutClaims: true" : "");
   const sync = (a: Extract<AuthMode, { kind: "local" }>) => (a.profileSync === false ? "" : ", onUserChange: outbox.onUserChange");
   if (!files.schema) throw new Error("ember/schema.ts is missing (it must `export default defineSchema(...)`)");
   const lazyMods = files.modules.filter((m) => lazy.has(m.path));
@@ -356,9 +359,9 @@ export function workerEntrySource(
               ? [
                   `// sensitive functions: the session (sid) is checked at ${auth.sessionLookup.url} (ember.json auth.sessionLookup, PLAN §22 L14);`,
                   `// secret ${auth.sessionLookup.secretEnv ?? SESSION_LOOKUP_SECRET_DEFAULT} (\`ember env set\`).`,
-                  `const auth = remoteAuth({ from: ${JSON.stringify(auth.from)}, sessionLookup: ${JSON.stringify(auth.sessionLookup)} });`,
+                  `const auth = remoteAuth({ from: ${JSON.stringify(auth.from)}, sessionLookup: ${JSON.stringify(auth.sessionLookup)}${origin(auth)} });`,
                 ]
-              : [`const auth = remoteAuth({ from: ${JSON.stringify(auth.from)} });`]),
+              : [`const auth = remoteAuth({ from: ${JSON.stringify(auth.from)}${origin(auth)} });`]),
           ]
         : ["const auth = undefined;"];
   const lines = [

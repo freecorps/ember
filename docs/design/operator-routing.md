@@ -89,7 +89,8 @@ The role is in the token, so **who loses it keeps it until the token ends**: 5 m
 - **A token without `exp`, or that lives longer than one hour, opens nothing.** The caller gets `WrongShard`; the shard's log says why, once. Codegen refuses a longer `ember.jwtTtl` when an
   operator function exists.
 - **A session token or the session cookie** opens the same shards as a JWT. Its session lasts for days, but what it said is good for `ember.jwtTtl` only (#651): the role is asked about at each call over HTTP, and on a socket the shard asks
-  again before that time is over. With remote auth it has the session's own life and none of the origin's claims, so it opens nothing: send the JWT.
+  again before that time is over. With remote auth a session token is exchanged for a JWT at the origin's `/token` at each check, so the same holds; an origin without that route has nobody
+  who is an operator by a session token: send the JWT.
 - **With `ember.refresh` in mode `"worker"`, "one hour at most" holds only for a role in a column of the user or the session.** There the Worker makes new tokens from the claims of an earlier one for as long as the
   Auth object's feed shows no change of that user or session. The feed sees the columns of those two rows, less `ignoreColumns`. **A role from a list in the code of `ember.claims`, from another table, or from an ignored column can go into
   new tokens for up to `reconfirmAfter`, 24 hours by default, after it was taken away.** Codegen refuses an ignored column that it sees decide the claim, and warns when it sees no column decide it. If the role has to come from elsewhere,
@@ -102,7 +103,8 @@ The role is in the token, so **who loses it keeps it until the token ends**: 5 m
   session ends, so no new token is issued, and the sockets end **at the latest at the token's `exp`**. With `ember.refresh` in mode `"worker"` a token can still be renewed for `feedMaxAge` + 1 s
   (11 s by default) after the revocation, so add that. An operator that must go now: also call `POST /api/_ember/auth/revoke-sockets` (admin token) with the shards you know of.
 - **`sensitive: true`** on a mutation or an action asks for the live session at each call, and decides by **its** claims, not by the token's (#651): a role or a session that is gone counts at once.
-  **Not with remote auth:** the project has no `ember.claims` of its own to ask, so its `sessionLookup` says whether the session is alive, and the role is the token's until its `exp`.
+  **Not with remote auth and a JWT:** the project has no `ember.claims` of its own to ask, so its `sessionLookup` says whether the session is alive, and the role is the token's until its `exp`. A session token is
+  exchanged at each call for a JWT that the origin makes from the session as it is then, so its role is the one of now.
 
 **Runbook: to take the role away from somebody**
 

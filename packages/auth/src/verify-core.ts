@@ -37,8 +37,9 @@ export type SessionInfo = {
  * `renewal`: a credential that was accepted is asked about again, by the id of its session or API key (`TokenRenewal`). Its
  * `extend` is the credential itself when its client is there: a session is then looked up by it, as in a request of its own,
  * which may extend the session. A key never is (that would count a use): the Auth object tells the one id from the other.
+ * Without a lookup by id (`lookupBySessionId: false`) it goes with the token, for the lookup to compare.
  */
-export type SessionQuery = { token: string } | { sessionId: string; renewal?: { extend?: string } } | { headers: [string, string][] };
+export type SessionQuery = { token: string; renewal?: { sid?: string; used: boolean } } | { sessionId: string; renewal?: { extend?: string } } | { headers: [string, string][] };
 
 /**
  * A Better Auth session as its API answers it (`get-session`, the session/user rows) → `SessionInfo`. The body may
@@ -96,7 +97,7 @@ export interface VerifierConfig {
   /** Decoder for (b) (`verify.ts` passes Better Auth's); without one a cookie cache is treated as absent. */
   readCookieCache?: CookieCacheReader;
   /** (c) authoritative lookup. */
-  lookup: (q: SessionQuery) => Promise<SessionInfo | null>;
+  lookup: (q: SessionQuery, o: { sensitive: boolean }) => Promise<SessionInfo | null>;
   /** Treat every verify as sensitive (always (c)). */
   sensitive?: boolean;
   /**
@@ -166,7 +167,7 @@ export function classifyToken(token: string): TokenKind {
 
 /** `until`: the latest `exp` it may have (`VerifierConfig.appClaims`). */
 const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined, until = Infinity): Identity => {
-  const claims: Record<string, unknown> = { ...s.claims, sid: s.sessionId };
+  const claims: Record<string, unknown> = { ...s.claims, ...(s.sessionId ? { sid: s.sessionId } : {}) };
   if (!s.claims) {
     if (s.email !== undefined) claims.email = s.email;
     if (s.name !== undefined) claims.name = s.name;
@@ -421,10 +422,10 @@ export function createVerifier(cfg: VerifierConfig) {
   if (cfg.audience) verifyOpts.audience = cfg.audience;
   const verifyJwt = (token: string, waitUntil?: (p: Promise<unknown>) => void) => cacheOf(token).verifyJwt(token, verifyOpts, waitUntil);
 
-  async function fromSession(q: SessionQuery, expectUser?: string): Promise<VerifyResult | null> {
+  async function fromSession(q: SessionQuery, sensitive: boolean, expectUser?: string): Promise<VerifyResult | null> {
     // From before the question: what is said may be as old as that, and a slow answer must not outlast a newer one.
     const asked = now();
-    const s = await cfg.lookup(q);
+    const s = await cfg.lookup(q, { sensitive });
     if (!s || s.expiresAt <= now()) return null;
     if (expectUser !== undefined && s.userId !== expectUser) return null;
     const until = cfg.appClaims === undefined ? undefined : Math.floor(asked / 1000) + cfg.appClaims;
@@ -445,7 +446,7 @@ export function createVerifier(cfg: VerifierConfig) {
   async function fromCookieCache(headers: Headers, secure: boolean | "both", sensitive: boolean): Promise<VerifyResult | null | undefined> {
     const p = await cookieCachePayload(headers, secure);
     if (!p) return undefined;
-    if (sensitive || cfg.appClaims) return fromSession({ sessionId: p.session.id }, p.user.id);
+    if (sensitive || cfg.appClaims) return fromSession({ sessionId: p.session.id }, sensitive, p.user.id);
     const org = p.session.activeOrganizationId;
     return {
       identity: sessionIdentity(
@@ -481,7 +482,7 @@ export function createVerifier(cfg: VerifierConfig) {
           if (!alive) return null;
         } else {
           if (cfg.lookupBySessionId === false) return null;
-          const live = await fromSession({ sessionId: payload.sid }, payload.sub);
+          const live = await fromSession({ sessionId: payload.sid }, true, payload.sub);
           // The session is live, but the token still says when it was issued: a shard's revocation reads it.
           if (live && typeof payload.iat === "number") live.identity.iat = payload.iat;
           // So it ends with the token too: who may do what by `ember.claims` is never vouched for beyond it.
@@ -503,8 +504,8 @@ export function createVerifier(cfg: VerifierConfig) {
       return (await fromCookieCache(headers, false, sensitive)) ?? null;
     }
     const { renewal } = o;
-    if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, renewal.subject);
-    return fromSession({ token });
+    if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, sensitive, renewal.subject);
+    return fromSession({ token, ...(renewal && cfg.lookupBySessionId === false ? { renewal } : {}) }, sensitive, renewal?.subject);
   }
 
   /**
@@ -529,7 +530,7 @@ export function createVerifier(cfg: VerifierConfig) {
       if (cached !== undefined) return cached;
     }
     if (!hasToken) return null;
-    return fromSession({ headers: [["cookie", cookie]] });
+    return fromSession({ headers: [["cookie", cookie]] }, sensitive);
   }
 
   return {
