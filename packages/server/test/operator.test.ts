@@ -36,6 +36,7 @@ const functions = {
   }),
   "m:touch": mutation({ handler: seen }),
   "m:touchOpen": mutation({ shard: open, handler: seen }),
+  "m:clear": mutation({ handler: (ctx: MutationCtx) => ctx.db.query("users").collect().forEach((u) => ctx.db.delete(u._id)) }),
   /** Writes the first row, calls a function that lets operators in, and fails. */
   "m:addThenFail": mutation({
     handler: (ctx: MutationCtx) => {
@@ -148,7 +149,11 @@ describe("who gets in", () => {
     const [failed] = e.engine.runMutationBatch([{ name: "m:addThenFail", args: {}, ctx: { identity: op } }] as never);
     expect(failed).toMatchObject({ ok: false });
     expect(e.engine.occupied()).toBe(false);
-    expect(e.run("m:count", op).code).toBe("WrongShard");
+    // Once it is saved, a yes is kept, also when the row goes.
+    e.engine.runMutation("m:rename", { name: "ada" }, { identity: member });
+    expect(e.engine.occupied()).toBe(true);
+    e.engine.runMutation("m:clear", {}, { identity: member });
+    expect(e.engine.occupied()).toBe(true);
   });
   test("copies of replicated tables, which every shard gets, are no tenant; its own rows are", () => {
     let shard = "global:main";
@@ -193,6 +198,8 @@ describe("what a result says to whom", () => {
     expect(token("m:gatedCount", op, "handler")).toEqual([false, undefined]);
     expect(token("m:gatedWho", op, "handler")).toEqual([true, undefined]);
     expect(token("m:gatedWho", op, "authorize")).toEqual([true, undefined]);
+    // Unless it refuses, which is for that token's life too.
+    expect(token("m:gatedCount", long, "handler")).toEqual([true, "WrongShard"]);
   });
   test("no phase hands a function the identity of somebody who is neither a member nor an operator", () => {
     const e = env();
