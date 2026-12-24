@@ -29,8 +29,8 @@ let act: (ctx: ActionCtx) => Promise<unknown>;
 const functions = { api: { mutate: mutationGeneric({ args: {}, handler: (ctx) => op(ctx) }), act: actionGeneric({ args: {}, handler: (ctx) => act(ctx) }), generate: main.action(), seal: sealing.action() } };
 type Driver = ReturnType<typeof harness>["driver"];
 /** A shard with either entry's component; `driver`: the one another release left. */
-function open(component: typeof agent | typeof convex.agent, driver?: Driver) {
-  const h = harness({ schema: defineSchema({ tables: {} }), functions, app: defineApp().use(component as typeof agent), ...(driver ? { driver } : {}) });
+function open(component: typeof agent | typeof convex.agent, driver?: Driver, beforeMutation?: (name: string) => Promise<void> | undefined) {
+  const h = harness({ schema: defineSchema({ tables: {} }), functions, app: defineApp().use(component as typeof agent), ...(driver ? { driver } : {}), ...(beforeMutation ? { beforeMutation } : {}) });
   const run = <R>(f: (ctx: MutationCtx) => R): R => ((op = f), h.mutate("api:mutate", {}) as R);
   return { ...h, run, list: (threadId: string) => run((ctx) => convex.listMessages(ctx, c, { threadId, paginationOpts: all }).page), details: () => h.sql(`SELECT * FROM "agent$messageDetails"`).length };
 }
@@ -89,6 +89,48 @@ test("a generation of `/convex`, opened by the main entry's component and back: 
   expect([(await go(forward, { promptMessageId })).text, says.doGenerateCalls.length]).toEqual(["found", 2]);
   await go(forward, { promptMessageId, regenerate: true });
   expect(forward.list(threadId).filter((m) => m.order === 0).map((m) => m.message!.role)).toEqual(["assistant", "tool", "assistant", "user"]);
+});
+
+// The tables of a stream are not known there: they stay as they are, in no reader's way.
+test("a reply that was streaming at the switch: read, deleted and answered again on each side", async () => {
+  const bot = new convex.Agent(c, { name: "bot", languageModel: convex.mockModel({ contentSteps: [[{ type: "text", text: "One, two, three, four, five." }]], chunkDelayInMs: 1 }) });
+  const deltas = { saveStreamDeltas: { throttleMs: 0 } };
+  let writes = 0;
+  let cut = () => {};
+  const before = open(convex.agent, undefined, (name) => {
+    if (!name.endsWith("streams:append") || ++writes % 5) return undefined;
+    cut();
+    return new Promise(() => {});
+  });
+  const streams = () => ["streams", "streamChunks"].map((t) => before.sql(`SELECT "_id" FROM "agent$${t}"`).length);
+  const [kept, gone] = before.run((ctx) => [convex.createThread(ctx, c), convex.createThread(ctx, c)]) as [string, string];
+  for (const threadId of [kept, gone]) {
+    const died = new Promise<void>((r) => (cut = r));
+    act = (ctx) => bot.streamText(ctx, { threadId }, { prompt: "go" }, deltas);
+    void before.runAction("api:act", {});
+    await died;
+  }
+  expect(streams()).toEqual([2, 2]);
+
+  const back = open(agent, before.driver);
+  back.run((ctx) => main.sendMessage(ctx, { threadId: kept, text: "and now" }));
+  await back.tick();
+  expect(back.run((ctx) => main.listMessages(ctx, { threadId: kept, paginationOpts: all })).page.map((m) => [m.role, m.status, m.text])).toEqual([["assistant", "success", "again"], ["user", "success", "and now"], ["assistant", "streaming", ""], ["user", "success", "go"]]);
+  back.run((ctx) => main.deleteThread(ctx, gone));
+  await back.tick();
+  expect(streams()).toEqual([2, 2]);
+
+  const forward = open(convex.agent, before.driver);
+  expect([kept, gone].map((threadId) => forward.run((ctx) => convex.listStreams(ctx, c, { threadId })).length)).toEqual([1, 0]);
+  forward.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await forward.tick();
+  expect(streams()).toEqual([1, 1]);
+  // Another answer to its prompt ends the one that no action writes any more, with what it had said.
+  const promptMessageId = forward.list(kept).at(-1)!._id;
+  act = (ctx) => bot.streamText(ctx, { threadId: kept }, { promptMessageId }, deltas);
+  await forward.runAction("api:act", {});
+  expect(streams()).toEqual([0, 0]);
+  expect(forward.list(kept).slice(2).map((m) => [m.status, m.text])).toEqual([["success", "One, two, three, four, five."], ["failed", "One, "], ["success", "go"]]);
 });
 
 // The main entry's `retry` writes another answer over a message whose details it does not know.

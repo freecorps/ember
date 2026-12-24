@@ -1,13 +1,15 @@
 // The public example of @convex-dev/agent 0.7.14 over `/convex` (#239): its threads (./convex-example, unchanged but for
 // what the file's header says) and its test, `threads.test.ts` of the same folder and commit (Convex, Inc., Apache License
 // 2.0, ./convex-example/LICENSE), over `convexTest`. What `t.run` runs is synchronous.
-import { actionGeneric, internalMutationGeneric, unsafeRef, v } from "@freecorps/ember-server";
+import { actionGeneric, httpRouter, internalMutationGeneric, unsafeRef, v } from "@freecorps/ember-server";
 import { convexTest } from "@freecorps/ember-testing/convex-test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { createThread, listMessages } from "../src/convex.ts";
-import { api, components } from "./convex-example/_generated/api.ts";
+import { createThread, deriveUIMessagesFromDeltas, listMessages } from "../src/convex.ts";
+import { api, components, internal } from "./convex-example/_generated/api.ts";
 import type { ActionCtx } from "./convex-example/_generated/server.ts";
 import * as basic from "./convex-example/chat/basic.ts";
+import * as streamAbort from "./convex-example/chat/streamAbort.ts";
+import * as streaming from "./convex-example/chat/streaming.ts";
 import * as withoutAgent from "./convex-example/chat/withoutAgent.ts";
 import { agent } from "./convex-example/agents/simple.ts";
 import app from "./convex-example/ember.config.ts";
@@ -41,10 +43,13 @@ const files = {
   }),
 };
 
+const http = httpRouter();
+http.route({ path: "/streamText", method: "POST", handler: streaming.streamOverHttp });
+
 let t: ReturnType<typeof convexTest>;
 beforeEach(() => {
   script.length = 0;
-  t = convexTest(schema, { threads, files, "chat/basic": basic, "chat/withoutAgent": withoutAgent, "objects/generateObject": objects, "usage_tracking/usageHandler": usageHandler }, { app });
+  t = convexTest(schema, { threads, files, "chat/basic": basic, "chat/streamAbort": streamAbort, "chat/streaming": streaming, "chat/withoutAgent": withoutAgent, "objects/generateObject": objects, "usage_tracking/usageHandler": usageHandler, http: { default: http } }, { app });
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -116,6 +121,78 @@ test("chat/withoutAgent: the AI SDK's own call, with a tool", async () => {
   const { page } = await t.query(api.chat.basic.listThreadMessages, { threadId, paginationOpts });
   expect(page.reverse().map((m) => [m.stepOrder, m.message!.role, m.agentName])).toEqual([[0, "user", undefined], [1, "assistant", "My Agent"], [2, "tool", "My Agent"]]);
   expect(page[2]!.message!.content).toMatchObject([{ toolName: "getWeather", output: { type: "json", value: { temperature: "70°F", description: "Clear" } } }]);
+});
+
+const story = "Once upon a time there was a lighthouse, and nobody in it had ever seen the sea.";
+const live = (threadId: string) => t.query(api.chat.streaming.listThreadMessages, { threadId, paginationOpts, streamArgs: { kind: "list" } });
+
+test("chat/streaming: a mutation schedules the reply, which a query has while it is written", async () => {
+  const threadId = await t.mutation(api.threads.createNewThread, {});
+  script.push([{ type: "tool-call", toolCallId: "n1", toolName: "getCharacterNames", input: '{"count":2}' }], text(story));
+  await t.mutation(api.chat.streaming.initiateAsyncStreaming, { threadId, prompt: "a story" });
+  const during = await vi.waitFor(async () => {
+    const { streams } = await live(threadId);
+    expect(streams).toMatchObject({ kind: "list", messages: [{ status: "streaming", order: 0, stepOrder: 1, agentName: "Story Agent", format: "UIMessageChunk" }] });
+    return streams?.kind === "list" ? streams.messages[0]!.streamId : "";
+  });
+  const { streams } = await vi.waitFor(async () => {
+    const r = await t.query(api.chat.streaming.listStreamingMessages, { threadId, streamArgs: { kind: "deltas", cursors: [{ streamId: during, cursor: 0 }] } });
+    expect(JSON.stringify(r.streams)).toContain("lighthouse");
+    return r;
+  });
+  const chunks = streams?.kind === "deltas" ? streams.deltas : [];
+  expect((await deriveUIMessagesFromDeltas(threadId, [{ streamId: during, status: "streaming", order: 0, stepOrder: 1 }], chunks))[0]!.text).toMatch(/^Once upon a time/);
+  const after = await vi.waitFor(async () => {
+    const r = await live(threadId);
+    expect(r.streams).toEqual({ kind: "list", messages: [] });
+    return r;
+  });
+  expect(after.page.map((m) => [m.role, m.status, m.text])).toEqual([["user", "success", "a story"], ["assistant", "success", story]]);
+  expect(after.page[1]!.parts.map((p) => p.type)).toEqual(["step-start", "tool-getCharacterNames", "text"]);
+});
+
+test("chat/streaming: in one action, without deltas, and over HTTP", async () => {
+  const threadId = await t.mutation(api.threads.createNewThread, {});
+  script.push(text("one"), text("two words"), text("over http"));
+  await t.action(api.chat.streaming.streamOneShot, { threadId, prompt: "a" });
+  expect((await live(threadId)).page.map((m) => m.text)).toEqual(["a", "one"]);
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  expect(await t.action(api.chat.streaming.streamTextWithoutSavingDeltas, { prompt: "b" })).toMatchObject({ text: "two words", toolCalls: [], toolResults: [] });
+  expect(log.mock.calls.flat().join("")).toBe("two words");
+  log.mockRestore();
+  const response = await t.fetch("/streamText", { method: "POST", body: JSON.stringify({ threadId, prompt: "c" }) });
+  expect(await response.text()).toBe("over http");
+  const { page } = await t.query(api.chat.basic.listThreadMessages, { threadId, paginationOpts });
+  expect([page[0]!.text, page[1]!._id]).toEqual(["over http", response.headers.get("X-Message-Id")]);
+});
+
+test("chat/streamAbort: by its order and by its id; what it had said is kept as failed", async () => {
+  const quiet = [vi.spyOn(console, "log"), vi.spyOn(console, "warn"), vi.spyOn(console, "error")].map((x) => x.mockImplementation(() => {}));
+  const lines = Array.from({ length: 400 }, (_, i) => `line ${i}\n`).join(" ");
+  script.push(text(lines), text("line 0"), text(lines));
+  const threadOf = (title: string) => t.run((ctx) => ctx.runQuery(components.agent.threads.listThreadsByUserId, { paginationOpts: { numItems: 10, cursor: null } }).page.find((x) => x.title === title)?._id);
+  const stopped = async (threadId: string, said = /^line 0\n/) => {
+    const { page, streams } = await live(threadId);
+    expect(streams).toEqual({ kind: "list", messages: [] });
+    expect(page.at(-1)).toMatchObject({ role: "assistant", status: "failed", text: expect.stringMatching(said) });
+    expect(page.at(-1)!.text.length).toBeLessThan(lines.length);
+  };
+  await t.action(api.chat.streamAbort.streamThenAbortAsync, {});
+  await stopped((await threadOf("Thread with aborted message"))!, /^$/); // at its first word, before a delta has one
+  await t.action(api.chat.streamAbort.streamThenUseAbortSignal, {});
+  // It awaits the whole answer (no `returnImmediately`) before it sets the time of its signal, as in Convex.
+  expect((await live((await threadOf("Thread using abortSignal"))!)).page.at(-1)).toMatchObject({ status: "success", text: "line 0" });
+  const threadId = await t.mutation(api.threads.createNewThread, {});
+  const answer = t.action(api.chat.streaming.streamOneShot, { threadId, prompt: "a" });
+  await vi.waitFor(async () => {
+    const { deltas } = (await t.query(components.agent.streams.listDeltas, { threadId, cursors: (await t.query(api.chat.streamAbort.list, { threadId })).map((x) => ({ streamId: x.streamId, cursor: 0 })) })) as { deltas: unknown[] };
+    expect(JSON.stringify(deltas)).toContain("line 0");
+  });
+  await t.mutation(internal.chat.streamAbort.abortStreamByStreamId, { threadId });
+  await answer;
+  await stopped(threadId);
+  expect(await t.query(api.chat.streamAbort.list, { threadId })).toEqual([]);
+  for (const x of quiet) x.mockRestore();
 });
 
 test("objects/generateObject, and a thread's title", async () => {

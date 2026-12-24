@@ -686,7 +686,15 @@ describe("refused before anything is written", () => {
   test("one that asks when it is called", go({ tools: { find: createTool({ inputSchema: query, needsApproval: async () => false, execute }) } }));
   test("one of the AI SDK, given to the call", go({}, { tools: { find: tool({ inputSchema: query, needsApproval: true, execute }) } }));
   test("toolApproval", go({ tools: { find: find() } }, { toolApproval: { find: "user-approval" } }));
-  test("saveStreamDeltas", go({}, {}, { saveStreamDeltas: true }));
+  test("saveStreamDeltas, where nothing streams or is saved", async () => {
+    const id = thread();
+    const m = model([call("a")]);
+    const on = { saveStreamDeltas: true };
+    await expect(action((ctx) => make(m).generateText(ctx, { threadId: id }, { prompt: "go" }, on as never))).rejects.toThrow("an option of a call of streamText only");
+    await expect(action((ctx) => make(m).start(ctx, { prompt: "go" }, { threadId: id, ...on } as never))).rejects.toThrow("an option of a call of streamText only");
+    await expect(action((ctx) => make(m).streamText(ctx, { threadId: id }, { prompt: "go" }, { ...on, storageOptions: { saveMessages: "none" } }))).rejects.toThrow("not supported");
+    expect([m.doGenerateCalls.length, m.doStreamCalls.length, stored()]).toEqual([0, 0, []]);
+  });
   test("what the agent is made with", () => {
     for (const k of ["embeddingModel", "textEmbeddingModel", "onSaveMessages", "zeroAccessHistory"]) expect(() => make(model([]), { [k]: {} } as never)).toThrow(`${k} is not supported`);
   });

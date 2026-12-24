@@ -1,0 +1,294 @@
+// `saveStreamDeltas` of `/convex` on the real engine: what is written while a reply is, and what is left when it ends,
+// is stopped, deleted or cut at any write.
+import { actionGeneric, componentsOf, defineApp, defineSchema, mutationGeneric, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
+import { jsonSchema } from "ai";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { abortStream, Agent, agent, createThread, createTool, deriveUIMessagesFromDeltas, listMessages, listStreams, mockModel, saveMessage, syncStreams, toUIMessages, type AgentComponent, type MessageDoc, type StreamDelta, type StreamingOptions } from "../src/convex.ts";
+import { harness } from "./harness.ts";
+
+const app = defineApp().use(agent);
+const c: AgentComponent = componentsOf(app).agent;
+let op: (ctx: MutationCtx) => unknown;
+let act: (ctx: ActionCtx) => Promise<unknown>;
+const functions = { api: { mutate: mutationGeneric({ args: {}, handler: (ctx) => op(ctx) }), act: actionGeneric({ args: {}, handler: (ctx) => act(ctx) }) } };
+let h: ReturnType<typeof harness>;
+let before: (name: string, args: any) => Promise<void> | undefined;
+beforeEach(() => {
+  before = () => undefined;
+  h = harness({ schema: defineSchema({ tables: {} }), functions, app, beforeMutation: (name, a) => before(name.replace("@agent/", ""), a) });
+});
+afterEach(() => void vi.useRealTimers());
+const run = <R>(f: (ctx: MutationCtx) => R): R => ((op = f), h.mutate("api:mutate", {}) as R);
+const action = <R>(f: (ctx: ActionCtx) => Promise<R>): Promise<R> => ((act = f), h.runAction("api:act", {}) as Promise<R>);
+const count = (table: string) => (h.sql(`SELECT count(*) n FROM "agent$${table}"`) as Array<{ n: number }>)[0]!.n;
+/** Rows of the two tables, and jobs. */
+const left = () => [count("streams"), count("streamChunks"), h.jobs().length];
+const NONE = [0, 0, 0];
+const thread = () => run((ctx) => createThread(ctx, c));
+const docs = (threadId: string): MessageDoc[] => run((ctx) => listMessages(ctx, c, { threadId, paginationOpts: { numItems: 50, cursor: null } })).page.reverse();
+const brief = (threadId: string) => docs(threadId).map((m) => `${m.order}.${m.stepOrder} ${m.message!.role} ${m.status}${m.error ? `(${m.error})` : ""} ${m.text ?? "-"}`);
+const streams = (threadId: string) => run((ctx) => listStreams(ctx, c, { threadId }));
+const deltasOf = (threadId: string, streamId: string, cursor = 0) => run((ctx) => syncStreams(ctx, c, { threadId, streamArgs: { kind: "deltas", cursors: [{ streamId, cursor }] } })) as { deltas: StreamDelta[]; more?: true };
+const chunksOf = (threadId: string, streamId: string) => deltasOf(threadId, streamId).deltas.flatMap((d) => d.parts as Array<{ type: string }>);
+
+const find = createTool({ description: "f", inputSchema: jsonSchema<{ q: string }>({ type: "object" }), execute: async () => "found" });
+const call = (id: string) => ({ type: "tool-call" as const, toolCallId: id, toolName: "find", input: '{"q":"x"}' });
+const said = (text: string) => ({ type: "text" as const, text });
+const TWO_STEPS = [[said("Let me look, now."), call("a")], [said("It is here, and there. Done.")]];
+const modelOf = (contentSteps: any[] = TWO_STEPS, chunkDelayInMs = 1) => mockModel({ contentSteps, chunkDelayInMs });
+const botOf = (languageModel: any = modelOf(), more: object = {}) => new Agent(c, { name: "bot", languageModel, maxSteps: 5, tools: { find }, ...more });
+const NOW: StreamingOptions = { throttleMs: 0 };
+const go = (threadId: string, bot = botOf(), args: object = {}, saveStreamDeltas: boolean | StreamingOptions = NOW) => action((ctx) => bot.streamText(ctx, { threadId }, { prompt: "go", ...args }, { saveStreamDeltas }));
+const DONE = ["0.0 user success go", "0.1 assistant success Let me look, now.", "0.2 tool success -", "0.3 assistant success It is here, and there. Done."];
+
+describe("a stream", () => {
+  it("is listed with who writes it and what it says, and goes with the save that ends it", async () => {
+    const id = thread();
+    const seen: unknown[] = [];
+    before = (name) => {
+      if (name !== "generations:saveStep") return;
+      const [s] = streams(id);
+      seen.push(s, chunksOf(id, s!.streamId).map((p) => p.type).join(" "), docs(id).at(-1)!.stream);
+      return undefined;
+    };
+    const r = await go(id, botOf(), { providerOptions: { p: { x: 1 } } });
+    // The call returned at the end.
+    expect(brief(id)).toEqual(DONE);
+    expect(await r.text).toBe("It is here, and there. Done.");
+    const streamId = (seen[0] as { streamId: string }).streamId;
+    expect(seen).toEqual([
+      { streamId, status: "streaming", format: "UIMessageChunk", order: 0, stepOrder: 1, agentName: "bot", model: "mock-model-id", provider: "mock-provider", providerOptions: { p: { x: 1 } } },
+      expect.stringMatching(/^start-step text-start (text-delta )+text-end tool-input-available tool-output-available finish-step$/),
+      { streamId, live: true },
+      seen[0],
+      expect.stringMatching(/finish-step start-step text-start (text-delta )+text-end finish-step$/),
+      { streamId, live: true },
+    ]);
+    expect(docs(id).map((m) => m.stream)).toEqual([undefined, { streamId, live: false }, undefined, { streamId, live: false }]);
+    expect(left()).toEqual(NONE);
+    expect(streams(id)).toEqual([]);
+    expect(deltasOf(id, streamId)).toEqual({ kind: "deltas", deltas: [] });
+    // What Convex's client asks for: no arguments, no answer; nothing is ever listed as finished.
+    expect(run((ctx) => syncStreams(ctx, c, { threadId: id, streamArgs: undefined }) === undefined)).toBe(true);
+    expect(run((ctx) => listStreams(ctx, c, { threadId: id, includeStatuses: ["finished", "aborted"] }))).toEqual([]);
+  });
+
+  it("says what its messages say", async () => {
+    const id = thread();
+    let live: unknown;
+    before = (name, a) => {
+      if (name !== "generations:saveStep" || a.next) return;
+      const [s] = streams(id);
+      return deriveUIMessagesFromDeltas(id, [s!], deltasOf(id, s!.streamId).deltas).then(([m]) => void (live = m));
+    };
+    await go(id);
+    const [, saved] = toUIMessages(docs(id));
+    const parts = (m: any) => m.parts.filter((p: any) => p.type !== "step-start").map(({ type, text, state, input, output, toolCallId }: any) => ({ type, text, state, input, output, toolCallId }));
+    expect(live).toMatchObject({ id: `stream:${saved!.stream!.streamId}`, key: saved!.key, order: 0, stepOrder: 1, role: "assistant", status: "streaming", text: saved!.text, agentName: "bot" });
+    expect(parts(live)).toEqual(parts(saved));
+  });
+
+  it("returnImmediately: the call returns before the end, as without deltas", async () => {
+    const id = thread();
+    await action(async (ctx) => {
+      const r = await botOf().streamText(ctx, { threadId: id }, { prompt: "go" }, { saveStreamDeltas: { ...NOW, returnImmediately: true } });
+      expect(brief(id).at(-1)).toBe("0.1 assistant pending -");
+      await r.consumeStream();
+    });
+    expect(brief(id)).toEqual(DONE);
+    expect(left()).toEqual(NONE);
+  });
+
+  it("writes at most once per throttleMs, each time all that came", async () => {
+    const id = thread();
+    const at: number[] = [];
+    before = (name) => (name === "streams:append" ? void at.push(Date.now()) : undefined);
+    await go(id, botOf(modelOf([[said("a b c d e f g h i j k l m n o p q r s t u v w x y z")]], 5)), {}, { throttleMs: 60 });
+    // The last ones come at once, before the save.
+    const gaps = at.slice(1, -1).map((t, i) => t - at[i]!);
+    expect(gaps.length).toBeGreaterThan(0);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(55);
+    expect(at.length).toBeLessThan(12);
+    expect(brief(id)[1]).toBe("0.1 assistant success a b c d e f g h i j k l m n o p q r s t u v w x y z");
+  });
+
+  it("chunking and sendSources are the app's", async () => {
+    const id = thread();
+    const said_: string[] = [];
+    before = (name) => {
+      if (name === "generations:saveStep") for (const p of chunksOf(id, streams(id)[0]!.streamId) as any[]) said_.push(p.delta ?? p.type);
+      return undefined;
+    };
+    const source = { type: "source" as const, sourceType: "url" as const, id: "s", url: "https://x.test" };
+    await go(id, botOf(modelOf([[said("one two\nthree"), source]])), {}, { ...NOW, chunking: "line", sendSources: true });
+    expect(said_.filter((x) => x !== "start-step" && x !== "finish-step")).toEqual(["text-start", "one two\n", "three", "text-end", "source-url"]);
+    said_.length = 0;
+    await go(id, botOf(modelOf([[source, said("x")]])));
+    expect(said_).not.toContain("source-url");
+  });
+
+  it("does not hold a part too large for a delta: its message does", async () => {
+    const id = thread();
+    const big = "x".repeat(300 * 1024);
+    const types: string[] = [];
+    before = (name) => (name === "generations:saveStep" && types.push(...chunksOf(id, streams(id)[0]!.streamId).map((p) => p.type)), undefined);
+    await go(id, botOf(modelOf(), { tools: { find: createTool({ inputSchema: jsonSchema({}), execute: async () => big }) } }));
+    expect(types).toContain("tool-input-available");
+    expect(types).not.toContain("tool-output-available");
+    expect((docs(id)[2]!.message!.content as any[])[0].output.value).toBe(big);
+  });
+});
+
+describe("a long stream", () => {
+  /** A stream, to write in by hand. */
+  function open(id = thread()) {
+    const { streamId } = run((ctx) => ctx.runMutation(c.generations.begin, { threadId: id, messages: [{ message: { role: "user", content: "go" } }], stream: {} })) as { streamId: string };
+    const append = (start: number, text: string, end = start + 1) => run((ctx) => ctx.runMutation(c.streams.append, { streamId, start, end, parts: JSON.stringify([{ type: "text-delta", id: "t", delta: text }]), steps: start ? [] : [0] }));
+    return { id, streamId, append };
+  }
+  it("is in rows written once, but for the last few KB", () => {
+    const { id, streamId, append } = open();
+    for (let i = 0; i < 400; i++) append(i, String(i).padEnd(100, "."));
+    const rows = h.sql(`SELECT * FROM "agent$streamChunks"`).map((r) => ({ n: JSON.stringify(r).length }));
+    expect(rows.length).toBeGreaterThan(5);
+    for (const { n } of rows) expect(n).toBeLessThan(16 * 1024);
+    for (const cursor of [0, 1, 57, 399, 400]) expect(deltasOf(id, streamId, cursor).deltas.map((d) => d.start)).toEqual(Array.from({ length: 400 - cursor }, (_, i) => cursor + i));
+    run((ctx) => abortStream(ctx, c, { streamId, reason: "x" }));
+    expect(left()).toEqual(NONE);
+    expect(docs(id)[1]!.text).toBeUndefined(); // no text-start: nothing to keep
+  });
+  it("is read in parts the transaction can hold", () => {
+    const { id, streamId, append } = open();
+    for (let i = 0; i < 12; i++) append(i, "x".repeat(250 * 1024));
+    const starts: number[] = [];
+    let asked = 0;
+    for (let cursor = 0; ; asked++) {
+      const r = deltasOf(id, streamId, cursor);
+      starts.push(...r.deltas.map((d) => d.start));
+      if (!r.more) break;
+      cursor = r.deltas.at(-1)!.end;
+    }
+    expect([asked, starts]).toEqual([1, Array.from({ length: 12 }, (_, i) => i)]);
+  });
+  it("takes a delta made again as made, and refuses a gap", () => {
+    const { id, streamId, append } = open();
+    expect(append(0, "a")).toEqual({});
+    expect(append(1, "b")).toEqual({});
+    expect(append(1, "b")).toEqual({});
+    expect(append(0, "a")).toEqual({});
+    expect(() => append(3, "d")).toThrow(/starts at 3, and the stream is at 2/);
+    expect(deltasOf(id, streamId).deltas.map((d) => [d.start, d.end])).toEqual([[0, 1], [1, 2]]);
+  });
+  it("of another thread, or that is none, says nothing", () => {
+    const { id, streamId, append } = open();
+    append(0, "a");
+    expect(deltasOf(thread(), streamId).deltas).toEqual([]);
+    for (const bad of ["", "x", id, streamId.replace("streams_", "streamChunks_")]) expect(deltasOf(id, bad).deltas).toEqual([]);
+  });
+});
+
+describe("a stream that is stopped", () => {
+  /** Runs a reply and does `f` before its `n`th delta. */
+  async function at(n: number, f: (id: string) => unknown, bot = botOf()) {
+    const id = thread();
+    let calls = 0;
+    before = (name) => (name === "streams:append" && ++calls === n ? void f(id) : undefined);
+    const error = await go(id, bot).then(
+      () => undefined,
+      (e: Error) => e,
+    );
+    return { id, error, calls: () => calls };
+  }
+  it.each([
+    ["by its id", (id: string) => run((ctx) => abortStream(ctx, c, { streamId: streams(id)[0]!.streamId, reason: "enough" }))],
+    ["by its order", (id: string) => run((ctx) => abortStream(ctx, c, { threadId: id, order: 0, reason: "enough" }))],
+    ["as a pending message", (id: string) => run((ctx) => ctx.runMutation(c.messages.finalizeMessage, { messageId: docs(id).at(-1)!._id, result: { status: "failed", error: "enough" } }))],
+  ])("%s: the model is too, and what it had said is kept", async (_, stop) => {
+    const model = modelOf([[said("Let me look, now. ".repeat(40))]]);
+    const { id, calls } = await at(4, stop, botOf(model));
+    expect(brief(id)).toEqual(["0.0 user success go", expect.stringMatching(/^0\.1 assistant failed\(enough\) Let/)]);
+    expect(calls()).toBeLessThan(12);
+    expect(model.doStreamCalls[0]!.abortSignal!.aborted).toBe(true);
+    expect(left()).toEqual(NONE);
+    expect(run((ctx) => abortStream(ctx, c, { threadId: id, order: 0, reason: "again" }))).toBe(false);
+  });
+
+  it("in its second step: the first one stays as it was saved", async () => {
+    let first = 0;
+    const id = thread();
+    before = (name, a) => {
+      if (name === "generations:saveStep") first = a.save;
+      if (name === "streams:append" && first && /look|here/.test(a.parts)) run((ctx) => abortStream(ctx, c, { threadId: id, order: 0, reason: "enough" }));
+      return undefined;
+    };
+    await go(id, botOf(modelOf([[said("Let me look, now."), call("a")], [said("It is not. "), said("It is here, and there. Done.")]])));
+    expect(brief(id)).toEqual([...DONE.slice(0, 3), expect.stringMatching(/^0\.3 assistant failed\(enough\) It is not\. +It is $/)]);
+    expect(left()).toEqual(NONE);
+  });
+
+  it("with a call its tool had not answered, or had", async () => {
+    const say = async (when: (name: string, parts?: string) => boolean, execute: () => Promise<string>) => {
+      const id = thread();
+      let stopped = false;
+      before = (name, a) => {
+        if (!stopped && when(name, a.parts)) {
+          stopped = true;
+          setTimeout(() => run((ctx) => abortStream(ctx, c, { threadId: id, order: 0, reason: "enough" })), name === "streams:append" ? 5 : 0);
+          if (name !== "streams:append") return new Promise((r) => setTimeout(r, 10));
+        }
+        return undefined;
+      };
+      await go(id, botOf(undefined, { tools: { find: createTool({ inputSchema: jsonSchema({}), execute }) } }));
+      return docs(id).slice(1).map((m) => [m.message!.role, m.status, (m.message!.content as any[]).map((p) => p.type).join()]);
+    };
+    expect(await say((_, parts) => !!parts?.includes("tool-input-available"), () => new Promise((r) => setTimeout(() => r("found"), 60)))).toEqual([["assistant", "failed", "text,tool-call"]]);
+    expect(await say((name) => name === "generations:saveStep", async () => "found")).toEqual([["assistant", "failed", "text,tool-call"], ["tool", "failed", "tool-result"]]);
+    expect(left()).toEqual(NONE);
+  });
+
+  it("by the caller's signal, or an error of the model: what it had said is kept", async () => {
+    const id = thread();
+    const signal = new AbortController();
+    let calls = 0;
+    before = (name) => (name === "streams:append" && ++calls === 4 ? void signal.abort(new Error("enough")) : undefined);
+    await go(id, botOf(), { abortSignal: signal.signal });
+    expect(brief(id)[1]).toMatch(/^0\.1 assistant failed\(.*enough.*\) Let me/);
+    const broken = modelOf();
+    broken.doStream = async () => ({ stream: new ReadableStream({ start: (x) => (x.enqueue({ type: "stream-start", warnings: [] }), x.enqueue({ type: "text-start", id: "1" }), x.enqueue({ type: "text-delta", id: "1", delta: "Some of it. " }), x.enqueue({ type: "error", error: new Error("broken") }), x.close()) }) });
+    const other = thread();
+    // An error of the model does not make the call throw, as in Convex.
+    await go(other, botOf(broken), { onError: () => {} });
+    expect(brief(other)[1]).toMatch(/^0\.1 assistant failed\(.*broken.*\) Some of it\./);
+    expect(left()).toEqual(NONE);
+  });
+
+  it.each([
+    ["its message", (id: string) => run((ctx) => ctx.runMutation(c.messages.deleteByIds, { messageIds: [docs(id).at(-1)!._id] })), 1],
+    ["its prompt", (id: string) => run((ctx) => ctx.runMutation(c.messages.deleteByIds, { messageIds: [docs(id)[0]!._id] })), 1],
+    ["its order", (id: string) => run((ctx) => ctx.runMutation(c.messages.deleteByOrder, { threadId: id, startOrder: 0, endOrder: 1 })), 0],
+    ["its thread", (id: string) => run((ctx) => ctx.runMutation(c.threads.deleteAllForThreadIdAsync, { threadId: id })), 0],
+  ])("by the deletion of %s: nothing of what it said stays", async (_, remove, rows) => {
+    await at(4, remove, botOf(modelOf([[said("secret one. ".repeat(40))]])));
+    await h.tick();
+    expect(count("messages")).toBe(rows);
+    expect(left()).toEqual(NONE);
+    for (const t of ["messages", "messageDetails", "streams", "streamChunks"]) expect(JSON.stringify(h.sql(`SELECT * FROM "agent$${t}"`))).not.toContain("secret");
+  });
+
+  it("by the main entry's calls: abort, and a run that is over its time", () => {
+    for (const end of [
+      (id: string) => ({ ref: c.lib.abort, args: { threadId: id } }),
+      (id: string) => ({ ref: c.lib.abort, args: { messageId: docs(id).at(-1)!._id } }),
+      (id: string) => ({ ref: c.lib.abort, args: { threadId: id, seal: true }, sealed: true }),
+    ]) {
+      const id = thread();
+      const { streamId } = run((ctx) => ctx.runMutation(c.generations.begin, { threadId: id, messages: [{ message: { role: "user", content: "go" } }], stream: {} })) as { streamId: string };
+      run((ctx) => ctx.runMutation(c.streams.append, { streamId, start: 0, end: 3, parts: '[{"type":"start-step"},{"type":"text-start","id":"a"},{"type":"text-delta","id":"a","delta":"Some."}]', steps: [0] }));
+      const { ref, args, sealed } = end(id) as { ref: any; args: any; sealed?: boolean };
+      run((ctx) => ctx.runMutation(ref, args));
+      expect(docs(id)[1]).toMatchObject({ status: "failed" });
+      expect(docs(id)[1]!.text ?? "").toBe(sealed ? "" : "Some.");
+      expect(left()).toEqual(NONE);
+    }
+  });
+});

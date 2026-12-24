@@ -40,6 +40,11 @@
       "types": "./dist/convex.d.ts",
       "default": "./dist/convex.js"
     },
+    "./convex/react": {
+      "@freecorps/ember-source": "./src/convex/react.ts",
+      "types": "./dist/convex/react.d.ts",
+      "default": "./dist/convex/react.js"
+    },
     "./react": {
       "@freecorps/ember-source": "./src/react.ts",
       "types": "./dist/react.d.ts",

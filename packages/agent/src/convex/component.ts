@@ -1,12 +1,13 @@
 // The component of `/convex`: the main one's tables, functions and dashboard, a table beside them for what an AI SDK
 // message has and Ember's parts do not, and `@convex-dev/agent` 0.7.14's functions under its own module paths, so that
 // `ctx.runQuery(components.agent.threads.getThread, ...)` keeps working.
-import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, stableHash, v, type ComponentApi, type OrderedQuery, type PaginationOpts, type PaginationResult } from "@freecorps/ember-server";
+import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, stableHash, v, type ComponentApi, type Infer, type OrderedQuery, type PaginationOpts, type PaginationResult } from "@freecorps/ember-server";
 import { encodeJsonStable } from "@freecorps/ember-values";
 import * as main from "../component.ts";
 import { DELETE_BATCH, deleteSome, fitting, internalMutation, message, mustThread, mutation, query, thread, type Ctx, type ReadCtx } from "../component.ts";
 import { extractText, isTool, joinContent, sortedByThread, splitContent, storedMessage, type Overlay } from "./content.ts";
-import { vMessage, vMessagePatch, vMessageStatus, vMessageWithMetadata, vThreadStatus, type Message, type MessageDoc, type MessageStatus, type MessageWithMetadata, type ThreadDoc, type Usage } from "./validators.ts";
+import { append, deleteChunks, endStream, heartbeat, listDeltas, openStream, sibling, stepSaved, streamMessage, streamTables, theStream, timedOut } from "./streams.ts";
+import { vMessage, vMessagePatch, vMessageStatus, vMessageWithMetadata, vProviderOptions, vThreadStatus, type Message, type MessageDoc, type MessageStatus, type MessageWithMetadata, type StreamDelta, type StreamMessage, type ThreadDoc, type Usage } from "./validators.ts";
 
 type Row = main.MessageDoc;
 /** The fields of a doc that are not the row's: as they were saved. */
@@ -26,13 +27,14 @@ const schema = defineSchema({
      * may grow, the table's shape does not. `of`: `contentKey` of the message they were written for.
      */
     messageDetails: defineTable({ of: v.string(), content: v.optional(v.any()), fields: v.optional(v.any()) }),
+    ...streamTables,
   },
 });
 // A helper of the main component takes this one's ctx: it has its tables and one more.
 type Db = { get(id: string): StoredDetails | null; insert(table: "messageDetails", doc: StoredDetails, options: { id: string }): string; replace(id: string, doc: StoredDetails): void; delete(id: string): void };
 const detailsDb = (ctx: ReadCtx) => ctx.db as unknown as Db;
-const detailsId = (message: string) => message.replace(/messages(_[^_]+)$/, "messageDetails$1");
-const messageId = (details: string) => details.replace(/messageDetails(_[^_]+)$/, "messages$1");
+const detailsId = (message: string) => sibling(message, "messageDetails");
+const messageId = (details: string) => sibling(details, "messages");
 /**
  * What a message says, as a short text. A component that does not know the details (the main entry's, an earlier
  * release's) may write another content in the row (`retry`, a seal): the details of the one before are then nobody's.
@@ -90,6 +92,7 @@ function docOf(ctx: ReadCtx, m: Row, d: Details | null = detailsOf(ctx, m)): Mes
     usage,
     ...(reasoning.length && kept.reasoning === undefined && kept.reasoningDetails === undefined ? { reasoning: reasoning.map((p) => p.text).join("") || undefined, reasoningDetails: reasoning } : {}),
     ...kept,
+    stream: streamMark(ctx, m),
   }) as MessageDoc;
 }
 
@@ -119,12 +122,25 @@ function writeDetails(ctx: Ctx, m: Row, { content, fields }: Details, known = tr
  * the replies to that one it is a step of (`key`) and which of the run's saves wrote it (`save`). A row the app saved with
  * `promptMessageId` has only `to`. The main entry's component reads `runId` of a row under way only, and clears it on the
  * rows it ends or seals: a `key` is a hash of what was asked. `cut`, on a prompt: the replies to it that are being deleted (`Cut`).
+ * `stream`: the end of the id of the stream the generation writes, on the row that is under way, and on those it ended
+ * with: a reader that sees one of these needs the stream no more. The other steps have none, as it still goes on; but the
+ * first, where the stream starts, has it with a `+`.
  */
-type Link = { run?: string | undefined; to?: string | undefined; key?: string | undefined; save?: string | undefined; cut?: string | undefined };
-const linked = (l: Link): string | undefined => [l.run, l.to, l.key, l.save, l.cut].map((x) => x ?? "").join("|").replace(/\|+$/, "") || undefined;
+type Link = { run?: string | undefined; to?: string | undefined; key?: string | undefined; save?: string | undefined; cut?: string | undefined; stream?: string | undefined };
+const linked = (l: Link): string | undefined => [l.run, l.to, l.key, l.save, l.cut, l.stream].map((x) => x ?? "").join("|").replace(/\|+$/, "") || undefined;
 function linkOf({ runId = "" }: { runId?: string | undefined }) {
-  const [run = "", to = "", key = "", save = "", cut = ""] = runId.split("|");
-  return { run, to, key, save, cut };
+  const [run = "", to = "", key = "", save = "", cut = "", stream = ""] = runId.split("|");
+  return { run, to, key, save, cut, stream };
+}
+/** The id of the stream in a row's link. */
+function streamOf(m: Row): string | undefined {
+  const { stream } = linkOf(m);
+  return stream ? sibling(m._id, "streams", stream.replace("+", "")) : undefined;
+}
+/** What a doc says of the stream of its row: `live` while it goes on. */
+function streamMark(ctx: ReadCtx, m: Row): MessageDoc["stream"] {
+  const streamId = streamOf(m);
+  return streamId === undefined ? undefined : { streamId, live: STATUS[m.status] === "pending" || (linkOf(m).stream.endsWith("+") && !!theStream(ctx, streamId)) };
 }
 
 // ---------------------------------------------------------------------------------------------------------- saves
@@ -200,9 +216,16 @@ function save(ctx: Ctx, a: SaveArgs): { messages: MessageDoc[]; at: At } {
  * A step a generation of `/convex` is about to make: a row like the one a step of the main entry's `Agent` streams into,
  * so that what stops, lists or deletes one does the other. `runId` is the generation's, the same for all its steps.
  */
-function openStep(ctx: Ctx, t: Row["thread"], at: At, who: Who, runId: string): MessageDoc {
-  const id = ctx.db.insert("messages", defined({ thread: t, ...at, role: "assistant" as const, parts: [], text: "", status: "streaming" as const, runId, userId: who.userId, agentName: who.agentName }));
+function openStep(ctx: Ctx, t: Row["thread"], at: At, who: Who, runId: string, stream?: string): MessageDoc {
+  const id = ctx.db.insert("messages", defined({ thread: t, ...at, role: "assistant" as const, parts: [], text: "", status: "streaming" as const, runId, userId: who.userId, agentName: who.agentName }), stream === undefined ? undefined : { id: sibling(stream, "messages") as Row["_id"] });
   return docOf(ctx, ctx.db.get(id)!, null);
+}
+const vStreamed = v.object({ model: v.optional(v.string()), provider: v.optional(v.string()), providerOptions: v.optional(vProviderOptions) });
+/** The first of a generation, whose `stream`, if it writes one, starts with it: their ids have the same end. */
+function openFirst(ctx: Ctx, t: Row["thread"], at: At, who: Who, link: Link, stream: Infer<typeof vStreamed> | undefined): { pending: MessageDoc; runId: string; streamId?: string } {
+  const s = stream && openStream(ctx, { thread: t, ...at }, defined({ ...who, ...stream }));
+  const runId = linked({ ...link, stream: s?.name })!;
+  return { pending: openStep(ctx, t, at, who, runId, s?.id), runId, ...(s ? { streamId: s.id } : {}) };
 }
 const callsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : []));
 const resultsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : []));
@@ -385,11 +408,17 @@ function deleteDetails(ctx: Ctx, m: Row) {
 function deleteMessage(ctx: Ctx, m: Row) {
   if (m.job) ctx.scheduler.cancel(m.job);
   main.clearDeltas(ctx, m);
+  dropStream(ctx, m);
   deleteDetails(ctx, m);
   ctx.db.delete(m._id);
 }
-const running = (ctx: Ctx, t: Row["thread"], status: "pending" | "streaming") => ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t).eq("status", status)).collect();
+const running = (ctx: ReadCtx, t: Row["thread"], status: "pending" | "streaming") => ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t).eq("status", status)).collect();
 const underWayIn = (ctx: Ctx, t: Row["thread"]) => [...running(ctx, t, "pending"), ...running(ctx, t, "streaming")];
+/** Deletes the stream a row under way is written with: its next delta finds none, and its action stops. */
+function dropStream(ctx: Ctx, m: Row) {
+  const id = STATUS[m.status] === "pending" && streamOf(m);
+  if (id) endStream(ctx, id, false);
+}
 /**
  * Stops what is being generated in the orders of deleted messages, as Convex: nothing answers a prompt that is gone.
  * What it streamed goes too, where `main.stop` would keep it: the row does not say whether its agent seals its history.
@@ -400,6 +429,7 @@ function stopGenerations(ctx: Ctx, deleted: Row[]) {
     for (const m of underWayIn(ctx, t)) {
       if (!orders.has(m.order)) continue;
       main.clearDeltas(ctx, m);
+      dropStream(ctx, m);
       main.stop(ctx, m, "Message deleted", false);
     }
   }
@@ -408,12 +438,36 @@ function stopGenerations(ctx: Ctx, deleted: Row[]) {
 function end(ctx: Ctx, m: Row, error?: string) {
   main.stop(ctx, m, error ?? "", false);
   ctx.db.patch(m._id, error === undefined ? { status: "success", error: undefined, runId: m.runId?.includes("|") ? m.runId : undefined } : { status: "failed" });
+  keepStreamed(ctx, m);
+}
+/**
+ * After something stopped `was`, a row that was under way: what its stream said in the steps that no save has is stored in
+ * it, and in rows after it, with its status. Its stream is deleted.
+ */
+function keepStreamed(ctx: Ctx, was: Row) {
+  const id = streamOf(was);
+  const m = id ? message(ctx, was._id) : null;
+  if (!id || !m || STATUS[m.status] === "pending") return;
+  const s = theStream(ctx, id);
+  const said = endStream(ctx, id, true);
+  const status = m.status === "success" ? "success" : "failed";
+  const rows = said.map(({ role, content, sources }) => rowOf(defined({ message: { role, content } as Message, sources, status, error: m.error, model: s?.by.model, provider: s?.by.provider }) as MessageWithMetadata, m));
+  // What does not fit in a message, a tool's result for one, is not kept: whatever stopped the reply has to stop it.
+  let step = 0;
+  for (const [i, x] of rows.entries()) {
+    if (encodeJsonStable([x.row, x.details]).length > main.DOCUMENT_SIZE / 4) break;
+    if (i > 0) insertRow(ctx, m.thread, { order: m.order, stepOrder: (step ||= lastOf(ctx, m.thread, m.order)!.stepOrder) + i }, x, { ...linkOf(m), save: undefined, cut: undefined });
+    else {
+      ctx.db.patch(m._id, x.row);
+      writeDetails(ctx, ctx.db.get(m._id)!, x.details, false);
+    }
+  }
 }
 /** One batch of a thread's deletion; the thread's row goes with the last one. */
 function deleteThreadStep(ctx: Ctx, threadId: string, max?: number): boolean {
   const t = thread(ctx, threadId);
   if (!t) return true;
-  if (deleteSome(ctx, t._id, (m) => deleteDetails(ctx, m), max)) return false;
+  if (deleteSome(ctx, t._id, (m) => (dropStream(ctx, m), deleteDetails(ctx, m)), max)) return false;
   ctx.db.delete(t._id);
   return true;
 }
@@ -501,9 +555,23 @@ const afterLast = <F extends object>(f: F): F =>
     return r;
   });
 
+/** `f` of the main entry's component, which may stop the row `messageId`, or the ones of a thread: their streams end too. */
+function keeping(ctx: Ctx, messageId: string, threadId: string, seal: boolean | undefined, f: () => unknown): unknown {
+  const one = message(ctx, messageId);
+  const t = one ? null : thread(ctx, threadId);
+  const rows = (one ? [one] : t ? running(ctx, t._id, "streaming") : []).filter((m) => STATUS[m.status] === "pending" && streamOf(m));
+  const r = f();
+  for (const m of rows) {
+    if (seal && STATUS[message(ctx, m._id)?.status ?? "failed"] !== "pending") dropStream(ctx, m);
+    else keepStreamed(ctx, m);
+  }
+  return r;
+}
+
 const threadId = v.string();
 const deleteThreadArgs = { threadId, limit: v.optional(v.number().int().min(1)) };
 
+const vPurged = v.union(v.literal("messageDetails"), v.literal("streams"), v.literal("streamChunks"));
 const functions = {
   lib: {
     ...lib,
@@ -516,12 +584,12 @@ const functions = {
       const t = seal && a.messageId === undefined ? thread(ctx, a.threadId ?? "") : null;
       const one = seal && a.messageId !== undefined ? message(ctx, a.messageId) : null;
       for (const m of t ? running(ctx, t._id, "streaming") : one ? [one] : []) main.clearDeltas(ctx, m);
-      return call(lib.abort, ctx, a);
+      return keeping(ctx, a.messageId ?? "", a.threadId ?? "", seal, () => call(lib.abort, ctx, a));
     }),
     expireRuns: over(lib.expireRuns, (ctx, a: { messageId: string; maxRunMs: number; zeroAccess?: boolean }) => {
       const m = a.zeroAccess ? message(ctx, a.messageId) : null;
       for (const x of m ? running(ctx, m.thread, "streaming") : []) if (main.runExpired(ctx, x, a.maxRunMs)) main.clearDeltas(ctx, x);
-      return call(lib.expireRuns, ctx, a);
+      return keeping(ctx, "", message(ctx, a.messageId)?.thread ?? "", a.zeroAccess, () => call(lib.expireRuns, ctx, a));
     }),
     /** Another answer in the same row: nothing of the one before stays. */
     retry: over(lib.retry, (ctx, a: { messageId: string }) => {
@@ -619,16 +687,17 @@ const functions = {
         plain: v.optional(v.boolean()),
         regenerate: v.optional(v.boolean()),
         look: v.optional(v.any()),
+        /** Writes what it says while it says it (`streams.append`), and who does. Not for a finished reply. */
+        stream: v.optional(vStreamed),
       },
-      handler: (ctx, a): { messages: MessageDoc[]; pending: MessageDoc; runId: string } | { reply: MessageDoc } | { look: unknown } => {
+      handler: (ctx, a): { messages: MessageDoc[]; pending: MessageDoc; runId: string; streamId?: string } | { reply: MessageDoc } | { look: unknown } => {
         const t = mustThread(ctx, a.threadId);
         const who = { userId: a.userId || t.userId, agentName: a.agentName };
         const run = `${ctx.now.toString(36)}-${Math.floor(ctx.random() * 2 ** 48).toString(36)}`;
         if (a.promptMessageId === undefined) {
           const { messages, at } = save(ctx, a);
           if (at.order < 0) ctx.db.patch(t._id, { lastOrder: 0 });
-          const runId = linked({ run, to: messages.at(-1)?._id })!;
-          return { messages, pending: openStep(ctx, t._id, { order: Math.max(at.order, 0), stepOrder: at.stepOrder + 1 }, who, runId), runId };
+          return { messages, ...openFirst(ctx, t._id, { order: Math.max(at.order, 0), stepOrder: at.stepOrder + 1 }, who, { run, to: messages.at(-1)?._id }, a.stream) };
         }
         const prompt = message(ctx, a.promptMessageId);
         if (!prompt || prompt.thread !== t._id) throw bad(`parent message ${a.promptMessageId} not found`);
@@ -680,8 +749,7 @@ const functions = {
         }
         restart();
         ctx.db.patch(t._id, { updatedAt: ctx.now });
-        const runId = linked({ run, to: prompt._id, key })!;
-        return { messages: [], pending: openStep(ctx, t._id, { order: prompt.order, stepOrder: lastOf(ctx, t._id, prompt.order)!.stepOrder + 1 }, who, runId), runId };
+        return { messages: [], ...openFirst(ctx, t._id, { order: prompt.order, stepOrder: lastOf(ctx, t._id, prompt.order)!.stepOrder + 1 }, who, { run, to: prompt._id, key }, a.stream) };
       },
     }),
     /** The rest of a reply `begin` had begun to delete. (Its key is not in the args: a job is kept after it ran.) */
@@ -698,7 +766,7 @@ const functions = {
      * Saves a step at the end of the generation's order, its first message in the row opened for it (`messageId`), and
      * with `next` opens the row of the next one. `save`: its number among the run's; one that was made already, whose
      * answer was lost (`again`: the caller saw it fail), is answered as it was, and nothing is written. `stopped`: why
-     * nothing was written, once that row, or the prompt, is no longer there for it.
+     * nothing was written, once that row, or the prompt, is no longer there for it. The last one deletes the stream.
      */
     saveStep: mutation({
       args: { threadId, order: v.number(), messageId: v.optional(v.string()), runId: v.string(), save: v.number(), again: v.optional(v.boolean()), userId: v.optional(v.string()), agentName: v.optional(v.string()), messages: v.array(vMessageWithMetadata), next: v.boolean() },
@@ -707,6 +775,7 @@ const functions = {
         const at = t && a.messageId !== undefined ? message(ctx, a.messageId) : null;
         const m = at && main.owned(ctx, at._id, a.runId);
         const link = { ...linkOf(a), save: String(a.save) };
+        if (a.next) link.stream = link.stream && a.messageId?.endsWith(`_${link.stream}`) ? `${link.stream}+` : "";
         if (t && !m && (at ? at.runId === linked(link) : a.messageId === undefined && a.again)) {
           const before = savedBefore(ctx, t._id, a, at);
           if (before) return before;
@@ -715,6 +784,8 @@ const functions = {
         const who = { userId: a.userId || t.userId, agentName: a.agentName };
         const given = a.messages.map((x) => rowOf(x, who));
         const messages: MessageDoc[] = [];
+        const stream = m && streamOf(m);
+        if (stream) a.next ? stepSaved(ctx, stream) : endStream(ctx, stream, false);
         if (m && given[0]) {
           main.clearDeltas(ctx, m);
           ctx.db.patch(m._id, { ...given[0].row, runId: linked(link) });
@@ -723,7 +794,7 @@ const functions = {
           messages.push(docOf(ctx, row, given[0].details));
         }
         let step = given.length > messages.length || a.next ? (lastOf(ctx, t._id, a.order)?.stepOrder ?? -1) : 0;
-        for (const x of given.slice(messages.length)) messages.push(insertRow(ctx, t._id, { order: a.order, stepOrder: ++step }, x, link));
+        for (const x of given.slice(messages.length)) messages.push(insertRow(ctx, t._id, { order: a.order, stepOrder: ++step }, x, a.next ? { ...link, stream: undefined } : link));
         const usage = given.reduce((sum, x) => (x.usage ? main.addUsage(sum, x.usage) : sum), t.usage);
         ctx.db.patch(t._id, { updatedAt: ctx.now, ...(usage !== t.usage ? { usage } : {}) });
         return { messages, pending: a.next ? openStep(ctx, t._id, { order: a.order, stepOrder: step + 1 }, who, a.runId) : null };
@@ -737,6 +808,43 @@ const functions = {
         for (const m of t ? running(ctx, t._id, "streaming") : []) if (m.runId === a.runId) end(ctx, m, a.error);
       },
     }),
+  },
+
+  /** What a generation says while it says it: `saveStreamDeltas`, `syncStreams`. */
+  streams: {
+    append: mutation({
+      args: { streamId: v.string(), start: v.number(), end: v.number(), parts: v.string(), steps: v.array(v.number()) },
+      handler: (ctx, a): { stopped?: string } => (append(ctx, a) ? {} : { stopped: whyStopped(ctx, a.streamId) }),
+    }),
+    heartbeat: mutation({ args: { streamId: v.string() }, handler: (ctx, { streamId }): { stopped?: string } => (heartbeat(ctx, streamId) ? {} : { stopped: whyStopped(ctx, streamId) }) }),
+    /** The streams of a thread, the newest first. The only status is `"streaming"`: one that ended is deleted. */
+    list: query({
+      args: { threadId, startOrder: v.optional(v.number()), statuses: v.optional(v.array(v.union(v.literal("streaming"), v.literal("finished"), v.literal("aborted")))) },
+      handler: (ctx, a): StreamMessage[] => {
+        const t = thread(ctx, a.threadId);
+        if (!t || (a.statuses && !a.statuses.includes("streaming"))) return [];
+        const streams = running(ctx, t._id, "streaming").flatMap((m) => theStream(ctx, streamOf(m) ?? "") ?? []);
+        return streams.filter((s) => s.order >= (a.startOrder ?? 0)).sort((x, y) => y.order - x.order || y.stepOrder - x.stepOrder).map(streamMessage);
+      },
+    }),
+    listDeltas: query({
+      args: { threadId, cursors: v.array(v.object({ streamId: v.string(), cursor: v.number() })) },
+      handler: (ctx, a): { deltas: StreamDelta[]; more?: true } => listDeltas(ctx, a.threadId, a.cursors),
+    }),
+    /** Stops the generation that writes a stream: what it said is kept. False when it had ended. */
+    abort: mutation({ args: { streamId: v.string(), reason: v.string() }, handler: (ctx, a): boolean => stopStream(ctx, a.streamId, a.reason) }),
+    /** Those of an order. A generation without a stream goes on, as in Convex. */
+    abortByOrder: mutation({
+      args: { threadId, order: v.number(), reason: v.string() },
+      handler: (ctx, a): boolean => {
+        const t = thread(ctx, a.threadId);
+        const found = (t ? running(ctx, t._id, "streaming") : []).filter((m) => m.order === a.order && streamOf(m));
+        for (const m of found) end(ctx, m, a.reason);
+        return found.length > 0;
+      },
+    }),
+    _timeout: internalMutation({ args: { streamId: v.string() }, handler: (ctx, { streamId }) => void (theStream(ctx, streamId) && timedOut(ctx, streamId) && stopStream(ctx, streamId, "Stream timed out")) }),
+    _deleteChunks: internalMutation({ args: { ids: v.array(v.string()) }, handler: (ctx, a) => deleteChunks(ctx, a.ids) }),
   },
 
   messages: {
@@ -885,36 +993,78 @@ const functions = {
 
     /**
      * Deletes the details of messages deleted, or given another content, by a component that does not know them: the
-     * main entry's, or an earlier release's, after a rollback. A batch per job, over every message of the shard with details.
+     * main entry's, or an earlier release's, after a rollback; and the streams of replies such a one ended. A batch per
+     * job, over every message of the shard with details.
      */
-    purgeOrphans: mutation({ args: {}, handler: (ctx) => purge(ctx, null, false) }),
+    purgeOrphans: mutation({ args: {}, handler: (ctx) => purge(ctx, { cursor: "", all: false }) }),
     /**
-     * Deletes every message's details: what stays is what the main entry's component sees. Before going back to it with
-     * `zeroAccessHistory`, whose seal would leave them in clear.
+     * Deletes every message's details, and stops the replies that write a stream: what stays is what the main entry's
+     * component sees. Before going back to it with `zeroAccessHistory`, whose seal would leave them in clear.
      */
-    purgeDetails: mutation({ args: {}, handler: (ctx) => purge(ctx, null, true) }),
-    _purge: internalMutation({ args: { cursor: v.string(), all: v.boolean() }, handler: (ctx, a) => purge(ctx, a.cursor || null, a.all) }),
+    purgeDetails: mutation({ args: {}, handler: (ctx) => purge(ctx, { cursor: "", all: true }) }),
+    _purge: internalMutation({ args: { cursor: v.string(), all: v.boolean(), table: v.optional(vPurged) }, handler: (ctx, a) => purge(ctx, a) }),
   },
 };
 
-function purge(ctx: Ctx, cursor: string | null, all: boolean): void {
-  const table = ctx.db as unknown as { query(t: "messageDetails"): { paginate(o: PaginationOpts): PaginationResult<StoredDetails & { _id: string }> } };
+/** Ends the generation that writes a stream, with what it said. */
+function stopStream(ctx: Ctx, streamId: string, reason: string): boolean {
+  const s = theStream(ctx, streamId);
+  const m = s && running(ctx, s.thread as Row["thread"], "streaming").find((x) => streamOf(x) === streamId);
+  if (m) end(ctx, m, reason);
+  else if (s) endStream(ctx, streamId, false);
+  return !!m;
+}
+/** Why a stream that is gone ended: what the last message of its order says, when that is one it ended with. */
+function whyStopped(ctx: ReadCtx, streamId: string): string {
+  const first = message(ctx, sibling(streamId, "messages"));
+  const last = first && ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", first.thread).eq("order", first.order)).order("desc").take(4).find((m) => m.status === "failed" && streamOf(m) === streamId);
+  return last?.error ?? "The stream has ended";
+}
+
+/** The tables only this entry's component knows, in the order they are purged. */
+const PURGED = ["messageDetails", "streams", "streamChunks"] as const;
+type Purged = { messageDetails: StoredDetails; streams: { thread: string }; streamChunks: { stream: string } };
+type Purge = { cursor: string; all: boolean; table?: (typeof PURGED)[number] | undefined };
+/** Deletes a row, with `all` or when nothing needs it. False: it stays. */
+const purged: { [T in keyof Purged]: (ctx: Ctx, row: Purged[T] & { _id: string }, all: boolean) => boolean } = {
+  messageDetails(ctx, d, all) {
+    const m = all ? null : message(ctx, messageId(d._id));
+    if (m && d.of === contentKey(m)) return false;
+    detailsDb(ctx).delete(d._id);
+    return true;
+  },
+  streams(ctx, s, all) {
+    const m = running(ctx, s.thread as Row["thread"], "streaming").find((x) => streamOf(x) === s._id);
+    if (m && !all) return false;
+    endStream(ctx, s._id, false);
+    if (m) end(ctx, m, "The details of the messages were deleted");
+    return true;
+  },
+  streamChunks(ctx, c) {
+    if (theStream(ctx, c.stream)) return false;
+    deleteChunks(ctx, [c._id]);
+    return true;
+  },
+};
+function purge(ctx: Ctx, { cursor, all, table = PURGED[0] }: Purge): void {
+  type AnyRow = Purged[typeof table] & { _id: string };
+  const pages = ctx.db as unknown as { query(t: string): { paginate(o: PaginationOpts): PaginationResult<AnyRow> } };
   const { used, remaining } = ctx.meta.getTransactionMetrics().bytesRead;
-  const r = table.query("messageDetails").paginate({ numItems: DELETE_BATCH, cursor, maximumBytesRead: Math.max(1, Math.floor(remaining / 4)) });
+  const r = pages.query(table).paginate({ numItems: DELETE_BATCH, cursor: cursor || null, maximumBytesRead: Math.max(1, Math.floor(remaining / 4)) });
   const again = main.bytesUsed(ctx) - used;
+  const drop = purged[table] as (ctx: Ctx, row: AnyRow, all: boolean) => boolean;
   let next: string | null = r.isDone ? null : r.continueCursor;
   let kept = 0;
-  for (const [i, d] of r.page.entries()) {
-    // Its message and its delete might not fit: the next job starts after the ones that stay.
+  for (const [i, row] of r.page.entries()) {
+    // What it is of and its delete might not fit: the next job starts after the ones that stay.
     if (i && fitting(ctx, again) < 2) {
-      next = kept ? table.query("messageDetails").paginate({ numItems: kept, cursor }).continueCursor : (cursor ?? "");
+      next = kept ? pages.query(table).paginate({ numItems: kept, cursor: cursor || null }).continueCursor : cursor;
       break;
     }
-    const m = all ? null : message(ctx, messageId(d._id));
-    if (m && d.of === contentKey(m)) kept++;
-    else detailsDb(ctx).delete(d._id);
+    if (!drop(ctx, row, all)) kept++;
   }
-  if (next !== null) ctx.scheduler.runAfter(0, "messages:_purge", { cursor: next, all });
+  const then = next === null ? PURGED[PURGED.indexOf(table) + 1] : table;
+  if (then) ctx.scheduler.runAfter(0, "messages:_purge", { cursor: next ?? "", all, table: then });
 }
 
 export const agent = defineComponent({

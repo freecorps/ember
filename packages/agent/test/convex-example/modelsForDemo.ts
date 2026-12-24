@@ -6,5 +6,6 @@ export const script: Content[] = [];
 const answer = mockModel();
 export const languageModel = mockModel({
   doGenerate: async (options) => ({ ...(await answer.doGenerate(options)), content: script.shift() ?? [] }),
-  doStream: () => Promise.reject(new Error("not streamed")),
+  // Word by word.
+  doStream: (options) => mockModel({ content: script.shift() ?? [], chunkDelayInMs: 5 }).doStream(options),
 });

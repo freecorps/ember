@@ -1,0 +1,228 @@
+// What a client shows of a reply of `/convex` while it is written, when its queries are not at the same version.
+import { beforeEach, describe, expect, it } from "vitest";
+import { toUIMessages, type MessageDoc, type StreamMessage, type UIMessage } from "../src/convex.ts";
+import { advance, cursorsOf, forget, heldOf, mergeUIMessages, nothingLive, shownOf, type LiveRow, type LiveState } from "../src/convex/live.ts";
+import { answerOf, botOf, call, fresh, left, on, record, replies, said, thread, TWO_STEPS, type Version } from "./convex-versions.ts";
+
+beforeEach(fresh);
+const NOW = { saveStreamDeltas: { throttleMs: 0 } };
+
+type Which = { page: boolean; older: boolean; list: boolean; deltas: boolean };
+const ALL: Which = { page: true, older: true, list: true, deltas: true };
+/**
+ * A client of its subscriptions, each at a version of its own, as after a reconnect. The messages are in two pages: the
+ * ones before `[order, stepOrder]`, and the ones from there on.
+ */
+function reader(threadId: string, versions: Version[], cut: [number, number]) {
+  let state: LiveState = nothingLive(threadId);
+  let page = -1;
+  let older = -1;
+  let list = -1;
+  let answer: { asked: string; v: number } | undefined;
+  return {
+    /** The server answers these at version `v`. */
+    see(v: number, which: Which) {
+      if (which.page) page = v;
+      if (which.older) older = v;
+      if (which.list) list = v;
+      if (which.deltas) answer = { asked: JSON.stringify(cursorsOf(state)), v };
+    },
+    render(): UIMessage[] {
+      if (page < 0 || older < 0) return [];
+      const isOlder = (m: MessageDoc) => m.order < cut[0] || (m.order === cut[0] && m.stepOrder < cut[1]);
+      const rows = [...toUIMessages(versions[page]!.docs.filter((m) => !isOlder(m))), ...toUIMessages(versions[older]!.docs.filter(isOlder))];
+      for (;;) {
+        const cursors = cursorsOf(state);
+        const current = answer?.asked === JSON.stringify(cursors) ? answer : undefined;
+        const next = advance(state, { listed: list < 0 ? undefined : versions[list]!.list, answer: current && answerOf(versions[current.v]!, cursors), rows, at: 0 });
+        if (next === state) break;
+        state = next;
+      }
+      return mergeUIMessages(threadId, rows, shownOf(state));
+    },
+  };
+}
+function random(seed: number) {
+  let x = seed + 1;
+  return () => ((x = Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) + 0x9e3779b9), ((x ^= x >>> 13) >>> 0) / 2 ** 32);
+}
+/** Whether `all` has the characters of `part`, in order. */
+function inOrder(all: string, part: string) {
+  let i = 0;
+  for (const x of all) if (x === part[i]) i++;
+  return i === part.length;
+}
+
+describe("a reader whose queries are not at the same version", () => {
+  /**
+   * Walks through `versions` with a random subset of the subscriptions answered each time: nothing shown is ever less.
+   * From nothing, or from `all` at one version. `apart`: each of the two pages of messages too, from when the older one
+   * ended where it does. (Not where a stream goes on after another reply of its order: a page that is behind the other
+   * can then show its first step beside it, until it is not.)
+   */
+  function walk(threadId: string, versions: Version[], seed: number, from: "nothing" | "all" | "apart" = "nothing") {
+    const apart = from === "apart";
+    // Of a stream before the one that goes on, what is missing comes with its messages: between what is shown.
+    const starts = (all: string, part: string) => (from === "all" ? inOrder(all, part) : all.startsWith(part));
+    const rnd = random(seed);
+    const last = versions.at(-1)!.docs;
+    const at = last[Math.floor(rnd() * last.length)]!;
+    const client = reader(threadId, versions, [at.order, at.stepOrder]);
+    const end = replies(toUIMessages(last));
+    let shown: ReturnType<typeof replies> = {};
+    let v = Math.floor(rnd() * versions.length * 0.7);
+    if (from !== "nothing") {
+      if (apart) v = Math.max(v, versions.findIndex((x) => x.docs.some((m) => m._id === at._id)));
+      client.see(v, ALL);
+      client.render();
+      client.see(v, ALL);
+      shown = replies(client.render());
+    }
+    const together = seed % 5 === 0;
+    for (;;) {
+      const which = { page: together || rnd() < 0.4, older: rnd() < 0.4, list: together || rnd() < 0.4, deltas: together || rnd() < 0.4 };
+      const over = v === versions.length - 1;
+      // At the end each is answered, one at a time, in any order.
+      const order = (["page", "older", "list", "deltas"] as const).map((k) => ({ k, at: rnd() })).sort((a, b) => a.at - b.at);
+      const steps = over ? order.map(({ k }) => ({ page: false, older: false, list: false, deltas: false, [k]: true })) : [which];
+      for (const s of steps) {
+        if (!apart) s.older = s.page;
+        client.see(v, s);
+        const now = replies(client.render());
+        const where = `seed ${seed}, version ${v} of ${versions.length}`;
+        for (const [o, was] of Object.entries(shown)) {
+          const r = now[Number(o)]!;
+          expect(r, where).toBeDefined();
+          expect(starts(r.text, was.text), `${where}: ${JSON.stringify([was.text, r.text])}`).toBe(true);
+          expect(was.calls.every((id) => r.calls.includes(id)) && new Set(r.calls).size === r.calls.length, where).toBe(true);
+          expect(r.results, where).toBeGreaterThanOrEqual(was.results);
+        }
+        for (const [o, r] of Object.entries(now)) {
+          expect(starts(end[Number(o)]!.text, r.text), `${where}: ${JSON.stringify(r.text)}`).toBe(true);
+          expect(r.messages, where).toBe(1);
+        }
+        shown = now;
+      }
+      if (over) break;
+      v = Math.min(versions.length - 1, v + 1 + Math.floor(rnd() * (seed % 3 === 0 ? 8 : 2)));
+    }
+    client.see(versions.length - 1, ALL);
+    expect(replies(client.render())).toEqual(end);
+  }
+
+  it("never shows a reply gone, twice or shorter than it was", async () => {
+    const threadId = thread();
+    const bot = botOf([[said("Let me look, now."), call("a")], [said("Once more, then."), call("b")], [said("It is here, and there. Done.")]]);
+    const versions = await record(threadId, (ctx) => bot.streamText(ctx, { threadId }, { prompt: "go" }, NOW));
+    expect(versions.length).toBeGreaterThan(20);
+    expect(toUIMessages(versions.at(-1)!.docs).map((m) => [m.role, m.status, m.text])).toEqual([
+      ["user", "success", "go"],
+      ["assistant", "success", "Let me look, now. Once more, then. It is here, and there. Done."],
+    ]);
+    for (let seed = 0; seed < 600; seed++) walk(threadId, versions, seed, seed % 2 ? "apart" : "nothing");
+  });
+
+  it("nor of two that are written at once in a thread", async () => {
+    const threadId = thread();
+    const one = botOf(TWO_STEPS);
+    const two = botOf([[said("Another one, meanwhile."), call("c")], [said("That is all, now, of it, in short.")]]);
+    const versions = await record(threadId, (ctx) => Promise.all([one.streamText(ctx, { threadId }, { prompt: "go" }, NOW), two.streamText(ctx, { threadId }, { prompt: "and you" }, NOW)]));
+    expect(Math.max(...versions.map((v) => v.list.length))).toBe(2);
+    expect(replies(toUIMessages(versions.at(-1)!.docs))).toMatchObject({ 0: { text: "Let me look, now.It is here, and there. Done." }, 1: { text: "Another one, meanwhile.That is all, now, of it, in short." } });
+    for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed);
+    expect(left()).toEqual([0, 0]);
+  });
+
+  it("nor of one beside a reply without deltas", async () => {
+    const threadId = thread();
+    const versions = await record(threadId, (ctx) => Promise.all([botOf(TWO_STEPS).streamText(ctx, { threadId }, { prompt: "go" }, NOW), botOf(TWO_STEPS).generateText(ctx, { threadId }, { prompt: "and you" })]));
+    expect(Math.max(...versions.map((v) => v.list.length))).toBe(1);
+    for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed);
+  });
+
+  it("nor of one that goes on after another in its order", async () => {
+    const threadId = thread();
+    const one = botOf(TWO_STEPS, { maxSteps: 1 });
+    const two = botOf([[said("Once more, then."), call("b")], [said("It is here.")]]);
+    const versions = await record(threadId, async (ctx) => {
+      const r = await one.streamText(ctx, { threadId }, { prompt: "go" }, NOW);
+      await two.streamText(ctx, { threadId }, { promptMessageId: r.savedMessages!.at(-1)!._id }, NOW);
+    });
+    expect(toUIMessages(versions.at(-1)!.docs).map((m) => [m.role, m.order, m.text])).toEqual([
+      ["user", 0, "go"],
+      ["assistant", 0, "Let me look, now. Once more, then. It is here."],
+    ]);
+    for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed, "all");
+  });
+
+  it("nor of one that is stopped", async () => {
+    const threadId = thread();
+    const versions = await record(threadId, async (ctx) => {
+      let calls = 0;
+      const stop = new AbortController();
+      const { write } = on;
+      on.write = (name) => {
+        if (name === "@agent/streams:append" && ++calls === 9) stop.abort();
+        return write(name);
+      };
+      await botOf(TWO_STEPS).streamText(ctx, { threadId }, { prompt: "go", abortSignal: stop.signal }, NOW);
+    });
+    expect(versions.at(-1)!.docs[0]!.status).toBe("failed");
+    expect(left()).toEqual([0, 0]);
+    for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed);
+  });
+});
+
+describe("a stream beside its messages", () => {
+  const info = (streamId: string, order: number, stepOrder: number): StreamMessage => ({ streamId, status: "streaming", order, stepOrder });
+  const says = (streamId: string, text: string) => ({ deltas: [{ streamId, start: 0, end: 2, parts: [{ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: text }] }] });
+  /** The state of a client that has seen `listed`, each with what it said. */
+  const having = (listed: StreamMessage[], rows: LiveRow[] = []) => {
+    const s = advance(nothingLive("k"), { listed, rows, at: 0 });
+    return advance(s, { listed, answer: { deltas: listed.flatMap((x) => says(x.streamId, `of ${x.streamId}`).deltas) }, rows, at: 0 });
+  };
+  const row = (order: number, stepOrder: number, status: string, stream?: LiveRow["stream"]): LiveRow => ({ order, stepOrder, status, ...(stream ? { stream } : {}) });
+
+  it("that is over, in an app whose query does not say which stream a message is of: a finished one in its place has it", () => {
+    const s = having([info("s1", 0, 1)], [row(0, 1, "pending")]);
+    expect(shownOf(s)).toHaveLength(1);
+    expect(shownOf(advance(s, { listed: [], rows: [row(0, 1, "pending")], at: 0 }))).toHaveLength(1);
+    expect(shownOf(advance(s, { listed: [], rows: [row(0, 1, "success")], at: 0 }))).toEqual([]);
+  });
+  it("whose messages the app's query leaves out is held, then forgotten", () => {
+    const s = advance(having([info("s1", 0, 1)]), { listed: [], rows: [], at: 0 });
+    expect([shownOf(s).length, heldOf(s)]).toEqual([1, ["s1"]]);
+    expect(shownOf(forget(s, heldOf(s)))).toEqual([]);
+  });
+  it("that was deleted with its messages is gone with them", () => {
+    const rows = [row(0, 1, "pending", { streamId: "s1", live: true })];
+    const s = having([info("s1", 0, 1)], rows);
+    expect(shownOf(advance(s, { listed: [], rows, at: 0 }))).toHaveLength(1);
+    expect(shownOf(advance(s, { listed: [], rows: [], at: 0 }))).toEqual([]);
+  });
+  it("of two in one order, what the one that ended first said stays", () => {
+    const rows = [
+      { ...row(0, 1, "pending", { streamId: "s1", live: true }), id: "a" },
+      { ...row(0, 3, "success", { streamId: "s2", live: false }), id: "b" },
+    ].map((r) => ({ ...r, role: "assistant", parts: [{ type: "text", text: r.id }], text: r.id }) as unknown as UIMessage);
+    const s = having([info("s1", 0, 1)], rows);
+    expect(mergeUIMessages("t", rows, shownOf(s)).map((m) => m.text)).toEqual(["of s1 b"]);
+  });
+  it("is not shown by order or by id, when the app asks so", () => {
+    const s = having([info("s1", 0, 1), info("s2", 1, 1)]);
+    const ids = (o?: object) => shownOf(s, o).map((x) => x.info.streamId);
+    expect([ids(), ids({ startOrder: 1 }), ids({ skipStreamIds: ["s2"] })]).toEqual([["s1", "s2"], ["s2"], ["s1"]]);
+  });
+  it("asks from further on now and then, and at once when an answer was cut", () => {
+    let s = advance(nothingLive("k"), { listed: [info("s1", 0, 1)], rows: [], at: 0 });
+    const delta = (i: number) => ({ streamId: "s1", start: i, end: i + 1, parts: [] });
+    s = advance(s, { answer: { deltas: [delta(0), delta(1)], more: true }, rows: [], at: 0 });
+    expect([cursorsOf(s)[0]!.cursor, shownOf(s).length]).toEqual([2, 0]);
+    const asked = [];
+    for (let i = 2; i < 100; i++) {
+      s = advance(s, { answer: { deltas: [delta(i)] }, rows: [], at: 0 });
+      asked.push(cursorsOf(s)[0]!.cursor);
+    }
+    expect([...new Set(asked)]).toEqual([2, 34, 66, 98]);
+  });
+});

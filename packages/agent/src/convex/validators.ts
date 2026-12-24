@@ -160,11 +160,56 @@ export const vMessageDoc = v.object({
   embeddingId: text,
   fileIds: v.optional(v.array(s)),
   id: text,
+  /** Of a reply written with `saveStreamDeltas`: its stream, on the message that is being written, and on those that ended it. */
+  stream: v.optional(v.object({ streamId: s, live: v.boolean() })),
 });
 export type MessageDoc = Infer<typeof vMessageDoc>;
 
 export const vThreadStatus = v.union(v.literal("active"), v.literal("archived"));
 export const vThreadDoc = v.object({ _id: s, _creationTime: v.number(), userId: text, title: text, summary: text, status: vThreadStatus });
 export type ThreadDoc = Infer<typeof vThreadDoc>;
+
+// ------------------------------------------------------------------------------------------------------ streams
+
+/** What the hooks ask of the app's query, next to `paginationOpts`: the thread's streams, or what they said since a cursor. */
+export const vStreamArgs = v.optional(
+  v.union(
+    v.object({ kind: v.literal("list"), startOrder: v.optional(v.number()) }),
+    v.object({ kind: v.literal("deltas"), cursors: v.array(v.object({ streamId: s, cursor: v.number() })) }),
+  ),
+);
+export type StreamArgs = Infer<typeof vStreamArgs>;
+export const vStreamMessage = v.object({
+  streamId: s,
+  /** Here always `"streaming"`: a stream that ended is deleted, as what it said is saved. */
+  status: v.union(v.literal("streaming"), v.literal("finished"), v.literal("aborted")),
+  format: v.optional(v.union(v.literal("UIMessageChunk"), v.literal("TextStreamPart"))),
+  order: v.number(),
+  stepOrder: v.number(),
+  userId: text,
+  agentName: text,
+  model: text,
+  provider: text,
+  ...sent,
+});
+export type StreamMessage = Infer<typeof vStreamMessage>;
+export const vStreamDelta = v.object({
+  /** Tells a live query which are new, for it to send only those. */
+  _id: text,
+  streamId: s,
+  /** Of its first part in the stream, and of the one after its last. */
+  start: v.number(),
+  end: v.number(),
+  parts: v.array(v.any()),
+});
+export type StreamDelta = Infer<typeof vStreamDelta>;
+export const vSyncStreamsReturnValue = v.optional(
+  v.union(
+    v.object({ kind: v.literal("list"), messages: v.array(vStreamMessage) }),
+    /** `more`: there are more from where these end. */
+    v.object({ kind: v.literal("deltas"), deltas: v.array(vStreamDelta), more: v.optional(v.boolean()) }),
+  ),
+);
+export type SyncStreamsReturnValue = NonNullable<Infer<typeof vSyncStreamsReturnValue>>;
 
 export const vPaginationResult = <T extends GenericValidator>(item: T) => v.object({ page: v.array(item), continueCursor: s, isDone: v.boolean() });

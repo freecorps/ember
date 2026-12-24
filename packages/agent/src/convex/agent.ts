@@ -27,12 +27,15 @@ import { createThread, defined, getThreadMetadata, listMessages, saveMessage, sa
 import type { AgentComponent } from "./component.ts";
 import { storedMessage, type AnyMessage } from "./content.ts";
 import { fetchContextMessages, type ContextOptions } from "./context.ts";
-import { begin, errorToString, refuseOptions, type ActionCtx, type AgentCallSettings, type AgentLanguageModel, type AgentPrompt, type CallArgs, type CallOptions, type Config, type Generation, type GenerationOutput, type GenerationOutputMetadata, type Kind, type Options } from "./generate.ts";
+import { begin, errorToString, refuseOptions, Stopped, type ActionCtx, type AgentCallSettings, type AgentLanguageModel, type AgentPrompt, type CallArgs, type CallOptions, type Config, type Generation, type GenerationOutput, type GenerationOutputMetadata, type Kind, type Options } from "./generate.ts";
 import { clean, modelName, objectMessage, providerName, stepMessages, type ModelOrMetadata } from "./steps.ts";
 import type { Context, ToolCtx } from "./tools.ts";
-import type { MessageDoc, MessageStatus, ThreadDoc } from "./validators.ts";
+import { chunked, deltaWriter, optionsOf, syncStreams, type StreamingOptions } from "./writer.ts";
+import type { MessageDoc, MessageStatus, StreamArgs, StreamMessage, SyncStreamsReturnValue, ThreadDoc } from "./validators.ts";
 
 type Whose = { userId?: string | null | undefined; threadId?: string | undefined };
+/** `saveStreamDeltas`: clients see the answer while it is written (`syncStreams`), `true` with `DEFAULT_STREAMING_OPTIONS`. */
+type StreamTextOptions = Options & { saveStreamDeltas?: boolean | StreamingOptions | undefined };
 type ToolsOf<AgentTools extends ToolSet, TOOLS extends ToolSet | undefined> = TOOLS extends undefined ? AgentTools : Exclude<TOOLS, undefined>;
 type AnyOutput = AIOutput.Output<unknown, unknown, unknown>;
 type TextOutput = AIOutput.Output<string, string, never>;
@@ -58,7 +61,7 @@ export interface Thread<AgentTools extends ToolSet> {
   getMetadata(): Promise<ThreadDoc>;
   updateMetadata(patch: ThreadPatch): Promise<ThreadDoc>;
   generateText<TOOLS extends ToolSet | undefined = undefined, OUTPUT extends AnyOutput = TextOutput, C extends Context = Context>(args: TextArgs<AgentTools, TOOLS, OUTPUT, C>, options?: Options): Promise<GenerateTextResult<ToolsOf<AgentTools, TOOLS>, C, OUTPUT> & InThread>;
-  streamText<TOOLS extends ToolSet | undefined = undefined, OUTPUT extends AnyOutput = TextOutput, C extends Context = Context>(args: StreamingTextArgs<AgentTools, TOOLS, OUTPUT, C>, options?: Options): Promise<StreamTextResult<ToolsOf<AgentTools, TOOLS>, C, OUTPUT> & InThread>;
+  streamText<TOOLS extends ToolSet | undefined = undefined, OUTPUT extends AnyOutput = TextOutput, C extends Context = Context>(args: StreamingTextArgs<AgentTools, TOOLS, OUTPUT, C>, options?: StreamTextOptions): Promise<StreamTextResult<ToolsOf<AgentTools, TOOLS>, C, OUTPUT> & InThread>;
   generateObject<SCHEMA extends FlexibleSchema<unknown> = FlexibleSchema<JSONValue>, MODE extends ObjectMode = ModeOf<SCHEMA>, RESULT = ResultOf<SCHEMA, MODE>>(args: GenerateObjectArgs<SCHEMA, MODE, RESULT>, options?: Options): Promise<GenerateObjectResult<RESULT> & InThread>;
   streamObject<SCHEMA extends FlexibleSchema<unknown> = FlexibleSchema<JSONValue>, MODE extends ObjectMode = ModeOf<SCHEMA>, RESULT = ResultOf<SCHEMA, MODE>>(args: StreamObjectArgs<SCHEMA, MODE, RESULT>, options?: Options): Promise<ReturnType<typeof streamObject<SCHEMA, MODE, RESULT>> & InThread>;
 }
@@ -189,11 +192,18 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
 
   /**
    * The AI SDK's `streamText`, as `generateText`. The answer is saved whoever reads the stream; an action has to wait for its
-   * end (`await result.consumeStream()`).
+   * end (`await result.consumeStream()`). With `saveStreamDeltas` in a thread, clients see it while it is written, and the
+   * call returns at its end, unless `returnImmediately`.
    */
-  async streamText<TOOLS extends ToolSet | undefined = undefined, OUTPUT extends AnyOutput = TextOutput, C extends Context = Context>(ctx: ActionCtx & CustomCtx, thread: Whose, args: StreamingTextArgs<AgentTools, TOOLS, OUTPUT, C>, options?: Options): Promise<StreamTextResult<ToolsOf<AgentTools, TOOLS>, C, OUTPUT> & Meta> {
+  async streamText<TOOLS extends ToolSet | undefined = undefined, OUTPUT extends AnyOutput = TextOutput, C extends Context = Context>(ctx: ActionCtx & CustomCtx, thread: Whose, args: StreamingTextArgs<AgentTools, TOOLS, OUTPUT, C>, options?: StreamTextOptions): Promise<StreamTextResult<ToolsOf<AgentTools, TOOLS>, C, OUTPUT> & Meta> {
     const given = args as Hooks & { experimental_transform?: StreamTextTransform<ToolSet> | Array<StreamTextTransform<ToolSet>>; output?: unknown; abortSignal?: AbortSignal };
     const g = await this.begin(ctx, args, { ...thread, ...options }, "streamText");
+    const streaming = optionsOf(thread.threadId === undefined ? undefined : options?.saveStreamDeltas);
+    // The stream ended elsewhere, or could not be written: the model is stopped, and the generation fails with that.
+    const cut = new AbortController();
+    const why = () => (cut.signal.aborted ? cut.signal.reason : given.abortSignal?.reason) as unknown;
+    const writer = streaming && g.streamId ? deltaWriter(ctx as never, this.component, { streamId: g.streamId, throttleMs: streaming.throttleMs, sendSources: streaming.sendSources, tools: (g.args.tools ?? {}) as ToolSet, stop: (error) => cut.abort(error) }) : undefined;
+    if (writer) g.onFlush(writer.flush);
     let failure: { error: unknown } | undefined; // an error part: of the last step, as none comes after one that failed (`stopWhen`)
     let stepError: string | undefined;
     let finished = false;
@@ -203,7 +213,7 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
       finished = true;
       await (stepError === undefined ? g.end() : g.fail(failure?.error ?? stepError));
     };
-    const transforms = [given.experimental_transform ?? []].flat().map((t): StreamTextTransform<ToolSet> => (o) => t({ ...o, stopStream: () => ((stopped = true), o.stopStream()) }));
+    const transforms = [given.experimental_transform ?? [], streaming ? chunked(streaming.chunking) : []].flat().map((t): StreamTextTransform<ToolSet> => (o) => t({ ...o, stopStream: () => ((stopped = true), o.stopStream()) }));
     // The generation ends where its stream does, before the result resolves. One that ends without `finish` was aborted, or
     // cut off by an error or by a transform.
     const last: StreamTextTransform<ToolSet> = () =>
@@ -211,12 +221,13 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
         async transform(part, controller) {
           if (part.type === "error") failure = { error: part.error };
           if (part.type === "finish-step") stepError = failure ? errorToString(failure.error) : part.finishReason === "error" ? "The generation failed" : undefined;
+          writer?.add(part);
           if (part.type === "finish") await finish();
           controller.enqueue(part);
         },
         async flush() {
           if (aborted) {
-            await g.fail(given.abortSignal?.reason ?? "streamText aborted");
+            await g.fail(why() ?? "streamText aborted");
             await Promise.resolve(given.onAbort?.(aborted.event)).catch(() => {});
           } else if (!finished && (failure || stopped)) {
             finished = true;
@@ -229,6 +240,7 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
     const result = streamText({
       ...(g.args as object),
       ...textHooks(g, given, () => stepError),
+      ...(writer ? { abortSignal: AbortSignal.any([cut.signal, ...(given.abortSignal ? [given.abortSignal] : [])]) } : {}),
       experimental_transform: [...transforms, last],
       onAbort: (event: unknown) => void (aborted = { event }),
       onEnd: async (event: unknown) => {
@@ -247,9 +259,18 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
     }
     // To its end, whoever reads it.
     let broken: { error: unknown } | undefined;
-    void Promise.resolve(result.consumeStream({ onError: (error) => void (broken ??= { error }) }))
+    const done = Promise.resolve(result.consumeStream({ onError: (error) => void (broken ??= { error }) }))
       .then(() => (broken ? g.fail(broken.error) : g.end()))
-      .catch(() => {});
+      .finally(() => writer?.close());
+    done.catch(() => {});
+    if (streaming && !streaming.returnImmediately) {
+      // One that was ended elsewhere stays as that left it: the caller sees it no other way than when a delta finds it so.
+      const error = await done.then(
+        () => broken?.error,
+        (e: unknown) => e,
+      );
+      if (error !== undefined && !(error instanceof Stopped)) throw error;
+    }
     return Object.assign(result, metaOf(g)) as unknown as StreamTextResult<ToolsOf<AgentTools, TOOLS>, C, OUTPUT> & Meta;
   }
 
@@ -316,6 +337,10 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
   }
   listMessages<Ctx extends ReadsCtx>(ctx: Ctx, args: { threadId: string; paginationOpts: PaginationOpts; excludeToolMessages?: boolean | undefined; statuses?: MessageStatus[] | undefined }): Out<Ctx, PaginationResult<MessageDoc>> {
     return listMessages(ctx, this.component, args);
+  }
+  /** What the hooks ask with `streamArgs`, for the app's query to return as `streams`. */
+  syncStreams<Ctx extends ReadsCtx>(ctx: Ctx, args: { threadId: string; streamArgs?: StreamArgs | undefined; includeStatuses?: StreamMessage["status"][] | undefined }): Out<Ctx, SyncStreamsReturnValue | undefined> {
+    return syncStreams(ctx, this.component, args);
   }
   /** The messages a generation would be given, before its prompt. In an action. */
   fetchContextMessages(ctx: ActionCtx, args: { userId: string | undefined; threadId: string | undefined; searchText?: string | undefined; targetMessageId?: string | undefined; messages?: AnyMessage[] | undefined; upToAndIncludingMessageId?: string | undefined; contextOptions: ContextOptions | undefined }): Promise<MessageDoc[]> {
