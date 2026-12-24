@@ -1,0 +1,77 @@
+// Whether the client is signed in, as a store. A function and not a client method, so apps that do not use it do not
+// bundle it (the client itself only says that something moved: `authMoved`).
+import type { AuthTokenFetcher, EmberClient } from "./client.ts";
+
+export interface AuthState {
+  /**
+   * - `"loading"`: the token source has not answered, or an open socket does not run with its answer yet.
+   * - `"authenticated"`: the source gave a token, and every open socket has it. The server may not have seen it yet: a
+   *   token that it refuses is `"authenticated"` first, and `"refused"` then.
+   * - `"unauthenticated"`: no token source, or it answered that there is no token.
+   * - `"refused"`: the server refused the token, and the source had no newer one. Until it gives one (or `setAuth`),
+   *   the sockets that refused it run signed out, or not at all.
+   */
+  readonly status: "loading" | "authenticated" | "unauthenticated" | "refused";
+  /**
+   * The server refused the token as expired or revoked, and the source was asked for a newer one: what was refused
+   * waits for it. Not shown: a token renewed before it expires (nothing waits), and one call over HTTP refused as
+   * expired (only it waits).
+   */
+  readonly refreshing: boolean;
+}
+
+/** The client, as far as this goes (its private members: this is its own code, out of the bundle of who does not use it). */
+interface Host {
+  readonly authFetcher: AuthTokenFetcher | undefined;
+  readonly authGen: number;
+  readonly token: string | null;
+  readonly tokenKnown: boolean;
+  readonly tokenInFlight: Promise<unknown> | null;
+  readonly tokenInFlightFresh: boolean;
+  readonly refused: string | null;
+  readonly conns: ReadonlyMap<string, { readonly helloSent: boolean; readonly authGen?: number; readonly reauth?: unknown; readonly freshNext?: boolean }>;
+  authWatchers: Set<() => void> | undefined;
+  reauthAll(identityChanged: boolean): Promise<void>;
+}
+
+function statusOf(c: Host): AuthState["status"] {
+  if (!c.authFetcher) return "unauthenticated";
+  if (!c.tokenKnown) return "loading";
+  if (!c.token) return "unauthenticated";
+  if (c.token === c.refused) return "refused";
+  // A socket opened under an earlier source runs as whoever that was, until it is sent the new token.
+  for (const conn of c.conns.values()) if (conn.helloSent && conn.authGen !== c.authGen) return "loading";
+  return "authenticated";
+}
+
+/**
+ * Whether the client is signed in, for `useSyncExternalStore`: it follows the token source (`auth`, `setAuth`), its
+ * refreshes and the server's refusals, and opens no connection to learn it. While `status` is `"authenticated"` no
+ * request leaves without the token. Listening asks the source for its token, if nothing did yet; a source that throws
+ * leaves it `"loading"` (the error goes to `onError`) until the next request asks again.
+ */
+export function watchAuth(client: EmberClient): { subscribe(listener: () => void): () => void; getSnapshot(): AuthState } {
+  const c = client as unknown as Host;
+  let last: AuthState | undefined;
+  const getSnapshot = (): AuthState => {
+    const status = statusOf(c);
+    const refreshing = status === "authenticated" && ((c.tokenInFlight !== null && c.tokenInFlightFresh) || [...c.conns.values()].some((x) => x.reauth || x.freshNext));
+    return last?.status === status && last.refreshing === refreshing ? last : (last = Object.freeze({ status, refreshing }));
+  };
+  return {
+    getSnapshot,
+    subscribe: (listener) => {
+      let told = getSnapshot();
+      const onMove = () => {
+        const now = getSnapshot();
+        if (now === told) return;
+        told = now;
+        listener();
+      };
+      const all = (c.authWatchers ??= new Set());
+      all.add(onMove);
+      if (c.authFetcher && !c.tokenKnown && !c.tokenInFlight) void c.reauthAll(false);
+      return () => void all.delete(onMove);
+    },
+  };
+}

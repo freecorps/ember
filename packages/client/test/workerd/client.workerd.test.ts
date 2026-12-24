@@ -4,7 +4,7 @@
  */
 import { env, SELF } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { EmberClient, memorySnapshotCache, unsafeRef, watchPaginatedQuery, type QuerySnapshot, type WebSocketLike } from "../../src/index.ts";
+import { EmberClient, memorySnapshotCache, mutateOverHttp, unsafeRef, watchAuth, watchPaginatedQuery, type QuerySnapshot, type WebSocketLike } from "../../src/index.ts";
 import { auth } from "./worker.ts";
 
 /** WHATWG-style socket over `SELF.fetch` + `Upgrade: websocket` (workerd's `WebSocketPair` client end). */
@@ -420,6 +420,98 @@ describe("EmberClient over a real WebSocket in workerd", () => {
       client.close();
     } finally {
       auth.down = false;
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("mutateOverHttp: one POST; an answer lost after the commit is an unknown outcome, never a second row", async () => {
+    const shard = `org:it-${crypto.randomUUID()}`;
+    const posts: string[] = [];
+    let lose = false;
+    const client = new EmberClient({
+      url: "http://ember",
+      WebSocket: SelfWebSocket,
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        posts.push(new URL(input as string).pathname);
+        const res = await SELF.fetch(input as any, init as any);
+        if (!lose) return res;
+        await res.text();
+        throw new TypeError("connection lost");
+      }) as typeof fetch,
+      connectivity: null,
+      defaultShard: shard,
+      auth: () => "good:alice",
+    });
+    const send = unsafeRef<"mutation">("messages:send");
+    const bodies = async () => ((await client.query(unsafeRef("messages:list"), { channel: "c" })) as Row[]).map((r) => r.body);
+    const n = 2n ** 62n + 1n;
+    expect(await mutateOverHttp(client, send, { channel: "c", body: "one", n })).toMatch(/^messages_/);
+    await expect(mutateOverHttp(client, send, { channel: "c", body: "fail" })).rejects.toMatchObject({ outcome: "rejected" });
+    lose = true;
+    await expect(mutateOverHttp(client, send, { channel: "c", body: "two" })).rejects.toMatchObject({ code: "network_error", outcome: "unknown" });
+    lose = false;
+    expect(posts).toEqual(["/api/mutation", "/api/mutation", "/api/mutation"]);
+    // The lost one had run, once.
+    expect(await bodies()).toEqual(["one", "two"]);
+    const rows = (await client.query(unsafeRef("messages:list"), { channel: "c" })) as Array<Row & { author: string }>;
+    expect(rows[0]).toMatchObject({ n, author: "alice" });
+    client.close();
+  });
+
+  it("mutateOverHttp with a token the server refuses writes nothing, and watchAuth says so without a socket", async () => {
+    const sockets = SelfWebSocket.log.length;
+    const shard = `org:it-${crypto.randomUUID()}`;
+    const tokens = ["bad:alice", "bad:alice"];
+    const client = new EmberClient({
+      url: "http://ember",
+      WebSocket: SelfWebSocket,
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => SELF.fetch(input as any, init as any)) as typeof fetch,
+      connectivity: null,
+      defaultShard: shard,
+      auth: () => tokens.shift() ?? "bad:alice",
+    });
+    const auth = watchAuth(client);
+    const seen = [auth.getSnapshot().status];
+    auth.subscribe(() => seen.push(auth.getSnapshot().status));
+    await expect(mutateOverHttp(client, unsafeRef<"mutation">("messages:send"), { channel: "c", body: "hi" })).rejects.toMatchObject({ code: "unauthenticated", outcome: "rejected" });
+    expect(seen).toEqual(["loading", "authenticated", "refused"]);
+    client.setAuth(() => "good:bob");
+    await expect.poll(() => auth.getSnapshot().status).toBe("authenticated");
+    expect(await client.query(unsafeRef("messages:list"), { channel: "c" })).toEqual([]);
+    expect(SelfWebSocket.log.length).toBe(sockets);
+    client.close();
+  });
+
+  it("watchAuth over a socket: a refused hello runs signed out and says so; a new source signs it in", async () => {
+    const shard = `org:it-${crypto.randomUUID()}`;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const client = new EmberClient({
+        url: "http://ember",
+        WebSocket: SelfWebSocket,
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => SELF.fetch(input as any, init as any)) as typeof fetch,
+        connectivity: null,
+        defaultShard: shard,
+        heartbeat: false,
+        httpFirst: false,
+        auth: () => "bad:alice",
+      });
+      const auth = watchAuth(client);
+      const states: string[] = [];
+      auth.subscribe(() => states.push(auth.getSnapshot().status));
+      const who: unknown[] = [];
+      client.subscribe(unsafeRef("auth:whoami"), {}, {}, (s: QuerySnapshot<unknown>) => s.value !== undefined && who.push(s.value));
+      await expect.poll(() => auth.getSnapshot().status).toBe("refused");
+      await expect.poll(() => who).toEqual([null]);
+      client.setAuth(() => "good:bob");
+      await expect.poll(() => who.at(-1)).toBe("bob");
+      expect(auth.getSnapshot()).toEqual({ status: "authenticated", refreshing: false });
+      client.clearAuth();
+      expect(auth.getSnapshot().status).toBe("unauthenticated");
+      await expect.poll(() => who.at(-1)).toBe(null);
+      expect(states).toEqual(["authenticated", "refused", "loading", "authenticated", "unauthenticated"]);
+      client.close();
+    } finally {
       vi.restoreAllMocks();
     }
   });

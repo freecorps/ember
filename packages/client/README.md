@@ -49,7 +49,14 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - Methods: `query` (one shot), `subscribe` / `watchQuery` (live), `mutation`, `action`, `setAuth` / `clearAuth`,
   `connectionState` / `onConnectionStateChange`, `discardPending`, `fetchForHydration` / `hydrate` / `dehydrate` (SSR; `WebSocket: null` on the server),
   `files.upload` / `files.url`, `close`.
-- `watchPaginatedQuery` for paginated queries (what `usePaginatedQuery` is built on).
+- `watchPaginatedQuery` for paginated queries (what `usePaginatedQuery` is built on). When the server refuses a page's
+  cursor (`InvalidCursor`, after a deploy that changed the index) the list starts over from its first page.
+- `watchAuth(client)`: whether the client is signed in, as a store (`subscribe`, `getSnapshot`) of
+  `{ status: "loading" | "authenticated" | "unauthenticated" | "refused", refreshing }`. It opens no connection, so
+  `"authenticated"` means "there is a token and every request carries it"; one that the server then refuses, with
+  nothing newer to send, is `"refused"`.
+- `mutateOverHttp(client, ref, args, { shard }?)`: a mutation as one `POST`, for scripts, servers and a page about to
+  go. See "Mutations over HTTP".
 - Errors: `EmberError` (`code`, `data`, `kind: "app" | "system"`), `isError(e, ref, code)`, `isAppError`, `errorRef`.
   The codes `unavailable` and `auth_unavailable` (an HTTP 503 with `Retry-After`) are the platform's, not the caller's:
   the call may be sent again, and the session is still valid (only a 401 `unauthenticated` renews the token).
@@ -75,6 +82,25 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - **`@freecorps/ember-client/testing`**: `FakeEmberServer` and `FakeSocket`, an in-process fake speaking the WebSocket
   protocol, for testing client SDKs (it is not a database; app tests belong in `@freecorps/ember-testing`); and
   `FakeBrowser`, fake tabs (BroadcastChannel + Web Locks, with crash and freeze) for testing `multiTab`.
+
+## Mutations over HTTP
+
+`client.mutation` goes over the socket: it is queued, kept while offline, and sent again after a lost answer, because
+the shard knows it by its id. `mutateOverHttp` has none of that. It is sent **once**, and an answer that is lost leaves
+its outcome unknown:
+
+```ts
+try {
+  await mutateOverHttp(client, api.orders.place, { cartId });
+} catch (e) {
+  // "rejected": nothing was written. "unknown": it may have run, so look before you call again.
+  if (e instanceof EmberError && e.outcome === "unknown") await checkOrder(cartId);
+}
+```
+
+The only case it is sent again by itself is a token that the server refused before anything ran, with a newer token of
+the same user. It runs no optimistic update, keeps no order with other calls, and refuses a client whose plugin
+transforms mutations (E2EE).
 
 ## Real-user latency: `rum`
 

@@ -2,7 +2,7 @@
 // splits, merges, args, loadMore during updates, and the order/uniqueness of the rows in every case (with a fuzz).
 import { describe, expect, it } from "vitest";
 import { unsafeRef, watchPaginatedQuery, type PaginatedQueryHandle, type PaginatedSnapshot } from "../src/index.ts";
-import type { FakeDb, FakeSocket } from "../src/testing.ts";
+import { FakeFunctionError, type FakeDb, type FakeSocket } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 type Item = { _id: string; n: number; list: string };
@@ -323,5 +323,59 @@ describe("watchPaginatedQuery: fixed page boundaries", () => {
       w.off();
       client.close();
     }
+  });
+
+  describe("a cursor the server refuses (a deploy changed the index)", () => {
+    /** Cursors carry the index they are of; `deploy` changes it, and every query runs again. */
+    function versioned(opts: { always?: boolean } = {}) {
+      const { server, client, ref, add } = setup();
+      let index = 1;
+      const inner = server.queries["items:page"]!;
+      server.queries["items:page"] = ((db: FakeDb, { list, paginationOpts: o }: Parameters<typeof paginate>[1]) => {
+        const read = (c: string | null | undefined) => {
+          if (typeof c !== "string") return c;
+          if (opts.always || !c.startsWith(`${index}:`)) throw new FakeFunctionError("InvalidCursor", "Invalid pagination cursor");
+          return c.slice(2);
+        };
+        const r = inner(db, { list, paginationOpts: { ...o, cursor: read(o.cursor) ?? null, ...(o.endCursor ? { endCursor: read(o.endCursor) } : {}) } }, {} as never) as { continueCursor: string };
+        return { ...r, continueCursor: `${index}:${r.continueCursor}` };
+      }) as never;
+      return { server, client, ref, add, deploy: () => void index++ };
+    }
+
+    it("the list starts over from its first page, with initialNumItems, and no error is shown", async () => {
+      const { server, client, ref, add, deploy } = versioned();
+      for (let i = 0; i < 30; i++) add(i);
+      const h = watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 5 });
+      const w = watch(h);
+      await loadPages(h, w, 2, 5);
+      for (const n of [30, 31]) {
+        deploy();
+        add(n);
+        await until(() => w.ns()[0] === n && w.snap().status === "CanLoadMore");
+        await tick(20);
+        expect(w.ns()).toEqual(Array.from({ length: 5 }, (_, i) => n - i));
+        expect(server.subscriptionCount(SHARD)).toBe(1);
+        h.loadMore(5);
+        await until(() => w.ns().length === 10);
+        await tick(5);
+      }
+      expect(w.seen.filter((s) => s.error)).toEqual([]);
+      w.off();
+      client.close();
+    });
+
+    it("one refused again after that is an error, not another start over", async () => {
+      const { server, client, ref, add } = versioned({ always: true });
+      for (let i = 0; i < 30; i++) add(i);
+      const w = watch(watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 5 }));
+      await until(() => w.snap().error?.code === "InvalidCursor");
+      const n = () => server.open(SHARD)[0]!.sent.length;
+      const sent = n();
+      await tick(30);
+      expect(n()).toBe(sent);
+      w.off();
+      client.close();
+    });
   });
 });

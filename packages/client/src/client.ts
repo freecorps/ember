@@ -865,6 +865,10 @@ export class EmberClient {
   /** Stores of `fromAuth` functions: told when the token changes (its claim picks their shard). */
   private readonly claimListeners = new Set<() => void>();
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The last token the server refused with nothing newer to send instead (`watchAuth`). */
+  private refused: string | null = null;
+  /** `watchAuth`'s listeners (auth.ts): told whenever what it reads of the client may have changed. */
+  private authWatchers: Set<() => void> | undefined;
   /** Refreshes that were due and got the same token back: the next one backs off (`armRefresh`). */
   private refreshMisses = 0;
 
@@ -1266,6 +1270,18 @@ export class EmberClient {
     if (replaced) this.rereadLocal();
     void this.reauthAll(true);
     if (announce) this.emitIdentityChange(fetcher && "identityChanged");
+    this.authMoved();
+  }
+
+  private authMoved(): void {
+    if (this.authWatchers) for (const l of [...this.authWatchers]) l();
+  }
+
+  /** The server refused `token`, and there is no newer one to send. (One replaced since says nothing of the one in use.) */
+  private refuse(token: string | null | undefined): void {
+    if (!token || token !== this.token) return;
+    this.refused = token;
+    this.authMoved();
   }
 
   /** Same as `setAuth(undefined)`: open sockets send `{t:"auth", token:null}` and get fresh anonymous snapshots. */
@@ -1302,6 +1318,7 @@ export class EmberClient {
           // A refresh was due (or overdue) and the fetcher had nothing newer: back off before asking again.
           if (changed) this.refreshMisses = 0;
           else if (t && this.refreshDue(t)) this.refreshMisses++;
+          const wasOut = this.tokenKnown && !this.token;
           this.token = t;
           this.tokenKnown = true;
           this.tokenSeen = true;
@@ -1311,6 +1328,8 @@ export class EmberClient {
             const id = jwtIdentity(t);
             if (id) this.rememberIdentity(id);
           } else this.rememberIdentity(null);
+          // The same source had none before: the sockets that run signed out since then get it.
+          if (t && wasOut) this.giveToken(t, false, gen);
           // `fromAuth` stores follow the token's claim (another active org moves them).
           if (changed) this.emitClaims();
         } else if (gen === this.authGen) {
@@ -1328,11 +1347,13 @@ export class EmberClient {
       } finally {
         settled = true;
         if (this.tokenInFlight === p) this.tokenInFlight = null;
+        this.authMoved();
       }
     })();
     if (!settled) {
       this.tokenInFlight = p;
       this.tokenInFlightFresh = fresh;
+      if (fresh) this.authMoved();
     }
     return p;
   }
@@ -1540,11 +1561,17 @@ export class EmberClient {
       this.report(new EmberError("auth_failed", `auth token fetch failed: ${(e as Error).message}`), {});
       return;
     }
+    this.giveToken(token, identityChanged, gen);
+    this.authMoved();
+  }
+
+  /** `reauthAll`'s second half: `token`, fetched under `gen`, to every open socket. */
+  private giveToken(token: string | null, identityChanged: boolean, gen: number): void {
     for (const conn of this.conns.values()) {
       if (!conn.ws) continue;
       if (!conn.ready) {
         // hello not answered yet (or not sent): restart so hello carries the new token
-        if (identityChanged) this.restart(conn);
+        if (identityChanged || (token && conn.helloSent && !conn.lastToken)) this.restart(conn);
         continue;
       }
       if (token || identityChanged) {
@@ -1605,16 +1632,21 @@ export class EmberClient {
       if (token && token === conn.lastToken && conn.authSeq !== seq) return "sent";
       // No token, or the very one the shard just refused as expired: sending it again would only bounce.
       if (!token || token === conn.lastToken) {
-        if (!quiet) this.report(new EmberError("auth_expired", "auth expired and no new token is available"), { shard: conn.shard });
+        if (!quiet) {
+          this.refuse(conn.lastToken);
+          this.report(new EmberError("auth_expired", "auth expired and no new token is available"), { shard: conn.shard });
+        }
         return "failed";
       }
       this.sendAuth(conn, token);
       return "sent";
     })().finally(() => {
       if (conn.reauth === p) conn.reauth = null;
+      this.authMoved();
     });
     conn.reauth = p;
     conn.reauthFresh = fresh;
+    this.authMoved();
     return p;
   }
 
@@ -1643,6 +1675,7 @@ export class EmberClient {
         if (conn.revokedRetry === retry) conn.revokedRetry = null;
         if (conn.reauth === wait) conn.reauth = null;
         resolve(r);
+        this.authMoved();
       },
     };
     const hold = () => {
@@ -1666,6 +1699,7 @@ export class EmberClient {
         // backoff, so its next step is taken here (a caching fetcher that ignores `fresh` is retried too).
         const next = this.revokedDelay(conn);
         if (next === null) {
+          this.refuse(conn.lastToken);
           this.report(new EmberError("auth_expired", "auth expired and no new token is available"), { shard: conn.shard });
           return retry.done("failed");
         }
@@ -1685,6 +1719,7 @@ export class EmberClient {
     if (delay === null) return false;
     this.dropSocket(conn);
     conn.freshNext = true;
+    this.authMoved();
     conn.state = "waiting";
     this.clearTimer(conn, "retryTimer");
     conn.retryTimer = setTimeout(() => {
@@ -2618,9 +2653,11 @@ export class EmberClient {
     const b = body as { ok?: boolean; value?: unknown; error?: WireErrorLike };
     if (b && b.ok === true) return b.value;
     // A mutation the server failed on its side after it may have run (#424: `unavailable` or `internal`; an HTTP mutation
-    // carries no id the shard deduplicates) has an unknown outcome; any other refusal means nothing was written.
-    const ran = status >= 500 && (b?.error?.code === "unavailable" || b?.error?.code === "internal");
-    throw errorFromWire(b?.error ? { message: `HTTP ${status}`, ...b.error } : { message: `HTTP ${status}` }, `http_${status}`, kind === "mutation" ? (ran ? "unknown" : "rejected") : undefined);
+    // carries no id the shard deduplicates) has an unknown outcome, and so has an answer without a code, which is not
+    // Ember's; any other refusal means nothing was written.
+    const code = b?.error?.code;
+    const isUnknown = typeof code !== "string" || (status >= 500 && (code === "unavailable" || code === "internal"));
+    throw errorFromWire(b?.error ? { message: `HTTP ${status}`, ...b.error } : { message: `HTTP ${status}` }, `http_${status}`, kind === "mutation" ? (isUnknown ? "unknown" : "rejected") : undefined);
   }
 
   /**
@@ -2670,7 +2707,8 @@ export class EmberClient {
       try {
         body = parse(await res.text());
       } catch {
-        throw new EmberError("bad_response", `HTTP ${res.status}: response is not JSON`);
+        // Not Ember's answer (a proxy's, or one cut short): it says nothing of what ran.
+        throw new EmberError("bad_response", `HTTP ${res.status}: response is not JSON`, undefined, kind === "query" ? {} : { outcome: "unknown" });
       }
       const refusal = (body as { error?: { code?: unknown; revoked?: unknown } } | null)?.error;
       const unauthenticated = refusal?.code === "unauthenticated";
@@ -2703,6 +2741,7 @@ export class EmberClient {
           continue;
         }
       }
+      if (revoked || (unauthenticated && res.status === 401)) this.refuse(token);
       return { status: res.status, body, owner: ownerKey(token), authGen: gen, identityGen: this.tokenKnown ? idGen : null };
     }
   }
@@ -3267,8 +3306,8 @@ export class EmberClient {
     let token: { value: string | null } | null = null;
     const hello = () => {
       if (conn.ws !== ws || !opened || !token || conn.helloSent) return;
-      // The token may have changed while the socket was opening.
-      const t = authGen === this.authGen ? token.value : this.token;
+      // The token may have changed while the socket was opening (another source's, or this one's that had none).
+      const t = (authGen === this.authGen ? token.value : null) ?? this.token;
       conn.authGen = authGen === this.authGen || this.token ? this.authGen : -1;
       const m: ClientMessage = { t: "hello", clientId: this.clientIdValue!, protocol: PROTOCOL_VERSION };
       if (t) m.token = t;
@@ -4066,6 +4105,7 @@ export class EmberClient {
           // backoff. A `hello` starts the socket over (instead of running signed out); an `auth` is sent again.
           if (conn.ready ? this.retryRevoked(conn) : this.restartRevoked(conn)) return;
         }
+        if (m.code === "unauthenticated") this.refuse(conn.lastToken);
         if (m.code === "unauthenticated" && !conn.ready) {
           // The shard refused the hello's token: this socket runs signed out. Values cached for that identity are not
           // shown (its access may have been revoked) and are forgotten.

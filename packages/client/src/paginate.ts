@@ -93,10 +93,12 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
   private cache: { snaps: QuerySnapshot[]; shape: number; value: PaginatedSnapshot<T> } | null = null;
   /** Bumped on every structural change (pages added, replaced, removed). */
   private shape = 0;
+  /** Keys of the pages whose cursor the server refused: one refused again is an error, not another start over. */
+  private readonly refused = new Set<string>();
 
   constructor(
     private readonly host: PageHost,
-    initialNumItems: number,
+    private readonly initialNumItems: number,
   ) {
     this.pages = [this.page(null, undefined, initialNumItems)];
   }
@@ -189,6 +191,7 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
 
   /** One change, if any is due (true: something changed, look again). */
   private step(): boolean {
+    if (this.startOver()) return true;
     for (let i = 0; i < this.pages.length; i++) {
       const p = this.pages[i]!;
       // A replacement whose pages all have their values takes over.
@@ -222,6 +225,20 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
       if (v.page.length === 0 && this.pages.length > 1 && this.mergeStep(i)) return true;
     }
     return false;
+  }
+
+  /**
+   * The server refused a page's cursor (`InvalidCursor`: a deploy changed the index it is of): no page after the first
+   * can be read again, so the list starts from its first page, with `initialNumItems`, as `convex/react` does.
+   */
+  private startOver(): boolean {
+    const bad = this.pages.filter((p) => !this.refused.has(p.key) && this.host.snapshot(p.key).error?.code === "InvalidCursor");
+    if (!bad.length) return false;
+    for (const p of bad) this.refused.add(p.key);
+    const first = this.page(null, undefined, this.initialNumItems);
+    this.listen(first);
+    this.replace(0, this.pages.length, [first]);
+    return true;
   }
 
   /** A page past twice its size: probe for the middle cursor, then replace it by two pinned halves. */
