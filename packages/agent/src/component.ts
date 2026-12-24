@@ -723,7 +723,7 @@ export function deleteSome(ctx: Ctx, t: TId, also?: (m: MessageDoc) => void, max
  * Stops a pending or streaming message: the job is cancelled, the streamed text kept (with `zeroAccess`, dropped when
  * the row could then not be sealed: `dropUnsealable`).
  */
-function stop(ctx: Ctx, m: MessageDoc, reason: string, zeroAccess: boolean) {
+export function stop(ctx: Ctx, m: MessageDoc, reason: string, zeroAccess: boolean) {
   if (m.job) ctx.scheduler.cancel(m.job);
   const patch: MessagePatch = { status: "aborted", error: reason, job: undefined };
   const { text, reasoning } = takeDeltas(ctx, m);
@@ -765,7 +765,7 @@ function pendingDead(ctx: Ctx, x: MessageDoc, maxRunMs: number): boolean {
 }
 
 /** The streaming message of run `runId`, or null when it was aborted, finished or taken by another run. */
-function owned(ctx: ReadCtx, id: string, runId: string): MessageDoc | null {
+export function owned(ctx: ReadCtx, id: string, runId: string): MessageDoc | null {
   const m = message(ctx, id);
   return m && m.status === "streaming" && m.runId === runId ? m : null;
 }
@@ -1073,7 +1073,8 @@ export const functions = {
      * `{ failed: true }`: the step was failed here (a context search on an install without search).
      */
     start: mutation({
-      args: { messageId: v.string(), recentMessages: v.number(), search: v.optional(v.object({ limit: v.number() })) },
+      /** `zeroAccess`: the run's end will be sealed. Nothing to do here; the component of `/convex` refuses it. */
+      args: { messageId: v.string(), recentMessages: v.number(), search: v.optional(v.object({ limit: v.number() })), zeroAccess: v.optional(v.boolean()) },
       handler: (ctx, a): { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] } | { failed: true } | null => {
         const m = message(ctx, a.messageId);
         if (!m || m.status !== "pending") return null;

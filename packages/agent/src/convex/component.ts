@@ -1,7 +1,8 @@
 // The component of `/convex`: the main one's tables, functions and dashboard, a table beside them for what an AI SDK
 // message has and Ember's parts do not, and `@convex-dev/agent` 0.7.14's functions under its own module paths, so that
 // `ctx.runQuery(components.agent.threads.getThread, ...)` keeps working.
-import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, v, type ComponentApi, type OrderedQuery, type PaginationOpts, type PaginationResult } from "@freecorps/ember-server";
+import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, stableHash, v, type ComponentApi, type OrderedQuery, type PaginationOpts, type PaginationResult } from "@freecorps/ember-server";
+import { encodeJsonStable } from "@freecorps/ember-values";
 import * as main from "../component.ts";
 import { DELETE_BATCH, deleteSome, fitting, internalMutation, message, mustThread, mutation, query, thread, type Ctx, type ReadCtx } from "../component.ts";
 import { extractText, isTool, joinContent, splitContent, storedMessage, type Overlay } from "./content.ts";
@@ -11,6 +12,8 @@ type Row = main.MessageDoc;
 /** The fields of a doc that are not the row's: as they were saved. */
 type Kept = Pick<MessageDoc, "providerMetadata" | "sources" | "warnings" | "reasoning" | "reasoningDetails" | "providerOptions" | "usage"> & { messageOptions?: Message["providerOptions"] };
 type Details = { content?: Overlay; fields?: Kept };
+/** `of`: the content they belong to (`contentKey`). */
+type StoredDetails = Details & { of: string };
 
 const schema = defineSchema({
   tables: {
@@ -18,16 +21,28 @@ const schema = defineSchema({
     /**
      * What a message has besides its row, for the messages that have any. No index: the row's `_id` is the message's
      * with this table's prefix, so a read of it never waits for a backfill after a rollback. `v.any()`: what they hold
-     * may grow, the table's shape does not.
+     * may grow, the table's shape does not. `of`: `contentKey` of the message they were written for.
      */
-    messageDetails: defineTable({ content: v.optional(v.any()), fields: v.optional(v.any()) }),
+    messageDetails: defineTable({ of: v.string(), content: v.optional(v.any()), fields: v.optional(v.any()) }),
   },
 });
 // A helper of the main component takes this one's ctx: it has its tables and one more.
-type Db = { get(id: string): (Details & { _id: string }) | null; insert(table: "messageDetails", doc: Details, options: { id: string }): string; replace(id: string, doc: Details): void; delete(id: string): void };
+type Db = { get(id: string): StoredDetails | null; insert(table: "messageDetails", doc: StoredDetails, options: { id: string }): string; replace(id: string, doc: StoredDetails): void; delete(id: string): void };
 const detailsDb = (ctx: ReadCtx) => ctx.db as unknown as Db;
 const detailsId = (message: string) => message.replace(/messages(_[^_]+)$/, "messageDetails$1");
 const messageId = (details: string) => details.replace(/messageDetails(_[^_]+)$/, "messages$1");
+/**
+ * What a message says, as a short text. A component that does not know the details (the main entry's, an earlier
+ * release's) may write another content in the row (`retry`, a seal): the details of the one before are then nobody's.
+ */
+function contentKey(m: Row): string {
+  const s = encodeJsonStable([m.role, m.parts, m.status, m.error ?? null, m.model ?? null, m.provider ?? null, m.finishReason ?? null, m.usage ?? null, m.sealedAt ?? null]);
+  return `${stableHash(s).toString(36)}-${s.length.toString(36)}`;
+}
+function detailsOf(ctx: ReadCtx, m: Row): Details | null {
+  const d = detailsDb(ctx).get(detailsId(m._id));
+  return d && d.of === contentKey(m) ? d : null;
+}
 
 const bad = (message: string) => new EmberError("ValidationError", `agent: ${message}`);
 const defined = <T extends object>(x: T) => Object.fromEntries(Object.entries(x).filter(([, y]) => y !== undefined)) as { [K in keyof T]: Exclude<T[K], undefined> };
@@ -44,7 +59,7 @@ function splitUsage(u: Usage): { usage: main.Usage; kept?: Usage } {
   return whole ? { usage } : { usage, kept: u };
 }
 
-function docOf(ctx: ReadCtx, m: Row, d: Details | null = detailsDb(ctx).get(detailsId(m._id))): MessageDoc {
+function docOf(ctx: ReadCtx, m: Row, d: Details | null = detailsOf(ctx, m)): MessageDoc {
   const { messageOptions, ...kept } = d?.fields ?? {};
   const content = joinContent(m.role, m.parts, d?.content, (file) => ctx.storage.getUrl(file));
   const message = defined({ role: m.role, content, providerOptions: messageOptions }) as Message;
@@ -74,19 +89,20 @@ function docOf(ctx: ReadCtx, m: Row, d: Details | null = detailsDb(ctx).get(deta
 
 const threadDoc = (t: main.ThreadDoc): ThreadDoc => defined({ _id: t._id as string, _creationTime: t._creationTime, userId: t.userId, title: t.title, summary: t.summary, status: t.status }) as ThreadDoc;
 
-/** Writes (or removes) what `id`'s message has besides its row. */
-function writeDetails(ctx: Ctx, id: string, { content, fields }: Details, known = true) {
+/** Writes (or removes) what `m` has besides its row, as the row is now. */
+function writeDetails(ctx: Ctx, m: Row, { content, fields }: Details, known = true) {
   const db = detailsDb(ctx);
-  const at = detailsId(id);
-  const doc = { ...(content ? { content } : {}), ...(fields && Object.keys(fields).length ? { fields } : {}) };
+  const at = detailsId(m._id);
+  const more = { ...(content ? { content } : {}), ...(fields && Object.keys(fields).length ? { fields } : {}) };
   const there = known && db.get(at) !== null;
-  if (!Object.keys(doc).length) return void (there && db.delete(at));
+  if (!Object.keys(more).length) return void (there && db.delete(at));
+  const doc = { of: contentKey(m), ...more };
   if (there) return db.replace(at, doc);
   try {
     db.insert("messageDetails", doc, { id: at });
   } catch (e) {
     if (!(e instanceof Error) || !/maxIdAgeMs/.test(e.message)) throw e;
-    throw bad(`message ${id} is too old to get content or metadata Ember's parts do not hold (over 30 days): save a new message instead`);
+    throw bad(`message ${m._id} is too old to get content or metadata Ember's parts do not hold (over 30 days): save a new message instead`);
   }
 }
 
@@ -103,6 +119,15 @@ function deleteMessage(ctx: Ctx, m: Row) {
   deleteDetails(ctx, m);
   ctx.db.delete(m._id);
 }
+/** Stops what is being generated in the orders of deleted messages, as Convex: nothing answers a prompt that is gone. */
+function stopGenerations(ctx: Ctx, deleted: Row[]) {
+  for (const t of new Set(deleted.map((m) => m.thread))) {
+    const orders = new Set(deleted.flatMap((m) => (m.thread === t ? [m.order] : [])));
+    for (const status of ["pending", "streaming"] as const) {
+      for (const m of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t).eq("status", status)).collect()) if (orders.has(m.order)) main.stop(ctx, m, "Message deleted", false);
+    }
+  }
+}
 /** One batch of a thread's deletion; the thread's row goes with the last one. */
 function deleteThreadStep(ctx: Ctx, threadId: string, max?: number): boolean {
   const t = thread(ctx, threadId);
@@ -113,7 +138,9 @@ function deleteThreadStep(ctx: Ctx, threadId: string, max?: number): boolean {
 }
 function deleteThread(ctx: Ctx, threadId: string, limit?: number): { isDone: boolean } {
   const isDone = deleteThreadStep(ctx, threadId, limit);
-  if (!isDone) ctx.scheduler.runAfter(0, "threads:_deleteAllForThreadIdAsync", { threadId, ...(limit !== undefined ? { limit } : {}) });
+  // Without a limit, the job the main entry's component has too: it goes on after a rollback.
+  if (!isDone && limit === undefined) ctx.scheduler.runAfter(0, "lib:deleteBatch", { threadId });
+  else if (!isDone) ctx.scheduler.runAfter(0, "threads:_deleteAllForThreadIdAsync", { threadId, limit });
   return { isDone };
 }
 /** One batch of the first of the user's threads; true when none is left. */
@@ -127,44 +154,74 @@ function deleteUser(ctx: Ctx, userId: string): boolean {
 
 // ----------------------------------------------------------------------------------------------------------- lists
 
+/** A page goes on to fill itself while this many documents may still be read (of 16,384): the rest is the caller's. */
+const SPARE_DOCUMENTS = 4096;
 /**
- * A page of messages with their docs, within the read budget: the query's page takes a third of what is left, and one
- * whose details would not fit ends before the first that might not. `keep` runs after the page is read, so the query is
- * read again until the page is full.
+ * A page of messages with their docs, within the read budget: the query's page takes a third of what is left (in bytes
+ * and in documents), and one whose details would not fit ends before the first that might not. `keep` runs after the
+ * page is read, so the query is read again until the page is full, or shorter once the budget runs low.
  */
 function pageOf(ctx: ReadCtx, range: () => OrderedQuery<main.MessagesInfo>, keep: (m: Row) => boolean, opts: PaginationOpts): PaginationResult<MessageDoc> {
   const page: MessageDoc[] = [];
   for (let cursor = opts.cursor; ; ) {
     const { used, remaining } = ctx.meta.getTransactionMetrics().bytesRead;
     const bytes = Math.max(1, Math.min(opts.maximumBytesRead ?? Infinity, Math.floor(remaining / 3)));
-    const r = range().paginate({ ...opts, cursor, numItems: opts.endCursor ? opts.numItems : opts.numItems - page.length, maximumBytesRead: bytes });
+    const rows = Math.max(1, Math.min(opts.numItems - page.length, Math.floor(ctx.meta.getTransactionMetrics().documentsRead.remaining / 3)));
+    const r = range().paginate({ ...opts, cursor, numItems: opts.endCursor ? opts.numItems : rows, maximumBytesRead: bytes });
     const again = main.bytesUsed(ctx) - used;
     for (const [i, m] of r.page.entries()) {
       if (i && fitting(ctx, again) < 1) return { page, isDone: false, continueCursor: range().paginate({ cursor, numItems: i }).continueCursor };
       if (keep(m)) page.push(docOf(ctx, m));
     }
-    if (r.isDone || opts.endCursor || page.length >= opts.numItems || fitting(ctx) < 3) return { page, isDone: r.isDone, continueCursor: r.continueCursor };
+    if (r.isDone || opts.endCursor || page.length >= opts.numItems || fitting(ctx) < 3 || ctx.meta.getTransactionMetrics().documentsRead.remaining < SPARE_DOCUMENTS) return { page, isDone: r.isDone, continueCursor: r.continueCursor };
     cursor = r.continueCursor;
   }
 }
 
 // ------------------------------------------------------------------------------------------------------- functions
 
+const { lib } = main.functions;
 const NO_SEAL =
-  'agent: zeroAccessHistory is not available in the component of @freecorps/ember-agent/convex (it keeps more of a message than the seal covers): install `agent` from "@freecorps/ember-agent" to use it';
+  'agent: zeroAccessHistory is not available in the component of @freecorps/ember-agent/convex (it keeps more of a message than the seal covers): install `agent` from "@freecorps/ember-agent" to use it, after a run of this one\'s messages.purgeDetails';
 type Fn = { handler: (ctx: Ctx, args: never) => unknown };
 /** `f` with another handler. */
 const over = <F extends object>(f: F, handler: (ctx: Ctx, args: never) => unknown): F => ({ ...f, handler });
+const call = (f: object, ctx: Ctx, args: object) => (f as Fn).handler(ctx, args as never);
 /** `f` refused, before it writes anything, when its args ask for a seal. */
-const unsealed = <F extends object>(f: F, asks: (args: { zeroAccess?: boolean }) => boolean): F =>
+const unsealed = <F extends object>(f: F, asks: (args: { zeroAccess?: boolean; seal?: boolean }) => boolean = (a) => a.zeroAccess === true || a.seal === true): F =>
   over(f, (ctx, args) => {
     if (asks(args)) throw new EmberError("ValidationError", NO_SEAL);
-    return (f as Fn).handler(ctx, args);
+    return call(f, ctx, args);
+  });
+type Step = { messageId: string; runId: string; zeroAccess?: boolean; usage?: main.Usage; model?: string; provider?: string };
+/**
+ * What ends a step (`f`), for a run that was to be sealed: it began before this component was installed. A throw would
+ * leave the step running with what it streamed, so it fails instead: its usage is counted, nothing it says is stored.
+ */
+const failsUnsealed = <F extends object>(f: F, refused: unknown): F =>
+  over(f, (ctx, a: Step) => {
+    const m = a.zeroAccess === true ? main.owned(ctx, a.messageId, a.runId) : null;
+    if (!m) return call(f, ctx, a);
+    main.clearDeltas(ctx, m);
+    const { messageId, runId, usage, model, provider } = a;
+    call(lib.fail, ctx, defined({ messageId, runId, usage, model, provider, error: NO_SEAL }));
+    return refused;
+  });
+/**
+ * A step `f` opened, after the last message of its order: the app may have saved one there (`promptMessageId`) since
+ * the step before it began.
+ */
+const afterLast = <F extends object>(f: F): F =>
+  over(f, (ctx, a) => {
+    const r = call(f, ctx, a) as { toolMessageId?: string; nextMessageId?: string };
+    const m = message(ctx, r.toolMessageId ?? r.nextMessageId ?? "");
+    const other = m && ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).gte("stepOrder", m.stepOrder)).order("desc").take(2).find((x) => x._id !== m._id);
+    if (other) ctx.db.patch(m._id, { stepOrder: other.stepOrder + 1 });
+    return r;
   });
 
 const threadId = v.string();
 const deleteThreadArgs = { threadId, limit: v.optional(v.number().int().min(1)) };
-const { lib } = main.functions;
 
 const functions = {
   lib: {
@@ -172,7 +229,25 @@ const functions = {
     deleteThread: over(lib.deleteThread, (ctx, a: { threadId: string }) => thread(ctx, a.threadId) !== null && (deleteThread(ctx, a.threadId), true)),
     /** The jobs of a deletion the main entry's component had started. */
     deleteBatch: over(lib.deleteBatch, (ctx, a: { threadId: string }) => void deleteThread(ctx, a.threadId)),
-    send: unsealed(lib.send, (a) => a.zeroAccess === true),
+    send: unsealed(lib.send),
+    abort: unsealed(lib.abort),
+    expireRuns: unsealed(lib.expireRuns),
+    /** Another answer in the same row: nothing of the one before stays. */
+    retry: over(lib.retry, (ctx, a: { messageId: string }) => {
+      const again = call(lib.retry, ctx, a);
+      if (again) deleteDetails(ctx, message(ctx, a.messageId)!);
+      return again;
+    }),
+    /** Asked for a seal, the step fails before the model is called, as for a search on an install without one. */
+    start: over(lib.start, (ctx, a: { messageId: string; zeroAccess?: boolean }) => {
+      const m = message(ctx, a.messageId);
+      if (!a.zeroAccess || m?.status !== "pending") return call(lib.start, ctx, a);
+      ctx.db.patch(m._id, { status: "failed", error: NO_SEAL, job: undefined });
+      return { failed: true };
+    }),
+    finishStep: failsUnsealed(afterLast(lib.finishStep), { ok: false, failed: true }),
+    toolResults: failsUnsealed(afterLast(lib.toolResults), { ok: false, failed: true }),
+    fail: failsUnsealed(lib.fail, true),
     turnToSeal: unsealed(lib.turnToSeal, () => true),
     sealTurn: unsealed(lib.sealTurn, () => true),
   },
@@ -276,8 +351,9 @@ const functions = {
             defined({ thread: t._id, order, stepOrder: step, role: stored.role, parts, text: main.textOf(parts), status: failure !== undefined ? ("failed" as const) : (status ?? "success"), error: failure ?? error, userId, agentName: a.agentName, model, provider, finishReason, usage: tokens?.usage }),
           );
           const details: Details = { ...(overlay ? { content: overlay } : {}), fields: defined({ ...fields, usage: tokens?.kept, messageOptions: stored.providerOptions }) as Kept };
-          writeDetails(ctx, id, details, false);
-          return docOf(ctx, ctx.db.get(id)!, details);
+          const row = ctx.db.get(id)!;
+          writeDetails(ctx, row, details, false);
+          return docOf(ctx, row, details);
         });
         ctx.db.patch(t._id, { lastOrder: Math.max(lastOrder, order), updatedAt: ctx.now, ...(usage !== t.usage ? { usage } : {}) });
         return { messages };
@@ -325,16 +401,18 @@ const functions = {
         const m = message(ctx, a.messageId);
         if (!m) throw bad(`message ${a.messageId} not found`);
         if (STATUS[m.status] === "pending") throw bad(`message ${a.messageId} is pending: its generation ends it`);
+        if (m.sealed !== undefined || m.sealedAt !== undefined) throw bad(`message ${a.messageId} is sealed (zeroAccessHistory): its content is not changed here`);
         const { message: given, status, error, model, provider, finishReason, ...fields } = a.patch;
-        const before = detailsDb(ctx).get(detailsId(m._id));
+        const before = detailsOf(ctx, m);
         const stored = given && storedMessage(given);
         const split = stored && splitContent(stored);
         ctx.db.patch(m._id, { ...defined({ status, error, model, provider, finishReason }), ...(stored && split ? { role: stored.role, parts: split.parts, text: main.textOf(split.parts) } : {}) });
         const { messageOptions, ...kept } = before?.fields ?? {};
         const options = stored ? stored.providerOptions : messageOptions;
         const content = split ? split.overlay : before?.content;
-        writeDetails(ctx, m._id, { ...(content ? { content } : {}), fields: defined({ ...kept, ...fields, messageOptions: options }) as Kept });
-        return docOf(ctx, ctx.db.get(m._id)!);
+        const row = ctx.db.get(m._id)!;
+        writeDetails(ctx, row, { ...(content ? { content } : {}), fields: defined({ ...kept, ...fields, messageOptions: options }) as Kept });
+        return docOf(ctx, row);
       },
     }),
 
@@ -343,6 +421,7 @@ const functions = {
       handler: (ctx, a): string[] => {
         const found = [...new Set(a.messageIds)].flatMap((id) => message(ctx, id) ?? []);
         for (const m of found) deleteMessage(ctx, m);
+        stopGenerations(ctx, found);
         return found.map((m) => m._id);
       },
     }),
@@ -355,28 +434,38 @@ const functions = {
         const inRange = (m: Row) => m.order < a.endOrder || (m.order === a.endOrder && m.stepOrder < (a.endStepOrder ?? 0));
         const from = (order: number, step: number) => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", t._id).eq("order", order).gte("stepOrder", step));
         const after = () => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", t._id).gt("order", a.startOrder).lte("order", a.endOrder));
-        let last: Row | undefined;
-        for (let n = 0; ; n++) {
+        const gone: Row[] = [];
+        for (;;) {
           const m = from(a.startOrder, a.startStepOrder ?? 0).first() ?? after().first();
           const isDone = !m || !inRange(m);
-          // A message and its details are read twice each.
-          if (isDone || n === 64 || (n && fitting(ctx) < 4)) return { isDone, ...(last ? { lastOrder: last.order, lastStepOrder: last.stepOrder } : {}) };
-          deleteMessage(ctx, (last = m));
+          // A message and its details are read twice each; then what a generation it stops had streamed, twice too.
+          if (isDone || gone.length === 64 || (gone.length && fitting(ctx) < 6)) {
+            stopGenerations(ctx, gone);
+            const last = gone.at(-1);
+            return { isDone, ...(last ? { lastOrder: last.order, lastStepOrder: last.stepOrder } : {}) };
+          }
+          deleteMessage(ctx, m);
+          gone.push(m);
         }
       },
     }),
 
     /**
-     * Deletes the details of messages deleted by a component that does not know them: the main entry's, or an earlier
-     * release's, after a rollback. A batch per job, over every message of the shard with details.
+     * Deletes the details of messages deleted, or given another content, by a component that does not know them: the
+     * main entry's, or an earlier release's, after a rollback. A batch per job, over every message of the shard with details.
      */
-    purgeOrphans: mutation({ args: {}, handler: (ctx) => purge(ctx, null) }),
-    _purgeOrphans: internalMutation({ args: { cursor: v.string() }, handler: (ctx, a) => purge(ctx, a.cursor || null) }),
+    purgeOrphans: mutation({ args: {}, handler: (ctx) => purge(ctx, null, false) }),
+    /**
+     * Deletes every message's details: what stays is what the main entry's component sees. Before going back to it with
+     * `zeroAccessHistory`, whose seal would leave them in clear.
+     */
+    purgeDetails: mutation({ args: {}, handler: (ctx) => purge(ctx, null, true) }),
+    _purge: internalMutation({ args: { cursor: v.string(), all: v.boolean() }, handler: (ctx, a) => purge(ctx, a.cursor || null, a.all) }),
   },
 };
 
-function purge(ctx: Ctx, cursor: string | null): void {
-  const table = ctx.db as unknown as { query(t: "messageDetails"): OrderedQuery<main.MessagesInfo> };
+function purge(ctx: Ctx, cursor: string | null, all: boolean): void {
+  const table = ctx.db as unknown as { query(t: "messageDetails"): { paginate(o: PaginationOpts): PaginationResult<StoredDetails & { _id: string }> } };
   const { used, remaining } = ctx.meta.getTransactionMetrics().bytesRead;
   const r = table.query("messageDetails").paginate({ numItems: DELETE_BATCH, cursor, maximumBytesRead: Math.max(1, Math.floor(remaining / 4)) });
   const again = main.bytesUsed(ctx) - used;
@@ -388,10 +477,11 @@ function purge(ctx: Ctx, cursor: string | null): void {
       next = kept ? table.query("messageDetails").paginate({ numItems: kept, cursor }).continueCursor : (cursor ?? "");
       break;
     }
-    if (message(ctx, messageId(d._id))) kept++;
+    const m = all ? null : message(ctx, messageId(d._id));
+    if (m && d.of === contentKey(m)) kept++;
     else detailsDb(ctx).delete(d._id);
   }
-  if (next !== null) ctx.scheduler.runAfter(0, "messages:_purgeOrphans", { cursor: next });
+  if (next !== null) ctx.scheduler.runAfter(0, "messages:_purge", { cursor: next, all });
 }
 
 export const agent = defineComponent({

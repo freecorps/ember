@@ -19,6 +19,7 @@ const files = {
       await ctx.runMutation(unsafeRef<"mutation">("files:save"), { threadId, file });
     },
   }),
+  check: actionGeneric({ args: { threadId: v.string() }, handler: async (ctx, { threadId }): Promise<boolean> => (await threads.authorizeThreadAccess(ctx, threadId, true), true) }),
   save: internalMutationGeneric({
     args: { threadId: v.string(), file: v.string() },
     handler: (ctx, { threadId, file }) => void ctx.runMutation(components.agent.lib.send, { threadId, prompt: { parts: [{ type: "file", file: file as never, mimeType: "text/plain", filename: "a.txt" }] } }),
@@ -51,6 +52,14 @@ test("its functions", async () => {
   expect(await t.query(api.threads.getThreadDetails, { threadId: first })).toEqual({ title: "a" });
   const messages = await t.run((ctx) => listMessages(ctx, components.agent, { threadId: first, paginationOpts: { numItems: 10, cursor: null } }));
   expect(messages.page).toMatchObject([{ message: { role: "user", content: "hi" }, userId: "test user" }]);
+});
+
+test("authorizeThreadAccess, in an action", async () => {
+  const theirs = await t.run((ctx) => createThread(ctx, components.agent, { userId: "somebody else" }));
+  const mine = await t.mutation(api.threads.createNewThread, {});
+  const check = (threadId: string) => t.action(unsafeRef<"action">("files:check"), { threadId });
+  await expect(check(theirs)).rejects.toThrow(/does not match thread user/);
+  expect(await check(mine)).toBe(true);
 });
 
 test("a file of the app's storage has its URL in a doc, never its id", async () => {

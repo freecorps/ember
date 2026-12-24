@@ -222,7 +222,7 @@ describe("where a message lands", () => {
 
 test("what a save of Convex takes and this one does not is refused, with nothing written", () => {
   const id = thread();
-  for (const more of [{ idempotencyKey: "k" }, { embeddings: { model: "m", vectors: [[1]] } }, { pendingMessageId: "m" }, { failPendingSteps: true }]) expect(() => save(id, [user("a")], more)).toThrow(`${Object.keys(more)[0]} is not supported`);
+  for (const more of [{ idempotencyKey: "k" }, { idempotencyKey: "" }, { embeddings: { model: "m", vectors: [[1]] } }, { pendingMessageId: "m" }, { failPendingSteps: true }]) expect(() => save(id, [user("a")], more)).toThrow(`${Object.keys(more)[0]} is not supported`);
   expect(() => save(id, [user("a")], { metadata: [{ fileIds: ["f"] }] })).toThrow(/fileIds is not supported/);
   expect(() => save(id, [{ role: "tool", content: [{ type: "tool-approval-response", approvalId: "a", approved: true }] }])).toThrow(/tool-approval-response parts are not supported yet/);
   expect(save(id, [], { failPendingSteps: false, metadata: [] })).toEqual([]);
@@ -243,6 +243,9 @@ test("lists: by status, without tools, up to a message, by id", () => {
   const upTo = (more: object) => run((ctx) => ctx.runQuery(c.messages.listMessagesByThreadId, { threadId: id, order: "asc", upToAndIncludingMessageId: docs[0]!._id, ...more })) as { page: MessageDoc[] };
   // As Convex: the whole order of the message, tools and all.
   expect(places(upTo({ excludeToolMessages: true }))).toEqual([[0, 0], [0, 1], [0, 2], [0, 3]]);
+  // A message of another thread bounds nothing here.
+  const [elsewhere] = save(thread(), [user("z")]);
+  expect(places(upTo({ upToAndIncludingMessageId: elsewhere!._id }))).toHaveLength(8);
   const byIds = (more = {}) => run((ctx) => ctx.runQuery(c.messages.getMessagesByIds, { messageIds: [docs[4]!._id, "nope", docs[0]!._id], ...more })) as Array<MessageDoc | null>;
   expect(byIds()).toEqual([docs[4], null, docs[0]]);
   expect(byIds({ threadId: thread() })).toEqual([null, null, null]);
@@ -264,6 +267,30 @@ test("a page whose messages and details do not fit the read budget ends early, a
   }
   expect(seen).toEqual([..."876543210"]);
   expect(pages).toBeGreaterThan(0);
+});
+
+test("a page that finds few of what it looks for ends before the document limit, and the next goes on", () => {
+  h = open({ limits: { documentsRead: 6000 } });
+  const id = thread();
+  for (let i = 0; i < 13; i++) save(id, Array.from({ length: 500 }, (_, k) => user(`${i}.${k}`)), { metadata: i ? [] : [{ status: "failed" }] });
+  const seen: MessageDoc[] = [];
+  let pages = 1;
+  for (let cursor: string | null = null; ; pages++) {
+    const r = list(id, { statuses: ["failed"], paginationOpts: { numItems: 100, cursor } });
+    seen.push(...r.page);
+    if (r.isDone) break;
+    cursor = r.continueCursor;
+  }
+  expect(seen.map((m) => m.text)).toEqual(["0.0"]);
+  expect(pages).toBeGreaterThan(1);
+  // One page of more messages with details than the limit holds is shorter.
+  h = open({ limits: { documentsRead: 600 } });
+  const full = thread();
+  save(full, Array.from({ length: 250 }, (_, i) => secret(i)));
+  save(full, Array.from({ length: 150 }, (_, i) => secret(i)));
+  const page = list(full, { paginationOpts: { numItems: 400, cursor: null } });
+  expect(page).toMatchObject({ isDone: false, page: { length: 200 } });
+  expect(list(full, { paginationOpts: { numItems: 200, cursor: page.continueCursor } }).page).toHaveLength(200);
 });
 
 describe("updateMessage", () => {
@@ -323,6 +350,51 @@ describe("a delete leaves nothing of the content", () => {
     expect(stored("deltas")).toEqual([]);
   });
 
+  describe("a prompt, and what answers it", () => {
+    const remove: Record<string, (ctx: MutationCtx, threadId: string, id: string) => unknown> = {
+      "by ids": (ctx, _, id) => ctx.runMutation(c.messages.deleteByIds, { messageIds: [id] }),
+      "by order": (ctx, threadId) => ctx.runMutation(c.messages.deleteByOrder, { threadId, startOrder: 0, endOrder: 0, endStepOrder: 1 }),
+    };
+    const send = (threadId: string) => run((ctx) => main.sendMessage(ctx, { threadId, text: "hi" }));
+    test.each(Object.keys(remove))("%s: a reply not begun never is", async (how) => {
+      const id = thread();
+      const { messageId, responseId } = send(id);
+      const next = send(id);
+      run((ctx) => remove[how]!(ctx, id, messageId!));
+      expect(h.jobs()).toHaveLength(1);
+      await h.tick();
+      expect(list(id).page).toMatchObject([
+        { _id: next.responseId, status: "success", text: "x" },
+        { _id: next.messageId },
+        { _id: responseId, status: "failed", error: "Message deleted", message: { content: [] } },
+      ]);
+    });
+    test.each(Object.keys(remove))("%s: a reply being written stops", (how) => {
+      const id = thread();
+      const { messageId, responseId } = send(id);
+      const { runId } = call((ctx) => ctx.runMutation(c.lib.start, { messageId: responseId!, recentMessages: 1 })) as { runId: string };
+      run((ctx) => remove[how]!(ctx, id, messageId!));
+      const parts = [{ type: "text" as const, text: "late" }];
+      expect(call((ctx) => ctx.runMutation(c.lib.finishStep, { messageId: responseId!, runId, parts }))).toEqual({ ok: false });
+      expect(list(id).page).toMatchObject([{ _id: responseId, status: "failed", error: "Message deleted" }]);
+    });
+  });
+
+  test("by order, large messages, the last one of a generation that streamed a lot: in turns", () => {
+    const id = thread();
+    const big = (n: number): Message => ({ role: "user", content: [{ type: "text", text: `${n}${"y".repeat(1_000_000)}` }, { type: "image", image: `${n}${"x".repeat(2_000_000)}` }] });
+    for (let i = 0; i < 6; i++) save(id, [big(i)]);
+    const { responseId } = run((ctx) => main.sendMessage(ctx, { threadId: id }));
+    const { runId } = call((ctx) => ctx.runMutation(c.lib.start, { messageId: responseId!, recentMessages: 0 })) as { runId: string };
+    for (let seq = 0; seq < 2; seq++) call((ctx) => ctx.runMutation(c.lib.appendDelta, { messageId: responseId!, runId, seq, text: "z".repeat(490_000) }));
+    let turns = 1;
+    // Its last turn leaves the reply, which it stops.
+    while (!range(id, { startOrder: 0, endOrder: 5, endStepOrder: 1 }).isDone) turns++;
+    expect(turns).toBeGreaterThan(1);
+    expect(stored("messageDetails", "deltas")).toEqual([]);
+    expect(list(id).page).toMatchObject([{ _id: responseId, error: "Message deleted" }]);
+  });
+
   test("by order, a range open at its end", () => {
     const id = thread();
     save(id, [secret(0), says("0.1"), secret(1), says("1.1"), says("1.2"), secret(2)]);
@@ -378,6 +450,55 @@ test("the main entry reads the same threads, its messages are docs", async () =>
   expect(() => run((ctx) => ctx.runMutation(c.messages.updateMessage, { messageId: page[0]!._id, patch: { message: says("x") } }))).toThrow(/is pending/);
 });
 
+test("a reply run again has nothing of the one it replaces", async () => {
+  const id = thread();
+  const { responseId } = run((ctx) => main.sendMessage(ctx, { threadId: id, text: "hi" }));
+  run((ctx) => main.abort(ctx, { messageId: responseId! }));
+  run((ctx) => ctx.runMutation(c.messages.updateMessage, { messageId: responseId!, patch: { message: { role: "assistant", content: "Sorry", providerOptions: options }, reasoning: "secret-reason" } }));
+  expect(run((ctx) => main.retry(ctx, responseId!))).toBe(true);
+  expect(stored("messageDetails")).toEqual([]);
+  await h.tick();
+  expect(list(id).page[0]).toMatchObject({ status: "success", message: { role: "assistant", content: [{ type: "text", text: "x" }] } });
+  // One that cannot be is left whole.
+  const [kept] = save(id, [says("done")]);
+  expect(run((ctx) => main.retry(ctx, kept!._id))).toBe(false);
+  expect(list(id).page[0]).toEqual(kept);
+});
+
+test("steps of a generation land after what the app saves in their order meanwhile", () => {
+  const id = thread();
+  const { messageId, responseId } = run((ctx) => main.sendMessage(ctx, { threadId: id, text: "hi" }));
+  const lib = <T>(f: (ctx: MutationCtx) => unknown) => run(f) as T;
+  const { runId } = lib<{ runId: string }>((ctx) => ctx.runMutation(c.lib.start, { messageId: responseId!, recentMessages: 1 }));
+  const note = (text: string) => save(id, [says(text)], { promptMessageId: messageId });
+  note("a");
+  const { toolMessageId } = lib<{ toolMessageId: string }>((ctx) => ctx.runMutation(c.lib.finishStep, { messageId: responseId!, runId, parts: [{ type: "tool-call", toolCallId: "c1", toolName: "find", args: {} }] }));
+  note("b");
+  const { nextMessageId } = lib<{ nextMessageId: string }>((ctx) => ctx.runMutation(c.lib.toolResults, { messageId: toolMessageId, runId, parts: [{ type: "tool-result", toolCallId: "c1", toolName: "find", result: 1 }], next: true }));
+  expect(list(id).page.reverse().map((m) => [m.stepOrder, m.message!.role, m._id === toolMessageId || m._id === nextMessageId || m._id === responseId])).toEqual([
+    [0, "user", false],
+    [1, "assistant", true],
+    [2, "assistant", false],
+    [3, "tool", true],
+    [4, "assistant", false],
+    [5, "assistant", true],
+  ]);
+});
+
+test("what the main entry saved in parts is a doc in parts", () => {
+  const id = thread();
+  const parts = (...texts: string[]) => texts.map((text) => ({ type: "text" as const, text }));
+  for (const p of [parts("a", "b"), parts("a")]) run((ctx) => ctx.runMutation(c.lib.send, { threadId: id, prompt: { parts: p } }));
+  expect(list(id).page.map((m) => m.message!.content)).toEqual(["a", parts("a", "b")]);
+});
+
+test("a usage that does not say it all comes back as it was said", () => {
+  const id = thread();
+  const usages = [{ completionTokens: 3, totalTokens: 5 }, { promptTokens: 1, totalTokens: 5 }, { promptTokens: 1, completionTokens: 3 }] as Array<NonNullable<MessageDoc["usage"]>>;
+  save(id, usages.map((_, i) => user(String(i))), { metadata: usages.map((usage) => ({ usage })) });
+  expect(list(id).page.reverse().map((m) => m.usage)).toEqual(usages);
+});
+
 test("zeroAccessHistory is refused at the first call, with nothing written", () => {
   const sealed = new Agent(c as unknown as AgentComponentApi, { name: "s", model: mockModel([]), action: unsafeRef("api:generate") as never, zeroAccessHistory: { recipientPublicKey: () => null } as never });
   const id = thread();
@@ -385,6 +506,10 @@ test("zeroAccessHistory is refused at the first call, with nothing written", () 
   expect(() => run((ctx) => sealed.saveMessage(ctx, { threadId: id, text: "a secret" }))).toThrow(/zeroAccessHistory is not available/);
   for (const [f, args] of [["turnToSeal", { messageId: "m" }], ["sealTurn", { items: [] }]] as const) expect(() => run((ctx) => (f === "turnToSeal" ? ctx.runQuery(c.lib[f], args as never) : ctx.runMutation(c.lib[f], args as never)))).toThrow(/zeroAccessHistory is not available/);
   expect(stored("messages")).toEqual([]);
+  const { responseId } = run((ctx) => main.sendMessage(ctx, { threadId: id, text: "hi" }));
+  expect(() => run((ctx) => sealed.abort(ctx, { messageId: responseId! }))).toThrow(/zeroAccessHistory is not available/);
+  expect(() => run((ctx) => ctx.runMutation(c.lib.expireRuns, { messageId: responseId!, maxRunMs: 1, zeroAccess: true }))).toThrow(/zeroAccessHistory is not available/);
+  expect(run((ctx) => main.abort(ctx, { messageId: responseId! }))).toBe(1);
 });
 
 test("the main entry bundles nothing of /convex, and /convex nothing of the AI SDK", async () => {

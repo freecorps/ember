@@ -360,7 +360,7 @@ messages are those of `ai` (`^7.0.129`, an optional peer); nothing of it is bund
 
 It is the main entry's component with one table more, `messageDetails`: what an AI SDK message has and Ember's `parts` do
 not (a file by its URL or bytes, provider options, sources, citations). The main entry's `Agent` works over it, on the
-same threads, and sees each message's `parts`: a file by its URL is not in them.
+same threads, and sees each message's `parts`, in its lists and in what its model reads: a file by its URL is not in them.
 
 What is not as in Convex:
 
@@ -378,22 +378,41 @@ What is not as in Convex:
 | A file of Ember's storage, saved by the main entry | | `data` is its signed URL, made at each read |
 | `updateMessage` of a pending message | its content may change | refused: its generation ends it |
 | `updateMessage` with content or metadata `parts` do not hold, on a message over 30 days old that had none | works | refused, nothing changed: save a new message |
-| `zeroAccessHistory` | | refused at the first call: the seal does not cover `messageDetails`. Install `agent` from `@freecorps/ember-agent` to have it |
+| `zeroAccessHistory` | | refused at the first call: the seal does not cover `messageDetails`. Install `agent` from `@freecorps/ember-agent` to have it, after `purgeDetails` (below) |
+| A message the main entry had sealed | | listed with an empty content (`status` as it was); `updateMessage` refuses it |
 
 Not here: vector search and embeddings, `searchThreadTitles`, `cloneThread`, the playground, the file helpers
 (`storeFile`, `getFile`, `guessMimeType`), and the actions `deleteAllForThreadIdSync` and `deleteAllForUserId` (use the
 `Async` ones).
 
 **Deletes** take a message's row, its details, what it streamed and its job, together: by ids, by order, a thread, a
-user, from `/convex` or from the main entry's `deleteThread`.
+user, from `/convex` or from the main entry's `deleteThread`. By ids and by order, they also stop what is being generated
+in the orders of the deleted messages (`failed`, "Message deleted"), as in Convex.
 
 **Going back** to the main entry, or to a release without `/convex`: every thread and message opens as before, without
 what `messageDetails` holds, which stays in its table. Coming forward, the messages are whole again, with no index to
-wait for. But a component that does not know the table leaves the details of what it deletes: after coming forward, run
-this once in every shard, from a mutation (it goes on in jobs of its own):
+wait for; a message that was given another answer meanwhile (`retry`) has nothing of the one before. But a component that
+does not know the table leaves the details of what it deletes or replaces: after coming forward, run this once in every
+shard, from a mutation (it goes on in jobs of its own):
 
 ```ts
 ctx.runMutation(components.agent.messages.purgeOrphans, {});
 ```
 
-To drop the table for good instead, delete the threads before going back.
+A thread being deleted when you go back goes on being deleted, unless the deletion was given a `limit`. One of a user
+(`deleteAllForUserIdAsync`) stops: delete the threads it left, or call it again after coming forward.
+
+**`zeroAccessHistory` and the two components.** Do these around the switch, in every shard:
+
+- *From the main entry to `/convex`*: let the turns of an `Agent` with `zeroAccessHistory` end, or abort them, **before**
+  the deploy. One still in flight fails after it with no answer stored, but its prompt stays in clear, as `/convex` has no
+  sealer. Go back and retry it, or delete it.
+- *From `/convex` to the main entry*: a message written through `/convex` **is not zero-access after the switch**, even
+  though the main entry seals its row and says so: its details stay in clear in `messageDetails`, which that component does
+  not know. Stop writing through `/convex`, then delete every message's details, and only then deploy the main entry:
+
+```ts
+ctx.runMutation(components.agent.messages.purgeDetails, {}); // for good: files by URL or bytes, provider options, sources
+```
+
+Wait for its jobs (`messages:_purge`) to end. What it leaves is what the main entry sees and seals.

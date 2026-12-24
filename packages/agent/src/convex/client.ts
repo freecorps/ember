@@ -68,7 +68,11 @@ export type SaveMessageArgs = SaveArgs & { metadata?: MessageMetadata | undefine
 /** What Convex's saves take and this entry does not: refused, never ignored. */
 const REFUSED = ["idempotencyKey", "embedding", "embeddings", "pendingMessageId", "failPendingSteps"];
 function refuse(args: object, metadata: readonly object[] = []) {
-  for (const k of REFUSED) if ((args as Record<string, unknown>)[k]) throw new EmberError("ValidationError", `agent: saving messages with ${k} is not supported by @freecorps/ember-agent/convex`);
+  for (const k of REFUSED) {
+    const x = (args as Record<string, unknown>)[k];
+    // An empty key is no key left out: Convex refuses it too.
+    if (x || x === "") throw new EmberError("ValidationError", `agent: saving messages with ${k} is not supported by @freecorps/ember-agent/convex`);
+  }
   if (metadata.some((m) => (m as { fileIds?: unknown[] } | undefined)?.fileIds?.length)) throw new EmberError("ValidationError", "agent: metadata.fileIds is not supported by @freecorps/ember-agent/convex: keep a v.file() of the app's with the message");
 }
 

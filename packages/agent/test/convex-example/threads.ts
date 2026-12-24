@@ -1,10 +1,13 @@
 // https://github.com/get-convex/agent/blob/3d2a7be81464cb9bdde693d64dd5cc155547b554/example/convex/threads.ts
-// (@convex-dev/agent 0.7.14; Convex, Inc., Apache License 2.0, ./LICENSE). Changed: the imports, no async/await, no
-// ActionCtx in `authorizeThreadAccess`, and without `updateThreadTitle` (its Agent is not in this entry yet).
+// (@convex-dev/agent 0.7.14; Convex, Inc., Apache License 2.0, ./LICENSE). Changed: the imports, no async/await
+// in a query or a mutation (`getThreadDetails` calls `authorizeInQuery`, `authorizeThreadAccess` without its awaits: a
+// query cannot wait for the one that also takes an action), and without `updateThreadTitle` (its Agent is not in this
+// entry yet).
 import { components } from "./_generated/api.ts";
 
 import { v } from "@freecorps/ember-server";
 import {
+  type ActionCtx,
   mutation,
   type MutationCtx,
   query,
@@ -54,7 +57,7 @@ export const createNewThread = mutation({
 export const getThreadDetails = query({
   args: { threadId: v.string() },
   handler: (ctx, { threadId }) => {
-    authorizeThreadAccess(ctx, threadId);
+    authorizeInQuery(ctx, threadId);
     const { title, summary } = getThreadMetadata(ctx, components.agent, {
       threadId,
     });
@@ -62,7 +65,26 @@ export const getThreadDetails = query({
   },
 });
 
-export function authorizeThreadAccess(
+export async function authorizeThreadAccess(
+  ctx: QueryCtx | MutationCtx | ActionCtx,
+  threadId: string,
+  requireUser?: boolean,
+) {
+  const userId = await getAuthUserId(ctx);
+  if (requireUser && !userId) {
+    throw new Error("Unauthorized: user is required");
+  }
+  const { userId: threadUserId } = await getThreadMetadata(
+    ctx,
+    components.agent,
+    { threadId },
+  );
+  if (requireUser && threadUserId !== userId) {
+    throw new Error("Unauthorized: user does not match thread user");
+  }
+}
+
+function authorizeInQuery(
   ctx: QueryCtx | MutationCtx,
   threadId: string,
   requireUser?: boolean,
