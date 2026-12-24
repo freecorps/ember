@@ -266,6 +266,36 @@ test("purgeDetails, before going back: the main entry seals all there is of a me
   expect(new Set(texts(back))).toEqual(new Set([""]));
 });
 
+test("the main entry's seal leaves no hash of what a call of `/convex` asked for", async () => {
+  const before = open(convex.agent);
+  const threadId = before.run((ctx) => convex.createThread(ctx, c, { userId: "u" }));
+  const { messageId: promptMessageId } = before.run((ctx) => convex.saveMessage(ctx, c, { threadId, prompt: "go" }));
+  const look = convex.createTool({ inputSchema: jsonSchema({}), execute: async () => "x" });
+  const languageModel = convex.mockModel({ contentSteps: [[{ type: "tool-call", toolCallId: "a", toolName: "look", input: "{}" }], [{ type: "text", text: "found" }]] });
+  const bot = new convex.Agent(c, { name: "bot", languageModel, tools: { look }, maxSteps: 3, callSettings: { maxRetries: 0 } });
+  const go = (args: object) => ((act = (ctx) => bot.generateText(ctx, { threadId }, args)), before.runAction("api:act", {}));
+  await go({ promptMessageId, prompt: "guess me" });
+  // One that failed, and one too large to be sealed: its content is dropped.
+  await expect(go({ promptMessageId, prompt: "guess me too", model: convex.mockModel({ fail: true }) })).rejects.toThrow();
+  const links = before.sql(`SELECT "runId" FROM "agent$messages" WHERE "runId" IS NOT NULL`).map((r) => String(r.runId).split("|"));
+  const keys = new Set(links.map((l) => l[2]!));
+  expect([links.length, keys.size, keys.has("")]).toEqual([4, 2, false]);
+  before.sql(`UPDATE "agent$messages" SET "runId" = '|||||' WHERE "role" = 'user' RETURNING "_id"`);
+  before.run((ctx) => ctx.runMutation(c.messages.purgeDetails, {}));
+  await before.tick();
+
+  const back = open(agent, before.driver);
+  const found = back.sql(`SELECT "_id" FROM "agent$messages" WHERE "text" = 'found'`)[0]!._id as string;
+  const { messages } = back.run((ctx) => ctx.runQuery(c.lib.turnToSeal, { messageId: found })) as { messages: Array<{ _id: string; hash: string }> };
+  back.run((ctx) => ctx.runMutation(c.lib.sealTurn, { items: messages.filter((m) => m._id === found).map(({ _id: id, hash }) => ({ id, hash, unsealable: "too-large" as const })) }));
+  back.run((ctx) => sealing.sendMessage(ctx, { threadId, text: "secret-prompt" }));
+  await back.tick();
+  expect(new Set(texts(back))).toEqual(new Set([""]));
+  expect(back.sql(`SELECT "runId" FROM "agent$messages" WHERE "runId" IS NOT NULL`)).toEqual([]);
+  const kept = ["threads", "messages", "messageDetails", "deltas"].flatMap((t) => back.sql(`SELECT * FROM "agent$${t}"`)).map((r) => JSON.stringify(r)).join();
+  for (const key of keys) expect(kept).not.toContain(key);
+});
+
 test("a message sealed by the main entry: its doc is empty, and it is not changed", async () => {
   const { h, threadId } = inFlight();
   await h.tick();

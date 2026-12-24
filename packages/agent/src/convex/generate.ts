@@ -150,6 +150,7 @@ function heard(model: AgentLanguageModel, inputs: ModelInputs, wrapped: WeakSet<
   const own = <T>(value: T) => ({ value, enumerable: true });
   const out = Object.create(m, {
     // Read from the model itself: a getter of its class may need more than its prototype.
+    specificationVersion: own(m.specificationVersion),
     provider: own(m.provider),
     modelId: own(m.modelId),
     supportedUrls: own(m.supportedUrls),

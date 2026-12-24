@@ -459,7 +459,7 @@ function sealFit(row: SealedContent & Record<string, unknown>): SealFit {
   const { _id, _creationTime, ...fields } = row;
   void _id;
   void _creationTime;
-  const rest = valueSize({ ...fields, parts: files, text: "", error: undefined, sealed: undefined, sealedAt: 0 });
+  const rest = valueSize({ ...fields, parts: files, text: "", error: undefined, sealed: undefined, sealedAt: 0, runId: undefined });
   const sealedRow = rest + SEAL_OVERHEAD + valueSize(ids) + plaintext + GCM_TAG;
   return plaintext + GCM_TAG <= E2EE_LIMITS.ct && sealedRow <= DOCUMENT_SIZE ? { fits: true, plaintext } : { fits: false, plaintext, reason: "too-large" };
 }
@@ -1263,7 +1263,8 @@ export const functions = {
           const files = m.parts.filter((p) => p.type === "file");
           let reason: Unsealable = "too-large";
           if (it.sealed !== undefined) {
-            const patch = { parts: files, text: "", error: undefined, sealed: it.sealed, sealedAt: ctx.now };
+            // (`runId`: the component of `/convex` keeps a hash of what was asked there.)
+            const patch = { parts: files, text: "", error: undefined, sealed: it.sealed, sealedAt: ctx.now, runId: undefined };
             const { _id, _creationTime, ...rest } = { ...m, ...patch };
             void _id;
             void _creationTime;
@@ -1283,7 +1284,7 @@ export const functions = {
             if (fit.fits) continue; // marked unsealable, but it fits: never drop what a seal can hold
             reason = fit.reason;
           }
-          ctx.db.patch(m._id, { parts: files, text: "", error: undefined, sealedAt: ctx.now, unsealable: reason });
+          ctx.db.patch(m._id, { parts: files, text: "", error: undefined, sealedAt: ctx.now, unsealable: reason, runId: undefined });
           dropped.push(m._id);
         }
         return { sealed: n, dropped };

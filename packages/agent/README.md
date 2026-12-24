@@ -428,8 +428,8 @@ What is not as in Convex:
 | `searchOptions.textSearch` | always there | needs the install's `{ config: { search: true } }`; an error without it |
 | An answer to a prompt that had failed | saved as failed, after the model was asked | an error before the model is asked, nothing written |
 | A step that ends after its generation was stopped (called again, message deleted) | saved, as failed | not saved: the call throws why it was stopped |
-| A result your app saved for a call, when a later step uses the same `toolCallId` | goes on with any reply to that prompt that waits on the id | is for the last call before it with that id. Save it with the call's message as its `promptMessageId`, and it is for that call |
-| `regenerate`, and a result your app saved for a call of the reply with the prompt, or nothing, as its `promptMessageId` | stays, without its call | goes with the call, and what answered it too |
+| A result your app saved for a call, when a later step uses the same `toolCallId` | goes on with any reply to that prompt that waits on the id | is for the last call before it with that id. Save it with the call's message as its `promptMessageId`, and it is for that call; with any other message than the prompt, it counts for no call here |
+| `regenerate`, and a result your app saved for a call of the reply with the prompt, or nothing, as its `promptMessageId` | stays, without its call; goes if it was saved at the prompt under the agent's name, and the call has no `prompt`, `messages`, `output` or `replyKey` | goes with the call, and what answered it too. A message with the result of another reply's call as well stays whole |
 | `regenerate` of a reply too large for one transaction (some 6 MB of messages, or 200 of them) | fails | goes from its end, in several: see below |
 | Citations a provider put on an empty text | kept, on an empty text part | dropped; the message's `sources` are kept |
 | A tool result over the document limit | moved to file storage | the step cannot be saved, and the generation fails (`DocumentTooLarge`) |
@@ -464,13 +464,16 @@ same call made again goes on from what was saved.
   goes on from the new one's steps; called again after that one ended, it makes another.
 - What goes with a reply is what Convex deletes with it: its steps, the messages that answer them, and those that answer
   these (a generation at a tool result's `promptMessageId`), whoever saved them; and, for a call without `prompt`,
-  `messages`, `output` or `replyKey`, a message saved at the prompt under the agent's name outside a generation. Another reply to
-  the prompt stays, also with the same `toolCallId`s. A reply that still waits for your app is not replaced. A result saved without
-  a `promptMessageId` once the thread has gone on to another prompt is among the messages of that one, and is
-  not found here: always give it one.
+  `messages`, `output` or `replyKey`, a message saved at the prompt under the agent's name that is no step of a reply made
+  with `promptMessageId`: one your app saved, or the answer of a plain `{ prompt }` call, at the prompt that call saved.
+  Another reply to the prompt stays, also with the same `toolCallId`s. A reply that still waits for your app is not replaced.
+  A result saved without a `promptMessageId` once the thread has gone on to another prompt is among the messages of that one,
+  and is not found here: always give it one.
 - A very large reply is deleted from its last message back, a batch a transaction, before the model is asked. A reader may
   see it get shorter meanwhile, never a tool result without its call. If the action dies in between, a job deletes the rest,
-  and the same call made before that ends the deletion itself: nothing goes on from half a reply.
+  and the same call made before that ends the deletion itself: nothing goes on from half a reply. Go back to the main entry
+  or to an earlier release in the middle of it, and the job fails there: what is left of the reply stays, shorter, until you
+  delete it or, once forward again, make the same call.
 - `finalizeMessage` with `success` on the row a dead call left makes it the reply, an empty one: the same call gives that.
 - The dead call, if it was only late, saves nothing more: it throws.
 - A call with `prompt` and no `promptMessageId` saves that prompt again each time it is made.
@@ -506,4 +509,6 @@ A thread being deleted when you go back goes on being deleted, unless the deleti
 ctx.runMutation(components.agent.messages.purgeDetails, {}); // for good: files by URL or bytes, provider options, sources
 ```
 
-Wait for its jobs (`messages:_purge`) to end. What it leaves is what the main entry sees and seals.
+Wait for its jobs (`messages:_purge`) to end. What it leaves is what the main entry sees and seals. One thing more is in the
+row of a generated message: a hash of what the call asked for, its `prompt` and `messages` too, from which a guess of them
+could be confirmed. The main entry's seal clears it; that of release 0.11.0 or an earlier one does not.

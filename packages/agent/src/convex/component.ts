@@ -118,7 +118,7 @@ function writeDetails(ctx: Ctx, m: Row, { content, fields }: Details, known = tr
  * Where a row comes from, in its `runId`: the generation that made it (`run`), the message it answers (`to`), which of
  * the replies to that one it is a step of (`key`) and which of the run's saves wrote it (`save`). A row the app saved with
  * `promptMessageId` has only `to`. The main entry's component reads `runId` of a row under way only, and clears it on the
- * rows it ends. `cut`, on a prompt: `key:stepOrder` of each reply to it that is being deleted, up to that step.
+ * rows it ends or seals: a `key` is a hash of what was asked. `cut`, on a prompt: the replies to it that are being deleted (`Cut`).
  */
 type Link = { run?: string | undefined; to?: string | undefined; key?: string | undefined; save?: string | undefined; cut?: string | undefined };
 const linked = (l: Link): string | undefined => [l.run, l.to, l.key, l.save, l.cut].map((x) => x ?? "").join("|").replace(/\|+$/, "") || undefined;
@@ -237,9 +237,10 @@ type Later = { to: string; app: boolean; calls: string[]; results: string[] };
 /**
  * A look at a prompt's answers that one transaction could not end: the generation's action goes on with it (`begin`).
  * `top`: the last message of the order when it began; another one there now, and the look begins again. `ids`: what is to
- * be deleted, once that is known.
+ * be deleted, once that is known, and `token` whose deletion it is (`Cut`); `gone`: it was, over several transactions,
+ * in which the same call made elsewhere may have answered. `ready`: all was read, only the budget was short.
  */
-type Look = { top?: string; before?: number; later?: Later[]; after?: number; chain?: string[]; calls?: Array<[id: string, goes: boolean]>; last?: string; ids?: string[] };
+type Look = { top?: string; before?: number; later?: Later[]; after?: number; chain?: string[]; calls?: Array<[id: string, goes: boolean]>; last?: string; ids?: string[]; token?: string; gone?: boolean; ready?: boolean };
 const topOf = (ctx: ReadCtx, prompt: Row) => {
   const m = lastOf(ctx, prompt.thread, prompt.order);
   return m ? `${m._id}:${m.status}` : "";
@@ -311,31 +312,45 @@ function replyChain(ctx: ReadCtx, prompt: Row, { key, plain }: Whose, look: Look
     if (goes) chain.add(m._id);
     if (m.status !== "success") continue;
     for (const id of callsOf(m)) calls.set(id, goes);
-    if (goes) last = m._id;
+    // A result the app saved ends nothing and begins nothing: one saved twice, or late, comes after the answer.
+    if (goes && (m.role !== "tool" || l.run)) last = m._id;
   }
   const end = last === undefined ? null : message(ctx, last);
   const ends = upTo !== undefined || (end?.role === "assistant" && !waitingCalls(ctx, end).size);
   return { chain: ends ? [...chain] : [], upTo: after };
 }
 
-/** The steps up to which replies to a prompt are being deleted, by key. */
-const cutsOf = (prompt: Row) => new Map(linkOf(prompt).cut.split(",").flatMap((x) => (x ? [[x.split(":")[0]!, Number(x.split(":")[1])] as const] : [])));
-/** Marks a reply to `prompt` as one that is being deleted, or (undefined) no longer. */
-function setCut(ctx: Ctx, prompt: Row, key: string, upTo: number | undefined) {
-  const cuts = cutsOf(prompt);
-  if (cuts.get(key) === upTo || STATUS[prompt.status] === "pending") return;
-  if (upTo === undefined) cuts.delete(key);
-  else cuts.set(key, upTo);
-  ctx.db.patch(prompt._id, { runId: linked({ ...linkOf(prompt), cut: [...cuts].map((x) => x.join(":")).join(",") }) });
+/** A reply that is being deleted, up to a step; `token`: by which deletion, for no other one to say that it ended. */
+type Cut = { upTo: number; token: string };
+const cutsOf = (prompt: Row) =>
+  new Map(linkOf(prompt).cut.split(",").flatMap((x): Array<[key: string, cut: Cut]> => {
+    const [key, upTo, token] = x.split(":");
+    return key && token ? [[key, { upTo: Number(upTo), token }]] : [];
+  }));
+function setCuts(ctx: Ctx, prompt: Row, cuts: Map<string, Cut>) {
+  if (STATUS[prompt.status] === "pending") return; // its `runId` is its run's
+  ctx.db.patch(prompt._id, { runId: linked({ ...linkOf(prompt), cut: [...cuts].map(([key, c]) => `${key}:${c.upTo}:${c.token}`).join(",") }) });
 }
-/** Deletes `ids` from the last one, as many as a transaction may: what is left. A result goes before its call. */
+/** Says that the deletion `token` ended, if it is still the one under way. */
+function endCut(ctx: Ctx, prompt: Row, token: string) {
+  const cuts = [...cutsOf(prompt)];
+  const others = cuts.filter(([, c]) => c.token !== token);
+  if (others.length < cuts.length) setCuts(ctx, prompt, new Map(others));
+}
+/** Deletes `ids` from the last one, as many as a transaction may: what is left. A result goes before its call, and what answers one stops. */
 function deleteLast(ctx: Ctx, ids: string[]): string[] {
   const left = [...ids];
+  const gone = new Set<string>();
+  let t: Row["thread"] | undefined;
   // A message and its details are read twice each; the rest is for what follows.
   for (let n = 0; n < DELETE_BATCH && left.length && fitting(ctx) >= 6; n++) {
     const m = message(ctx, left.pop()!);
-    if (m) deleteMessage(ctx, m);
+    if (!m) continue;
+    deleteMessage(ctx, m);
+    gone.add(m._id);
+    t = m.thread;
   }
+  if (t) for (const m of underWayIn(ctx, t)) if (gone.has(linkOf(m).to)) end(ctx, m, "Restarting");
   return left;
 }
 
@@ -374,6 +389,7 @@ function deleteMessage(ctx: Ctx, m: Row) {
   ctx.db.delete(m._id);
 }
 const running = (ctx: Ctx, t: Row["thread"], status: "pending" | "streaming") => ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t).eq("status", status)).collect();
+const underWayIn = (ctx: Ctx, t: Row["thread"]) => [...running(ctx, t, "pending"), ...running(ctx, t, "streaming")];
 /**
  * Stops what is being generated in the orders of deleted messages, as Convex: nothing answers a prompt that is gone.
  * What it streamed goes too, where `main.stop` would keep it: the row does not say whether its agent seals its history.
@@ -381,7 +397,7 @@ const running = (ctx: Ctx, t: Row["thread"], status: "pending" | "streaming") =>
 function stopGenerations(ctx: Ctx, deleted: Row[]) {
   for (const t of new Set(deleted.map((m) => m.thread))) {
     const orders = new Set(deleted.flatMap((m) => (m.thread === t ? [m.order] : [])));
-    for (const m of [...running(ctx, t, "pending"), ...running(ctx, t, "streaming")]) {
+    for (const m of underWayIn(ctx, t)) {
       if (!orders.has(m.order)) continue;
       main.clearDeltas(ctx, m);
       main.stop(ctx, m, "Message deleted", false);
@@ -619,51 +635,63 @@ const functions = {
         if (STATUS[prompt.status] === "failed") throw bad(prompt.error ?? "the prompt message failed");
         if (isSealed(prompt)) throw sealedPrompt(prompt._id);
         const key = a.replyKey;
-        const underWay = [...running(ctx, t._id, "pending"), ...running(ctx, t._id, "streaming")].filter((m) => m.order === prompt.order);
+        const underWay = underWayIn(ctx, t._id).filter((m) => m.order === prompt.order);
+        const restart = () => {
+          for (const m of underWay.splice(0)) end(ctx, m, "Restarting");
+        };
         if (key !== undefined) {
           const given = (a.look ?? {}) as Look;
-          const look = given.top !== undefined && given.top !== topOf(ctx, prompt) ? {} : given;
-          const again = (x: Look) => ({ look: { ...x, top: look.top ?? topOf(ctx, prompt) } });
-          let { ids } = look;
+          if (given.ids) {
+            const ids = deleteLast(ctx, given.ids);
+            if (ids.length) return { look: { ids, token: given.token } };
+            endCut(ctx, prompt, given.token!);
+            return { look: { gone: true } };
+          }
+          const gone = given.gone ? { gone: true } : {};
+          const look: Look = given.top !== undefined && given.top !== topOf(ctx, prompt) ? gone : given;
+          const again = (x: Look) => ({ look: { ...gone, ...x, top: look.top ?? topOf(ctx, prompt) } });
           const cut = cutsOf(prompt).get(key);
-          if (ids === undefined) {
-            if (a.regenerate || cut !== undefined) {
-              const r = replyChain(ctx, prompt, { key, plain: a.plain ? a.agentName : undefined }, look, cut);
+          let deleted = false;
+          if (!look.ready) {
+            if (cut || (a.regenerate && !look.gone)) {
+              const r = replyChain(ctx, prompt, { key, plain: a.plain ? a.agentName : undefined }, look, cut?.upTo);
               if ("look" in r) return again(r.look);
-              ids = r.chain;
-              if (ids.length) {
-                const left = deleteLast(ctx, ids);
-                if (left.length) {
-                  setCut(ctx, prompt, key, r.upTo);
-                  ctx.scheduler.runAfter(0, "generations:_deleteReply", { promptMessageId: prompt._id, key, ids: left });
-                  return { look: { ids: left } };
+              if (r.chain.length) {
+                // From the first batch: what goes on in between would answer what is deleted.
+                restart();
+                const ids = deleteLast(ctx, r.chain);
+                deleted = true;
+                if (ids.length) {
+                  const token = cut?.token ?? run;
+                  if (!cut) setCuts(ctx, prompt, cutsOf(prompt).set(key, { upTo: r.upTo, token }));
+                  ctx.scheduler.runAfter(0, "generations:_deleteReply", { promptMessageId: prompt._id, token, ids });
+                  return { look: { ids, token } };
                 }
               }
+              if (cut) endCut(ctx, prompt, cut.token);
             } else {
               const r = finishedReply(ctx, prompt, key, look);
               if ("look" in r) return again(r.look);
               const same = (m: Row) => linkOf(m).key === key && linkOf(m).to === prompt._id;
               if (r.reply && !underWay.some(same)) return { reply: docOf(ctx, r.reply) };
             }
-          } else if (ids.length) ids = deleteLast(ctx, ids);
-          if (ids?.length) return { look: { ids } };
-          if (fitting(ctx) < 2) return ids ? { look: { ids } } : again({ ids: [] });
-          setCut(ctx, prompt, key, undefined);
+            if (fitting(ctx) < 2) return deleted ? { look: { gone: true } } : again({ ready: true });
+          }
         }
-        for (const m of underWay) end(ctx, m, "Restarting");
+        restart();
         ctx.db.patch(t._id, { updatedAt: ctx.now });
         const runId = linked({ run, to: prompt._id, key })!;
         return { messages: [], pending: openStep(ctx, t._id, { order: prompt.order, stepOrder: lastOf(ctx, t._id, prompt.order)!.stepOrder + 1 }, who, runId), runId };
       },
     }),
-    /** The rest of a reply `begin` had begun to delete. */
+    /** The rest of a reply `begin` had begun to delete. (Its key is not in the args: a job is kept after it ran.) */
     _deleteReply: internalMutation({
-      args: { promptMessageId: v.string(), key: v.string(), ids: v.array(v.string()) },
+      args: { promptMessageId: v.string(), token: v.string(), ids: v.array(v.string()) },
       handler: (ctx, a) => {
         const ids = deleteLast(ctx, a.ids);
         const prompt = ids.length ? null : message(ctx, a.promptMessageId);
         if (ids.length) ctx.scheduler.runAfter(0, "generations:_deleteReply", { ...a, ids });
-        else if (prompt) setCut(ctx, prompt, a.key, undefined);
+        else if (prompt) endCut(ctx, prompt, a.token);
       },
     }),
     /**

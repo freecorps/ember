@@ -382,6 +382,36 @@ describe("regenerate after a client tool's result was answered", () => {
     expect(s.says()).toEqual(["Go", "New"]);
   });
 
+  test.each(["the prompt", "nothing", "the call"])("saved twice at %s, before or after the answer: still one reply, and one to replace", async (parent) => {
+    const s = setup(call("ask"), text("Old"), text("New"));
+    await s.generate();
+    const at = parent === "nothing" ? undefined : parent === "the call" ? docs(s.threadId)[1]!._id : s.at.promptMessageId;
+    const save = () => mutation((ctx) => saveMessage(ctx, c, { threadId: s.threadId, promptMessageId: at, message: result("ask1", "42") })).messageId;
+    const promptMessageId = save();
+    expect(await s.generate({ promptMessageId })).toBe("Old");
+    save();
+    expect(await s.generate({ regenerate: true })).toBe("New");
+    expect(s.says()).toEqual(["Go", "New"]);
+    expect(JSON.stringify(s.prompts[2])).not.toContain("Old");
+  });
+
+  test.each(["the prompt", "nothing"])("a late result, at %s, for a call the server answered", async (parent) => {
+    const s = setup(call("lookup"), text("Old"), text("New"));
+    await s.generate();
+    mutation((ctx) => saveMessage(ctx, c, { threadId: s.threadId, promptMessageId: parent === "nothing" ? undefined : s.at.promptMessageId, message: result("lookup1", "late", "lookup") }));
+    expect(await s.generate({ regenerate: true })).toBe("New");
+    expect(s.says()).toEqual(["Go", "New"]);
+    expect(JSON.stringify(s.prompts[2])).not.toContain("Old");
+  });
+
+  test("a result nothing answered yet, saved twice: not replaced", async () => {
+    const s = setup(call("ask"), text("New"));
+    await s.generate();
+    for (let i = 0; i < 2; i++) mutation((ctx) => saveMessage(ctx, c, { threadId: s.threadId, ...s.at, message: result("ask1", "42") }));
+    await s.generate({ regenerate: true });
+    expect(s.says()).toEqual(["Go", "?ask1", "=ask1", "=ask1", "New"]);
+  });
+
   test("one that still waits is not replaced", async () => {
     const s = setup(call("ask"), text("New"));
     await s.generate();
@@ -468,6 +498,30 @@ describe("a tool whose schema changes its input", () => {
     expect([await go(), await go(), repairs, s.counts.model]).toEqual([[[{ n: 6 }, undefined]], [[{ n: 6 }, undefined]], 1, 0]);
   });
 
+  test("a model whose class has its version as a getter over a private field", async () => {
+    class Private {
+      #version = "v4" as const;
+      #model = mockModel({ content: call("count", "n1", '{"n":"5"}') });
+      get specificationVersion() {
+        return this.#version;
+      }
+      get provider() {
+        return this.#model.provider;
+      }
+      get modelId() {
+        return this.#model.modelId;
+      }
+      get supportedUrls() {
+        return this.#model.supportedUrls;
+      }
+      doGenerate: ReturnType<typeof mockModel>["doGenerate"] = (o) => this.#model.doGenerate(o);
+      doStream: ReturnType<typeof mockModel>["doStream"] = (o) => this.#model.doStream(o);
+    }
+    const s = setup();
+    const bot = s.make("a", { languageModel: new Private(), tools: { count: createTool({ inputSchema: n }) } });
+    expect(await s.run(async (ctx) => (await bot.generateText(ctx, { threadId: s.threadId }, s.at)).toolCalls.map((x) => x.input))).toEqual([{ n: 5 }]);
+  });
+
   test("a model given by its name is the AI SDK's default provider's", async () => {
     const s = setup();
     const asked: string[] = [];
@@ -528,12 +582,12 @@ describe("a save whose answer was lost, made again by the caller", () => {
 });
 
 describe("a reply too large for one transaction", () => {
-  const big = (n: number) => String(n).repeat(1_900_000);
+  const big = (n: number) => String(n % 10).repeat(1_900_000);
   /** `n` calls, each with a result of 1.9 MB, one a step. */
   const large = (n: number, ...then: (Content | Error)[]) => {
     const s = setup(...Array.from({ length: n }, (_, i) => call("read", `r${i}`)), ...then);
     let i = 0;
-    const agent = s.make("a", { tools: { read: createTool({ inputSchema: z.object({}), execute: async () => big(i++) }) }, stopWhen: isStepCount(20) });
+    const agent = s.make("a", { tools: { read: createTool({ inputSchema: z.object({}), execute: async () => big(i++) }), ask: createTool({ inputSchema: z.object({}) }) }, stopWhen: isStepCount(20) });
     return { ...s, agent, generate: (args: object = {}) => s.generate(args, agent) };
   };
   const steps = (n: number) => Array.from({ length: n }, (_, i) => [`?r${i}`, `=r${i}`]).flat();
@@ -605,6 +659,88 @@ describe("a reply too large for one transaction", () => {
     await h.tick();
     expect(s.says()).toEqual(["Go"]);
     expect(h.sql(`SELECT "runId" FROM "agent$messages"`)).toEqual([{ runId: null }]);
+  });
+
+  /** The call with `regenerate`, held after the first transaction that deletes and leaves some; `go`: lets it go on. */
+  const held = async (s: ReturnType<typeof large>) => {
+    let go!: () => void;
+    let deletes = false;
+    const wait = new Promise<void>((resolve) => (go = resolve));
+    const answer = s.run(async (ctx) => {
+      const runMutation = async (ref: never, args: never) => {
+        const r = (await (ctx.runMutation as (ref: never, args: never) => Promise<unknown>)(ref, args)) as { look?: { ids?: string[] } } | undefined;
+        if (r?.look?.ids?.length && !deletes) await ((deletes = true), wait);
+        return r;
+      };
+      return (await s.agent.generateText({ ...ctx, runMutation } as unknown as ActionCtx, { threadId: s.threadId }, { ...s.at, regenerate: true })).text;
+    });
+    await vi.waitFor(() => expect(deletes).toBe(true));
+    return { answer, go };
+  };
+
+  test("two that replace it at once: the one that comes later gives the other's answer", async () => {
+    const s = large(9, text("Old"), text("New"), text("Newer"));
+    await s.generate();
+    const first = await held(s);
+    expect(await s.generate({ regenerate: true })).toBe("New");
+    first.go();
+    expect(await first.answer).toBe("New");
+    expect([s.says(), s.counts.model]).toEqual([["Go", "New"], 11]);
+    await h.tick();
+    expect(s.says()).toEqual(["Go", "New"]);
+  });
+
+  test("the job of an earlier deletion does not end a later one", async () => {
+    const calls = (n: number) => Array.from({ length: n }, (_, i) => call("read", `n${i}`));
+    const s = large(9, text("Old"), ...calls(9), text("New"), text("Newer"));
+    await s.generate();
+    const first = await held(s);
+    const [job] = h.jobs();
+    expect(await s.generate()).toBe("New");
+    await held(s); // its action goes no further
+    h.mutate(job!.fn, job!.args);
+    // Half deleted: not given as a finished reply, and none is deleted that was.
+    expect(await s.generate()).toBe("Newer");
+    await h.tick();
+    expect(s.says()).toEqual(["Go", "Newer"]);
+    first.go();
+    expect(await first.answer).toBe("Newer");
+    expect(s.says()).toEqual(["Go", "Newer"]);
+  });
+
+  test("another agent that answers a result inside it stops with the first messages deleted", async () => {
+    const s = large(9, call("ask"), text("Old"), text("New"));
+    await s.generate();
+    const { messageId } = mutation((ctx) => saveMessage(ctx, c, { threadId: s.threadId, ...s.at, message: result("ask1", "42") }));
+    await s.generate({ promptMessageId: messageId });
+    let started!: () => void;
+    let release!: () => void;
+    const isOn = new Promise<void>((resolve) => (started = resolve));
+    const until = new Promise<void>((resolve) => (release = resolve));
+    const slow = s.make("b", { languageModel: mockModel({ doGenerate: async () => (started(), await until, { content: text("of b"), finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] }) }) });
+    const other = action((ctx) => slow.generateText(ctx, { threadId: s.threadId }, { promptMessageId: messageId })).then(
+      () => "saved",
+      () => "stopped",
+    );
+    await isOn;
+    const mine = await held(s);
+    expect(docs(s.threadId).filter((m) => m.status === "pending")).toEqual([]);
+    release();
+    expect(await other).toBe("stopped");
+    mine.go();
+    expect(await mine.answer).toBe("New");
+    await h.tick();
+    expect(s.says().filter((x) => x === "of b")).toEqual([]);
+  });
+
+  test("a deletion's job says nothing of what was asked", async () => {
+    const s = large(9, text("Old"));
+    await s.generate();
+    const key = String(h.sql(`SELECT "runId" FROM "agent$messages" WHERE "text" = 'Old'`)[0]!.runId).split("|")[2]!;
+    expect(key.length).toBeGreaterThan(10);
+    await held(s);
+    expect(h.jobs()).toHaveLength(1);
+    expect(JSON.stringify(h.jobs())).not.toContain(key);
   });
 });
 
