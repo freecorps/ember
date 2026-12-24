@@ -33,7 +33,12 @@ export type SessionInfo = {
   claims?: Record<string, unknown>;
 };
 
-export type SessionQuery = { token: string } | { sessionId: string } | { headers: [string, string][] };
+/**
+ * `renewal`: a credential that was accepted is asked about again, by the id of its session or API key (`TokenRenewal`). Its
+ * `extend` is the credential itself when its client is there: a session is then looked up by it, as in a request of its own,
+ * which may extend the session. A key never is (that would count a use): the Auth object tells the one id from the other.
+ */
+export type SessionQuery = { token: string } | { sessionId: string; renewal?: { extend?: string } } | { headers: [string, string][] };
 
 /**
  * A Better Auth session as its API answers it (`get-session`, the session/user rows) → `SessionInfo`. The body may
@@ -96,9 +101,10 @@ export interface VerifierConfig {
   sensitive?: boolean;
   /**
    * The app has `ember.claims`: (b) is not used, since a cookie cache has none of what it returns (#651). A cached session
-   * is looked up instead, as for `sensitive`.
+   * is looked up instead, as for `sensitive`. The value is how long, in seconds, what a session token answered may be used
+   * (`ember.jwtTtl`): its identity ends then, or with the session, as a JWT minted now would.
    */
-  appClaims?: boolean;
+  appClaims?: number;
   /** Can the lookup resolve `{ sessionId }`? (false for SSO: sensitive + JWT fails closed, unless `sessionCheck`). */
   lookupBySessionId?: boolean;
   /**
@@ -120,6 +126,11 @@ export type VerifyOptions = {
    * cached keys keep verifying and an unknown `kid` still fetches on demand.
    */
   waitUntil?: (p: Promise<unknown>) => void;
+  /**
+   * A socket's token is asked about again (`EmberAuthHook.renews`), and this is whose it was. It is checked by its id, as a
+   * JWT minted from it is: an API key is not used up by it, and a session is extended only if its client `used` the socket.
+   */
+  renewal?: { subject: string; sid?: string; used: boolean };
 };
 export type VerifyResult = { identity: Identity; via: AuthVia };
 
@@ -153,7 +164,8 @@ export function classifyToken(token: string): TokenKind {
   return "session-token";
 }
 
-const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined): Identity => {
+/** `until`: the latest `exp` it may have (`VerifierConfig.appClaims`). */
+const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined, until = Infinity): Identity => {
   const claims: Record<string, unknown> = { ...s.claims, sid: s.sessionId };
   if (!s.claims) {
     if (s.email !== undefined) claims.email = s.email;
@@ -161,7 +173,7 @@ const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined): Ide
     if (s.emailVerified !== undefined) claims.emailVerified = s.emailVerified;
     if (s.org) claims.org = s.org;
   }
-  const id: Identity = { subject: s.userId, exp: Math.floor(s.expiresAt / 1000), claims };
+  const id: Identity = { subject: s.userId, exp: Math.min(Math.floor(s.expiresAt / 1000), until), claims };
   if (issuer) id.issuer = issuer;
   return id;
 };
@@ -410,10 +422,13 @@ export function createVerifier(cfg: VerifierConfig) {
   const verifyJwt = (token: string, waitUntil?: (p: Promise<unknown>) => void) => cacheOf(token).verifyJwt(token, verifyOpts, waitUntil);
 
   async function fromSession(q: SessionQuery, expectUser?: string): Promise<VerifyResult | null> {
+    // From before the question: what is said may be as old as that, and a slow answer must not outlast a newer one.
+    const asked = now();
     const s = await cfg.lookup(q);
     if (!s || s.expiresAt <= now()) return null;
     if (expectUser !== undefined && s.userId !== expectUser) return null;
-    return { identity: sessionIdentity(s, cfg.issuer), via: "session" };
+    const until = cfg.appClaims === undefined ? undefined : Math.floor(asked / 1000) + cfg.appClaims;
+    return { identity: sessionIdentity(s, cfg.issuer, until), via: "session" };
   }
 
   async function cookieCachePayload(headers: Headers, secure: boolean | "both") {
@@ -487,6 +502,8 @@ export function createVerifier(cfg: VerifierConfig) {
       const headers = new Headers({ cookie: `${cfg.cookie.prefix}.session_data=${token}` });
       return (await fromCookieCache(headers, false, sensitive)) ?? null;
     }
+    const { renewal } = o;
+    if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, renewal.subject);
     return fromSession({ token });
   }
 

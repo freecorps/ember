@@ -70,8 +70,8 @@ bucket had heard of when it took it, so that a shard that was rolled back still 
 **`forget`** deletes the value and its places in the order at once, in every projection that the bucket itself knows (the caller's version may not have them all), and leaves a mark with a nonce of its own for an hour, so that a call that was on its way is `held`. A bucket that loses its data in that hour
 loses the mark, and holds another nonce of its own by then: the call is `held` all the same.
 
-**A bucket that the platform restores to an earlier point** has the rows of then, also of a tenant that was forgotten since. As for the global indexes (routing.md §3.7), nobody but the operator can tell it: run
-`forget` again for those tenants, and start a build, which finds no shard for the rows that are left over.
+**A bucket that lost only its last writes** (a storage incident: `ember restore` refuses a bucket) has the rows of then, also of a tenant that was forgotten since, and nothing shows it, as for the global indexes
+(routing.md §3.6). After an incident, start a build, which sweeps the rows that no shard sends again, and run `forget` again for the tenants of that time.
 
 | Crash or event | What is left | Result |
 |---|---|---|

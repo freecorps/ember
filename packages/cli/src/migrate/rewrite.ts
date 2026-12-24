@@ -350,17 +350,11 @@ export class FileRewriter {
     return false;
   }
 
-  /** `ctx.db.get("table", id)` (table first) and `ctx.db.system.*`. */
+  /** `ctx.db.system.*`. (`ctx.db.get("table", id)` stays as it is written: Ember has it, and checks the table.) */
   private dbCall(n: ts.CallExpression, callee: ts.PropertyAccessExpression, segs: string[]): void {
     const sf = this.sf;
     const method = segs[2];
     const args = n.arguments;
-    const arity: Record<string, number> = { get: 2, delete: 2, patch: 3, replace: 3 };
-    if (segs.length === 3 && method && arity[method] === args.length && ts.isStringLiteralLike(args[0]!)) {
-      this.e.delete(args[0]!.getStart(sf), args[1]!.getStart(sf));
-      this.count(`ctx.db.${method}(table, id) → ctx.db.${method}(id)`);
-      return;
-    }
     if (method !== "system" || segs.length !== 4) return;
     // callee = <ctx>.db.system.<op>
     const sys = callee.expression;
