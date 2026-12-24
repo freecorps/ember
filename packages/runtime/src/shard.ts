@@ -1617,7 +1617,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     try {
       if (!this.engine.buildsIndexes?.()) return true;
     } catch {
-      return true; // `migrate()` meets the same error, and the shard says it
+      return false; // no build then: `migrate()` says an error of the plan again, and one of the look must not stop every boot
     }
     this.setMeta(INDEX_BUILD_MARK, version);
     await this.ctx.storage.sync();
