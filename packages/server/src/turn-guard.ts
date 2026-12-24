@@ -52,6 +52,9 @@ export interface GuardedStorage<S extends GuardableSql> {
 const GUARDS = Symbol.for("ember.turn-guard.guards");
 const guards = ((globalThis as { [GUARDS]?: WeakMap<object, unknown> })[GUARDS] ??= new WeakMap());
 
+/** One key for a storage, whichever of its handles is given: the object's own `sql`, or the guarded one. */
+export const storageKey = (sql: object): object => (guards.get(sql) as object | undefined) ?? sql;
+
 /**
  * The storage of an object that is not an app shard, guarded. A half-saved transaction is looked for here, before anything
  * is written, since the next guarded transaction would erase the mark. The object goes on, unlike an app shard: nobody
