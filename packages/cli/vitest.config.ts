@@ -52,6 +52,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-left-under-way.test.ts": 30,
   "test/codegen-claims.test.ts": 28.9,
   "test/migrate-patterns.test.ts": 25.3,
+  "test/migrate-hash.test.ts": 25,
   "test/migrate-several.test.ts": 25.2,
   "test/migrate-claims.test.ts": 25.1,
   "test/eval-gc.test.ts": 23.8,

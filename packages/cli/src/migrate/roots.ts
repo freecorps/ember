@@ -116,8 +116,11 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
   };
 
   /** The root a classification names (its key, label and, when located, its place). */
-  const rootOf = (hint: NonNullable<Klass["root"]>): RootRef => {
+  const rootOf = (hint: NonNullable<Klass["root"]>, depth = 0): RootRef => {
     const { kind, at } = hint;
+    // (One that only hashes: the call, or the use, that keeps it as it is.)
+    const hash = kind === "async-function" && hint.decl && depth < 8 ? a.hashStays(hint.decl) : undefined;
+    if (hash && hash.root.decl !== hint.decl) return rootOf(hash.root, depth + 1);
     if (kind === "async-function" && hint.decl) return a.callers.unseen(hint.decl) && !a.isActionOnly(hint.decl) ? callerRoot(hint.decl) : fnRoot(kind, hint.decl);
     const e = ts.isExpression(at) ? skipOuter(at) : at;
     let label: string;
