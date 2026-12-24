@@ -744,11 +744,11 @@ Used by `ember deploy` (CLI `src/deploy/global-indexes.ts`) and by `ember dev` (
 
 ## Projections (`@freecorps/ember-server` ⇄ `@freecorps/ember-runtime`, `@freecorps/ember-testing`) — PLAN §5, `docs/design/projections.md` (#249)
 
-**No deploy announces a projection yet (slice B3).** Until then the shards of a deployed environment keep their marks and send nothing, and every answer says `complete: false`; so `_generated/server` does not export `defineProjection` before that slice either. `emberTest` has all of it.
+**Needs** an environment whose shard catalog is in the bucket layout, and a runtime whose package.json says `"ember": { "projections": 1 }`: `ember deploy` and `ember dev` refuse `defineApp({ projections })` on an older one (`projectionRuntimeProblem`).
 
 ```ts
 // ember/projections.ts
-export const orgSummary = defineProjection("orgSummary", {      // from ./_generated/server (B3)
+export const orgSummary = defineProjection("orgSummary", {      // from ./_generated/server
   from: ["orders"], shard: "org", version: 1,
   value: v.object({ open: v.number() }), orderBy: ["open"],
   map: ({ db }) => ({ open: db.query("orders").withIndex("by_status", (q) => q.eq("status", "open")).collect().length }),
@@ -771,6 +771,16 @@ await p.getMany(["org:a", "org:b"]);                                  // { rows,
 - **What `map` may do:** read the tables of `from`, synchronously. Another table, `env`, a write or a Promise is an error; the ESLint rule `no-nondeterministic-in-sync` finds clocks, randomness and `fetch()`. As in a query or a mutation, nothing at run time stops a `fetch()` whose Promise is dropped: the request goes out, at every run. `composeApp` checks the definitions against the schema (`checkProjections`).
 - **The shard's side** (runtime `src/projection-sender.ts`, `ProjectionSender`; the state is `ProjectionSource`, server `projection-state.ts`): a commit leaves a mark in its transaction (`_ember_proj_state`, meta `projections`), and everything else happens in alarm turns. A turn waits up to 1 s for its run. The turn after one that was killed runs no `map`, since the platform drops an alarm that fails 7 times in a row. **During an import none runs either**, until `importFinish` or 15 minutes after the import's last call: a row stays as it was, and the end sends it again.
 - **The bucket's side:** the index bucket `_dir:gidx:<b>` with `b = partitionOf(shard, n)`, tables `_ember_proj` and `_ember_proj_ord`, the builds in `_ember_gidx_indexes` with an empty check value. Two RPCs, with `p`, `n`, `incarnation` and `b` as the others: `projReceive({ shard, calls })` → `{ replies }`, and `projRead({ q })` → `{ rows, more, complete, failing }`. It admits 400 units of rows and 200 of reads a second (a read is 1 and one more per 1,000 rows it reads or 25 it returns), each apart from the other and from the indexes' own (`DirectoryBusy`, reasons `upserts` and `reads`). `gidxManage`'s `announce`, `ready`, `withdraw` and `remove` take a projection's id, and `forget` covers every projection that the bucket knows.
+- **A deploy** builds a projection as it builds a global index ("Builds" above), and everything said there of an index holds, with these differences:
+  - **No directory secret** is needed or made: `announce` and `ready` carry `projection: true`, and the check value is empty.
+  - **What starts a build:** a new projection, any change of `version`, `--rebuild-index <name>`, and what makes a deploy build an index again (a rollback outside the CLI, a bucket that lost its data). Its rows then arrive under the new number; until each shard of its kind is done, answers say `complete: false`.
+  - **Refused before the upload:** another `value`, `from`, `shard` or `orderBy` under a `version` that got a build in this environment before. The message names the next free number. A change of `map` alone cannot be seen: raise `version`, or the shards that do not change keep their old rows.
+  - **The walk** asks the shards of the projection's kind and `global:main`, or every shard when an index is built with it. A shard whose `map` fails is done: it has told its bucket.
+  - A projection that `defineApp` no longer names is taken back before the deploy goes live, and its rows are deleted afterwards.
+- **`ember dev`** does the same over its local state, and prints `projections: <name>: complete (n shards asked)`. Another shape under the same `version` is a warning there and a new build, since nobody else reads those rows.
+- **For the operator:** `ember index status` lists projections with the indexes: each with `projection: { version, shard, failing: [{ shard, value }] }` in `--json`, at most 6 shards per bucket, `value` false for one without a row of before. `ember index ready <name>` and `ember index forget <shard> --yes` as for indexes: a shard that has rows in a table of `from`, or a row still to send, is refused. `ember shards inspect <shard>` has one line per projection, with the last error of `map`.
+- **Admin API, level 45:** `directory/arm`'s `done` has the projections by id, those of another kind of shard as done; `directory/buckets` answers `projections: [{ id, name, shard, version, digest }]` beside `indexes`, takes `projection: true` in `announce` and `ready`, and its `inspect` adds `failing`; `GET inspect`'s `shard.projections` is `[{ projection, version, rows, build, target, due, attempts, lastError, failing, importUntil? }]` (`importUntil`: an import holds it).
+- **Registry:** a projection has a row in `gidx_builds` under its id, and one in `proj_versions(project, env, proj_id, shard, version, shapes)`: the shard kind, the `version` of its last build, and `shapes`, a JSON object from each `version` that was built to its digest.
 - **`emberTest`:** every commit is in the rows of the next read, without a window, and `t.directory.hold()`, `deliver()` and `failNext(n)` work as for lookups. A `map` that throws is printed, and counted in `failing` at once.
 
 ## Due indexes (`@freecorps/ember-server` ⇄ `@freecorps/ember-runtime` ⇄ `@freecorps/ember-cli`, `@freecorps/ember-testing`) — PLAN §8, `docs/design/due-indexes.md` (#247)

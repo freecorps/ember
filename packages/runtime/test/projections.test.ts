@@ -220,10 +220,13 @@ describe("from a commit to the list", () => {
     expect([runs, await sumOf(had), await sumOf(empty)]).toEqual([[], 1, null]);
     // The alarm that is there is for the hold's end.
     expect(await inside(had, (i) => i.storedAlarm! - Date.now())).toBeGreaterThan(DUE_IMPORT_HOLD_MS / 2);
+    const held = async () => (await shardStub(had).inspect()).projections.map((p) => "importUntil" in p);
+    expect(await held()).toEqual([true]);
     quiet();
     for (const org of [had, empty]) expect(await shardStub(org).importFinish(org)).toMatchObject({ ok: true });
     await sent(had, 103);
     await sent(empty, 40);
+    expect(await held()).toEqual([false]);
     expect(await inside(had, (_i, s) => s.storage.sql.exec("SELECT k FROM _ember_rt_meta WHERE k = 'projections_import_until'").toArray())).toEqual([]);
     expect(await read("list", {})).toMatchObject({ complete: true, failing: 0 });
   });

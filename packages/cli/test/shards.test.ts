@@ -91,6 +91,7 @@ describe("ember shards", () => {
     expect(line({})).toEqual(["  projection  summary: done; its row is sent"]);
     expect(line({ rows: false })).toEqual(["  projection  summary: done; no row"]);
     expect(line({ build: 1, due: at })).toEqual([expect.stringMatching(/summary: not done with the build 2; its row is due at .+/)]);
+    expect(line({ due: at, importUntil: at } as never)).toEqual([expect.stringMatching(/its row is due at .+; an import holds it until its end, or until .+/)]);
     expect(line({ build: 0, target: 0 })).toEqual(["  projection  summary: this version names no build of it; its row is sent"]);
     expect(line({ due: at, attempts: 1, lastError: "boom" } as never)).toEqual([expect.stringMatching(/done; failed 1 time, next at .+: boom$/)]);
     expect(line({ due: at, attempts: 5, lastError: "boom", failing: true } as never)).toEqual([expect.stringMatching(/failed 5 times \(counted as failing\), next at .+: boom$/)]);

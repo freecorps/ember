@@ -231,7 +231,7 @@ export interface ShardReport {
 }
 
 /** A projection (runtime `ProjectionInspection`). `due`: when its row is sent next; `failing`: the readers are told that `map` fails. */
-type ShardProjection = { projection: string; version: number; rows: boolean; build: number; target: number; due: number | null; attempts: number; lastError: string | null; failing: boolean };
+type ShardProjection = { projection: string; version: number; rows: boolean; build: number; target: number; due: number | null; attempts: number; lastError: string | null; failing: boolean; importUntil?: number };
 type ShardIndex = { index: string; rows?: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null };
 
 type RawInspection = {
@@ -317,7 +317,7 @@ export function formatShardReport(r: ShardReport): string {
     for (const g of l.globalIndexes)
       out.push(`  index       ${g.index}: ${g.build === g.target && g.target ? "done" : g.target ? `not done with the build ${g.target}` : "this version names no build of it"}; ${g.waiting} waiting${g.since ? ` since ${when(g.since)}` : ""}${g.failing ? `; ${g.failing} index buckets fail: ${g.lastError ?? ""}` : g.lastError ? `; ${g.lastError}` : ""}`);
     for (const p of l.projections)
-      out.push(`  projection  ${p.projection}: ${p.build === p.target && p.target ? "done" : p.target ? `not done with the build ${p.target}` : "this version names no build of it"}; ${p.due === null ? (p.rows ? "its row is sent" : "no row") : p.attempts ? `failed ${p.attempts} time${p.attempts === 1 ? "" : "s"}${p.failing ? " (counted as failing)" : ""}, next at ${when(p.due)}: ${p.lastError ?? ""}` : `its row is due at ${when(p.due)}`}`);
+      out.push(`  projection  ${p.projection}: ${p.build === p.target && p.target ? "done" : p.target ? `not done with the build ${p.target}` : "this version names no build of it"}; ${p.due === null ? (p.rows ? "its row is sent" : "no row") : p.attempts ? `failed ${p.attempts} time${p.attempts === 1 ? "" : "s"}${p.failing ? " (counted as failing)" : ""}, next at ${when(p.due)}: ${p.lastError ?? ""}` : `its row is due at ${when(p.due)}`}${p.importUntil ? `; an import holds it until its end, or until ${when(p.importUntil)}` : ""}`);
     out.push(`  bookmarks   ${l.bookmarks}${l.backfilling ? "; backfilling" : ""}`);
   } else if (r.liveError) out.push(`  live        unavailable (${r.liveError})`);
   if (r.restores.length) out.push(`  restores    ${r.restores.length} pending (ember restore --list)`);

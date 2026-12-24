@@ -54,8 +54,9 @@ export type ProjectionSenderHost = {
 /**
  * A projection in `inspect()`. `rows`: a table of `from` is not empty here. `due`: when the row is sent next (null: nothing changed since).
  * `attempts`, `lastError`: `map`, or its call, failed so often in a row. `failing`: the bucket knows that `map` fails.
+ * `importUntil`: an import is under way, and nothing is sent before its end or this time.
  */
-export type ProjectionInspection = { projection: string; version: number; rows: boolean; build: number; target: number; due: number | null; attempts: number; lastError: string | null; failing: boolean };
+export type ProjectionInspection = { projection: string; version: number; rows: boolean; build: number; target: number; due: number | null; attempts: number; lastError: string | null; failing: boolean; importUntil?: number };
 
 export class ProjectionSender {
   /** Those of this shard's kind, by id. */
@@ -205,9 +206,11 @@ export class ProjectionSender {
   inspect(): ProjectionInspection[] {
     if (!this.active) return [];
     const done = this.source.builds();
+    const until = this.importHold;
+    const held = until !== null && until > Date.now() ? { importUntil: until } : {};
     return [...this.own.values()].map(({ name, manifest: p }) => {
       const { due, attempts, error, failing } = this.source.lag(p.id);
-      return { projection: name, version: p.version, rows: !this.source.isEmpty(p), build: done.get(p.id) ?? 0, target: this.builds.get(p.id) ?? 0, due, attempts, lastError: error, failing };
+      return { projection: name, version: p.version, rows: !this.source.isEmpty(p), build: done.get(p.id) ?? 0, target: this.builds.get(p.id) ?? 0, due, attempts, lastError: error, failing, ...held };
     });
   }
 
