@@ -1,0 +1,312 @@
+// `ember migrate convex` (#238): what an app of some size does with a run and with rules, in the shapes that were refused
+// although each step can be followed: a run that a builder puts on the ctx under a computed name, a ctx of which a helper
+// takes one member, a record of rules some of which wait, a caught `Promise.all` whose triggers only add to a set of the
+// run, a `catch` that throws through a helper, a memo whose loads are judged one by one, an error under another name.
+// Each has rows that convert (compared with the original by convex-sim.ts, where it has what they use) and rows that stay.
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
+import { load, runConvex, runEmber } from "./convex-sim.ts";
+import { TMP } from "./helpers.ts";
+
+const HEAD = `import { query, mutation, action, type QueryCtx, type MutationCtx } from "./_generated/server";
+import { customMutation, customCtx } from "convex-helpers/server/customFunctions";
+import { Triggers } from "convex-helpers/server/triggers";
+type Id<T extends string> = string & { __tableName: T };
+type Item = { _id: Id<"items">; _creationTime: number; name: string };
+type ItemId = Id<"items">;
+async function sure(ctx: QueryCtx, id: ItemId): Promise<Item> {
+  const d = await ctx.db.get(id);
+  if (!d) throw new Error("no item " + id);
+  return d as Item;
+}
+`;
+const GEN = `type Reader = { get(id: string): Promise<unknown>; query(table: string): any };
+type Writer = Reader & { insert(table: string, doc: object): Promise<string>; patch(id: string, doc: object): Promise<null>; delete(id: string): Promise<null> };
+type Runs = { runQuery(ref: unknown, args: object): Promise<any> };
+export type QueryCtx = Runs & { db: Reader };
+export type MutationCtx = Runs & { db: Writer };
+export type ActionCtx = Runs;
+export declare const query: (def: { args?: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;
+export declare const mutation: (def: { args?: object; handler: (ctx: MutationCtx, args: any) => unknown }) => unknown;
+export declare const action: (def: { args?: object; handler: (ctx: ActionCtx, args: any) => unknown }) => unknown;
+`;
+const ARGS = "{ ids, id }: { ids: ItemId[]; id: ItemId }";
+const f = (body: string, kind = "mutation", name = "f") => `export const ${name} = ${kind}({ args: {}, handler: async (ctx: ${kind === "query" ? "QueryCtx" : "MutationCtx"}, ${ARGS}) => {\n  ${body}\n} });\n`;
+let seq = 0;
+function run(source: string) {
+  const dir = join(TMP, `migrate-run-shapes-${process.pid}-${seq++}`, "convex");
+  mkdirSync(join(dir, "_generated"), { recursive: true });
+  for (const [file, text] of [["a.ts", HEAD + source], ["_generated/server.d.ts", GEN], ["../package.json", "{}"]] as const) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), text);
+  }
+  let r: MigrateResult;
+  try {
+    r = migrateConvex({ src: dir, dryRun: true });
+  } finally {
+    rmSync(join(dir, ".."), { recursive: true, force: true });
+  }
+  return { out: r.outputs["a.ts"] ?? HEAD + source, why: r.findings.filter((x) => x.severity === "manual").map((x) => x.message).join("\n") };
+}
+const builder = Object.assign((def: unknown): unknown => def, { use: (): unknown => builder });
+const HELPERS = { "./_generated/server": { query: builder, mutation: builder, action: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder }, "convex-helpers/server/triggers": { Triggers: class {} } };
+/** The converted `f` against the original: rows that are there, that are missing, that are asked for twice. */
+async function converts(source: string): Promise<string> {
+  const { out, why } = run(source);
+  expect(why).toBe("");
+  expect(out).toMatch(/export const f = \w+\(\{ args: \{\}, handler: \(ctx/);
+  const rows = { items: ["a", "b", "c"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })), logs: [] };
+  for (const ids of [["items:a", "items:a", "items:b"], ["items:x", "items:x", "items:c"], ["items:c", "items:x", "items:a"], []])
+    for (const id of ["items:x", "items:b"]) expect(runEmber(load(out, "f", HELPERS), { ids, id }, rows)).toEqual(await runConvex(load(HEAD + source, "f", HELPERS), { ids, id }, rows));
+  return out;
+}
+/** What stays async, which Ember refuses to run, with an item that says why. */
+function stays(source: string, why: RegExp): void {
+  const r = run(source);
+  expect(r.why).toMatch(why);
+  expect(r.out).toMatch(/export const f = \w+\(\{ args: \{\}, handler: async/);
+}
+
+describe("a run that a builder makes and puts on the ctx", () => {
+  const HELPER = `async function load(ctx: MutationCtx, id: ItemId): Promise<Item | null> { return (await ctx.db.get(id)) as Item | null; }
+export async function itemOf(ctx: MutationCtx, id: ItemId) {
+  const run = (ctx as { tour?: Tour }).tour;
+  if (!run) return await load(ctx, id);
+  let p = run.items.get(id);
+  if (!p) { p = load(ctx, id); run.items.set(id, p); }
+  const d = await p;
+  if (d) run.names.push(d.name);
+  return d;
+}
+`;
+  const LOOP = `function createRuns(): Runs { const out = {} as Record<string, unknown>; for (const [k, a] of Object.entries(KINDS)) out[k] = a.create(); return out as Runs; }`;
+  const WRAP = `function wrap<C extends MutationCtx>(ctx: C) { const runs = createRuns(); const wrapped = { ...ctx, ...runs }; return { ctx: wrapped, args: {}, onSuccess: async () => { await flushAll(wrapped, runs); } }; }`;
+  const app = (tail = "", { create = LOOP, wrap = WRAP, helper = HELPER } = {}) => `type Tour = { items: Map<string, Promise<Item | null>>; names: string[] };
+${helper}const TOURS = { create: (): Tour => ({ items: new Map(), names: [] }), flush: async (ctx: MutationCtx, run: Tour) => { for (const n of run.names) await ctx.db.insert("logs", { name: n }); } };
+const SEEN = { create: () => new Set<string>(), flush: async (ctx: MutationCtx, run: Set<string>) => { for (const n of run) await ctx.db.insert("logs", { name: n }); } };
+const KINDS = { tour: TOURS, seen: SEEN };
+type Runs = { [K in keyof typeof KINDS]: ReturnType<(typeof KINDS)[K]["create"]> };
+${create}
+async function flushAll(ctx: MutationCtx, runs: Runs) { for (const [k, a] of Object.entries(KINDS)) await a.flush(ctx, (runs as any)[k]); }
+${wrap}
+const own = customMutation(mutation, { args: {}, input: wrap });
+export const book = own({ args: {}, handler: async (ctx: MutationCtx, { ids }: { ids: ItemId[] }) => { const out = []; for (const id of ids) out.push((await itemOf(ctx, id))?.name); return out; } });
+${tail}`;
+  const g = (body: string, before = "") => app(`${before}export const g = mutation({ args: {}, handler: async (ctx, { key }: any) => { ${body} } });\n`);
+  // (The builder itself refuses every call, for a reason of its own: what is asked here is the cache.)
+  it.each<[string, string]>([
+    ["under the name of each entry of a record", app()],
+    ["by an object that is written out", app("", { create: "function createRuns(): Runs { return { tour: TOURS.create(), seen: SEEN.create() }; }" })],
+    ["with triggers around", app("", { wrap: `const triggers = new Triggers<any, MutationCtx>();\n${WRAP.replace("{ ...ctx, ...runs }", "triggers.wrapDB({ ...ctx, ...runs })")}` })],
+    ["where another handler reads a member by its name", g('const { db } = ctx; return await db.get((ctx as any)["key"] ?? key);')],
+    ["where another handler gives the ctx to a package", g("await notes.add(ctx, key); return 1;", 'import { notes } from "some-notes";\n')],
+    ["where a helper is given the ctx in an object", g("return await by({ ctx, key });", "async function by(i: { ctx: MutationCtx; key: string }) { return await i.ctx.db.get(i.key); }\n")],
+  ])("%s: holds values", (_, source) => {
+    const { out } = run(source);
+    expect(out).toContain("items: Map<string, Item | null>;");
+    expect(out).toContain("export function itemOf(");
+  });
+  it.each<[string, string, RegExp]>([
+    ["read by a computed name", g("return (ctx as any)[key];"), /`\(ctx as any\)\[key\]`/],
+    ["read by a computed name, of another name", g("const c = ctx as any; return c[key];"), /`c\[key\]`/],
+    ["read by a computed name, in a helper", g("return await by(ctx, key);", "async function by(c: any, key: string) { return c[key]; }\n"), /`c\[key\]`/],
+    ["read by a computed name, in a helper that nothing is seen to call", app("export async function by(ctx: MutationCtx, key: string) { return (ctx as any)[key]; }\n"), /`\(ctx as any\)\[key\]`/],
+    ["read by a computed name, of an object that has it", g("return await by({ ctx, key });", "async function by(i: { ctx: any; key: string }) { return i.ctx[i.key]; }\n"), /`i\.ctx\[i\.key\]`/],
+    ["read by a computed name, of what a helper gives back", g("return same(ctx)[key];", "const same = (c: any) => c;\n"), /`same\(ctx\)\[key\]`/],
+    ["read by a computed name, of a copy", g("return ({ ...ctx } as any)[key];"), /as any\)\[key\]`/],
+    ["read by a computed name, of the rest of its names", g("const { db, ...rest } = ctx; return (rest as any)[key];"), /`\(rest as any\)\[key\]`/],
+    ["read by a computed name, as it is taken apart", g("const { [key as string]: x } = ctx as any; return x;"), /`\[key as string\]: x`/],
+    ["read by a computed name, in a closure", g("const get = (k: string) => (ctx as any)[k]; return get(key);"), /`\(ctx as any\)\[k\]`/],
+    ["read by its names", g("for (const k in ctx) await (ctx as any)[k]?.items?.get(key); return 1;"), /for \(const k in ctx\)/],
+    ["read by the language", g("return Reflect.get(ctx, key);"), /`Reflect\.get\(ctx, key\)`/],
+    ["taken as a list", g("return Object.values(ctx);"), /`Object\.values\(ctx\)`/],
+    ["kept in a list", g("const all: any[] = []; all.push(ctx); return all[0][key];"), /`all\.push\(ctx\)`/],
+    ["kept in a class", g("return new Of(ctx).by(key);", "class Of { constructor(readonly c: any) {} by(k: string) { return this.c[k]; } }\n"), /`new Of\(ctx\)`/],
+    ["given to a package with a function", g("return await notes.each(ctx, (c: any) => c[key]);", 'import { notes } from "some-notes";\n'), /`notes\.each\(/],
+    ["given to a package with an object that has one", g("return await notes.each(ctx, by);", 'import { notes } from "some-notes";\nconst by = { of: (c: any, key: string) => c[key] };\n'), /`notes\.each\(/],
+    ["given to a package that a function was given before", g("return await notes.go(ctx, key);", 'import { notes } from "some-notes";\nnotes.on((c: MutationCtx, key: string) => (c as any)[key]);\n'), /`\(c as any\)\[key\]`/],
+    ["kept at module level", g("kept.push((ctx as { tour?: Tour }).tour!); return 1;", "const kept: Tour[] = [];\n"), /`kept\.push\(/],
+    ["whose Promise is asked for", app('export async function peek(ctx: MutationCtx) { const run = (ctx as { tour?: Tour }).tour; return run?.items.get("a")?.then((d) => d?.name) ?? null; }\n'), /also used at a\.ts:\d+ by `peek`/],
+    ["that is one for all calls", app("", { create: "const ONE = TOURS.create();\nfunction createRuns(): Runs { return { tour: ONE, seen: SEEN.create() }; }" }), /it is at module level/],
+  ])("%s: holds Promises", (_, source, why) => {
+    const { out, why: said } = run(source);
+    expect(said).toMatch(why);
+    expect(out).toContain("items: Map<string, Promise<Item | null>>;");
+    expect(out).toContain("export async function itemOf(");
+  });
+});
+
+describe("a helper that takes one member of the ctx", () => {
+  const LABELS = (type: string) => `const refs = { byIds: {} as unknown };\nexport async function labelsOf(ctx: ${type}, ids: ItemId[]) { const rows: any[] = await ctx.runQuery(refs.byIds, { ids }); return rows.map((r) => r.name); }\n`;
+  it.each<[string, string]>([
+    ["by its type", LABELS('{ runQuery: QueryCtx["runQuery"] }')],
+    ["by `Pick`", LABELS('Pick<QueryCtx, "runQuery">')],
+    ["of two", LABELS('{ runQuery: QueryCtx["runQuery"]; db: QueryCtx["db"] }')],
+  ])("%s: converts", (_, source) => {
+    const { out, why } = run(source + f("return await labelsOf(ctx, ids);", "query"));
+    expect(why).toBe("");
+    expect(out).toContain("export function labelsOf(");
+  });
+  it.each<[string, string]>([
+    ["of the app's own type", LABELS("{ runQuery: (ref: unknown, args: object) => Promise<any> }")],
+    ["under another name", LABELS('{ ask: QueryCtx["runQuery"] }').replace("ctx.runQuery(", "ctx.ask(")],
+  ])("%s: stays", (_, source) => {
+    const { out, why } = run(source + f("return await labelsOf(ctx as any, ids);", "query"));
+    expect(why).toMatch(/labelsOf/);
+    expect(out).toContain("export async function labelsOf(");
+  });
+});
+
+describe("a record of rules, some of which wait", () => {
+  const open = "async ({ ctx, cache, id }) => { let p = cache.items.get(id); if (!p) { p = isOpen(ctx, id); cache.items.set(id, p); } return await p; }";
+  const app = (rules: string, call = "const rule = RULES[kindOf(id)]; if (rule === null) return true; return await rule.open({ ctx, cache, id });", more = "") => `type Kind = "a" | "b";
+type Cache = { items: Map<string, Promise<boolean>> };
+type Input = { ctx: QueryCtx; cache: Cache; id: ItemId };
+type Rule = { open: (input: Input) => boolean | Promise<boolean> };
+const kindOf = (id: ItemId): Kind => (id === "items:a" ? "a" : "b");
+async function isOpen(ctx: QueryCtx, id: ItemId): Promise<boolean> { const d = (await ctx.db.get(id)) as Item | null; return d?.name === "a" || d?.name === "c"; }
+${more}const RULES: Record<Kind, Rule | null> = ${rules};
+async function mayOpen(ctx: QueryCtx, cache: Cache, id: ItemId): Promise<boolean> { ${call} }
+${f("const cache: Cache = { items: new Map() }; const out: unknown[] = []; for (const k of ids) out.push(await mayOpen(ctx, cache, k)); return out;", "query")}`;
+  it.each<[string, string]>([
+    ["one of which is not there", app(`{ a: { open: ${open} }, b: null }`)],
+    ["one of which never waits", app(`{ a: { open: ${open} }, b: { open: ({ id }) => id.length > 7 } }`)],
+    ["called by its key", app(`{ a: { open: ${open} }, b: { open: ${open} } }`, "return await RULES[kindOf(id)]!.open({ ctx, cache, id });")],
+  ])("%s: converts", async (_, source) => {
+    expect(await converts(source)).toContain("items: Map<string, boolean>");
+  });
+  it.each<[string, string, RegExp]>([
+    ["one of which gives what it is not known not to wait for", app(`{ a: { open: ${open} }, b: { open: ({ id }) => same(later(id)) } }`, undefined, "const same = <T,>(x: T): T => x;\nconst later = (id: ItemId): any => Promise.resolve(id.length > 7);\n"), /mayOpen|RULES/],
+    ["one of which is put there later", `${app(`{ a: { open: ${open} }, b: null }`)}export function add(rule: Rule) { RULES.b = rule; }\n`, /mayOpen|RULES|items/],
+    ["one of which a package makes", app(`{ a: { open: ${open} }, b: made }`, undefined, 'import { made } from "some-rules";\n'), /mayOpen|RULES|items/],
+  ])("%s: stays", (_, source, why) => {
+    stays(source, why);
+  });
+});
+
+describe("a caught `Promise.all` whose triggers only add to a set of the run", () => {
+  const ADDS = `const run = (ctx as { run?: Run }).run; if (run && change.newDoc) { run.names.add(change.newDoc.name); return; } if (change.newDoc) await ctx.db.patch("items:a", { name: "touched" });`;
+  const app = ({ trigger = ADDS, before = "", after = "return 1;", inCatch = "", call = "await tellAll(ctx, ids);", more = "" } = {}) => `type Run = { names: Set<string>; items: Map<string, string> };
+const triggers = new Triggers<any, MutationCtx>();
+triggers.register("logs", async (ctx, change: { id: string; newDoc: { name: string } | null }) => { ${trigger} });
+const own = customMutation(mutation, customCtx(triggers.wrapDB));
+type RunCtx = MutationCtx & { run: Run };
+${more}async function tellOne(ctx: MutationCtx, id: ItemId) { const d = await sure(ctx, id); await ctx.db.insert("logs", { name: d.name }); }
+export async function tellAll(ctx: MutationCtx, ids: ItemId[]) { await Promise.all(ids.map((id) => tellOne(ctx, id))); }
+export const f = own({ args: {}, handler: async (ctx: MutationCtx, ${ARGS}) => { ${before} try { ${call} } catch (e) { console.warn("tell", e); ${inCatch} } ${after} } });
+`;
+  // (The trigger has an item of its own, since it reads what a builder put on the ctx: what is asked here is the \`Promise.all\`.)
+  it.each<[string, string]>([
+    ["and nothing asks for it afterwards", app()],
+    ["by an optional chain", app({ trigger: "if (change.newDoc) (ctx as { run?: Run }).run?.names.add(change.newDoc.name);" })],
+    ["and a row is read afterwards", app({ after: "const d = await ctx.db.get(id); return d;" })],
+    ["and a row is written afterwards, whose trigger adds too", app({ after: 'await ctx.db.insert("logs", { name: "x" }); return 1;' })],
+  ])("%s: runs all of them", (_, source) => {
+    const { out, why } = run(source);
+    expect(why).not.toMatch(/Promise\.all/);
+    expect(out).toMatch(/runAll\(ids\.map\(/);
+  });
+  it.each<[string, string]>([
+    ["read afterwards", app({ after: "return (ctx as unknown as RunCtx).run.names.size;" })],
+    ["read afterwards under a name it had before", app({ before: "const { names } = (ctx as unknown as RunCtx).run;", after: "return names.size;" })],
+    ["read in the `catch`", app({ inCatch: "return (ctx as unknown as RunCtx).run.names.size;" })],
+    ["read by a helper that is given it", app({ before: "return await tell(ctx, ids, (ctx as unknown as RunCtx).run.names);", more: "async function tell(ctx: MutationCtx, ids: ItemId[], names: Set<string>) { try { await tellAll(ctx, ids); } catch {} return names.size; }\n" })],
+    ["that a package may read afterwards", app({ after: "done(ctx); return 1;", more: 'import { done } from "some-runs";\n' })],
+    ["that decides what the trigger does", app({ trigger: 'const run = (ctx as { run?: Run }).run; if (run && change.newDoc && !run.names.has(change.newDoc.name)) { run.names.add(change.newDoc.name); await ctx.db.patch("items:a", { name: "touched" }); }' })],
+    ["whose size the trigger reads", app({ trigger: "const run = (ctx as { run?: Run }).run; if (run && change.newDoc) { const all = run.names.add(change.newDoc.name); if (all.size > 1) throw new Error(\"two\"); }" })],
+    ["that is a map", app({ trigger: "const run = (ctx as { run?: Run }).run; if (run && change.newDoc) run.items.set(change.id, change.newDoc.name);" })],
+    ["that the trigger makes anew", app({ trigger: "(ctx as { run?: Run }).run = { names: new Set(), items: new Map() };" })],
+  ])("%s: stays", (_, source) => {
+    const { out, why } = run(source);
+    expect(why).toMatch(/`Promise\.all\(/);
+    expect(out).not.toMatch(/runAll\(/);
+  });
+});
+
+describe("a `catch` that throws through a helper", () => {
+  const REFUSE = `function textOf(e: unknown): { text: string } | null { return e instanceof Error ? { text: e.message } : null; }
+function refuse(text: string): never { throw new Error("refused: " + text); }
+async function touch(ctx: MutationCtx, id: ItemId) { await sure(ctx, id); await ctx.db.patch(id, { name: "x" }); }
+`;
+  const wipe = (then: string, more = "", all = "await Promise.all(ids.map((id) => touch(ctx, id)));") => `${REFUSE}${more}async function wipe(ctx: MutationCtx, ids: ItemId[]) { try { ${all} } catch (error) { ${then} } return ids.length; }\n${f("return await wipe(ctx, ids);")}`;
+  const THROWS = "const t = textOf(error); if (!t) throw error; refuse(t.text);";
+  it.each<[string, string]>([
+    ["after it asked what the error is", wipe(THROWS)],
+    ["of writes that are started before", wipe(THROWS, "", "const all = ids.map((id) => ctx.db.patch(id, { name: \"x\" })); await Promise.all(all);")],
+    ["that throws through another", wipe('refuseAll("all");', "function refuseAll(text: string): never { refuse(text); }\n")],
+    ["on each side of an `if`", wipe('if (textOf(error)) refuse("known"); else throw error;')],
+  ])("%s: converts", async (_, source) => {
+    expect(await converts(source)).toMatch(/for \(const id of ids\)|ids\.map\(|runAll\(/);
+  });
+  it.each<[string, string]>([
+    ["that only its type says never comes back", wipe('told("no");', 'const told = ((text: string) => { if (text.length > 9) throw new Error(text); }) as (text: string) => never;\n')],
+    ["that comes back for some", wipe('told("no");', "function told(text: string): void { if (text.length > 9) throw new Error(text); return; }\n")],
+    ["that an optional call may not run", wipe('refuseAll?.("no");', "const refuseAll: ((text: string) => never) | undefined = undefined as never;\n")],
+    ["whose failure is caught in it", wipe('try { refuse("no"); } catch {}')],
+    ["that is not awaited", wipe('void later("no");', "async function later(text: string): Promise<never> { throw new Error(text); }\n")],
+  ])("%s: does not count as one", (_, source) => {
+    const { out, why } = run(source);
+    expect(`${why}${out}`).toMatch(/runAll\(|whose failure is caught|later/);
+  });
+});
+
+describe("a memo whose loads are judged one by one", () => {
+  const MEMO = `const memos = new WeakMap<object, Map<string, Promise<unknown>>>();
+function memoized<T>(ctx: QueryCtx, key: string, load: () => Promise<T>): Promise<T> {
+  let memo = memos.get(ctx.db);
+  if (!memo) { memo = new Map(); memos.set(ctx.db, memo); }
+  const hit = memo.get(key);
+  if (hit) return hit as Promise<T>;
+  const started = load();
+  memo.set(key, started);
+  return started;
+}
+const known = (ctx: QueryCtx, id: ItemId) => memoized(ctx, \`item:\${id}\`, async () => (await sure(ctx, id)).name);
+`;
+  const LOGS = `const logsOf = (ctx: QueryCtx) => memoized(ctx, "logs", async () => (await ctx.db.query("logs").collect()).length);\nexport const count = query({ args: {}, handler: async (ctx) => await logsOf(ctx) });\n`;
+  const loop = ({ inTry = "", after = "", more = "" } = {}) => `${MEMO}${more}async function add(ctx: MutationCtx, id: ItemId) { const name = await known(ctx, id); await ctx.db.insert("logs", { name }); ${inTry} }
+${f(`const out: string[] = []; for (const k of ids) { try { await add(ctx, k); } catch (e) { out.push((e as Error).message); } } ${after} return out;`)}`;
+  it.each<[string, string]>([
+    ["the only one, of a table that nothing there writes", loop()],
+    ["beside another one, of a table that is written there", loop({ more: LOGS })],
+  ])("%s: converts", async (_, source) => {
+    await converts(source);
+  });
+  it.each<[string, string, RegExp]>([
+    ["its table is written in the loop", loop({ more: LOGS, inTry: 'await ctx.db.patch(id, { name: "x" });' }), /it reads a table that f \(a\.ts:\d+\) writes/],
+    ["its table is written after the loop, and it is loaded again", loop({ more: LOGS, after: 'await ctx.db.insert("items", { name: "x" }); for (const k of ids) { try { out.push(await known(ctx, k)); } catch { out.push("!"); } }' }), /it reads a table that f \(a\.ts:\d+\) writes/],
+    ["another one, whose table is written, is caught too", loop({ more: LOGS, after: 'try { out.push(String(await logsOf(ctx))); } catch {} await ctx.db.insert("logs", { name: "x" }); try { out.push(String(await logsOf(ctx))); } catch {}' }), /it reads a table that \w+ \(a\.ts:\d+\) writes/],
+  ])("%s: stays", (_, source, why) => {
+    stays(source, why);
+  });
+});
+
+describe("the error of a failed load, under another name", () => {
+  const KNOWN = `const known = (ctx: QueryCtx, id: ItemId, cache: Map<ItemId, Promise<Item>>) => { let p = cache.get(id); if (!p) { p = sure(ctx, id); cache.set(id, p); } return p; };\n`;
+  const caught = (then: string, more = "", before = "", after = "") => `${KNOWN}${more}${f(`const cache = new Map<ItemId, Promise<Item>>(); const out: unknown[] = []; ${before} for (const k of ids) { try { out.push((await known(ctx, k, cache)).name); } catch (e) { ${then} } } ${after} return out;`, "query")}`;
+  it.each<[string, string]>([
+    ["by a constant", caught("const err = e as Error; out.push(err.message);")],
+    ["by a helper that reads it", caught("out.push(textOf(e));", "function textOf(e: unknown): string { return e instanceof Error ? e.message : String(e); }\n")],
+    ["by two helpers", caught("out.push(told(e));", "const textOf = (x: unknown) => (typeof x === \"object\" && x !== null && \"message\" in x ? (x as Error).message : \"?\");\nfunction told(e: unknown) { const err = e; return \"no: \" + textOf(err); }\n")],
+    ["as its text", caught("out.push((e as Error).toString());")],
+  ])("read, %s: converts", async (_, source) => {
+    await converts(source);
+  });
+  const KEEP = "const errs = new Set<unknown>();";
+  it.each<[string, string]>([
+    ["kept, by a constant", caught("const err = e; errs.add(err);", "", KEEP, "out.push(errs.size);")],
+    ["kept, by a variable", caught("let err: unknown; err = e; errs.add(err);", "", KEEP, "out.push(errs.size);")],
+    ["compared, by a constant", caught("const err = e; out.push(err === last); last = err;", "", "let last: unknown;")],
+    ["given back by a helper", caught("errs.add(same(e));", "const same = (x: unknown) => x;\n", KEEP, "out.push(errs.size);")],
+    ["kept by a helper of a helper", caught("told(e, errs);", "const keep = (x: unknown, all: Set<unknown>) => all.add(x);\nfunction told(e: unknown, all: Set<unknown>) { keep(e, all); }\n", KEEP, "out.push(errs.size);")],
+    ["kept by a helper through its `arguments`", caught("told(e);", "const errs = new Set<unknown>();\nfunction told(_: unknown) { errs.add(arguments[0]); }\n")],
+    ["taken apart by a helper", caught("out.push(told(e as Error));", "const told = ({ stack }: Error) => stack;\n")],
+    ["written to by a helper", caught("told(e as Error); out.push((e as Error).message);", 'function told(e: Error) { e.message += "!"; }\n')],
+    ["given to a package", caught("out.push(told(e));", 'import { told } from "some-errors";\n')],
+    ["written as text by a class of its own", caught("out.push((e as Error).toString());", "class Odd extends Error { n = 0; toString() { return String(++this.n); } }\nexport const odd = () => new Odd();\n")],
+  ])("%s: stays", (_, source) => {
+    stays(source, /more is done with the error than to read its message|outlives a call/);
+  });
+});

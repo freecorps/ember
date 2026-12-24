@@ -1563,7 +1563,7 @@ export class Held {
       const f = ts.isCallExpression(p) && p.expression !== x && !p.arguments.some(ts.isSpreadElement) ? this.a.functionOf(p.expression) : undefined;
       const to = f?.body && !f.asteriskToken && !usesArguments(f) ? paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)] : undefined;
       if (to && ts.isIdentifier(to.name) && !to.initializer && !to.dotDotDotToken && !this.a.reassigned(to)) return !!names.set(to, f!.body!);
-      if (ts.isTypeOfExpression(p)) return true;
+      if (ts.isTypeOfExpression(p) || testOf(x)) return true; // (`if (!e)`, `e !== null`)
       if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InKeyword) return p.right === x && ts.isStringLiteralLike(p.left);
       // (To the \`catch\` around this one, which is asked for by itself: with none in it that may have it first.)
       if (ts.isThrowStatement(p)) return this.a.declOf(e) === name.parent && fnOf(p) === (ts.isCatchClause(by) ? fnOf(by) : by) && !triesAround(p, body).length;
