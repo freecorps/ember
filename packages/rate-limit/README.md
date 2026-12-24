@@ -95,6 +95,9 @@ These are as in Convex, and **not** as in the main entry:
 - **A fixed window with no `start`** begins at another moment for each name and key. Once a bucket is in use, its windows
   follow the one stored: a new `start` counts from the next `reset`.
 - **`reserve` takes more than the capacity** at once, up to `capacity + maxReserved` (no `maxReserved`: any count).
+- **The numbers of a config are not checked**, here or there: what comes of one is Convex's arithmetic. With `rate: 0` there is
+  what there is at first (`capacity`), and no more; with a `capacity` (or a `rate`, without one) below the `count`, a negative
+  one included, the call throws (`... exceeds -1.`); with `NaN` or a `period` of 0 it throws too.
 - **`getValue`** answers the state as last stored (`{ value, ts, shard, config }`), not brought up to now.
 
 What is not as in Convex:
@@ -104,8 +107,8 @@ What is not as in Convex:
 | In a query or a mutation | every call returns a Promise | every call returns its value (Ember's are synchronous); in an action, a Promise. A hook's `key` function is synchronous too |
 | A limit | for the whole deployment | exact **per shard** (see "Limits" below) |
 | `shards`, `applyUpdates: "asynchronously"` | spread a busy limit's writes | refused, by type and with an error: a limit has one row per name and key, always exact. `shards: 1` and `"transactionally"` are accepted; `sampleShards` has no effect |
-| A negative `rate` or `capacity`, a `period` that is not above 0 | not checked | refused. `rate: 0` is as in Convex: what there is at first (`capacity`), and no more |
-| `retryAfter` | may be a fraction of a ms | rounded up to a whole ms |
+| `retryAfter` | may be a fraction of a ms | rounded up to a whole ms (with a negative `rate` it is behind: down) |
+| `credit` with a `period` of 0, or an infinite one | stores `NaN`: every later call on that key throws, until a `reset` | the `credit` throws |
 | The start of a fixed window with no `start` | random, another after each `reset` | derived from the name and the key, the same after a `reset` |
 | `key: ""` | a key of its own | the same as no key |
 | Buckets nobody uses | their rows stay | deleted by the GC (`config.gc`) once they are full under the config of their last write, and not before a day after it (`gc: { ttlMs }` adds to that). A call that comes later finds a full bucket. That is another answer than Convex's only if its config is slower than the one of the last write, and would not have filled the bucket in that time (100 a minute, then, a day later, 100 a month) |

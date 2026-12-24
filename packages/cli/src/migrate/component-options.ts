@@ -21,17 +21,15 @@ interface Rule {
   is: (v: Value) => boolean;
   /** A value that is not read in the code is let be: a call with one that is refused fails, and says why. */
   isLoose?: true;
-  /** A number that is not read in the code is let be, where it is written out as this option: what Convex takes is taken as it is there. */
-  isAnyNumber?: true;
+  /** A type that does not have it proves nothing: the value may have it all the same. */
+  isHidden?: true;
 }
-const above = (n: number, takes: string): Rule => ({ takes, is: (v) => typeof v === "number" && v > n && Number.isFinite(v) });
-const from = (n: number, takes: string): Rule => ({ takes, is: (v) => typeof v === "number" && v >= n && Number.isFinite(v) });
 const whole = (max: number): Rule => ({ takes: `a whole number from 1 to ${max}`, is: (v) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= max });
 const only = (value: Value, takes = `only \`${JSON.stringify(value)}\``): Rule => ({ takes, is: (v) => v === value });
 /** By the Convex package and the option's name, wherever it is in what is given. A function that is given for one is no value: refused. */
 const VALUES: Readonly<Record<string, Readonly<Record<string, Rule>>>> = {
   "@convex-dev/workpool": { maxParallelism: whole(1000), maxAttempts: whole(Number.MAX_SAFE_INTEGER), base: { takes: "a number from 1 up", is: (v) => typeof v === "number" && v >= 1 } },
-  "@convex-dev/rate-limiter": { rate: { ...from(0, "a number from 0 up"), isAnyNumber: true }, period: { ...above(0, "a number above 0"), isAnyNumber: true }, capacity: { ...from(0, "a number from 0 up"), isAnyNumber: true }, shards: only(1), applyUpdates: only("transactionally") },
+  "@convex-dev/rate-limiter": { shards: { ...only(1), isHidden: true }, applyUpdates: { ...only("transactionally"), isHidden: true } },
   "@convex-dev/migrations": { batchSize: { ...whole(4096), isLoose: true }, defaultBatchSize: { ...whole(4096), isLoose: true } },
   "@convex-dev/agent": { vectorSearch: only(false), textSearch: only(false, "only `false`, unless the component is installed with `{ config: { search: true } }`") },
 };
@@ -215,7 +213,7 @@ export class ComponentOptions {
         const hit = Object.hasOwn(values, p.name) ? undefined : visit(own, names[p.name]!, depth + 1);
         if (hit !== undefined) return hit;
       }
-      return undefined;
+      return Object.keys(names).some((k) => Object.hasOwn(values, k) && values[k]!.isHidden && !bound.getProperty(k)) ? false : undefined;
     };
     const hit = visit(checker.getTypeAtLocation(x), shape, 0);
     if (hit === false) this.unread(x, to);
@@ -225,7 +223,7 @@ export class ComponentOptions {
   private value(e: ts.Expression, rule: Rule, to: To, key: string): void {
     const all = this.valuesOf(e);
     const bad = all?.find((v) => v !== undefined && v !== null && !rule.is(v));
-    const isLetBe = (): boolean => !!rule.isLoose || isGood(this.a.checker, this.a.checker.getTypeAtLocation(e), rule) || (!!rule.isAnyNumber && isNumber(this.a.checker.getTypeAtLocation(skipOuter(e)), rule));
+    const isLetBe = (): boolean => !!rule.isLoose || isGood(this.a.checker, this.a.checker.getTypeAtLocation(e), rule);
     if (all ? bad !== undefined : !isLetBe()) this.refused(e, key, rule, to, all ? undefined : "is not read here, and ");
   }
   /** The values that an expression may have, by the literals that make it; undefined: they are not all seen. */
@@ -293,8 +291,6 @@ function isGood(checker: ts.TypeChecker, t: ts.Type, rule: Rule): boolean {
   if (t.flags & ts.TypeFlags.BooleanLiteral) return rule.is(checker.typeToString(t) === "true");
   return t.isLiteral() && typeof t.value !== "object" && rule.is(t.value);
 }
-/** A number of which no more is known (never `any`), or one of a union that the rule takes; or none (`capacity?: number`), which the entry takes as Convex does. */
-const isNumber = (t: ts.Type, rule: Rule): boolean => (t.isUnion() ? t.types.every((x) => isNumber(x, rule)) : t.isNumberLiteral() ? rule.is(t.value) : !!(t.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.Undefined)));
 /** A number, a text: what is read of it changes nothing. */
 const isPlain = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isPlain) : !!(t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
 const isLiteral = (e: ts.Expression): boolean => {
