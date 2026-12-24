@@ -330,10 +330,12 @@ again, so the shard stops growing but does not get smaller.
 
 Slice 2 must not be released before slice 3: an export would leave the bodies out.
 
-## 13. Decisions asked for
+## 13. Decisions
 
-1. **31 days instead of 24 h** before a deleted body goes. I recommend it: without it, moving a body out of the row takes away
-   the restore that the row had. It costs one more month of R2 storage for each deleted body.
-2. **1 GiB as the cap** on bytes that wait for the copy. Some 4,300 bodies of 250 KB: an app that writes one a second gets
-   through more than an hour without R2.
+Decided on 2026-12-24, as proposed:
+
+1. **31 days instead of 24 h** before a deleted body goes. Without it, moving a body out of the row takes away the restore
+   that the row had. It costs one more month of R2 storage for each deleted body.
+2. **1 GiB for each shard as the cap** on bytes that wait for the copy. Some 4,300 bodies of 250 KB: an app that writes one a
+   second gets through more than an hour without R2.
 3. **Lone surrogates are refused** instead of stored changed.
