@@ -254,13 +254,61 @@ export class Database {
     const hit = this.origins.get(e);
     if (hit) return hit;
     const found = new Set<Held>();
-    if (!this.mayRun(e)) this.roots(ts.isSpreadElement(e) ? e.expression : e, e, found);
+    const g = this.callback(e);
+    const own = this.paramOf(e);
+    if (own) found.add(own);
+    else if (g?.body && g !== skipOuter(e)) for (const d of this.outline(g.body).sees) void (this.isOf(d, g) || found.add(d)); // (`begin(lentOf, title)`)
+    else if (!this.mayRun(e)) this.roots(ts.isSpreadElement(e) ? e.expression : e, e, found);
     else found.add("any");
     const out = found.has("any") ? this.outline(e).sees : new Set([...found].filter((d) => typeof d !== "string"));
     this.origins.set(e, out);
     return out;
   }
   private readonly origins = new Map<ts.Node, ReadonlySet<ts.Node>>();
+  /** What the function that `e` is, or the functions in it, change when they are called; and the parameters around it that they call. */
+  changedBy(e: ts.Expression): { changes: ReadonlySet<ts.Node>; calls: ReadonlySet<ts.Node> } {
+    const own = this.paramOf(e);
+    if (own) return { changes: new Set(), calls: new Set([own]) };
+    const g = this.callback(e);
+    const n = g?.body ?? e;
+    if (!g && !this.mayRun(e)) return { changes: new Set(), calls: new Set() };
+    return { changes: new Set([...this.outline(n).changes.keys()].filter((d) => !g || !this.isOf(d, g))), calls: this.calledIn(n) };
+  }
+  /** The parameter that `e` names, of a function or an object with one: what runs is what a call of the function around it gives. */
+  private paramOf(e: ts.Expression): ts.Declaration | undefined {
+    const x = skipOuter(e);
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    return d && ts.isParameter(ownerOf(d)) && this.a.checker.getTypeAtLocation(x).getCallSignatures().length > 0 && !this.a.ctxPath(x) ? d : undefined;
+  }
+  /**
+   * The parameters, of a function that `n` is in, that `n` calls, or a function that it calls, where what they run is not known
+   * there: `count()`, `given.count()`. (races.ts asks what each call gives for them.)
+   */
+  calledIn(n: ts.Node): ReadonlySet<ts.Node> {
+    const hit = this.callees.get(n);
+    if (hit) return hit;
+    const out = new Set<ts.Node>();
+    this.callees.set(n, out); // (one that calls itself: nothing new)
+    const add = (e: ts.Expression): void => {
+      let x = skipOuter(e);
+      while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) x = skipOuter(x.expression);
+      const d = ts.isIdentifier(x) && !this.a.ctxPath(x) ? this.a.declOf(x) : undefined;
+      if (d && ts.isParameter(ownerOf(d)) && !this.isIn(d, n)) out.add(d);
+    };
+    const visit = (x: ts.Node): void => {
+      if (ts.isTypeNode(x)) return;
+      if (ts.isCallExpression(x)) {
+        const fs = this.targets(x.expression);
+        const by = this.a.checker.getResolvedSignature(x)?.declaration;
+        if (!fs && by && this.isSeen(by)) add(x.expression);
+        for (const f of fs ?? []) if (f.body) for (const d of this.calledIn(f.body)) if (this.isOf(d, f)) for (const e of this.argsOf({ f, x }, ownerOf(d))) e && ts.isExpression(e) && add(e);
+      }
+      ts.forEachChild(x, visit);
+    };
+    visit(n);
+    return out;
+  }
+  private readonly callees = new Map<ts.Node, Set<ts.Node>>();
   /** Whether there may be code in what `e` gives: a function, an accessor. By its type, or where that says nothing, by what makes it. */
   private mayRun(e: ts.Expression, depth = 0): boolean {
     const x = skipOuter(e);
