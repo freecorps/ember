@@ -85,8 +85,8 @@ export function schemaRollbackLines(r: SchemaRollback, o: { env: string; allowed
     `  - no document data is deleted. A shard with documents holding a field only ${short(r.current)} has refuses ${short(r.target)}:`,
     `    it stays on ${short(r.current)} and answers nothing (MigrationRefused) until ${short(r.current)} is deployed again`,
     `  - columns only ${short(r.current)} has that are empty, and its indexes (db, aggregate, search), are dropped`,
-    `  - deploying ${short(r.current)} again rebuilds those indexes with a backfill (queries on them fail with IndexNotReady`,
-    `    until it ends), and also the intact indexes of tables ${short(r.target)} does not declare`,
+    `  - deploying ${short(r.current)} again rebuilds those indexes (on a shard that is not small, queries on them fail with`,
+    `    IndexNotReady until the backfill ends), and also the intact indexes of tables ${short(r.target)} does not declare`,
     `  \`ember deploy --preflight ${envFlag}\` shows, shard by shard, what would be dropped or refused`,
     o.allowed
       ? `  ${o.dryRun ? "a real deploy would go ahead" : "deploying anyway"}: ${ALLOW_SCHEMA_ROLLBACK_FLAG} was passed`

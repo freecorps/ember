@@ -16,7 +16,7 @@ const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replica
 const DUE_FLAG_ON = ["test/due-indexes.test.ts", "test/killed-jobs.test.ts"];
 // The transaction guard's test hook (#493, src/cut-test.ts): stops a turn at a write, as a kill by the memory limit does.
 // A build-time constant of the `cut` project only, inert unless a test sets a target.
-const CUT_FLAG_ON = ["test/turn-guard.test.ts", "test/accept-sweep-boots.test.ts", "test/accept-sweep-turns.test.ts", "test/accept-sweep-rollback.test.ts", ...[1, 2, 3, 4].map((n) => `test/accept-sweep-twice-${n}.test.ts`)];
+const CUT_FLAG_ON = ["test/turn-guard.test.ts", "test/accept-sweep-boots.test.ts", "test/accept-sweep-turns.test.ts", "test/accept-sweep-rollback.test.ts", ...[1, 2, 3, 4, 5].map((n) => `test/accept-sweep-twice-${n}.test.ts`)];
 // In both projects (#218 slice 8, D-87): the singleton guard runs the `global` layout with pushed replicas in
 // `runtime` (an environment created before slice 8) and a new environment in `replicas` (born bucketed, #218 slice 8,
 // and in the pull layout, #220 slice 3), each with its own exact expectations.

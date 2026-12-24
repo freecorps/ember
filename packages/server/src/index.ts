@@ -174,6 +174,7 @@ export {
   type MigrationReport,
   type MigrationStep,
   type BackfillProgress,
+  type IndexBuildBudget,
 } from "./migrate.ts";
 export { makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 export { convexTableNumber, isConvexId, isForeignId, makeConvexId, foreignTableOf, parseForeignIds, mergeForeignIds, FOREIGN_IDS_META, type ForeignIds } from "./foreignIds.ts";

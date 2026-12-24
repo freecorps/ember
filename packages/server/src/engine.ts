@@ -49,6 +49,9 @@ import {
   stagedIndexes,
   storedVersion,
   type BackfillProgress,
+  smallIndexes,
+  type IndexBuild,
+  type IndexBuildBudget,
   type MigrationPlan,
   type MigrationReport,
   type E2eeAllow,
@@ -113,6 +116,12 @@ export interface CreateEngineOptions {
    * conversion). Existing tables keep theirs: 2 and 3 both stay readable.
    */
   compactFormat?: CompactFormat;
+  /**
+   * Indexes that `migrate()` may build itself, in the migration's transaction, for a schema change over existing rows (#503):
+   * at most this many rows and bytes over all of them together. The rest, and without it every one, is staged
+   * (`backfillStep`).
+   */
+  indexBuildBudget?: IndexBuildBudget;
   /** The shard this engine serves (`<kind>:<key>`), for functions declared with `shard:`; unknown = not checked. */
   shardName?: () => string | null | undefined;
   /** The secrets `ctx.tokens.mint` signs with (`tokenKeys`), read at each use. Without it, `mint` throws `TokenSecretMissing`. */
@@ -459,7 +468,12 @@ type MutationState = {
 export interface Engine {
   readonly manifest: SchemaManifest;
   /** Idempotent. Plans and applies the schema (throws MigrationRefused), using `_ember_meta`. */
-  migrate(): MigrationReport;
+  migrate(o?: { build?: boolean }): MigrationReport;
+  /**
+   * Whether `migrate()` would build indexes itself (`indexBuildBudget`), for a caller that has something to write down first;
+   * `migrate({ build: false })` stages them all. Reads only. Nothing may write between the two: `migrate()` applies this plan.
+   */
+  buildsIndexes(): boolean;
   /** Dry run of `migrate()`. */
   planMigration(): MigrationPlan;
   /**
@@ -795,6 +809,9 @@ class EngineImpl implements Engine {
   private readonly topRowid = new Map<string, number>();
   private readonly compact: boolean;
   private readonly compactFormat: CompactFormat | undefined;
+  private readonly indexBuildBudget: IndexBuildBudget | undefined;
+  /** `buildsIndexes`' plan, for the `migrate()` after it. */
+  private planned: { plan: MigrationPlan; indexes: IndexBuild[] } | undefined;
   private readonly e2eeAllow: CreateEngineOptions["e2eeAllow"];
   private readonly scopes: ComponentScopes;
   private readonly shardName: () => string | null | undefined;
@@ -835,6 +852,7 @@ class EngineImpl implements Engine {
     this.scopes = scopesOf(o.schema);
     this.compact = (o.tableStorage ?? "compact") === "compact";
     this.compactFormat = o.compactFormat;
+    this.indexBuildBudget = o.indexBuildBudget;
     this.e2eeAllow = o.e2eeAllow;
     for (const [name, t] of Object.entries(this.manifest.tables)) {
       const layout: Layout = tableLayout(name, t);
@@ -884,7 +902,20 @@ class EngineImpl implements Engine {
 
   // ------------------------------------------------------------------------------------------ schema
 
-  migrate(): MigrationReport {
+  buildsIndexes(): boolean {
+    if (!this.indexBuildBudget || storedVersion(this.driver) === this.manifest.version) return false;
+    return (this.planned = this.plan()).indexes.length > 0;
+  }
+
+  /** What a schema change does, and the indexes it builds itself. */
+  private plan(build = true): { plan: MigrationPlan; indexes: IndexBuild[] } {
+    const plan = this.planMigration();
+    return { plan, indexes: build && this.indexBuildBudget ? smallIndexes(this.driver, plan, this.manifest, this.kinds, this.indexBuildBudget) : [] };
+  }
+
+  migrate(o?: { build?: boolean }): MigrationReport {
+    const planned = this.planned;
+    this.planned = undefined;
     const snap = readBootSnapshot(this.driver);
     // Before any write: a runtime rolled back under a newer one must not convert (and re-mark) the shard.
     const stored = snap.meta ? storageMarker(snap.meta.get("storage")) : undefined;
@@ -912,7 +943,8 @@ class EngineImpl implements Engine {
     if (from === this.manifest.version) {
       report = { changed: false, fromVersion: from, toVersion: this.manifest.version, steps: [], staged: stagedIndexes(this.driver) };
     } else {
-      report = applyMigration(this.driver, planMigration(this.driver, this.manifest, this.kinds, this.planOptions()), this.manifest);
+      const { plan, indexes } = planned ?? this.plan(o?.build);
+      report = applyMigration(this.driver, plan, this.manifest, { kinds: this.kinds, indexes: o?.build === false ? [] : indexes });
     }
     // Also after a schema change: a table skipped before (columns, size, a failed conversion) may convert now.
     if (this.storageBehind() || (this.compact && report.changed)) {

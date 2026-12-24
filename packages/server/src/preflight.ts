@@ -21,7 +21,7 @@ export type PreflightResult =
       /** false when the database already has this schema version (nothing would run). */
       changed: boolean;
       steps: PreflightStep[];
-      /** Indexes the migration would create staged (backfilled in the background before they can be queried). */
+      /** Indexes over existing rows: the migration builds the small ones itself (`indexBuildBudget`), the others are backfilled in the background before they can be queried. */
       staged: Array<{ table: string; index: string; kind: string }>;
       /** Classic tables `migrate()` would try to convert to compact storage; `skipped`: why it would not (yet). */
       conversions: Array<{ table: string; skipped?: string }>;

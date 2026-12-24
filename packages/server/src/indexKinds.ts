@@ -44,6 +44,12 @@ export interface IndexKind<Config = any, QueryArg = any> {
    * Omit when the objects need no backfill.
    */
   backfill?(layout: TableLayout, spec: IndexSpec): string;
+  /**
+   * What `backfill` costs for each stored byte of a row, in those of a plain index (1): a migration builds the indexes of
+   * small tables itself, within a budget (`EmberConfig.indexBuildBudget`). Omit for a kind that is always backfilled in the
+   * background.
+   */
+  buildWeight?(spec: IndexSpec): number;
   /** Runs a query through the index. `data` lands in the read set entry. */
   query?(env: IndexQueryEnv, arg: QueryArg): { docs: Doc[]; data?: unknown };
   /** Reactivity: whether `change` may alter a result recorded as `entry`. Default: any change to the table. */

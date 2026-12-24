@@ -2,6 +2,7 @@
 // pragma_table_xinfo, plus the manifest stored in `_ember_meta` to know old field shapes), produce steps, apply
 // them in one transaction. New indexes on tables with data are *staged*: created at once, kept current by every
 // write, and filled by `backfillStep(limit)` in chunks; they cannot be queried until the backfill finishes.
+// Within a budget the migration fills the small ones itself, in that transaction (`smallIndexes`, #503).
 //
 //   new table                              createTable (indexes ready)
 //   new optional field stored in _json     noop
@@ -259,9 +260,12 @@ function readDroppedTables(driver: SqlDriver): Record<string, TableManifest> {
   return row ? (JSON.parse(String(row.value)) as Record<string, TableManifest>) : {};
 }
 
+/** What a plan was made from: `applyMigration` does not read and parse it a second time (the manifest of a large app is some 400 KB). */
+const plannedFrom = new WeakMap<MigrationPlan, Pick<Introspection, "stored" | "dropped" | "tables">>();
+
 /** The dropped tables once `next` applies: those it leaves out as the schema before it had them, never one it has. */
-function droppedTables(driver: SqlDriver, next: SchemaManifest): Record<string, TableManifest> {
-  const kept = { ...readDroppedTables(driver), ...readStoredManifest(driver, true)?.tables };
+function droppedTables(from: Pick<Introspection, "stored" | "dropped">, next: SchemaManifest): Record<string, TableManifest> {
+  const kept = { ...from.dropped, ...from.stored?.tables };
   return Object.fromEntries(Object.entries(kept).filter(([table]) => !Object.hasOwn(next.tables, table) && !isProjectionTable(table)));
 }
 
@@ -411,7 +415,9 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
     if (isProjectionTable(table)) steps.push({ op: "dropTable", table, reason: "the projection has no named target any more", sql: [...dropTableSql(table, have), ...forgetTargetSql(driver, table)] });
     else steps.push({ op: "keepTable", table, reason: "table removed from the schema; its data is kept" });
   }
-  return { fromVersion: cur.stored?.version ?? null, toVersion: next.version, steps, ok: !steps.some((s) => s.op === "refuse") };
+  const plan: MigrationPlan = { fromVersion: cur.stored?.version ?? null, toVersion: next.version, steps, ok: !steps.some((s) => s.op === "refuse") };
+  plannedFrom.set(plan, { stored: cur.stored, dropped: cur.dropped, tables: cur.tables });
+  return plan;
 }
 
 const TWO_STEP = "deploy it as v.optional(...) first, fill it with a data migration (@freecorps/ember-migrations, `ember migrations run`), then make it required";
@@ -909,8 +915,11 @@ function planTable(
 
 // ------------------------------------------------------------------------------------------------ apply
 
-/** Applies a plan in one (nestable) transaction and records the manifest. Throws MigrationRefused. */
-export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: SchemaManifest): MigrationReport {
+/**
+ * Applies a plan in one (nestable) transaction and records the manifest. Throws MigrationRefused. `build`: also builds these
+ * indexes in that transaction (`smallIndexes`); the others stay staged, as every one does without it.
+ */
+export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: SchemaManifest, build?: { kinds: ReadonlyMap<string, IndexKind>; indexes: readonly IndexBuild[] }): MigrationReport {
   if (!plan.ok) {
     const reasons = plan.steps.filter((s): s is Extract<MigrationStep, { op: "refuse" }> => s.op === "refuse").map((s) => `${s.table}: ${s.reason}`);
     throw new EmberError("MigrationRefused", `Schema migration refused:\n  ${reasons.join("\n  ")}`, { steps: plan.steps });
@@ -935,10 +944,14 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
         );
       }
     }
+    // Before the new manifest is written: were only a part of this transaction ever saved (#493), the next boot would still
+    // find the old one, drop these indexes and make them again.
+    if (build) for (const x of build.indexes) buildIndex(driver, next, build.kinds, x);
     const put = (key: string, value: string) =>
       driver.exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES (?, ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, key, value);
     // Written only when it changes: most schemas never drop a table.
-    const [was, dropped] = [JSON.stringify(readDroppedTables(driver)), JSON.stringify(droppedTables(driver, next))];
+    const from = plannedFrom.get(plan) ?? { stored: readStoredManifest(driver, true), dropped: readDroppedTables(driver) };
+    const [was, dropped] = [JSON.stringify(from.dropped), JSON.stringify(droppedTables(from, next))];
     put("manifest", JSON.stringify(next));
     put("version", next.version);
     if (dropped !== was) put(DROPPED_TABLES_META, dropped);
@@ -1000,8 +1013,6 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
     if (!job) return { done: true, processed: 0 };
     const table = String(job.tbl);
     const index = String(job.name);
-    const cursor = Number(job.cursor);
-    const until = Number(job.until);
     const t = m.tables[table];
     const finish = () => driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index);
     if (!t) {
@@ -1012,63 +1023,145 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       if (index === CREATION_INDEX.name) driver.exec(`DROP INDEX IF EXISTS ${q(`${table}__${index}`)}`);
       return { done: stagedIndexes(driver).length === 0, table, index, processed: 0, indexReady: true };
     }
-    const spec = t.indexes.find((i) => i.name === index);
-    const isDb = String(job.kind) === "db";
-    let processed: number;
-    let end: number;
-    if (isDb || spec?.kind === AGGREGATE_KIND) {
-      // One read of the batch's rows (the index's own fields only, not whole documents): its size and last rowid are
-      // the step's boundary.
-      const fields = isDb ? indexFields(t, index)! : aggregateFields(spec as AggregateSpec);
-      // An aggregate reading an encrypted field also reads `_e2ee` (to leave encrypted documents out, below).
-      const clearOnly = !isDb && readsEncrypted(t.e2ee, spec!);
-      const { layout, select } = projectLayout(tableLayout(table, t), clearOnly ? [...fields, "_e2ee"] : fields);
-      const batch = rows(
-        driver,
-        `SELECT "_rowid", ${select} FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?`,
-        cursor,
-        until,
-        limit,
-      );
-      processed = batch.length;
-      end = processed ? Number(batch[processed - 1]!._rowid) : until;
-      if (isDb) {
-        // One UPDATE per row: on DO SQLite an `UPDATE … FROM (VALUES …)` bills three rows read per row (one here). A
-        // sparse index skips the rows missing a field: their key stays NULL (the column was added empty).
-        const sparse = spec?.kind === "db" && spec.sparse === true;
-        for (const row of batch) {
-          const key = indexKey(decodeRow(layout, row), fields, sparse);
-          if (key) driver.exec(`UPDATE ${q(table)} SET ${q(keyColumn(index))} = ? WHERE "_rowid" = ?`, key, row._rowid as number);
-        }
-      } else if (processed > 0) {
-        // Live writes skip rows in (cursor, until]; the batch's documents are added here once, one write per group.
-        const agg = new AggregateMaintainer((sql, ...p) => driver.exec(sql, ...p).rows, table, t.document);
-        let docs = batch.map((row) => decodeRow(layout, row));
-        // `.e2ee()`: an aggregate reading an encrypted field counts documents in clear only.
-        if (clearOnly) docs = docs.filter((d) => !isEncryptedDoc(d));
-        agg.addAll(spec as AggregateSpec, docs);
-      }
-    } else {
-      // A kind's own backfill statement reads the window itself: only its boundary here.
-      const boundary = rows(
-        driver,
-        `SELECT max("_rowid") AS m, count(*) AS n FROM (SELECT "_rowid" FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?)`,
-        cursor,
-        until,
-        limit,
-      )[0]!;
-      processed = Number(boundary.n);
-      end = boundary.m === null ? until : Number(boundary.m);
-      if (processed > 0 && spec) {
-        const sql = kinds.get(spec.kind)?.backfill?.(tableLayout(table, t), spec);
-        if (sql) driver.exec(sql, cursor, end);
-      }
-    }
-    const ready = end >= until || processed < limit;
-    if (ready) finish();
-    else driver.exec(`UPDATE "_ember_indexes" SET "cursor" = ? WHERE "tbl" = ? AND "name" = ?`, end, table, index);
-    return { done: ready && stagedIndexes(driver).length === 0, table, index, processed, indexReady: ready };
+    return fillIndex(driver, t, kinds, job, limit);
   });
+}
+
+/** The index's work for the next `limit` rows of a staged index (`job`, its `_ember_indexes` row), and the cursor's move. In a transaction. */
+function fillIndex(driver: SqlDriver, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, job: SqlRow, limit: number): BackfillProgress {
+  const table = String(job.tbl);
+  const index = String(job.name);
+  const cursor = Number(job.cursor);
+  const until = Number(job.until);
+  const spec = t.indexes.find((i) => i.name === index);
+  const isDb = String(job.kind) === "db";
+  let processed: number;
+  let end: number;
+  if (isDb || spec?.kind === AGGREGATE_KIND) {
+    // One read of the batch's rows (the index's own fields only, not whole documents): its size and last rowid are
+    // the step's boundary.
+    const fields = isDb ? indexFields(t, index)! : aggregateFields(spec as AggregateSpec);
+    // An aggregate reading an encrypted field also reads `_e2ee` (to leave encrypted documents out, below).
+    const clearOnly = !isDb && readsEncrypted(t.e2ee, spec!);
+    const { layout, select } = projectLayout(tableLayout(table, t), clearOnly ? [...fields, "_e2ee"] : fields);
+    const batch = rows(
+      driver,
+      `SELECT "_rowid", ${select} FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?`,
+      cursor,
+      until,
+      limit,
+    );
+    processed = batch.length;
+    end = processed ? Number(batch[processed - 1]!._rowid) : until;
+    if (isDb) {
+      // One UPDATE per row: on DO SQLite an `UPDATE … FROM (VALUES …)` bills three rows read per row (one here). A
+      // sparse index skips the rows missing a field: their key stays NULL (the column was added empty).
+      const sparse = spec?.kind === "db" && spec.sparse === true;
+      for (const row of batch) {
+        const key = indexKey(decodeRow(layout, row), fields, sparse);
+        if (key) driver.exec(`UPDATE ${q(table)} SET ${q(keyColumn(index))} = ? WHERE "_rowid" = ?`, key, row._rowid as number);
+      }
+    } else if (processed > 0) {
+      // Live writes skip rows in (cursor, until]; the batch's documents are added here once, one write per group.
+      const agg = new AggregateMaintainer((sql, ...p) => driver.exec(sql, ...p).rows, table, t.document);
+      let docs = batch.map((row) => decodeRow(layout, row));
+      // `.e2ee()`: an aggregate reading an encrypted field counts documents in clear only.
+      if (clearOnly) docs = docs.filter((d) => !isEncryptedDoc(d));
+      agg.addAll(spec as AggregateSpec, docs);
+    }
+  } else {
+    // A kind's own backfill statement reads the window itself: only its boundary here.
+    const boundary = rows(
+      driver,
+      `SELECT max("_rowid") AS m, count(*) AS n FROM (SELECT "_rowid" FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?)`,
+      cursor,
+      until,
+      limit,
+    )[0]!;
+    processed = Number(boundary.n);
+    end = boundary.m === null ? until : Number(boundary.m);
+    if (processed > 0 && spec) {
+      const sql = kinds.get(spec.kind)?.backfill?.(tableLayout(table, t), spec);
+      if (sql) driver.exec(sql, cursor, end);
+    }
+  }
+  const ready = end >= until || processed < limit;
+  if (ready) driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index);
+  else driver.exec(`UPDATE "_ember_indexes" SET "cursor" = ? WHERE "tbl" = ? AND "name" = ?`, end, table, index);
+  return { done: ready && stagedIndexes(driver).length === 0, table, index, processed, indexReady: ready };
+}
+
+/** How much a migration may index in its own transaction: rows and stored bytes, over all its indexes together. */
+export type IndexBuildBudget = { rows: number; bytes: number };
+
+/** What an index costs whatever its rows (its statements), in rows of the budget. */
+const INDEX_COST = 5;
+/** Rows whose sizes are read to see what fits, in budgets: a table past it is taken as large. */
+const LOOK = 10;
+
+/**
+ * The indexes that `plan` stages and that fit the budget (#503): the migration builds them itself, whole, the smallest first,
+ * so that the request that wakes a shard finds them ready. The others stay staged. Reads only, of the tables as they are
+ * before the plan. An external index has no `buildWeight`, and never is among them: its backfill only fills the outbox.
+ *
+ * The budget is what bounds the wake. A row counts with all its stored bytes, because setting an index key writes the whole
+ * row again, times what the kind says a byte costs it (`IndexKind.buildWeight`). SQLite knows a value's size without reading
+ * it. A table is read up to one row more than fits, and all of them together up to `LOOK` budgets.
+ */
+export function smallIndexes(driver: SqlDriver, plan: MigrationPlan, next: SchemaManifest, kinds: ReadonlyMap<string, IndexKind>, budget: IndexBuildBudget): IndexBuild[] {
+  const have = plannedFrom.get(plan)?.tables;
+  if (!plan.ok || !have) return [];
+  let look = budget.rows * LOOK;
+  const sizes = new Map<string, { rows: number; bytes: number } | null>();
+  const sizeOf = (table: string) => {
+    let size = sizes.get(table);
+    if (size === undefined) {
+      const limit = Math.min(budget.rows, look) + 1;
+      const values = [...have.get(table)!.columns.keys()].filter((c) => c !== "_rowid" && c !== "_id" && c !== "_creationTime").map(q);
+      // One sum for each column: DO SQLite bounds an expression's depth. Sizes inside, or the subquery would read the values.
+      const [sums, inner] = [values.map((_, i) => `, sum("s${i}") AS "s${i}"`).join(""), values.map((c, i) => `octet_length(${c}) AS "s${i}"`).join(", ") || "1"];
+      const r = rows(driver, `SELECT count(*) AS n${sums} FROM (SELECT ${inner} FROM ${q(table)} LIMIT ?)`, limit)[0]!;
+      const n = Number(r.n);
+      look -= n;
+      size = n < limit ? { rows: n, bytes: values.reduce((a, _, i) => a + Number(r[`s${i}`] ?? 0), 0) } : null;
+      sizes.set(table, size);
+    }
+    return size;
+  };
+  const small = plan.steps.flatMap((step) => {
+    if (step.op !== "createIndex" || !step.staged) return [];
+    const { table, index } = step;
+    const spec = next.tables[table]?.indexes.find((i) => i.name === index);
+    const kind = spec && kinds.get(spec.kind);
+    const weight = spec && (spec.kind === "db" || spec.kind === AGGREGATE_KIND ? 1 : kind?.buildWeight?.(spec));
+    const size = weight === undefined ? null : sizeOf(table);
+    return size ? [{ table, index, rows: size.rows + INDEX_COST, bytes: size.bytes * weight! }] : [];
+  });
+  const share = (x: { rows: number; bytes: number }) => x.rows / budget.rows + x.bytes / budget.bytes;
+  const left = { ...budget };
+  return small
+    .sort((a, b) => share(a) - share(b))
+    .filter((x) => {
+      if (x.rows > left.rows || x.bytes > left.bytes) return false;
+      left.rows -= x.rows;
+      left.bytes -= x.bytes;
+      return true;
+    })
+    .map(({ table, index }) => ({ table, index }));
+}
+
+/** An index that a migration builds itself. */
+export type IndexBuild = { table: string; index: string };
+
+/** One of `smallIndexes`, just staged. One whose build fails stays so: its backfill says why, and the shard does not refuse all work for it. */
+function buildIndex(driver: SqlDriver, m: SchemaManifest, kinds: ReadonlyMap<string, IndexKind>, { table, index }: IndexBuild): void {
+  const staged = () => rows(driver, `SELECT "tbl", "name", "kind", "cursor", "until" FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index)[0];
+  try {
+    driver.transaction(() => fillIndex(driver, m.tables[table]!, kinds, staged()!, Number.MAX_SAFE_INTEGER));
+  } catch (e) {
+    // Unless SQLite ended the whole transaction (a full database), which takes the index's own row with it.
+    if (!staged()) throw e;
+  }
 }
 
 // ------------------------------------------------------------------------------------------------ compact storage
@@ -1103,6 +1196,9 @@ export function rowsUpTo(driver: SqlDriver, table: string, limit: number): numbe
  */
 export function compactTables(driver: SqlDriver, m: SchemaManifest, kinds: ReadonlyMap<string, IndexKind>, maxRows = COMPACT_MAX_ROWS): CompactReport {
   const report: CompactReport = { converted: [], skipped: [], pending: false };
+  // Most shards have no classic table left: one read says so, not one for each table.
+  const isClassic = (r: SqlRow) => Object.hasOwn(m.tables, String(r.name)) && !m.tables[String(r.name)]!.replicated && !storageOfSql(String(r.sql ?? ""), false).compact;
+  if (!rows(driver, `SELECT name, sql FROM sqlite_master WHERE type = 'table'`).some(isClassic)) return report;
   const cur = introspect(driver);
   const staged = new Set(stagedIndexes(driver).map((x) => x.table));
   const pinned = classicTables(driver);
