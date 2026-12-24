@@ -41,6 +41,8 @@ export const REGISTRY_DDL: string[] = [
   // deleted its entries (`erased`, slice 2c2), what the buckets answered to its announcement, and the walk under way
   // (global-indexes.ts, docs/design/routing.md §3.7).
   "CREATE TABLE IF NOT EXISTS gidx_builds (project TEXT NOT NULL, env TEXT NOT NULL, index_id TEXT NOT NULL, name TEXT NOT NULL, build INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, erased INTEGER NOT NULL DEFAULT 0, ready INTEGER NOT NULL DEFAULT 0, incs TEXT, secret_check TEXT, live_since TEXT, walk TEXT, PRIMARY KEY (project, env, index_id))",
+  // What an operator was shown and accepted as missing of `build` (`ember index ready --accept-missing`): JSON arrays of shard names.
+  "CREATE TABLE IF NOT EXISTS gidx_accepted (project TEXT NOT NULL, env TEXT NOT NULL, index_id TEXT NOT NULL, build INTEGER NOT NULL, offered TEXT, accepted TEXT, PRIMARY KEY (project, env, index_id))",
   // The Ember Dashboard's audit log and its CSRF key (apps/dashboard audit.ts; the dashboard also creates them).
   ...DASHBOARD_DDL,
 ];

@@ -9,6 +9,7 @@ import { dirTest } from "../src/directory.ts";
 import type { EmberConfig } from "../src/index.ts";
 import { GIDX_BUCKETS_PAGE, handleIndexAdmin, type GidxBucketAnswer } from "../src/index-admin.ts";
 import { Shard } from "../src/shard.ts";
+import { gidxStub } from "../src/stubs.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -30,7 +31,7 @@ const post = async (path: string, body: unknown): Promise<Answer> => {
   const json = (b: unknown, status = 200) => Response.json(b, { status });
   const r = await handleIndexAdmin(new Request(url, { method: "POST", body: JSON.stringify(body) }), url, {
     env: env as never, manifest: schema.manifest, json,
-    validShard: (s) => /^[a-z]+:.+$/.test(s),
+    validShard: (s) => /^(?!dropped:)[a-z]+:.+$/.test(s),
     arm: (s) => shardStub(s).gidxArm(s),
     error: (status, code, message) => json({ ok: false, error: { code, message } }, status),
   });
@@ -86,7 +87,10 @@ describe("a build, as the CLI drives it", () => {
     // A late `ready` of the same build has the `inc` from before.
     expect((await everywhere({ op: "ready", index: IX, build: 1 }, incs)).some((x) => x.answers[0] === true)).toBe(false);
 
+    const knowing = async (shard: string) => (await everywhere({ op: "known", shard })).filter((x) => x.answers[0] === true).length;
+    expect([await knowing("org:a"), await knowing("org:b")]).toEqual([1, 0]);
     expect((await everywhere({ op: "forget", shard: "org:a" })).filter((x) => x.answers[0] === true)).toHaveLength(1);
+    expect(await knowing("org:a")).toBe(0);
     expect(await lookup("a@example.test")).toEqual([[], false]);
     await everywhere({ op: "remove", index: IX, upTo: 1 });
     await vi.waitFor(async () => expect([...(await post("directory/buckets", { ops: [] })).buckets!, ...(await post("directory/buckets", { from: 64, ops: [] })).buckets!].some((x) => "busy" in x && x.busy)).toBe(false), { timeout: 15_000 });
@@ -118,6 +122,22 @@ describe("a build, as the CLI drives it", () => {
     const again = ((await one({ op: "announce", since: 0 })) as { inc: string }).inc;
     expect(again).not.toBe(inc);
     expect([await one({ op: "ready", incs: [inc] }), await one({ op: "ready", incs: [again] })]).toEqual([false, true]);
+  });
+
+  it("`inspect` says what a bucket has of an index, before the layout is open and without the secret too, and writes nothing", async () => {
+    const index = "d".repeat(16);
+    const at = async (from: number) => (await post("directory/buckets", { from, limit: 1, ops: [{ op: "inspect", index }] })).buckets![0];
+    const root = vi.spyOn(Shard.prototype, "dirRootStatus").mockResolvedValue({ ok: true, root: "pending" } as never);
+    expect((await post("directory/buckets", { from: 5, limit: 1, ops: [{ op: "known", shard: "org:slow" }] })).buckets).toEqual([{ b: 5, answers: [false], busy: false }]);
+    root.mockRestore();
+    expect(await at(5)).toEqual({ b: 5, answers: [null], busy: false });
+    expect(await runInDurableObject(gidxStub(env as never, 5), (_, s) => s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_gidx_indexes WHERE index_id = ?", index).one().n)).toBe(0);
+    await post("directory/buckets", { from: 5, limit: 1, ops: [{ op: "announce", index, build: 7, since: 3 }] });
+    const { check } = await gidxDigests(SECRET);
+    await gidxStub(env as never, 5).gidxReceive({ b: 5, p: 1, n: N, incarnation: "inc-1", calls: [{ kind: "open", shard: "org:slow", check, index, build: 7, was: null, nonce: "n", v: 1, more: true, pairs: [] } as never] });
+    vars.EMBER_DIRECTORY_SECRET = undefined;
+    expect(await at(5)).toEqual({ b: 5, answers: [{ build: 7, ready: 0, since: 3, check, shed: 0, holding: ["org:slow"] }], busy: false });
+    expect(JSON.stringify(await at(5))).not.toContain(SECRET);
   });
 
   it("a bucket that cannot be reached has an error in its place, and the others their answers", async () => {
@@ -156,11 +176,15 @@ describe("what refuses", () => {
 
   it("a malformed call", async () => {
     const bad = [
-      ...[{ op: "announce", index: IX, build: 0, since: 0 }, { op: "announce", index: "boxes", build: 1, since: 0 }, { op: "ready", index: IX, build: 1, incs: ["a"] }, { op: "remove", index: IX }, { op: "withdraw", index: IX }, { op: "forget", shard: "nobody" }, { op: "drop", index: IX }, null].map((o) => ({ ops: [o] })),
+      ...[{ op: "announce", index: IX, build: 0, since: 0 }, { op: "announce", index: "boxes", build: 1, since: 0 }, { op: "ready", index: IX, build: 1, incs: ["a"] }, { op: "remove", index: IX }, { op: "withdraw", index: IX }, { op: "forget", shard: "nobody" }, { op: "known", shard: "nobody" }, { op: "drop", index: IX }, null].map((o) => ({ ops: [o] })),
       { ops: "announce" }, {}, { from: N, ops: [] }, { from: -1, ops: [] }, { limit: GIDX_BUCKETS_PAGE + 1, ops: [] },
     ];
     for (const b of bad) expect([b, (await post("directory/buckets", b)).status]).toEqual([b, 400]);
     expect((await post("directory/arm", { shard: "nobody" })).error?.code).toBe("bad_shard");
+    for (const op of ["forget", "known"]) expect((await post("directory/buckets", { ops: [{ op, shard: "nobody" }] })).error).toEqual({ code: "bad_shard", message: 'invalid shard "nobody": a shard\'s name is <kind>:<key>' });
+    // Of a kind that the schema dropped, a tenant can still be forgotten.
+    expect((await post("directory/arm", { shard: "dropped:x" })).error?.code).toBe("bad_shard");
+    for (const op of ["forget", "known"]) expect((await post("directory/buckets", { limit: 1, ops: [{ op, shard: "dropped:x" }] })).buckets).toEqual([{ b: 0, answers: [false], busy: false }]);
     expect((await post("directory/lookup", { index: "boxes.by_address", key: "a" })).status).toBe(400);
     expect(await post("directory/lookup", { index: "boxes.other", key: ["a"] })).toMatchObject({ status: 400, error: { code: "ValidationError" } });
   });

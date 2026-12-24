@@ -107,8 +107,8 @@ export type IndexSenderHost = {
   keepAlive(p: Promise<unknown>): void;
 };
 
-/** An index in `inspect()`. `waiting`: pairs not yet delivered; `since`: since when the oldest waits. */
-export type IndexInspection = { index: string; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null };
+/** An index in `inspect()`. `rows`: its table is not empty here. `waiting`: pairs not yet delivered; `since`: since when the oldest waits. */
+export type IndexInspection = { index: string; rows: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null };
 
 export class IndexSender {
   private readonly source: GidxSource | null;
@@ -509,9 +509,10 @@ export class IndexSender {
   }
 
   inspect(): IndexInspection[] {
-    if (this.closed) return globalIndexesOf(this.host.manifest).map((i) => ({ index: i.name, build: 0, target: this.builds.get(i.id) ?? 0, waiting: 0, since: null, failing: 0, lastError: "this shard is not registered under an open bucket layout yet: it keeps and sends nothing" }));
+    const rows = (table: string) => this.host.driver.exec(`SELECT 1 AS x FROM "${table}" LIMIT 1`).rows.length > 0;
+    if (this.closed) return globalIndexesOf(this.host.manifest).map((i) => ({ index: i.name, rows: rows(i.table), build: 0, target: this.builds.get(i.id) ?? 0, waiting: 0, since: null, failing: 0, lastError: "this shard is not registered under an open bucket layout yet: it keeps and sends nothing" }));
     if (!this.active) return [];
     const done = this.source!.builds();
-    return this.source!.indexes.map((i) => ({ index: i.name, build: done.get(i.id)!, target: this.builds.get(i.id) ?? 0, ...this.source!.lag(i.id) }));
+    return this.source!.indexes.map((i) => ({ index: i.name, rows: rows(i.table), build: done.get(i.id)!, target: this.builds.get(i.id) ?? 0, ...this.source!.lag(i.id) }));
   }
 }
