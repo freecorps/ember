@@ -252,15 +252,17 @@ describe("remoteAuth({ sessionLookup })", () => {
     await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
     status = 429;
     await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
-    for (status of [401, 403, 404, 200]) expect(await auth.verify("opaque-session-token")).toBeNull();
-    expect(asked).toHaveLength(6);
+    for (status of [401, 403, 200]) expect(await auth.verify("opaque-session-token")).toBeNull();
+    expect(new Set(asked)).toEqual(new Set(["/api/auth/token"]));
+    expect(asked).toHaveLength(5);
   });
 
   it("a 200 the origin's get-session would not answer (not JSON, neither null nor a session) could not check the token; a token no header can carry is invalid unasked", async () => {
     let body: () => Response = () => new Response("<html>maintenance</html>", { status: 200 });
     let asked = 0;
-    const origin = (async () => (asked++, body())) as typeof globalThis.fetch;
-    const auth = remoteAuth({ from: ORIGIN, jwks: { keys: [jwk] }, fetch: origin });
+    // An origin with sessions alone: no `/token`, and no JWTs.
+    const origin = (async (input: RequestInfo | URL) => (String(input).includes("/get-session") ? (asked++, body()) : new Response("no such route", { status: 404 }))) as typeof globalThis.fetch;
+    const auth = remoteAuth({ from: ORIGIN, fetch: origin });
     await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });
     body = () => Response.json({ ok: true });
     await expect(auth.verify("opaque-session-token")).rejects.toMatchObject({ code: "AuthUnavailable" });

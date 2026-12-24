@@ -85,6 +85,16 @@ describe("auth.sessionLookup (remote auth during a migration, L14)", () => {
     const local = projectFrom("/tmp/app", { ...base, auth: { sessionLookup: lookup } } as any);
     expect(() => authModeOf(local, { authConfig: null }, "prod")).toThrow(/set auth\.from too/);
   });
+
+  it("sessionsWithoutClaims: a boolean, in the generated remoteAuth only when true, refused without auth.from", () => {
+    expect(() => validateConfig({ ...base, auth: { from: "https://origin.example", sessionsWithoutClaims: "yes" } })).toThrow(/sessionsWithoutClaims must be a boolean/);
+    const files = { ...discover(new URL("../../../examples/chat/ember", import.meta.url).pathname), authConfig: null };
+    const entry = (auth: object) => workerEntrySource(files, authModeOf(projectFrom("/tmp/app", { ...base, auth: { from: "https://origin.example", ...auth } } as any), { authConfig: null }, "prod"));
+    expect(entry({ sessionsWithoutClaims: true })).toContain(`remoteAuth({ from: "https://origin.example", sessionsWithoutClaims: true })`);
+    expect(entry({ sessionsWithoutClaims: true, sessionLookup: lookup })).toContain(`sessionLookup: {"url":"https://origin.example/ember/session"}, sessionsWithoutClaims: true })`);
+    expect(entry({ sessionsWithoutClaims: false })).toContain(`remoteAuth({ from: "https://origin.example" })`);
+    expect(() => authModeOf(projectFrom("/tmp/app", { ...base, auth: { sessionsWithoutClaims: true } } as any), { authConfig: null }, "prod")).toThrow(/set auth\.from too/);
+  });
 });
 
 describe("SSO Worker bundle: remoteAuth from @freecorps/ember-auth/remote (no Better Auth)", () => {
