@@ -156,7 +156,7 @@ export class ConvexReactClient {
       refreshAuthBeforeExpiryMs: this.leeway,
       retryRefusedAuth: true,
       // (On another origin a page has the socket alone: README, "The address".)
-      httpFirst: typeof location === "undefined" || new URL(url).origin === location.origin,
+      httpFirst: !globalThis.location || new URL(url).origin === location.origin,
       onError: (e) => this.logger.error(`[EMBER] ${e.code}: ${e.message}`),
       ...(WebSocket && { WebSocket }),
       ...(options.expectAuth && { auth: async (opts) => (await first)(opts) }),
