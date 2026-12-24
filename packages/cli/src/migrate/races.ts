@@ -612,10 +612,11 @@ export class Races {
     for (const x of out) for (const b of this.callsIn(x)) out.add(b);
     return [...out];
   }
-  /** The bodies of the functions that `n` calls itself. */
-  private callsIn(n: ts.Node): readonly ts.Node[] {
-    return this.db.runsOf(n).bodies;
-  }
+  /** The bodies of the functions that `n` calls itself, but for those of a package that are done when they gave their result. */
+  private readonly callsIn = kept((n: ts.Node): readonly ts.Node[] => {
+    const { bodies, done } = this.db.runsOf(n);
+    return done.size ? bodies.filter((b) => !done.has(b)) : bodies;
+  });
   /** Whether `n`, or what it calls, calls what is not found. */
   private isOpen(n: ts.Node): boolean {
     if (this.opens.has(n)) return true;
@@ -680,11 +681,13 @@ export class Races {
   private starts(n: ts.Expression): boolean {
     const seen = new Set<ts.Node>([n]);
     const look = (x: ts.Expression): boolean => {
-      const { bodies, open } = this.db.runsOf(x);
+      const isLate = ts.isCallExpression(x) ? this.db.isLate(x) : undefined;
+      if (isLate !== undefined) return isLate;
+      const { open } = this.db.runsOf(x);
       if (open.length || (ts.isCallExpression(x) && this.db.isThenable(x))) return true;
       // (`ids.forEach(mark)`: what each gives is dropped.)
       if (ts.isCallExpression(x) && this.a.functionOf(skipOuter(x.expression)) === undefined && x.arguments.some((y) => !isFnNode(skipOuter(y)) && this.db.runBy(y)?.some(isAsync))) return true;
-      for (const b of bodies) seen.add(b);
+      for (const b of this.callsIn(x)) seen.add(b);
       if (ts.isCallExpression(x) || ts.isNewExpression(x)) for (const y of x.arguments ?? []) if (isFnNode(skipOuter(y))) seen.add((skipOuter(y) as FnNode).body!);
       return false;
     };

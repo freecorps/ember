@@ -124,12 +124,16 @@ export interface Below {
   waits: boolean;
   /** Of the bodies, those that are only run as a parameter around `n`, and these. */
   handed: { bodies: ReadonlySet<ts.Node>; params: ReadonlySet<ts.Node> };
+  /** Of the bodies, those of packages that are done once they gave their result (`isDone`). */
+  done: ReadonlySet<ts.Node>;
 }
 interface Runner {
   fs: readonly FnNode[];
   by: readonly ts.Expression[];
-  isPackage?: boolean;
+  /** It is a package's, and may go on after it gave its result. */
+  isLate?: boolean;
   isOpen?: boolean;
+  isDone?: boolean;
 }
 /** What is put in an object, and where it goes. */
 interface Fills {
@@ -369,7 +373,7 @@ export class Database {
   }
   /**
    * What `n` runs that is written elsewhere: the bodies that are found, and the calls of which they are not (`open`), which may do
-   * anything, after a wait too. Not of what a parameter around it is given: that is `calledIn`. `waits`: a package gives a Promise.
+   * anything, after a wait too. Not of what a parameter around it is given: that is `calledIn`. `waits`: one of a package may go on after it.
    */
   runsOf(n: ts.Node): Below {
     const hit = this.running.get(n);
@@ -377,12 +381,14 @@ export class Database {
     const bodies = new Set<ts.Node>(this.ownOf(n).runs);
     const handed = { bodies: new Set<ts.Node>(), params: new Set<ts.Node>() };
     const named = new Set<ts.Node>();
+    const done = new Set<ts.Node>();
     const open = new Set<ts.Node>();
     let waits = false;
     const visit = (x: ts.Node): void => {
       if (ts.isTypeNode(x)) return;
       if (ts.isCallExpression(x)) {
-        const { fs, by: lost, isPackage, isOpen } = this.runner(x);
+        const { fs, by: lost, isLate, isOpen, isDone } = this.runner(x);
+        if (isDone) for (const f of this.targets(skipOuter(x.expression)) ?? []) if (f.body) done.add(f.body);
         const by = fs.length ? this.givenFor(x.expression) : undefined;
         if (by) handed.params.add(by);
         for (const f of fs) {
@@ -399,17 +405,22 @@ export class Database {
               }
         }
         if (isOpen || lost.some((e) => !this.givenFor(e))) open.add(x);
-        waits ||= !!isPackage && this.isThenable(x);
+        waits ||= !!isLate;
       }
       ts.forEachChild(x, visit);
     };
     visit(n);
-    for (const b of named) handed.bodies.delete(b);
-    const out: Below = { bodies: [...bodies], open: [...open], waits, handed };
+    for (const b of named) handed.bodies.delete(b), done.delete(b);
+    const out: Below = { bodies: [...bodies], open: [...open], waits, handed, done };
     this.running.set(n, out);
     return out;
   }
   private readonly running = new Map<ts.Node, Below>();
+  /** Whether a call of a package's function goes on after it, or is done then (`isDone`). Undefined: it is not one, or that is asked of its type. */
+  isLate(x: ts.CallExpression): boolean | undefined {
+    const { isLate, isDone } = this.runner(x);
+    return isLate || (isDone ? false : undefined);
+  }
   /** By its type: a Promise, a list that has some, or anything. */
   isThenable(e: ts.Expression): boolean {
     const { checker } = this.a;
@@ -439,6 +450,7 @@ export class Database {
     const { a } = this;
     const callee = skipOuter(x.expression);
     const own = isFnNode(callee) ? [] : this.runBy(callee);
+    if (this.isDone(x, own)) return { fs: [], by: [], isDone: true };
     if (own) return { fs: own, by: [] };
     if (a.ctxPath(callee) || a.isQueryTerminal(x) || a.components.touches(x) || this.isQuery(x) || this.isRange(callee)) return { fs: [], by: [] };
     const d = a.checker.getResolvedSignature(x)?.declaration;
@@ -450,12 +462,88 @@ export class Database {
     // (`f.call(box)`: what it is given goes by other places. `Object.prototype.hasOwnProperty.call(box, name)` is one of the language.)
     if (isLanguage && (name === "call" || name === "apply") && !this.isLibrary(a.declOf(skipOuter(on)))) return { fs: [], by: [], isOpen: true };
     // (`desk.mark(shelf)`, of a `Desk` that is not followed: one of those that the app writes. Where it writes none, it is a package's.)
-    const made = isLanguage || this.isLibrary(a.declOf(callee)) ? [] : (this.givenToMake(callee) ?? (on && this.membersAt(callee as ts.PropertyAccessExpression, d)));
+    const isGlobal = isLanguage || this.isLibrary(a.declOf(callee));
+    const maker = isGlobal ? [] : this.givenToMake(callee);
+    const made = maker ?? (on && this.membersAt(callee as ts.PropertyAccessExpression, d));
     if (!made) return { fs: [], by: [x.expression] };
     // (`ids.map(f)`, `each(ids, f)` of a package.)
     const given = [...x.arguments.filter((e) => !isFnNode(skipOuter(e)) && a.checker.getTypeAtLocation(e).getCallSignatures().length > 0)];
     const all = given.map((e) => ({ e, fs: this.runBy(e) }));
-    return { fs: [...made, ...all.flatMap((y) => y.fs ?? [])], by: all.flatMap(({ e, fs }) => (fs || this.isLibrary(a.declOf(skipOuter(e))) ? [] : [e])), isPackage: !isLanguage };
+    // (`later(shelf, { done: () => { ... } })`, `queue.push(shelf)` of a queue that was made with one: those that do something may do it later.)
+    const inside = new Set<FnNode>();
+    const isApps = !maker && made.length > 0 && !!d && a.inProject(d); // (their bodies say it)
+    if (!isLanguage && !isApps) for (const e of x.arguments) this.givenCode(e, inside);
+    const acts = [...new Set([...(maker ?? []), ...inside])].filter((f) => this.acts(f));
+    const by = all.flatMap(({ e, fs }) => (fs || this.isLibrary(a.declOf(skipOuter(e))) ? [] : [e]));
+    const isLate = !isLanguage && (acts.length > 0 || by.length > 0 || this.goesOnIn(a.checker.getTypeAtLocation(x), true));
+    return { fs: [...new Set([...made, ...all.flatMap((y) => y.fs ?? []), ...acts])], by, isLate };
+  }
+  /**
+   * Whether `x` calls a function of a package, that runs `own` where its code is seen, and that is done with what it is given once it
+   * gave its result: it is given no function, no Promise and no ctx, was made with none, and the type of the result says what it is,
+   * which is no Promise. (One that goes on in secret, and changes what it was given, is not looked for: docs/migrate-from-convex.md.)
+   */
+  private isDone(x: ts.CallExpression, own: readonly FnNode[] | undefined): boolean {
+    const { a } = this;
+    const callee = skipOuter(x.expression);
+    const d = a.checker.getResolvedSignature(x)?.declaration;
+    const isTheirs = (n: ts.Node | undefined): boolean => !!n && !a.inProject(n) && !this.isLibrary(n);
+    if (own ? !own.length || !own.every((f) => isTheirs(f) && !f.asteriskToken) : !isTheirs(d)) return false;
+    if (this.goesOnIn(a.checker.getTypeAtLocation(x), true) || a.ctxPath(callee) || this.isQuery(x) || x.arguments.some((e) => this.hasCode(e))) return false;
+    if (own) return true;
+    const made = this.givenToMake(callee) ?? (ts.isPropertyAccessExpression(callee) ? this.writtenAs(callee.name.text, a.checker.getTypeAtLocation(callee.expression), false) : undefined);
+    return made?.length === 0;
+  }
+  /** Whether a type has a Promise, or something that is run step by step; `isResult`: or does not say what it is. */
+  private goesOnIn(t: ts.Type, isResult = false, depth = 0): boolean {
+    const { checker } = this.a;
+    return partsOf(t).some((x) => {
+      if (isOpen(x) || x.flags & ts.TypeFlags.Instantiable) return isResult;
+      if (isValue(x)) return false;
+      if (["then", "next"].some((k) => checker.getPropertyOfType(checker.getApparentType(x), k))) return true;
+      if (depth > 2) return false;
+      // (`any[]` says no more than `any`.)
+      const isList = checker.isArrayType(x) || checker.isTupleType(x);
+      const items = (x as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference && this.isOfLibrary(x) ? checker.getTypeArguments(x as ts.TypeReference).filter((y) => y !== x) : [];
+      return items.some((y) => this.goesOnIn(y, isResult && isList, depth + 1)) || (!this.isOfLibrary(x) && x.getProperties().some((p) => this.goesOnIn(checker.getTypeOfSymbol(p), false, depth + 1)));
+    });
+  }
+  /** Whether what a call is given may have a function, a Promise or a ctx in it: by its type, by what makes it, and by what is given for a parameter. */
+  private hasCode(e: ts.Expression, depth = 0): boolean {
+    const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
+    if (depth > 6 || this.a.ctxPath(x) || this.mayRun(x) || this.goesOnIn(this.a.checker.getTypeAtLocation(x))) return true;
+    return this.givenAs(x).some((y) => !y || this.hasCode(y, depth + 1));
+  }
+  /** The functions of the app that are found in what a call is given, there too. */
+  private givenCode(e: ts.Expression, out: Set<FnNode>, depth = 0): void {
+    const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
+    if (this.a.ctxPath(x)) return;
+    for (const f of this.functionsIn(x).fs) out.add(f);
+    if (depth < 6) for (const y of this.givenAs(x)) if (y) this.givenCode(y, out, depth + 1);
+  }
+  /** What the calls of a function give for its parameter `e`, where the type of that says nothing: `x` of `const sized = (x: unknown) => sizeOf(x)`. */
+  private givenAs(e: ts.Expression): ReadonlyArray<ts.Expression | undefined> {
+    let root = e;
+    while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = skipOuter(root.expression);
+    const d = ts.isIdentifier(root) ? this.a.declOf(root) : undefined;
+    if (!d || !ts.isParameter(d) || !isFnNode(d.parent) || this.codeIn(this.a.checker.getTypeAtLocation(e)) !== "unknown") return [];
+    const i = paramsOf(d.parent).indexOf(d);
+    return (this.a.refsTo(d.parent) ?? []).flatMap((r) => {
+      const at = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
+      const given = ts.isCallExpression(at.parent) && at.parent.expression === at ? at.parent.arguments : undefined;
+      return !given ? [] : given.slice(0, i + 1).some(ts.isSpreadElement) ? [undefined] : given[i] ? [given[i]] : [];
+    });
+  }
+  /** Whether a function does something, by how it is written: `(row) => row.n` only gives what it reads. */
+  private acts(f: FnNode): boolean {
+    const does = (n: ts.Node): boolean => {
+      if (ts.isExpressionStatement(n) || ts.isVoidExpression(n) || ts.isDeleteExpression(n)) return true;
+      if (ts.isBinaryExpression(n) && writeOf(skipOuter(n.left)) !== undefined) return true;
+      if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) return true;
+      if (n === f.body && ts.isCallExpression(n) && (this.goesOnIn(this.a.checker.getTypeAtLocation(n)) || !!(this.a.checker.getTypeAtLocation(n).flags & ts.TypeFlags.Void))) return true;
+      return !!ts.forEachChild(n, does);
+    };
+    return !!f.body && does(f.body);
   }
   /**
    * What a package was given to make `e`, which it exports or gave: of `const ask = createClient({ load })`, `load`. Undefined: `e` is not
