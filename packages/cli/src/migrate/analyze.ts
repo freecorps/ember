@@ -814,6 +814,31 @@ export class Analysis {
     const uses = this.usesOf(f);
     return uses?.every((u) => (u.parent as ts.CallExpression).expression === u) ? uses.map((u) => u.parent as ts.CallExpression) : null;
   }
+  private readonly calledBy = new Map<FnNode, ts.CallExpression[] | null>();
+  /** The same, through the records and the lists that hold `f` too: `RULES[kind].open(input)`. */
+  allCallsOf(f: FnNode): ts.CallExpression[] | null {
+    const named = this.callsOf(f);
+    if (named || this.typeless) return named;
+    let out = this.calledBy.get(f);
+    if (out === undefined) {
+      const ends = this.callers.records.ends(f);
+      const calls = ends.flatMap(({ at, call }) => (call && ts.isCallExpression(at.parent) && at.parent.expression === at ? [at.parent] : []));
+      out = ends.length && calls.length === ends.length && !(ts.isMethodDeclaration(f) && ts.isClassLike(f.parent)) ? calls : null;
+      this.calledBy.set(f, out);
+    }
+    return out;
+  }
+  private readonly runBy = new Map<ts.Expression, FnNode[] | null>();
+  /** Every function a call may run, one by its name or those that a record holds; undefined when some are out of sight. */
+  runsAt(callee: ts.Expression): FnNode[] | undefined {
+    const x = skipOuter(callee);
+    const f = this.functionOf(x);
+    if (f && (isFnNode(x) || this.declaredAs(ts.isPropertyAccessExpression(x) ? x.name : x).length < 2)) return [f];
+    if (this.typeless || !this.mayBeOwn(x)) return undefined;
+    let out = this.runBy.get(x);
+    if (out === undefined) this.runBy.set(x, (out = this.callers.records.calledAt(x) ?? null));
+    return out ?? undefined;
+  }
   private index: { ids: Map<string, Map<ts.SourceFile, ts.Identifier[]>>; as: Map<string, Set<string>> } | undefined;
   /**
    * The project's identifiers by their text, in source order, and the other names one is imported or exported under
@@ -2016,7 +2041,11 @@ export class Analysis {
         return is;
       }
       const k = this.byType(e);
-      return k.k === "promise" ? ((this.typeless ? undefined : this.inField(e)) ?? this.unfollowed(e, k)) : k;
+      if (k.k !== "promise") return k;
+      // `const rule = RULES[kind]; await rule.open(input)`: each function that the records hold there.
+      const fns = this.runsAt(callee);
+      if (fns) return fns.map((g) => this.callOf(g, e, depth) ?? this.neverWaits(g, k)).reduce(join);
+      return (this.typeless ? undefined : this.inField(e)) ?? this.unfollowed(e, k);
     }
     if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Promise") return { k: "promise", why: "`new Promise` (only an action can wait on it)", io: true, root: { kind: "new-promise", at: e } };
     if (ts.isIdentifier(e)) {
@@ -2120,6 +2149,14 @@ export class Analysis {
   private madeBy(e: ts.CallExpression, f: FnNode): Klass {
     const k = this.byType(e);
     return k.k === "promise" && !this.typeless ? (this.inClass(e, f) ?? this.inFactory(e, f) ?? k) : k;
+  }
+
+  /** What a function that never was async gives, one of several that a call typed as a Promise (`k`) may run. */
+  private neverWaits(f: FnNode, k: Klass): Klass {
+    const of = this.checker.getSignatureFromDeclaration(f);
+    const t = of && this.checker.getReturnTypeOfSignature(of);
+    if (!t || t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return k;
+    return (t.isUnion() ? t.types : [t]).some((p) => this.checker.getPropertyOfType(this.checker.getApparentType(p), "then")) ? k : { k: "sync" };
   }
 
   private readonly handing = new Set<FnNode>();

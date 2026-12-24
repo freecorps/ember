@@ -8,7 +8,7 @@
 // Here too: what a module-level variable keeps of the database (documents as much as Promises). One isolate serves
 // several shards, so one tenant's rows could answer another's call: every function that touches it stays as it was.
 import ts from "typescript";
-import { inType, isAsync, promiseText, isFnNode, keyOf, lazy, LOGICAL, norm, paramsOf, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
+import { inType, isAsync, promiseText, isFnNode, keyOf, lazy, LOGICAL, norm, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
@@ -253,9 +253,11 @@ export class Caches {
         const callee = skipOuter(p.expression);
         if (this.a.promiseStatic(p) === "all" && isField(path[0])) return out(p, path);
         if (ts.isPropertyAccessExpression(callee) && callee.name.text === "set" && p.arguments[1] === x) return this.isMap(callee.expression) ? from(callee.expression, [GET, ...path]) : lost(p);
-        const f = a.functionOf(callee);
-        const param = f && paramsOf(f)[p.arguments.indexOf(x)];
-        if (param && !param.dotDotDotToken && !p.arguments.some(ts.isSpreadElement)) return hold(param, path);
+        // (Each that it may run: `RULES[kind].open({ ctx, cache })`. One that does not take it does nothing with it.)
+        const fns = a.runsAt(callee);
+        const i = p.arguments.indexOf(x);
+        const params = fns?.flatMap((f) => paramsOf(f)[i] ?? []) ?? [];
+        if (fns && !p.arguments.some(ts.isSpreadElement) && fns.every((f) => !usesArguments(f) && !(paramsOf(f).at(-1)?.dotDotDotToken && paramsOf(f).length <= i + 1))) return params.forEach((q) => hold(q, path));
       }
       lost(p);
     };
@@ -283,8 +285,8 @@ export class Caches {
         const callee = skipOuter(x.expression);
         if (this.a.promiseStatic(x) === "all" && x.arguments[0] && isField(path[0])) return from(x.arguments[0], path);
         if (ts.isPropertyAccessExpression(callee) && callee.name.text === "get" && this.isMap(callee.expression)) return from(callee.expression, [GET, ...path]);
-        const f = a.functionOf(callee);
-        if (f) return returned(f, path);
+        const fns = a.runsAt(callee);
+        if (fns) return fns.forEach((f) => returned(f, path));
       }
       if (ts.isPropertyAccessExpression(x)) {
         const d = a.declOf(x.name);
@@ -316,7 +318,9 @@ export class Caches {
       if (ts.isParameter(v)) {
         const f = v.parent;
         if (isFnNode(f) && this.isSentTo(v, f, path)) return;
-        const calls = isFnNode(f) ? a.callsOf(f) : null;
+        // (Of a type, `open: (input: Input) => boolean`: what is given to it is followed where it is given.)
+        if (!isFnNode(f) && inType(v)) return;
+        const calls = isFnNode(f) ? a.allCallsOf(f) : null;
         if (!calls) return fail(`it is handed to \`${isFnNode(f) ? a.nameOf(f) : norm(f, 40)}\` (${a.where(f)}), not every call of which can be followed`);
         const i = paramsOf(f).indexOf(v);
         for (const call of calls) {
@@ -362,7 +366,7 @@ export class Caches {
       holds(f, path);
       if (f.type) note(f.type, path);
       for (const r of a.returnsOf(f)) if (r) from(r, path);
-      const calls = a.callsOf(f);
+      const calls = a.allCallsOf(f);
       if (!calls) return fail(`\`${a.nameOf(f)}\` (${a.where(f)}) returns it, and not every call of it can be followed`);
       for (const call of calls) out(call, path);
     };
