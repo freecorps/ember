@@ -186,6 +186,17 @@ describe("what another release leaves", () => {
     expect([count("streams"), count("streamChunks")]).toEqual([0, 0]);
   });
 
+  it("purgeOrphans: chunks whose stream is gone, and no other", async () => {
+    const live = some(3);
+    const gone = some(3);
+    // Its deletion went on in a job that such a release did not know.
+    h.sql(`DELETE FROM "agent$streams" WHERE "_id" = '${gone.streamId}'`);
+    expect(count("streamChunks")).toBe(8);
+    await purge(false);
+    expect([count("streams"), count("streamChunks")]).toEqual([1, 4]);
+    expect(chunksOf(live.id, live.streamId)).toHaveLength(4);
+  });
+
   it("one it ended goes by itself too, once its time is over", async () => {
     const ended = some(3);
     endElsewhere(ended.id);

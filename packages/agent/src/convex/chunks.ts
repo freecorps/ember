@@ -121,7 +121,7 @@ export function reduceChunks(before: Reduced, chunks: readonly unknown[]): Reduc
     if (kind) {
       const key = `${kind}:${String(id)}`;
       const at = open[key];
-      if (what === "start") open[key] = push({ type: kind, text: "", state: "streaming", providerMetadata }) - 1;
+      if (what === "start") open[key] = push({ type: kind, id: kind === "reasoning" ? id : undefined, text: "", state: "streaming", providerMetadata }) - 1;
       else if (at === undefined) console.warn(`agent: a stream's ${chunk.type} of ${kind} ${String(id)}, which did not start, is skipped`);
       else if (what === "delta") change(at, { text: String(parts[at]!.text) + String(chunk.delta ?? ""), providerMetadata });
       else {

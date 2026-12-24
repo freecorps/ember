@@ -1428,7 +1428,7 @@ describe("approval continuation with excludeToolMessages", () => {
       });
       expect(approvalId).toBeDefined();
       const { messageId } = await t.run((ctx) =>
-        excludingAgent.approveToolCall(ctx, { threadId, approvalId }),
+        excludingAgent.approveToolCall(ctx, { threadId, approvalId: approvalId! }),
       );
 
       const text = await t.action(async (ctx) => {
@@ -1523,7 +1523,7 @@ describe("approval continuation with context search", () => {
         return { threadId, approvalId };
       });
       const { messageId } = await t.run((ctx) =>
-        searchingAgent.approveToolCall(ctx, { threadId, approvalId }),
+        searchingAgent.approveToolCall(ctx, { threadId, approvalId: approvalId! }),
       );
 
       const text = await t.action(

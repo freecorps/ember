@@ -11,7 +11,7 @@ import type { StreamArgs, StreamDelta, StreamMessage, SyncStreamsReturnValue } f
 export type StreamingOptions = {
   /** The model's sources too. Default false. */
   sendSources?: boolean | undefined;
-  /** The least that is written at once: up to a word's end, a line's, or a match. Default: up to punctuation or a space. */
+  /** The least that is written at once: up to a word's end, a line's, or a match. Default: "word"; of `true`, up to punctuation or a space. */
   chunking?: "word" | "line" | RegExp | ChunkDetector | undefined;
   /** The least time between two writes, in milliseconds. Default 250. */
   throttleMs?: number | undefined;
@@ -21,15 +21,18 @@ export type StreamingOptions = {
 export const DEFAULT_STREAMING_OPTIONS = { sendSources: false, chunking: /[\p{P}\s]/u, throttleMs: 250, returnImmediately: false } satisfies StreamingOptions;
 
 type Chosen = { [K in keyof StreamingOptions]-?: NonNullable<StreamingOptions[K]> };
-export const optionsOf = (o: boolean | StreamingOptions | undefined): Chosen | undefined => (o ? { ...DEFAULT_STREAMING_OPTIONS, ...(o === true ? {} : (defined(o) as Partial<Chosen>)) } : undefined);
+export const optionsOf = (o: boolean | StreamingOptions | undefined): Chosen | undefined => (o ? { ...DEFAULT_STREAMING_OPTIONS, ...(o === true ? {} : { chunking: "word", ...(defined(o) as Partial<Chosen>) }) } : undefined);
 /** Cuts what a model says where `chunking` says. */
 export const chunked = (chunking: NonNullable<StreamingOptions["chunking"]>): StreamTextTransform<ToolSet> => smoothStream({ delayInMs: null, chunking });
 
 /** A stream times out 10 minutes after its last write: one that has nothing to say for 5 says that it goes on. */
 const KEEPALIVE_MS = 5 * 60_000;
 const KEEPALIVE_RETRY_MS = [15_000, 30_000, 60_000];
-/** The most a delta holds, as JSON; a part larger than that is not in the stream (its message has it, once saved). */
+/** The most a delta holds, as JSON; a part larger than that, or that is no JSON, is not in the stream: its message says it, once saved. */
 const DELTA_CHARS = 256 * 1024;
+/** In the place of a part that is not in the stream: the ones after it keep their numbers. */
+const LEFT_OUT = { type: "left-out" } as unknown as UIMessageChunk;
+const isTooLarge = (e: unknown) => (e as { code?: unknown } | null)?.code === "DocumentTooLarge";
 
 export type Writer = {
   /** A part of the AI SDK's stream. Never waits, never throws. */
@@ -48,6 +51,8 @@ export function deltaWriter(ctx: WritesCtx, component: AgentComponent, o: { stre
   const waiting: UIMessageChunk[] = [];
   const invalid = new Set<string>();
   let cursor = 0;
+  /** What a delta takes; less in a project whose documents are smaller (`documentSize`), once one was refused. */
+  let most = DELTA_CHARS;
   let last = -Infinity;
   let over = false;
   let writing: Promise<void> | undefined;
@@ -82,6 +87,8 @@ export function deltaWriter(ctx: WritesCtx, component: AgentComponent, o: { stre
   const take = () => {
     const start = cursor;
     const parts: UIMessageChunk[] = [];
+    const from: UIMessageChunk[] = [];
+    const taken: UIMessageChunk[] = [];
     let chars = 0;
     let step = false;
     while (waiting.length) {
@@ -90,25 +97,48 @@ export function deltaWriter(ctx: WritesCtx, component: AgentComponent, o: { stre
         if (parts.length) break;
         step = true;
       }
-      const part = clean(next);
-      const size = chunkJson(part).length;
-      if (parts.length && chars + size > DELTA_CHARS) break;
+      let part = next;
+      let size = Infinity;
+      try {
+        part = clean(next);
+        size = chunkJson(part).length;
+      } catch {
+        // What a tool gave may be anything. Whether the reply can hold it is for its save to say, as without deltas.
+      }
+      if (parts.length && size <= DELTA_CHARS && chars + size > most) break;
       waiting.shift();
+      taken.push(next);
       cursor++;
-      if (size > DELTA_CHARS) continue;
+      if (size > DELTA_CHARS || next === LEFT_OUT) continue;
       chars += size;
       parts.push(part);
+      from.push(next);
     }
-    return { start, end: cursor, parts: chunkJson(compressUIMessageChunks(parts)), steps: step ? [start] : [] };
+    const delta = { start, end: cursor, parts: chunkJson(compressUIMessageChunks(parts)), steps: step ? [start] : [] };
+    /** Back to what waits, to go in smaller deltas; a part that did not fit by itself is left out. */
+    const undo = () => {
+      cursor = start;
+      most = Math.floor(chars / 2);
+      waiting.unshift(...(from.length > 1 ? taken : taken.map((p) => (p === from[0] ? LEFT_OUT : p))));
+    };
+    return { delta, undo, some: from.length > 0 };
   };
   const write = () => {
     clearTimeout(timer);
     timer = undefined;
     writing = (async () => {
-      const delta = take();
       last = Date.now();
       try {
-        await call(component.streams.append, delta).catch(() => call(component.streams.append, delta));
+        const { delta, undo, some } = take();
+        await call(component.streams.append, delta)
+          .catch((e: unknown) => {
+            if (some && isTooLarge(e)) throw e;
+            return call(component.streams.append, delta);
+          })
+          .catch((e: unknown) => {
+            if (!some || !isTooLarge(e)) throw e;
+            if (!over) undo();
+          });
       } catch (error) {
         fail(error);
       }

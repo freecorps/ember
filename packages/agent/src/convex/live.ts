@@ -42,11 +42,18 @@ function isOver(info: StreamMessage, marks: Array<Placed & { streamId: string; l
   return marks.some((m) => m.order === info.order && !m.live && m.streamId > info.streamId);
 }
 
-/** `s` with what the queries say now: `listed` the streams, `answer` what the ones of `cursorsOf(s)` said. `s` itself when nothing is new. */
-export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefined; answer?: { deltas: StreamDelta[]; more?: boolean | undefined } | undefined; rows: readonly LiveRow[]; at: number }): LiveState {
+/** Whether these rows, of messages that do not name their streams, are a reply that is over: a save opens the next step's row as it writes one. */
+const areOver = (rows: LiveRow[]) => rows.some((r) => !r.stream) && rows.every((r) => r.status !== "pending" && r.status !== "streaming");
+
+/**
+ * `s` with what the queries say now: `listed` the streams, `answer` what the ones of `cursorsOf(s)` said. `s` itself when
+ * nothing is new. Without `rows`, for a reader of the streams alone, one goes as soon as it ends.
+ */
+export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefined; answer?: { deltas: StreamDelta[]; more?: boolean | undefined } | undefined; rows?: readonly LiveRow[] | undefined; at: number }): LiveState {
   const listed = now.listed ?? s.listed;
   if (!listed) return s;
-  const marks = now.rows.flatMap((r) => (r.stream ? [{ order: r.order, stepOrder: r.stepOrder, ...r.stream }] : []));
+  const { rows = [] } = now;
+  const marks = rows.flatMap((r) => (r.stream ? [{ order: r.order, stepOrder: r.stepOrder, ...r.stream }] : []));
   const infos = new Map(listed.map((x) => [x.streamId, x]));
   const streams: Record<string, LiveStream> = {};
   for (const id of new Set([...Object.keys(s.streams), ...infos.keys()])) {
@@ -57,8 +64,8 @@ export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefine
     const next: LiveStream = { ...(before ?? { cursor: 0, asked: 0, since: 0, said: NOTHING, ready: false, seen: false, createdAt: now.at }), info: before?.info ?? info, gone: !infos.has(id) };
     next.seen ||= marked;
     // A stream that ended while the messages still show it as being written: they are behind. When they showed it and do
-    // not any more it was deleted, and when they do not name streams at all, a finished one in its place has its answer.
-    if (next.gone && !marked && (next.seen || now.rows.some((r) => r.order === info.order && r.stepOrder >= info.stepOrder && !r.stream && r.status !== "pending" && r.status !== "streaming"))) continue;
+    // not any more it was deleted, and when they do not name streams at all, the ones in its place say whether it is over.
+    if (next.gone && (!now.rows || (!marked && (next.seen || areOver(rows.filter((r) => r.order === info.order && r.stepOrder >= info.stepOrder)))))) continue;
     if (before && now.answer) {
       const parts: unknown[] = [];
       for (const d of now.answer.deltas) {
@@ -115,7 +122,9 @@ export function uiMessageOf(threadId: string, info: StreamMessage, said: Reduced
 export type StreamedDoc = MessageDoc & { streaming: boolean };
 /** The same as message docs, one per message its saves will write. */
 export function liveDocs(threadId: string, m: UIMessage, info: StreamMessage): StreamedDoc[] {
-  return messagesOf(m.parts as unknown as UIPart[]).map(({ role, content, sources }, i) => {
+  const said = messagesOf(m.parts as unknown as UIPart[]);
+  // Nothing yet, but its row is not shown beside it.
+  return (said.length ? said : [{ role: "assistant" as const, content: [], sources: undefined }]).map(({ role, content, sources }, i) => {
     const tool = role === "tool" || content.some((p) => p.type === "tool-call");
     const reasoning = content.filter((p) => p.type === "reasoning").map((p) => p.text).join("");
     const { model, provider, agentName, userId } = info;

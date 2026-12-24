@@ -224,12 +224,10 @@ describe("the others", () => {
     await waitFor(() => expect(docs?.length).toBeGreaterThan(0));
     expect(ui).toMatchObject([{ status: "streaming", role: "assistant", order: 0, stepOrder: 1 }]);
     expect(docs![0]).toMatchObject({ status: "pending", streaming: true, order: 0, stepOrder: 1, agentName: "bot", threadId });
-    // Beside no messages, they cannot tell that these have it until a while later.
+    // What the app shows beside them is its own: a reply that ended is no longer theirs.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
     await go(versions.length - 1);
-    act(() => vi.advanceTimersByTime(4000));
-    expect(ui).toHaveLength(1);
-    act(() => vi.advanceTimersByTime(1500));
+    act(() => vi.advanceTimersByTime(100));
     expect([ui, docs]).toEqual([[], []]);
     vi.useRealTimers();
   });

@@ -2,7 +2,7 @@
 import type { TextStreamPart, ToolSet } from "ai";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgentComponent } from "../src/convex/component.ts";
-import { deltaWriter } from "../src/convex/writer.ts";
+import { deltaWriter, optionsOf } from "../src/convex/writer.ts";
 
 type Delta = { start: number; end: number; parts: Array<{ type: string; delta?: string }>; steps: number[] };
 let written: Delta[];
@@ -21,6 +21,12 @@ beforeEach(() => {
   took = 10;
 });
 afterEach(() => void vi.useRealTimers());
+
+it("options without `chunking` cut at the ends of words, and `true` at punctuation too, as in Convex", () => {
+  expect([{}, { throttleMs: 0 }, { chunking: undefined }, { chunking: "line" as const }].map((o) => optionsOf(o)!.chunking)).toEqual(["word", "word", "word", "line"]);
+  expect(optionsOf(true)!.chunking).toEqual(/[\p{P}\s]/u);
+  expect([false, undefined].map(optionsOf)).toEqual([undefined, undefined]);
+});
 
 it("what came while a delta was written goes in the next one, also when nothing comes after it", async () => {
   const w = open(50);
@@ -52,6 +58,38 @@ it("none is larger than a delta may be, and all are there", async () => {
   await done;
   expect(written.map((d) => [d.start, d.end])).toEqual([[0, 1], [1, 3], [3, 5], [5, 7], [7, 9], [9, 10]]);
   expect(written.flatMap((d) => d.parts.map((p) => p.delta!)).join("")).toBe(Array.from({ length: 10 }, (_, i) => String(i).repeat(100 * 1024)).join(""));
+  w.close();
+});
+
+it("a delta the project's documents cannot hold is made again in smaller ones, and a part none can hold is left out", async () => {
+  const asked: number[] = [];
+  const stop = vi.fn();
+  const w = deltaWriter(
+    {
+      runMutation: async (_: unknown, a: { parts?: string }) => {
+        asked.push(a.parts!.length);
+        if (a.parts!.length > 2000) throw Object.assign(new Error("too large"), { code: "DocumentTooLarge" });
+        written.push({ ...a, parts: JSON.parse(a.parts!) } as unknown as Delta);
+        return {};
+      },
+    } as never,
+    { streams: {} } as AgentComponent,
+    { streamId: "s", throttleMs: 0, sendSources: false, tools: {}, stop },
+  );
+  w.add(part({ type: "start-step" }));
+  for (const x of "abcdefgh") w.add(part({ type: "text-delta", id: x, text: x.repeat(900) }));
+  w.add(part({ type: "text-delta", id: "i", text: "i".repeat(5000) }));
+  w.add(part({ type: "text-delta", id: "j", text: "j" }));
+  const done = w.flush();
+  await vi.advanceTimersByTimeAsync(1000);
+  await done;
+  expect(stop).not.toHaveBeenCalled();
+  expect(written.flatMap((d) => d.parts.map((p) => p.delta?.[0] ?? p.type)).join()).toBe("start-step,a,b,c,d,e,f,g,h,j");
+  // Each begins where the one before it ended, and none was asked twice as it was.
+  for (const [i, d] of written.entries()) expect(d.start).toBe(written[i - 1]?.end ?? 0);
+  expect([written.at(-1)!.end, written.flatMap((d) => d.steps)]).toEqual([11, [0]]);
+  const refused = asked.filter((n) => n > 2000);
+  expect(new Set(refused).size).toBe(refused.length);
   w.close();
 });
 

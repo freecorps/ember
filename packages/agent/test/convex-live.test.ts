@@ -1,7 +1,7 @@
 // What a client shows of a reply of `/convex` while it is written, when its queries are not at the same version.
 import { beforeEach, describe, expect, it } from "vitest";
-import { toUIMessages, type MessageDoc, type StreamMessage, type UIMessage } from "../src/convex.ts";
-import { advance, cursorsOf, forget, heldOf, mergeUIMessages, nothingLive, shownOf, type LiveRow, type LiveState } from "../src/convex/live.ts";
+import { sorted, toUIMessages, type MessageDoc, type StreamMessage, type UIMessage } from "../src/convex.ts";
+import { advance, combineUIMessages, cursorsOf, forget, heldOf, liveDocs, liveMessage, mergeUIMessages, nothingLive, shownOf, withoutStreamed, type LiveRow, type LiveState } from "../src/convex/live.ts";
 import { answerOf, botOf, call, fresh, left, on, record, replies, said, thread, TWO_STEPS, type Version } from "./convex-versions.ts";
 
 beforeEach(fresh);
@@ -9,11 +9,14 @@ const NOW = { saveStreamDeltas: { throttleMs: 0 } };
 
 type Which = { page: boolean; older: boolean; list: boolean; deltas: boolean };
 const ALL: Which = { page: true, older: true, list: true, deltas: true };
+/** The app's query: `listUIMessages` or `listMessages`, as they are or with fields of its own, without `stream`. */
+type Query = { docs: boolean; mapped: boolean };
+const withoutStream = <T extends { stream?: unknown }>({ stream: _, ...rest }: T) => rest as T;
 /**
  * A client of its subscriptions, each at a version of its own, as after a reconnect. The messages are in two pages: the
  * ones before `[order, stepOrder]`, and the ones from there on.
  */
-function reader(threadId: string, versions: Version[], cut: [number, number]) {
+function reader(threadId: string, versions: Version[], cut: [number, number], { docs, mapped }: Query) {
   let state: LiveState = nothingLive(threadId);
   let page = -1;
   let older = -1;
@@ -30,7 +33,9 @@ function reader(threadId: string, versions: Version[], cut: [number, number]) {
     render(): UIMessage[] {
       if (page < 0 || older < 0) return [];
       const isOlder = (m: MessageDoc) => m.order < cut[0] || (m.order === cut[0] && m.stepOrder < cut[1]);
-      const rows = [...toUIMessages(versions[page]!.docs.filter((m) => !isOlder(m))), ...toUIMessages(versions[older]!.docs.filter(isOlder))];
+      const pages = [versions[page]!.docs.filter((m) => !isOlder(m)), versions[older]!.docs.filter(isOlder)];
+      const all = docs ? (pages.flat() as unknown as UIMessage[]) : pages.flatMap((p) => toUIMessages(p));
+      const rows = mapped ? all.map(withoutStream) : all;
       for (;;) {
         const cursors = cursorsOf(state);
         const current = answer?.asked === JSON.stringify(cursors) ? answer : undefined;
@@ -38,7 +43,11 @@ function reader(threadId: string, versions: Version[], cut: [number, number]) {
         if (next === state) break;
         state = next;
       }
-      return mergeUIMessages(threadId, rows, shownOf(state));
+      const live = shownOf(state);
+      if (!docs) return mergeUIMessages(threadId, rows, live);
+      // As `useThreadMessages` does.
+      const shown = [...withoutStreamed(rows, live.map((s) => s.info)), ...live.flatMap((s) => liveDocs(threadId, liveMessage(threadId, s), s.info))];
+      return combineUIMessages(toUIMessages(sorted(shown as unknown as MessageDoc[])));
     },
   };
 }
@@ -53,7 +62,12 @@ function inOrder(all: string, part: string) {
   return i === part.length;
 }
 
-describe("a reader whose queries are not at the same version", () => {
+describe.each<[string, Query]>([
+  ["UI messages", { docs: false, mapped: false }],
+  ["message docs", { docs: true, mapped: false }],
+  ["UI messages without `stream`", { docs: false, mapped: true }],
+  ["message docs without `stream`", { docs: true, mapped: true }],
+])("a reader whose queries are not at the same version, over %s", (_, query) => {
   /**
    * Walks through `versions` with a random subset of the subscriptions answered each time: nothing shown is ever less.
    * From nothing, or from `all` at one version. `apart`: each of the two pages of messages too, from when the older one
@@ -67,7 +81,7 @@ describe("a reader whose queries are not at the same version", () => {
     const rnd = random(seed);
     const last = versions.at(-1)!.docs;
     const at = last[Math.floor(rnd() * last.length)]!;
-    const client = reader(threadId, versions, [at.order, at.stepOrder]);
+    const client = reader(threadId, versions, [at.order, at.stepOrder], query);
     const end = replies(toUIMessages(last));
     let shown: ReturnType<typeof replies> = {};
     let v = Math.floor(rnd() * versions.length * 0.7);
@@ -140,7 +154,8 @@ describe("a reader whose queries are not at the same version", () => {
     for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed);
   });
 
-  it("nor of one that goes on after another in its order", async () => {
+  // A UI message of both does not say where the second one begins without `stream`: that one shows twice, README.
+  it.skipIf(query.mapped && !query.docs)("nor of one that goes on after another in its order", async () => {
     const threadId = thread();
     const one = botOf(TWO_STEPS, { maxSteps: 1 });
     const two = botOf([[said("Once more, then."), call("b")], [said("It is here.")]]);
@@ -173,6 +188,69 @@ describe("a reader whose queries are not at the same version", () => {
   });
 });
 
+describe("a reader whose app says its messages in its own way", () => {
+  const each = (f: (m: UIMessage) => Partial<UIMessage>) => (docs: MessageDoc[]) => toUIMessages(docs).map((m) => withoutStream({ ...m, ...f(m) }));
+  const texts = (f: (text: string) => string) => each((m) => ({ text: f(m.text), parts: m.parts.map((p) => (p.type === "text" ? { ...p, text: f(p.text) } : p)) }));
+  const success = (docs: MessageDoc[]) => docs.filter((m) => m.status === "success");
+  const maps: Array<[string, (docs: MessageDoc[]) => UIMessage[]]> = [
+    ["as they are", toUIMessages],
+    ["without stream", each(() => ({}))],
+    ["trimmed", texts((t) => t.trim())],
+    ["redacted", texts((t) => t.replace("there", "[x]"))],
+    ["without the parts of tools", each((m) => ({ parts: m.parts.filter((p) => !p.type.startsWith("tool-")) }))],
+    ["without reasoning", each((m) => ({ parts: m.parts.filter((p) => p.type !== "reasoning") }))],
+    ["only those that ended well", (docs) => toUIMessages(success(docs))],
+    ["only those, without stream", (docs) => each(() => ({}))(success(docs))],
+  ];
+  const DONE = "It is here, and there. ";
+  const again: Array<[string, (threadId: string) => Promise<Version[]>]> = [
+    ["a reply with a tool", (threadId) => record(threadId, (ctx) => botOf([[{ type: "reasoning", text: "hm. " }, said("Let me look, now. "), call("a")], [said(DONE)]]).streamText(ctx, { threadId }, { prompt: "go" }, NOW))],
+    ["one whose start is in its prompt", (threadId) => record(threadId, (ctx) => botOf([[said(`${DONE}Done and done.`)]]).streamText(ctx, { threadId }, { prompt: `say: ${DONE}` }, NOW))],
+    [
+      "one that is stopped",
+      (threadId) =>
+        record(threadId, async (ctx) => {
+          let n = 0;
+          const stop = new AbortController();
+          const { write } = on;
+          on.write = (name) => {
+            if (name.endsWith("streams:append") && ++n === 6) stop.abort();
+            return write(name);
+          };
+          await botOf([[said(`${DONE}Done and done.`)]]).streamText(ctx, { threadId }, { prompt: "go", abortSignal: stop.signal }, NOW);
+        }),
+    ],
+    [
+      "one that is made again",
+      (threadId) =>
+        record(threadId, async (ctx) => {
+          const r = await botOf([[said(DONE)]]).streamText(ctx, { threadId }, { prompt: "go" }, NOW);
+          await botOf([[said(DONE)]]).streamText(ctx, { threadId }, { promptMessageId: r.promptMessageId, regenerate: true }, NOW);
+        }),
+    ],
+  ];
+  describe.each(again)("%s", (_, make) => {
+    it.each(maps)("%s: one reply at a time, and at its end the app's version, at once", async (name, map) => {
+      const threadId = thread();
+      const versions = await make(threadId);
+      let s = nothingLive("t");
+      let streamed = 0;
+      for (const [i, v] of versions.entries()) {
+        const rows = map(v.docs);
+        for (let j = 0; j < 4; j++) s = advance(s, { listed: v.list, answer: answerOf(v, cursorsOf(s)), rows, at: 0 });
+        const shown = mergeUIMessages("t", rows, shownOf(s));
+        expect(shown.filter((m) => m.role === "assistant").length, `version ${i}`).toBeLessThanOrEqual(1);
+        if (shownOf(s).length) streamed++;
+        if (v.list.length) continue;
+        // One that ended badly is in no list of those that ended well: held, as its messages may only be late.
+        if (name.startsWith("only") && !rows.some((m) => m.role === "assistant")) continue;
+        expect(shown, `version ${i}`).toEqual(combineUIMessages(sorted(rows)));
+      }
+      expect(streamed).toBeGreaterThan(3);
+    });
+  });
+});
+
 describe("a stream beside its messages", () => {
   const info = (streamId: string, order: number, stepOrder: number): StreamMessage => ({ streamId, status: "streaming", order, stepOrder });
   const says = (streamId: string, text: string) => ({ deltas: [{ streamId, start: 0, end: 2, parts: [{ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: text }] }] });
@@ -183,10 +261,17 @@ describe("a stream beside its messages", () => {
   };
   const row = (order: number, stepOrder: number, status: string, stream?: LiveRow["stream"]): LiveRow => ({ order, stepOrder, status, ...(stream ? { stream } : {}) });
 
+  it("is gone as soon as it ends, for a reader of the streams alone", () => {
+    const s = having([info("s1", 0, 1)]);
+    expect(shownOf(advance(s, { listed: [info("s1", 0, 1)], at: 0 }))).toHaveLength(1);
+    expect(advance(s, { listed: [], at: 0 }).streams).toEqual({});
+  });
   it("that is over, in an app whose query does not say which stream a message is of: a finished one in its place has it", () => {
     const s = having([info("s1", 0, 1)], [row(0, 1, "pending")]);
     expect(shownOf(s)).toHaveLength(1);
     expect(shownOf(advance(s, { listed: [], rows: [row(0, 1, "pending")], at: 0 }))).toHaveLength(1);
+    // A step that is saved, and the next one's row: it goes on.
+    expect(shownOf(advance(s, { listed: [], rows: [row(0, 1, "success"), row(0, 3, "pending")], at: 0 }))).toHaveLength(1);
     expect(shownOf(advance(s, { listed: [], rows: [row(0, 1, "success")], at: 0 }))).toEqual([]);
   });
   it("whose messages the app's query leaves out is held, then forgotten", () => {
@@ -215,7 +300,7 @@ describe("a stream beside its messages", () => {
   });
   it("asks from further on now and then, and at once when an answer was cut", () => {
     let s = advance(nothingLive("k"), { listed: [info("s1", 0, 1)], rows: [], at: 0 });
-    const delta = (i: number) => ({ streamId: "s1", start: i, end: i + 1, parts: [] });
+    const delta = (i: number) => ({ streamId: "s1", start: i, end: i + 1, parts: [{ type: "start-step" }] });
     s = advance(s, { answer: { deltas: [delta(0), delta(1)], more: true }, rows: [], at: 0 });
     expect([cursorsOf(s)[0]!.cursor, shownOf(s).length]).toEqual([2, 0]);
     const asked = [];
@@ -224,5 +309,6 @@ describe("a stream beside its messages", () => {
       asked.push(cursorsOf(s)[0]!.cursor);
     }
     expect([...new Set(asked)]).toEqual([2, 34, 66, 98]);
+    expect(shownOf(s)).toHaveLength(1);
   });
 });

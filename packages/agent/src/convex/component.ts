@@ -1,13 +1,13 @@
 // The component of `/convex`: the main one's tables, functions and dashboard, a table beside them for what an AI SDK
 // message has and Ember's parts do not, and `@convex-dev/agent` 0.7.14's functions under its own module paths, so that
 // `ctx.runQuery(components.agent.threads.getThread, ...)` keeps working.
-import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, stableHash, v, type ComponentApi, type Infer, type OrderedQuery, type PaginationOpts, type PaginationResult } from "@freecorps/ember-server";
-import { encodeJsonStable } from "@freecorps/ember-values";
+import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, stableHash, unsafeRef, v, type ComponentApi, type Infer, type OrderedQuery, type PaginationOpts, type PaginationResult } from "@freecorps/ember-server";
+import { decodeJson, encodeJson, encodeJsonStable } from "@freecorps/ember-values";
 import * as main from "../component.ts";
 import { DELETE_BATCH, deleteSome, fitting, internalMutation, message, mustThread, mutation, query, thread, type Ctx, type ReadCtx } from "../component.ts";
 import { LOOKUP, planAnswers, stepWaits } from "./approvals.ts";
 import { extractText, isTool, joinContent, sortedByThread, splitContent, storedMessage, type Overlay } from "./content.ts";
-import { append, deleteChunks, endStream, heartbeat, listDeltas, openStream, sibling, stepSaved, streamMessage, streamTables, theStream, timedOut } from "./streams.ts";
+import { append, deleteChunks, endStream, heartbeat, listDeltas, openStream, rearm, sibling, stepSaved, streamMessage, streamTables, theStream, timedOut } from "./streams.ts";
 import { vMessage, vMessagePatch, vMessageStatus, vMessageWithMetadata, vProviderOptions, vThreadStatus, vToolResultOutput, vToolResultPart, type Message, type MessageDoc, type MessageStatus, type MessageWithMetadata, type StreamDelta, type StreamMessage, type ThreadDoc, type Usage } from "./validators.ts";
 
 type Row = main.MessageDoc;
@@ -451,9 +451,28 @@ function end(ctx: Ctx, m: Row, error?: string) {
   ctx.db.patch(m._id, error === undefined ? { status: "success", error: undefined, runId: m.runId?.includes("|") ? m.runId : undefined } : { status: "failed" });
   keepStreamed(ctx, m);
 }
+/** The error of a reply that ended well by hand, when not all that its stream had said could be kept. */
+const NOT_KEPT = "agent: not all of what the reply had said could be stored";
+type Said = ReturnType<typeof rowOf>;
+/**
+ * Stores what `make` gives in the row `messageId`, or in a new one after it at `stepOrder`; its id, or null when it was
+ * refused. In a transaction of its own inside this one, so that whatever refuses it (a key the engine does not take, a
+ * document over the project's limit, one too deep to go through) leaves nothing of it, and what ends the reply goes on.
+ */
+function keepRow(ctx: Ctx, messageId: string, make: () => Said, stepOrder?: number): string | null {
+  try {
+    const x = make();
+    const said = encodeJson([x.row, x.details] as never);
+    if (said.length > main.DOCUMENT_SIZE / 4) return null;
+    return ctx.runMutation(unsafeRef<"mutation">("streams:_keep"), defined({ messageId, said, stepOrder })) as string;
+  } catch {
+    return null;
+  }
+}
 /**
  * After something stopped `was`, a row that was under way: what its stream said in the steps that no save has is stored in
- * it, and in rows after it, with its status. Its stream is deleted.
+ * it, and in rows after it, with its status. Its stream is deleted. What cannot be stored is left out, with all after it,
+ * and the reply has failed then, whatever ended it: whatever a reply said, it can be stopped.
  */
 function keepStreamed(ctx: Ctx, was: Row) {
   const id = streamOf(was);
@@ -462,17 +481,27 @@ function keepStreamed(ctx: Ctx, was: Row) {
   const s = theStream(ctx, id);
   const said = endStream(ctx, id, true);
   const status = m.status === "success" ? "success" : "failed";
-  const rows = said.map(({ role, content, sources }) => rowOf(defined({ message: { role, content } as Message, sources, status, error: m.error, model: s?.by.model, provider: s?.by.provider }) as MessageWithMetadata, m));
-  // What does not fit in a message, a tool's result for one, is not kept: whatever stopped the reply has to stop it.
-  let step = 0;
-  for (const [i, x] of rows.entries()) {
-    if (encodeJsonStable([x.row, x.details]).length > main.DOCUMENT_SIZE / 4) break;
-    if (i > 0) insertRow(ctx, m.thread, { order: m.order, stepOrder: (step ||= lastOf(ctx, m.thread, m.order)!.stepOrder) + i }, x, { ...linkOf(m), save: undefined, cut: undefined });
-    else {
-      ctx.db.patch(m._id, x.row);
-      writeDetails(ctx, ctx.db.get(m._id)!, x.details, false);
-    }
+  const as = ({ role, content, sources }: (typeof said)[number], end: { status: "success" | "failed"; error?: string | undefined }) => rowOf(defined({ message: { role, content } as Message, sources, ...end, model: s?.by.model, provider: s?.by.provider }) as MessageWithMetadata, m);
+  const step = said.length > 1 ? lastOf(ctx, m.thread, m.order)!.stepOrder : 0;
+  const kept: Array<{ id: string; said: (typeof said)[number] }> = [];
+  let refused = false;
+  for (const [i, x] of said.entries()) {
+    // Its text at least, when it is a call that cannot be stored: a reader has seen it.
+    const text = x.role === "assistant" ? x.content.filter((p) => p.type === "text") : [];
+    const store = (said: typeof x) => {
+      const id = keepRow(ctx, m._id, () => as(said, { status, error: m.error }), i > 0 ? step + i : undefined);
+      if (id !== null) kept.push({ id, said });
+      return id !== null;
+    };
+    refused = !store(x);
+    if (!refused) continue;
+    if (text.length && text.length < x.content.length) store({ ...x, content: text });
+    break;
   }
+  if (!refused || status === "failed") return;
+  const failed = { status: "failed", error: NOT_KEPT } as const;
+  if (!kept.length) ctx.db.patch(m._id, failed);
+  for (const x of kept) if (keepRow(ctx, x.id, () => as(x.said, failed)) === null) ctx.db.patch(message(ctx, x.id)!._id, failed);
 }
 /** One batch of a thread's deletion; the thread's row goes with the last one. */
 function deleteThreadStep(ctx: Ctx, threadId: string, max?: number): boolean {
@@ -855,6 +884,18 @@ const functions = {
       },
     }),
     _timeout: internalMutation({ args: { streamId: v.string() }, handler: (ctx, { streamId }) => void (theStream(ctx, streamId) && timedOut(ctx, streamId) && stopStream(ctx, streamId, "Stream timed out")) }),
+    /** `keepRow`. `said`: a row and its details, as JSON, which may have keys that an argument may not. */
+    _keep: internalMutation({
+      args: { messageId: v.string(), said: v.string(), stepOrder: v.optional(v.number()) },
+      handler: (ctx, { messageId, said, stepOrder }): string => {
+        const [row, details] = decodeJson(said) as unknown as [Said["row"], Said["details"]];
+        const m = message(ctx, messageId)!;
+        if (stepOrder !== undefined) return insertRow(ctx, m.thread, { order: m.order, stepOrder }, { row, details, usage: undefined }, { ...linkOf(m), save: undefined, cut: undefined })._id;
+        ctx.db.patch(m._id, row);
+        writeDetails(ctx, ctx.db.get(m._id)!, details);
+        return m._id;
+      },
+    }),
     _deleteChunks: internalMutation({ args: { ids: v.array(v.string()) }, handler: (ctx, a) => deleteChunks(ctx, a.ids) }),
   },
 
@@ -1075,8 +1116,8 @@ const functions = {
 
     /**
      * Deletes the details of messages deleted, or given another content, by a component that does not know them: the
-     * main entry's, or an earlier release's, after a rollback; and the streams of replies such a one ended. A batch per
-     * job, over every message of the shard with details.
+     * main entry's, or an earlier release's, after a rollback; and the streams of replies such a one ended. Those that go
+     * on get their timeout again. A batch per job, over every message of the shard with details.
      */
     purgeOrphans: mutation({ args: {}, handler: (ctx) => purge(ctx, { cursor: "", all: false }) }),
     /**
@@ -1117,7 +1158,8 @@ const purged: { [T in keyof Purged]: (ctx: Ctx, row: Purged[T] & { _id: string }
   },
   streams(ctx, s, all) {
     const m = running(ctx, s.thread as Row["thread"], "streaming").find((x) => streamOf(x) === s._id);
-    if (m && !all) return false;
+    // Its job may have run, and failed, in a component that does not know it: nothing else would end it.
+    if (m && !all) return rearm(ctx, s._id), false;
     endStream(ctx, s._id, false);
     if (m) end(ctx, m, "The details of the messages were deleted");
     return true;
