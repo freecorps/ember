@@ -22,6 +22,8 @@ interface Session {
   /** The session's own end (seconds). */
   ends?: number;
   gone?: boolean;
+  /** What no hook may say. */
+  operator?: NonNullable<Identity["operator"]>;
   /** The last answer about it, as the hook gave it. */
   gave?: Identity;
 }
@@ -41,7 +43,7 @@ const verify = async (token: string, o?: { renewal?: TokenRenewal }): Promise<Id
   await gate;
   if (down) throw new Error("injected: the Auth object cannot be reached");
   if (!s || s.gone) return null;
-  return (s.gave = { subject: "ann", claims, exp: Math.min(Date.now() / 1000 + s.ttl, s.ends ?? Infinity) });
+  return (s.gave = { subject: "ann", claims, exp: Math.min(Date.now() / 1000 + s.ttl, s.ends ?? Infinity), ...(s.operator ? { operator: s.operator } : {}) });
 };
 
 type Ctx = { auth: { getUserIdentity(): Identity | null }; db: { insert(t: string, d: unknown): unknown; query(t: string): { collect(): Array<{ body: string }> } } };
@@ -700,6 +702,22 @@ describe("a line of checks (`TokenChecks`), on a clock of the test's own", () =>
     expect((await Promise.all(both)).map((a) => a?.identity?.subject)).toEqual(["both", "both"]);
     expect(calls).toEqual(["first", "both", "again"]);
   });
+});
+
+it("`operator` in what the hook says at a renewal is not taken", async () => {
+  const shard = newShard();
+  const token = session();
+  const c = await open(shard, token);
+  sessions.get(token)!.operator = { claim: "org", value: "a" };
+  for (const to of ["due", "end"] as const) {
+    asked = [];
+    await inside(shard, (i) => i.tokenChecks.forget(() => true));
+    await pass(shard, to);
+    add(c, `m-${to}`);
+    await answer(c, `m-${to}`);
+    await until(async () => asked.length === 1 && (await attachments(shard))[0]!.renew! > 1, "renewed");
+    expect((await attachments(shard))[0]!.identity).not.toHaveProperty("operator");
+  }
 });
 
 it("the hook is told whose the token was, and whether the client sent something since its last check", async () => {

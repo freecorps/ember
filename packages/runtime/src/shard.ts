@@ -1139,7 +1139,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly gates = new Map<string, GateEntry>();
   private readonly chains = new Map<string, Promise<void>>();
   /** What the opaque tokens of this shard's sockets answer now: one check per token (#651). */
-  private readonly tokenChecks = new TokenChecks(async (token, renewal) => (await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal })) ?? null);
+  private readonly tokenChecks = new TokenChecks(async (token, renewal) => {
+    const identity = await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal });
+    return identity ? outsideIdentity(identity) : null;
+  });
   /** The sockets whose client sent something since they last asked about their token (`TokenRenewal.used`). */
   private readonly used = new WeakSet<WebSocket>();
   /** Sids whose identity still holds and is being asked about again: nothing waits for it. */

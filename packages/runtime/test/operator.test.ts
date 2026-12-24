@@ -58,7 +58,7 @@ const functionsFor = (list: readonly string[]) => {
 /**
  * Tokens as an app's JWTs carry them; `sessions` stands in for the Auth object: the claims that a token minted now would
  * have (#651), under the end of the session, days ahead, or of the JWT that asks if that is sooner. A session token
- * (`session:<sid>`) has the session's own end.
+ * (`session:<sid>`) has the session's own end, as an app's own hook may give it; Ember's gives `jwtTtl` (its tests are in auth).
  */
 const SESSION_S = 7 * 86_400;
 const jwts = new Map<string, Identity>();
@@ -390,7 +390,7 @@ describe("sensitive functions", () => {
     expect((await call("mutation", shard, "close", { body: "x" }, left)).code).toBe("WrongShard");
   });
 
-  it("a session token lives as long as its session: it makes no operator, `sensitive` or not", async () => {
+  it("an identity that lives as long as its session makes no operator, `sensitive` or not", async () => {
     issue("oz", { org: "home", orgRole: "admin", platformRole: "support" }, { sid: "opaque" });
     const token = "session:opaque";
     for (const [path, fn, args] of [["query", "list", {}], ["mutation", "close", { body: "x" }], ["action", "closeAction", {}]] as const) expect((await call(path, shard, fn, args, token)).code, fn).toBe("WrongShard");
