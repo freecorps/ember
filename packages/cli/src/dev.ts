@@ -217,15 +217,17 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   };
   /** An ember.json read but not built yet (its rebuild failed): code changes build it until one succeeds. */
   let pending: Project | null = null;
+  /** The last build does not run: what `.dev.vars` had made its `defineApp({ origins })` wrong. A new `.dev.vars` tries again. */
+  let refused = false;
   /**
    * `code`: an ember/ file changed: codegen + bundle + reload. `config`: ember.json changed: the project is loaded again
    * (a broken file keeps the previous one) and rebuilt, since it shapes the bundle (auth, resources, build options);
    * the session takes the new config only once that build runs, so a failed one leaves the running pair as it was.
-   * `vars`: .dev.vars changed: the Worker gets the new values, nothing is rebuilt.
+   * `vars`: .dev.vars changed: the Worker gets the new values, nothing is rebuilt (but a build that they had kept out).
    */
   const reloadNow = async (kind: "code" | "config" | "vars") => {
     try {
-      if (kind === "vars") {
+      if (kind === "vars" && !refused) {
         const dv = devVars();
         refuseOrigins(origins, dv.vars, DEV_VARS_FILE);
         await apply(project, current, dv.vars, components);
@@ -243,7 +245,9 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       const target = pending ?? project;
       const b = await rebuild(target);
       const { vars } = devVars(target);
+      refused = true;
       refuseOrigins(b.origins, vars, DEV_VARS_FILE);
+      refused = false;
       indexes.plan(b.schema as unknown as SchemaManifest, b.projections, log);
       await apply(target, b.build, vars, b.components);
       adopt(b);

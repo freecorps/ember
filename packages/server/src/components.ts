@@ -402,7 +402,8 @@ export function defineApp<const Env extends PropertyValidators = {}>(
     onError?: FunctionErrorHandler;
     /**
      * The other origins whose pages may call the functions over HTTP and read the answers (CORS), such as
-     * `["https://app.example.com"]` or `(env) => [env.WEB_URL]`: exact origins, `http:` only for localhost. List only
+     * `["https://app.example.com"]` or `(env) => [env.WEB_URL]`: exact origins, `http:` only for localhost, each whole in
+     * one variable (one made of parts is refused when a part is not set or empty). List only
      * origins whose pages you control: with the app's own auth, Better Auth takes them as `trustedOrigins` too, so they may
      * also send requests with the visitor's cookie, be redirected to after a sign-in (`callbackURL`), and do what the
      * `oauthPopup`, `oAuthProxy`, passkey, SSO and OAuth provider plugins let a trusted origin do (README of

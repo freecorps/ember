@@ -1,6 +1,6 @@
 import { v } from "@freecorps/ember-values";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { defineApp, type OriginsInput } from "../src/index.ts";
+import { defineApp, defineComponent, type OriginsInput } from "../src/index.ts";
 
 const vars = { WEB_URL: v.string(), ADMIN_URL: v.optional(v.string()), LIST: v.string() };
 const app = (origins: OriginsInput<typeof vars>) => defineApp({ env: vars, origins }).origins!;
@@ -20,6 +20,8 @@ test("a list, or a function of the env; components do not take it away", () => {
   expect(allowed((env) => [env.WEB_URL, env.ADMIN_URL], { WEB_URL: "https://a.com", ADMIN_URL: "https://b.com:8443" })).toEqual(["https://a.com", "https://b.com:8443"]);
   expect(allowed((env) => (env.LIST ?? "").split(","), { LIST: "https://a.com,https://b.com" })).toEqual(["https://a.com", "https://b.com"]);
   expect(allowed([])).toEqual([]);
+  const used = defineApp({ origins: ["https://a.com"] }).use(defineComponent({ name: "one", functions: {} }));
+  expect([...used.origins!.allowed({})]).toEqual(["https://a.com"]);
   const list = ["https://a.com"];
   const given = app(list);
   list.push("https://b.com");
@@ -65,7 +67,7 @@ describe("an entry that is no exact origin", () => {
     expect(log.mock.calls).toEqual([[`ember: defineApp({ origins }): entry 2 ${JSON.stringify(entry)} ${why}: it is left out`]]);
   });
 
-  test.each(["https://xn--bcher-kva.example", "https://1.2.3.4", "https://[::1]:8443", "http://127.0.0.1", "https://a_b.example.com", "https://localhost"])("%s is one", (entry) => {
+  test.each(["https://xn--bcher-kva.example", "https://1.2.3.4", "https://a_b.example.com", "https://nullable.example.com"])("%s is one", (entry) => {
     expect([allowed([entry]), said([entry])]).toEqual([[entry], []]);
   });
 
@@ -89,6 +91,39 @@ test("a variable without a value: its entry alone is left out, and never becomes
   expect(said(made)[0]).toBe('error: entry 1 has "undefined" or "null" in its host: what it is made of is not set (no value: WEB_URL, ADMIN_URL, LIST)');
 });
 
+test("a part without a value never makes another origin that somebody may own", () => {
+  logs();
+  const hole = 'has "undefined" or "null" in its host: what it is made of is not set';
+  const parts: OriginsInput<typeof vars> = (env) => [`https://shop${env.WEB_URL}.example.com`, `https://${env.WEB_URL}shop.example.com`, `https://shop.${env.WEB_URL}example.com`, "https://ok.com"];
+  expect(said(parts)).toEqual([1, 2, 3].map((n) => `error: entry ${n} ${hole} (no value: WEB_URL)`));
+  expect(allowed(parts)).toEqual(["https://ok.com"]);
+  expect(allowed(parts, { WEB_URL: "x" })).toHaveLength(4);
+  // The price: such a name is refused while some variable that was read has no value, and says which.
+  const name: OriginsInput<typeof vars> = (env) => ["https://nullable.example.com", ...(env.WEB_URL ? [env.WEB_URL] : [])];
+  expect(said(name)).toEqual([`error: entry 1 ${hole} (no value: WEB_URL)`]);
+  expect(said(name, { WEB_URL: "https://a.com" })).toEqual([]);
+
+  // Empty, it leaves no trace in the text.
+  const glued = "has an empty variable in it: put the whole origin in one variable (no value: WEB_URL)";
+  expect(said(parts, { WEB_URL: "" })).toEqual([1, 2, 3].map((n) => `error: entry ${n} ${glued}`));
+  expect(allowed(parts, { WEB_URL: "" })).toEqual(["https://ok.com"]);
+  expect(app(parts).check({ WEB_URL: "" })[0]!.unset).toEqual(["WEB_URL"]);
+  // One that is only asked about, or an entry by itself, takes no other with it.
+  const asked: OriginsInput<typeof vars> = (env) => ["https://a.com", env.WEB_URL ? "https://b.com" : "https://c.com", ...(env.WEB_URL ? [new URL(env.WEB_URL).origin] : [])];
+  expect(allowed(asked, { WEB_URL: "" })).toEqual(["https://a.com", "https://c.com"]);
+  expect(allowed((env) => ["https://a.com", env.WEB_URL], { WEB_URL: "" })).toEqual(["https://a.com"]);
+});
+
+test("the visitor's own machine: allowed, never logged, and told to who asks", () => {
+  const log = logs();
+  const own = ["http://localhost:3000", "http://127.0.0.1", "https://localhost", "https://app.localhost:1", "https://127.1.2.3", "https://0.0.0.0", "https://[::1]:8443"];
+  expect(allowed(own)).toEqual(own);
+  expect(said(own)).toEqual(own.map((o, i) => `local: entry ${i + 1} ${JSON.stringify(o)} is an origin of the visitor's own machine`));
+  expect(said((env) => [env.WEB_URL], { WEB_URL: "http://localhost:3000" })).toEqual(["local: entry 1, from WEB_URL, is an origin of the visitor's own machine"]);
+  expect(said(["https://localhost.example.com", "https://mylocalhost", "https://1.127.0.0"])).toEqual([]);
+  expect(log).not.toHaveBeenCalled();
+});
+
 test("a function that throws, or gives no list: no other origin, and the reason without a value of the env", () => {
   const log = logs();
   const env = { WEB_URL: "s3cret" };
@@ -98,6 +133,11 @@ test("a function that throws, or gives no list: no other origin, and the reason 
   expect(said((async () => ["https://a.com"]) as never)).toEqual(["error: the function did not return a list"]);
   expect(said((e) => [e.WEB_URL], env)).toEqual(["error: entry 1, from WEB_URL, is not an origin, such as https://app.example.com"]);
   expect(said((e) => [`https://a.com/${e.WEB_URL}`], env)[0]).toContain("entry 1, from WEB_URL, is not an exact origin");
+  // Nor one that it did not get from `env`, beside one that it did or alone.
+  const elsewhere = "s3cret";
+  for (const list of [() => [elsewhere], (e: { WEB_URL?: string }) => [elsewhere, e.WEB_URL]]) expect(allowed(list, env)).toEqual([]);
+  expect(said(() => [elsewhere])).toEqual(["error: entry 1 is not an origin, such as https://app.example.com"]);
+  expect(log).toHaveBeenCalled();
   expect(JSON.stringify(log.mock.calls)).not.toContain("s3cret");
 });
 

@@ -347,17 +347,23 @@ The complete rules, error codes and limits are in contracts.md: "Auth commands",
 
 `defineApp({ origins })` lists the other origins whose pages may call the app's functions over HTTP. Better Auth gets the
 same origins, after the ones of your `trustedOrigins`; what you write in `trustedOrigins` is not added to `origins`. So a
-listed origin may also do what Better Auth 1.7 lets a trusted one do. List only origins whose pages you control:
+listed origin may also do what Better Auth 1.7 lets a trusted one do. List only origins whose pages you control, and put
+each whole origin in one variable (`env.WEB_URL`), not a part of it: without the part, a name is left that somebody else may
+own. A part that is not set, or empty, makes its entry an error.
 
 - **Send requests with the visitor's session cookie** to `/api/auth/*`: they pass the check of the `Origin`. The browser
   decides whether the cookie goes along. It is `SameSite=Lax` by default, so it goes from another subdomain of the same
-  site and not from another site. The page cannot read the answers: `/api/auth/*` sends no CORS header.
+  site and not from another site. The page cannot read the answers: `/api/auth/*` sends no CORS header. That also stops
+  a call with a JSON body, whose preflight is not answered. A call without a body goes through (`/sign-out`,
+  `/revoke-other-sessions`), and so does a sign-in sent as a form. So a listed subdomain that somebody else takes over can
+  sign your visitors out, or in to another account.
 - **Be redirected to** after a sign-in, a sign-up or a mail's link: `callbackURL`, `errorCallbackURL`,
   `newUserCallbackURL` and `redirectTo`. Some of these addresses get a token in the URL (a password reset's).
 - **With the plugin:** `oauthPopup` opens for its pages and hands them the outcome, the session's token included;
   `oAuthProxy` takes it for the address where a sign-in ends; `@better-auth/passkey` accepts a passkey used on its pages;
   `@better-auth/sso` accepts it as a place to go to after SAML, and as an identity provider's address even when that is on a
-  private network; `@better-auth/oauth-provider` accepts a client's keys (`jwks_uri`) from it.
+  private network; `@better-auth/oauth-provider` accepts a client's keys (`jwks_uri`) from it; `@better-auth/stripe` sends
+  the visitor there after a checkout or the billing portal (`successUrl`, `cancelUrl`, `returnUrl`).
 
 What a cookie is made with does not change. An app whose sign-in is another project's (`auth.from`) has no Better Auth of its
 own: list the origin at that project too, if its pages go there to sign in. In a Worker of your own, give it to

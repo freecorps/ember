@@ -17,18 +17,19 @@ const unsetIn = (problems: readonly OriginProblem[]) => [...new Set(problems.fla
 
 /** `ember dev`: refuses the list as `.dev.vars` makes it. */
 export function refuseOrigins(origins: AppOrigins | undefined, vars: Record<string, string>, file: string): void {
-  const problems = origins?.check(vars) ?? [];
+  const problems = (origins?.check(vars) ?? []).filter((p) => p.level !== "local");
   const unset = unsetIn(problems);
   if (problems.length) throw new OriginsError(problems, unset.length ? `\n  Set ${unset.join(", ")} in ${file}, such as ${unset[0]}=http://localhost:3000` : "");
 }
 
 /**
  * `ember deploy`: refuses it as the Worker will have it, before anything is uploaded, and returns what to warn of: an entry
- * that comes from a secret (`secrets`: their names; nobody can read the values) and, with `allowMissing`, one without a value.
+ * that comes from a secret (`secrets`: their names; nobody can read the values), one of the visitor's own machine and, with
+ * `allowMissing`, one without a value.
  */
 export function deployOrigins(origins: AppOrigins | undefined, vars: Record<string, string>, secrets: Iterable<string>, o: { env: string; allowMissing?: boolean | undefined }): string[] {
   const problems = origins?.check(vars, secrets) ?? [];
-  const lets = (p: OriginProblem) => p.level === "unknown" || (!!o.allowMissing && p.unset.length > 0);
+  const lets = (p: OriginProblem) => p.level !== "error" || (!!o.allowMissing && p.unset.length > 0);
   const refused = problems.filter((p) => !lets(p));
   const unset = unsetIn(refused);
   if (refused.length) {
@@ -39,5 +40,5 @@ export function deployOrigins(origins: AppOrigins | undefined, vars: Record<stri
         : "",
     );
   }
-  return problems.map((p) => (p.level === "unknown" ? `${p.message}, a secret: whether it is an exact origin could not be checked. If it is not, it is left out at run time, and logged` : `${p.message}: it is left out (--allow-missing-env)`));
+  return problems.map((p) => (p.level === "local" ? `${p.message}: whatever listens there on a visitor's machine is let in. Leave it to \`ember dev\`, with a variable of its .dev.vars` : p.level === "unknown" ? `${p.message}, a secret: whether it is an exact origin could not be checked. If it is not, it is left out at run time, and logged` : `${p.message}: it is left out (--allow-missing-env)`));
 }

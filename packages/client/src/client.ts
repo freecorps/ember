@@ -620,7 +620,12 @@ function queryEntry(fn: string, args: string, shard?: string): string {
 const crossOrigin = (base: string) => {
   const g = globalThis as { location?: { href: string; origin: string }; navigator?: { product?: string } };
   // (Expo gives React Native a `location`, but its `fetch` has no CORS.)
-  return !!g.location && g.navigator?.product !== "ReactNative" && new URL(base, g.location.href).origin !== g.location.origin;
+  if (!g.location || g.navigator?.product === "ReactNative") return false;
+  try {
+    return new URL(base, g.location.href).origin !== g.location.origin;
+  } catch {
+    return false; // a `location` that some code made up, not a page's
+  }
 };
 
 /** An HTTP query answer as `httpFirst` uses it: a value with version, epoch and `ik` (an older runtime: null). */

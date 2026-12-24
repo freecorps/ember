@@ -149,7 +149,7 @@ it("below a mount point: its own routes, and no path outside it", async () => {
   setEmberConfig({ ...original, basePath: "/ember" });
   expect((await call(w, "/ember/api/action", ask)).status).toBe(204);
   expect((await call(w, "/ember/api/query", post({ fn: "messages:list", args: { channel: "c" }, shard: SHARD }, { origin: PAGE }))).cors).toEqual(READ);
-  for (const path of ["/api/action", "/emberx/api/action", "/ember/ember/api/action"]) {
+  for (const path of ["/api/action", "/emberx/api/action", "/other/api/action", "/ember/ember/api/action"]) {
     const { status, cors } = await call(w, path, ask);
     expect([status, cors], path).toEqual([404, []]);
   }

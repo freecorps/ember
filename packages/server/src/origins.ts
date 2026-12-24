@@ -6,12 +6,15 @@ import type { ObjectType, PropertyValidators } from "@freecorps/ember-values";
 /** `defineApp({ origins })`: a list, or a function of the env, which has the vars that `defineApp({ env })` declares. */
 export type OriginsInput<Env extends PropertyValidators = PropertyValidators> = readonly string[] | ((env: Readonly<Partial<ObjectType<Env>>>) => readonly (string | undefined)[]);
 
-/** An entry that is no exact origin. `level` "unknown": it comes from a secret, whose value was not there to check. */
+/**
+ * An entry that is no exact origin. `level` "unknown": it comes from a secret, whose value was not there to check; "local":
+ * it is one, of the visitor's own machine, which has no place in what is deployed.
+ */
 export interface OriginProblem {
-  level: "error" | "unknown";
+  level: "error" | "unknown" | "local";
   /** Which entry, from 1; 0: the function threw, or gave no list. */
   entry: number;
-  /** What is wrong. A value that came from the env is not in it, only the names of the variables. */
+  /** What is wrong. Of what a function gave, only the entry's place and the names of the variables, never the value. */
   message: string;
   /** The variables without a value that it may come from. */
   unset: string[];
@@ -29,6 +32,8 @@ export interface AppOrigins {
 
 const HOST = /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*|\[[0-9a-f:.]+\])$/;
 
+const HOLE = 'has "undefined" or "null" in its host: what it is made of is not set';
+
 /** Why `entry` is not an exact origin, or null when it is one. Never repaired: a slash too many is not taken off. */
 function problemOf(entry: unknown): string | null {
   if (entry === undefined || entry === null || entry === "") return "is not set";
@@ -43,11 +48,17 @@ function problemOf(entry: unknown): string | null {
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return "has to start with https://";
   // `https://${env.HOST}` without a HOST.
-  if (/(^|[.-])(undefined|null)([.-]|$)/.test(url.hostname)) return `has "undefined" or "null" in its host: what it is made of is not set`;
+  if (/(^|[.-])(undefined|null)([.-]|$)/.test(url.hostname)) return HOLE;
   if (url.origin !== entry || !HOST.test(url.hostname)) return "is not an exact origin: scheme, host and port as a browser sends them, with no path, no slash at the end, no default port and no upper case";
   if (url.protocol === "http:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1") return "is http:, which is only for localhost and 127.0.0.1";
   return null;
 }
+
+/** The visitor's own machine, whatever listens there. */
+const LOCAL = /^https?:\/\/(?:(?:[^/]*\.)?localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1\])(?::\d+)?$/;
+
+/** Takes the place of an empty variable, to see which entries it is a part of. */
+const MARK = "ember-empty";
 
 interface Read {
   origins: Set<string>;
@@ -57,9 +68,11 @@ interface Read {
 function read(input: OriginsInput, env: object, secrets: ReadonlySet<string>): Read {
   const values = new Map<string, string | undefined>();
   const hidden = new Map<string, string>();
+  let mark = "";
   const view = new Proxy({} as Record<string, string | undefined>, {
     get(_, name) {
       if (typeof name !== "string") return undefined;
+      if (mark && values.get(name) === "") return mark;
       let value = (env as Record<string, unknown>)[name];
       // Something to stand for it, by which the entry made of it is known.
       if (value === undefined && secrets.has(name)) hidden.set(name, (value = hidden.get(name) ?? `https://ember-secret-${hidden.size}.invalid`) as string);
@@ -80,6 +93,20 @@ function read(input: OriginsInput, env: object, secrets: ReadonlySet<string>): R
     }
   }
   if (!Array.isArray(list)) return { origins: new Set(), problems: [{ level: "error", entry: 0, message: "the function did not return a list", unset: [] }] };
+  // An empty variable leaves no trace in a text: `https://shop${env.SUFFIX}.example.com`. Asked again with something in
+  // its place, the function says which entries it is a part of.
+  const empty = [...values].flatMap(([name, v]) => (v === "" ? [name] : []));
+  const glued = new Set<string>();
+  if (empty.length) {
+    mark = MARK;
+    try {
+      for (const e of (input as (env: unknown) => unknown[])(view)) if (typeof e === "string" && e.includes(MARK)) glued.add(e.replaceAll(MARK, ""));
+    } catch {
+      // (It takes no such value: then no entry has it as a part.)
+    }
+    mark = "";
+  }
+  const missing = [...values].flatMap(([name, v]) => (v === undefined ? [name] : []));
   const origins = new Set<string>();
   const problems: OriginProblem[] = [];
   // (`from`, not `forEach`: a hole in the list is an entry that is not set.)
@@ -87,11 +114,17 @@ function read(input: OriginsInput, env: object, secrets: ReadonlySet<string>): R
     const text = typeof entry === "string" ? entry : "";
     const from = [...values].flatMap(([name, v]) => (v && text && (text.includes(v) || v.includes(text)) ? [name] : []));
     if (from.some((name) => hidden.has(name))) return void problems.push({ level: "unknown", entry: i + 1, message: `entry ${i + 1} comes from ${from.join(", ")}`, unset: [] });
-    const wrong = problemOf(entry);
-    if (wrong === null) return void origins.add(text);
-    const missing = !text || /undefined|null/.test(text) ? unset() : [];
-    const shown = !text ? "" : from.length ? `, from ${from.join(", ")},` : values.size ? "" : ` ${JSON.stringify(text.slice(0, 200))}`;
-    problems.push({ level: "error", entry: i + 1, message: `entry ${i + 1}${shown} ${wrong}${named(missing, " (no value: ", ")")}`, unset: missing });
+    // (Anywhere in the host while a variable has no value: anybody may own the `shopundefined.example.com` that it makes.)
+    const holed = /undefined|null/.test(text);
+    const wrong = problemOf(entry) ?? (holed && missing.length ? HOLE : glued.has(text) ? "has an empty variable in it: put the whole origin in one variable" : null);
+    const shown = !text ? "" : from.length ? `, from ${from.join(", ")},` : typeof input === "function" ? "" : ` ${JSON.stringify(text.slice(0, 200))}`;
+    if (wrong === null) {
+      origins.add(text);
+      if (LOCAL.test(text)) problems.push({ level: "local", entry: i + 1, message: `entry ${i + 1}${shown} is an origin of the visitor's own machine`, unset: [] });
+      return;
+    }
+    const names = !text || holed ? unset() : glued.has(text) ? empty : [];
+    problems.push({ level: "error", entry: i + 1, message: `entry ${i + 1}${shown} ${wrong}${named(names, " (no value: ", ")")}`, unset: names });
   });
   return { origins, problems };
 }
@@ -111,7 +144,7 @@ export function appOrigins(input: unknown): AppOrigins | undefined {
       if (!origins) {
         const now = read(given, env, new Set());
         for (const p of now.problems) {
-          if (logged.has(p.message)) continue;
+          if (p.level === "local" || logged.has(p.message)) continue;
           logged.add(p.message);
           console.error(`ember: defineApp({ origins }): ${p.message}: ${p.entry ? "it is left out" : "no other origin is allowed"}`);
         }

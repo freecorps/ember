@@ -28,9 +28,11 @@ describe("httpFirst", () => {
     ["a page on another host that asks for it", "https://web.test/", { httpFirst: true }, 1],
     ["a page on its origin that wants none", "https://ember.test/", { httpFirst: false }, 0],
     ["React Native with a `location`", "http://localhost:8081/", {}, 1],
+    ["a `location` that some code made up", { href: "", origin: "" }, {}, 1],
+    ["one with a path alone", { href: "/app", origin: "null" }, {}, 1],
   ])("%s", async (what, page, options, asked) => {
     const server = await seeded({ ident: true });
-    vi.stubGlobal("location", page && new URL(page));
+    vi.stubGlobal("location", typeof page === "string" ? new URL(page) : page);
     if (what.startsWith("React Native")) vi.stubGlobal("navigator", { product: "ReactNative" });
     const before = server.httpRequests.length;
     const client = makeClient(server, { httpFirst: undefined as never, ...options });

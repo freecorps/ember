@@ -154,7 +154,13 @@ export const emberHydrationKey = (key: EmberQueryKey) => ["ember:hydration", key
 /** Stores what `fetchForHydration` returned: the value is the query's data, the rest its hydration entry. */
 function keepMeta(qc: QueryClient, key: EmberQueryKey, h: HydratedQuery): unknown {
   const fp = h.epoch && h.ik ? fingerprint(h.value) : null;
-  if (fp) qc.setQueryData<EmberHydrationMeta>(emberHydrationKey(key), { shard: h.shard, version: h.version, epoch: h.epoch, ik: h.ik, fp });
+  if (fp) {
+    // `setQueryData` would take the client's own hash, which is not Ember's unless an `EmberQueryClient` is connected to it
+    // (none on a server that only prefetches), and the browser looks the entry up by Ember's (`hydrationEntry`).
+    const queryKey = emberHydrationKey(key);
+    const entry = qc.getQueryCache().build(qc, qc.defaultQueryOptions<EmberHydrationMeta>({ queryKey, queryKeyHashFn: emberQueryKeyHashFn }));
+    entry.setData({ shard: h.shard, version: h.version, epoch: h.epoch, ik: h.ik, fp }, { manual: true });
+  }
   return h.value;
 }
 

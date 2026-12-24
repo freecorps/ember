@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineApp, v } from "@freecorps/ember-server";
 import { afterAll, describe, expect, it } from "vitest";
@@ -347,6 +347,26 @@ describe("ember deploy (mocked Cloudflare API)", () => {
     const dry = await go({ WEB_URL }, { dryRun: true, prebuilt: { ...prebuilt, origins, env: declared } });
     expect([dry.err, dry.said]).toEqual([null, [`  origins: ${unknown}`]]);
     expect((await go({ WEB_URL: "*", ADMIN_URL }, { dryRun: true })).err?.message).toContain("has a wildcard");
+
+    // The developer's own machine, left in what is deployed.
+    const local = await go({ WEB_URL: "http://localhost:3000", ADMIN_URL });
+    expect([local.err, local.writes > 0, local.said]).toEqual([null, true, ["  warning: defineApp({ origins }): entry 1, from WEB_URL, is an origin of the visitor's own machine: whatever listens there on a visitor's machine is let in. Leave it to `ember dev`, with a variable of its .dev.vars"]]);
+  });
+
+  it("defineApp({ origins }) of the project's own ember.config.ts is what a deploy checks", async () => {
+    const dir = join(TMP, `deploy-origins-${process.pid}`);
+    mkdirSync(join(dir, "ember"), { recursive: true });
+    try {
+      writeFileSync(join(dir, "ember/schema.ts"), `import { defineSchema } from "@freecorps/ember-server";\nexport default defineSchema({ tables: {} });\n`);
+      const origins = (list: string) => writeFileSync(join(dir, "ember/ember.config.ts"), `import { defineApp } from "@freecorps/ember-server";\nexport default defineApp({ origins: [${list}] });\n`);
+      const dry = () => deploy(projectFrom(dir, { ...config, environments: { prod: {} } }), { env: "prod", dryRun: true, log: () => {} });
+      origins(`"https://app.example.com/"`);
+      await expect(dry()).rejects.toThrow('defineApp({ origins }): entry 1 "https://app.example.com/" is not an exact origin');
+      origins(`"https://app.example.com"`);
+      expect((await dry()).dryRun).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("exports change (new class): one Script PUT at 100% (a version binding the new class is refused), even when --gradual is asked", async () => {

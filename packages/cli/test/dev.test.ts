@@ -143,9 +143,8 @@ describe("ember dev", () => {
     const app = `import { defineApp, v } from "@freecorps/ember-server";\nexport default defineApp({ env: { WEB_URL: v.string() }, origins: (env) => [env.WEB_URL] });\n`;
     await save("ember/ember.config.ts", app, /^error: defineApp\(\{ origins \}\): entry 1 is not set \(no value: WEB_URL\)\.\n {2}Set WEB_URL in \.dev\.vars/);
     expect(await preflight()).toEqual([405, null]);
-    writeFileSync(join(dir, ".dev.vars"), `GREETING=three\nWEB_URL=${page}\n`);
-    await session.idle();
-    await save("ember/ember.config.ts", `${app}\n`, /^reloaded$/);
+    // Its value alone lets the saved code run.
+    await save(".dev.vars", `GREETING=three\nWEB_URL=${page}\n`, /^reloaded$/);
     expect(await preflight()).toEqual([204, page]);
     // A wrong value: the values of before go on.
     await save(".dev.vars", `GREETING=three\nWEB_URL=${page}/\n`, /^error: defineApp\(\{ origins \}\): entry 1, from WEB_URL, is not an exact origin/);
