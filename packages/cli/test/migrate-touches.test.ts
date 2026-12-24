@@ -766,11 +766,11 @@ export interface Auth { getUserIdentity(): Promise<{ subject: string } | null> }
 export interface Mailer { send(to: string): void }
 `;
   const ANY_CARD = "type Card = { [x: string]: any; _id: string };";
-  /** Two at a time read a card; the app makes a `Proxy` of `mine.of`, which goes by Convex's type of it. */
+  /** Two at a time read a card, of which only the type is known (a `let` is not followed to the read); the app makes a `Proxy` of `mine.of`, which goes by Convex's type of it. */
   const app = (of: string, { card = ANY_CARD, more = "" } = {}): Files => ({
     "a.ts": `${HEAD}${card}
 const shelfOf = (card: Card): string => card.shelf;
-export const f = query({ args: {}, handler: async (ctx) => await Promise.all([1, 2].map(async () => { ${WAIT} const cards = (await ctx.db.query("docs").collect()) as unknown as Card[]; return cards.map((x) => shelfOf(x)); })) });
+export const f = query({ args: {}, handler: async (ctx) => await Promise.all([1, 2].map(async () => { ${WAIT} let cards: Card[] = []; cards = (await ctx.db.query("docs").collect()) as unknown as Card[]; return cards.map((x) => shelfOf(x)); })) });
 `,
     "p.ts": `import type { ${of} } from "./_generated/server";
 declare const mine: { of: ${of} };
