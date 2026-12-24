@@ -434,7 +434,8 @@ there**. What is left, first of a reply that goes on after another reply to the 
 - With the field, after a reconnect, when its messages are on two pages: its first step may show twice until the second
   page is answered.
 - Without it, over UI messages, for a client that missed all versions between the two replies: the first one shows as
-  still being written for up to 5 seconds, or until the second one ends. No text shows twice.
+  still being written for up to 5 seconds, or until the second one ends. No text shows twice, but for one that comes back
+  just as the second one ends: its end is there twice until both queries have answered.
 - Without it, over UI messages, from a query that also leaves out the replies being written: its end shows twice for up
   to 5 seconds.
 

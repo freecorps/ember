@@ -752,6 +752,33 @@ describe("what is asked, and said since", () => {
     expect(s.results()).toEqual([{ type: "text", value: "paid 5" }, { type: "text", value: "paid 500" }]);
   });
 
+  const asking: Array<[string, (s: ReturnType<typeof setup>) => object]> = [
+    ["createTool, always", () => ({})],
+    ["createTool, when it is called", (s) => ({ tools: { guarded: s.guard({ needsApproval: async () => true }) } })],
+    ["the AI SDK's tool", (s) => ({ tools: { guarded: tool({ inputSchema: z.object({}), needsApproval: true, execute: async () => (s.counts.guarded++, "guarded") }) } })],
+    ["toolApproval, by tool", (s) => ({ tools: { guarded: s.guard({ needsApproval: undefined }) }, toolApproval: { guarded: "user-approval" } })],
+    ["toolApproval, a function", (s) => ({ tools: { guarded: s.guard({ needsApproval: undefined }) }, toolApproval: () => "user-approval" })],
+  ];
+  const ways: Array<[string, (s: ReturnType<typeof setup>, args: object) => Promise<unknown>]> = [
+    ["generateText", (s, args) => s.generate(args)],
+    ["streamText with deltas", (s, args) => s.stream(args)],
+    [
+      "start",
+      (s, args) =>
+        action(async (ctx) => {
+          const g = await s.agent.start(ctx, { ...s.at, ...args }, { threadId: s.threadId });
+          await g.save({ step: (await generateText({ ...g.args, stopWhen: isStepCount(1) } as never)).steps.at(-1)! as never });
+        }),
+    ],
+  ];
+  test.each(asking.flatMap(([by, args]) => ways.map(([way, run]) => [by, way, args, run] as const)))("asked by %s, in %s: it waits, and runs once it is approved", async (_, _way, args, run) => {
+    const s = setup(call("guarded"), text("Done"));
+    await run(s, args(s));
+    expect([s.counts.guarded, s.ids().length, s.rows().at(-1)![1]]).toEqual([0, 1, "success"]);
+    await run(s, { ...s.decide(), ...args(s) });
+    expect([s.counts, s.results(), s.rows().at(-1)]).toEqual([{ model: 2, guarded: 1 }, [{ type: "text", value: "guarded" }], ["assistant", "success", "Done"]]);
+  });
+
   test("needsApproval that throws at the request fails the generation, and the tool does not run", async () => {
     const s = setup(call("guarded"), call("guarded"), text("Done"));
     const tools = { guarded: s.guard({ needsApproval: () => { throw new Error("policy down"); } }) };

@@ -1,6 +1,7 @@
 // What a client shows of a reply of `/convex` while it is written, when its queries are not at the same version.
+import { jsonSchema } from "ai";
 import { beforeEach, describe, expect, it } from "vitest";
-import { sorted, toUIMessages, type MessageDoc, type StreamMessage, type UIMessage } from "../src/convex.ts";
+import { createTool, sorted, toUIMessages, type MessageDoc, type StreamMessage, type UIMessage } from "../src/convex.ts";
 import { advance, combineUIMessages, cursorsOf, forget, heldOf, liveDocs, liveMessage, mergeUIMessages, nothingLive, shownOf, withoutStreamed, type LiveRow, type LiveState } from "../src/convex/live.ts";
 import { answerOf, botOf, call, fresh, left, on, prompt, record, replies, said, thread, TWO_STEPS, type Version } from "./convex-versions.ts";
 
@@ -88,7 +89,8 @@ describe.each<[string, Query]>([
    * Walks through `versions` with a random subset of the subscriptions answered each time: nothing shown is ever less.
    * From nothing, or from `all` at one version. `apart`: each of the two pages of messages too, from when the older one
    * ended where it does. (Not where a stream goes on after another reply of its order: a page that is behind the other
-   * can then show its first step beside it, until it is not.) `steady`: from nothing, and each version answered to all.
+   * can then show its first step beside it, until it is not.) `steady`: from nothing, and each version answered to all at
+   * once, as over one connection: a commit is one frame.
    * `most`: the replies of an order.
    */
   function walk(threadId: string, versions: Version[], seed: number, from: "nothing" | "all" | "apart" | "steady" = "nothing", most = 1) {
@@ -117,7 +119,7 @@ describe.each<[string, Query]>([
       const over = v === versions.length - 1;
       // At the end each is answered, one at a time, in any order.
       const order = (["page", "older", "list", "deltas"] as const).map((k) => ({ k, at: rnd() })).sort((a, b) => a.at - b.at);
-      const steps = over ? order.map(({ k }) => ({ page: false, older: false, list: false, deltas: false, [k]: true })) : [which];
+      const steps = over && !steady ? order.map(({ k }) => ({ page: false, older: false, list: false, deltas: false, [k]: true })) : [which];
       for (const s of steps) {
         if (!apart) s.older = s.page;
         client.see(v, s);
@@ -188,6 +190,24 @@ describe.each<[string, Query]>([
     ]);
     walk(threadId, versions, 0, "steady");
     // A UI message of both does not say where the second one begins without `stream`: a client that has to have seen it, README.
+    if (query.mapped && !query.docs) return;
+    for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed, "all");
+  });
+
+  it("nor of one that waits for an approval, and goes on from it", async () => {
+    const threadId = thread();
+    const find = createTool({ inputSchema: jsonSchema<object>({ type: "object" }), needsApproval: true, execute: async () => "found" });
+    const versions = await record(threadId, async (ctx) => {
+      const r = await botOf([[said("Let me look, if I may."), call("a")]], { tools: { find } }).streamText(ctx, { threadId }, { prompt: "go" }, NOW);
+      const parts = r.savedMessages!.flatMap((m) => m.message!.content as Array<{ type: string; approvalId?: string }>);
+      const bot = botOf([[said("It is here, and there. Done.")]], { tools: { find } });
+      const { messageId } = await bot.approveToolCall(ctx, { threadId, approvalId: parts.find((p) => p.type === "tool-approval-request")!.approvalId! });
+      await bot.streamText(ctx, { threadId }, { promptMessageId: messageId }, NOW);
+    });
+    const [, reply] = toUIMessages(versions.at(-1)!.docs);
+    expect([reply!.status, reply!.text]).toEqual(["success", "Let me look, if I may. It is here, and there. Done."]);
+    expect(reply!.parts.find((p) => p.type === "tool-find")).toMatchObject({ state: "output-available", output: "found", approval: { approved: true } });
+    walk(threadId, versions, 0, "steady");
     if (query.mapped && !query.docs) return;
     for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed, "all");
   });
