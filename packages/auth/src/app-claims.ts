@@ -11,7 +11,7 @@ const AT_ONCE = 16;
 
 interface Session {
   running: number;
-  /** Runs that came to an end by themselves, with an answer or a throw. */
+  /** When a run last came to an end by itself, with an answer or a throw. */
   ended: number;
   line: Set<{ go: () => void; stop: (e: Error) => void }>;
   /** Nothing starts: see `over` below. Until a run has an answer, or none is left. */
@@ -23,7 +23,8 @@ interface Session {
  * off) from its start, the time in line included. A run that is out of time gives its place to the next in line, though
  * the app's function goes on.
  *
- * One per Auth object: a reset (`ctx.abort()`) runs no timer and no `finally` of what was going on, so what is counted here
+ * One per Auth object for the checks, and one of its own for each admin revoke, which the user's checks must not hold up.
+ * Never one per isolate: a reset (`ctx.abort()`) runs no timer and no `finally` of what was going on, so what is counted here
  * has to go with the object, and not stay with the isolate.
  */
 export function appClaimsOf(config: EmberAuthConfig | BetterAuthOptions): AppClaims | undefined {
@@ -51,7 +52,6 @@ function withEnd(claims: ClaimsFn, ms: number): AppClaims {
     if (s.stuck) throw late();
     if (s.running >= AT_ONCE) await place(line);
     else s.running++;
-    const ended = s.ended;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let out = false;
     try {
@@ -61,9 +61,10 @@ function withEnd(claims: ClaimsFn, ms: number): AppClaims {
         timer = setTimeout(() => {
           out = true;
           reject(late());
-          // Not one run ended while this one was going: a function that calls the app with this very session makes such a
-          // chain, each run waiting for the next. It has to end as a whole, or its last one would start another for ever.
-          if (s.ended !== ended) return;
+          // Not one run ended since this call came, a whole deadline ago: a function that calls the app with this very
+          // session makes such a chain, each run waiting for the next. It has to end as a whole, or its last one would
+          // start another for ever. An end in that time says that runs do end, and that this one was late in the line.
+          if (s.ended > until - ms) return;
           s.stuck = true;
           for (const w of [...line]) w.stop(late());
         }, until - Date.now());
@@ -73,7 +74,7 @@ function withEnd(claims: ClaimsFn, ms: number): AppClaims {
       return said;
     } finally {
       clearTimeout(timer);
-      if (!out) s.ended++;
+      if (!out) s.ended = Date.now();
       const [next] = line;
       if (next) next.go();
       else if (--s.running === 0) sessions.delete(id);
