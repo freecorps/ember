@@ -125,6 +125,12 @@ export interface Below {
   /** Of the bodies, those that are only run as a parameter around `n`, and these. */
   handed: { bodies: ReadonlySet<ts.Node>; params: ReadonlySet<ts.Node> };
 }
+interface Runner {
+  fs: readonly FnNode[];
+  by: readonly ts.Expression[];
+  isPackage?: boolean;
+  isOpen?: boolean;
+}
 /** What is put in an object, and where it goes. */
 interface Fills {
   put: ts.Expression[];
@@ -314,7 +320,41 @@ export class Database {
       return out;
     }
     const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
-    return init ? to(init) : lost();
+    return init ? to(init) : this.addMembers(x, out) ? out : lost();
+  }
+  /** Whether the app has functions under names that no code writes: `Object.fromEntries(names.map((name) => [name, () => …]))`. */
+  private isKeyed(): boolean {
+    if (this.keyed === undefined) {
+      const { checker } = this.a;
+      this.keyed = false;
+      const visit = (n: ts.Node): void => {
+        if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "fromEntries") this.keyed ||= checker.getIndexInfosOfType(checker.getTypeAtLocation(n)).some((i) => i.type.getCallSignatures().length > 0);
+        ts.forEachChild(n, visit);
+      };
+      this.a.eachFile(visit);
+    }
+    return this.keyed;
+  }
+  private keyed: boolean | undefined;
+  /** The functions in `e`, by its type, where they are Convex's or a package's: `this.ctx`, of `{ runQuery: QueryCtx["runQuery"] }`. */
+  private addMembers(e: ts.Expression, out: Code): boolean {
+    const { checker } = this.a;
+    const t = checker.getTypeAtLocation(e);
+    if (isOpen(t) || t.isUnion() || t.getCallSignatures().length) return false;
+    return !this.isKeyed() && t.getProperties().every((p) => {
+      const of = checker.getTypeOfSymbolAtLocation(p, e);
+      if (this.codeIn(of) === false) return true;
+      const by = (of.getCallSignatures()[0]?.declaration ?? of.symbol?.declarations?.[0]) as ts.Node | undefined;
+      const isTheirs = by ? !this.a.inProject(by) && !this.isLibrary(by) : p.declarations?.every((d) => ts.isPropertySignature(d) && !!d.type && this.isConvexs(d.type));
+      const all = isTheirs ? this.writtenAs(p.name, t, false, undefined, (y) => !!this.a.ctxPath(y)) : undefined;
+      for (const f of all ?? []) out.fs.add(f);
+      return !!all;
+    });
+  }
+  /** `QueryCtx["runQuery"]`, `ActionCtx`: by its name, as the types of `convex/*` need not be there. */
+  private isConvexs(t: ts.TypeNode): boolean {
+    if (ts.isIndexedAccessTypeNode(t)) return this.isConvexs(t.objectType);
+    return ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName) && /^convex\/|(^|\/)_generated\//.test(this.a.importOf(t.typeName)?.module ?? "");
   }
   /** The parameter that `e` names, of a function or an object with one: what runs is what a call of the function around it gives. */
   private paramOf(e: ts.Expression): ts.Declaration | undefined {
@@ -387,7 +427,15 @@ export class Database {
     return this.a.reassigned(d) || !this.isFixed(this.a.checker.getTypeAtLocation(d));
   }
   /** The functions that a call runs, and what it calls, or has the language or a package call, that is not found (`by`). */
-  private runner(x: ts.CallExpression): { fs: readonly FnNode[]; by: readonly ts.Expression[]; isPackage?: boolean; isOpen?: boolean } {
+  private runner(x: ts.CallExpression): Runner {
+    const hit = this.runners.get(x);
+    if (hit) return hit;
+    const out = this.runnerOf(x);
+    this.runners.set(x, out);
+    return out;
+  }
+  private readonly runners = new Map<ts.CallExpression, Runner>();
+  private runnerOf(x: ts.CallExpression): Runner {
     const { a } = this;
     const callee = skipOuter(x.expression);
     const own = isFnNode(callee) ? [] : this.runBy(callee);
@@ -395,14 +443,60 @@ export class Database {
     if (a.ctxPath(callee) || a.isQueryTerminal(x) || a.components.touches(x) || this.isQuery(x) || this.isRange(callee)) return { fs: [], by: [] };
     const d = a.checker.getResolvedSignature(x)?.declaration;
     const on = ts.isPropertyAccessExpression(callee) ? callee.expression : undefined;
+    const name = on && (callee as ts.PropertyAccessExpression).name.text;
+    // (`value.bind(box)`, of an `any`: it only makes a function.)
+    if (name === "bind" && !d && !this.written.members.has(name)) return { fs: [], by: [] };
     const isLanguage = !!on && this.isLibrary(d);
-    if (!isLanguage && !this.isLibrary(a.declOf(callee)) && (a.mayBeOwn(callee) || (!d && !this.isImported(callee)))) return { fs: [], by: [x.expression] };
-    // (`f.call(box)`: what it is given goes by other places.)
-    if (isLanguage && ["call", "apply"].includes((callee as ts.PropertyAccessExpression).name.text)) return { fs: [], by: [], isOpen: true };
+    // (`f.call(box)`: what it is given goes by other places. `Object.prototype.hasOwnProperty.call(box, name)` is one of the language.)
+    if (isLanguage && (name === "call" || name === "apply") && !this.isLibrary(a.declOf(skipOuter(on)))) return { fs: [], by: [], isOpen: true };
+    // (`desk.mark(shelf)`, of a `Desk` that is not followed: one of those that the app writes. Where it writes none, it is a package's.)
+    const made = isLanguage || this.isLibrary(a.declOf(callee)) ? [] : (this.givenToMake(callee) ?? (on && this.membersAt(callee as ts.PropertyAccessExpression, d)));
+    if (!made) return { fs: [], by: [x.expression] };
     // (`ids.map(f)`, `each(ids, f)` of a package.)
     const given = [...x.arguments.filter((e) => !isFnNode(skipOuter(e)) && a.checker.getTypeAtLocation(e).getCallSignatures().length > 0)];
     const all = given.map((e) => ({ e, fs: this.runBy(e) }));
-    return { fs: all.flatMap((y) => y.fs ?? []), by: all.flatMap(({ e, fs }) => (fs || this.isLibrary(a.declOf(skipOuter(e))) ? [] : [e])), isPackage: !isLanguage };
+    return { fs: [...made, ...all.flatMap((y) => y.fs ?? [])], by: all.flatMap(({ e, fs }) => (fs || this.isLibrary(a.declOf(skipOuter(e))) ? [] : [e])), isPackage: !isLanguage };
+  }
+  /**
+   * What a package was given to make `e`, which it exports or gave: of `const ask = createClient({ load })`, `load`. Undefined: `e` is not
+   * known to be a package's.
+   */
+  private givenToMake(e: ts.Expression, depth = 0): readonly FnNode[] | undefined {
+    const x = skipOuter(e);
+    if (depth > 8) return undefined;
+    if (this.isSuper(x)) {
+      let c: ts.Node = x;
+      while (!ts.isClassLike(c) && !ts.isSourceFile(c)) c = c.parent;
+      const of = ts.isClassLike(c) ? c.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0] : undefined;
+      return of && this.givenToMake(of.expression, depth + 1);
+    }
+    if (ts.isPropertyAccessExpression(x)) return this.a.mayBeOwn(x) ? undefined : this.givenToMake(x.expression, depth + 1);
+    if (ts.isIdentifier(x)) {
+      const init = this.a.constInit(x);
+      if (init) return this.givenToMake(init, depth + 1);
+      const d = this.a.declOf(x);
+      return this.isImported(x) && !(d && this.a.inProject(d)) ? [] : undefined;
+    }
+    if (ts.isAwaitExpression(x)) return this.givenToMake(x.expression, depth + 1);
+    if (!ts.isCallExpression(x) && !ts.isNewExpression(x)) return undefined;
+    const by = this.givenToMake(x.expression, depth + 1);
+    return by && [...by, ...(x.arguments ?? []).flatMap((y) => [...this.functionsIn(ts.isSpreadElement(y) ? y.expression : y).fs])];
+  }
+  /**
+   * What `o.name(...)` may run, by the functions that the app writes under that name in what may be one. None: a package has it, or the
+   * language. Undefined: one of them is not found, or it may be there under a name that is worked out.
+   */
+  private membersAt(x: ts.PropertyAccessExpression, by: ts.Node | undefined): readonly FnNode[] | undefined {
+    const t = this.a.checker.getTypeAtLocation(x.expression);
+    const d = this.a.declOf(x.name);
+    const isAny = !!(t.flags & ts.TypeFlags.Any);
+    if (!(d ? ts.isTypeElement(d) || ts.isClassElement(d) || ts.isObjectLiteralElement(d) : isAny)) return undefined;
+    // (What each call gives is asked first, but for what is Convex's or a package's: `{ runQuery: QueryCtx["runQuery"] }`.)
+    if (this.givenFor(x) && (!by || this.a.inProject(by))) return undefined;
+    if (this.isKeyed()) return undefined;
+    const all = this.writtenAs(x.name.text, t, false, undefined, (e) => !!this.a.ctxPath(e));
+    // (An `any` that has none of the app may be its own by a way that is not seen: only what Convex or a package says is theirs, or goes by a name of Convex's query.)
+    return all?.length || QUERY_TERMINALS.has(x.name.text) || (d && !this.a.inProject(d)) || (by && !this.a.inProject(by)) ? all : undefined;
   }
   /** `f`, `ns.f`, `tools.list.f`: of what a package exports. */
   private isImported(e: ts.Expression): boolean {
@@ -1304,10 +1398,16 @@ export class Database {
     if (given === "others") return void this.behind.set(x, null);
     const isItself = !given;
     const t = this.a.checker.getTypeAtLocation(x.expression);
-    const out: FnNode[] | undefined = [f];
+    const more = this.writtenAs(x.name.text, t, isItself, f);
+    this.behind.set(x, more ? [f, ...more] : null);
+    return more && [f, ...more];
+  }
+  /** The functions that the app writes as the member `name` of what may be a `t`, but for `f`. Undefined: one of them is not seen. */
+  private writtenAs(name: string, t: ts.Type, isItself: boolean, f?: FnNode, isConvexs?: (e: ts.Expression) => boolean): FnNode[] | undefined {
+    const out: FnNode[] = [];
     let ok = true;
-    for (const m of [...(this.written.members.get(x.name.text) ?? []), ...(this.written.members.get(ANY_NAME) ?? [])]) {
-      if (m === f || (f.parent as ts.Node) === m || outerOf(f).parent === m) continue;
+    for (const m of [...(this.written.members.get(name) ?? []), ...(this.written.members.get(ANY_NAME) ?? [])]) {
+      if (f && (m === f || (f.parent as ts.Node) === m || outerOf(f).parent === m)) continue;
       const defined = this.written.defined.get(m);
       const later = defined ?? (isWrittenTo(m) ? [this.a.checker.getTypeAtLocation(m.expression)] : undefined);
       if (later ? !later.some((y) => this.isAlike(y, t) || (defined && this.isOneOf(t, y))) : isItself || !this.mayBe(m.parent, t)) continue;
@@ -1315,9 +1415,9 @@ export class Database {
       if (!later && (ts.isMethodDeclaration(m) || ts.isPropertyDeclaration(m)) && !(m as ts.MethodDeclaration).body && !(m as ts.PropertyDeclaration).initializer) continue;
       const g = this.codeOf(m);
       if (g) out.push(g);
+      else if (isConvexs && ts.isPropertyAssignment(m) && isConvexs(m.initializer)) continue;
       else if (this.a.checker.getTypeAtLocation(isWrittenTo(m) ? (writeOf(m) === "other" ? m : (writeOf(m) as ts.Node)) : m).getCallSignatures().length || ts.isAccessor(m) || writeOf(m as ts.Expression) === "other") ok = false;
     }
-    this.behind.set(x, ok ? out : null);
     return ok ? out : undefined;
   }
   /** `hooks.note = ...`, or `Object.defineProperty(hooks, "note", { value: ... })`, among the members of a name. */
@@ -1508,6 +1608,9 @@ export class Database {
       if (x.arguments?.some((e) => this.isUnseen(e))) return all();
       const of = ts.isPropertyAccessExpression(callee) ? callee.expression : undefined;
       const isStatic = !!of && ts.isIdentifier(of) && this.isLibrary(a.declOf(of)) && /^[A-Z]/.test(of.text);
+      // (`Array.prototype.push.call(names, name)`)
+      const by = of && (name === "call" || name === "apply") ? skipOuter(of) : undefined;
+      if (by && x.arguments?.[0] && !(ts.isPropertyAccessExpression(by) && (isPure(by.name.text) || by.name.text === "hasOwnProperty"))) this.changed(x.arguments[0], "", own.changes, n);
       // (`f.call(box)`, `Reflect.set(...)`, `eval(...)`, and a generator that was made elsewhere: what runs is not the call's.)
       if ((of && (isStatic ? of.text === "Reflect" && !isPure(name) : a.checker.getTypeAtLocation(of).getCallSignatures().length > 0 || (LAZY.test(a.checker.getTypeAtLocation(of).symbol?.name ?? "") && (this.written.generates || this.written.iterators.length > 0) && !this.isOwn(of, n)))) || TRAPS.has(name) || RUNS_TEXT.has(name || (ts.isIdentifier(callee) ? callee.text : ""))) return all();
       this.within(x, of && !isStatic ? of : undefined, name, own, all);
@@ -1523,7 +1626,11 @@ export class Database {
     if (this.isRange(callee)) return;
     if (ts.isNewExpression(x) && this.made(callee, own)) return;
     const isAny = this.mayReach(x);
-    if (isAny) all(); // (and what it is given, for who asks which variables it changes: races.ts)
+    // (And what it is given, or is a method of, for who asks which variables it changes: races.ts.)
+    if (isAny) {
+      all();
+      if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(callee) && this.runner(x).fs.length) this.changed(callee.expression, "", own.changes, n);
+    }
     for (const e of x.arguments ?? []) if (!this.isOwn(e, n, true)) this.changed(e, "", own.changes, n);
     if (isAny) return;
     // (`tally.set(5)`, of an object that a package has; `R.sum(rows)` of `import * as R` is a function of it.)

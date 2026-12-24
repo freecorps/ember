@@ -1,6 +1,7 @@
 // A call beside a hash that becomes synchronous, whose function goes by another place than its name: what is not found may wait, and may do anything.
 import { beforeAll, describe, expect, it } from "vitest";
 import { app, compare, HEAD } from "./migrate-app.ts";
+import { migrateFiles } from "./migrate-oracle.ts";
 
 /** `mark` changes after its wait what `tag` reads after its hash. */
 const B = `const shelf = { at: "a" }; type Shelf = { at: string }; type Mark = (s: Shelf) => Promise<string>; const mark: Mark = async (s) => { await turn(); await turn(); await turn(); await turn(); s.at = "b"; return ""; }; const calm: Mark = async (s) => { await turn(); return s.at.slice(9); }; const k = "mark" as string;
@@ -115,6 +116,15 @@ const REACHED: ReadonlyArray<readonly [what: string, body: string]> = [
   ["its own, handed out in a list", `const all: Array<() => Promise<string>> = []; const say = async (f: () => Promise<string>) => await f(); const run = async () => { const s = { at: "a" }; all.push(async () => { await turn(); s.at = "b"; return ""; }); return await say(async () => { const key = await hash("t"); return key + s.at; }); }; const other = async () => (await Promise.all(all.map((f) => f()))).join(); return (await Promise.all([run(), other()]))[0];`],
   ["its own, by a helper that another call has too", `const both = async (f: () => Promise<string>, g: () => Promise<string>) => (await Promise.all([f(), g()]))[0]; const run = async (by: string) => { const s = { at: by }; return await both(async () => { const key = await hash("t"); return key + s.at; }, async () => { await turn(); s.at = "b"; return ""; }); }; return await Promise.all([run("a"), run("c")]);`],
   ["of a factory, by both of its members", `const make = () => { const s = { at: "a" }; return { tag: async () => { const key = await hash("t"); return key + s.at; }, mark: async () => { await turn(); s.at = "b"; return ""; } }; }; const own = make(); return (await Promise.all([own.tag(), own.mark()]))[0];`],
+  // (Of what the app writes, by a type.)
+  ["a member of what a Map has, by its type", `interface Counter { add(x: string): void; total(): string } const at: Record<string, string[]> = {}; const counterOf = (kind: string): Counter => { switch (kind) { case "late": return { add: (x) => { void (async () => { await turn(); shelf.at = x; })(); }, total: () => "" }; default: { const all: string[] = []; return { add: (x) => { all.push(x); }, total: () => all.join() }; } } }; ${B} const counters = new Map<string, Counter>(); counters.set("a", counterOf("late")); counters.get("a")!.add("b"); void at; return await tag();`],
+  ["the same, of a class", `${B} abstract class Counter { abstract add(x: string): void; } class Late extends Counter { add(x: string) { void (async () => { await turn(); shelf.at = x; })(); } } const counters = new Map<string, Counter>([["a", new Late()]]); counters.get("a")!.add("b"); return await tag();`],
+  ["the same, what it counts", `interface Counter { add(x: string): Promise<void>; total(): string } const counterOf = (): Counter => { const all: string[] = []; return { add: async (x) => { await turn(); all.push(x); }, total: () => all.join() }; }; const counters = new Map<string, Counter>([["a", counterOf()]]); const sum = async () => { const key = await hash("t"); return key + counters.get("a")!.total(); }; return (await Promise.all([sum(), counters.get("a")!.add("b")]))[0];`],
+  ["the same, by names that are worked out", `interface Desk { mark: Mark; calm: Mark } ${B} const all = Object.fromEntries([mark, calm].map((f, i) => [["mark", "calm"][i]!, f] as const)) as unknown as Desk; const desks = new Map<string, Desk>([["a", all], ["b", { mark: calm, calm }]]); return (await Promise.all([tag(), desks.get("a")!.mark(shelf)]))[0];`],
+  ["the same, by the name of any", `${B} const all: any = {}; all["mark"] = mark; const go = (o: any) => o; return (await Promise.all([tag(), go(all).mark(shelf)]))[0];`],
+  ["one of the language that is called by another, and changes", `const names = ["a"]; const mine = async () => { const key = await hash("t"); return key + names.join(); }; const add = async () => { await turn(); Array.prototype.push.call(names, "b"); return ""; }; return (await Promise.all([mine(), add()]))[0];`],
+  ["one of the language that is called by another, with a function", `${B} Array.prototype.forEach.call([shelf], (s: Shelf) => { void mark(s); }); return await tag();`],
+  ["what a package gave, of a function", `${B} const go = keep(mark); const r = tag(); go(shelf); return await r;`],
 ];
 /** None of these shares anything that changes. */
 const NONE: ReadonlyArray<readonly [what: string, body: string]> = [
@@ -124,6 +134,11 @@ const NONE: ReadonlyArray<readonly [what: string, body: string]> = [
   ["one that is not found, and waited for before", `${B} const all = new Map([["mark", mark]]); await all.get(k)!(shelf); return await tag();`],
   ["one of the language, given a function by its name", `${B} const up = (s: string) => s.toUpperCase(); const names = ["a"].map(up); const key = await hash("t"); return [key, shelf.at, names];`],
   ["its own, by a helper that others call beside it", `const each = async (f: () => Promise<string>) => await f(); const run = async (by: string) => { const s = { at: by }; const key = await each(async () => { const key = await hash("t"); return key + s.at; }); await each(async () => { await turn(); s.at = "b"; return ""; }); return key + s.at; }; return await Promise.all([run("a"), run("c")]);`],
+  ["one of the language, called by another", `const KINDS = { a: 1 }; const isKind = (name: string) => Object.prototype.hasOwnProperty.call(KINDS, name); const names = ["a"]; if (!isKind("a")) names.push("b"); const rest = Array.prototype.slice.call(names, 1); const key = await hash("t"); return [key, names, rest];`],
+  ["a member of what a Map has, which only counts", `interface Counter { add(x: string): void; total(): string } const counterOf = (kind: string): Counter => { switch (kind) { case "last": { let at = ""; return { add: (x) => { at = x; }, total: () => at }; } default: { const all: string[] = []; return { add: (x) => { all.push(x); }, total: () => all.join() }; } } }; const desk = { counters: new Map<string, Counter>([["a", counterOf("last")]]) }; const plan = (x: string) => { desk.counters.get("a")!.add(x); return x; }; const s = { at: "a" }; plan("b"); const key = await hash("t"); return [key, s.at, desk.counters.get("a")!.total()];`],
+  ["what a package's class does first", `class ShelfError extends ConvexError<string> { constructor(what: string) { super(what); } } const s = { at: "a" }; const e = new ShelfError("x"); const key = await hash("t"); return [key, s.at, e.name.length > 0];`],
+  ["what is bound", `const s = { at: "a" }; const o = new Proxy({ size: () => 1 }, { get: (on, k) => { const value: any = Reflect.get(on, k); return typeof value === "function" ? value.bind(on) : value; } }); const n = o.size(); const key = await hash("t"); return [key, s.at, n];`],
+  ["what a package gave, called", `const s = { at: "a" }; const say = keep((x: string) => x); const n = say("b"); const key = await hash("t"); return [key, s.at, n];`],
 ];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
@@ -132,7 +147,7 @@ describe.each([["called", CALLED, true], ["reached", REACHED, true], ["shared", 
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
-    a = await app(`races-found-${name}`, `${HEAD}const encoder = new TextEncoder();\nconst turn = () => Promise.resolve();\n${cases.map(([, body], i) => `${PRE(i)}export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body.replace(/\bhash\(/g, `hash${i}(`)} } });\n`).join("")}`);
+    a = await app(`races-found-${name}`, `${HEAD.replace("{ secured }", "{ keep, secured }").replace("{ v }", "{ ConvexError, v }")}const encoder = new TextEncoder();\nconst turn = () => Promise.resolve();\n${cases.map(([, body], i) => `${PRE(i)}export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body.replace(/\bhash\(/g, `hash${i}(`)} } });\n`).join("")}`);
     out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
   });
   it.each(cases.map(([what], i) => [what, i] as const))("%s", (_, i) => {
@@ -141,4 +156,29 @@ describe.each([["called", CALLED, true], ["reached", REACHED, true], ["shared", 
     const items = a.r.findings.filter((f) => f.severity === "manual" && f.message.includes(`mutation add${i} `)).map((f) => f.message);
     expect(items).toEqual(isItem ? [expect.stringMatching(/is awaited \(b\.ts:\d+\) before .* is (read|changed), which /)] : []);
   });
+});
+
+const LABELS = `async function labelsOf(ctx: { runQuery: QueryCtx["runQuery"] }, ids: string[]): Promise<Map<string, string>> { const rows: any[] = await ctx.runQuery(api.a.list, { ids }); return new Map(rows.map((r) => [r.id, r.label])); }`;
+/** (Convex's and the package's are not there, as in an app that has no types of them.) */
+const THEIRS: ReadonlyArray<readonly [what: string, isItem: boolean, pre: string, body: string]> = [
+  ["a query that a record has", false, `type Source = { query: any; name: string }; const pagesOf = async (all: Source[], o: any) => { const out = []; for (const source of all) out.push(source.query.paginate(o)); return out; };`, `const p = pagesOf(a.all, a.o); void p;`],
+  ["one that the app writes itself", true, `type Source = { query: any; name: string }; const mine = (s: { at: string }): Source => ({ name: "m", query: { paginate: async () => { await null; s.at = "b"; } } }); const pagesOf = async (all: Source[], o: any) => { const out = []; for (const source of all) out.push(source.query.paginate(o)); return out; };`, `const p = pagesOf([...a.all, mine(s)], a.o); void p;`],
+  ["a part of a ctx that a class keeps", false, `${LABELS}\nclass Desk { constructor(private readonly ctx: { runQuery: QueryCtx["runQuery"] }) {} async label() { return (await labelsOf(this.ctx, ["a"])).get("a"); } }`, `const l = new Desk(ctx).label(); void l;`],
+  ["one that the app writes itself, the same", true, `${LABELS}\nclass Desk { constructor(private readonly ctx: { runQuery: any }) {} async label() { return (await labelsOf(this.ctx, ["a"])).get("a"); } }`, `const l = new Desk({ runQuery: async () => { await null; s.at = "b"; return []; } }).label(); void l;`],
+  ["what a package gives, called", false, ``, `const make = createClient({ key: "a" }); void [make("small"), createClient({ key: "b" })("large"), provider("large")];`],
+  ["what a package gives, that has a function", true, ``, `const make = createClient({ key: "a", done: () => { s.at = "b"; } }); void make("small");`],
+  ["a class of a package", false, `class ShelfError extends ConvexError<string> { constructor(x: string) { super(x); } }`, `void new ShelfError("x");`],
+  ["an interface whose functions are not found", true, `type Rule = { check(x: unknown): Promise<boolean> }; declare const all: Record<string, Rule>;`, `const p = all[a.kind]!.check(1); void p;`],
+];
+it.each(THEIRS)("what Convex or a package has does only what it is given: %s", (_, isItem, pre, body) => {
+  const { findings } = migrateFiles({
+    "a.ts": `import { ConvexError } from "convex/values"; import { createClient, provider } from "acme-client";
+import { action, mutation, type ActionCtx, type QueryCtx } from "./_generated/server"; import { api } from "./_generated/api";
+const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+${pre}
+export const ask = action({ args: {}, handler: async (ctx: ActionCtx, a: any) => { const s = { at: "a" }; ${body} const key = await hash("t"); return key + s.at; } });`,
+  });
+  expect(findings.filter((f) => f.severity === "manual" && f.message.startsWith("mutation add ")).map((f) => f.message)).toEqual(isItem ? [expect.stringContaining("before `s.at`")] : []);
 });
