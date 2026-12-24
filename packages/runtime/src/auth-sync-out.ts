@@ -16,7 +16,7 @@
 // - **The restore audit** (`auditUsers`): one page at a time, under a ceiling (review A M2).
 
 import type { InboxAnswer, InboxDelivery, InboxLineage, SyncRowArgs } from "./auth-inbox.ts";
-import { keepOpen, OPEN_SENDS, openBytes, openFull, openUntil, OUT_BYTES, settled, SMALL_BYTES, within as answeredWithin, type Late, type OpenSends, type Settled } from "./slow-sends.ts";
+import { batchBytes, keepOpen, OPEN_SENDS, openBytes, openUntil, OUT_BYTES, RETRY_BYTES, roomFor, settled, within as answeredWithin, type Late, type OpenSends, type Settled } from "./slow-sends.ts";
 
 /** A user's state on its home (`@freecorps/ember-auth`'s `SyncRead`): its row and `uver`, or its delete (`uver` while the meta tombstone lasts). */
 export type AppSyncRead = { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null };
@@ -259,7 +259,7 @@ export async function drainTargets<A extends { key: string } = SyncRowArgs>(o: {
   const fresh = due(`"next_at" = 0`, DRAIN_FRESH);
   // #597: those that failed may hang again, so they start only while there is room for them among the open sends.
   const open: OpenSends = o.late?.open ?? new Set();
-  const room = openFull(open) ? 0 : Math.min(DRAIN_RETRIES, OPEN_SENDS - open.size);
+  const room = roomFor(open, "retry") ? Math.min(DRAIN_RETRIES, OPEN_SENDS - open.size) : 0;
   const retries = pace.retry > now || !room ? [] : due(`"next_at" > 0 AND "next_at" <= ${Number(now)}`, room);
   const failed = new Set<Head>();
   const deliver = async (h: Head, target: string, rows: Record<string, unknown>[], size: number) => {
@@ -306,7 +306,7 @@ export async function drainTargets<A extends { key: string } = SyncRowArgs>(o: {
       take(r);
       await late.then(nextDue());
     };
-    keepOpen(late.open, started + timeout, size, !Number(h.attempts), `auth ${queue.label} to ${target}`, rest());
+    keepOpen(late.open, started + timeout, size, Number(h.attempts) ? "retry" : "first", `auth ${queue.label} to ${target}`, rest());
   };
   // When the next pass is due (null: nothing queued).
   const nextDue = (): number | null => {
@@ -323,17 +323,17 @@ export async function drainTargets<A extends { key: string } = SyncRowArgs>(o: {
   let [freshHeld, retryHeld] = [false, room < DRAIN_RETRIES && retries.length === room];
   const isRetry = new Set(retries);
   for (const h of [...fresh, ...retries]) {
-    while (flying.size && (flying.size >= DRAIN_IN_FLIGHT || bytes + openBytes(open) >= DRAIN_BYTES)) await Promise.race(flying);
+    const kind = isRetry.has(h) ? "retry" : "first";
+    while (flying.size && (flying.size >= DRAIN_IN_FLIGHT || bytes + openBytes(open) >= (kind === "retry" ? RETRY_BYTES : DRAIN_BYTES))) await Promise.race(flying);
     if (broken) break;
     // No room: what is left waits for the first of the open sends to end, never for the pass (which holds the other queues).
-    const full = openFull(open);
-    if (openBytes(open) >= DRAIN_BYTES || (full && isRetry.has(h))) {
-      if (isRetry.has(h)) retryHeld = true;
+    if (!roomFor(open, kind)) {
+      if (kind === "retry") retryHeld = true;
       else freshHeld = true;
       continue;
     }
     const target = String(h.shard);
-    const rows = within(sql.exec(`SELECT seq, fn, args FROM ${table} WHERE shard = ? ORDER BY seq LIMIT ?`, target, o.batch).toArray(), Math.min(o.maxBytes ?? Infinity, full ? SMALL_BYTES : Infinity));
+    const rows = within(sql.exec(`SELECT seq, fn, args FROM ${table} WHERE shard = ? ORDER BY seq LIMIT ?`, target, o.batch).toArray(), batchBytes(open, o.maxBytes ?? Infinity));
     const size = rows.reduce((n, r) => n + String(r.args).length, 0);
     bytes += size;
     const sent: Promise<void> = deliver(h, target, rows, size)
@@ -418,7 +418,7 @@ export async function announceLineage(o: {
         judge(answer.value);
         await late.told(target);
       };
-      keepOpen(late.open, started + o.timeoutMs, 0, false, `auth ${label}, the lineage's announcement to ${target}`, rest());
+      keepOpen(late.open, started + o.timeoutMs, 0, "retry", `auth ${label}, the lineage's announcement to ${target}`, rest());
     }),
   );
   return { after: !o.only && targets.length === limit ? targets.at(-1)! : null, failed, out };

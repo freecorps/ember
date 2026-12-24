@@ -877,6 +877,18 @@ describe("#597: an answer that comes after the pass went on without its send (N 
     expect(w.calls.length).toBe(100);
   }, 40_000);
 
+  it("with 9 MB of rows out that nobody answers, an announcement goes at once: it holds none", async () => {
+    const w = await start((c, real) => (c.rows ? new Promise(() => {}) : real()));
+    const ids = Array.from({ length: 6 }, (_, i) => `k1.${w.world}.big${i}`);
+    for (const id of ids) await w.a.writeUser("create", { id, email: "x".repeat(1_500_000), org: `${w.world}-big` + id.slice(-1) });
+    await until(async () => w.calls.filter((c) => c.rows).length, (n) => n === 6);
+    await sleep(1_200); // left open
+    await w.announce();
+    const t0 = Date.now();
+    await until(async () => w.calls.filter((c) => !c.rows).length, (n) => n >= 3, 6_000);
+    expect(Date.now() - t0).toBeLessThan(3_000);
+  }, 40_000);
+
   it("a late answer, while a pass waits for its announcements: what is behind the row goes at once, not when that pass meant to come back", async () => {
     const w = await start(async (c, real) => {
       if (c.to === "x" && c.rows === 1 && w.calls.filter((k) => k.to === "x" && k.rows).length === 1) await sleep(1_500);

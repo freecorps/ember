@@ -17,7 +17,7 @@ import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import { drainReplication, ensureReplicationTables, nextReplicationAt, REPLICATION_META, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
 import type { Shard } from "./shard.ts";
-import { holdWhileAlone, keepOpen, OPEN_SENDS, openFull, openUntil, SEND_WAIT_MS, settled, within, type Late, type OpenSends } from "./slow-sends.ts";
+import { holdWhileAlone, keepOpen, OPEN_SENDS, openUntil, SEND_WAIT_MS, settled, within, type Late, type OpenSends } from "./slow-sends.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
 import { announceLineage, ANNOUNCE_PAGE, APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, PROFILE_QUEUE, recordSync, SYNC_OUT_DDL, type AppSyncRead, type AppSyncShard, type AuditCursor, type AuditPage, type DrainPace, type LineageEnd, type OutQueue } from "./auth-sync-out.ts";
 import { LINEAGE_EPOCH, type InboxAnswer, type InboxLineage, type LineageWhy, type SyncRowArgs } from "./auth-inbox.ts";
@@ -688,8 +688,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       };
       const common = { sql, queue: lane.queue, source: self, lineage, send, timeoutMs: sendTimeout, late: { waitMs: late.waitMs, open: late.open, current, told }, onEnd: (e: LineageEnd) => ends.push(e) };
       const now = Date.now();
-      // As many as there is room for among the open sends (#597).
-      const room = () => (openFull(late.open) ? 0 : Math.min(ANNOUNCE_PAGE, OPEN_SENDS - late.open.size));
+      // As many as there is room for among the open sends (#597): by their number alone, since these hold no rows.
+      const room = () => Math.max(0, Math.min(ANNOUNCE_PAGE, OPEN_SENDS - late.open.size));
       const due = Object.keys(retry).filter((t) => retry[t]!.at <= now).slice(0, room());
       // One without an answer yet is due past its timeout: until then the answer it may give counts.
       const again = (t: string, tries: number, out: string[]) => (retry[t] = { tries, at: Date.now() + (out.includes(t) ? sendTimeout : 0) + announceDelay(tries) });
@@ -812,7 +812,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         const at = headDue();
         if (at !== null) await armAt(storage, at);
       };
-      keepOpen(late.open, started + sendTimeout, 0, false, `auth outbox row ${r.key} → ${r.shard}`, rest());
+      keepOpen(late.open, started + sendTimeout, 0, "retry", `auth outbox row ${r.key} → ${r.shard}`, rest());
       break;
     }
     // Wake up for the head row only: rows behind it are held back until it is delivered or parked, so an earlier
@@ -988,7 +988,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           // which never hold the turns above (re-check C m-1). The alarm stays open for them until something is due
           // (#597): the next alarm waits for this one to end, and so does what it would deliver.
           const { open } = lateOf(this.ctx.storage);
-          if (turn?.asked) keepOpen(open, Date.now() + sendTimeout, 0, false, "a waiting snapshot's asks", turn.asked);
+          if (turn?.asked) keepOpen(open, Date.now() + sendTimeout, 0, "retry", "a waiting snapshot's asks", turn.asked);
           await holdWhileAlone(this.ctx.storage, open);
         }
         /** #217 c5c: this Auth shard's profile sync (`AppSyncShard`), or a refusal at N = 1. */

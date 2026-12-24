@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReplicaApplyArgs, ReplicaApplyResult } from "@freecorps/ember-server";
 import { drainReplication, enqueueReplica, ensureReplicationTables, replicationTargets, requestSnapshot, Shard, type ReplicationOptions } from "../src/index.ts";
 import { DRAIN_BYTES, drainTargets, outboxDDL, queueIndexes } from "../src/auth-sync-out.ts";
-import { OPEN_BYTES, OPEN_SENDS, type Late } from "../src/slow-sends.ts";
+import { OPEN_BYTES, OPEN_SENDS, OUT_BYTES, RETRY_BYTES, type Late, type SendKind } from "../src/slow-sends.ts";
 import { probes, type ReplicaBoxInstance } from "./worker.ts";
 
 const HEALTHY = 10;
@@ -356,8 +356,8 @@ describe("the sends that are out are bounded, though the turns go on without the
       await run(state, { waitMs: 20, open: new Set(), then: () => undefined });
     });
   /** Another queue's sends that nobody answers. */
-  const fill = (late: Late, n: number, size: number, ms: number) => {
-    for (let i = 0; i < n; i++) late.open.add({ until: Date.now() + ms, size, first: true, done: never() });
+  const fill = (late: Late, n: number, size: number, ms: number, kind: SendKind = "first") => {
+    for (let i = 0; i < n; i++) late.open.add({ until: Date.now() + ms, size, kind, done: never() });
   };
   const change = (sql: SqlStorage, target: string, doc: Record<string, unknown> = {}) => enqueueReplica(sql, [{ target, table: "auth:member", id: "m", op: "upsert", doc }]);
 
@@ -412,52 +412,69 @@ describe("the sends that are out are bounded, though the turns go on without the
     });
   });
 
-  it.each([["by number", OPEN_SENDS, 0], ["by size", 8, OPEN_BYTES / 8]])("full %s, a target that did not fail is still served, in small batches; a retry and a resync wait for the first of them to end", async (_n, n, size) => {
+  /** What is open, and who still goes beside it. */
+  const FULL: Array<[string, number, number, SendKind, SendKind[]]> = [
+    ["100 sends", OPEN_SENDS, 0, "first", ["first"]],
+    ["8 MB of first tries", 8, OPEN_BYTES / 8, "first", ["first", "retry"]],
+    ["one resync of 9 MB", 1, 9 * 1024 * 1024, "resync", ["first", "retry"]],
+    ["one resync of 30 MB", 1, 30 * 1024 * 1024, "resync", ["first", "retry"]],
+    ["12 MB, retries among them", 12, RETRY_BYTES / 12, "retry", ["first"]],
+    ["16 MB", 16, OUT_BYTES / 16, "first", []],
+    ["1,024 sends of nothing", 1_024, 0, "first", []],
+  ];
+
+  it.each(FULL)("with %s open: who goes (in batches of 64 KB), and the rest once the first of them ends", async (_n, n, size, kind, go) => {
     await inBox(async (state, late) => {
       const { sql } = state.storage;
-      fill(late, n, size, 700);
-      change(sql, "org:retry");
-      sql.exec(`UPDATE _ember_replication_targets SET silent = 1, next_at = 0`);
+      fill(late, n, size, 700, kind);
+      // Resyncs that failed before, due first: they take no retry's place.
+      for (let i = 0; i < 8; i++) requestSnapshot(sql, `org:resync${i}`, 0);
+      sql.exec(`UPDATE _ember_replication_targets SET attempts = 1`);
+      for (let i = 0; i < 2; i++) change(sql, "org:retry", { x: "x".repeat(40_000) });
+      sql.exec(`UPDATE _ember_replication_targets SET silent = 1, next_at = 1 WHERE target = 'org:retry'`);
       requestSnapshot(sql, "org:resync", 0);
-      for (let i = 0; i < 4; i++) change(sql, "org:ok", { x: "x".repeat(40_000) });
+      for (let i = 0; i < 2; i++) change(sql, "org:first", { x: "x".repeat(40_000) });
       const sent: string[] = [];
-      const drain = () => drainReplication(state.storage, env as never, { source: "auth", late, snapshot: () => [], deliver: async (_e, t, args) => (sent.push(`${t} ${(args as { rows?: unknown[] }).rows?.length ?? "resync"}`), { seq: 0, applied: 0, skipped: 0 }) });
+      const drain = () => drainReplication(state.storage, env as never, { source: "auth", late, snapshot: () => [], deliver: async (_e, t, args) => (sent.push(`${t.slice(4)} ${(args as { rows?: unknown[] }).rows?.length ?? "all"}`), { seq: 0, applied: 0, skipped: 0 }) });
       const { next } = await drain();
-      expect(sent).toEqual(Array(4).fill("org:ok 1"));
+      expect(sent.sort()).toEqual(go.flatMap((k) => [`${k} 1`, `${k} 1`]));
       expect(next! - Date.now()).toBeGreaterThan(300); // no turn after turn
       late.open.clear();
       sent.length = 0;
       await drain();
-      expect(sent.sort()).toEqual(["org:resync resync", "org:retry 1"]);
+      await drain(); // 8 that failed before per turn
+      expect(sent.sort()).toEqual([...(["first", "retry"] as const).filter((k) => !go.includes(k)).map((k) => `${k} 2`), "resync all", ...Array.from({ length: 8 }, (_, i) => `resync${i} all`)].sort());
     });
   });
 
-  it.each([["by number", OPEN_SENDS, 0], ["by size", 8, OPEN_BYTES / 8]])("full %s, a queue too: first tries in small batches, no retry until the first of them ends", async (_n, n, size) => {
+  it.each(FULL)("with %s open, a queue's: who goes (in batches of 64 KB), and the rest once the first of them ends", async (_n, n, size, kind, go) => {
     await inBox(async (state, late) => {
       const { sql } = state.storage;
       sql.exec(outboxDDL("open_q"));
       for (const q of queueIndexes("open_q")) sql.exec(q);
       const row = (to: string, due: number) => sql.exec(`INSERT INTO open_q (key, fn, shard, event, args, attempts, next_at, created_at) VALUES ('k', 'f', ?, 'x', ?, ?, ?, 0)`, to, JSON.stringify({ key: "k", x: "x".repeat(40_000) }), due === 1 ? 1 : 0, due);
-      fill(late, n, size, 700);
+      fill(late, n, size, 700, kind);
       row("org:retry", 1);
-      row("org:ok", 0);
-      row("org:ok", Number.MAX_SAFE_INTEGER);
+      row("org:first", 0);
+      row("org:first", Number.MAX_SAFE_INTEGER);
       const sent: string[] = [];
       const pace = { fresh: 0, retry: 0 };
       const drain = () =>
         drainTargets({
           sql: sql as never, queue: { label: "q", table: "open_q", sev: "open_s", mine: () => "" }, tx: (f) => f(), now: Date.now, batch: 50, delay: () => 60_000, warnAfter: 1e9, timeoutMs: 1_000, pace,
           late: { ...late, current: () => true },
-          send: async (t, rows) => (sent.push(`${t} ${rows.length}`), rows.at(-1)!.pseq),
+          send: async (t, rows) => (sent.push(`${t.slice(4)} ${rows.length}`), rows.at(-1)!.pseq),
         });
       await drain();
       const next = await drain();
-      expect(sent).toEqual(["org:ok 1", "org:ok 1"]);
+      expect(sent).toEqual([...(go.includes("first") ? ["first 1"] : []), ...(go.includes("retry") ? ["retry 1"] : []), ...(go.includes("first") ? ["first 1"] : [])]);
+      if (go.length === 2) return expect(next).toBeNull();
       expect(next! - Date.now()).toBeGreaterThan(300);
       late.open.clear();
-      pace.retry = 0; // that time, come
+      pace.fresh = pace.retry = 0; // that time, come
+      sent.length = 0;
       expect(await drain()).toBeNull();
-      expect(sent.slice(2)).toEqual(["org:retry 1"]);
+      expect(sent).toEqual([...(go.includes("first") ? [] : ["first 2"]), "retry 1"]);
     });
   });
 
