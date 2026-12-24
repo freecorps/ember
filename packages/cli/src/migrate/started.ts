@@ -162,6 +162,7 @@ export class StartedCalls {
         if (ts.isCallExpression(n) && waits) this.call(n, root, gives);
         const left = (ts.isCallExpression(n) || ts.isNewExpression(n)) && !a.typeless ? this.left.why(n) : undefined;
         if (left) this.add(root, n, "calls", left, n);
+        if (ts.isCallExpression(n) && a.subtleMethod(n)) this.sooner(root, n); // (what the hash itself started before it)
         if (ts.isExpression(n) && waits && this.holds(n)) this.taken(n, n, root, gives);
       });
       if (!c.parent) this.names(root);
@@ -317,7 +318,8 @@ export class StartedCalls {
     if (each && SETTLES.has(each)) return; // (`x.then(f)`: what that gives is asked there.)
     this.judge(call as ts.CallExpression, each, by && !stays ? rootOf(by) : root, gives);
     // (Actions call the original of one that gets a copy, which waits as it did.)
-    if (!by || stays || a.isMixed(by.node)) this.sooner(root, call as ts.CallExpression);
+    // (In a helper that only hashes, and is synchronous too: what it started before its hash is asked there.)
+    if (!by || stays || a.isMixed(by.node) || rootOf(by).pure) this.sooner(root, call as ts.CallExpression);
   }
   /** `const key = await hash(title); return key + shelf.at`, in a function that stays async, beside a call that changes `shelf` (races.ts). */
   private sooner(root: Candidate, n: ts.CallExpression): void {

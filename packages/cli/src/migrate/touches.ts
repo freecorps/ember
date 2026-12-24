@@ -345,7 +345,10 @@ export class Database {
       };
       this.a.eachFile(visit);
     }
-    return t ? this.keyed.some((k) => !k || !!(k.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable)) || this.a.checker.isTypeAssignableTo(k, t)) : this.keyed.length > 0;
+    if (!t) return this.keyed.length > 0;
+    const isAny = (x: ts.Type): boolean => !!(x.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable));
+    const of = this.parts(t);
+    return this.keyed.some((k) => !k || this.parts(k).some((x) => isAny(x) || of.some((y) => isAny(y) || this.a.checker.isTypeAssignableTo(x, y))));
   }
   private keyed: Array<ts.Type | undefined> | undefined;
   /** The functions in `e`, by its type, where they are Convex's or a package's: `this.ctx`, of `{ runQuery: QueryCtx["runQuery"] }`. */
@@ -1461,8 +1464,8 @@ export class Database {
     });
   }
   private codeOf(m: ts.Node): FnNode | undefined {
-    const w = isWrittenTo(m) ? writeOf(m as ts.Expression) : undefined;
-    const e = w && w !== "other" ? w : ts.isPropertyAssignment(m) || ts.isPropertyDeclaration(m) ? m.initializer : ts.isShorthandPropertyAssignment(m) ? m.name : undefined;
+    const w = isWrittenTo(m) ? setTo(m) : undefined;
+    const e = w && typeof w !== "string" ? w : ts.isPropertyAssignment(m) || ts.isPropertyDeclaration(m) ? m.initializer : ts.isShorthandPropertyAssignment(m) ? m.name : undefined;
     return ts.isMethodDeclaration(m) ? (m.body ? m : undefined) : e && this.callback(e);
   }
   /** Whether a value of the type may be what `o` (an object literal, a class) makes: it has every member that the type asks for. */
@@ -1512,9 +1515,11 @@ export class Database {
       // (`abstract note(): void`, `note?: () => void`: what gives it one is another of them.)
       if (!later && (ts.isMethodDeclaration(m) || ts.isPropertyDeclaration(m)) && !(m as ts.MethodDeclaration).body && !(m as ts.PropertyDeclaration).initializer) continue;
       const g = this.codeOf(m);
+      const to = isWrittenTo(m) ? setTo(m) : undefined;
       if (g) out.push(g);
       else if (isConvexs && ts.isPropertyAssignment(m) && isConvexs(m.initializer)) continue;
-      else if (this.a.checker.getTypeAtLocation(isWrittenTo(m) ? (writeOf(m) === "other" ? m : (writeOf(m) as ts.Node)) : m).getCallSignatures().length || ts.isAccessor(m) || writeOf(m as ts.Expression) === "other") ok = false;
+      else if (to === "value") continue;
+      else if (to === "other" || ts.isAccessor(m) || this.a.checker.getTypeAtLocation(to ?? m).getCallSignatures().length) ok = false;
     }
     return ok ? out : undefined;
   }
@@ -1525,7 +1530,9 @@ export class Database {
   private readonly behind = new Map<ts.Node, FnNode[] | null>();
   /** Whether two types may be of one object. */
   private isAlike(a: ts.Type, b: ts.Type): boolean {
-    return isOpen(a) || isOpen(b) || this.isEither(a, b);
+    // (`schemas[name]`, of a `name` that is a type parameter: one of those that what it extends names.)
+    const [mine, others] = [a, b].map((t) => this.parts(t).filter((p) => !isValue(p))) as [ts.Type[], ts.Type[]];
+    return this.isEither(a, b) || mine.some((x) => others.some((y) => isOpen(x) || isOpen(y) || this.isEither(x, y)));
   }
   /** Whether `e` is the object that is written at `o`, or one made with `new` of the class that `e` says: no other can be there. */
   private isMadeOf(e: ts.Expression, o: ts.Node, depth = 0): boolean {
@@ -2542,6 +2549,16 @@ function memberOf(x: ts.PropertyAccessExpression | ts.ElementAccessExpression): 
   return ts.isStringLiteralLike(k) ? k.text : undefined;
 }
 const baseOf = (c: ts.ClassDeclaration): ts.Expression | undefined => c.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+/** What a member is set to: `f` of `desk[k] = f` and of `desk[k] ??= f`; "value": what is no function (`counts[k]++`, `counts[k] += n`); "other": it is not seen. */
+function setTo(m: ts.Expression): ts.Expression | "value" | "other" | undefined {
+  const to = writeOf(m);
+  const p = outerOf(m).parent;
+  if (to !== "other") return to;
+  if (ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) return "value";
+  if (!ts.isBinaryExpression(p) || skipOuter(p.left) !== m || p.operatorToken.kind === ts.SyntaxKind.EqualsToken) return "other";
+  return LOGICAL_SETS.has(p.operatorToken.kind) ? p.right : "value";
+}
+const LOGICAL_SETS = new Set([ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
 /** `hooks.note = ...`, among the members of a name. */
 const isWrittenTo = (m: ts.Node): m is ts.PropertyAccessExpression | ts.ElementAccessExpression => ts.isPropertyAccessExpression(m) || ts.isElementAccessExpression(m);
 /** The values that a pattern gives where there is none: `{ at = next() }`. */
