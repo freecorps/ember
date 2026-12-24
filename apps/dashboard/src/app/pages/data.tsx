@@ -127,6 +127,9 @@ function e2eeEditProblem(table: SchemaTable, edited: Doc): string | null {
   return field ? `${field} is encrypted in this document: it cannot be read or set in clear here` : null;
 }
 
+/** Whether nobody writes the table in this shard: the engine would refuse it (`ReadOnlyTable`). A `.replicated()` table is written in `global:main`. */
+const readOnlyIn = (table: SchemaTable, shard: string): boolean => table.readOnly === true || (table.replicated !== undefined && shard !== "global:main");
+
 export function DataBrowser({ project, env, shard, initialTable, initialId }: { project: string; env: string; shard: string; initialTable?: string; initialId?: string }) {
   // `initialTable`: the route's table (`data/<shard>/<table>`, the command palette's link); `initialId` the document a
   // `v.id()` link opens (`data/<shard>/<table>/<id>`).
@@ -325,6 +328,8 @@ const EMPTY_RANGE = { lower: { op: "gte" as LowerOp, value: "" }, upper: { op: "
 
 function QueryView({ project, env, shard, table, onChanged, initialId }: { project: string; env: string; shard: string; table: SchemaTable; onChanged: () => void; initialId?: string }) {
   const s = useSession();
+  const readOnly = readOnlyIn(table, shard);
+  const canWrite = s.isAdmin && !readOnly;
   const indexes = useMemo(() => [{ name: "by_creation_time", kind: "db", fields: [] as string[] }, ...table.indexes.filter((i) => i.kind === "db")], [table]);
   const searches = useMemo(() => table.indexes.filter((i) => i.kind === "search"), [table]);
   const [draft, setDraft] = useState<Filter>({ index: "by_creation_time", eq: [], order: "desc", ...EMPTY_RANGE });
@@ -423,7 +428,7 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
     onChanged();
   };
   const ids = (page?.page ?? []).map((d) => String(d._id));
-  const selection = s.isAdmin
+  const selection = canWrite
     ? {
         ids: selected,
         toggle: (id: string) =>
@@ -456,6 +461,7 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
               🔒 E2EE
             </Badge>
           )}
+          {readOnly && <Badge title={table.readOnly ? "Copies: only their source writes them" : "Copies of global:main's rows: written there"}>read-only</Badge>}
           <label className="inline">
             Index
             <select value={draft.index} onChange={(e) => setDraft({ ...draft, index: e.target.value, eq: [], ...EMPTY_RANGE })} aria-label="Index">
@@ -512,7 +518,7 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
           <button type="button" onClick={() => setShowSchema((x) => !x)} aria-pressed={showSchema}>
             Schema
           </button>
-          {s.isAdmin && (
+          {canWrite && (
             <button
               type="button"
               className="primary"
@@ -577,7 +583,7 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
             </span>
           )}
           <span className="spacer" />
-          {s.isAdmin && chosen.length > 0 && (
+          {canWrite && chosen.length > 0 && (
             <button type="button" className="danger-text" onClick={() => setBulk({ ids: chosen, busy: false, error: null })}>
               Delete {chosen.length} selected…
             </button>
@@ -756,7 +762,7 @@ function DocDialog({
           )}
           <JsonView value={shown(doc)} />
         </div>
-        {s.isAdmin && (
+        {s.isAdmin && !readOnlyIn(table, shard) && (
           <footer className="dialog-foot">
             <button type="button" className="danger-text" onClick={() => (setError(null), setDeleting(true))}>
               Delete…

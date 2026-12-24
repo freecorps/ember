@@ -410,6 +410,38 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     await close();
   });
 
+  it("data: a table that nobody writes in this shard offers no insert, edit or delete", async () => {
+    const { page, problems, close } = await open("#/p/chat/prod/data/global%3Amain/messages");
+    const writes = async (table: string) => {
+      const rows = page.getByRole("table", { name: `${table} rows` });
+      await rows.waitFor();
+      const boxes = await rows.getByRole("checkbox").count();
+      const create = await page.getByRole("button", { name: "New document" }).count();
+      await rows.locator("tbody tr").first().click();
+      const dialog = page.getByRole("dialog");
+      await dialog.locator("pre").first().waitFor();
+      const found = { badge: await page.getByText("read-only", { exact: true }).count(), boxes: boxes > 0, create, edit: await dialog.getByRole("button", { name: "Edit" }).count(), remove: await dialog.getByRole("button", { name: "Delete…" }).count() };
+      await page.keyboard.press("Escape");
+      return found;
+    };
+    // No flag in the runtime's answer (also what an older runtime gives for every table): as before.
+    expect(await writes("messages")).toEqual({ badge: 0, boxes: true, create: 1, edit: 1, remove: 1 });
+    // Its flag: copies that only their source writes.
+    await page.getByRole("button", { name: /projection:orgSummary/ }).click();
+    expect(await writes("projection:orgSummary")).toEqual({ badge: 1, boxes: false, create: 0, edit: 0, remove: 0 });
+    expect(problems).toEqual([]);
+    await close();
+    // A `.replicated()` table is written in global:main, and in no other shard.
+    const org = await open("#/p/chat/prod/data/org%3Aacme/messages");
+    const t = org.page.getByRole("table", { name: "messages rows" });
+    await t.waitFor();
+    expect(await org.page.getByText("read-only", { exact: true }).count()).toBe(1);
+    expect(await org.page.getByRole("button", { name: "New document" }).count()).toBe(0);
+    expect(await t.getByRole("checkbox").count()).toBe(0);
+    expect(org.problems).toEqual([]);
+    await org.close();
+  });
+
   it("data v2: open by _id, links of v.id() and v.file() fields, range bounds, full-text search, bulk delete (typed on prod), auto-refresh", async () => {
     const { page, problems, close } = await open("#/p/chat/prod/data/global%3Amain/messages");
     const t = page.getByRole("table", { name: "messages rows" });

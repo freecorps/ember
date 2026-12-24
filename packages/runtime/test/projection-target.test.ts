@@ -3,7 +3,8 @@
 // an erase leave there. What the two sides decide is packages/server/test/projection-target.test.ts and the hop's model.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { defineApp, defineProjection, defineSchema, defineTable, DIR_PROTOCOL, HOP_NOTICE_MS, internalMutation, mutation, partitionOf, query, v, type ProjectionDefinition } from "@freecorps/ember-server";
+import { defineApp, defineProjection, defineSchema, defineTable, DIR_PROTOCOL, HOP_NOTICE_MS, internalMutation, mutation, partitionOf, query, v, withProjectionTables, type ProjectionDefinition } from "@freecorps/ember-server";
+import { schemaSummary } from "../src/admin-data.ts";
 import { setEmberConfig } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
 import { handleIndexAdmin } from "../src/index-admin.ts";
@@ -141,6 +142,9 @@ describe("the table of global:main", () => {
     expect([(await names(HUB)).includes(table()), (await names(a)).includes(table())]).toEqual([true, false]);
     expect(await shardStub(HUB).browse(HUB, table(), null)).toMatchObject({ ok: true, rows: [{ shard: a, sum: 1 }] });
     expect(await shardStub(a).browse(a, table(), null)).toMatchObject({ ok: false, error: { code: "not_found" } });
+    // What the dashboard's schema says of it, and of a table of the app.
+    const said = schemaSummary(withProjectionTables(schema, [current]).manifest).tables;
+    expect(said.map((t) => [t.name, "readOnly" in t])).toEqual([["orders", false], [table(), true]]);
     const [{ _id }] = await sql<{ _id: string }>(shardStub(HUB), `SELECT _id FROM "${table()}"`) as [{ _id: string }];
     expect(await shardStub(HUB).mutation(HUB, "_ember:dataPatch", { table: table(), id: _id, fields: { sum: 2 } }, null, true)).toMatchObject({ ok: false });
     expect(await top()).toEqual([[a, 1]]);

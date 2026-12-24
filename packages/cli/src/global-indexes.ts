@@ -19,8 +19,8 @@ import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 type Sleep = (ms: number) => Promise<void>;
 const realSleep: Sleep = (ms) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** What a deploy sees of a projection's definition (server `ProjectionManifest`). `shard`: the kind of its shards. */
-export type ProjectionRef = { version: number; shard: string; digest?: string };
+/** What a deploy sees of a projection's definition (server `ProjectionManifest`). `shard`: the kind of its shards; `to`: where it has a table. */
+export type ProjectionRef = { version: number; shard: string; digest?: string; to?: string };
 /** An index as `globalIndexesOf` names it, or a projection: `id` is its identity in the buckets and the registry. */
 export type IndexRef = { id: string; name: string; projection?: ProjectionRef };
 export type IndexBuild = IndexRef & { build: number };
@@ -139,9 +139,9 @@ async function recordAccepted(exec: RegistryExec, lease: DeployLease, b: IndexBu
 /** What a bucket says of an index (runtime `inspect`): `holding`: shards that said more is coming; `shed`: not complete before then. */
 export type BucketIndex = { build: number; ready: number; since: number; check: string | null; shed: number; holding: string[]; /** Of a projection of the version that answered, some of the shards without a row of its `version`, each of which keeps every list from being complete, and of those that keep one of before while their `map` fails. */ without?: string[]; failing?: string[] };
 type BucketAnswer = { b: number; answers: Array<boolean | { inc: string; least: number } | BucketIndex | null>; busy: boolean };
-type BucketsPage = { n: number; incarnation: string; check: string | null; indexes: IndexRef[]; projections?: Array<{ id: string; name: string; shard: string; version: number }>; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
+type BucketsPage = { n: number; incarnation: string; check: string | null; indexes: IndexRef[]; projections?: Array<{ id: string; name: string; shard: string; version: number; to?: string }>; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
 /** The global indexes and the projections of the version that answered. */
-export const refsOf = (r: Pick<BucketsPage, "indexes" | "projections">): IndexRef[] => [...r.indexes, ...(r.projections ?? []).map(({ id, name, shard, version }) => ({ id, name, projection: { shard, version } }))];
+export const refsOf = (r: Pick<BucketsPage, "indexes" | "projections">): IndexRef[] => [...r.indexes, ...(r.projections ?? []).map(({ id, name, shard, version, to }) => ({ id, name, projection: { shard, version, ...(to ? { to } : {}) } }))];
 /** The operations of `POST directory/buckets` for the buckets `from` to `to - 1` (runtime index-admin.ts). */
 type PageOps = (from: number, to: number) => Array<Record<string, unknown>>;
 

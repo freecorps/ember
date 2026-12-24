@@ -1,6 +1,6 @@
 # Projections: `defineProjection`
 
-Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **B2**, the runtime and `emberTest`, **B3**, `ember deploy`, `ember dev` and `ember index` (contracts.md "Projections"), **and B4a**, the named target of §2.1 without its generated types and its status in the CLI (`packages/server/src/projection-{hop,feed,target}.ts`, `packages/runtime/src/projection-puller.ts`). Costs are *expected* until measured.
+Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **B2**, the runtime and `emberTest`, **B3**, `ember deploy`, `ember dev` and `ember index` (contracts.md "Projections"), **and B4**, the named target of §2.1 (`packages/server/src/projection-{hop,feed,target}.ts`, `packages/runtime/src/projection-puller.ts`; its types in `packages/cli/src/codegen/index.ts`, its status in `ember index status`). Costs are *expected* until measured.
 
 A projection keeps one small computed row per tenant where a console can list and sort them, without reading every tenant.
 
@@ -103,7 +103,7 @@ anybody noticing, together with a copy of a call from the lost stretch that arri
 export const orgSummary = defineProjection("orgSummary", { /* as above */ to: "global:main", maxRows: 5_000 });
 
 export const board = query({
-  shard: "global:main",
+  shard: "global",
   handler: (ctx) => ctx.db.query("projection:orgSummary").withIndex("by_overdue").order("desc").take(50),
 });
 ```
