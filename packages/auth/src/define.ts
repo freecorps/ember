@@ -200,7 +200,7 @@ type WithCustom<Base, Custom, Over extends keyof Base = Extract<keyof Base, Know
 /**
  * The claims of an identity signed in with these options: `SessionClaims`, `org` with the organization plugin, and
  * what `ember.claims` returns. Every credential gives those (#651), but they stay optional: a JWT minted before a deploy
- * that added one lacks it, as does a session token checked by `remoteAuth`. A custom claim that reuses a built-in name
+ * that added one lacks it, as does a session of a `remoteAuth` origin that has no `/token`. A custom claim that reuses a built-in name
  * (`email`) replaces it, so that name is typed as either.
  */
 export type ClaimsOfOptions<O> = Expand<WithCustom<SessionClaims & (HasPlugin<O, "organization"> extends true ? OrganizationClaims : {}), CustomClaims<O>>>;

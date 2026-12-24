@@ -68,8 +68,8 @@ WebSocket has the claims of its token until that token's next one, and one opene
 has its shard ask for them again before `ember.jwtTtl` is over: either way a changed claim counts within `jwtTtl`
 (`sensitive` mutations go by the claims of now). That costs an `Auth` call per token and shard each `jwtTtl` while the
 socket has traffic, and for an API key a use of the key. While the `Auth` object cannot answer, such a socket goes on
-until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, only the origin's
-JWTs have its claims.
+until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, a session
+token is exchanged for a JWT at the origin's `/token` at each check, so it has the claims of the origin's JWTs.
 
 **`ember.claims` must not call this app with the session it is given** (`session.token`, its cookie). That call needs the
 very claims the function is making, so each waits for the other, until the time above is over: nobody gets a token. Read
@@ -394,7 +394,8 @@ migrated, and that secret fields are hidden.
   loss of access use `revokeSockets` or a membership check in the shard.
 - `sensitive: true` mutations and actions recheck the session in the `Auth` object, so a signed-out session is refused
   even with a JWT that has not expired. They run with the claims of now, over HTTP and on a socket alike. With
-  `remoteAuth({ sessionLookup })` only the session is checked: the claims are the JWT's.
+  `remoteAuth({ sessionLookup })` and a JWT only the session is checked: the claims are the JWT's, as old as it is. A
+  session token goes by the claims of now there too.
 - `verify`, `verifySensitive`, `verifyRequest` and their `*Detailed` forms (of `emberAuth`, `emberAuthLazy` and
   `remoteAuth`) answer null for an invalid token and **throw** (`code: "AuthUnavailable"`) when the token could not be
   checked: the `Auth` object, the origin or the signing keys out of reach. The Ember Worker answers that 503

@@ -48,8 +48,8 @@ const NO_EXP_MS = 300_000;
  * SSO (`auth: { from: "<identity-project-url>" }`, PLAN §21), or the backend an app is moving from (L14): verify
  * JWTs issued by another project against its remote JWKS. An opaque session token is exchanged at the identity
  * project's `/token` for a JWT of now, whose claims are its identity's (#651), at each check; one without `/token` is
- * asked its `get-session` (`sessionsWithoutClaims`). Sensitive mode with a JWT asks `sessionLookup` whether the session (`sid`) is alive, and
- * fails closed without one (no remote session-by-id API).
+ * asked its `get-session` (`sessionsWithoutClaims`). Sensitive mode with a JWT asks `sessionLookup` whether the session
+ * (`sid`) is alive, and fails closed without one (no remote session-by-id API).
  */
 export function remoteAuth(sso: SsoSettings) {
   const doFetch = sso.fetch ?? ((input: RequestInfo, init?: RequestInit) => fetch(input, init));
@@ -126,6 +126,7 @@ export function remoteAuth(sso: SsoSettings) {
     lookupBySessionId: false,
     lookup: async (q, { sensitive }) => {
       if (!("token" in q)) return null;
+      const asked = Date.now();
       // An Ember origin in refresh mode "worker" answers `/token` up to `feedMaxAge` after a revocation, but not this.
       const [jwt, live] = await Promise.all([exchange(q.token), sensitive ? sessionOf(q.token) : undefined]);
       if (jwt === null || live === null) return null;
@@ -134,7 +135,7 @@ export function remoteAuth(sso: SsoSettings) {
       // Its issuer or its keys are not the ones configured here: the origin's own JWTs would be refused as well.
       if (!v) throw authUnavailable(`the JWT that ${base}/token gave is not valid here (issuer ${String(issuer)}, keys of ${base}/jwks)`);
       const { sid, ...claims } = v.claims ?? {};
-      return { userId: v.subject, sessionId: typeof sid === "string" ? sid : "", expiresAt: v.exp === undefined ? Date.now() + NO_EXP_MS : v.exp * 1000, claims };
+      return { userId: v.subject, sessionId: typeof sid === "string" ? sid : "", expiresAt: v.exp === undefined ? asked + NO_EXP_MS : v.exp * 1000, claims };
     },
     ...(sessions ? { sessionCheck: sessions.check } : {}),
     ...(sso.sensitive !== undefined ? { sensitive: sso.sensitive } : {}),
