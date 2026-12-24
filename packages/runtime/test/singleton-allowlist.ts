@@ -88,4 +88,10 @@ export const ALLOWED_BUCKETS = {
       "a bucket's boot re-asserts the pairs it holds to the root in one batched dirOccupy (catalog §4.5 V1, what 6b′'s root-loss recovery relies on): off every ack path, in the bucket's own scope (its `_dir.reassert` point; the shard whose call woke it counts 0), never in a sharded query's, mutation's, subscription's or action's; at most one per bucket wake: a bucket wakes only after an idle eviction, so at most N per idle period per environment (N × 3600 s / the idle time an hour at worst, sparse traffic; about N an hour with the hourly aggregates' alarm), independent of the shard count and bounded whatever the request rate",
     removedBy: "by design (D-87, #250; catalog §4.5 V1)",
   },
+  lostMarker: {
+    expect: { counts: { global: 0, system: 0, auth: 0, root: 1 }, calls: ["root.dirRootStatus"] },
+    reason:
+      "in an app with a global index, global:main with the layout secret and without its record of `open` (a restore to before it, a marker from a runtime that stored no record beside it, or a migration under way) asks the root whether the layout is open: once per boot, in `restoreFinish` and in the walk of an index's build; at most once a minute while its index entries may be wrong. The answer `open` is stored, and no later boot asks (routing.md §3.2, catalog.md §4.6)",
+    removedBy: "by design (#248)",
+  },
 } satisfies Record<string, { expect: Calls; reason: string; removedBy: string }>;

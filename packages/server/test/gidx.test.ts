@@ -130,7 +130,7 @@ describe("from a commit to the bucket", () => {
     const [s] = w.shards as [World["shards"][0]];
     s.insert({ k: "a", n: 1 });
     const lost = w.send(s, BY_K, 0)!;
-    s.source.failed(lost.call, "Unavailable", 1234);
+    s.source.failed(lost.call, "Unavailable", () => 1234);
     expect(s.source.work().sort((a, b) => b.nextAt - a.nextAt)).toEqual([{ index: BY_K, b: 0, nextAt: 1234 }, { index: BY_N_K, b: 0, nextAt: 0 }]);
     const again = w.send(s, BY_K, 0)!;
     expect(again.msg).toEqual(lost.msg);
@@ -203,14 +203,29 @@ describe("from a commit to the bucket", () => {
     const [s] = w.shards as [World["shards"][0]];
     s.insert(...Array.from({ length: 200 }, (_, i) => ({ k: `k${i}`, n: i })));
     expect(s.source.work()).toHaveLength(32);
-    expect(s.source.work(0, 5)).toHaveLength(5);
-    const five = s.source.work(0, 5).map((x) => w.send(s, x.index, x.b)!);
-    const next = s.source.work(0, 5);
+    expect(s.source.work(5)).toHaveLength(5);
+    const five = s.source.work(5).map((x) => w.send(s, x.index, x.b)!);
+    const next = s.source.work(5);
     expect([next.length, next.filter((x) => five.some((f) => f.call.index === x.index && f.call.b === x.b))]).toEqual([5, []]);
-    for (const f of five) s.source.failed(f.call, "Unavailable", 60_000);
-    // Those that wait do not count for the limit.
-    expect(s.source.work(0, 100).filter((x) => x.nextAt === 0)).toHaveLength(27);
-    expect(s.source.work(60_000, 5).every((x) => x.nextAt === 60_000)).toBe(true);
+    for (const f of five) s.source.failed(f.call, "Unavailable", () => 60_000);
+    // Those that failed are counted apart, and come last, the soonest first.
+    expect(s.source.work(100, 0)).toHaveLength(27);
+    expect(s.source.work(4, 2).map((x) => x.nextAt)).toEqual([0, 0, 0, 0, 60_000, 60_000]);
+    s.source.failed(w.send(s, five[4]!.call.index, five[4]!.call.b)!.call, "Unavailable", () => 5000);
+    expect(s.source.work(0, 1)).toEqual([{ index: five[4]!.call.index, b: five[4]!.call.b, nextAt: 5000 }]);
+  });
+
+  test("a lane that failed and has nothing left to say is no work: its page went with a restart, and the row is gone", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert({ k: "a", n: 1 });
+    w.drain();
+    s.driver.exec("UPDATE _ember_gidx_lanes SET attempts = 3, next_at = 7 WHERE index_id = ?", BY_K);
+    expect(s.source.work()).toEqual([]);
+    s.driver.exec("UPDATE _ember_gidx_lanes SET more = 1 WHERE index_id = ?", BY_K);
+    expect(s.source.work()).toEqual([{ index: BY_K, b: 0, nextAt: 7 }]);
+    s.driver.exec("UPDATE _ember_gidx_lanes SET owed = 1 WHERE index_id = ?", BY_K);
+    expect(s.source.work()).toEqual([]);
   });
 
   test("the answer to a call from before the resend's page does not count for the page", () => {
@@ -602,7 +617,7 @@ describe("builds, removal and erasure", () => {
     s.insert({ k: "b", n: 1 });
     const late = w.send(s, BY_K, 0)!;
     expect([w.receive(late), w.bucket(0).announce(BY_K, 3).least]).toEqual([{ ok: false, why: "old" }, 4]);
-    s.source.failed(late.call, "old", 0);
+    s.source.failed(late.call, "old", () => 0);
     w.removed.set(BY_K, 3);
     w.build();
     expect(w.bucket(0).remove(BY_K, 3)).toBe(false);
@@ -682,6 +697,39 @@ describe("builds, removal and erasure", () => {
     s.boot();
     w.drain();
     expect(w.valid(BY_K)).toEqual(w.truth(BY_K));
+  });
+
+  // The model has it too: its seeded bug `held-back-resent`.
+  test("a lane that is owed a resend waits while its index is held back: nothing is started for it, over and over", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    // More than a page, and no key in it: nothing to wait for between two pages.
+    s.insert(...Array.from({ length: 501 }, () => ({ n: 1 })), { k: "a", n: 1 });
+    w.drain();
+    s.driver.exec("UPDATE _ember_gidx_lanes SET owed = 1 WHERE index_id = ?", BY_K);
+    const build = w.builds.get(BY_K)!;
+    w.builds.set(BY_K, 0);
+    s.boot();
+    expect([s.source.owesStep(), World.until(() => s.source.resend())]).toEqual([false, 0]);
+    w.builds.set(BY_K, build);
+    s.boot();
+    expect([s.source.owesStep(), World.until(() => s.source.resend())]).toEqual([true, 2]);
+    w.drain();
+    expect([s.source.owesStep(), w.valid(BY_K)]).toEqual([false, w.truth(BY_K)]);
+  });
+
+  test("a resend starts over when the tables were rewritten: a row's number may be another one", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    // No key: a page waits for no answer, and its end is stored at once.
+    s.insert(...Array.from({ length: 501 }, () => ({ n: 1 })));
+    w.drain();
+    for (const rewind of [false, true]) {
+      w.start(BY_K);
+      expect(s.source.resend()).toBe(true);
+      if (rewind) s.source.rewind();
+      expect(World.until(() => s.source.resend()), String(rewind)).toBe(rewind ? 2 : 1);
+    }
   });
 
   test("an index that comes back starts anew in the shard: its lanes are gone, and it is not done while it has rows", () => {
@@ -849,7 +897,7 @@ describe("random histories", () => {
         const lost = rnd();
         const reply = lost < 0.15 ? undefined : w.receive(sent);
         // Not received, or received and the answer lost: the shard cannot tell.
-        if (!reply || lost < 0.3) sent.shard.source.failed(sent.call, "Unavailable", 0);
+        if (!reply || lost < 0.3) sent.shard.source.failed(sent.call, "Unavailable", () => 0);
         else {
           const { epoch } = sent.shard;
           w.answer(sent, reply);
@@ -915,7 +963,7 @@ describe("random histories", () => {
         }
       }
     }
-    for (const s of flying) s.shard.source.failed(s.call, "Unavailable", 0);
+    for (const s of flying) s.shard.source.failed(s.call, "Unavailable", () => 0);
     w.build();
     w.build();
     for (const s of old) w.receive(s);

@@ -4,12 +4,14 @@
 // it. The same sweep without the guard must fail. (The Auth object itself: packages/auth/test/cut.)
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { bucketOf, DIR_PROTOCOL, GIDX_SWEEP_MS, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, createEngine, defineSchema, defineTable, DIR_PROTOCOL, GIDX_SWEEP_MS, globalIndexesOf, mutation, v, type DirLayoutRecord } from "@freecorps/ember-server";
 import { alarmTime } from "../src/alarm-time.ts";
 import { setEmberConfig, type CronDef } from "../src/config.ts";
 import { DirBucket, DirRoot, openDirectory, type DirOccupied, type RootHost } from "../src/directory.ts";
 import { IndexBucket } from "../src/index-bucket.ts";
+import { INDEX_SENDER, IndexSender } from "../src/index-sender.ts";
 import { Shard } from "../src/shard.ts";
+import { DoSqlDriver } from "../src/sql-driver.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
 import { config, outbox, type OutboxBoxInstance, type SyncAuthBoxInstance } from "./worker.ts";
@@ -43,6 +45,34 @@ const openings = (nonce: string, was: string | null, more: boolean) => ({ ...L, 
 /** Entries to delete, and an alarm to do it. */
 const sweepArmed = (d: string) => !/rows _ember_gidx_sweep \[\[/.test(d) || !d.endsWith("alarm null");
 const ok = <T extends { ok: boolean }>(a: T): T => (expect(a).toMatchObject({ ok: true }), a);
+/** A shard's side of two global indexes, over a table with two rows (docs/design/routing.md §3.6). `open`: it knows an open layout. */
+const boxes = defineSchema({ tables: { boxes: defineTable({ a: v.string(), b: v.string() }).index("by_a", ["a"], { global: true }).index("by_b", ["b"], { global: true }) } });
+const put = mutation({ args: { a: v.string(), b: v.string() }, handler: (ctx, x) => void (ctx as unknown as { db: { insert(t: string, d: unknown): void } }).db.insert("boxes", x) });
+const sender = (s: DurableObjectState, o: { open?: boolean; epoch?: string } = {}) => {
+  const driver = new DoSqlDriver(s.storage);
+  return new IndexSender({
+    driver,
+    manifest: boxes.manifest,
+    env: { EMBER_GIDX: JSON.stringify(Object.fromEntries(globalIndexesOf(boxes.manifest).map((i) => [i.id, 1]))), EMBER_DIRECTORY_SECRET: "directory-secret-of-the-tests" },
+    sendsAs: () => "org:a",
+    version: () => 2,
+    epoch: () => o.epoch ?? "e1",
+    layout: () => (o.open === false ? null : { ...REC, n: 1 }),
+    getMeta: (k) => (driver.exec("SELECT v FROM sender_meta WHERE k = ?", k).rows[0]?.v as string | undefined) ?? null,
+    setMeta: (k, value) => void driver.exec("INSERT OR REPLACE INTO sender_meta (k, v) VALUES (?, ?)", k, value),
+    deleteMeta: (k) => void driver.exec("DELETE FROM sender_meta WHERE k = ?", k),
+    armedAt: () => 0,
+    arm: () => undefined,
+    send: async (_b, a) => ({ ok: true, replies: a.calls.map(() => ({ ok: true, ep: 1 })) }) as never,
+    keepAlive: () => undefined,
+  });
+};
+const withRows = (s: DurableObjectState) => {
+  s.storage.sql.exec("CREATE TABLE IF NOT EXISTS sender_meta (k TEXT PRIMARY KEY, v TEXT)");
+  const engine = createEngine({ schema: boxes, functions: { t: { put } }, driver: new DoSqlDriver(s.storage), compactFormat: 3 });
+  engine.migrate();
+  for (const n of ["1", "2"]) engine.runMutation("t:put", { a: `a${n}`, b: `b${n}` }, {} as never);
+};
 const report = { schemaVersion: "s1", dbSize: 4096, lastWrite: 1 };
 /** What the root owes, its alarm does: one is never there without the other. */
 const owedAndArmed = (d: string) => !/\["(?:id_owed|sentinels_owed|rebuild_owed)"/.test(d) || !d.endsWith("alarm null");
@@ -149,6 +179,43 @@ const turns: Record<string, OwnTurn> = {
     },
     pair: (d) => !/rows _ember_gidx_indexes [^\n]*\[\d+,null,/.test(d) || !d.endsWith("alarm null"),
   },
+  "a shard's first start with global indexes": { units: ["_ember_gidx_state schema"], stub: box, setup: (_i, s) => withRows(s), run: (_i, s) => sender(s).boot(true) },
+  "its history broke while it knew of no open layout": {
+    units: ["_ember_gidx_job _ember_gidx_state schema sender_meta"],
+    stub: box,
+    setup: (_i, s) => {
+      withRows(s);
+      sender(s, { open: false }).restored("e2");
+    },
+    run: (_i, s) => sender(s, { epoch: "e2" }).boot(false),
+    // The flag, or what it asked for.
+    pair: (d) => d.includes("gidx_broken") !== /rows _ember_gidx_job \[\[/.test(d),
+  },
+  "a resend, from the openings to the last answer": {
+    // The opening of both; then for each index: the resend starts, its page is read and sent, its state takes the build, `more` ends.
+    units: [
+      "_ember_gidx_job _ember_gidx_lanes", "_ember_gidx_job", "_ember_gidx_lanes", "_ember_gidx_job _ember_gidx_state",
+      "_ember_gidx_job", "_ember_gidx_lanes", "_ember_gidx_job _ember_gidx_state", "_ember_gidx_lanes",
+    ],
+    stub: box,
+    setup: (_i, s) => {
+      withRows(s);
+      const x = sender(s);
+      x.boot(true);
+      x.restored("e1");
+    },
+    run: async (_i, s) => {
+      const x = sender(s);
+      // Its run, one step after the other: a reset while the real one waits would leave it waiting for good.
+      const { next, deliver } = x as unknown as { next(): { groups: Array<{ b: number }>; step: boolean }; deliver(b: number, group: unknown): Promise<void> };
+      for (;;) {
+        const { groups, step } = next.call(x);
+        for (const g of groups) await deliver.call(x, g.b, g);
+        if (!groups.length && !step) break;
+      }
+      expect(Object.values(x.done())).toEqual([1, 1]);
+    },
+  },
   "a cron tick": {
     units: ["_ember_cron_tick _ember_crons"],
     stub: () => freshOf(env.SYSTEM as never),
@@ -230,7 +297,10 @@ const turns: Record<string, OwnTurn> = {
 describe("a turn of an object with its own storage, stopped at every one of its writes", () => {
   setEmberConfig({ ...config, crons: ["one", "two"].map((name) => ({ name, schedule: "* * * * *", shard: "org:cut-crons", fn: "jobs:record", args: { label: name } }) as CronDef) });
   const quiet = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const { paceMs } = INDEX_SENDER;
+  INDEX_SENDER.paceMs = 0;
   afterAll(() => {
+    INDEX_SENDER.paceMs = paceMs;
     quiet.mockRestore();
     setEmberConfig(config);
   });

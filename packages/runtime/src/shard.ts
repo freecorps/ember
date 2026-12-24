@@ -69,7 +69,7 @@ import {
   parseE2eeAllow,
   type E2eeAllow,
 } from "@freecorps/ember-server";
-import type { DueArmAnswer, ShardPreflight } from "./admin-api.ts";
+import type { DueArmAnswer, GidxArmAnswer, ShardPreflight } from "./admin-api.ts";
 import { alarmTime } from "./alarm-time.ts";
 import { runReadOnlySql, type SqlQueryInput, type SqlQueryOutcome } from "./admin-sql.ts";
 import {
@@ -122,11 +122,12 @@ import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type F
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { guardAtBoot } from "./turn-guard.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, singletonScope, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
-import { dirStub, isDirectoryId, isShardId, replicasCacheScope, rootStub, shardStub, singletonStub } from "./stubs.ts";
+import { dirStub, gidxStub, isDirectoryId, isShardId, replicasCacheScope, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type OpenAnswer, type StartAnswer, type VerifyAnswer } from "./directory-legacy.ts";
-import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
+import { GATE_ATTEMPT_MS, RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
+import { IndexSender, type IndexInspection } from "./index-sender.ts";
 import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs } from "./index-bucket.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
@@ -187,6 +188,12 @@ const PUSH_ROWS_PAGE = 10_000;
  * this far ahead, without running anything (see `alarm`): once a fixed deploy serves the shard, the next turn runs.
  */
 const REFUSED_ALARM_MS = 5 * 60_000;
+/** How long `restoreFinish` waits for the index buckets to hear of the restore; the alarm goes on with the rest. */
+const RESTORE_OPENINGS_MS = 10_000;
+/** A shard whose entries may be wrong, and which has no proof of an open layout, asks for it this often. */
+const OPEN_INDEXES_RETRY_MS = 60_000;
+/** Meta of `global:main`, beside its marker: the layout record that is open. The secret may name another one later. */
+const OPEN_RECORD = "dir_open_record";
 const DAY = 24 * HOUR;
 export const DEDUP_RETENTION_MS = 7 * DAY;
 export const MAX_ALARM_AHEAD_MS = 30 * DAY;
@@ -817,6 +824,8 @@ export interface ShardInspection {
   sql: SqlCounters;
   /** The due bindings (due-indexes.md §10): next time, entries by state, deferral, counters since the start. */
   due: DueInspection[];
+  /** The global indexes: what waits for the index buckets, and what this shard is done with (docs/design/routing.md §3.9). */
+  globalIndexes: IndexInspection[];
 }
 
 /**
@@ -1107,6 +1116,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private engine!: Engine;
   /** Due indexes (due.ts, docs/design/due-indexes.md): made at boot from the schema's bindings. */
   private due!: DueIndexes;
+  /** The global indexes' changes, on their way to the index buckets (index-sender.ts, #248). */
+  private gidx!: IndexSender;
   private version = 0;
   private epoch = "";
   private shardName: string | null = null;
@@ -1491,6 +1502,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.metaCache = null;
     }
     this.bornMarker(stored);
+    this.indexesBoot();
   }
 
   /**
@@ -1531,11 +1543,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // A legacy table with rows is not a born environment's (a `born` secret set by hand): no marker, so nothing deletes
     // them; `GET /shards/migration` says the environment needs `migrate` (#351 n4).
     if (this.legacy.status().maxRowid > 0) return;
-    this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
+    // Its first boot: the secret is the one the environment is born with. Later the root says which record is open.
+    this.markOpen(this.version === 0 ? dirLayoutOf(this.env) : null, false);
+  }
+
+  /** The W5 marker, and the record it is of (null: not known here). */
+  private markOpen(rec: DirLayoutRecord | null, keepLegacy: boolean): void {
+    this.driver.transaction(() => {
+      this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
+      if (rec) this.setMeta(OPEN_RECORD, `${rec.n}:${rec.incarnation}`);
+      if (keepLegacy) this.setMeta("keep_legacy", "1");
+    });
+    // Once committed: the in-memory flag and the deletion's alarm follow the stored marker, never ahead of it.
     this.catalogMoved = true;
-    // Like every marker write: the legacy deletion's alarm (a no-op here, the table never held a row) is due.
     this.legacyDeleteDue = undefined;
     this.armAlarm();
+    this.indexesOpened();
   }
 
   private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null, newest: number | undefined, verify: boolean, trial: boolean): Promise<void> {
@@ -1618,12 +1641,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ...this.e2eeAllowOpt(),
     });
     this.index = createMatchIndex<string>(this.cfg.schema);
+    // Known before the migration: a `.replicated()` table is the source's own data in global:main and a copy elsewhere
+    // (migrate.ts); a brand-new shard learns its name with its first request, and has nothing to migrate yet. And before
+    // the index sender, which asks whether this is `global:main` (`openLayout`).
+    this.shardName = this.getMeta("shard");
     this.due = this.openDue();
+    this.gidx = this.openIndexSender();
     this.refused = null;
 
-    // Known before the migration: a `.replicated()` table is the source's own data in global:main and a copy elsewhere
-    // (migrate.ts); a brand-new shard learns its name with its first request, and has nothing to migrate yet.
-    this.shardName = this.getMeta("shard");
     let migrated = false;
     const from = this.getMeta("schema_version");
     if (!cached) {
@@ -1691,6 +1716,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.setMeta("epoch", epoch);
     }
     this.epoch = epoch;
+    if (!this.refused) this.gidx.boot(migrated);
 
     if (migrated && !trial) await this.recordBookmark("migrate");
     if (migrated) this.ctx.waitUntil(this.reportCatalog(true));
@@ -1708,7 +1734,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // overdue jobs would wait for it, and with `now` the kills would follow each other at once. Nothing is written: an
     // alarm turn arms as it ends, and any other instance at its first request (`unarmed`), both from every table.
     else if (this.storedAlarm !== null) {
-      if (backfill || this.due.active) this.armEarlier(backfill);
+      if (backfill || this.due.active || this.gidx.active) this.armEarlier(backfill);
       else if (this.spentAlarm()) this.writeAlarm(Date.now());
     }
     // Cached or not: an isolate can outlive the kill that ended the platform's last retry (on Cloudflare 8 of 60 CPU kills
@@ -1732,7 +1758,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (this.spentAlarm()) this.writeAlarm(now);
       return;
     }
-    const candidates = all ? this.alarmCandidates(now) : this.due.candidates(now);
+    const candidates = all ? this.alarmCandidates(now) : [...this.due.candidates(now), ...this.indexCandidate(now)];
     if (!candidates.length) return;
     const target = Math.min(Math.max(Math.min(...candidates), now), now + MAX_ALARM_AHEAD_MS);
     // `lastArmed` stays unknown: the first arm after the boot sets its own target.
@@ -1772,8 +1798,113 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       },
       this.cfg.schema.manifest,
     );
-    this.driver.onRollback = due.active ? () => due.rolledBack() : null;
     return due;
+  }
+
+  private openIndexSender(): IndexSender {
+    const gidx = new IndexSender({
+      driver: this.driver,
+      manifest: this.cfg.schema.manifest,
+      env: this.env,
+      sendsAs: () => (this.refused || this.readOnlyStop || this.restoring !== null || this.accepting ? null : this.shardName),
+      version: () => this.version,
+      epoch: () => this.epoch,
+      layout: () => this.openLayout(),
+      getMeta: (k) => this.getMeta(k),
+      setMeta: (k, v) => this.setMeta(k, v),
+      deleteMeta: (k) => this.deleteMeta(k),
+      armedAt: () => this.storedAlarm,
+      arm: () => this.armAlarm(),
+      send: (b, a) => (gidxStub(this.env, b) as unknown as Shard).gidxReceive(a),
+      keepAlive: (p) => this.ctx.waitUntil(p),
+    });
+    const { due } = this;
+    this.driver.onRollback = !due.active && !gidx.active ? null : () => {
+      if (due.active) due.rolledBack();
+      if (gidx.active) gidx.rolledBack();
+    };
+    return gidx;
+  }
+
+  /**
+   * The bucket layout, once this shard has proof that it is open (docs/design/routing.md §3.2): not the Worker's secret, which
+   * is there while `migrate` can still be aborted. A shard's is the acknowledgment it stored: a bucket gives none while the
+   * root says `closed`, nor under a record that is not the root's. `global:main` does not register: its own is the record it
+   * stored with its marker, when `open` could no longer be taken back, or at its first boot in a born environment, which was
+   * never closed. Without it the root's answer counts (`askRootWhetherOpen`). A secret that names another one is no proof.
+   */
+  private openLayout(): DirLayoutRecord | null {
+    const rec = this.bucketLayout();
+    if (!rec) return null;
+    if (this.isReplicatedSource) return this.getMeta(OPEN_RECORD) === `${rec.n}:${rec.incarnation}` ? rec : null;
+    return this.getMeta("dir_registered") !== null ? (this.dirLayoutMemo ?? null) : null;
+  }
+
+  /** The proof is there: the shard's global indexes start, with all its rows to send. */
+  private indexesOpened(): void {
+    if (!this.gidx?.closed || this.refused || this.readOnlyStop || !this.openLayout()) return;
+    try {
+      const gidx = this.openIndexSender();
+      gidx.boot(false);
+      this.gidx = gidx;
+      this.opening?.done();
+      this.opening = null;
+    } catch (e) {
+      // The registration stands. The next boot starts them.
+      return console.error(`ember: the global indexes of ${this.shardName} could not start`, e);
+    }
+    if (this.gidx.nextAt(Date.now()) === null) return;
+    this.gidx.kick();
+    this.armAlarm();
+  }
+
+  /** Resolves once `indexesOpened` started them. */
+  private opening: { started: Promise<void>; done: () => void } | null = null;
+  /** When `openIndexes` is due again. */
+  private openAgainAt: number | null = null;
+
+  /**
+   * Asks for the proof now, for up to `ms`: a shard from before the migration registers anew only within 24 h by itself. It
+   * waits for the start alone, not for what else follows a registration. Without an answer the alarm asks again.
+   */
+  private async openIndexes(ms: number): Promise<void> {
+    if (!this.gidx.closed || this.refused || this.readOnlyStop || !this.bucketLayout()) return;
+    this.openAgainAt = Date.now() + OPEN_INDEXES_RETRY_MS;
+    if (!this.opening) {
+      let done = () => {};
+      this.opening = { started: new Promise<void>((r) => (done = r)), done: () => done() };
+    }
+    const asked = this.isReplicatedSource ? this.askRootWhetherOpen() : this.registerInCatalog(false);
+    await withTimeout(Promise.race([asked, this.opening.started]), ms, `the shard catalog, asked for ${this.shardName}'s global indexes,`).catch((e: unknown) => console.error("ember: shard catalog", e));
+    if (this.gidx.mustOpen) this.armAlarm();
+  }
+
+  /** At the end of a boot, and once a new shard has its name. Without a global index nothing asks, and no marker is written again. */
+  private indexesBoot(): void {
+    if (!this.shardName || this.refused || this.readOnlyStop) return;
+    // A new `global:main` has just learned its name.
+    if (this.isReplicatedSource) this.indexesOpened();
+    if (this.gidx.mustOpen || (this.isReplicatedSource && this.gidx.closed)) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
+  }
+
+  /**
+   * `global:main` without its record of `open`: before it, or restored to before it (catalog §4.6). One in a born
+   * environment writes its own, unless it has legacy rows: that one needs `migrate`, whatever the root says.
+   */
+  private async askRootWhetherOpen(): Promise<void> {
+    const rec = dirLayoutOf(this.env);
+    if (!rec || (rec.born && !this.catalogMoved)) return;
+    const r = await (rootStub(this.env) as unknown as Shard).dirRootStatus();
+    if (!r.ok || this.refused || this.restoring) return;
+    // A root nobody called yet takes the record of a born environment's secret with its first call.
+    const open = r.root === "none" ? rec.born : r.root === "decided" && r.state === "open" && r.record?.n === rec.n && r.record.incarnation === rec.incarnation;
+    // `keep_legacy` may have gone with the marker: what legacy rows came back stay until `--drop-legacy`.
+    if (open) this.markOpen(rec, !this.catalogMoved && this.legacy.status().maxRowid > 0);
+  }
+
+  private indexCandidate(now: number): number[] {
+    const at = this.gidx.mustOpen && this.bucketLayout() ? (this.openAgainAt ??= now + OPEN_INDEXES_RETRY_MS) : this.gidx.nextAt(now);
+    return at === null ? [] : [at];
   }
 
   /**
@@ -1800,6 +1931,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // An engine is still built (no I/O): every path that runs functions checks `refused` first.
     this.engine = create({ schema: this.cfg.schema, functions: this.cfg.functions, driver: this.driver, now: () => Date.now(), random: Math.random, storage: this.storageOpts });
     this.due = this.openDue();
+    this.gidx = this.openIndexSender();
     this.index = createMatchIndex<string>(this.cfg.schema);
     this.refused = err;
     // The choke point: from here on the driver runs single SELECTs only, so a write no check below foresaw throws this
@@ -2265,6 +2397,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.setMeta("shard", name);
     if (this.getMeta("catalog_due") !== null) this.ctx.waitUntil(this.reportCatalog(true));
     this.catalogBoot();
+    this.indexesBoot();
   }
 
   // ------------------------------------------------------------------ shard catalog and `.replicated()` (replicated.ts)
@@ -2791,6 +2924,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.deleteMeta("dir_rereg_fail");
     });
     this.dirLayoutMemo = undefined;
+    this.indexesOpened();
   }
 
   // ------------------------------------------------------------------ reports to the bucket (catalog §7.1, slice 7a′1)
@@ -3184,16 +3318,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       rootOpen: (a) => this.rootCall((root, id) => root.dirOpen({ ...a, ...id })),
       rootAbort: (a) => this.rootCall((root, id) => root.dirAbort({ ...a, ...id })),
       layout: () => dirLayoutOf(this.env),
-      writeMarker: (keep) => {
-        this.driver.transaction(() => {
-          this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
-          if (keep) this.setMeta("keep_legacy", "1");
-        });
-        // Once committed: the in-memory flag and the deletion's alarm follow the stored marker, never ahead of it.
-        this.catalogMoved = true;
-        this.legacyDeleteDue = undefined;
-        this.armAlarm();
-      },
+      writeMarker: (keep) => this.markOpen(dirLayoutOf(this.env), keep),
       marker: () => ({ moved: this.catalogMoved, keepLegacy: this.getMeta("keep_legacy") !== null }),
       dropKeep: () => {
         this.deleteMeta("keep_legacy");
@@ -3689,13 +3814,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (next !== null) await this.ctx.storage.setAlarm(alarmTime(next));
   }
 
-  /** Never throws: the platform drops an alarm that failed often enough. */
+  /**
+   * A turn that fails arms the next one itself: the platform drops an alarm that failed often enough. Only when that cannot
+   * be saved either does the alarm fail, so that the platform repeats it.
+   */
   private async indexBucketAlarm(bucket: IndexBucket): Promise<void> {
     try {
       bucket.work();
     } catch (e) {
       console.error(`ember: ${dirRoleText(bucket.role)} could not delete void entries`, e);
-      this.writeAlarm(Date.now() + 60_000);
+      await this.writeAlarm(Date.now() + 60_000);
     }
   }
 
@@ -5133,6 +5261,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.nextBcastAt = undefined;
       this.logReplicatedWrite(changes, now);
       this.due.onChanges(changes);
+      this.gidx.onChanges(changes, v, now);
       // One upsert per commit: the ring slot of version v replaces version v - ring (and carries the version, the
       // socket mutations' outcomes and the pending acks).
       const ring = this.ringColumns(v, outcomes, now);
@@ -5278,7 +5407,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             // maintenance, a due time. A commit that touched none of them cannot move the alarm (5 SQL reads saved per
             // commit); the first one after a wake always arms (`lastArmed` unknown). With the rows, and before
             // `publish` re-runs subscriptions, where a kill would keep a job and lose its alarm.
-            if (jobs.length + cancelled.length > 0 || files || this.touchesExternal(all) || this.maintNew || this.bcastNew || cmds > 0 || this.due.needsArm || this.lastArmed === undefined) this.armInside();
+            if (jobs.length + cancelled.length > 0 || files || this.touchesExternal(all) || this.maintNew || this.bcastNew || cmds > 0 || this.due.needsArm || this.gidx.needsArm || this.lastArmed === undefined) this.armInside();
             // Only an outcome to keep (nothing written, or an error): one write needs no guard. After the arm, which may write
             // (`armInside`): the guard is then open, and this counts for nothing.
             if (!all.length && !jobs.length && !cancelled.length && inTable.length === 1) this.driver.guard.loneWrite();
@@ -5667,11 +5796,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.writeAlarm(target);
   }
 
-  /** Every write of the app shard's alarm (null: none). Issued in program order: the last call reflects the latest table state. */
-  private writeAlarm(at: number | null): void {
+  /** Every write of the app shard's alarm (null: none). Issued in program order: the last call reflects the latest table state. Resolves once it is saved. */
+  private writeAlarm(at: number | null): Promise<void> {
     const time = at === null ? null : alarmTime(at);
     this.storedAlarm = time;
-    void (time === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(time));
+    return time === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(time);
   }
 
   /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armEarlier`). */
@@ -5756,7 +5885,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // but the shard keeps an alarm for them (§6.2): the deploy that fixes the schema wakes no shard whose bindings it
     // leaves as they were, so without one a row would wait for the next request.
     if (!this.refused) for (const at of this.due.candidates(now)) candidates.push(Math.max(at, now));
-    else if (this.due.active) candidates.push(now + REFUSED_ALARM_MS);
+    else if (this.due.active || this.gidx.active) candidates.push(now + REFUSED_ALARM_MS);
+    if (!this.refused) candidates.push(...this.indexCandidate(now));
     return candidates;
   }
 
@@ -7257,6 +7387,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Before the alarm is armed: what the send recorded (a backoff, an `onComplete` job) is what it is armed from.
     if (commands) await commands;
     this.alarmBudget = null;
+    // Not awaited: the platform runs no alarm while this one goes on, and a resend is long. The arm below stands behind it.
+    this.gidx.kick();
+    if (this.openAgainAt !== null && this.openAgainAt <= Date.now() && this.gidx.mustOpen) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
     // The turn's own arm replaces whatever it, or a call meanwhile, armed.
     this.lastArmed = undefined;
     this.storedAlarm = null;
@@ -7408,6 +7541,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const p = this.engine.backfillStep(this.cfg.backfillChunk ?? 500);
       this.stats.backfillSteps++;
       if (p.done) this.deleteMeta("backfill");
+      if (p.compacted?.length) this.gidx.rewritten();
       if (p.processed) this.kickOutbox();
       // A query that failed with IndexNotReady may work now.
       if (p.indexReady) this.publish(this.version, [], undefined, true);
@@ -8623,6 +8757,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return { bindings, armed: next.length ? Math.max(now, Math.min(...next)) : null, refused: null, parked: this.due.parkedCounts() };
   }
 
+  /**
+   * RPC, the walk of a global index's build (docs/design/routing.md §3.7): wakes the shard, which goes on with what it owes, and says per index
+   * id which build it is done with (0: not with this one yet). A refused shard is done with none.
+   */
+  async gidxArm(shard: string): Promise<GidxArmAnswer> {
+    this.setShardName(shard);
+    if (this.refused) return { done: {}, refused: { code: this.refused.code, message: this.refused.message } };
+    await this.openIndexes(GATE_ATTEMPT_MS);
+    this.gidx.kick();
+    if (this.lastArmed === undefined) this.armEarlier(false);
+    return { done: this.gidx.done(), refused: null };
+  }
+
   /** RPC (admin `GET /api/_ember/due`, due-indexes.md §10): the due bindings, what is due now and what is held back. */
   async dueList(shard: string): Promise<FileResult<DueListed[]>> {
     return this.dueOp(shard, () => this.due.list(Date.now()));
@@ -8750,6 +8897,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       sql,
       ephemeral: { ...this.eph.counts(), ...this.eph.stats },
       due: ahead || this.refused ? [] : this.due.inspect(),
+      globalIndexes: ahead || this.refused ? [] : this.gidx.inspect(),
     };
   }
 
@@ -8845,8 +8993,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } finally {
       if (this.restoring === RESTORE_RESERVED) {
         this.restoring = null;
-        // A post-restore fence or a report the reservation held (II2) is retried now that it ended.
-        if (this.reportsLive() && (this.reports.refenceAt() !== null || this.reports.dueAt() !== null)) this.armAlarm();
+        // A post-restore fence or a report the reservation held (II2) is retried now that it ended, and so are the index deliveries.
+        if ((this.reportsLive() && (this.reports.refenceAt() !== null || this.reports.dueAt() !== null)) || this.gidx.nextAt(Date.now()) !== null) this.armAlarm();
       }
     }
   }
@@ -9175,6 +9323,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           if (info.undo && pre) inboxNoteBookmark(this.driver, info.undo, at, pre.inbox!);
         }
         this.setMeta("epoch", epoch);
+        this.gidx.restored(epoch);
         this.setRestoreOutcome(info.nonce, { stage: "applied", at, bookmark: info.bookmark, undo: info.undo, label: info.label });
         // Rule 2a (catalog §7.1, FF2): every restored shard in the `buckets` layout fences its reports again.
         if (this.reportsLive()) this.reports.owe(info.nonce);
@@ -9215,6 +9364,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       this.setRestoreOutcome(info.nonce, { ...cur, stage: "done" });
     });
+    // From here on no lookup that these buckets call complete misses a row the restore changed (docs/design/routing.md §3.6).
+    // A restore to before this shard was registered has to register first.
+    const until = Date.now() + RESTORE_OPENINGS_MS;
+    await this.openIndexes(RESTORE_OPENINGS_MS);
+    await this.gidx.opened(Math.max(0, until - Date.now()));
     return state();
   }
 
@@ -9231,6 +9385,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const value = this.driver.transaction(() => {
         const out = fn();
         this.setMeta("epoch", epoch);
+        this.gidx.carry(this.epoch, epoch);
         return out;
       });
       this.resetForImport(epoch);
@@ -9275,6 +9430,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (gated) return gated;
     const r = this.importOp(shard, true, () => this.engine.importer.begin(o));
     if (r.ok) this.holdDue();
+    if (r.ok && !this.refused) this.gidx.rewritten();
     // The tables are in classic storage from here on.
     this.due.resetStore();
     if (this.due.needsArm) this.armAlarm();
@@ -9299,15 +9455,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const log = this.replicated.has(o.table) && this.isReplicatedSource;
     // A due binding with entries or a marker applies its write rules (due-indexes.md §5.4); its minimum is read again.
     const dueRules = !this.refused && this.due.importNeedsChanges(o.table);
-    const onChanges = log || dueRules ? (changes: RowChange[]) => {
+    // A global index's pairs, as a commit writes them. A step that has some takes a version, which its changes have no
+    // record of: the boot reads it from the meta row.
+    const indexed = this.gidx.covers(o.table);
+    let touched = false;
+    const onChanges = log || dueRules || indexed ? (changes: RowChange[]) => {
       if (log) logged = this.logReplicatedWrite(changes, Date.now(), false) || logged;
       if (dueRules) this.due.onChanges(changes);
+      if (indexed) touched = this.gidx.onChanges(changes, this.version + 1, Date.now()) || touched;
     } : undefined;
     const out = this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, { ...(o.strict ? { strict: true } : {}), ...(onChanges ? { onChanges } : {}) }) : { written: 0, invalid: [] };
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes, onChanges ? { onChanges } : {}) : { deleted: 0 };
+      if (touched) this.setMeta("version", String(this.version + 1));
       return { ...r, deleted: d.deleted };
     });
+    if (out.ok && touched) this.version++;
     // The push drain or the publisher's turn, as after a commit that logged.
     this.due.dropCaches(o.table);
     if (logged || this.due.needsArm) this.armAlarm();
@@ -9580,6 +9743,7 @@ export const SHARD_ENTRY_POINTS = [
   "enqueueJob",
   "cancelJob",
   "dueArm",
+  "gidxArm",
   "dueList",
   "dueParked",
   "dueRetry",
