@@ -167,6 +167,14 @@ describe("what `ctx.db` gave is data", () => {
   });
 });
 
+describe("a row, in an app that changes a prototype of the language", () => {
+  const at = (more: string) => known({ "a.ts": inQuery({ body: `${ROW} print(row.meta); print([row.a ?? null]);`, more }) })["a.ts"];
+  it("is not known: a read of any object may run that", () => {
+    expect(at("export const own = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);")).toBe(true);
+    for (const x of ["(Object.prototype as any).x = 1;", 'Object.defineProperty(Object.prototype, "x", { get: () => 1 });', "Object.assign(Array.prototype, { x: 1 });", "const p: any = Object.prototype; p.x = 1;"]) expect({ [x]: at(x) }).toEqual({ [x]: false });
+  });
+});
+
 describe("what a trigger is told of a write is data", () => {
   const WALK = `type Leaf = { field: string }; type Node = Leaf | { nodes: Node[] };
 const isLeaf = (n: Node): n is Leaf => "field" in n;

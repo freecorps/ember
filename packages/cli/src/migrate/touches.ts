@@ -100,6 +100,8 @@ interface Written {
   generates: boolean;
   /** Any read may run code: a prototype of the language is written to, or what has a trap (`trapped`) may be anything. */
   traps: boolean;
+  /** So may a read of what the database made or of a literal: a prototype of the language is changed, or is where that is not followed. */
+  everywhere: boolean;
   /** `new Proxy(...)`, `Object.defineProperty(...)`: a read of what may be that object may run code. */
   trapped: Trap[];
   /** `value: f` of `Object.defineProperty(routes, "list", { value: f })`, among the members, and the types that `routes` goes by. */
@@ -538,7 +540,7 @@ export class Database {
   private index: Written | undefined;
   private get written(): Written {
     if (this.index) return this.index;
-    const all: Written = { members: new Map(), accessors: new Map(), iterators: [], iterated: [], generates: false, traps: false, trapped: [], defined: new Map(), patched: new Set() };
+    const all: Written = { members: new Map(), accessors: new Map(), iterators: [], iterated: [], generates: false, traps: false, everywhere: false, trapped: [], defined: new Map(), patched: new Set() };
     this.index = all;
     const visit = (n: ts.Node): void => {
       const name = ts.isObjectLiteralElement(n) || ts.isClassElement(n) ? nameOf(n.name) : (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) && writeOf(n) !== undefined ? (memberOf(n) ?? (ts.isElementAccessExpression(n) ? symbolIn(skipOuter(n.argumentExpression)) : undefined) ?? (this.isByNumber(n) || isCounted(n) ? undefined : ANY_NAME)) : undefined; // (`hooks[k] = f`)
@@ -553,11 +555,17 @@ export class Database {
       if (ts.isNewExpression(n) && this.isProxy(n.expression)) this.trap(all, this.goesBy(n, n.arguments?.[0]), undefined, new Set());
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "revocable" && this.isProxy(n.expression.expression)) this.trap(all, this.goesBy(n, n.arguments[0]), undefined, new Set());
       if (ts.isCallExpression(n) && n.arguments[1] && memberName(n.expression) === "create" && ofLibrary(n.expression)[0]?.text === "Object") this.trap(all, this.goesBy(n, undefined), undefined, undefined);
-      if ((ts.isPropertyAccessExpression(n) && TRAPS.has(n.name.text) && !this.defines(n, all)) || name === "__proto__") all.traps = true;
+      if ((ts.isPropertyAccessExpression(n) && TRAPS.has(n.name.text) && !this.defines(n, all)) || name === "__proto__") all.traps = all.everywhere = true;
+      // (`Object.defineProperty(Object.prototype, "x", ...)`, `Object.assign(Array.prototype, ...)`: not `Array.prototype.slice.call(xs)`.)
+      if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype") {
+        const [of] = ofLibrary(n);
+        const m = outerOf(n).parent;
+        if (of && this.isLibrary(this.a.declOf(of)) && !(isWrittenTo(m) && m.expression === outerOf(n) && writeOf(m) === undefined)) all.everywhere = true;
+      }
       if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) && writeOf(n) !== undefined) {
         // (`Date.now = ...`, `Array.prototype.last = ...`)
         const [of, isProto] = ofLibrary(n.expression);
-        if (of && this.isLibrary(this.a.declOf(of))) isProto ? (all.traps = true) : all.patched.add(of.text);
+        if (of && this.isLibrary(this.a.declOf(of))) isProto ? (all.traps = all.everywhere = true) : all.patched.add(of.text);
       }
       ts.forEachChild(n, visit);
     };
@@ -711,7 +719,7 @@ export class Database {
   private isHere(e: ts.Expression): boolean {
     const hit = this.here.get(e);
     if (hit !== undefined) return hit;
-    const from = this.originOf(e);
+    const from = this.written.everywhere ? undefined : this.originOf(e);
     const is = !!from && (from.told || from.made || from.read) && (!from.told || this.changesArePlain()) && (!from.read || this.rowsArePlain()) && (!(from.made || from.read) || [...from.names].every((d) => this.stays(d)));
     this.here.set(e, is);
     return is;
