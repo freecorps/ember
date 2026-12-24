@@ -49,10 +49,12 @@ describe.each([
   ["two Auth shards", claimsShardsAuth, "AUTH_CLAIMS_SHARDS", 2],
 ] as const)("%s", (_name, a, binding, n) => {
   const sql = async (statement: string, ...params: unknown[]) => {
+    const rows: Record<string, SqlStorageValue>[] = [];
     for (let k = 0; k < n; k++) {
       const stub = n === 1 ? env[binding].get(env[binding].idFromName("auth")) : authStub(env as unknown as Record<string, unknown>, binding, "auth", { shard: k });
-      await runInDurableObject(stub as never, (_i, s: DurableObjectState) => void s.storage.sql.exec(statement, ...params));
+      rows.push(...(await runInDurableObject(stub as never, (_i, s: DurableObjectState) => s.storage.sql.exec(statement, ...params).toArray())));
     }
+    return rows;
   };
 
   it("every credential gives the claims of the JWT minted from it, a name replaced or taken out included", async () => {
@@ -272,15 +274,35 @@ describe.each([
     // Two days old, of seven: `updateAge` is one.
     const due = new Date(Date.now() + 5 * 86_400_000).toISOString();
     await sql(`UPDATE "session" SET "expiresAt" = ? WHERE "userId" = ?`, due, u.id);
+    const ends = async () => Date.parse(String((await sql(`SELECT "expiresAt" FROM "session" WHERE "userId" = ?`, u.id))[0]!.expiresAt));
     for (const cookie of [u.cookies(), u.cookies("acme.session_token")]) {
-      for (const sensitive of [false, true]) expect((await a.verifyRequest(request(cookie), { sensitive }))?.exp).toBe(Math.floor(Date.parse(due) / 1000));
+      for (const sensitive of [false, true]) expect((await a.verifyRequest(request(cookie), { sensitive }))?.subject).toBe(u.id);
     }
-    expect((await a.verify(u.token))?.exp).toBeGreaterThan(Date.parse(due) / 1000 + 86_400);
+    expect(await ends()).toBe(Date.parse(due));
+    expect((await a.verify(u.token))?.subject).toBe(u.id);
+    expect(await ends()).toBeGreaterThan(Date.parse(due) + 86_400_000);
+  });
+
+  it("an identity from a session ends as a JWT minted now would, or with the session", async () => {
+    const u = await signedUp(a);
+    expect(a.renews()).toBe(true);
+    const now = Date.now() / 1000;
+    for (const token of [u.token, u.key, u.cookies("acme.session_data").split("=")[1]!]) {
+      const exp = (await a.verify(token))?.exp;
+      expect(exp).toBeGreaterThan(now + 290);
+      expect(exp).toBeLessThan(now + 320);
+    }
+    const soon = Math.floor(now) + 60;
+    await sql(`UPDATE "session" SET "expiresAt" = ? WHERE "userId" = ?`, new Date(soon * 1000).toISOString(), u.id);
+    expect((await a.verifyRequest(request(u.cookies())))?.exp).toBe(soon);
   });
 });
 
 it("without ember.claims nothing is added: the cookie cache answers alone, and a lookup says what it said", async () => {
   const u = await signedUp(plainAuth);
+  // A session token's identity holds as long as the session, and no socket asks again.
+  expect(plainAuth.renews()).toBe(false);
+  expect((await plainAuth.verify(u.token))?.exp).toBeGreaterThan(Date.now() / 1000 + 6 * 86_400);
   const lookups = vi.fn();
   const proto = PlainAuth.prototype as unknown as { lookupSession(q: SessionQuery): Promise<SessionInfo | null> };
   const own = proto.lookupSession;
