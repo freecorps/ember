@@ -510,7 +510,7 @@ export class OptionsPath {
   }
   /** The module a name is imported from. */
   private importOf(id: ts.Identifier): string | undefined {
-    let d: ts.Node | undefined = this.a.symbolOf(ts.isShorthandPropertyAssignment(id.parent) ? id.parent : id)?.declarations?.[0];
+    let d: ts.Node | undefined = this.a.symbolOf(id)?.declarations?.[0];
     if (!d || !(ts.isImportSpecifier(d) || ts.isImportClause(d) || ts.isNamespaceImport(d))) return undefined;
     while (!ts.isImportDeclaration(d)) d = d.parent;
     return (d.moduleSpecifier as ts.StringLiteral).text;

@@ -725,7 +725,7 @@ export class AuthConfigWriter {
     return true;
   }
   private refBlocked(id: ts.Identifier, within: ts.Node, need: Need, seen: Set<ts.Node>): string | null {
-    const d = this.a.symbolOf(ts.isShorthandPropertyAssignment(id.parent) ? id.parent : id)?.declarations?.[0];
+    const d = this.a.symbolOf(id)?.declarations?.[0];
     if (!d || d.getSourceFile() !== this.sf) {
       // A global. Of `process`, only its variables have a counterpart.
       if (id.text !== "process") return id.text === "globalThis" || (OF_MODULE.test(id.text) && loadedBy(id.parent) === undefined) ? `\`${this.short(id.parent)}\`` : null;

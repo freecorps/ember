@@ -56,7 +56,7 @@ const READS: Record<string, [string, string?, RegExp?]> = {
   givenIn: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; const all = [who]; all[0].email = "desk@library.test"; return who.email;`, "", /who\.email/],
   spreadToo: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; const { ...rest } = who; return [who.email, !!rest];`, "", /who\.email/],
   returnedToo: [`const who: any = await meOf(ctx); if (!who) return "denied"; who.email = "desk@library.test"; return who.email;`, `const meOf = async (ctx: QueryCtx) => { const me = await ctx.auth.getUserIdentity(); return me; };`, /who\.email/],
-  returnedAside: [`const who: any = await itself(ctx); return [who?.email ?? null, [ctx].map(itself).length];`, `const itself = async (ctx: QueryCtx) => await ctx.auth.getUserIdentity();`, /who\?\.email/],
+  returnedAside: [`const who: any = await itself(ctx); const all = await Promise.all([ctx].map(itself)); return [who?.email ?? null, all.length];`, `const itself = async (ctx: QueryCtx) => await ctx.auth.getUserIdentity();`, /who\?\.email/],
 
   // The global `console` only reads it. One of the app's own is a function like any other.
   logged: [`const who = await ctx.auth.getUserIdentity(); console.assert(!who || !!who.subject, "nobody", who); if (!who) return "denied"; return [who.email, who.name ?? null];`],
@@ -86,8 +86,22 @@ const READS: Record<string, [string, string?, RegExp?]> = {
   isNullAfterThis: [`const who = await ctx.auth.getUserIdentity(); return who ? isNone(who.name) : "denied";`, `function isNone(this: void, x: any) { return x === null; }`, /who\.name/],
   handedOn: [`return mail2(await ctx.auth.getUserIdentity()) ?? [{ email: "desk@library.test" }].map(mail2);`, `const mail2 = (x: any) => x?.email;`, /x\?\.email/],
 };
-/** Its answer in Ember is not Convex's until someone acts on the item: a value to review, never one that decides. */
-const DIFFERS = new Set(["shared", "fallback", "handedOn", "computedRead", "normalized", "otherClaim", "givenWhole", "spreadToo", "returnedAside", "ownCtxToo", "isUndefined", "isTypeOf", "hasDefault", "hasDefaultGiven"]);
+/** What ana gets in Ember until someone acts on the item: not Convex's answer. A value to review, never one that decides. */
+const DIFFERS: Record<string, unknown> = {
+  shared: [null, "desk@library.test"],
+  fallback: null,
+  handedOn: ["desk@library.test"],
+  computedRead: [null, "undefined"],
+  normalized: "",
+  otherClaim: ["desk@library.test", null],
+  givenWhole: [null, true],
+  spreadToo: [null, true],
+  returnedAside: [null, 1],
+  isUndefined: "nobody",
+  isTypeOf: "undefined",
+  hasDefault: "nobody",
+  hasDefaultGiven: "nobody",
+};
 
 describe("ember migrate convex: the claims both have", () => {
   it("email, name and emailVerified are read under claims, when the value is the identity and nothing else", async () => {
@@ -99,7 +113,16 @@ describe("ember migrate convex: the claims both have", () => {
     // (Of nobody's identity, the first subject, each reads another member first: the same error. Anyone else's stays as it is.)
     for (const x of Object.values(out)) for (const list of [x.original, x.converted]) if ("error" in list[0]! && /^threw: Cannot (read properties|destructure)/.test(list[0].error)) list[0] = { error: "nobody" };
     const line = (n: string) => a.text.split("\n").find((l) => l.startsWith(`export const ${n} `))!;
-    expect(Object.fromEntries(Object.entries(holes(out)).filter(([n]) => !DIFFERS.has(n)).map(([n, x]) => [n, [line(n), x]]))).toEqual({});
+    expect(Object.fromEntries(Object.entries(holes(out)).filter(([n]) => !(n in DIFFERS)).map(([n, x]) => [n, [line(n), x]]))).toEqual({});
+    expect(Object.fromEntries(Object.keys(DIFFERS).map((n) => [n, out[n]!.converted[1]]))).toEqual(Object.fromEntries(Object.entries(DIFFERS).map(([n, value]) => [n, { value }])));
+    // Each is said, in the function or in the helper it has for that.
+    // (By the item that is about that read: another one of the same line does not count.)
+    const isSaid = (n: string) =>
+      a.r.findings.some((f) => {
+        const l = a.lines[f.line - 1]!;
+        return f.code === "identity-field" && (l.startsWith(`export const ${n} `) || !!READS[n]![1]?.split("\n").includes(l)) && !!READS[n]![2]?.test(/^`(.*?)`:/.exec(f.message)![1]!);
+      });
+    expect(Object.keys(DIFFERS).filter((n) => !isSaid(n))).toEqual([]);
     const found = a.r.findings.filter((f) => f.code === "identity-field").map((f) => /^`(.*?)`:/.exec(f.message)![1]!);
     for (const [n, [, , said]] of Object.entries(READS)) if (said) expect(found.some((f) => said.test(f)), n).toBe(true);
     // (And of the others nothing is said.)
