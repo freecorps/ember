@@ -148,8 +148,8 @@ Between the deploy and the end of a projection's build:
   projection earlier, run `ember index ready <name>` meanwhile: it asks the shards of that kind alone.
 
 A projection with `to: "global:main"` has a table there, and `status` has a line for it: its rows, `maxRows`, how many index
-buckets it has not read to the end, and whether shards are missing because it is full. That line changes neither the state nor the
-exit code, which are about `ctx.directory.projection`. `ember export` leaves the table out, since it fills itself again.
+buckets it has not read to the end, and `not complete` while anything is missing: a bucket that cannot be read, shards left out
+because it is full, or a shard whose row it cannot take, by name. That line changes neither the state nor the exit code, which are about `ctx.directory.projection`. `ember export` leaves the table out, since it fills itself again.
 
 ## MCP server
 

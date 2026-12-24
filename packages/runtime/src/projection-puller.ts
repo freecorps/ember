@@ -166,6 +166,7 @@ export class ProjectionPuller {
             (e: Error) => {
               l.retryAt = Date.now() + backoffMs(++l.failures);
               this.pending.add(l);
+              this.note(l, e);
               for (const x of l.erase.splice(0)) x.failed(e);
               console.error(`ember: index bucket ${l.b} could not be read for ${tableOf(this.targets, l.proj)}: ${e.message}`);
             },
@@ -177,6 +178,17 @@ export class ProjectionPuller {
             this.settled();
           }),
       );
+    }
+  }
+
+  /** For the operator: the table is not complete until the bucket is read again. */
+  private note({ proj, b }: Lane, e: Error): void {
+    const o = this.open;
+    if (!o || o.epoch !== this.host.epoch() || !this.host.free()) return;
+    try {
+      this.host.driver.transaction(() => o.target.failed(proj, b, e.message));
+    } catch (x) {
+      console.error(`ember: could not note that index bucket ${b} failed`, x);
     }
   }
 
@@ -216,7 +228,7 @@ export class ProjectionPuller {
 
   private told(proj: string, b: number, { refused, invalid }: Extract<ProjectionApplied, { stale: false }>): void {
     if (refused.n) console.warn(`ember: ${tableOf(this.targets, proj)} is full: ${refused.n} row${refused.n === 1 ? "" : "s"} of index bucket ${b} left out (${refused.shards.join(", ")}${refused.n > refused.shards.length ? ", ..." : ""}). Raise maxRows, or delete tenants`);
-    if (invalid.length) console.error(`ember: ${tableOf(this.targets, proj)} cannot take the row of ${invalid.join(", ")}: it is of another \`value\` under the same \`version\``);
+    if (invalid.length) console.error(`ember: ${tableOf(this.targets, proj)} cannot take the row of ${invalid.join(", ")}: it is not what \`value\` says now. Raise the projection's \`version\``);
   }
 
   /** For the operator. Null: nothing was opened yet. */

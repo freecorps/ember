@@ -190,7 +190,7 @@ jobs:
 
   # The global indexes' model check (docs/design/routing.md §4, #248): Node, every job and every seeded bug of
   # packages/runtime/test/gidx-model/job.ts, on all of the runner's cores (held under 2 minutes). Then the projections'
-  # (docs/design/projections.md §2, #249), which share their builds with it, in two halves. Gated on their own paths
+  # (docs/design/projections.md §2, #249), which share their builds with it, in four parts. Gated on their own paths
   # (the models, the checker and the protocols' files); required through `Check` when it runs.
   test_gidx_model:
     name: test (gidx-model)
@@ -202,8 +202,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - run: bun run --cwd packages/runtime test:model:gidx
-      - run: bun run --cwd packages/runtime test:model:projections 1/2
-      - run: bun run --cwd packages/runtime test:model:projections 2/2
+      - run: bun run --cwd packages/runtime test:model:projections 1/4
+      - run: bun run --cwd packages/runtime test:model:projections 2/4
+      - run: bun run --cwd packages/runtime test:model:projections 3/4
+      - run: bun run --cwd packages/runtime test:model:projections 4/4
 
   # The Convex corpus ratchet (#246, docs/migrate-from-convex.md "Measuring the codemod on a corpus"): `ember migrate
   # convex` + `--verify` on public Convex apps pinned by full commit SHA (packages/cli/test/corpus/manifest.json,

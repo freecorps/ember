@@ -97,15 +97,21 @@ describe("ember index status", () => {
     expect(await status(w)).toMatch(/^summary: complete .*\n    projection:summary in global:main: global:main does not answer \(/);
     w.live.down.clear();
     expect(await status(w)).toContain(`${line}: global:main has not read an index bucket yet`);
-    const t = { proj: P.id, rows: 3, maxRows: 5, short: false, waiting: 0 };
+    const t = { proj: P.id, rows: 3, maxRows: 5, short: false, waiting: 0, invalid: { n: 0, shards: [] }, failing: [], complete: true };
     w.live.targets = [t];
     expect((await status(w)).split("\n").slice(1)).toEqual([`    ${line}: 3 of at most 5 rows`]);
-    w.live.targets = [{ ...t, rows: 5, short: true, waiting: 1 }];
+    w.live.targets = [{ ...t, rows: 5, short: true, waiting: 1, complete: false }];
     const full = await status(w);
-    expect(full).toContain(`${line}: 5 of at most 5 rows, and 1 index bucket still to be read\n    shards are missing there, since it was full`);
+    expect(full).toContain(`${line}: 5 of at most 5 rows, and 1 index bucket still to be read: not complete\n    shards are missing there, since it was full`);
     // What `ctx.directory.projection` answers does not depend on it.
     expect(full).toMatch(/^summary: complete/);
-    expect((await indexStatus(o(w))).indexes[0]!.projection).toMatchObject({ target: { rows: 5, maxRows: 5, short: true, waiting: 1 } });
+    expect((await indexStatus(o(w))).indexes[0]!.projection).toMatchObject({ target: { rows: 5, maxRows: 5, short: true, waiting: 1, complete: false } });
+    w.live.targets = [{ ...t, invalid: { n: 2, shards: ["org:a"] }, failing: [{ b: 7, error: "no answer" }], complete: false }];
+    expect((await status(w)).split("\n").slice(1)).toEqual([
+      `    ${line}: 3 of at most 5 rows: not complete`,
+      "    global:main could not read index bucket 7 (no answer): it tries again by itself",
+      expect.stringMatching(/^    the table cannot take the row of 2 shards, .*: org:a, \.\.\.\. Raise the projection's `version`/),
+    ]);
   });
 
   it("names the shards whose `map` fails: one without a row keeps it from being complete", async () => {

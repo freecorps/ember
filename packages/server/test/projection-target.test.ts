@@ -1,9 +1,11 @@
 // A projection's named target without a runtime (docs/design/projections.md §2.1, #249 slice B4): the feed of the buckets and the table
 // of `global:main`, by hand and in random histories of the real SQL. The exhaustive model of what they decide is
 // packages/runtime/test/projection-model/hop.ts.
+import { toJSONValue, type GenericValidator } from "@freecorps/ember-values";
 import { describe, expect, it } from "vitest";
 import {
   carryProjectionTargets,
+  checkProjections,
   createEngine,
   defineProjection,
   defineSchema,
@@ -15,6 +17,8 @@ import {
   HOP_NOTICE_MAX_MS,
   HOP_NOTICE_MS,
   HOP_REFILL_MS,
+  makeConvexId,
+  makeIdMicros,
   mutationGeneric,
   partitionOf,
   PROJECTION_BUCKET_DDL,
@@ -49,6 +53,7 @@ type Db = { query(t: string): Rows; insert(t: string, d: unknown): string; repli
 const functions = (projections: () => readonly ProjectionDefinition[]) => ({
   t: {
     top: queryGeneric({ args: { by: v.string() }, handler: (ctx, { by }) => (ctx.db as unknown as Db).query("projection:summary").withIndex(by).order("desc").collect().map((r) => `${String(r.shard)}=${String(r.n)}`) }),
+    rows: queryGeneric({ args: {}, handler: (ctx) => (ctx.db as unknown as Db).query("projection:summary").withIndex("by_shard").order("asc").collect() }),
     status: queryGeneric({ args: {}, handler: (ctx) => (ctx.db as unknown as Db).replicaStatus("projection:summary") }),
     write: mutationGeneric({ args: {}, handler: (ctx) => (ctx.db as unknown as Db).insert("projection:summary", { shard: "org:x", n: 1 }) }),
   },
@@ -73,6 +78,14 @@ class Bucket {
   open(): void {
     this.registry = new GidxBucket(this.driver, () => `i${this.w.nonces++}`, undefined, () => this.w.now);
     this.rows = new ProjectionBucket(this.driver, this.registry, undefined, () => `f${this.w.nonces++}`);
+    // The version before this one writes the same rows, and knows no feed.
+    if (this.earlier) Object.assign(this.rows, { feed: { follow() {}, owe() {} } });
+  }
+  /** Runs the version before this one, or this one again. */
+  earlier = false;
+  run(version: "earlier" | "this"): void {
+    this.earlier = version === "earlier";
+    this.open();
   }
   ready(build = 1): void {
     this.registry.ready(ID, build, this.registry.announce(ID, build, "").inc, "");
@@ -90,7 +103,7 @@ function put(to: SqlDriver, saved: ReturnType<typeof copy>): void {
   }
 }
 const BUCKET_TABLES = ["_ember_gidx_indexes", "_ember_proj", "_ember_proj_ord", "_ember_proj_feed", "_ember_proj_news"];
-const MAIN_TABLES = ["projection:summary", "_ember_proj_targets", "_ember_proj_lanes"];
+const MAIN_TABLES = ["projection:summary", "_ember_proj_targets", "_ember_proj_lanes", "_ember_proj_invalid"];
 
 class World {
   now = 1_000_000;
@@ -122,12 +135,12 @@ class World {
   of = (shard: string) => this.buckets[partitionOf(shard, N)]!;
   names = (b: number, n: number, from = 0): string[] => Array.from({ length: 10 * n + 20 }, (_, i) => `org:${String(i + from).padStart(6, "0")}`).filter((s) => partitionOf(s, N) === b).slice(0, n);
   /** A shard's call, sent again as `held` says. */
-  say(shard: string, says: { n: number } | "none" | "failing", o: { version?: number; to?: boolean } = {}): void {
+  say(shard: string, says: Record<string, unknown> | "none" | "failing", o: { version?: number; to?: boolean } = {}): void {
     const s = this.known.get(shard) ?? { nonce: `n${this.nonces++}`, held: null, v: 0 };
     this.known.set(shard, s);
     s.v++;
     for (let i = 0; i < 4; i++) {
-      const body = typeof says === "object" ? { says: "value" as const, value: says, order: { n: gidxKeyOf([says.n]) } } : { says };
+      const body = typeof says === "object" ? { says: "value" as const, value: toJSONValue(says), order: { n: gidxKeyOf([says.n]) } } : { says };
       const call = { proj: ID, build: this.build, version: o.version ?? this.code.manifest.version, nonce: s.nonce, was: s.held, v: s.v, ...((o.to ?? true) ? { to: true as const } : {}), ...body, shard } as ProjectionCall & { shard: string };
       const { rows, tx } = this.of(shard);
       const r = tx(() => rows.receive(call, this.now));
@@ -173,7 +186,7 @@ class World {
   table = () => this.driver.exec('SELECT shard, n FROM "projection:summary" ORDER BY shard').rows.map((r) => `${String(r.shard)}=${Number(r.n)}`);
   /** What the buckets give a reader of this version. */
   truth(): string[] {
-    return this.buckets.flatMap((b) => b.driver.exec("SELECT p.shard, p.value FROM _ember_proj p JOIN _ember_gidx_indexes i ON i.ix = p.ix WHERE i.index_id = ? AND p.build >= i.ready AND p.gone IS NULL AND p.failing < 2 AND p.version = ?", ID, this.code.manifest.version).rows.map((r) => `${String(r.shard)}=${(JSON.parse(r.value as string) as { n: number }).n}`)).sort();
+    return this.buckets.flatMap((b) => b.driver.exec("SELECT p.shard, p.value FROM _ember_proj p JOIN _ember_gidx_indexes i ON i.ix = p.ix WHERE i.index_id = ? AND p.build >= i.ready AND p.gone IS NULL AND p.failing < 2 AND p.version = ?", ID, this.code.manifest.version).rows.map((r) => [r.shard, (JSON.parse(r.value as string) as { n: unknown }).n]).filter(([, n]) => typeof n === "number").map((r) => r.join("="))).sort();
   }
   lanes = () => this.driver.exec("SELECT b, step, rows, short FROM _ember_proj_lanes ORDER BY b").rows.map((r) => ({ b: Number(r.b), step: r.step, rows: Number(r.rows), short: Number(r.short) }));
   restore(saved: ReturnType<typeof copy>): void {
@@ -204,7 +217,15 @@ describe("the definition of a named target", () => {
       [{ value: v.object({ n: v.number(), _x: v.string() }) }, /field "_x"/],
       [{ value: v.object({ id: v.string() }), orderBy: ["id"] }, /index by_id/],
     ];
+    // Names that SQLite takes for one, and a file, which belongs to the shard that keeps it.
+    for (const f of [{ Shard: v.string() }, { N: v.string() }]) bad.push([{ value: v.object({ n: v.number(), ...f }) }, /field "Shard"|differ only in case/]);
+    bad.push([{ value: v.object({ Creation_Time: v.number() }), orderBy: ["Creation_Time"] }, /index by_Creation_Time/]);
+    for (const f of [v.file(), v.optional(v.array(v.object({ x: v.nullable(v.file()) })))]) bad.push([{ value: v.object({ n: v.number(), logo: f }) }, /v\.file\(\) in "logo"/]);
     for (const [o, e] of bad) expect(() => define(o), JSON.stringify(o)).toThrow(e);
+    expect(define({ to: undefined, maxRows: undefined, value: v.object({ n: v.number(), logo: v.file() }) }).manifest.to).toBeUndefined();
+    const app = base.manifest;
+    expect(() => checkProjections([define(), define({}, "Summary")], app)).toThrow(/summary and Summary both have a table/);
+    expect(checkProjections([define(), define({ to: undefined, maxRows: undefined }, "Summary")], app)).toHaveLength(2);
     expect(() => define({}, "a__b")).toThrow(/__/);
   });
 
@@ -362,18 +383,84 @@ describe("which version a row is of", () => {
     w.close();
   });
 
-  it("a row that the table cannot take is left out and named, and the others come", () => {
+  it("a table that was gone while it was empty has no token of before: what changed meanwhile comes", () => {
     const w = new World();
-    const [a, b] = w.names(0, 2) as [string, string];
+    const [a] = w.names(0, 1) as [string];
+    w.say(a, "none");
+    w.all();
+    expect(w.table()).toEqual([]);
+    // Nothing opens the targets without one: the migration alone has to forget them.
+    createEngine({ schema: base, functions: {}, driver: w.driver, shardName: () => "global:main" }).migrate();
+    w.say(a, { n: 1 }, { to: false });
+    const { driver, rows, tx } = w.buckets[0]!;
+    w.now += HOP_NOTICE_MS;
+    tx(() => rows.feed.notice(w.now).forEach((x) => rows.feed.drop(x)));
+    expect(driver.exec("SELECT 1 FROM _ember_proj_feed").rows).toEqual([]);
+    w.boot();
+    expect(w.target.unfinished(w.now)[0]!.lanes).toEqual([0, 1]);
+    w.all();
+    expect(w.table()).toEqual([`${a}=1`]);
+    w.close();
+  });
+});
+
+describe("one tenant's value", () => {
+  const kinds: Record<string, [GenericValidator, unknown[]]> = {
+    int64: [v.int64(), [0n, -(2n ** 63n)]],
+    bytes: [v.bytes(), [new Uint8Array([0, 255])]],
+    number: [v.number(), [0 * -1, Infinity, -Infinity, NaN]],
+    string: [v.string(), ["", "$n", "é\u0000\ud83d\ude00", "x".repeat(1_500)]],
+    nullable: [v.nullable(v.int64()), [null, 5n]],
+    object: [v.object({ x: v.array(v.int64()) }), [{ x: [1n] }]],
+    record: [v.record(v.bytes()), [{ a: new Uint8Array([1]) }]],
+    id: [v.id("orders"), [makeIdMicros("orders", 1_000_000, () => 0), makeConvexId(7, () => 0)]],
+  };
+  it.each(Object.entries(kinds))("of the kind %s gets to the table as it was", (_kind, [x, values]) => {
+    const w = new World(define({ value: v.object({ n: v.number(), x }) }));
+    const names = w.names(0, values.length);
+    values.forEach((x, i) => w.say(names[i]!, { n: i, x }));
+    w.all();
+    const read = () => w.engine.runQuery("t:rows", {}).value as Array<{ shard: string; x: unknown }>;
+    expect(read().map((r) => [r.shard, r.x])).toEqual(values.map((x, i) => [names[i], x]));
+    expect(w.target.status()[0]).toMatchObject({ rows: values.length, complete: true });
+    w.close();
+  });
+
+  it("that the table cannot take is left out and named, also in the status, and holds back no other; its next one ends that", () => {
+    const w = new World();
+    const [a, b, c] = w.names(0, 3) as [string, string, string];
     w.say(a, { n: 1 });
     w.say(b, { n: 2 });
     w.all();
-    w.say(a, { n: "text" } as unknown as { n: number });
+    w.say(a, { n: "text" });
     w.say(b, { n: 3 });
-    const r = w.apply(0, w.answer(0));
-    expect(r).toMatchObject({ stale: false, invalid: [a] });
+    w.say(c, { n: null });
+    expect(w.apply(0, w.answer(0))).toMatchObject({ stale: false, invalid: [a, c] });
+    w.all();
     expect(w.table()).toEqual([`${b}=3`]);
     expect(w.lanes()[0]!.rows).toBe(1);
+    expect(w.target.status()[0]).toMatchObject({ rows: 1, short: false, invalid: { n: 2, shards: [a, c] }, complete: false });
+    w.say(a, { n: 4 });
+    // The name goes with the tenant.
+    w.forget(c);
+    w.all();
+    expect(w.table()).toEqual([`${a}=4`, `${b}=3`]);
+    expect(w.target.status()[0]).toMatchObject({ invalid: { n: 0, shards: [] }, complete: true });
+    w.say(a, { n: "text" });
+    w.all();
+    w.restore(copy(w.driver, MAIN_TABLES));
+    expect(w.driver.exec("SELECT * FROM _ember_proj_invalid").rows).toEqual([]);
+    w.close();
+  });
+
+  it("that the table cannot take has none of its room", () => {
+    const w = new World(define({ maxRows: 1 }));
+    const [a, b] = w.names(0, 2) as [string, string];
+    w.say(a, { n: "text" });
+    w.say(b, { n: 1 });
+    w.all();
+    expect(w.table()).toEqual([`${b}=1`]);
+    expect(w.target.status()[0]).toMatchObject({ short: false, invalid: { n: 1 } });
     w.close();
   });
 });
@@ -457,7 +544,7 @@ describe("the limit", () => {
     expect(r).toMatchObject({ refused: { n: 1, shards: [zero[2]] } });
     w.all();
     expect(w.table()).toEqual([`${zero[0]}=7`, `${zero[1]}=1`, `${one[0]}=1`].sort());
-    expect(w.target.status()).toEqual([{ proj: ID, rows: 3, maxRows: 3, short: true, waiting: 0 }]);
+    expect(w.target.status()).toEqual([{ proj: ID, rows: 3, maxRows: 3, short: true, waiting: 0, invalid: { n: 0, shards: [] }, failing: [], complete: false }]);
     expect(w.target.refillAt()).toBeNull();
     w.say(zero[1]!, "none");
     w.all();
@@ -475,7 +562,23 @@ describe("the limit", () => {
     w.driver.transaction(() => w.target.refill(w.now));
     w.all();
     expect(w.table()).toEqual(w.truth());
-    expect(w.target.status()[0]).toMatchObject({ short: false });
+    expect(w.target.status()[0]).toMatchObject({ short: false, complete: true });
+    w.close();
+  });
+
+  it("what waits for room is read by its own time only at the end of the bucket: a lane on its way there goes on by itself", () => {
+    const w = new World(define({ maxRows: 1 }));
+    const [a, b] = w.names(0, 2) as [string, string];
+    w.say(a, { n: 1 });
+    w.say(b, { n: 1 });
+    w.all();
+    w.say(a, "none");
+    w.pull(0);
+    expect(w.target.refillAt()).toBe(0);
+    // The bucket is compared again: `refill` has no lane to move, so the alarm must not come for it either.
+    w.driver.exec("UPDATE _ember_proj_lanes SET step = 'fill' WHERE b = 0");
+    expect(w.target.refillAt()).toBeNull();
+    expect(w.driver.transaction(() => w.target.refill(w.now))).toEqual([]);
     w.close();
   });
 
@@ -496,7 +599,7 @@ describe("the notice", () => {
     const w = new World();
     const [a, b] = w.names(0, 2) as [string, string];
     const { feed } = w.buckets[0]!.rows;
-    const tell = () => w.buckets[0]!.tx(() => feed.notice(w.now));
+    const tell = () => w.buckets[0]!.tx(() => feed.notice(w.now)).map((x) => x.proj);
     w.say(a, { n: 1 });
     expect(feed.nextAt()).toBe(w.now + HOP_NOTICE_MS);
     w.say(b, { n: 1 });
@@ -515,10 +618,68 @@ describe("the notice", () => {
     w.say(a, { n: 2 });
     w.answer(0);
     expect(feed.nextAt()).toBe(w.now + HOP_NOTICE_MS);
-    expect(w.answer(0).answer).toMatchObject({ rows: [{ shard: a, value: { n: 2 } }] });
+    expect(w.answer(0).answer).toMatchObject({ rows: [{ shard: a, value: '{"n":2}' }] });
     w.pull(0);
     expect(feed.nextAt()).toBeNull();
     expect(w.table()).toEqual(w.truth());
+    w.close();
+  });
+
+  it("comes more slowly too while `global:main` asks and cannot use the answers; the status says so until it can", () => {
+    const w = new World();
+    const [a] = w.names(0, 1) as [string];
+    w.all();
+    const { feed } = w.buckets[0]!.rows;
+    w.say(a, { n: 1 });
+    const waits: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      w.now = feed.nextAt()!;
+      w.buckets[0]!.tx(() => feed.notice(w.now));
+      // It gets the row, and does not apply it: its next question is the same one.
+      expect(w.answer(0).answer).toMatchObject({ rows: [{ shard: a }] });
+      w.driver.transaction(() => w.target.failed(ID, 0, "no"));
+      waits.push(feed.nextAt()! - w.now);
+    }
+    // The first question is the receipt of what came before it.
+    expect(waits).toEqual([1, 2, 4, 8, 16, 32, 60, 60].map((s) => s * 1_000));
+    expect(w.target.status()[0]).toMatchObject({ failing: [{ b: 0, error: "no" }], complete: false });
+    w.pull(0);
+    expect(feed.nextAt()).toBeNull();
+    expect(w.target.status()[0]).toMatchObject({ rows: 1, failing: [], complete: true });
+    w.close();
+  });
+
+  it("that nobody follows ends the feed, unless somebody asked since it went out", () => {
+    const w = new World();
+    const [a] = w.names(0, 1) as [string];
+    w.say(a, { n: 1 });
+    w.pull(0);
+    const { rows, tx, feed, news } = w.buckets[0]!;
+    const notice = () => tx(() => ((w.now = rows.feed.nextAt()!), rows.feed.notice(w.now)));
+    const late = (given: ReturnType<typeof notice>) => tx(() => given.forEach((x) => rows.feed.drop(x)));
+    // The one before had no table. The next one starts, and reads the bucket by itself, before that answer is here.
+    for (const asks of [() => w.pull(0), () => w.answer(0), () => w.answer(0, { token: null, follow: true })]) {
+      w.say(a, { n: w.now });
+      const given = notice();
+      asks();
+      late(given);
+      expect(feed()).toBeDefined();
+      w.pull(0);
+      w.say(a, { n: w.now + 1 });
+      expect(news()).toEqual([a]);
+      w.pull(0);
+      expect(w.table()).toEqual(w.truth());
+    }
+    // A question that is a receipt and has nothing to say.
+    w.say(a, { n: -1 });
+    w.apply(0, w.answer(0));
+    const given = notice();
+    expect(w.answer(0).answer).toMatchObject({ rows: [], gone: [] });
+    late(given);
+    expect(feed()).toBeDefined();
+    w.say(a, { n: -2 });
+    late(notice());
+    expect([feed(), news()]).toEqual([undefined, []]);
     w.close();
   });
 
@@ -532,7 +693,7 @@ describe("the notice", () => {
     // The value that comes after the failure is the one that a reader saw all along.
     w.say(a, { n: 1 });
     expect(w.buckets[0]!.news()).toEqual([]);
-    w.buckets[0]!.tx(() => w.buckets[0]!.rows.feed.drop(ID));
+    w.buckets[0]!.driver.exec("DELETE FROM _ember_proj_feed");
     w.say(c, { n: 1 }, { to: false });
     expect(w.buckets[0]!.feed()).toBeUndefined();
     w.close();
@@ -552,6 +713,79 @@ describe("the notice", () => {
     expect(w.buckets[0]!.news()).toEqual([]);
     w.pull(0);
     expect(w.table()).toEqual([`${a}=2`]);
+    w.close();
+  });
+});
+
+describe("a bucket that runs the version before the feed for a while", () => {
+  it("leaves what it does in the feed: a value, a failure, a shard that is empty or erased, and a sweep", () => {
+    const w = new World();
+    const names = w.names(0, 7) as [string, string, string, string, string, string, string];
+    const [a, b, c, d, e, f, g] = names;
+    for (const s of names.slice(0, 6)) w.say(s, { n: 1 });
+    w.all();
+    const bucket = w.buckets[0]!;
+    bucket.run("earlier");
+    // A repeat, and a failure that keeps the value: no news from it either.
+    w.say(b, { n: 1 });
+    w.say(b, "failing");
+    expect(bucket.news()).toEqual([]);
+    w.say(a, { n: 2 });
+    w.say(c, "none");
+    bucket.tx(() => bucket.rows.forget(d, w.now));
+    w.say(g, { n: 1 });
+    expect(bucket.news()).toEqual([a, c, d, g].sort());
+    const { inc } = bucket.registry.announce(ID, 2, "");
+    w.build = 2;
+    for (const s of [a, b, e, g]) w.say(s, { n: 3 });
+    bucket.registry.ready(ID, 2, inc, "");
+    // `f` was not found by the build.
+    bucket.tx(() => bucket.rows.work(10, w.now));
+    expect(bucket.news()).toEqual([...names].sort());
+    bucket.run("this");
+    // Nobody gave the entries a time. They are due.
+    expect(bucket.rows.feed.nextAt()).toBe(0);
+    expect(bucket.tx(() => bucket.rows.feed.notice(w.now))).toMatchObject([{ proj: ID, tries: 1 }]);
+    w.pull(0);
+    expect(w.table()).toEqual([a, b, e, g].sort().map((s) => `${s}=3`));
+    expect(w.table()).toEqual(w.truth());
+    expect(bucket.rows.feed.nextAt()).toBeNull();
+    expect(f).toBeDefined();
+    w.close();
+  });
+
+  it("a projection that it removes, or whose build it takes back, starts over", () => {
+    const w = new World();
+    const [a, b] = w.names(0, 2) as [string, string];
+    w.say(a, { n: 1 });
+    w.say(b, { n: 1 });
+    w.all();
+    const bucket = w.buckets[0]!;
+    const token = () => bucket.feed()!.token;
+    const back = () => {
+      bucket.run("this");
+      expect(bucket.rows.feed.nextAt()).toBe(0);
+      w.pull(0);
+      expect(w.table()).toEqual(w.truth());
+    };
+    // A finished build that did not find `b`, which the table lets go of; then the build is taken back, and `b` counts again.
+    bucket.registry.ready(ID, 2, bucket.registry.announce(ID, 2, "").inc, "");
+    w.build = 2;
+    w.say(a, { n: 2 });
+    w.apply(0, w.answer(0, w.target.ask(ID, 0, b)), true);
+    w.pull(0);
+    expect(w.table()).toEqual([`${a}=2`]);
+    bucket.run("earlier");
+    const before = token();
+    bucket.registry.withdraw(ID, 2);
+    expect(token()).not.toBe(before);
+    back();
+    expect(w.table()).toEqual([`${a}=2`, `${b}=1`]);
+    bucket.run("earlier");
+    bucket.registry.remove(ID, 2);
+    bucket.tx(() => bucket.rows.work(10, w.now));
+    back();
+    expect(w.table()).toEqual([]);
     w.close();
   });
 });
@@ -594,25 +828,47 @@ describe("random histories", () => {
       () => {
         const s = pick(shards);
         erased.delete(s);
-        w.say(s, rnd() < 0.2 ? "none" : rnd() < 0.15 ? "failing" : { n: Math.floor(rnd() * 4) });
+        // "x" is what the table cannot take.
+        w.say(s, rnd() < 0.2 ? "none" : rnd() < 0.15 ? "failing" : { n: rnd() < 0.15 ? "x" : Math.floor(rnd() * 4) });
       },
       () => {
         const b = Math.floor(rnd() * N);
+        if (w.buckets[b]!.earlier) return;
         const x = w.answer(b);
         // Lost, or `global:main` stopped before it applied it.
         if (rnd() < 0.7) w.apply(b, x);
       },
-      () => w.pull(Math.floor(rnd() * N)),
       () => {
         const b = Math.floor(rnd() * N);
-        w.buckets[b]!.tx(() => w.buckets[b]!.rows.feed.notice(w.now));
+        if (!w.buckets[b]!.earlier) w.pull(b);
+      },
+      () => {
+        const { earlier, rows, tx } = pick(w.buckets);
+        if (earlier) return;
+        // Its answer is "not followed", and comes at once or after somebody asked.
+        const given = tx(() => rows.feed.notice(w.now));
+        if (rnd() < 0.8) return;
+        const b = w.buckets.findIndex((x) => x.rows === rows);
+        const asked = given.length > 0 && rnd() < 0.5;
+        if (asked) w.answer(b);
+        tx(() => given.forEach((x) => rows.feed.drop(x)));
+        if (asked) expect(w.buckets[b]!.feed()).toBeDefined();
+        // Who says so has no table.
+        else if (given.length) w.driver.exec("DELETE FROM _ember_meta WHERE key = 'version'"), w.boot(define({ to: undefined, maxRows: undefined })), w.boot(pick(codes));
+      },
+      () => {
+        const b = pick(w.buckets);
+        b.run(b.earlier ? "this" : "earlier");
       },
       () => {
         if (rnd() < 0.5) return;
         const s = pick(shards);
+        forgets[partitionOf(s, N)]!++;
+        const { earlier, rows, tx } = w.of(s);
+        // `global:main` cannot ask it, so nobody says that the tenant is gone from the table.
+        if (earlier) return void tx(() => rows.forget(s, w.now));
         w.forget(s);
         erased.add(s);
-        forgets[partitionOf(s, N)]!++;
       },
       () => void (w.now += Math.floor(rnd() * 90_000)),
       () => void w.driver.transaction(() => w.target.refill(w.now)),
@@ -652,6 +908,7 @@ describe("random histories", () => {
       check(`seed ${seed}, step ${i}`);
     }
     // At rest.
+    w.buckets.forEach((b) => b.run("this"));
     w.boot(codes[2]);
     for (let i = 0; i < 3; i++) {
       w.all();
@@ -662,6 +919,8 @@ describe("random histories", () => {
     check(`seed ${seed}, at rest`);
     expect(w.table(), `seed ${seed}`).toEqual(w.truth());
     for (const b of w.buckets) expect(b.rows.feed.nextAt(), `seed ${seed}`).toBeNull();
+    const [status] = w.target.status();
+    expect(status, `seed ${seed}`).toMatchObject({ short: false, waiting: 0, failing: [], complete: status!.invalid.n === 0 });
     w.close();
   }
   it("200 of them", () => {

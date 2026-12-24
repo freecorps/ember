@@ -443,6 +443,8 @@ export function registerApplier<F extends object>(fn: F): F {
 }
 /** @internal */
 export const REPLICA_SQL = Symbol("ember.replicaSql");
+/** @internal With it: `(fn) => T`, a part of the applier's transaction that is undone alone when it throws. */
+export const REPLICA_PART = Symbol("ember.replicaPart");
 /** @internal The applier's insert that keeps the source's `_id` and `_creationTime` (`.replicated()` tables). */
 export const REPLICA_INSERT = Symbol("ember.replicaInsert");
 

@@ -5,7 +5,7 @@
 // Everything it holds can be sent again by the shards. So where a catalog bucket keeps what it finds, this one empties
 // itself: after a transaction saved halfway, when an older runtime took the empty object for an app shard, and when its role is gone.
 
-import { askProjectionBucket, DIR_PROTOCOL, GIDX_BUCKET_DDL, GidxBucket, PROJECTION_BUCKET_DDL, ProjectionBucket, q, type GidxLookup, type GidxMessage, type GidxReply, type HopAnswer, type ProjectionCall, type ProjectionHopRow, type ProjectionPage, type ProjectionQuery, type ProjectionReply, type SqlDriver, type SqlRow } from "@freecorps/ember-server";
+import { askProjectionBucket, DIR_PROTOCOL, GIDX_BUCKET_DDL, GidxBucket, PROJECTION_BUCKET_DDL, ProjectionBucket, q, type GidxLookup, type GidxMessage, type GidxReply, type HopAnswer, type HopNotice, type ProjectionCall, type ProjectionHopRow, type ProjectionPage, type ProjectionQuery, type ProjectionReply, type SqlDriver, type SqlRow } from "@freecorps/ember-server";
 import { isSavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { DirectoryObject, dirNow, dirRandom, dirRoleText, refuse, type DirAnswer, type DirLayoutArgs, type DirRefusal } from "./directory.ts";
 import { RateWindow } from "./directory-recovery.ts";
@@ -15,9 +15,10 @@ import type { ProjectionNoticeArgs, ProjectionPullArgs } from "./projection-pull
 /**
  * What a bucket admits per second (§3.5): lookups and deliveries apart, so that strangers who drive lookups cannot keep the
  * shards from delivering. In units of work, since a bucket has one thread and a request can cost 100 times another.
- * `upserts` and `reads` are those of the projections (docs/design/projections.md, #249), apart for the same reason.
+ * `upserts` and `reads` are those of the projections (docs/design/projections.md, #249), apart for the same reason, and `pulls` are the questions of
+ * `global:main`: an app's lists hold back neither its tables nor a `forget`.
  */
-export const GIDX_LIMITS = { lookups: 400, deliveries: 500, upserts: 400, reads: 200 } as const;
+export const GIDX_LIMITS = { lookups: 400, deliveries: 500, upserts: 400, reads: 200, pulls: 200 } as const;
 /** A lookup beyond its first unit, known once it ran: a shard with many void entries of the key costs rows, not sources. */
 const lookupUnits = (w: { sources: number; rowsRead: number }): number => Math.floor(w.sources / 10 + w.rowsRead / 1000);
 /** The same for a read of projections: while a new `version` builds, a list passes the rows of the old one. */
@@ -92,6 +93,7 @@ export class IndexBucket extends DirectoryObject {
   private readonly deliveries = new RateWindow();
   private readonly upserts = new RateWindow();
   private readonly reads = new RateWindow();
+  private readonly pulls = new RateWindow();
 
   constructor(storage: DurableObjectStorage, role: { kind: "gidx"; b: number }, persisted: boolean) {
     super(storage, role, persisted);
@@ -181,25 +183,25 @@ export class IndexBucket extends DirectoryObject {
 
   /** `global:main`'s question about a projection with a named target (docs/design/projections.md §2.1). It is a receipt too, so it writes. */
   pull(a: ProjectionPullArgs): DirAnswer<{ answer: HopAnswer<ProjectionHopRow> }> {
-    const bad = this.check(a) ?? this.busy("reads", 1);
+    const bad = this.check(a) ?? this.busy("pulls", 1);
     if (bad) return bad;
     const before = this.projections.rowsRead;
     const answer = this.write(a, () => this.projections.hop(a, dirNow()));
-    this.reads.charge(readUnits({ sent: "over" in answer ? 0 : answer.rows.length, rowsRead: this.projections.rowsRead - before }));
+    this.pulls.charge(readUnits({ sent: "over" in answer ? 0 : answer.rows.length, rowsRead: this.projections.rowsRead - before }));
     return { ok: true, answer };
   }
 
-  /** In an alarm turn: the notice to `global:main` that is due, or null. It counts as given before it goes out. */
-  notice(): ProjectionNoticeArgs | null {
+  /** In an alarm turn: the notice to `global:main` that is due, or null. It counts as given before it goes out. `given`: for `unfollowed`. */
+  notice(): { args: ProjectionNoticeArgs; given: HopNotice[] } | null {
     const record = this.record();
     if (!record || (this.projections.feed.nextAt() ?? Infinity) > dirNow()) return null;
-    const projs = this.db.transaction(() => this.projections.feed.notice(dirNow()));
-    return { b: (this.role as { b: number }).b, p: DIR_PROTOCOL, n: record.n, incarnation: record.incarnation, projs };
+    const given = this.db.transaction(() => this.projections.feed.notice(dirNow()));
+    return { args: { b: (this.role as { b: number }).b, p: DIR_PROTOCOL, n: record.n, incarnation: record.incarnation, projs: given.map((x) => x.proj) }, given };
   }
 
-  /** `global:main` has no table for these. */
-  unfollowed(projs: readonly string[]): void {
-    if (projs.length) this.db.transaction(() => projs.forEach((p) => this.projections.feed.drop(p)));
+  /** `global:main` had no table for these when it answered their notice. */
+  unfollowed(given: readonly HopNotice[]): void {
+    if (given.length) this.db.transaction(() => given.forEach((x) => this.projections.feed.drop(x)));
   }
 
   /** The CLI's calls, saved together. `busy`: what was removed or forgotten is still being deleted, by the alarm; with no `ops` it only says that. */
@@ -219,13 +221,12 @@ export class IndexBucket extends DirectoryObject {
       }
       if (o.op === "known") return this.gidx.known(o.shard) || this.projections.knows(o.shard);
       if (o.op === "withdraw") return this.gidx.withdraw(o.index, o.upTo);
-      const removed = this.gidx.remove(o.index, o.upTo);
-      if (removed) this.projections.feed.drop(o.index);
-      return removed;
+      return this.gidx.remove(o.index, o.upTo);
     };
     // One that nobody wrote to keeps no layout because somebody looked.
     const answers = a.ops.some((o) => !readsOnly(o)) ? this.write(a, () => {
           const done = a.ops.map(run);
+          this.projections.feed.owe(dirNow());
           // `ready` leaves the rows of shards that the build did not find, and only the indexes' own say so themselves.
           this.armNext();
           return done;

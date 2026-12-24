@@ -14,6 +14,7 @@
 //   2. Once a shard is reported as forgotten, no row from before that is in the table, unless its bucket was set back to where it has it.
 //   3. The table never has more than `maxRows` rows.
 //   4. At rest it has what the buckets give a reader, or as many of those rows as fit. Every run comes to rest.
+//   5. It never has a row that it cannot take, and at rest exactly the shards of such rows are noted.
 // Not in the jobs, since the protocol does not promise it: writes that were lost without the engine noticing, together with a copy of
 // a call from the lost stretch that comes later. The shard's next change, or the next build, mends the row.
 import { BudgetExceeded, Violation } from "../directory-model/checker.ts";
@@ -159,6 +160,22 @@ const HOP_JOBS: Record<string, Omit<HopJob, "name">> = {
   "hop: full, two buckets": { ...pair, maxRows: 1, start: "new", budget: { write: 1, remove: 1 } },
   "hop: full, from nothing": { ...rest, maxRows: 1, start: "empty", budget: { write: 3, remove: 1, late: 1 } },
   "hop: full, forget, restored": { ...rest, maxRows: 1, start: "new", budget: { write: 1, forget: 1, restoreMain: 1 } },
+  // A row that the table cannot take. An answer has one row here: that such a row uses no room of its answer's others is a unit test.
+  "hop: a bad row": { ...rest, budget: { write: 1, bad: 1, late: 1, crash: 1 } },
+  "hop: a bad row, forget, bucket emptied": { ...alone, budget: { write: 1, bad: 1, forget: 1, wipe: 1 } },
+  "hop: a bad row, main restored": { ...alone, budget: { write: 1, bad: 1, forget: 1, markMain: 1, restoreMain: 1 } },
+  "hop: full, a bad row": { ...rest, maxRows: 1, start: "empty", budget: { write: 2, bad: 1, remove: 1 } },
+  // A bucket that runs the version before the feed for a while, and what it does then.
+  "hop: earlier bucket": { ...rest, budget: { write: 1, remove: 1, earlier: 1, crash: 1 } },
+  "hop: earlier bucket, forget": { ...rest, budget: { write: 1, forget: 1, earlier: 1, late: 1 } },
+  "hop: earlier bucket, first fill": { ...rest, start: "new", budget: { write: 1, remove: 1, earlier: 1 } },
+  "hop: earlier bucket, set back, emptied": { ...alone, budget: { write: 1, earlier: 1, markBucket: 1, restoreBucket: 1, wipe: 1 } },
+  "hop: earlier bucket, version": { ...alone, versions: [2], budget: { write: 1, forget: 1, earlier: 1, version: 1 } },
+  "hop: earlier bucket, main restored": { ...alone, budget: { write: 1, forget: 1, earlier: 1, restoreMain: 1 } },
+  // "Not followed", from the `global:main` before.
+  "hop: not followed, late": { ...alone, versions: [0, 1], budget: { version: 2, write: 2, remove: 1, forget: 1 } },
+  "hop: not followed, bucket set back": { ...alone, versions: [0, 1], budget: { version: 2, write: 1, markBucket: 1, restoreBucket: 1 } },
+  "hop: without the projection while it is empty": { ...alone, start: "empty", versions: [0, 1], budget: { version: 2, write: 1, remove: 1, crash: 1 } },
   "hop: full, bucket emptied": { ...pair, maxRows: 1, start: "new", budget: { wipe: 1 } },
 };
 const HOP_SEEDS: Record<HopBug, [job: string, breaks: RegExp]> = {
@@ -182,6 +199,11 @@ const HOP_SEEDS: Record<HopBug, [job: string, breaks: RegExp]> = {
   "forgotten-by-any-answer": ["hop: forget", /^2:/],
   "nobody-asks-again": ["hop: bucket emptied", /^4:/],
   "overflow-in-silence": ["hop: long feed", /^4:/],
+  "bad-row-fails-the-answer": ["hop: a bad row", /cycle|progress/i],
+  "bad-row-in-silence": ["hop: a bad row", /^5:/],
+  "earlier-version-leaves-no-entry": ["hop: earlier bucket", /^4:/],
+  "late-no-drops-the-feed": ["hop: not followed, late", /^4:/],
+  "empty-table-keeps-tokens": ["hop: without the projection while it is empty", /^4:/],
 };
 
 /** Its trace, without the states: what happened. */

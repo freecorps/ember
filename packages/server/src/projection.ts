@@ -5,7 +5,7 @@
 import { hasDefaults, storageShape, toJSONValue, type GenericValidator, type Infer, type JSONValue, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { canonicalJson } from "./canonical-json.ts";
 import type { DatabaseReader, TableNamesIn } from "./functions.ts";
-import { projectionTableManifest } from "./projection-target.ts";
+import { projectionIdOf, projectionTableManifest } from "./projection-target.ts";
 import { REPLICATED_SOURCE } from "./replica.ts";
 import type { AnyDataModel, GenericDataModel, SchemaManifest } from "./schema.ts";
 import { sha256Hex } from "./sha256.ts";
@@ -60,10 +60,12 @@ export type ProjectionOptions<DM extends GenericDataModel, From extends TableNam
   orderBy?: readonly Order[];
   /**
    * Also keeps the rows in a table of `global:main`, `projection:<name>`, which its queries read like any other, and which nobody
-   * writes: `shard`, the fields of `value`, and the indexes `by_shard` and `by_<field>` for each field of `orderBy`.
+   * writes: `shard`, the fields of `value`, and the indexes `by_shard` and `by_<field>` for each field of `orderBy`. `value` cannot have
+   * a `v.file()` then: a file is in its own shard.
    *
    * **The table does not say whether it is complete.** It lacks rows while a new `version` builds, for a moment after a restore, and
-   * above `maxRows`; a query cannot tell. `ctx.directory.projection` and `ember index status` can.
+   * above `maxRows`; a query cannot tell, `ember index status` can. `complete` of `ctx.directory.projection` does not speak of the
+   * table: it is about the rows as the index buckets have them, and those left out here are there.
    */
   to?: "global:main";
   /** With `to`, required: the most rows of the table, up to 10,000. A shard above it is left out and named in the log, and no row gives way. */
@@ -142,7 +144,7 @@ export const defineProjection: DefineProjection<AnyDataModel> = (name, options) 
   const seen = { shard: o.shard, from: [...o.from].sort(), orderBy: [...orderBy].sort(), value: storageShape(value) as unknown as JSONValue };
   const manifest: ProjectionManifest = {
     name,
-    id: sha256Hex(`projection:${name}`).slice(0, 16),
+    id: projectionIdOf(name),
     version: o.version,
     shard: o.shard,
     from: [...o.from],
@@ -159,10 +161,16 @@ export const defineProjection: DefineProjection<AnyDataModel> = (name, options) 
 export function checkProjections(projections: readonly ProjectionDefinition[], schema: Pick<SchemaManifest, "tables"> & Partial<Pick<SchemaManifest, "shards">>): readonly ProjectionDefinition[] {
   if (projections.length > PROJECTIONS_MAX) throw new Error(`${projections.length} projections: at most ${PROJECTIONS_MAX} in an app`);
   const names = new Set<string>();
+  const tables = new Map<string, string>();
   for (const p of projections) {
     if (!isProjection(p)) throw new Error("projections: each one is what defineProjection(name, options) returns");
     if (names.has(p.name)) throw new Error(`Two projections are named ${p.name}`);
     names.add(p.name);
+    if (p.manifest.to) {
+      const other = tables.get(p.name.toLowerCase());
+      if (other) throw new Error(`The projections ${other} and ${p.name} both have a table (to), and their names differ only in case, which a table's name does not tell apart`);
+      tables.set(p.name.toLowerCase(), p.name);
+    }
     const { shard } = p.manifest;
     const kinds = Object.keys(schema.shards ?? {});
     if (kinds.length && shard !== "global" && !kinds.includes(shard)) throw new Error(`Projection ${p.name}: shard: the schema defines no shards of the kind ${shard} (it has ${kinds.join(", ")})`);

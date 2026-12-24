@@ -63,13 +63,18 @@ export function askOf(lane: HopLane, own: () => readonly string[]): HopAsk {
 }
 
 /**
- * Which rows of an answer the table takes. One that is there can always change, and `gone` goes first. `room`: how many
- * new ones fit then.
+ * Gives the table the rows of an answer, in their order, and returns those that did not fit. One that is there can always change, and
+ * `gone` goes first. `room`: how many new ones fit then. `put`: whether the table took the row. One that it cannot take is
+ * in it no more, and has no room.
  */
-export function admit<R>(rows: readonly R[], has: (row: R) => boolean, room: number): { take: R[]; refused: R[] } {
-  const [take, refused]: [R[], R[]] = [[], []];
-  for (const row of rows) (has(row) || room-- > 0 ? take : refused).push(row);
-  return { take, refused };
+export function admit<R>(rows: readonly R[], has: (row: R) => boolean, room: number, put: (row: R) => boolean): R[] {
+  const refused: R[] = [];
+  for (const row of rows) {
+    const had = has(row);
+    if (!had && room <= 0) refused.push(row);
+    else if (put(row) !== had) room += had ? 1 : -1;
+  }
+  return refused;
 }
 
 /**
