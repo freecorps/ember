@@ -1,11 +1,14 @@
-// A file that the codemod fails on (#553): a throw of its own, or of TypeScript, while it is read or rewritten. It is
-// left out, and the conversion starts again from nothing without it (index.ts), so what other files were made on the
-// promise that it converts is not kept: no edit, no synchronous copy, no `await` removed for one of its functions. What
-// is written in its place throws as it loads, with the original in comments, so that the app cannot run until someone
-// ported it.
+// A file that the codemod fails on (#553): a syntax error in it, or a throw of the codemod's own, or of TypeScript, while
+// it is read or rewritten. It is left out, and the conversion starts again from nothing without it (index.ts), so what
+// other files were made on the promise that it converts is not kept: no edit, no synchronous copy, no `await` removed for
+// one of its functions. What is written in its place throws as it loads, with the original in comments, so that the app
+// cannot run until someone ported it.
 
 /** How the first line of what is written in the place of such a file starts: another run knows it by it. */
 export const LEFT_OUT = "// NOT CONVERTED by `ember migrate convex`.";
+
+/** How the error of a file with a syntax error starts: it is not the codemod's fault. */
+export const NO_PARSE = "it does not parse";
 
 /** Files the codemod failed on, by path, with what was thrown. */
 export class FileError extends Error {

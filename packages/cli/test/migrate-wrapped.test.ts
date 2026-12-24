@@ -98,10 +98,12 @@ export const heldFn = ((of: any) => role("a")(of.query))(inKind)(${def()});
 export const inAction = byName({ base: action })(${def()});\n`;
     const a = await app("wrapped-unproven", b);
     const items = a.r.findings.filter((f) => f.code === "custom-builder");
-    expect(items.map((f) => [f.severity, /^`[^`]*`/.exec(f.message)?.[0]])).toEqual([["manual", '`role("a")(query)`'], ["manual", "`stored(query)`"], ["manual", "`usual()`"], ["manual", "`byName({ base: query })`"], ["manual", "`byNameUsual()`"], ["manual", "`listed([query])`"]]);
+    // (`role("a")` is known to return one function: the builder it gives refuses every call.)
+    expect(items[0]!.message).toMatch(/^role gives back the function builder it is given.*b\.ts:list/);
+    expect(items.map((f) => [f.severity, /^`[^`]*`/.exec(f.message)?.[0]])).toEqual([["manual", undefined], ["manual", "`stored(query)`"], ["manual", "`usual()`"], ["manual", "`byName({ base: query })`"], ["manual", "`byNameUsual()`"], ["manual", "`listed([query])`"]]);
     const out = await compare(a, [{ fn: "list", kind: "query" }, { fn: "lend", kind: "mutation" }, { fn: "kept", kind: "query" }, ...["usualFn", "byNameFn", "byShortFn", "listedFn", "heldFn"].map((fn): Call => ({ fn, kind: "query" })), { fn: "byNameUsualFn", kind: "mutation" }]);
-    // Each stays as it was, asynchronous, and Ember refuses it: it answers nobody.
-    for (const [fn, x] of Object.entries(out)) expect(x.converted, fn).toEqual([1, 2].map(() => ({ error: expect.stringMatching(/returned a Promise/) })));
+    // `role(…)` itself refuses. Each of the others stays as it was, asynchronous, and Ember refuses it: they answer nobody.
+    for (const [fn, x] of Object.entries(out)) expect(x.converted, fn).toEqual([1, 2].map(() => (fn === "list" || fn === "lend" ? REFUSED : { error: expect.stringMatching(/returned a Promise/) })));
   }, 60_000);
 
   it("on a builder of convex-helpers, and under another", async () => {

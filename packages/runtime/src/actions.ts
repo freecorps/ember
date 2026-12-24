@@ -42,6 +42,7 @@ import { authAdminHost, type AuthAdminRun } from "./auth-admin.ts";
 import { appEnv, indexEnv, isValidShardName, type EmberConfig, type EmberEnv } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionImages, actionStorage, type FileRpc, type ImagesBindingLike } from "./files.ts";
+import { indexReader } from "./index-reader.ts";
 import { recordCall, recordExecution, recordTokenEvent } from "./metrics.ts";
 import { reportFunctionError } from "./on-error.ts";
 import type { aiSearch, ExternalIndexRpc, SearchDeps, vectorSearch } from "./ai-indexes.ts";
@@ -318,7 +319,7 @@ export class ActionRunner {
     try {
       const system = !!opts.system && identity === null;
       checkShard(fn, f.shard, shard, args, system ? { identity: null, system: true } : { identity });
-      const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }), opts.http);
+      const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }), opts.http, f.visibility === "public" ? fn : null);
       const value = await runHandler((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args));
       if (f.returns) {
         const r = this.validate(fn, f.returns, value, "return value");
@@ -416,9 +417,9 @@ export class ActionRunner {
   /**
    * `system`: a system run's ctx (no identity): its shard calls check no `fromAuth` claim. `http`: an HTTP action's, or
    * that of an action it runs. No `ctx.tokens.mint`: the shard is only the calls' target, `global:main` by default, where
-   * no token should lead.
+   * no token should lead. `publicFn`: the public action it is for, whoever started it: it has no `ctx.directory`.
    */
-  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false, run?: AuthAdminRun, http = false): ActionCtx {
+  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false, run?: AuthAdminRun, http = false, publicFn: string | null = null): ActionCtx {
     system &&= identity === null;
     const handle = this.handle(shard, identity, scope, system);
     const storage = actionStorage(this.env, shard, () => this.shardApi(shard));
@@ -430,6 +431,7 @@ export class ActionRunner {
       ...handle,
       storage,
       tokens: this.tokens(scope, http ? null : shard),
+      directory: indexReader({ env: this.env, manifest: this.config.schema.manifest, tables: scope.tables, forbidden: publicFn, budget: this.budget }),
       images,
       browser: lazyBrowser(this.env as Record<string, unknown>),
       auth: {

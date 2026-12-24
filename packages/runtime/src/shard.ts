@@ -7266,6 +7266,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         else this.armAlarm(Date.now() + REFUSED_ALARM_MS);
         return;
       }
+      try {
+        this.gidx.beginTurn();
+      } catch (e) {
+        // The jobs go on all the same.
+        console.error("ember: the delivery to the index buckets could not begin", e);
+      }
       kind = await this.jobTurn(retry);
       // A turn after a kill, a job's or a subscriber's, runs neither: the platform drops an alarm that fails 7 times in a row.
       if (await this.recordSubscriberKill()) kind = "record";
@@ -7388,7 +7394,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (commands) await commands;
     this.alarmBudget = null;
     // Not awaited: the platform runs no alarm while this one goes on, and a resend is long. The arm below stands behind it.
-    this.gidx.kick();
+    this.gidx.endTurn();
     if (this.openAgainAt !== null && this.openAgainAt <= Date.now() && this.gidx.mustOpen) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
     // The turn's own arm replaces whatever it, or a call meanwhile, armed.
     this.lastArmed = undefined;

@@ -18,16 +18,16 @@ const SLOTS = 10;
 const SLOT_MS = 100;
 
 /**
- * Counts the calls it admitted over the last second (ten 100 ms slots) and sheds the ones that find `limit` reached,
- * answering a retry delay of 1–2 s (jitter). Only admitted calls count: a shed answer does no work. In memory: an
- * eviction forgets the window, which only admits more for a second.
+ * Counts the calls it admitted over the last second (ten 100 ms slots), each as the units it is charged, and sheds the ones
+ * that find `limit` reached, answering a retry delay of 1–2 s (jitter). Only admitted calls count: a shed answer does no
+ * work. In memory: an eviction forgets the window, which only admits more for a second.
  */
 export class RateWindow {
   private readonly slots = new Array<number>(SLOTS).fill(0);
   private slot = -Infinity;
 
   /** null: admitted (and counted); otherwise the retry delay (ms) to answer the shed caller. */
-  admit(limit: number, now: number, random: number): number | null {
+  admit(limit: number, now: number, random: number, units = 1): number | null {
     const cur = Math.floor(now / SLOT_MS);
     // A clock that went backwards (another isolate's, a test's) restarts the window: counting into slots the current
     // window no longer covers would keep a stale second's count, shedding for as long as the clock lags (Mira, #367).
@@ -35,11 +35,16 @@ export class RateWindow {
     else for (let s = this.slot + 1; s <= cur; s++) this.slots[s % SLOTS] = 0;
     this.slot = cur;
     if (this.rate() >= limit) return 1000 + Math.floor(random * 1000);
-    this.slots[cur % SLOTS]!++;
+    this.charge(units);
     return null;
   }
 
-  /** Calls admitted over the last second. */
+  /** What the call just admitted cost beyond what `admit` counted, known once it ran. */
+  charge(units: number): void {
+    this.slots[this.slot % SLOTS]! += units;
+  }
+
+  /** What was admitted over the last second. */
   rate(): number {
     return this.slots.reduce((a, b) => a + b, 0);
   }

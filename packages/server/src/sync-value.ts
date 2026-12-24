@@ -38,7 +38,7 @@ const SLOT = Symbol.for("ember.syncRun");
 const state: SyncState = ((globalThis as Record<symbol, unknown>)[SLOT] as SyncState | undefined) ?? { running: null, fn: "", refused: null, actions: new WeakMap() };
 (globalThis as Record<symbol, unknown>)[SLOT] = state;
 
-const isThenable = (x: unknown): x is PromiseLike<unknown> => (typeof x === "object" || typeof x === "function") && x !== null && typeof (x as { then?: unknown }).then === "function";
+export const isThenable = (x: unknown): x is PromiseLike<unknown> => (typeof x === "object" || typeof x === "function") && x !== null && typeof (x as { then?: unknown }).then === "function";
 
 /**
  * Gives the scope that `actionRun` runs handlers in, for the whole isolate: `setActionScope(new AsyncLocalStorage())`. With
@@ -73,10 +73,11 @@ function silence(x: unknown): void {
 /** A value that is not a Promise (`never` for one). */
 export type SyncValue<T> = T extends PromiseLike<unknown> ? never : T;
 
-function refuse(promises: ReadonlyArray<PromiseLike<unknown>>): never {
+/** `what`: who was given it, as the error says. (`runAll` refuses here too, so that a `catch` around it does not help the run.) */
+export function refuse(promises: ReadonlyArray<PromiseLike<unknown>>, what = "syncValue() was given a Promise"): never {
   const error = new EmberError(
     "AsyncHandler",
-    `syncValue() was given a Promise${state.running === null ? "" : ` in ${state.running} ${state.fn}`}: this code is synchronous, for queries and mutations, and a Promise is always truthy, so a check on it would pass for everyone. ` +
+    `${what}${state.running === null ? "" : ` in ${state.running} ${state.fn}`}: this code is synchronous, for queries and mutations, and a Promise is always truthy, so a check on it would pass for everyone. ` +
       "In an action, calls on ctx return Promises: use an async version of this function that awaits them, or call a query or a mutation with ctx.runQuery / ctx.runMutation. In a query or a mutation, call nothing async.",
   );
   for (const p of promises) silence(p);

@@ -46,7 +46,7 @@ export const digest = (index: string, key: Uint8Array): Uint8Array => {
 };
 export const message = (shard: string, c: GidxCall): GidxMessage => {
   const { b: _b, pairs, ...rest } = c;
-  return { ...rest, shard, pairs: pairs.map((p) => ({ dk: digest(c.index, p.key), id: p.id, present: p.present })) } as GidxMessage;
+  return { ...rest, shard, check: "secret", pairs: pairs.map((p) => ({ dk: digest(c.index, p.key), id: p.id, present: p.present })) } as GidxMessage;
 };
 
 export type Snapshot = { tables: Array<{ name: string; sql: string; rows: Array<Record<string, never>> }>; version: number };
@@ -171,7 +171,7 @@ export class World {
     return driver.transaction(() => bucket.receive(s.msg));
   }
   answer(s: Sent, reply: GidxReply): void {
-    if (!reply.ok && reply.why === "old") s.shard.source.failed(s.call, "old", () => 0);
+    if (!reply.ok && (reply.why === "old" || reply.why === "secret")) s.shard.source.failed(s.call, reply.why, () => 0);
     else s.shard.driver.transaction(() => s.shard.source.answer(s.call, reply, s.shard.epoch));
   }
   /** Everything there is to send arrives, in every shard, until nothing is left. Returns the calls. */
@@ -198,7 +198,7 @@ export class World {
   start(id: string): { id: string; build: number; incs: string[] } {
     const build = Math.max(this.builds.get(id)!, this.removed.get(id) ?? 0) + 1;
     this.builds.set(id, build);
-    const incs = this.buckets.map((x) => x.bucket.announce(id, build, (this.removed.get(id) ?? -1) + 1).inc);
+    const incs = this.buckets.map((x) => x.bucket.announce(id, build, "secret", (this.removed.get(id) ?? -1) + 1).inc);
     for (const s of this.shards) s.boot();
     return { id, build, incs };
   }
