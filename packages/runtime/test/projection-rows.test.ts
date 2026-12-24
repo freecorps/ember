@@ -63,3 +63,37 @@ it("the source: a mark and its answer are one row each, whatever is written in t
     expect(sent).toBe(0);
     expect(cost(() => source.answer(call, { ok: true }, 1_000))[1]).toBe(1);
   }));
+
+it("a page of a list reads what it shows, however many rows the projection has; one whose `version` nobody sent yet passes them all", () =>
+  runInDurableObject(shardStub("room:projection-list-rows"), (_o, state) => {
+    const d = new DoSqlDriver(state.storage);
+    for (const s of [...GIDX_BUCKET_DDL, ...PROJECTION_BUCKET_DDL]) d.exec(s);
+    const registry = new GidxBucket(d, () => "own", undefined, () => 0);
+    const bucket = new ProjectionBucket(d, registry);
+    const { inc } = registry.announce(ID, 1, "");
+    registry.ready(ID, 1, inc, "");
+    d.transaction(() => bucket.receive({ shard: "org:0", proj: ID, build: 1, version: 1, nonce: "a", was: inc, v: 1, says: "value", value: { n: 0 }, order: { n: gidxKeyOf([0]) } }, 1));
+    const many = "WITH RECURSIVE i(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM i WHERE x < 30000)";
+    d.exec(`${many} INSERT INTO _ember_proj SELECT ix, 'org:' || x, nonce, v, build, version, value, ord, at, gone, failing FROM _ember_proj, i`);
+    d.exec(`${many} INSERT INTO _ember_proj_ord SELECT ix, f, key, 'org:' || x FROM _ember_proj_ord, i`);
+    const read = (fn: () => unknown): number => {
+      const [before, own] = [d.rowsRead, bucket.rowsRead];
+      fn();
+      // The bucket charges by its own count: all of it but the registry's row.
+      expect(d.rowsRead - before - (bucket.rowsRead - own)).toBeLessThanOrEqual(1);
+      return d.rowsRead - before;
+    };
+    const list = (version: number, order: string | null) => () => bucket.list({ proj: ID, build: 1, version, order, desc: false, after: null, limit: 10 }, 2);
+    expect(read(list(1, "n"))).toBeLessThan(40);
+    expect(read(list(1, null))).toBeLessThan(30);
+    expect(read(() => bucket.failingShards(ID, 6))).toBeLessThan(5);
+    expect(read(() => bucket.get({ proj: ID, build: 1, version: 1, shards: ["org:5"] }, 2))).toBeLessThan(5);
+    expect(read(() => bucket.nextAt(2))).toBeLessThan(20);
+    // Failing shards, with a value and without: each is found by the index, and counted.
+    d.exec("UPDATE _ember_proj SET failing = 1 WHERE shard IN ('org:7', 'org:8')");
+    d.exec("UPDATE _ember_proj SET failing = 2 WHERE shard = 'org:9'");
+    expect(list(1, "n")()).toMatchObject({ complete: false, failing: 3 });
+    expect(read(list(1, "n"))).toBeLessThan(40);
+    // A `version` that is still being built: docs/design/projections.md §4.
+    expect(read(list(2, "n"))).toBeGreaterThan(60_000);
+  }));

@@ -148,6 +148,15 @@ const turns: Record<string, OwnTurn> = {
     pair: owedAndArmed,
   },
   "an index bucket's first start": { units: ["_ember_rt_meta schema"], stub: box, run: (_i, s) => void indexBucket(s, false) },
+  "an index bucket from before the projections, started by a version with them": {
+    units: ["schema"],
+    stub: box,
+    setup: (_i, s) => {
+      indexBucket(s, false);
+      for (const t of ["_ember_proj", "_ember_proj_ord"]) s.storage.sql.exec(`DROP TABLE ${t}`);
+    },
+    run: (_i, s) => void indexBucket(s),
+  },
   "a shard's first calls to an index bucket": { units: ["_ember_gidx _ember_gidx_indexes _ember_gidx_sources _ember_rt_meta sqlite_sequence"], stub: box, setup: (_i, s) => void indexBucket(s, false), run: (_i, s) => ok(indexBucket(s).receive(openings("n1", null, false))) },
   "an epoch that ends in an index bucket, and the sweep of what it left": {
     units: ["_ember_gidx _ember_gidx_sources _ember_gidx_sweep alarm", "_ember_gidx _ember_gidx_sweep"],
@@ -330,6 +339,12 @@ describe("a turn that changes little or nothing pays for no guard", () => {
       expect(await tick(hour + 120_000)).toBe(1);
       expect(await tick(hour + 120_000)).toBe(0);
       expect(await tick(hour + 3_600_000)).toBe(4);
+    });
+  });
+  it("an index bucket started again: nothing", async () => {
+    await runInDurableObject(box()(), async (_i, s) => {
+      indexBucket(s, false);
+      expect(await rowsWrittenBy(s.storage, async () => void indexBucket(s))).toBe(0);
     });
   });
   it("a registration again, and a bucket's pairs told to the root again: nothing", async () => {
