@@ -122,7 +122,8 @@ const CONVERTS: Record<string, Case> = {
   // Built without the builder, with a handler that is not written in place: the item names each.
   m1Handlers: {
     source: `${lend(input(), `${MARK}\nconst logged = (f: any) => (ctx: any, args: any) => f(ctx, args);\nconst make = (by: string) => async (ctx: MutationCtx) => { mark(ctx, by); return 1; };\nconst def = { args: {}, handler: async (ctx: MutationCtx) => { mark(ctx, "d"); return 1; } };`, `mark(ctx, "n");`)}export const m1 = mutation({ args: {}, returns: v.number(), handler: logged(async (ctx: MutationCtx) => { mark(ctx, "l"); return 1; }) });\nexport const m2 = mutation({ args: {}, handler: make("m") });\nexport const m3 = mutation(def);\nexport const m4 = query({ args: {}, returns: v.number(), handler: logged(async () => 1) });\n`,
-    manual: /: `m1` \(\w+\.ts:\d+\), whose handler is not followed, `m2` \(\w+\.ts:\d+\), whose handler is not followed, `m3` \(\w+\.ts:\d+\), whose handler is not followed, `m4` \(\w+\.ts:\d+\), whose handler is not followed\. A query or an action among them has no `ctx\.txn`/,
+// (`make` is followed to what it gives; `logged` too, and what it hands its `ctx` to is not known.)
+    manual: /: `m2` \(\w+\.ts:\d+\), `m1` \(\w+\.ts:\d+\), whose `ctx` goes where it is not followed, `m1` \(\w+\.ts:\d+\), whose handler is not followed, `m3` \(\w+\.ts:\d+\), whose handler is not followed, `m4` \(\w+\.ts:\d+\), whose `ctx` goes where it is not followed, `m4` \(\w+\.ts:\d+\), whose handler is not followed\. A query or an action among them has no `ctx\.txn`/,
   },
   // A query comes to the helper by a way that is not followed: it fails there, and the item says so.
   b6Query: {

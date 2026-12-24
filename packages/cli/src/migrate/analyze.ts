@@ -1763,9 +1763,21 @@ export class Analysis {
     return [...new Set(out.filter((f) => f !== undefined))];
   }
 
+  /** Whether a function is given to what a package declares, or to a builder: the type there is not the app's, and to ask for it goes through every builder under it. */
+  private isGivenOutside(fn: FnNode): boolean {
+    let x: ts.Node = fn;
+    while (ts.isParenthesizedExpression(x.parent) || ts.isObjectLiteralElement(x.parent) || ts.isObjectLiteralExpression(x.parent) || ts.isArrayLiteralExpression(x.parent)) x = x.parent;
+    const call = x.parent;
+    if (!ts.isCallExpression(call) || call.expression === x) return false;
+    if (this.builderKind(call.expression)) return true;
+    const callee = skipOuter(call.expression);
+    const d = this.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee);
+    return !!this.importOf(callee) && !(d && this.inProject(d) && !ts.isImportSpecifier(d) && !ts.isImportClause(d) && !ts.isNamespaceImport(d));
+  }
   /** The type the app writes for a function where it goes: `entry({ flush: async (ctx, run) => … })`. */
   private givenSignature(fn: FnNode): ts.SignatureDeclaration | undefined {
     if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn) && !ts.isMethodDeclaration(fn)) return undefined;
+    if (this.isGivenOutside(fn)) return undefined;
     const member = ts.isMethodDeclaration(fn) && ts.isObjectLiteralExpression(fn.parent) ? this.checker.getContextualType(fn.parent)?.getProperty(fn.name.getText()) : undefined;
     const t = ts.isMethodDeclaration(fn) ? member && this.checker.getTypeOfSymbolAtLocation(member, fn) : this.checker.getContextualType(fn);
     const [of, ...more] = t ? this.checker.getSignaturesOfType(this.checker.getNonNullableType(t), ts.SignatureKind.Call) : [];
@@ -1783,7 +1795,9 @@ export class Analysis {
     const all = new Map<ts.TypeReferenceNode, boolean>();
     const visit = (n: ts.Node): void => {
       const t = isFnNode(n) ? this.givenSignature(n) : undefined;
-      if (t && ts.isFunctionTypeNode(t) && ts.isTypeReferenceNode(t.type) && PROMISE_TYPES.has(t.type.typeName.getText()) && t.type.typeArguments?.length === 1) all.set(t.type, all.get(t.type) !== false && this.becomesSync(n as FnNode));
+      // (That of a helper which runs what it is given is rewritten with the helper, or with its copy.)
+      const isHelpers = !!t && ts.isParameter(t.parent) && !!this.candidates.get(t.parent.parent as FnNode)?.callbacks?.includes(t.parent);
+      if (t && !isHelpers && ts.isFunctionTypeNode(t) && ts.isTypeReferenceNode(t.type) && PROMISE_TYPES.has(t.type.typeName.getText()) && t.type.typeArguments?.length === 1) all.set(t.type, all.get(t.type) !== false && this.becomesSync(n as FnNode));
       ts.forEachChild(n, visit);
     };
     for (const sf of this.program.getSourceFiles()) if (this.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
