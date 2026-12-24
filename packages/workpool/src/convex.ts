@@ -15,8 +15,6 @@
  */
 import {
   AppError,
-  createFunctionHandle,
-  getFunctionName,
   internalMutationGeneric,
   v,
   type AnyDataModel,
@@ -30,6 +28,7 @@ import {
 } from "@freecorps/ember-server";
 import type { VString } from "@freecorps/ember-values";
 import { DEFAULT_RETRY, retryValidator, type RetryBehavior, type WorkState } from "./component.ts";
+import { handleOf } from "./handle.ts";
 import type { AsyncCtx, SyncReadCtx, SyncWriteCtx, WorkItem, WorkpoolComponentApi } from "./index.ts";
 import { NON_RETRYABLE, nonRetryable } from "./non-retryable.ts";
 
@@ -142,17 +141,6 @@ type Work<Type extends "action" | "mutation" | "query", Args, Return> = Function
 
 /** Items per `lib:enqueue` (its limit). */
 const CHUNK = 1000;
-
-/**
- * A handle to `ref` as the caller names it. In a component that is its own function (or its child's), so the handle has
- * the component's install path; without it, it would name the app's function of that name.
- */
-function handleOf(ctx: WriteCtx, ref: FunctionReference<"action" | "mutation" | "query", Visibility>): string {
-  const own = (ctx as { component?: { name: string } }).component?.name;
-  const name = getFunctionName(ref);
-  if (!own || name.startsWith("&")) return createFunctionHandle(ref);
-  return createFunctionHandle(`&${own.split("/").map((p) => `@${p}/`).join("")}${name}`);
-}
 
 const then = <A, B>(x: A | Promise<A>, f: (a: A) => B): B | Promise<B> => (typeof (x as Promise<A>)?.then === "function" ? (x as Promise<A>).then(f) : f(x as A));
 

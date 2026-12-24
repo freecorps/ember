@@ -134,6 +134,23 @@ describe("local query execution", () => {
     for (const text of ["acao", "rap", "nada", "zzz"]) expect(ids(runLocal("search", { text }, r))).toEqual(ids(runServer("search", { text })));
   });
 
+  it("gives the handler copies: what it changes in a document stays in its result", () => {
+    const { all } = setup();
+    const before = structuredClone(all);
+    const r = memoryReader(all);
+    const shout = (docs: any[]) => docs.map((d) => ((d.body += "!"), d));
+    const scanned = q((ctx) => shout(ctx.db.query("messages").collect()));
+    const got = q((ctx, { id }) => shout([ctx.db.get(id)]), { id: v.id("messages") });
+    const found = q((ctx) => shout((ctx.db.query("messages") as any).withSearchIndex("search_body", (s: any) => s.search("body", "lenta").eq("channel", "a")).collect()));
+    const id = all.find((d) => (d as any).body === "acao lenta")!._id;
+    const run = (fn: any, args = {}) => (runLocalQuery(fn, args, { schema, reader: r }).value as Doc[]).map((d) => (d as any).body);
+    for (let i = 0; i < 2; i++) {
+      expect(run(scanned)).toEqual(before.filter((d) => "body" in d).map((d) => `${(d as any).body}!`));
+      expect([run(got, { id }), run(found)]).toEqual([["acao lenta!"], ["acao lenta!"]]);
+    }
+    expect(all).toEqual(before);
+  });
+
   it("passes the local identity and refuses what only the server has", () => {
     const { local } = setup();
     const reader = sqlLocalReader(local, schema);

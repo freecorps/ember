@@ -614,8 +614,11 @@ export class Agent {
   private async generate(ctx: ActionCtx, messageId: string): Promise<"done" | "failed"> {
     const lib = this.component.lib;
     const ctxOpts = this.options.contextOptions ?? {};
+    // `zeroAccessHistory`: a step whose sealed form would not fit fails (`SEAL_TOO_LARGE`), nothing of it kept in clear.
+    const za = this.options.zeroAccessHistory ? { zeroAccess: true } : {};
     const started = await ctx.runMutation(lib.start, {
       messageId,
+      ...za,
       recentMessages: ctxOpts.recentMessages ?? 20,
       ...(ctxOpts.searchOtherMessages ? { search: { limit: ctxOpts.searchOtherMessages.limit } } : {}),
     });
@@ -624,8 +627,6 @@ export class Agent {
     const { runId } = started;
     const model = this.streamModel;
     const meta = { model: model.modelId, provider: model.provider };
-    // `zeroAccessHistory`: a step whose sealed form would not fit fails (`SEAL_TOO_LARGE`), nothing of it kept in clear.
-    const za = this.options.zeroAccessHistory ? { zeroAccess: true } : {};
     const history: ModelMessage[] = await Promise.all(started.context.map(async (m) => ({ role: m.role, content: await this.modelParts(ctx, m.parts) })));
     const streaming = this.options.streaming === false ? null : { throttleMs: this.options.streaming?.throttleMs ?? 200, maxChars: this.options.streaming?.maxChars ?? DEFAULT_MAX_CHARS };
     const specs = [...this.tools.values()].map((t) => t.spec);
