@@ -12,11 +12,12 @@
 //   await t.finishAllScheduledFunctions(vi.runAllTimers);
 //
 // Differences from convex-test (docs/design/contracts.md "Tests"):
-// - the db API is synchronous (PLAN D6): `await ctx.db.get(id)` still works (awaiting a value), but handlers must
-//   be; `t.run(async (ctx) => ...)` runs up to its first real `await` inside the mutation, the rest after it;
+// - the db API is synchronous (PLAN D6): `await ctx.db.get(id)` still works (awaiting a value), but the app's handlers
+//   must be. `t.run(async (ctx) => ...)` is one mutation across its awaits, as in convex-test (held-run.ts);
 // - one shard per name (`<kind>:<key>`), as in `emberTest`: calls route by the function's shard argument, else
 //   `global:main`;
-// - files are in memory (`ctx.storage.store/get/getUrl/getMetadata/delete` in actions, as `emberTest`); Convex
+// - files are in memory (`ctx.storage` of actions and of `t.run`, as `emberTest`): the same bytes stored twice in a
+//   shard are one file with one id, `sha256` is hex, and a file that a row references cannot be deleted; Convex
 //   components (`registerComponent`) are not emulated: pass Ember components as `app`; `ctx.db.system` does not
 //   exist (`ctx.scheduler.get/list`, `ctx.storage.getMetadata`);
 // - identities: `withIdentity({ subject, issuer, tokenIdentifier, name, email, ...claims })` becomes an Ember
@@ -24,6 +25,7 @@
 
 import type { AppDefinition, GenericShards, GenericTables, HttpRouter, Identity, Limits, MutationCtx, ReplicaTableSpec, SchedulerReader, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
+import { type HeldRunCtx, type HeldRunner, RUN_HELD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 
 type Ref<T extends "query" | "mutation" | "action"> = FunctionReference<T, Visibility, object, unknown, ErrorSpec, ShardSpec | null>;
@@ -45,14 +47,17 @@ export type TestIdentity = {
   [claim: string]: unknown;
 };
 
-/** `ctx` of `t.run`: a mutation's (synchronous db, scheduler, storage reads). */
-export type TestRunCtx = MutationCtx & { scheduler: SchedulerReader & MutationCtx["scheduler"] };
+/** `ctx` of `t.run`: a mutation's (synchronous db, scheduler), and `ctx.storage.store` and `get`, asynchronous as an action's. */
+export type TestRunCtx = HeldRunCtx & { scheduler: SchedulerReader & MutationCtx["scheduler"] };
 
 export interface TestConvex {
   query<Q extends Ref<"query">>(ref: Q, ...rest: ArgsAndOptions<Q, Options>): Promise<Q["_returnType"]>;
   mutation<M extends Ref<"mutation">>(ref: M, ...rest: ArgsAndOptions<M, Options>): Promise<M["_returnType"]>;
   action<A extends Ref<"action">>(ref: A, ...rest: ArgsAndOptions<A, Options>): Promise<A["_returnType"]>;
-  /** Runs `fn` in a mutation (set up or inspect data). An async `fn` is awaited (see the module notes). */
+  /**
+   * Runs `fn` as one mutation (set up or inspect data), whatever it awaits: an error undoes all of it, files included,
+   * and the harness's other calls wait until it ends. Inside it, use its `ctx` and not `t`.
+   */
   run<R>(fn: (ctx: TestRunCtx) => R | Promise<R>, opts?: Options): Promise<R>;
   /** The same backend, calling as this identity. */
   withIdentity(identity: TestIdentity): TestConvex;
@@ -219,7 +224,7 @@ export function convexTest(schema: SchemaDefinition<GenericTables, GenericShards
       query: (async (ref: Ref<"query">, ...rest: unknown[]) => ((await as()).query as (...a: unknown[]) => Promise<unknown>)(ref, ...rest)) as TestConvex["query"],
       mutation: (async (ref: Ref<"mutation">, ...rest: unknown[]) => ((await as()).mutation as (...a: unknown[]) => Promise<unknown>)(ref, ...rest)) as TestConvex["mutation"],
       action: (async (ref: Ref<"action">, ...rest: unknown[]) => ((await as()).action as (...a: unknown[]) => Promise<unknown>)(ref, ...rest)) as TestConvex["action"],
-      run: async (fn, o) => (await as()).run((ctx) => fn(ctx as TestRunCtx), o) as never,
+      run: async (fn, o) => ((await as()) as EmberTest & HeldRunner)[RUN_HELD]((ctx) => fn(ctx as unknown as TestRunCtx), o) as never,
       withIdentity: (i) => make(toIdentity(i)),
       fetch: async (path, init) => (await as()).fetch(path, init),
       finishInProgressScheduledFunctions: async () => {

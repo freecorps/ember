@@ -11,7 +11,7 @@ import { DeployLease, leaseArgs, LEASED } from "./deploy-lease.ts";
 import type { RegistryExec } from "./directory-registry.ts";
 import { type Deployment, deploymentsBackTo } from "./directory-losses.ts";
 import { environmentShards } from "./due.ts";
-import { type NotDone, type ShardWalkReport, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
+import { FAILED_KEPT, type NotDone, type ShardWalkReport, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
 type Sleep = (ms: number) => Promise<void>;
@@ -42,14 +42,21 @@ export type BuildRecord = IndexRef & {
   liveSince: string | null;
   /** The walk of `build` that did not end. */
   walk: WalkProgress | null;
+  /** The shards that an operator accepted as missing from `build`: recorded before the first bucket is told, and as long as the build is. */
+  accepted: string[];
+  /** Those that the last `--accept-missing` listed, the only ones that can be accepted. Null: none did for this build. */
+  offered: string[] | null;
 };
 
+/** The most shards that can be accepted as missing: more is no list that anybody reads. */
+export const ACCEPT_MAX = FAILED_KEPT;
+
 export async function readBuilds(exec: RegistryExec, project: string, env: string): Promise<Map<string, BuildRecord>> {
-  const rows = await exec("SELECT * FROM gidx_builds WHERE project = ? AND env = ? ORDER BY index_id", project, env);
+  const rows = await exec("SELECT b.*, a.offered, a.accepted FROM gidx_builds b LEFT JOIN gidx_accepted a ON a.project = b.project AND a.env = b.env AND a.index_id = b.index_id AND a.build = b.build WHERE b.project = ? AND b.env = ? ORDER BY b.index_id", project, env);
   return new Map(rows.map((r) => {
     const id = String(r.index_id);
     const w = r.walk === null ? null : (JSON.parse(String(r.walk)) as WalkProgress);
-    return [id, { id, name: String(r.name), build: Number(r.build), removed: Number(r.removed), erased: Number(r.erased), ready: Number(r.ready), incs: r.incs as string | null, check: r.secret_check as string | null, liveSince: r.live_since as string | null, walk: w }];
+    return [id, { id, name: String(r.name), build: Number(r.build), removed: Number(r.removed), erased: Number(r.erased), ready: Number(r.ready), incs: r.incs as string | null, check: r.secret_check as string | null, liveSince: r.live_since as string | null, walk: w, accepted: r.accepted ? (JSON.parse(String(r.accepted)) as string[]) : [], offered: r.offered ? (JSON.parse(String(r.offered)) as string[]) : null }];
   }));
 }
 
@@ -83,10 +90,29 @@ export async function recordLive(exec: RegistryExec, lease: DeployLease, builds:
   await lease.renew();
 }
 
+/** What an operator was shown (null: too many to), and nothing is accepted by it. */
+async function recordOffer(o: Pick<BuildRun, "exec" | "project" | "env">, b: IndexBuild, shards: readonly string[] | null): Promise<void> {
+  await o.exec(
+    `INSERT INTO gidx_accepted (project, env, index_id, build, offered) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (project, env, index_id) DO UPDATE SET offered = excluded.offered, accepted = CASE WHEN build = excluded.build THEN accepted END, build = excluded.build WHERE build <= excluded.build`,
+    o.project, o.env, b.id, b.build, shards && JSON.stringify(shards),
+  );
+}
+
+/** What an operator accepted, all of it, before a bucket is told. */
+async function recordAccepted(exec: RegistryExec, lease: DeployLease, b: IndexBuild, shards: readonly string[]): Promise<void> {
+  // Nor of a build that another run found spent meanwhile: that run saw no acceptance, so it left `ready` where it was given.
+  const [ok] = await exec(`UPDATE gidx_accepted SET accepted = ? WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND EXISTS (SELECT 1 FROM gidx_builds b WHERE b.project = gidx_accepted.project AND b.env = gidx_accepted.env AND b.index_id = gidx_accepted.index_id AND b.build = gidx_accepted.build AND b.removed < b.build AND b.incs IS NOT NULL) AND ${LEASED} RETURNING 1 AS ok`, JSON.stringify(shards), lease.project, lease.env, b.id, b.build, ...leaseArgs(lease));
+  if (!ok) await lease.renew();
+  if (!ok) throw new Error(`the list of shards to accept for ${b.name}, or its build, is not in the registry any more, and nothing was accepted; run it again without --yes`);
+}
+
 // ------------------------------------------------------------------ the buckets
 
-type BucketAnswer = { b: number; answers: Array<boolean | { inc: string; least: number }>; busy: boolean };
-type BucketsPage = { n: number; incarnation: string; check: string | null; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
+/** What a bucket says of an index (runtime `inspect`): `holding`: shards that said more is coming; `shed`: not complete before then. */
+export type BucketIndex = { build: number; ready: number; since: number; check: string | null; shed: number; holding: string[] };
+type BucketAnswer = { b: number; answers: Array<boolean | { inc: string; least: number } | BucketIndex | null>; busy: boolean };
+type BucketsPage = { n: number; incarnation: string; check: string | null; indexes: IndexRef[]; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
 /** The operations of `POST directory/buckets` for the buckets `from` to `to - 1` (runtime index-admin.ts). */
 type PageOps = (from: number, to: number) => Array<Record<string, unknown>>;
 
@@ -104,7 +130,7 @@ export interface BucketCaller {
 }
 
 /** What every bucket answered, and those that did not, after `BUCKET_RETRY_MS`; `error` is the first one's. */
-type AllBuckets = { n: number; check: string | null; answers: Map<number, BucketAnswer>; missed: number[]; error: string | null };
+type AllBuckets = { n: number; check: string | null; /** Of the version that answered. */ indexes: IndexRef[]; answers: Map<number, BucketAnswer>; missed: number[]; error: string | null };
 
 /** The buckets are not the same ones any more: nothing of what was asked can be put together. */
 class LayoutChanged extends Error {}
@@ -117,7 +143,7 @@ async function everyBucket(o: BucketCaller, ops: PageOps): Promise<AllBuckets> {
   const sleep = o.sleep ?? realSleep;
   const answers = new Map<number, BucketAnswer>();
   const errors = new Map<number, string>();
-  let layout: Pick<BucketsPage, "n" | "incarnation" | "check"> | null = null;
+  let layout: Pick<BucketsPage, "n" | "incarnation" | "check" | "indexes"> | null = null;
   const page = async (from: number, limit: number) => {
     const r = await adminRequest<BucketsPage>({ timeoutMs: BUCKETS_TIMEOUT_MS, ...o.target }, "POST", "/api/_ember/directory/buckets", { from, limit, ops: ops(from, from + limit) });
     layout ??= r;
@@ -165,7 +191,7 @@ async function everyBucket(o: BucketCaller, ops: PageOps): Promise<AllBuckets> {
     await each([...spans.values()]);
   }
   const missed = [...errors.keys()].sort((x, y) => x - y);
-  return { n, check: (layout as BucketsPage | null)?.check ?? null, answers, missed, error: missed.length ? errors.get(missed[0]!)! : null };
+  return { n, check: (layout as BucketsPage | null)?.check ?? null, indexes: (layout as BucketsPage | null)?.indexes ?? [], answers, missed, error: missed.length ? errors.get(missed[0]!)! : null };
 }
 
 const shown = (missed: readonly number[]) => `${missed.slice(0, 8).join(", ")}${missed.length > 8 ? ` and ${missed.length - 8} more` : ""}`;
@@ -241,6 +267,37 @@ export async function removeIndexes(o: BucketCaller, removals: readonly Removal[
   if (!removals.length) return { missed: [], error: null, busy: false };
   const r = await everyBucket(o, () => removals.map(({ id, upTo }) => ({ op: "remove", index: id, upTo })));
   return { missed: r.missed, error: r.error, busy: [...r.answers.values()].some((a) => a.busy) };
+}
+
+/** What every bucket says of `ids`, writing nothing. `at`: of a bucket that answered, one entry per id. */
+export async function inspectBuckets(o: BucketCaller, ids: readonly string[]): Promise<{ n: number; check: string | null; indexes: IndexRef[]; missed: number[]; error: string | null; at: Array<Array<BucketIndex | null>> }> {
+  const r = await everyBucket(o, () => ids.map((index) => ({ op: "inspect", index })));
+  return { n: r.n, check: r.check, indexes: r.indexes, missed: r.missed, error: r.error, at: [...r.answers.values()].map((a) => a.answers as Array<BucketIndex | null>) };
+}
+
+/** Whether a bucket (`x`: what it says of the index) has the last build of `r` as `ready`; one that lost its data does not. */
+export const countsIn = (x: BucketIndex | null, r: BuildRecord, check: string | null): boolean => x !== null && r.build > 0 && x.ready >= r.build && x.since <= r.build && x.check === check;
+
+/** An acceptance that did not reach every bucket, or may not have: `given` of `n` have the build as `ready`. */
+export const acceptedText = (r: BuildRecord, given: number, n: number): string =>
+  `${r.accepted.length} shard${r.accepted.length === 1 ? " was" : "s were"} accepted as missing (${r.accepted.slice(0, 5).join(", ")}${r.accepted.length > 5 ? ", ..." : ""}), and \`ready\` was given in ${given} of ${n} index buckets: there a lookup of ${r.name} may say that nobody has a key that one of them has`;
+
+/** The buckets that know `shard`, writing nothing: from the first call that named it until its entries and its name are deleted, or until `forget`. */
+export async function bucketsKnowing(o: BucketCaller, shard: string): Promise<{ had: number; missed: number[]; error: string | null }> {
+  const r = await everyBucket(o, () => [{ op: "known", shard }]);
+  return { had: [...r.answers.values()].filter((a) => a.answers[0] === true).length, missed: r.missed, error: r.error };
+}
+
+/** Makes every bucket forget `shard` (§3.8). `had`: the buckets that knew it. */
+export async function forgetInBuckets(o: BucketCaller, shard: string): Promise<{ had: number; missed: number[]; error: string | null }> {
+  const r = await everyBucket(o, () => [{ op: "forget", shard }]);
+  return { had: [...r.answers.values()].filter((a) => a.answers[0] === true).length, missed: r.missed, error: r.error };
+}
+
+/** The buckets that are still deleting what they were told to, or did not say. */
+export async function erasingBuckets(o: BucketCaller): Promise<number> {
+  const r = await everyBucket(o, () => []);
+  return r.missed.length + [...r.answers.values()].filter((a) => a.busy).length;
 }
 
 // ------------------------------------------------------------------ what is live
@@ -320,18 +377,21 @@ export interface BuildRun extends BucketCaller {
   rate?: number;
   /** How long to wait, after every shard was asked, for those that are still sending their rows. */
   workingMs?: number;
+  /** `ember index ready --accept-missing`, of one build: `offer` records the shards that are not done, and `yes` accepts them if the last offer named each. */
+  accept?: "offer" | "yes";
   now?: () => number;
   log(line: string): void;
 }
 
 export type BuildOutcome =
-  | { state: "ready"; shards: number }
-  /** To be run again: it goes on where it stopped, and asks again the shards whose names are among others than then. */
-  | { state: "incomplete"; why: string; shards: number; report?: ShardWalkReport }
+  /** `accepted`: the shards whose rows are missing, accepted now or by an earlier run. */
+  | { state: "ready"; shards: number; accepted?: string[] }
+  /** `complete`: those of `builds` that another run has ended meanwhile. To be run again: it goes on where it stopped, and asks again the shards whose names are among others than then. `offered`: `report.failed` can be accepted now. */
+  | { state: "incomplete"; why: string; shards: number; report?: ShardWalkReport; offered?: true; lookups?: string; complete?: string[] }
   /** The builds of `spent` can never be `ready`, and the registry says so: each needs a new one. */
   | { state: "restart"; why: string; spent: Spent[]; lookups?: string }
-  /** Another deploy changed the index since, or an earlier run found that the build is spent. */
-  | { state: "overtaken"; why: string; lookups?: string };
+  /** Another deploy changed the index since, or an earlier run found that the build is spent. `complete`: the indexes whose later build has ended. */
+  | { state: "overtaken"; why: string; lookups?: string; complete?: string[] };
 
 const WALK_RATE = 50;
 const WORKING_WAIT_MS = 10 * 60_000;
@@ -381,18 +441,58 @@ const spent = (b: IndexBuild, why: string, above = b.build): BuildOutcome => ({ 
  * Asks every shard for `builds` until each is done, then marks them `ready`. It goes on from what an earlier run recorded,
  * from any machine. A build that cannot end is spent in the registry too, so that no later run goes on with it. A version
  * without the index gets the number of a removal there: the buckets then refuse whatever was sent before it and comes late.
+ * So does an acceptance, decided in the statement that reads it: a bucket that has the `ready` it allowed calls lookups
+ * complete without those rows, and only a removal takes it back.
  */
 export async function finishBuilds(o: BuildRun): Promise<BuildOutcome> {
-  const r = await walkBuilds(o);
+  let r: BuildOutcome;
+  try {
+    r = await walkBuilds(o);
+  } catch (e) {
+    // A Worker without the layout answers no lookup either, and it has nobody to announce to.
+    if (e instanceof AdminApiError && e.code === "not_bucketed") return { state: "incomplete", why: `the Worker in service does not reach the index buckets: ${e.message}`, shards: 0 };
+    const lookups = await acceptedSoFar(o).catch(() => null);
+    if (lookups && e instanceof Error) e.message += `. ${lookups}`;
+    throw e;
+  }
+  if (r.state === "incomplete") {
+    const now = await readBuilds(o.exec, o.project, o.env);
+    const ended = o.builds.flatMap((b) => now.get(b.id) ?? []).filter((x) => x.ready === x.build && x.removed < x.build);
+    const accepted = [...new Set(ended.flatMap((x) => x.accepted))];
+    if (ended.length === o.builds.length) return { state: "ready", shards: r.shards, ...(accepted.length ? { accepted } : {}) };
+    if (ended.length) r = { ...r, complete: ended.map((x) => x.name) };
+    const lookups = await acceptedSoFar(o);
+    return lookups === null ? r : { ...r, lookups };
+  }
   // `live_since` stays, so that the next deploy finds the version that spent the build, and can say why it builds again.
   if (r.state === "restart")
     for (const { index, build, above } of r.spent) {
-      const set = above === null ? "removed = MAX(build + 1, unixepoch()), ready = 0" : "build = MAX(build, ?)";
-      await o.exec(`UPDATE gidx_builds SET ${set}, incs = NULL, walk = NULL WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`, ...(above === null ? [] : [above]), o.project, o.env, index, build);
+      const gone = above === null ? "1" : "EXISTS (SELECT 1 FROM gidx_accepted a WHERE a.project = gidx_builds.project AND a.env = gidx_builds.env AND a.index_id = gidx_builds.index_id AND a.build = gidx_builds.build AND a.accepted IS NOT NULL)";
+      await o.exec(
+        `UPDATE gidx_builds SET removed = CASE WHEN ${gone} THEN MAX(build + 1, ? + 1, unixepoch()) ELSE removed END, ready = CASE WHEN ${gone} THEN 0 ELSE ready END, build = CASE WHEN ${gone} THEN build ELSE MAX(build, ?) END, incs = NULL, walk = NULL WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`,
+        above ?? 0, above ?? 0, o.project, o.env, index, build,
+      );
     }
   if (r.state !== "restart" && r.state !== "overtaken") return r;
   const lookups = await withdrawRemoved(o);
+  const now = await readBuilds(o.exec, o.project, o.env);
+  const later = o.builds.filter((b) => (now.get(b.id)?.build ?? 0) > b.build);
+  // A walk learns of a later deploy from the version in service too, or from a shard, and then took its own build for spent.
+  if (r.state === "restart" && later.length === o.builds.length && later.every((b) => now.get(b.id)!.incs !== null)) r = { state: "overtaken", why: `${r.why}. ${later.map((b) => `${b.name}: its build is ${now.get(b.id)!.build} now, not ${b.build}`).join("; ")}` };
+  if (r.state === "overtaken") {
+    const complete = later.filter((b) => now.get(b.id)!.ready === now.get(b.id)!.build && now.get(b.id)!.removed < now.get(b.id)!.build).map((b) => b.name);
+    if (complete.length) r = { ...r, complete };
+  }
   return lookups === null ? r : { ...r, lookups };
+}
+
+/** What lookups say while an acceptance has not reached every bucket; null: nothing was accepted, or it has. */
+async function acceptedSoFar(o: BuildRun): Promise<string | null> {
+  const now = await readBuilds(o.exec, o.project, o.env);
+  const open = o.builds.flatMap((b) => now.get(b.id) ?? []).filter((r) => r.accepted.length && r.ready !== r.build);
+  if (!open.length) return null;
+  const seen = await inspectBuckets(o, open.map((r) => r.id));
+  return `${open.map((r, i) => acceptedText(r, seen.at.filter((a) => countsIn(a[i] ?? null, r, seen.check)).length, seen.n)).join(". ")}. Running it again goes on with that`;
 }
 
 /**
@@ -469,14 +569,21 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
   }
 
   const done = new Set<string>();
+  /** What an earlier run accepted holds for the build: those shards hold nothing back, whatever they say now. */
+  const without = had.map((r) => new Set(r.accepted));
   const ask = async (shard: string): Promise<NotDone | null> => {
-    const r = await askShard(o.target, o.builds, shard);
+    const mine = o.builds.filter((_, i) => !without[i]!.has(shard));
+    // `global:main` also says that the version is live.
+    if (!mine.length && shard !== "global:main") return null;
+    const r = await askShard(o.target, mine, shard);
+    if (!mine.length) return r?.old ? r : null;
     if (!r) done.add(shard);
     return r;
   };
 
+  // The progress of a walk that another one overtook comes too late to say anything of a build that is `ready`.
   const record = (walk: WalkProgress | null, ready?: string | null) =>
-    Promise.all(o.builds.map((b) => o.exec(`UPDATE gidx_builds SET live_since = ?, walk = ?${ready === undefined ? "" : ", ready = build, secret_check = ?"} WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`, since[0], walk && JSON.stringify(walk), ...(ready === undefined ? [] : [ready]), o.project, o.env, b.id, b.build)));
+    Promise.all(o.builds.map((b) => o.exec(`UPDATE gidx_builds SET live_since = ?, walk = ?${ready === undefined ? "" : ", ready = build, secret_check = ?"} WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build${ready === undefined ? " AND ready < build" : ""}`, since[0], walk && JSON.stringify(walk), ...(ready === undefined ? [] : [ready]), o.project, o.env, b.id, b.build)));
   // One walk covers all the builds, so its progress counts only when each of them has the same.
   const from = had.every((r) => JSON.stringify(r.walk) === JSON.stringify(had[0]!.walk)) ? had[0]!.walk : null;
   let report: ShardWalkReport;
@@ -499,7 +606,20 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
   const incomplete = (reason: string): BuildOutcome => ({ state: "incomplete", why: reason, shards: done.size, report });
   if (report.stopped !== undefined) return incomplete(report.stopped);
   if (report.incomplete) return incomplete(`the shard catalog may miss shards: ${report.incomplete.join("; ")}`);
-  if (report.failed.length) return incomplete(`${report.failed.length} shard${report.failed.length === 1 ? " is" : "s are"} not done`);
+  const failed = report.failed.map((f) => f.shard);
+  if (failed.length) {
+    const not = `${failed.length} shard${failed.length === 1 ? " is" : "s are"} not done`;
+    const r = had[0]!;
+    if (!o.accept) return incomplete(not);
+    if (o.builds.length !== 1) throw new Error("internal: shards are accepted for one index at a time");
+    if (o.accept === "offer") {
+      const few = r.accepted.length + failed.length <= ACCEPT_MAX;
+      await recordOffer(o, o.builds[0]!, few ? failed : null);
+      return few ? { ...incomplete(not), offered: true } as BuildOutcome : incomplete(`${not}, and at most ${ACCEPT_MAX} can be accepted as missing`);
+    }
+    const unseen = failed.filter((s) => !r.offered?.includes(s));
+    if (unseen.length) return incomplete(`${not}, and nothing was accepted, because ${unseen.length} of them ${unseen.length === 1 ? "was" : "were"} not in the list that --accept-missing showed: ${unseen.slice(0, 20).join(", ")}${unseen.length > 20 ? ` and ${unseen.length - 20} more` : ""}`);
+  }
 
   const lease = await DeployLease.acquire(o.exec, o.project, o.env, "index-ready", o.now);
   try {
@@ -508,12 +628,15 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
     if (late) return { state: "overtaken", why: late };
     const last = await look();
     if (last) return last;
+    // Before the first bucket is told: from then on lookups may be complete without those rows, however this run ends.
+    if (failed.length) await recordAccepted(o.exec, lease, o.builds[0]!, [...had[0]!.accepted, ...failed]);
     await lease.renew();
     const { lost, missing: unanswered, check } = await giveReady(o, o.builds, said);
     if (lost) return spent(lost, `${lost.name}: an index bucket lost its data or had its \`ready\` taken back during the walk, or the directory secret changed`);
     if (unanswered !== null) return incomplete(unanswered);
     await record(null, check);
-    return { state: "ready", shards: done.size };
+    const accepted = [...new Set([...had.flatMap((r) => r.accepted), ...failed])];
+    return { state: "ready", shards: done.size, ...(accepted.length ? { accepted } : {}) };
   } finally {
     await lease.release();
   }

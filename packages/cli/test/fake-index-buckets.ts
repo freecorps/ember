@@ -20,6 +20,8 @@ export function fakeIndexBuckets(n: number) {
     calls: [] as Array<Record<string, any>>, before: null as null | ((body: Record<string, any>) => void),
     /** Buckets that do not answer, and how many more calls fail as a whole. */
     dead: new Set<number>(), down: 0,
+    /** Whether the buckets' alarm runs, a turn each time somebody looks. */
+    sweeps: true,
     /** The buckets in which `index` is ready for `build`. */
     ready: (index: string, build: number) => [...all.values()].filter((x) => x.driver.exec("SELECT 1 FROM _ember_gidx_indexes WHERE index_id = ? AND ready = ?", index, build).rows.length).length,
     /** The bucket is emptied (its Durable Object was reset). */
@@ -35,7 +37,8 @@ export function fakeIndexBuckets(n: number) {
       const answer = (b: number) => {
         if (w.dead.has(b)) return { b, error: `index bucket ${b}: no answer` };
         const x = bucket(b);
-        const run = (op: any) => op.op === "announce" ? x.announce(op.index, op.build, check!, op.since) : op.op === "ready" ? x.ready(op.index, op.build, op.incs[b - from], check!) : op.op === "remove" ? x.remove(op.index, op.upTo) : x.withdraw(op.index, op.upTo);
+        if (!ops.length && w.sweeps) x.work(1_000);
+        const run = (op: any) => op.op === "announce" ? x.announce(op.index, op.build, check!, op.since) : op.op === "ready" ? x.ready(op.index, op.build, op.incs[b - from], check!) : op.op === "inspect" ? x.inspect(op.index) : op.op === "known" ? x.known(op.shard) : op.op === "forget" ? x.forget(op.shard) : op.op === "remove" ? x.remove(op.index, op.upTo) : x.withdraw(op.index, op.upTo);
         return { b, answers: ops.map(run), busy: x.erasing() };
       };
       return Response.json({ ok: true, n, incarnation: "i1", check, indexes: o.indexes ?? [], buckets: Array.from({ length: end - from }, (_, i) => answer(from + i)), next: end < n ? end : null });

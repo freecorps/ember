@@ -1,13 +1,14 @@
 // `ember deploy` and global indexes (#248 slice 2c2, docs/design/routing.md §3.7): two versions for a new build, `ready` taken
 // back before a version without the index, and what a rollback or a killed deploy leaves. Against the fake Cloudflare
 // account; its Worker answers with the engine's own index buckets, as the version that Cloudflare says is live.
+import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineSchema, defineTable, globalIndexesOf, v } from "@freecorps/ember-server";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { projectFrom, validateConfig } from "../src/config.ts";
 import { DeployLease, LEASE_MS } from "../src/deploy-lease.ts";
-import { deploy, type DeployOptions } from "../src/deploy/index.ts";
+import { deploy, deployExitCode, type DeployOptions } from "../src/deploy/index.ts";
 import { outcomeLines } from "../src/deploy/global-indexes.ts";
 import { readBuilds } from "../src/global-indexes.ts";
 import { fakeAccount } from "./fake-account.ts";
@@ -19,7 +20,6 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const WORKER = "ember-chat-prod";
 const N = 32;
-const CODE = "export default { fetch() { return new Response('ok') } }";
 const ORDERS = "orders.by_ref", USERS = "users.by_email";
 const table = (field: string, global: boolean) => defineTable({ [field]: v.string() }).index(`by_${field}`, [field], global ? { global: true } : {});
 const schemaOf = (...names: string[]) => defineSchema({ tables: { orders: table("ref", names.includes(ORDERS)), users: table("email", names.includes(USERS)) } as never }).manifest;
@@ -43,6 +43,8 @@ async function world() {
     ready: () => true,
     /** `.due()` bindings that every version has, and the shards asked to arm for them. */
     due: [] as string[], armed: [] as string[],
+    /** The checkout's code: the bundle's hash is of it. */
+    code: "export default { fetch() { return new Response('ok') } }",
     /** With local auth: the Worker answers its keys. */
     jwks: false,
     /** Instead of Cloudflare's answer to a call that puts a version in service. */
@@ -105,7 +107,7 @@ async function world() {
     clock.now += 1_000;
     return deploy(projectFrom(dir, config), {
       env: "prod", token: "t", accountId: "acc", fetch: fetchImpl, sleep: async (ms) => void (clock.now += ms), adminToken: "admin", log: (l) => lines.push(l),
-      prebuilt: { build: { code: CODE, entry: "entry.mjs", outFile: "index.js", bytes: CODE.length, sha256: "f".repeat(64), auth: live.jwks ? { kind: "local", project: "chat", syncShard: "global:main" } : null, directoryProtocol: 1, globalIndexes: 1, dueIndexes: 1 }, hasCrons: false, schemaVersion: "f".repeat(64), schema: schema as never },
+      prebuilt: { build: { code: live.code, entry: "entry.mjs", outFile: "index.js", bytes: live.code.length, sha256: createHash("sha256").update(live.code).digest("hex"), auth: live.jwks ? { kind: "local", project: "chat", syncShard: "global:main" } : null, directoryProtocol: 1, globalIndexes: 1, dueIndexes: 1 }, hasCrons: false, schemaVersion: "f".repeat(64), schema: schema as never },
       ...o,
     });
   };
@@ -188,6 +190,50 @@ describe("a deploy that ends between its two versions", () => {
     w.buckets.dead.clear();
     w.live.onLive = null;
     expect((await w.run([ORDERS])).indexes?.outcome).toMatchObject({ state: "ready" });
+  });
+});
+
+describe("--rebuild-index", () => {
+  it("gives the index a new build through both versions of an ordinary deploy, whatever code that is, and leaves the others' alone", async () => {
+    const w = await world();
+    await w.run([ORDERS, USERS]);
+    const [orders, users] = [(await w.record())!, (await w.record(B))!];
+    w.live.code = "export default { fetch() { return new Response('new') } }";
+    const r = await w.run([ORDERS, USERS], { rebuildIndexes: [ORDERS] });
+    expect(w.said()).toContain("orders.by_ref is built: --rebuild-index asked for it");
+    expect(deployed(w.events)).toHaveLength(2);
+    expect(r.indexes).toMatchObject({ kept: [{ id: B, build: users.build }], built: [{ id: A }], removed: [], outcome: { state: "ready" } });
+    expect((await w.record())!.build).toBeGreaterThan(orders.build);
+    expect(w.buckets.ready(A, (await w.record())!.build)).toBe(N);
+    expect((await w.record(B))!.build).toBe(users.build);
+    expect([deployExitCode(r, [ORDERS]), deployExitCode(r, [ORDERS, USERS]), deployExitCode(r)]).toEqual([0, 1, 0]);
+  });
+
+  it("an index that the schema does not have is refused before anything is uploaded, in a dry run and without any index too", async () => {
+    const w = await world();
+    await w.run([ORDERS]);
+    const calls = w.cf.calls.length;
+    for (const dryRun of [false, true]) await expect(w.run([ORDERS], { rebuildIndexes: [ORDERS, USERS], dryRun })).rejects.toThrow("--rebuild-index: the schema has no global index users.by_email (it has orders.by_ref); nothing was uploaded");
+    expect(w.cf.calls.length).toBe(calls);
+    const none = await world();
+    await expect(none.run([], { rebuildIndexes: [ORDERS] })).rejects.toThrow("(it has none)");
+    expect(none.serving()).toEqual([]);
+    expect(deployExitCode(await w.run([ORDERS], { rebuildIndexes: [ORDERS], dryRun: true }), [ORDERS])).toBe(0);
+  });
+
+  it("exits 1 when the index is not complete at the end, also when the build stopped with an error or no shard could be asked", async () => {
+    const w = await world();
+    await w.run([ORDERS]);
+    const code = async (o: Partial<DeployOptions> = {}) => deployExitCode(await w.run([ORDERS], { rebuildIndexes: [ORDERS], ...o }), [ORDERS]);
+    w.live.arm = () => ({ done: { [A]: 0 }, refused: { code: "MigrationRefused", message: "no" } });
+    expect(await code()).toBe(1);
+    w.live.arm = () => Response.json({ ok: false, error: { code: "unauthorized", message: "bad token" } }, { status: 401 });
+    const r = await w.run([ORDERS], { rebuildIndexes: [ORDERS] });
+    expect(w.said()).toContain("stopped (");
+    expect(r.indexes!.outcome).toMatchObject({ state: "incomplete" });
+    expect(deployExitCode(r, [ORDERS])).toBe(1);
+    w.live.arm = () => ({});
+    expect(await code()).toBe(0);
   });
 });
 
@@ -721,6 +767,17 @@ it("a lock of another command keeps a deploy from going live", async () => {
   await l.release();
 });
 
+it("an index that is built again and removed is named once when nobody can tell the buckets", async () => {
+  const w = await world();
+  await w.run([ORDERS]);
+  vi.stubEnv("EMBER_ADMIN_TOKEN", undefined);
+  try {
+    await expect(w.run([ORDERS], { adminToken: undefined as never, rebuildIndexes: [ORDERS] })).rejects.toThrow("about orders.by_ref, and for that it needs EMBER_ADMIN_TOKEN");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 describe("the last lines of a build", () => {
   const builds = [{ id: A, name: "orders.by_ref", build: 7 }];
   const say = (r: Parameters<typeof outcomeLines>[1]) => outcomeLines(builds, r, "prod").join("\n");
@@ -730,6 +787,11 @@ describe("the last lines of a build", () => {
     expect(say({ state: "incomplete", why: "W", shards: 2 })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    ember deploy --env prod goes on where this stopped`);
     expect(say({ state: "restart", why: "W", spent: [] })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    ember deploy --env prod builds it again, from the start`);
     expect(say({ state: "overtaken", why: "W" })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    the later deploy goes on with it`);
+    const two = [...builds, { id: B, name: "users.by_email", build: 7 }];
+    expect(outcomeLines(two, { state: "overtaken", why: "W", complete: ["users.by_email"] }, "prod")).toEqual(["  global indexes: users.by_email: complete, by a later deploy (W)", ...say({ state: "overtaken", why: "W" }).split("\n")]);
+    expect(outcomeLines(two, { state: "incomplete", why: "W", shards: 1, complete: ["users.by_email"] }, "prod")).toEqual(["  global indexes: users.by_email: complete, by another run", ...say({ state: "incomplete", why: "W", shards: 1 }).split("\n")]);
+    const done = { indexes: { kept: [], built: [], removed: [], outcome: { state: "overtaken", why: "W", complete: [ORDERS] } } } as never;
+    expect([deployExitCode(done, [ORDERS]), deployExitCode(done, [ORDERS, USERS])]).toEqual([0, 1]);
     for (const state of ["restart", "overtaken"] as const)
       expect(say({ state, why: "W", lookups: "L", ...(state === "restart" ? { spent: [] } : {}) } as never)).toBe("  warning: global indexes: orders.by_ref is not complete yet: W. L\n    ember deploy --env prod builds it again, from the start");
   });

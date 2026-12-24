@@ -233,7 +233,7 @@ export async function deletePreviousRows(exec: RegistryExec, project: string, en
 
 /**
  * `ember destroy`'s registry step, after the Worker's deletion succeeded (§7.3): the environment's `shards` rows
- * (sentinels included), `shard_buckets`, `dir_deployments`, `due_armed` and `gidx_builds` rows, and its directory, instance, `root_do_id` and
+ * (sentinels included), `shard_buckets`, `dir_deployments`, `due_armed`, `gidx_builds` and `gidx_accepted` rows, and its directory, instance, `root_do_id` and
  * `shard_ns_id` columns. Idempotent: a destroy that crashed in it is completed by its re-run. The environment's row
  * itself and its deploy history stay. The reset is a compare-and-set on both locks being free (the directory's, and a
  * deploy's that is not over): whoever took one since `destroy` checked keeps its state, and nothing is deleted (an error naming it).
@@ -253,6 +253,7 @@ export async function forgetEnvironment(exec: RegistryExec, project: string, env
   await exec("DELETE FROM dir_deployments WHERE project = ? AND env = ?", project, env);
   await exec("DELETE FROM due_armed WHERE project = ? AND env = ?", project, env);
   await exec("DELETE FROM gidx_builds WHERE project = ? AND env = ?", project, env);
+  await exec("DELETE FROM gidx_accepted WHERE project = ? AND env = ?", project, env);
   return n;
 }
 

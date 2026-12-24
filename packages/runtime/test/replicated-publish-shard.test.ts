@@ -382,7 +382,7 @@ describe("global:main publishes under the test flag", () => {
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(caps.level).toBe(43); // level 43: global indexes (#248)
+    expect(caps.level).toBe(44); // level 44: `inspect` of the index buckets (#248)
     expect(caps.features).toContain("replicas/publish");
   });
 });
