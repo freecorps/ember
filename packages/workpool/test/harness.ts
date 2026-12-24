@@ -128,6 +128,7 @@ export function harness(input: { schema: SchemaDefinition<any, any>; functions: 
 
   return {
     engine,
+    driver,
     counters,
     resetCounters: () => Object.assign(counters, { rowsRead: 0, rowsWritten: 0, scheduled: {} }),
     mutate,
@@ -187,6 +188,8 @@ export function gates() {
     releaseAll() {
       for (const r of waiting.splice(0)) r();
     },
+    /** Whoever waits now never returns. */
+    drop: () => void waiting.splice(0),
     releaseOne() {
       waiting.shift()?.();
     },

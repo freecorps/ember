@@ -17,6 +17,9 @@
 // (no DDL), `uploads` has the aggregate `count_by_status`, and the table `uploadTotals` is new.
 // #248 (slice 1b) re-recorded it (hash and DDL) on purpose: the table `inviteLinks` and its two indexes are new; the
 // other tables' manifests and DDL are byte-identical, in the same order.
+// #239 (slice 1) re-recorded only the hash of `components/workpool`: `work.convex` and `work.delayed`, optional objects in
+// `_json` that only items of the `/convex` entry have (DDL unchanged, the plan is `noop`s; the way back too, while no row
+// has them: packages/workpool/test/rollback.test.ts).
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";
