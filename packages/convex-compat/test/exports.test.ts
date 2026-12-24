@@ -67,3 +67,24 @@ test("the version the README names is the one these tests ran against", () => {
   const { version } = JSON.parse(readFileSync(file("../node_modules/convex/package.json"), "utf8")) as { version: string };
   expect(readme).toContain(`convex\` ${version}`);
 });
+
+/** What `@convex-dev/better-auth` gives a client under three of its entries, types included. */
+describe("@convex-dev/better-auth", () => {
+  const BETTER_AUTH = ["react-start", "react", "client/plugins"] as const;
+  const [their, our] = [(e: string) => file(`../node_modules/@convex-dev/better-auth/dist/${e}/index.d.ts`), (e: string) => ours(`better-auth/${e}`)];
+  const program = ts.createProgram(BETTER_AUTH.flatMap((e) => [their(e), our(e)]), { module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, customConditions: ["@freecorps/ember-source"], allowImportingTsExtensions: true, noEmit: true, skipLibCheck: true });
+  const checker = program.getTypeChecker();
+  const names = (path: string) => checker.getExportsOfModule(checker.getSymbolAtLocation(program.getSourceFile(path)!)!).map((s) => s.name);
+
+  test.each(BETTER_AUTH)("%s", (entry) => {
+    const [all, mine] = [names(their(entry)), names(our(entry))];
+    expect(mine.length).toBeGreaterThan(0);
+    expect(mine.filter((n) => !all.includes(n))).toEqual([]);
+    expect(all.filter((n) => !mine.includes(n) && !listed(n))).toEqual([]);
+  });
+
+  test("the version the README names is the one these tests ran against", () => {
+    const { version } = JSON.parse(readFileSync(file("../node_modules/@convex-dev/better-auth/package.json"), "utf8")) as { version: string };
+    expect(readme).toContain(`@convex-dev/better-auth\` ${version}`);
+  });
+});

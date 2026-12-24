@@ -24,6 +24,22 @@ describe("ConvexHttpClient", () => {
     expect(s.history).toHaveLength(0);
   });
 
+  test("a redirect is not followed: the arguments and the token go to one address", async () => {
+    const seen: unknown[] = [];
+    const redirects = async (_: unknown, init?: RequestInit) => (seen.push(init?.redirect), new Response(null, { status: 307, headers: { location: "https://elsewhere.test" } }));
+    const global = vi.spyOn(globalThis, "fetch").mockImplementation(redirects);
+    try {
+      for (const fetch of [redirects, undefined]) {
+        const c = new ConvexHttpClient("https://ember.test", { logger: false, auth: jwt("ana"), ...(fetch && { fetch }) });
+        await expect(c.query(api.me)).rejects.toMatchObject({ code: "bad_response" });
+        await expect(c.mutation(api.add, { list: "a", n: 1 })).rejects.toMatchObject({ code: "bad_response", outcome: "unknown" });
+      }
+    } finally {
+      global.mockRestore();
+    }
+    expect(seen).toEqual(["manual", "manual", "manual", "manual"]);
+  });
+
   test("a token past its `exp` is the caller's to renew: sent as it is", async () => {
     const s = makeServer({ verify });
     expect(await make(s, { auth: jwt("ana", 1) }).query(api.me)).toBe("ana");

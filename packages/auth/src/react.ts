@@ -17,6 +17,8 @@ export interface BetterAuthToken {
   /** Not known yet whether someone is signed in. */
   isLoading: boolean;
   isAuthenticated: boolean;
+  /** Whose the token is: the same while the session is, also when `fetchToken` changes. */
+  sessionId: string | undefined;
   /**
    * The session's token; null when the session has ended. Rejects when the server could not say (no network, a 5xx).
    * Another function for each session, and when what the token says changes (another active organization).
@@ -126,7 +128,8 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     },
     [authClient, now.turn, now.sid],
   );
-  return { isLoading: isPending && !isAuthenticated, isAuthenticated, fetchToken };
+  // (`now.sid`, not `sid`: in the pass that React drops for `setNow`, `fetchToken` is still the last session's.)
+  return { isLoading: isPending && !isAuthenticated, isAuthenticated, sessionId: isAuthenticated && typeof now.sid === "string" ? now.sid : undefined, fetchToken };
 }
 
 /** What is used of an `EmberClient`. */

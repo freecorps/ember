@@ -14,6 +14,8 @@ Notes of signed-in users, rendered on the server as whoever opens the page and l
 
 [`test/start.test.ts`](test/start.test.ts) runs the built app against Ember's Worker on Miniflare: many visitors at once, routes that ask for a shared cache, and the page in Chromium with everything it requests.
 
+[`test/convex.test.ts`](test/convex.test.ts) does it with an app written for Convex: the client of the public example of `@convex-dev/better-auth` ([`test/convex`](test/convex)), after `ember migrate convex-client`.
+
 ## Run
 
 ```sh

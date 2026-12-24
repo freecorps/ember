@@ -45,6 +45,6 @@ export function renderReport(r: Omit<ClientResult, "report">): string {
     out.push("", "How to take the rest one by one: \"Leaving this package\" in the README of `@freecorps/ember-convex-compat`.", "");
   }
   if (r.files.length) out.push("## Files", "", ...r.files.map((f) => `- \`${f.file}\`: ${plural(f.imports, "import")}`), "");
-  out.push("## Next steps", "", "1. Install the packages above.", "2. Type-check the clients: a name that did not move, and a function whose caller has to name its shard, are type errors.", "3. Give the clients the address of the Ember app.", "4. Remove `convex` once nothing imports it.", "");
+  out.push("## Next steps", "", "1. Install the packages above.", "2. Type-check the clients: a name that did not move, and a function whose caller has to name its shard, are type errors.", "3. Give the clients the address of the Ember app. A page on another origin cannot call an action: README of the compat package, \"The address\".", "4. Remove `convex` once nothing imports it.", "");
   return out.join("\n");
 }

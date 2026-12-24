@@ -12,6 +12,7 @@ const THEIRS: Record<string, string> = {
   "convex/browser": at("../node_modules/convex/dist/esm-types/browser/index.d.ts"),
   "convex/server": at("../node_modules/convex/dist/esm-types/server/index.d.ts"),
   "convex/values": at("../node_modules/convex/dist/esm-types/values/index.d.ts"),
+  ...Object.fromEntries(["react", "react-start", "client/plugins"].map((e) => [`@convex-dev/better-auth/${e}`, at(`../../convex-compat/node_modules/@convex-dev/better-auth/dist/${e}/index.d.ts`)])),
 };
 const options: ts.CompilerOptions = { module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, customConditions: ["@freecorps/ember-source"], allowImportingTsExtensions: true, noEmit: true, skipLibCheck: true };
 const file = (specifier: string) => {
@@ -31,6 +32,9 @@ const ITEMS: Record<string, string[]> = {
   "convex/browser": ["BaseConvexClient", "BaseConvexClientOptions", "ConvexClient", "ConvexClientOptions", "FunctionResult", "QueryJournal", "QueryToken", "SubscribeOptions"],
   "convex/values": ["AsObjectValidator", "Base64", "CommitTsPlaceholder", "ObjectFieldType", "RecordKeyValidatorJSON", "RecordValueValidatorJSON", "VCommitTs", "VFunction", "ValidatorJSON", "asObjectValidator", "convexToJson", "getConvexSize", "getDocumentSize", "jsonToConvex"],
   "@convex-dev/react-query": [],
+  "@convex-dev/better-auth/react": ["AuthClientWithCrossDomain"],
+  "@convex-dev/better-auth/react-start": [],
+  "@convex-dev/better-auth/client/plugins": ["crossDomainClient", "getCookie", "getSetCookie"],
 };
 
 describe.each(Object.keys(MODULES))("%s", (module) => {
