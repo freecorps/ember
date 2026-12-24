@@ -226,8 +226,76 @@ it("session tokens: a write of ann's is not sent again, over HTTP or on the sock
   const held = code(y.c.mutation(send, say));
   token = session("bea");
   await (y.c as unknown as { reauthAll(): Promise<void> }).reauthAll();
-  expect(await held).toEqual(["identity_changed", undefined]);
+  expect(await held).toEqual(["identity_changed", "rejected"]);
   expect(await authors()).toEqual([]);
   await y.c.mutation(send, say);
   expect(await authors()).toEqual(["bea"]);
+});
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const never = () => new Promise<string>(() => {});
+type Source = () => string;
+
+describe.each(["bob", null])("ana is revoked and her source is slow; then the app signs in %s", (to) => {
+  it("her fresh token goes on no socket: nothing of hers is shown, answered or cached after it", async () => {
+    const cache = memorySnapshotCache();
+    const set = vi.spyOn(cache, "set");
+    const x = make((async (o?: { fresh?: boolean }) => (o?.fresh ? (await pause(40), jwt("ana", undefined, "good", { iat: Math.floor(Date.now() / 1000) + 5, jti: 2 })) : jwt("ana", undefined, "good", OLD))) as unknown as Source, { snapshotCache: cache });
+    x.watch();
+    await expect.poll(() => x.who.at(-1)).toBe("ana");
+    await revoke("ana");
+    await expect.poll(() => watchAuth(x.c).getSnapshot().refreshing).toBe(true);
+    const [shown, cached] = [x.who.length, set.mock.calls.length];
+    x.c.setAuth(to ? () => jwt(to) : undefined);
+    // (The socket would answer it as who it runs as.)
+    expect(await x.c.query(whoami, {})).toBe(to);
+    await x.c.mutation(send, say);
+    expect(watchAuth(x.c).getSnapshot()).toEqual({ status: to ? "authenticated" : "unauthenticated", refreshing: false });
+    await pause(80);
+    expect(x.who.slice(shown)).not.toContain("ana");
+    expect(x.who.at(-1)).toBe(to);
+    for (const [, , e] of set.mock.calls.slice(cached)) expect(e.value).toBe(to);
+    expect(SelfWebSocket.log[0]!.sent.flat().filter((m) => m.t === "auth" && String(m.token).startsWith("x.") && atob(m.token.split(".")[1]).includes("ana"))).toEqual([]);
+    expect(await authors()).toEqual([to]);
+  });
+});
+
+it.each([["on ana's socket", true], ["before anyone signed in", false]])("a write called while bob's source is silent, %s, is not carol's", async (_, ana) => {
+  const x = make((ana ? () => jwt("ana") : never) as Source);
+  if (ana) await x.c.mutation(send, say);
+  if (ana) x.c.setAuth(never);
+  const bobs = code(x.c.mutation(send, say));
+  await pause(20);
+  x.c.setAuth(() => jwt("carol"));
+  expect(await bobs).toEqual(["identity_changed", "rejected"]);
+  await x.c.mutation(send, say);
+  expect(await authors()).toEqual([...(ana ? ["ana"] : []), "carol"]);
+});
+
+it("session tokens: what subscribes, or asks once, while the next user's source is pending never gets the user before", async () => {
+  const session = (name: string) => `sess:${name}-${shard}`;
+  for (const name of ["ann", "bea"]) auth.sessions.set(session(name), { subject: name, ttl: 60 });
+  const x = make(() => session("ann"));
+  // (On a socket that runs as ann.)
+  await x.c.mutation(send, say);
+  x.c.setAuth((() => pause(40).then(() => session("bea"))) as unknown as Source);
+  x.watch();
+  expect(await x.c.query(whoami, {})).toBe("bea");
+  await expect.poll(() => x.who.at(-1)).toBe("bea");
+  expect(x.who).not.toContain("ann");
+  expect(SelfWebSocket.log).toHaveLength(1);
+});
+
+it("a write that ran signed out, its answer lost, does not run again as who signs in", async () => {
+  const x = make(() => null);
+  await x.c.mutation(send, say);
+  SelfWebSocket.log[0]!.onmessage = () => {};
+  const lost = code(x.c.mutation(send, say));
+  await expect.poll(async () => (await authors()).length).toBe(2);
+  const [first] = SelfWebSocket.log;
+  x.c.setAuth(() => jwt("bob"));
+  first!.drop();
+  expect(await lost).toEqual(["identity_changed", "unknown"]);
+  await x.c.mutation(send, say);
+  expect(await authors()).toEqual([null, null, "bob"]);
 });
