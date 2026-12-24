@@ -20,17 +20,20 @@ export const GIDX_LIMITS = { lookups: 400, deliveries: 500 } as const;
 const lookupUnits = (w: { sources: number; rowsRead: number }): number => Math.floor(w.sources / 10 + w.rowsRead / 1000);
 const deliveryUnits = (calls: ReadonlyArray<{ pairs: readonly unknown[] }>): number => Math.max(1, Math.ceil(calls.reduce((n, c) => n + c.pairs.length, 0) / 50 + calls.length / 8));
 /**
- * After a delivery that was shed, or refused as `old`, the indexes it named are not complete for this long: that delivery may
- * have been the first news of a backlog, and by then the shard has tried again (§3.5): it waits at most `retryMs`, then at most
- * a time-out for a slot, and the call is over after another. The third is for a late alarm.
+ * After a delivery that was shed, or refused as `old` or `secret`, the indexes it named are not complete for this long: that
+ * delivery may have been the first news of a backlog, and by then the shard has tried again (§3.5): it waits at most `retryMs`, a shard
+ * that is killed just then another `fallbackMs`, then at most a time-out for a slot, and the call is over after another. The third is
+ * for a late alarm.
  */
-export const GIDX_SHED_MS = INDEX_SENDER.retryMs + 3 * INDEX_SENDER.timeoutMs;
+export const GIDX_SHED_MS = INDEX_SENDER.retryMs + INDEX_SENDER.fallbackMs + 3 * INDEX_SENDER.timeoutMs;
+/** The time is stored, this much later than it has to be, so that a bucket which sheds much writes once in so long. */
+export const GIDX_SHED_STEP_MS = 30_000;
 /** Rows per alarm turn of a sweep or a removal. */
 const WORK_ROWS = 1000;
 
 /** What the CLI tells a bucket (§3.7, §3.8). Answers as `GidxBucket`'s methods do. */
 export type GidxOp =
-  | { op: "announce"; index: string; build: number; since: number }
+  | { op: "announce"; index: string; build: number; check: string; since: number }
   | { op: "ready"; index: string; build: number; inc: string; check: string }
   | { op: "withdraw"; index: string }
   | { op: "remove"; index: string; upTo: number }
@@ -70,8 +73,6 @@ export class IndexBucket extends DirectoryObject {
   private readonly gidx: GidxBucket;
   private readonly lookups = new RateWindow();
   private readonly deliveries = new RateWindow();
-  /** Per index: until when a delivery that it did not take keeps it from being complete. In memory: after a restart the next one tells it again. */
-  private readonly shed = new Map<string, number>();
 
   constructor(storage: DurableObjectStorage, role: { kind: "gidx"; b: number }, persisted: boolean) {
     super(storage, role, persisted);
@@ -111,23 +112,27 @@ export class IndexBucket extends DirectoryObject {
     const bad = this.check(a);
     if (bad) return bad;
     const busy = this.busy("deliveries", deliveryUnits(a.calls));
-    const missed = (index: string) => void this.shed.set(index, dirNow() + GIDX_SHED_MS);
     if (busy) {
-      for (const c of a.calls) missed(c.index);
+      this.missed(a.calls);
       return busy;
     }
     const replies = this.write(a, () => a.calls.map((c) => this.gidx.receive(c)));
-    // A shard of a version from before the index was removed, while lookups come from the one after.
-    replies.forEach((r, i) => !r.ok && r.why === "old" && missed(a.calls[i]!.index));
+    // A shard of a version from before the index was removed, or with another secret, while lookups come from the right one.
+    this.missed(a.calls.filter((_, i) => ((r) => !r.ok && (r.why === "old" || r.why === "secret"))(replies[i]!)));
     return { ok: true, replies };
+  }
+
+  /** `calls` were refused: their indexes are not complete for a while. One statement each, and rarely one that writes. */
+  private missed(calls: readonly GidxMessage[]): void {
+    for (const index of new Set(calls.map((c) => c.index))) this.gidx.refused(index, dirNow() + GIDX_SHED_MS, GIDX_SHED_STEP_MS);
   }
 
   lookup(a: GidxLookupArgs): DirAnswer<Omit<ReturnType<GidxBucket["lookup"]>, "work">> {
     const bad = this.check(a) ?? this.busy("lookups", 1);
     if (bad) return bad;
-    const { work, ...r } = this.gidx.lookup(a);
+    const { work, ...r } = this.gidx.lookup(a, dirNow());
     this.lookups.charge(lookupUnits(work));
-    return { ok: true, ...r, complete: r.complete && !((this.shed.get(a.index) ?? 0) > dirNow()) };
+    return { ok: true, ...r };
   }
 
   /** The CLI's calls, saved together. `busy`: what was removed or forgotten is still being deleted, by the alarm; with no `ops` it only says that. */
@@ -135,7 +140,7 @@ export class IndexBucket extends DirectoryObject {
     const bad = this.check(a);
     if (bad) return bad;
     const run = (o: GidxOp): GidxOpAnswer => {
-      if (o.op === "announce") return this.gidx.announce(o.index, o.build, o.since);
+      if (o.op === "announce") return this.gidx.announce(o.index, o.build, o.check, o.since);
       if (o.op === "ready") return this.gidx.ready(o.index, o.build, o.inc, o.check);
       if (o.op === "forget") return this.gidx.forget(o.shard);
       if (o.op === "remove") return this.gidx.remove(o.index, o.upTo);

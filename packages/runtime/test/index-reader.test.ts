@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { action, componentBuilders, composeApp, defineApp, defineComponent, defineSchema, defineTable, gidxBucketOf, gidxDigests, gidxKeyOf, globalIndexesOf, httpActionGeneric, internalAction, mutation, unsafeRef, v, type ActionCtx, type GlobalIndexPage } from "@freecorps/ember-server";
 import { ActionRunner, type RunActionOptions, type ShardApi } from "../src/actions.ts";
 import { setEmberConfig } from "../src/config.ts";
+import { INDEX_READER, shedUntil } from "../src/index-reader.ts";
 import { RPC_RESERVE, RpcBudget } from "../src/directory-merge.ts";
 import { dirTest } from "../src/directory.ts";
 import { GIDX_LIMITS } from "../src/index-bucket.ts";
@@ -22,7 +23,7 @@ const vars = env as unknown as { EMBER_GIDX: string | undefined; EMBER_DIRECTORY
 const boxes = () => defineTable({ address: v.string() }).index("by_address", ["address"], { global: true });
 const mail = defineSchema({ tables: { boxes: boxes() } });
 const c = componentBuilders<typeof mail>();
-const find = { args: { address: v.string() }, handler: (ctx: unknown, a: { address: string }) => (ctx as ActionCtx).directory.lookup("boxes.by_address" as never, [a.address] as never) };
+const find = { args: { address: v.string(), cursor: v.optional(v.string()) }, handler: (ctx: unknown, a: { address: string; cursor?: string }) => (ctx as ActionCtx).directory.lookup("boxes.by_address", [a.address], { cursor: a.cursor ?? null }) };
 const { schema, functions } = composeApp({
   schema: defineSchema({ tables: { boxes: boxes() } }),
   functions: {
@@ -40,12 +41,12 @@ const ids = Object.fromEntries(globalIndexesOf(schema.manifest).map((i) => [i.na
 const IX = ids["boxes.by_address"]!;
 
 const fresh = () => `org:${crypto.randomUUID().slice(0, 12)}`;
-/** An address no other test uses, in a bucket of its own unless the test's shed or failure is over. */
+/** An address no other test uses; its bucket may be one that another test used. */
 const addr = () => `a-${crypto.randomUUID()}@example.test`;
 const bucketOf = (address: string) => gidxBucketOf(IX, gidxKeyOf([address]), N);
 const runner = (budget?: RpcBudget) => new ActionRunner(app, env as never, (s) => shardStub(s) as unknown as ShardApi, budget ? { budget } : {});
-const call = async (fn: string, address: string, o: RunActionOptions = { internal: true }, budget?: RpcBudget) => {
-  const r = await runner(budget).run(fn, { address }, "global:main", null, o);
+const call = async (fn: string, address: string, o: RunActionOptions = { internal: true }, budget?: RpcBudget, cursor?: string) => {
+  const r = await runner(budget).run(fn, { address, ...(cursor === undefined ? {} : { cursor }) }, "global:main", null, o);
   return r.ok ? (r.value as unknown as GlobalIndexPage) : r.error;
 };
 const put = async (shard: string, address: string) => {
@@ -60,8 +61,9 @@ const ready = async (address: string, build = 1) => {
     if (!r.ok) throw new Error(r.message);
     return r.answers[0] as unknown as { inc: string };
   };
-  const { inc } = await manage({ op: "announce", index: IX, build, since: 0 });
-  await manage({ op: "ready", index: IX, build, inc, check: (await gidxDigests(SECRET)).check });
+  const { check } = await gidxDigests(SECRET);
+  const { inc } = await manage({ op: "announce", index: IX, build, check, since: 0 });
+  await manage({ op: "ready", index: IX, build, inc, check });
 };
 type Lookup = Shard["gidxLookup"];
 /** Every lookup that reaches a bucket, answered by `on`, or by the bucket. */
@@ -81,6 +83,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.restoreAllMocks();
+  // Else the next test may get a bucket that this one left as shed: 1 in 32.
+  shedUntil.clear();
   dirTest.layout = undefined;
   dirTest.now = undefined;
   vars.EMBER_DIRECTORY_SECRET = vars.EMBER_GIDX = undefined;
@@ -116,6 +120,17 @@ describe("ctx.directory", () => {
     const route = { path: "/hook", method: "POST", scope: [], handler: httpActionGeneric(async (ctx) => Response.json(await find.handler(ctx, { address: a }))) };
     const res = await runner().runHttp(route as never, new Request("http://ember.test/hook", { method: "POST" }), null);
     expect([res.status, await res.json()]).toMatchObject([200, { claimants: [] }]);
+  });
+
+  it("a cursor goes to the bucket as it came, and one of another key goes nowhere", async () => {
+    const [a, b] = [addr(), addr()];
+    const seen = network(async () => ({ ok: true, claimants: [], cursor: null, complete: true }));
+    const dk = await (await gidxDigests(SECRET)).of(IX, gidxKeyOf([a]));
+    const cursor = `inc:7:${[...dk.subarray(0, 6)].map((x) => x.toString(16).padStart(2, "0")).join("")}`;
+    expect(await call("boxes:find", a, { internal: true }, undefined, cursor)).toMatchObject({ complete: true });
+    expect(seen.mock.calls.map(([x]) => x.cursor)).toEqual([cursor]);
+    for (const [address, other] of [[b, cursor], [a, "inc:7"], [a, "inc:999999:000000000000"]] as const) expect(await call("boxes:find", address, { internal: true }, undefined, other)).toMatchObject({ code: "InvalidCursor" });
+    expect(seen).toHaveBeenCalledTimes(1);
   });
 
   it("a component's name for a table is its own table", async () => {
@@ -154,11 +169,29 @@ describe("a bucket without an answer", () => {
     expect(seen).toHaveBeenCalledTimes(2);
   });
 
+  it("one that never answers is given up after 5 s, twice", async () => {
+    expect(INDEX_READER).toMatchObject({ attempts: 2, timeoutMs: 5_000 });
+    INDEX_READER.timeoutMs = 100;
+    try {
+      const seen = network(() => new Promise(() => {}));
+      expect(await call("boxes:find", addr())).toMatchObject({ code: "Unavailable", data: { reason: "directory" } });
+      expect(seen).toHaveBeenCalledTimes(2);
+    } finally {
+      INDEX_READER.timeoutMs = 5_000;
+    }
+  });
+
   it("one that is overloaded, or that knows another layout, is asked once", async () => {
     let seen = network(async () => Promise.reject(Object.assign(new Error("overloaded"), { overloaded: true })));
-    expect(await call("boxes:find", addr())).toMatchObject({ code: "Unavailable" });
+    const a = addr();
+    // The isolate then leaves it alone for a while, as one that sheds.
+    for (const _ of [1, 2]) expect(await call("boxes:find", a)).toMatchObject({ code: "Unavailable", data: { reason: "directory", retryAfterMs: expect.any(Number) } });
     expect(seen).toHaveBeenCalledTimes(1);
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + INDEX_READER.overloadedMs);
+    expect(await call("boxes:find", a)).toMatchObject({ code: "Unavailable" });
+    expect(seen).toHaveBeenCalledTimes(2);
     vi.restoreAllMocks();
+    shedUntil.clear();
     seen = network(async () => ({ ok: false, code: "DirectoryMismatch", reason: "n", message: "another layout" }));
     expect(await call("boxes:find", addr())).toMatchObject({ code: "Unavailable", data: { reason: "protocol" } });
     expect(seen).toHaveBeenCalledTimes(1);

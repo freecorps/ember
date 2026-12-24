@@ -13,8 +13,10 @@ export type DirectoryReaderOptions = {
   tables: ReadonlyMap<string, string>;
   /** The public action that runs, which may not ask: the answer crosses tenants (§3.5). Null: an internal or HTTP action. */
   forbidden: string | null;
+  /** The digest that stands for the key (`gidxDigests`). */
+  digest(index: GidxIndex, key: Uint8Array): Promise<Uint8Array>;
   /** One page of one bucket. Throws when it has no answer: never an empty page. */
-  ask(index: GidxIndex, key: Uint8Array, cursor: string | null): Promise<GlobalIndexPage>;
+  ask(index: GidxIndex, key: Uint8Array, dk: Uint8Array, cursor: string | null): Promise<GlobalIndexPage>;
 };
 
 type Known = GidxIndex & { shapes: Array<Shape | undefined> };
@@ -44,9 +46,11 @@ export function directoryReader(o: DirectoryReaderOptions): DirectoryReader<AnyD
       const shape = index.shapes[i];
       if (shape && !validate(shape, key[i], { acceptId: () => true }).ok) throw invalid(`${name}: the value for ${f} is not one that the schema allows`);
     });
+    const bytes = gidxKeyOf(key);
+    const dk = await o.digest(index, bytes);
     const cursor = options.cursor ?? null;
-    if (cursor !== null && !gidxCursor(cursor)) throw new EmberError("InvalidCursor", "ctx.directory.lookup: not a cursor of a lookup");
-    return o.ask(index, gidxKeyOf(key), cursor);
+    if (cursor !== null && (typeof cursor !== "string" || !gidxCursor(cursor, dk))) throw new EmberError("InvalidCursor", "ctx.directory.lookup: not a cursor of a lookup of this key");
+    return o.ask(index, bytes, dk, cursor);
   };
   return { lookup } as unknown as DirectoryReader<AnyDataModel>;
 }

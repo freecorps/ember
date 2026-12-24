@@ -46,15 +46,16 @@ export type GidxCall = {
   pairs: Array<GidxPair & { present: boolean }>;
 } & ({ kind: "batch"; ep: number } | { kind: "open"; was: string | null });
 
-/** A call as the bucket gets it: the source shard's name, and the digest in the place of each key. */
-export type GidxMessage = { shard: string } & (GidxCall extends infer C ? (C extends GidxCall ? Omit<C, "b" | "pairs"> & { pairs: Array<{ dk: Uint8Array; id: string; present: boolean }> } : never) : never);
+/** A call as the bucket gets it: the source shard's name, the check value of its secret, and the digest in the place of each key. */
+export type GidxMessage = { shard: string; check: string } & (GidxCall extends infer C ? (C extends GidxCall ? Omit<C, "b" | "pairs"> & { pairs: Array<{ dk: Uint8Array; id: string; present: boolean }> } : never) : never);
 
 /**
  * A bucket's answer. `behind`: the batch is not of the source's current epoch, or older than its mark. `unknown`: no such
  * source. `held`: an opening that names the wrong nonce to replace; `nonce` is the right one (null: it has none). `old`: the
- * index was removed since the caller's build; the shard calls `failed`, and the lane waits for a newer version of it.
+ * index was removed since the caller's build. `secret`: the digests are of another secret than the build's. After these two
+ * the shard calls `failed`, and the lane waits for another version of it.
  */
-export type GidxReply = { ok: true; ep: number } | { ok: false; why: "behind" | "unknown" } | { ok: false; why: "old" } | { ok: false; why: "held"; nonce: string | null };
+export type GidxReply = { ok: true; ep: number } | { ok: false; why: "behind" | "unknown" } | { ok: false; why: "old" } | { ok: false; why: "secret" } | { ok: false; why: "held"; nonce: string | null };
 
 /** A global index as the shard's side needs it. */
 export type GidxIndex = {
@@ -157,7 +158,7 @@ type IndexState = { epoch: string; build: number; since: number };
 type Job = { index: string | null; b: number | null; build: number; cursor: number | null; open: Uint8Array | null };
 type Bound = GidxIndex & { layout: Layout; select: string };
 
-/** A lane with something to send, not before `nextAt`: 0, unless its last call failed. `hung`: that one got no answer. */
+/** A lane with something to send, not before `nextAt`: 0, unless its last call failed. `hung`: that one got no answer, else it was refused. */
 export type GidxWork = { index: string; b: number; nextAt: number; hung?: true };
 
 export type GidxSourceOptions = {
@@ -456,7 +457,7 @@ export class GidxSource {
   }
 
   /** The bucket's answer to `call`. `epoch`: the engine's, for a bucket that says this shard went back. */
-  answer(call: GidxCall, reply: Exclude<GidxReply, { why: "old" }>, epoch: string): void {
+  answer(call: GidxCall, reply: Exclude<GidxReply, { why: "old" } | { why: "secret" }>, epoch: string): void {
     const { index, b } = call;
     const k = laneKey(index, b);
     const mine = this.inFlight.get(k);
@@ -692,24 +693,29 @@ export const GIDX_BUCKET_DDL: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS _ember_gidx_sources_more ON _ember_gidx_sources (ix, build) WHERE more = 1",
   `CREATE INDEX IF NOT EXISTS _ember_gidx_sources_gone ON _ember_gidx_sources (ver) WHERE ${IS_FORGOTTEN}`,
   // `index_id` null: removed, and `drop` deletes what this row had. `build`: the highest heard of. `ready`: the last one
-  // of which every shard is known to be done. `inc`: changes when the bucket loses its data or `ready` is taken back, so
+  // of which every shard is known to be done. `secret`: the check value of the secret that the entries of `build` are made
+  // with. `shed`: a delivery was refused, and the index is not complete before then. `inc`: changes when the bucket loses its data or `ready` is taken back, so
   // that a late `ready` finds another one. `since`: a call for an earlier build is from before the index was removed.
-  "CREATE TABLE IF NOT EXISTS _ember_gidx_indexes (ix INTEGER PRIMARY KEY AUTOINCREMENT, index_id TEXT UNIQUE, inc TEXT NOT NULL, build INTEGER NOT NULL, ready INTEGER NOT NULL, secret TEXT, since INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS _ember_gidx_indexes (ix INTEGER PRIMARY KEY AUTOINCREMENT, index_id TEXT UNIQUE, inc TEXT NOT NULL, build INTEGER NOT NULL, ready INTEGER NOT NULL, secret TEXT, since INTEGER NOT NULL, shed REAL NOT NULL DEFAULT 0)",
   // The pass over the entries that is owed, if any. `at`: when it begins. `cursor`: where it is (null: it has not begun).
   // `again`: another one follows, after the wait (1) or at once (2), since entries became void behind it.
   "CREATE TABLE IF NOT EXISTS _ember_gidx_sweep (one INTEGER PRIMARY KEY CHECK (one = 1), pass INTEGER NOT NULL, at INTEGER NOT NULL, cursor TEXT, again INTEGER NOT NULL DEFAULT 0)",
 ];
 
 type Source = { src: number; ep: number; nonce: string; ver: number; more: boolean; floor: number };
-type IndexRow = { ix: number; inc: string; build: number; ready: number; secret: string | null; since: number };
+type IndexRow = { ix: number; inc: string; build: number; ready: number; secret: string | null; since: number; shed: number };
+
+/** The part of a key's digest that its cursors carry. */
+const cursorKey = (dk: Uint8Array): string => [...dk.subarray(0, 6)].map((x) => x.toString(16).padStart(2, "0")).join("");
 
 /**
- * A lookup's cursor: the last source of its page, and the bucket's `inc` at the time. A bucket that lost its data gives its sources
- * other numbers, so a page after one of the old ones could pass over a claimant. Null: not a cursor.
+ * A lookup's cursor: the last source of its page, the bucket's `inc` at the time, and a part of the key's digest. A bucket that lost
+ * its data gives its sources other numbers, and with another key the sources up to that one were never looked at: either way a
+ * page could pass over a claimant. Null: not a cursor of a lookup of `dk`.
  */
-export function gidxCursor(cursor: unknown): { inc: string; src: number } | null {
-  const m = typeof cursor === "string" ? /^(\w{1,64}):(\d{1,15})$/.exec(cursor) : null;
-  return m && { inc: m[1]!, src: Number(m[2]) };
+export function gidxCursor(cursor: string, dk: Uint8Array): { inc: string; src: number } | null {
+  const m = /^(\w{1,64}):(\d{1,15}):([0-9a-f]{12})$/.exec(cursor);
+  return m && m[3] === cursorKey(dk) ? { inc: m[1]!, src: Number(m[2]) } : null;
 }
 
 /** What a lookup asks a bucket. `build` and `check`: what the asking version and its secret expect. */
@@ -731,15 +737,18 @@ export class GidxBucket {
 
   private index(id: string): IndexRow | undefined {
     const r = this.exec("SELECT * FROM _ember_gidx_indexes WHERE index_id = ?", id)[0];
-    return r && { ix: Number(r.ix), inc: r.inc as string, build: Number(r.build), ready: Number(r.ready), secret: r.secret as string | null, since: Number(r.since) };
+    return r && { ix: Number(r.ix), inc: r.inc as string, build: Number(r.build), ready: Number(r.ready), secret: r.secret as string | null, since: Number(r.since), shed: Number(r.shed) };
   }
 
-  /** The index's row, which now knows of `build`. */
-  private heard(id: string, build: number): IndexRow {
+  /** The index's row, which now knows of `build` and the secret its entries are made with. */
+  private heard(id: string, build: number, check: string): IndexRow {
     const row = this.index(id);
-    if (!row) this.exec("INSERT INTO _ember_gidx_indexes (index_id, inc, build, ready, since) VALUES (?, ?, ?, 0, 0)", id, this.nonce(), build);
-    else if (build > row.build) this.exec("UPDATE _ember_gidx_indexes SET build = ? WHERE ix = ?", build, row.ix);
-    else return row;
+    if (!row) this.exec("INSERT INTO _ember_gidx_indexes (index_id, inc, build, ready, secret, since) VALUES (?, ?, ?, 0, ?, 0)", id, this.nonce(), build, check);
+    else if (build > row.build) {
+      this.exec("UPDATE _ember_gidx_indexes SET build = ?, secret = ? WHERE ix = ?", build, check, row.ix);
+      // What was `ready` is of digests that this secret does not give.
+      if (row.secret !== null && row.secret !== check) this.exec("UPDATE _ember_gidx_indexes SET ready = 0 WHERE ix = ?", row.ix);
+    } else return row;
     return this.index(id)!;
   }
 
@@ -750,7 +759,10 @@ export class GidxBucket {
 
   /** A shard's call (§3.3 step 4), all or nothing in the caller's transaction. */
   receive(m: GidxMessage): GidxReply {
-    if (m.build < (this.index(m.index)?.since ?? 0)) return { ok: false, why: "old" };
+    const known = this.index(m.index);
+    if (known && m.build < known.since) return { ok: false, why: "old" };
+    // Acknowledged, the pairs would be gone from the shard, and under the right secret no lookup would find them.
+    if (known && m.build <= known.build && known.secret !== null && known.secret !== m.check) return { ok: false, why: "secret" };
     let s: Omit<Source, "src"> & { src?: number } | undefined = this.source(m.shard, m.index);
     if (m.kind === "batch") {
       if (!s) return { ok: false, why: "unknown" };
@@ -761,7 +773,7 @@ export class GidxBucket {
       if (s) s = { ...s, ep: s.ep + 1, nonce: m.nonce, ver: -1, more: true };
     }
     if (s && m.v < s.ver) return { ok: false, why: "behind" };
-    const { ix, build } = this.heard(m.index, m.build);
+    const { ix, build } = this.heard(m.index, m.build, m.check);
     // A new source begins at the epoch of its number, which no source ever had: a late opening of a lane that the bucket
     // has forgotten since must not find the lane's own `(nonce, ep)` again, or the lane would go on as if nothing happened.
     const next = s ? 0 : 1 + Number(this.exec("SELECT COALESCE(MAX(seq), 0) AS n FROM sqlite_sequence WHERE name = '_ember_gidx_sources'")[0]!.n);
@@ -785,39 +797,52 @@ export class GidxBucket {
    * One page of the claimants of a key (§3.4, §3.5). `complete` is about the index, not about this page.
    * `work`: the sources it went through, void ones too, and the rows it read.
    */
-  lookup(l: GidxLookup): { claimants: GlobalIndexClaimant[]; cursor: string | null; complete: boolean; work: { sources: number; rowsRead: number } } {
+  lookup(l: GidxLookup, now = this.now()): { claimants: GlobalIndexClaimant[]; cursor: string | null; complete: boolean; work: { sources: number; rowsRead: number } } {
     const ix = this.index(l.index);
     if (!ix) return { claimants: [], cursor: null, complete: false, work: { sources: 0, rowsRead: 0 } };
-    const from = l.cursor ? gidxCursor(l.cursor) : { inc: ix.inc, src: 0 };
-    if (!from) throw new RangeError("lookup: not a cursor");
+    const from = l.cursor ? gidxCursor(l.cursor, l.dk) : { inc: ix.inc, src: 0 };
+    if (!from) throw new RangeError("lookup: not a cursor of this key");
     // From before a loss: this page is the first one again, and says that the pages read do not add up.
     const same = from.inc === ix.inc;
     const after = same ? from.src : 0;
-    // From source to source, not over their entries: one shard may have the key in a million rows.
+    // From source to source, not over their entries: one shard may have the key in a million rows. Those of a source that
+    // does not count are not read. Those below a floor are, until the sweep has deleted them.
     const { rows, rowsRead } = this.driver.exec(
       `WITH RECURSIVE k (src, n) AS (
           SELECT (SELECT MIN(src) FROM _ember_gidx WHERE ix = ?1 AND dk = ?2 AND src > ?3), 1
           UNION ALL SELECT (SELECT MIN(src) FROM _ember_gidx WHERE ix = ?1 AND dk = ?2 AND src > k.src), n + 1 FROM k WHERE src IS NOT NULL AND n <= ${GIDX_PAGE})
-        SELECT k.src, s.shard, (SELECT json_group_array(id) FROM (SELECT id FROM _ember_gidx WHERE ix = ?1 AND dk = ?2 AND src = k.src AND ep >= s.floor ORDER BY id LIMIT ${GIDX_IDS + 1})) AS ids
+        SELECT k.src, s.shard, CASE WHEN s.src IS NOT NULL THEN (SELECT json_group_array(id) FROM (SELECT id FROM _ember_gidx WHERE ix = ?1 AND dk = ?2 AND src = k.src AND ep >= s.floor ORDER BY id LIMIT ${GIDX_IDS + 1})) END AS ids
         FROM k LEFT JOIN _ember_gidx_sources s ON s.src = k.src AND s.build >= ?4 AND NOT (${IS_FORGOTTEN})
         WHERE k.src IS NOT NULL ORDER BY k.n`,
       ix.ix, l.dk, after, ix.ready,
     );
     // The one above the page only says that there is another.
-    const cursor = rows.length > GIDX_PAGE ? `${ix.inc}:${rows[GIDX_PAGE - 1]!.src}` : null;
+    const cursor = rows.length > GIDX_PAGE ? `${ix.inc}:${rows[GIDX_PAGE - 1]!.src}:${cursorKey(l.dk)}` : null;
     const claimants = rows.slice(0, GIDX_PAGE).flatMap((r): GlobalIndexClaimant[] => {
       const ids = r.shard === null ? [] : (JSON.parse(r.ids as string) as GlobalIndexClaimant["ids"]);
       return ids.length ? [{ shard: r.shard as string, ids: ids.slice(0, GIDX_IDS), more: ids.length > GIDX_IDS }] : [];
     });
     // A version from before a removal, put back: the shards that run it are refused, so what they write is not here.
-    const complete = same && l.build > 0 && l.build >= ix.since && ix.ready >= l.build && ix.secret === l.check && this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND more = 1 AND build >= ? LIMIT 1", ix.ix, ix.ready).length === 0;
+    const complete = same && ix.shed <= now && l.build > 0 && l.build >= ix.since && ix.ready >= l.build && ix.secret === l.check && this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND more = 1 AND build >= ? LIMIT 1", ix.ix, ix.ready).length === 0;
     return { claimants, cursor, complete, work: { sources: rows.length, rowsRead } };
+  }
+
+  /**
+   * A delivery of `index` was refused: it is not complete before `until` (§3.5). Stored, since an idle bucket leaves the memory within
+   * seconds. `step` later than asked, so that a bucket which refuses many writes once per `step`. False: nothing to write.
+   */
+  refused(index: string, until: number, step: number): boolean {
+    const row = this.index(index);
+    if (!row || row.shed >= until) return false;
+    this.exec("UPDATE _ember_gidx_indexes SET shed = ? WHERE ix = ?", until + step, row.ix);
+    return true;
   }
 
   // ---- builds (§3.7)
 
   /**
-   * `build` begins. `inc`: what `ready` has to bring back. Before a shard can learn of the build (the CLI deploys after): a
+   * `build` begins, and `check` is of the secret its entries are made with. The same build with another secret loses its `inc`: the
+   * shards that are done with it will not send their rows again. `inc`: what `ready` has to bring back. Before a shard can learn of the build (the CLI deploys after): a
    * bucket that lost what a shard had sent for it must have another `inc` by then.
    *
    * `since`: the number after the last removal of the index, which the registry keeps (0: there was none). A version
@@ -826,18 +851,19 @@ export class GidxBucket {
    * `least`: if it is above `build`, the registry went back or another deploy removed the index meanwhile. The CLI then
    * starts again with a number that is not below it.
    */
-  announce(index: string, build: number, since = 0): { inc: string; least: number } {
-    const row = this.heard(index, build);
+  announce(index: string, build: number, check: string, since = 0): { inc: string; least: number } {
+    const row = this.heard(index, build, check);
+    if (build === row.build && row.secret !== check) this.exec("UPDATE _ember_gidx_indexes SET secret = ?, ready = 0, inc = ? WHERE ix = ?", check, this.nonce(), row.ix);
     if (since > row.since) this.exec("UPDATE _ember_gidx_indexes SET since = ?, ready = 0, inc = ? WHERE ix = ?", since, this.nonce(), row.ix);
     const now = this.index(index)!;
     return { inc: now.inc, least: Math.max(now.build, now.since) };
   }
 
-  /** Every shard is done with `build`. False: this bucket lost its data, or `ready` was taken back, since `announce`. */
+  /** Every shard is done with `build`. False: this bucket lost its data, `ready` was taken back or the secret is another one, since `announce`. */
   ready(index: string, build: number, inc: string, check: string): boolean {
     const row = this.index(index);
-    if (!row || row.inc !== inc || build < row.since) return false;
-    if (build >= row.ready) this.exec("UPDATE _ember_gidx_indexes SET ready = ?, secret = ? WHERE ix = ?", build, check, row.ix);
+    if (!row || row.inc !== inc || build < row.since || row.secret !== check) return false;
+    if (build >= row.ready) this.exec("UPDATE _ember_gidx_indexes SET ready = ? WHERE ix = ?", build, row.ix);
     if (this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND build < ? LIMIT 1", row.ix, build).length) this.oweSweep(false);
     return true;
   }

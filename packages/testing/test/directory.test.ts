@@ -66,6 +66,8 @@ describe("ctx.directory in emberTest", () => {
     const second = await ask(t, "identities.by_team", [1], { cursor: first.cursor });
     expect([first.claimants.length, second.claimants.length, second.cursor]).toEqual([100, 1, null]);
     expect(new Set([...first.claimants, ...second.claimants].map((x) => x.shard)).size).toBe(101);
+    // Of this key alone.
+    for (const team of [2, 3, 4, 5, 6]) await expect(ask(t, "identities.by_team", [team], { cursor: first.cursor })).rejects.toMatchObject({ code: "InvalidCursor" });
   });
 
   test("failNext makes lookups fail, too", async () => {
@@ -92,6 +94,6 @@ describe("ctx.directory in emberTest", () => {
       const e = (await ask(t, BY, key).catch((x: unknown) => x)) as { code: string; message: string };
       expect([e.code, e.message.includes("secret")], JSON.stringify(key)).toEqual(["ValidationError", false]);
     }
-    for (const cursor of ["x", "", "1", "a:-1", "a:b", 7, {}]) await expect(ask(t, "identities.by_team", [1], { cursor }), String(cursor)).rejects.toMatchObject({ code: "InvalidCursor" });
+    for (const cursor of ["x", "", "1", "a:-1", "a:b", "a:1", "a:1:000000000000", 7, {}]) await expect(ask(t, "identities.by_team", [1], { cursor }), String(cursor)).rejects.toMatchObject({ code: "InvalidCursor" });
   });
 });

@@ -5,7 +5,8 @@ import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DIR_PROTOCOL, GIDX_SWEEP_MS, type GidxMessage } from "@freecorps/ember-server";
 import { dirRoleOfName, dirTest } from "../src/directory.ts";
-import { GIDX_LIMITS, GIDX_SHED_MS, type GidxOp, type GidxOpAnswer, type IndexBucket } from "../src/index-bucket.ts";
+import { GIDX_LIMITS, GIDX_SHED_MS, GIDX_SHED_STEP_MS, type GidxOp, type GidxOpAnswer, type IndexBucket } from "../src/index-bucket.ts";
+import { INDEX_SENDER } from "../src/index-sender.ts";
 import type { Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { dirStub, gidxStub } from "../src/stubs.ts";
@@ -22,14 +23,14 @@ const rows = (b: number, sql: string) => onStorage(stub(b), (s) => [...s.sql.exe
 const tables = (s: DurableObjectStorage) => s.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name").toArray().map((r) => String(r.name));
 
 /** A shard's first call: it has rows `ids` with the key `key`, and nothing else to send unless `more`. */
-const opening = (shard: string, key: number, ids: string[], o: Partial<GidxMessage> = {}): GidxMessage => ({ kind: "open", shard, index: IX, build: 1, was: null, nonce: `n-${shard}`, v: 1, more: false, pairs: ids.map((id) => ({ dk: dk(key), id, present: true })), ...o }) as GidxMessage;
+const opening = (shard: string, key: number, ids: string[], o: Partial<GidxMessage> = {}): GidxMessage => ({ kind: "open", shard, check: "s", index: IX, build: 1, was: null, nonce: `n-${shard}`, v: 1, more: false, pairs: ids.map((id) => ({ dk: dk(key), id, present: true })), ...o }) as GidxMessage;
 const receive = async (b: number, ...calls: GidxMessage[]) => stub(b).gidxReceive({ ...L, b, calls });
 const lookup = async (b: number, key: number, build = 1) => stub(b).gidxLookup({ ...L, b, index: IX, dk: dk(key), build, check: "s" });
 const manage = async (b: number, ...ops: GidxOp[]) => stub(b).gidxManage({ ...L, b, ops });
 const incOf = (x: GidxOpAnswer): string => (x as Exclude<GidxOpAnswer, boolean>).inc;
 /** The bucket is ready for build 1. */
 async function ready(b: number, build = 1): Promise<void> {
-  const a = await manage(b, { op: "announce", index: IX, build, since: 0 });
+  const a = await manage(b, { op: "announce", index: IX, build, check: "s", since: 0 });
   if (!a.ok) throw new Error(a.message);
   expect(await manage(b, { op: "ready", index: IX, build, inc: incOf(a.answers[0]!), check: "s" })).toMatchObject({ ok: true, answers: [true] });
 }
@@ -211,6 +212,11 @@ describe("the limits", () => {
     expect([await lookup(b, 1), await lookup(b, 2)]).toMatchObject([{ claimants: [] }, { claimants: [] }]);
     await taken(11, () => lookup(b, 1), GIDX_LIMITS.lookups, 30_000);
     await taken(6, () => lookup(b, 2), GIDX_LIMITS.lookups, 40_000);
+    // A source that does not count at all: its entries are not read.
+    await onStorage(stub(b), (s) => void s.sql.exec("UPDATE _ember_gidx_sources SET build = 0 WHERE shard = 'org:void'"));
+    await onStorage(stub(b), (s) => void s.sql.exec("UPDATE _ember_gidx_indexes SET ready = 1"));
+    await taken(1, () => lookup(b, 2), GIDX_LIMITS.lookups, 45_000);
+    await onStorage(stub(b), (s) => void s.sql.exec("UPDATE _ember_gidx_indexes SET ready = 0"));
     await taken(Math.ceil(many / 50 + 1 / 8), () => receive(b, opening("org:a", 3, ids(many))), GIDX_LIMITS.deliveries, 50_000);
     await taken(4, () => receive(b, ...Array.from({ length: 32 }, () => opening("org:a", 3, []))), GIDX_LIMITS.deliveries, 60_000);
   });
@@ -235,7 +241,13 @@ describe("the limits", () => {
     expect(got).toEqual([Math.ceil(GIDX_LIMITS.lookups / 11), GIDX_LIMITS.deliveries]);
   });
 
-  it("a shed delivery changes nothing, and its index is not complete for 90 s after the last one", async () => {
+  it("the time that a shed delivery keeps an index from being complete covers the shard's next try, whatever happens to it", () => {
+    // Its longest wait, the alarm behind a run that is killed as it ends, a slot, the call, and a late alarm.
+    const { retryMs, fallbackMs, timeoutMs } = INDEX_SENDER;
+    expect([retryMs, fallbackMs, timeoutMs, GIDX_SHED_MS]).toEqual([60_000, 30_000, 10_000, 120_000]);
+  });
+
+  it("a shed delivery changes nothing, and its index is not complete for two minutes after the last one, also once the bucket was idle and left the memory", async () => {
     dirTest.now = () => at;
     const b = 15;
     await receive(b, opening("org:a", 1, ["a"]));
@@ -248,7 +260,28 @@ describe("the limits", () => {
       const r = await lookup(b, 1);
       return r.ok && [r.claimants.map((c) => c.shard), r.complete];
     };
-    expect([await seen(10), await seen(GIDX_SHED_MS - 1), await seen(GIDX_SHED_MS)]).toEqual([[["org:a"], false], [["org:a"], false], [["org:a"], true]]);
+    const over = GIDX_SHED_MS + GIDX_SHED_STEP_MS;
+    expect([await seen(10), await seen(GIDX_SHED_MS - 1)]).toEqual([[["org:a"], false], [["org:a"], false]]);
+    await evictDurableObject(stub(b));
+    expect([await seen(GIDX_SHED_MS - 1), await seen(over - 1), await seen(over)]).toEqual([[["org:a"], false], [["org:a"], false], [["org:a"], true]]);
+  });
+
+  it("a bucket that sheds all the time writes so once in 30 s, and the last one counts in full", async () => {
+    const b = 26;
+    dirTest.now = () => at;
+    await ready(b);
+    const until = await inOneTurn(b, (bucket, _count, s) => {
+      const out: number[] = [];
+      for (const ms of [0, 1, 29_999, 30_000, 30_001]) {
+        dirTest.now = () => at + ms;
+        for (let i = 0; i <= GIDX_LIMITS.deliveries; i++) bucket.receive({ ...L, b, calls: [] });
+        expect(bucket.receive({ ...L, b, calls: [opening("org:b", 1, ["b"])] })).toMatchObject({ code: "DirectoryBusy" });
+        out.push(Number(s.sql.exec("SELECT shed FROM _ember_gidx_indexes").one().shed) - at);
+      }
+      return out;
+    });
+    const first = GIDX_SHED_MS + GIDX_SHED_STEP_MS;
+    expect(until).toEqual([first, first, first, first, first + 30_001]);
   });
 
   it("a call from a version before the index was removed is refused, and counts as a shed delivery", async () => {
@@ -260,8 +293,17 @@ describe("the limits", () => {
     const other = opening("org:b", 1, ["b"], { index: "00000000000000b2" });
     expect(await receive(b, opening("org:old", 1, ["a"], { build: 1 }), other)).toMatchObject({ replies: [{ ok: false, why: "old" }, { ok: true }] });
     expect(await lookup(b, 1, 3)).toMatchObject({ claimants: [], complete: false });
-    dirTest.now = () => at + GIDX_SHED_MS;
+    dirTest.now = () => at + GIDX_SHED_MS + GIDX_SHED_STEP_MS;
     expect(await lookup(b, 1, 3)).toMatchObject({ complete: true });
+  });
+
+  it("so is a call of the same build under another secret", async () => {
+    dirTest.now = () => at;
+    const b = 25;
+    await ready(b);
+    expect(await receive(b, opening("org:a", 1, ["a"], { check: "other" }))).toMatchObject({ replies: [{ ok: false, why: "secret" }] });
+    expect(await lookup(b, 1)).toMatchObject({ claimants: [], complete: false });
+    expect(await receive(b, opening("org:a", 1, ["a"]))).toMatchObject({ replies: [{ ok: true }] });
   });
 });
 
@@ -310,7 +352,7 @@ describe("what is void is deleted by the alarm", () => {
     await inOneTurn(b, (bucket) => {
       bucket.manage({ ...L, b, ops: [{ op: "remove", index: IX, upTo: 6 }] });
       bucket.work();
-      bucket.manage({ ...L, b, ops: [{ op: "announce", index: IX, build: 7, since: 7 }] });
+      bucket.manage({ ...L, b, ops: [{ op: "announce", index: IX, build: 7, check: "s", since: 7 }] });
       bucket.receive({ ...L, b, calls: [opening("org:a", 1, ["back"], { build: 7 })] });
     });
     await idle(b);

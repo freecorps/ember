@@ -46,7 +46,7 @@ export class HarnessDirectory {
       const driver = createNodeSqliteDriver();
       for (const s of GIDX_BUCKET_DDL) driver.exec(s);
       x = { driver, bucket: new GidxBucket(driver, undefined, undefined, this.now) };
-      for (const i of this.indexes) x.bucket.ready(i.id, BUILD, x.bucket.announce(i.id, BUILD).inc, check);
+      for (const i of this.indexes) x.bucket.ready(i.id, BUILD, x.bucket.announce(i.id, BUILD, check).inc, check);
       this.buckets.set(b, x);
     }
     return x.bucket;
@@ -55,16 +55,16 @@ export class HarnessDirectory {
   /** Everything that waits, in every shard. One delivery at a time: a second one waits for the calls of the first. */
   deliver(): Promise<void> {
     const run = async () => {
-      const { of } = await this.digests;
+      const { of, check } = await this.digests;
       for (const [shard, s] of this.shards) {
         for (let work = s.source.work(); work.length; work = s.source.work()) {
           for (const { index, b } of work) {
             const call = s.source.call(index, b, s.version);
             if (!call) continue;
             const { b: _b, pairs, ...rest } = call;
-            const message = { ...rest, shard, pairs: await Promise.all(pairs.map(async (p) => ({ dk: await of(index, p.key), id: p.id, present: p.present }))) };
+            const message = { ...rest, shard, check, pairs: await Promise.all(pairs.map(async (p) => ({ dk: await of(index, p.key), id: p.id, present: p.present }))) };
             const reply = (await this.bucket(b)).receive(message as Parameters<GidxBucket["receive"]>[0]);
-            if (!reply.ok && reply.why === "old") throw new Error("emberTest: an index bucket refused a delivery");
+            if (!reply.ok && (reply.why === "old" || reply.why === "secret")) throw new Error("emberTest: an index bucket refused a delivery");
             s.source.answer(call, reply, EPOCH);
           }
         }
@@ -73,10 +73,14 @@ export class HarnessDirectory {
     return (this.delivering = this.delivering.then(run, run));
   }
 
-  async ask(index: GidxIndex, key: Uint8Array, cursor: string | null): Promise<GlobalIndexPage> {
+  async digest(index: GidxIndex, key: Uint8Array): Promise<Uint8Array> {
+    return (await this.digests).of(index.id, key);
+  }
+
+  async ask(index: GidxIndex, key: Uint8Array, dk: Uint8Array, cursor: string | null): Promise<GlobalIndexPage> {
     if (!this.held) await this.deliver();
-    const { of, check } = await this.digests;
-    const { work: _work, ...page } = (await this.bucket(gidxBucketOf(index.id, key, BUCKETS))).lookup({ index: index.id, dk: await of(index.id, key), build: BUILD, check, cursor });
+    const { check } = await this.digests;
+    const { work: _work, ...page } = (await this.bucket(gidxBucketOf(index.id, key, BUCKETS))).lookup({ index: index.id, dk, build: BUILD, check, cursor });
     return page;
   }
 

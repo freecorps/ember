@@ -38,10 +38,11 @@ const functions = {
     fromJob: internalMutation({ args: { address: v.string() }, handler: (ctx, a) => void app(ctx).db.insert("boxes", { address: a.address }) }),
   },
 };
-/** Every shard that boots from now on runs this version. */
-const deploy = (o: { build?: number; global?: boolean } = {}) => {
-  setEmberConfig({ ...config, schema: o.global === false ? plain : schema, functions, triggers: undefined, app: undefined } as unknown as EmberConfig);
-  vars.EMBER_GIDX = o.build ? JSON.stringify({ [IX]: o.build }) : undefined;
+/** Every shard that boots from now on runs this version. `own`: with an index of this name, which no other test's shards send. */
+const deploy = (o: { build?: number; global?: boolean; own?: string } = {}) => {
+  const its = o.own ? defineSchema({ tables: { boxes: boxes().index(o.own, ["address"], { global: true }) } }) : schema;
+  setEmberConfig({ ...config, schema: o.global === false ? plain : its, functions, triggers: undefined, app: undefined } as unknown as EmberConfig);
+  vars.EMBER_GIDX = o.build ? JSON.stringify({ [globalIndexesOf(its.manifest)[0]!.id]: o.build }) : undefined;
 };
 
 type Inner = { version: number; epoch: string; lastArmed: number | null | undefined; storedAlarm: number | null; armAlarm(): void; getMeta(k: string): string | null };
@@ -71,13 +72,22 @@ const delivered = (name: string) => until(async () => expect(await waiting(name)
 const walked = (name: string, build: number) => until(async () => expect(await shardStub(name).gidxArm(name)).toEqual({ done: { [IX]: build }, refused: null }));
 
 type Receive = Shard["gidxReceive"];
-/** Every request to a bucket, seen or answered by the test instead. */
-function network(on: (a: Parameters<Receive>[0], pass: () => ReturnType<Receive>) => ReturnType<Receive>) {
+/** Every request of `org` to a bucket, seen or answered by the test instead. Other shards' lanes, left by the tests before, pass. */
+function network(org: string, on: (a: Parameters<Receive>[0], pass: () => ReturnType<Receive>) => ReturnType<Receive>) {
   const real = Shard.prototype.gidxReceive;
   return vi.spyOn(Shard.prototype, "gidxReceive").mockImplementation(function (this: Shard, a) {
-    return on(a, () => real.call(this, a));
+    const pass = () => real.call(this, a);
+    return a.calls.some((c) => c.shard === org) ? on(a, pass) : pass();
   });
 }
+
+/** Addresses of `n` buckets, one each, and one of another. */
+const spread = (n: number) => {
+  const one = new Map<number, string>();
+  while (one.size <= n) for (const a of [addr("s")]) if (!one.has(bucketOf(a))) one.set(bucketOf(a), a);
+  const [other, ...some] = [...one.values()].sort((x, y) => bucketOf(y) - bucketOf(x)) as [string, ...string[]];
+  return { some, other };
+};
 
 beforeEach(() => {
   dirTest.layout = `buckets:${N}:${L.incarnation}`;
@@ -125,7 +135,7 @@ describe("from a commit to the bucket", () => {
     let under = 0;
     let most = 0;
     const seen: number[] = [];
-    network(async (a, pass) => {
+    network(org, async (a, pass) => {
       most = Math.max(most, ++under);
       seen.push(a.calls.reduce((n, c) => n + c.pairs.length, 0));
       try {
@@ -158,7 +168,7 @@ describe("a bucket that does not answer", () => {
     while (bucketOf(b) === down) b = addr("b");
     let tries = 0;
     let up = false;
-    network(async (x, pass) => {
+    network(org, async (x, pass) => {
       if (x.b !== down || up) return pass();
       tries++;
       throw new Error("the bucket is down");
@@ -178,7 +188,7 @@ describe("a bucket that does not answer", () => {
   it("a crash with a delivery under way: the alarm of the commit's own turn sends it again", async () => {
     const [org, a] = [fresh(), addr("a")];
     let hang = true;
-    network((_a, pass) => (hang ? new Promise(() => {}) : pass()));
+    network(org, (_a, pass) => (hang ? new Promise(() => {}) : pass()));
     await run(org, "put", { addresses: [a] });
     const at = await inside(org, (_i, s) => s.storage.getAlarm());
     expect(at! - Date.now()).toBeLessThanOrEqual(INDEX_SENDER.fallbackMs);
@@ -190,6 +200,7 @@ describe("a bucket that does not answer", () => {
   });
 
   it("a shard that is reset while the isolate imports the key does not stop the others", async () => {
+    deploy({ build: 1, own: "by_address_2" });
     const [gone, org, a] = [fresh(), fresh(), addr("a")];
     for (const name of [gone, org]) await run(name, "bare", { n: 1 });
     vars.EMBER_DIRECTORY_SECRET = `${SECRET}-2`;
@@ -211,21 +222,13 @@ describe("a bucket that does not answer", () => {
 
   it("while a delivery is under way the alarm behind it stays where it is, whatever else arms", async () => {
     const org = fresh();
-    network(() => new Promise(() => {}));
+    network(org, () => new Promise(() => {}));
     await run(org, "put", { addresses: [addr("a")] });
     const at = await inside(org, (i) => i.storedAlarm!);
     await sleep(50);
     await inside(org, (i) => i.armAlarm());
     expect(await inside(org, (i) => i.storedAlarm)).toBe(at);
   });
-
-  /** Addresses of `n` buckets, one each, and one of another. */
-  const spread = (n: number) => {
-    const one = new Map<number, string>();
-    while (one.size <= n) for (const a of [addr("s")]) if (!one.has(bucketOf(a))) one.set(bucketOf(a), a);
-    const [other, ...some] = [...one.values()].sort((x, y) => bucketOf(y) - bucketOf(x)) as [string, ...string[]];
-    return { some, other };
-  };
 
   it("buckets that hang hold two slots, not every one: a bucket that answers is reached at once", async () => {
     const [org, { some, other }] = [fresh(), spread(16)];
@@ -234,7 +237,7 @@ describe("a bucket that does not answer", () => {
     try {
       const down = new Set(some.map(bucketOf));
       let [hung, most] = [0, 0];
-      network(async (a, pass) => {
+      network(org, async (a, pass) => {
         if (!down.has(a.b)) return pass();
         most = Math.max(most, ++hung);
         await sleep(INDEX_SENDER.timeoutMs);
@@ -266,7 +269,7 @@ describe("a bucket that does not answer", () => {
     try {
       const down = new Set(some.map(bucketOf));
       let [refused, again] = [0, 0];
-      network(async (a, pass) => {
+      network(org, async (a, pass) => {
         if (down.has(a.b)) return new Promise(() => {});
         if (refused) return (again ||= Date.now()), pass();
         refused = Date.now();
@@ -286,6 +289,43 @@ describe("a bucket that does not answer", () => {
     }
   });
 
+  it("refused lanes leave two slots free: a commit to a bucket that is well does not wait for 16 slow ones", async () => {
+    const [org, { some, other }] = [fresh(), spread(16)];
+    const slow = new Set(some.map(bucketOf));
+    let [first, under, most] = [true, 0, 0];
+    let end = () => {};
+    const over = new Promise<void>((r) => (end = r));
+    network(org, async (a, pass) => {
+      if (!slow.has(a.b)) return pass();
+      if (first) return { ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 0 } as unknown as Awaited<ReturnType<Receive>>;
+      most = Math.max(most, ++under);
+      await over;
+      under--;
+      return pass();
+    });
+    await run(org, "put", { addresses: some });
+    await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]!.failing).toBe(16));
+    first = false;
+    await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0");
+    await inside(org, (i) => (i as unknown as { gidx: { kick(): void } }).gidx.kick());
+    await until(() => expect(under).toBeGreaterThan(0));
+    await run(org, "put", { addresses: [other] });
+    await until(async () => expect(await claims(other)).toEqual([org]), 3_000);
+    expect(most).toBe(INDEX_SENDER.lanes - INDEX_SENDER.fresh);
+    end();
+    await delivered(org);
+  });
+
+  it.each(["old", "secret"])("an answer `%s` is a refusal: its lane is not one of those that hang", async (why) => {
+    const [org, a] = [fresh(), addr("a")];
+    let up = false;
+    network(org, async (x, pass) => (up ? pass() : ({ ok: true, replies: x.calls.map(() => ({ ok: false, why })) } as unknown as Awaited<ReturnType<Receive>>)));
+    await run(org, "put", { addresses: [a] });
+    await until(async () => expect(await sql(org, "SELECT hung, last_error FROM _ember_gidx_lanes WHERE attempts > 0")).toEqual([{ hung: 0, last_error: expect.stringContaining(`${why}: `) }]));
+    up = true;
+    await until(async () => expect(await claims(a)).toEqual([org]));
+  });
+
   it("a run starts no failing lane that could outlast it: the commits to a bucket that answers do not wait for one", async () => {
     const [org, { some, other }] = [fresh(), spread(3)];
     const { timeoutMs, runMs } = INDEX_SENDER;
@@ -293,7 +333,7 @@ describe("a bucket that does not answer", () => {
     try {
       const down = some.map(bucketOf);
       let hung = 0;
-      network((a, pass) => (down.includes(a.b) ? (hung++, new Promise(() => {})) : pass()));
+      network(org, (a, pass) => (down.includes(a.b) ? (hung++, new Promise(() => {})) : pass()));
       await run(org, "put", { addresses: some });
       await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]!.failing).toBe(3));
       // A commit each 100 ms keeps a run going, and one lane's wait ends every 700 ms: also in the last 1.5 s of each run.
@@ -319,7 +359,7 @@ describe("a bucket that does not answer", () => {
   it("a commit of a lane that waits after a failure does not put the alarm of its retry off", async () => {
     const [org, a] = [fresh(), addr("a")];
     let up = false;
-    network(async (_a, pass) => {
+    network(org, async (_a, pass) => {
       if (!up) throw new Error("the bucket is down");
       return pass();
     });
@@ -339,6 +379,7 @@ describe("a bucket that does not answer", () => {
     const [org, a] = [fresh(), addr("a")];
     const { timeoutMs } = INDEX_SENDER;
     INDEX_SENDER.timeoutMs = 300;
+    deploy({ build: 1, own: "by_address_3" });
     vars.EMBER_DIRECTORY_SECRET = `${SECRET}-3`;
     const spy = vi.spyOn(crypto.subtle, "importKey").mockImplementation((() => new Promise(() => {})) as never);
     try {
@@ -353,11 +394,85 @@ describe("a bucket that does not answer", () => {
 
   it("a shed delivery waits as long as the bucket says", async () => {
     const [org, a] = [fresh(), addr("a")];
-    network(async () => ({ ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 45_000 }) as unknown as Awaited<ReturnType<Receive>>);
+    network(org, async () => ({ ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 45_000 }) as unknown as Awaited<ReturnType<Receive>>);
     await run(org, "put", { addresses: [a] });
     await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]).toMatchObject({ failing: 1, lastError: "DirectoryBusy: busy" }));
     const [lane] = await sql(org, "SELECT next_at FROM _ember_gidx_lanes");
     expect(Number(lane!.next_at) - Date.now()).toBeGreaterThan(40_000);
+  });
+});
+
+describe("an alarm turn that takes long", () => {
+  /** The next alarm turn of `org` goes on, as with an action that runs in it, until the answered function is called. */
+  const long = (org: string) =>
+    inside(org, (i) => {
+      const o = i as unknown as { authEventsTurn(): Promise<void>; gidx: { turn: unknown } };
+      const real = o.authEventsTurn.bind(o);
+      let end = () => {};
+      const over = new Promise<void>((r) => (end = r));
+      o.authEventsTurn = async () => ((o.authEventsTurn = real), await over);
+      return { end: () => inside(org, () => end()), running: () => inside(org, () => o.gidx.turn !== null) };
+    });
+
+  it("what is due as it begins is sent, and so is a lane whose wait ends during it", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    await run(org, "bare", { n: 1 });
+    const turn = await long(org);
+    const at: boolean[] = [];
+    network(org, async (_a, pass) => {
+      at.push(await turn.running());
+      return at.length < 3 ? ({ ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 0 } as unknown as Awaited<ReturnType<Receive>>) : pass();
+    });
+    await run(org, "put", { addresses: [a] });
+    // Refused, again as the turn begins 1 s later, and taken 2 s after that: one turn, still running.
+    await until(async () => expect(await claims(a)).toEqual([org]), 8_000);
+    expect([at, await turn.running()]).toEqual([[false, true, true], true]);
+    await turn.end();
+    await until(async () => expect(await turn.running()).toBe(false));
+  });
+
+  it("its runs together make no more calls than one run may, and the next turn goes on", async () => {
+    const [org, { some }] = [fresh(), spread(12)];
+    const { runCalls } = INDEX_SENDER;
+    let up = false;
+    let calls = 0;
+    network(org, async (_a, pass) => {
+      if (!up) throw new Error("the bucket is down");
+      calls++;
+      return pass();
+    });
+    await run(org, "put", { addresses: some });
+    await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]!.failing).toBe(12));
+    const turn = await long(org);
+    try {
+      INDEX_SENDER.runCalls = 5;
+      up = true;
+      await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0");
+      await inside(org, (_i, s) => s.storage.setAlarm(Date.now()));
+      await until(() => expect(calls).toBeGreaterThanOrEqual(5));
+      await sleep(1_000);
+      // Those that one step takes leave together.
+      const during = calls;
+      expect([during < 12, await turn.running()]).toEqual([true, true]);
+      await sleep(500);
+      expect(calls).toBe(during);
+      await turn.end();
+      await delivered(org);
+    } finally {
+      INDEX_SENDER.runCalls = runCalls;
+    }
+  });
+
+  it("with nothing to send it sets no timer", async () => {
+    const org = fresh();
+    await run(org, "put", { addresses: [addr("a")] });
+    await delivered(org);
+    const turn = await long(org);
+    await inside(org, (_i, s) => s.storage.setAlarm(Date.now()));
+    await until(async () => expect(await turn.running()).toBe(true));
+    await sleep(INDEX_SENDER.paceMs + 100);
+    expect(await inside(org, (i) => (i as unknown as { gidx: { turn: object } }).gidx.turn)).toEqual({ calls: 0, timer: undefined });
+    await turn.end();
   });
 });
 
@@ -417,7 +532,7 @@ describe("the alarm of a shard with nothing to send", () => {
 });
 
 describe("a step that throws", () => {
-  type Sender = { gidx: { busy: { well: number; hung: number }; source: Record<"resend" | "call", (...a: unknown[]) => unknown> } };
+  type Sender = { gidx: { busy: { well: number; hung: number; refused: number }; source: Record<"resend" | "call", (...a: unknown[]) => unknown> } };
   const sender = <T>(name: string, fn: (g: Sender["gidx"]) => T) => inside(name, (i) => fn((i as unknown as Sender).gidx));
   /** `what` throws until the function it answers is called; how often it was tried. */
   const broken = async (name: string, what: "resend" | "call") => {
@@ -445,7 +560,7 @@ describe("a step that throws", () => {
     await run(org, "put", { addresses: [a] });
     await delivered(org);
     await sleep(2000);
-    expect([page.tries() >= 2 && page.tries() <= 3, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, hung: 0 }]);
+    expect([page.tries() >= 2 && page.tries() <= 3, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, hung: 0, refused: 0 }]);
     await page.undo();
     await walked(org, 1);
     expect(await claims(a)).toEqual([org]);
@@ -458,7 +573,7 @@ describe("a step that throws", () => {
     await run(org, "put", { addresses: [a] });
     for (let i = 0; i < 12; i++) await run(org, "put", { addresses: [addr("b")] });
     await sleep(2300);
-    expect([call.tries() >= 2 && call.tries() <= 4, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, hung: 0 }]);
+    expect([call.tries() >= 2 && call.tries() <= 4, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, hung: 0, refused: 0 }]);
     await call.undo();
     await until(async () => expect(await claims(a)).toEqual([org]));
   });
@@ -469,7 +584,7 @@ describe("held back", () => {
     const [org, a] = [fresh(), addr("a")];
     deploy();
     let sent = 0;
-    network((x, pass) => (x.calls.some((c) => c.shard === org) && sent++, pass()));
+    network(org, (_x, pass) => (sent++, pass()));
     await run(org, "put", { addresses: [a] });
     await sleep(300);
     expect([sent, await waiting(org), await inside(org, (i) => (i as unknown as { gidx: { nextAt(n: number): number | null } }).gidx.nextAt(Date.now() + INDEX_SENDER.fallbackMs))]).toEqual([0, 1, null]);
@@ -546,7 +661,7 @@ describe("everything again", () => {
     });
     await evictDurableObject(shardStub(org));
     const opened = new Set<number>();
-    network(async (a, pass) => {
+    network(org, async (a, pass) => {
       const r = await pass();
       if (r.ok && a.calls.some((c, i) => c.kind === "open" && r.replies[i]!.ok)) opened.add(a.b);
       return r;
@@ -564,7 +679,7 @@ describe("everything again", () => {
     await inside(org, (_i, s) => void s.storage.sql.exec("UPDATE _ember_rt_meta SET v = 'another' WHERE k = 'epoch'"));
     await evictDurableObject(shardStub(org));
     const opened = new Set<number>();
-    network((x, pass) => {
+    network(org, (x, pass) => {
       if (x.calls.some((c) => c.kind === "open")) opened.add(x.b);
       return pass();
     });
@@ -602,12 +717,13 @@ describe("an import", () => {
     expect(await shardStub(org).importFinish(org)).toMatchObject({ ok: true });
     // Two steps had pairs. The state goes with the new epoch: nothing is owed.
     expect(await inside(org, (i) => [i.epoch === epoch, i.version])).toEqual([false, v0 + 2]);
-    const calls = network((_a, pass) => pass());
+    let sent = 0;
+    network(org, (_a, pass) => (sent++, pass()));
     await evictDurableObject(shardStub(org));
     expect(await inside(org, (i) => i.version)).toBe(v0 + 2);
     expect((await shardStub(org).gidxArm(org)).done).toEqual({ [IX]: 1 });
     await sleep(300);
-    expect([calls.mock.calls.length, await claims(before)]).toEqual([0, [org]]);
+    expect([sent, await claims(before)]).toEqual([0, [org]]);
     // The next commit is above it.
     await run(org, "put", { addresses: [a] });
     await until(async () => expect(await claims(a)).toEqual([org]));
@@ -637,7 +753,7 @@ describe("killed at a step (§5)", () => {
   it("the shard, after the bucket applied a batch and before it heard so: it sends it again, and nothing is there twice or missing", async () => {
     const [org, a, b] = [fresh(), addr("a"), addr("b")];
     let applied = 0;
-    network(async (_a, pass) => {
+    network(org, async (_a, pass) => {
       const r = await pass();
       return ++applied === 1 ? new Promise(() => {}) : r;
     });
@@ -656,11 +772,12 @@ describe("killed at a step (§5)", () => {
     const [org, a] = [fresh(), addr("a")];
     await run(org, "put", { addresses: [a] });
     await delivered(org);
-    const calls = network((_a, pass) => pass());
+    let sent = 0;
+    network(org, (_a, pass) => (sent++, pass()));
     await kill(shardStub(org));
     await wake(org);
     await sleep(300);
-    expect([calls.mock.calls.length, await claims(a)]).toEqual([0, [org]]);
+    expect([sent, await claims(a)]).toEqual([0, [org]]);
   });
 
   it("the bucket, in the middle of a batch: it keeps nothing of it, and gets it again", async () => {
@@ -678,16 +795,18 @@ describe("killed at a step (§5)", () => {
         return r;
       };
     });
-    const has = () => runInDurableObject(bucket, (_i: Shard, s) => s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_gidx_sources WHERE shard = ?", org).one().n);
-    network(async (_a, pass) => {
-      try {
-        return await pass();
-      } catch (e) {
-        expect(await has()).toBe(0);
-        throw e;
-      }
+    const has = (_i: Shard, s: DurableObjectState) => s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_gidx_sources WHERE shard = ?", org).one().n;
+    let next = () => {};
+    const looked = new Promise<void>((r) => (next = r));
+    network(org, async (_a, pass) => {
+      // Its next call waits until the object that came after was looked at.
+      if (died) await looked;
+      return pass();
     });
     await run(org, "put", { addresses: [a] });
+    await until(() => expect(died).toBe(1));
+    expect(await runInDurableObject(gidxStub(env as never, bucketOf(a)), has)).toBe(0);
+    next();
     await until(async () => expect(await claims(a)).toEqual([org]));
     expect(died).toBe(1);
   });
@@ -701,7 +820,7 @@ describe("killed at a step (§5)", () => {
     let kills = 0;
     let answers = 0;
     // A page is a call to each of up to 32 buckets, and one cut off starts over: the kills are further and further apart.
-    network(async (_a, pass) => {
+    network(org, async (_a, pass) => {
       const r = await pass();
       if (kills < 6 && ++answers >= 11 * (kills + 1)) {
         [kills, answers] = [kills + 1, 0];
@@ -721,7 +840,7 @@ describe("killed at a step (§5)", () => {
   it("requests that arrive a second time, after newer ones and after a new epoch, change nothing", async () => {
     const [org, a, b] = [fresh(), addr("a"), addr("b")];
     const sent: Array<Parameters<Receive>[0]> = [];
-    const spy = network((x, pass) => (sent.push(structuredClone(x)), pass()));
+    const spy = network(org, (x, pass) => (sent.push(structuredClone(x)), pass()));
     const [id] = (await run(org, "put", { addresses: [a] })) as [string];
     await delivered(org);
     await run(org, "patch", { id, f: { address: b } });

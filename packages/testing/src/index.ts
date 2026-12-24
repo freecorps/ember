@@ -886,9 +886,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           manifest: schema.manifest,
           tables: scopesOf(schema).scope(scope)?.tables ?? new Map(),
           forbidden: publicFn,
-          ask: async (index, key, cursor) => {
+          digest: (index, key) => globalIndexes.digest(index, key),
+          ask: async (index, key, dk, cursor) => {
             failRead("the index bucket did not answer");
-            return globalIndexes.ask(index, key, cursor);
+            return globalIndexes.ask(index, key, dk, cursor);
           },
         }),
         images: unsupported("ctx.images"),
