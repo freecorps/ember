@@ -1,0 +1,461 @@
+// `setAuth`, `ConvexProviderWithAuth` and `useConvexAuth`. The first two groups follow the scenarios of Convex's own
+// `src/react/auth_websocket.test.tsx` and `ConvexAuthState.test.tsx` (get-convex/convex-js at npm/1.28.0), which reach
+// into the frames and the inside of Convex's client: written anew over Ember's fake server. What must hold everywhere:
+// while `isAuthenticated` is true, no call goes out without the token.
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react";
+import { useMemo, type ReactNode } from "react";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import type { FakeEmberServer } from "@freecorps/ember-client/testing";
+import { AuthLoading, Authenticated, AuthRefreshing, ConvexProviderWithAuth, Unauthenticated, useConvexAuth, useMutation, useQuery, type AuthTokenFetcher, type ConvexReactClientOptions } from "../src/react.ts";
+import { api, HOME, jwt, makeClient, makeServer, subjectOf, tick, until } from "./helpers.tsx";
+
+/** Refuses the tokens in `bad`. */
+function server(bad: string[] = []) {
+  return makeServer({ query: true, verify: (t) => (bad.includes(t) ? null : { subject: subjectOf(t).sub, exp: subjectOf(t).exp }) });
+}
+/** The tokens a server saw, in order: `hello`, `auth` and HTTP. */
+const seen = (s: FakeEmberServer) => s.history.flatMap((h) => h.sent.flatMap((m) => (m !== "ping" && (m.t === "hello" || m.t === "auth") ? [m.token ?? null] : [])));
+const calls = (f: { mock: { calls: unknown[][] } }) => f.mock.calls.map(([x]) => x);
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("setAuth", () => {
+  test("a constant token: asked for once, told once", async () => {
+    const s = server();
+    const { client } = makeClient(s);
+    const fetchToken = vi.fn(async () => jwt("ana"));
+    const onChange = vi.fn();
+    client.setAuth(fetchToken, onChange);
+    expect(await client.query(api.me)).toBe("ana");
+    expect(calls(onChange)).toEqual([true]);
+    expect(calls(fetchToken as never)).toEqual([{ forceRefreshToken: false }]);
+    await client.close();
+  });
+
+  test("a cached token that the server refuses: one refresh by force, still signed in", async () => {
+    const onChange = vi.fn();
+    const onRefresh = vi.fn();
+    const fetchToken = vi.fn(async ({ forceRefreshToken }: { forceRefreshToken: boolean }) => (forceRefreshToken ? jwt("ana") : jwt("ana", 4e9, 1)));
+    const { client } = makeClient(server([jwt("ana", 4e9, 1)]));
+    client.setAuth(fetchToken, onChange, onRefresh);
+    const watch = client.watchQuery(api.me);
+    const shown: unknown[] = [];
+    watch.onUpdate(() => shown.push(watch.localQueryResult()));
+    expect(await client.query(api.me)).toBe("ana");
+    expect(shown.filter((v) => v !== undefined)).toEqual(["ana"]);
+    await until(() => calls(onRefresh).at(-1) === false);
+    expect(calls(fetchToken as never)).toEqual([{ forceRefreshToken: false }, { forceRefreshToken: true }]);
+    expect(calls(onChange)).toEqual([true]);
+    expect(calls(onRefresh)).toEqual([true, false]);
+    await client.close();
+  });
+
+  test("no cached token: asked for by force at once", async () => {
+    const s = server();
+    const { client } = makeClient(s);
+    const fetchToken = vi.fn(async ({ forceRefreshToken }: { forceRefreshToken: boolean }) => (forceRefreshToken ? jwt("ana") : null));
+    const onChange = vi.fn();
+    client.setAuth(fetchToken, onChange);
+    expect(await client.query(api.me)).toBe("ana");
+    expect(seen(s)).toEqual([jwt("ana")]);
+    expect(calls(fetchToken as never)).toEqual([{ forceRefreshToken: false }, { forceRefreshToken: true }]);
+    expect(calls(onChange)).toEqual([true]);
+    await client.close();
+  });
+
+  test("tokens that are always refused: signed out for good, the calls go on as nobody", async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const s = makeServer({ query: true, verify: () => null });
+    const { client } = makeClient(s);
+    const fetchToken = vi.fn(async () => jwt("ana", 4e9, n++));
+    const onChange = vi.fn();
+    client.setAuth(fetchToken, onChange);
+    const watch = client.watchQuery(api.me);
+    const shown: unknown[] = [];
+    watch.onUpdate(() => shown.push(watch.localQueryResult()));
+    await vi.advanceTimersByTimeAsync(6_900);
+    expect(calls(onChange)).toEqual([true]);
+    expect(shown.filter((v) => v !== undefined)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(calls(onChange)).toEqual([true, false]);
+    expect(watch.localQueryResult()).toBe(null);
+    // Convex's own number: the cached one, and three by force.
+    expect(calls(fetchToken as never)).toEqual([false, true, true, true].map((forceRefreshToken) => ({ forceRefreshToken })));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(n).toBe(4);
+    await client.close();
+  });
+
+  test("a deleted account, on several shards, with reconnects and calls over HTTP: three tokens by force in all, then never again", async () => {
+    vi.useFakeTimers();
+    const s = makeServer({ query: true, verify: () => null });
+    const { client } = makeClient(s, { ember: { fetch: s.fetch } });
+    let n = 0;
+    const fetchToken = vi.fn(async () => jwt("gone", 4e9, n++));
+    const onChange = vi.fn();
+    client.setAuth(fetchToken, onChange);
+    for (const shard of ["org:1", "org:2", "org:3"]) client.ember.subscribe(api.me, {}, { shard }, () => {});
+    const failed = client.ember.query(api.me, {}, { transport: "http" }).catch((e: { code: string }) => e.code);
+    for (let i = 0; i < 20; i++) {
+      await vi.advanceTimersByTimeAsync(700);
+      s.dropAll();
+    }
+    expect(await failed).toBe("unauthenticated");
+    expect(calls(onChange)).toEqual([true, false]);
+    expect(calls(fetchToken as never).filter((x) => (x as { forceRefreshToken: boolean }).forceRefreshToken)).toHaveLength(3);
+    const asked = n;
+    for (let i = 0; i < 20; i++) {
+      await vi.advanceTimersByTimeAsync(120_000);
+      s.dropAll();
+    }
+    expect(n).toBe(asked);
+    expect(seen(s).at(-1)).toBe(null);
+    await client.close();
+  });
+
+  test.each(["expired", "revoked"])("a refused token (%s) whose source has no other: asked for by force once, and signed out on every shard", async (refused) => {
+    const s = server();
+    const { client } = makeClient(s);
+    const fetchToken = vi.fn(async () => jwt("ana"));
+    const onChange = vi.fn();
+    client.setAuth(fetchToken, onChange);
+    const who: Record<string, unknown> = {};
+    for (const shard of ["org:1", "org:2"]) client.ember.subscribe(api.me, {}, { shard }, (x) => (who[shard] = x.value));
+    await until(() => who["org:1"] === "ana" && who["org:2"] === "ana");
+    if (refused === "expired") s.expireAuth("org:1");
+    else s.revokeSockets("org:1");
+    await until(() => who["org:1"] === null && who["org:2"] === null);
+    expect(calls(fetchToken as never)).toEqual([{ forceRefreshToken: false }, { forceRefreshToken: true }]);
+    expect(calls(onChange)).toEqual([true, false]);
+    await client.close();
+  });
+
+  test("a token that two shards refuse one after the other: one refresh by force does for both", async () => {
+    const bad = jwt("ana", 4e9, 1);
+    const s = server([bad]);
+    const { client } = makeClient(s);
+    const fetchToken = vi.fn(async ({ forceRefreshToken }: { forceRefreshToken: boolean }) => jwt("ana", 4e9, forceRefreshToken ? 10 + fetchToken.mock.calls.length : 1));
+    client.setAuth(fetchToken);
+    const who: Record<string, unknown> = {};
+    // The second one's answer comes once the first has its new token.
+    client.ember.subscribe(api.me, {}, { shard: "org:1" }, (x) => (who["org:1"] = x.value));
+    client.ember.subscribe(api.me, {}, { shard: "org:2" }, (x) => (who["org:2"] = x.value));
+    await until(() => s.open("org:2").length);
+    s.open("org:2")[0]!.hold();
+    await until(() => who["org:1"] === "ana");
+    s.open("org:2")[0]?.release();
+    await until(() => who["org:2"] === "ana");
+    expect(calls(fetchToken as never)).toEqual([{ forceRefreshToken: false }, { forceRefreshToken: true }]);
+    await client.close();
+  });
+
+  test.each(["expired", "revoked"])("a source replaced while it was asked by force (%s): what it answers signs nobody out", async (refused) => {
+    const s = server();
+    const { client } = makeClient(s);
+    let give: ((t: null) => void) | undefined;
+    const first = vi.fn();
+    const second = vi.fn();
+    client.setAuth(({ forceRefreshToken }) => (forceRefreshToken ? new Promise((r) => (give = r)) : Promise.resolve(jwt("ana"))), first);
+    const watch = client.watchQuery(api.me);
+    watch.onUpdate(() => {});
+    await until(() => watch.localQueryResult() === "ana");
+    if (refused === "expired") s.expireAuth(HOME);
+    else s.revokeSockets(HOME);
+    await until(() => give);
+    client.setAuth(async () => jwt("bob"), second);
+    give!(null);
+    await until(() => watch.localQueryResult() === "bob");
+    await tick(20);
+    expect(watch.localQueryResult()).toBe("bob");
+    expect([calls(first), calls(second)]).toEqual([[true], [true]]);
+    await client.close();
+  });
+
+  test("a forced fetch that fails signs out too", async () => {
+    const s = server([jwt("ana")]);
+    const error = vi.fn();
+    const { client } = makeClient(s, { logger: { logVerbose() {}, log() {}, warn() {}, error } });
+    const onChange = vi.fn();
+    client.setAuth(async ({ forceRefreshToken }) => {
+      if (forceRefreshToken) throw new Error("no network");
+      return jwt("ana");
+    }, onChange);
+    client.watchQuery(api.me).onUpdate(() => {});
+    await until(() => calls(onChange).at(-1) === false);
+    expect(error).toHaveBeenCalledWith(expect.objectContaining({ message: "no network" }));
+    await client.close();
+  });
+
+  test("no token at all: told false once", async () => {
+    const s = server();
+    const { client } = makeClient(s);
+    const onChange = vi.fn();
+    client.setAuth(async () => null, onChange);
+    expect(await client.query(api.me)).toBe(null);
+    await tick(20);
+    expect(calls(onChange)).toEqual([false]);
+    await client.close();
+  });
+
+  test("a source replaced: the first one is not heard of any more, whatever comes of its token", async () => {
+    const s = server([jwt("bad")]);
+    const { client } = makeClient(s);
+    const first = vi.fn();
+    const second = vi.fn();
+    client.watchQuery(api.me).onUpdate(() => {});
+    let give!: (t: string) => void;
+    client.setAuth(() => new Promise((r) => (give = r)), first);
+    await tick();
+    client.setAuth(async () => jwt("ana"), second);
+    give(jwt("bad"));
+    expect(await client.query(api.me)).toBe("ana");
+    await tick(20);
+    expect(calls(first)).toEqual([]);
+    expect(calls(second)).toEqual([true]);
+    expect(seen(s)).not.toContain(jwt("bad"));
+    await client.close();
+  });
+
+  test("a token is asked for again, by force, `authRefreshTokenLeewaySeconds` before it expires", async () => {
+    vi.useFakeTimers({ now: 1_000_000_000_000 });
+    const at = (s: number) => 1_000_000_000 + s;
+    const s = server();
+    const { client } = makeClient(s, { authRefreshTokenLeewaySeconds: 20 });
+    let n = 0;
+    const fetchToken = vi.fn(async () => jwt("ana", at(60 + 60 * n++)));
+    client.setAuth(fetchToken);
+    client.watchQuery(api.me).onUpdate(() => {});
+    await vi.advanceTimersByTimeAsync(39_000);
+    expect(fetchToken).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(calls(fetchToken as never)).toEqual([{ forceRefreshToken: false }, { forceRefreshToken: true }]);
+    expect(seen(s)).toEqual([jwt("ana", at(60)), jwt("ana", at(120))]);
+    await client.close();
+  });
+
+  test("`expectAuth`: nothing is sent before the first token", async () => {
+    const s = server();
+    const { client } = makeClient(s, { expectAuth: true });
+    const asked = client.query(api.me);
+    const written = client.mutation(api.add, { list: "a", n: 1 });
+    await tick(30);
+    expect(s.history.flatMap((h) => h.sent)).toEqual([]);
+    client.setAuth(async () => jwt("ana"));
+    expect(await asked).toBe("ana");
+    await written;
+    expect(seen(s)).toEqual([jwt("ana")]);
+    // The next `setAuth` is as without the option.
+    client.setAuth(async () => jwt("bob"));
+    await until(() => seen(s).at(-1) === jwt("bob"));
+    expect(await client.query(api.me)).toBe("bob");
+    await client.close();
+  });
+
+  test("a string in place of the function is refused, as on Convex", () => {
+    const { client } = makeClient(server());
+    expect(() => client.setAuth("token" as never)).toThrow("setAuth takes an async function");
+    void client.close();
+  });
+});
+
+type Provider = { isLoading: boolean; isAuthenticated: boolean; token: AuthTokenFetcher };
+/** An app under `ConvexProviderWithAuth`: what it shows, and every state it rendered with. */
+function app(s: FakeEmberServer, provider: Provider, options: ConvexReactClientOptions = {}, children: ReactNode = null) {
+  const x = makeClient(s, options);
+  const states: string[] = [];
+  let now = provider;
+  const useAuth = () => {
+    const { isLoading, isAuthenticated, token } = now;
+    return useMemo(() => ({ isLoading, isAuthenticated, fetchAccessToken: token as (a: { forceRefreshToken: boolean }) => Promise<string | null> }), [isLoading, isAuthenticated, token]);
+  };
+  function Show() {
+    const { isLoading, isAuthenticated, isRefreshing } = useConvexAuth();
+    const state = isLoading ? "loading" : isAuthenticated ? (isRefreshing ? "refreshing" : "in") : "out";
+    if (states.at(-1) !== state) states.push(state);
+    return <p data-testid="state">{state}</p>;
+  }
+  const tree = () => (
+    <ConvexProviderWithAuth client={x.client} useAuth={useAuth}>
+      <Show />
+      {children}
+    </ConvexProviderWithAuth>
+  );
+  const view = render(tree());
+  return {
+    ...x,
+    states,
+    set: (next: Partial<Provider>) => {
+      now = { ...now, ...next };
+      view.rerender(tree());
+    },
+    state: () => screen.getByTestId("state").textContent,
+    unmount: view.unmount,
+  };
+}
+
+describe("ConvexProviderWithAuth", () => {
+  test("loading, then signed in, then signed out", async () => {
+    const s = server();
+    const x = app(s, { isLoading: true, isAuthenticated: false, token: async () => null });
+    expect(x.state()).toBe("loading");
+    x.set({ isLoading: false, isAuthenticated: true, token: async () => jwt("ana") });
+    expect(x.state()).toBe("loading");
+    await until(() => x.state() === "in");
+    x.set({ isAuthenticated: false });
+    expect(x.state()).toBe("out");
+    await tick(20);
+    expect(x.states).toEqual(["loading", "in", "out"]);
+    x.unmount();
+  });
+
+  test("the helpers show what `useConvexAuth` says", async () => {
+    let give!: (t: string) => void;
+    const x = app(
+      server(),
+      { isLoading: false, isAuthenticated: true, token: () => new Promise((r) => (give = r)) },
+      {},
+      <>
+        <AuthLoading>L</AuthLoading>
+        <Authenticated>A</Authenticated>
+        <Unauthenticated>U</Unauthenticated>
+        <AuthRefreshing>R</AuthRefreshing>
+      </>,
+    );
+    const text = () => document.body.textContent;
+    expect(text()).toBe("loadingL");
+    await until(() => give);
+    await act(async () => give(jwt("ana")));
+    await until(() => text() === "inA");
+    x.set({ isAuthenticated: false });
+    expect(text()).toBe("outU");
+    x.unmount();
+  });
+
+  test("another `fetchAccessToken` (an organization switch): loading, then in, never the value of the one before", async () => {
+    const s = server();
+    const values: unknown[] = [];
+    function Me() {
+      const { isAuthenticated } = useConvexAuth();
+      const me = useQuery(api.me, isAuthenticated ? {} : "skip");
+      values.push(isAuthenticated ? me : "-");
+      return null;
+    }
+    const x = app(s, { isLoading: false, isAuthenticated: true, token: async () => jwt("ana") }, {}, <Me />);
+    await until(() => values.at(-1) === "ana");
+    values.length = 0;
+    x.states.length = 0;
+    x.set({ token: () => tick(20).then(() => jwt("bob")) });
+    await until(() => values.at(-1) === "bob");
+    // (The render of the change itself is still the one before's.)
+    expect(values.slice(values.lastIndexOf("ana") + 1).filter((v) => v !== "-" && v !== undefined)).toEqual(expect.arrayContaining(["bob"]));
+    expect(values.slice(values.indexOf("-"))).not.toContain("ana");
+    // Not "out" in between: an app would show its sign-in page.
+    expect(x.states).toEqual(["in", "loading", "in"]);
+    x.unmount();
+  });
+
+  test("another client: what the one before still says is not heard", async () => {
+    const told: ((now: boolean) => void)[] = [];
+    const make = () => ({ ...makeClient(server()).client, setAuth: (_: unknown, onChange: (now: boolean) => void) => void told.push(onChange), clearAuth() {} });
+    const auth = { isLoading: false, isAuthenticated: true, fetchAccessToken: async () => null };
+    const Show = () => <p data-testid="state">{JSON.stringify(useConvexAuth().isAuthenticated)}</p>;
+    const tree = (client: unknown) => (
+      <ConvexProviderWithAuth client={client as never} useAuth={() => auth}>
+        <Show />
+      </ConvexProviderWithAuth>
+    );
+    const view = render(tree(make()));
+    view.rerender(tree(make()));
+    expect(told).toHaveLength(2);
+    act(() => told[0]!(true));
+    expect(screen.getByTestId("state").textContent).toBe("false");
+    act(() => told[1]!(true));
+    expect(screen.getByTestId("state").textContent).toBe("true");
+    view.unmount();
+  });
+
+  test("outside the provider `useConvexAuth` throws", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(() => renderHook(() => useConvexAuth())).toThrow("Could not find `ConvexProviderWithAuth`");
+    vi.restoreAllMocks();
+  });
+});
+
+// The README's difference: `isAuthenticated` is true once the source gave a token, a little before the server has seen it.
+describe("while `isAuthenticated` is true, every call goes out with the token", () => {
+  /** Asks and writes in the very render and effect that first say "signed in". */
+  function Eager({ log }: { log: unknown[] }) {
+    const { isAuthenticated } = useConvexAuth();
+    const add = useMutation(api.add);
+    const me = useQuery(api.me, isAuthenticated ? {} : "skip");
+    if (isAuthenticated && log.at(-1) !== me) log.push(me);
+    useMemo(() => {
+      if (isAuthenticated) void add({ list: "eager", n: 1 }).catch((e: { code: string }) => log.push(e.code));
+    }, [isAuthenticated, add]);
+    return null;
+  }
+
+  test("a slow token: nothing of the render before it, and nobody's value never shows", async () => {
+    const by: unknown[] = [];
+    const s = makeServer({
+      verify: (t) => ({ subject: subjectOf(t).sub, exp: subjectOf(t).exp }),
+      mutations: { "items:add": (_db, _args, ctx) => (by.push(ctx.identity?.subject ?? null), "id") },
+    });
+    const log: unknown[] = [];
+    let give!: (t: string) => void;
+    const x = app(s, { isLoading: false, isAuthenticated: true, token: () => new Promise((r) => (give = r)) }, {}, <Eager log={log} />);
+    // A subscription made before: nobody's question.
+    x.client.watchQuery(api.count).onUpdate(() => {});
+    await tick(40);
+    expect(x.state()).toBe("loading");
+    expect([log, by]).toEqual([[], []]);
+    await act(async () => give(jwt("ana")));
+    await until(() => log.at(-1) === "ana" && by.length);
+    expect(log.filter((v) => v !== undefined)).toEqual(["ana"]);
+    expect(by).toEqual(["ana"]);
+    expect(x.states).toEqual(["loading", "in"]);
+    x.unmount();
+  });
+
+  test("a token the server refuses: true, then false; what was written meanwhile waits, never run as nobody", async () => {
+    vi.useFakeTimers();
+    const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    const by: unknown[] = [];
+    const s = makeServer({ openDelayMs: 20, verify: () => null, mutations: { "items:add": (_db, _args, ctx) => (by.push(ctx.identity?.subject ?? null), "id") } });
+    const log: unknown[] = [];
+    let n = 0;
+    const x = app(s, { isLoading: false, isAuthenticated: true, token: async () => jwt("ana", 4e9, n++) }, {}, <Eager log={log} />);
+    x.client.watchQuery(api.count).onUpdate(() => {});
+    await pass(10);
+    expect(x.state()).toBe("in");
+    await pass(6_900);
+    expect(x.state()).toBe("refreshing");
+    await pass(400);
+    expect(x.states).toEqual(["loading", "in", "refreshing", "out"]);
+    // Shown while signed in: nothing. Not nobody's null.
+    expect(log.filter((v) => v !== undefined)).toEqual([]);
+    // README, "Differences": ana's write waits for ana to sign in again. It never runs as nobody.
+    expect(by).toEqual([]);
+    expect(x.client.ember.connectionState().pendingMutations).toBe(1);
+    x.unmount();
+  });
+
+  test("the session ends later: refreshing with the next token on its way, and in again", async () => {
+    const s = server();
+    let n = 0;
+    let give: ((t: string) => void) | undefined;
+    const token: AuthTokenFetcher = () => (n++ ? new Promise((r) => (give = r)) : Promise.resolve(jwt("ana")));
+    const x = app(s, { isLoading: false, isAuthenticated: true, token }, {}, <Eager log={[]} />);
+    await until(() => s.open(HOME)[0]?.identity?.subject === "ana");
+    await act(async () => s.expireAuth(HOME));
+    await until(() => x.state() === "refreshing" && give);
+    await act(async () => give!(jwt("ana", 4e9, 2)));
+    await until(() => x.state() === "in");
+    expect(x.states).toEqual(["loading", "in", "refreshing", "in"]);
+    x.unmount();
+  });
+});
