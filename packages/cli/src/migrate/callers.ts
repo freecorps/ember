@@ -118,6 +118,14 @@ export class Callers {
   private runsKnown(fn: FnNode | undefined): boolean {
     return !!fn && this.units.has(fn) && !this.registered.has(fn) && !this.unitOf(fn) && !this.unknown.has(fn);
   }
+  /** Whether a builder runs it: a handler, or the `input` of one that the app makes. */
+  isRegistered(fn: FnNode): boolean {
+    return this.registered.has(fn);
+  }
+  /** Whether it is an `input`: what it returns as `ctx` is on that of each handler. */
+  isInput(fn: FnNode): boolean {
+    return this.inputs.has(fn);
+  }
   /** Whether queries or mutations use it: they lose something when it stays asynchronous. */
   isUsed(fn: FnNode): boolean {
     return !this.isNamed(fn) || this.registered.has(fn) || this.records.ends(fn).some((e) => e.call && this.isKnown(e.at));

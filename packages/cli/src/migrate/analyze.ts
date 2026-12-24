@@ -814,19 +814,30 @@ export class Analysis {
     const uses = this.usesOf(f);
     return uses?.every((u) => (u.parent as ts.CallExpression).expression === u) ? uses.map((u) => u.parent as ts.CallExpression) : null;
   }
-  private readonly calledBy = new Map<FnNode, ts.CallExpression[] | null>();
-  /** The same, through the records and the lists that hold `f` too: `RULES[kind].open(input)`. */
-  allCallsOf(f: FnNode): ts.CallExpression[] | null {
-    const named = this.callsOf(f);
-    if (named || this.typeless) return named;
+  private readonly calledBy = new Map<FnNode, { calls: ts.CallExpression[]; built: boolean } | null>();
+  /**
+   * The same, through the records and the lists that hold `f` too (`RULES[kind].open(input)`), and whether a builder of the
+   * app or of Convex runs it as well, as a handler or an `input`; null when some use of it is neither.
+   */
+  runOf(f: FnNode): { calls: ts.CallExpression[]; built: boolean } | null {
     let out = this.calledBy.get(f);
-    if (out === undefined) {
+    if (out !== undefined) return out;
+    const named = this.callsOf(f);
+    out = named && { calls: named, built: false };
+    if (!out && !this.typeless && !(ts.isMethodDeclaration(f) && ts.isClassLike(f.parent))) {
       const ends = this.callers.records.ends(f);
       const calls = ends.flatMap(({ at, call }) => (call && ts.isCallExpression(at.parent) && at.parent.expression === at ? [at.parent] : []));
-      out = ends.length && calls.length === ends.length && !(ts.isMethodDeclaration(f) && ts.isClassLike(f.parent)) ? calls : null;
-      this.calledBy.set(f, out);
+      const others = ends.length - calls.length;
+      const built = this.callers.isRegistered(f);
+      if (ends.length || built) out = others === ends.filter((e) => !e.call && this.callers.registers(e.at, f)).length ? { calls, built } : null;
     }
+    this.calledBy.set(f, out);
     return out;
+  }
+  /** Every call of `f`, wherever it is held; null when something else runs it too. */
+  allCallsOf(f: FnNode): ts.CallExpression[] | null {
+    const by = this.runOf(f);
+    return by && !by.built ? by.calls : null;
   }
   private readonly runBy = new Map<ts.Expression, FnNode[] | null>();
   /** Every function a call may run, one by its name or those that a record holds; undefined when some are out of sight. */
@@ -838,6 +849,10 @@ export class Analysis {
     let out = this.runBy.get(x);
     if (out === undefined) this.runBy.set(x, (out = this.callers.records.calledAt(x) ?? null));
     return out ?? undefined;
+  }
+  /** Every identifier of that text, whatever it names. */
+  *spelled(name: string): Generator<ts.Identifier> {
+    for (const ids of this.identifiers().ids.get(name)?.values() ?? []) yield* ids;
   }
   private index: { ids: Map<string, Map<ts.SourceFile, ts.Identifier[]>>; as: Map<string, Set<string>> } | undefined;
   /**
