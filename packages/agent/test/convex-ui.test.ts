@@ -79,7 +79,7 @@ describe("a tool's part", () => {
     expect(tools(...docs.slice(0, 2), doc(0, 4, result("c", text("again"))))).toEqual([[1, "one"], [undefined, "again"]]);
   });
   test("a dynamic tool, as Convex marks one, is a part like the others", () => {
-    const convex = { "@convex-dev/agent": { dynamic: true } };
+    const convex = { convexAgent: { dynamic: true } }; // `withToolDetails` in its streaming/toolDetails.ts
     expect(partsOf(doc(0, 0, call("c", {}, { providerOptions: convex })), doc(0, 1, result("c", { type: "text", value: "x" }, { providerOptions: convex })))[1]).toMatchObject({ type: "tool-find", state: "output-available", output: "x" });
   });
   test("has the title, the metadata and the two sides' provider metadata", () => {
