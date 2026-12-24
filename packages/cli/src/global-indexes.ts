@@ -32,18 +32,21 @@ export type BuildRecord = IndexRef & {
   incs: string | null;
   /** The check value of the directory secret `ready` was given with. */
   check: string | null;
-  /** The walk of `build` that did not end. */
-  walk: BuildWalk | null;
+  /**
+   * Cloudflare's id of the deployment up to which every version in service is known to have named `build`: the one that began
+   * it (`recordLive`), then the one of the last look (`walkBuilds`). Null: not recorded, so nobody can say.
+   */
+  liveSince: string | null;
+  /** The walk of `build` that did not end. It got that far under the deployment `liveSince`. */
+  walk: WalkProgress | null;
 };
-/** How far a walk got under one Cloudflare deployment: under another one, a shard that was done may not be any more. */
-export type BuildWalk = WalkProgress & { deployment: string };
 
 export async function readBuilds(exec: RegistryExec, project: string, env: string): Promise<Map<string, BuildRecord>> {
   const rows = await exec("SELECT * FROM gidx_builds WHERE project = ? AND env = ? ORDER BY index_id", project, env);
   return new Map(rows.map((r) => {
     const id = String(r.index_id);
-    const w = r.walk === null ? null : (JSON.parse(String(r.walk)) as BuildWalk);
-    return [id, { id, name: String(r.name), build: Number(r.build), removed: Number(r.removed), ready: Number(r.ready), incs: r.incs as string | null, check: r.secret_check as string | null, walk: w }];
+    const w = r.walk === null ? null : (JSON.parse(String(r.walk)) as WalkProgress);
+    return [id, { id, name: String(r.name), build: Number(r.build), removed: Number(r.removed), ready: Number(r.ready), incs: r.incs as string | null, check: r.secret_check as string | null, liveSince: r.live_since as string | null, walk: w }];
   }));
 }
 
@@ -54,7 +57,7 @@ export async function readBuilds(exec: RegistryExec, project: string, env: strin
 async function takeNumber(exec: RegistryExec, lease: DeployLease, index: IndexRef, kind: "build" | "removed", above: number): Promise<number> {
   const [r] = await exec(
     `INSERT INTO gidx_builds (project, env, index_id, name, ${kind}) SELECT ?, ?, ?, ?, MAX(? + 1, unixepoch()) WHERE ${LEASED}
-     ON CONFLICT (project, env, index_id) DO UPDATE SET name = excluded.name, ${kind} = MAX(gidx_builds.build + 1, gidx_builds.removed + 1, excluded.${kind}), ready = 0, incs = NULL, walk = NULL
+     ON CONFLICT (project, env, index_id) DO UPDATE SET name = excluded.name, ${kind} = MAX(gidx_builds.build + 1, gidx_builds.removed + 1, excluded.${kind}), ready = 0, incs = NULL, live_since = NULL, walk = NULL
      RETURNING ${kind} AS n, removed`,
     lease.project, lease.env, index.id, index.name, above, ...leaseArgs(lease),
   );
@@ -69,6 +72,13 @@ async function takeNumber(exec: RegistryExec, lease: DeployLease, index: IndexRe
  * it: whatever adds the index later has a higher number, also if this deploy fails. The answer is what `removeIndexes` takes.
  */
 export const recordRemoval = (exec: RegistryExec, lease: DeployLease, index: IndexRef): Promise<number> => takeNumber(exec, lease, index, "removed", 0);
+
+/** Records the deployment with which a version that names `builds` went live. A build that a later deploy keeps, keeps its own. */
+export async function recordLive(exec: RegistryExec, lease: DeployLease, builds: readonly IndexBuild[], deployment: string): Promise<void> {
+  for (const b of builds)
+    await exec(`UPDATE gidx_builds SET live_since = ? WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND live_since IS NULL AND ${LEASED}`, deployment, lease.project, lease.env, b.id, b.build, ...leaseArgs(lease));
+  await lease.renew();
+}
 
 // ------------------------------------------------------------------ the buckets
 
@@ -224,28 +234,32 @@ export async function removeIndexes(o: BucketCaller, removals: readonly Removal[
 
 /** A version, the builds its `EMBER_GIDX` names, and whether it has traffic now. */
 export type ServedVersion = { id: string; builds: Record<string, number>; serving: boolean };
-/** `deployment`: Cloudflare's id of the one in service; going back to an earlier version makes a new one. */
-export type Served = { deployment: string; versions: ServedVersion[] };
+/**
+ * `deployment`: Cloudflare's id of the one in service; going back to an earlier version makes a new one. `versions`: for each
+ * deployment asked for, what was in service since. Null: the list does not have it, so nobody can say.
+ */
+export type Served = { deployment: string; versions: Array<ServedVersion[] | null> };
 
 /**
- * What Cloudflare says was in service since the version `since` first was, down to a share of the traffic: the registry knows
- * only what this CLI deployed. Null: its list of deployments does not go back that far, so nobody can say.
+ * What Cloudflare says was in service from each deployment of `since` on, down to a share of the traffic: the registry knows
+ * only what this CLI deployed. By the deployment and not by its version, which may be in service more than once: a list
+ * that ends after the first time would hide what came in between.
  */
-export async function servedVersions(client: CfClient, worker: string, since: string): Promise<Served | null> {
+export async function servedVersions(client: CfClient, worker: string, since: readonly string[]): Promise<Served> {
   const d = await client.call<{ deployments?: Array<{ id?: string; versions?: Array<{ version_id?: string }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
-  const all = (d?.deployments ?? []).map((x) => (x.versions ?? []).map((v) => String(v.version_id)));
-  const deployment = d?.deployments?.[0]?.id;
-  if (!deployment || !all[0]!.length) throw new Error(`${worker}: Cloudflare names no deployment in service, or no version of it`);
-  const first = all.findLastIndex((ids) => ids.includes(since));
-  if (first < 0) return null;
-  const versions = await Promise.all([...new Set(all.slice(0, first + 1).flat())].map(async (id) => {
+  const all = (d?.deployments ?? []).map((x) => ({ id: x.id, versions: (x.versions ?? []).map((v) => v.version_id) }));
+  const first = since.map((id) => all.findIndex((x) => x.id === id));
+  const range = all.slice(0, Math.max(0, ...first) + 1);
+  const bad = range.findIndex((x) => !x.id || !x.versions.length || x.versions.some((v) => !v));
+  if (!range.length || bad >= 0) throw new Error(`${worker}: Cloudflare names no ${bad > 0 ? `version of the deployment ${all[bad]!.id ?? bad}` : "deployment in service, or no version of it"}`);
+  const known = new Map(await Promise.all([...new Set(range.flatMap((x) => x.versions as string[]))].map(async (id): Promise<[string, ServedVersion]> => {
     const v = await client.call<{ resources?: { bindings?: Array<{ name?: string; text?: string }> } }>("GET", `/workers/scripts/${worker}/versions/${id}`);
     const bindings = v?.resources?.bindings;
     if (!Array.isArray(bindings)) throw new Error(`version ${id} of ${worker}: no bindings in the answer`);
     const text = bindings.find((b) => b.name === "EMBER_GIDX")?.text;
-    return { id, builds: text ? (JSON.parse(text) as Record<string, number>) : {}, serving: all[0]!.includes(id) };
-  }));
-  return { deployment, versions };
+    return [id, { id, builds: text ? (JSON.parse(text) as Record<string, number>) : {}, serving: all[0]!.versions.includes(id) }];
+  })));
+  return { deployment: all[0]!.id!, versions: first.map((n) => (n < 0 ? null : [...known.values()].filter((v) => all.slice(0, n + 1).some((x) => x.versions.includes(v.id))))) };
 }
 
 // ------------------------------------------------------------------ the walk
@@ -259,8 +273,8 @@ export interface BuildRun extends BucketCaller {
   env: string;
   /** The builds the live version names. */
   builds: readonly IndexBuild[];
-  /** `servedVersions` since the first version that named them. */
-  served(): Promise<Served | null>;
+  /** `servedVersions`. */
+  served(since: readonly string[]): Promise<Served>;
   /** Shards per second. */
   rate?: number;
   /** How long to wait, after every shard was asked, for those that are still sending their rows. */
@@ -309,9 +323,28 @@ export async function finishBuilds(o: BuildRun): Promise<BuildOutcome> {
   if (r.state === "restart")
     for (const { index, build, above } of r.spent) {
       const set = above === null ? "removed = MAX(build + 1, unixepoch()), ready = 0" : "build = MAX(build, ?)";
-      await o.exec(`UPDATE gidx_builds SET ${set}, incs = NULL, walk = NULL WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`, ...(above === null ? [] : [above]), o.project, o.env, index, build);
+      await o.exec(`UPDATE gidx_builds SET ${set}, incs = NULL, live_since = NULL, walk = NULL WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`, ...(above === null ? [] : [above]), o.project, o.env, index, build);
     }
-  return r;
+  if (r.state !== "restart" && r.state !== "overtaken") return r;
+  const note = await withdrawRemoved(o);
+  return note === null ? r : { ...r, why: `${r.why}. ${note}` };
+}
+
+/**
+ * A bucket that took `ready` for one of `o.builds`, before it was known that the build is spent, answers for it as long as a
+ * version names it. So `ready` is taken back from those the registry has a later removal of; also when it was removed
+ * earlier, since the run that recorded it may have been cut. No lock: a bucket that knows a later build does nothing.
+ * The answer is for the operator; null: there was none.
+ */
+async function withdrawRemoved(o: BuildRun): Promise<string | null> {
+  const now = await readBuilds(o.exec, o.project, o.env);
+  const gone = o.builds.map((b) => now.get(b.id)).filter((r, i) => r !== undefined && r.build === o.builds[i]!.build && r.removed > r.build) as BuildRecord[];
+  if (!gone.length) return null;
+  const stale = await everyBucket(o, () => gone.map((r) => ({ op: "withdraw", index: r.id, upTo: r.removed }))).then((r) => (r.missed.length ? missing(r) : null), (e: unknown) => e as Error);
+  const names = gone.map((r) => r.name).join(", ");
+  return stale
+    ? `Lookups of ${names} may say until the next deploy that nobody has a key when somebody has, because not every index bucket could be told: ${stale.message}. Deploy again, or run this again to tell them`
+    : `Lookups of ${names} are incomplete until the next deploy builds ${gone.length > 1 ? "them" : "it"} again`;
 }
 
 /**
@@ -334,20 +367,30 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
   };
   const why = await overtaken();
   if (why) return { state: "overtaken", why };
-  /** The deployment in service, or why the builds are spent. */
-  const look = async (): Promise<string | BuildOutcome> => {
-    let s = await o.served();
-    // The deploy was just now, and its version may not be in the list yet.
-    for (const ms of BUCKET_RETRY_MS) if (!s) s = (await (o.sleep ?? realSleep)(ms), await o.served());
-    if (!s) return { state: "restart", why: "Cloudflare's list of deployments does not go back to the one that began the build, so a version without the index may have served since", spent: o.builds.map((b) => ({ index: b.id, build: b.build, above: null })) };
-    const without = o.builds.filter((b) => s.versions.some((v) => v.builds[b.id] !== b.build));
-    if (!without.length) return s.deployment;
-    const b = without[0]!;
-    const v = s.versions.find((x) => x.builds[b.id] !== b.build)!;
-    return { state: "restart", why: `the version ${v.id.slice(0, 8)} ${v.serving ? "serves" : "served"} traffic ${v.builds[b.id] === undefined ? `without ${b.name}` : `with the build ${v.builds[b.id]} of ${b.name}, not ${b.build}`}: deploy again`, spent: without.map((x) => ({ index: x.id, build: x.build, above: null })) };
-  };
   const records = await readBuilds(o.exec, o.project, o.env);
   const had = o.builds.map((b) => records.get(b.id)!);
+  /** What was in service since: as far as an earlier look got (`liveSince`). The deployment in service, or why the builds are spent. */
+  const since = had.map((r) => r.liveSince);
+  const look = async (): Promise<string | BuildOutcome> => {
+    const asked = since.filter((x) => x !== null);
+    let s = await o.served(asked);
+    // The deploy was just now, and it may not be in the list yet.
+    for (const ms of BUCKET_RETRY_MS) if (s.versions.includes(null)) s = (await (o.sleep ?? realSleep)(ms), await o.served(asked));
+    const bad = o.builds.flatMap((b, i) => {
+      const served = since[i] === null ? null : s.versions[asked.indexOf(since[i]!)]!;
+      const v = served?.find((x) => x.builds[b.id] !== b.build);
+      if (served && !v) return [];
+      const why = !v
+        ? `nobody can say whether a version without ${b.name} served since its build ${b.build} began: ${since[i] === null ? "the registry has no deployment for it" : "Cloudflare's list of deployments does not go back that far"}`
+        : `the version ${v.id.slice(0, 8)} ${v.serving ? "serves" : "served"} traffic ${v.builds[b.id] === undefined ? `without ${b.name}` : `with the build ${v.builds[b.id]} of ${b.name}, not ${b.build}`}`;
+      return [{ why, spent: { index: b.id, build: b.build, above: null } }];
+    });
+    return bad.length ? { state: "restart", why: bad[0]!.why, spent: bad.map((x) => x.spent) } : s.deployment;
+  };
+  // Before anything else can end this run: whatever else is wrong with a build, a version without the index comes first. And
+  // before the first shard is asked, so that a deployment that comes while they are is another one at the end.
+  const deployment = await look();
+  if (typeof deployment !== "string") return deployment;
 
   // The same build once more, for the `inc`s: `ready` names each bucket's own. One that lost its data since, or whose
   // `ready` was taken back, answers another, and the shards that are done with this build would not send it their rows again.
@@ -356,9 +399,6 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
     if (said[i]!.least > b.build) return spent(b, `${b.name}: an index bucket knows a later build than ${b.build}`, said[i]!.least);
     if (incsDigest(said[i]!.incs) !== had[i]!.incs) return spent(b, `${b.name}: an index bucket is not the one that build ${b.build} was announced to, or the directory secret changed since`);
   }
-  // Before the first shard is asked, so that a deployment that comes while they are is another one at the end.
-  const deployment = await look();
-  if (typeof deployment !== "string") return deployment;
 
   const done = new Set<string>();
   const ask = async (shard: string): Promise<NotDone | null> => {
@@ -384,11 +424,12 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
     return null;
   };
 
-  const record = (walk: BuildWalk | null, ready?: string | null) =>
-    Promise.all(o.builds.map((b) => o.exec(`UPDATE gidx_builds SET walk = ?${ready === undefined ? "" : ", ready = build, secret_check = ?"} WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`, walk && JSON.stringify(walk), ...(ready === undefined ? [] : [ready]), o.project, o.env, b.id, b.build)));
+  // Every version up to `deployment` names the builds: the next look begins there, however long Cloudflare's list is.
+  const record = (walk: WalkProgress | null, ready?: string | null) =>
+    Promise.all(o.builds.map((b) => o.exec(`UPDATE gidx_builds SET live_since = ?, walk = ?${ready === undefined ? "" : ", ready = build, secret_check = ?"} WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`, deployment, walk && JSON.stringify(walk), ...(ready === undefined ? [] : [ready]), o.project, o.env, b.id, b.build)));
   // One walk covers all the builds, so its progress counts only when each of them has the same.
   let from = had.every((r) => JSON.stringify(r.walk) === JSON.stringify(had[0]!.walk)) ? had[0]!.walk : null;
-  if (from && from.deployment !== deployment) {
+  if (from && since.some((id) => id !== deployment)) {
     o.log("  global indexes: another deployment is in service than when the last walk stopped: starting from the first shard");
     from = null;
   }
@@ -397,11 +438,14 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
     const main = await untilLive(ask, o.sleep);
     report = await walkShards({
       ...environmentShards(o), label: "global indexes", doing: "asking", done: "done", main, ask, from, overtaken,
-      rate: o.rate ?? WALK_RATE, workingMs: o.workingMs ?? WORKING_WAIT_MS, save: async (p) => void (await record({ ...p, deployment })), log: o.log,
+      rate: o.rate ?? WALK_RATE, workingMs: o.workingMs ?? WORKING_WAIT_MS, save: async (p) => void (await record(p)), log: o.log,
       ...(o.sleep ? { sleep: o.sleep } : {}), ...(o.now ? { now: o.now } : {}),
     });
   } catch (e) {
-    if (e instanceof Stop) return e.outcome;
+    if (e instanceof Stop) {
+      const last = e.outcome.state === "restart" ? await look() : "";
+      return typeof last === "string" ? e.outcome : last;
+    }
     throw e;
   }
   const after = await overtaken();

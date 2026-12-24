@@ -48,6 +48,7 @@ export const BUGS = {
   "gap-unseen": "the walk does not see that a version without the index served since the build began",
   "gap-walked-again": "after such a version the walk begins again with the same build, not with a new one",
   "gap-without-a-number": "the build after such a version takes calls from before it, since no removal was recorded",
+  "gap-keeps-ready": "the buckets that took `ready` before such a version came to light keep it",
   "new-shard-unseen": "`ready` only waits for the shards that were there when the walk began",
   "restore-known-buckets-only": "after a restore, only the buckets the restored shard remembers are opened",
 } as const;
@@ -251,8 +252,8 @@ export class GidxModel implements Model<State> {
     return st.born.reduce((m, b, s) => m | (b << s), 0);
   }
   /**
-   * What `s` writes under a version without index `i` is recorded nowhere, and nobody told the buckets. Until the walk gives
-   * `ready` the CLI has to repair that, with this build or a later one; after it, only a later one does (exception (c)).
+   * What `s` writes under a version without index `i` is recorded nowhere, and nobody told the buckets. Before the walk gives
+   * `ready` the CLI has to see that; a bucket that has it answers without those writes until a command looks (exception (c)).
    */
   private without(st: State, s: number, i: number) {
     const [x, w] = [st.src[s]!, st.walk[i]];
@@ -684,6 +685,18 @@ export class GidxModel implements Model<State> {
           n.need[i] = 1;
           n.walk[i] = null;
         });
+      // Before the first `ready`, or by a later run or deploy: also when some buckets have it already, or all.
+      if (st.on[i] && st.gone[i] && !this.has("gap-unseen"))
+        step("progress", `it comes to light that a version without i${i} served`, (n) => {
+          n.gone[i] = 0;
+          if (this.has("gap-walked-again") && n.walk[i]) return void (n.walk[i]!.done = 0);
+          n.need[i] = 1;
+          n.walk[i] = null;
+          // A removal that nobody recorded.
+          if (!this.has("gap-without-a-number")) n.cut[i] = ++n.top[i]!;
+          for (const x of n.src) if (x.lost[i]) x.lost[i] = Math.min(x.lost[i]!, n.target[i]!);
+          if (!this.has("gap-keeps-ready")) for (const y of n.buc) if (y.ix[i]) Object.assign(y.ix[i]!, { ready: 0, inc: n.fresh++ });
+        });
       if (!walk) {
         if (st.need[i] === 1 && st.on[i]) step("progress", `a build of i${i} starts`, (n) => start(n, i));
         if (st.need[i] === 2)
@@ -693,14 +706,7 @@ export class GidxModel implements Model<State> {
           });
         continue;
       }
-      if (st.gone[i] && !walk.sent && !this.has("gap-unseen")) {
-        step("progress", `the walk of i${i} sees that a version without it served`, (n) => {
-          if (this.has("gap-walked-again")) return void ([n.walk[i]!.done, n.gone[i]] = [0, 0]);
-          n.need[i] = 1;
-          n.walk[i] = null;
-        });
-        continue;
-      }
+      if (st.gone[i] && !walk.sent && !this.has("gap-unseen")) continue;
       for (let s = 0; s < sources; s++)
         if (st.born[s] && !(walk.done & (1 << s)) && this.done(st.src[s]!, i) >= walk.build) step("progress", `the walk of i${i} finds s${s} done`, (n) => (n.walk[i]!.done |= 1 << s));
       const all = this.has("new-shard-unseen") ? walk.known : this.there(st);

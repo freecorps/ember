@@ -67,6 +67,10 @@ const JOBS: Record<string, Omit<Job, "name">> = {
   // a version creates while the walk goes on.
   "gap, build, late": { ...one, budget: { mutate: 2, build: 1, gap: 1, late: 1 } },
   "gap twice, build": { ...one, budget: { mutate: 2, build: 1, gap: 2 } },
+  // Also when only one of two buckets was told `ready`.
+  "build, gap, two buckets": { ...two, budget: { mutate: 1, build: 1, gap: 1 } },
+  "build, gap, two buckets, one key": { ...one, buckets: 2, budget: { mutate: 2, build: 1, gap: 1 } },
+  "first build, gap, two buckets": { ...two, start: "added", budget: { mutate: 1, gap: 1 } },
   "first build, gap": { ...one, start: "added", budget: { mutate: 2, gap: 1 } },
   "build, gap, two shards": { ...one, sources: 2, budget: { mutate: 1, build: 1, gap: 1 } },
   "first build, a new shard": { ...one, sources: 2, unborn: 1, start: "added", budget: { mutate: 2, born: 1, crash: 1 } },
@@ -114,6 +118,7 @@ const SEEDS: Record<Bug, [job: string, breaks: RegExp]> = {
   "gap-unseen": ["gap twice, build", /^4:/],
   "gap-walked-again": ["gap, build, late", /^2:/],
   "gap-without-a-number": ["gap, build, late", /^2:/],
+  "gap-keeps-ready": ["first build, gap, two buckets", /^4:/],
   "new-shard-unseen": ["first build, a new shard", /^4:/],
   "restore-known-buckets-only": ["restore twice, late", /^2:/],
   "closed-for-good": ["closed, late", /^[27]:/],
@@ -122,6 +127,8 @@ const SEEDS: Record<Bug, [job: string, breaks: RegExp]> = {
 
 /** The jobs of more than about 10,000 states take a process each; the rest, and the seeds, share the first group. */
 const HEAVY = [
+  "gap, build, late",
+  "gap twice, build",
   "wipe, restore, two indexes",
   "remove, bookmark, restore",
   "wipe, move, crash, fail",

@@ -578,17 +578,25 @@ the index later has a higher one. The record stays, also if the deploy then fail
    `ready` was taken back or the directory secret changed since, and the shards that are already done with this build would not send it their rows again: the
    CLI starts a new build. So it does when a bucket or a shard names a higher number than the registry.
 
-   It goes on where the last run stopped only if nothing can have happened to a shard that counted then. The progress has
-   the id of Cloudflare's deployment in service, and a count and a digest of the catalog's names up to its cursor. If either
-   is another one, the walk begins at the first shard: a shard created below the cursor was never asked. No cursor is kept
+   It goes on where the last run stopped only if nothing can have happened to a shard that counted then. The registry has
+   the id of Cloudflare's deployment that was in service (`live_since`, step 4), and the progress a count and a digest of the
+   catalog's names up to its cursor. If either is another one, the walk begins at the first shard: a shard created below the cursor was never asked. No cursor is kept
    when the list of shards could not be read again at the end. The walk of `.due()` shares the rule for the names.
 4. **`ready`**: once every shard is done, **and every version that had any traffic since the build began, not only the
    newest, names this very build**, the CLI sends each bucket the build with its `inc`. It asks Cloudflare which versions those
-   were before the first shard is asked, and again right before `ready` with the deploy lock in its hands (below), since the
-   registry knows only what was deployed from it and to its end. A version that does not name the build spends it, also one
+   were before anything else, and again right before `ready` with the deploy lock in its hands (below), since the
+   registry knows only what was deployed from it and to its end. It looks from the deployment with which the build went live
+   (`live_since`, recorded under the lock), and then from the one where the last look ended. If Cloudflare's list does not
+   have that deployment any more, or the registry has none, nobody can say what served, and that counts as a version
+   without the index. (By the deployment, not by its version: one that was in service twice would hide what came
+   between, if the list ended there. How far back the list goes is not measured; a list that is too short costs a build,
+   never a wrong answer.) A version that does not name the build spends it, also one
    that is gone again: the shards it served dropped what they knew of the index. Back under the build, one of them is done as
    soon as it sent the rows it has, at once if it has none, and the buckets never hear of the keys that went meanwhile. So the registry
-   records the removal that this was, and the index needs a new build. If only the deployment is another one, the walk is
+   records the removal that this was, and the index needs a new build. Buckets that took `ready` before this came to light
+   (some of them, if the run before did not reach all, or all) have it taken back at once, with the removal's number, or
+   lookups would go on saying `complete` without what was written meanwhile. The outcome says that lookups are incomplete until the next
+   deploy, or names the buckets that could not be told; running it again tells them. If only the deployment is another one, the walk is
    run again. A bucket takes no `ready` for a build it has not heard of. A bucket that was emptied
    since has another `inc` or none and refuses, and the CLI starts over with the next number, since the shards already
    said they are done with this one. From `ready` on, the sources that did not call since the build began are void:
@@ -619,7 +627,7 @@ of the older code, or `wrangler rollback` or the Cloudflare dashboard, which the
 
 If a rollback made outside the CLI is also undone outside it, Cloudflare's list of deployments is all that shows it. While
 a build is under way, the CLI reads that list before `ready` (step 4). **Once the index is `ready`, nobody looks until the next
-command does**: what shards wrote during the rollback without the index, and have not sent since, is missing while `complete`
+command does** (it then takes `ready` back): what shards wrote during the rollback without the index, and have not sent since, is missing while `complete`
 is true. So **run `ember index rebuild` after any rollback made outside the CLI**, as with `ember due arm`.
 
 **Nothing from before a removal counts once the index is back** (`since`, 2a). A bucket answers `old` to a call that
@@ -795,7 +803,7 @@ lag, and `t.directory.failNext(n)` (which exists) also covers lookups.
 
 A small exhaustive model (`packages/runtime/test/gidx-model/`, CI row `test (gidx-model)`) covers 2 to 4 and 7 to 9, and 1
 as far as it shows at rest: whatever stays is true. A lane's faults combine, but two sources, two buckets, two indexes
-and two pages of rows matter in different ways, so it is 52 jobs, each with one or two of these and a budget of events:
+and two pages of rows matter in different ways, so it is 55 jobs, each with one or two of these and a budget of events:
 
 - a key that moves, calls that are lost, answers that are lost, copies that arrive at any later point, restarts;
 - a restore, twice, and to before the first contact; writes lost without a new epoch, followed by new commits;
@@ -811,7 +819,8 @@ and two pages of rows matter in different ways, so it is 52 jobs, each with one 
 - two deploys at once, the one that has the index landing after the removal, with the lower number;
 - a deploy that fails after its announcement;
 - a bucket emptied at any point, between "done" and `ready` too; `forget` and then a write, or a late opening;
-- a version without the index that the CLI did not put in service, before, during and after a walk, once and twice, and a
+- a version without the index that the CLI did not put in service, before, during and after a walk, once and twice, also when
+  only some buckets have taken `ready`, and a
   shard that such a version creates while the walk goes on. The model showed that a new build is not enough after one: a
   first opening from before it could come late and count, so the CLI records the removal that nobody had (`since`).
 
@@ -822,12 +831,12 @@ hold against the protocol is the first opening of §3.8.
 **Not in the model**, only in the tests of the code: the bytes of a page, the secret's check, the pages of a lookup, a sweep
 of several turns and when it begins (in the model it may run at any time), the deletion in pages of what was removed, and
 everything about time: slots, pauses, backoffs and the alarm. Nor how the CLI finds out (Cloudflare's list, the digest of
-the names): the model's walk sees at once what these show it, or, in a seeded bug, does not see it. One history joins the
+the names): the model's walk sees before its first `ready` what these show it, a later command sees it after, or, in a seeded bug, does not see it. One history joins the
 CLI's walk with real shards, buckets and a D1 (`packages/runtime/test/index-build-walk.test.ts`). Nor how a shard gets the proof of an open layout: in the model
 it comes at some point, which is what the tests of `Shard` have to show, and no bucket is ever written under a wrong one.
 
 An import step is a commit to this protocol, so it has no event of its own; that a running job survives the step's new
-epoch is a test (`test/gidx.test.ts`). *Measured:* about 1,440,000 states and 3.7 million transitions, 51 to 81 s on a
+epoch is a test (`test/gidx.test.ts`). *Measured:* about 1,530,000 states and 3.9 million transitions, 51 to 85 s on a
 busy laptop with 8 processes; the runner fails above 2 minutes.
 
 It catches these seeded bugs, each in a named job and by a named invariant: `ack-ignores-ver`, `mark-strict` (equal
@@ -837,7 +846,7 @@ refused), `no-mark`, `nonce-not-checked`, `late-opening-accepted`, `opening-on-n
 `announce-after-the-deploy`, `number-given-twice`, `ready-after-wipe`, `removal-up-to-the-live-build`,
 `remove-without-build`, `removal-keeps-inc`, `removal-unseen`, `old-calls-count`, `lookup-ignores-since`,
 `held-back-drops-owed`, `held-back-resent`, `epochs-start-at-one`, `resend-keeps-epochs`, `job-widened-keeps-cursor`,
-`closed-for-good`, `closed-is-no-break`, `gap-unseen`, `gap-walked-again`, `gap-without-a-number`, `new-shard-unseen` and
+`closed-for-good`, `closed-is-no-break`, `gap-unseen`, `gap-walked-again`, `gap-without-a-number`, `gap-keeps-ready`, `new-shard-unseen` and
 `restore-known-buckets-only`.
 
 The model is written by hand beside the code, so random histories of the real code (`packages/server/test/gidx.test.ts`)

@@ -14,10 +14,12 @@ import { config } from "./worker.ts";
 type Build = { id: string; name: string; build: number };
 type Exec = (sql: string, ...params: unknown[]) => Promise<Array<Record<string, unknown>>>;
 type Served = { deployment: string; versions: Array<{ id: string; builds: Record<string, number>; serving: boolean }> };
+type Lease = { release(): Promise<void> };
 /** What this file uses of the CLI, whose sources are of another TypeScript project. */
 type Cli = {
-  DeployLease: { acquire(exec: Exec, project: string, env: string, by: string): Promise<{ release(): Promise<void> }> };
+  DeployLease: { acquire(exec: Exec, project: string, env: string, by: string): Promise<Lease> };
   startBuilds(o: object): Promise<Build[]>;
+  recordLive(exec: Exec, lease: Lease, builds: Build[], deployment: string): Promise<void>;
   finishBuilds(o: object): Promise<{ state: string; why?: string }>;
   REGISTRY_DDL: readonly string[];
   migrateDirectoryRegistry(exec: Exec, o: { tables: boolean }): Promise<unknown>;
@@ -86,7 +88,7 @@ afterEach(() => {
 });
 
 it("a version without the index between two runs of the walk: its writes are never missing from a complete answer", async () => {
-  const { DeployLease, startBuilds, finishBuilds, REGISTRY_DDL, migrateDirectoryRegistry } = await cli();
+  const { DeployLease, startBuilds, recordLive, finishBuilds, REGISTRY_DDL, migrateDirectoryRegistry } = await cli();
   const exec: Exec = async (sql, ...p) => (await vars.EMBER_REGISTRY.prepare(sql).bind(...p).all()).results as Array<Record<string, unknown>>;
   for (const ddl of REGISTRY_DDL) await exec(ddl);
   await migrateDirectoryRegistry(exec, { tables: false });
@@ -101,15 +103,22 @@ it("a version without the index between two runs of the walk: its writes are nev
       await lease.release();
     }
   };
+  /** `ember deploy`'s last step: from here on `served` is what came since. */
+  const live = async (builds: Build[]) => {
+    served = { deployment: "none", versions: [] };
+    await deploy(builds);
+    const lease = await DeployLease.acquire(exec, "app", "prod", "deploy");
+    await recordLive(exec, lease, builds, served.deployment);
+    await lease.release();
+  };
   const lines: string[] = [];
-  const finish = (builds: Build[], workingMs: number) => finishBuilds({ exec, project: "app", env: "prod", target, sleep, builds, served: async () => served, workingMs, log: (l: string) => lines.push(l) });
+  const finish = (builds: Build[], workingMs: number) => finishBuilds({ exec, project: "app", env: "prod", target, sleep, builds, served: async (since: string[]) => ({ deployment: served.deployment, versions: since.map(() => served.versions) }), workingMs, log: (l: string) => lines.push(l) });
 
   await deploy(null);
   await run(A, "put", { email: "old@example.test" });
   await run(B, "put", { email: "gone@example.test" });
   const builds = await start();
-  served = { deployment: "none", versions: [] };
-  await deploy(builds);
+  await live(builds);
   down.add(C);
   // It stops at the last shard, and both others are done.
   await expect.poll(async () => (await finish(builds, 0)).why, { timeout: 15_000 }).toBe("1 shard is not done");
@@ -129,10 +138,16 @@ it("a version without the index between two runs of the walk: its writes are nev
 
   const next = await start();
   expect(next[0]!.build).toBeGreaterThan(builds[0]!.build);
-  served = { deployment: "none", versions: [] };
-  await deploy(next);
+  await live(next);
   expect(await finish(next, 15_000)).toEqual({ state: "ready", shards: 4 });
   // Its last call of each lane says that nothing more comes, a moment after the shard is done.
   await expect.poll(() => lookup("nobody@example.test"), { timeout: 5_000 }).toEqual([[], true]);
   await expect.poll(async () => [await lookup("old@example.test"), await lookup("new@example.test"), await lookup("gone@example.test")], { timeout: 5_000 }).toEqual([[[A], true], [[A], true], [[], true]]);
+
+  // Once more, with every bucket `ready`: complete answers miss what was written meanwhile until a command looks.
+  await deploy(null);
+  await run(B, "put", { email: "late@example.test" });
+  await deploy(next);
+  expect(await finish(next, 15_000)).toMatchObject({ state: "restart", why: expect.stringContaining("Lookups of people.by_email are incomplete until the next deploy") });
+  expect((await lookup("late@example.test"))[1]).toBe(false);
 }, 60_000);
