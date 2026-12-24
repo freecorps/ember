@@ -299,7 +299,7 @@ describe("setAuth", () => {
 
   test("a string in place of the function is refused, as on Convex", () => {
     const { client } = makeClient(server());
-    expect(() => client.setAuth("token" as never)).toThrow("setAuth takes an async function");
+    expect(() => client.setAuth("token" as never)).toThrow("setAuth takes a function");
     void client.close();
   });
 });

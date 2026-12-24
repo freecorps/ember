@@ -609,5 +609,5 @@ describe("after `close`", () => {
 
 test("`watchQuery` has no place for the options of Convex's: refused by name", () => {
   const { client } = makeClient(makeServer());
-  expect(() => (client.watchQuery as (...x: unknown[]) => unknown)(api.count, {}, { journal: null })).toThrow("watchQuery takes no options on Ember");
+  expect(() => (client.watchQuery as (...x: unknown[]) => unknown)(api.count, {}, { journal: null })).toThrow("journal is not supported on Ember");
 });
