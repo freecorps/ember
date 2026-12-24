@@ -990,8 +990,8 @@ export class Database {
    */
   private targets(callee: ts.Expression): FnNode[] | undefined {
     const x = skipOuter(callee);
-    // (`desk.seats()`, of an object that is followed from where it is written to here, and that nothing changes: no name says it)
-    return this.byName(x) ?? (ts.isPropertyAccessExpression(x) && this.a.mayBeOwn(x) ? this.a.callers.records.calledAt(x) : undefined);
+    // (`desk.seats()`, `RULES[kind](row)`, of an object that is followed from where it is written to here, and that nothing changes: no name says it)
+    return this.byName(x) ?? ((ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && this.a.mayBeOwn(x) ? this.a.callers.records.calledAt(x) : undefined);
   }
   private byName(x: ts.Expression): FnNode[] | undefined {
     const f = this.functionOf(x);

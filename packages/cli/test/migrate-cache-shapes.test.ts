@@ -418,6 +418,38 @@ ${f("const desk = newDesk(ids.length);\n  const out: unknown[] = [];\n  for (con
   ])("%s: stays", (_, source) => stays(source, /`desk\.count\(\)` \(a\.ts:\d+\) uses it where the analysis does not look/));
 });
 
+describe("a function that keeps the load it is given, which finds what it asks in a record", () => {
+  const KEPT = `function kept(cache: Map<string, Promise<boolean>>, key: string, read: () => Promise<boolean>): Promise<boolean> {
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const pending = read();
+  cache.set(key, pending);
+  return pending;
+}
+`;
+  const RULES = "type Kind = \"named\" | \"known\";\nconst RULES = { named: (d: Item | null) => !!d && d.name !== \"c\", known: (d: Item | null) => d !== null };\n";
+  const LOADS = "const LOADS = { named: async (ctx: QueryCtx, id: ItemId) => { const d = (await ctx.db.get(id)) as Item | null; return !!d && d.name !== \"c\"; }, known: async (ctx: QueryCtx, id: ItemId) => (await ctx.db.get(id)) !== null };\n";
+  const PICK = `async function isOpen(ctx: QueryCtx, id: ItemId, kind: Kind) { const d = (await ctx.db.get(id)) as Item | null; return RULES[kind](d); }\n`;
+  // (All of them start, and are waited for together, in a mutation that writes elsewhere.)
+  const USE = (load = "isOpen(ctx, id, id === ids[0] ? \"named\" : \"known\")") => `async function openOnes(ctx: QueryCtx, ids: ItemId[], cache: Map<string, Promise<boolean>>) {
+  const open = await Promise.all(ids.map((id) => kept(cache, id, () => ${load})));
+  return ids.filter((_, i) => open[i]);
+}
+${f('const cache = new Map<string, Promise<boolean>>();\n  const first = await openOnes(ctx, ids, cache);\n  await log(ctx, "x");\n  return [first, await openOnes(ctx, ids, cache)];')}`;
+  const BY_LOAD = USE("LOADS[id === ids[0] ? \"named\" : \"known\"](ctx, id)");
+  it.each<[string, string]>([
+    ["by a key, of functions that look at a row", KEPT + RULES + PICK + USE()],
+    ["the same, of the loads", KEPT + LOADS + BY_LOAD],
+    ["the same, one of which writes before it waits for anything", KEPT + LOADS.replace("async (ctx: QueryCtx, id: ItemId) => (await ctx.db.get(id)) !== null", "async (ctx: QueryCtx, id: ItemId) => { await log(ctx as MutationCtx, id); return true; }") + BY_LOAD],
+  ])("%s: converts", async (_, source) => void expect(await converts(source)).toContain("function kept(cache: Map<string, boolean>, key: string, read: () => boolean): boolean {"));
+  it.each<[string, string, RegExp]>([
+    ["one of which counts what it has seen", KEPT + RULES.replace("known: (d: Item | null) => d !== null", "known: (d: Item | null) => { seen.push(d); return d !== null; }").replace("const RULES", "const seen: unknown[] = [];\nconst RULES") + PICK + USE(), /`seen` \(a\.ts:\d+\), which outlives a call/],
+    ["one that is not seen", KEPT + RULES + "const LAST = [RULES.known].pop()!;\n" + PICK.replace("return RULES[kind](d)", "return LAST(d)") + USE(), /it changes something, or may: what `LAST\(d\)` \(a\.ts:\d+\) does is not known/],
+    ["which is given another later", KEPT + RULES + "export const swap = (by: any) => { (RULES as any)[by.kind] = by.rule; };\n" + PICK + USE(), /`RULES` \(a\.ts:\d+\), which outlives a call/],
+    ["which a package makes", KEPT + RULES.replace(/const RULES = .*\n/, "").concat('import { RULES } from "some-rules";\n') + PICK + USE(), /RULES\[kind\]\(d\)/],
+  ])("%s: stays", (_, source, why) => stays(source, why));
+});
+
 describe("an object of loads, each kept by a function that is given it", () => {
   // (`items` may hold `null` or a load that fails, by `id`; `logs` is read again after a write.)
   const ONCE = "const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; return () => (p ??= load()); };\n";

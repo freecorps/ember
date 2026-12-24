@@ -431,7 +431,9 @@ export class Held {
     if (isSettle(x)) return to((skipOuter(x.expression) as ts.PropertyAccessExpression).expression);
     if (this.a.promiseStatic(x)) return true;
     const f = this.a.functionOf(x.expression);
-    const fns = f ? [f] : this.a.handedTo(x.expression);
+    const given = f ? [f] : this.a.handedTo(x.expression);
+    // (`RULES[kind](ctx, id)`: each that the record has)
+    const fns = given?.length ? given : this.a.runsAt(x.expression);
     if (!fns?.length) return this.a.started.isStarted(x);
     return fns.every((g) => (isAsync(g) && !(g as ts.FunctionDeclaration).asteriskToken) || (!isAsync(g) && !!g.body && (!ts.isBlock(g.body) || leaves(g.body)) && this.a.returnsOf(g).every((r) => !!r && to(r))));
   }
