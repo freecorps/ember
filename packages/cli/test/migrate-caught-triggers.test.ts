@@ -53,6 +53,7 @@ describe("a write to a table with a trigger, whose error is caught", () => {
     ["by one that yields the Promise", setup() + add(`async function* own() { yield ctx.db.insert("docs", { body: "bad" }); } const it = own(); try { for await (const x of it) void x; } catch {}`)],
     ["in the function of a builder over the one that wraps", setup() + `const over = customMutation(guarded, customCtx(async (ctx: any) => { try { ${PUT} } catch {} return {}; }) as any);\n` + add("", "over"), 1],
     ["in the function of a builder that wraps", setup() + `const over = customMutation(mutation, customCtx(async (ctx: any) => { const own = triggers.wrapDB(ctx); try { await own.db.insert("docs", { body: "bad" }); } catch {} return {}; }) as any);\n` + add("", "over"), 1],
+    ["by a Promise with a member of its own", setup() + `const start = (ctx: MutationCtx): Promise<unknown> & { label?: string } => (async () => { ${PUT} })();\n` + add(`const s = start(ctx); try { await s; } catch {}`)],
     ["with `wrapDB` in the handler", setup() + add(`try { await triggers.wrapDB(ctx).db.insert("docs", { body: "bad" }); } catch {}`, "mutation")],
   ])("has an item: %s", async (_, b, value = 1) => {
     const { items, differs } = await run(b, value);

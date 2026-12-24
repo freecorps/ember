@@ -133,7 +133,7 @@ const isAsync = (n: ts.Node): boolean => !!((ts.getCombinedModifierFlags(ts.find
 /** Whether what a call gives is a Promise or has one: in a list, or a member; or what an `async function*` gives, which throws once it is read. (A function in it is followed by itself.) */
 function holds(checker: ts.TypeChecker, n: ts.Node, t = checker.getTypeAtLocation(n), depth = 0): boolean {
   if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) return true;
-  if (t.isUnionOrIntersection() && !(t.flags & ts.TypeFlags.Intersection)) return t.types.some((x) => holds(checker, n, x, depth));
+  if (t.isUnionOrIntersection()) return t.types.some((x) => holds(checker, n, x, depth));
   if (!(t.flags & ts.TypeFlags.Object)) return false;
   if (t.getProperty("then") || t.getProperties().some((p) => p.name.startsWith("__@asyncIterator"))) return true;
   if (checker.isArrayType(t) || checker.isTupleType(t)) return checker.getTypeArguments(t as ts.TypeReference).some((x) => holds(checker, n, x, depth));
