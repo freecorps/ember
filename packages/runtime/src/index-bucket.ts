@@ -35,7 +35,7 @@ const WORK_ROWS = 1000;
 export type GidxOp =
   | { op: "announce"; index: string; build: number; check: string; since: number }
   | { op: "ready"; index: string; build: number; inc: string; check: string }
-  | { op: "withdraw"; index: string }
+  | { op: "withdraw"; index: string; upTo: number }
   | { op: "remove"; index: string; upTo: number }
   | { op: "forget"; shard: string };
 
@@ -111,6 +111,7 @@ export class IndexBucket extends DirectoryObject {
   receive(a: GidxReceiveArgs): DirAnswer<{ replies: GidxReply[] }> {
     const bad = this.check(a);
     if (bad) return bad;
+    // Checked before it is charged: the sender bounds a request (`GIDX_BATCH` pairs a call, one call a lane), and shedding by `rate() + units` would make a shard with a backlog wait the longest.
     const busy = this.busy("deliveries", deliveryUnits(a.calls));
     if (busy) {
       this.missed(a.calls);
@@ -143,9 +144,7 @@ export class IndexBucket extends DirectoryObject {
       if (o.op === "announce") return this.gidx.announce(o.index, o.build, o.check, o.since);
       if (o.op === "ready") return this.gidx.ready(o.index, o.build, o.inc, o.check);
       if (o.op === "forget") return this.gidx.forget(o.shard);
-      if (o.op === "remove") return this.gidx.remove(o.index, o.upTo);
-      this.gidx.withdraw(o.index);
-      return true;
+      return o.op === "remove" ? this.gidx.remove(o.index, o.upTo) : this.gidx.withdraw(o.index, o.upTo);
     };
     const answers = a.ops.length ? this.write(a, () => a.ops.map(run)) : [];
     return { ok: true, answers, busy: this.gidx.erasing() };

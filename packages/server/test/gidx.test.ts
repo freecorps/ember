@@ -435,7 +435,7 @@ describe("builds, removal and erasure", () => {
     for (const x of w.shards) x.insert({ k: "a", n: 1 });
     w.drain();
     const { inc } = w.bucket(0).announce(BY_K, 2, "secret");
-    w.bucket(0).withdraw(BY_K);
+    expect(w.bucket(0).withdraw(BY_K, 3)).toBe(true);
     expect(w.bucket(0).ready(BY_K, 2, inc, "secret")).toBe(false);
     const { inc: again } = w.bucket(0).announce(BY_K, 2, "secret");
     // `idle` did not call since: the CLI says it is done, with no row here.
@@ -446,6 +446,34 @@ describe("builds, removal and erasure", () => {
     expect(idle.docs()).toHaveLength(1);
     w.empty(0);
     expect(w.bucket(0).ready(BY_K, 2, again, "secret")).toBe(false);
+  });
+
+  test("`ready` is refused for a build that the bucket never heard of: no source of it can have that number", () => {
+    const w = open(1, 1);
+    w.shards[0]!.insert({ k: "a", n: 1 });
+    w.drain();
+    const { inc } = w.bucket(0).announce(BY_K, 7, "secret");
+    expect(w.bucket(0).ready(BY_K, 900, inc, "secret")).toBe(false);
+    expect(look(w, BY_K, ["a"]).claimants).toHaveLength(1);
+    expect(look(w, BY_K, ["a"], { build: 900 })).toMatchObject({ complete: false });
+    expect(w.bucket(0).ready(BY_K, 7, inc, "secret")).toBe(true);
+  });
+
+  test("a withdrawal that comes after a later build leaves its `ready`; one that is sent again changes nothing more", () => {
+    const w = open(1, 1);
+    w.shards[0]!.insert({ k: "a", n: 1 });
+    w.build();
+    const removal = w.builds.get(BY_K)! + 1;
+    expect(w.bucket(0).withdraw(BY_K, removal)).toBe(true);
+    expect(look(w, BY_K, ["a"]).complete).toBe(false);
+    w.removed.set(BY_K, removal);
+    w.build();
+    expect(look(w, BY_K, ["a"]).complete).toBe(true);
+    // The deploy that removed the index slept past its lock, and wakes now.
+    expect(w.bucket(0).withdraw(BY_K, removal)).toBe(false);
+    expect(look(w, BY_K, ["a"]).complete).toBe(true);
+    w.bucket(0).remove(BY_K, w.builds.get(BY_K)! + 1);
+    expect(w.bucket(0).withdraw(BY_K, w.builds.get(BY_K)! + 1)).toBe(true);
   });
 
   test("a removed index is gone at once and deleted in pages, sources too; the other one keeps its own", () => {
@@ -647,7 +675,7 @@ describe("builds, removal and erasure", () => {
     w.answer(batch, w.receive(batch));
     for (const wiped of [false, true]) {
       // The version without the index: no pair is written, and the last row goes. Then the index is back.
-      w.bucket(0).withdraw(BY_K);
+      w.bucket(0).withdraw(BY_K, w.builds.get(BY_K)! + 1);
       s.driver.exec("DELETE FROM rows");
       s.driver.transaction(() => s.source.migrated([BY_K], s.epoch));
       w.removed.set(BY_K, w.builds.get(BY_K)! + 1);
@@ -666,7 +694,7 @@ describe("builds, removal and erasure", () => {
     w.drain();
     w.build();
     const before = w.builds.get(BY_K)!;
-    w.bucket(0).withdraw(BY_K);
+    w.bucket(0).withdraw(BY_K, before + 1);
     w.bucket(0).remove(BY_K, before + 1);
     w.removed.set(BY_K, before + 1);
     s.driver.transaction(() => s.source.migrated([BY_K], s.epoch));

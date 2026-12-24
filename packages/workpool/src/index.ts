@@ -14,8 +14,9 @@
  * tables live in the caller's shard, so `maxParallelism` is per pool **per shard**. For one cap across shards, pin the
  * pool to a shard (`{ shard: "global:main" }`) and enqueue from actions (see the README).
  */
-import { createFunctionHandle, v, type FunctionReference, type Visibility } from "@freecorps/ember-server";
+import { v, type FunctionReference, type Visibility } from "@freecorps/ember-server";
 import { DEFAULT_RETRY, vResultValidator, type RetryBehavior, type WorkResult, type WorkStatus, type WorkpoolStats } from "./component.ts";
+import { handleOf } from "./handle.ts";
 
 export {
   workpool,
@@ -175,28 +176,28 @@ export class Workpool {
   enqueueAction<F extends ActionRef, C extends OnCompleteRef = OnCompleteRef>(ctx: SyncWriteCtx, fn: F, args: F["_args"], opts?: EnqueueOptions<F["_returnType"], C>): string;
   enqueueAction<F extends ActionRef, C extends OnCompleteRef = OnCompleteRef>(ctx: AsyncCtx, fn: F, args: F["_args"], opts?: EnqueueOptions<F["_returnType"], C>): Promise<string>;
   enqueueAction(ctx: SyncWriteCtx | AsyncCtx, fn: ActionRef, args: unknown, opts: EnqueueOptions = {}): string | Promise<string> {
-    return first(this.enqueue(ctx, [this.item("action", fn, args, opts)]));
+    return first(this.enqueue(ctx, [this.item(ctx, "action", fn, args, opts)]));
   }
 
   /** Enqueues many actions in one call. `opts.key`, if any, is `(args, index) => string` (one key per item). */
   enqueueActionBatch<F extends ActionRef, C extends OnCompleteRef = OnCompleteRef>(ctx: SyncWriteCtx, fn: F, args: Array<F["_args"]>, opts?: BatchEnqueueOptions<F["_args"], F["_returnType"], C>): string[];
   enqueueActionBatch<F extends ActionRef, C extends OnCompleteRef = OnCompleteRef>(ctx: AsyncCtx, fn: F, args: Array<F["_args"]>, opts?: BatchEnqueueOptions<F["_args"], F["_returnType"], C>): Promise<string[]>;
   enqueueActionBatch(ctx: SyncWriteCtx | AsyncCtx, fn: ActionRef, args: unknown[], opts: BatchEnqueueOptions = {}): string[] | Promise<string[]> {
-    return this.enqueue(ctx, this.batch("action", fn, args, opts));
+    return this.enqueue(ctx, this.batch(ctx, "action", fn, args, opts));
   }
 
   /** Enqueues a mutation (run in its own transaction with its result and onComplete; not retried unless `retry`). */
   enqueueMutation<F extends WorkMutationRef, C extends OnCompleteRef = OnCompleteRef>(ctx: SyncWriteCtx, fn: F, args: F["_args"], opts?: EnqueueOptions<F["_returnType"], C>): string;
   enqueueMutation<F extends WorkMutationRef, C extends OnCompleteRef = OnCompleteRef>(ctx: AsyncCtx, fn: F, args: F["_args"], opts?: EnqueueOptions<F["_returnType"], C>): Promise<string>;
   enqueueMutation(ctx: SyncWriteCtx | AsyncCtx, fn: WorkMutationRef, args: unknown, opts: EnqueueOptions = {}): string | Promise<string> {
-    return first(this.enqueue(ctx, [this.item("mutation", fn, args, opts)]));
+    return first(this.enqueue(ctx, [this.item(ctx, "mutation", fn, args, opts)]));
   }
 
   /** Enqueues many mutations in one call. `opts.key`, if any, is `(args, index) => string` (one key per item). */
   enqueueMutationBatch<F extends WorkMutationRef, C extends OnCompleteRef = OnCompleteRef>(ctx: SyncWriteCtx, fn: F, args: Array<F["_args"]>, opts?: BatchEnqueueOptions<F["_args"], F["_returnType"], C>): string[];
   enqueueMutationBatch<F extends WorkMutationRef, C extends OnCompleteRef = OnCompleteRef>(ctx: AsyncCtx, fn: F, args: Array<F["_args"]>, opts?: BatchEnqueueOptions<F["_args"], F["_returnType"], C>): Promise<string[]>;
   enqueueMutationBatch(ctx: SyncWriteCtx | AsyncCtx, fn: WorkMutationRef, args: unknown[], opts: BatchEnqueueOptions = {}): string[] | Promise<string[]> {
-    return this.enqueue(ctx, this.batch("mutation", fn, args, opts));
+    return this.enqueue(ctx, this.batch(ctx, "mutation", fn, args, opts));
   }
 
   /** `pending` (with its position) / `running` / `finished` (with the result); null when unknown. Reactive in queries. */
@@ -230,17 +231,17 @@ export class Workpool {
 
   // ------------------------------------------------------------------------------------------------ internals
 
-  private batch(kind: "action" | "mutation", fn: ActionRef | WorkMutationRef, args: unknown[], o: BatchEnqueueOptions): WorkItem[] {
+  private batch(ctx: object, kind: "action" | "mutation", fn: ActionRef | WorkMutationRef, args: unknown[], o: BatchEnqueueOptions): WorkItem[] {
     const { key, ...rest } = o;
     if (key !== undefined && typeof key !== "function") {
       throw new Error("workpool: in a batch, key must be (args, index) => string; a fixed key would make the whole batch one item");
     }
-    return args.map((a, i) => this.item(kind, fn, a, key ? { ...rest, key: key(a, i) } : rest));
+    return args.map((a, i) => this.item(ctx, kind, fn, a, key ? { ...rest, key: key(a, i) } : rest));
   }
 
-  private item(kind: "action" | "mutation", fn: ActionRef | WorkMutationRef, args: unknown, o: EnqueueOptions): WorkItem {
-    const it: WorkItem = { kind, fn: createFunctionHandle(fn), args: args ?? {} };
-    if (o.onComplete) it.onComplete = createFunctionHandle(o.onComplete);
+  private item(ctx: object, kind: "action" | "mutation", fn: ActionRef | WorkMutationRef, args: unknown, o: EnqueueOptions): WorkItem {
+    const it: WorkItem = { kind, fn: handleOf(ctx, fn), args: args ?? {} };
+    if (o.onComplete) it.onComplete = handleOf(ctx, o.onComplete);
     if (o.context !== undefined) it.context = o.context;
     const retry = resolveRetry(kind, o.retry, this.options.retry);
     if (retry) it.retry = retry;
