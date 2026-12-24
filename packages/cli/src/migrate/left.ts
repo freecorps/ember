@@ -38,8 +38,8 @@ export class LeftUnderWay {
     const args = n.arguments ?? [];
     // (`rows.forEach(async (row) => { ... })`: whoever runs it, nothing here waits for it.)
     const each = args.find((x, i) => {
-      const f = a.callbackOf(x);
-      return !!f && !(f as ts.FunctionDeclaration).asteriskToken && a.candidates.has(f) && !a.sync.has(f) && this.isGiven(x) && !this.isPutOff(n, i);
+      const fns = a.eachFns(x);
+      return !!fns?.some((f) => !(f as ts.FunctionDeclaration).asteriskToken && a.candidates.has(f) && !a.sync.has(f)) && this.isGiven(x) && !this.isPutOff(n, i);
     });
     const has = !!each || [...args, ...this.on(n)].some((x) => this.isGiven(x));
     const by = has && !each && !this.isPromise(n) ? this.within(n) : undefined;

@@ -84,6 +84,30 @@ describe("convex.config.ts's defineApp({ env })", () => {
     expect(r.outputs["settings.ts"]).toContain('import { query, mutation, env } from "./_generated/server";');
   });
 
+  it("a var that a helper reads for a query or a mutation is listed too, with what reads it; one that only an action's helper reads is not", () => {
+    const rules = `import { env } from "./_generated/server";
+let told = false;
+export function isClosed() { if (env.MODE !== "test") return false; if (!told) { told = true; console.warn(\`closed: \${env.APP_URL}\`); } return true; }
+export const isOpen = (): boolean => (env.MODE === undefined ? !isClosed() : isLate(1));
+const isLate = (n: number): boolean => (n > 2 ? isOpen() : n > env.PORT.length);
+export const key = () => env.STRIPE_KEY;
+`;
+    const notes = `import { action, mutation } from "./_generated/server";
+import { isOpen, key } from "./rules";
+export const add = mutation({ args: {}, handler: async (ctx) => { if (isOpen()) await ctx.db.insert("notes", { body: "a" }); } });
+export const pay = action({ args: {}, handler: async () => key().length });
+`;
+    const r = snippet({ "convex.config.ts": CONFIG, "schema.ts": SCHEMA, "rules.ts": rules, "notes.ts": notes });
+    expect(r.outputs["ember.config.ts"]).toContain('publicEnv: ["APP_URL", "MODE"],');
+    expect(r.findings.filter((f) => f.code === "env-in-query").map((f) => `${f.file}:${f.line} ${f.message.split(":")[0]}`)).toEqual([
+      "rules.ts:3 a mutation reads env.MODE through `isClosed`",
+      "rules.ts:3 a mutation reads env.APP_URL through `isClosed`",
+      "rules.ts:4 a mutation reads env.MODE through `isOpen`",
+      "rules.ts:5 a mutation reads env.PORT through `isLate`, which defineApp({ env }) does not declare",
+    ]);
+    expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+  });
+
   it("a Convex platform var (CONVEX_SITE_URL, in Convex's generated Env) is a manual item wherever it is read, never listed", () => {
     const site = `import { query, action, env } from "./_generated/server";
 export const siteUrl = query({ args: {}, handler: async () => env.CONVEX_SITE_URL });
