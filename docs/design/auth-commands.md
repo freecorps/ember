@@ -1,6 +1,6 @@
 # Auth commands and Auth triggers (#235)
 
-Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards), 3 (tenant checks), 4 (`ctx.authAdmin`), 5 (session events) and 6 (subscription changes) are built. contracts.md's "Auth commands", "`ctx.authAdmin`", "Session events" and "Organizations in the org shard" say what they do.
+Status: **Accepted**, with the decisions of §16. **All of it is built**, in the slices of §15. contracts.md's "Auth commands", "`ctx.authAdmin`", "Session events" and "Organizations in the org shard" say what they do.
 
 Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
@@ -807,6 +807,8 @@ This is auth-sharding.md §10.1's R17–R19, which D-89 moved to #235, without m
 - **Model E has one target.** Multiple targets are per-target copies of the same machinery, and c5c's tests cover the drain across targets.
 
 ## 15. Slice plan
+
+**As built.** Every slice shipped in its own PR; the packages' READMEs document it for apps, and contracts.md is the reference. What changed on the way is in §16 (decisions 23 to 46 were made while building).
 
 | # | Slice | Size (est. lines, code + tests) | Tests |
 |---|---|---|---|
