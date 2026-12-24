@@ -342,21 +342,32 @@ export class StartedCalls {
     if (ts.isArrowFunction(p) && p.body === y) return { at: p.body, by: p };
     return ts.isReturnStatement(p) && isFnNode(fn) && !(fn as ts.FunctionDeclaration).asteriskToken ? { at: p, by: fn } : undefined;
   }
-  /**
-   * `await Promise.all([hash(book), fetch(url)])`: whether `n` is an item, or a list of them, of a `Promise.all`. It takes values, so
-   * where the call cannot fail nothing tells its value from its Promise, whatever is beside it.
-   */
-  private isItem(n: ts.Node, isList: boolean): boolean {
+  /** `await Promise.all([hash(book), fetch(url)])`: the list of a `Promise.all` that `n` is an item of, or a list of them. */
+  private itemOf(n: ts.Node, isList: boolean): ts.Expression | undefined {
     const y = isList ? outerOf(n) : wholeOf(n);
     const p = y.parent;
-    if (ts.isArrayLiteralExpression(p) && !isList) return this.isItem(p, true);
-    if (ts.isSpreadElement(p) && isList && ts.isArrayLiteralExpression(p.parent)) return this.isItem(p.parent, true);
-    return isList && ts.isCallExpression(p) && this.a.promiseStatic(p) === "all" && p.arguments[0] === y;
+    if (ts.isArrayLiteralExpression(p) && !isList) return this.itemOf(p, true);
+    if (ts.isSpreadElement(p) && isList && ts.isArrayLiteralExpression(p.parent)) return this.itemOf(p.parent, true);
+    return isList && ts.isCallExpression(p) && this.a.promiseStatic(p) === "all" && p.arguments[0] === y ? (y as ts.Expression) : undefined;
   }
-  /** What of the function that an item calls may fail: `false`, nothing; `undefined`, it is not known which function that is. */
-  private mayFail(n: ts.CallExpression, isList: boolean): ts.Node | false | undefined {
-    const f = isList ? this.eachIn(n) : this.a.functionOf(skipOuter(n.expression));
-    return f && (this.a.total.why(f) ?? false);
+  /**
+   * Why a call of a function that hashes is not the same as an item of a `Promise.all`, which takes values: what of it may fail, or
+   * what it reads that something else may change while it waits. `undefined`: it is the same. `null`: it is not a call of such a one.
+   */
+  private notFree(n: ts.CallExpression, isList: boolean): string | null | undefined {
+    const { a } = this;
+    const f = isList ? this.eachIn(n) : a.functionOf(skipOuter(n.expression));
+    if (!f || !a.total.hashes(f)) return null;
+    const fails = a.total.why(f);
+    if (fails) return `\`${norm(fails, 40)}\` (${a.where(fails)}) may fail, and once synchronous its error would come before what is beside it has started`;
+    const reads = a.total.unsteady(f);
+    return reads && `it reads \`${norm(reads, 40)}\` (${a.where(reads)}) after it has waited, which may have changed by then, and once synchronous it reads it before what is beside it has started`;
+  }
+  /** Whether every item of `list` is a call of a function that hashes, and is the same: none does anything to another. */
+  private allFree(list: ts.Expression): boolean {
+    const x = skipOuter(list);
+    if (ts.isArrayLiteralExpression(x)) return x.elements.every((y) => (ts.isSpreadElement(y) ? this.allFree(y.expression) : ts.isCallExpression(skipOuter(y)) && this.notFree(skipOuter(y) as ts.CallExpression, false) === undefined));
+    return ts.isCallExpression(x) && !!this.eachIn(x) && this.notFree(x, true) === undefined;
   }
   /** `each`: the method of a list that calls it for each. */
   private judge(n: ts.CallExpression, each: string | undefined, root: Candidate, gives: Map<FnNode, Candidate>): void {
@@ -364,9 +375,11 @@ export class StartedCalls {
     this.judged.add(n);
     const isList = !!each;
     if (each && !this.isMap(n)) return this.eachOf(root, n, each);
-    const fails = this.isItem(n, isList) ? this.mayFail(n, isList) : undefined;
-    if (fails === false) return;
     const wait = this.waitOf(n, isList);
+    const among = this.itemOf(n, isList);
+    const differs = among && this.notFree(n, isList);
+    // (Where all of them are synchronous, one that is no such call may change what the other is given.)
+    if (among && differs === undefined && (!wait || this.allFree(among))) return;
     if (wait) return this.waited(root, n, n, wait, gives);
     const y = isList ? outerOf(n) : wholeOf(n);
     const p = y.parent;
@@ -379,7 +392,7 @@ export class StartedCalls {
     const inList = !isList && ts.isArrayLiteralExpression(p);
     const d = inList ? outerOf(p).parent : p;
     if (ts.isVariableDeclaration(d) && isLocalConst(d) && !this.a.references.exposed(d)) return this.kept(root, n, d, isList || inList, gives);
-    this.uses(root, n, ts.isIfStatement(p) || ts.isTemplateSpan(p) || !ts.isExpression(p) ? y : p, asks(p, y), fails);
+    this.uses(root, n, ts.isIfStatement(p) || ts.isTemplateSpan(p) || !ts.isExpression(p) ? y : p, asks(p, y), differs ?? undefined);
   }
   /**
    * `list.map(...)` of an array: one that is made in sight, or one by its type (`ids: Id<"docs">[]`, and no `any`) in an app
@@ -809,9 +822,9 @@ export class StartedCalls {
 
   // ------------------------------------------------------------------------------------------------- the items
 
-  private uses(root: Candidate, n: ts.Expression, at: ts.Node, isTested: boolean, fails?: ts.Node): void {
+  private uses(root: Candidate, n: ts.Expression, at: ts.Node, isTested: boolean, differs?: string): void {
     const [on, where] = this.placed(root, n, at);
-    if (fails) return this.add(root, on, "uses", `\`${norm(at, 60)}\`${where} without waiting for \`${norm(n, 60)}\`: \`${norm(fails, 40)}\` (${this.a.where(fails)}) may fail, and once synchronous its error would come before what is beside it has started. Await it before, in a line of its own`, n);
+    if (differs) return this.add(root, on, "uses", `\`${norm(at, 60)}\`${where} without waiting for \`${norm(n, 60)}\`: ${differs}. Await it before, in a line of its own`, n);
     this.add(root, on, "uses", `\`${norm(at, 60)}\`${where} without waiting for \`${norm(n, 60)}\`: it is a Promise there, ${isTested ? "always truthy, and once synchronous it is the value. Await it first, and test what it gives" : "and what is done with it is not followed. Await it first, and use what it gives"}`, n);
   }
   private before(root: Candidate, n: ts.CallExpression, at: ts.Node): void {

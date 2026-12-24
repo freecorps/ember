@@ -2,10 +2,13 @@
 // it is given. Where an action has its Promise in a `Promise.all`, its value there changes nothing: `Promise.all` takes values, and no
 // error comes sooner than it did, which would keep the calls after it from being started. (`hmacSha256` fails on an empty key.)
 //
+// "Its value" is also what `steady` says: what it reads after its first wait, when something else may have run, is nothing that may
+// have changed since.
+//
 // It is a list of what is known to end with a value, of what the types say (a text, a number, bytes, a list of these); a type that
 // does not say the truth is not looked for. All else may fail.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, outerOf, skipOuter, writeOf } from "./analyze.ts";
+import { type Analysis, type FnNode, forEachDirect, isAsync, isFnNode, outerOf, skipOuter, writeOf } from "./analyze.ts";
 
 const K = ts.SyntaxKind;
 const set = (names: string): ReadonlySet<string> => new Set(names.split(" "));
@@ -17,6 +20,9 @@ const ANY_VALUE = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsT
 const TEXT = ts.TypeFlags.StringLike;
 const NUMBER = ts.TypeFlags.NumberLike;
 const PLAIN = TEXT | NUMBER | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined;
+
+/** When something is read: at the call, in a function that is called after a wait, or after a wait of its own. */
+type When = false | "called" | "waited";
 
 export class Total {
   private readonly known = new Map<FnNode, boolean>();
@@ -47,6 +53,91 @@ export class Total {
   why(f: FnNode): ts.Node | undefined {
     return this.is(f) ? undefined : (this.reasons.get(f) ?? f);
   }
+
+  // ------------------------------------------------------------------------------------- what else may change
+
+  private readonly hashing = new Map<FnNode, boolean>();
+  /** Whether `f` hashes, or a function that it calls does. */
+  hashes(f: FnNode): boolean {
+    const hit = this.hashing.get(f);
+    if (hit !== undefined) return hit;
+    this.hashing.set(f, false);
+    const look = (n: ts.Node): boolean => {
+      const g = ts.isCallExpression(n) ? this.a.functionOf(skipOuter(n.expression)) : undefined;
+      return (ts.isCallExpression(n) && !!this.a.subtleMethod(n)) || (!!g && this.hashes(g)) || !!ts.forEachChild(n, look);
+    };
+    const out = look(f);
+    this.hashing.set(f, out);
+    return out;
+  }
+  private readonly read = new Map<FnNode, Map<boolean, ts.Node | undefined>>();
+  /**
+   * What `f`, which cannot fail (`is`), reads when something else may have changed it: after its first `await`, or anywhere if it is
+   * called after one (`isLate`; what it is given then is asked of who gives it). Until then nothing else runs, in Convex too. A text
+   * or a number that has one value is no such thing, nor is what it made itself of these.
+   */
+  unsteady(f: FnNode, isLate = false): ts.Node | undefined {
+    const of = this.read.get(f) ?? new Map<boolean, ts.Node | undefined>();
+    this.read.set(f, of);
+    if (of.has(isLate)) return of.get(isLate);
+    of.set(isLate, undefined);
+    const waits: ts.Node[] = [];
+    forEachDirect(f, (n) => void (ts.isAwaitExpression(n) && waits.push(n)));
+    const loops = (n: ts.Node): boolean => n !== f && ((ts.isForOfStatement(n) && waits.some((w) => isIn(w, n))) || loops(n.parent));
+    const after = (n: ts.Node): When => (waits.some((w) => w.end <= n.pos) || loops(n) ? "waited" : isLate && "called");
+    const look = (n: ts.Node, late: When): ts.Node | undefined => {
+      if (ts.isTypeNode(n)) return undefined;
+      if (isFnNode(n) && n !== f) {
+        const p = outerOf(n).parent;
+        // (One that has a name is asked where it is called.)
+        if (ts.isVariableDeclaration(p) || ts.isFunctionDeclaration(n)) return undefined;
+        if (late !== "waited") late = ts.isCallExpression(p) ? after(n) : waits.length ? "waited" : late;
+      }
+      if (ts.isPropertyAccessExpression(n)) return look(n.expression, late);
+      if (ts.isPropertyAssignment(n)) return look(n.initializer, late);
+      if (ts.isIdentifier(n)) return this.changes(n, f, late === "waited" ? late : after(n) || late);
+      return ts.forEachChild(n, (x) => (isDeclName(x) ? undefined : look(x, late)));
+    };
+    const out = look(f, isLate && "called");
+    of.set(isLate, out);
+    return out;
+  }
+  /** `x`, in `f`, if it may give something else than when `f` was called. */
+  private changes(x: ts.Identifier, f: FnNode, late: When): ts.Node | undefined {
+    const g = this.a.functionOf(x);
+    if (g) return this.unsteady(g, !!late);
+    const d = this.a.declOf(x);
+    if (!late || !d || !this.a.inProject(d)) return undefined;
+    if (!(ts.isVariableDeclaration(d) || ts.isParameter(d)) || !ts.isIdentifier(d.name)) return x;
+    const isConst = ts.isVariableDeclaration(d) && !!(d.parent.flags & ts.NodeFlags.Const);
+    if (this.isOf(x, PLAIN)) return isConst || isIn(d, f) || (ts.isParameter(d) && !this.a.reassigned(d)) ? undefined : x;
+    if (ts.isParameter(d) && isIn(d, f) && late === "called") return undefined;
+    if (isConst && d.initializer && this.isEncoder(d.initializer)) return undefined;
+    if (!ts.isVariableDeclaration(d) || !isIn(d, f) || !d.initializer) return x;
+    const made = [d.initializer, ...this.a.refsOf(d).map(writeOf)].every((e) => !e || (e !== "other" && this.isMade(e, f, late)));
+    return made ? undefined : x;
+  }
+  private readonly making = new Set<ts.Node>();
+  /** Whether nothing else has what `e` gives, nor anything in it: it is made there, of texts, of numbers and of what `f` made. */
+  private isMade(e: ts.Expression, f: FnNode, late: When): boolean {
+    if (this.making.has(e)) return true; // (`d = d.slice(1)`)
+    this.making.add(e);
+    const look = (n: ts.Node): boolean => {
+      if (ts.isTypeNode(n) || (ts.isExpression(n) && this.isOf(n, PLAIN))) return true;
+      if (ts.isPropertyAccessExpression(n)) return look(n.expression);
+      if (ts.isPropertyAssignment(n)) return look(n.initializer);
+      return ts.isIdentifier(n) ? !this.changes(n, f, late) : !ts.forEachChild(n, (x) => !isDeclName(x) && !look(x));
+    };
+    const out = look(e);
+    this.making.delete(e);
+    return out;
+  }
+  private isEncoder(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    return ts.isNewExpression(x) && ts.isIdentifier(x.expression) && x.expression.text === "TextEncoder" && !this.isMine(x.expression);
+  }
+
+  // --------------------------------------------------------------------------------------------- what may fail
 
   private steps(n: ts.Statement): boolean {
     const out = this.isStep(n);
@@ -269,6 +360,9 @@ export class Total {
     return t.getProperties().length > 0 && !checker.getIndexInfosOfType(t).length && t.getProperties().every((p) => p.name !== "toJSON" && this.isData(checker.getTypeOfSymbol(p), depth + 1));
   }
 }
+/** `x` of `const x = ...`, or of a parameter. */
+const isDeclName = (n: ts.Node): boolean => (ts.isVariableDeclaration(n.parent) || ts.isParameter(n.parent) || isFnNode(n.parent)) && n.parent.name === n;
+const isIn = (n: ts.Node, of: ts.Node): boolean => n.getSourceFile() === of.getSourceFile() && n.pos >= of.pos && n.end <= of.end;
 const isLatin = (text: string): boolean => [...text].every((c) => c.codePointAt(0)! < 256);
 const isFromCharCode = (x: ts.CallExpression): boolean => {
   const callee = skipOuter(x.expression);

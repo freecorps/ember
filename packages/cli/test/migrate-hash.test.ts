@@ -1,6 +1,6 @@
 // A helper that only hashes, which queries, mutations and actions call: synchronous, and what an action does with it is the same.
 import { beforeAll, describe, expect, it } from "vitest";
-import { app, compare, HEAD, holes } from "./migrate-app.ts";
+import { answered, app, compare, HEAD, holes } from "./migrate-app.ts";
 
 const HEX = `const encoder = new TextEncoder();
 const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -101,6 +101,25 @@ const KEPT: Array<[what: string, code: string, use: string]> = [
   ["code of an action that says a Promise", `${HASH}async function ticket(seat: string) { return await hash(seat); }\n${ask("const inner = (x: string): Promise<string> => hash(x); return await inner(id);")}`, "is given back as a Promise by `inner`"],
   ["one that actions call too, with a ctx", `${HASH}function ticket(_ctx: MutationCtx | ActionCtx, seat: string): Promise<string> { return hash(seat); }\nasync function inner(seat: string) { return await hash(seat); }\n${ask("return await ticket(_ctx, id);")}`, "is given back as a Promise by `ticket`"],
 ];
+/**
+ * A hash that also reads what the call beside it changes: `[what, module, in the handler, its call, change, what it reads after it has
+ * waited]`. Without the last one it reads it before that, as it did.
+ */
+const OUTLIVES = "it uses `shelf";
+const LATE = (of: string) => `const d = ${DIGEST}; return hex(new Uint8Array(d)).slice(0, 4) + ${of};`;
+const CHANGED: Array<[what: string, helper: string, own: string, call: string, change: string, reads?: string]> = [
+  ["an object that it is given", `async function hash(text: string, shelf: { at: string }) { ${LATE("shelf.at")} }`, `const shelf = { at: "a" };`, "hash(id, shelf)", `shelf.at = "b";`, "shelf"],
+  ["one that has a name of its own", `async function hash(text: string, shelf: { at: string }) { const mine = shelf; ${LATE("mine.at")} }`, `const shelf = { at: "a" };`, "hash(id, shelf)", `shelf.at = "b";`, "mine"],
+  ["a list that it is given", `async function hash(text: string, shelves: string[]) { ${LATE(`shelves.join("")`)} }`, `const shelves = ["a"];`, "hash(id, shelves)", `shelves.push("b");`, "shelves"],
+  ["a `let` of the module", `let shelf = "a";\nasync function hash(text: string) { ${LATE("shelf")} }`, "", "hash(id)", `shelf = shelf + "b";`, OUTLIVES],
+  ["an object of the module", `const shelf = { at: "a" };\nasync function hash(text: string) { ${LATE("shelf.at")} }`, "", "hash(id)", `shelf.at = shelf.at + "b";`, OUTLIVES],
+  ["by a function that it calls then", `const place = (shelf: { at: string }) => shelf.at;\nasync function hash(text: string, shelf: { at: string }) { ${LATE("place(shelf)")} }`, `const shelf = { at: "a" };`, "hash(id, shelf)", `shelf.at = "b";`, "shelf"],
+  ["in a loop", `async function hash(text: string, shelf: { at: string }) { let out = ""; for (const x of ["1", "2"]) { out += shelf.at; out += hex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text + x)))).slice(0, 4); } return out; }`, `const shelf = { at: "a" };`, "hash(id, shelf)", `shelf.at = "b";`, "shelf"],
+  ["an object that it captures", `async function hash(text: string) { return hex(new Uint8Array(${DIGEST})); }`, `const shelf = { at: "a" }; const looks = async () => { const d = await crypto.subtle.digest("SHA-256", encoder.encode(id)); return hex(new Uint8Array(d)).slice(0, 4) + shelf.at; };`, "looks()", `shelf.at = "b";`],
+  ["an object, before it waits", `async function hash(text: string, shelf: { at: string }) { const at = shelf.at; ${LATE("at")} }`, `const shelf = { at: "a" };`, "hash(id, shelf)", `shelf.at = "b";`],
+  ["an object that it hashes", `async function hash(shelf: { at: string }) { return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(shelf.at)))); }`, `const shelf = { at: "a" };`, "hash(shelf)", `shelf.at = "b";`],
+  ["a text of an object", `async function hash(text: string) { ${LATE("text.length")} }`, `const shelf = { at: "a" };`, "hash(shelf.at)", `shelf.at = "bc";`],
+];
 const OTHERS = ["SHA-1", "SHA-384", "SHA-512"];
 /** The text of a converted function. */
 const textOf = (text: string, i: number) => text.slice(text.indexOf(`function hash${i}(`)).split(/\n(?=export |const |(async )?function )/)[0]!;
@@ -140,6 +159,32 @@ describe("what may fail is not synchronous beside something else", () => {
     expect(items.find((m) => m.includes(`mutation add${i} `))).toContain(`: \`${own(i, may)}`);
   });
   it("alone the action fails as it did", () => expect(alone).toEqual([]));
+});
+
+describe("a hash that reads what the call beside it changes", () => {
+  let a: Awaited<ReturnType<typeof app>>;
+  let out: Awaited<ReturnType<typeof compare>>;
+  const names = CHANGED.flatMap((_, i) => ["Hash", "Acts"].map((first) => `${i}${first}`));
+  beforeAll(async () => {
+    const code = CHANGED.map(([, helper, own_, call, change], i) => {
+      const of = (first: string, waits: string) => `${own_} const acts = async () => { ${waits} ${change} return "done"; }; return await Promise.all([${first === "Hash" ? `${call}, acts()` : `acts(), ${call}`}]);`;
+      const both = ["Hash", "Acts"].map((first) => `export const turn${i}${first} = mutation({ args: { id: v.id("docs") }, handler: async (ctx: MutationCtx, args: any) => { const id = "book"; ${of(first, "await ctx.db.get(args.id as any);")} } });\n${ask(of(first, "await Promise.resolve();"), `act${i}${first}`)}`);
+      // (Alone, in a mutation: there it may be synchronous.)
+      return `${helper}\nexport const alone${i} = mutation({ args: {}, handler: async (_ctx: MutationCtx) => { const id = "book"; ${own_} return await ${call}; } });\n${both.join("")}`.replace(/\b(hash|place)\b/g, `$1${i}`).replace(/^(let|const) shelf\b[^]*/, (m) => m.replace(/\bshelf\b/g, `shelf${i}`));
+    });
+    a = await app("hash-changed", HEAD + HEX + code.join(""));
+    out = await answered(a, [...CHANGED.map((_, i) => ({ fn: `alone${i}`, kind: "mutation" as const })), ...names.flatMap((n) => [{ fn: `turn${n}`, kind: "mutation" as const }, { fn: `act${n}`, kind: "action" as const }])]);
+  });
+  it.each(CHANGED.map(([what, , , , , reads], i) => [what, i, reads] as const))("%s", (_, i, reads) => {
+    for (const first of ["Hash", "Acts"]) {
+      const [turn, act] = [`turn${i}${first}`, `act${i}${first}`] as const;
+      for (const fn of [turn, act]) expect(out[fn]!.original[1], fn).toHaveProperty("value");
+      expect(holes({ [turn]: out[turn]! })).toEqual({});
+      expect(out[act]!.converted, act).toEqual(out[act]!.original);
+    }
+    const items = manualOf(a.r).filter((m) => m.includes(`mutation alone${i} `));
+    expect(items).toEqual(reads ? [expect.stringContaining(reads === OUTLIVES ? reads : `: it reads \`${reads}\` (b.ts:`)] : []);
+  });
 });
 
 describe("the base64 of a hash, beside something else", () => {
