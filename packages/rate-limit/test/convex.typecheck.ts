@@ -1,5 +1,5 @@
 // The types of `/convex`, as Convex's: checked by `tsc -b`, never run.
-import type { ActionCtx, MutationCtx, QueryCtx } from "@freecorps/ember-server";
+import type { ActionCtx, AnyDataModel, MutationCtx, QueryCtx } from "@freecorps/ember-server";
 import { RateLimiter, type GetValueReturns, type RateLimiterComponent, type RateLimitReturns } from "../src/convex.ts";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -43,3 +43,7 @@ l.limit(m, "x", { config: { ...config, shards: 10 } });
 l.limit(m, "x", { config: { ...config, applyUpdates: "asynchronously" } });
 // @ts-expect-error a query's handler, and so its key, is synchronous (PLAN D6)
 l.hookAPI("post", { key: async () => "k" });
+
+// A helper of the app takes the app's own `QueryCtx`, whose claims are typed (`_generated/claims.d.ts`).
+declare function orgOf(ctx: QueryCtx<AnyDataModel, { sid: string; org?: string }>): string;
+l.hookAPI("post", { key: (ctx) => orgOf(ctx) });

@@ -31,13 +31,15 @@ export function envDeclarationOf(app: { env?: Record<string, { shape: Shape; isO
   return { env, publicEnv: [...(app?.publicEnv ?? [])] };
 }
 
+type Section = "query" | "authorize" | "mutation" | "projection";
+
 interface EnvState {
   /** The host's env (bindings and vars), or null: `process.env` then. */
   source: (() => Record<string, unknown>) | null;
   /** Codegen evaluating the app's code (`setEnvSource(..., { placeholders: true })`): unset vars read as placeholders. */
   placeholders: boolean;
-  /** The kind of the query or mutation running now (synchronously), or null; `fn` its name. */
-  section: "query" | "authorize" | "mutation" | null;
+  /** The kind of the query, mutation or projection running now (synchronously), or null; `fn` its name. */
+  section: Section | null;
   fn: string;
 }
 
@@ -69,10 +71,10 @@ export function setEnvSource(source: (() => Record<string, unknown>) | null, opt
 
 /**
  * Runs `run` as the synchronous body of query or mutation `fn`: a module-level `env` read inside it may only name a
- * `publicEnv` var, and a Promise that `syncValue` refused inside it fails it (sync-value.ts). Nested sections
+ * `publicEnv` var (a projection's `map` none at all), and a Promise that `syncValue` refused inside it fails it (sync-value.ts). Nested sections
  * (`ctx.runQuery`, `ctx.runMutation`) restore the outer one.
  */
-export function deterministicSection<R>(kind: "query" | "authorize" | "mutation", fn: string, run: () => R): R {
+export function deterministicSection<R>(kind: Section, fn: string, run: () => R): R {
   const outerKind = state.section;
   const outerFn = state.fn;
   state.section = kind;
@@ -101,13 +103,14 @@ const IGNORED = new Set<PropertyKey>(["then", "toJSON", "constructor", "__proto_
  */
 export function moduleEnv(declaration: EnvDeclaration = {}): Record<string, unknown> {
   const d = declaration;
-  /** Not readable here: a query or mutation sees only its `publicEnv` vars. */
-  const hidden = (prop: string): boolean => state.section !== null && !d.publicEnv?.includes(prop);
+  /** What a query or mutation may read. A projection nothing: another value would not make its rows due, and they would stay as they are. */
+  const visible = (): readonly string[] => (state.section === "projection" ? [] : (d.publicEnv ?? []));
+  const hidden = (prop: string): boolean => state.section !== null && !visible().includes(prop);
   const read = (prop: string): unknown => {
     if (hidden(prop)) {
       throw new EmberError(
         "EnvNotPublic",
-        `${state.section} ${state.fn} read env ${prop}: queries and mutations may read only the vars listed in defineApp({ publicEnv }) (read others in an action)`,
+        `${state.section} ${state.fn} read env ${prop}: ${state.section === "projection" ? "map may read none, since a change of it would not make the row due" : "queries and mutations may read only the vars listed in defineApp({ publicEnv }) (read others in an action)"}`,
         { name: prop },
       );
     }
@@ -138,7 +141,7 @@ export function moduleEnv(declaration: EnvDeclaration = {}): Record<string, unkn
       // What `Object.keys(env)` / `{ ...env }` list: the declared vars (in a query or mutation, its public ones) that
       // read without an error, so enumerating never throws for a var the code does not read (Gitar, #471).
       ownKeys: () => {
-        const names = state.section ? [...(d.publicEnv ?? [])] : Object.keys(d.env ?? {});
+        const names = state.section ? [...visible()] : Object.keys(d.env ?? {});
         return names.filter((k) => {
           try {
             return read(k) !== undefined;

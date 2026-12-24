@@ -23,6 +23,7 @@ import {
   type GenericDataModel,
   type GenericValidator,
   type Infer,
+  type AppClaims,
   type MutationCtx,
   type RegisteredMutation,
   type Visibility,
@@ -60,6 +61,24 @@ export type RunResult<Returns = unknown> =
   | { kind: "canceled" };
 
 export type OnCompleteArgs<Context = unknown, Returns = unknown> = { workId: string; context: Context; result: RunResult<Returns> };
+
+/**
+ * The same as the reference of an `onComplete` has them: of `vOnCompleteArgs()` with no validator for the context, or for the result,
+ * codegen writes `context?: any` and `returnValue?: any`, which is what they are.
+ */
+type OnCompleteRefArgs<Context, Returns> = { workId: string; context?: Context; result: Exclude<RunResult, { kind: "success" }> | { kind: "success"; returnValue?: Returns } };
+/** Any `onComplete`. */
+type AnyDone = FunctionReference<"mutation", Visibility>;
+/** That it takes a `context`, and the `returnValue` of a success, optional or not: a validator without one refuses the call when it runs. */
+type TakesBoth<Done> = Done extends FunctionReference<"mutation", Visibility, infer Args>
+  ? "context" extends keyof Args
+    ? "result" extends keyof Args
+      ? "returnValue" extends keyof Extract<Args["result"], { kind: "success" }>
+        ? unknown
+        : { "the onComplete's `result` has no `returnValue`: vOnCompleteArgs(context, returnValue)": never }
+      : unknown
+    : { "the onComplete's args have no `context`: vOnCompleteArgs(context)": never }
+  : unknown;
 
 /** The args of an `onComplete` mutation: `internalMutation({ args: vOnCompleteArgs(v.object({ ... })), handler })`. */
 export function vOnCompleteArgs<Context extends GenericValidator = VUnsafeAny, Return extends GenericValidator = VUnsafeAny>(context?: Context, runResult?: Return) {
@@ -114,14 +133,14 @@ export type RetryOption = {
   /** `true`: the pool's default behavior; `false`: never; a behavior: that one; unset: `retryActionsByDefault`. */
   retry?: boolean | RetryBehavior;
 };
-export type EnqueueOptions<Context = unknown, ReturnValue = unknown> = {
+export type EnqueueOptions<Context = unknown, ReturnValue = unknown, Done = AnyDone> = {
   /** No effect: the dashboard names an item by its function. */
   name?: string;
   /**
    * A mutation run when the item succeeds, fails for good or is canceled: in the transaction that finishes it, or after
    * the one that cancels it. That of an action or a query has one more try, on its own, if it throws.
    */
-  onComplete?: FunctionReference<"mutation", Visibility, OnCompleteArgs<Context, ReturnValue>> | null;
+  onComplete?: (FunctionReference<"mutation", Visibility, OnCompleteRefArgs<Context, ReturnValue>> & Done & TakesBoth<Done>) | null;
   /** Results `onComplete` is not called for. */
   onCompleteExcludeKinds?: readonly RunResult["kind"][];
   /** Passed back to `onComplete`. */
@@ -145,13 +164,13 @@ const CHUNK = 1000;
 const then = <A, B>(x: A | Promise<A>, f: (a: A) => B): B | Promise<B> => (typeof (x as Promise<A>)?.then === "function" ? (x as Promise<A>).then(f) : f(x as A));
 
 /** What `Workpool`'s methods call: enqueues `fn` once per element of `argsArray`. `retryBehavior`: none, not retried. */
-export function enqueueBatch<Ctx extends WriteCtx, Type extends "action" | "mutation" | "query", Args, Context, Return>(
+export function enqueueBatch<Ctx extends WriteCtx, Type extends "action" | "mutation" | "query", Args, Context, Return, Done = AnyDone>(
   component: WorkpoolComponent,
   ctx: Ctx,
   fnType: Type,
   fn: Work<Type, Args, Return>,
   argsArray: Args[],
-  options: EnqueueOptions<Context, Return> & { retryBehavior?: RetryBehavior; maxParallelism?: number; logLevel?: LogLevel } = {},
+  options: EnqueueOptions<Context, Return, Done> & { retryBehavior?: RetryBehavior; maxParallelism?: number; logLevel?: LogLevel } = {},
 ): Out<Ctx, WorkId[]> {
   const { onComplete, onCompleteExcludeKinds: kinds, context, runAt, runAfter, retryBehavior, maxParallelism } = options;
   const item: WorkItem = { kind: fnType, fn: functionHandleFrom(ctx, fn), convex: kinds ? { excludeKinds: [...kinds] } : {} };
@@ -176,13 +195,13 @@ export function enqueueBatch<Ctx extends WriteCtx, Type extends "action" | "muta
 }
 
 /** `enqueueBatch` for one item. */
-export function enqueue<Ctx extends WriteCtx, Type extends "action" | "mutation" | "query", Args, Context, Return>(
+export function enqueue<Ctx extends WriteCtx, Type extends "action" | "mutation" | "query", Args, Context, Return, Done = AnyDone>(
   component: WorkpoolComponent,
   ctx: Ctx,
   fnType: Type,
   fn: Work<Type, Args, Return>,
   fnArgs: Args,
-  options?: EnqueueOptions<Context, Return> & { retryBehavior?: RetryBehavior; maxParallelism?: number; logLevel?: LogLevel },
+  options?: EnqueueOptions<Context, Return, Done> & { retryBehavior?: RetryBehavior; maxParallelism?: number; logLevel?: LogLevel },
 ): Out<Ctx, WorkId> {
   return then(enqueueBatch(component, ctx, fnType, fn, [fnArgs], options) as WorkId[] | Promise<WorkId[]>, (ids) => ids[0]!) as Out<Ctx, WorkId>;
 }
@@ -204,25 +223,25 @@ export class Workpool {
   }
 
   /** Enqueues an action. In a mutation: atomic with it. */
-  enqueueAction<Ctx extends WriteCtx, Args, Context, Return>(ctx: Ctx, fn: Work<"action", Args, Return>, fnArgs: Args, options?: RetryOption & EnqueueOptions<Context, Return>): Out<Ctx, WorkId> {
+  enqueueAction<Ctx extends WriteCtx, Args, Context, Return, Done = AnyDone>(ctx: Ctx, fn: Work<"action", Args, Return>, fnArgs: Args, options?: RetryOption & EnqueueOptions<Context, Return, Done>): Out<Ctx, WorkId> {
     return enqueue(this.component, ctx, "action", fn, fnArgs, this.actionOptions(options));
   }
   /** Enqueues an action once per element of `argsArray`, each with its own `onComplete`. */
-  enqueueActionBatch<Ctx extends WriteCtx, Args, Context, Return>(ctx: Ctx, fn: Work<"action", Args, Return>, argsArray: Args[], options?: RetryOption & EnqueueOptions<Context, Return>): Out<Ctx, WorkId[]> {
+  enqueueActionBatch<Ctx extends WriteCtx, Args, Context, Return, Done = AnyDone>(ctx: Ctx, fn: Work<"action", Args, Return>, argsArray: Args[], options?: RetryOption & EnqueueOptions<Context, Return, Done>): Out<Ctx, WorkId[]> {
     return enqueueBatch(this.component, ctx, "action", fn, argsArray, this.actionOptions(options));
   }
   /** Enqueues a mutation (never retried). */
-  enqueueMutation<Ctx extends WriteCtx, Args, Context, Return>(ctx: Ctx, fn: Work<"mutation", Args, Return>, fnArgs: Args, options?: EnqueueOptions<Context, Return>): Out<Ctx, WorkId> {
+  enqueueMutation<Ctx extends WriteCtx, Args, Context, Return, Done = AnyDone>(ctx: Ctx, fn: Work<"mutation", Args, Return>, fnArgs: Args, options?: EnqueueOptions<Context, Return, Done>): Out<Ctx, WorkId> {
     return enqueue(this.component, ctx, "mutation", fn, fnArgs, this.with(options));
   }
-  enqueueMutationBatch<Ctx extends WriteCtx, Args, Context, Return>(ctx: Ctx, fn: Work<"mutation", Args, Return>, argsArray: Args[], options?: EnqueueOptions<Context, Return>): Out<Ctx, WorkId[]> {
+  enqueueMutationBatch<Ctx extends WriteCtx, Args, Context, Return, Done = AnyDone>(ctx: Ctx, fn: Work<"mutation", Args, Return>, argsArray: Args[], options?: EnqueueOptions<Context, Return, Done>): Out<Ctx, WorkId[]> {
     return enqueueBatch(this.component, ctx, "mutation", fn, argsArray, this.with(options));
   }
   /** Enqueues a query (its result goes to `onComplete`; never retried). */
-  enqueueQuery<Ctx extends WriteCtx, Args, Context, Return>(ctx: Ctx, fn: Work<"query", Args, Return>, fnArgs: Args, options?: EnqueueOptions<Context, Return>): Out<Ctx, WorkId> {
+  enqueueQuery<Ctx extends WriteCtx, Args, Context, Return, Done = AnyDone>(ctx: Ctx, fn: Work<"query", Args, Return>, fnArgs: Args, options?: EnqueueOptions<Context, Return, Done>): Out<Ctx, WorkId> {
     return enqueue(this.component, ctx, "query", fn, fnArgs, this.with(options));
   }
-  enqueueQueryBatch<Ctx extends WriteCtx, Args, Context, Return>(ctx: Ctx, fn: Work<"query", Args, Return>, argsArray: Args[], options?: EnqueueOptions<Context, Return>): Out<Ctx, WorkId[]> {
+  enqueueQueryBatch<Ctx extends WriteCtx, Args, Context, Return, Done = AnyDone>(ctx: Ctx, fn: Work<"query", Args, Return>, argsArray: Args[], options?: EnqueueOptions<Context, Return, Done>): Out<Ctx, WorkId[]> {
     return enqueueBatch(this.component, ctx, "query", fn, argsArray, this.with(options));
   }
 
@@ -252,11 +271,11 @@ export class Workpool {
     context?: Context;
     returnValue?: Return;
     /** Synchronous, as every mutation. */
-    handler: (ctx: MutationCtx<DataModel>, args: { workId: WorkId; context: Infer<Context>; result: RunResult<Infer<Return>> }) => void | null;
+    handler: (ctx: MutationCtx<DataModel, AppClaims>, args: { workId: WorkId; context: Infer<Context>; result: RunResult<Infer<Return>> }) => void | null;
   }): RegisteredMutation<"internal", OnCompleteArgs<Infer<Context>, Infer<Return>>, null> {
     return internalMutationGeneric({
       args: vOnCompleteArgs(o.context, o.returnValue),
-      handler: o.handler as (ctx: MutationCtx<DataModel>, args: unknown) => null,
+      handler: o.handler as (ctx: MutationCtx<DataModel, AppClaims>, args: unknown) => null,
     }) as unknown as RegisteredMutation<"internal", OnCompleteArgs<Infer<Context>, Infer<Return>>, null>;
   }
 }

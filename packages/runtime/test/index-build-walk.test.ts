@@ -69,7 +69,7 @@ const target = {
     if (url.pathname.endsWith("/inspect")) return json({ ok: true, shard: await shardStub(url.searchParams.get("shard")!).inspect() });
     const { shard } = JSON.parse(String(init.body)) as { shard?: string };
     if (shard && down.has(shard)) return error(503, "Unavailable", "busy");
-    const r = await handleIndexAdmin(new Request(url, { method: "POST", body: String(init.body) }), url, { env: env as never, manifest: people(true).manifest, validShard: () => true, arm: (s) => shardStub(s).gidxArm(s), error, json });
+    const r = await handleIndexAdmin(new Request(url, { method: "POST", body: String(init.body) }), url, { env: env as never, manifest: people(true).manifest, projections: [], validShard: () => true, arm: (s) => shardStub(s).gidxArm(s), error, json });
     return r ?? error(404, "not_found", "no such endpoint");
   }) as typeof fetch,
 };

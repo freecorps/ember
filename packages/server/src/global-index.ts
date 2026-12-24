@@ -8,6 +8,8 @@ import type { GenericId } from "@freecorps/ember-values";
 import { BLIND_INDEX_PREFIX, type E2eeManifest } from "./e2ee.ts";
 import type { FieldTypeFromPath } from "./query.ts";
 import { sha256 } from "./sha256.ts";
+import type { ProjectionDefinition } from "./projection.ts";
+import type { ProjectionReader } from "./projection-read.ts";
 import type { GenericDataModel, SchemaManifest } from "./schema.ts";
 import type { IndexSpec } from "./types.ts";
 
@@ -145,5 +147,10 @@ export type GlobalIndexPage<Table extends string = string> = {
 
 /** `ctx.directory` (§3.1): the global indexes of the app, or of the component whose function it is. */
 export interface DirectoryReader<DM extends GenericDataModel> {
+  /**
+   * The rows of a projection of the app (contracts.md "Projections"): one per shard of its kind, of every tenant, so the
+   * action has to check its caller. In internal and HTTP actions only, as `lookup`.
+   */
+  projection<Value, Order extends string>(projection: ProjectionDefinition<string, Value, Order>): ProjectionReader<Value, Order>;
   lookup<Name extends GlobalIndexName<DM>>(index: Name, key: GlobalIndexKey<DM, Name>, options?: { cursor?: string | null }): Promise<GlobalIndexPage<Name extends `${infer T}.${string}` ? T : string>>;
 }

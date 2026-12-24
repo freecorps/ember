@@ -32,6 +32,7 @@ import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isF
 import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
 import { testOf } from "./held.ts";
+import { LeftUnderWay } from "./left.ts";
 import { ownCtx } from "./own-ctx.ts";
 import { clash, Database, type SharedRow, type Touches } from "./touches.ts";
 
@@ -101,6 +102,7 @@ const isMarked = (f: FnNode): boolean => {
 export class StartedCalls {
   private readonly a: Analysis;
   private readonly db: Database;
+  private readonly left: LeftUnderWay;
   private readonly found = new Map<FnNode, Started[]>();
   /** The sets that two calls of a list add to. */
   private readonly adds = new Map<ts.Node, { root: Candidate; n: ts.Node; x: ts.Node }>();
@@ -117,6 +119,7 @@ export class StartedCalls {
   constructor(a: Analysis) {
     this.a = a;
     this.db = new Database(a);
+    this.left = new LeftUnderWay(a, this.db);
     this.awaits = new Awaits(a, new Set());
   }
 
@@ -150,6 +153,8 @@ export class StartedCalls {
         const then = isSettle(n) ? a.thenStays(n as ts.CallExpression) : undefined;
         if (then) this.add(root, n, "calls", then.why, n);
         if (ts.isCallExpression(n) && waits) this.call(n, root, gives);
+        const left = (ts.isCallExpression(n) || ts.isNewExpression(n)) && !a.typeless ? this.left.why(n) : undefined;
+        if (left) this.add(root, n, "calls", left, n);
         if (ts.isExpression(n) && waits && this.holds(n)) this.taken(n, n, root, gives);
       });
       if (!c.parent) this.names(root);
@@ -255,7 +260,7 @@ export class StartedCalls {
       const segs = a.chain(x)!;
       return !segs.includes("normalizeId") && (!segs.includes("query") || QUERY_TERMINALS.has(segs[segs.length - 1]!));
     }
-    if (a.isQueryTerminal(x) || a.auth?.classify(x)?.k === "sync") return true;
+    if (a.isQueryTerminal(x) || a.auth?.classify(x)?.k === "sync" || a.components.turnCtx(x)) return true;
     if (a.promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
     const own = a.functionOf(skipOuter(x.expression));
     // (`fn(x)`, of a function that is given it by all that call it.)
@@ -869,6 +874,11 @@ export class StartedCalls {
       if (this.a.sync.has(root.node)) this.a.find(n, "review", "parallel-writes", `${root.name}: \`${norm(n, 60)}\` and \`${norm(x, 60)}\` add to one \`Set\` (${this.a.where(set)}): in Convex they go on by turns, and now all that the first adds comes before what the second adds. It holds the same; check that nothing depends on its order`);
     const say = (root: Candidate, at: ts.Node, code: string, what: string): void => void (this.a.sync.has(root.node) && this.a.find(at, "review", code, `${root.name}: ${what}`));
     for (const [list, { root, shared }] of this.shared) for (const { read, table, isWrite } of shared) {
+      const component = table.startsWith("_component:") ? table.slice("_component:".length) : undefined;
+      if (component) {
+        say(root, read, "parallel-writes", `each item of \`${norm(list, 40)}\` calls ${component} more than once, or after a wait that not all of them have${read === list ? "" : ` (\`${norm(read, 60)}\`)`}: in Convex they go on by turns, one step at each \`await\`, and now each ends before the next begins, so another item may be the one that gets what is left of a limit, or comes first. Check that this is what is meant`);
+        continue;
+      }
       const t = table === "*" ? "a table that is not known here" : `\`${table}\``;
       say(root, read, "parallel-writes", isWrite
         ? `\`${norm(read, 60)}\` changes a row of ${t} for each item of \`${norm(list, 40)}\`, by an id that two of them may have: in Convex they go on by turns, and now each ends before the next begins, so the last of the list has the last word. Check that this is what is meant`

@@ -1198,6 +1198,7 @@ export class ModuleState {
     for (;;) {
       const from = this.a.importOf(x)?.module;
       if (from !== undefined) return CONVEX.test(from);
+      if (this.a.components.imported(x)) return true; // (the default of its package too)
       if (ts.isPropertyAccessExpression(x) || ts.isCallExpression(x) || ts.isNewExpression(x)) x = skipOuter(x.expression);
       else break;
     }
@@ -1209,7 +1210,7 @@ export class ModuleState {
     const seen = new Set<ts.Node>();
     for (let x = skipOuter(e); ; ) {
       if (ts.isAwaitExpression(x)) x = skipOuter(x.expression);
-      if ((ts.isCallExpression(x) || ts.isNewExpression(x) || ts.isPropertyAccessExpression(x)) && this.a.importOf(x.expression)) return !this.isApps(x.expression);
+      if ((ts.isCallExpression(x) || ts.isNewExpression(x) || ts.isPropertyAccessExpression(x)) && (this.a.importOf(x.expression) || this.a.components.imported(x.expression))) return !this.isApps(x.expression);
       const init: ts.Expression | undefined = ts.isIdentifier(x) ? this.a.constInit(x) : ts.isCallExpression(x) || ts.isPropertyAccessExpression(x) ? x.expression : undefined;
       if (!init || seen.has(init)) return false;
       seen.add(init);

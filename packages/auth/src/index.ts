@@ -29,6 +29,7 @@ export {
   authReplicaTables,
   authSessionEvents,
   authTablesManifest,
+  operatorClaimProblem,
   codegenOptions,
 } from "./codegen.ts";
 export type { AuthFieldDescriptor, AuthFieldType, AuthRefreshDeployOptions, AuthReplicaSpec, AuthReplicaTable, AuthTableDescriptor, ManifestOptions, ReplicaFieldSpec } from "./codegen.ts";

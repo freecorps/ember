@@ -28,7 +28,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 44;
+export const ADMIN_API_LEVEL = 45;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -233,7 +233,9 @@ export const ADMIN_FEATURES = [
   // level 43 (#248 slice 2c1): global indexes (docs/design/routing.md §3.7, index-admin.ts). `POST directory/arm { shard }`
   // wakes a shard and says which builds it is done with, `POST directory/buckets { from?, limit?, ops }` runs the CLI's
   // operations in a page of index buckets, and `POST directory/lookup { index, key, cursor? }` is `ctx.directory.lookup`;
-  // level 44 (slice 2c3): `buckets` takes `inspect { index }` and `known { shard }`, and `GET inspect` says whether a global index has `rows`, for `ember index`
+  // level 44 (slice 2c3): `buckets` takes `inspect { index }` and `known { shard }`, and `GET inspect` says whether a global index has `rows`, for `ember index`;
+  // level 45 (#249 slice B3): projections (docs/design/projections.md). `arm` answers for them too, `buckets` takes `projection: true` in `announce`
+  // and `ready` and lists the version's `projections`, and `GET inspect` has `projections`, what the shard owes of each
   ...INDEX_ADMIN_FEATURES,
 ] as const;
 
@@ -626,7 +628,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   if (url.pathname === "/api/_ember/dashboards/embed") return handleEmbed(request, url, deps);
   // Only these read the schema: every other endpoint answers without one.
   if (url.pathname.startsWith("/api/_ember/directory/")) {
-    const indexes = await handleIndexAdmin(request, url, { env: deps.env, manifest: deps.config.schema.manifest, validShard: deps.validShard, arm: (s) => deps.stub(s).gidxArm(s), error: deps.error, json: deps.json });
+    const indexes = await handleIndexAdmin(request, url, { env: deps.env, manifest: deps.config.schema.manifest, projections: deps.config.app?.projections ?? [], validShard: deps.validShard, arm: (s) => deps.stub(s).gidxArm(s), error: deps.error, json: deps.json });
     if (indexes) return indexes;
   }
   const ops = await handleOps(request, url, deps, reply);

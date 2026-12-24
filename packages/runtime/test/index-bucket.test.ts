@@ -56,7 +56,7 @@ describe("the role", () => {
     expect(await lookup(1, 7)).toEqual(found);
     await evictDurableObject(stub(1));
     expect(await lookup(1, 7)).toEqual(found);
-    expect(await onStorage(stub(1), tables)).toEqual(["_ember_gidx", "_ember_gidx_indexes", "_ember_gidx_sources", "_ember_gidx_sweep", "_ember_guard", "_ember_never", "_ember_rt_meta"]);
+    expect(await onStorage(stub(1), tables)).toEqual(["_ember_gidx", "_ember_gidx_indexes", "_ember_gidx_sources", "_ember_gidx_sweep", "_ember_guard", "_ember_never", "_ember_proj", "_ember_proj_ord", "_ember_rt_meta"]);
     expect(await rows(1, "SELECT k, v FROM _ember_rt_meta ORDER BY k")).toEqual([["dir_layout", JSON.stringify({ layout: "buckets", n: N, incarnation: "inc-1" })], ["dir_role", "gidx:1"], ["rt_schema", "dir"]]);
   });
 
@@ -123,7 +123,7 @@ describe("an object that starts with something else in it", () => {
     const log = quiet();
     await appShard(10);
     expect(await receive(10, opening("org:a", 1, ["a"]))).toMatchObject({ ok: true });
-    expect(await onStorage(stub(10), async (s) => [tables(s).filter((t) => !/^_ember_(gidx|guard|never|rt_meta)/.test(t)), await s.getAlarm()])).toEqual([[], null]);
+    expect(await onStorage(stub(10), async (s) => [tables(s).filter((t) => !/^_ember_(gidx|proj|guard|never|rt_meta)/.test(t)), await s.getAlarm()])).toEqual([[], null]);
     expect(log.mock.calls.flat().join()).toContain("index bucket 10 starts empty, and its shards send its entries again: it had tables and no role, as a runtime without global indexes leaves it");
   });
 

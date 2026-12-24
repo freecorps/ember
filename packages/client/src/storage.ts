@@ -15,9 +15,12 @@ export interface PendingMutationRecord {
   createdAt: number;
   /**
    * Who issued it (the token's subject when it was queued). It only ever goes out as that identity: it waits while
-   * signed out, and is dropped when another identity signs in. Absent (older records, or issued signed out): sent as is.
+   * signed out, and is dropped when another identity signs in. Absent (older records, or issued signed out): sent as
+   * who is signed in then.
    */
   identity?: LocalIdentity | null;
+  /** It went out signed out: it may have run, so it never goes as someone who signed in since. */
+  sentSignedOut?: boolean;
 }
 
 export interface PendingStorage {

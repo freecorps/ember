@@ -107,6 +107,10 @@ tester.run("no-nondeterministic-in-sync", rules["no-nondeterministic-in-sync"] a
     "action({ handler: async (ctx) => ({ at: Date.now(), id: crypto.randomUUID(), n: Math.random() }) })",
     "internalAction({ handler: async () => new Date() })",
     "query({ handler: (ctx) => new Date(ctx.now).toISOString() })",
+    'defineProjection("p", { from: ["t"], map: ({ db }) => ({ at: new Date(db.query("t").first().at).toISOString() }) })',
+    "action({ handler: async () => (await fetch('https://x.test')).status })",
+    "import { fetch } from './cache'; query({ handler: (ctx) => fetch(ctx) })",
+    "query({ handler: (ctx) => { const fetch = (id) => ctx.db.get(id); return fetch('a'); } })",
     // Helpers outside any handler are not checked (syntax only).
     "function stamp() { return Date.now(); }",
     "const t = Date.now();",
@@ -124,6 +128,10 @@ tester.run("no-nondeterministic-in-sync", rules["no-nondeterministic-in-sync"] a
     { code: "query({ authorize: (ctx) => { if (Date.now() > 0) return; }, handler: (ctx) => 1 })", errors: [{ messageId: "clock" }] },
     { code: "const authed = mutation.use((ctx) => ({ ctx: { at: Date.now() } }))", errors: [{ messageId: "clock", data: { call: "Date.now()", kind: "mutation middleware" } }] },
     { code: "export default defineTriggers({ log: (ctx, c) => { ctx.db.insert('audit', { n: Math.random() }); } })", errors: [{ messageId: "randomMutation", data: { call: "Math.random()", kind: "trigger" } }] },
+    { code: 'const p = defineProjection("p", { from: ["t"], map: ({ db }) => ({ at: Date.now(), n: db.query("t").collect().map(() => Math.random()).length }) })', errors: [{ messageId: "projection", data: { call: "Date.now()" } }, { messageId: "projection", data: { call: "Math.random()" } }] },
+    { code: "query({ handler: (ctx) => { fetch('https://x.test'); return 1; } })", errors: [{ messageId: "io", data: { call: "fetch()", kind: "query" } }] },
+    { code: "mutation({ handler: (ctx) => void globalThis.fetch('https://x.test') })", errors: [{ messageId: "io", data: { call: "fetch()", kind: "mutation" } }] },
+    { code: 'defineProjection("p", { from: ["t"], map: ({ db }) => { void fetch("https://x.test"); return { n: 1 }; } })', errors: [{ messageId: "io", data: { call: "fetch()", kind: "projection's map" } }] },
     { code: 'defineTxnState("s", { create: () => Date.now(), flush: (ctx) => {} })', errors: [{ messageId: "clock", data: { call: "Date.now()", kind: "defineTxnState" } }] },
   ],
 });

@@ -115,6 +115,17 @@ describe("ctx.db.sql: only one read-only SELECT over schema tables", () => {
     expect(check`SELECT * FROM (users JOIN messages ON 1)`.tables.sort()).toEqual(["messages", "users"]);
   });
 
+  test("a CTE hides a table of its name in its own statement only", () => {
+    expect(check`SELECT * FROM users WHERE EXISTS (WITH users AS (SELECT 1) SELECT 1 FROM users)`.tables).toEqual(["users"]);
+    expect(check`SELECT (WITH Users AS (SELECT 1 AS n) SELECT n FROM users) AS n, name FROM "USERS"`.tables).toEqual(["users"]);
+    expect(check`SELECT 1 FROM users UNION SELECT * FROM (WITH users AS (SELECT 1) SELECT * FROM users)`.tables).toEqual(["users"]);
+    expect(check`SELECT * FROM messages WHERE likes IN (WITH m AS (SELECT 1) SELECT * FROM m) AND author IN (SELECT _id FROM users)`.tables.sort()).toEqual(["messages", "users"]);
+    // In it: also before the clause that declares it, and in the subqueries.
+    expect(check`WITH a AS (SELECT * FROM users), users AS (SELECT 1) SELECT * FROM a WHERE 1 IN (SELECT * FROM users)`.tables).toEqual([]);
+    expect(check`WITH RECURSIVE users(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM users WHERE n < 5) SELECT n FROM users`.tables).toEqual([]);
+    expect(() => check`SELECT * FROM nope WHERE EXISTS (WITH nope AS (SELECT 1) SELECT 1 FROM nope)`).toThrow(/unknown table "nope"/);
+  });
+
   test("values are bound, never spliced; a value inside a literal is refused", () => {
     const evil = "x'); DROP TABLE users; --";
     const c = check`SELECT * FROM users WHERE name = ${evil} AND admin = ${true} AND _creationTime > ${10n}`;
@@ -133,6 +144,14 @@ describe("ctx.db.sql: only one read-only SELECT over schema tables", () => {
 });
 
 describe("ctx.db.sql: reactivity is table-level", () => {
+  test("a write to a table invalidates a query that also has a CTE of its name in a subquery", () => {
+    const s = setup();
+    const r = s.engine.runQuery(Q((db: any) => db.sql`SELECT name FROM users WHERE EXISTS (WITH users AS (SELECT 1) SELECT 1 FROM users) ORDER BY name`));
+    expect(r.value).toEqual([{ name: "Ada" }, { name: "Bob" }]);
+    const { changes } = s.patch(s.ada, { name: "Ada L." });
+    expect(s.engine.matches(r.readSet, changes)).toBe(true);
+  });
+
   test("any write to a referenced table invalidates; others do not", () => {
     const s = setup();
     const joined = Q((db: any) => db.sql`SELECT u.name, count(*) AS n FROM messages m JOIN users u ON u._id = m.author GROUP BY u._id`);

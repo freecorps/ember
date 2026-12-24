@@ -2,7 +2,7 @@
  * An `Agent` of `/convex` in workerd: a mutation schedules its action, and the AI SDK's own loop runs in the Worker. With
  * `saveStreamDeltas`, a WebSocket client asks what the hooks ask and shows the reply from the patches.
  */
-import { SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { applyRowDiff, applyValueDiff } from "@freecorps/ember-values";
 import { expect, it, vi } from "vitest";
 import { advance, cursorsOf, mergeUIMessages, nothingLive, shownOf } from "../../src/convex/live.ts";
@@ -115,4 +115,37 @@ it("a reply stopped from another request keeps what the client saw", async () =>
   expect(c.last()).toEqual({ text, status: "failed" });
   expect(await call("mutation", "convex:stop", { threadId })).toBe(false);
   c.close();
+});
+
+it.each([
+  [true, "A-1;", { state: "output-available", output: "A-1 cancelled" }],
+  [false, "", { state: "output-denied", approval: { approved: false, reason: "not that one" } }],
+])("a request survives the shard's restart, and its answer (approved: %s) goes on once", async (approved, cancelled, shown) => {
+  const threadId = await call("mutation", "convex:ask", {});
+  const parts = async () => (await call("query", "convex:list", { threadId, paginationOpts: { numItems: 20, cursor: null } })).page.flatMap((m: { parts: unknown[] }) => m.parts) as Array<{ type: string; state?: string; approval?: { id: string }; text?: string }>;
+  const tool = async () => (await parts()).find((p) => p.type === "tool-cancel");
+  await vi.waitFor(async () => expect(await tool()).toMatchObject({ state: "approval-requested" }), { timeout: 15_000, interval: 50 });
+
+  const shard = env.SHARD.get(env.SHARD.idFromName("global:main")) as never;
+  await runInDurableObject(shard, (instance: unknown) => void ((instance as { before?: boolean }).before = true));
+  await evictDurableObject(shard);
+  expect(await runInDurableObject(shard, (instance: unknown) => (instance as { before?: boolean }).before)).toBeUndefined();
+
+  const asked = await tool();
+  expect(asked).toMatchObject({ state: "approval-requested", input: { id: "A-1" } });
+  expect(await call("query", "convex:cancelled", { threadId })).toBe("");
+  const answer = { threadId, approvalId: asked!.approval!.id, approved };
+  const promptMessageId = await call("mutation", "convex:answer", answer);
+  await vi.waitFor(async () => expect((await parts()).at(-1)).toMatchObject({ type: "text", text: "All right." }), { timeout: 15_000, interval: 50 });
+  expect(await tool()).toMatchObject(shown);
+  expect(await call("query", "convex:cancelled", { threadId })).toBe(cancelled);
+
+  await expect(call("mutation", "convex:answer", answer)).rejects.toThrow(/already handled/);
+  await evictDurableObject(shard);
+  expect(await call("action", "convex:carefulAgain", { threadId, promptMessageId })).toBe("All right.");
+  expect(await call("query", "convex:cancelled", { threadId })).toBe(cancelled);
+});
+
+it("results of approved calls that do not fit together, or not at all, are not lost with the others", async () => {
+  expect(await call("action", "convex:large", {})).toEqual({ text: "Read.", results: [1_200_000, 1_200_000, "This approved call ran, and its result was too large to be saved. It is not run again."] });
 });

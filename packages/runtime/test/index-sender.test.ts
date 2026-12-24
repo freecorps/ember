@@ -753,6 +753,26 @@ describe("a table that a backfill's last step converts to another storage format
     });
     expect(known).toEqual([1, 0]);
   });
+
+  it("a migration, which may write its rows in another format: a resend in progress starts over in the same transaction, so that no cut keeps an old place", async () => {
+    const org = fresh();
+    await run(org, "put", { addresses: [addr("m")] });
+    await delivered(org);
+    await inside(org, (_i, s) => void s.storage.sql.exec("INSERT OR REPLACE INTO _ember_gidx_job (one, index_id, b, build, cursor, open) VALUES (1, ?, NULL, 1, 5, NULL)", IX));
+    const more = defineTable({ address: v.optional(v.string()), note: v.optional(v.string()), extra: v.optional(v.string()) });
+    setEmberConfig({ ...config, schema: defineSchema({ tables: { boxes: more.index("by_address", ["address"], { global: true }) } }), functions, triggers: undefined, app: undefined } as unknown as EmberConfig);
+    const seen: unknown[] = [];
+    const boot = IndexSender.prototype.boot;
+    // The first step after the migration's transaction.
+    vi.spyOn(IndexSender.prototype, "boot").mockImplementation(function (this: IndexSender, migrated) {
+      const { host } = this as unknown as { host: { driver: { exec(q: string): { rows: unknown[] } } } };
+      if (migrated) seen.push(...host.driver.exec("SELECT index_id, cursor FROM _ember_gidx_job").rows);
+      return boot.call(this, migrated);
+    });
+    await evictDurableObject(shardStub(org));
+    await run(org, "bare", { n: 1 });
+    expect(seen).toEqual([{ index_id: IX, cursor: null }]);
+  });
 });
 
 describe("killed at a step (§5)", () => {

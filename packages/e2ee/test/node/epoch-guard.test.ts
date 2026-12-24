@@ -1,7 +1,7 @@
 // PR 6, requirement deferred by PR 5 (CodeRabbit on #199): the SERVER refuses a write sealed under an epoch older than
 // its scope's current one (`E2ee.epochTriggers`, in the write's own transaction, over `e2eeComponent`'s state), with
 // a typed error the client can act on (`E2eeStaleEpoch { scope, epoch, current }`). Real engine (`emberTest`).
-import { anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, defineTriggers, makeIdMicros, mutationGeneric, queryGeneric, v, type ApiFromModules } from "@freecorps/ember-server";
+import { anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, defineTriggers, fromAuth, makeIdMicros, mutationGeneric, queryGeneric, v, type ApiFromModules } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
 import { describe, expect, it } from "vitest";
 import { e2eeAuthTriggers } from "../../src/auth.ts";
@@ -38,6 +38,8 @@ const replicas = [
   },
 ];
 
+const open = { org: fromAuth("org", { operator: { claim: "platformRole", in: ["support"] } }) } as const;
+
 async function setup(o: { appTrigger?: (ctx: unknown, change: { operation: string }) => void } = {}) {
   const app = defineApp().use(e2eeComponent, { config: {} });
   const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi };
@@ -56,6 +58,12 @@ async function setup(o: { appTrigger?: (ctx: unknown, change: { operation: strin
       move: mutationGeneric({ args: { id: v.string(), folder: v.string() }, handler: (ctx: any, x: any) => ctx.db.patch(x.id, { folder: x.folder }) }),
       reseal: mutationGeneric({ args: { id: v.string(), _e2ee: v.any() }, handler: (ctx: any, x: any) => ctx.db.patch(x.id, { _e2ee: x._e2ee }) }),
       count: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("messages").collect().length }),
+    },
+    /** Open to an operator of the platform (docs/design/operator-routing.md). */
+    staff: {
+      messages: queryGeneric({ shard: open, handler: (ctx: any) => ctx.db.query("messages").collect() }),
+      keyboxes: queryGeneric({ shard: open, handler: (ctx: any) => e2ee.myKeyboxes(ctx) }),
+      insert: mutationGeneric({ shard: open, args: { doc: v.any() }, handler: (ctx: any, x: any) => ctx.db.insert("messages", x.doc) }),
     },
   };
   // The composable form: every `.e2ee()` table of the schema guarded, the app's own triggers kept (after the guard).
@@ -117,6 +125,23 @@ describe("E2ee.epochTriggers: the server refuses a superseded epoch", () => {
     expect(await ana.mutation(w.api.msgs.insert, { id: late, folder: "inbox", _e2ee: await w.envelope(late, 2) }, ORG)).toBe(late);
     await ana.mutation(w.api.msgs.reseal, { id: before, _e2ee: await w.envelope(before, 2) }, ORG);
     expect(await ana.query(w.api.msgs.count, {}, ORG)).toBe(2);
+  });
+});
+
+describe("an operator of the platform (fromAuth's operator)", () => {
+  it("gets envelopes and no key: reading is what the server can do, and they have no keybox", async () => {
+    const w = await setup();
+    const id = w.newId();
+    const envelope = await w.envelope(id, 1);
+    await w.as("ana").mutation(w.api.msgs.insert, { id, folder: "inbox", _e2ee: envelope }, ORG);
+    const oz = w.t.withIdentity({ subject: "oz", claims: { platformRole: "support" } });
+    const [doc, ...more] = (await oz.query(w.api.staff.messages, {}, ORG)) as Record<string, unknown>[];
+    expect(more).toEqual([]);
+    expect(Object.keys(doc!).sort()).toEqual(["_creationTime", "_e2ee", "_id", "folder"]);
+    expect(doc!._e2ee).toEqual(envelope);
+    await expect(oz.query(w.api.staff.keyboxes, {}, ORG)).rejects.toMatchObject({ code: "E2eeForbidden" });
+    // Nor can they put a plaintext row among the encrypted ones.
+    await expect(oz.mutation(w.api.staff.insert, { doc: { folder: "inbox", subject: "s", body: "b" } }, ORG)).rejects.toThrow();
   });
 });
 

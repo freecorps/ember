@@ -404,7 +404,8 @@ export class Importer {
     return out;
   }
 
-  private touched(): Set<string> {
+  /** The tables written since the last `finish`. */
+  touched(): Set<string> {
     try {
       const x = JSON.parse(this.meta(TOUCHED_META) ?? "[]") as unknown;
       return new Set(Array.isArray(x) ? x.filter((s): s is string => typeof s === "string") : []);

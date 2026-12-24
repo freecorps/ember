@@ -21,6 +21,7 @@ import {
   actionRun,
   checkAccess,
   checkShard,
+  outsideIdentity,
   composeApp,
   createEngine,
   directoryReader,
@@ -521,7 +522,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       bcast.push({ seq: bcast.length + 1, table: c.table, id: c.id, op: c.after ? "upsert" : "delete", ...(c.after ? { doc: structuredClone(c.after) as Record<string, unknown> } : {}) });
     }
   };
-  const globalIndexes = new HarnessDirectory(schema.manifest, now);
+  const globalIndexes = new HarnessDirectory(schema.manifest, now, options.app?.projections);
   const jobs: Array<Job & { shard: string }> = [];
   /** Every job scheduled so far and its state, for `ctx.scheduler.get/list` (kept for the whole test). */
   const history = new Map<string, ScheduledFunction & { shard: string }>();
@@ -598,10 +599,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         storage: { shard: () => shard, signer: testSigner },
         tokens: () => tokenKeys(tokenSecrets),
         ...(limits ? { limits } : {}),
+        anyOperatorToken: true,
       });
       e.migrate();
       engines.set(shard, e);
-      globalIndexes.opened(shard, driver);
+      globalIndexes.opened(shard, driver, e);
       if (!touched.has(shard)) touched.set(shard, now());
     }
     return e;
@@ -756,6 +758,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     return applied;
   };
 
+  const actionsOf = new WeakMap<EmberTest, (name: string, args: unknown, shard: string, internal: boolean, http?: boolean) => Promise<unknown>>();
   /** `system`: the harness's scheduled jobs (no identity, no `fromAuth` claim check, as in the runtime). */
   const make = (identity: Identity | null, system = false): EmberTest => {
     const auth = identity ? { identity } : system ? SYSTEM_AUTH : undefined;
@@ -789,7 +792,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       const r = validate(f.args, a);
       if (!r.ok) throw errorFromWire({ code: "ValidationError", message: `Invalid arguments for ${name}: ${r.path}: ${r.message}`, data: { path: r.path, issues: [{ path: r.path, message: r.message }] } });
       try {
-        checkShard(name, f.shard, shard, a, auth);
+        const as = checkShard(name, f.shard, shard, a, auth, { anyToken: true, occupied: () => engineOf(shard).occupied() });
+        // An operator: the action and all that it calls run in operator mode.
+        if (as && as !== auth) return await actionsOf.get(make(as.identity))!(name, args, shard, internal, http);
         return answerOf(await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null)), fail: failApi(f) }, a)));
       } catch (e) {
         return asClientError(e);
@@ -885,6 +890,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         runAction: async (ref: AnyFunctionReference, args?: unknown) => runAction(resolve(scope, ref), args, shard, true, http),
         ...(scope.length ? { component: { name: scope.join("/"), config: scopesOf(schema).scope(scope)?.config } } : {}),
         auth: {
+          operator: identity?.operator ?? null,
           getUserIdentity: async () => me(),
           require: async () => {
             if (!identity) throw errorFromWire({ code: "Unauthenticated", message: "Not signed in" });
@@ -913,6 +919,15 @@ export function emberTest(options: EmberTestOptions): EmberTest {
             for (let w; (w = runs.wait("ctx.directory.lookup")); ) await w;
             failRead("the index bucket did not answer");
             return globalIndexes.ask(index, key, dk, cursor);
+          },
+          projections: {
+            ...globalIndexes.reads,
+            projections: scope.length ? [] : (options.app?.projections ?? []),
+            ask: async (b, q) => {
+              for (let w; (w = runs.wait("ctx.directory.projection")); ) await w;
+              failRead("the index bucket did not answer");
+              return globalIndexes.readRows(b, q);
+            },
           },
         }),
         images: unsupported("ctx.images"),
@@ -1104,7 +1119,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           return runAction(getFunctionName(ref), args, shardOf(ref, args, opts?.shard, identity), false);
         }),
       _action: (name, args, shard) => runAction(name, args, shard, true),
-      withIdentity: (id) => make({ ...id } as Identity),
+      withIdentity: (id) => make(outsideIdentity({ ...id } as Identity)),
       run: (fn, opts) => tracked(() => runInline(fn, opts)),
       [RUN_HELD]: (fn, opts) => tracked(() => runHeld(fn, opts)),
       scheduled: () => [...jobs],
@@ -1248,6 +1263,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         close();
       },
     };
+    actionsOf.set(t, runAction);
     return t;
   };
 
