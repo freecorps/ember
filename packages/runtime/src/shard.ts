@@ -190,6 +190,10 @@ const PUSH_ROWS_PAGE = 10_000;
 const REFUSED_ALARM_MS = 5 * 60_000;
 /** How long `restoreFinish` waits for the index buckets to hear of the restore; the alarm goes on with the rest. */
 const RESTORE_OPENINGS_MS = 10_000;
+/** A shard whose entries may be wrong, and which has no proof of an open layout, asks for it this often. */
+const OPEN_INDEXES_RETRY_MS = 60_000;
+/** Meta of `global:main`, beside its marker: the layout record that is open. The secret may name another one later. */
+const OPEN_RECORD = "dir_open_record";
 const DAY = 24 * HOUR;
 export const DEDUP_RETENTION_MS = 7 * DAY;
 export const MAX_ALARM_AHEAD_MS = 30 * DAY;
@@ -1498,6 +1502,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.metaCache = null;
     }
     this.bornMarker(stored);
+    this.indexesBoot();
   }
 
   /**
@@ -1538,9 +1543,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // A legacy table with rows is not a born environment's (a `born` secret set by hand): no marker, so nothing deletes
     // them; `GET /shards/migration` says the environment needs `migrate` (#351 n4).
     if (this.legacy.status().maxRowid > 0) return;
-    this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
+    // Its first boot: the secret is the one the environment is born with. Later the root says which record is open.
+    this.markOpen(this.version === 0 ? dirLayoutOf(this.env) : null, false);
+  }
+
+  /** The W5 marker, and the record it is of (null: not known here). */
+  private markOpen(rec: DirLayoutRecord | null, keepLegacy: boolean): void {
+    this.driver.transaction(() => {
+      this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
+      if (rec) this.setMeta(OPEN_RECORD, `${rec.n}:${rec.incarnation}`);
+      if (keepLegacy) this.setMeta("keep_legacy", "1");
+    });
+    // Once committed: the in-memory flag and the deletion's alarm follow the stored marker, never ahead of it.
     this.catalogMoved = true;
-    // Like every marker write: the legacy deletion's alarm (a no-op here, the table never held a row) is due.
     this.legacyDeleteDue = undefined;
     this.armAlarm();
     this.indexesOpened();
@@ -1814,13 +1829,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * The bucket layout, once this shard has proof that it is open (docs/design/routing.md §3.2): not the Worker's secret, which
    * is there while `migrate` can still be aborted. A shard's is the acknowledgment it stored: a bucket gives none while the
-   * root says `closed`, nor under a record that is not the root's. `global:main` does not register: its marker is written
-   * when `open` can no longer be taken back, or at its first boot in a born environment, which was never closed.
+   * root says `closed`, nor under a record that is not the root's. `global:main` does not register: its own is the record it
+   * stored with its marker, when `open` could no longer be taken back, or at its first boot in a born environment, which was
+   * never closed. Without it the root's answer counts (`askRootWhetherOpen`). A secret that names another one is no proof.
    */
   private openLayout(): DirLayoutRecord | null {
     const rec = this.bucketLayout();
     if (!rec) return null;
-    if (this.isReplicatedSource) return this.catalogMoved ? rec : null;
+    if (this.isReplicatedSource) return this.getMeta(OPEN_RECORD) === `${rec.n}:${rec.incarnation}` ? rec : null;
     return this.getMeta("dir_registered") !== null ? (this.dirLayoutMemo ?? null) : null;
   }
 
@@ -1831,6 +1847,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const gidx = this.openIndexSender();
       gidx.boot(false);
       this.gidx = gidx;
+      this.opening?.done();
+      this.opening = null;
     } catch (e) {
       // The registration stands. The next boot starts them.
       return console.error(`ember: the global indexes of ${this.shardName} could not start`, e);
@@ -1840,14 +1858,56 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.armAlarm();
   }
 
-  /** Asks for the proof now, for up to `ms`: a shard from before the migration registers anew only within 24 h by itself. */
+  /** Resolves once `indexesOpened` started them. */
+  private opening: { started: Promise<void>; done: () => void } | null = null;
+  /** When `openIndexes` is due again. */
+  private openAgainAt: number | null = null;
+
+  /**
+   * Asks for the proof now, for up to `ms`: a shard from before the migration registers anew only within 24 h by itself. It
+   * waits for the start alone, not for what else follows a registration. Without an answer the alarm asks again.
+   */
   private async openIndexes(ms: number): Promise<void> {
-    if (!this.gidx.closed || this.refused || this.isReplicatedSource || !this.bucketLayout()) return;
-    await withTimeout(this.registerInCatalog(false), ms, `${this.shardName}'s registration for its global indexes`).catch((e: unknown) => console.error("ember: shard catalog", e));
+    if (!(this.gidx.closed || this.lostMarker()) || this.refused || this.readOnlyStop || !this.bucketLayout()) return;
+    this.openAgainAt = Date.now() + OPEN_INDEXES_RETRY_MS;
+    if (!this.opening) {
+      let done = () => {};
+      this.opening = { started: new Promise<void>((r) => (done = r)), done: () => done() };
+    }
+    const asked = this.isReplicatedSource ? this.askRootWhetherOpen() : this.registerInCatalog(false);
+    await withTimeout(Promise.race([asked, this.opening.started]), ms, `the shard catalog, asked for ${this.shardName}'s global indexes,`).catch((e: unknown) => console.error("ember: shard catalog", e));
+    if (this.gidx.mustOpen) this.armAlarm();
+  }
+
+  /**
+   * `global:main` has the layout secret and no marker: before `open`, or restored to before it (catalog §4.6). One in a born
+   * environment writes its own, unless it has legacy rows: that one needs `migrate`, whatever the root says.
+   */
+  private lostMarker(): boolean {
+    return this.isReplicatedSource && !this.catalogMoved && dirLayoutOf(this.env)?.born === false;
+  }
+
+  /** At the end of a boot, and once a new shard has its name. */
+  private indexesBoot(): void {
+    if (!this.shardName || this.refused || this.readOnlyStop) return;
+    // A new `global:main` has just learned its name.
+    if (this.isReplicatedSource) this.indexesOpened();
+    if (this.gidx.mustOpen || this.lostMarker() || (this.isReplicatedSource && this.gidx.closed)) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
+  }
+
+  private async askRootWhetherOpen(): Promise<void> {
+    const rec = dirLayoutOf(this.env);
+    if (!rec || (rec.born && !this.catalogMoved)) return;
+    const r = await (rootStub(this.env) as unknown as Shard).dirRootStatus();
+    if (!r.ok || this.refused || this.restoring) return;
+    // A root nobody called yet takes the record of a born environment's secret with its first call.
+    const open = r.root === "none" ? rec.born : r.root === "decided" && r.state === "open" && r.record?.n === rec.n && r.record.incarnation === rec.incarnation;
+    // `keep_legacy` may have gone with the marker: what legacy rows came back stay until `--drop-legacy`.
+    if (open) this.markOpen(rec, !this.catalogMoved && this.legacy.status().maxRowid > 0);
   }
 
   private indexCandidate(now: number): number[] {
-    const at = this.gidx.nextAt(now);
+    const at = this.gidx.mustOpen && this.bucketLayout() ? (this.openAgainAt ??= now + OPEN_INDEXES_RETRY_MS) : this.gidx.nextAt(now);
     return at === null ? [] : [at];
   }
 
@@ -2341,6 +2401,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.setMeta("shard", name);
     if (this.getMeta("catalog_due") !== null) this.ctx.waitUntil(this.reportCatalog(true));
     this.catalogBoot();
+    this.indexesBoot();
   }
 
   // ------------------------------------------------------------------ shard catalog and `.replicated()` (replicated.ts)
@@ -2490,8 +2551,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private catalogBoot(): void {
     if (!this.shardName || this.refused) return;
     if (this.isReplicatedSource) {
-      // A new `global:main` has just learned its name.
-      this.indexesOpened();
       if (!this.replicated.size) {
         // Turned off (or never on): forget the last version, so turning it on again resyncs every target.
         try {
@@ -2522,7 +2581,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       return;
     }
-    if (this.registrationDue() || (this.gidx.mustOpen && this.bucketLayout())) this.ctx.waitUntil(this.registerInCatalog(false).catch((e: unknown) => console.error(`ember: shard catalog: ${this.shardName} boot registration failed`, e)));
+    if (this.registrationDue()) this.ctx.waitUntil(this.registerInCatalog(false).catch((e: unknown) => console.error(`ember: shard catalog: ${this.shardName} boot registration failed`, e)));
     else if (this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(this.shardName));
     if (this.getMeta(COPIES_OWED) !== null) this.ctx.waitUntil(this.askForCopies(this.shardName));
     this.kickDirReports();
@@ -3263,17 +3322,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       rootOpen: (a) => this.rootCall((root, id) => root.dirOpen({ ...a, ...id })),
       rootAbort: (a) => this.rootCall((root, id) => root.dirAbort({ ...a, ...id })),
       layout: () => dirLayoutOf(this.env),
-      writeMarker: (keep) => {
-        this.driver.transaction(() => {
-          this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
-          if (keep) this.setMeta("keep_legacy", "1");
-        });
-        // Once committed: the in-memory flag and the deletion's alarm follow the stored marker, never ahead of it.
-        this.catalogMoved = true;
-        this.legacyDeleteDue = undefined;
-        this.armAlarm();
-        this.indexesOpened();
-      },
+      writeMarker: (keep) => this.markOpen(dirLayoutOf(this.env), keep),
       marker: () => ({ moved: this.catalogMoved, keepLegacy: this.getMeta("keep_legacy") !== null }),
       dropKeep: () => {
         this.deleteMeta("keep_legacy");
@@ -7344,6 +7393,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.alarmBudget = null;
     // Not awaited: the platform runs no alarm while this one goes on, and a resend is long. The arm below stands behind it.
     this.gidx.kick();
+    if (this.openAgainAt !== null && this.openAgainAt <= Date.now() && this.gidx.mustOpen) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
     // The turn's own arm replaces whatever it, or a call meanwhile, armed.
     this.lastArmed = undefined;
     this.storedAlarm = null;
@@ -7495,6 +7545,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const p = this.engine.backfillStep(this.cfg.backfillChunk ?? 500);
       this.stats.backfillSteps++;
       if (p.done) this.deleteMeta("backfill");
+      if (p.compacted?.length) this.gidx.rewritten();
       if (p.processed) this.kickOutbox();
       // A query that failed with IndexNotReady may work now.
       if (p.indexReady) this.publish(this.version, [], undefined, true);

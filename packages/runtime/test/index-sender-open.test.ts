@@ -45,13 +45,23 @@ const until = (fn: () => Promise<void>) => vi.waitFor(fn, { timeout: 15_000, int
 const arm = async (name: string) => (await shardStub(name).gidxArm(name)).done[IX];
 const deploy = (rec: DirLayoutRecord | null) => void (dirTest.layout = rec ? `buckets:${N}:${rec.incarnation}` : undefined);
 
+/** What a restore to before `open` leaves of the marker. */
+const unmarked = (i: Inner, s: DurableObjectStorage) => {
+  i.setMeta("rt_schema", i.getMeta("rt_schema")!.replace("+catalog", ""));
+  s.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_open_record', 'keep_legacy')");
+};
+const marker = () => inside("global:main", (i) => [i.getMeta("rt_schema")!.endsWith("+catalog"), i.getMeta("dir_open_record"), i.getMeta("keep_legacy")]);
+
 const OLD = "org:from-before";
 beforeAll(() => {
   setEmberConfig({ ...config, schema, functions: { boxes: { put } }, triggers: undefined, app: undefined } as unknown as EmberConfig);
   vars.EMBER_GIDX = JSON.stringify({ [IX]: 1 });
   vars.EMBER_DIRECTORY_SECRET = SECRET;
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  dirTest.failRegister = undefined;
+});
 afterAll(() => {
   deploy(null);
   vars.EMBER_GIDX = undefined;
@@ -89,11 +99,27 @@ describe("migrate, abort, migrate again", () => {
     await until(async () => expect(await arm(OLD)).toBe(1));
     for (const a of [`first@${OLD}`, "second@example.test"]) await until(async () => expect([await claims(a), await holds(bucketOf(a))]).toEqual([[OLD], I2.incarnation]));
     expect(await arm("global:main")).toBe(0);
-    // `open` writes its marker.
-    await inside("global:main", (i) => i.setMeta("rt_schema", `${i.getMeta("rt_schema")}+catalog`));
-    await evictDurableObject(shardStub("global:main"));
+    // `open`, whose step at the root is done above, writes its marker and the record.
+    await inside("global:main", (i) => (i as unknown as { legacy: { host: { writeMarker(keep: boolean): void } } }).legacy.host.writeMarker(false));
     await until(async () => expect(await arm("global:main")).toBe(1));
     await until(async () => expect(await claims("first@global:main")).toEqual(["global:main"]));
+  });
+
+  it("a version with another incarnation in its secret writes nothing under it: the bucket is the environment's once the secret is right again", async () => {
+    const address = Array.from({ length: 4000 }, (_, i) => `other-${i}@example.test`);
+    const free = await (async () => {
+      for (const a of address) if ((await holds(bucketOf(a))) === null) return a;
+      throw new Error("every bucket is taken");
+    })();
+    deploy({ ...I2, incarnation: "mig-3" });
+    await evictDurableObject(shardStub("global:main"));
+    await add("global:main", free);
+    await sleep(500);
+    expect([await holds(bucketOf(free)), await arm("global:main")]).toEqual([null, 0]);
+    deploy(I2);
+    await evictDurableObject(shardStub("global:main"));
+    await until(async () => expect(await arm("global:main")).toBe(1));
+    await until(async () => expect([await claims(free), await holds(bucketOf(free))]).toEqual([["global:main"], I2.incarnation]));
   });
 
   it("`global:main` under a version without the layout secret records nothing: once the secret is back it sends everything again", async () => {
@@ -110,7 +136,9 @@ describe("migrate, abort, migrate again", () => {
     dirTest.layout = `buckets:${N}:${I2.incarnation}:86400:born`;
     const [isNew, address] = [which.startsWith("a new"), `${which.length}@example.test`];
     await inside("global:main", (i, s) => {
-      i.setMeta("rt_schema", i.getMeta("rt_schema")!.replace("+catalog", ""));
+      unmarked(i, s);
+      // It never had a legacy catalog.
+      s.sql.exec("DELETE FROM _ember_shard_directory");
       if (isNew) s.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'shard'");
       for (const t of ["out", "lanes", "state", "job"]) s.sql.exec(`DROP TABLE _ember_gidx_${t}`);
     });
@@ -120,6 +148,14 @@ describe("migrate, abort, migrate again", () => {
     deploy(I2);
   });
 
+  it("a marker from a version that stored no record beside it: the root says which one is open", async () => {
+    await inside("global:main", (_i, s) => void s.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_open_record'"));
+    await evictDurableObject(shardStub("global:main"));
+    await add("global:main", "norecord@example.test");
+    await until(async () => expect(await claims("norecord@example.test")).toEqual(["global:main"]));
+    expect((await marker()).slice(0, 2)).toEqual([true, `${N}:${I2.incarnation}`]);
+  });
+
   it("a new shard is registered before its first commit, which is sent", async () => {
     await add("org:new", "new@example.test");
     await until(async () => expect(await claims("new@example.test")).toEqual(["org:new"]));
@@ -127,19 +163,27 @@ describe("migrate, abort, migrate again", () => {
 });
 
 describe("a restore to before the shard was registered in a bucket", () => {
-  const back = async (name: string, id: string) => {
+  /** `before`: what the bookmark is from. `legacy`: the shard was in the legacy catalog; `new`: in none; `marker`: `global:main` had no marker. */
+  const back = async (name: string, id: string, before: "legacy" | "new" | "marker" = "legacy") => {
     await inside(name, (_i, s) => void ((s as unknown as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => "undo"));
     const mark = (await shardStub(name).bookmarks(name))[0]!.bookmark;
     const p = await shardStub(name).restorePrepare(name, mark, "t");
-    await inside(name, (_i, s) => {
+    await inside(name, (i, s) => {
       s.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('restore_pending', 'dir_registered', 'dir_layout', 'dir_gen', 'dir_reg_at')");
-      s.sql.exec("INSERT OR REPLACE INTO _ember_rt_meta (k, v) VALUES ('catalog_registered', '1'), ('dir_rereg_at', ?)", String(Date.now() + 80_000_000));
+      if (before === "legacy") s.sql.exec("INSERT OR REPLACE INTO _ember_rt_meta (k, v) VALUES ('catalog_registered', '1'), ('dir_rereg_at', ?)", String(Date.now() + 80_000_000));
+      if (before === "marker") {
+        unmarked(i, s);
+        s.sql.exec("INSERT INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES ('org:old', 'org', 'old', 1)");
+      }
       for (const t of ["out", "lanes", "state", "job"]) s.sql.exec(`DROP TABLE _ember_gidx_${t}`);
       s.sql.exec("DELETE FROM boxes WHERE _id = ?", id);
     });
     await evictDurableObject(shardStub(name));
     return { nonce: p.nonce, instance: p.instance, rows: p.rows, undo: p.undo, bookmark: mark, label: "t" };
   };
+
+  const heard = (name: string) => Promise.all(Array.from({ length: N }, (_, b) => runInDurableObject(gidxStub(env as never, b), (_i: Shard, s) => s.storage.sql.exec("SELECT ep FROM _ember_gidx_sources WHERE shard = ?", name).toArray().map((x) => Number(x.ep)))));
+  const all = Array.from({ length: N }, () => [expect.any(Number)]);
 
   it("it registers and tells every bucket before `restoreFinish` answers", async () => {
     const name = "org:restored";
@@ -148,9 +192,54 @@ describe("a restore to before the shard was registered in a bucket", () => {
     await until(async () => expect(await claims("undone@example.test")).toEqual([name]));
     const info = await back(name, id);
     await shardStub(name).restoreFinish(name, info);
-    const more = await Promise.all(Array.from({ length: N }, (_, b) => runInDurableObject(gidxStub(env as never, b), (_i: Shard, s) => s.storage.sql.exec("SELECT ep FROM _ember_gidx_sources WHERE shard = ?", name).toArray().length)));
-    expect(more).toEqual(Array.from({ length: N }, () => 1));
+    expect(await heard(name)).toEqual(all);
     await until(async () => expect([await claims("undone@example.test"), await claims("kept@example.test")]).toEqual([[], [name]]));
+  });
+
+  it("nor does it wait for what follows the registration: `global:main` may not answer", async () => {
+    const name = "org:restored-alone";
+    const id = await add(name, "alone@example.test");
+    await until(async () => expect(await claims("alone@example.test")).toEqual([name]));
+    const info = await back(name, id);
+    await inside(name, (i) => void ((i as unknown as { announcePending: () => Promise<void> }).announcePending = () => new Promise(() => {})));
+    const t = performance.now();
+    await shardStub(name).restoreFinish(name, info);
+    expect(performance.now() - t).toBeLessThan(5000);
+    expect(await heard(name)).toEqual(all);
+  });
+
+  it("`global:main`, which does not register, asks the root", async () => {
+    const id = await add("global:main", "undone@main.test");
+    await until(async () => expect(await claims("undone@main.test")).toEqual(["global:main"]));
+    const info = await back("global:main", id, "marker");
+    await shardStub("global:main").restoreFinish("global:main", info);
+    expect(await heard("global:main")).toEqual(all);
+    await until(async () => expect(await claims("undone@main.test")).toEqual([]));
+    // The marker is back, and another start does not start over. The legacy rows stay: `--keep-legacy` may have gone with it.
+    expect(await marker()).toEqual([true, `${N}:${I2.incarnation}`, "1"]);
+    const before = await heard("global:main");
+    await evictDurableObject(shardStub("global:main"));
+    await add("global:main", "later@main.test");
+    await until(async () => expect(await claims("later@main.test")).toEqual(["global:main"]));
+    expect(await heard("global:main")).toEqual(before);
+  });
+
+  it.each(["legacy", "new"] as const)("the catalog does not answer meanwhile: the shard's alarm asks again within a minute (%s)", async (before) => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const name = `org:restored-idle-${before}`;
+    const id = await add(name, `${before}@idle.test`);
+    await until(async () => expect(await claims(`${before}@idle.test`)).toEqual([name]));
+    const info = await back(name, id, before);
+    dirTest.failRegister = 1000;
+    await shardStub(name).restoreFinish(name, info);
+    const at = (await inside(name, (_i, s) => s.getAlarm()))!;
+    expect(at - Date.now()).toBeLessThanOrEqual(60_000);
+    dirTest.failRegister = undefined;
+    // The minute is over: the clock of the shard, whose own alarm then runs.
+    const now = Date.now;
+    vi.spyOn(Date, "now").mockImplementation(() => now() + 61_000);
+    await inside(name, (i) => (i as unknown as Shard).alarm());
+    await until(async () => expect(await claims(`${before}@idle.test`)).toEqual([]));
   });
 
   it("the catalog does not answer meanwhile: the next start registers, and tells them then", async () => {

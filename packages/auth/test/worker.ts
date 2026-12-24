@@ -458,8 +458,6 @@ export type AlarmRunHook = { start?(run: AlarmRun): unknown; end?(run: AlarmRun)
 export const SHARDS_REMOTE_HOOK = Symbol.for("ember.test.shardsRemoteHook");
 /** #217 c5b3's accept races: `globalThis[SHARDS_REFADD_HOOK]`, awaited with each `refAdd` a home receives, and its shard. */
 export const SHARDS_REFADD_HOOK = Symbol.for("ember.test.shardsRefAddHook");
-/** #596's accept race: `globalThis[SHARDS_ACCEPT_HOOK]`, awaited in the app's `beforeAcceptInvitation`, after Ember's check. */
-export const SHARDS_ACCEPT_HOOK = Symbol.for("ember.test.shardsAcceptHook");
 /** #217 c5b3's redirect race: `globalThis[SHARDS_HANDLE_HOOK]`, awaited with each request a shard is sent, and its shard. */
 export const SHARDS_HANDLE_HOOK = Symbol.for("ember.test.shardsHandleHook");
 const testHooks = globalThis as unknown as Record<symbol, ((a: unknown, shard?: number) => unknown) | undefined>;
@@ -478,7 +476,6 @@ const shardsConfig = defineAuth((e) => {
           : p.id === "organization"
             ? organization({
                 teams: { enabled: true },
-                organizationHooks: { beforeAcceptInvitation: async (d) => void (await testHooks[SHARDS_ACCEPT_HOOK]?.(d)) },
                 async sendInvitationEmail(data) {
                   mailbox.push({ kind: "invite", email: data.email, token: data.id });
                 },

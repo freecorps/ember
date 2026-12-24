@@ -291,6 +291,9 @@ describe("what is void is deleted by the alarm", () => {
     expect(await manage(b, { op: "forget", shard: "org:gone" })).toMatchObject({ answers: [true], busy: true });
     await idle(b);
     await vi.waitFor(async () => expect([await rows(b, "SELECT * FROM _ember_gidx_sweep"), await alarm()]).toEqual([[], null]));
+    // Nor does a turn that finds nothing to do set one.
+    await runInDurableObject(stub(b), (i: Shard) => i.alarm());
+    expect(await alarm()).toBeNull();
     expect(await rows(b, "SELECT shard FROM _ember_gidx_sources")).toEqual([["org:a"]]);
   });
 

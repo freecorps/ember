@@ -207,11 +207,11 @@ const turns: Record<string, OwnTurn> = {
     run: async (_i, s) => {
       const x = sender(s);
       // Its run, one step after the other: a reset while the real one waits would leave it waiting for good.
-      const { next, deliver } = x as unknown as { next(): { groups: Map<number, unknown[]>; step: boolean }; deliver(b: number, calls: unknown[]): Promise<void> };
+      const { next, deliver } = x as unknown as { next(): { groups: Array<{ b: number }>; step: boolean }; deliver(b: number, group: unknown): Promise<void> };
       for (;;) {
         const { groups, step } = next.call(x);
-        for (const [b, calls] of groups) await deliver.call(x, b, calls);
-        if (!groups.size && !step) break;
+        for (const g of groups) await deliver.call(x, g.b, g);
+        if (!groups.length && !step) break;
       }
       expect(Object.values(x.done())).toEqual([1, 1]);
     },

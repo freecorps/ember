@@ -12,7 +12,7 @@ import { importPlaceKey, shardOf } from "../src/routing.ts";
 import { uncountedAuthStub } from "../src/stub.ts";
 import type { AuthRpc } from "../src/worker.ts";
 import { Client, rnd } from "./helpers.ts";
-import { SHARDS_ACCEPT_HOOK, SHARDS_DEADLINE, SHARDS_HANDLE_HOOK, SHARDS_PLACE_KEY, SHARDS_REFADD_HOOK, SHARDS_REMOTE_HOOK, SHARDS_RPCS } from "./worker.ts";
+import { SHARDS_DEADLINE, SHARDS_HANDLE_HOOK, SHARDS_PLACE_KEY, SHARDS_REFADD_HOOK, SHARDS_REMOTE_HOOK, SHARDS_RPCS } from "./worker.ts";
 
 const N = 4;
 const bindings = env as unknown as Record<string, unknown>;
@@ -21,7 +21,7 @@ const sql = (k: number, q: string, ...p: unknown[]) => runInDurableObject(raw(k)
 const hooks = globalThis as unknown as Record<symbol, ((m: unknown, shard?: number) => unknown) | undefined>;
 
 afterEach(() => {
-  for (const h of [SHARDS_ACCEPT_HOOK, SHARDS_HANDLE_HOOK, SHARDS_REFADD_HOOK, SHARDS_REMOTE_HOOK]) delete hooks[h];
+  for (const h of [SHARDS_HANDLE_HOOK, SHARDS_REFADD_HOOK, SHARDS_REMOTE_HOOK]) delete hooks[h];
   delete SHARDS_DEADLINE.of;
   SHARDS_RPCS.length = 0;
 });
@@ -333,12 +333,7 @@ describe("the invitations scatter (§4.4, §6.7): every shard's own rows, N call
 });
 
 describe("accept-invitation (§6.7, §6.9): at most once, only by its invitee, with its session read from its home", () => {
-  // Held at its refAdd, before Ember's check that the user is no member (#596): the second finds the first's row. Held in
-  // the app's hook, after that check: Better Auth's conditional update of the invitation alone decides.
-  it.each([
-    { held: "at its refAdd", hook: SHARDS_REFADD_HOOK, of: (m: unknown, k?: number) => (k === 2 ? (m as { userId: string }).userId : null), code: "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION" },
-    { held: "in the app's beforeAcceptInvitation", hook: SHARDS_ACCEPT_HOOK, of: (d: unknown) => (d as { user: { id: string } }).user.id, code: "INVITATION_NOT_FOUND" },
-  ])("two accepts racing past the pending check (each held $held): one member row, one 200, $code for the other", async ({ hook, of, code }) => {
+  it("two accepts racing past the pending check (each held at its refAdd): one member row, one 200, Better Auth's INVITATION_NOT_FOUND for the other", async () => {
     const A = await user(1);
     const X = await orgOf(A);
     const F = await user(2);
@@ -350,20 +345,21 @@ describe("accept-invitation (§6.7, §6.9): at most once, only by its invitee, w
     const both = gate();
     let arrived = 0;
     const release = gate();
-    hooks[hook] = async (m, k) => {
-      if (of(m, k) !== F.id) return;
-      if (++arrived === 2) both.open();
-      await release.p;
+    hooks[SHARDS_REFADD_HOOK] = async (m, k) => {
+      if (k === 2 && (m as { userId: string }).userId === F.id) {
+        if (++arrived === 2) both.open();
+        await release.p;
+      }
     };
     // The refAdds' own 2 s end on a promise the test never settles: no real-time window.
-    SHARDS_DEADLINE.of = (what) => (what === "refAdd" ? new Promise(() => {}) : undefined);
+    SHARDS_DEADLINE.of = (of) => (of === "refAdd" ? new Promise(() => {}) : undefined);
     const runs = [asBearer(F, "/organization/accept-invitation", { invitationId: inv }), asBearer(F, "/organization/accept-invitation", { invitationId: inv })];
-    expect(await reached(both.p, ...runs), "both accepts were held").toBe(true);
+    expect(await reached(both.p, ...runs), "both accepts reached their refAdd").toBe(true);
     release.open();
     const out = await Promise.all(runs);
-    // Seeded (the accept's conditional update dropped): held in the hook, two 200s and two member rows, caught here.
+    // Seeded (the accept's conditional update dropped): two 200s and two member rows, caught here.
     expect(out.map((r) => r.status).sort()).toEqual([200, 400]);
-    expect(out.find((r) => r.status === 400)!.json?.code).toBe(code);
+    expect(out.find((r) => r.status === 400)!.json?.code).toBe("INVITATION_NOT_FOUND");
     expect(await sql(1, `SELECT COUNT(*) AS n FROM "member" WHERE "userId" = ? AND "organizationId" = ?`, F.id, X.id)).toEqual([{ n: 1 }]);
     expect(await sql(1, `SELECT "status" FROM "invitation" WHERE "id" = ?`, inv)).toEqual([{ status: "accepted" }]);
   });

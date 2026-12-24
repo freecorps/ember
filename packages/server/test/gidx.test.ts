@@ -203,14 +203,29 @@ describe("from a commit to the bucket", () => {
     const [s] = w.shards as [World["shards"][0]];
     s.insert(...Array.from({ length: 200 }, (_, i) => ({ k: `k${i}`, n: i })));
     expect(s.source.work()).toHaveLength(32);
-    expect(s.source.work(0, 5)).toHaveLength(5);
-    const five = s.source.work(0, 5).map((x) => w.send(s, x.index, x.b)!);
-    const next = s.source.work(0, 5);
+    expect(s.source.work(5)).toHaveLength(5);
+    const five = s.source.work(5).map((x) => w.send(s, x.index, x.b)!);
+    const next = s.source.work(5);
     expect([next.length, next.filter((x) => five.some((f) => f.call.index === x.index && f.call.b === x.b))]).toEqual([5, []]);
     for (const f of five) s.source.failed(f.call, "Unavailable", () => 60_000);
-    // Those that wait do not count for the limit.
-    expect(s.source.work(0, 100).filter((x) => x.nextAt === 0)).toHaveLength(27);
-    expect(s.source.work(60_000, 5).every((x) => x.nextAt === 60_000)).toBe(true);
+    // Those that failed are counted apart, and come last, the soonest first.
+    expect(s.source.work(100, 0)).toHaveLength(27);
+    expect(s.source.work(4, 2).map((x) => x.nextAt)).toEqual([0, 0, 0, 0, 60_000, 60_000]);
+    s.source.failed(w.send(s, five[4]!.call.index, five[4]!.call.b)!.call, "Unavailable", () => 5000);
+    expect(s.source.work(0, 1)).toEqual([{ index: five[4]!.call.index, b: five[4]!.call.b, nextAt: 5000 }]);
+  });
+
+  test("a lane that failed and has nothing left to say is no work: its page went with a restart, and the row is gone", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert({ k: "a", n: 1 });
+    w.drain();
+    s.driver.exec("UPDATE _ember_gidx_lanes SET attempts = 3, next_at = 7 WHERE index_id = ?", BY_K);
+    expect(s.source.work()).toEqual([]);
+    s.driver.exec("UPDATE _ember_gidx_lanes SET more = 1 WHERE index_id = ?", BY_K);
+    expect(s.source.work()).toEqual([{ index: BY_K, b: 0, nextAt: 7 }]);
+    s.driver.exec("UPDATE _ember_gidx_lanes SET owed = 1 WHERE index_id = ?", BY_K);
+    expect(s.source.work()).toEqual([]);
   });
 
   test("the answer to a call from before the resend's page does not count for the page", () => {

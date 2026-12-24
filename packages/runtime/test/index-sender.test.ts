@@ -218,6 +218,62 @@ describe("a bucket that does not answer", () => {
     expect(await inside(org, (i) => i.storedAlarm)).toBe(at);
   });
 
+  /** Addresses of `n` buckets, one each, and one of another. */
+  const spread = (n: number) => {
+    const one = new Map<number, string>();
+    while (one.size <= n) for (const a of [addr("s")]) if (!one.has(bucketOf(a))) one.set(bucketOf(a), a);
+    const [other, ...some] = [...one.values()].sort((x, y) => bucketOf(y) - bucketOf(x)) as [string, ...string[]];
+    return { some, other };
+  };
+
+  it("buckets that hang hold two slots, not every one: a bucket that answers is reached at once", async () => {
+    const [org, { some, other }] = [fresh(), spread(16)];
+    const { timeoutMs } = INDEX_SENDER;
+    INDEX_SENDER.timeoutMs = 700;
+    try {
+      const down = new Set(some.map(bucketOf));
+      let [hung, most] = [0, 0];
+      network(async (a, pass) => {
+        if (!down.has(a.b)) return pass();
+        most = Math.max(most, ++hung);
+        await sleep(INDEX_SENDER.timeoutMs);
+        hung--;
+        return new Promise(() => {});
+      });
+      await run(org, "put", { addresses: some });
+      const failing = async () => (await shardStub(org).inspect()).globalIndexes[0]!.failing;
+      await until(async () => expect(await failing()).toBe(16));
+      // Their waits are over, all at once: 16 lanes to try, and each try is the whole time-out.
+      await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0");
+      await inside(org, (i) => (i as unknown as { gidx: { kick(): void } }).gidx.kick());
+      await until(() => expect(hung).toBeGreaterThan(0));
+      most = hung;
+      const t = performance.now();
+      await run(org, "put", { addresses: [other] });
+      await until(async () => expect(await claims(other)).toEqual([org]));
+      expect(performance.now() - t).toBeLessThan(INDEX_SENDER.timeoutMs);
+      expect(most).toBeLessThanOrEqual(2);
+    } finally {
+      INDEX_SENDER.timeoutMs = timeoutMs;
+    }
+  });
+
+  it("the time-out also covers the key's import, which may never settle", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    const { timeoutMs } = INDEX_SENDER;
+    INDEX_SENDER.timeoutMs = 300;
+    vars.EMBER_DIRECTORY_SECRET = `${SECRET}-3`;
+    const spy = vi.spyOn(crypto.subtle, "importKey").mockImplementation((() => new Promise(() => {})) as never);
+    try {
+      await run(org, "put", { addresses: [a] });
+      await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]).toMatchObject({ failing: 1, lastError: "Unavailable: no answer in 0.3 s" }), 5000);
+      spy.mockRestore();
+      await delivered(org);
+    } finally {
+      INDEX_SENDER.timeoutMs = timeoutMs;
+    }
+  });
+
   it("a shed delivery waits as long as the bucket says", async () => {
     const [org, a] = [fresh(), addr("a")];
     network(async () => ({ ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 45_000 }) as unknown as Awaited<ReturnType<Receive>>);
@@ -228,14 +284,100 @@ describe("a bucket that does not answer", () => {
   });
 });
 
+describe("the alarm of a shard with nothing to send", () => {
+  /** Every alarm that fires in the shard while `fn` runs. */
+  const alarms = async (name: string, fn: () => Promise<unknown>) => {
+    const real = Shard.prototype.alarm;
+    let n = 0;
+    const spy = vi.spyOn(Shard.prototype, "alarm").mockImplementation(function (this: Shard, ...a) {
+      if ((this as unknown as { shardName: string }).shardName === name) n++;
+      return real.apply(this, a);
+    });
+    try {
+      await fn();
+      return n;
+    } finally {
+      spy.mockRestore();
+    }
+  };
+
+  it.each([1, undefined])("the one behind the last run fires once, and sets no other (build %s)", async (build) => {
+    const org = fresh();
+    const { fallbackMs } = INDEX_SENDER;
+    INDEX_SENDER.fallbackMs = 400;
+    try {
+      deploy(build ? { build } : {});
+      await run(org, "put", { addresses: [addr("a")] });
+      if (build) await delivered(org);
+      expect(await alarms(org, () => sleep(2500))).toBeLessThanOrEqual(1);
+      // Nor does one that something else set.
+      expect(await alarms(org, async () => (await inside(org, (_i, s) => s.storage.setAlarm(Date.now())), await sleep(1500)))).toBe(1);
+      const next = await inside(org, (_i, s) => s.storage.getAlarm());
+      // The hourly maintenance is all that is left.
+      expect(next === null || next - Date.now() > 60_000).toBe(true);
+    } finally {
+      INDEX_SENDER.fallbackMs = fallbackMs;
+    }
+  });
+});
+
+describe("a step that throws", () => {
+  type Sender = { gidx: { busy: { well: number; failing: number }; source: Record<"resend" | "call", (...a: unknown[]) => unknown> } };
+  const sender = <T>(name: string, fn: (g: Sender["gidx"]) => T) => inside(name, (i) => fn((i as unknown as Sender).gidx));
+  /** `what` throws until the function it answers is called; how often it was tried. */
+  const broken = async (name: string, what: "resend" | "call") => {
+    let tries = 0;
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const undo = await sender(name, ({ source }) => {
+      const real = source[what];
+      source[what] = () => {
+        tries++;
+        throw new Error("simulated");
+      };
+      return () => void (source[what] = real);
+    });
+    return { tries: () => tries, undo: () => sender(name, undo) };
+  };
+
+  it("a page of a resend that cannot be read: tried again after 1 s, then 2; no slot is lost, and the commits' pairs go on", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    await run(org, "put", { addresses: [addr("x")] });
+    await delivered(org);
+    const page = await broken(org, "resend");
+    // Every bucket forgot the shard: each lane owes its resend.
+    await sql(org, "UPDATE _ember_gidx_state SET build = 0, since = 1");
+    for (let i = 0; i < 12; i++) await run(org, "put", { addresses: [addr("b")] });
+    await run(org, "put", { addresses: [a] });
+    await delivered(org);
+    await sleep(2000);
+    expect([page.tries() >= 2 && page.tries() <= 3, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, failing: 0 }]);
+    await page.undo();
+    await walked(org, 1);
+    expect(await claims(a)).toEqual([org]);
+  });
+
+  it("a run that cannot read what to send: the same, and nothing is lost", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    await run(org, "bare", { n: 1 });
+    const call = await broken(org, "call");
+    await run(org, "put", { addresses: [a] });
+    for (let i = 0; i < 12; i++) await run(org, "put", { addresses: [addr("b")] });
+    await sleep(2300);
+    expect([call.tries() >= 2 && call.tries() <= 4, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, failing: 0 }]);
+    await call.undo();
+    await until(async () => expect(await claims(a)).toEqual([org]));
+  });
+});
+
 describe("held back", () => {
   it("no build is named: the pairs wait, nothing is sent and no alarm runs for them; the version that names one sends them", async () => {
     const [org, a] = [fresh(), addr("a")];
     deploy();
-    const sent = network((_a, pass) => pass());
+    let sent = 0;
+    network((x, pass) => (x.calls.some((c) => c.shard === org) && sent++, pass()));
     await run(org, "put", { addresses: [a] });
     await sleep(300);
-    expect([sent.mock.calls.length, await waiting(org), await inside(org, (i) => (i as unknown as { gidx: { nextAt(n: number): number | null } }).gidx.nextAt(Date.now() + INDEX_SENDER.fallbackMs))]).toEqual([0, 1, null]);
+    expect([sent, await waiting(org), await inside(org, (i) => (i as unknown as { gidx: { nextAt(n: number): number | null } }).gidx.nextAt(Date.now() + INDEX_SENDER.fallbackMs))]).toEqual([0, 1, null]);
     deploy({ build: 1 });
     await evictDurableObject(shardStub(org));
     await walked(org, 1);
@@ -374,6 +516,22 @@ describe("an import", () => {
     // The next commit is above it.
     await run(org, "put", { addresses: [a] });
     await until(async () => expect(await claims(a)).toEqual([org]));
+  });
+});
+
+describe("a table that a backfill's last step converts to another storage format", () => {
+  it("is read anew: the sender forgets how it was stored, and a resend in progress starts over", async () => {
+    const org = fresh();
+    await run(org, "put", { addresses: [addr("a")] });
+    await delivered(org);
+    const known = await inside(org, (i) => {
+      const s = i as unknown as { engine: { backfillStep: unknown }; backfillTurn(): void; gidx: { source: { storages: Map<string, unknown> } } };
+      const before = s.gidx.source.storages.size;
+      s.engine.backfillStep = () => ({ done: true, processed: 0, indexReady: false, compacted: ["boxes"] });
+      s.backfillTurn();
+      return [before, s.gidx.source.storages.size];
+    });
+    expect(known).toEqual([1, 0]);
   });
 });
 

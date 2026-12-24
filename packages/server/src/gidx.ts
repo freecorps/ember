@@ -141,6 +141,7 @@ export const GIDX_SOURCE_DDL: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_closed ON _ember_gidx_lanes (index_id, next_at) WHERE ep = 0",
   "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_more ON _ember_gidx_lanes (index_id, next_at) WHERE more = 1",
   "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_owed ON _ember_gidx_lanes (index_id, b) WHERE owed = 1",
+  "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_failing ON _ember_gidx_lanes (index_id, next_at) WHERE next_at > 0",
   // `epoch`: the engine's, to which the lanes belong. `build`: the one the last finished resend covered; 0 = one is owed.
   // `since`: the env's build when the lanes were last forgotten, so that every lane is newer.
   `CREATE TABLE IF NOT EXISTS _ember_gidx_state (index_id TEXT PRIMARY KEY, epoch TEXT NOT NULL, build INTEGER NOT NULL, since INTEGER NOT NULL) WITHOUT ROWID`,
@@ -154,7 +155,7 @@ type IndexState = { epoch: string; build: number; since: number };
 type Job = { index: string | null; b: number | null; build: number; cursor: number | null; open: Uint8Array | null };
 type Bound = GidxIndex & { layout: Layout; select: string };
 
-/** A lane with something to send, not before `nextAt`. */
+/** A lane with something to send, not before `nextAt`: 0, unless its last call failed. */
 export type GidxWork = { index: string; b: number; nextAt: number };
 
 export type GidxSourceOptions = {
@@ -346,43 +347,45 @@ export class GidxSource {
   }
 
   /**
-   * The lanes with something to send and no call in flight, those to be opened first: no resend's page matters before a
-   * bucket knows of it. It ends once it has `limit` lanes whose time has come by `now`; with fewer it has seen all.
+   * The lanes with something to send and no call in flight. First those that did not fail, up to `limit`, and of them the
+   * ones to be opened: no resend's page matters before a bucket knows of it. Then up to `failing` of the others, the soonest first:
+   * counted apart, so that buckets that do not answer hide no lane of one that does (§3.3).
    */
-  work(now = Infinity, limit = Infinity): GidxWork[] {
+  work(limit = Infinity, failing = limit): GidxWork[] {
     if (!this.hasTables()) return [];
     const job = this.job();
     const states = this.states();
+    const free = (index: string, b: number) => this.target(index) > 0 && !this.inFlight.has(laneKey(index, b));
     const lanes = new Map<string, GidxWork>();
-    let due = 0;
-    const add = (index: string, b: number, nextAt: number) => {
-      const k = laneKey(index, b);
-      if (!this.target(index) || lanes.has(k) || this.inFlight.has(k)) return;
-      lanes.set(k, { index, b, nextAt });
-      if (nextAt <= now) due++;
-    };
-    // The soonest of each index, and one more for each that a call in flight takes out.
-    const most = limit === Infinity ? -1 : limit + this.inFlight.size + 1;
-    const some = (where: string, index: string) => this.exec(`SELECT b, next_at FROM _ember_gidx_lanes WHERE index_id = ? AND ${where} ORDER BY next_at LIMIT ?`, index, most);
-    for (const { id } of this.indexes) if (due < limit) for (const r of some("ep = 0", id)) add(id, Number(r.b), Number(r.next_at));
-    for (const k of this.page?.lanes.keys() ?? []) {
-      if (due >= limit) break;
-      const [index, b] = [k.split("/")[0]!, Number(k.split("/")[1])];
-      add(index, b, this.lane(index, b)?.nextAt ?? 0);
-    }
+    const add = (index: string, b: number) => void (free(index, b) && lanes.set(laneKey(index, b), { index, b, nextAt: 0 }));
+    const well = (index: string, b: number) => void (!lanes.has(laneKey(index, b)) && !this.lane(index, b)?.nextAt && add(index, b));
+    // One more for each that a call in flight, or the resend in progress, takes out.
+    const most = (n: number) => (n === Infinity ? -1 : n + this.inFlight.size + 1);
+    const some = (where: string, index: string) => this.exec(`SELECT b FROM _ember_gidx_lanes WHERE index_id = ? AND ${where} AND next_at = 0 LIMIT ?`, index, most(limit));
+    // The bucket was told `more`, and it is over once no resend of the lane is owed or runs: it has to hear so.
+    const told = (index: string) => (states.get(index)?.build ?? 0) >= this.target(index) && !(job?.index === index && job.b === null);
+    const jobOf = (index: string) => (job?.index === index ? job.b : null);
+    for (const { id } of this.indexes) if (lanes.size < limit) for (const r of some("ep = 0", id)) add(id, Number(r.b));
+    const paged = [...(this.page?.lanes.keys() ?? [])].map((k): [string, number] => [k.split("/")[0]!, Number(k.split("/")[1])]);
+    for (const [index, b] of paged) if (lanes.size < limit) well(index, b);
     // One step per lane of the outbox, not one per row.
-    for (let at: [number, string] = [-1, ""]; due < limit; ) {
+    for (let at: [number, string] = [-1, ""]; lanes.size < limit; ) {
       const r = this.exec("SELECT b, index_id FROM _ember_gidx_out WHERE (b, index_id) > (?, ?) ORDER BY b, index_id LIMIT 1", ...at)[0];
       if (!r) break;
       at = [Number(r.b), r.index_id as string];
-      add(at[1], at[0], this.lane(at[1], at[0])?.nextAt ?? 0);
+      well(at[1], at[0]);
     }
-    // The bucket was told `more`, and that is over: it has to hear so.
-    for (const { id } of this.indexes) {
-      if (due >= limit || (states.get(id)?.build ?? 0) < this.target(id) || (job?.index === id && job.b === null)) continue;
-      for (const r of some("more = 1 AND owed = 0", id)) if (job?.index !== id || job.b !== Number(r.b)) add(id, Number(r.b), Number(r.next_at));
+    for (const { id } of this.indexes) if (lanes.size < limit && told(id)) for (const r of some("more = 1 AND owed = 0", id)) if (jobOf(id) !== Number(r.b)) add(id, Number(r.b));
+    const failed: GidxWork[] = [];
+    for (const { id } of failing ? this.indexes : []) {
+      const rows = this.exec(
+        `SELECT b, next_at FROM _ember_gidx_lanes l WHERE index_id = ?1 AND next_at > 0 AND (ep = 0 OR b IN (SELECT value FROM json_each(?2))
+          OR EXISTS (SELECT 1 FROM _ember_gidx_out o WHERE o.b = l.b AND o.index_id = ?1) OR (?3 AND more = 1 AND owed = 0 AND b IS NOT ?4)) ORDER BY next_at LIMIT ?5`,
+        id, JSON.stringify(paged.filter(([i]) => i === id).map(([, b]) => b)), flag(told(id)), jobOf(id), most(failing),
+      );
+      for (const r of rows) if (free(id, Number(r.b))) failed.push({ index: id, b: Number(r.b), nextAt: Number(r.next_at) });
     }
-    return [...lanes.values()];
+    return [...lanes.values(), ...failed.sort((x, y) => x.nextAt - y.nextAt).slice(0, failing)];
   }
 
   /**

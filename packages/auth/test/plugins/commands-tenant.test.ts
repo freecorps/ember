@@ -263,12 +263,10 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       return { id, email };
     };
     const auth = N === 1 ? tenantOne : tenantFour;
-    const post = (path: string, body: Data, cookie = "", ip = "192.0.2.1") => auth.fetch(new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "cf-connecting-ip": ip, ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) }), env as never) as Promise<Response>;
+    const post = (path: string, body: Data, cookie = "") => auth.fetch(new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) }), env as never) as Promise<Response>;
 
-    /** Each from an address of its own: sign-ups are limited per address. */
-    let ips = 1;
     const signedUp = async (email: string) => {
-      const up = await post("/sign-up/email", { email, password: "password-1234", name: "Synthetic" }, "", `198.51.100.${++ips}`);
+      const up = await post("/sign-up/email", { email, password: "password-1234", name: "Synthetic" });
       expect(up.status, await up.clone().text()).toBe(200);
       return { user: ((await up.json()) as { user: { id: string } }).user, cookie: up.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") };
     };
@@ -319,31 +317,6 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       for (const [operator, value] of [["ne", spared], ["not_in", [spared]]] as const) applied(await many(operator, value, kept.id), { count: 0 });
       for (const [operator, value] of [["ne", email], ["not_in", [spared, email]]] as const) applied(await many(operator, value, big), { count: 0 });
       applied(await many("not_in", [spared, email], other.id), { count: 1 });
-    });
-
-    it("somebody added and invited by command, in either order, is one member: the accept is refused (#596)", async () => {
-      for (const order of ["invited first", "added first"]) {
-        let who = await signedUp(`tenant-${rnd()}@example.test`);
-        while (N > 1 && at(who.user.id) === at(X.id)) who = await signedUp(`tenant-${rnd()}@example.test`); // homed elsewhere
-        const email = String((await rowOf("user", who.user.id))!.email);
-        const accept = async (id: string) => {
-          const r = await post("/organization/accept-invitation", { invitationId: id }, who.cookie);
-          return [r.status, ((await r.json()) as { code?: string }).code, await count("member", "userId", who.user.id)];
-        };
-        const add = async () => { const { id, a } = await create("member", rowsOf.member(X.id, who.user.id)); applied(a); return id; };
-        const added = order === "added first" ? await add() : null;
-        const { id, a } = await create("invitation", invite(email));
-        applied(a);
-        const member = added ?? (await add());
-        expect(await accept(id), order).toEqual([400, "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION", 1]);
-        expect((await rowOf("invitation", id))!.status, order).toBe("pending");
-        // Removed, and invited again: a member once more.
-        applied(await to(at(X.id), X.from, "member", "delete", by("id", member)));
-        applied(await update(X.from, "invitation", id, { status: "canceled" }));
-        const next = await create("invitation", invite(email));
-        applied(next.a);
-        expect(await accept(next.id), order).toEqual([200, undefined, 1]);
-      }
     });
 
     it("an invitation stored with capitals is canceled by that address, and then not accepted", async () => {
