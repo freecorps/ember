@@ -421,6 +421,13 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
               replicated: { to: ["org"] },
               sql: { table: "messages", columns: ["_rowid", "_id", "_creationTime", "author", "pinned", "replyTo", "attachment", "_json", "_k_by_author"] },
             },
+            {
+              name: "projection:orgSummary",
+              document: { kind: "object", fields: { shard: str, open: { shape: { kind: "number" }, optional: false } } },
+              indexes: [{ name: "by_shard", kind: "db", fields: ["shard"] }],
+              shard: null,
+              readOnly: true,
+            },
           ],
           componentTables: ["pool$work"],
           internalTables: ["_jobs", "_files"],
@@ -467,7 +474,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       if (p === "crons") return json({ ok: true, crons: [{ name: "cleanup", schedule: "0 * * * *", fn: "jobs:cleanup", shard: "global:main", state: { last_dispatch: Math.floor(Date.now() / 60_000) - 30, last_error: null } }] });
       if (p === "data") {
         const table = url.searchParams.get("table");
-        if (!table) return json({ ok: true, tables: [{ name: "messages", rows: 2, kind: "schema" }, { name: "_jobs", rows: 0, kind: "internal" }] });
+        if (!table) return json({ ok: true, tables: [{ name: "messages", rows: 2, kind: "schema" }, { name: "projection:orgSummary", rows: 3, kind: "schema" }, { name: "_jobs", rows: 0, kind: "internal" }] });
         if (table === "_jobs")
           return json({
             ok: true,
