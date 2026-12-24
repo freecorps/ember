@@ -199,7 +199,7 @@ test("a bucket whose config gets slower still counts what was taken under the fa
   expect([limit("credited", DAY, 6).ok, limit("credited", DAY, 5).ok]).toEqual([false, true]);
   s.advance(DAY - 65 * MINUTE + SECOND);
   expect(s.rows("eager").map((r) => r.key).sort()).toEqual(["credited", "soon"]);
-  expect(limit("late", 30 * DAY, 100)).toEqual({ ok: true }); // README.md, "Full buckets"
+  expect(limit("late", 30 * DAY, 100)).toEqual({ ok: true }); // README.md, "Buckets nobody uses"
 });
 
 describe("credit, reset, getValue", () => {
