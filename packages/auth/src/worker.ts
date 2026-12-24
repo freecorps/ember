@@ -2498,8 +2498,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if ("sessionId" in q) {
         const refused = this.#misrouted(lookupShard(q), "lookupSession");
         if (refused) throw refused;
+        const extend = q.renewal?.extend;
+        if (extend !== undefined && this.#hasSession(q.sessionId)) {
+          const s = await this.lookupSession({ token: extend });
+          return s?.sessionId === q.sessionId ? s : null;
+        }
         // §9's status: a lookup by session id is a `sensitive` check (an Auth shard's rate, in memory).
         if (typeof this.#shard === "number") this.#sensitive.note(Date.now());
+        // An app may read keys from the bearer by itself (`customAPIKeyGetter`), without `apiKeys`: such a key was accepted.
+        const keys = apiKeyHeader !== null || (!!q.renewal && !!this.options.plugins?.some((p) => p.id === "api-key"));
         const n = this.#mintClaims ? null : this.names();
         if (n) {
           // The session row and its user in one statement (`adapter.findOne` + `findUserById`).
@@ -2514,7 +2521,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             )
             .toArray()[0];
           if (!row) {
-            if (!apiKeyHeader) return null;
+            if (!keys) return null;
             return bounded(() =>
               this.#routed(
                 () => this.apiKeyById(q.sessionId),
@@ -2537,7 +2544,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             async () => {
               const ctx = await this.auth.$context;
               const session = await ctx.adapter.findOne({ model: "session", where: [{ field: "id", value: q.sessionId }] });
-              if (!session) return apiKeyHeader ? this.apiKeyById(q.sessionId) : null;
+              if (!session) return keys ? this.apiKeyById(q.sessionId) : null;
               if (new Date(session.expiresAt).getTime() <= Date.now()) return null;
               const user = await ctx.internalAdapter.findUserById(session.userId);
               if (!user) return null;
@@ -2569,6 +2576,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           keys ? keyShardOf(keys) : {},
         ),
       );
+    }
+
+    #hasSession(id: string): boolean {
+      const t = this.names()?.session;
+      return !!t && this.#db.sql.exec(`SELECT 1 FROM ${qi(t.name)} WHERE ${qi(t.col("id")!)} = ?`, id).toArray().length > 0;
     }
 
     async #lookupSession(q: Exclude<SessionQuery, { sessionId: string }>): Promise<SessionInfo | null> {

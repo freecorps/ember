@@ -202,6 +202,10 @@ const sessionVariant = (session: Record<string, unknown>) =>
   });
 /** The api-key plugin with a second header and a custom getter that reads the bearer, keys of 32 alphanumerics (a session token's shape). */
 export const API_KEY_HEADERS = ["x-api-key", "x-second-key"];
+const bearerKey = (ctx: { headers?: Headers | undefined }) => {
+  const h = ctx.headers?.get("authorization") ?? "";
+  return h.toLowerCase().startsWith("bearer ") ? h.slice(7).trim() : (API_KEY_HEADERS.map((n) => ctx.headers?.get(n)).find(Boolean) ?? null);
+};
 const apiKeyConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
   const alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -214,13 +218,31 @@ const apiKeyConfig = defineAuth((e) => {
         apiKeyHeaders: API_KEY_HEADERS,
         defaultKeyLength: 32,
         customKeyGenerator: () => Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => alnum[b % alnum.length]).join(""),
-        customAPIKeyGetter: (ctx) => {
-          const h = ctx.headers?.get("authorization") ?? "";
-          return h.toLowerCase().startsWith("bearer ") ? h.slice(7).trim() : (API_KEY_HEADERS.map((n) => ctx.headers?.get(n)).find(Boolean) ?? null);
-        },
+        customAPIKeyGetter: bearerKey,
       }),
     ],
   };
+});
+/** Keys kept in the plugin's own `customStorage`: no row of theirs is in the Auth object's database. */
+export const keyStorage = new Map<string, string>();
+const apiKeyStoredConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
+  const customStorage = {
+    get: (k: string) => keyStorage.get(k) ?? null,
+    set: (k: string, v: string) => void keyStorage.set(k, v),
+    delete: (k: string) => void keyStorage.delete(k),
+    getAndDelete: (k: string) => {
+      const v = keyStorage.get(k) ?? null;
+      keyStorage.delete(k);
+      return v;
+    },
+    increment: (k: string) => {
+      const n = Number(keyStorage.get(k) ?? 0) + 1;
+      keyStorage.set(k, String(n));
+      return n;
+    },
+  };
+  return { ...c, plugins: [...(c.plugins ?? []).filter((p) => p.id !== "api-key"), apiKey({ enableSessionForAPIKeys: true, storage: "secondary-storage", customStorage, customAPIKeyGetter: bearerKey })] };
 });
 const columnConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
@@ -245,7 +267,7 @@ const withDisablingPlugin = (base: ReturnType<typeof defineAuth>) =>
     return { ...c, plugins: [...(c.plugins ?? []), disablingPlugin as never] };
   });
 const pluginNoTokenConfig = withDisablingPlugin(feedConfig);
-type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer" | "apikeyReplacer" | "noToken" | "pluginNoToken" | "gsDisabledByInit";
+type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "apikeyStored" | "jwe" | "nested" | "replacer" | "apikeyReplacer" | "noToken" | "pluginNoToken" | "gsDisabledByInit";
 /**
  * Q12 with #358's rule: a plugin whose `init` disables `/get-session`. Better Auth merges its options into the
  * context's (`defu`, arrays concatenated), so the config object, all the static probe reads, does not list it.
@@ -289,6 +311,7 @@ const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
   short: sessionVariant({ expiresIn: 3600, updateAge: 600 }),
   defer: sessionVariant({ deferSessionRefresh: true }),
   apikey: apiKeyConfig,
+  apikeyStored: apiKeyStoredConfig,
   /** The JWE cookie-cache strategy (`cd` decrypts `session_data`). */
   jwe: sessionVariant({ cookieCache: { enabled: true, strategy: "jwe" } }),
   nested: nestedConfig,

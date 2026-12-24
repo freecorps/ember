@@ -22,7 +22,7 @@ it("a slow lookup's older claims end no later than those of a newer, faster one"
   expect(second?.exp).toBe(1_000_301);
 });
 
-it("a renewal is checked by the id of the session or the key, for its user; a session whose client used it, by its token", async () => {
+it("a renewal is checked by the id of the session or the key, for its user; the Auth object is told when a client was there", async () => {
   const asked: object[] = [];
   const v = createVerifier({
     jwks: { fetch: async () => ({ keys: [] }) },
@@ -31,7 +31,7 @@ it("a renewal is checked by the id of the session or the key, for its user; a se
   });
   const [session, key] = ["a".repeat(32), "k".repeat(64)];
   for (const token of [session, key]) for (const used of [false, true]) expect((await v.verify(token, { renewal: { subject: "u", sid: "s", used } }))?.subject).toBe("u");
-  expect(asked).toEqual([{ sessionId: "s" }, { token: session }, { sessionId: "s" }, { sessionId: "s" }]);
+  expect(asked).toEqual([session, key].flatMap((token) => [{ sessionId: "s", renewal: {} }, { sessionId: "s", renewal: { extend: token } }]));
   expect(await v.verify(key, { renewal: { subject: "somebody else", sid: "s", used: false } })).toBeNull();
   asked.length = 0;
   await v.verify(key, { renewal: { subject: "u", used: false } });
