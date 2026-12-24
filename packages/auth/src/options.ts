@@ -443,8 +443,9 @@ type HookData<K extends keyof OrgHooks> = Parameters<NonNullable<OrgHooks[K]>>[0
  * `beforeCreateOrganization`, `beforeCreateInvitation`, `beforeAcceptInvitation`, `beforeAddMember` and
  * `beforeAddTeamMember` after its checks, outside any transaction, with the ids it read and verified (the session's
  * user, the user row), on every path (HTTP and `api()`). accept-invitation's hook runs before it marks the invitation
- * accepted, so a registration that fails answers with the invitation still pending; after it, somebody who is a member
- * already is refused (#596, `accept-invitation.ts`). The app's own hooks run after both;
+ * accepted, so a registration that fails answers with the invitation still pending. After it, in `beforeAcceptInvitation`
+ * and `beforeAddMember`, somebody who is a member already is refused (#596, #604, `accept-invitation.ts`): several calls
+ * at once may all have waited for the registration. The app's own hooks run after both;
  * a row an app hook or another path writes for another user is registered by the router's check before each create.
  * Only the organization's shard registers: its id's tag (a new organization is placed on the shard creating it).
  * Its invitation email waits for the run that commits (RC17, `shards/sends.ts`).
@@ -467,7 +468,7 @@ function rebuildOrganization(p: BetterAuthPlugin, refAdd: ShardHooks["refAdd"]):
     first("beforeCreateOrganization", (d) => [d.user.id, null]);
     first("beforeCreateInvitation", (d) => [d.invitation.inviterId ?? d.inviter.id, d.organization.id]);
     first("beforeAcceptInvitation", (d) => [d.user.id, d.organization.id], refuseMember);
-    first("beforeAddMember", (d) => [d.member.userId, d.organization.id]);
+    first("beforeAddMember", (d) => [d.member.userId, d.organization.id], refuseMember);
     first("beforeAddTeamMember", (d) => [d.teamMember.userId, d.organization.id]);
     return overlay(app, over);
   };

@@ -1,11 +1,12 @@
-// #589: `auth.api(…)` for an organization on another Auth shard than the caller's session. Better Auth's `removeMember`,
-// `leaveOrganization`, `removeTeam` and `deleteOrganization` delete rows in a transaction and need the count, so they run on
-// the organization's home. The issue's table, with teams on, at one Auth DO and at N = 4.
+// #589, #604: `auth.api(…)` for an organization on another Auth shard than the caller's session. Better Auth's
+// `removeMember`, `leaveOrganization`, `removeTeam`, `deleteOrganization`, `addMember`, `addTeamMember` and
+// `acceptInvitation` write rows in a transaction and need the answer, so they run on the organization's home. The issues'
+// tables, with teams on, at one Auth DO and at N = 4.
 import { env } from "cloudflare:test";
 import { APIError } from "better-auth/api";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthApiInput, AuthRpc } from "../../src/worker.ts";
-import { ORIGIN } from "./helpers.ts";
+import { ORIGIN, until } from "./helpers.ts";
 import { now, tenantWorld, type Data } from "./tenant-world.ts";
 import { tenantFour, tenantHooks, tenantOne } from "./worker.ts";
 
@@ -80,6 +81,111 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
     expect(await api("deleteOrganization", t.ownerToken, { organizationId: t.id })).toMatchObject({ ok: true });
     expect(await left(t)).toEqual([false, false, false]);
     expect([await w.rowOf("organization", t.id), await w.rowOf("team", t.team), await w.rowOf("member", t.ownerMember)]).toEqual([undefined, undefined, undefined]);
+  });
+
+  describe("into a team (#604)", () => {
+    /** What `user` is of `t`: their member rows, their rows in its second team, and that team's own count of members. */
+    const joined = async (t: { id: string; team2: string }, user: string) => {
+      const rows = async (q: string, ...a: string[]) => (await w.on(w.at(t.id), q, ...a)).map((r) => Number(r.n));
+      return [
+        ...(await rows(`SELECT COUNT(*) AS n FROM "member" WHERE "organizationId" = ? AND "userId" = ?`, t.id, user)),
+        ...(await rows(`SELECT COUNT(*) AS n FROM "teamMember" WHERE "teamId" = ? AND "userId" = ?`, t.team2, user)),
+        ...(await rows(`SELECT "memberCount" AS n FROM "team" WHERE "id" = ?`, t.team2)),
+      ];
+    };
+    const homes = N === 1 ? [0] : [1, 3];
+
+    it("addMember with a teamId, the user homed with the organization or elsewhere: both rows, or none", async () => {
+      for (const home of homes) {
+        const [t, user] = [await world(home), await w.userOn(home)];
+        const [, , before] = await joined(t, user);
+        const body = { userId: user, role: "member", organizationId: t.id, teamId: t.team2 };
+        const add = (b: Data) => auth.api("addMember", { body: b }, env as never);
+        // The second write fails: Better Auth takes the member back, which needs the organization's shard too.
+        await w.on(w.at(t.id), `CREATE TRIGGER "test_no_team" BEFORE INSERT ON "teamMember" BEGIN SELECT RAISE(ABORT, 'test: no team member'); END`);
+        try {
+          await expect(add(body)).rejects.toThrow(/no team member/);
+        } finally {
+          await w.on(w.at(t.id), `DROP TRIGGER "test_no_team"`);
+        }
+        expect(await joined(t, user)).toEqual([0, 0, before]);
+        expect(await add(body)).toMatchObject({ ok: true, value: { userId: user, organizationId: t.id } });
+        expect(await joined(t, user)).toEqual([1, 1, before! + 1]);
+        expect(await add(body)).toMatchObject({ ok: false, error: { status: 400, code: "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION" } });
+        // Without a team, and by the active organization of the caller's session.
+        const [plain, active] = [await w.userOn(home), await w.userOn(home)];
+        expect(await add({ userId: plain, role: "member", organizationId: t.id })).toMatchObject({ ok: true });
+        expect(await add({ userId: active, role: "member", teamId: t.team2 })).toMatchObject({ ok: false, error: { status: 400, code: "NO_ACTIVE_ORGANIZATION" } });
+        const token = (await w.on(w.at(t.owner), `SELECT "token" FROM "session" WHERE "id" = ?`, await w.session(t.owner, t.id)))[0]!.token as string;
+        expect(await api("addMember", token, { userId: active, role: "member", teamId: t.team2 })).toMatchObject({ ok: true });
+        expect([await joined(t, plain), await joined(t, active)]).toEqual([[1, 0, before! + 2], [1, 1, before! + 2]]);
+      }
+    });
+
+    it("several addMember calls at once: one member, the user homed with the organization or elsewhere", async () => {
+      const already = { status: 400, code: "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION" };
+      for (const home of homes) {
+        const t = await world(home);
+        for (const teamId of [undefined, t.team2]) {
+          const [, , before] = await joined(t, t.user);
+          const add = (userId: string) => auth.api("addMember", { body: { userId, role: "member", organizationId: t.id, ...(teamId ? { teamId } : {}) } }, env as never);
+          const one = async (user: string, all: Array<{ ok: boolean; error?: Data }>) => {
+            expect(all.filter((r) => r.ok), JSON.stringify(all)).toHaveLength(1);
+            for (const r of all) if (!r.ok) expect(r.error).toMatchObject(already);
+            const [members, inTeam] = await joined(t, user);
+            expect([members, teamId ? inTeam : 0], JSON.stringify(all)).toEqual([1, teamId ? 1 : 0]);
+          };
+          const user = await w.userOn(home);
+          await one(user, await Promise.all([add(user), add(user), add(user)]));
+          expect((await joined(t, user))[2]).toBe(before! + (teamId ? 1 : 0));
+        }
+      }
+    });
+
+    it("addTeamMember, the organization named or active; a caller with no right adds nobody", async () => {
+      for (const home of homes) {
+        for (const active of [false, true]) {
+          const t = await world(home, active);
+          const user = await w.userOn(home);
+          await w.make("member", t.id, w.rowsOf.member(t.id, user));
+          const [, , before] = await joined(t, user);
+          const body = { userId: user, teamId: t.team2, ...(active ? {} : { organizationId: t.id }) };
+          expect(await api("addTeamMember", t.memberToken, { ...body, organizationId: t.id })).toMatchObject({ ok: false, error: { status: 403 } });
+          expect(await joined(t, user)).toEqual([1, 0, before]);
+          expect(await api("addTeamMember", t.ownerToken, body)).toMatchObject({ ok: true, value: { userId: user, teamId: t.team2 } });
+          expect(await joined(t, user)).toEqual([1, 1, before! + 1]);
+        }
+      }
+    });
+
+    it("acceptInvitation to a team: a member of both, active in the session; somebody else's stays pending", async () => {
+      for (const home of homes) {
+        const [t, user] = [await world(home), await w.userOn(home)];
+        const session = await w.session(user, null);
+        const token = (await w.on(w.at(user), `SELECT "token" FROM "session" WHERE "id" = ?`, session))[0]!.token as string;
+        const email = (await w.rowOf("user", user))!.email as string;
+        const invitationId = await w.make("invitation", t.id, { organizationId: t.id, email, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: t.owner, createdAt: now(), teamId: t.team2 });
+        const [, , before] = await joined(t, user);
+        expect(await api("acceptInvitation", t.memberToken, { invitationId })).toMatchObject({ ok: false, error: { status: 403 } });
+        expect((await w.rowOf("invitation", invitationId))!.status).toBe("pending");
+        expect(await api("acceptInvitation", token, { invitationId })).toMatchObject({ ok: true, value: { member: { userId: user, organizationId: t.id } } });
+        expect(await joined(t, user)).toEqual([1, 1, before! + 1]);
+        expect(await w.rowOf("session", session)).toMatchObject({ activeOrganizationId: t.id, activeTeamId: t.team2 });
+      }
+    });
+
+    it("several removals of one member at once, with a hook that waits: Better Auth's own, at one Auth DO too", async () => {
+      const t = await world(N === 1 ? 0 : 3);
+      const ran: string[] = [];
+      tenantHooks.removing = async (when) => {
+        ran.push(when);
+        if (when === "before") await until(async () => ran.length, (n) => n >= 3, 5_000);
+      };
+      const all = await Promise.all([1, 2, 3].map(() => api("removeMember", t.ownerToken, { memberIdOrEmail: t.member, organizationId: t.id })));
+      expect(all.map((r) => r.ok)).toEqual([true, true, true]);
+      expect(ran.filter((x) => x === "after")).toHaveLength(3);
+      expect(await left(t)).toEqual([false, false, false]);
+    });
   });
 
   it("a stale cookie cache is not read when the query disables it: the organization is the row's", async () => {

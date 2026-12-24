@@ -128,7 +128,7 @@ import {
   apiShard,
   AUTH_BAD_ROUTE_KEY,
   AUTH_MISROUTED,
-  ORG_HOME_PATHS,
+  ORG_HOME_CALLS,
   AUTH_NOT_ROUTABLE,
   BODY_KEY_ROUTES,
   failureStatus,
@@ -318,7 +318,7 @@ export interface AuthRpc {
    * Runs `auth.api[endpoint]` in the DO (a server-side call: no HTTP, no cookies set) and answers its result, or
    * `{ error }` with Better Auth's status and code when it throws. For the Worker's own code only: anything a plugin
    * marks server-only is reachable here. `home`, between Auth shards only (#589): the shard the caller's forwarded the
-   * call to, since its organization lives there (`ORG_HOME_PATHS`).
+   * call to, since its organization lives there (`ORG_HOME_CALLS`).
    */
   api(endpoint: string, input?: AuthApiInput, home?: number): Promise<AuthApiResult>;
   /**
@@ -2620,30 +2620,46 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /**
-     * #589: the Auth shard that holds the organization of a server-side call Better Auth cannot run anywhere else
-     * (`ORG_HOME_PATHS`), when it is not this one, the credential's; else null. The organization is the one Better Auth
-     * takes: the body's, else (removing a member or a team) the session's active one. With no session of its own (an API
-     * key is answered on its shard only) the call stays here.
+     * #589, #604: the Auth shard that holds the organization of a server-side call Better Auth cannot run anywhere else
+     * (`ORG_HOME_CALLS`), when it is not this one, the credential's; else null. With no session of its own the call stays
+     * here, but for an `addMember` whose body names the organization, which needs none. So does a call with an API key:
+     * its plugin looks the key up before any endpoint, and only the key's shard can answer.
      */
     async #orgHome(endpoint: string, input: AuthApiInput): Promise<number | null> {
       if (!layout || this.#shard === undefined || this.#shard === null) return null;
       const fn = Object.hasOwn(this.auth.api, endpoint) ? this.auth.api[endpoint] : undefined;
-      const path = (fn as { path?: unknown } | undefined)?.path;
-      if (typeof path !== "string" || !ORG_HOME_PATHS.has(path) || apiShardOf(input) !== this.#shard) return null;
+      if (!fn) return null;
+      const path = (fn as { path?: unknown }).path;
+      const by = ORG_HOME_CALLS.get(typeof path === "string" ? path : endpoint);
+      if (!by || apiShardOf(input) !== this.#shard) return null;
+      const body = (input.body ?? {}) as { organizationId?: unknown; invitationId?: unknown };
       const headers = new Headers(input.headers ?? []);
       if (apiKeyHeader && headers.get(apiKeyHeader)) return null;
-      const session = await this.#ownSession(new Request("https://auth.invalid/", { headers }), !!input.query?.disableCookieCache);
-      if (!session) return null;
-      const named = (input.body as { organizationId?: unknown } | null | undefined)?.organizationId;
-      const org = named || (path === "/organization/leave" || path === "/organization/delete" ? null : session.activeOrganizationId);
-      if (typeof org !== "string" || !org) return null;
-      const to = shardOf(org, layout.n);
+      let named = by === "invitationId" ? body.invitationId : body.organizationId;
+      if (typeof path === "string" || !named) {
+        const session = await this.#ownSession(new Request("https://auth.invalid/", { headers }), !!input.query?.disableCookieCache);
+        if (!session) return null;
+        if (by === "organizationId or active") named ||= session.activeOrganizationId;
+      }
+      if (typeof named !== "string" || !named) return null;
+      const to = shardOf(named, layout.n);
       return to === this.#shard ? null : to;
+    }
+
+    /**
+     * #604: an `addMember` into a team with an API key of another shard than the organization's, which runs on the key's
+     * (`#orgHome`): refused before anything is written. Better Auth would write the member on the organization's shard, fail
+     * to write the team's row, and fail again to take the member back.
+     */
+    #halfAdded(endpoint: string, input: AuthApiInput): Error | null {
+      const { teamId, organizationId } = (input.body ?? {}) as { teamId?: unknown; organizationId?: unknown };
+      if (endpoint !== "addMember" || !teamId || typeof organizationId !== "string" || !layout || shardOf(organizationId, layout.n) === this.#shard) return null;
+      return apiKeyHeader && new Headers(input.headers ?? []).get(apiKeyHeader) ? notRoutable("addMember with a teamId and an API key, whose shard is not the organization's: call it without the key") : null;
     }
 
     async #api(endpoint: string, input: AuthApiInput, home?: number): Promise<AuthApiResult> {
       if (this.#shard !== undefined) {
-        const refused = this.#misrouted(home ?? apiShardOf(input), `api ${endpoint}`);
+        const refused = this.#misrouted(home ?? apiShardOf(input), `api ${endpoint}`) ?? this.#halfAdded(endpoint, input);
         if (refused) return { ok: false, error: { status: 500, code: refused.name, message: refused.message } };
       }
       const fn = Object.hasOwn(this.auth.api, endpoint) ? this.auth.api[endpoint] : undefined;
