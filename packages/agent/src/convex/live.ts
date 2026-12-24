@@ -3,7 +3,7 @@
 // says now, what a stream still says that no message does, so that a reply is never gone, twice, or shorter than it was,
 // also while one query is behind the other (each is answered on its own after a reconnect). No React and no `ai` here.
 import { joinText, sorted } from "./content.ts";
-import { isToolPart, messagesOf, NOTHING, reduceChunks, toolNameOf, type Reduced, type UIPart } from "./chunks.ts";
+import { isToolPart, joinPart, messagesOf, NOTHING, ownerOf, reduceChunks, type Reduced, type UIPart } from "./chunks.ts";
 import type { UIMessage } from "./ui.ts";
 import type { Message, MessageDoc, StreamDelta, StreamMessage } from "./validators.ts";
 
@@ -158,32 +158,23 @@ export function withoutStreamed<R extends Placed & { stream?: MessageDoc["stream
   return rows.filter((r) => r.stepOrder < (from.get(r.order) ?? Infinity) || (r.stream?.live === false && !shown.has(r.stream.streamId)));
 }
 
-/** How far a tool call has got: its state only goes forward. */
-const STAGE: Record<string, number> = { "input-streaming": 0, "input-available": 1, "approval-requested": 2, "approval-responded": 3, "output-denied": 4, "output-available": 5, "output-error": 5 };
 /** Joins again a reply that the end of a page, or a stream that goes on after its first messages, cut in two. */
 export function combineUIMessages<M extends UIMessage>(list: M[]): M[] {
   const out: M[] = [];
   for (const m of list) {
     const last = out.at(-1);
-    const callOf = (parts: UIPart[], p: UIPart) => parts.findLastIndex((x) => isToolPart(x) && x.toolCallId === p.toolCallId && toolNameOf(x) === toolNameOf(p) && STAGE[String(x.state)]! < 5);
     const parts = m.parts as unknown as UIPart[];
     const before = (last?.parts ?? []) as unknown as UIPart[];
     // After a failure a retry is a reply of its own, but the result of a call is the call's.
-    const isResult = !!parts[0] && isToolPart(parts[0]) && callOf(before, parts[0]) >= 0;
+    const isResult = !!parts[0] && isToolPart(parts[0]) && ownerOf(before, parts[0]) >= 0;
     if (!last || last.role !== "assistant" || m.role !== "assistant" || last.order !== m.order || (last.status === "failed" && !isResult)) {
       out.push(m);
       continue;
     }
     const joined = [...before];
     for (const [i, p] of parts.entries()) {
-      const at = isToolPart(p) && parts[i - 1]?.type !== "step-start" ? callOf(joined, p) : -1;
-      if (at < 0) {
-        joined.push(p);
-        continue;
-      }
-      const call = joined[at]!;
-      const { type: _, toolName: _n, state, ...rest } = p;
-      joined[at] = { ...call, ...rest, state: STAGE[String(state)]! >= STAGE[String(call.state)]! ? state : call.state };
+      if (isToolPart(p) && parts[i - 1]?.type !== "step-start") joinPart(joined, p);
+      else joined.push(p);
     }
     const { status, metadata = last.metadata, agentName = last.agentName, stream = last.stream } = m;
     out[out.length - 1] = { ...last, ...Object.fromEntries(Object.entries({ metadata, agentName, stream }).filter(([, x]) => x !== undefined)), status, parts: joined as unknown as M["parts"], text: joinText(joined) };

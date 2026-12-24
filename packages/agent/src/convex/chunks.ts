@@ -72,6 +72,35 @@ function merged(a: unknown, b: unknown): unknown {
 export const isToolPart = (p: { type: string }): boolean => p.type === "dynamic-tool" || p.type.startsWith("tool-");
 export const toolNameOf = (p: Fields): string => (p.type === "dynamic-tool" ? String(p.toolName) : String(p.type).slice(5));
 
+/** How far a tool call has got: its state only goes forward, and a result ends it. */
+const STAGE: Record<string, number> = { "input-streaming": 0, "input-available": 1, "approval-requested": 2, "approval-responded": 3, "output-denied": 4, "output-available": 5, "output-error": 5 };
+const stageOf = (p: Fields) => STAGE[String(p.state)] ?? 0;
+type Approval = Fields & { id: string };
+/**
+ * The part that `p`, which says more of a tool call, belongs to: the one with its approval, else the last of its call
+ * that has no result yet. A page may hold a request without its call, whose tool it does not say, and a decision without
+ * its request, known by the approval's id alone. -1: none.
+ */
+export function ownerOf(parts: readonly UIPart[], p: UIPart): number {
+  const id = (p.approval as Approval | undefined)?.id;
+  const at = id ? parts.findIndex((x) => isToolPart(x) && (x.approval as Approval | undefined)?.id === id) : -1;
+  if (at >= 0 || !p.toolCallId) return at;
+  return parts.findLastIndex((x) => isToolPart(x) && x.toolCallId === p.toolCallId && (!toolNameOf(p) || toolNameOf(x) === toolNameOf(p)) && stageOf(x) < 5);
+}
+/** Adds `p` to `parts`: laid over the part it belongs to, which keeps what it is, its approval's id and the later state. */
+export function joinPart(parts: UIPart[], p: UIPart): void {
+  const i = ownerOf(parts, p);
+  if (i < 0) return void parts.push(p);
+  const owner = parts[i]!;
+  const { type: _, toolName: _n, toolCallId: _c, state, approval, ...rest } = p;
+  const answer = approval as Approval | undefined;
+  const asked = owner.approval as Approval | undefined;
+  parts[i] = { ...owner, ...defined(rest), ...(stageOf(p) >= stageOf(owner) ? { state } : {}), ...(answer ? { approval: { ...asked, ...defined(answer), id: asked?.id ?? answer.id } } : {}) };
+}
+
+/** What a UI part says of a request, from the chunk or the saved part. */
+export const requestOf = (p: Fields): Approval => defined({ id: p.approvalId, inputSchemaInput: p.inputSchemaInput, requestReason: p.reason, isAutomatic: p.isAutomatic, signature: p.signature }) as Approval;
+
 /** What `chunks` add to `before`, which stays as it is. One that says nothing here (a part it goes on is not there) is skipped. */
 export function reduceChunks(before: Reduced, chunks: readonly unknown[]): Reduced {
   if (!chunks.length) return before;
@@ -135,6 +164,17 @@ export function reduceChunks(before: Reduced, chunks: readonly unknown[]): Reduc
         change(call, { providerExecuted: chunk.providerExecuted, toolMetadata: chunk.toolMetadata, resultProviderMetadata: providerMetadata });
         break;
       }
+      case "tool-approval-request":
+        if (call >= 0) change(call, { state: "approval-requested", approval: requestOf(chunk) });
+        break;
+      case "tool-approval-response": {
+        const i = parts.findIndex((p) => isToolPart(p) && (p.approval as Approval | undefined)?.id === chunk.approvalId);
+        if (i >= 0) change(i, { state: "approval-responded", approval: { ...(parts[i]!.approval as Approval), ...defined({ approved: chunk.approved, reason: chunk.reason }) }, providerExecuted: chunk.providerExecuted });
+        break;
+      }
+      case "tool-output-denied":
+        if (call >= 0) change(call, { state: "output-denied", approval: { id: "", ...(parts[call]!.approval as Approval | undefined), approved: false } });
+        break;
       case "start-step":
         push({ type: "step-start" });
         break;
@@ -172,7 +212,7 @@ const options = (metadata: unknown, more?: Fields) => (metadata || more ? { prov
 
 /**
  * The messages the parts of a stream stand for, as the saves of its steps would write them: for each step the assistant's,
- * then one per result of a tool. A call whose input did not come whole is left out.
+ * then one per result of a tool and per answer to a request. A call whose input did not come whole is left out.
  */
 export function messagesOf(parts: readonly UIPart[]): Said[] {
   const steps: UIPart[][] = [[]];
@@ -197,6 +237,10 @@ export function messagesOf(parts: readonly UIPart[]): Said[] {
         const mark = p.type === "dynamic-tool" ? { convexAgent: { dynamic: true } } : undefined;
         const by = { toolCallId: p.toolCallId, toolName: toolNameOf(p) };
         content.push(defined({ type: "tool-call", ...by, input: p.input ?? {}, providerExecuted: p.providerExecuted, title: p.title, toolMetadata: p.toolMetadata, ...options(p.callProviderMetadata, mark) }));
+        const { id, approved, reason, requestReason, isAutomatic, signature, inputSchemaInput } = (p.approval ?? {}) as Partial<Approval>;
+        if (id) content.push(defined({ type: "tool-approval-request", approvalId: id, toolCallId: p.toolCallId, isAutomatic, signature, reason: requestReason, inputSchemaInput }));
+        if (id && approved !== undefined) results.push({ role: "tool", content: [defined({ type: "tool-approval-response", approvalId: id, approved, reason, providerExecuted: p.providerExecuted })] });
+        if (approved === false && !p.providerExecuted) results.push({ role: "tool", content: [{ type: "tool-result", ...by, output: defined({ type: "execution-denied", reason }) }] });
         // A preliminary result is a tool's that still runs.
         if ((p.state !== "output-available" && p.state !== "output-error") || p.preliminary) continue;
         const value = p.output ?? null;

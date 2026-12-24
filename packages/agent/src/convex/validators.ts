@@ -1,5 +1,5 @@
-// The validators and types `@convex-dev/agent` 0.7.14 exports, over Ember's `v`. Left out: the parts of a tool approval,
-// and the options `/convex` refuses (README, "Coming from Convex").
+// The validators and types `@convex-dev/agent` 0.7.14 exports, over Ember's `v`. Left out: the options `/convex` refuses
+// (README, "Coming from Convex").
 import { v, type GenericValidator, type Infer } from "@freecorps/ember-server";
 
 const s = v.string();
@@ -71,11 +71,15 @@ export const vToolResultOutput = v.union(
 );
 export type ToolResultOutput = Infer<typeof vToolResultOutput>;
 /** `result`: the name of `output` before AI SDK 5. */
-const toolResultPart = v.object({ type: v.literal("tool-result"), toolCallId: s, toolName: s, output: v.optional(vToolResultOutput), result: anything, isError: v.optional(v.boolean()), args: anything, providerExecuted: v.optional(v.boolean()), ...meta });
+export const vToolResultPart = v.object({ type: v.literal("tool-result"), toolCallId: s, toolName: s, output: v.optional(vToolResultOutput), result: anything, isError: v.optional(v.boolean()), args: anything, providerExecuted: v.optional(v.boolean()), ...meta });
+
+/** Of a call that waits for an answer; `isAutomatic`: a policy gave it. `reason`, `inputSchemaInput`: as the AI SDK has them. */
+const approvalRequestPart = v.object({ type: v.literal("tool-approval-request"), approvalId: s, toolCallId: s, isAutomatic: v.optional(v.boolean()), signature: text, reason: text, inputSchemaInput: anything, ...meta });
+const approvalResponsePart = v.object({ type: v.literal("tool-approval-response"), approvalId: s, approved: v.boolean(), reason: text, providerExecuted: v.optional(v.boolean()), ...meta });
 
 const userContent = v.union(s, v.array(v.union(textPart, imagePart, filePart)));
-const assistantContent = v.union(s, v.array(v.union(textPart, filePart, reasoningPart, reasoningFilePart, customPart, redactedPart, toolCallPart, toolResultPart, sourcePart)));
-const toolContent = v.array(toolResultPart);
+const assistantContent = v.union(s, v.array(v.union(textPart, filePart, reasoningPart, reasoningFilePart, customPart, redactedPart, toolCallPart, vToolResultPart, sourcePart, approvalRequestPart)));
+const toolContent = v.array(v.union(vToolResultPart, approvalResponsePart));
 export const vContent = v.union(userContent, assistantContent, toolContent);
 export type MessageContentPart = Exclude<Infer<typeof vContent>, string>[number];
 

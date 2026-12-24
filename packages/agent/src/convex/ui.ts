@@ -3,6 +3,7 @@
 import { v, type PaginationOpts, type PaginationResult, type Validator } from "@freecorps/ember-server";
 import type { UIMessage as AIUIMessage, UIDataTypes, UITools } from "ai";
 import type { AgentComponent } from "./component.ts";
+import { joinPart, requestOf, type UIPart } from "./chunks.ts";
 import { listMessages, whenDone, type Out, type ReadsCtx } from "./client.ts";
 import { base64, extractText, isDynamic, joinText, modelPart, sorted, storedMessage } from "./content.ts";
 import { vMessageDoc, vMessageStatus, vPaginationResult, vSyncStreamsReturnValue, type MessageDoc, type MessageStatus, type ProviderMetadata, type SourcePart, type SyncStreamsReturnValue } from "./validators.ts";
@@ -58,7 +59,7 @@ function fileUrl(x: unknown, mediaType: unknown): string {
   return `data:${mediaType};base64,${base64(x as Uint8Array)}`;
 }
 
-function filePart(p: Fields): Fields {
+function filePart(p: Fields): UIPart {
   const at = p.data as Fields | string | Uint8Array | URL;
   const mediaType = p.mediaType ?? "application/octet-stream";
   const shown = { type: "file", mediaType, filename: p.filename, providerMetadata: p.providerOptions };
@@ -67,25 +68,17 @@ function filePart(p: Fields): Fields {
   return { ...shown, url: fileUrl(at, mediaType) };
 }
 
-const sourcePart = (s: SourcePart | NonNullable<MessageDoc["sources"]>[number]): Fields =>
+const sourcePart = (s: SourcePart | NonNullable<MessageDoc["sources"]>[number]): UIPart =>
   s.sourceType === "url"
     ? { type: "source-url", url: s.url, sourceId: s.id, providerMetadata: s.providerMetadata, title: s.title }
     : { type: "source-document", mediaType: s.mediaType, sourceId: s.id, title: s.title, filename: s.filename, providerMetadata: s.providerMetadata };
 
 /** The type of a call's or a result's part, from the saved one. */
-const typeOf = (p: Fields): Fields => (isDynamic(p) ? { type: "dynamic-tool", toolName: p.toolName } : { type: `tool-${p.toolName}` });
-const toolOf = (p: Fields) => (p.type === "dynamic-tool" ? p.toolName : String(p.type).startsWith("tool-") ? String(p.type).slice(5) : undefined);
-/** Lays a result over its call: the last one with its id and tool that has no result yet. Alone when it is in another page. */
-function addResult(parts: Fields[], result: Fields) {
-  const i = parts.findLastIndex((p) => toolOf(p) === toolOf(result) && p.toolCallId === result.toolCallId && p.state !== "output-available" && p.state !== "output-error");
-  if (i < 0) parts.push(result);
-  else {
-    const { type: _, toolName: _n, ...rest } = result; // what kind of tool it is, its call says
-    parts[i] = { ...parts[i], ...rest };
-  }
-}
+const typeOf = (p: Fields): UIPart => (isDynamic(p) ? { type: "dynamic-tool", toolName: p.toolName } : { type: `tool-${p.toolName}` });
+/** A part that says no more of its call than an approval does: not its tool, and a decision not even its id. */
+const ofApproval = (toolCallId: unknown, state: string, approval: Fields): UIPart => ({ type: "dynamic-tool", toolName: "", toolCallId, state, approval });
 
-function resultPart(p: Fields, kind: Fields, providerMetadata: unknown): Fields {
+function resultPart(p: Fields, kind: UIPart, providerMetadata: unknown): UIPart {
   const { type, value, reason } = p.output as { type: string; value?: unknown; reason?: string };
   const part = { ...kind, toolCallId: p.toolCallId };
   if (type === "execution-denied") return { ...part, state: "output-denied", approval: defined({ id: "", approved: false, reason }) };
@@ -96,7 +89,7 @@ function resultPart(p: Fields, kind: Fields, providerMetadata: unknown): Fields 
 }
 
 /** Adds to `out` the parts of one doc. */
-function addParts(out: Fields[], d: Doc<unknown>, text: string) {
+function addParts(out: UIPart[], d: Doc<unknown>, text: string) {
   const state = d.streaming ? "streaming" : "done";
   const m = storedMessage(d.message!);
   const content = (typeof m.content === "string" ? [] : m.content) as Fields[];
@@ -138,7 +131,13 @@ function addParts(out: Fields[], d: Doc<unknown>, text: string) {
         break;
       }
       case "tool-result":
-        addResult(out, resultPart(p, typeOf(stored), metadata(p).providerMetadata));
+        joinPart(out, resultPart(p, typeOf(stored), metadata(p).providerMetadata));
+        break;
+      case "tool-approval-request":
+        joinPart(out, ofApproval(p.toolCallId, "approval-requested", requestOf(p)));
+        break;
+      case "tool-approval-response":
+        joinPart(out, ofApproval("", p.approved ? "approval-responded" : "output-denied", defined({ id: p.approvalId, approved: p.approved, reason: p.reason })));
     }
   }
   if (isReply) for (const s of d.sources ?? []) out.push(sourcePart(s));
@@ -151,7 +150,7 @@ export function toUIMessages<METADATA = unknown, DATA_PARTS extends UIDataTypes 
   return grouped(docs).map((group) => {
     const first = group[0]!;
     const last = group.at(-1)!;
-    const parts: Fields[] = [];
+    const parts: UIPart[] = [];
     let text = "";
     for (const d of group) addParts(parts, d, (text = extractText(d.message!) || d.text || ""));
     const role = first.message!.role === "tool" ? "assistant" : first.message!.role;

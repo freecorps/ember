@@ -1,6 +1,6 @@
 // The `Agent` class of `@convex-dev/agent` 0.7.14, over the AI SDK's own calls: a generation's context, saves and end come
 // from `generate.ts`. Threads and messages are the component's, as the standalone functions'.
-import type { PaginationOpts, PaginationResult } from "@freecorps/ember-server";
+import { EmberError, type PaginationOpts, type PaginationResult } from "@freecorps/ember-server";
 import {
   generateObject,
   generateText,
@@ -23,11 +23,13 @@ import {
   type TextStreamPart,
   type ToolSet,
 } from "ai";
+import type { Part, ToolCallApprovalDecision } from "./approvals.ts";
+import { refuseGenerate } from "./claims.ts";
 import { createThread, defined, getThreadMetadata, listMessages, saveMessage, saveMessages, updateThreadMetadata, type MessageMetadata, type Out, type ReadsCtx, type SaveMessageArgs, type SaveMessagesArgs, type ThreadPatch, type WritesCtx } from "./client.ts";
 import type { AgentComponent } from "./component.ts";
 import { storedMessage, type AnyMessage } from "./content.ts";
 import { fetchContextMessages, type ContextOptions } from "./context.ts";
-import { begin, errorToString, refuseOptions, Stopped, type ActionCtx, type AgentCallSettings, type AgentLanguageModel, type AgentPrompt, type CallArgs, type CallOptions, type Config, type Generation, type GenerationOutput, type GenerationOutputMetadata, type Kind, type Options } from "./generate.ts";
+import { begin, errorToString, refuseOptions, savedRequest, Stopped, type ActionCtx, type AgentCallSettings, type AgentLanguageModel, type AgentPrompt, type CallArgs, type CallOptions, type Config, type Generation, type GenerationOutput, type GenerationOutputMetadata, type Kind, type Options } from "./generate.ts";
 import { clean, modelName, objectMessage, providerName, stepMessages, type ModelOrMetadata } from "./steps.ts";
 import type { Context, ToolCtx } from "./tools.ts";
 import { chunked, deltaWriter, optionsOf, syncStreams, type StreamingOptions } from "./writer.ts";
@@ -219,6 +221,7 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
     const last: StreamTextTransform<ToolSet> = () =>
       new TransformStream<TextStreamPart<ToolSet>, TextStreamPart<ToolSet>>({
         async transform(part, controller) {
+          savedRequest(part as unknown as Part, g.requests);
           if (part.type === "error") failure = { error: part.error };
           if (part.type === "finish-step") stepError = failure ? errorToString(failure.error) : part.finishReason === "error" ? "The generation failed" : undefined;
           writer?.add(part);
@@ -353,6 +356,44 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
   async saveObject(ctx: ActionCtx, args: { userId: string | undefined; threadId: string; promptMessageId: string; model: string | undefined; provider: string | undefined; result: GenerateObjectResult<unknown>; metadata?: MessageMetadata | undefined }): Promise<{ messages: MessageDoc[] }> {
     return this.add(ctx, args, [objectMessage(args.result, this.by({ model: args.model ?? args.metadata?.model, provider: args.provider ?? args.metadata?.provider }))]);
   }
+
+  // ---------------------------------------------------------------------------------------- approvals and outputs
+
+  /**
+   * Approves a tool call that waits for the user, in a mutation. The generation goes on when the app calls the agent with
+   * the `messageId` this returns as its `promptMessageId`, once each request of the step has its decision. Whoever may
+   * call this may make the tool run: check the thread's user first.
+   */
+  approveToolCall<Ctx extends WritesCtx>(ctx: Ctx, args: Answer): Out<Ctx, { messageId: string }> {
+    return this.decide(ctx, args, true);
+  }
+  /** Denies one: the model is told, with the `reason`. */
+  denyToolCall<Ctx extends WritesCtx>(ctx: Ctx, args: Answer): Out<Ctx, { messageId: string }> {
+    return this.decide(ctx, args, false);
+  }
+  /** Decides several calls of one step: all, or none. */
+  respondToToolCallApprovals<Ctx extends WritesCtx>(ctx: Ctx, args: { threadId: string; decisions: ToolCallApprovalDecision[]; /** Refused. */ generate?: undefined }): Out<Ctx, { messageId: string }> {
+    refuseGenerate(args);
+    return this.write(ctx, this.component.messages.respondToToolCallApprovals, { threadId: args.threadId, agentName: this.options.name, decisions: args.decisions.map((d) => defined(d)) });
+  }
+  /**
+   * Saves the output of a call the app answers itself (a tool without `execute`), in a mutation. The generation goes on
+   * with the `messageId` this returns, once every such call of the step has its output. `tools`: the ones the generation
+   * was given, when they were not the agent's.
+   */
+  addToolOutput<Ctx extends WritesCtx>(ctx: Ctx, args: { threadId: string; tool: string; toolCallId: string; tools?: ToolSet | undefined; /** Refused. */ generate?: undefined } & ({ state?: "output-available" | undefined; output: unknown; errorText?: undefined } | { state: "output-error"; errorText: string; output?: undefined })): Out<Ctx, { messageId: string }> {
+    refuseGenerate(args);
+    const { threadId, tool, toolCallId } = args;
+    const tools: ToolSet = args.tools ?? this.options.tools ?? {};
+    if (!Object.hasOwn(tools, tool)) throw new EmberError("ValidationError", `agent: Tool ${tool} is not in ${args.tools ? "the tools passed" : "the agent's tools"}`);
+    if (tools[tool]!.execute) throw new EmberError("ValidationError", `agent: Tool ${tool} is not a client tool: it has execute`);
+    const output = args.state === "output-error" ? { type: "error-text", value: args.errorText } : typeof args.output === "string" ? { type: "text", value: args.output } : { type: "json", value: clean(args.output ?? null) };
+    return this.write(ctx, this.component.messages.respondToToolCallApprovals, { threadId, agentName: this.options.name, decisions: [], outputs: [{ toolCallId, toolName: tool, output }] });
+  }
+  private decide<Ctx extends WritesCtx>(ctx: Ctx, { threadId, approvalId, reason, generate }: Answer, approved: boolean): Out<Ctx, { messageId: string }> {
+    return this.respondToToolCallApprovals(ctx, { threadId, decisions: [{ approvalId, approved, reason }], generate });
+  }
+
   /** Ends a pending message. One that ended keeps its end. */
   finalizeMessage<Ctx extends WritesCtx>(ctx: Ctx, args: { messageId: string; result: { status: "failed"; error: string } | { status: "success" } }): Out<Ctx, null> {
     return this.write(ctx, this.component.messages.finalizeMessage, args);
@@ -384,9 +425,11 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
   }
 }
 
+type Answer = { threadId: string; approvalId: string; reason?: string | undefined; /** Refused: it is of Convex's durable turns. */ generate?: undefined };
+
 /** An object call takes no tools, no steps, and no `include`d messages. */
 function objectArgs(g: Generation): Parameters<typeof generateObject>[0] {
-  const { tools: _, stopWhen: _s, prepareStep: _p, enum: values, ...rest } = g.args as Record<string, unknown>;
+  const { tools: _, stopWhen: _s, prepareStep: _p, toolApproval: _t, enum: values, ...rest } = g.args as Record<string, unknown>;
   return { ...rest, ...(values !== undefined ? { enum: values } : {}) } as unknown as Parameters<typeof generateObject>[0];
 }
 

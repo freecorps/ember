@@ -74,11 +74,12 @@ const FIELDS: Record<string, readonly string[]> = {
   source: ["sourceType", "id", "url", "title", "mediaType", "filename"],
   "tool-call": ["toolCallId", "toolName", "providerExecuted", "title", "toolMetadata"],
   "tool-result": ["toolCallId", "toolName", "providerExecuted"],
+  "tool-approval-request": ["approvalId", "toolCallId", "isAutomatic", "signature", "reason", "inputSchemaInput"],
+  "tool-approval-response": ["approvalId", "approved", "reason", "providerExecuted"],
 };
 
 function storedPart(p: Fields): Fields[] {
   const type = String(p.type);
-  if (type.startsWith("tool-approval-")) throw new EmberError("ValidationError", `agent: ${type} parts are not supported yet by @freecorps/ember-agent/convex`);
   const keep = FIELDS[type];
   if (!keep) return []; // as Convex: a part it does not know is left out
   const out: Fields = { type };

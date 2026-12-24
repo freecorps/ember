@@ -1,7 +1,8 @@
 // The tools of `/convex`: `createTool` of `@convex-dev/agent` 0.7.14 over the AI SDK's `tool`. A tool reads the ctx of the
 // generation that runs it from itself (`this.ctx`), where `withCtx` puts it.
-import { EmberError, type ActionCtx, type FunctionReference } from "@freecorps/ember-server";
+import type { ActionCtx, FunctionReference } from "@freecorps/ember-server";
 import { tool, type FlexibleSchema, type ModelMessage, type StopCondition, type Tool, type ToolExecutionOptions, type ToolSet } from "ai";
+import { resolveToolApproval } from "ai/internal";
 import type { ProviderOptions } from "./validators.ts";
 import type { Agent } from "./agent.ts";
 
@@ -34,7 +35,7 @@ export type ToolDefinition<INPUT, OUTPUT, Ctx extends ToolCtx, TOOL_CONTEXT exte
   inputSchema: FlexibleSchema<INPUT>;
   outputSchema?: FlexibleSchema<OUTPUT>;
   inputExamples?: Array<{ input: NoInfer<INPUT> }>;
-  /** Not supported yet: a generation with such a tool is refused before anything is written. */
+  /** Whether a call waits for the user (`Agent.approveToolCall`). Asked again when the generation goes on: a throw then fails it before the tool runs. */
   needsApproval?: boolean | ((ctx: Ctx, input: Input<INPUT>, options: { toolCallId: string; messages: ModelMessage[]; context: TOOL_CONTEXT }) => Awaitable<boolean>);
   strict?: boolean;
   /** The ctx, for a tool made in an action and given to the AI SDK itself. */
@@ -54,7 +55,7 @@ type Bound = { ctx?: ToolCtx };
 type AnyFn = (...args: never[]) => unknown;
 
 /** Whether `execute` yields its outputs: known before it is called, as the AI SDK asks it. */
-const yields = (execute: AnyFn) => typeof (execute.prototype as { [Symbol.asyncIterator]?: unknown } | undefined)?.[Symbol.asyncIterator] === "function";
+export const yields = (execute: AnyFn) => typeof (execute.prototype as { [Symbol.asyncIterator]?: unknown } | undefined)?.[Symbol.asyncIterator] === "function";
 
 /**
  * A tool that is called with the action's ctx, `userId`, `threadId`, `promptMessageId` and the `agent` first: the AI SDK's
@@ -92,10 +93,20 @@ export function createTool<INPUT, OUTPUT, Ctx extends ToolCtx = ToolCtx, TOOL_CO
 /** `tools` with the ctx of a generation in those of `createTool`. */
 export const withCtx = (tools: ToolSet | undefined, ctx: ToolCtx): ToolSet => Object.fromEntries(Object.entries(tools ?? {}).map(([name, t]) => [name, ACCEPTS_CTX in t ? ({ ...t, ctx } as unknown as ToolSet[string]) : t]));
 
-/** Refuses what asks for an approval: nothing here keeps one, so the call would run, or wait for ever. */
-export function refuseApprovals(tools: ToolSet | undefined, toolApproval: unknown) {
-  const name = Object.entries(tools ?? {}).find(([, t]) => t.needsApproval)?.[0];
-  if (name !== undefined || toolApproval !== undefined) throw new EmberError("ValidationError", `agent: tool approvals (${name !== undefined ? `needsApproval of ${name}` : "toolApproval"}) are not supported yet by @freecorps/ember-agent/convex`);
+type Asked = Omit<Parameters<typeof resolveToolApproval>[0], "toolApproval">;
+/**
+ * The `toolApproval` of a call: what `own`, or else the tool, says. The user is not asked for a tool of the app's
+ * (`tools`), which has nothing to run. `waiting`: calls of a saved reply that ask as they did, whatever is said now.
+ */
+export function approvalPolicy(own: unknown, tools: ToolSet, waiting: ReadonlySet<string> = new Set()) {
+  return async (asked: Asked) => {
+    const { toolCall } = asked;
+    if (waiting.has(toolCall.toolCallId)) return { type: "user-approval" as const };
+    const status = await resolveToolApproval({ ...asked, toolApproval: own as never });
+    const t = Object.hasOwn(tools, toolCall.toolName) ? tools[toolCall.toolName] : undefined;
+    if (status.type === "user-approval" && !toolCall.providerExecuted && t && !t.execute) throw new Error(`The tool ${toolCall.toolName} has no execute, so a call to it can't wait for approval, as toolApproval asked. Ask the user in the client before calling addToolOutput.`);
+    return status;
+  };
 }
 
 /** Stops once the last step has a result of `toolName`: one that failed does not count, as it does in the AI SDK's `hasToolCall`. */

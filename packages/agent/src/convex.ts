@@ -56,6 +56,7 @@ export { mockModel, type MockLanguageModel, type MockModelArgs } from "./convex/
 export { compressUIMessageChunks } from "./convex/chunks.ts";
 export { deriveUIMessagesFromDeltas } from "./convex/live.ts";
 export { abortStream, DEFAULT_STREAMING_OPTIONS, listStreams, syncStreams, type StreamingOptions } from "./convex/writer.ts";
+export type { ToolCallApprovalDecision } from "./convex/approvals.ts";
 export { createTool, hasSuccessfulToolCall, type ToolCtx } from "./convex/tools.ts";
 export { isStepCount, stepCountIs } from "ai";
 export type { AgentInstallConfig } from "./component.ts";

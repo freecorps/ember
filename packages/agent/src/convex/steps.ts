@@ -65,6 +65,7 @@ function withDetails(content: readonly Fields[], messages: Message[], inputs: Mo
     return {
       ...m,
       content: (m.content as Fields[]).map((p) => {
+        if (p.type === "tool-approval-request") return p;
         const { title, toolMetadata, dynamic } = calls.get(p.toolCallId) ?? ({} as Fields);
         if (p.type === "tool-result") return dynamic ? marked(p, { dynamic: true }) : p;
         return { ...(p.type === "tool-call" ? withInput(dynamic ? marked(p, { dynamic: true }) : p, inputs) : p), ...(title !== undefined ? { title } : {}), ...(toolMetadata !== undefined ? { toolMetadata } : {}), ...(cited.get(p) !== undefined ? { citations: cited.get(p) } : {}) };
@@ -73,7 +74,7 @@ function withDetails(content: readonly Fields[], messages: Message[], inputs: Mo
   });
 }
 
-/** The rows of a step: the assistant's, then one per tool result. With an `error`, failed ones. */
+/** The rows of a step: the assistant's, then one per tool result, and per answer a policy gave. With an `error`, failed ones. */
 export function stepMessages<TOOLS extends ToolSet, C extends Context>(step: StepResult<TOOLS, C>, model: ModelOrMetadata, error?: string, response: readonly ModelMessage[] = step.response.messages, inputs: ModelInputs = new Map()): MessageWithMetadata[] {
   const by = step.model ?? model;
   const sources = step.sources.length ? { sources: step.sources } : {};
@@ -111,6 +112,7 @@ const fileData = (x: unknown) => (typeof x === "string" && /^https?:/.test(x) ? 
 /** What the model answered in a saved step, as it would answer it again. `object`: how an object call asked for it. */
 export function answerOf(doc: MessageDoc, object?: { output?: unknown }): Generated {
   const given = doc.message?.content ?? [];
+  const calls = new Map(typeof given === "string" ? [] : (given as Fields[]).flatMap((p) => (p.type === "tool-call" ? [[p.toolCallId, p] as const] : [])));
   const content = (typeof given === "string" ? [{ type: "text", text: given }] : (given as Fields[])).flatMap((p): Fields[] => {
     const options = p.providerMetadata ?? sentOptions(p.providerOptions as ProviderOptions | undefined);
     const meta = options ? { providerMetadata: options } : {};
@@ -124,6 +126,9 @@ export function answerOf(doc: MessageDoc, object?: { output?: unknown }): Genera
         return [{ type: p.type, mediaType: p.mediaType, data: fileData(p.url ?? p.data), ...meta }];
       case "tool-call":
         return [{ type: "tool-call", toolCallId: p.toolCallId, toolName: p.toolName, input: (p.providerOptions as ProviderOptions | undefined)?.convexAgent?.inputSchemaInput ?? JSON.stringify(p.input ?? {}), ...(p.providerExecuted ? { providerExecuted: true } : {}), ...meta }];
+      case "tool-approval-request":
+        // Of a call the provider runs, the model asks; of the others the AI SDK does, when `begin` says so.
+        return calls.get(p.toolCallId)?.providerExecuted ? [{ type: p.type, approvalId: p.approvalId, toolCallId: p.toolCallId, ...meta }] : [];
       case "tool-result": {
         const o = p.output as { type: string; value?: unknown };
         return [{ type: "tool-result", toolCallId: p.toolCallId, toolName: p.toolName, result: o.value ?? null, ...(o.type.startsWith("error-") ? { isError: true } : {}), ...meta }];
