@@ -200,7 +200,8 @@ export interface QueryCtx<DM extends GenericDataModel = AnyDataModel, Claims = A
   /**
    * Runs a query in this transaction and returns its value (synchronous, PLAN D6): a function of this scope, a
    * public function of a direct child component (`components.rateLimit.lib.check`), or a function handle. Its
-   * reads join this query's read set (reactivity).
+   * reads join this query's read set (reactivity). The arguments and the value are copies: neither side sees what the
+   * other changes in them.
    */
   runQuery<F extends FunctionReference<"query", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
   /**
@@ -230,7 +231,8 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
   /**
    * Runs a mutation **inside this mutation's transaction** (a savepoint): synchronous, returns its value. If it
    * throws, its writes and scheduled jobs are undone and the error propagates (catch it to continue). Same
-   * targets as `runQuery`: own scope, a direct child component's public functions, or a function handle.
+   * targets as `runQuery`: own scope, a direct child component's public functions, or a function handle. The arguments
+   * and the value are copies, as there.
    */
   runMutation<F extends FunctionReference<"mutation", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
   /** The shard this mutation runs in (`<kind>:<key>`, as an action's `ctx.shard`). Absent in a local run (offline, optimistic) and where the engine is not told its shard. */
