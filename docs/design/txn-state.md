@@ -371,7 +371,7 @@ others or a function that does more keeps the whole `Triggers` manual: which tab
 
 ### What still refuses, and why
 
-One app's shape was tried part by part: a record of `{ create, flush, pending }` flushed by a helper, over triggers registered in a loop that hand `ctx.innerDb` on. These are
+A larger shape was tried part by part: a record of `{ create, flush, pending }` flushed by a helper, over triggers registered in a loop that hand `ctx.innerDb` on. These are
 the parts that stop it. 1 and 2 convert, and are of use by themselves. Its builders need all six, so 3 to 6 were left: each fits that one shape, and none of them frees a builder alone.
 
 | # | What stops it | What a safe conversion would be |
