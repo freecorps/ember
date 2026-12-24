@@ -8,12 +8,12 @@ import { describe, expect, it, vi } from "vitest";
 import { migrateConvex } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
 
-const count = vi.hoisted(() => ({ nodes: 0, names: 0, types: 0 }));
+const count = vi.hoisted(() => ({ nodes: 0, names: 0, types: 0, most: Infinity }));
 // What the codemod asks of TypeScript, counted (what TypeScript does by itself is not).
 vi.mock("typescript", async (original) => {
   const { default: ts } = await original<{ default: typeof tsTypes }>();
   const forEachChild: typeof ts.forEachChild = (node, one, many) => {
-    count.nodes++;
+    if (++count.nodes > count.most) throw new Error(`more than ${count.most} nodes visited`);
     return ts.forEachChild(node, one, many);
   };
   const createProgram = (...args: unknown[]) => {
@@ -79,17 +79,27 @@ export const rename = mutation({ handler: async (ctx: MutationCtx, { id }: { id:
 `;
 };
 
+interface Work {
+  nodes: number;
+  names: number;
+  types: number;
+  manual: string[];
+  review: string[];
+}
 /** The nodes visited, the names resolved and the types asked for by a run on an app of `n` modules. */
-function work(n: number): { nodes: number; names: number; types: number; manual: string[] } {
-  const dir = join(TMP, `migrate-scale-${process.pid}-${n}`, "convex");
+const work = (n: number): Work => workOf({ "helpers.ts": HELPERS, ...Object.fromEntries(Array.from({ length: n }, (_, i) => [`m${i}.ts`, file(i)])) });
+/** `most`: the nodes after which it is given up. */
+function workOf(files: Record<string, string>, most = Infinity): Work {
+  const dir = join(TMP, `migrate-scale-${process.pid}`, "convex");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "helpers.ts"), HELPERS);
-  for (let i = 0; i < n; i++) writeFileSync(join(dir, `m${i}.ts`), file(i));
-  count.nodes = count.names = count.types = 0;
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+  Object.assign(count, { nodes: 0, names: 0, types: 0, most });
   try {
     const r = migrateConvex({ src: dir, dryRun: true });
-    return { ...count, manual: r.findings.filter((f) => f.severity === "manual").map((f) => f.message) };
+    const of = (severity: string) => r.findings.filter((f) => f.severity === severity).map((f) => `${f.code}: ${f.message}`);
+    return { ...count, manual: of("manual"), review: of("review") };
   } finally {
+    count.most = Infinity;
     rmSync(join(dir, ".."), { recursive: true, force: true });
   }
 }
@@ -107,5 +117,33 @@ describe("the codemod's work", () => {
     expect(large.nodes / small.nodes).toBeLessThan(5);
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
+  });
+
+  // (The items of a list take turns at a component that a helper of a helper calls: each helper is followed once, not each way to it.)
+  const LIMITER = `import { RateLimiter } from "@convex-dev/rate-limiter";
+import { components } from "./_generated/api";
+import { mutation, type MutationCtx } from "./_generated/server";
+const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bucket", rate: 1, period: 1000 } });
+`;
+  const ends = {
+    "a component": `(await limiter.limit(ctx, "ask", { key })).ok`,
+    "any table": `await ctx.db.patch(key as never, { late: true })`,
+  };
+  const go = (first: string) => `export const go = mutation({ handler: async (ctx: MutationCtx, { keys }: { keys: string[] }) => { await Promise.all(keys.map(async (key) => { await ${first}(ctx, key); })); } });\n`;
+  const helper = (name: string, body: string) => `async function ${name}(ctx: MutationCtx, key: string) { ${body} }\n`;
+  const chain = (n: number, end: string) => LIMITER + helper("h0", `return ${end};`) + Array.from({ length: n }, (_, i) => helper(`h${i + 1}`, `await h${i}(ctx, key); await h${i}(ctx, key);`)).join("") + go(`h${n}`);
+  /** Three layers of `n` helpers, each of which calls ten of the next one. */
+  const layers = (n: number, end: string) =>
+    LIMITER + [0, 1, 2].flatMap((l) => Array.from({ length: n }, (_, i) => helper(`l${l}_${i}`, l === 2 ? `return ${end};` : Array.from({ length: 10 }, (_, j) => `await l${l + 1}_${(i + j) % n}(ctx, key);`).join(" ")))).join("") +
+    helper("all", Array.from({ length: n }, (_, i) => `await l0_${i}(ctx, key);`).join(" ")) + go("all");
+  it.each(Object.entries(ends))("does not follow each way through the helpers of a list's items to %s", (what, end) => {
+    const most = 2_000_000;
+    const turns = (w: Work) => w.review.filter((m) => m.startsWith("parallel-writes: ") && m.includes("calls @convex-dev/rate-limiter more than once")).length;
+    for (const [small, large] of [[chain(25, end), chain(50, end)], [layers(50, end), layers(100, end)]] as const) {
+      const [a, b] = [workOf({ "a.ts": small }, most), workOf({ "a.ts": large }, most)];
+      expect(b.nodes / a.nodes).toBeLessThan(2.5);
+      expect(b.names / a.names).toBeLessThan(2.5);
+      expect([a, b].map(turns)).toEqual(what === "a component" ? [1, 1] : [0, 0]);
+    }
   });
 });
