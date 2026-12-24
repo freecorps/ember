@@ -2611,20 +2611,30 @@ export class Database {
   /**
    * What `each`, that runs for every element of a list, does with a row that another element may write: a query of a table
    * that it also writes, or a `get` or a write by an id that is not the element, nor its own `_id` (`line.product`: two
-   * lines may have one). The elements read before any of them wrote, and now each sees the ones before it. One of each
-   * function that `each` is given to call (`(x) => fn(x)`). `isItem`: its first parameter is the element. A component that it
-   * writes is as a table (`componentTurns`).
+   * lines may have one). The elements read before any of them wrote, and now each sees the ones before it. One of `each`, and
+   * one of each function that it is given to call (`(x) => fn(x)`). It is looked for in all that `of` follows, by the same
+   * names (`o.bump(ctx, id)`, `RULES[kind](ctx, id)`), and in a function once for each way that it is given what is the
+   * element's own. A component that it writes is as a table (`componentTurns`).
    */
-  sharedRead(each: FnNode, isItem = true, asked = new Set<FnNode>()): SharedRow[] {
+  sharedRead(each: FnNode): SharedRow[] {
     const { writes } = this.of(each.body!);
-    if (!writes.size || asked.has(each) || this.isOneTurn(each)) return [];
-    asked.add(each);
-    const hits: SharedRow[] = [];
-    let hit: SharedRow | undefined;
-    const seen = new Set<FnNode>();
-    const run = (f: FnNode, items: ReadonlySet<ts.Node>): void => {
-      if (seen.has(f) || !f.body) return;
-      seen.add(f);
+    if (!writes.size || this.isOneTurn(each)) return [];
+    const hits = new Map<FnNode, SharedRow>();
+    const seen = new Map<Runs, Set<string>>();
+    /** `row`, or `_id` of `{ _id, ...rest }`: a name that is given nothing else, later or for want of one, of a row whose `_id` nothing writes. */
+    const named = (d: ts.VariableDeclaration | ts.ParameterDeclaration, to: Set<ts.Node>): void => {
+      const add = (x: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): void => void (!(!ts.isVariableDeclaration(x) && x.initializer) && !this.a.reassigned(x) && to.add(x));
+      if (ts.isIdentifier(d.name)) return add(d);
+      if (!ts.isObjectBindingPattern(d.name) || (ts.isParameter(d) && d.initializer) || this.takesId(this.a.checker.getTypeAtLocation(d.name))) return;
+      for (const x of d.name.elements) if (!x.dotDotDotToken && ts.isIdentifier(x.name) && nameOf(x.propertyName ?? x.name) === "_id") add(x);
+    };
+    /** `by`: `each`, or the one that it was given, which `f` runs for. */
+    const run = (f: Runs, items: ReadonlySet<ts.Node>, by: FnNode): void => {
+      if (!f.body || hits.has(by)) return;
+      const ways = seen.get(f) ?? new Set();
+      const way = [by, ...items].map((x) => `${x.pos}:${x.getSourceFile().fileName}`).sort().join();
+      if (ways.has(way)) return;
+      seen.set(f, ways.add(way));
       const mine = new Set(items);
       /** The element, its id, the row that it is the id of, or one that is made here. */
       const isMine = (e: ts.Expression | undefined): boolean => {
@@ -2632,38 +2642,49 @@ export class Database {
         if (!x) return false;
         if (ts.isAwaitExpression(x)) return isMine(x.expression);
         if (ts.isIdentifier(x)) return mine.has(this.a.declOf(x) as ts.Node);
-        if (ts.isPropertyAccessExpression(x)) return x.name.text === "_id" && isMine(x.expression);
+        if (ts.isPropertyAccessExpression(x)) return x.name.text === "_id" && isMine(x.expression) && !this.takesId(this.a.checker.getTypeAtLocation(x.expression));
         const segs = ts.isCallExpression(x) ? this.a.ctxPath(x.expression) : undefined;
         return segs?.[1] === "db" && (segs[2] === "insert" || (segs[2] === "get" && isMine(dbArgs(this.a.checker, "get", (x as ts.CallExpression).arguments).id)) || (segs[2] === "normalizeId" && isMine((x as ts.CallExpression).arguments[1])));
       };
       const visit = (n: ts.Node): void => {
-        if (hit) return;
-        if (ts.isVariableDeclaration(n) && isMine(n.initializer)) rowIn(n, mine);
+        if (hits.has(by)) return;
+        if (ts.isVariableDeclaration(n) && isMine(n.initializer)) named(n, mine);
         if (ts.isCallExpression(n)) {
           const segs = this.a.ctxPath(n.expression);
-          const g = segs ? undefined : this.functionOf(n.expression);
           const op = segs?.[1] === "db" && segs.length === 3 ? segs[2]! : undefined;
           if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !isMine(dbArgs(this.a.checker, op, n.arguments).id))) {
             const table = this.tableOf(n);
-            if (isShared(new Set([table]), writes)) hit = { read: n, table: table === ALL ? [...writes][0]! : table, isWrite: !READS.has(op) };
-          } else if (g) {
-            const to = new Set<ts.Node>();
-            paramsOf(g).forEach((p, i) => !p.dotDotDotToken && isMine(n.arguments[i]) && rowIn(p, to));
-            run(g, to);
-          } else if (!segs) for (const h of this.a.handedTo(n.expression) ?? []) if (h.body) hits.push(...this.sharedRead(h, isMine(n.arguments[0]), asked));
+            if (isShared(new Set([table]), writes)) hits.set(by, { read: n, table: table === ALL ? [...writes][0]! : table, isWrite: !READS.has(op) });
+          } else if (!segs) {
+            const isGiven = !this.functionOf(n.expression) && !!this.a.handedTo(n.expression)?.length;
+            for (const g of this.calleesOf(n)) {
+              const to = new Set<ts.Node>();
+              paramsOf(g).forEach((p, i) => !p.dotDotDotToken && !n.arguments.slice(0, i).some(ts.isSpreadElement) && isMine(n.arguments[i]) && named(p, to));
+              run(g, to, isGiven ? g : by);
+            }
+          }
         }
         ts.forEachChild(n, visit);
       };
-      visit(f.body);
+      for (const at of [f.body, ...f.parameters]) {
+        visit(at);
+        // (What runs there without a call of its name: `ids.map(load)`, an accessor. Not the triggers of a write: each write waits for those of the one before it.)
+        for (const { f: g, x, on } of this.ownOf(at).calls)
+          if (on || (x && (!ts.isCallExpression(x) || !this.calleesOf(x).includes(g as FnNode) || x.arguments.some((y) => !isFnNode(skipOuter(y)) && this.targets(y)?.includes(g as FnNode))))) run(g, new Set(), by);
+      }
     };
     const items = new Set<ts.Node>();
     const row = paramsOf(each)[0];
-    if (row && isItem) rowIn(row, items);
-    run(each, items);
-    if (hit) hits.push(hit);
-    // (Of the functions that `each` is given, once: this follows them too.)
-    if (asked.size === 1) for (const t of writes) if (t.startsWith("_component:") || t === ALL) hits.push(...this.componentTurns(each, t));
-    return hits;
+    if (row) named(row, items);
+    run(each, items, each);
+    const all = [...hits.values()];
+    for (const t of writes) if (t.startsWith("_component:") || t === ALL) all.push(...this.componentTurns(each, t));
+    return all;
+  }
+  /** The functions of the app that a call may run by what it names: as `of` has them, and one that it is only seen to name. */
+  private calleesOf(x: ts.CallExpression): readonly FnNode[] {
+    const f = this.functionOf(x.expression);
+    return this.targets(x.expression) ?? (f ? [f] : []);
   }
   /**
    * How the elements of a list take turns at a component: `check` and then `limit`, or one `limit` that an element reaches later than
@@ -2785,11 +2806,6 @@ function runs(p: ts.Node, c: ts.Node): boolean {
   );
 }
 const SKIPS: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken]);
-/** `row`, or `_id` of `{ _id, ...rest }`. */
-function rowIn(d: ts.VariableDeclaration | ts.ParameterDeclaration, to: Set<ts.Node>): void {
-  if (ts.isIdentifier(d.name)) return void to.add(d);
-  for (const x of d.name.elements) if (ts.isBindingElement(x) && ts.isObjectBindingPattern(d.name) && nameOf(x.propertyName ?? (x.name as ts.Identifier)) === "_id") to.add(x);
-}
 /** `cut = true;`, by its literal. */
 function howOf(x: ts.BinaryExpression): string {
   const v = skipOuter(x.right);
