@@ -93,6 +93,14 @@ type Q = QueryCtx;
 type M = MutationCtx;
 
 const messages = {
+  /** Members that are `undefined`, in the answer and deeper. */
+  holes: query({
+    args: { channel: v.string() },
+    handler: (ctx: Q, { channel }: { channel: string }) => {
+      const n = ctx.db.query("messages").withIndex("by_channel", (q: any) => q.eq("channel", channel)).collect().length;
+      return { n, gone: undefined, deep: [{ n, gone: undefined }] };
+    },
+  }),
   optional: query({
     args: { channel: v.string() },
     handler: (ctx: Q, { channel }: { channel: string }) =>

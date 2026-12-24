@@ -9,24 +9,12 @@
 import { compareCodePoints } from "@freecorps/ember-server";
 import { runtimeCatalog, wholeCatalog } from "./catalog.ts";
 import { catalogProblems } from "./deploy/preflight.ts";
-import { directoryLosses } from "./directory-losses.ts";
+import { type Deployment, directoryLosses, onlyOwn, type OwnDeployments, putLive } from "./directory-losses.ts";
+import { type NotDone, seenIn, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
 /** Shards per second (`--due-arm-rate`, `ember due arm --rate`). */
 export const DUE_ARM_RATE = 50;
-/** Calls in flight at once: a shard that hangs holds one of them, not the walk. */
-const IN_FLIGHT = 100;
-/** A walk whose first shards all fail stops after this many: what fails them is not theirs alone. */
-const ALL_FAILED = 100;
-/** The names of shards still to ask that the registry keeps. */
-export const DUE_FAILED_KEPT = 500;
-/** The progress is printed and recorded once per this many seconds' worth of shards. */
-const REPORT_S = 10;
-/** The waits before the walk asks again the shards that could not be reached or ran an older version. */
-const RETRY_MS = [2_000, 5_000, 15_000];
-/** How long the walk waits for the deployed version to answer (route propagation). */
-const LIVE_MS = 60_000;
-
 type Exec = (sql: string, ...params: unknown[]) => Promise<Array<Record<string, unknown>>>;
 
 /** `POST /api/_ember/due/arm`'s answer (runtime `DueArmAnswer`, redeclared). */
@@ -42,24 +30,32 @@ export function dueBindingKeys(schema: { tables?: Record<string, unknown> } | un
 // ------------------------------------------------------------------ what was armed (registry)
 
 /** How far a walk that did not finish went: every shard up to `after` is armed for `bindings`, except `failed`. */
-export type DueWalk = { bindings: string[]; after: string | null; failed: string[] };
+export type DueWalk = WalkProgress & { bindings: string[] };
 /**
- * An environment's row of `due_armed`. It holds for `versionId` alone: a deploy that keeps a binding stamps it again
- * (`stampDeployed`), so a version this registry did not see in between (a rollback made elsewhere) is never trusted.
+ * An environment's row of `due_armed`. It holds for `versionId` alone, and only while Cloudflare's `deployment` of it is in
+ * service: a deploy that keeps a binding stamps it again (`stampDeployed`), so a version this registry did not see in between
+ * (a rollback made elsewhere, also one that was undone) is never trusted. Null: not known, so the next deploy arms again.
  */
-export type DueRecord = { versionId: string; armed: string[]; walk: DueWalk | null };
+export type DueRecord = { versionId: string; deployment: string | null; armed: string[]; walk: DueWalk | null };
+/** What a record says apart from its version. */
+type DueState = Omit<DueRecord, "versionId">;
+/** Cloudflare's deployment in service. */
+type Active = () => Promise<Deployment | undefined>;
+/** Its id, if `versionId` alone has the traffic. */
+const deploymentOf = (d: Deployment | undefined, versionId: string | null) => (d?.versions.length === 1 && d.versions[0] === versionId ? d.id : null);
 
 const names = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
 export async function readDueRecord(exec: Exec, project: string, env: string): Promise<DueRecord | null> {
   const [r] = await exec("SELECT version_id, state FROM due_armed WHERE project = ? AND env = ?", project, env);
   if (!r) return null;
-  const s = JSON.parse(String(r.state)) as { armed?: unknown; walk?: { bindings?: unknown; after?: unknown; failed?: unknown } | null };
+  const s = JSON.parse(String(r.state)) as { armed?: unknown; deployment?: unknown; walk?: { bindings?: unknown; after?: unknown; failed?: unknown; seen?: unknown } | null };
   const w = s.walk;
   return {
     versionId: String(r.version_id),
+    deployment: typeof s.deployment === "string" ? s.deployment : null,
     armed: names(s.armed),
-    walk: w ? { bindings: names(w.bindings), after: typeof w.after === "string" ? w.after : null, failed: names(w.failed) } : null,
+    walk: w ? { bindings: names(w.bindings), after: typeof w.after === "string" ? w.after : null, failed: names(w.failed), seen: seenIn(w.seen) } : null,
   };
 }
 
@@ -67,12 +63,12 @@ export async function readDueRecord(exec: Exec, project: string, env: string): P
 export async function writeDueRecord(exec: Exec, project: string, env: string, r: DueRecord): Promise<void> {
   await exec(
     "INSERT INTO due_armed (project, env, version_id, state, at) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM environments WHERE project = ? AND env = ? AND version_id = ?) ON CONFLICT (project, env) DO UPDATE SET version_id = excluded.version_id, state = excluded.state, at = excluded.at",
-    project, env, r.versionId, JSON.stringify({ armed: r.armed, walk: r.walk }), Date.now(), project, env, r.versionId,
+    project, env, r.versionId, JSON.stringify({ armed: r.armed, walk: r.walk, deployment: r.deployment }), Date.now(), project, env, r.versionId,
   );
 }
 
 /** What `r` still says for `keys`: a binding the schema lost is forgotten, so its rows are armed again if it comes back. */
-function keptFor(r: DueRecord, keys: readonly string[]): Pick<DueRecord, "armed" | "walk"> {
+function keptFor(r: DueState, keys: readonly string[]): Pick<DueRecord, "armed" | "walk"> {
   const has = new Set(keys);
   const bindings = (r.walk?.bindings ?? []).filter((b) => has.has(b));
   return { armed: r.armed.filter((b) => has.has(b)), walk: r.walk && bindings.length ? { ...r.walk, bindings } : null };
@@ -83,7 +79,7 @@ function keptFor(r: DueRecord, keys: readonly string[]): Pick<DueRecord, "armed"
  * must be the registry's last deploy and the only one Cloudflare serves (`active`): after a rollback made outside this
  * CLI, or while the two cannot be compared, shards may have run without a binding, and every shard is armed again.
  */
-export async function armedBefore(o: { exec: Exec; project: string; env: string; active: () => Promise<string[]>; log(line: string): void }): Promise<DueRecord | null> {
+export async function armedBefore(o: { exec: Exec; project: string; env: string; active: Active; log(line: string): void }): Promise<DueRecord | null> {
   const again = (why: string, warn = false) => {
     o.log(`  ${warn ? "warning: " : ""}due indexes: ${why}: every shard is armed again`);
     return null;
@@ -98,31 +94,48 @@ export async function armedBefore(o: { exec: Exec; project: string; env: string;
     return again(`the registry's record of armed shards could not be read (${(e as Error).message})`, true);
   }
   if (r.versionId !== recorded) return again("the last deploy did not record what it armed");
-  let active: string[];
+  let now: Deployment;
   try {
-    active = await o.active();
-    if (!active.length) throw new Error("no deployment");
+    const d = await o.active();
+    if (!d?.versions.length) throw new Error("no deployment");
+    now = d;
   } catch (e) {
     return again(`the active version could not be read (${(e as Error).message})`, true);
   }
+  const active = now.versions;
   if (active.length > 1) return again("the running deployment is split between versions");
   if (active[0] !== r.versionId) return again(`the running version (${active[0]!.slice(0, 8)}) is not the last one deployed from here (${r.versionId.slice(0, 8)})`);
+  if (r.deployment === null) return again("the registry does not say with which deployment the running version went live");
+  if (now.id !== r.deployment) return again("the running version was put in service again since the last deploy, so another one may have run in between");
   return r;
 }
 
 /**
  * Once the deploy is recorded: the row for its version, with what `before` still says for the schema's bindings. `fresh`:
- * the Worker did not exist, so there is no shard asleep, and every one to come boots with the bindings.
+ * the Worker did not exist, so there is no shard asleep, and every one to come boots with the bindings. Either holds only
+ * if Cloudflare's list shows that nothing was in service between `before.deployment` and this version, nor since but the
+ * `own` deployments that this deploy made (a secret it wrote): a shard that woke under another version may have no alarm
+ * any more, so then every shard is armed again. `upTo`: the last deployment of which that is known, for a deploy that goes
+ * live once more.
  */
-export async function stampDeployed(o: { exec: Exec; project: string; env: string; versionId: string | null; keys: readonly string[]; before: DueRecord | null; fresh: boolean; log(line: string): void }): Promise<Pick<DueRecord, "armed" | "walk">> {
-  const kept = o.fresh ? { armed: [...o.keys], walk: null } : o.before ? keptFor(o.before, o.keys) : { armed: [], walk: null };
-  if (o.versionId === null) return kept;
+export async function stampDeployed(o: { exec: Exec; project: string; env: string; versionId: string | null; keys: readonly string[]; before: DueState | null; fresh: boolean; own?: OwnDeployments; history(): Promise<readonly Deployment[]>; log(line: string): void }): Promise<{ had: DueState; upTo: string | null }> {
+  let why = "another version was in service, or may have been, while this deploy ran";
+  const all = await o.history().catch((e: unknown) => ((why = `Cloudflare's list of deployments could not be read (${(e as Error).message})`), []));
+  const at = putLive(all, o.versionId);
+  const alone = onlyOwn(all, o.versionId, o.own ?? []);
+  const older = all[at + 1]?.id;
+  const proven = alone && (o.fresh ? all.length === at + 1 : o.before !== null && o.before.deployment !== null && older === o.before.deployment);
+  if (!proven && (o.fresh || o.before)) o.log(`  due indexes: ${why}: every shard is armed again`);
+  const said = !proven ? { armed: [], walk: null } : o.fresh ? { armed: [...o.keys], walk: null } : keptFor(o.before!, o.keys);
+  const kept: DueState = { ...said, deployment: deploymentOf(all[0], o.versionId) };
+  const upTo = alone ? all[0]!.id : null;
+  if (o.versionId === null) return { had: kept, upTo };
   try {
     await writeDueRecord(o.exec, o.project, o.env, { versionId: o.versionId, ...kept });
   } catch (e) {
     o.log(`  warning: due indexes: what was armed could not be recorded (${(e as Error).message}): the next deploy arms every shard again`);
   }
-  return kept;
+  return { had: kept, upTo };
 }
 
 /** A deploy without its schema (a prebuilt input): its bindings are unknown, so the row goes. */
@@ -150,7 +163,7 @@ export interface DueArmWalk {
   from?: DueWalk | null;
   rate?: number;
   /** The progress to keep: about every `REPORT_S` seconds, and once at the end, also when the walk throws. */
-  save?(p: Pick<DueWalk, "after" | "failed">): Promise<void>;
+  save?(p: WalkProgress): Promise<void>;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   log?: (line: string) => void;
@@ -178,8 +191,7 @@ export type DueParkedCount = { binding: string; rows: number; shards: number; fi
 
 export const dueArmShard = (t: AdminTarget, shard: string) => adminRequest<DueArmAnswer>(t, "POST", "/api/_ember/due/arm", { shard });
 
-/** `old`: the version that answered is not the deployed one. `refused`: the shard serves nothing until its data or schema is fixed. */
-type Outcome = { armed: number | null; parked?: Record<string, number> | undefined } | { error: string; old?: true; refused?: true };
+type Outcome = { armed: number | null; parked?: Record<string, number> | undefined } | NotDone;
 
 /** One shard armed for `bindings`, or why not. */
 async function armOne(t: AdminTarget, shard: string, bindings: readonly string[]): Promise<Outcome> {
@@ -197,156 +209,30 @@ async function armOne(t: AdminTarget, shard: string, bindings: readonly string[]
   }
 }
 
-/**
- * `global:main`'s own answer, once the deployed version gives it, so no other shard is woken for nothing. The token is
- * uploaded with the version, so a refused one is waited for too.
- */
-async function untilLive(o: DueArmWalk, sleep: (ms: number) => Promise<void>): Promise<Outcome> {
-  for (let waited = 0, wait = 500; ; waited += wait, wait = Math.min(wait * 2, 10_000)) {
-    let why: Error | null = null;
-    try {
-      const r = await armOne(o.target, "global:main", o.bindings);
-      if (!("error" in r) || !r.old) return r;
-      why = new Error(`global:main: ${r.error}`);
-    } catch (e) {
-      why = e as Error;
-    }
-    if (waited >= LIVE_MS) throw why;
-    await sleep(wait);
-  }
-}
-
-/** The first `rate` items at once, the next ones a second later...: at most `IN_FLIGHT` running. `run` answers false to stop. */
-async function paced(items: readonly string[], rate: number, run: (item: string, i: number) => Promise<boolean>, t: { sleep: (ms: number) => Promise<void>; now: () => number }): Promise<void> {
-  let next = 0;
-  let stop = false;
-  let failure: { e: unknown } | null = null;
-  let since = t.now();
-  let second: Promise<void> = Promise.resolve();
-  const worker = async () => {
-    while (!stop && next < items.length) {
-      const i = next++;
-      if (i > 0 && i % rate === 0) {
-        second = second.then(async () => {
-          await t.sleep(Math.max(0, 1_000 - (t.now() - since)));
-          since = t.now();
-        });
-      }
-      await second;
-      if (stop) return;
-      try {
-        if (!(await run(items[i]!, i))) stop = true;
-      } catch (e) {
-        failure ??= { e };
-        stop = true;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(rate, IN_FLIGHT, items.length) }, worker));
-  if (failure) throw (failure as { e: unknown }).e;
-}
-
-/**
- * The progress worth keeping: at most `cap` names. With more shards to ask again, the walk goes on from the last one
- * whose name fits. `global:main` is left out: every walk asks it first.
- */
-export function keptProgress(after: string | null, failed: Iterable<string>, cap = DUE_FAILED_KEPT): Pick<DueWalk, "after" | "failed"> {
-  const left = [...failed].filter((s) => s !== "global:main" && after !== null && compareCodePoints(s, after) <= 0).sort(compareCodePoints);
-  return left.length <= cap ? { after, failed: left } : { after: left[cap - 1]!, failed: left.slice(0, cap) };
-}
-
 /** Asks every shard, `rate` a second, then again those that could not answer. Throws when it cannot start or go on. */
 export async function walkDueArm(o: DueArmWalk): Promise<DueArmReport> {
-  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const now = o.now ?? Date.now;
-  const rate = Math.max(1, Math.floor(o.rate ?? DUE_ARM_RATE));
-  const main = await untilLive(o, sleep);
   const parked = new Map<string, DueParkedCount>();
   const counted = new Set<string>();
+  const out: DueArmReport = { shards: 0, armed: 0, failed: [] };
   /** The rest of `countParked`, each shard once, then the total. */
   const withParked = async (r: DueArmReport): Promise<DueArmReport> => {
     await countParked(parked, o.target, (o.countParked ?? []).filter((s) => !counted.has(s)));
     return parked.size ? { ...r, parked: sortedParked(parked) } : r;
   };
-  if ("error" in main && main.refused) return withParked({ shards: 0, armed: 0, failed: [{ shard: "global:main", error: main.error }], stopped: "global:main refuses to serve this version, so no other shard was asked" });
-
-  const problems = o.problems ?? (async () => []);
-  const [listed, incomplete] = await Promise.all([o.catalog(), problems()]);
-  const all = listed.filter((s) => s !== "global:main").sort(compareCodePoints);
-  const known = new Set(all);
-  const out: DueArmReport = { shards: 0, armed: 0, failed: [] };
-  const failed = new Map<string, { error: string; refused?: true; old?: true }>();
-  const settle = (shard: string, r: Outcome) => {
-    if ("error" in r) return void failed.set(shard, r);
-    failed.delete(shard);
+  const ask = async (shard: string): Promise<NotDone | null> => {
+    const r = await armOne(o.target, shard, o.bindings);
+    if ("error" in r) return r;
+    // Once per shard: `global:main` alone is asked before the walk, and never by it.
     out.shards++;
     if (r.armed !== null) out.armed++;
     counted.add(shard);
     addParked(parked, shard, r.parked);
+    return null;
   };
-  settle("global:main", main);
-
-  let after = o.from?.after ?? null;
-  const left = after === null ? all : all.filter((s) => compareCodePoints(s, after!) > 0);
-  // A shard deleted since is not asked again.
-  const before = after === null ? [] : (o.from?.failed ?? []).filter((s) => known.has(s) && compareCodePoints(s, after!) <= 0);
-  for (const s of before) failed.set(s, { error: "not asked again yet" });
-
-  let saving: Promise<void> = Promise.resolve();
-  let unsaved: Error | null = null;
-  const save = () => {
-    if (!o.save || incomplete.length) return;
-    const p = keptProgress(after, failed.keys());
-    saving = saving.then(() => o.save!(p)).then(() => void (unsaved = null), (e: unknown) => void (unsaved = e as Error));
-  };
-  const ask = async (shard: string) => settle(shard, await armOne(o.target, shard, o.bindings));
-  try {
-    const queue = [...left, ...before];
-    if (queue.length > rate) o.log?.(`  due indexes: arming ${queue.length} shards, about ${Math.ceil(queue.length / rate)} s at ${rate}/s`);
-    // `after` moves over the shards answered so far without a gap: those after one still in flight are asked again.
-    const answered = new Set<number>();
-    let gapless = 0;
-    let n = 0;
-    /** The failures that count for the stop: a shard still on the older version is waited for, so it says nothing. */
-    let down = 0;
-    const armedAtStart = out.shards;
-    await paced(queue, rate, async (shard, i) => {
-      await ask(shard);
-      n++;
-      const f = failed.get(shard);
-      if (f && !f.old) down++;
-      answered.add(i);
-      while (answered.delete(gapless)) if (gapless++ < left.length) after = left[gapless - 1]!;
-      if (n % (rate * REPORT_S) === 0 && n < queue.length) {
-        o.log?.(`  due indexes: ${n} of ${queue.length} shards asked${failed.size ? `, ${failed.size} not armed` : ""}`);
-        save();
-      }
-      if (down < ALL_FAILED || out.shards > armedAtStart) return true;
-      out.stopped ??= `none of the first ${n} shards asked was armed`;
-      return false;
-    }, { sleep, now });
-    if (!out.stopped) {
-      // Shards created meanwhile: some may still have booted the version before.
-      const later = (await o.catalog()).filter((s) => s !== "global:main" && !known.has(s));
-      for (const s of later) failed.set(s, { error: "not asked yet" });
-      await paced(later, rate, async (s) => (await ask(s), true), { sleep, now });
-      for (const ms of RETRY_MS) {
-        // A refusal is the shard's answer: asking again changes nothing until a deploy or its data does.
-        const again = [...failed].flatMap(([s, f]) => (f.refused ? [] : [s]));
-        if (!again.length) break;
-        await sleep(ms);
-        await paced(again, rate, async (s) => (await ask(s), true), { sleep, now });
-      }
-      if (!incomplete.length) incomplete.push(...(await problems()));
-    }
-  } finally {
-    save();
-    await saving;
-    if (unsaved) o.log?.(`  warning: due indexes: the walk's progress could not be recorded (${(unsaved as Error).message})`);
-  }
-  if (incomplete.length) out.incomplete = incomplete;
-  out.failed = [...failed].map(([shard, f]) => ({ shard, error: f.error })).sort((a, b) => compareCodePoints(a.shard, b.shard));
-  return withParked(out);
+  const main = await untilLive(ask, o.sleep);
+  if (main?.refused) return withParked({ ...out, failed: [{ shard: "global:main", error: main.error }], stopped: "global:main refuses to serve this version, so no other shard was asked" });
+  const r = await walkShards({ ...o, rate: o.rate ?? DUE_ARM_RATE, label: "due indexes", doing: "arming", done: "armed", main, ask });
+  return withParked({ ...out, ...r });
 }
 
 // ------------------------------------------------------------------ deploy and `ember due arm`
@@ -361,7 +247,7 @@ export interface DueArmRun extends Pick<DueArmWalk, "target" | "rate" | "sleep" 
 }
 
 /** The environment's shards, and why the list may miss some (the e2ee deploy guard's conditions, catalog §6.3). */
-function environmentShards(o: Pick<DueArmRun, "exec" | "project" | "env" | "target" | "sleep">): Pick<DueArmWalk, "catalog" | "problems"> {
+export function environmentShards(o: Pick<DueArmRun, "exec" | "project" | "env" | "target" | "sleep">): Pick<DueArmWalk, "catalog" | "problems"> {
   let lossy = false;
   return {
     catalog: () => wholeCatalog({ exec: o.exec, project: o.project, env: o.env, target: o.target, onLossy: () => (lossy = true) }),
@@ -373,10 +259,10 @@ function environmentShards(o: Pick<DueArmRun, "exec" | "project" | "env" | "targ
 }
 
 /** A walk for `bindings` with its progress, then its result, in the registry over what `had` says of the others. */
-async function runDueArm(o: DueArmRun, bindings: readonly string[], had: Pick<DueRecord, "armed" | "walk">, from: DueWalk | null): Promise<DueArmReport> {
+async function runDueArm(o: DueArmRun, bindings: readonly string[], had: DueState, from: DueWalk | null): Promise<DueArmReport> {
   const others = had.armed.filter((b) => !bindings.includes(b));
   const record = async (armed: string[], walk: DueWalk | null) => {
-    if (o.versionId !== null) await writeDueRecord(o.exec, o.project, o.env, { versionId: o.versionId, armed, walk });
+    if (o.versionId !== null) await writeDueRecord(o.exec, o.project, o.env, { versionId: o.versionId, deployment: had.deployment, armed, walk });
   };
   // `ember due arm` walks again for bindings recorded as armed: they are not until it ends.
   if (others.length !== had.armed.length) await record(others, from);
@@ -454,7 +340,7 @@ export type DueArmOutcome = { bindings: string[] } & ({ report: DueArmReport } |
  * `skip`: why this deploy does not walk. `before`: what must not wait for the walk.
  */
 export async function armDeployed(
-  o: Omit<DueArmRun, "exec" | "target"> & { exec: Exec | null; target: AdminTarget | string; keys: readonly string[]; had: Pick<DueRecord, "armed" | "walk">; fresh: boolean; skip?: string; before?: () => Promise<void> },
+  o: Omit<DueArmRun, "exec" | "target"> & { exec: Exec | null; target: AdminTarget | string; keys: readonly string[]; had: DueState; fresh: boolean; skip?: string; before?: () => Promise<void> },
 ): Promise<DueArmOutcome | null> {
   if (!o.keys.length) return null;
   if (o.fresh) return { bindings: [...o.keys], fresh: true };
@@ -481,8 +367,8 @@ export async function armDeployed(
 
 export interface DueArmCommand extends Omit<DueArmRun, "versionId"> {
   resume?: boolean;
-  /** The versions Cloudflare serves: a walk recorded for another one is not gone on with. */
-  active: () => Promise<string[]>;
+  /** What Cloudflare serves: a walk recorded for another deployment is not gone on with. */
+  active: Active;
 }
 
 /** `ember due arm`: every shard, for the deployed version's bindings. Null: the deployed schema has none. */
@@ -499,10 +385,11 @@ export async function dueArmCommand(o: DueArmCommand): Promise<DueArmReport | nu
     o.log("  due indexes: the deployed schema has no .due() index");
     return null;
   }
-  let had: Pick<DueRecord, "armed" | "walk"> = { armed: [], walk: null };
+  // Read before the first shard is asked: what is recorded holds from this deployment on.
+  let had: DueState = { armed: [], walk: null, deployment: r?.deployment ?? (await o.active().then((d) => deploymentOf(d, versionId), () => null)) };
   let bindings = deployed;
   if (o.resume) {
-    if (r) had = keptFor(r, deployed);
+    if (r) had = { ...had, ...keptFor(r, deployed) };
     bindings = deployed.filter((b) => !had.armed.includes(b));
     if (!bindings.length) {
       o.log("  due indexes: nothing to resume, every shard was armed");

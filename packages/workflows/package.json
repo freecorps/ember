@@ -48,5 +48,8 @@
   "dependencies": {
     "@freecorps/ember-server": "workspace:*",
     "@freecorps/ember-values": "workspace:*"
+  },
+  "devDependencies": {
+    "@freecorps/ember-testing": "workspace:*"
   }
 }

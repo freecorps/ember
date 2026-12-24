@@ -7,7 +7,7 @@ import { defineSchema, defineTable, DIR_PROTOCOL, gidxBucketOf, gidxDigests, gid
 import { setEmberConfig } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
 import type { EmberConfig } from "../src/index.ts";
-import { INDEX_SENDER } from "../src/index-sender.ts";
+import { INDEX_SENDER, IndexSender } from "../src/index-sender.ts";
 import { Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { gidxStub } from "../src/stubs.ts";
@@ -236,13 +236,19 @@ describe("a bucket that does not answer", () => {
     INDEX_SENDER.timeoutMs = 700;
     try {
       const down = new Set(some.map(bucketOf));
+      network(org, (a, pass) => (down.has(a.b) ? new Promise(() => {}) : pass()));
+      // Counted where a slot is taken and given back: the bucket does not see when the sender gives a call up.
       let [hung, most] = [0, 0];
-      network(org, async (a, pass) => {
-        if (!down.has(a.b)) return pass();
-        most = Math.max(most, ++hung);
-        await sleep(INDEX_SENDER.timeoutMs);
-        hung--;
-        return new Promise(() => {});
+      type Sender = { host: { sendsAs(): string | null }; deliver(b: number, group: unknown): Promise<void> };
+      const real = (IndexSender.prototype as unknown as Sender).deliver;
+      vi.spyOn(IndexSender.prototype as unknown as Sender, "deliver").mockImplementation(async function (this: Sender, b, group) {
+        const counts = this.host.sendsAs() === org && down.has(b);
+        if (counts) most = Math.max(most, ++hung);
+        try {
+          await real.call(this, b, group);
+        } finally {
+          if (counts) hung--;
+        }
       });
       await run(org, "put", { addresses: some });
       const failing = async () => (await shardStub(org).inspect()).globalIndexes[0]!.failing;
@@ -256,7 +262,7 @@ describe("a bucket that does not answer", () => {
       await run(org, "put", { addresses: [other] });
       await until(async () => expect(await claims(other)).toEqual([org]));
       expect(performance.now() - t).toBeLessThan(INDEX_SENDER.timeoutMs);
-      expect(most).toBeLessThanOrEqual(2);
+      expect(most).toBe(2);
     } finally {
       INDEX_SENDER.timeoutMs = timeoutMs;
     }
@@ -813,7 +819,8 @@ describe("killed at a step (§5)", () => {
 
   it("the shard, again and again during a resend of several pages: it ends, with every row in its bucket", async () => {
     const org = fresh();
-    const some = Array.from({ length: 1200 }, (_, i) => `${org}-${i}@example.test`);
+    // Eight pages of 500. A page needs an answer of each bucket, so the 231 answers before the sixth kill are seven at most.
+    const some = Array.from({ length: 4000 }, (_, i) => `${org}-${i}@example.test`);
     deploy({ global: false });
     await run(org, "put", { addresses: some });
     deploy({ build: 7 });
@@ -865,7 +872,9 @@ describe("killed at a step (§5)", () => {
     await kill(shardStub(org));
     await wake(org);
     await until(async () => expect([await claims(before), await claims(a)]).toEqual([[org], [org]]));
-    expect([(await shardStub(org).gidxArm(org)).done, await waiting(org)]).toEqual([{ [IX]: 1 }, 0]);
+    // The bucket has them before its answer is back at the shard, which owes them until then.
+    await delivered(org);
+    expect((await shardStub(org).gidxArm(org)).done).toEqual({ [IX]: 1 });
   });
 });
 

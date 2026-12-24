@@ -3,6 +3,7 @@
 import {
   anyComponents,
   defineApp,
+  defineComponent,
   defineSchema,
   defineTable,
   internalActionGeneric,
@@ -11,6 +12,7 @@ import {
   queryGeneric,
   unsafeRef,
   v,
+  type MutationCtx,
 } from "@freecorps/ember-server";
 import { beforeEach, describe, expect, test } from "vitest";
 import { Workpool, vOnCompleteArgs, workpool, type EnqueueOptions, type OnCompleteArgs, type WorkpoolOptions } from "../src/index.ts";
@@ -973,5 +975,48 @@ describe("workpool: writes per finish (PR 4A-5a)", () => {
     await drain();
     expect(h.counters.scheduled).toEqual({ "@emailPool/lib:run": 1 });
     expect(h.pendingJobs().filter((j) => String(j.fn).endsWith("lib:tick"))).toHaveLength(1);
+  });
+});
+
+// #624: the handle was made from the function's bare name, which in the pool is the app's.
+describe("used in a component", () => {
+  const names = ["enqueueAction", "enqueueActionBatch", "enqueueMutation", "enqueueMutationBatch"] as const;
+  test.each(names)("%s: the work and its onComplete are the component's, not the app's functions of the same name", async (method) => {
+    const seen: string[] = [];
+    const pool = new Workpool(anyComponents.pool);
+    const enqueue = (ctx: MutationCtx): unknown => {
+      const [action, mutation, opts] = [unsafeRef<"action">("lib:act"), unsafeRef<"mutation">("lib:mut"), { onComplete: unsafeRef("lib:done") as NonNullable<EnqueueOptions["onComplete"]> }];
+      if (method === "enqueueAction") return pool.enqueueAction(ctx, action, {}, opts);
+      if (method === "enqueueActionBatch") return pool.enqueueActionBatch(ctx, action, [{}], opts);
+      return method === "enqueueMutation" ? pool.enqueueMutation(ctx, mutation, {}, opts) : pool.enqueueMutationBatch(ctx, mutation, [{}], opts);
+    };
+    const lib = (who: string) => ({
+      start: mutationGeneric({ args: {}, handler: (ctx) => void enqueue(ctx) }),
+      act: internalActionGeneric({ args: {}, handler: async () => void seen.push(`${who} work`) }),
+      mut: internalMutationGeneric({ args: {}, handler: () => void seen.push(`${who} work`) }),
+      done: internalMutationGeneric({ args: vOnCompleteArgs, handler: () => void seen.push(`${who} done`) }),
+    });
+    const outer = defineComponent({ name: "outer", functions: { lib: lib("component") } }).use(workpool, { name: "pool" });
+    const h = harness({ schema: defineSchema({ tables: {} }), functions: { lib: lib("app") }, app: defineApp().use(workpool, { name: "pool" }).use(outer) });
+    for (const start of ["@outer/lib:start", "lib:start"]) {
+      h.mutate(start);
+      await h.runDue();
+      await h.idle();
+      await h.runDue();
+    }
+    expect(seen).toEqual(["component work", "component done", "app work", "app done"]);
+  });
+
+  test("a handle the app gave the component is still the app's function", async () => {
+    const seen: string[] = [];
+    const pool = new Workpool(anyComponents.pool);
+    const act = (who: string) => internalActionGeneric({ args: {}, handler: async () => void seen.push(who) });
+    const start = mutationGeneric({ args: { fn: v.string() }, handler: (ctx, { fn }) => pool.enqueueAction(ctx, unsafeRef<"action">(fn), {}) });
+    const outer = defineComponent({ name: "outer", functions: { lib: { start, act: act("component") } } }).use(workpool, { name: "pool" });
+    const h = harness({ schema: defineSchema({ tables: {} }), functions: { lib: { act: act("app") } }, app: defineApp().use(outer) });
+    h.mutate("@outer/lib:start", { fn: "&lib:act" });
+    await h.runDue();
+    await h.idle();
+    expect(seen).toEqual(["app"]);
   });
 });

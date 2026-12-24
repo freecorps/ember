@@ -44,6 +44,8 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
     deployments.set(w, d);
     (history.get(w) ?? history.set(w, []).get(w)!).unshift(d);
   };
+  /** Ids of deployments somebody deleted: the list does not have them, and says nothing of it. */
+  const deleted = new Set<string>();
   const clock = { now: () => Date.now() };
   let versionN = 0;
   /**
@@ -88,7 +90,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
       const uuid = `db-${dbs.size + 1}`;
       const db = new DatabaseSync(":memory:");
       // `d1Now`: D1's clock (ms) is the test's, so D1-stamped times (`unixepoch('subsec')`) are known to the test.
-      if (o.d1Now) db.function("unixepoch", { varargs: true, deterministic: false }, () => o.d1Now!() / 1000);
+      if (o.d1Now) db.function("unixepoch", { varargs: true, deterministic: false }, (...a: unknown[]) => (a.includes("subsec") ? o.d1Now!() / 1000 : Math.floor(o.d1Now!() / 1000)));
       dbs.set(uuid, { name: call.json.name, db });
       return ok({ uuid, name: call.json.name });
     }
@@ -114,8 +116,11 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
       if (method === "GET" && rest === "/deployments") {
         if (!workers.has(name!)) return fail(404, 10007, "no worker");
         // "The first deployment in the list is the latest deployment actively serving traffic."
+        // And one page of it: 10, or `per_page` up to 100 (Cloudflare's API reference).
         const h = history.get(name!);
-        return ok({ deployments: o.versions && h?.length ? h.map((d, i) => ({ id: `d-${name}-${h.length - i}`, created_on: new Date(d.created_on).toISOString(), strategy: "percentage", versions: d.versions })) : [{ versions: [{ version_id: "v0", percentage: 100 }] }] });
+        const size = Number(url.searchParams.get("per_page") ?? 10), from = (Number(url.searchParams.get("page") ?? 1) - 1) * size;
+        if (size > 100) return fail(400, 10026, "per_page: at most 100");
+        return ok({ deployments: o.versions && h?.length ? h.map((d, i) => ({ id: `d-${name}-${h.length - i}`, created_on: new Date(d.created_on).toISOString(), strategy: "percentage", versions: d.versions })).filter((d) => !deleted.has(d.id)).slice(from, from + size) : [{ versions: [{ version_id: "v0", percentage: 100 }] }] });
       }
       // With `versions`: the uploaded versions, newest first (`number` ascends with each upload).
       if (o.versions && method === "GET" && rest === "/versions") return ok({ items: [...(versionsOf.get(name!)?.keys() ?? [])].map((id) => ({ id, number: Number(id.slice(1)) })).reverse() });
@@ -123,7 +128,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
       if (o.versions && method === "GET" && ver) {
         const b = versionsOf.get(name!)?.get(ver[1]!);
         // Like the API: plain bindings with their text, secrets by name only.
-        return b ? ok({ id: ver[1], resources: { bindings: b.map((x: any) => (x.type === "secret_text" ? { type: x.type, name: x.name } : x)) } }) : fail(404, 10007, "no such version");
+        return b ? ok({ id: ver[1], number: Number(ver[1]!.slice(1)), resources: { bindings: b.map((x: any) => (x.type === "secret_text" ? { type: x.type, name: x.name } : x)) } }) : fail(404, 10007, "no such version");
       }
       if (method === "GET" && rest === "/secrets") return workers.has(name!) ? ok([...secretsOf(name!).keys()].map((n) => ({ name: n, type: "secret_text" }))) : fail(404, 10007, "no worker");
       if (method === "PUT" && rest === "/secrets") {
@@ -260,7 +265,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
   }) as typeof fetch;
   const client = new CfClient({ accountId: "acc", token: "t", fetch: fetchImpl, sleep: async () => {} });
   return {
-    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, versionSecrets, deployments, history, deployNow, addVersion, clock, nsIds, r2,
+    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, versionSecrets, deployments, history, deleted, deployNow, addVersion, clock, nsIds, r2,
     get failSettings() { return state.failSettings; },
     set failSettings(v: boolean) { state.failSettings = v; },
     get failDeployments() { return state.failDeployments; },

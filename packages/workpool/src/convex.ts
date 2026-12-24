@@ -15,8 +15,7 @@
  */
 import {
   AppError,
-  createFunctionHandle,
-  getFunctionName,
+  functionHandleFrom,
   internalMutationGeneric,
   v,
   type AnyDataModel,
@@ -143,17 +142,6 @@ type Work<Type extends "action" | "mutation" | "query", Args, Return> = Function
 /** Items per `lib:enqueue` (its limit). */
 const CHUNK = 1000;
 
-/**
- * A handle to `ref` as the caller names it. In a component that is its own function (or its child's), so the handle has
- * the component's install path; without it, it would name the app's function of that name.
- */
-function handleOf(ctx: WriteCtx, ref: FunctionReference<"action" | "mutation" | "query", Visibility>): string {
-  const own = (ctx as { component?: { name: string } }).component?.name;
-  const name = getFunctionName(ref);
-  if (!own || name.startsWith("&")) return createFunctionHandle(ref);
-  return createFunctionHandle(`&${own.split("/").map((p) => `@${p}/`).join("")}${name}`);
-}
-
 const then = <A, B>(x: A | Promise<A>, f: (a: A) => B): B | Promise<B> => (typeof (x as Promise<A>)?.then === "function" ? (x as Promise<A>).then(f) : f(x as A));
 
 /** What `Workpool`'s methods call: enqueues `fn` once per element of `argsArray`. `retryBehavior`: none, not retried. */
@@ -166,9 +154,9 @@ export function enqueueBatch<Ctx extends WriteCtx, Type extends "action" | "muta
   options: EnqueueOptions<Context, Return> & { retryBehavior?: RetryBehavior; maxParallelism?: number; logLevel?: LogLevel } = {},
 ): Out<Ctx, WorkId[]> {
   const { onComplete, onCompleteExcludeKinds: kinds, context, runAt, runAfter, retryBehavior, maxParallelism } = options;
-  const item: WorkItem = { kind: fnType, fn: handleOf(ctx, fn), convex: kinds ? { excludeKinds: [...kinds] } : {} };
+  const item: WorkItem = { kind: fnType, fn: functionHandleFrom(ctx, fn), convex: kinds ? { excludeKinds: [...kinds] } : {} };
   if (onComplete) {
-    item.onComplete = handleOf(ctx, onComplete);
+    item.onComplete = functionHandleFrom(ctx, onComplete);
     if (context !== undefined) item.context = context;
   }
   if (retryBehavior) item.retry = retryBehavior;

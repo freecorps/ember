@@ -84,6 +84,13 @@ describe("a trigger in a file that the function does not load", () => {
     const loaded = await run(`import "./far";\n${b}`, files);
     expect(loaded).toMatchObject({ items: [], differs: false });
   }, 60_000);
+  it("one that a loop registers there on several tables is one item", async () => {
+    const far = `import { triggers } from "./registry";\nconst TABLES = ["docs", "audit"] as const;\nconst note = (table: (typeof TABLES)[number]) =>\n  triggers.register(table, async (ctx: any, change: any) => { if (change.newDoc?.body === "new") await ctx.db.insert("audit", { by: "seen" }); });\nfor (const table of TABLES) note(table);\n`;
+    const { items, differs } = await run(`${IMPORT}${add("add")}`, { "far.ts": far });
+    expect(differs).toBe(true);
+    expect(items.map((f) => f.message)).toEqual([expect.stringContaining("registers triggers on `docs`, `audit`.")]);
+    expect(await run(`${IMPORT}import "./far";\n${add("add")}`, { "far.ts": far })).toMatchObject({ items: [], differs: false });
+  }, 60_000);
   it("names only the functions of the files that do not load it", async () => {
     const other = `import { v } from "convex/values";\nimport { guarded } from "./registry";\n${add("addToo")}`;
     const { items, differs } = await run(`${IMPORT}import "./far";\n${add("add")}`, { "other.ts": other });

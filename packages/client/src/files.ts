@@ -20,6 +20,7 @@
 import type { EmberClient, FilesApi } from "./client.ts";
 import { EmberError } from "./errors.ts";
 import type { FunctionReference } from "./functions.ts";
+import { copyArgs } from "./wire.ts";
 
 /** What `ctx.storage.generateUploadUrl()` returns (mirrors @freecorps/ember-server's UploadTicket). */
 export interface UploadTicket {
@@ -173,6 +174,7 @@ export class ClientFiles implements FilesApi {
   async upload(data: UploadData, opts: UploadFileOptions = {}): Promise<UploadedFile> {
     const doFetch = opts.fetch ?? (globalThis.fetch ? globalThis.fetch.bind(globalThis) : undefined);
     if (!doFetch) throw new EmberError("no_fetch", "no fetch implementation available");
+    const args = copyArgs(opts.args ?? {}); // (as they are at the call: the hash takes time)
     const size = sizeOf(data);
     const contentType = opts.contentType ?? (typeof Blob !== "undefined" && data instanceof Blob && data.type ? data.type : "application/octet-stream");
     const multipart = size > (opts.multipartThreshold ?? DEFAULT_MULTIPART_THRESHOLD);
@@ -180,7 +182,7 @@ export class ClientFiles implements FilesApi {
     const shardOpt = opts.shard ? { shard: opts.shard } : {};
     const ticket = (await this.client.mutation(
       (opts.mutation ?? "storage:generateUploadUrl") as FunctionReference<"mutation">,
-      { ...(opts.args ?? {}), contentType, size, ...(sha256 ? { sha256 } : {}), ...(multipart ? { multipart: true } : {}) } as never,
+      { ...args, contentType, size, ...(sha256 ? { sha256 } : {}), ...(multipart ? { multipart: true } : {}) } as never,
       shardOpt,
     )) as UploadTicket;
     if (!ticket || typeof ticket.storageId !== "string" || typeof ticket.token !== "string" || typeof ticket.shard !== "string") {

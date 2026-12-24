@@ -1,0 +1,282 @@
+// Going back from `/convex` to the main entry, or to a release without `/convex` (#239): the same tables but one, which
+// stays (`packages/cli/test/schema-fingerprints.test.ts` holds the main entry's). And forward again.
+import { componentsOf, defineApp, defineSchema, mutationGeneric, unsafeRef, type MutationCtx } from "@freecorps/ember-server";
+import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import * as convex from "../src/convex.ts";
+import { zeroAccessHistory } from "../src/e2ee.ts";
+import { Agent, agent, mockModel, type AgentComponentApi } from "../src/index.ts";
+import { harness } from "./harness.ts";
+
+const c = componentsOf(defineApp().use(convex.agent)).agent;
+const api = c as unknown as AgentComponentApi;
+const main = new Agent(api, { name: "main", model: mockModel([{ text: "again" }]), action: unsafeRef("api:generate") as never });
+const { publicKey } = generateHpkeKeyPair(HPKE_CLASSIC);
+const answers = mockModel([{ text: "secret-answer" }]);
+const stream = vi.spyOn(answers, "stream");
+/** An `Agent` that seals its history. */
+const sealing = new Agent(api, {
+  name: "sealing",
+  model: answers,
+  action: unsafeRef("api:seal") as never,
+  zeroAccessHistory: zeroAccessHistory({ key: () => ({ scope: "user:u", epoch: 1, wkm: "hpke-x25519", publicKey }) }),
+});
+const all = { numItems: 100, cursor: null };
+
+let op: (ctx: MutationCtx) => unknown;
+const functions = { api: { mutate: mutationGeneric({ args: {}, handler: (ctx) => op(ctx) }), generate: main.action(), seal: sealing.action() } };
+type Driver = ReturnType<typeof harness>["driver"];
+/** A shard with either entry's component; `driver`: the one another release left. */
+function open(component: typeof agent | typeof convex.agent, driver?: Driver) {
+  const h = harness({ schema: defineSchema({ tables: {} }), functions, app: defineApp().use(component as typeof agent), ...(driver ? { driver } : {}) });
+  const run = <R>(f: (ctx: MutationCtx) => R): R => ((op = f), h.mutate("api:mutate", {}) as R);
+  return { ...h, run, list: (threadId: string) => run((ctx) => convex.listMessages(ctx, c, { threadId, paginationOpts: all }).page), details: () => h.sql(`SELECT * FROM "agent$messageDetails"`).length };
+}
+const image = (n: number): convex.Message => ({ role: "user", content: [{ type: "text", text: `t${n}` }, { type: "image", image: `https://x.test/${n}.png` }] });
+const texts = (h: ReturnType<typeof open>) => ["messages", "deltas"].flatMap((t) => h.sql(`SELECT "text" FROM "agent$${t}"`).map((r) => r.text));
+beforeEach(() => void stream.mockClear());
+afterEach(() => void vi.mocked(console.error).mockRestore?.());
+
+test("back to the main entry and forward: every message is whole, with no index to wait for", async () => {
+  const before = open(convex.agent);
+  const [kept, gone] = before.run((ctx) => [1, 2].map((n) => {
+    const threadId = convex.createThread(ctx, c, { userId: "u" });
+    convex.saveMessages(ctx, c, { threadId, messages: [image(n), { role: "assistant", content: `r${n}` }] });
+    return threadId;
+  })) as [string, string];
+  const docs = before.list(kept);
+
+  const back = open(agent, before.driver);
+  expect(back.run((ctx) => main.listMessages(ctx, { threadId: kept, paginationOpts: all })).page.map((m) => [m.role, m.text, m.parts.length])).toEqual([["assistant", "r1", 1], ["user", "t1", 1]]);
+  back.run((ctx) => main.saveMessage(ctx, { threadId: kept, text: "while away" }));
+  // This release does not know the details of what it deletes.
+  back.run((ctx) => main.deleteThread(ctx, gone));
+  await back.tick();
+  expect(back.details()).toBe(4);
+
+  // No backfill ran here: a read of an index not ready would throw `IndexNotReady`.
+  const forward = open(convex.agent, before.driver);
+  expect(forward.list(kept)).toEqual([expect.objectContaining({ message: { role: "user", content: "while away" } }), ...docs]);
+  expect(forward.list(gone)).toEqual([]);
+  forward.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await forward.tick();
+  expect(forward.details()).toBe(2);
+  expect(forward.list(kept).slice(1)).toEqual(docs);
+});
+
+// The main entry's `retry` writes another answer over a message whose details it does not know.
+test("an answer made while away has nothing of the one it replaced", async () => {
+  const before = open(convex.agent);
+  const threadId = before.run((ctx) => convex.createThread(ctx, c));
+  const { responseId } = before.run((ctx) => main.sendMessage(ctx, { threadId, text: "hi" }));
+  await before.tick();
+  const old = { status: "failed" as const, message: { role: "assistant" as const, content: "again", providerOptions: { p: { old: true } } }, reasoning: "old" };
+  before.run((ctx) => ctx.runMutation(c.messages.updateMessage, { messageId: responseId!, patch: old }));
+  expect(before.list(threadId)[0]).toMatchObject(old);
+
+  const back = open(agent, before.driver);
+  expect(back.run((ctx) => main.retry(ctx, responseId!))).toBe(true);
+  await back.tick();
+
+  const forward = open(convex.agent, before.driver);
+  // The same text at the same cost, and still another message.
+  const [answer] = forward.list(threadId);
+  expect(answer).toMatchObject({ status: "success" });
+  expect(answer!.message).toEqual({ role: "assistant", content: [{ type: "text", text: "again" }] });
+  expect(answer).not.toHaveProperty("reasoning");
+  // An update of it starts from what it is.
+  expect(forward.run((ctx) => ctx.runMutation(c.messages.updateMessage, { messageId: responseId!, patch: { finishReason: "stop" } }))).toEqual({ ...answer, finishReason: "stop" });
+});
+
+test("purgeOrphans: also the details of a content that is no longer there", async () => {
+  const before = open(convex.agent);
+  const threadId = before.run((ctx) => convex.createThread(ctx, c));
+  before.run((ctx) => convex.saveMessages(ctx, c, { threadId, messages: [image(1), image(2)] }));
+  before.sql(`UPDATE "agent$messages" SET "error" = 'x' WHERE "order" = 0`);
+  before.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  expect(before.details()).toBe(1);
+  expect(before.list(threadId)[0]!.message).toEqual(image(2));
+});
+
+test("a thread being deleted goes on being deleted by the main entry", async () => {
+  const before = open(convex.agent);
+  const threadId = before.run((ctx) => convex.createThread(ctx, c));
+  for (let i = 0; i < 5; i++) before.run((ctx) => convex.saveMessages(ctx, c, { threadId, messages: Array.from({ length: 90 }, (_, k) => image(k)) }));
+  before.run((ctx) => ctx.runMutation(c.threads.deleteAllForThreadIdAsync, { threadId }));
+  const [job] = before.jobs();
+  expect(before.sql(`SELECT count(*) AS n FROM "agent$messages"`)).toEqual([{ n: 250 }]);
+
+  const back = open(agent, before.driver);
+  back.mutate(job!.fn, job!.args);
+  await back.tick();
+  expect(["messages", "threads"].flatMap((t) => back.sql(`SELECT "_id" FROM "agent$${t}"`))).toEqual([]);
+});
+
+// ------------------------------------------------------------------------------------------------- zeroAccessHistory
+
+/** A shard where the main entry's component took a turn of `sealing`, not generated yet, and its job. */
+function inFlight() {
+  const h = open(agent);
+  const { threadId, responseId } = h.run((ctx) => {
+    const threadId = sealing.createThread(ctx, { userId: "u" });
+    return { threadId, responseId: sealing.sendMessage(ctx, { threadId, text: "secret-prompt" }).responseId! };
+  });
+  return { h, threadId, responseId, job: h.jobs()[0]! };
+}
+
+test("a turn that was to be sealed, generated after the switch to /convex, fails with no answer stored", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const { h, threadId, responseId, job } = inFlight();
+  const now = open(convex.agent, h.driver);
+  await now.runAction(job.fn, job.args);
+  expect(now.list(threadId)[0]).toMatchObject({ status: "failed", error: expect.stringMatching(/zeroAccessHistory is not available/), message: { content: [] } });
+  expect(texts(now)).toEqual(["secret-prompt", ""]);
+  // The model never saw the prompt.
+  expect(stream).not.toHaveBeenCalled();
+  // Back in the main entry the turn can be run again, and is sealed.
+  const back = open(agent, h.driver);
+  back.run((ctx) => sealing.retry(ctx, responseId));
+  await back.tick();
+  expect(stream).toHaveBeenCalledTimes(1);
+  expect(texts(back)).toEqual(["", ""]);
+});
+
+test("a turn of another agent's, run by one that seals: no answer stored either", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const h = open(convex.agent);
+  const threadId = h.run((ctx) => convex.createThread(ctx, c));
+  const { responseId } = h.run((ctx) => main.sendMessage(ctx, { threadId, text: "hi" }));
+  h.run((ctx) => main.abort(ctx, { messageId: responseId! }));
+  h.run((ctx) => main.retry(ctx, responseId!));
+  await h.runAction("api:seal", { messageId: responseId });
+  expect(h.list(threadId)[0]).toMatchObject({ status: "failed", message: { content: [] } });
+  expect(texts(h)).toEqual(["hi", ""]);
+});
+
+test.each(["finishStep", "toolResults", "fail"] as const)("a step running at the switch: %s stores nothing of it", (end) => {
+  const { h, threadId, responseId } = inFlight();
+  const { runId } = h.run((ctx) => ctx.runMutation(c.lib.start, { messageId: responseId, recentMessages: 1 })) as { runId: string };
+  h.run((ctx) => ctx.runMutation(c.lib.appendDelta, { messageId: responseId, runId, seq: 0, text: "secret-answer" }));
+  const step = { messageId: responseId, runId, zeroAccess: true };
+  const usage = { inputTokens: 1, outputTokens: 2, totalTokens: 3 };
+  const parts = [{ type: "text" as const, text: "secret-answer" }];
+  const now = open(convex.agent, h.driver);
+  const r = now.run((ctx): unknown => {
+    if (end === "finishStep") return ctx.runMutation(c.lib.finishStep, { ...step, parts, usage });
+    return end === "fail" ? ctx.runMutation(c.lib.fail, { ...step, error: "secret-answer", usage }) : ctx.runMutation(c.lib.toolResults, { ...step, parts, next: true });
+  });
+  expect(r).toEqual(end === "fail" ? true : { ok: false, failed: true });
+  expect(now.list(threadId)[0]).toMatchObject({ status: "failed", error: expect.stringMatching(/zeroAccessHistory is not available/) });
+  expect(now.list(threadId)).toHaveLength(2);
+  expect(texts(now)).toEqual(["secret-prompt", ""]);
+  // What it cost is still counted.
+  if (end !== "toolResults") expect(now.run((ctx) => main.getThread(ctx, threadId))!.usage).toEqual(usage);
+});
+
+describe("a run that was streaming at the switch", () => {
+  /** Its reply, with what it streamed; `clear`: the tables of the component that have any of it. */
+  function streaming() {
+    const { h, threadId, responseId, job } = inFlight();
+    const { runId } = h.run((ctx) => ctx.runMutation(c.lib.start, { messageId: responseId, recentMessages: 1 })) as { runId: string };
+    h.run((ctx) => ctx.runMutation(c.lib.appendDelta, { messageId: responseId, runId, seq: 0, text: "secret-answer", reasoning: "secret-answer" }));
+    const now = open(convex.agent, h.driver);
+    const clear = () => ["threads", "messages", "messageDetails", "deltas"].filter((t) => now.sql(`SELECT * FROM "agent$${t}"`).some((r) => Object.values(r).some((x) => String(x).includes("secret-answer"))));
+    expect(clear()).toEqual(["deltas"]);
+    return { now, threadId, responseId, runId, job, clear };
+  }
+  const ended = (error: RegExp) => ({ status: "failed", error: expect.stringMatching(error), message: { role: "assistant", content: [] } });
+
+  test("and died: its job, delivered again, ends it with nothing of the answer", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { now, threadId, job, clear } = streaming();
+    // Not before its time: it may still be alive.
+    now.advance(30 * 60_000);
+    await now.runAction(job.fn, job.args);
+    expect(now.list(threadId)[0]).toMatchObject({ status: "pending" });
+    expect(clear()).toEqual(["deltas"]);
+    now.advance(3 * 60 * 60_000);
+    await now.runAction(job.fn, job.args);
+    expect(now.list(threadId)[0]).toMatchObject(ended(/run expired/));
+    expect(clear()).toEqual([]);
+    // What the job cannot do here is said: nothing of the thread is sealed.
+    expect(log.mock.calls.join()).toMatch(/zeroAccessHistory is not available/);
+    expect(stream).not.toHaveBeenCalled();
+  });
+
+  test.each(["messageId", "threadId"] as const)("aborted by its agent, by %s", (by) => {
+    const { now, threadId, responseId, clear } = streaming();
+    expect(now.run((ctx) => sealing.abort(ctx, by === "messageId" ? { messageId: responseId } : { threadId }))).toBe(1);
+    expect(now.list(threadId)[0]).toMatchObject(ended(/^aborted$/));
+    expect(clear()).toEqual([]);
+    // No job to seal it: there is no sealer here.
+    expect(now.jobs()).toEqual([]);
+  });
+
+  test.each(["by ids", "by order"])("and alive, its prompt deleted %s", (how) => {
+    const { now, threadId, responseId, runId, clear } = streaming();
+    const prompt = now.list(threadId)[1]!._id;
+    now.run((ctx): unknown => (how === "by ids" ? ctx.runMutation(c.messages.deleteByIds, { messageIds: [prompt] }) : ctx.runMutation(c.messages.deleteByOrder, { threadId, startOrder: 0, endOrder: 0, endStepOrder: 1 })));
+    expect(now.list(threadId)).toMatchObject([ended(/^Message deleted$/)]);
+    expect(clear()).toEqual([]);
+    expect(now.run((ctx) => ctx.runMutation(c.lib.appendDelta, { messageId: responseId, runId, seq: 1, text: "secret-answer" }))).toBe(false);
+    expect(clear()).toEqual([]);
+  });
+});
+
+test("purgeDetails, before going back: the main entry seals all there is of a message", async () => {
+  const before = open(convex.agent);
+  const threadId = before.run((ctx) => convex.createThread(ctx, c, { userId: "u" }));
+  for (let k = 0; k < 3; k++) before.run((ctx) => convex.saveMessages(ctx, c, { threadId, messages: Array.from({ length: 90 }, (_, i) => image(i)) }));
+  before.run((ctx) => ctx.runMutation(c.messages.purgeDetails, {}));
+  expect(before.jobs()).toHaveLength(1);
+  await before.tick();
+  expect(before.details()).toBe(0);
+  expect(before.list(threadId)[0]!.message).toEqual({ role: "user", content: "t89" });
+
+  const back = open(agent, before.driver);
+  back.run((ctx) => sealing.sendMessage(ctx, { threadId, text: "secret-prompt" }));
+  await back.tick();
+  expect(new Set(texts(back))).toEqual(new Set([""]));
+});
+
+test("a message sealed by the main entry: its doc is empty, and it is not changed", async () => {
+  const { h, threadId } = inFlight();
+  await h.tick();
+  const now = open(convex.agent, h.driver);
+  const [answer] = now.list(threadId);
+  expect(answer).toMatchObject({ status: "success", message: { role: "assistant", content: [] } });
+  expect(() => now.run((ctx) => ctx.runMutation(c.messages.updateMessage, { messageId: answer!._id, patch: { message: { role: "assistant", content: "clear" } } }))).toThrow(/is sealed/);
+  expect(texts(now)).toEqual(["", ""]);
+});
+
+// ------------------------------------------------------------------------------------------------------- purgeOrphans
+
+test("purgeOrphans goes through a shard in jobs, and misses none", async () => {
+  const h = open(convex.agent);
+  const threadId = h.run((ctx) => convex.createThread(ctx, c));
+  const ids: string[] = [];
+  for (let k = 0; k < 5; k++) ids.push(...h.run((ctx) => convex.saveMessages(ctx, c, { threadId, messages: Array.from({ length: 90 }, (_, i) => image(i)) }).messages.map((m) => m._id)));
+  // Every other message gone as a component that knows no details deletes it.
+  h.sql(`DELETE FROM "agent$messages" WHERE "_rowid" % 2 = 0`);
+  const left = h.sql(`SELECT count(*) AS n FROM "agent$messages"`)[0]!.n;
+  h.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  expect(h.jobs()).toHaveLength(1);
+  await h.tick();
+  expect(h.details()).toBe(Number(left));
+  expect(ids.length).toBeGreaterThan(Number(left));
+});
+
+// A page of small details whose messages are large, and one of large details: neither fits in a transaction.
+test.each<[string, (i: number) => convex.Message]>([
+  ["messages", (i) => ({ role: "user", content: [{ type: "text", text: "y".repeat(900_000), providerOptions: { p: { i } } }] })],
+  ["details", (i) => ({ role: "user", content: [{ type: "image", image: `${i}${"x".repeat(1_500_000)}` }] })],
+])("purgeOrphans within the read budget: large %s", async (_, message) => {
+  const h = open(convex.agent);
+  const threadId = h.run((ctx) => convex.createThread(ctx, c));
+  for (let i = 0; i < 24; i++) h.run((ctx) => convex.saveMessages(ctx, c, { threadId, messages: [message(i)] }));
+  h.sql(`DELETE FROM "agent$messages" WHERE "order" % 3 = 0`);
+  h.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await h.tick();
+  expect(h.details()).toBe(16);
+  expect(h.sql(`SELECT count(*) AS n FROM "agent$messages"`)[0]!.n).toBe(16);
+});

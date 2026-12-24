@@ -8487,6 +8487,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * `internal`: callers inside the deployment (actions) may run internal functions; clients may not.
    * `opts.caller`: the caller measures this RPC and records the point (`outcome.metrics` carries the rows).
+   * `opts.asGiven`: an answer of `null` that comes from a handler which returned nothing is `undefined` (`runQueryAsGiven`).
    */
   async query(
     shard: string,
@@ -8494,7 +8495,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     args: unknown,
     identity: Identity | null,
     internal = false,
-    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean } = {},
+    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean } = {},
   ): Promise<MutationOutcome> {
     this.setShardName(shard);
     const pulling = this.pullGate();
@@ -8521,7 +8522,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     args: unknown,
     identity: Identity | null,
     internal: boolean,
-    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean },
+    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean },
   ): MutationOutcome {
     const denied = this.checkCallable(fn, "query", internal) ?? this.checkRevoked(identity);
     if (denied) return { ok: false, error: denied };
@@ -8530,10 +8531,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const metrics = (bytesOut: number, error?: { code: string }): CallMetrics => withSingletons({ rowsRead: this.driver.rowsRead - p!.r, rowsWritten: this.driver.rowsWritten - p!.w, bytesOut, ...usageMetrics(usage, error) });
     try {
       const ctx: AuthCtx = callerCtx(identity, internal && opts.system === true);
-      const cached = this.cachedValue(fn, args, ctx);
+      // (`runQueryAsGiven`: what is cached is the answer everyone else gets, which no longer says that nothing was returned.)
+      const cached = opts.asGiven ? undefined : this.cachedValue(fn, args, ctx);
       // A client query whose subscription follows (`httpFirst`): its run is kept for that `sub` (`takePrefetched`).
       const track: IdentityTrack = { read: false };
-      const r = cached ?? (opts.warm === true && !internal ? this.prefetchRun(fn, args, ctx, track) : this.engine.runQuery(fn, args, ctx, { identity: track }));
+      const r = cached ?? (opts.warm === true && !internal ? this.prefetchRun(fn, args, ctx, track) : this.engine.runQuery(fn, args, ctx, { identity: track, ...(opts.asGiven ? { asGiven: true as const } : {}) }));
       if (!cached) readWhole(r.value, track);
       if ("usage" in r) usage = r.usage;
       this.limitAdvice(fn, usage);
@@ -8774,7 +8776,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * RPC, the walk of a global index's build (docs/design/routing.md §3.7): wakes the shard, which goes on with what it owes, and says per index
-   * id which build it is done with (0: not with this one yet). A refused shard is done with none.
+   * id which build it is done with (0: not with this one yet), and what keeps it from sending. A refused shard is done with none.
    */
   async gidxArm(shard: string): Promise<GidxArmAnswer> {
     this.setShardName(shard);
@@ -8782,7 +8784,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     await this.openIndexes(GATE_ATTEMPT_MS);
     this.gidx.kick();
     if (this.lastArmed === undefined) this.armEarlier(false);
-    return { done: this.gidx.done(), refused: null };
+    const blocked = this.gidx.closed ? (this.isReplicatedSource && this.catalogMoved && !this.bucketLayout() ? "layout_secret" : "not_open") : this.gidx.unkeyed ? "directory_secret" : null;
+    return { done: this.gidx.done(), refused: null, ...(blocked ? { blocked } : {}) };
   }
 
   /** RPC (admin `GET /api/_ember/due`, due-indexes.md §10): the due bindings, what is due now and what is held back. */

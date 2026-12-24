@@ -3,7 +3,7 @@
 // client-side drop; a retry re-queues only as the identity the call was made as, and `discardPending` cancels one in
 // flight; a call that fails after its turn (the encoder refuses its args) still releases the order.
 import { describe, expect, it } from "vitest";
-import { anyApi, FUNCTION_SHARD, makeFunctionReference, type ClientPlugin, type FunctionReference } from "../src/index.ts";
+import { anyApi, composePlugins, FUNCTION_SHARD, makeFunctionReference, type ClientPlugin, type FunctionReference } from "../src/index.ts";
 import { FakeFunctionError } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
@@ -62,6 +62,54 @@ function shardSrv() {
   });
   return { s, ran };
 }
+
+describe("plugins: the very args object", () => {
+  /** A plugin that knows its args by the object: what `mutationArgs` got, with what the call asked for. */
+  function marking() {
+    const mine = new WeakSet<object>();
+    const got: Array<{ mine: boolean; args: Record<string, unknown> }> = [];
+    const own = <T extends object>(a: T): T => (mine.add(a), a);
+    const plugin: ClientPlugin = {
+      name: "p",
+      mutationArgs: (args) => (got.push({ mine: mine.has(args), args }), { wireArgs: args }),
+      ownsArgs: (a) => mine.has(a),
+      retry: (m) => (m.args.body === "taken" ? Promise.resolve(own({ ...m.args, body: "fresh" })) : undefined),
+    };
+    return { plugin, got, own };
+  }
+
+  it("what `retry` gives reaches `mutationArgs` as that object; the app's args as a copy", async () => {
+    const { s } = srv();
+    const { plugin, got } = marking();
+    const client = makeClient(s, { plugins: [plugin] });
+    const args = { channel: "c", body: "taken" };
+    expect(await settle(client.mutation(api.messages.post, args))).toMatchObject({ ok: expect.any(String) });
+    expect(got.map((g) => [g.args.body, g.mine])).toEqual([["taken", false], ["fresh", true]]);
+    expect(got[0]!.args).not.toBe(args);
+    client.close();
+  });
+
+  for (const composed of [false, true]) {
+    it(`args that ${composed ? "one of several plugins" : "the plugin"} made and the app sends: that object, also when the call waits for the token`, async () => {
+      const { s } = srv();
+      const { plugin, got, own } = marking();
+      const plugins = [composed ? composePlugins({ name: "other" }, plugin) : plugin];
+      const client = makeClient(s, { plugins });
+      const now = own({ channel: "c", body: "now" });
+      await client.mutation(api.messages.post, now);
+      expect(got[0]!.args).toBe(now);
+      client.close();
+
+      const shards = shardSrv();
+      const add = routed<FunctionReference<"mutation", "public", { body: string }, string>>("notes:add", { kind: "org", fromClaim: "org" });
+      const waiting = makeClient(shards.s, { plugins, defaultShard: undefined as never, auth: () => tick(5).then(() => `${b64({ alg: "none" })}.${b64({ sub: "ana", org: "a" })}.x`) });
+      const later = own({ body: "later" });
+      await waiting.mutation(add, later);
+      expect(got[1]!.args).toBe(later);
+      waiting.close();
+    });
+  }
+});
 
 describe("plugins: retry", () => {
   it("a fromAuth call whose token's claim moves (same user, a refresh) during the retry: the replacement goes to the refused call's shard (r4736082122)", async () => {

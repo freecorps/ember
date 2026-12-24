@@ -21,7 +21,7 @@ import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { docKey, dbIndexesOf, indexFields, indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { passes } from "./filter.ts";
 import { EmberError } from "./errors.ts";
-import { handOver } from "./hand-over.ts";
+import { answerOf, handOver } from "./hand-over.ts";
 import { authApi, failApi, flattenFunctions, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import { foreignTableOf, isForeignId, type ForeignIds } from "./foreignIds.ts";
 import { idPrefix } from "./ids.ts";
@@ -140,7 +140,11 @@ export function localQueryRegistry(queries: unknown): Map<string, AnyRegisteredF
   return out;
 }
 
-/** Runs a registered query handler over a replica. Synchronous; throws like `engine.runQuery`. */
+/**
+ * Runs a registered query handler over a replica. Synchronous; throws like `engine.runQuery`. The handler gets copies of
+ * the documents (as the server's gets rows just decoded), so what it changes in them stays in its result: the reader's
+ * own may be the replica itself, or what is on screen.
+ */
 export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: LocalQueryOptions): { value: unknown; readSet: ReadSet } {
   assertLocalQuery("(local)", fn);
   const m = o.schema.manifest;
@@ -178,19 +182,20 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
     readSet.push({ table: t, index: "by_id", lo: k, hi: Uint8Array.from([...k, 0]), kind: "db" });
     const doc = o.reader.get(t, id);
     count(doc ? 1 : 0);
-    return doc;
+    return handOver(doc) as Doc | null;
   };
   const env: QueryEnv = {
     scan: (t, index, lo, hi, asc, n) => {
       const rows = o.reader.scan(t.name, index, lo, hi, asc, n);
       count(rows.length);
-      return rows;
+      // (Named: `key` is a getter of the class of a SQL row, which a spread leaves out.)
+      return rows.map((r) => ({ key: r.key, doc: handOver(r.doc) as Doc }));
     },
     pluginQuery: (kind, t, spec, arg) => {
       if (!o.reader.pluginQuery) throw unsupported(`${kind.kind} index ${t.name}.${spec.name}`);
       const out = o.reader.pluginQuery(t.name, kind, spec, arg);
       count(out.docs.length);
-      return out;
+      return { ...out, docs: out.docs.map((d) => handOver(d) as Doc) };
     },
     table,
     readSet,
@@ -250,7 +255,7 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
       throw new EmberError("AsyncHandler", "query authorize must be synchronous");
     }
   }
-  const value = syncRun("query", "(local)", () => fn.handler(ctx, a));
+  const value = answerOf(syncRun("query", "(local)", () => fn.handler(ctx, a)));
   if (value && typeof (value as PromiseLike<unknown>).then === "function") {
     Promise.resolve(value).catch(() => {});
     throw new EmberError("AsyncHandler", "query handlers must be synchronous");
