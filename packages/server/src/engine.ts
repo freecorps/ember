@@ -31,7 +31,7 @@ import {
   type RegisteredHttpAction,
   type Visibility,
 } from "./functions.ts";
-import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
+import { FOREIGN_IDS_META, foreignTableOf, isForeignId, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { answerOf, handOver } from "./hand-over.ts";
 import { idOfTable, isTableFirst } from "./table-first.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
@@ -75,7 +75,7 @@ import {
   type ScheduledReader,
   type SchedulerReader,
 } from "./scheduled.ts";
-import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
+import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_PART, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
 import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
@@ -1086,6 +1086,8 @@ class EngineImpl implements Engine {
   }
   /** Document validation (`checkDoc`): ids by physical table. */
   private readonly docValidation: ValidateOptions = { tableOfId: (id) => this.tableOfId(id) };
+  /** For the rows of a named target: an imported id was checked in its shard, and `global:main` may not have been part of the import. */
+  private readonly copyValidation: ValidateOptions = { ...this.docValidation, acceptId: isForeignId };
 
   private checkArgs(name: string, shape: ObjectShape, args: unknown) {
     const scope = this.scopeOf(name);
@@ -1489,7 +1491,7 @@ class EngineImpl implements Engine {
         const bad = checkE2eeDoc(t.e2ee, fields, this.manifest.schemaValidation ? this.docValidation : null);
         if (bad) throw new EmberError("ValidationError", bad.message, { path: bad.path });
       } else if (this.manifest.schemaValidation) {
-        const r = validate(writeShapeOf(t.manifest), fields, this.docValidation);
+        const r = validate(writeShapeOf(t.manifest), fields, t.manifest.projection ? this.copyValidation : this.docValidation);
         if (!r.ok) throw new EmberError("ValidationError", `Document for ${t.name} is invalid: ${r.path}: ${r.message}`, { path: r.path });
       }
       const size = valueSize(fields);
@@ -2521,7 +2523,11 @@ class EngineImpl implements Engine {
     };
     const component = this.componentInfo(scope);
     if (component) c.component = component;
-    if (applier) (c as Record<symbol, unknown>)[REPLICA_SQL] = (statement: string, ...params: SqlValue[]) => st.tx.exec(statement, ...params);
+    if (applier) {
+      const x = c as Record<symbol, unknown>;
+      x[REPLICA_SQL] = (statement: string, ...params: SqlValue[]) => st.tx.exec(statement, ...params);
+      x[REPLICA_PART] = <T>(fn: () => T): T => this.savepoint(st, fn);
+    }
     return c;
   }
 

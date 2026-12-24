@@ -135,7 +135,7 @@ it("a named target: what a changed row, the notice, the question and the receipt
     // The value, its entry, and the first one the time of the notice.
     expect([put("org:1", 1), put("org:2", 1), put("org:1", 2)]).toEqual([3, 2, 1]);
     const [, notice, projs] = cost(() => bucket.feed.notice(2_000));
-    expect([notice, projs]).toEqual([1, [ID]]);
+    expect([notice, projs.map((x) => x.proj)]).toEqual([1, [ID]]);
     const [read, answered, a] = ask(token);
     expect(a).toMatchObject({ rows: [{ shard: "org:1" }, { shard: "org:2" }], gone: [] });
     // The two entries, and the token.
