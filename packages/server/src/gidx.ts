@@ -135,13 +135,15 @@ export const GIDX_SOURCE_DDL: readonly string[] = [
     PRIMARY KEY (b, index_id, key, id)) WITHOUT ROWID`,
   // `ep` 0: the lane has to be opened (again), and `nonce` is the one the bucket is thought to hold ('' for none).
   // `more`: what the bucket was last told. `owed`: the bucket lost what this lane had sent, so the lane needs a resend.
+  // `hung`: after a failure (`next_at` above 0), whether the bucket gave no answer, or one that refused the call.
   `CREATE TABLE IF NOT EXISTS _ember_gidx_lanes (index_id TEXT NOT NULL, b INTEGER NOT NULL, ep INTEGER NOT NULL, nonce TEXT NOT NULL, more INTEGER NOT NULL DEFAULT 0,
-    owed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0, last_error TEXT, PRIMARY KEY (index_id, b)) WITHOUT ROWID`,
+    owed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0, hung INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+    PRIMARY KEY (index_id, b)) WITHOUT ROWID`,
   // What `work` and the resend look for. A lane at rest is in none of them, and there may be 4096 lanes per index.
   "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_closed ON _ember_gidx_lanes (index_id, next_at) WHERE ep = 0",
   "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_more ON _ember_gidx_lanes (index_id, next_at) WHERE more = 1",
   "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_owed ON _ember_gidx_lanes (index_id, b) WHERE owed = 1",
-  "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_failing ON _ember_gidx_lanes (index_id, next_at) WHERE next_at > 0",
+  "CREATE INDEX IF NOT EXISTS _ember_gidx_lanes_failing ON _ember_gidx_lanes (index_id, hung, next_at) WHERE next_at > 0",
   // `epoch`: the engine's, to which the lanes belong. `build`: the one the last finished resend covered; 0 = one is owed.
   // `since`: the env's build when the lanes were last forgotten, so that every lane is newer.
   `CREATE TABLE IF NOT EXISTS _ember_gidx_state (index_id TEXT PRIMARY KEY, epoch TEXT NOT NULL, build INTEGER NOT NULL, since INTEGER NOT NULL) WITHOUT ROWID`,
@@ -155,8 +157,8 @@ type IndexState = { epoch: string; build: number; since: number };
 type Job = { index: string | null; b: number | null; build: number; cursor: number | null; open: Uint8Array | null };
 type Bound = GidxIndex & { layout: Layout; select: string };
 
-/** A lane with something to send, not before `nextAt`: 0, unless its last call failed. */
-export type GidxWork = { index: string; b: number; nextAt: number };
+/** A lane with something to send, not before `nextAt`: 0, unless its last call failed. `hung`: that one got no answer. */
+export type GidxWork = { index: string; b: number; nextAt: number; hung?: true };
 
 export type GidxSourceOptions = {
   manifest: SchemaManifest;
@@ -347,11 +349,12 @@ export class GidxSource {
   }
 
   /**
-   * The lanes with something to send and no call in flight. First those that did not fail, up to `limit`, and of them the
-   * ones to be opened: no resend's page matters before a bucket knows of it. Then up to `failing` of the others, the soonest first:
-   * counted apart, so that buckets that do not answer hide no lane of one that does (§3.3).
+   * The lanes with something to send and no call in flight, in three groups. First up to `limit` of those that a bucket
+   * refused, the soonest first: it says `complete: false` only until their next call is due (§3.5). Then up to `limit` that did not
+   * fail, and of them first the ones to be opened: no resend's page matters before a bucket knows of it. Then up to `hung`
+   * that got no answer, the soonest first: counted apart, so that they hide no lane of a bucket that answers (§3.3).
    */
-  work(limit = Infinity, failing = limit): GidxWork[] {
+  work(limit = Infinity, hung = limit): GidxWork[] {
     if (!this.hasTables()) return [];
     const job = this.job();
     const states = this.states();
@@ -376,16 +379,15 @@ export class GidxSource {
       well(at[1], at[0]);
     }
     for (const { id } of this.indexes) if (lanes.size < limit && told(id)) for (const r of some("more = 1 AND owed = 0", id)) if (jobOf(id) !== Number(r.b)) add(id, Number(r.b));
-    const failed: GidxWork[] = [];
-    for (const { id } of failing ? this.indexes : []) {
+    const failed = (hung: boolean, limit: number): GidxWork[] => (limit ? this.indexes : []).flatMap(({ id }) => {
       const rows = this.exec(
-        `SELECT b, next_at FROM _ember_gidx_lanes l WHERE index_id = ?1 AND next_at > 0 AND (ep = 0 OR b IN (SELECT value FROM json_each(?2))
+        `SELECT b, next_at FROM _ember_gidx_lanes l WHERE index_id = ?1 AND next_at > 0 AND hung = ?6 AND (ep = 0 OR b IN (SELECT value FROM json_each(?2))
           OR EXISTS (SELECT 1 FROM _ember_gidx_out o WHERE o.b = l.b AND o.index_id = ?1) OR (?3 AND more = 1 AND owed = 0 AND b IS NOT ?4)) ORDER BY next_at LIMIT ?5`,
-        id, JSON.stringify(paged.filter(([i]) => i === id).map(([, b]) => b)), flag(told(id)), jobOf(id), most(failing),
+        id, JSON.stringify(paged.filter(([i]) => i === id).map(([, b]) => b)), flag(told(id)), jobOf(id), most(limit), flag(hung),
       );
-      for (const r of rows) if (free(id, Number(r.b))) failed.push({ index: id, b: Number(r.b), nextAt: Number(r.next_at) });
-    }
-    return [...lanes.values(), ...failed.sort((x, y) => x.nextAt - y.nextAt).slice(0, failing)];
+      return rows.filter((r) => free(id, Number(r.b))).map((r): GidxWork => ({ index: id, b: Number(r.b), nextAt: Number(r.next_at), ...(hung ? { hung } : {}) }));
+    }).sort((x, y) => x.nextAt - y.nextAt).slice(0, limit);
+    return [...failed(false, limit), ...lanes.values(), ...failed(true, hung)];
   }
 
   /**
@@ -496,18 +498,18 @@ export class GidxSource {
   }
 
   /**
-   * `call` got no answer: the lane, alone, waits until `nextAt` (of its failures in a row). One statement. `error` must not
-   * hold a key (§3.9).
+   * `call` got no answer, or one that refused it (`refused`): the lane, alone, waits until `nextAt` (of its failures in a
+   * row). One statement. `error` must not hold a key (§3.9).
    */
-  failed(call: GidxCall, error: string, nextAt: (attempts: number) => number): void {
+  failed(call: GidxCall, error: string, nextAt: (attempts: number) => number, refused = false): void {
     const k = laneKey(call.index, call.b);
     if (this.inFlight.get(k)?.call !== call) return;
     this.inFlight.delete(k);
     const at = nextAt((this.lane(call.index, call.b)?.attempts ?? 0) + 1);
     this.exec(
-      `INSERT INTO _ember_gidx_lanes (index_id, b, ep, nonce, attempts, next_at, last_error) VALUES (?, ?, 0, '', 1, ?, ?)
-       ON CONFLICT (index_id, b) DO UPDATE SET attempts = attempts + 1, next_at = excluded.next_at, last_error = excluded.last_error`,
-      call.index, call.b, at, error,
+      `INSERT INTO _ember_gidx_lanes (index_id, b, ep, nonce, attempts, next_at, hung, last_error) VALUES (?, ?, 0, '', 1, ?, ?, ?)
+       ON CONFLICT (index_id, b) DO UPDATE SET attempts = attempts + 1, next_at = excluded.next_at, hung = excluded.hung, last_error = excluded.last_error`,
+      call.index, call.b, at, flag(!refused), error,
     );
   }
 

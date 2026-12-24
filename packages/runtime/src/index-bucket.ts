@@ -9,6 +9,7 @@ import { GIDX_BUCKET_DDL, GidxBucket, q, type GidxLookup, type GidxMessage, type
 import { isSavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { DirectoryObject, dirNow, dirRandom, dirRoleText, refuse, type DirAnswer, type DirLayoutArgs, type DirRefusal } from "./directory.ts";
 import { RateWindow } from "./directory-recovery.ts";
+import { INDEX_SENDER } from "./index-sender.ts";
 
 /**
  * What a bucket admits per second (§3.5): lookups and deliveries apart, so that strangers who drive lookups cannot keep the
@@ -16,10 +17,11 @@ import { RateWindow } from "./directory-recovery.ts";
  */
 export const GIDX_LIMITS = { lookups: 400, deliveries: 500 } as const;
 /**
- * After a delivery that was shed, or refused as `old`, the indexes it named are not complete for this long: the shard tries
- * again within 60 s, and that delivery may have been the first news of a backlog.
+ * After a delivery that was shed, or refused as `old`, the indexes it named are not complete for this long: that delivery may
+ * have been the first news of a backlog, and by then the shard has tried again (§3.5): it waits at most `retryMs`, then at most
+ * a time-out for a slot, and the call is over after another. The third is for a late alarm.
  */
-export const GIDX_SHED_MS = 90_000;
+export const GIDX_SHED_MS = INDEX_SENDER.retryMs + 3 * INDEX_SENDER.timeoutMs;
 /** Rows per alarm turn of a sweep or a removal. */
 const WORK_ROWS = 1000;
 

@@ -345,11 +345,12 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
 2. **After the commit** the shard drains in the background, with the alarm as fallback. The alarm is set in the turn
    that writes the pairs, when none is due within 30 s, and a boot that finds pairs waiting sets it. Up to 500 pairs and
    1 MiB of keys per batch, **one batch in flight per lane**, at least 200 ms between two batches of a lane, up to 8
-   lanes at once. A lane that fails backs off alone, from 1 to 60 s, and until a call succeeds it is one of the *failing*
-   lanes, which share 2 slots of their own: a bucket that hangs holds a slot for the 10 s of its time-out, and must not
-   keep it from a bucket that answers. So hung buckets delay the others once, by up to 10 s for every 8 of them, until each
+   lanes at once. A lane that fails backs off alone, from 1 to 60 s. If its call got no answer, then until one does it is
+   one of the *hung* lanes, which share 2 slots of their own: a bucket that hangs holds a slot for the 10 s of its time-out,
+   and must not keep it from a bucket that answers. A bucket that refused a call has answered, so its lane is not one of
+   them, and goes before all others once its wait is over (§3.5 says why). So hung buckets delay the others once, by up to 10 s for every 8 of them, until each
    has failed for the first time. A run takes nothing new at its end and waits for the calls under way, so it starts no
-   failing lane in its last 10 s: the next run begins with them. Only a run that ends by its number of requests can still
+   hung lane in its last 10 s: the next run begins with them. Only a run that ends by its number of requests can still
    wait for one, up to 10 s: that takes 400 requests in less than 20 s, which is a long resend, not commits. Nothing is
    ever parked: a batch cannot fail because of its data. A batch also ends once the rows it reads are 1 MiB: a short key may be of a row that has a long one now.
    The alarm starts such a run and does not wait for it, since the platform runs no other alarm meanwhile and jobs would
@@ -421,8 +422,12 @@ source left from earlier epochs are void. A new tenant's first contact says so a
   way. How late, per index, is in `ember index status`; a failing drain also shows in that shard's `inspect`. A handler
   for which a lost event matters lets the provider retry, or runs the provider's own resync when the mailbox is added.
 - **A bucket that shed a delivery, or answered `old` to one, says `complete: false`** for that index until 90 s after
-  the last one: a shard tries again within 60 s, and the refused batch may be the first news of a backlog. It is kept in
-  memory; after a restart, the next shed or the next batch tells it again.
+  the last one, since the refused batch may be the first news of a backlog. By then the shard has tried again: its wait
+  is at most 60 s; then its lane takes the next free slot (§3.3), at most 10 s later, as no call holds one longer; and
+  that call is over after another 10 s. The last 10 s are for a late alarm. Another refusal starts the 90 s again. What is
+  left is exception (a) of §4: the second call gets no answer, though the bucket answers lookups; 8 more calls that hang for the
+  first time stand before it, which adds 10 s each time; or the shard cannot run. It is kept in memory; after a restart,
+  the next shed or the next batch tells it again.
 - **Authority.** The answer crosses tenants, so `ctx.directory` works in HTTP actions and internal actions. A public
   `action()` gets `DirectoryForbidden`, also when a cron or the scheduler runs it, and has to call an internal action on
   purpose. In a component the same rule holds, and it sees only its own tables' indexes.

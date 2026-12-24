@@ -10,20 +10,22 @@ import type { DoSqlDriver } from "./sql-driver.ts";
 export const INDEX_SENDER = {
   /** Lanes with a call under way. Each call holds up to 1 MiB of keys. */
   lanes: 8,
-  /** And beside them, of lanes whose last call failed: a bucket that hangs holds a slot for `timeoutMs`, and must not keep one from the others. */
-  failing: 2,
+  /** And beside them, of lanes whose last call got no answer: a bucket that hangs holds a slot for `timeoutMs`, and must not keep one from the others. */
+  hung: 2,
   /** Between two calls of a lane, so that a burst of commits is one batch. */
   paceMs: 200,
   /** The alarm behind a drain that runs in memory. */
   fallbackMs: 30_000,
   timeoutMs: 10_000,
+  /** The longest wait of a lane between two calls that failed (`backoffMs`; the wait that a bucket asks for is 2 s at most). */
+  retryMs: 60_000,
   /** One run: then the alarm goes on, in an invocation of its own (the platform's limit is 1,000 calls in one). */
   runCalls: 400,
   runMs: 20_000,
 };
 
 /** After `attempts` failures in a row: 1 s doubled each time up to 60 s, less up to a fifth. */
-const backoffMs = (attempts: number): number => Math.min(60_000, 1000 * 2 ** Math.min(attempts - 1, 6)) * (1 - Math.random() / 5);
+const backoffMs = (attempts: number): number => Math.min(INDEX_SENDER.retryMs, 1000 * 2 ** Math.min(attempts - 1, 6)) * (1 - Math.random() / 5);
 
 /** Meta: what the buckets have of this shard stopped being true while it knew of no open layout. Every one hears of it once it does (§3.6). */
 const BROKEN = "gidx_broken";
@@ -40,7 +42,7 @@ class Pause {
   }
 }
 
-type Group = { calls: GidxCall[]; failing: boolean };
+type Group = { calls: GidxCall[]; hung: boolean };
 type Env = { EMBER_GIDX?: unknown; EMBER_DIRECTORY_SECRET?: unknown };
 type Digests = Awaited<ReturnType<typeof gidxDigests>>;
 
@@ -109,8 +111,8 @@ export class IndexSender {
   private wake: (() => void) | null = null;
   /** A commit left pairs in this turn: a run starts as it ends. */
   private kicked = false;
-  /** Lanes with a call under way (`failing`: whose last one failed), and when each lane's last one left. */
-  private readonly busy = { well: 0, failing: 0 };
+  /** Lanes with a call under way (`hung`: whose last one got no answer), and when each lane's last one left. */
+  private readonly busy = { well: 0, hung: 0 };
   private readonly left = new Map<string, number>();
   /** The alarm behind the runs. It stays until it fires, also when nothing waits any more: so commits write one alarm in 30 s, not one each. */
   private fallback = 0;
@@ -324,19 +326,19 @@ export class IndexSender {
 
   /**
    * The calls that may leave now, by bucket. `wait`: ms until a lane that only waits for its pace. `step`: a part of the
-   * resend was done, so there may be more. `failing`: whether lanes that failed may go. Not in the end of a run, which
+   * resend was done, so there may be more. `hung`: whether lanes that got no answer may go. Not in the end of a run, which
    * would wait for one that hangs and start nothing else meanwhile; the next run begins with them.
    */
-  private next(failing: boolean): { groups: Array<Group & { b: number }>; wait: number | null; step: boolean } {
+  private next(hung: boolean): { groups: Array<Group & { b: number }>; wait: number | null; step: boolean } {
     const s = this.source!;
     const now = Date.now();
     const groups = new Map<string, Group & { b: number }>();
     let wait: number | null = null;
-    const room = { well: INDEX_SENDER.lanes - this.busy.well, failing: failing ? INDEX_SENDER.failing - this.busy.failing : 0 };
+    const room = { well: INDEX_SENDER.lanes - this.busy.well, hung: hung ? INDEX_SENDER.hung - this.busy.hung : 0 };
     for (const [k, at] of this.left) if (at + INDEX_SENDER.paceMs <= now) this.left.delete(k);
     try {
-      for (const w of s.work(room.well && room.well + this.left.size, room.failing && room.failing + this.left.size)) {
-        const kind = w.nextAt ? "failing" : "well";
+      for (const w of s.work(room.well && room.well + this.left.size, room.hung && room.hung + this.left.size)) {
+        const kind = w.hung ? "hung" : "well";
         if (w.nextAt > now || !room[kind]) continue;
         const lane = `${w.index}/${w.b}`;
         const paced = this.left.get(lane);
@@ -350,14 +352,14 @@ export class IndexSender {
         this.left.set(lane, now);
         const group = groups.get(`${kind}/${w.b}`);
         if (group) group.calls.push(call);
-        else groups.set(`${kind}/${w.b}`, { b: w.b, calls: [call], failing: kind === "failing" });
+        else groups.set(`${kind}/${w.b}`, { b: w.b, calls: [call], hung: !!w.hung });
       }
     } catch (e) {
       // Those before it were not sent: their lanes are free again.
       s.reset();
       throw e;
     }
-    for (const g of groups.values()) this.busy[g.failing ? "failing" : "well"] += g.calls.length;
+    for (const g of groups.values()) this.busy[g.hung ? "hung" : "well"] += g.calls.length;
     const out = [...groups.values()];
     if (!room.well || this.pauses.step.until > now) return { groups: out, wait, step: false };
     // Room is left: the next buckets after a broken history, or the next page of a resend.
@@ -378,20 +380,20 @@ export class IndexSender {
   }
 
   /** One request: a bucket's calls, and their answers, saved together. */
-  private async deliver(b: number, { calls, failing }: Group): Promise<void> {
+  private async deliver(b: number, { calls, hung }: Group): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let late = false;
-    let out: { replies: GidxReply[] } | { error: string; afterMs: number };
+    let out: { replies: GidxReply[] } | { error: string; afterMs: number; refused: boolean };
     try {
       // The time counts from here: also the key's import may never settle.
       const over = new Promise<never>((_, no) => (timer = setTimeout(() => ((late = true), no(new Error(`no answer in ${INDEX_SENDER.timeoutMs / 1000} s`))), INDEX_SENDER.timeoutMs)));
       const r = await Promise.race([this.messages(b, calls).then((m) => (late ? over : this.host.send(b, m))), over]);
-      out = r.ok ? { replies: r.replies } : { error: `${r.code}: ${r.message}`, afterMs: (r as { retryAfterMs?: number }).retryAfterMs ?? 0 };
+      out = r.ok ? { replies: r.replies } : { error: `${r.code}: ${r.message}`, afterMs: (r as { retryAfterMs?: number }).retryAfterMs ?? 0, refused: true };
     } catch (e) {
-      out = { error: `Unavailable: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300), afterMs: 0 };
+      out = { error: `Unavailable: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300), afterMs: 0, refused: false };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      this.busy[failing ? "failing" : "well"] -= calls.length;
+      this.busy[hung ? "hung" : "well"] -= calls.length;
     }
     // Refused, or restored, since: the tables are not this instance's to write. The next one sends it again.
     if (this.host.sendsAs() === null) return this.source!.reset();
@@ -401,8 +403,8 @@ export class IndexSender {
       calls.forEach((c, i) => {
         const reply = "error" in out ? null : out.replies[i]!;
         if (reply?.ok || (reply && reply.why !== "old")) return s.answer(c, reply, this.host.epoch());
-        const [error, afterMs] = "error" in out ? [out.error, out.afterMs] : ["old: this version's build is from before the index was removed", 0];
-        s.failed(c, error, (attempts) => now + Math.max(afterMs, backoffMs(attempts)));
+        const { error, afterMs, refused } = "error" in out ? out : { error: "old: this version's build is from before the index was removed", afterMs: 0, refused: true };
+        s.failed(c, error, (attempts) => now + Math.max(afterMs, backoffMs(attempts)), refused);
       });
     // The usual batch, and a failure, are one statement: a transaction's guard would cost two rows more.
     if (calls.length === 1 && ("error" in out || s.answersInOne(calls[0]!, out.replies[0]!))) this.alone(record);

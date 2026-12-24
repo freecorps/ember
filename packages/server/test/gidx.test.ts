@@ -131,7 +131,7 @@ describe("from a commit to the bucket", () => {
     s.insert({ k: "a", n: 1 });
     const lost = w.send(s, BY_K, 0)!;
     s.source.failed(lost.call, "Unavailable", () => 1234);
-    expect(s.source.work().sort((a, b) => b.nextAt - a.nextAt)).toEqual([{ index: BY_K, b: 0, nextAt: 1234 }, { index: BY_N_K, b: 0, nextAt: 0 }]);
+    expect(s.source.work().sort((a, b) => b.nextAt - a.nextAt)).toEqual([{ index: BY_K, b: 0, nextAt: 1234, hung: true }, { index: BY_N_K, b: 0, nextAt: 0 }]);
     const again = w.send(s, BY_K, 0)!;
     expect(again.msg).toEqual(lost.msg);
     expect([w.receive(lost), w.receive(again)]).toEqual([{ ok: true, ep: 1 }, { ok: true, ep: 1 }]);
@@ -212,7 +212,11 @@ describe("from a commit to the bucket", () => {
     expect(s.source.work(100, 0)).toHaveLength(27);
     expect(s.source.work(4, 2).map((x) => x.nextAt)).toEqual([0, 0, 0, 0, 60_000, 60_000]);
     s.source.failed(w.send(s, five[4]!.call.index, five[4]!.call.b)!.call, "Unavailable", () => 5000);
-    expect(s.source.work(0, 1)).toEqual([{ index: five[4]!.call.index, b: five[4]!.call.b, nextAt: 5000 }]);
+    expect(s.source.work(0, 1)).toEqual([{ index: five[4]!.call.index, b: five[4]!.call.b, nextAt: 5000, hung: true }]);
+    // A bucket that refused has answered: its lane comes first, and not among those that got no answer.
+    s.source.failed(w.send(s, five[3]!.call.index, five[3]!.call.b)!.call, "DirectoryBusy", () => 9000, true);
+    expect(s.source.work(2, 1).map((x) => [x.nextAt, x.hung])).toEqual([[9000, undefined], [0, undefined], [0, undefined], [5000, true]]);
+    expect(s.source.work(0, 1).map((x) => x.nextAt)).toEqual([5000]);
   });
 
   test("a lane that failed and has nothing left to say is no work: its page went with a restart, and the row is gone", () => {

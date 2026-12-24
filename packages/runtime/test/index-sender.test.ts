@@ -259,6 +259,33 @@ describe("a bucket that does not answer", () => {
     }
   });
 
+  it("a bucket that refused a delivery hears of it again in time, however many others hang", async () => {
+    const [org, { some, other }] = [fresh(), spread(16)];
+    const { timeoutMs } = INDEX_SENDER;
+    INDEX_SENDER.timeoutMs = 700;
+    try {
+      const down = new Set(some.map(bucketOf));
+      let [refused, again] = [0, 0];
+      network(async (a, pass) => {
+        if (down.has(a.b)) return new Promise(() => {});
+        if (refused) return (again ||= Date.now()), pass();
+        refused = Date.now();
+        return { ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 1000 } as unknown as Awaited<ReturnType<Receive>>;
+      });
+      await run(org, "put", { addresses: some });
+      await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]!.failing).toBe(16));
+      // 16 lanes to try now, two at a time: 5.6 s, and all of them due before the one that was refused.
+      await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0");
+      await run(org, "put", { addresses: [other] });
+      await until(() => expect(again).toBeGreaterThan(0));
+      // Its wait, and at most a time-out for a slot.
+      expect(again - refused).toBeLessThan(1000 + INDEX_SENDER.timeoutMs + 200);
+      await until(async () => expect(await claims(other)).toEqual([org]));
+    } finally {
+      INDEX_SENDER.timeoutMs = timeoutMs;
+    }
+  });
+
   it("a run starts no failing lane that could outlast it: the commits to a bucket that answers do not wait for one", async () => {
     const [org, { some, other }] = [fresh(), spread(3)];
     const { timeoutMs, runMs } = INDEX_SENDER;
@@ -390,7 +417,7 @@ describe("the alarm of a shard with nothing to send", () => {
 });
 
 describe("a step that throws", () => {
-  type Sender = { gidx: { busy: { well: number; failing: number }; source: Record<"resend" | "call", (...a: unknown[]) => unknown> } };
+  type Sender = { gidx: { busy: { well: number; hung: number }; source: Record<"resend" | "call", (...a: unknown[]) => unknown> } };
   const sender = <T>(name: string, fn: (g: Sender["gidx"]) => T) => inside(name, (i) => fn((i as unknown as Sender).gidx));
   /** `what` throws until the function it answers is called; how often it was tried. */
   const broken = async (name: string, what: "resend" | "call") => {
@@ -418,7 +445,7 @@ describe("a step that throws", () => {
     await run(org, "put", { addresses: [a] });
     await delivered(org);
     await sleep(2000);
-    expect([page.tries() >= 2 && page.tries() <= 3, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, failing: 0 }]);
+    expect([page.tries() >= 2 && page.tries() <= 3, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, hung: 0 }]);
     await page.undo();
     await walked(org, 1);
     expect(await claims(a)).toEqual([org]);
@@ -431,7 +458,7 @@ describe("a step that throws", () => {
     await run(org, "put", { addresses: [a] });
     for (let i = 0; i < 12; i++) await run(org, "put", { addresses: [addr("b")] });
     await sleep(2300);
-    expect([call.tries() >= 2 && call.tries() <= 4, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, failing: 0 }]);
+    expect([call.tries() >= 2 && call.tries() <= 4, await sender(org, (g) => ({ ...g.busy }))]).toEqual([true, { well: 0, hung: 0 }]);
     await call.undo();
     await until(async () => expect(await claims(a)).toEqual([org]));
   });
