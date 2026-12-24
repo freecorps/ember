@@ -1102,10 +1102,6 @@ export class Held {
     if (bad) return bad;
     const parts = [...plan.elements, ...plan.callbacks.map((c) => this.a.callbackOf(c.fn)!)];
     // (First what needs no word of what the code does: that is asked of all that it calls.)
-    for (const y of parts) {
-      const at = this.early(y);
-      if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)})`;
-    }
     const hooks = callers.afterHandlers();
     if (!Array.isArray(hooks)) return `what \`${norm(hooks, 40)}\` (${this.a.where(hooks)}) runs after the handler is not seen`;
     const after: Array<[Catcher, FnNode | ts.Node]> = [];
@@ -1125,6 +1121,8 @@ export class Held {
       const [d] = changes.keys();
       if (writes.size) return `an element writes \`${[...writes][0]}\``;
       if (d) return `an element changes ${typeof d === "string" ? "what is outside it" : `\`${norm(d, 40)}\` (${this.a.where(d)})`}`;
+      const at = this.early(y);
+      if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)})`;
       merge(later, this.later(y));
     }
     for (const [c, y] of after) {
