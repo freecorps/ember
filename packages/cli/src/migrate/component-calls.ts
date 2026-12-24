@@ -80,10 +80,7 @@ export function entryFindings(used: ReadonlyMap<string, { file: string; line: nu
     return { ...at, severity: "review", code: "component-entry", message: `${from} is ${to}/convex now: add ${to} to package.json, and read "Coming from Convex" in its README, which says what is not as in Convex (${readmeUrl(to)})` };
   });
 }
-/**
- * What is said of the uses of a component's classes: a method that the entry has not, and a batch of a workpool that may be undone in part.
- * (Ember's takes 1,000 items a transaction, each undone alone; Convex's splits only past 8 MB.)
- */
+/** What is said of the uses of a component's classes: a method that the entry has not. */
 export function entryItems(a: Analysis): void {
   const visit = (n: ts.Node): void => {
     ts.forEachChild(n, visit);
@@ -91,11 +88,6 @@ export function entryItems(a: Analysis): void {
       const own = a.components.memberOf(n);
       if (own && !own.is) a.find(n.name, "manual", "convex-component", `\`${own.name}\` of ${own.of.from}: ${own.of.module} does not have it. What is not there, and what differs: "Coming from Convex" in the README of ${own.of.entry.to}`);
     }
-    if (!ts.isCallExpression(n) || !a.components.turnCtx(n)) return;
-    const { name, of } = a.components.called(n)!;
-    const isBatch = of.from === "@convex-dev/workpool" && name.endsWith("Batch") && !n.arguments.some((x) => ts.isArrayLiteralExpression(skipOuter(x)) && !(skipOuter(x) as ts.ArrayLiteralExpression).elements.some(ts.isSpreadElement));
-    const by = isBatch && a.isInSync(n) ? a.held.swallowed(n) : undefined;
-    if (by) a.find(n, "manual", "component-batch", `\`${norm(n, 60)}\`: its failure may be caught at ${a.where(by)}. Of more than 1,000 items, those before the thousand that failed stay in the pool, where Convex undoes them all: let the error end the mutation, or enqueue at most 1,000 at a time`);
   };
   a.eachFile(visit);
 }

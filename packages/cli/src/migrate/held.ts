@@ -1276,7 +1276,7 @@ export class Held {
   }
   private readonly swallows = new Map<ts.Expression, ts.Node | undefined>();
   /** Where an error of `n` may be caught with the mutation going on: in its function, or in one that calls it. */
-  swallowed(n: ts.Expression): ts.Node | undefined {
+  private swallowed(n: ts.Expression): ts.Node | undefined {
     if (!this.swallows.has(n)) this.swallows.set(n, this.catchers(n).next().value?.node);
     return this.swallows.get(n);
   }
