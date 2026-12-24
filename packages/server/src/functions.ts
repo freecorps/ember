@@ -167,7 +167,7 @@ export interface ActionAuth<Claims = AnyClaims> {
  * also see the jobs this mutation scheduled or cancelled so far.
  */
 export interface Scheduler extends SchedulerReader {
-  /** Schedules `fn` to run `delayMs` after this mutation commits. Returns the job id. */
+  /** Schedules `fn` to run `delayMs` after this mutation commits, with a copy of `args`. Returns the job id. */
   runAfter<F extends SchedulableReference>(delayMs: number, fn: F, ...args: OptionalRestArgs<F>): string;
   /** Schedules `fn` at `timestamp` (ms since epoch, or a Date). */
   runAt<F extends SchedulableReference>(timestamp: number | Date, fn: F, ...args: OptionalRestArgs<F>): string;

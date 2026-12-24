@@ -317,8 +317,8 @@ export function copyValue(x: unknown, meter?: { bytes: number; limit: number }, 
   return out;
 }
 /**
- * What a nested `ctx.runQuery`/`ctx.runMutation` is given, and what it gives, as the other side gets it: a copy, as in
- * Convex. Neither side sees what the other changes in it afterwards, nor may it change an object of the module that came
+ * What a nested `ctx.runQuery`/`ctx.runMutation` is given, and what it gives, as the other side gets it, and what a job is
+ * scheduled with: a copy, as in Convex. Neither side sees what the other changes in it afterwards, nor may it change an object of the module that came
  * with it, which the calls of every shard of the isolate share.
  */
 function handOver(x: unknown): unknown {
@@ -1832,7 +1832,7 @@ class EngineImpl implements Engine {
    */
   private schedulerReader(tx: TxState, touched: Set<string> | undefined, own?: { scheduled: Job[]; cancelled: string[]; now: number }): SchedulerReader {
     const { readSet } = tx;
-    const pendingOf = (j: Job): ScheduledFunction => ({ id: j.id, _creationTime: own!.now, name: j.fn, args: j.args, scheduledTime: j.runAt, state: { kind: "pending" }, attempts: 0 });
+    const pendingOf = (j: Job): ScheduledFunction => ({ id: j.id, _creationTime: own!.now, name: j.fn, args: handOver(j.args), scheduledTime: j.runAt, state: { kind: "pending" }, attempts: 0 });
     const cancel = (j: ScheduledFunction): ScheduledFunction =>
       own?.cancelled.includes(j.id) && j.state.kind === "pending" ? { ...j, state: { kind: "canceled" }, completedTime: own.now } : j;
     return {
@@ -2443,8 +2443,10 @@ class EngineImpl implements Engine {
   /** `ctx.scheduler` of a mutation: what it schedules or cancels goes in `st` (written with its commit). */
   private mutationScheduler(scope: Scope, st: MutationState) {
     const { now, random, scheduled, cancelled } = st;
-    const schedule = (runAt: number, ref: unknown, jobArgs: unknown): string => {
+    const schedule = (runAt: number, ref: unknown, given: unknown): string => {
       alive(st.tx);
+      // (The runtime encodes them with the commit: until then the caller may change what it gave.)
+      const jobArgs = handOver(given ?? {});
       // Names resolve relative to the scheduling scope; the job stores the absolute name (and so runs in its scope).
       const r = resolveReference(scope.path, ref as AnyFunctionReference);
       const target = r.name;
@@ -2455,13 +2457,13 @@ class EngineImpl implements Engine {
         throw new EmberError("FunctionNotFound", `Cannot schedule ${target}: function not found`);
       }
       if (f.type !== "mutation" && f.type !== "action") throw new EmberError("InvalidFunction", `Cannot schedule ${target}: only mutations and actions can be scheduled`);
-      this.checkArgs(target, f.e2ee ? this.e2eeArgs(target, f, jobArgs) : f.args, jobArgs ?? {});
+      this.checkArgs(target, f.e2ee ? this.e2eeArgs(target, f, jobArgs) : f.args, jobArgs);
       if (!Number.isFinite(runAt)) throw new EmberError("ValidationError", "Scheduled time must be a finite number");
       const usage = st.tx.usage;
       usage.functionsScheduled++;
-      usage.scheduledFunctionArgsBytes += valueSize(jobArgs ?? {});
+      usage.scheduledFunctionArgsBytes += valueSize(jobArgs);
       const id = makeId("job", now, random);
-      scheduled.push({ id, fn: target, args: jobArgs ?? {}, runAt, kind: f.type });
+      scheduled.push({ id, fn: target, args: jobArgs, runAt, kind: f.type });
       return id;
     };
     const reader = this.schedulerReader(st.tx, undefined, { scheduled, cancelled, now });
