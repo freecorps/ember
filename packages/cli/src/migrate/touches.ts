@@ -326,20 +326,28 @@ export class Database {
     const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
     return init ? to(init) : this.addMembers(x, out) ? out : lost();
   }
-  /** Whether the app has functions under names that no code writes: `Object.fromEntries(names.map((name) => [name, () => …]))`. */
-  private isKeyed(): boolean {
-    if (this.keyed === undefined) {
+  /**
+   * Whether the app has functions under names that no code writes: `Object.fromEntries(names.map((name) => [name, () => …]))`. `t`, of
+   * a package: in what may be one, by the type that such an object has where it is made.
+   */
+  private isKeyed(t?: ts.Type): boolean {
+    if (!this.keyed) {
       const { checker } = this.a;
-      this.keyed = false;
+      const keyed: Array<ts.Type | undefined> = (this.keyed = []);
       const visit = (n: ts.Node): void => {
-        if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "fromEntries") this.keyed ||= checker.getIndexInfosOfType(checker.getTypeAtLocation(n)).some((i) => i.type.getCallSignatures().length > 0);
+        if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "fromEntries" && checker.getIndexInfosOfType(checker.getTypeAtLocation(n)).some((i) => i.type.getCallSignatures().length > 0)) {
+          // (`... as Desk`, `const desk: Desk = ...`. Put in another object, it is of that.)
+          let at: ts.Expression = n;
+          for (; at.parent.kind === ts.SyntaxKind.ParenthesizedExpression || ts.isAsExpression(at.parent) || ts.isSatisfiesExpression(at.parent) || ts.isNonNullExpression(at.parent); at = at.parent as ts.Expression) keyed.push(checker.getTypeAtLocation(at));
+          keyed.push(checker.getTypeAtLocation(at), ts.isSpreadAssignment(at.parent) ? undefined : (checker.getContextualType(at) ?? checker.getTypeAtLocation(at)));
+        }
         ts.forEachChild(n, visit);
       };
       this.a.eachFile(visit);
     }
-    return this.keyed;
+    return t ? this.keyed.some((k) => !k || !!(k.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable)) || this.a.checker.isTypeAssignableTo(k, t)) : this.keyed.length > 0;
   }
-  private keyed: boolean | undefined;
+  private keyed: Array<ts.Type | undefined> | undefined;
   /** The functions in `e`, by its type, where they are Convex's or a package's: `this.ctx`, of `{ runQuery: QueryCtx["runQuery"] }`. */
   private addMembers(e: ts.Expression, out: Code): boolean {
     const { checker } = this.a;
@@ -491,8 +499,10 @@ export class Database {
     if (own ? !own.length || !own.every((f) => isTheirs(f) && !f.asteriskToken) : !isTheirs(d)) return false;
     if (this.goesOnIn(a.checker.getTypeAtLocation(x), true) || a.ctxPath(callee) || this.isQuery(x) || x.arguments.some((e) => this.hasCode(e))) return false;
     if (own) return true;
-    const made = this.givenToMake(callee) ?? (ts.isPropertyAccessExpression(callee) ? this.writtenAs(callee.name.text, a.checker.getTypeAtLocation(callee.expression), false) : undefined);
-    return made?.length === 0;
+    const made = this.givenToMake(callee);
+    if (made || !ts.isPropertyAccessExpression(callee)) return made?.length === 0;
+    const on = a.checker.getTypeAtLocation(callee.expression);
+    return !this.isKeyed(on) && this.writtenAs(callee.name.text, on, false)?.length === 0;
   }
   /** Whether a type has a Promise, or something that is run step by step; `isResult`: or does not say what it is. */
   private goesOnIn(t: ts.Type, isResult = false, depth = 0): boolean {
@@ -581,7 +591,7 @@ export class Database {
     if (!(d ? ts.isTypeElement(d) || ts.isClassElement(d) || ts.isObjectLiteralElement(d) : isAny)) return undefined;
     // (What each call gives is asked first, but for what is Convex's or a package's: `{ runQuery: QueryCtx["runQuery"] }`.)
     if (this.givenFor(x) && (!by || this.a.inProject(by))) return undefined;
-    if (this.isKeyed()) return undefined;
+    if (this.isKeyed(by && !this.a.inProject(by) ? t : undefined)) return undefined;
     const all = this.writtenAs(x.name.text, t, false, undefined, (e) => !!this.a.ctxPath(e));
     // (An `any` that has none of the app may be its own by a way that is not seen: only what Convex or a package says is theirs, or goes by a name of Convex's query.)
     return all?.length || QUERY_TERMINALS.has(x.name.text) || (d && !this.a.inProject(d)) || (by && !this.a.inProject(by)) ? all : undefined;

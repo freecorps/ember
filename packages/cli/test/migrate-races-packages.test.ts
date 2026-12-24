@@ -85,15 +85,31 @@ const GOES_ON: ReadonlyArray<readonly [what: string, body: string]> = [
   ["is one of the app, by an interface of it, that hands the function to a package", `${S} interface Desk { send(o: { by: string; done: () => void }): number } const deskOf = (kind: string): Desk => (kind === "a" ? { send: (o) => laterWith({}, o) } : { send: () => 0 }); const desks = new Map<string, Desk>([["a", deskOf("a")]]); desks.get("a")!.send({ by: "x", done: () => { shelf.at = "b"; } }); ${READ}`],
   ["is called after a wait, beside the hash", `${S} ${TAG} return (await Promise.all([tag(), (async () => { for (let i = 0; i < 4; i++) await null; stamp(shelf); return ""; })()]))[0];`],
 ];
+/** An app that has functions under names that no code writes: only what may be one of these is not found then. */
+const KEYED = `const LINES = Object.fromEntries(["a", "b"].map((n) => [n, (x: string) => x + n]));\nexport const lineOf = (n: string) => LINES[n]?.("x");\n`;
+const JOB = `const go = async (x: { at: string }) => { for (let i = 0; i < 4; i++) await null; x.at = "b"; }; const run = (x: { at: string }) => { void go(x); return 1; };`;
+const KEYED_ON: ReadonlyArray<readonly [what: string, body: string]> = [
+  ["is given a function that changes what a list has", `${S} const kept: Array<{ at: string }> = []; kept.push(shelf); later({}, () => { kept[0]!.at = "b"; }); ${READ}`],
+  ["is given the object, and does not say what it gives", `${S} anyOf(shelf); ${READ}`],
+  ["is given a function that has the object", `${S} later({}, () => { shelf.at = "b"; }); ${READ}`],
+  ["is one of the app under such a name, said to be the package's", `${S} ${JOB} const job = Object.fromEntries(["run"].map((n) => [n, run])) as unknown as Job; job.run(shelf); ${READ}`],
+  ["is one of the app under such a name, by an `any`", `${S} ${JOB} const all: any = Object.fromEntries(["run"].map((n) => [n, run])); const job: Job = all; job.run(shelf); ${READ}`],
+  ["is one of the app under such a name, put in another object", `${S} ${JOB} const job = { ...Object.fromEntries(["run"].map((n) => [n, run])) } as unknown as Job; job.run(shelf); ${READ}`],
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
-describe.each([["is done with what it is given", DONE, false], ["may go on", GOES_ON, true]] as const)("a package's function before a hash %s", (_, cases, isItem) => {
+describe.each([
+  ["is done with what it is given", DONE, false, ""],
+  ["may go on", GOES_ON, true, ""],
+  ["is done, where functions have names that no code writes", DONE, false, KEYED],
+  ["may go on, where functions have names that no code writes", KEYED_ON, true, KEYED],
+] as const)("a package's function before a hash %s", (_, cases, isItem, more) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
     const using = `import { anyOf, busOf, d, jobOf, later, laterWith, listOf, mark, sizeOf, stamp, type Job, type Type } from "desk"; import { linesOf, plain, send, type Layout, type Row } from "@acme/shared"; ${HEAD}`;
-    a = await app(`races-packages-${isItem}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, body], i) => `${PRE(i)}export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body.replace(/\bhash\(/g, `hash${i}(`)} } });\n`).join("")}`, { ...DESK, ...PRINT });
+    a = await app(`races-packages-${isItem}-${!!more}`, `${using}const encoder = new TextEncoder();\n${more}${cases.map(([, body], i) => `${PRE(i)}export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body.replace(/\bhash\(/g, `hash${i}(`)} } });\n`).join("")}`, { ...DESK, ...PRINT });
     out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
   });
   it.each(cases.map(([what], i) => [what, i] as const))("%s", (_, i) => {
