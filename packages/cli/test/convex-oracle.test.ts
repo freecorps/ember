@@ -16,3 +16,23 @@ export const outer = mutation({ args: { id: v.id("docs") }, handler: async (ctx,
   const out = await compare(a, [{ fn: "outer", kind: "mutation" }]);
   expect(out.outer!.original).toEqual([{ value: [["outer"], "secret"] }, { value: [["outer"], "secret"] }]);
 });
+
+test("what a nested mutation left under way is undone with the one that ran it", async () => {
+  const a = await app(
+    "oracle-left",
+    `${HEAD}import { makeFunctionReference } from "convex/server";
+const call = (name: string) => makeFunctionReference<"mutation">("b:" + name);
+export const inner = mutation({ args: {}, handler: async (ctx) => { void ctx.db.insert("audit", { by: "inner" }); return null; } });
+export const later = mutation({ args: {}, handler: async (ctx) => { void ctx.db.query("audit").collect().then(() => ctx.db.insert("audit", { by: "later" })); return null; } });
+export const middle = mutation({ args: { name: v.string() }, handler: async (ctx, { name }) => { await ctx.runMutation(call(name), {}); throw new Error("no"); } });
+export const outer = mutation({ args: { id: v.id("docs") }, handler: async (ctx) => {
+  for (const name of ["inner", "later"]) try { await ctx.runMutation(call("middle"), { name }); } catch {}
+  for (let i = 0; i < 5; i++) await ctx.db.query("docs").collect();
+  await ctx.runMutation(call("inner"), {});
+  return (await ctx.db.query("audit").collect()).map((x) => x.by);
+} });
+`,
+  );
+  const out = await compare(a, [{ fn: "outer", kind: "mutation" }]);
+  expect(out.outer!.original).toEqual([{ value: ["inner"] }, { value: ["inner"] }]);
+});

@@ -660,10 +660,10 @@ export const functions = {
   lib: {
     /** Enqueues items in this shard's pool (in the caller's transaction). Returns their ids, in order. */
     enqueue: mutation({
-      args: { items: v.array(itemValidator), ...optionsArgs },
+      args: { items: v.array(itemValidator), /** From a mutation, whose own limits bound it: any number of items. */ whole: v.optional(v.boolean()), ...optionsArgs },
       returns: v.array(v.string()),
       handler: (ctx, a) => {
-        if (a.items.length > ENQUEUE_MAX) bad(`at most ${ENQUEUE_MAX} items per enqueue`);
+        if (!a.whole && a.items.length > ENQUEUE_MAX) bad(`at most ${ENQUEUE_MAX} items per enqueue`);
         const p = pool(ctx);
         const before = settingsOf(ctx, p);
         // Only what differs from the stored row is written (the helper sends its options with every enqueue).

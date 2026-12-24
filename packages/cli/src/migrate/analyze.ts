@@ -316,7 +316,7 @@ export const keyOf = (name: ts.Node | undefined): string | undefined => {
 };
 const propName = (p: ts.ObjectLiteralElementLike): string | undefined => keyOf(p.name);
 /** The member that an object gets under a name, unless a spread or a computed key after it may give it another. */
-function lastOf(o: ts.ObjectLiteralExpression, name: string): ts.ObjectLiteralElementLike | undefined {
+export function lastOf(o: ts.ObjectLiteralExpression, name: string): ts.ObjectLiteralElementLike | undefined {
   const p = o.properties.findLast((x) => ts.isSpreadAssignment(x) || [undefined, name].includes(propName(x)));
   return p && !ts.isSpreadAssignment(p) && propName(p) === name ? p : undefined;
 }

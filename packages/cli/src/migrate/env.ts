@@ -5,7 +5,7 @@
 // review finding for each: a secret read by a query reaches clients, and belongs in an action.
 
 import ts from "typescript";
-import { keyOf, skipOuter, type Analysis, type Finding } from "./analyze.ts";
+import { keyOf, outerOf, skipOuter, type Analysis, type Finding } from "./analyze.ts";
 import { reindent } from "./edits.ts";
 
 export interface InstalledComponent {
@@ -28,7 +28,7 @@ export interface ConvexAppConfig {
   line: number;
   /** Identifiers `env`'s validators use besides `v` (a helper of the file: not carried over). */
   foreign: string[];
-  /** `app.use(...)` calls: Convex components, which still need a person. */
+  /** `app.use(...)` calls, and what else is done with the app: Convex components, which still need a person. */
   uses: number;
   /** Of those, the ones whose argument is imported: the module, and the name given in `use` ("": none; null: one that cannot be read here). */
   installed: InstalledComponent[];
@@ -96,7 +96,35 @@ export function readConvexAppConfig(fileName: string, text: string): ConvexAppCo
     ts.forEachChild(n, visit);
   };
   visit(sf);
+  out.uses += otherUses(sf, held);
   return out;
+}
+
+/** How often the app is in anything but `app.use(...)`, a `const` of the file and the default export: `app["use"](x)`, `pools(app)`. */
+function otherUses(sf: ts.SourceFile, held: (e: ts.Expression) => ts.Expression): number {
+  /** `defineApp(…)`, or what a chain of `.use(…)` on it gives. */
+  const isApp = (e: ts.Expression): boolean => {
+    let x = held(e);
+    while (ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression)) x = held(x.expression.expression);
+    return ts.isCallExpression(x) && ts.isIdentifier(x.expression) && x.expression.text === "defineApp";
+  };
+  const isKnown = (e: ts.Expression): boolean => {
+    const x = outerOf(e);
+    const p = x.parent;
+    if (ts.isPropertyAccessExpression(p) && p.name.text === "use" && ts.isCallExpression(p.parent) && p.parent.expression === p) return isKnown(p.parent);
+    if (ts.isVariableDeclaration(p)) return ts.isIdentifier(p.name) && !!(p.parent.flags & ts.NodeFlags.Const) && ts.isVariableStatement(p.parent.parent) && !p.parent.parent.modifiers?.length;
+    return ts.isExpressionStatement(p) || ts.isExportAssignment(p) || (ts.isExportSpecifier(p) && p.name.text === "default");
+  };
+  let n = 0;
+  const visit = (x: ts.Node): void => {
+    if (ts.isImportDeclaration(x)) return;
+    const isName = ts.isIdentifier(x) && !(ts.isPropertyAccessExpression(x.parent) && x.parent.name === x) && !(ts.isPropertyAssignment(x.parent) && x.parent.name === x) && !(ts.isVariableDeclaration(x.parent) && x.parent.name === x);
+    if (isName && x.text === "defineApp") n += ts.isCallExpression(x.parent) && x.parent.expression === x && isKnown(x.parent) ? 0 : 1;
+    else if (isName && isApp(x)) n += isKnown(x) ? 0 : 1;
+    ts.forEachChild(x, visit);
+  };
+  visit(sf);
+  return n;
 }
 
 /**

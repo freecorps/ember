@@ -282,6 +282,8 @@ try {
        if (ag.agent?.name !== "agent" || typeof ag.Agent !== "function" || typeof ag.workersAi !== "function" || typeof ag.aiSdk !== "function") throw new Error("missing agent exports");
        const ac = await import("@freecorps/ember-agent/convex");
        if (ac.agent?.name !== "agent" || ac.agent === ag.agent || typeof ac.saveMessages !== "function") throw new Error("missing agent/convex exports");
+       const acr = await import("@freecorps/ember-agent/convex/react");
+       if (typeof acr.useUIMessages !== "function" || typeof acr.optimisticallySendMessage !== "function") throw new Error("missing agent/convex/react exports");
        const mc = await import("@freecorps/ember-migrations/convex");
        if (mc.migrations?.name !== "migrations" || typeof mc.Migrations !== "function" || mc.Migrations === m[10].Migrations) throw new Error("missing migrations/convex exports");
        const wp = await import("@freecorps/ember-workpool");

@@ -1251,7 +1251,7 @@ export class FileRewriter {
   // ---------------------------------------------------------------------------------------------- imports
 
   /** An import of a component that has a `/convex` entry: from there, but for the names it has not. */
-  private component(d: ts.ImportDeclaration, of: EntryModule, specs: Array<Spec & { node: ts.ImportSpecifier }>, keep: Map<ts.ImportDeclaration, Spec[]>, moved: Map<ts.ImportDeclaration, { module: string }>): void {
+  private component(d: ts.ImportDeclaration, of: EntryModule, specs: Array<Spec & { node: ts.ImportSpecifier }>, isUsed: (s: { node: ts.ImportSpecifier }) => boolean, keep: Map<ts.ImportDeclaration, Spec[]>, moved: Map<ts.ImportDeclaration, { module: string }>, replaced: ts.ImportDeclaration[]): void {
     const clause = d.importClause;
     const missing = (at: ts.Node, name: string): void => void this.find(at, "manual", "convex-component", `\`${name}\` of ${(d.moduleSpecifier as ts.StringLiteral).text}: ${of.module} does not have it. ${componentReadme(of.entry)}`);
     if (!clause) return missing(d, this.text(d));
@@ -1262,12 +1262,15 @@ export class FileRewriter {
       if (name === undefined) this.find(x, "review", "convex-component", `\`${this.text(x)}\`, all of ${of.from}, is ${of.module} now: check what is read of it`);
       else if (!nameIn(of, name)) missing(x, this.text(x));
     }
-    const rest = specs.filter((s) => !nameIn(of, s.imported));
+    const gone = specs.filter((s) => !nameIn(of, s.imported));
+    const rest = gone.filter(isUsed);
     for (const s of rest) missing(s.node, s.imported);
-    // (What the entry has goes in an import of its own; the rest stays, and says where it was from.)
-    if (rest.length && !clause.name) {
-      for (const s of specs) if (!rest.includes(s)) this.addImport(of.module, s.imported, s.type, s.local);
-      keep.set(d, rest);
+    // (What the entry has goes in an import of its own; the rest stays, and says where it was from. One that nothing uses goes.)
+    if (gone.length) {
+      if (clause.name) this.addImport(of.module, "default", !!clause.isTypeOnly, clause.name.text);
+      for (const s of specs) if (!gone.includes(s)) this.addImport(of.module, s.imported, s.type, s.local);
+      if (rest.length) keep.set(d, rest);
+      else replaced.push(d);
     } else moved.set(d, { module: of.module });
     this.st.entries.set(of.from, this.st.entries.get(of.from) ?? { file: this.a.name(this.sf.fileName), line: this.a.line(d) });
     this.count("imports of components → their /convex entry");
@@ -1277,6 +1280,8 @@ export class FileRewriter {
     for (const d of this.sf.statements) {
       const of = ts.isExportDeclaration(d) && d.moduleSpecifier && ts.isStringLiteral(d.moduleSpecifier) ? entryOf(d.moduleSpecifier.text) : undefined;
       if (!of || !ts.isExportDeclaration(d)) continue;
+      // (Another file may read of it what the entry has not.)
+      if (!d.exportClause || !ts.isNamedExports(d.exportClause)) this.find(d, "manual", "convex-component", `\`${norm(d, 60)}\` hands on all of ${of.from}, and ${of.module} does not have all its names: export the ones that the app uses by their names. ${componentReadme(of.entry)}`);
       const names = d.exportClause && ts.isNamedExports(d.exportClause) ? d.exportClause.elements : [];
       for (const s of names) if (!nameIn(of, (s.propertyName ?? s.name).text)) this.find(s, "manual", "convex-component", `\`${(s.propertyName ?? s.name).text}\` of ${of.from}: ${of.module} does not have it. ${componentReadme(of.entry)}`);
       this.e.replace(d.moduleSpecifier!.getStart(this.sf), d.moduleSpecifier!.end, JSON.stringify(of.module));
@@ -1386,7 +1391,7 @@ export class FileRewriter {
       }
       const component = entryOf(m);
       if (component) {
-        this.component(d, component, specs.filter(used), keep, moved);
+        this.component(d, component, specs, used, keep, moved, replaced);
         continue;
       }
       if (m.startsWith("@convex-dev/")) this.find(d, "manual", "convex-component", `${m}: Convex component or package, no automatic port. ${componentHint(m)}`);

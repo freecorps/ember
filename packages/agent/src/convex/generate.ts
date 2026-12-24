@@ -10,6 +10,7 @@ import { fetchContextWithPrompt, promptArray, type ContextHandlerArgs, type Cont
 import { streamParts, type Model } from "./mock.ts";
 import { answerOf, clean, modelName, objectMessage, providerName, stepMessages, type ModelInputs, type ModelOrMetadata } from "./steps.ts";
 import { refuseApprovals, withCtx, type Context, type ToolCtx } from "./tools.ts";
+import type { StreamingOptions } from "./writer.ts";
 import type { Agent } from "./agent.ts";
 import type { MessageDoc, MessageWithMetadata, ProviderMetadata, ProviderOptions } from "./validators.ts";
 
@@ -95,7 +96,7 @@ export type CallArgs = AgentPrompt & {
   enum?: unknown;
   onStepFinish?: unknown;
 };
-export type CallOptions = Config & { userId?: string | null | undefined; threadId?: string | undefined; agentName: string; agent?: Agent | undefined; agentPrepareStep?: ((ctx: ToolCtx, step: StepArgs) => ReturnType<PrepareStep>) | undefined; saveStreamDeltas?: unknown };
+export type CallOptions = Config & { userId?: string | null | undefined; threadId?: string | undefined; agentName: string; agent?: Agent | undefined; agentPrepareStep?: ((ctx: ToolCtx, step: StepArgs) => ReturnType<PrepareStep>) | undefined; saveStreamDeltas?: boolean | StreamingOptions | undefined };
 
 /** An error as a message keeps it: its message and a provider's code, 1024 characters at most. */
 export function errorToString(error: unknown): string {
@@ -208,11 +209,11 @@ const refuse = (what: string) => {
 /** What Convex's calls take and this entry does not: refused, never ignored. */
 export function refuseOptions(o: object) {
   for (const k of ["embeddingModel", "textEmbeddingModel", "onSaveMessages", "zeroAccessHistory"]) if ((o as Record<string, unknown>)[k] !== undefined) refuse(k);
-  if ((o as { saveStreamDeltas?: unknown }).saveStreamDeltas) throw new EmberError("ValidationError", "agent: saveStreamDeltas is not supported yet by @freecorps/ember-agent/convex");
+  if ((o as { saveStreamDeltas?: unknown }).saveStreamDeltas) throw new EmberError("ValidationError", "agent: saveStreamDeltas is an option of a call of streamText only");
 }
 
-class Stopped extends Error {}
-type Begun = { messages: MessageDoc[]; pending: MessageDoc; runId: string } | { reply: MessageDoc };
+export class Stopped extends Error {}
+type Begun = { messages: MessageDoc[]; pending: MessageDoc; runId: string; streamId?: string } | { reply: MessageDoc };
 type Repair = (options: { toolCall: { toolCallId: string } }) => Promise<{ toolCallId: string; toolName: string; input: string } | null>;
 type Saved = { messages: MessageDoc[]; pending: MessageDoc | null } | { stopped: string };
 
@@ -225,10 +226,12 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
   const { threadId, agentName } = opts;
   const model = args.model ?? opts.languageModel;
   if (!model) throw new Error("model is required");
-  refuseOptions(opts);
+  refuseOptions(kind === "streamText" ? { ...opts, saveStreamDeltas: undefined } : opts);
   refuseApprovals(args.tools, args.toolApproval);
   const store = opts.storageOptions?.saveMessages ?? "promptAndOutput";
   const saves = threadId !== undefined && store !== "none";
+  const streams = threadId !== undefined && !!opts.saveStreamDeltas;
+  if (streams && !saves) throw new EmberError("ValidationError", 'agent: saveStreamDeltas with saveMessages "none" is not supported by @freecorps/ember-agent/convex: a stream is of a message that is saved');
   let userId = opts.userId ?? undefined;
   if (userId === undefined && threadId && (!saves || opts.contextHandler)) userId = ((await (ctx as unknown as WritesCtx).runQuery(component.threads.getThread as never, { threadId } as never)) as { userId?: string } | null)?.userId;
   const context = () => fetchContextWithPrompt(ctx, component, { userId, threadId, prompt: args.prompt, messages: args.messages, promptMessageId: args.promptMessageId, contextOptions: opts.contextOptions, contextHandler: opts.contextHandler });
@@ -242,7 +245,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
   let begun: Begun | undefined;
   // More than once when what answers the prompt is too much for one transaction.
   for (let look: unknown; saves && !begun; ) {
-    const r = await call<Begun | { look: unknown }>(component.generations.begin, { threadId, userId, agentName, promptMessageId: args.promptMessageId, ...whichReply, regenerate: args.regenerate || kind === "start" || undefined, messages: given.map((m) => ({ message: clean(storedMessage(m)) })), look });
+    const r = await call<Begun | { look: unknown }>(component.generations.begin, { threadId, userId, agentName, promptMessageId: args.promptMessageId, ...whichReply, regenerate: args.regenerate || kind === "start" || undefined, messages: given.map((m) => ({ message: clean(storedMessage(m)) })), look, stream: streams ? clean({ model: modelName(model), provider: providerName(model), providerOptions: args.providerOptions ?? opts.providerOptions }) : undefined });
     if ("look" in r) look = r.look;
     else begun = r;
   }
@@ -255,7 +258,13 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
   let lastSaved: MessageDoc[] = [];
   let active: ModelOrMetadata = model;
 
-  const failOpen = (error: unknown) => (open ? call(component.generations.fail, { threadId, runId: open.runId, error: errorToString(error) }) : undefined);
+  /** Before a save, or the end of what is not saved: all that the stream says is written. */
+  let flush: () => Promise<void> = async () => {};
+  const failOpen = async (error: unknown) => {
+    if (!open) return;
+    await flush();
+    await call(component.generations.fail, { threadId, runId: open.runId, error: errorToString(error) });
+  };
   if (!read) {
     try {
       read = reply ? { messages: [], order: reply.order, stepOrder: reply.stepOrder } : await context();
@@ -279,6 +288,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
     const done = saving.then(async () => {
       if (it.made === "yes") return;
       const again = it.made === "unsure" || undefined;
+      await flush();
       it.made = "unsure";
       const r = await call<Saved>(component.generations.saveStep, { threadId, order: open.pending.order, messageId: pending, runId: open.runId, save: it.save, again, userId, agentName, messages, next });
       if ("stopped" in r) throw new Stopped(r.stopped);
@@ -385,6 +395,9 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
   };
 
   return {
+    /** Of the stream to write; `onFlush`: what writes all it was given. */
+    streamId: open?.streamId,
+    onFlush: (f: () => Promise<void>) => void (flush = f),
     args: aiArgs,
     order: order ?? 0,
     stepOrder: open?.pending.stepOrder ?? read.stepOrder ?? 0,
