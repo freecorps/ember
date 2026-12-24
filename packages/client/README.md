@@ -111,8 +111,9 @@ that now answers for someone else, rejects it with `identity_changed`, and a sou
 with `auth_failed`. Nothing was sent in either case. `client.action` keeps the same rule.
 
 The only case it is sent again by itself is a token that the server refused before anything ran, with a newer token of
-the same user. It runs no optimistic update, keeps no order with other calls, and refuses a client whose plugin
-transforms mutations (E2EE).
+the same user, where the tokens say who that is (JWTs). With session tokens or API keys it rejects with
+`unauthenticated`, and nothing ran. It runs no optimistic update, keeps no order with other calls, and refuses a client
+whose plugin transforms mutations (E2EE).
 
 ## Real-user latency: `rum`
 
