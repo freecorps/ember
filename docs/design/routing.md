@@ -547,8 +547,13 @@ the index later has a higher one. The record stays, also if the deploy then fail
   registry's version. That one alone would not do in either direction: every `ember env set` makes another version with the
   same vars, which is no reason to rebuild, and a rollback made and undone outside the CLI ends at the registry's version,
   with rows missing. A deploy that keeps the build moves `live_since` on to the deployment it found in service, so the list
-  only has to go back to the last deploy or walk. If it does not, the deploy is not sure and builds again. How far back
-  Cloudflare's list goes is not verified.
+  only has to go back to the last deploy or walk. If it does not, the deploy is not sure and builds again. The list comes in
+  pages, 10 deployments unless the call asks for more, at most 100 (Cloudflare's API reference; not measured), and the CLI
+  reads up to 1,000.
+- **The list shows no sign that a deployment was deleted from it.** Anybody with the account's rights can delete any but the newest, and the
+  list does not say so. What the CLI sees is what came next: the same version went live a second time, or an older one than was in service.
+  Then nobody can say what was between, and the index is built again. A rollback between two versions with the same build costs a build for the
+  same reason; the steps of a gradual deploy and a changed secret do not.
 - The Worker has the directory secret, and its check value is the one that `ready` was given with. If the Worker does not
   say its check value, that alone is no reason: a lookup compares it as well.
 
@@ -616,8 +621,7 @@ the index later has a higher one. The record stays, also if the deploy then fail
    (`live_since`, recorded under the lock), and then from the one where the last look ended. If Cloudflare's list does not
    have that deployment any more, or the registry has none, nobody can say what served, and that counts as a version
    without the index. (By the deployment, not by its version: one that was in service twice would hide what came
-   between, if the list ended there. How far back the list goes is not measured; a list that is too short costs a build,
-   never a wrong answer.) A version that does not name the build spends it, also one
+   between, if the list ended there. A list that is too short, or that shows the sign of a deleted deployment (above), costs a build.) A version that does not name the build spends it, also one
    that is gone again: the shards it served dropped what they knew of the index. Back under the build, one of them is done as
    soon as it sent the rows it has, at once if it has none, and the buckets never hear of the keys that went meanwhile. So the registry
    records the removal that this was, and the index needs a new build. Buckets that took `ready` before this came to light

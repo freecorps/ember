@@ -585,12 +585,32 @@ export async function activeVersionIds(client: CfClient, worker: string): Promis
   return (await deployments(client, worker))[0]?.versions ?? [];
 }
 
-/** A deployment as Cloudflare lists it. Going back to an earlier version makes another one, with an id of its own. */
-export type Deployment = { id: string | null; versions: string[] };
-/** The Worker's deployments, the one in service first. How far back the list goes is Cloudflare's to say. */
-export async function deployments(client: CfClient, worker: string): Promise<Deployment[]> {
-  const d = await client.call<{ deployments?: Array<{ id?: string; versions?: Array<{ version_id?: string }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
-  return (d?.deployments ?? []).map((x) => ({ id: x.id ?? null, versions: (x.versions ?? []).map((v) => v.version_id ?? "") }));
+/** A deployment as Cloudflare lists it. Going back to an earlier version makes another one, with an id of its own. `split`: the shares of its versions. */
+export type Deployment = { id: string | null; versions: string[]; split?: string };
+type RawDeployment = { id?: string; versions?: Array<{ version_id?: string; percentage?: number }> };
+async function deploymentsPage(client: CfClient, worker: string, query = ""): Promise<Deployment[]> {
+  const d = await client.call<{ deployments?: RawDeployment[] }>("GET", `/workers/scripts/${worker}/deployments${query}`);
+  return (d?.deployments ?? []).map((x) => ({ id: x.id ?? null, versions: (x.versions ?? []).map((v) => v.version_id ?? ""), split: (x.versions ?? []).map((v) => `${v.version_id}:${v.percentage}`).sort().join() }));
+}
+/** The Worker's newest deployments, the one in service first: one page, which is 10 unless Cloudflare changes it. */
+export const deployments = (client: CfClient, worker: string): Promise<Deployment[]> => deploymentsPage(client, worker);
+/** What Cloudflare gives in one page at most, and the pages that are worth reading. */
+const DEPLOYMENTS_PAGE = 100;
+const DEPLOYMENTS_PAGES = 10;
+/** The newest deployments, back to the oldest of `ids`. One of them that is not in the answer is not in Cloudflare's list: too old, or deleted. */
+export async function deploymentsBackTo(client: CfClient, worker: string, ids: readonly string[]): Promise<Deployment[]> {
+  const has = (all: readonly Deployment[]) => ids.every((id) => all.some((d) => d.id === id));
+  let all = await deployments(client, worker);
+  if (has(all)) return all;
+  all = [];
+  for (let page = 1; page <= DEPLOYMENTS_PAGES; page++) {
+    const rows = await deploymentsPage(client, worker, `?per_page=${DEPLOYMENTS_PAGE}&page=${page}`);
+    // One that was made meanwhile moves the others down by a place.
+    const more = rows.filter((d) => d.id === null || !all.some((x) => x.id === d.id));
+    all.push(...more);
+    if (rows.length < DEPLOYMENTS_PAGE || !more.length || has(all)) break;
+  }
+  return all;
 }
 /** The waits for that list to have a deployment that was just made. */
 const LISTED_MS = [1_000, 4_000, 10_000];

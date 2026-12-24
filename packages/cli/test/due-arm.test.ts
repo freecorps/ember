@@ -326,6 +326,14 @@ describe("ember deploy: the arm walk", () => {
       expect((await w.run(p, [A])).dueArm).toBeUndefined();
       expect((await w.run(p, [A], { fetch: late(99) })).dueArm).toMatchObject({ report: { shards: 3 } });
       await w.run(p, [A]);
+      // Nor is one that ends before the deployment it has to go back to.
+      const cut = (async (input: string | URL | Request, init?: RequestInit) => {
+        const r = await w.fetchImpl(input, init);
+        if ((init?.method ?? "GET") !== "GET" || !String(input).endsWith(`/${WORKER}/deployments`)) return r;
+        const x = (await r.json()) as { result: { deployments: unknown[] } };
+        return Response.json({ ...x, result: { deployments: x.result.deployments.slice(0, 1) } });
+      }) as typeof fetch;
+      expect((await w.run(p, [A], { fetch: cut })).dueArm).toMatchObject({ report: { shards: 3 } });
       let live = false;
       const down = (async (input: string | URL | Request, init?: RequestInit) => {
         if (live && (init?.method ?? "GET") === "GET" && String(input).endsWith(`/${WORKER}/deployments`)) return Response.json({ success: false, errors: [{ code: 1, message: "down" }] }, { status: 403 });
