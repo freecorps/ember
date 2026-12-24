@@ -22,7 +22,11 @@ export default createEmberWorker({
       if (auth.down) throw new Error("injected: ember.claims failed");
       // JWT-shaped, so the client can tell whose it is (it caches nothing for an opaque token): `x.<payload>.good`.
       const jwt = /^x\.(.+)\.good$/.exec(token);
-      if (jwt) return { subject: (JSON.parse(atob(jwt[1]!)) as { sub: string }).sub };
+      if (jwt) {
+        const { sub, iat } = JSON.parse(atob(jwt[1]!)) as { sub: string; iat?: number };
+        // (`iat`: what a revocation looks at.)
+        return { subject: sub, ...(iat !== undefined ? { iat } : {}) };
+      }
       const [kind, subject] = token.split(":");
       if (kind === "sess") {
         const s = auth.sessions.get(token);

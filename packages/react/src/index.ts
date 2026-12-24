@@ -221,6 +221,55 @@ export function useQueryState<Q extends QueryReference>(ref: Q, ...rest: Rest<Q>
   }, [s]);
 }
 
+/** One entry of `useQueries`: a query and its arguments; its shard too when the function's must be named. */
+export type QueryRequest<Q extends QueryReference> = { readonly query: Q; readonly args: ArgsOf<Q> } & OptionsFor<Q, ShardOptions>;
+/** What `useQueries` answers for each entry: the value, `undefined` while it loads, or the error it failed with. */
+export type QueriesResult<R extends Record<string, QueryReference>> = { readonly [K in keyof R]: ReturnOf<R[K]> | EmberErrorOf<R[K]> | undefined };
+
+type Handles = Array<readonly [key: string, watched: ReturnType<EmberClient["watchQuery"]>]>;
+
+/** The queries of `requests` as one store: a new object only when one of them changed. */
+function watchQueries(client: EmberClient, requests: Readonly<Record<string, { query: QueryReference; args: Record<string, unknown>; shard?: string }>>) {
+  const all: Handles = Object.entries(requests).map(([key, { query, args, shard }]) => {
+    try {
+      return [key, client.watchQuery(query, args, shard === undefined ? undefined : { shard })];
+    } catch (error) {
+      // A call that names no shard, or arguments that are not an object: this entry's, as an error of the server is.
+      const failed = Object.freeze({ status: "error", value: undefined, error, optimistic: false }) as QuerySnapshot;
+      return [key, { subscribe: noopSubscribe, getSnapshot: () => failed }];
+    }
+  });
+  let last: { snaps: QuerySnapshot[]; value: Record<string, unknown> } | undefined;
+  return {
+    subscribe: (listener: () => void) => {
+      const offs = all.map(([, w]) => w.subscribe(listener));
+      return () => offs.forEach((off) => off());
+    },
+    getSnapshot: () => {
+      const snaps = all.map(([, w]) => w.getSnapshot());
+      if (!last || snaps.some((s, i) => s !== last!.snaps[i])) last = { snaps, value: Object.fromEntries(all.map(([key], i) => [key, snaps[i]!.status === "error" ? snaps[i]!.error : snaps[i]!.value])) };
+      return last.value;
+    },
+  };
+}
+
+/**
+ * A number of live queries that is not fixed (the rules of hooks allow no `useQuery` in a loop):
+ * `useQueries({ a: { query: api.items.get, args: { id } }, ... })` gives `{ a: value, ... }`. An entry is `undefined`
+ * while it loads and an `Error` when it failed: this hook never throws one, so check with `instanceof Error`. Entries
+ * come and go between renders, and the ones that stay keep their subscription. Compared by value: an inline object is
+ * fine, but `useMemo` saves encoding every entry's arguments on each render.
+ */
+export function useQueries<R extends Record<string, QueryReference>>(queries: { readonly [K in keyof R]: QueryRequest<R[K]> }): QueriesResult<R> {
+  const client = useEmberClient();
+  const requests = queries as Parameters<typeof watchQueries>[1];
+  const id = useMemo(() => stableStringify(Object.entries(requests).map(([key, r]) => [key, getFunctionName(r.query), r.args, r.shard ?? null])), [requests]);
+  // requests are read through id
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const store = useMemo(() => watchQueries(client, requests), [client, id]);
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot) as QueriesResult<R>;
+}
+
 // Suspense: a loading query throws a promise that settles on its first value. The subscription it opens is kept a
 // few seconds after that, so the remounted component finds the value (and the server subscription) still there.
 const SUSPENSE_GRACE_MS = 10_000;
@@ -612,10 +661,10 @@ export function usePaginatedQuery<Q extends PaginatedQueryReference>(
   const skip = args === "skip";
   const argsKey = skip ? null : stableStringify(args ?? {});
   const shard = opts.shard;
-  const initial = useRef(opts.initialNumItems);
-  // One paginator per (function, args, shard): new args start from the first page again.
+  // One paginator per (function, args, shard): new args start from the first page again, with the `initialNumItems` of
+  // that render (it alone changing does nothing).
   const handle = useMemo(
-    () => (skip ? null : watchPaginatedQuery<PageItem<Q>>(client, ref, (args ?? {}) as Record<string, unknown>, { initialNumItems: initial.current, ...(shard === undefined ? {} : { shard }) })),
+    () => (skip ? null : watchPaginatedQuery<PageItem<Q>>(client, ref, (args ?? {}) as Record<string, unknown>, { initialNumItems: opts.initialNumItems, ...(shard === undefined ? {} : { shard }) })),
     // args are read through argsKey; ref through its name
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [client, name, argsKey, shard],

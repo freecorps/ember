@@ -32,6 +32,22 @@ function client(s: ReturnType<typeof server>, token: string | null, opts: Parame
 const sent = (s: { history: FakeSocket[] }, t: string) => s.history.flatMap((ws) => ws.sent).filter((m) => typeof m === "object" && m.t === t);
 
 describe("client.channel()", () => {
+  it("another user signs in on the open socket: in the channel again as them, though nobody may be in it", async () => {
+    const s = messagesServer({ ephemeral: { authorize: (identity, name) => identity !== null && (name !== "vip" || identity.subject === "ana") } });
+    const a = client(s, "user:ana");
+    const [room, vip] = [a.channel("room:1"), a.channel("vip")];
+    const seen: string[] = [];
+    room.onChange(() => seen.push(room.status()));
+    await until(() => room.status() === "joined" && vip.status() === "joined");
+    seen.length = 0;
+    a.signIn("user:bia");
+    await until(() => room.members()[0]?.user === "bia" && vip.status() === "refused");
+    await tick(5);
+    expect([room.status(), room.members().length, vip.members()]).toEqual(["joined", 1, []]);
+    expect(seen).not.toContain("refused");
+    expect(s.history).toHaveLength(1);
+  });
+
   it("members and messages between two clients; publish needs to be joined; state updates", async () => {
     const s = server();
     const a = client(s, "user:ana");

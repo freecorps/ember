@@ -3,10 +3,12 @@ import type { AnyFunctionReference, ErrorSpec, FunctionErrors } from "@freecorps
 /** `"app"`: thrown by the app (`defineErrors`), with a typed `data`; `"system"`: Ember, transport or the client. */
 export type ErrorKind = "app" | "system";
 /**
- * For mutations: whether it is known that nothing was written. `"rejected"`: the server answered with this error, so
- * the mutation did not commit. `"unknown"`: the request may or may not have reached the server (a network failure after
- * sending). Re-sending the same mutation is safe either way (the server deduplicates by mutation id). Actions are not one
- * transaction (their `runMutation` calls commit on their own): a failed action is never `"rejected"`, at most `"unknown"`.
+ * For mutations: whether it is known that nothing was written. `"rejected"`: it was not sent, or the server answered with
+ * this error, so it did not commit. `"unknown"`: the request may or may not have run (its answer was lost).
+ * Sending the same mutation again is safe either way for `client.mutation`, whose queue does it with the same id (the
+ * server deduplicates by it). It is not for `mutateOverHttp`, which has no id: called again after `"unknown"`, it may run
+ * twice. Actions are not one transaction (their `runMutation` calls commit on their own): an action that was sent is
+ * never `"rejected"`, at most `"unknown"`.
  */
 export type Outcome = "rejected" | "unknown";
 
