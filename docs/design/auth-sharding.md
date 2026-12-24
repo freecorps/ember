@@ -1312,6 +1312,8 @@ Pre-warms stay implementable.
 
 **Recommendation for #243.** Keep the limit in the Worker, per isolate and keyed by org, with a colo-cache marker. Then it is independent of N and of the minter's location. A warm is one DO request (≈ $0.15/M), so N times a small number is still cheap. The recommendation is about keeping the dashboard's "pre-warms per shard" stat meaningful.
 
+**As built (#243).** Every pre-warm is in the Worker, for the session paths too: they wake the shard when the client asks for the JWT that follows. The limit is per isolate and shard, without the colo-cache marker. See contracts.md, "Pre-warm of the tenant's shard".
+
 ## 11. Changing N
 
 ### 11.1 A new environment

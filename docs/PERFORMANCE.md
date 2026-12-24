@@ -355,6 +355,29 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
   auth-sharding.md §13 predicted +2 (the entry and the binding) and is corrected to +4. An import seed (`importAuthTables`) at N = 8 was not measured.
 - B1's remote sign-up cost (22 rows, auth-sharding.md "B1 as run") counted the session's first grant with it; this counts the sign-up alone.
 
+## A cold shard (#243, local)
+
+> Local workerd (Miniflare), shards' SQLite on disk, the app built as `ember deploy` builds it, one run under the heavy lock on a busy laptop (load average 32 at the start, 20 at the end). Synthetic apps (`docs/spikes/local-bench/cold-shard-app.ts`): 5 tables and 20 functions, 27 and 183, 271 and 1,830. Milliseconds, median (range); 12 wakes per cell, 24 for a new shard and for the next deploy. workerd's clock has a resolution of 1 ms here. Command: `bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/cold-shard.ts`; the evaluation was measured right after it, outside the lock (load average 18). Evidence with every part of the boot: `docs/spikes/local-bench/evidence/cold-shard.json`.
+
+| `Shard.warm()` on a shard that is asleep | 5 tables | 27 tables | 271 tables |
+|---|---|---|---|
+| in an isolate that just started (without evaluating the modules, next table) | 6 (6–7) | 13 (11–26) | 48 (31–90) |
+| in a running isolate, this shard's first time there | 2 (2–3) | 4 (3–9) | 24 (13–32) |
+| in a running isolate that had it before (an idle eviction) | 3 (2–5) | 3 (2–5) | 13 (11–28) |
+| a new shard: its tables are created | 8 (6–21) | 26 (18–56) | 452 (200–680) |
+| the first wake after a deploy that adds an index to 5 tables of 200 rows | 19 (10–34) | 26 (17–36) | 123 (103–179) |
+
+| Worker | 5 tables | 27 tables | 271 tables |
+|---|---|---|---|
+| Size, minified | 1,029 KiB | 1,244 KiB | 3,380 KiB |
+| Parsing and evaluating it (Node's V8, 15 processes; `cold-shard-eval.mjs`) | 76 (67–103) | 101 (89–123) | 384 (344–435) |
+
+- **The schema check is not what a wake pays.** With an unchanged schema it takes 0 to 2 ms at every size. At 271 tables the engine (tables, codecs, functions) is 5 to 10 ms of the wake, and what comes before the constructor 6 to 7.
+- **Evaluating the Worker is the largest part of a start with 271 tables**, and it is paid once per isolate, by whichever request comes first.
+- **A deploy that changes the schema is paid by each shard's first request.** Creating or altering tables is 98 of the 123 ms, and 362 of the 452 ms of a new shard. The new indexes were not built by that wake: the first query on one answered `IndexNotReady` in 24 of 24 shards at every size (#503).
+- **The two slow rows are the least certain.** In an earlier run of the same bench on the same laptop, with the largest app, a new shard took 303 ms and the wake after the deploy 357.
+- **What the pre-warm does about it** (#243): the Worker wakes the tenant's shard when it hands out a JWT, in `waitUntil`. The wake is as long as before, but it runs while the token travels to the client and the first query comes back. **Not measured here:** what a user gains by it (a laptop has no network for the wake to hide behind), and what Cloudflare adds to a wake (placing the object, loading the script and the database).
+
 ## Reproducing
 
 ```sh

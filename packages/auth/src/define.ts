@@ -13,6 +13,7 @@
 import type { BetterAuthOptions } from "better-auth";
 import { commandClassesOf, type EmberAuthCommands } from "./command-classes.ts";
 import { installFetchTimeout } from "./fetch-timeout.ts";
+import { prewarmOf } from "./minted.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
 import type { ReservedClaim } from "./refresh/claims.ts";
 import { claimsVersionOf, refreshOptionsOf, type RefreshSettings } from "./refresh/options.ts";
@@ -150,6 +151,14 @@ export interface EmberAuthExtras {
    * `reconfirmAfter`; list in `ignoreColumns` the columns no claim reads that the app writes often.
    */
   refresh?: RefreshSettings;
+  /**
+   * Wake the caller's tenant shard when an answer hands out a JWT (`/token`, `/get-session`): after a sign-in or a change of
+   * the active organization, it is awake by the app's first query. `{ "<shard kind>": "<claim>" }`, as in
+   * `shard: { org: fromAuth("org") }`; default `{ org: "org" }`, in an app that has the kind. `false`: never. It costs one
+   * request to the shard, at most once per 30 s and shard in each Worker isolate, after the answer. A kind listed here is
+   * woken for every user with the claim, which makes a shard that has never been used: list only kinds the app opens with.
+   */
+  prewarm?: false | Readonly<Record<string, string>>;
 }
 
 /** Options Ember owns; setting them in auth.config.ts is an error. */
@@ -254,6 +263,7 @@ function assertEmberExtras(ember: unknown): void {
   commandClassesOf(e, "defineAuth");
   sessionSubscriptionOf(e, "defineAuth");
   fetchTimeoutMsOf(e.fetchTimeoutMs, "defineAuth");
+  prewarmOf(e.prewarm, "defineAuth");
   refreshOptionsOf(e as { refresh?: unknown; jwtTtl?: unknown }, "defineAuth");
   if (e.shards !== undefined && !isAuthShardCount(e.shards)) throw new Error(`defineAuth: ember.shards must be a power of two from 1 to 64 (got ${String(e.shards)})`);
   if (e.locationHint !== undefined) {
