@@ -21,10 +21,12 @@ type Cli = {
   startBuilds(o: object): Promise<Build[]>;
   recordLive(exec: Exec, lease: Lease, builds: Build[], deployment: string): Promise<void>;
   finishBuilds(o: object): Promise<{ state: string; why?: string }>;
+  indexStatus(o: object): Promise<{ indexes: Array<{ state: string; stale: number; why: string[]; next: string | null }>; warnings: string[] }>;
+  indexForget(o: object, shard: string, yes: boolean): Promise<boolean>;
   REGISTRY_DDL: readonly string[];
   migrateDirectoryRegistry(exec: Exec, o: { tables: boolean }): Promise<unknown>;
 };
-const cli = async (): Promise<Cli> => Object.assign({}, ...(await Promise.all(["global-indexes", "deploy-lease", "registry", "directory-registry"].map((m) => import(new URL(`../../cli/src/${m}.ts`, import.meta.url).href))))) as Cli;
+const cli = async (): Promise<Cli> => Object.assign({}, ...(await Promise.all(["global-indexes", "deploy-lease", "registry", "directory-registry", "index-commands"].map((m) => import(new URL(`../../cli/src/${m}.ts`, import.meta.url).href))))) as Cli;
 
 const vars = env as unknown as { EMBER_GIDX: string | undefined; EMBER_DIRECTORY_SECRET: string | undefined; EMBER_REGISTRY: D1Database };
 const people = (global: boolean) => defineSchema({ tables: { people: global ? defineTable({ email: v.string() }).index("by_email", ["email"], { global: true }) : defineTable({ email: v.string() }).index("by_email", ["email"]) } });
@@ -88,7 +90,7 @@ afterEach(() => {
 });
 
 it("a version without the index between two runs of the walk: its writes are never missing from a complete answer", async () => {
-  const { DeployLease, startBuilds, recordLive, finishBuilds, REGISTRY_DDL, migrateDirectoryRegistry } = await cli();
+  const { DeployLease, startBuilds, recordLive, finishBuilds, REGISTRY_DDL, migrateDirectoryRegistry, indexStatus, indexForget } = await cli();
   const exec: Exec = async (sql, ...p) => (await vars.EMBER_REGISTRY.prepare(sql).bind(...p).all()).results as Array<Record<string, unknown>>;
   for (const ddl of REGISTRY_DDL) await exec(ddl);
   await migrateDirectoryRegistry(exec, { tables: false });
@@ -112,7 +114,8 @@ it("a version without the index between two runs of the walk: its writes are nev
     await lease.release();
   };
   const lines: string[] = [];
-  const finish = (builds: Build[], workingMs: number) => finishBuilds({ exec, project: "app", env: "prod", target, sleep, builds, served: async (since: string[]) => ({ deployment: served.deployment, versions: since.map(() => served.versions) }), workingMs, log: (l: string) => lines.push(l) });
+  const command = { exec, project: "app", env: "prod", target, sleep, served: async (since: string[]) => ({ deployment: served.deployment, versions: since.map(() => served.versions) }), log: (l: string) => lines.push(l) };
+  const finish = (builds: Build[], workingMs: number) => finishBuilds({ ...command, builds, workingMs });
 
   await deploy(null);
   await run(A, "put", { email: "old@example.test" });
@@ -152,10 +155,17 @@ it("a version without the index between two runs of the walk: its writes are nev
   await expect.poll(async () => [await lookup("between@example.test"), await lookup("after@example.test")], { timeout: 5_000 }).toEqual([[[A], true], [[B], true]]);
   await expect.poll(async () => [await lookup("old@example.test"), await lookup("new@example.test"), await lookup("gone@example.test")], { timeout: 5_000 }).toEqual([[[A], true], [[A], true], [[], true]]);
 
+  // What the operator's commands see of the same objects (index-commands.ts).
+  expect(await indexStatus(command)).toMatchObject({ warnings: [], indexes: [{ state: "complete", why: [], next: null }] });
+  expect(await indexForget(command, A, true)).toBe(true);
+  expect(lines.at(-1)).toContain("deleted from every index bucket");
+  expect(await lookup("old@example.test")).toEqual([[], true]);
+
   // Once more, with every bucket `ready`: complete answers miss what was written meanwhile until a command looks.
   await deploy(null);
   await run(B, "put", { email: "late@example.test" });
   await deploy(next);
+  expect((await indexStatus(command)).indexes).toMatchObject([{ state: "incomplete", stale: 128, why: [expect.stringContaining("a rollback")], next: "ember deploy --env prod" }]);
   expect(await finish(next, 15_000)).toMatchObject({ state: "restart", lookups: expect.stringContaining("Lookups of people.by_email are incomplete until the next deploy") });
   expect((await lookup("late@example.test"))[1]).toBe(false);
 }, 60_000);

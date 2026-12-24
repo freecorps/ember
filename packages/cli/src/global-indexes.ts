@@ -11,7 +11,7 @@ import { DeployLease, leaseArgs, LEASED } from "./deploy-lease.ts";
 import type { RegistryExec } from "./directory-registry.ts";
 import { deployments } from "./directory-losses.ts";
 import { environmentShards } from "./due.ts";
-import { type NotDone, type ShardWalkReport, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
+import { FAILED_KEPT, type NotDone, type ShardWalkReport, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
 type Sleep = (ms: number) => Promise<void>;
@@ -40,7 +40,7 @@ export type BuildRecord = IndexRef & {
    * it (`recordLive`), then the one of the last look (`walkBuilds`). Null: not recorded, so nobody can say.
    */
   liveSince: string | null;
-  /** The walk of `build` that did not end. */
+  /** The walk of `build` that did not end; once it is `ready`: `failed` are the shards an operator accepted as missing. */
   walk: WalkProgress | null;
 };
 
@@ -85,8 +85,10 @@ export async function recordLive(exec: RegistryExec, lease: DeployLease, builds:
 
 // ------------------------------------------------------------------ the buckets
 
-type BucketAnswer = { b: number; answers: Array<boolean | { inc: string; least: number }>; busy: boolean };
-type BucketsPage = { n: number; incarnation: string; check: string | null; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
+/** What a bucket says of an index (runtime `inspect`): `holding`: shards that said more is coming; `shed`: not complete before then. */
+export type BucketIndex = { build: number; ready: number; since: number; check: string | null; shed: number; holding: string[] };
+type BucketAnswer = { b: number; answers: Array<boolean | { inc: string; least: number } | BucketIndex | null>; busy: boolean };
+type BucketsPage = { n: number; incarnation: string; check: string | null; indexes: IndexRef[]; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
 /** The operations of `POST directory/buckets` for the buckets `from` to `to - 1` (runtime index-admin.ts). */
 type PageOps = (from: number, to: number) => Array<Record<string, unknown>>;
 
@@ -104,7 +106,7 @@ export interface BucketCaller {
 }
 
 /** What every bucket answered, and those that did not, after `BUCKET_RETRY_MS`; `error` is the first one's. */
-type AllBuckets = { n: number; check: string | null; answers: Map<number, BucketAnswer>; missed: number[]; error: string | null };
+type AllBuckets = { n: number; check: string | null; /** Of the version that answered. */ indexes: IndexRef[]; answers: Map<number, BucketAnswer>; missed: number[]; error: string | null };
 
 /** The buckets are not the same ones any more: nothing of what was asked can be put together. */
 class LayoutChanged extends Error {}
@@ -117,7 +119,7 @@ async function everyBucket(o: BucketCaller, ops: PageOps): Promise<AllBuckets> {
   const sleep = o.sleep ?? realSleep;
   const answers = new Map<number, BucketAnswer>();
   const errors = new Map<number, string>();
-  let layout: Pick<BucketsPage, "n" | "incarnation" | "check"> | null = null;
+  let layout: Pick<BucketsPage, "n" | "incarnation" | "check" | "indexes"> | null = null;
   const page = async (from: number, limit: number) => {
     const r = await adminRequest<BucketsPage>({ timeoutMs: BUCKETS_TIMEOUT_MS, ...o.target }, "POST", "/api/_ember/directory/buckets", { from, limit, ops: ops(from, from + limit) });
     layout ??= r;
@@ -165,7 +167,7 @@ async function everyBucket(o: BucketCaller, ops: PageOps): Promise<AllBuckets> {
     await each([...spans.values()]);
   }
   const missed = [...errors.keys()].sort((x, y) => x - y);
-  return { n, check: (layout as BucketsPage | null)?.check ?? null, answers, missed, error: missed.length ? errors.get(missed[0]!)! : null };
+  return { n, check: (layout as BucketsPage | null)?.check ?? null, indexes: (layout as BucketsPage | null)?.indexes ?? [], answers, missed, error: missed.length ? errors.get(missed[0]!)! : null };
 }
 
 const shown = (missed: readonly number[]) => `${missed.slice(0, 8).join(", ")}${missed.length > 8 ? ` and ${missed.length - 8} more` : ""}`;
@@ -243,6 +245,24 @@ export async function removeIndexes(o: BucketCaller, removals: readonly Removal[
   return { missed: r.missed, error: r.error, busy: [...r.answers.values()].some((a) => a.busy) };
 }
 
+/** What every bucket says of `ids`, writing nothing. `at`: of a bucket that answered, one entry per id. */
+export async function inspectBuckets(o: BucketCaller, ids: readonly string[]): Promise<{ n: number; check: string | null; indexes: IndexRef[]; missed: number[]; error: string | null; at: Array<Array<BucketIndex | null>> }> {
+  const r = await everyBucket(o, () => ids.map((index) => ({ op: "inspect", index })));
+  return { n: r.n, check: r.check, indexes: r.indexes, missed: r.missed, error: r.error, at: [...r.answers.values()].map((a) => a.answers as Array<BucketIndex | null>) };
+}
+
+/** Makes every bucket forget `shard` (§3.8). `had`: the buckets that knew it. */
+export async function forgetInBuckets(o: BucketCaller, shard: string): Promise<{ had: number; missed: number[]; error: string | null }> {
+  const r = await everyBucket(o, () => [{ op: "forget", shard }]);
+  return { had: [...r.answers.values()].filter((a) => a.answers[0] === true).length, missed: r.missed, error: r.error };
+}
+
+/** The buckets that are still deleting what they were told to, or did not say. */
+export async function erasingBuckets(o: BucketCaller): Promise<number> {
+  const r = await everyBucket(o, () => []);
+  return r.missed.length + [...r.answers.values()].filter((a) => a.busy).length;
+}
+
 // ------------------------------------------------------------------ what is live
 
 /** The var with the build of each index id (runtime `buildsOf`). */
@@ -294,12 +314,15 @@ export interface BuildRun extends BucketCaller {
   rate?: number;
   /** How long to wait, after every shard was asked, for those that are still sending their rows. */
   workingMs?: number;
+  /** `ember index ready --accept-missing`: the shards that are not done keep nothing back. The registry keeps their names. */
+  acceptMissing?: boolean;
   now?: () => number;
   log(line: string): void;
 }
 
 export type BuildOutcome =
-  | { state: "ready"; shards: number }
+  /** `accepted`: the shards that were not done (`acceptMissing`). */
+  | { state: "ready"; shards: number; accepted?: ShardWalkReport["failed"] }
   /** To be run again: it goes on where it stopped, and asks again the shards whose names are among others than then. */
   | { state: "incomplete"; why: string; shards: number; report?: ShardWalkReport }
   /** The builds of `spent` can never be `ready`, and the registry says so: each needs a new one. */
@@ -472,7 +495,7 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
   const incomplete = (reason: string): BuildOutcome => ({ state: "incomplete", why: reason, shards: done.size, report });
   if (report.stopped !== undefined) return incomplete(report.stopped);
   if (report.incomplete) return incomplete(`the shard catalog may miss shards: ${report.incomplete.join("; ")}`);
-  if (report.failed.length) return incomplete(`${report.failed.length} shard${report.failed.length === 1 ? " is" : "s are"} not done`);
+  if (report.failed.length && !o.acceptMissing) return incomplete(`${report.failed.length} shard${report.failed.length === 1 ? " is" : "s are"} not done`);
 
   const lease = await DeployLease.acquire(o.exec, o.project, o.env, "index-ready", o.now);
   try {
@@ -485,8 +508,9 @@ async function walkBuilds(o: BuildRun): Promise<BuildOutcome> {
     const { lost, missing: unanswered, check } = await giveReady(o, o.builds, said);
     if (lost) return spent(lost, `${lost.name}: an index bucket lost its data or had its \`ready\` taken back during the walk, or the directory secret changed`);
     if (unanswered !== null) return incomplete(unanswered);
-    await record(null, check);
-    return { state: "ready", shards: done.size };
+    const { failed } = report;
+    await record(failed.length ? { after: null, failed: failed.slice(0, FAILED_KEPT).map((f) => f.shard), seen: null } : null, check);
+    return { state: "ready", shards: done.size, ...(failed.length ? { accepted: failed } : {}) };
   } finally {
     await lease.release();
   }

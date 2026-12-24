@@ -48,6 +48,8 @@ export interface IndexDeployOptions {
   migration: boolean;
   /** `--allow-stale-lookups`. */
   allowStale: boolean;
+  /** `ember index rebuild`: the names of indexes that get a new build whatever is known of the last one. */
+  rebuild?: readonly string[];
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   log(line: string): void;
@@ -86,7 +88,7 @@ const list = (xs: ReadonlyArray<{ name: string }>) => xs.map((x) => x.name).join
 const gidxVar = (builds: readonly IndexBuild[]) => JSON.stringify(Object.fromEntries(builds.map((b) => [b.id, b.build])));
 
 /** Why `index` cannot keep the build of `r`; null: every version in service since that build went live (`served`) names it. */
-function whyNew(r: BuildRecord | undefined, served: readonly ServedVersion[] | null, o: { secret: boolean; check: string | null; unsure: string | null }): string | null {
+export function whyNew(r: BuildRecord | undefined, served: readonly ServedVersion[] | null, o: { secret: boolean; check: string | null; unsure: string | null }): string | null {
   if (!r?.build) return "it is new";
   if (!o.secret) return `the Worker has no ${DIRECTORY_SECRET}, so its entries cannot be read any more`;
   if (r.liveSince === null) return "it was removed, or no version with its last build is known to have gone live";
@@ -131,6 +133,8 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   if (indexes.length && !o.bucketed) throw new IndexDeployError(`${project}/${env}: global indexes (${list(indexes)}) live in the buckets of the shard catalog, and this environment's catalog is still in the global layout. Migrate it first: ember shards directory migrate --env ${env}; nothing was uploaded`);
 
   const report: IndexDeployReport = { kept: [], built: [], removed: [] };
+  const unknown = o.rebuild?.filter((name) => !indexes.some((i) => i.name === name)) ?? [];
+  if (unknown.length) throw new IndexDeployError(`the schema has no global index ${unknown.join(", ")}${indexes.length ? ` (it has ${list(indexes)})` : ""}; nothing was uploaded`);
   if (o.migration) {
     // The same code as the version in service, so the same builds, whatever they are.
     const same = serving.length > 0 && serving.every((v) => JSON.stringify(v.builds) === JSON.stringify(serving[0]!.builds)) ? serving[0]!.builds : {};
@@ -152,7 +156,7 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   const starts: Array<IndexRef & { why: string }> = [];
   for (const i of indexes) {
     const r = records.get(i.id);
-    const why = whyNew(r, seen.served.get(r?.liveSince ?? "") ?? null, { secret: hadSecret, check, unsure: seen.unsure });
+    const why = o.rebuild?.includes(i.name) ? "ember index rebuild asked for it" : whyNew(r, seen.served.get(r?.liveSince ?? "") ?? null, { secret: hadSecret, check, unsure: seen.unsure });
     if (why) starts.push({ ...i, why });
     else report.kept.push({ ...i, build: r!.build });
   }

@@ -11,6 +11,8 @@ import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirecto
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
 import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne } from "./due.ts";
+import { servedVersions } from "./global-indexes.ts";
+import { indexForget, indexLookup, indexReady, indexRebuild, indexStatus, keyOf, lookupLines, statusLines } from "./index-commands.ts";
 import { versionDirectoryReader } from "./deploy/directory.ts";
 import { ackLossCommand, activeVersionIds, cloudflareHistory, deployments, scrubFacts } from "./directory-losses.ts";
 import { DEFAULT_DASHBOARD_NAME, deployDashboard } from "./dashboard.ts";
@@ -231,6 +233,20 @@ Commands:
   due retry --shard kind:key --index table.index (--all | --id ID [--id ID ...])
                                           Deliver parked rows again, with a new set of attempts: after a deploy that
                                           fixes the handler, which does not give them back by itself
+  index status --env name [--json]        Global indexes: which are complete, why one is not, and the command that
+                                          goes on. Exits 1 when one is not complete
+  index lookup <table.index> '[key, ...]' [--env name | --url URL] [--cursor C] [--json]
+                                          The shards with a row that has the key (a JSON array, a value per field)
+  index ready [table.index] --env name    Ask the shards that are not done yet, without a deploy, and mark the index
+       [--accept-missing --yes]           complete. --accept-missing: also without the shards that cannot answer:
+                                          a lookup may then say nobody has a key that one of them has
+  index rebuild <table.index> --env name --yes
+                                          A new build, after an index bucket lost its data or in any doubt: deploys
+                                          the code in service twice, so the Durable Objects restart, and asks every
+                                          shard. Lookups that find nobody say complete: false until it ends
+  index forget <kind:key> [--env name | --url URL] --yes
+                                          Every index bucket deletes a shard's entries and its name, and the command
+                                          says when that ended. The shard's own rows stay
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -1177,6 +1193,54 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(rate !== undefined ? { rate } : {}),
       });
       return r && (r.failed.length || r.incomplete) ? 1 : 0;
+    }
+    case "index": {
+      const { values, positionals } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" }, json: { type: "boolean" }, cursor: { type: "string" }, "accept-missing": { type: "boolean" }, yes: { type: "boolean" } },
+      });
+      const usage = "usage: ember index status --env name [--json]\n       ember index lookup <table.index> '[key, ...]' [--env name | --url URL] [--cursor C] [--json]\n       ember index ready [table.index] --env name [--accept-missing --yes]\n       ember index rebuild <table.index> --env name --yes\n       ember index forget <kind:key> [--env name | --url URL] --yes";
+      const [op, arg, key] = positionals;
+      const args = { status: [0, 0], lookup: [2, 2], ready: [0, 1], rebuild: [1, 1], forget: [1, 1] } as Record<string, [number, number]>;
+      const span = args[op ?? ""];
+      if (!span || positionals.length - 1 < span[0] || positionals.length - 1 > span[1]) throw new Error(usage);
+      const only = { status: ["json"], lookup: ["json", "cursor"], ready: ["accept-missing", "yes"], rebuild: ["yes"], forget: ["yes"] }[op!]!;
+      for (const k of ["json", "cursor", "accept-missing", "yes"] as const) if (values[k] !== undefined && !only.includes(k)) throw new Error(`ember index ${op} has no --${k}\n${usage}`);
+      const asked = op === "lookup" ? keyOf(key!) : [];
+      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      if (!adminToken) throw new Error("ember index uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+      const project = loadProject();
+      const env = values.env ? resolveEnv(project, values.env).name : null;
+      const target = { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) }), adminToken, ...(env ? { headers: { "x-ember-env": env } } : {}) };
+      const log = (l: string) => console.log(l);
+      if (op === "lookup") {
+        const page = await indexLookup(target, arg!, asked, values.cursor ?? null);
+        console.log(values.json ? JSON.stringify(page, null, 2) : lookupLines(arg!, page).join("\n"));
+        return 0;
+      }
+      if (op === "forget") return (await indexForget({ target, log }, arg!, !!values.yes)) ? 0 : 1;
+      if (!env) throw new Error(`ember index ${op} reads the registry of an environment: pass --env\n${usage}`);
+      const client = accountClient(project, undefined, env);
+      const reg = await D1Registry.open(client, registryName(values.registry), { create: false });
+      const worker = workerName(project.config.project, env);
+      const o = { exec: (sql: string, ...p: unknown[]) => reg.exec(sql, ...p), project: project.config.project, env, target, served: (since: readonly string[]) => servedVersions(client, worker, since), log };
+      if (op === "status") {
+        const s = await indexStatus(o);
+        console.log(values.json ? JSON.stringify(s, null, 2) : statusLines(s, env).join("\n"));
+        return s.warnings.length || s.indexes.some((i) => i.state === "building" || i.state === "incomplete") ? 1 : 0;
+      }
+      if (op === "ready") return (await indexReady({ ...o, ...(arg !== undefined ? { index: arg } : {}), acceptMissing: !!values["accept-missing"], yes: !!values.yes })) ? 0 : 1;
+      let code = 0;
+      await indexRebuild({
+        ...o,
+        active: () => activeVersionIds(client, worker),
+        deploy: async (rebuildIndexes) => {
+          const r = await deploy(project, { env, adminToken, rebuildIndexes, ...(values.url ? { e2eeGuardUrl: values.url } : {}), ...(values.registry ? { registryName: values.registry } : {}) });
+          code = r.indexes?.outcome && r.indexes.outcome.state !== "ready" ? 1 : 0;
+        },
+      }, arg!, !!values.yes);
+      return code;
     }
     case "domains": {
       const { values, positionals } = parseArgs({

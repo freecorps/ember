@@ -9,6 +9,7 @@ import { dirTest } from "../src/directory.ts";
 import type { EmberConfig } from "../src/index.ts";
 import { GIDX_BUCKETS_PAGE, handleIndexAdmin, type GidxBucketAnswer } from "../src/index-admin.ts";
 import { Shard } from "../src/shard.ts";
+import { gidxStub } from "../src/stubs.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -118,6 +119,19 @@ describe("a build, as the CLI drives it", () => {
     const again = ((await one({ op: "announce", since: 0 })) as { inc: string }).inc;
     expect(again).not.toBe(inc);
     expect([await one({ op: "ready", incs: [inc] }), await one({ op: "ready", incs: [again] })]).toEqual([false, true]);
+  });
+
+  it("`inspect` says what a bucket has of an index, before the layout is open and without the secret too, and writes nothing", async () => {
+    const index = "d".repeat(16);
+    const at = async (from: number) => (await post("directory/buckets", { from, limit: 1, ops: [{ op: "inspect", index }] })).buckets![0];
+    expect(await at(5)).toEqual({ b: 5, answers: [null], busy: false });
+    expect(await runInDurableObject(gidxStub(env as never, 5), (_, s) => s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_gidx_indexes WHERE index_id = ?", index).one().n)).toBe(0);
+    await post("directory/buckets", { from: 5, limit: 1, ops: [{ op: "announce", index, build: 7, since: 3 }] });
+    const { check } = await gidxDigests(SECRET);
+    await gidxStub(env as never, 5).gidxReceive({ b: 5, p: 1, n: N, incarnation: "inc-1", calls: [{ kind: "open", shard: "org:slow", check, index, build: 7, was: null, nonce: "n", v: 1, more: true, pairs: [] } as never] });
+    vars.EMBER_DIRECTORY_SECRET = undefined;
+    expect(await at(5)).toEqual({ b: 5, answers: [{ build: 7, ready: 0, since: 3, check, shed: 0, holding: ["org:slow"] }], busy: false });
+    expect(JSON.stringify(await at(5))).not.toContain(SECRET);
   });
 
   it("a bucket that cannot be reached has an error in its place, and the others their answers", async () => {

@@ -125,6 +125,11 @@ export interface DeployOptions {
    * buckets could not be told that the index is not complete any more.
    */
   allowStaleLookups?: boolean;
+  /**
+   * `ember index rebuild` (index-commands.ts): a new build of these global indexes, from the bundle in service (`bundleHash`):
+   * a rebuild must not put other code live.
+   */
+  rebuildIndexes?: { names: readonly string[]; bundleHash: string };
   /** How long the JWKS step waits for `<url>/api/auth/jwks` to answer after a deploy (default 90 s). */
   jwksTimeoutMs?: number;
   /**
@@ -991,6 +996,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       if (opts.gradual !== undefined) throw new Error("internal: a migration deploys to 100%");
       if (build.sha256 !== locked.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the deployed version's (${locked.bundleHash.slice(0, 12)}); nothing was uploaded`);
     }
+    const again = opts.rebuildIndexes;
+    if (again && build.sha256 !== again.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the one in service (${again.bundleHash.slice(0, 12)}), and a rebuild puts no other code live; nothing was uploaded. Check out the code that was deployed, or deploy this one first and then run it again`);
     idx = await planIndexDeploy({
       client, project: c.project, env: env.name, worker, exec: dueExec, schema: (prepared.schema as unknown as SchemaManifest | undefined) ?? null,
       exists: current.exists, secrets: current.secrets ?? [], bucketed: dir?.secrets.EMBER_DIR_LAYOUT !== undefined,
@@ -998,7 +1005,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
         return adminToken && base ? { url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) } : null;
       },
-      gradual: opts.gradual !== undefined, migration: locked !== undefined, allowStale: !!opts.allowStaleLookups, ...(opts.sleep ? { sleep: opts.sleep } : {}), log,
+      gradual: opts.gradual !== undefined, migration: locked !== undefined, allowStale: !!opts.allowStaleLookups, ...(again ? { rebuild: again.names } : {}), ...(opts.sleep ? { sleep: opts.sleep } : {}), log,
     });
     if (idx?.var) metadata.bindings.push({ type: "plain_text", name: GIDX_VAR, text: idx.var });
     if (idx?.secret) metadata.bindings.push({ type: "secret_text", name: DIRECTORY_SECRET, text: idx.secret });

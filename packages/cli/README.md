@@ -28,6 +28,11 @@ Node >= 22. `wrangler` (>= 4.40) is an optional peer: `ember dev --remote` needs
 | `destroy [--env name] --yes` | deletes the Worker, its Durable Object data and the env's resources |
 | `due arm --env name [--resume] [--rate N]` | wakes every shard so it arms its alarm for the deployed schema's `.due()` rows. `deploy` does it by itself, once live, for bindings no complete walk has covered (`--no-due-arm` opts out, `--due-arm-rate` sets the shards per second, 50 by default); `--resume` continues a walk that stopped, from any machine (the registry has its progress), as the next `deploy` does. **Run it after a rollback made outside this CLI** (`wrangler rollback`, the Cloudflare dashboard): `deploy` notices one only while the other version is still running. `--shard kind:key` arms one shard of the catalog (`--force`: any name, which creates it) |
 | `due ls\|parked\|retry --shard kind:key` | one shard's `.due()` rows: each index's next time, rows due now, retrying, leased and parked; the parked rows with their last error (`--index table.index`, `--limit`); `retry --index table.index` with `--id` or `--all` delivers parked rows again with fresh attempts. A deploy that fixes a handler does not give them back by itself: `deploy` prints how many are parked |
+| `index status --env name` | global indexes (`{ global: true }`): which are complete, why one is not (a rollback outside the CLI, shards that are still sending, a bucket that lost its data), and the command that goes on. Exits 1 when one is not complete; `--json` |
+| `index lookup <table.index> '[key, ...]'` | the shards that have a row with the key, as `ctx.directory.lookup` answers; `--cursor`, `--json` |
+| `index ready [table.index] --env name` | goes on with a build without a deploy. `--accept-missing --yes` completes the index without the shards that cannot answer: a lookup may then say that nobody has a key that one of them has |
+| `index rebuild <table.index> --env name --yes` | builds an index again from the code in service (two versions, so every Durable Object restarts twice), after a bucket lost its data or in any doubt |
+| `index forget <kind:key> --yes` | every index bucket deletes a shard's entries and its name; the shard's own rows stay |
 | `run <fn> ['<json args>']` | calls a query, mutation or action over HTTP |
 | `env list\|set\|get\|rm` | secrets (Worker secrets) and vars (`ember.json`) of an environment |
 | `logs`, `metrics` | tail the Worker's logs (filter by function or shard); p50/p95, errors and rows per function |
@@ -92,6 +97,27 @@ its own, previews included. Partition 0 is the `-actions` / `-indexing` queue it
 when the account's default queue limit (10,000) would be exceeded. Lowering it keeps the removed queues consumed until
 they drain; a later deploy deletes the empty ones no live version binds, an hour after the deployment that stopped binding them.
 `ember destroy` deletes them all (a queue another Worker consumes is kept, with a warning).
+
+## Global indexes
+
+An index with `{ global: true }` answers `ctx.directory.lookup` with the shards that have a key. `ember deploy` builds a new
+one at its end: it goes live twice and then asks every shard for its rows. Until that ends, a lookup that finds nobody
+says `complete: false`. `ember index status --env prod` shows each index, why it is not complete and the command that goes on:
+
+| `status` says | What to do |
+|---|---|
+| the build is under way, or some shards are not done | repair the shards it names, then `ember index ready <index>`, or deploy |
+| a rollback or a deploy outside the CLI, another layout secret | `ember deploy` builds it again. A lookup may already miss rows and still say `complete: true`: when the deploy has to wait, `ember index ready <index>` ends that at once |
+| an index bucket lost its data | `ember index rebuild <index> --yes`. No deploy finds this by itself |
+| shards are still sending | wait; if it stays, `ember shards inspect <shard>` shows how much waits there and why its calls fail |
+| `EMBER_DIR_LAYOUT_SECRET` is missing | put it back: until then `global:main` sends nothing |
+
+`--accept-missing --yes` is for a shard that cannot be repaired soon. The index is then complete without that shard's rows,
+so a lookup may say that nobody has a key that is there; `status` keeps naming the shard. It sends its rows by itself once it
+works again.
+
+`ember index forget <kind:key> --yes` is for a tenant that is gone and whose keys must not stay in the index. It returns when
+every bucket has deleted them. Cloudflare keeps 30 days of a Durable Object's history, which nobody can shorten.
 
 ## MCP server
 
