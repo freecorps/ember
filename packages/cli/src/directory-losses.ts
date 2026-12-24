@@ -582,6 +582,13 @@ export async function cloudflareHistory(client: CfClient, worker: string): Promi
 
 /** The versions serving traffic now (the newest deployment's). */
 export async function activeVersionIds(client: CfClient, worker: string): Promise<string[]> {
-  const d = await client.call<{ deployments?: Array<{ versions?: Array<{ version_id?: string }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
-  return (d?.deployments?.[0]?.versions ?? []).map((x) => String(x.version_id));
+  return (await deployments(client, worker))[0]?.versions ?? [];
+}
+
+/** A deployment as Cloudflare lists it. Going back to an earlier version makes another one, with an id of its own. */
+export type Deployment = { id: string | null; versions: string[] };
+/** The Worker's deployments, the one in service first. How far back the list goes is Cloudflare's to say. */
+export async function deployments(client: CfClient, worker: string): Promise<Deployment[]> {
+  const d = await client.call<{ deployments?: Array<{ id?: string; versions?: Array<{ version_id?: string }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
+  return (d?.deployments ?? []).map((x) => ({ id: x.id ?? null, versions: (x.versions ?? []).map((v) => v.version_id ?? "") }));
 }

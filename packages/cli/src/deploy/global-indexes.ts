@@ -1,0 +1,316 @@
+// What `ember deploy` does for global indexes (#248 slice 2c2, docs/design/routing.md §3.7): which builds the new version
+// names, what is recorded and taken back before it goes live, and the second version of a deploy that adds or rebuilds
+// one. The numbers, the calls to the index buckets and the walk are `../global-indexes.ts`.
+
+import { randomBytes } from "node:crypto";
+import { compareCodePoints, globalIndexesOf, type SchemaManifest } from "@freecorps/ember-server";
+import { DeployLease } from "../deploy-lease.ts";
+import { deployments } from "../directory-losses.ts";
+import type { RegistryExec } from "../directory-registry.ts";
+import { type BuildOutcome, type BuildRecord, finishBuilds, type GidxArmAnswer, GIDX_VAR, type IndexBuild, type IndexRef, readBuilds, recordLive, recordRemoval, removeIndexes, type ServedVersion, servedVersions, startBuilds, withdrawReady } from "../global-indexes.ts";
+import { AdminApiError, adminRequest, type AdminTarget } from "../shards.ts";
+import { CloudflareApiError, type CfClient } from "./cf.ts";
+
+export const DIRECTORY_SECRET = "EMBER_DIRECTORY_SECRET";
+
+/** The most that a call which puts a version in service may take: well under the deploy lock's 5 minutes. */
+export const GO_LIVE_MS = 120_000;
+/** How long a deploy waits for the version it put in service to answer (a new Worker's route takes the longest). */
+const ANSWERS_MS = 120_000;
+/** The waits for Cloudflare's list to have the deployment that was just made. */
+const LISTED_MS = [1_000, 4_000, 10_000];
+const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** A deploy the state of the environment's global indexes does not allow; nothing went live. */
+export class IndexDeployError extends Error {
+  override name = "IndexDeployError";
+}
+
+export interface IndexDeployOptions {
+  client: CfClient;
+  /** Null: a deploy without the account registry. */
+  exec: RegistryExec | null;
+  project: string;
+  env: string;
+  worker: string;
+  /** Null: a prebuilt input without its schema. */
+  schema: SchemaManifest | null;
+  /** The Worker as it was read before anything was uploaded. */
+  exists: boolean;
+  secrets: readonly string[];
+  /** Whether the environment's shard catalog is in the bucket layout once this deploy is live. */
+  bucketed: boolean;
+  admin(): Promise<AdminTarget | null>;
+  gradual: boolean;
+  /** A migration's own deploy of the version in service: it changes no index. */
+  migration: boolean;
+  /** `--allow-stale-lookups`. */
+  allowStale: boolean;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  log(line: string): void;
+}
+
+export type IndexDeployReport = { kept: IndexBuild[]; built: IndexBuild[]; removed: string[]; outcome?: BuildOutcome };
+
+/** What the upload carries, and what has to happen around it. */
+export interface IndexDeploy {
+  /** `EMBER_GIDX` of the version to upload first; null: none. */
+  readonly var: string | null;
+  /** The directory secret, generated because the Worker has none. */
+  readonly secret: string | null;
+  /** Whether a second version follows (`second`). */
+  readonly twice: boolean;
+  /** Runs the one call that puts a version in service, under the deploy lock, once no answer can be wrong because of it. */
+  goLive<T>(call: (withinMs: number) => Promise<T>): Promise<T>;
+  /** The deploy is in the registry. `split`: another version still takes traffic. */
+  recorded(split: boolean): Promise<void>;
+  /** The second version: `deploy` uploads it with that `EMBER_GIDX`, puts it in service through `goLive`, records it and answers its id. */
+  second(deploy: (gidx: string) => Promise<string>): Promise<void>;
+  /** The walk that completes what this version names, or what is wrong with it. Never throws. `before`: runs first if it walks. */
+  finish(before?: () => Promise<void>): Promise<void>;
+  /** Ends the deploy, however it went. */
+  close(): Promise<void>;
+  readonly report: IndexDeployReport;
+}
+
+const list = (xs: ReadonlyArray<{ name: string }>) => xs.map((x) => x.name).join(", ");
+const gidxVar = (builds: readonly IndexBuild[]) => JSON.stringify(Object.fromEntries(builds.map((b) => [b.id, b.build])));
+
+/** Why `index` cannot keep the build of `r`; null: every version in service since that build went live (`served`) names it. */
+function whyNew(r: BuildRecord | undefined, served: readonly ServedVersion[] | null, o: { secret: boolean; check: string | null; unsure: string | null }): string | null {
+  if (!r?.build) return "it is new";
+  if (!o.secret) return `the Worker has no ${DIRECTORY_SECRET}, so its entries cannot be read any more`;
+  if (r.liveSince === null) return "it was removed, or no version with its last build is known to have gone live";
+  if (r.incs === null && r.removed < r.build) return "its last build cannot end: an index bucket lost its data, or knows a later build";
+  if (!served) return o.unsure ?? "Cloudflare's list of deployments does not go back to its last build, so a version without it may have been in service";
+  for (const v of served) {
+    const has = v.builds[r.id];
+    if (has === r.build) continue;
+    const now = v.serving ? "in service" : "that was in service since its last build";
+    if (has === undefined) return `the version ${now} (${v.id.slice(0, 8)}) has no build of it: a rollback, or a deploy made outside this CLI. What that version wrote is in no index bucket`;
+    return `the version ${now} (${v.id.slice(0, 8)}) names its build ${has}, not ${r.build}: a rollback, or a deploy made outside this CLI. The index buckets refuse that build, so none of its lookups is complete`;
+  }
+  if (o.check !== null && r.check !== null && r.check !== o.check) return `${DIRECTORY_SECRET} changed, so its entries cannot be read any more`;
+  return r.incs === null ? "its last build is spent" : null;
+}
+
+/** Null: neither the schema nor the environment has, or had, a global index. */
+export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeploy | null> {
+  const indexes: IndexRef[] = o.schema ? globalIndexesOf(o.schema).map(({ id, name }) => ({ id, name })) : [];
+  if (!o.exec) {
+    if (indexes.length) throw new IndexDeployError(`global indexes (${list(indexes)}) need the account registry, which gives their builds a number; deploy with it`);
+    return null;
+  }
+  const exec = o.exec;
+  const { project, env, log } = o;
+  const say = (line: string) => log(`  global indexes: ${line}`);
+  const hadSecret = o.exists && o.secrets.includes(DIRECTORY_SECRET);
+  const read = async () => {
+    const records = await readBuilds(exec, project, env);
+    // The secret tells an environment whose registry forgot its indexes.
+    if (!indexes.length && !records.size && !hadSecret) return null;
+    if (!o.exists) return { records, deployment: null, serving: [] as ServedVersion[], served: new Map<string, ServedVersion[] | null>(), unsure: null };
+    const since = [...new Set([...records.values()].flatMap((r) => r.liveSince ?? []))];
+    // An answer that says nothing of the past must not keep a deploy from going live: the indexes are built again.
+    let unsure: string | null = null;
+    const s = await servedVersions(o.client, o.worker, since).catch((e: unknown) => ((unsure = (e as Error).message), servedVersions(o.client, o.worker, [])));
+    return { records, deployment: s.deployment, serving: s.serving, served: new Map(since.map((id, i) => [id, s.versions[i] ?? null])), unsure };
+  };
+  const seen = await read();
+  if (!seen) return null;
+  const { records, serving } = seen;
+  if (indexes.length && !o.bucketed) throw new IndexDeployError(`${project}/${env}: global indexes (${list(indexes)}) live in the buckets of the shard catalog, and this environment's catalog is still in the global layout. Migrate it first: ember shards directory migrate --env ${env}; nothing was uploaded`);
+
+  const report: IndexDeployReport = { kept: [], built: [], removed: [] };
+  if (o.migration) {
+    // The same code as the version in service, so the same builds, whatever they are.
+    const same = serving.length > 0 && serving.every((v) => JSON.stringify(v.builds) === JSON.stringify(serving[0]!.builds)) ? serving[0]!.builds : {};
+    const text = Object.keys(same).length ? JSON.stringify(same) : null;
+    const nothing = async () => {};
+    return { var: text, secret: null, twice: false, goLive: (call) => call(GO_LIVE_MS), recorded: nothing, second: nothing, finish: nothing, close: nothing, report };
+  }
+
+  const target = await o.admin();
+  const caller = () => {
+    if (!target) throw new IndexDeployError(`${project}/${env}: this deploy has to tell the index buckets about ${list([...starts, ...removals])}, and for that it needs EMBER_ADMIN_TOKEN and the Worker's URL (--url); nothing went live`);
+    return { target, ...(o.sleep ? { sleep: o.sleep } : {}) };
+  };
+  // The secret's check value, from the Worker in service. One that does not say it is no reason for a rebuild: a lookup
+  // compares it too, and is not complete under another secret.
+  const check = hadSecret && target && indexes.some((i) => records.get(i.id)?.check)
+    ? await adminRequest<{ check: string | null }>(target, "POST", "/api/_ember/directory/buckets", { limit: 1, ops: [] }).then((r) => r.check, () => null)
+    : null;
+  const starts: Array<IndexRef & { why: string }> = [];
+  for (const i of indexes) {
+    const r = records.get(i.id);
+    const why = whyNew(r, seen.served.get(r?.liveSince ?? "") ?? null, { secret: hadSecret, check, unsure: seen.unsure });
+    if (why) starts.push({ ...i, why });
+    else report.kept.push({ ...i, build: r!.build });
+  }
+  // What may be complete in the buckets, or is named by a version in service, and will not be by the first version of this one.
+  const wanted = new Set(report.kept.map((b) => b.id));
+  const known = new Map<string, IndexRef>();
+  for (const v of serving) for (const id of Object.keys(v.builds)) known.set(id, { id, name: records.get(id)?.name ?? indexes.find((i) => i.id === id)?.name ?? id });
+  for (const r of records.values()) if (r.build > r.removed) known.set(r.id, { id: r.id, name: r.name });
+  const removals = [...known.values()].filter((i) => !wanted.has(i.id)).sort((a, b) => compareCodePoints(a.name, b.name));
+  const dropped = removals.filter((r) => !indexes.some((i) => i.id === r.id));
+  report.removed = dropped.map((r) => r.name);
+  const twice = starts.length > 0;
+
+  if (o.gradual && (twice || removals.length)) throw new IndexDeployError(`${project}/${env}: this deploy ${twice ? `builds ${list(starts)}` : `removes ${list(dropped)}`}, and while two versions share the traffic a global index is complete in neither. Run it without --gradual; nothing was uploaded`);
+  if (twice || removals.length) caller();
+  for (const s of starts) say(`${s.name} is built: ${s.why}`);
+  if (dropped.length) say(`${list(dropped)} ${dropped.length === 1 ? "is" : "are"} not in the schema any more: removed, with ${dropped.length === 1 ? "its" : "their"} entries`);
+  if (twice) say(`this deploy goes live twice, with the same code: first without the build${starts.length === 1 ? "" : "s"}, since every index bucket has to hear of a build before a version names it, then with ${starts.length === 1 ? "it" : "them"}. The Durable Objects restart both times. Until the build ends, a lookup that finds nobody says complete: false`);
+
+  let lease: DeployLease | null = null;
+  /** A call that puts a version in service was sent and may still land: the lock then ends by itself, and not before. */
+  let sent = false;
+  let first = true;
+  const facts = (r: Awaited<ReturnType<typeof read>>) => JSON.stringify([[...(r?.records.values() ?? [])].map((x) => [x.id, x.build, x.removed]), r?.deployment]);
+  const take = async () => {
+    lease = await DeployLease.acquire(exec, project, env, "deploy", o.now);
+    if (lease.after) say(`the deploy lock of ${lease.after} had ended without a release (a deploy that was killed): what is live was read again`);
+  };
+  const close = async () => {
+    const l = lease;
+    lease = null;
+    if (l && !sent) await l.release().catch((e: unknown) => log(`  warning: global indexes: the deploy lock was not released (${(e as Error).message}); it ends by itself in 5 minutes`));
+  };
+
+  /** Before the first version: nobody changed anything since the plan, and no bucket calls an index complete that it leaves out. */
+  const prepare = async () => {
+    await take();
+    if (facts(await read()) !== facts(seen)) throw new IndexDeployError(`${project}/${env}: another deploy went live, or changed a global index, since this one began; nothing went live. Run it again`);
+    // Every version up to the one in service named these builds, so the next look begins there.
+    if (report.kept.length) await recordLive(exec, lease!, report.kept, seen.deployment!);
+    if (!removals.length) return;
+    // The numbers first: whatever happens next, these builds are over, and an index that comes back is built again.
+    const over = [];
+    for (const r of removals) over.push({ id: r.id, upTo: await recordRemoval(exec, lease!, r) });
+    const { missed, error, later } = await withdrawReady({ ...caller(), lease: lease! }, over);
+    if (later.length) throw new IndexDeployError(`${project}/${env}: an index bucket knows a later build of ${list(removals.filter((r) => later.includes(r.id)))} than this deploy, whose registry must have been restored from a backup, or another deploy went past it; nothing went live. Run it again`);
+    if (!missed.length) return;
+    const where = `${missed.length} index bucket${missed.length === 1 ? "" : "s"} (${missed.slice(0, 8).join(", ")}${missed.length > 8 ? "..." : ""}) did not answer: ${error}`;
+    const risk = `for a while a lookup of ${list(removals)} may say that nobody has the key when somebody has`;
+    if (!o.allowStale) throw new IndexDeployError(`${project}/${env}: ${list(removals)} could not be marked incomplete before a version without ${removals.length === 1 ? "it" : "them"} goes live. ${where}. Nothing went live. Run the deploy again, or, if it cannot wait, with --allow-stale-lookups. The risk: ${risk}. The index is built again when it comes back`);
+    log(`  warning: global indexes: going live all the same (--allow-stale-lookups): ${where}. ${risk[0]!.toUpperCase()}${risk.slice(1)}`);
+  };
+
+  const goLive = async <T>(call: (withinMs: number) => Promise<T>): Promise<T> => {
+    if (first) await prepare();
+    first = false;
+    await lease!.cover(GO_LIVE_MS);
+    sent = true;
+    try {
+      const r = await call(GO_LIVE_MS);
+      sent = false;
+      return r;
+    } catch (e) {
+      // A plain refusal changed nothing. Anything else may still land.
+      if (e instanceof CloudflareApiError && e.status < 500 && !e.earlierUnknown) sent = false;
+      throw e;
+    }
+  };
+
+  const recorded = async (split: boolean) => {
+    // Entries go once no version with the index takes traffic, those an earlier deploy could not delete as well.
+    const now = await readBuilds(exec, project, env);
+    const owed = [...now.values()].filter((r) => r.removed > r.erased && !indexes.some((i) => i.id === r.id));
+    await close();
+    if (split || !owed.length || !target) return;
+    try {
+      const r = await removeIndexes(caller(), owed.map((x) => ({ id: x.id, upTo: x.removed })));
+      if (r.missed.length) throw new Error(`${r.missed.length} index buckets did not answer: ${r.error}`);
+      for (const x of owed) await exec("UPDATE gidx_builds SET erased = ? WHERE project = ? AND env = ? AND index_id = ? AND removed = ?", x.removed, project, env, x.id, x.removed);
+      say(`${list(owed)}: every index bucket deletes ${owed.length === 1 ? "its" : "their"} entries`);
+    } catch (e) {
+      log(`  warning: global indexes: the entries of ${list(owed)} were not deleted everywhere (${(e as Error).message}); no lookup reads them, and the next deploy deletes them`);
+    }
+  };
+
+  /** The version in service has this schema's indexes. */
+  const answers = async () => {
+    const sleep = o.sleep ?? realSleep;
+    for (let waited = 0, wait = 500; ; waited += wait, wait = Math.min(wait * 2, 10_000)) {
+      let why: string;
+      try {
+        const r = await adminRequest<{ indexes: IndexRef[] }>(caller().target, "POST", "/api/_ember/directory/buckets", { limit: 1, ops: [] });
+        if (indexes.every((i) => r.indexes.some((x) => x.id === i.id))) return;
+        why = "it still answers without the new index";
+      } catch (e) {
+        if (!(e instanceof AdminApiError) && !(e instanceof TypeError)) throw e;
+        why = (e as Error).message;
+      }
+      if (waited >= ANSWERS_MS) throw new Error(`the version that is live does not answer (${why})`);
+      await sleep(wait);
+    }
+  };
+
+  const second = async (deploy: (gidx: string) => Promise<string>) => {
+    if (!twice) return;
+    try {
+      await answers();
+      await take();
+      // Its first version is what is live, and its numbers are still the last ones.
+      const now = await readBuilds(exec, project, env);
+      const other = (await servedVersions(o.client, o.worker, [])).serving.some((v) => gidxVarOf(v.builds) !== gidxVarOf(Object.fromEntries(report.kept.map((b) => [b.id, b.build]))));
+      if (other || report.kept.some((b) => now.get(b.id)?.build !== b.build || now.get(b.id)!.removed > b.build)) throw new Error("another deploy went live since");
+      await lease!.renew();
+      const built = await startBuilds({ ...caller(), exec, lease: lease!, indexes: starts });
+      const id = await deploy(gidxVar([...report.kept, ...built]));
+      report.built = built;
+      // The version is new, so the oldest deployment that has it is this one. Without this record the walk below says so, and the next deploy builds again.
+      const sleep = o.sleep ?? realSleep;
+      for (const ms of [...LISTED_MS, null]) {
+        const d = (await deployments(o.client, o.worker)).findLast((x) => x.versions.includes(id));
+        if (d?.id) await recordLive(exec, lease!, built, d.id);
+        if (d?.id || ms === null) break;
+        await sleep(ms);
+      }
+    } catch (e) {
+      if (report.built.length) return void log(`  warning: global indexes: the deployment of ${list(starts)} was not recorded (${(e as Error).message})`);
+      throw new IndexDeployError(`${project}/${env}: the new code is live and works, but ${list(starts)} ${starts.length === 1 ? "has" : "have"} no build yet (${(e as Error).message}), so no lookup of ${starts.length === 1 ? "it" : "them"} is complete. Run ember deploy again: it goes on from here`, { cause: e });
+    } finally {
+      await close();
+    }
+  };
+
+  const finish = async (before?: () => Promise<void>) => {
+    const named = [...report.kept, ...report.built];
+    if (!named.length || !target) return;
+    try {
+      const now = await readBuilds(exec, project, env);
+      const open = named.filter((b) => now.get(b.id)?.ready !== b.build);
+      if (!open.length) {
+        const main = await adminRequest<GidxArmAnswer>(target, "POST", "/api/_ember/directory/arm", { shard: "global:main" });
+        if (main.blocked === "layout_secret") log(`  ${layoutSecretMissing(env)}`);
+        return;
+      }
+      await before?.().catch((e: unknown) => log(`  warning: ${(e as Error).message}`));
+      const r = await finishBuilds({ ...caller(), exec, project, env, builds: open, served: (since) => servedVersions(o.client, o.worker, since), log, ...(o.now ? { now: o.now } : {}) });
+      report.outcome = r;
+      for (const l of outcomeLines(open, r, env)) log(l);
+    } catch (e) {
+      log(`  warning: global indexes: the build of ${list(named)} stopped (${(e as Error).message}). Lookups that find nobody say complete: false until it ends. Run ember deploy again: it goes on from there`);
+    }
+  };
+  return { var: report.kept.length ? gidxVar(report.kept) : null, secret: indexes.length && !hadSecret ? randomBytes(32).toString("base64url") : null, twice, goLive, recorded, second, finish, close, report };
+}
+
+const gidxVarOf = (builds: Record<string, number>) => JSON.stringify(Object.entries(builds).sort(([a], [b]) => compareCodePoints(a, b)));
+
+/** `global:main` holds the marker of an open bucket layout and its Worker has no layout secret: exception (c) of §4. */
+export const layoutSecretMissing = (env: string) =>
+  `warning: global indexes: global:main runs without EMBER_DIR_LAYOUT, although its shard catalog has moved to the buckets. Until the secret is back it sends nothing to the index buckets, and a lookup may say complete: true without what it wrote. Look at the registry's record with \`ember shards directory status --env ${env}\`, then deploy again: the deploy sends the secret`;
+
+/** What the operator reads at the end of a build that ran. */
+export function outcomeLines(builds: readonly IndexBuild[], r: BuildOutcome, env: string): string[] {
+  const what = list(builds);
+  if (r.state === "ready") return [`  global indexes: ${what}: complete (${r.shards} shard${r.shards === 1 ? "" : "s"} asked)`];
+  const out = [`  warning: global indexes: ${what} ${builds.length === 1 ? "is" : "are"} not complete yet: ${r.why}. ${"lookups" in r && r.lookups ? r.lookups : "Until then a lookup that finds nobody says complete: false"}`];
+  if (r.state === "incomplete") for (const f of r.report?.failed.slice(0, 5) ?? []) out.push(`    ${f.shard}: ${f.error}`);
+  out.push(r.state === "restart" || (r.state === "overtaken" && r.lookups) ? `    ember deploy --env ${env} builds it again, from the start` : r.state === "overtaken" ? "    the later deploy goes on with it" : `    ember deploy --env ${env} goes on where this stopped`);
+  return out;
+}

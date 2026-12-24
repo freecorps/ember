@@ -3,7 +3,7 @@
 import { registryShards } from "../catalog.ts";
 import { armDeployed, armedBefore, dueBindingKeys, forgetArmed, parkedIn, parkedLines, stampDeployed, type DueArmOutcome } from "../due.ts";
 import type { AdminTarget } from "../shards.ts";
-import { activeVersionIds, directoryLosses } from "../directory-losses.ts";
+import { deployments, directoryLosses } from "../directory-losses.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,7 +17,7 @@ import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueN
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
 import { buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, redactMetadata, versionMetadata, type CurrentState, type DeployPlan, type WorkerMetadata } from "./plan.ts";
 import { badTokenNames, isTokenSecretName, newTokenSecret, notTokenNames, TOKEN_SECRET, tokenGenerations } from "../token-keys.ts";
-import { MigrationRefusedError, waitForShards, type WaitOptions } from "./wait.ts";
+import { MigrationRefusedError, waitForShards } from "./wait.ts";
 import { interactive } from "../prompt.ts";
 import { AUTH_SHARDS_VAR, decideAuthShards, handOverPlaceKey, liveAuthShards, PLACE_KEY_SECRET, releasePlaceKeyOut, type AuthShardsDecision, type PlaceKeyFile } from "./auth-shards.ts";
 import { authShardsStatus } from "../auth-shards.ts";
@@ -25,10 +25,12 @@ import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredP
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
 import { deployDirectory, openDirectoryDeploy, versionDirectoryReader, type DirectoryDeploy } from "./directory.ts";
+import { DIRECTORY_SECRET, planIndexDeploy, type IndexDeploy, type IndexDeployReport } from "./global-indexes.ts";
+import { GIDX_VAR } from "../global-indexes.ts";
 import { directoryStatus } from "../directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
 import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
-import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, replicatedDeployNotes, type TableManifest } from "@freecorps/ember-server";
+import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, replicatedDeployNotes, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
 
 /** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
 export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
@@ -118,6 +120,11 @@ export interface DeployOptions {
   dueArm?: false | { rate?: number };
   /** Runs before the arm walk, which can take minutes: what completes the deploy for its users (the dashboard's link). */
   beforeDueArm?: () => Promise<void>;
+  /**
+   * `--allow-stale-lookups` (deploy/global-indexes.ts): a version without a global index goes live although some index
+   * buckets could not be told that the index is not complete any more.
+   */
+  allowStaleLookups?: boolean;
   /** How long the JWKS step waits for `<url>/api/auth/jwks` to answer after a deploy (default 90 s). */
   jwksTimeoutMs?: number;
   /**
@@ -227,6 +234,8 @@ export interface DeployResult {
    * consumers added, and the removed partitions deleted or kept (still draining).
    */
   queues?: { partitions: number; created: string[]; consumers: string[]; deleted: string[]; kept: PruneResult["kept"] };
+  /** Global indexes: the builds the version names, what was removed, and how the walk ended; absent without any. */
+  indexes?: IndexDeployReport;
   /** `.replicated()` tables (D-73): the layout this deploy sent (null: push) and why, and the bucket when bound. */
   replicas?: { layout: "pull" | "migrating" | null; reason: string; note?: string; bucket?: string; created?: boolean };
 }
@@ -415,6 +424,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   // EMBER_ACTIONS_<i> / EMBER_INDEXING_<i> / EMBER_QUEUE_DRAINING: the queue partitions' bindings, before any Cloudflare call.
   const dirVars = Object.keys(env.config.vars ?? {}).filter(isDirectoryReserved);
   if (dirVars.length) throw new Error(`ember.json vars: ${dirVars.join(", ")} ${dirVars.length === 1 ? "is a name" : "are names"} the shard catalog reserves (the EMBER_DIR prefix and EMBER_INSTANCE_ID are reserved for the secrets ember deploy writes; a var with a secret's name deletes the secret); rename or remove ${dirVars.length === 1 ? "it" : "them"}`);
+  if (env.config.vars && Object.hasOwn(env.config.vars, GIDX_VAR)) throw new Error(`ember.json vars: ${GIDX_VAR} is set by ember deploy (the builds of the global indexes); remove it`);
   const partVars = Object.keys(env.config.vars ?? {}).filter(isPartitionReserved);
   if (partVars.length) throw new Error(`ember.json vars: ${partVars.join(", ")} ${partVars.length === 1 ? "is a name" : "are names"} ember deploy reserves for the queue partitions ("queues.partitions"); rename or remove ${partVars.length === 1 ? "it" : "them"}`);
   const repVars = Object.keys(env.config.vars ?? {}).filter(isReplicasReserved);
@@ -598,6 +608,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     // `.replicated()` tables: the layout, its bucket and the floor need global:main's status and R2, which a dry run does
     // not touch: the real deploy decides them (and refuses there, before uploading, when the floor says so).
     if (schemaReplicated) log("  replicas: the layout is decided by the real deploy (it reads the registry and global:main, and creates the R2 bucket)");
+    if (Object.values(schemaTables).some((t) => t.global?.length)) log("  global indexes: their builds are decided by the real deploy (it reads the registry and the versions in service; one that adds or rebuilds an index goes live twice)");
     if (build.authShards) log(`  auth shards: ember.shards ${build.authShards.n}${build.authShards.locationHint ? ` (${build.authShards.locationHint})` : ""} is checked by the real deploy (it reads the Worker; the first deploy at N > 1 generates EMBER_AUTH_PLACE_KEY)`);
     const schemaHistory = await dryRunSchemaHistory();
     reportSchemaHistory(schemaHistory, true);
@@ -918,12 +929,17 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   // Due indexes: what the running version's shards are armed for, read before another version runs (due.ts).
   const dueKeys = dueBindingKeys(prepared.schema as { tables?: Record<string, unknown> } | undefined);
   const dueExec = "exec" in registry ? (sql: string, ...p: unknown[]) => (registry as unknown as SsoRegistry).exec(sql, ...p) : null;
-  const dueEnv = { project: c.project, env: env.name, log };
-  const dueBefore = dueExec && dueKeys.length && current.exists ? await armedBefore({ ...dueEnv, exec: dueExec, active: () => activeVersionIds(client, worker) }) : null;
+  const dueEnv = { project: c.project, env: env.name, log, active: async () => (await deployments(client, worker))[0] };
+  const dueBefore = dueExec && dueKeys.length && current.exists ? await armedBefore({ ...dueEnv, exec: dueExec }) : null;
   // The bucketed catalog (deploy/directory.ts): the registry row read (and the directory lock checked) before any
   // step runs, a bucketed environment's secrets added to the upload, and the post-deploy verification once code is
   // live, whatever a later step did.
   let dir: DirectoryDeploy | null = null;
+  // Global indexes (deploy/global-indexes.ts, #248): null in an environment that has none and never had.
+  let idx: IndexDeploy | null = null;
+  /** The call that puts a version in service. */
+  const goLive = (method: string, path: string, body: unknown) => (idx ? idx.goLive((withinMs) => client.call(method, path, body, { withinMs })) : client.call(method, path, body));
+  const record = (id: string | null) => registry.recordDeploy({ project: c.project, env: env.name, worker, url, versionId: id, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256, replicated: schemaReplicated, ...(replicas.layout === "pull" ? { replicasLayout: "pull" as const } : {}) });
   // A migration's deploy (the directory's or the replicated tables'): the lock it runs under and the bundle it ships.
   const locked = opts.directory ?? opts.replicas;
   const verifyDir = () => (live ? dir?.verify() : undefined);
@@ -973,15 +989,26 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       if (opts.gradual !== undefined) throw new Error("internal: a migration deploys to 100%");
       if (build.sha256 !== locked.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the deployed version's (${locked.bundleHash.slice(0, 12)}); nothing was uploaded`);
     }
+    idx = await planIndexDeploy({
+      client, project: c.project, env: env.name, worker, exec: dueExec, schema: (prepared.schema as unknown as SchemaManifest | undefined) ?? null,
+      exists: current.exists, secrets: current.secrets ?? [], bucketed: dir?.secrets.EMBER_DIR_LAYOUT !== undefined,
+      admin: async () => {
+        const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
+        return adminToken && base ? { url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) } : null;
+      },
+      gradual: opts.gradual !== undefined, migration: locked !== undefined, allowStale: !!opts.allowStaleLookups, ...(opts.sleep ? { sleep: opts.sleep } : {}), log,
+    });
+    if (idx?.var) metadata.bindings.push({ type: "plain_text", name: GIDX_VAR, text: idx.var });
+    if (idx?.secret) metadata.bindings.push({ type: "secret_text", name: DIRECTORY_SECRET, text: idx.secret });
     // The result carries no secret value (callers keep results as evidence: P-1 on #420); the upload below sends them.
     shownPlan = { ...plan, metadata: redactMetadata(plan.metadata) };
     if (authShards.placeKey) handOverPlaceKey(authShards.placeKey, { ...(authShards.placeKeyFile ? { placeKeyFile: authShards.placeKeyFile } : {}), print: opts.printSecret ?? ((l) => void process.stdout.write(`${l}\n`)), log });
     for (const step of plan.steps) {
       switch (step.kind) {
         case "upload-script": {
-          await client.call(step.method, step.path, workerForm(metadata, build.code, build.map, build.modules));
+          await goLive(step.method, step.path, workerForm(metadata, build.code, build.map, build.modules));
           log(`  uploaded ${worker} (${plan.strategy === "settings-change" ? plan.settings.join(", ") : `created ${createdClasses.join(", ") || "no classes"}`})`);
-          if (plan.strategy === "exports-change" || plan.strategy === "settings-change" || dueKeys.length) {
+          if (plan.strategy === "exports-change" || plan.strategy === "settings-change" || dueKeys.length || idx) {
             // The Script PUT already deployed it at 100%. Its version is the active one, recorded like a version
             // upload's; best effort: a failed lookup leaves the id unknown, never fails a deploy that went out.
             versionId = await activeVersion(client, worker).catch(() => null);
@@ -1014,7 +1041,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           };
           if (locked) await stillLatest(false);
           const body = { strategy: "percentage", versions, annotations: { "workers/message": message.slice(0, 100) } };
-          await client.call(step.method, step.path, body);
+          await goLive(step.method, step.path, body);
           log(`  deployed ${versions.map((v) => `${v.version_id.slice(0, 8)}@${v.percentage}%`).join(" + ")}`);
           live = true;
           // ... and after it: its version must be the deployed one; once more (re-checked first, so a newer upload
@@ -1136,7 +1163,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           break;
         }
         case "registry":
-          await registry.recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256, replicated: schemaReplicated, ...(replicas.layout === "pull" ? { replicasLayout: "pull" as const } : {}) });
+          await record(versionId);
           if (ssoLink && "exec" in registry) {
             await (registry as unknown as SsoRegistry).exec(
               "INSERT INTO auth_links (project, env, identity_project, identity_url, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (project, env) DO UPDATE SET identity_project = excluded.identity_project, identity_url = excluded.identity_url",
@@ -1149,6 +1176,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
           await dir?.delivered().catch((err: unknown) => log(`  warning: the Worker's Shard namespace was not recorded (${(err as Error).message}); the next deploy records it`));
           // A bucketed environment: the version's `dir_deployments` row and the root's loss re-send (#218 slice 5a′, BB5).
           await dir?.recorded(versionId, { split: splitDeploy() });
+          await idx?.recorded(splitDeploy());
           break;
       }
     }
@@ -1156,20 +1184,24 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   } catch (e) {
     await verifyDir();
     if (live && !recorded) {
-      await registry
-        .recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy, bundleHash: build.sha256, replicated: schemaReplicated, ...(replicas.layout === "pull" ? { replicasLayout: "pull" as const } : {}) })
+      await record(versionId)
         .then(() => registry.databaseId && log(`  registry: recorded ${c.project}/${env.name} (the new version is live; a later step failed)`))
         // The live version's `dir_deployments` row too (review A on #365, m4): it anchors a loss's holding period.
         .then(() => dir?.recorded(versionId, { split: splitDeploy() }))
         .catch((err: unknown) => log(`  warning: the new version is live but the registry could not record it (${(err as Error).message}); the next deploy's schema rollback check will not know this schema`));
     }
     throw e;
+  } finally {
+    await idx?.close();
   }
   if (url) log(`\n${worker} → ${url}`);
   saveDeployment(project, env.name, { worker, url, versionId, at: new Date().toISOString() });
   // Before anything that may fail or take long: the version is live, and what was armed holds for it too.
   if (dueExec && !prepared.schema) await forgetArmed({ ...dueEnv, exec: dueExec });
-  const armedNow = dueExec && dueKeys.length ? await stampDeployed({ ...dueEnv, exec: dueExec, versionId, keys: dueKeys, before: dueBefore, fresh: !current.exists }) : { armed: [], walk: null };
+  const stampDue = async () => (dueExec && dueKeys.length ? stampDeployed({ ...dueEnv, exec: dueExec, versionId, keys: dueKeys, before: dueBefore, fresh: !current.exists }) : { armed: [], walk: null, deployment: null });
+  let armedNow = await stampDue();
+  let walking: Promise<void> | undefined;
+  const beforeWalk = opts.beforeDueArm && (() => (walking ??= opts.beforeDueArm!()));
   /** `failed`: the error `--wait` ended with. */
   const armDue = async (failed?: unknown) => {
     const base = opts.e2eeGuardUrl ?? wait?.url ?? url;
@@ -1183,7 +1215,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       ...(skip ? { skip } : {}),
       ...(opts.dueArm && opts.dueArm.rate !== undefined ? { rate: opts.dueArm.rate } : {}),
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
-      ...(opts.beforeDueArm && failed === undefined ? { before: opts.beforeDueArm } : {}),
+      ...(beforeWalk && failed === undefined ? { before: beforeWalk } : {}),
     });
     // A walk's report has the parked rows. Without one, those of the shards this deploy talks to.
     if (dueKeys.length && current.exists && typeof target !== "string" && (skip === undefined || opts.dueArm === false) && !(due && "report" in due)) {
@@ -1191,11 +1223,12 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     }
     return due ? { dueArm: due } : {};
   };
-  if (wait) {
+  const waitShards = async () => {
+    if (!wait) return undefined;
     const base = wait.url ?? url;
     if (!base) throw new Error("--wait: no deployment URL known (workers.dev disabled?); pass --url");
     log(`waiting for shards to migrate (schema ${schemaVersion.slice(0, 12)})...`);
-    const w: WaitOptions = {
+    return waitForShards({
       url: base,
       adminToken: adminToken!,
       expectedVersion: schemaVersion,
@@ -1205,16 +1238,39 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       ...(wait.intervalMs !== undefined ? { intervalMs: wait.intervalMs } : {}),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
-    };
-    // The walk runs when the wait timed out too (the version is live either way), but not over a refused migration.
-    const shards = await waitForShards(w).catch(async (e: unknown) => {
-      await armDue(e);
-      throw e;
     });
-    const dueArm = await armDue();
-    return { plan: shownPlan, versionId, url, dryRun: false, shards, ...dueArm, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
+  };
+  let shards: DeployResult["shards"];
+  try {
+    shards = await waitShards();
+    // The second version of a deploy that builds a global index: the same code and settings, with the builds named. The
+    // checks of the first one ran, and run again for it.
+    if (idx?.twice) {
+      await idx.second(async (gidx) => {
+        const m = versionMetadata(metadata);
+        const bindings = [...m.bindings.filter((b) => b.name !== GIDX_VAR), { type: "plain_text", name: GIDX_VAR, text: gidx } as (typeof m.bindings)[number]];
+        const note = { "workers/message": message.slice(0, 100) };
+        const v = await client.call<{ id: string }>("POST", `/workers/scripts/${worker}/versions`, workerForm({ ...m, bindings, annotations: note }, build.code, build.map, build.modules));
+        await goLive("POST", `/workers/scripts/${worker}/deployments`, { strategy: "percentage", versions: [{ version_id: v.id, percentage: 100 }], annotations: note });
+        versionId = v.id;
+        log(`  deployed ${v.id.slice(0, 8)}@100% (the second of this deploy, with the builds of its global indexes)`);
+        await record(versionId);
+        await dir?.recorded(versionId, { split: false });
+        saveDeployment(project, env.name, { worker, url, versionId, at: new Date().toISOString() });
+        armedNow = await stampDue();
+        return v.id;
+      });
+      await dir?.verify();
+      shards = await waitShards();
+    }
+  } catch (e) {
+    // The walk runs all the same (a version with this schema is live either way), but not over a refused migration.
+    await armDue(e);
+    throw e;
   }
-  return { plan: shownPlan, versionId, url, dryRun: false, ...(await armDue()), ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
+  const dueArm = await armDue();
+  await idx?.finish(beforeWalk);
+  return { plan: shownPlan, versionId, url, dryRun: false, ...(shards ? { shards } : {}), ...dueArm, ...(idx ? { indexes: idx.report } : {}), ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
 }
 
 

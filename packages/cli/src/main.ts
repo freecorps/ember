@@ -12,7 +12,7 @@ import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
 import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne } from "./due.ts";
 import { versionDirectoryReader } from "./deploy/directory.ts";
-import { ackLossCommand, activeVersionIds, cloudflareHistory, scrubFacts } from "./directory-losses.ts";
+import { ackLossCommand, activeVersionIds, cloudflareHistory, deployments, scrubFacts } from "./directory-losses.ts";
 import { DEFAULT_DASHBOARD_NAME, deployDashboard } from "./dashboard.ts";
 import { deployWithDashboard, destroyDashboard, revealOnce, rotateDashboardToken, type DashboardIo } from "./dashboard-link.ts";
 import { interactive, terminalPrompter } from "./prompt.ts";
@@ -98,7 +98,7 @@ Commands:
          [--wait [--shard kind:key ...] [--wait-timeout s] [--url URL]] [--admin-token T]
          [--dashboard | --no-dashboard] [--allow-schema-rollback] [--allow-missing-env]
          [--allow-e2ee-migration] [--allow-e2ee-downgrade] [--place-key-out file]
-         [--no-due-arm | --due-arm-rate N]
+         [--no-due-arm | --due-arm-rate N] [--allow-stale-lookups]
                                           Deploy ember-<project>-<env> through the Cloudflare API. --wait polls
                                           global:main (+ --shard) until migrated; fails on a refused migration.
                                           Stops before uploading when the app schema is one this env already left
@@ -127,6 +127,14 @@ Commands:
                                           delivered; never fails the deploy (the next one, or ember due arm
                                           --resume, goes on with the shards left).
                                           --no-due-arm leaves each shard to its next wake
+                                          A deploy that adds or rebuilds a { global: true } index goes live twice
+                                          with the same code (the Durable Objects restart both times), then asks
+                                          every shard for its rows: until that ends a lookup that finds nobody says
+                                          complete: false, and the next deploy goes on where it stopped. It needs
+                                          EMBER_ADMIN_TOKEN and refuses --gradual. One that removes an index stops
+                                          when an index bucket does not answer; --allow-stale-lookups goes live all
+                                          the same: for a while a lookup of it may say nobody has a key that
+                                          somebody has, and the index is built again when it comes back
                                           The first deploy in a terminal asks whether to add the Ember Dashboard
                                           and saves the answer ("dashboard" in ember.json); CI never asks.
                                           ember.json "limits": { "cpuMs" } and "placement": "smart" go up with a
@@ -779,6 +787,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           "place-key-out": { type: "string" },
           "no-due-arm": { type: "boolean" },
           "due-arm-rate": { type: "string" },
+          "allow-stale-lookups": { type: "boolean" },
         },
       });
       const allowSchemaRollback = !!values["allow-schema-rollback"];
@@ -790,7 +799,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const project = loadProject();
         const name = previewOf(project, values.preview);
         if (values.destroy) {
-          const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "allow-schema-rollback", "allow-missing-env", "allow-e2ee-migration", "allow-e2ee-downgrade", "url", "admin-token", "shard", "no-due-arm", "due-arm-rate"] as const).filter((k) => values[k] !== undefined);
+          const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "allow-schema-rollback", "allow-missing-env", "allow-e2ee-migration", "allow-e2ee-downgrade", "url", "admin-token", "shard", "no-due-arm", "due-arm-rate", "allow-stale-lookups"] as const).filter((k) => values[k] !== undefined);
           if (clash.length) throw new Error(`--destroy deletes the preview: it does not take ${clash.map((k) => `--${k}`).join(", ")}`);
           // --destroy is the explicit ask: a preview's data is disposable by definition (no --yes, CI runs it on branch delete).
           const r = await destroy(project, { env: name, yes: true, ...(values.registry ? { registryName: values.registry } : {}) });
@@ -801,7 +810,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       if (values.preflight && values["allow-missing-env"]) throw new Error("--preflight uploads nothing: it does not take --allow-missing-env");
       if (values.preflight) {
-        const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "no-due-arm", "due-arm-rate"] as const).filter((k) => values[k] !== undefined);
+        const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "no-due-arm", "due-arm-rate", "allow-stale-lookups"] as const).filter((k) => values[k] !== undefined);
         if (clash.length) throw new Error(`--preflight uploads nothing: it does not take ${clash.map((k) => `--${k}`).join(", ")}`);
         const project = loadProject();
         const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
@@ -876,6 +885,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           ...(values["allow-missing-env"] ? { allowMissingEnv: true } : {}),
           ...(e2eeAllow.migration ? { allowE2eeMigration: true } : {}),
           ...(e2eeAllow.downgrade ? { allowE2eeDowngrade: true } : {}),
+          ...(values["allow-stale-lookups"] ? { allowStaleLookups: true } : {}),
           ...(values.url ? { e2eeGuardUrl: values.url } : {}),
           ...(values.wait
             ? {
@@ -1161,7 +1171,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         project: project.config.project,
         env,
         target: target(),
-        active: () => activeVersionIds(client, workerName(project.config.project, env)),
+        active: async () => (await deployments(client, workerName(project.config.project, env)))[0],
         log: (l) => console.log(l),
         ...(values.resume ? { resume: true } : {}),
         ...(rate !== undefined ? { rate } : {}),

@@ -579,21 +579,23 @@ row per environment. `state` holds the bindings every shard is armed for and, wh
 went: its bindings, the last shard before which every one was asked, and those of them still to ask (at most 500 names:
 with more, the walk goes on from the last that fits). A deploy walks only for the schema's bindings that are not armed,
 and only over what the recorded walk left, so one shard that never arms costs each later deploy one call, and `ember due
-arm --resume` or the next deploy goes on from any machine. It does so only while the catalog has the same names up to that
-last shard (a count and a digest of them are kept): a shard created below it since was never asked, so then every shard is
-asked again. Nothing is kept when the walk could not read the list again at its end. A deploy with nothing new walks no shard. A binding the schema
+arm --resume` or the next deploy goes on from any machine. A shard created before that last shard since was never asked, so the
+row keeps a digest of the names up to it for each group of about 32, and the groups in which a name is new or gone are asked
+again; if all of them changed, every shard is (routing.md §3.7, which shares the walk). Nothing is kept when the walk could not read the list again at its end. A deploy with nothing new walks no shard. A binding the schema
 loses is dropped from the row, so it is armed again if it comes back. A first deploy has no shard, so it records its
 bindings without a walk.
 
 **The row holds for one version.** It is stamped with the version it was true for, and every deploy that keeps the
 bindings stamps it again for its own. A deploy trusts it only if that version is both the environment's last deploy in the
-registry and the only one Cloudflare serves right before the new one goes live. Otherwise shards may have run a version
+registry and the only one Cloudflare serves right before the new one goes live, **in the same deployment as when it was
+stamped** (#635): Cloudflare gives each deployment an id, also one that goes back to a version. Otherwise shards may have run a version
 without the binding, and re-armed without it: a rollback made outside this CLI (`wrangler rollback`, the Cloudflare
 dashboard), a gradual deployment, a deploy whose version was never recorded, or an active version that could not be read
-(a warning). Every shard is then armed again, and the deploy says why. Writes to the row are refused once another version
-is the environment's, so a walk that another deploy overtook records nothing. What this cannot see is a rollback made
-outside the CLI *and undone there*, with no deploy in between: **run `ember due arm --env <e>` after any rollback made
-outside the CLI**, which walks every shard whatever the row says. The same goes for a shard created by the version before
+(a warning), also a rollback made outside the CLI and undone there. A row from before the CLI kept the deployment does not
+have it either, so the first deploy with a newer CLI arms every shard once more. Every shard is then armed again, and the deploy says why. Writes to the row are refused once another version
+is the environment's, so a walk that another deploy overtook records nothing. Nobody looks before the
+next deploy, though: **run `ember due arm --env <e>` after any rollback made outside the CLI**, which walks every shard
+whatever the row says. The same goes for a shard created by the version before
 the deploy in the seconds its route takes to change, if the walk that would have found it is interrupted.
 
 **A secret written outside a deploy costs one full walk.** Cloudflare makes a new version of a Worker for every change of

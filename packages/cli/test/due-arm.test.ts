@@ -8,7 +8,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { projectFrom, validateConfig, type Project } from "../src/config.ts";
 import { deploy, type DeployOptions } from "../src/deploy/index.ts";
 import { destroy } from "../src/destroy.ts";
-import { dueArmCommand, dueArmOne, walkDueArm, type DueArmAnswer } from "../src/due.ts";
+import { dueArmCommand, dueArmOne, readDueRecord, stampDeployed, walkDueArm, type DueArmAnswer } from "../src/due.ts";
 import { deployWithDashboard } from "../src/dashboard-link.ts";
 import { keptProgress, type WalkProgress } from "../src/shard-walk.ts";
 import { fakeAccount } from "./fake-account.ts";
@@ -88,10 +88,17 @@ function world() {
     return deploy(project, { env: "prod", token: "t", accountId: "acc", fetch: fetchImpl, sleep, adminToken: "admin", prebuilt: bundle(bindings), log: (l) => lines.push(l), ...extra });
   };
   const shards = (names: string[]) => names.forEach((s) => sql("INSERT OR REPLACE INTO shards (project, env, shard, kind, key, reported_at) VALUES ('chat', 'prod', ?, 'room', ?, ?)", s, s.slice(5), Date.now() + 60_000));
+  /** Cloudflare's deployment in service. */
+  const inService = () => {
+    const all = cf.history.get(WORKER) ?? [];
+    return all[0] && { id: `d-${WORKER}-${all.length}`, versions: all[0].versions.map((v) => v.version_id) };
+  };
   /** The registry's row: what is armed and the walk under way, with whether it holds for the environment's version. */
   const record = () => {
     const [r] = sql("SELECT a.state, a.version_id IS e.version_id AS current FROM due_armed a LEFT JOIN environments e ON e.project = a.project AND e.env = a.env WHERE a.project = 'chat' AND a.env = 'prod'");
-    return r ? { ...(JSON.parse(String(r.state)) as { armed: string[]; walk: { bindings: string[]; after: string | null; failed: string[]; seen: unknown } | null }), current: r.current === 1 } : null;
+    if (!r) return null;
+    const { deployment, ...state } = JSON.parse(String(r.state)) as { armed: string[]; walk: { bindings: string[]; after: string | null; failed: string[]; seen: unknown } | null; deployment: string | null };
+    return { ...state, current: r.current === 1 && deployment === inService()?.id };
   };
   const armed = () => record()?.armed ?? [];
   /** A deployment made outside this CLI (`wrangler rollback`): the registry does not know. */
@@ -99,11 +106,10 @@ function world() {
   const target = { url: BASE, adminToken: "admin", fetch: fetchImpl };
   const command = (o: { resume?: boolean; rate?: number } = {}) => {
     live.asked.length = lines.length = 0;
-    const active = async () => (cf.history.get(WORKER)?.[0]?.versions ?? []).map((v) => v.version_id);
-    return dueArmCommand({ exec, project: "chat", env: "prod", target, sleep, active, log: (l) => lines.push(l), ...o });
+    return dueArmCommand({ exec, project: "chat", env: "prod", target, sleep, active: async () => inService(), log: (l) => lines.push(l), ...o });
   };
   const due = () => lines.filter((l) => /due indexes|^ {4}/.test(l)).join("\n");
-  return { cf, live, waits, sql, lines, run, shards, record, armed, outside, command, due, fetchImpl, target };
+  return { cf, live, waits, sql, exec, lines, run, shards, record, armed, outside, command, due, fetchImpl, target };
 }
 const rooms = (k: number) => Array.from({ length: k }, (_, i) => `room:${String(i).padStart(3, "0")}`);
 
@@ -191,6 +197,58 @@ describe("ember deploy: the arm walk", () => {
     // A deploy that did not record its version (its record is of the version before) is not trusted.
     w.sql("UPDATE environments SET version_id = 'unknown'");
     expect((await w.run(p, [A])).dueArm).toMatchObject({ bindings: [A], report: { failed: [] } });
+  });
+
+  it("#635: after a rollback made outside the CLI and undone, every shard is armed again", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    const old = w.cf.deployments.get(WORKER)!.versions[0]!.version_id;
+    w.shards(rooms(2));
+    const { versionId } = await w.run(p, [A]);
+    expect((await w.run(p, [A])).dueArm).toBeUndefined();
+    const now = w.cf.deployments.get(WORKER)!.versions[0]!.version_id;
+    expect(now).not.toBe(versionId);
+    // The shard that ran the version without the binding has no alarm for the rows written meanwhile.
+    w.outside(old);
+    w.outside(now);
+    expect((await w.run(p, [A])).dueArm).toEqual({ bindings: [A], report: { shards: 3, armed: 1, failed: [] } });
+    expect(w.due()).toContain("the running version was put in service again since the last deploy, so another one may have run in between: every shard is armed again");
+    expect((await w.run(p, [A])).dueArm).toBeUndefined();
+  });
+
+  it("#635: `ember due arm` takes no record for its own across such a rollback, and records the deployment it began under", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    const old = w.cf.deployments.get(WORKER)!.versions[0]!.version_id;
+    w.shards(rooms(2));
+    await w.run(p, [A]);
+    const now = w.cf.deployments.get(WORKER)!.versions[0]!.version_id;
+    w.outside(old);
+    w.outside(now);
+    expect(w.record()).toMatchObject({ armed: [A], current: false });
+    await w.command();
+    expect(new Set(w.live.asked)).toEqual(new Set(["global:main", ...rooms(2)]));
+    expect(w.record()).toEqual({ armed: [A], walk: null, current: true });
+    expect((await w.run(p, [A])).dueArm).toBeUndefined();
+  });
+
+  it("#635: a record from before the CLI kept the deployment, and one stamped while another version served, arm again", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    w.shards(rooms(2));
+    await w.run(p, [A]);
+    w.sql("UPDATE due_armed SET state = json_remove(state, '$.deployment')");
+    expect((await w.run(p, [A])).dueArm).toMatchObject({ bindings: [A], report: { shards: 3 } });
+    expect(w.due()).toContain("the registry does not say with which deployment the running version went live: every shard is armed again");
+    expect((await w.run(p, [A])).dueArm).toBeUndefined();
+    const active = async () => ({ id: "other", versions: ["another"] });
+    const versionId = w.cf.deployments.get(WORKER)!.versions[0]!.version_id;
+    const before = await readDueRecord(w.exec, "chat", "prod");
+    expect(await stampDeployed({ exec: w.exec, project: "chat", env: "prod", versionId, keys: [A], before, fresh: false, active, log: () => {} })).toMatchObject({ armed: [A], deployment: null });
+    expect((await w.run(p, [A])).dueArm).toMatchObject({ bindings: [A], report: { shards: 3 } });
   });
 
   it("is paced: 50 shards a second by default, --due-arm-rate otherwise; says how far it is", async () => {
@@ -286,7 +344,7 @@ describe("ember deploy: the arm walk", () => {
     expect(w.live.asked.filter((s) => s === "room:003")).toHaveLength(1);
     expect(w.live.asked.filter((s) => s === "room:007")).toHaveLength(4);
     expect(w.due()).toMatch(/warning: due indexes: 2 shards not armed: .*ember due arm --env prod --resume .*\n {4}room:003: MigrationRefused: no\n {4}room:007: .*Unavailable: busy/);
-    expect(w.record()).toEqual({ armed: [], walk: { bindings: [A], after: "room:009", failed: ["room:003", "room:007"], seen: { n: 10, digest: expect.any(String) } }, current: true });
+    expect(w.record()).toEqual({ armed: [], walk: { bindings: [A], after: "room:009", failed: ["room:003", "room:007"], seen: expect.any(String) }, current: true });
 
     // --resume, from the registry alone (another machine), asks only them.
     w.live.fail = {};
@@ -605,7 +663,7 @@ describe("ember due arm", () => {
     w.shards(rooms(4));
     w.live.fail["room:002"] = unauthorized;
     await expect(w.command({ rate: 1 })).rejects.toThrow(/unauthorized/);
-    expect(w.record()).toEqual({ armed: [], walk: { bindings: [A], after: "room:001", failed: [], seen: { n: 2, digest: expect.any(String) } }, current: true });
+    expect(w.record()).toEqual({ armed: [], walk: { bindings: [A], after: "room:001", failed: [], seen: expect.any(String) }, current: true });
     w.live.fail = {};
     await w.run(p, [A]);
     expect(w.live.asked).toEqual(["global:main", "room:002", "room:003"]);
@@ -643,7 +701,7 @@ describe("ember due arm", () => {
     // What was saved before that says which shards it knew.
     lists = 0;
     await expect(walk({ rate: 1, catalog: async () => (lists++ ? Promise.reject(new Error("D1 is down")) : rooms(12)) })).rejects.toThrow("D1 is down");
-    expect(saved).toEqual([{ after: "room:009", failed: [], seen: { n: 10, digest: expect.any(String) } }]);
+    expect(saved).toEqual([{ after: "room:009", failed: [], seen: expect.any(String) }]);
     w.live.asked.length = 0;
     await walk({ from: { bindings: [A], ...saved[0]! }, catalog: async () => [...rooms(12), "room:0005"] });
     expect(w.live.asked).toHaveLength(14);
@@ -722,7 +780,7 @@ describe("ember deploy: parked rows (§6.2)", () => {
     // The first walk leaves room:004 alone unarmed, so the next one asks global:main and room:004.
     w.live.fail["room:004"] = busy;
     await w.run(p, [A]);
-    expect(w.record()!.walk).toEqual({ bindings: [A], after: "room:005", failed: ["room:004"], seen: { n: 6, digest: expect.any(String) } });
+    expect(w.record()!.walk).toEqual({ bindings: [A], after: "room:005", failed: ["room:004"], seen: expect.any(String) });
     const rows: Record<string, number> = { "global:main": 1, "room:001": 3, "room:002": 9, "room:004": 5 };
     const asked = parkedOn(w, rows);
     w.live.fail = Object.fromEntries(Object.entries(rows).map(([s, n]) => [s, () => ({ parked: { [A]: n } })]));
