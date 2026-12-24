@@ -31,7 +31,7 @@ import ts from "typescript";
 import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, type Klass, LOGICAL, norm, outerOf, promiseReturn, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
-import { testOf } from "./held.ts";
+import { awaits, testOf } from "./held.ts";
 import { LeftUnderWay } from "./left.ts";
 import { ownCtx } from "./own-ctx.ts";
 import { Races } from "./races.ts";
@@ -491,7 +491,11 @@ export class StartedCalls {
     const stays = (x: ts.Node): boolean => !this.db.isRead(x) && (!!tried || !this.db.isGoneWith(x, fn));
     const writes = each?.some((f) => f.body && stays(f.body)) ? n : others.find(stays);
     // (`Promise.all([...]).catch(f)`: caught there.)
-    if (writes && (isSettled(wait.at) || this.catcher(wait.at)) && !this.runsAll(wait, n)) return this.before(root, n, writes);
+    if (writes && (isSettled(wait.at) || this.catcher(wait.at, "any")) && !this.runsAll(wait, n)) return this.before(root, n, writes);
+    // (`[load(ctx, a), load(ctx, (await next(ctx))._id)]`: the first may fail while the second is not called yet, and in Convex no
+    // `catch` gets that.)
+    const next = ts.isArrayLiteralExpression(list) && !this.isSafe(n) ? list.elements.slice(list.elements.findIndex((x) => isIn(at, x)) + 1).find((x) => awaits(x)) : undefined;
+    if (next && this.catcher(wait.at)) return this.before(root, n, next);
     if (each?.some((f) => this.amongItems(root, n, f))) return;
     // (`list.flatMap((x) => [first(x), second(x)])`: of all the items, beside those of its own.)
     for (let x: ts.Node = n; !ts.isStatement(x); x = x.parent) {
@@ -529,7 +533,7 @@ export class StartedCalls {
     if (!wait || !after || !isIn(uses[0]!, after) || (!ts.isReturnStatement(after) && !ts.isVariableStatement(after) && !ts.isExpressionStatement(after)) || !fns?.length || around(wait.at).tried) return false;
     if (wait.by && !isAsync(wait.by) && !gives.has(wait.by)) gives.set(wait.by, root);
     const writes = fns.some((f) => f.body && !this.db.isRead(f.body));
-    if (writes && this.catcher(wait.at) && !this.runsAll(wait, n)) this.before(root, n, wait.at);
+    if (writes && this.catcher(wait.at, "any") && !this.runsAll(wait, n)) this.before(root, n, wait.at);
     else for (const f of fns) if (this.amongItems(root, n, f)) break;
     return true;
   }
@@ -649,10 +653,11 @@ export class StartedCalls {
       this.waited(root, n, r, wait, gives);
     }
     if (this.isSafe(n)) return;
-    // (In a `try` whose `catch` throws all of it again, and gets it there and here: `passesOn`.)
+    // (In a `try` whose `catch` throws all of it again, and gets it there and here.)
     const { tried } = around(n);
-    if (tried && (this.catcher(n) || uses.some((r) => around(r).tried !== tried))) return this.before(root, n, d);
-    const catcher = this.catcher(d);
+    const throws = uses.some((r) => this.waitsBetween(n, r, block)) ? "same" : "any";
+    if (tried && (this.catcher(n, throws) || uses.some((r) => around(r).tried !== tried))) return this.before(root, n, d);
+    const catcher = this.catcher(d, throws);
     if (catcher) this.add(root, n, "calls", `\`${norm(n, 60)}\` and waits for it later: once synchronous its error comes sooner, and it may be caught (${this.a.where(catcher)}). Call it where it is awaited`, n);
   }
 
@@ -864,16 +869,35 @@ export class StartedCalls {
     return !!y && this.a.held.keeps(x, y) && isName(y) && (!ts.isCallExpression(x) || isName(x.arguments[0]!));
   }
 
-  private readonly caught = new Map<ts.Node, ts.Node | undefined>();
-  /** Where an error of the code at `n` may be caught, or is not known not to be: a `try`, or a call that does not just wait. */
-  private catcher(n: ts.Node): ts.Node | undefined {
+  private readonly caught = { same: new Map<ts.Node, ts.Node | undefined>(), any: new Map<ts.Node, ts.Node | undefined>() };
+  /**
+   * Where an error of the code at `n` may be caught, or is not known not to be: a `try`, or a call that does not just wait.
+   * One whose `catch` throws again is none: `any` error, where in Convex the same `catch` gets it; only the `same` one that it is
+   * given where something else is waited for while the call goes on (its error then skips every `catch`, and is seen as it is).
+   */
+  private catcher(n: ts.Node, throws: "any" | "same" = "same"): ts.Node | undefined {
+    const caught = this.caught[throws];
     let { fn, tried } = around(n);
-    for (let x = n; tried; x = tried, { fn, tried } = around(tried)) if (!isIn(x, tried.tryBlock) || !this.passesOn(tried)) return tried;
-    if (!this.caught.has(fn)) {
-      this.caught.set(fn, undefined); // (one that calls itself: as the other calls)
-      this.caught.set(fn, this.catcherOf(fn));
+    for (let x = n; tried; x = tried, { fn, tried } = around(tried)) if (!isIn(x, tried.tryBlock) || !(this.throwsIt(tried) || (throws === "any" && this.passesOn(tried)))) return tried;
+    if (!caught.has(fn)) {
+      caught.set(fn, undefined); // (one that calls itself: as the other calls)
+      caught.set(fn, this.catcherOf(fn, throws));
     }
-    return this.caught.get(fn);
+    return caught.get(fn);
+  }
+  /** Whether something may be waited for in `block` after `n` started and before `r` is. */
+  private waitsBetween(n: ts.Node, r: ts.Node, block: ts.Node): boolean {
+    let from = n.end;
+    for (let x = n.parent; x && x !== block; x = x.parent) if (ts.isIterationStatement(x, false)) from = Math.min(from, x.pos);
+    let is = false;
+    const visit = (x: ts.Node): void => {
+      if (is || isFnNode(x) || x.end <= from || x.pos >= r.pos) return;
+      const waits = ts.isAwaitExpression(x) || ts.isYieldExpression(x) || (ts.isForOfStatement(x) && !!x.awaitModifier);
+      if (waits && !isIn(r, x) && !isIn(n, x)) is = true;
+      ts.forEachChild(x, visit);
+    };
+    visit(block);
+    return is;
   }
   /**
    * Whether a `try` lets each error go on, and nobody can tell there what else still ran: its `catch` throws whatever it is
@@ -882,9 +906,61 @@ export class StartedCalls {
   private passesOn(t: ts.TryStatement): boolean {
     if (!t.catchClause || t.finallyBlock || !this.a.held.rethrows(t.catchClause.block)) return false;
     const { reads, sees } = this.db.of(t.catchClause.block);
-    return !reads.size && [...sees].every((d) => typeof d !== "string" && isIn(d, t.catchClause!));
+    // (`any`: what is caught may be anything that was thrown, and is what the `catch` gets here too.)
+    return !reads.size && [...sees].every((d) => (d === "any" ? this.seesItself(t.catchClause!) : typeof d !== "string" && isIn(d, t.catchClause!)));
   }
-  private catcherOf(fn: ts.Node): ts.Node | undefined {
+  /** Whether a `catch`, with all that it calls, names no variable but its own, what it gives them, and constants with a fixed value. */
+  private seesItself(clause: ts.CatchClause): boolean {
+    const { a } = this;
+    const all = new Set<ts.Node>([clause]);
+    let is = true;
+    const isFixed = (d: ts.Declaration): boolean => {
+      const init = ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const ? d.initializer && skipOuter(d.initializer) : undefined;
+      return !!init && (ts.isLiteralExpression(init) || isFnNode(init));
+    };
+    for (const of of all) {
+      const visit = (x: ts.Node): void => {
+        if (!is || ts.isTypeNode(x)) return;
+        if (x.kind === K.ThisKeyword || (ts.isIdentifier(x) && ["globalThis", "global", "window", "self", "arguments"].includes(x.text))) is = false;
+        if (ts.isCallExpression(x)) {
+          const fs = a.runsAt(x.expression);
+          if (fs) fs.forEach((f) => all.add(f));
+          else if (a.mayBeOwn(x.expression)) is = false;
+        }
+        const d = ts.isIdentifier(x) && !(ts.isPropertyAccessExpression(x.parent) && x.parent.name === x) && !(ts.isPropertyAssignment(x.parent) && x.parent.name === x) ? a.declOf(x) : undefined;
+        if (d && a.inProject(d) && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) && !isIn(d, of) && !isFixed(d)) is = false;
+        ts.forEachChild(x, visit);
+      };
+      visit(of);
+    }
+    return is;
+  }
+  /**
+   * Whether a `catch` throws the very error that it is given, after nothing but lines on the console: not another
+   * (`throw new Error("wrapped " + e.message)`).
+   */
+  private throwsIt(t: ts.TryStatement): boolean {
+    const c = t.catchClause;
+    const d = c?.variableDeclaration;
+    if (!c || !d || !ts.isIdentifier(d.name) || t.finallyBlock || this.a.reassigned(d)) return false;
+    const last = c.block.statements.at(-1);
+    const isIt = (e: ts.Expression | undefined): boolean => !!e && ts.isIdentifier(skipOuter(e)) && this.a.declOf(skipOuter(e) as ts.Identifier) === d;
+    if (!last || !ts.isThrowStatement(last) || !isIt(last.expression)) return false;
+    // (Fixed text, and what the error says of itself.)
+    const isText = (e: ts.Expression): boolean => {
+      const x = skipOuter(e);
+      if (ts.isLiteralExpression(x) || isIt(x)) return true;
+      if (ts.isPropertyAccessExpression(x)) return isIt(x.expression) && ["message", "name", "stack"].includes(x.name.text);
+      if (ts.isBinaryExpression(x)) return x.operatorToken.kind === K.PlusToken && isText(x.left) && isText(x.right);
+      return ts.isTemplateExpression(x) && x.templateSpans.every((y) => isText(y.expression));
+    };
+    return c.block.statements.slice(0, -1).every((y) => {
+      const x = ts.isExpressionStatement(y) ? skipOuter(y.expression) : undefined;
+      const callee = x && ts.isCallExpression(x) ? skipOuter(x.expression) : undefined;
+      return !!callee && ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "console" && !this.a.inProjectDecl(callee.expression) && (x as ts.CallExpression).arguments.every(isText);
+    });
+  }
+  private catcherOf(fn: ts.Node, throws: "any" | "same"): ts.Node | undefined {
     if (!isFnNode(fn)) return fn;
     const isHandler = this.a.candidates.get(fn)?.role === "handler";
     if (isHandler && !this.a.declName(fn)) return undefined; // (the end of the query or the mutation)
@@ -899,7 +975,7 @@ export class StartedCalls {
       const each = made ? (this.a.asyncMapOf(made) ? undefined : "from") : methodOf(call as ts.CallExpression, e.at);
       const wait = each && !this.isMap(call as ts.CallExpression) ? undefined : this.waitOf(call, !!each);
       if (!wait || wait.list) return call;
-      const up = this.catcher(wait.at);
+      const up = this.catcher(wait.at, throws);
       if (up) return up;
     }
     return undefined;

@@ -357,6 +357,7 @@ function comesBack(a: Analysis, c: Cache, loads: ReadonlySet<ts.CallExpression>)
   for (const [of, nodes] of work)
     for (const n of nodes) {
       let bad: ts.Node | undefined;
+      let unseen: ts.Node | undefined;
       /** The helpers that are given a map here: by whom, and what else, is asked at the call. */
       const asked = new Set<ts.Node>();
       const isOther = (field: string | undefined): boolean => field !== undefined && of !== undefined && field !== of;
@@ -376,6 +377,7 @@ function comesBack(a: Analysis, c: Cache, loads: ReadonlySet<ts.CallExpression>)
             else bad = y;
           }
         }
+        if (!bad && f === undefined && (ts.isCallExpression(y) || ts.isNewExpression(y)) && !a.caches.usedBy(y) && held.isUnseen(y)) unseen ??= y;
         ts.forEachChild(y, visit);
       };
       visit(n);
@@ -385,6 +387,7 @@ function comesBack(a: Analysis, c: Cache, loads: ReadonlySet<ts.CallExpression>)
         nodes.add(isFnNode(f) ? (f.body ?? f) : f);
       }
       if (bad) return `${at(bad)}, in a load, may ask for an entry of it: in Convex that would wait for itself`;
+      if (unseen) return `${at(unseen)}, in a load, runs what is not known: it may ask for an entry of it`;
     }
   return undefined;
 }

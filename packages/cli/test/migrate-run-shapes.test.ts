@@ -647,6 +647,62 @@ async function touch(ctx: MutationCtx, id: ItemId) { await sure(ctx, id); await 
   });
 });
 
+// (What is started and waited for later: when it fails while something else is waited for, no `catch` gets that in Convex.)
+describe("a `catch` that throws another error than the one it is given", () => {
+  const SOLD = `async function sold(ctx: QueryCtx, id: ItemId): Promise<string> { const d = await sure(ctx, id); if (d.name === "sold") throw new Error("sold"); return d.name; }
+function refuse(text: string): never { throw new Error("no: " + text); }
+async function kept(ctx: QueryCtx, id: ItemId): Promise<string> { const name = sold(ctx, id); const all = await ctx.db.query("logs").collect(); return (await name) + all.length; }
+`;
+  const later = (then: string, start = "const name = sold(ctx, id);", wait = "await name") => SOLD + f(`try { ${start} const all = await ctx.db.query("logs").collect(); return [${wait}, all.length]; } catch (e) { ${then} }`, "query");
+  it.each<[string, string]>([
+    ["the same one", later("throw e;")],
+    ["the same one, after a line on the console", later('console.warn("sold?", (e as Error).message, `${e}`); throw e;')],
+    ["the same one, of a list", later("throw e;", "const names = [sold(ctx, id)];", "await Promise.all(names)")],
+    ["the same one, in who calls", SOLD + f("try { return await kept(ctx, id); } catch (e) { throw e; }", "query")],
+    ["another, where nothing is waited for between", SOLD + f("try { const names = ids.map((x) => sold(ctx, x)); return await Promise.all(names); } catch (e) { refuse((e as Error).message); }", "query")],
+  ])("%s: converts", async (_, source) => {
+    expect(await converts(source)).not.toContain("await ");
+  });
+  it.each<[string, string]>([
+    ["one with more in it", later('throw new Error("wrapped " + (e as Error).message);')],
+    ["one with more in it, of a list", later('throw new Error("wrapped " + (e as Error).message);', "const names = [sold(ctx, id)];", "await Promise.all(names)")],
+    ["one by a helper", later("refuse((e as Error).message);")],
+    ["one in some cases", later('if (e instanceof TypeError) throw new Error("bug"); throw e;')],
+    ["one in its name", later('e = new Error("other"); throw e;')],
+    ["the same one, with something put in it", later('(e as Error).message += "!"; throw e;')],
+    ["the same one, after a call that may fail", later("note(e); throw e;").replace("function refuse", "function note(e: unknown): void { if (!(e instanceof TypeError)) throw new Error(\"noted\"); }\nfunction refuse")],
+    ["one in who calls", SOLD + f('try { return await kept(ctx, id); } catch (e) { throw new Error("wrapped " + (e as Error).message); }', "query")],
+    ["one in who calls, by a helper", SOLD + f("try { return await kept(ctx, id); } catch (e) { refuse((e as Error).message); }", "query")],
+    ["one, with a call that waits in the loop that starts them", SOLD + f('try { const names: Promise<string>[] = []; for (const x of ids) { await ctx.db.get(x); names.push(sold(ctx, x)); } return await Promise.all(names); } catch (e) { refuse((e as Error).message); }', "query")],
+  ])("%s: stays", (_, source) => {
+    const { out, why } = run(source);
+    expect(why).toMatch(/stays async/);
+    expect(out).toContain("handler: async (ctx");
+  });
+});
+
+// (In Convex the first may fail while the next one is not called yet, and no `catch` gets that.)
+describe("a list in which a call is given what is waited for there", () => {
+  const caught = (list: string) => f(`try { return (await Promise.all(${list})).length; } catch { return "none"; }`, "query");
+  const NEXT = "(await sure(ctx, ids[1]!))._id";
+  it.each<[string, string]>([
+    ["the first of them", caught(`[sure(ctx, ${NEXT}), sure(ctx, id)]`)],
+    ["one after another, where nothing is caught", f(`return (await Promise.all([sure(ctx, id), sure(ctx, ${NEXT})])).length;`, "query")],
+  ])("%s: converts", async (_, source) => {
+    expect(await converts(source)).not.toContain("await ");
+  });
+  it.each<[string, string]>([
+    ["one after another", caught(`[sure(ctx, id), sure(ctx, ${NEXT})]`)],
+    ["one that is waited for itself, after another", caught("[sure(ctx, id), await sure(ctx, ids[1]!)]")],
+    ["one after another, that is caught by who calls", `async function two(ctx: QueryCtx, id: ItemId, ids: ItemId[]) { return (await Promise.all([sure(ctx, id), sure(ctx, ${NEXT})])).length; }\n${f('try { return await two(ctx, id, ids); } catch { return "none"; }', "query")}`],
+    ["one after another, in a list that is filled by steps", f(`try { const all: Promise<Item>[] = []; all.push(sure(ctx, id)); all.push(sure(ctx, ${NEXT})); return (await Promise.all(all)).length; } catch { return "none"; }`, "query")],
+  ])("%s: stays", (_, source) => {
+    const { out, why } = run(source);
+    expect(why).toMatch(/stays async/);
+    expect(out).toContain("handler: async (ctx");
+  });
+});
+
 describe("a `catch` that throws again, by what may have changed", () => {
   it("stays", () => {
     stays(`function refuse(text: string): never { throw new Error("refused: " + text); }

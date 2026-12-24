@@ -888,8 +888,24 @@ ${LOOP("firstOf(ctx, run, k)")}`, KEPT);
     ["one of two in a list whose failure is caught", RUN + LOOP("Promise.all([itemOf(ctx, run, k), itemOf(ctx, run, id)]))[0]!").replaceAll("(await Promise", "((await Promise")],
     ["one of many, whose failure is caught by who calls", `${RUN}const namesOf = async (ctx: QueryCtx, run: Run, ids: ItemId[]) => ({ name: (await Promise.all(ids.map((k) => itemOf(ctx, run, k)))).map((d) => d.name).join() });\n${LOOP("namesOf(ctx, run, ids)")}`],
     ["whose load writes before it fails", `${RUN.replace("sure(ctx, id)", "noted(ctx as MutationCtx, id)")}async function noted(ctx: MutationCtx, id: ItemId) { await log(ctx, "load " + id); return await sure(ctx, id); }\n${LOOP()}`],
+    ["whose load asks one of a record of functions, none of which asks for an entry", MEMO.replace("() => sure(ctx, id));", 'async () => await FROM[id === "items:x" ? "sure" : "plain"]!(ctx, id));') + 'const FROM: Record<string, (ctx: QueryCtx, id: ItemId) => Promise<Item>> = { sure, plain: async (ctx, id) => (await ctx.db.get(id)) as Item };\n' + LOOP()],
   ])("%s: keeps", async (_, source) => {
     await keeps(source, KEPT);
+  });
+  // (What the load runs is found by a key, by a number, in an object: it asks for the entry that is being loaded.)
+  const AGAIN = 'const again = async (ctx: QueryCtx, id: ItemId, run: Run): Promise<Item> => { const d = await ctx.db.get(id); return d ? (d as Item) : await itemOf(ctx, run, id); };\n';
+  const by = (call: string, more: string) => MEMO.replace("() => sure(ctx, id));", `async () => await ${call});`) + AGAIN + more + LOOP();
+  it.each<[string, string, RegExp?]>([
+    ["one of a record, by a key", by('FROM[id === "items:x" ? "again" : "plain"](ctx, id, run)', "const FROM = { again, plain: sure };\n")],
+    ["one of a record of any names", by("FROM[String(id.length % 2)]!(ctx, id, run)", 'const FROM: Record<string, typeof again> = { "0": again, "1": again };\n')],
+    ["one of a record of functions written there", by('FROM["a"]!(ctx, id, run)', "const FROM: Record<string, typeof again> = { a: async (ctx, id, run) => await again(ctx, id, run) };\n")],
+    ["the first of a list", by("FROM[0](ctx, id, run)", "const FROM = [again] as const;\n")],
+    ["one of a record that is given something later", by('FROM["a"]!(ctx, id, run)', "const FROM: Record<string, typeof again> = {};\nFROM.a = again;\n"), /handed to `again` .*, not every call of which can be followed/],
+    ["one that a function gives", by("pick(id)(ctx, id, run)", "const pick = (id: ItemId) => (id.length > 90 ? sure : again) as typeof again;\n"), /what `pick\(id\)\(ctx, id, run\)` .* does is not known/],
+    ["one of any type", by("(FROM as any).a(ctx, id, run)", "const FROM = { a: again };\n"), /uses it where the analysis does not look/],
+    ["one that has the ctx itself", by("asked(ctx, run)[id.length % 2]!(id)", "const asked = (ctx: QueryCtx, run: Run) => [(id: ItemId) => again(ctx, id, run), (id: ItemId) => again(ctx, id, run)];\n")],
+  ])("whose load runs %s, which comes back: stays", (_, source, why = /in a load, may ask for an entry of it: in Convex that would wait for itself/) => {
+    stays(source, why);
   });
   it.each<[string, string, RegExp]>([
     ["that comes back to its own cache, through the load of another", MEMO.replace("() => sure(ctx, id));", "async () => { const d = await ctx.db.get(id); return d ? (d as Item) : await twinOf(ctx, run, id); });") + TWIN + LOOP("twinOf(ctx, run, k)"), /in a load, may ask for an entry of it: in Convex that would wait for itself/],

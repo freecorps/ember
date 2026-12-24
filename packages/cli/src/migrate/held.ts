@@ -209,7 +209,7 @@ export function falls(block: ts.Block): boolean {
 }
 
 /** Whether an expression awaits something itself. */
-function awaits(e: ts.Node): boolean {
+export function awaits(e: ts.Node): boolean {
   let hit = false;
   const visit = (n: ts.Node): void => {
     if (isFnNode(n)) return;
@@ -1233,7 +1233,8 @@ export class Held {
       const p = r.parent;
       const call = p.parent;
       if (ts.isPropertyAccessExpression(p) && p.expression === r && p.name.text === "push" && ts.isCallExpression(call) && call.expression === p && ts.isExpressionStatement(call.parent)) {
-        if (all || call.arguments.length !== 1 || ts.isSpreadElement(call.arguments[0]!)) return undefined;
+        // (`list.push(load(ctx, (await next(ctx))._id))`: what is waited for there comes after the ones before it have started.)
+        if (all || call.arguments.length !== 1 || ts.isSpreadElement(call.arguments[0]!) || awaits(call.arguments[0]!)) return undefined;
         pushes.add(call.parent);
         items.push(call.arguments[0]!);
       } else if (!all && ts.isCallExpression(p) && this.a.promiseStatic(p) === "all" && p.arguments.length === 1 && p.arguments[0] === r) all = p;
@@ -2247,7 +2248,8 @@ export class Held {
         return out;
       }
       const f = this.a.functionOf(n.expression);
-      const given = f ? [f] : this.a.handedTo(n.expression); // (`fn(x)` in `asyncMap(list, fn)`: what its callers hand it)
+      // (`fn(x)` in `asyncMap(list, fn)`: what its callers hand it. `RULES[key](ctx, id)`: each that may be there.)
+      const given = f ? [f] : (this.a.handedTo(n.expression) ?? this.a.runsAt(n.expression));
       if (given) {
         for (const g of given) follow(g);
         return out;
@@ -2265,7 +2267,25 @@ export class Held {
       const t = this.a.checker.getTypeAtLocation(base);
       if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return everything();
     }
+    // (A member of an object of the app, or one by a key, that is not found: it may be a function that has the ctx itself.)
+    if (ts.isCallExpression(n) && !ts.isIdentifier(callee) && callee.kind !== ts.SyntaxKind.SuperKeyword && callee.kind !== ts.SyntaxKind.ImportKeyword && this.a.mayBeOwn(callee)) return everything();
     return out;
+  }
+  /**
+   * Whether a call runs what is not known, and may be code of the app that has the ctx: none that is followed, no call on the
+   * ctx, of a component or of a package that is given no function.
+   */
+  isUnseen(n: ts.CallExpression | ts.NewExpression): boolean {
+    const { a } = this;
+    const callee = skipOuter(n.expression);
+    const args = (n.arguments ?? []).map((e) => (ts.isSpreadElement(e) ? e.expression : e));
+    if (ts.isCallExpression(n) && (a.ctxPath(callee)?.[0] === "ctx" || a.components.touches(n) || a.auth?.classify(n)?.k === "sync")) return false;
+    if (a.runsAt(callee) ?? a.handedTo(callee)) return false;
+    const takes = args.some((e) => this.holdsCtx(e));
+    const d = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? a.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee) : undefined;
+    if (d && ts.isClassLike(d) && a.inProject(d)) return takes || !!fnOf(d);
+    if (d && !a.inProject(d)) return takes && args.some((e) => !!a.eachFns(e) || a.checker.getTypeAtLocation(e).getCallSignatures().length > 0);
+    return takes || a.mayBeOwn(callee);
   }
   private holdsCtx(e: ts.Expression): boolean {
     const x = skipOuter(e);
