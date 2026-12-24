@@ -1027,11 +1027,25 @@ export function heldBuildersItems(a: Analysis): void {
       return ts.isCallExpression(call) && call.expression === x && (a.builderKind(x as ts.Expression) === kind || (a.reassigned(d!) && !!a.handlerOf(call)));
     });
   };
+  // A file that is not converted (a local component, one that the codemod failed on, another package) has an item of its own, which is
+  // of the functions there too. What converted code takes from it is said here: `export const B = { m: query }`.
+  const isElsewhere = (at: ts.Node): boolean => {
+    if (a.inProject(at)) return false;
+    if (ts.isCallExpression(at.parent) && at.parent.expression === at) return true;
+    const isTaken = (d: ts.Node): boolean => {
+      if (ts.isVariableDeclaration(d) && !ts.isIdentifier(d.name)) return d.name.elements.some((e) => ts.isBindingElement(e) && isTaken(e));
+      const { references } = a.callers;
+      const whole = references.exposed(d);
+      return (!!whole && a.inProject(whole)) || references.of(d).some((r) => a.inProject(r));
+    };
+    const holder = ts.findAncestor(at, (n) => (ts.isVariableDeclaration(n) || ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n) || ts.isExportAssignment(n)) && !ts.findAncestor(n.parent, isFnNode));
+    return !holder || !isTaken(holder);
+  };
   for (const u of otherUses(a)) {
     const by = u.at.parent;
     // (What a package of Convex's own is given a builder for has its item.)
     const module = ts.isCallExpression(by) || ts.isNewExpression(by) ? a.importOf(by.expression)?.module : undefined;
-    if (u.kind === "action" || told.has(by) || /^(convex|convex-helpers|@convex-dev)(\/|$)/.test(module ?? "") || (u.builder && runsWith(a, u.builder).refuses) || isOnlyCalled(by, u.kind)) continue;
+    if (u.kind === "action" || told.has(by) || /^(convex|convex-helpers|@convex-dev)(\/|$)/.test(module ?? "") || (u.builder && runsWith(a, u.builder).refuses) || isOnlyCalled(by, u.kind) || isElsewhere(u.at)) continue;
     told.add(by);
     const what = ts.isVariableDeclaration(by) || ts.isSourceFile(by.parent) ? u.at : by;
     a.find(u.at, "manual", "unread-handler", `\`${norm(what, 60)}\`: where this ${u.kind} builder goes was not followed, so what is defined with it was not converted. Ember runs queries and mutations synchronously (PLAN D6), so a handler that is still async fails on every call with "returned a Promise". Call the builder by its name where each function is defined, and run the codemod again`);

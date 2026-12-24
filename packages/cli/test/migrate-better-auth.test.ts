@@ -754,6 +754,12 @@ export const f = mutation({ args: {}, handler: async (ctx) => {
     expect(own.message).toContain("put (ba/codes.ts:3), teams (ba/codes.ts:4)");
   });
 
+  it("a function of its folder is one to port whatever builds it", () => {
+    const files = { ...LOCAL, "ba/codes.ts": "export const TTL = 60;\n", "ba/seats.ts": 'import * as server from "./_generated/server";\nimport { own } from "../own";\nexport const plain = server.query({ args: {}, handler: async () => 1 });\nexport const mine = own({ args: {}, handler: async () => 1 });\nexport const none = Object.freeze({ seats: 3 });\n', "own.ts": 'import { customQuery } from "convex-helpers/server/customFunctions";\nimport { query } from "./_generated/server";\nexport const own = customQuery(query, { args: {}, input: async () => ({ ctx: {}, args: {} }) });\n' };
+    const own = snippet(files).findings.filter((f) => f.code === "local-component");
+    expect(own.map((f) => [f.severity, /to port: (.*?)\. A read/.exec(f.message)?.[1]])).toEqual([["manual", "plain (ba/seats.ts:3), mine (ba/seats.ts:4)"]]);
+  });
+
   it("negative: a reference deeper than an export, or to none, is a manual item with its target", () => {
     const at = (path: string, more: Record<string, string> = {}) => {
       const files = { ...LOCAL, ...more, "ba/auth.ts": 'import { createAuth } from "../auth";\nexport const auth = createAuth({} as never);\nconst hidden = 1;\n' };

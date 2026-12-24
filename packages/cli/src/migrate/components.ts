@@ -101,8 +101,12 @@ function ownFunctions(src: string, c: LocalComponent): string[] {
     for (const st of sf.statements) {
       if (!ts.isVariableStatement(st)) continue;
       for (const d of st.declarationList.declarations) {
-        const call = d.initializer && ts.isCallExpression(d.initializer) ? d.initializer.expression : undefined;
-        if (call && ts.isIdentifier(call) && BUILDERS[call.text] && ts.isIdentifier(d.name)) out.push(`${d.name.text} (${f}:${sf.getLineAndCharacterOfPosition(d.getStart(sf)).line + 1})`);
+        const call = d.initializer && ts.isCallExpression(d.initializer) ? d.initializer : undefined;
+        const by = call && (ts.isIdentifier(call.expression) ? call.expression : ts.isPropertyAccessExpression(call.expression) ? call.expression.name : undefined);
+        const def = call?.arguments[0];
+        // (`server.query(…)`, and `authedQuery({ handler })` of a builder of the app's own.)
+        const isBuilt = (!!by && !!BUILDERS[by.text]) || (!!def && ts.isObjectLiteralExpression(def) && def.properties.some((p) => p.name?.getText(sf) === "handler"));
+        if (isBuilt && ts.isIdentifier(d.name)) out.push(`${d.name.text} (${f}:${sf.getLineAndCharacterOfPosition(d.getStart(sf)).line + 1})`);
       }
     }
   }

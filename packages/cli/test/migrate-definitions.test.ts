@@ -95,6 +95,23 @@ describe("ember migrate convex: a builder that is not called by its name", () =>
     expect((await compare(a, [{ fn: "q", kind: "query" }])).q).toEqual({ original: RIGHT, converted: ASYNC });
     expect(a.r.findings.filter((f) => f.severity === "manual").map((f) => f.code)).toEqual(codes);
   }, 60_000);
+  // A local component, as Convex generates it: its `_generated/server.ts` is code, not types only.
+  const DESK = {
+    "desk/convex.config.ts": `import { defineComponent } from "convex/server";\nexport default defineComponent("desk");\n`,
+    "desk/_generated/server.ts": `import { queryGeneric, mutationGeneric, type MutationBuilder, type QueryBuilder } from "convex/server";\nexport const query: QueryBuilder<any, "public"> = queryGeneric;\nexport const mutation: MutationBuilder<any, "public"> = mutationGeneric;\n`,
+    "desk/shelves.ts": `import { mutation, query } from "./_generated/server";\nimport { own } from "../b";\nexport const get = query({ args: {}, handler: async (ctx) => await ctx.db.query("shelves").collect() });\nexport const put = mutation({ args: {}, handler: async () => 1 });\nexport const mine = own({ args: {}, handler: async () => 1 });\nconst kept = { m: query };\nexport const held = kept.m({ args: {}, handler: async () => 1 });\n`,
+  };
+  const OWN = `export const own = customQuery(query, { args: {}, input: async () => ({ ctx: {}, args: {} }) });\nexport const q = own({ ${ARGS}, handler: ${RUN} });\n`;
+  it("says nothing of the functions of a local component, which has an item of its own", async () => {
+    const { r } = await app("builder-component", `${HEAD}${OWN}`, DESK, true);
+    expect(r.findings.filter((f) => f.severity === "manual").map((f) => [f.code, f.file])).toEqual([["local-component", "desk/convex.config.ts"]]);
+    expect(r.outputs["b.ts"]).not.toContain("async (ctx: any) => { if (!(await");
+  }, 60_000);
+  it("and still says it of a builder that a converted function takes from there", async () => {
+    const lib = { ...DESK, "desk/lib.ts": `import { query } from "./_generated/server";\nexport const B = { m: query };\nexport const { n } = { n: query };\nexport const alone = { m: query };\n` };
+    const { r } = await app("builder-component-lib", `${HEAD}import { B, n } from "./desk/lib";\n${OWN}export const q2 = B.m({ ${ARGS}, handler: ${RUN} });\nexport const q3 = n({ ${ARGS}, handler: ${RUN} });\n`, lib, true);
+    expect(r.findings.filter((f) => f.code === "unread-handler").map((f) => [f.file, f.line])).toEqual([["desk/lib.ts", 2], ["desk/lib.ts", 3]]);
+  }, 60_000);
   it("says nothing of an action's", async () => {
     const a = await app("builder-action", `${HEAD}const B = { m: action };\nexport const act = B.m({ ${ARGS}, handler: ${RUN} });\n`);
     expect((await compare(a, [{ fn: "act", kind: "action" }])).act).toEqual({ original: RIGHT, converted: RIGHT });
