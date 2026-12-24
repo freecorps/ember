@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import {
+  anyApi,
   anyComponents,
   compileSchema,
   componentBuilders,
@@ -12,6 +13,7 @@ import {
   defineSchema,
   defineTable,
   EmberError,
+  functionHandleFrom,
   httpActionGeneric,
   httpRouter,
   internalMutationGeneric,
@@ -22,6 +24,7 @@ import {
   queryGeneric,
   RESERVED_QUEUE_BINDING,
   resolveReference,
+  unsafeRef,
   v,
   type AppDefinition,
   type MutationCtx,
@@ -121,6 +124,7 @@ const notes = {
     args: {},
     handler: (ctx: any) => ctx.runMutation(components.c.lib.callback, { fn: createFunctionHandle("notes:record"), n: 7 }),
   }),
+  handles: mutationGeneric({ args: {}, handler: (ctx) => ["component" in ctx, functionHandleFrom(ctx, "notes:record"), createFunctionHandle("notes:record")] }),
   sqlApp: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.sql`SELECT COUNT(*) AS n FROM counters` }),
 };
 
@@ -353,6 +357,20 @@ describe("scheduling and handles", () => {
     expect(createFunctionHandle("notes:record")).toBe("&notes:record");
     engine.runMutation("notes:viaHandle");
     expect(sql(`SELECT text, n FROM notes`)).toEqual([{ text: "cb", n: 7 }]);
+  });
+
+  test("functionHandleFrom: what createFunctionHandle makes in the app, the component's own function in a component (#636)", () => {
+    const { engine } = setup();
+    // What the engine gives the app's functions has no `component`, though the app has components.
+    expect(engine.runMutation("notes:handles").value).toEqual([false, "&notes:record", "&notes:record"]);
+    const refs = ["notes:record", "dir/notes:record", "&notes:record", "&@c/lib:add", "@c/lib:add", anyApi.notes!.record!, anyApi.dir!.notes!.record!, components.c.lib.add, unsafeRef<"mutation">("notes:record")] as never[];
+    for (const ctx of [{}, { component: undefined }, { db: {}, runMutation: () => {} }]) {
+      for (const ref of refs) expect(functionHandleFrom(ctx, ref)).toBe(createFunctionHandle(ref));
+    }
+    const at = (name: string) => refs.map((ref) => functionHandleFrom({ component: { name } }, ref));
+    const own = (path: string) => [`&${path}notes:record`, `&${path}dir/notes:record`, "&notes:record", "&@c/lib:add", `&${path}@c/lib:add`, `&${path}notes:record`, `&${path}dir/notes:record`, `&${path}@c/lib:add`, `&${path}notes:record`];
+    expect(at("outer")).toEqual(own("@outer/"));
+    expect(at("outer/inner")).toEqual(own("@outer/@inner/"));
   });
 
   test("resolveReference: own, child, handle, grandchild", () => {

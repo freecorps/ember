@@ -14,9 +14,8 @@
  * tables live in the caller's shard, so `maxParallelism` is per pool **per shard**. For one cap across shards, pin the
  * pool to a shard (`{ shard: "global:main" }`) and enqueue from actions (see the README).
  */
-import { v, type FunctionReference, type Visibility } from "@freecorps/ember-server";
+import { functionHandleFrom, v, type FunctionReference, type Visibility } from "@freecorps/ember-server";
 import { DEFAULT_RETRY, vResultValidator, type RetryBehavior, type WorkResult, type WorkStatus, type WorkpoolStats } from "./component.ts";
-import { handleOf } from "./handle.ts";
 
 export {
   workpool,
@@ -240,8 +239,8 @@ export class Workpool {
   }
 
   private item(ctx: object, kind: "action" | "mutation", fn: ActionRef | WorkMutationRef, args: unknown, o: EnqueueOptions): WorkItem {
-    const it: WorkItem = { kind, fn: handleOf(ctx, fn), args: args ?? {} };
-    if (o.onComplete) it.onComplete = handleOf(ctx, o.onComplete);
+    const it: WorkItem = { kind, fn: functionHandleFrom(ctx, fn), args: args ?? {} };
+    if (o.onComplete) it.onComplete = functionHandleFrom(ctx, o.onComplete);
     if (o.context !== undefined) it.context = o.context;
     const retry = resolveRetry(kind, o.retry, this.options.retry);
     if (retry) it.retry = retry;

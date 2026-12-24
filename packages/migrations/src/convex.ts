@@ -21,7 +21,7 @@
  */
 import {
   AppError,
-  createFunctionHandle,
+  functionHandleFrom,
   defineComponent,
   EmberError,
   getFunctionName,
@@ -41,7 +41,7 @@ import {
   type RegisteredMutation,
 } from "@freecorps/ember-server";
 import { runBatch, type MigrateOne } from "./batch.ts";
-import { batch, begin, byName, checkBatchSize, checkHandle, codeOf, dashboard, DEFAULT_BATCH_SIZE, DRY_RUN, functions, isLive, jobOf, mutation, query, runStep, schema, type BatchResult, type Ctx, type DryRunReport, type ReadCtx, type Row } from "./component.ts";
+import { batch, begin, byName, checkBatchSize, checkHandle, checkOwner, codeOf, dashboard, DEFAULT_BATCH_SIZE, DRY_RUN, functions, isLive, jobOf, mutation, query, runStep, schema, takesOver, type BatchResult, type Ctx, type DryRunReport, type ReadCtx, type Row } from "./component.ts";
 
 export { DEFAULT_BATCH_SIZE } from "./component.ts";
 
@@ -147,10 +147,12 @@ const convexFunctions = {
           if (isLive(ctx, r)) return statusOf(ctx, name, r);
         }
         // The stored cursor, given back, is a resume, as in Convex: the counters go on. `null` always starts over.
-        const cursor = a.reset ? null : a.cursor && a.cursor === byName(ctx, a.name)?.cursor ? undefined : a.cursor;
+        const before = byName(ctx, a.name);
+        const cursor = a.reset ? null : a.cursor && a.cursor === before?.cursor ? undefined : a.cursor;
         const batchSize = a.batchSize ?? null;
         if (a.dryRun) {
-          const row = byName(ctx, a.name);
+          checkOwner(ctx, before, a.fnHandle, cursor !== undefined);
+          const row = before && !takesOver(before, a.fnHandle) ? before : null;
           if (row?.status === "done" && cursor === undefined) throw new EmberError("ValidationError", `migrations: ${a.name} is done, so there is nothing to try: a dry run of it needs \`reset: true\` or a cursor`);
           const status = statusOf(ctx, a.name, row);
           if (!row || cursor !== undefined) Object.assign(status, { processed: 0, latestStart: ctx.now, cursor: cursor ?? null });
@@ -248,15 +250,9 @@ const nameOf = (ref: MigrationFunctionReference | string) => {
   const name = getFunctionName(ref as MigrationFunctionReference);
   return name.startsWith("&") ? name.slice(1) : name;
 };
-/**
- * A migration's name and handle. In a component it is the component's own function, so the handle has its install path:
- * without it, it would name the app's function of that name.
- */
+/** A migration's name and handle: in a component, of the component's own function. */
 function target(ctx: object, ref: MigrationFunctionReference | string) {
-  const own = (ctx as { component?: { name: string } }).component?.name;
-  const raw = getFunctionName(ref as MigrationFunctionReference);
-  const path = own && !raw.startsWith("&") ? own.split("/").map((p) => `@${p}/`).join("") : "";
-  return { name: nameOf(ref), fnHandle: createFunctionHandle(`${path && "&"}${path}${raw}`) as string };
+  return { name: nameOf(ref), fnHandle: functionHandleFrom(ctx, ref) as string };
 }
 
 /** What a `runner` answers: Convex's report, with Ember's commands. */

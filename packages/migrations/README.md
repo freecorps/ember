@@ -57,8 +57,18 @@ ember migrations cancel migrations:addPlan --all
 - Starting a running migration changes nothing, unless its job is over without it (canceled from outside, or failed for
   good): then it goes on from its cursor. A `done` one is a no-op unless `reset`. `runSerially` starts each
   migration when the previous one is `done`; a failure or cancel stops the chain.
+- Inside a component, up to 0.11.0 the app's function of a migration's name ran, not the component's. What such a run left
+  is not the component's: its function starts from the beginning once that run is over, a `done` one included, with
+  nothing of the old cursor, batch size or chain. While it runs, it is left alone, and `runSerially` queues nothing after
+  it: `run` and `runSerially` then answer a `note` with what to start when it is over. So a `done` in a component may be the
+  app's function's. Before `if (status !== "done") run()`, compare the status's `fn`, or just call `run`: it takes an old
+  row over, and does nothing for the component's own. The other way around, the app's function never changes the component's record: it is
+  an error (`MigrationOfComponent`) to go on with it or to start it over. Any other change of a name's function, such as
+  one with a `name` of its own that moved to another module, is the same migration: it goes on, or stays `done`.
 - `MigrationStatus`: `status` (`running`, `done`, `failed`, `canceled`), `processed`, `changed`, `failed`, `batches`,
-  `batchSize`, `cursor`, `lastError?`, timestamps, `next`.
+  `batchSize`, `cursor`, `fn` (the handle of the function that ran), `lastError?`, timestamps, `next`. `lastError` is a failure only when the status is `failed`. On a
+  `done` one it says why the chain ended after it, and what to start then (the case above: a chain from before the upgrade
+  that meets a migration of the component).
 
 ## Coming from Convex
 
@@ -117,6 +127,10 @@ component's `lib:clearAll`. A cursor of a Convex deployment is none of Ember's.
 its way (or has failed), and a migration between two runs of `oneBatchOnly`. A shard that has one is refused by the earlier
 release's schema check (`field chain was removed but documents still have it`, or `paused`). So first let them finish, or
 `cancelAll` the series that run.
+
+**Going back to 0.11.0 with migrations inside a component:** first let them finish. That release goes on with an unfinished
+one with the app's function of its name, and after the next upgrade the component's starts from the beginning: rows that
+were done get it twice.
 
 ## Limits
 
