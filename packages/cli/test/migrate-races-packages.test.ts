@@ -128,6 +128,24 @@ const GENERIC_ON: readonly Row[] = [
   ["set where there was none, by another name", `${S} jobs_I.at(0)!.run(shelf); ${READ}`, `${RUNS} const RUN_I: Record<string, Job["run"]> = { a: run_I }; const all_I: Partial<Record<string, Job["run"]>> = {}; all_I[["r", "un"].join("")] ||= RUN_I["a"]; const jobs_I = [all_I as unknown as Job];\n`],
   ["set by a pattern", `${S} jobs_I.at(0)!.run(shelf); ${READ}`, `${RUNS} const all_I: Partial<Record<string, Job["run"]>> = {}; [all_I[["r", "un"].join("")]] = [run_I]; const jobs_I = [all_I as unknown as Job];\n`],
 ];
+/** A call whose arguments wait: what these do is over before it is made. What it does itself, and what they leave, is not. */
+const CACHE = `const cached = <T,>(read: (id: string) => Promise<T>) => { const kept = new Map<string, T>(); return { async load(id: string) { if (!kept.has(id)) kept.set(id, await read(id)); return kept.get(id)!; }, peek(id: string) { return kept.get(id); } }; };
+const books = cached(async (id) => { await null; return { title: id }; }); const desks = cached(async (id) => { await null; return { by: id }; });`;
+const TURNS = `for (let i = 0; i < 4; i++) await null;`;
+const JUDGE = `const key = await hash(JSON.stringify(facts)); return key + ["a", "b"].map((id) => books.peek(id)?.title).join();`;
+const ARGS: ReadonlyArray<readonly [what: string, body: string]> = [
+  ["loads what a cache that is read later has too", `${CACHE} const factsOf = (o: { bookOf: (id: string) => string; desk: { by: string } }) => ({ by: o.desk.by, titles: ["a", "b"].filter((x) => !!x).sort().map((id) => ({ id, title: o.bookOf(id) })) });
+const judge = async (id: string) => { await books.load(id); const facts = factsOf({ bookOf: (x) => books.peek(x)?.title ?? "", desk: await desks.load(id) }); if (!facts) return null; ${JUDGE} }; const out: unknown[] = []; for (const id of ["a", "b"]) out.push(await judge(id)); return out;`],
+  ["loads it for a function that does not say what it gives", `${CACHE} const factsOf = (desk: { by: string }): any => ({ by: desk.by }); await books.load("a"); const facts = factsOf(await desks.load("d")); ${JUDGE}`],
+  ["changes what is read later, and waits for that", `${S} const mark = async () => { ${TURNS} shelf.at = "b"; return 1; }; const sum = (x: number, y: number): any => x + y; const n = sum(1, await mark()); const key = await hash("t"); return key + shelf.at + n;`],
+];
+const ARGS_ON: ReadonlyArray<readonly [what: string, body: string]> = [
+  ["goes on itself", `${S} const by = async () => "x"; const go = async (to: string) => { ${TURNS} shelf.at = to; }; const start = (to: string) => { void go(to); return 1; }; start(await by()); ${READ}`],
+  ["goes on with what was loaded", `const kept = new Map<string, { at: string }>([["a", { at: "a" }]]); const load = async (id: string) => { await null; return kept.get(id)!; }; const go = async (x: { at: string }) => { ${TURNS} x.at = "b"; }; const start = (x: { at: string }) => { void go(x); return 1; }; start(await load("a")); const key = await hash("t"); return key + kept.get("a")!.at;`],
+  ["is given what is not waited for", `${S} const by = async () => "x"; const go = async () => { ${TURNS} shelf.at = "b"; }; const both = (_x: unknown, _y: string) => 1; both(go(), await by()); ${READ}`],
+  ["is given a function that goes on", `${S} const by = async () => "x"; const go = async (to: string) => { ${TURNS} shelf.at = to; }; const each = (f: (to: string) => void, x: string) => { f(x); return 1; }; each((x) => void go(x), await by()); ${READ}`],
+  ["gives it to a package", `${S} const by = async () => "x"; laterWith({}, { by: await by(), done: () => { shelf.at = "b"; } }); ${READ}`],
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -137,6 +155,8 @@ describe.each<readonly [what: string, cases: ReadonlyArray<readonly [what: strin
   ["is done, where functions have names that no code writes", DONE, false, KEYED],
   ["may go on, where functions have names that no code writes", KEYED_ON, true, KEYED],
   ["may go on, in a helper that only hashes", HELPERS, true, ""],
+  ["is over, as its arguments wait", ARGS, false, ""],
+  ["may go on, though its arguments wait", ARGS_ON, true, ""],
   ["is found under a name", GENERIC, false, FILLS],
   ["may be one of the app's under a name", GENERIC_ON, true, FILLS],
 ])("a package's function before a hash %s", (which, cases, isItem, more) => {

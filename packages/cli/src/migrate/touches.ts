@@ -66,6 +66,13 @@ export interface SharedRow {
   table: string;
   isWrite: boolean;
 }
+/** What a call may still do after its arguments: `over` is what these waited for. */
+export interface Left {
+  outline: Outline;
+  runs: Below;
+  calls: ReadonlySet<ts.Node>;
+  over: ReadonlySet<ts.Node>;
+}
 interface Own extends Touches {
   /** The code it runs that is written elsewhere: bodies of functions, initial values. */
   runs: ts.Node[];
@@ -272,6 +279,39 @@ export class Database {
   }
   private readonly outlines = new Map<ts.Node, Outline>();
   /**
+   * What the call `n` may do once it was made, for who asks what goes on after it: what its arguments waited for was over before
+   * (`factsOf(await desks.load(id))`), and only what that gave is still there.
+   */
+  leftOf(n: ts.Expression): Left {
+    const hit = this.lefts.get(n);
+    if (hit) return hit;
+    const over = new Set<ts.Node>();
+    const visit = (x: ts.Node): unknown => (ts.isAwaitExpression(x) ? over.add(x) : isRuns(x) || ts.isClassLike(x) || ts.forEachChild(x, (y) => void visit(y)));
+    visit(n);
+    const all = (): Left => ({ outline: this.outline(n), runs: this.runsOf(n), calls: this.calledIn(n), over });
+    let out: Left;
+    if (!over.size) out = all();
+    else {
+      // (`n` is asked as it is too: what is known of it is put back.)
+      const known: ReadonlyArray<Map<ts.Node, unknown>> = [this.own, this.known, this.outlines, this.running, this.callees];
+      const was = known.map((m) => m.get(n));
+      for (const m of known) m.delete(n);
+      this.leftAt = { n, over };
+      out = all();
+      this.leftAt = undefined;
+      known.forEach((m, i) => (was[i] === undefined ? m.delete(n) : m.set(n, was[i])));
+      out = { ...out, outline: { ...out.outline, sees: new Set([...out.outline.sees, ...[...over].flatMap((x) => [...this.comesFrom(x as ts.Expression)])]) } };
+    }
+    this.lefts.set(n, out);
+    return out;
+  }
+  private readonly lefts = new Map<ts.Node, Left>();
+  private leftAt: { n: ts.Node; over: ReadonlySet<ts.Node> } | undefined;
+  /** Whether `x`, in `n`, is over by the time that is asked about. */
+  private isOver(x: ts.Node, n: ts.Node): boolean {
+    return this.leftAt?.n === n && this.leftAt.over.has(x);
+  }
+  /**
    * The variables that the value of `e`, or what is in it, may come from: of `await load(id)`, what `load` gives back, and not
    * what it reads to make that. Of a value with a function in it, also all that is read there, as who has it may call it.
    */
@@ -396,7 +436,7 @@ export class Database {
     const open = new Set<ts.Node>();
     let waits = false;
     const visit = (x: ts.Node): void => {
-      if (ts.isTypeNode(x)) return;
+      if (ts.isTypeNode(x) || this.isOver(x, n)) return;
       if (ts.isCallExpression(x)) {
         const { fs, by: lost, isLate, isOpen, isDone } = this.runner(x);
         if (isDone) for (const f of this.targets(skipOuter(x.expression)) ?? []) if (f.body) done.add(f.body);
@@ -648,7 +688,7 @@ export class Database {
       for (const y of d ? [d] : ts.isObjectLiteralExpression(x) || ts.isArrayLiteralExpression(x) ? this.functionsIn(x).ds : []) if (!this.isIn(y, n)) out.add(y);
     };
     const visit = (x: ts.Node): void => {
-      if (ts.isTypeNode(x)) return;
+      if (ts.isTypeNode(x) || this.isOver(x, n)) return;
       if (ts.isCallExpression(x)) {
         const { fs, by } = this.runner(x);
         by.forEach(add);
@@ -946,6 +986,7 @@ export class Database {
     const { checker } = this.a;
     const read = (on: ts.Expression | ts.Declaration, name: string | undefined, t = checker.getTypeAtLocation(on), isWhole = true): void => this.access("get", on, name, t, own, all, undefined, isWhole);
     const visit = (x: ts.Node): void => {
+      if (this.isOver(x, n)) return;
       if (ts.isHeritageClause(x) && x.token === ts.SyntaxKind.ExtendsKeyword) return x.types.forEach((y) => visit(y.expression));
       if (ts.isExpressionWithTypeArguments(x)) return visit(x.expression); // (`tools.id<string>`)
       if (ts.isTypeNode(x) || ts.isInterfaceDeclaration(x) || ts.isTypeAliasDeclaration(x) || ts.isTypeParameterDeclaration(x) || (ts.isToken(x) && !STILL.has(x.kind) && x.parent && !ts.isExpression(x))) return; // (`async`, `?.`, `=>`: no code)

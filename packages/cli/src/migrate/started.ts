@@ -162,7 +162,7 @@ export class StartedCalls {
         if (ts.isCallExpression(n) && waits) this.call(n, root, gives);
         const left = (ts.isCallExpression(n) || ts.isNewExpression(n)) && !a.typeless ? this.left.why(n) : undefined;
         if (left) this.add(root, n, "calls", left, n);
-        if (ts.isCallExpression(n) && a.subtleMethod(n)) this.sooner(root, n); // (what the hash itself started before it)
+        if (ts.isCallExpression(n) && a.subtleMethod(n)) this.sooner(root, n, true); // (what the hash itself started before it)
         if (ts.isExpression(n) && waits && this.holds(n)) this.taken(n, n, root, gives);
       });
       if (!c.parent) this.names(root);
@@ -319,12 +319,13 @@ export class StartedCalls {
     this.judge(call as ts.CallExpression, each, by && !stays ? rootOf(by) : root, gives);
     // (Actions call the original of one that gets a copy, which waits as it did.)
     // (In a helper that only hashes, and is synchronous too: what it started before its hash is asked there.)
-    if (!by || stays || a.isMixed(by.node) || rootOf(by).pure) this.sooner(root, call as ts.CallExpression);
+    if (!by || stays || a.isMixed(by.node)) this.sooner(root, call as ts.CallExpression);
+    else if (rootOf(by).pure) this.sooner(root, call as ts.CallExpression, true);
   }
-  /** `const key = await hash(title); return key + shelf.at`, in a function that stays async, beside a call that changes `shelf` (races.ts). */
-  private sooner(root: Candidate, n: ts.CallExpression): void {
+  /** `const key = await hash(title); return key + shelf.at`, in a function that stays async, beside a call that changes `shelf` (races.ts). `isWithin`: in one that becomes synchronous too. */
+  private sooner(root: Candidate, n: ts.CallExpression, isWithin = false): void {
     const { a } = this;
-    const race = root.pure && !root.mixed && a.total.hashes(root.node) ? this.races.of(n) : undefined;
+    const race = root.pure && !root.mixed && a.total.hashes(root.node) ? (isWithin ? this.races.before(n) : this.races.of(n)) : undefined;
     if (!race) return;
     const at = (x: ts.Node): string => `\`${norm(x, 60)}\` (${a.where(x)})`;
     // (`OPS.get(kind)!(shelf)`: what it does is not found, so it may be that.)

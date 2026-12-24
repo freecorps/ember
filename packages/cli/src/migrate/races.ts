@@ -20,7 +20,7 @@
 // that both have; what is known of a function or of a call is kept; and a call that nothing was found above is not gone up from again.
 import ts from "typescript";
 import { type Analysis, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, outerOf, paramsOf, skipOuter, writeOf } from "./analyze.ts";
-import type { Database } from "./touches.ts";
+import type { Database, Left } from "./touches.ts";
 
 /** Where a variable is used: in `n`, by the name `d`, which the caller of that function may give another. */
 interface Use {
@@ -130,7 +130,9 @@ const homeOf = (n: ts.Node): FnNode | undefined => {
   while (p && !isFnNode(p)) p = p.parent;
   return p;
 };
-const waitsIn = (n: ts.Node): boolean => ts.isAwaitExpression(n) || (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "then") || !!ts.forEachChild(n, waitsIn);
+const waitsIn = (n: ts.Node, over?: ReadonlySet<ts.Node>): boolean => !over?.has(n) && (ts.isAwaitExpression(n) || (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "then") || !!ts.forEachChild(n, (x) => waitsIn(x, over)));
+
+const bodiesOf = ({ bodies, done }: Left["runs"]): readonly ts.Node[] => (done.size ? bodies.filter((b) => !done.has(b)) : bodies);
 
 export class Races {
   private readonly a: Analysis;
@@ -160,6 +162,11 @@ export class Races {
     if (!found) for (const c of seen) this.clear.add(c);
     return found;
   }
+  /** The same of what the function that has `n` started before it, and nothing else: for one that becomes synchronous whole. */
+  before(n: ts.Expression): Race | undefined {
+    const home = homeOf(n);
+    return home?.body && first(this.waitsOf(n), (at) => this.held(this.runAt(n, at, home), this.startedBefore(at, home)));
+  }
   /** The calls that have none, nor any of those of the functions that they are in. */
   private readonly clear = new Set<ts.Node>();
   /** The same of `n` alone, not of who waits for the function that it is in. */
@@ -167,19 +174,22 @@ export class Races {
     for (const at of this.waitsOf(n)) {
       const beside = this.startedBefore(at, home);
       if (!beside.length && !this.hasOthers(home)) continue;
-      const run: Run = {
-        late: () => this.lateOf(at, home),
-        early: once(() => {
-          const { mid, start } = this.beforeOf(at, home);
-          const args = ts.isCallExpression(n) ? [this.argsOf(n)] : [];
-          return this.firstWait(at, home) ? { mid: [mid, ...args], start: [start] } : { mid: [], start: [start, ...args] };
-        }),
-      };
+      const run = this.runAt(n, at, home);
       const found = this.held(run, beside) ?? this.higher(home, run);
       if (found) return found;
     }
     return undefined;
   });
+  private runAt(n: ts.Expression, at: ts.Node, home: FnNode): Run {
+    return {
+      late: () => this.lateOf(at, home),
+      early: once(() => {
+        const { mid, start } = this.beforeOf(at, home);
+        const args = ts.isCallExpression(n) ? [this.argsOf(n)] : [];
+        return this.firstWait(at, home) ? { mid: [mid, ...args], start: [start] } : { mid: [], start: [start, ...args] };
+      }),
+    };
+  }
   /** What a run of `f` has above it: something beside a call that it is in, or another run of the same function. */
   private higher(f: FnNode, run: Run): Race | undefined {
     if (!this.hasOthers(f)) return undefined;
@@ -613,12 +623,10 @@ export class Races {
     return [...out];
   }
   /** The bodies of the functions that `n` calls itself, but for those of a package that are done when they gave their result. */
-  private readonly callsIn = kept((n: ts.Node): readonly ts.Node[] => {
-    const { bodies, done } = this.db.runsOf(n);
-    return done.size ? bodies.filter((b) => !done.has(b)) : bodies;
-  });
+  private readonly callsIn = kept((n: ts.Node): readonly ts.Node[] => bodiesOf(this.db.runsOf(n)));
   /** Whether `n`, or what it calls, calls what is not found. */
-  private isOpen(n: ts.Node): boolean {
+  private isOpen(n: ts.Node, left?: Left): boolean {
+    if (left?.over.size) return left.runs.open.length > 0 || bodiesOf(left.runs).some((b) => this.isOpen(b));
     if (this.opens.has(n)) return true;
     const seen = new Set<ts.Node>([n]);
     for (const y of seen) {
@@ -646,23 +654,25 @@ export class Races {
     return [...out.filter((x) => this.goesOn(x)), ...(first < 0 ? [] : after.slice(first))];
   }
   /** Whether it does anything after a wait: what it does before that is done by then, in Convex too. */
-  private readonly goesOn = kept((x: ts.Node): boolean => {
+  private readonly goesOn = kept((x: ts.Node): boolean => this.mayGoOn(x));
+  private mayGoOn(x: ts.Node, left?: Left): boolean {
     const seen = new Set<ts.Node>([x]);
     for (const y of seen) {
-      const { open, waits } = this.db.runsOf(y);
-      const given = this.givenIn(y);
+      const own = y === x ? left : undefined;
+      const runs = own?.runs ?? this.db.runsOf(y);
+      const given = own ? this.givenTo(own.calls) : this.givenIn(y);
       // (What is not found may wait.)
-      if (waitsIn(y) || open.length || waits || given.isOpen) return true;
-      for (const b of [...this.callsIn(y), ...given.fs.flatMap((f) => f.body ?? [])]) if (!this.atOnce.has(b)) seen.add(b);
+      if (waitsIn(y, own?.over) || runs.open.length || runs.waits || given.isOpen) return true;
+      for (const b of [...bodiesOf(runs), ...given.fs.flatMap((f) => f.body ?? [])]) if (!this.atOnce.has(b)) seen.add(b);
     }
-    for (const y of seen) this.atOnce.add(y);
+    for (const y of seen) if (y !== x || !left) this.atOnce.add(y);
     return false;
-  });
+  }
   /** Bodies that wait for nothing, nor do the functions that they call. */
   private readonly atOnce = new Set<ts.Node>();
   /** The calls of `home` that give a Promise, come before `at`, and are not waited for until then. */
-  private startedBefore(at: ts.Node, home: FnNode): ts.Node[] {
-    return this.started(home).filter(({ n, waits }) => n.end <= at.pos && waits.every((w) => w.end > at.pos) && this.goesOn(n)).map(({ n }) => n);
+  private startedBefore(at: ts.Node, home: FnNode): ts.Expression[] {
+    return this.started(home).filter(({ n, waits }) => n.end <= at.pos && waits.every((w) => w.end > at.pos) && this.mayGoOn(n, this.db.leftOf(n))).map(({ n }) => n);
   }
   private readonly started = kept((home: FnNode): ReadonlyArray<{ n: ts.Expression; waits: ts.Node[] }> => {
     const out: Array<{ n: ts.Expression; waits: ts.Node[] }> = [];
@@ -683,11 +693,11 @@ export class Races {
     const look = (x: ts.Expression): boolean => {
       const isLate = ts.isCallExpression(x) ? this.db.isLate(x) : undefined;
       if (isLate !== undefined) return isLate;
-      const { open } = this.db.runsOf(x);
-      if (open.length || (ts.isCallExpression(x) && this.db.isThenable(x))) return true;
+      const { runs } = x === n ? this.db.leftOf(x) : { runs: this.db.runsOf(x) };
+      if (runs.open.length || (ts.isCallExpression(x) && this.db.isThenable(x))) return true;
       // (`ids.forEach(mark)`: what each gives is dropped.)
       if (ts.isCallExpression(x) && this.a.functionOf(skipOuter(x.expression)) === undefined && x.arguments.some((y) => !isFnNode(skipOuter(y)) && this.db.runBy(y)?.some(isAsync))) return true;
-      for (const b of this.callsIn(x)) seen.add(b);
+      for (const b of bodiesOf(runs)) seen.add(b);
       if (ts.isCallExpression(x) || ts.isNewExpression(x)) for (const y of x.arguments ?? []) if (isFnNode(skipOuter(y))) seen.add((skipOuter(y) as FnNode).body!);
       return false;
     };
@@ -699,9 +709,10 @@ export class Races {
     return false;
   }
   /** What the functions around `n` are given for those that it calls, by each call of them: `() => lent`, of `count()`. */
-  private readonly givenIn = kept((n: ts.Node): Done & { fs: readonly FnNode[]; isOpen: boolean } => {
+  private readonly givenIn = kept((n: ts.Node): Done & { fs: readonly FnNode[]; isOpen: boolean } => this.givenTo(this.db.calledIn(n)));
+  private givenTo(calls: ReadonlySet<ts.Node>): Done & { fs: readonly FnNode[]; isOpen: boolean } {
     const out = { sees: new Set<ts.Node>(), changes: new Set<ts.Node>(), fs: new Set<FnNode>(), isOpen: false };
-    const seen = new Set<ts.Node>(this.db.calledIn(n));
+    const seen = new Set(calls);
     for (const d of seen) {
       const all = this.givenAll(d);
       const f = homeOf(d);
@@ -714,14 +725,17 @@ export class Races {
       }
     }
     return { ...out, fs: [...out.fs] };
-  });
+  }
   /** What `n` reads and changes, also in those. */
-  private readonly doneBy = kept((n: ts.Node): Done => {
-    const { sees, changes } = this.db.outline(n);
-    const given = this.givenIn(n);
-    const lost = given.isOpen || this.isOpen(n) ? [ANY] : [];
+  private readonly doneBy = kept((n: ts.Node): Done => this.doneWith(n));
+  /** The same of a call that was started before: not what its arguments waited for. */
+  private readonly leftBy = kept((n: ts.Expression): Done => this.doneWith(n, this.db.leftOf(n)));
+  private doneWith(n: ts.Node, left?: Left): Done {
+    const { sees, changes } = left?.outline ?? this.db.outline(n);
+    const given = left ? this.givenTo(left.calls) : this.givenIn(n);
+    const lost = given.isOpen || this.isOpen(n, left) ? [ANY] : [];
     return { sees: new Set([...sees, ...given.sees, ...lost]), changes: new Set([...changes.keys(), ...given.changes, ...lost]) };
-  });
+  }
   /** Whether one that reads or changes `of` (`what`) does so with `d`. */
   private hasOf(of: Done, what: "sees" | "changes", d: ts.Node): boolean {
     return of[what].has(d) || (d === ANY ? of[what].size > 0 : of[what].has(ANY) && this.db.mayChange(d));
@@ -773,12 +787,12 @@ export class Races {
   }
   private readonly mayChange = (d: ts.Node): boolean => this.db.mayChange(d);
   /** What of `others` runs beside `run`, in the function that it is of. */
-  private held(run: Run, others: readonly ts.Node[]): Race | undefined {
+  private held(run: Run, others: readonly ts.Expression[]): Race | undefined {
     if (!others.length) return undefined;
     const late = run.late();
     for (const isFound of [true, false])
       for (const x of others) {
-        const { sees, changes } = this.doneBy(x);
+        const { sees, changes } = this.leftBy(x);
         const both = (mine: Names, other: Names, race: (d: ts.Node, e: ts.Node) => Race | undefined): Race | undefined => (isFound ? common(mine, other, race) : unseen(mine, other, this.mayChange, race));
         for (const l of late) {
           const found =
