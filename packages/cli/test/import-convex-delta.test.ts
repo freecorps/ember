@@ -266,6 +266,30 @@ describe("ember export → ember import ember", () => {
     expect(again.shards.map((s) => s.documents)).toEqual([0, 0, 0]);
   }, 60_000);
 
+  it("the table of a projection (`to`) is neither exported nor imported, and both say why", async () => {
+    const lines: string[] = [];
+    const log = (l: string) => void lines.push(l);
+    const json = (value: unknown) => Response.json({ ok: true, value });
+    /** `global:main` as its runtime describes it, or (`listed`) as if the table were one like the others. */
+    const main = (listed: boolean): ImportTarget => ({
+      ...target,
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input));
+        if (u.pathname.endsWith("/import/meta")) return json({ foreignIds: null, classicTables: [], files: 0, tables: listed ? [{ name: "projection:board", rows: 1 }] : [], ...(listed ? {} : { projections: ["projection:board"] }) });
+        if (u.pathname.endsWith("/import/export")) return json({ docs: [{ _id: "x", _creationTime: 1, shard: "org:acme" }], next: null });
+        return target.fetch!(input, init);
+      }) as typeof fetch,
+    });
+    const out = join(root, "projections.zip");
+    expect((await exportEmber({ project, target: main(false), shards: ["global:main"], out, log })).shards[0]!.tables).toEqual({});
+    expect(lines.filter((l) => l.includes("projection:board"))).toEqual(["global:main: projection:board left out: a projection's rows are other shards', and come back by themselves"]);
+    // A zip that has one all the same.
+    expect((await exportEmber({ project, target: main(true), shards: ["global:main"], out, log: () => undefined })).shards[0]!.tables).toEqual({ "projection:board": 1 });
+    lines.length = 0;
+    expect((await importEmber({ project, target: target2, zip: out, log })).shards.map((x) => x.documents)).toEqual([0]);
+    expect(lines.filter((l) => l.includes("projection:board"))).toEqual(["global:main: projection:board not imported: a projection's rows come back by themselves, from the index buckets"]);
+  }, 60_000);
+
   it("a failed export leaves no zip behind (and keeps an earlier one)", async () => {
     // The second shard's pages fail (404: not retried) after the first shard was written.
     const failing: ImportTarget = {

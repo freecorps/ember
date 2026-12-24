@@ -1,6 +1,6 @@
 // Projections in the Node harness (docs/design/projections.md, #249): `ctx.directory.projection` over the shards' and the
 // buckets' own code. Windows, limits and lost calls are the runtime's (packages/runtime/test/projections.test.ts).
-import { action, componentBuilders, defineApp, defineComponent, defineProjection, defineSchema, defineTable, internalAction, v, type ActionCtx } from "@freecorps/ember-server";
+import { action, componentBuilders, defineApp, defineComponent, defineProjection, defineSchema, defineTable, internalAction, mutation, query, unsafeRef, v, type ActionCtx } from "@freecorps/ember-server";
 import { describe, expect, test, vi } from "vitest";
 import { emberTest, type EmberTest } from "../src/index.ts";
 
@@ -97,5 +97,56 @@ describe("ctx.directory.projection in emberTest", () => {
   test("the app is refused when a projection does not fit its schema", () => {
     const bad = defineProjection("bad", { from: ["nope" as never], shard: "org", version: 1, value: v.object({ n: v.number() }), map: () => ({ n: 1 }) });
     expect(() => emberTest({ schema, modules: {}, app: defineApp({ projections: [bad] }) })).toThrow(/the schema has no table nope/);
+  });
+});
+
+describe("a projection's table in global:main (`to`)", () => {
+  const board = defineProjection("board", { from: ["orders"], shard: "org", version: 1, value: v.object({ n: v.number() }), orderBy: ["n"], to: "global:main", maxRows: 2, map: ({ db }) => ({ n: db.query("orders").collect().length }) });
+  type Rows = { query(t: string): { withIndex(i: string): { collect(): Array<{ shard: string; n: number }> } } };
+  const rows = (ctx: unknown) => (ctx as { db: Rows }).db.query("projection:board").withIndex("by_n").collect().map((r) => [r.shard, r.n]);
+  const modules = {
+    board: {
+      read: query({ args: {}, handler: rows }),
+      write: mutation({ args: {}, handler: (ctx) => void (ctx as unknown as { db: Db }).db.insert("projection:board", { shard: "org:x", n: 1 }) }),
+      ask: internalAction({ args: {}, handler: (ctx) => (ctx as ActionCtx).onShard("global:main").runQuery(unsafeRef<"query">("board:read"), {}) }),
+    },
+  };
+  const board$ = () => emberTest({ schema, modules, app: defineApp({ projections: [board] }) });
+  const read = (t: EmberTest, shard = "global:main") => t.query(unsafeRef<"query">("board:read"), {}, { shard });
+
+  test("whatever runs in global:main finds what is committed now; other shards cannot read it, and nobody writes it", async () => {
+    using t = board$();
+    expect(await read(t)).toEqual([]);
+    const id = await db(t, "org:a", (d) => (d.insert("orders", { amount: 1 }), d.insert("orders", { amount: 1 })));
+    await db(t, "org:b", (d) => d.insert("orders", { amount: 1 }));
+    const all = [["org:b", 1], ["org:a", 2]];
+    expect(await read(t)).toEqual(all);
+    expect(await t.run((ctx) => rows(ctx), { shard: "global:main" })).toEqual(all);
+    await db(t, "org:a", (d) => d.delete(id));
+    expect(await ask(t, "", null, "board:ask").catch((e: unknown) => e)).toMatchObject({ code: "ValidationError" });
+    expect(await (t as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action("board:ask", {}, "org:a")).toEqual([["org:a", 1], ["org:b", 1]]);
+    await expect(read(t, "org:a")).rejects.toMatchObject({ code: "WrongShard" });
+    await expect(t.mutation(unsafeRef<"mutation">("board:write"), {}, { shard: "global:main" })).rejects.toMatchObject({ code: "ReadOnlyTable" });
+  });
+
+  test("hold() keeps commits out of it, and a full table takes what it left out once there is room", async () => {
+    using t = board$();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const a = await db(t, "org:a", (d) => d.insert("orders", { amount: 1 }));
+    await read(t);
+    t.directory.hold();
+    await db(t, "org:b", (d) => d.insert("orders", { amount: 1 }));
+    expect(await read(t)).toEqual([["org:a", 1]]);
+    await t.directory.deliver();
+    await db(t, "org:c", (d) => d.insert("orders", { amount: 1 }));
+    await t.directory.deliver();
+    expect(await read(t)).toEqual([["org:a", 1], ["org:b", 1]]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("projection:board is full: org:c left out"));
+    await db(t, "org:a", (d) => d.delete(a));
+    await t.directory.deliver();
+    // The place is free for the next delivery.
+    await t.directory.deliver();
+    expect(await read(t)).toEqual([["org:b", 1], ["org:c", 1]]);
+    warn.mockRestore();
   });
 });

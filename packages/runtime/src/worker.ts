@@ -1,4 +1,4 @@
-import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, withProjectionTables, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
@@ -429,7 +429,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   const composed = composeApp({ schema: input.schema, functions: input.functions, app: input.app ?? null, http: input.http ?? null });
   if (Object.prototype.hasOwnProperty.call(composed.functions, ADMIN_MODULE)) throw new Error(`createEmberWorker: the module name ${ADMIN_MODULE} is reserved (dashboard data functions)`);
   // Replica tables (`auth:member`, ...): in every shard's schema, written only by `_ember:replicaApply`.
-  const schema = withReplicas(composed.schema, input.replicas?.tables);
+  const schema = withProjectionTables(withReplicas(composed.schema, input.replicas?.tables), input.app?.projections ?? []);
   // Checked here, not first at a shard's boot: triggers only on the app's own tables (replica tables included: the
   // applier's writes fire them).
   if (input.triggers !== undefined) resolveTriggers(schema.manifest, input.triggers);
@@ -452,7 +452,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     ...(replicas ? { replicas } : {}),
     // `_ember`: the dashboard's data functions (admin-data.ts), internal, called only through the admin endpoints,
     // and the replication applier (called by the replication sources).
-    functions: { ...composed.functions, [ADMIN_MODULE]: { ...adminDataFunctions(() => schema.manifest), replicaApply: replicaApplyFunction(() => schema.manifest) } },
+    functions: { ...composed.functions, [ADMIN_MODULE]: { ...adminDataFunctions(() => schema.manifest), replicaApply: replicaApplyFunction(() => schema.manifest), projectionApply: projectionApplyFunction(() => input.app?.projections ?? []) } },
     routes: composed.routes,
     // Crons declared by components run next to the app's (System DO, one Cron Trigger).
     ...(composed.crons.length ? { crons: [...cronList(input.crons), ...composed.crons] } : {}),

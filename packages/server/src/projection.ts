@@ -5,11 +5,15 @@
 import { hasDefaults, storageShape, toJSONValue, type GenericValidator, type Infer, type JSONValue, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { canonicalJson } from "./canonical-json.ts";
 import type { DatabaseReader, TableNamesIn } from "./functions.ts";
+import { projectionIdOf, projectionTableManifest } from "./projection-target.ts";
+import { REPLICATED_SOURCE } from "./replica.ts";
 import type { AnyDataModel, GenericDataModel, SchemaManifest } from "./schema.ts";
 import { sha256Hex } from "./sha256.ts";
 
 /** The most projections an app may declare. */
 export const PROJECTIONS_MAX = 32;
+/** The most rows of a named target. */
+export const PROJECTION_MAX_ROWS = 10_000;
 /** Bytes of a row's value, as JSON. */
 export const PROJECTION_VALUE_BYTES = 2048;
 export const PROJECTION_DEBOUNCE_MS = 5_000;
@@ -30,6 +34,9 @@ export type ProjectionManifest = {
   orderBy: string[];
   /** Digest of what a deploy can see of the definition (`shard`, `from`, `orderBy`, `value`): another one needs a higher `version`. */
   digest: string;
+  /** The named target, and the most rows that it takes (docs/design/projections.md §2.1). Not in `digest`: the buckets have the rows either way. */
+  to?: "global:main";
+  maxRows?: number;
 };
 
 /** What `map` gets: the tables of `from`, read-only. No clock: what is due has to come from a row that changes (`.due()`). */
@@ -51,6 +58,18 @@ export type ProjectionOptions<DM extends GenericDataModel, From extends TableNam
   value: V;
   /** Fields of `value` that a list can be ordered by. Each costs a row written when it changes. */
   orderBy?: readonly Order[];
+  /**
+   * Also keeps the rows in a table of `global:main`, `projection:<name>`, which its queries read like any other, and which nobody
+   * writes: `shard`, the fields of `value`, and the indexes `by_shard` and `by_<field>` for each field of `orderBy`. `value` cannot have
+   * a `v.file()` then: a file is in its own shard.
+   *
+   * **The table does not say whether it is complete.** It lacks rows while a new `version` builds, for a moment after a restore, and
+   * above `maxRows`; a query cannot tell, `ember index status` can. `complete` of `ctx.directory.projection` does not speak of the
+   * table: it is about the rows as the index buckets have them, and those left out here are there.
+   */
+  to?: "global:main";
+  /** With `to`, required: the most rows of the table, up to 10,000. A shard above it is left out and named in the log, and no row gives way. */
+  maxRows?: number;
   /** Synchronous, over the shard's committed state. */
   map: (ctx: ProjectionCtx<DM, From>) => Infer<V>;
 };
@@ -73,7 +92,7 @@ export type DefineProjection<DM extends GenericDataModel> = <const Name extends 
 
 export const isProjection = (x: unknown): x is ProjectionDefinition => typeof x === "object" && x !== null && (x as Record<symbol, unknown>)[PROJECTION] === true;
 
-const OPTIONS = new Set(["from", "shard", "version", "debounceMs", "value", "orderBy", "map"]);
+const OPTIONS = new Set(["from", "shard", "version", "debounceMs", "value", "orderBy", "to", "maxRows", "map"]);
 const flat = (s: Shape): Shape[] => (s.kind === "union" ? s.members.flatMap(flat) : [s]);
 const ORDERED = new Set<Shape["kind"]>(["string", "number", "int64", "boolean", "null", "id", "literal"]);
 const intIn = (x: unknown, min: number, max: number): x is number => typeof x === "number" && Number.isInteger(x) && x >= min && x <= max;
@@ -119,17 +138,22 @@ export const defineProjection: DefineProjection<AnyDataModel> = (name, options) 
     if (field.optional) return fail(`orderBy: ${f} is optional, and a row without it would be missing from the list: make it v.nullable`);
     if (!flat(field.shape).every((s) => ORDERED.has(s.kind))) return fail(`orderBy: ${f} has to be a string, a number, a boolean or null`);
   }
+  if (o.to !== undefined && o.to !== REPLICATED_SOURCE) return fail(`to: ${JSON.stringify(REPLICATED_SOURCE)}, the only target there is`);
+  if ((o.to === undefined) !== (o.maxRows === undefined)) return fail(o.to === undefined ? "maxRows is for a projection with to" : "to needs maxRows: the most rows that the table takes");
+  if (o.maxRows !== undefined && !intIn(o.maxRows, 1, PROJECTION_MAX_ROWS)) return fail(`maxRows: an integer from 1 to ${PROJECTION_MAX_ROWS}`);
   const seen = { shard: o.shard, from: [...o.from].sort(), orderBy: [...orderBy].sort(), value: storageShape(value) as unknown as JSONValue };
   const manifest: ProjectionManifest = {
     name,
-    id: sha256Hex(`projection:${name}`).slice(0, 16),
+    id: projectionIdOf(name),
     version: o.version,
     shard: o.shard,
     from: [...o.from],
     debounceMs,
     orderBy: [...orderBy],
     digest: sha256Hex(canonicalJson(toJSONValue(seen))).slice(0, 16),
+    ...(o.to === undefined ? {} : { to: REPLICATED_SOURCE, maxRows: o.maxRows as number }),
   };
+  if (manifest.to) projectionTableManifest({ manifest, value });
   return Object.freeze({ [PROJECTION]: true as const, name, manifest: Object.freeze(manifest), value, map: o.map as ProjectionDefinition["map"] });
 };
 
@@ -137,10 +161,16 @@ export const defineProjection: DefineProjection<AnyDataModel> = (name, options) 
 export function checkProjections(projections: readonly ProjectionDefinition[], schema: Pick<SchemaManifest, "tables"> & Partial<Pick<SchemaManifest, "shards">>): readonly ProjectionDefinition[] {
   if (projections.length > PROJECTIONS_MAX) throw new Error(`${projections.length} projections: at most ${PROJECTIONS_MAX} in an app`);
   const names = new Set<string>();
+  const tables = new Map<string, string>();
   for (const p of projections) {
     if (!isProjection(p)) throw new Error("projections: each one is what defineProjection(name, options) returns");
     if (names.has(p.name)) throw new Error(`Two projections are named ${p.name}`);
     names.add(p.name);
+    if (p.manifest.to) {
+      const other = tables.get(p.name.toLowerCase());
+      if (other) throw new Error(`The projections ${other} and ${p.name} both have a table (to), and their names differ only in case, which a table's name does not tell apart`);
+      tables.set(p.name.toLowerCase(), p.name);
+    }
     const { shard } = p.manifest;
     const kinds = Object.keys(schema.shards ?? {});
     if (kinds.length && shard !== "global" && !kinds.includes(shard)) throw new Error(`Projection ${p.name}: shard: the schema defines no shards of the kind ${shard} (it has ${kinds.join(", ")})`);

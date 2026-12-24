@@ -3,7 +3,7 @@
 // what only the runtime needs: alarms, limits, builds and lost calls.
 
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
-import { askProjectionBucket, GIDX_BUCKET_DDL, GidxBucket, gidxBucketOf, gidxDigests, GidxSource, globalIndexesOf, partitionOf, PROJECTION_BUCKET_DDL, ProjectionBucket, ProjectionSource, shardKindOf, type Engine, type GidxIndex, type GlobalIndexPage, type ProjectionDefinition, type ProjectionPage, type ProjectionQuery, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
+import { askProjectionBucket, GIDX_BUCKET_DDL, GidxBucket, gidxBucketOf, gidxDigests, GidxSource, globalIndexesOf, partitionOf, PROJECTION_BUCKET_DDL, ProjectionBucket, projectionApplyFunction, ProjectionSource, ProjectionTarget, REPLICATED_SOURCE, shardKindOf, targetsOf, type Engine, type GidxIndex, type GlobalIndexPage, type ProjectionApplied, type ProjectionDefinition, type ProjectionPage, type ProjectionQuery, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
 
 /** Enough that two keys are usually apart, and few enough to open in no time. */
 const BUCKETS = 4;
@@ -19,6 +19,8 @@ export class HarnessDirectory {
   private readonly rows = new Map<string, { source: ProjectionSource; version: number; engine: Engine; of: Map<string, ProjectionDefinition> }>();
   private readonly buckets = new Map<number, Bucket>();
   private delivering: Promise<void> = Promise.resolve();
+  /** `global:main`'s tables of projections with a named target. */
+  private main: { target: ProjectionTarget; engine: Engine } | null = null;
   /** `t.directory.hold()`: changes wait in their shards until `deliver()`. */
   held = false;
 
@@ -37,6 +39,11 @@ export class HarnessDirectory {
       const source = new ProjectionSource(driver, { projections: [...of.values()].map((p) => p.manifest), buildOf: () => BUILD, backoffMs: () => 0, empty: (t) => !driver.exec(`SELECT 1 AS x FROM "${t}" LIMIT 1`).rows.length });
       source.open(EPOCH, this.now());
       this.rows.set(shard, { source, version: 0, engine, of });
+    }
+    if (shard === REPLICATED_SOURCE && targetsOf(this.projections).length) {
+      const target = new ProjectionTarget(driver, this.projections, { n: BUCKETS, incarnation: EPOCH });
+      target.open(EPOCH);
+      this.main = { target, engine };
     }
     if (!this.indexes.length) return;
     const source = new GidxSource(driver, { manifest: this.manifest, buckets: BUCKETS });
@@ -87,6 +94,7 @@ export class HarnessDirectory {
         }
       }
       for (const [shard, r] of this.rows) await this.deliverRows(shard, r);
+      if (this.main) await this.fill(this.main);
     };
     return (this.delivering = this.delivering.then(run, run));
   }
@@ -117,6 +125,31 @@ export class HarnessDirectory {
     }
   }
 
+  /** The tables of `global:main` read every bucket to its end, one that was full too. */
+  private async fill({ target, engine }: NonNullable<HarnessDirectory["main"]>): Promise<void> {
+    for (const [proj, p] of target.byId) {
+      target.refill(Infinity);
+      for (let b = 0; b < BUCKETS; b++) {
+        const { projections } = await this.bucket(b);
+        for (let more = true; more; ) {
+          const ask = target.ask(proj, b);
+          const answer = projections.hop({ proj, version: p.manifest.version, ask }, this.now());
+          const done = engine.runMutation(this.apply as never, { proj, b, epoch: EPOCH, ask, answer, aside: false }).value as ProjectionApplied;
+          if (done.stale) throw new Error(`emberTest: ${p.name}'s table refused an answer`);
+          more = done.again;
+          if (done.invalid.length) console.error(`emberTest: projection:${p.name} cannot take the row of ${done.invalid.join(", ")}`);
+          if (done.refused.n) console.warn(`emberTest: projection:${p.name} is full: ${done.refused.shards.join(", ")} left out`);
+        }
+      }
+    }
+  }
+  private readonly apply = projectionApplyFunction(() => this.projections);
+
+  /** What runs in `shard` next reads its projections' tables: everything committed before is in them, unless it is held. */
+  fills(shard: string): boolean {
+    return shard === REPLICATED_SOURCE && !this.held && targetsOf(this.projections).length > 0;
+  }
+
   async readRows(b: number, q: ProjectionQuery): Promise<ProjectionPage> {
     if (!this.held) await this.deliver();
     return askProjectionBucket((await this.bucket(b)).projections, q, this.now());
@@ -141,5 +174,6 @@ export class HarnessDirectory {
     this.buckets.clear();
     this.shards.clear();
     this.rows.clear();
+    this.main = null;
   }
 }

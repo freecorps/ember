@@ -91,7 +91,9 @@ describe("the definition", () => {
       [{ orderBy: ["n"], value: v.object({ n: v.array(v.number()) }) }, /n has to be a string/],
       [{ orderBy: ["n"], value: v.object({ n: v.union(v.number(), v.any()) }) }, /n has to be a string/],
       [{ value: v.object({ n: v.number().default(0) }), orderBy: [] }, /value: \.default\(\) is for function arguments/],
-      [{ to: "global:main" }, /unknown option "to"/],
+      [{ to: "global:main" }, /to needs maxRows/],
+      [{ maxRows: 10 }, /maxRows is for a projection with to/],
+      [{ window: 1 }, /unknown option "window"/],
     ];
     for (const [o, why] of bad) expect(() => define(o), JSON.stringify(o)).toThrow(why);
     for (const name of ["", "1a", "a-b", "a".repeat(65)]) expect(() => define({}, name), name).toThrow(/a name is/);
