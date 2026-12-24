@@ -458,16 +458,31 @@ describe("storedFileHeaders", () => {
       expect(storedFileHeaders(t)["content-type"]).toBe(t.trim());
     }
     // Known, and able to run a script or to be read as something that can.
-    for (const t of ["text/html", "TEXT/HTML; charset=utf-8", "image/svg+xml", "application/xhtml+xml", "text/xml", "application/xml", "application/atom+xml", "text/javascript", "text/css", "text/markdown", "multipart/x-mixed-replace; boundary=x", "message/rfc822", "application/octet-stream", "image/x-unknown", "image/png+xml", "video/x-html"]) {
+    for (const t of ["text/html", "TEXT/HTML; charset=utf-8", "image/svg+xml", "application/xhtml+xml", "text/xml", "application/xml", "application/atom+xml", "text/css", "text/typescript", "text/markdown", "multipart/x-mixed-replace; boundary=x", "message/rfc822", "application/octet-stream", "image/x-unknown", "image/png+xml", "video/x-html"]) {
       expect([t, shown(t)]).toEqual([t, false]);
       expect(storedFileHeaders(t)["content-type"]).toBe(t);
     }
     // Not one type: never repeated to a browser.
-    for (const t of [null, undefined, "", " ", "png", "image/", "/png", "image/png, text/html", "text/html, image/png", "image/png text/html", "image/png;text/html", "image/png\ntext/html", "image/png; x=\"a,b\"", "image/*", "*/*", "text/plain; charset", "image/png\u0000"]) {
+    for (const t of [null, undefined, "", " ", "png", "image/", "/png", "image/png, text/html", "text/html, image/png", "image/png text/html", "image/png;text/html", "image/png\ntext/html", "image/png; x=\"a,b\"", "image/*", "*/*", "text/plain; charset", "image/png\u0000", "text/plain;\ncharset=utf-8", "text/plain;\u2028charset=utf-8", "text/plain\r\n;"]) {
       expect([t, shown(t)]).toEqual([t, false]);
       expect(storedFileHeaders(t)["content-type"]).toBe("application/octet-stream");
     }
     for (const t of ["image/png", "text/html", null]) expect(storedFileHeaders(t)).toMatchObject({ "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; media-src 'self'; sandbox" });
+  });
+
+  test("a script's type is repeated only where the caller says that scripts are its own", () => {
+    for (const t of ["text/javascript", "Application/JavaScript; charset=utf-8", "application/x-javascript", "text/ecmascript", "application/x-ecmascript", "text/jscript", "text/livescript", "text/javascript1.5"]) {
+      expect([t, storedFileHeaders(t)["content-type"]]).toEqual([t, "application/octet-stream"]);
+      expect(storedFileHeaders(t, undefined, { scripts: true })).toEqual({ ...storedFileHeaders(t), "content-type": t });
+    }
+  });
+
+  test("a ticket refuses a type that no header can carry", () => {
+    const { upload } = setup();
+    for (const contentType of ["text/plain\r\nx: y", "text/plain;\u2028charset=utf-8", "text/pl\u0000ain", "text/\u{1f600}"]) {
+      expect(() => upload({ contentType })).toThrow(/bad contentType/);
+    }
+    expect(upload({ contentType: 'text/plain;\tname="caf\u00e9"' }).url).toBeTruthy();
   });
 
   test("a download name makes any type a download, under that name", () => {
@@ -482,6 +497,8 @@ describe("storedFileHeaders", () => {
     };
     expect(ask("image/png")).toEqual(["image/png", null]);
     expect(ask("text/html")).toEqual(["text/html", "attachment"]);
+    expect(ask("text/javascript")).toEqual(["text/javascript", "attachment"]);
+    expect(ask("text/plain;\nx=y")).toEqual(["application/octet-stream", "attachment"]);
     expect(ask("image/png, text/html")).toEqual(["application/octet-stream", "attachment"]);
     expect(ask(null)).toEqual([null, "attachment"]);
     expect(ask("image/png", "a.png")).toEqual(["image/png", contentDisposition("a.png")]);

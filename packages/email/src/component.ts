@@ -18,7 +18,7 @@
  * All the component's state lives in ONE shard (`config.shard`, default `global:main`): the queue and email()
  * hooks write there, so app code that calls `send` must run on that shard too.
  */
-import { componentBuilders, cronJobs, defineComponent, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
+import { componentBuilders, cronJobs, defineComponent, EMBED_PAGE_POLICY, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
 import { rateLimit } from "@freecorps/ember-rate-limit";
 import {
   bareMessageId,
@@ -3384,7 +3384,7 @@ export const email = defineComponent({
   http: httpRouter().route({
     path: PREVIEW_ROUTE,
     method: "GET",
-    handler: httpAction(async () => new Response(PREVIEW_PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" } })),
+    handler: httpAction(async () => new Response(PREVIEW_PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff", "content-security-policy": EMBED_PAGE_POLICY } })),
   }),
   bindings: (config) =>
     (config?.transport ?? "binding") === "binding"
