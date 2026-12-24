@@ -9,7 +9,7 @@
 // several shards, so one tenant's rows could answer another's call: every function that touches it stays as it was.
 import ts from "typescript";
 import { inType, isAsync, promiseText, isFnNode, keyOf, lazy, LOGICAL, norm, paramsOf, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
-import { BUILDERS, CUSTOM_BUILDERS } from "./apis.ts";
+import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
 
@@ -569,8 +569,8 @@ export class Caches {
   /**
    * Whether `v` is the `args` of a function of Convex, `mutation({ handler: async (ctx, args) => ship(ctx, args) })`: what a
    * caller sends is data, so no map and no Promise comes in it, whatever a type of the helper it goes on to says it may have
-   * (`{ ids: Id[]; run?: Run }`). Not one that the app calls by itself (`ship(ctx, { run })`), which Convex allowed, nor what the
-   * `input` of its builder may add under the same name.
+   * (`{ ids: Id[]; run?: Run }`). Not one that the app calls by itself (`ship(ctx, { run })`), which Convex allowed. (What
+   * the `input` of its builder adds under the same name is followed from where the app makes it.)
    */
   private isSentTo(v: ts.ParameterDeclaration, f: FnNode, [key]: Path): boolean {
     const a = this.a;
@@ -578,29 +578,7 @@ export class Caches {
     const own = outer(f as ts.Expression).parent;
     const o = ts.isPropertyAssignment(own) && keyOf(own.name) === "handler" ? own.parent : ts.isMethodDeclaration(f) && keyOf(f.name) === "handler" ? f.parent : undefined;
     const call = o ? (ts.isObjectLiteralExpression(o) ? outer(o).parent : undefined) : own;
-    if (!call || !ts.isCallExpression(call) || skipOuter(call.arguments[0]!) !== (o ?? f)) return false;
-    const adds = (b: ts.Expression, depth = 0): boolean => {
-      const x = skipOuter(b);
-      const from = a.importOf(x);
-      if (from && (/(^|\/)_generated\/server(\.js)?$/.test(from.module) || from.module === "convex/server")) return !BUILDERS[from.name];
-      if (depth > 8) return true;
-      if (ts.isIdentifier(x)) {
-        const init = a.constInit(x);
-        return !init || adds(init, depth + 1);
-      }
-      if (!ts.isCallExpression(x) || !CUSTOM_BUILDERS.has(a.importOf(x.expression)?.name ?? "") || x.arguments.length !== 2 || adds(x.arguments[0]!, depth + 1)) return true;
-      const by = skipOuter(x.arguments[1]!);
-      if (ts.isCallExpression(by) && a.importOf(by.expression)?.name === "customCtx") return false;
-      const input = a.middlewareOf(by);
-      return !input || a.returnsOf(input).some((r) => {
-        const y = r && skipOuter(r);
-        if (!y || !ts.isObjectLiteralExpression(y) || y.properties.some((z) => ts.isSpreadAssignment(z) || keyOf(z.name) === undefined)) return true;
-        const args = y.properties.find((z) => keyOf(z.name!) === "args");
-        const z = args && ts.isPropertyAssignment(args) ? skipOuter(args.initializer) : args;
-        return !!z && !(ts.isObjectLiteralExpression(z) && z.properties.every((w) => !ts.isSpreadAssignment(w) && keyOf(w.name) !== undefined && keyOf(w.name) !== key));
-      });
-    };
-    if (adds(call.expression)) return false;
+    if (!call || !ts.isCallExpression(call) || skipOuter(call.arguments[0]!) !== (o ?? f) || !a.builderKind(call.expression)) return false;
     const d = outer(call).parent;
     // (Its name is given to nothing that could call it: a reference to it is by `api`.)
     return ts.isExportAssignment(d) ? false : ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && !a.references.of(d).length && !a.references.exposed(d);

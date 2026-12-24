@@ -127,8 +127,7 @@ ${Q}`;
   });
 });
 
-describe("a memo kept by `ctx.db`, whose failed load is caught", () => {
-  const ONE = `const memos = new WeakMap<object, Map<string, Promise<Item>>>();
+const ONE = `const memos = new WeakMap<object, Map<string, Promise<Item>>>();
 function known(ctx: QueryCtx, id: ItemId) {
   let memo = memos.get(ctx.db);
   if (!memo) {
@@ -143,7 +142,7 @@ function known(ctx: QueryCtx, id: ItemId) {
   return hit;
 }
 `;
-  const ANY = `const memos = new WeakMap<object, Map<string, Promise<unknown>>>();
+const ANY = `const memos = new WeakMap<object, Map<string, Promise<unknown>>>();
 function memoized<T>(ctx: QueryCtx, key: string, load: () => Promise<T>): Promise<T> {
   let memo = memos.get(ctx.db);
   if (!memo) {
@@ -158,6 +157,8 @@ function memoized<T>(ctx: QueryCtx, key: string, load: () => Promise<T>): Promis
 }
 const known = (ctx: QueryCtx, id: ItemId) => memoized(ctx, "item:" + id, () => sure(ctx, id));
 `;
+
+describe("a memo kept by `ctx.db`, whose failed load is caught", () => {
   const NAMES = "const out: string[] = []; for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch (e) { out.push((e as Error).message); } }";
   const all = `async function namesOf(ctx: MutationCtx, ids: ItemId[]) { ${NAMES} return out; }\n`;
   const PUT = 'await ctx.db.insert("items", { name: "new" });';
@@ -189,6 +190,123 @@ const known = (ctx: QueryCtx, id: ItemId) => memoized(ctx, "item:" + id, () => s
   });
 });
 
+describe("a failed load that is caught, and may not be the same load the next time", () => {
+  const MAYBE = `async function maybe(ctx: QueryCtx, id: ItemId, strict: boolean | number): Promise<Item | null> {
+  const d = await ctx.db.get(id);
+  if (!d && strict) throw new Error("no " + strict);
+  return d as Item | null;
+}
+`;
+  const GIVEN = `${MAYBE}const memos = new WeakMap<object, Map<string, Promise<Item | null>>>();
+function known(ctx: QueryCtx, id: ItemId, strict: boolean | number) {
+  let memo = memos.get(ctx.db);
+  if (!memo) {
+    memo = new Map();
+    memos.set(ctx.db, memo);
+  }
+  let hit = memo.get(id);
+  if (!hit) {
+    hit = maybe(ctx, id, strict);
+    memo.set(id, hit);
+  }
+  return hit;
+}
+`;
+  const FIRST = 'for (const k of ids) if (await ctx.db.get(k)) await ctx.db.patch(k, { name: "was" });';
+  const TWICE = 'const out: string[] = []; try { out.push((await known(ctx, id, true))?.name ?? "none"); } catch { out.push("failed"); } out.push((await known(ctx, id, false))?.name ?? "none"); return out;';
+  const COUNTED = "let n = 0; const out: string[] = []; for (const k of ids) { n++; try { out.push((await known(ctx, k, n))?.name ?? \"none\"); } catch (e) { out.push((e as Error).message); } } return out;";
+  const NAMES = "const out: string[] = []; for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch { out.push(\"?\"); } }";
+  const made = (load: string, more = "") => `${MAYBE}${more}${ANY.slice(0, ANY.indexOf("const known"))}${load}\n`;
+  /** Of a memo of the call itself, which is a constant of it. */
+  const own = (key: string, load: string, before = "", then = "") => MAYBE + f(`${before} const cache = new Map<string, Promise<Item | null>>(); const get = (k: ItemId, strict = true) => { let p = cache.get(${key}); if (!p) { p = ${load}; cache.set(${key}, p); } return p; }; const out: string[] = []; for (const k of ids) { try { out.push((await get(k))?.name ?? "none"); } catch { out.push("?"); } ${then} } return out;`, "query");
+  it.each<[string, string, RegExp]>([
+    ["what it is given is not in the key, in a map that a helper makes for its caller", `${MAYBE}type Run = { items?: Map<ItemId, Promise<Item | null>> };\nasync function known(ctx: QueryCtx, run: Run, id: ItemId, strict: boolean) { run.items ??= new Map<ItemId, Promise<Item | null>>(); let p = run.items.get(id); if (!p) { p = maybe(ctx, id, strict); run.items.set(id, p); } return await p; }\n${f(TWICE.replaceAll("ctx, id", "ctx, run, id").replace("const out", "const run: Run = {}; const out"), "query")}`, /`strict` \(line \d+\) is not in its key/],
+    ["what it is given is not in the key", GIVEN + f(FIRST + TWICE), /`strict` \(line \d+\) is not in its key/],
+    ["the same, in a query", GIVEN + f(TWICE, "query"), /`strict` \(line \d+\) is not in its key/],
+    ["the same, in a mutation that never writes the table", GIVEN + f(`await log(ctx, "x"); ${TWICE}`), /`strict` \(line \d+\) is not in its key/],
+    ["a count is in its error", GIVEN + f(FIRST + COUNTED), /`strict` \(line \d+\) is not in its key/],
+    ["it reads what the app puts on the ctx", `async function moded(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await ctx.db.get(id); if (!d && !(ctx as any).mode) throw new Error("no"); return (d ?? { name: "was" }) as Item; }\n${ONE.replace("sure(ctx, id)", "moded(ctx, id)")}${f(`${FIRST} ${NAMES} (ctx as any).mode = 1; ${NAMES.replace("const out: string[] = [];", "")} return out;`)}`, /it reads what may be changed/],
+    ["the same, by a name in brackets", `async function moded(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await ctx.db.get(id); if (!d && !(ctx as any)["mode"]) throw new Error("no"); return (d ?? { name: "was" }) as Item; }\n${ONE.replace("sure(ctx, id)", "moded(ctx, id)")}${f(`${NAMES} return out;`, "query")}`, /it reads what may be changed/],
+    ["two loads have one key", made('const known = (ctx: QueryCtx, id: ItemId) => memoized(ctx, "k", () => maybe(ctx, id, true));') + f("const out: string[] = []; for (const k of ids) { try { out.push((await known(ctx, k))!.name); } catch { out.push(\"?\"); } } return out;", "query"), /`id` \(line \d+\) is not in its key/],
+    ["another load may have its key", made('const known = (ctx: QueryCtx, id: ItemId) => memoized(ctx, "item:" + id, () => sure(ctx, id));\nconst loose = (ctx: QueryCtx, id: ItemId) => memoized(ctx, `item:${id}`, () => maybe(ctx, id, false));') + f(`${NAMES} for (const k of ids) out.push((await loose(ctx, k))?.name ?? "none"); return out;`, "query"), /another load may have its key \(a\.ts:\d+\)/],
+    ["its key does not tell two names apart", made('const known = (ctx: QueryCtx, id: ItemId, n: number) => memoized(ctx, "item" + n + id, () => maybe(ctx, id, n));') + f('const out: string[] = []; let n = 0; for (const k of ids) { n += 1; try { out.push((await known(ctx, k, n))?.name ?? "none"); } catch { out.push("?"); } } return out;', "query"), /what its key says is not known/],
+    ["an object is written into its key", made('const known = (ctx: QueryCtx, of: { id: ItemId }) => memoized(ctx, "item:" + of, () => sure(ctx, of.id));') + f('const out: string[] = []; for (const id of ids) { try { out.push((await known(ctx, { id })).name); } catch { out.push("?"); } } return out;', "query"), /what its key says is not known|it reads what may be changed/],
+    ["a function that it runs has a name from around it", made('const known = (ctx: QueryCtx, id: ItemId, strict: boolean) => { const load = async () => await maybe(ctx, id, strict); return memoized(ctx, "item:" + id, load); };') + f(TWICE, "query"), /`strict` \(line \d+\) is not in its key/],
+    ["not in the key of a memo of the call", own("k", "maybe(ctx, k, strict)", "", "try { await get(k, false); } catch { out.push(\"!\"); }"), /`strict` \(line \d+\) is not in its key/],
+    ["a variable of the call that changes", own("k", "maybe(ctx, k, n)", "let n = 0;", "n++;"), /it reads what may be changed|`n` \(line \d+\) is not in its key/],
+    ["options that change", own("k", "maybe(ctx, k, opts.strict)", "const opts = { strict: true };", "opts.strict = false;"), /it reads what may be changed/],
+    ["one of two, by what it is told", own("k", "strict ? sure(ctx, k) : maybe(ctx, k, false)", "", "try { await get(k, false); } catch { out.push(\"!\"); }"), /another load may have its key/],
+    ["a random number is in its error", `async function odd(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await ctx.db.get(id); if (!d) throw new Error("no " + Math.random()); return d as Item; }\n${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}${f(`${NAMES} return out;`, "query")}`, /it has `Math\.random` \(a\.ts:\d+\) in it/],
+    ["a random id is in its error", `async function odd(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await ctx.db.get(id); if (!d) throw new Error("no " + crypto.randomUUID()); return d as Item; }\n${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}${f(`${NAMES} return out;`, "query")}`, /it has `crypto\.randomUUID` \(a\.ts:\d+\) in it/],
+  ])("%s: stays", (_, source, why) => {
+    stays(source, why);
+  });
+  it.each<[string, string]>([
+    ["what it is given is the same for all that ask", GIVEN.replace("strict: boolean | number) {", "strict: boolean | number) {").replace("maybe(ctx, id, strict);\n    memo", "maybe(ctx, id, true);\n    memo") + f(TWICE, "query")],
+    ["two names are in the key, with a sign between them", made('const known = (ctx: QueryCtx, id: ItemId, n: number) => memoized(ctx, `item:${n}:${id}`, () => maybe(ctx, id, n));') + f("let n = 0; const out: string[] = []; for (const k of ids) { n++; try { out.push((await known(ctx, k, n))?.name ?? \"none\"); } catch (e) { out.push((e as Error).message); } } return out;", "query")],
+    ["the key has a name of its own", made('const known = (ctx: QueryCtx, id: ItemId) => { const key = `item:${id}`; return memoized(ctx, key, () => sure(ctx, id)); };') + f(`${NAMES} return out;`, "query")],
+    ["other loads have other keys", made('const known = (ctx: QueryCtx, id: ItemId) => memoized(ctx, "item:" + id, () => sure(ctx, id));\nconst loose = (ctx: QueryCtx, id: ItemId) => memoized(ctx, "loose:" + id, () => maybe(ctx, id, false));') + f(`${NAMES} for (const k of ids) out.push((await loose(ctx, k))?.name ?? "none"); return out;`, "query")],
+    ["the same load is written twice", made('const known = (ctx: QueryCtx, id: ItemId) => memoized(ctx, "item:" + id, () => sure(ctx, id));\nconst again = (ctx: QueryCtx, one: ItemId) => memoized(ctx, "item:" + one, () => sure(ctx, one));') + f(`${NAMES} for (const k of ids) { try { out.push((await again(ctx, k)).name); } catch { out.push("!"); } } return out;`, "query")],
+    ["what the call was given, by a memo of the call", own("k", "maybe(ctx, k, most)", "const most = ids.length;")],
+  ])("%s: converts", async (_, source) => {
+    await converts(source);
+  });
+});
+
+describe("the error of a failed load, which is another object when it is loaded again", () => {
+  const FIRST = 'for (const k of ids) if (await ctx.db.get(k)) await ctx.db.patch(k, { name: "was" });';
+  const names = (then: string, before = "", after = "") => `const out: unknown[] = []; ${before} for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch (e) { ${then} } } ${after} return out;`;
+  it.each<[string, string]>([
+    ["it is kept", f(FIRST + names("errs.add(e);", "const errs = new Set<unknown>();", "out.push(errs.size);"))],
+    ["it is kept, in a query", f(names("errs.add(e);", "const errs = new Set<unknown>();", "out.push(errs.size);"), "query")],
+    ["it is compared with the one before", f(FIRST + names("if (e === last) same++; last = e;", "let last: unknown; let same = 0;", "out.push(same);"))],
+    ["it is written to", f(FIRST + names('(e as Error).message += "!"; out.push((e as Error).message);'))],
+    ["it is written to where it is thrown again", f(names("out.push((e as Error).message);").replace("out.push((await known(ctx, k)).name);", 'try { out.push((await known(ctx, k)).name); } catch (x) { (x as Error).message += "!"; throw x; }'), "query")],
+    ["it is handed on", `const seen = new WeakSet<object>();\nfunction isNew(e: unknown) { const was = seen.has(e as object); seen.add(e as object); return !was; }\n${f(names("out.push(isNew(e));"), "query")}`],
+    ["a member of it is an object", f(names("const d = (e as any).data; out.push(d === last); last = d;", "let last: unknown;"), "query")],
+    ["its stack is read", f(names("out.push((e as Error).stack!.length > 0);"), "query")],
+    ["it is taken apart", f(names("out.push(message);").replace("catch (e)", "catch ({ message })"), "query")],
+    ["a handler keeps it", f("const errs = new Set<unknown>(); for (const k of ids) await known(ctx, k).catch((e) => void errs.add(e)); return errs.size;", "query")],
+  ])("%s: stays", (_, source) => {
+    stays(ONE + source, /at a\.ts:\d+ more is done with the error than to read its message/);
+  });
+  it.each<[string, string]>([
+    ["it is logged", names('console.log("failed", { e }, e); out.push("?");')],
+    ["it is asked what it is", names('if (!(e instanceof Error)) throw e; out.push(e.message.includes("items:x") ? e.message : "other");')],
+    ["its text is taken", names("out.push(e instanceof Error ? e.message : String(e));")],
+  ])("%s: converts", async (_, body) => {
+    await converts(ONE + f(body, "query"));
+    await converts(ONE + f(FIRST + body));
+  });
+});
+
+describe("what a mutation writes, that does not run once the load has failed", () => {
+  const one = (body: string) => ONE + f(body);
+  it.each<[string, string]>([
+    ["after a `catch` that ends the call", one('let d: Item; try { d = await known(ctx, id); } catch { return "missing"; } await ctx.db.patch(id, { name: "x" }); return [d.name, (await known(ctx, id)).name];')],
+    ["on the other side of an `if`", one('if (ids.length > 2) { try { return (await known(ctx, id)).name; } catch { return "?"; } } else { await ctx.db.insert("items", { name: "new" }); return 1; }')],
+    ["the same, where the call goes on", one('const out: string[] = []; if (ids.length > 2) { try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } else { await ctx.db.insert("items", { name: "new" }); } return out;')],
+  ])("%s: converts", async (_, source) => {
+    await converts(source);
+  });
+  it.each<[string, string]>([
+    ["in the `finally` around a `catch` that ends the call", `async function one(ctx: MutationCtx, id: ItemId) { try { try { return (await known(ctx, id)).name; } catch { return "?"; } } finally { await ctx.db.insert("items", { name: "new" }); } }\n${f("return [await one(ctx, id), await one(ctx, id)];")}`],
+    ["after a `catch` that may go on to the next turn", f('for (const k of ids) { try { await known(ctx, k); } catch { if (k === id) continue; return "?"; } } await ctx.db.insert("items", { name: "new" }); return 1;')],
+    ["by the caller of who ends in the `catch`", `async function one(ctx: MutationCtx, id: ItemId) { try { return (await known(ctx, id)).name; } catch { return "?"; } }\n${f('const a = await one(ctx, id); await ctx.db.insert("items", { name: "new" }); return [a, await one(ctx, id)];')}`],
+    ["in a loop around both sides of an `if`", f('const out: string[] = []; for (const k of ids) { if (k === id) { try { out.push((await known(ctx, k)).name); } catch { out.push("?"); } } else { await ctx.db.insert("items", { name: "new" }); } } return out;')],
+    ["by a literal id", f('const out: string[] = []; for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch { out.push("?"); } await ctx.db.patch("items:a" as ItemId, { name: "x" }); } return out;')],
+    ["in a `catch` that throws it again, inside the one that ends it", f('const out: string[] = []; try { try { out.push((await known(ctx, id)).name); } catch (e) { await ctx.db.insert("items", { name: "new" }); throw e; } } catch { out.push("?"); } return out;')],
+    ["before the load, by the next element of a list", f('const out: string[] = []; await Promise.all(ids.map(async (k) => { if (k !== id) await ctx.db.patch(id, { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } })); return out;')],
+    ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;')],
+  ])("%s: stays", (_, source) => {
+    stays(ONE + source, /it reads a table that \w+ \(a\.ts:\d+\) writes/);
+  });
+  it("by who calls a query's function, a method of a class: stays", () => {
+    const go = `class Shop { static async go(ctx: QueryCtx, ${ARGS}) { const out: string[] = []; for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch { out.push("?"); } } return out; } }\nexport const g = query({ handler: Shop.go });\n`;
+    stays(ONE + go + f('const a = await Shop.go(ctx, { ids, id }); await ctx.db.insert("items", { name: "new" }); return [a, await Shop.go(ctx, { ids, id })];'), /what else runs with it is not known/);
+  });
+});
+
 describe("a `Promise.all` of writes in a helper that is not only called by its name", () => {
   const ALL = `async function wipe(ctx: MutationCtx, ids: ItemId[]) {\n  await Promise.all(ids.map((x) => ctx.db.delete(x)));\n}\n`;
   it.each<[string, string, boolean]>([
@@ -210,9 +328,14 @@ describe("a `Promise.all` of writes in a helper that is not only called by its n
   it.each<[string, string, RegExp]>([
     ["caught where the record is called", `const JOBS = { wipe };\n${f("try { return await JOBS.wipe(ctx, ids); } catch { return 0; }")}`, /`Promise\.all\(.*, whose failure is caught at a\.ts:\d+/],
     ["caught in the caller of who calls the record", `const JOBS = { wipe };\nasync function all(ctx: MutationCtx, ids: ItemId[]) { return await JOBS.wipe(ctx, ids); }\n${f("try { return await all(ctx, ids); } catch { return 0; }")}`, /`Promise\.all\(.*, whose failure is caught at a\.ts:\d+/],
-    ["a record that goes where it is not seen", `import { start } from "some-lib";\nconst JOBS = { wipe };\nstart(JOBS);\n${f("return await JOBS.wipe(ctx, ids);")}`, /`Promise\.all\(.*, whose failure may be caught at a\.ts:\d+|not only queries and mutations may call it/],
+    ["a record that goes where it is not seen", `import { start } from "some-lib";\nconst JOBS = { wipe };\nstart(JOBS);\n${f("return await JOBS.wipe(ctx, ids);")}`, /`Promise\.all\(.*, whose failure may be caught at a\.ts:\d+/],
   ])("%s: stays", (_, source, why) => {
     stays(HELD + source, why);
+  });
+  it("in a trigger that a record holds: stays, for what catches the write that wakes it is not on its way", () => {
+    const r = run(`${HELD}import { Triggers } from "convex-helpers/server/triggers";\nconst triggers = new Triggers<any, any>();\nasync function onItem(ctx: MutationCtx, change: any) { await wipe(ctx, change.newDoc?.ids ?? []); }\nconst ON = { item: onItem };\ntriggers.register("items", ON.item);\nconst own = customMutation(mutation, customCtx(triggers.wrapDB));\nexport const f = own({ handler: async (ctx: MutationCtx, ${ARGS}) => { try { await ctx.db.insert("items", { name: "x" }); } catch { return 0; } return 1; } });\n`);
+    expect(r.why).toMatch(/whose failure may be caught at a\.ts:\d+ while the mutation goes on/);
+    expect(r.out).toContain("async function wipe(");
   });
 });
 

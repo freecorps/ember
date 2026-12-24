@@ -1566,8 +1566,9 @@ export class Database {
   private isOnCtx(x: ts.Identifier): boolean {
     const path = this.a.ctxPath(x);
     if (!path) return false;
-    const p = x.parent;
-    const member = path[1] ?? (ts.isPropertyAccessExpression(p) && p.expression === x ? p.name.text : undefined);
+    const p = outerOf(x).parent;
+    const isOf = (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === outerOf(x);
+    const member = path[1] ?? (isOf ? (ts.isPropertyAccessExpression(p) ? p.name.text : ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : "") : undefined);
     return member !== undefined && !OF_CONVEX.has(member);
   }
   /** `seen.add(id);` and `cut = true;`: nothing is read of what they change. */
@@ -1715,7 +1716,8 @@ export class Database {
     const segs = this.a.ctxPath(x.expression);
     const e = x.arguments[0] && skipOuter(x.arguments[0]);
     if ((segs?.[1] !== "db" && segs?.[1] !== "innerDb") || !e) return ALL;
-    if (ts.isStringLiteralLike(e)) return e.text;
+    // (`patch("items", id, …)`; of `patch(id, …)` a literal is the id.)
+    if (ts.isStringLiteralLike(e) && (["insert", "query", "normalizeId"].includes(segs[2]!) || x.arguments.length > (segs[2] === "get" || segs[2] === "delete" ? 1 : 2))) return e.text;
     if (segs[2] === "insert" || segs[2] === "query") return ALL;
     const t = this.a.checker.getTypeAtLocation(e);
     const names = new Set<string>();

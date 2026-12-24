@@ -35,6 +35,9 @@ const REFUSED: Record<string, string> = {
   "in a variable of the function that made a constant": `const make = () => { let ok = false; return { open: () => { ok = true; }, is: () => ok }; };\nconst C = make();\nexport const uses = { get: () => C };\n${q('if (uses.get().is()) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses.get().open(); return "no";')}`,
   set: `const ok = new Set<string>();\n${q('if (ok.has(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { ok.add(id); return "yes"; } return "no";')}`,
   // A flag that decides more than a line of the log.
+  "by a function that calls another, that calls it, and writes to what that gives": `const ROWS = { a: { key: "a" }, b: { key: "b" } };\nfunction one(s: { key: string }, n: number): { key: string } { if (n > 2) return s; const r = two(s, n); r.key += "!"; return r; }\nfunction two(s: { key: string }, n: number): { key: string } { return one(s, n + 1); }\n${q('const d = await item(ctx, id); if (ROWS.a.key !== "a") return "yes"; if (d?.n === 0) one(ROWS.a, 0); return "no";')}`,
+  "a flag, that holds what the call says": `let told = "";\n${q('const d = await item(ctx, id); if (d && !told) { told = d.name; console.info("once"); } return "yes";')}`,
+  "a flag, tested for more than the log: a function that gives something where it leaves": `let told = false;\nfunction once() { if (told) return "no"; told = true; console.info("once"); }\n${q('const d = await item(ctx, id); return (d && once()) ?? "yes";')}`,
   "a flag, tested for more than the log: the answer": `let told = false;\n${q('const d = await item(ctx, id); if (told) { console.info("again"); return "yes"; } if (d?.n === 0) { told = true; console.info("once"); } return "no";')}`,
   "a flag, tested for more than the log: an `else`": `let told = false;\n${q('const d = await item(ctx, id); if (d?.n === 0) { told = true; return "no"; } if (!told) { console.info("once"); } else return "yes"; return "no";')}`,
   "a flag, tested for more than the log: a function that leaves early": `let told = false;\nfunction once(out: string[]) { if (told) return; told = true; console.info("once"); out.push("no"); }\n${q('const d = await item(ctx, id); const out: string[] = []; if (d) once(out); return out[0] ?? "yes";')}`,
@@ -44,6 +47,11 @@ const REFUSED: Record<string, string> = {
   "a flag, tested for more than the log: what the log is given": `let told = false;\n${q('const d = await item(ctx, id); const out: string[] = []; if (d && !told) { told = true; console.info(out.push("no")); } return out[0] ?? "yes";')}`,
   "a flag, tested for more than the log: a getter that the log reads": `let told = false;\nclass Out { was = "yes"; get next() { this.was = "no"; return 1; } }\n${q('const d = await item(ctx, id); const out = new Out(); if (d && !told) { told = true; console.info(out.next); } return out.was;')}`,
   "a flag, tested for more than the log: a `console` of the app": `let told = false;\nconst out: { was: string } = { was: "" };\n${q('const d = await item(ctx, id); const mine = { was: "yes" }; const console = { info: (s: string) => { mine.was = s; } }; if (d && !told) { told = true; console.info("no"); } return mine.was + out.was;')}`,
+  "a flag, tested for more than the log: what the log is given is not there": `let told = false;\n${q('const d = await item(ctx, id); if (!told) { told = true; console.warn("first", d!.name); } return "yes";')}`,
+  "a flag, tested for more than the log: what the test reads after it is not there": `let told = false;\n${q('const d = await item(ctx, id); if (!told && d!.name.length > 0) { told = true; console.warn("first"); } return "yes";')}`,
+  "a flag, tested for more than the log: an object that the log is given as text": `let told = false;\n${q('const d = await item(ctx, id); const mine = { n: 0, toString() { return String(++this.n); } }; if (d && !told) { told = true; console.warn("first " + mine); } return mine.n;')}`,
+  "a flag, tested for more than the log: an object in a template": `let told = false;\n${q('const d = await item(ctx, id); const mine = { n: 0, toString() { return String(++this.n); } }; if (d && !told) { told = true; console.warn(`first ${mine}`); } return mine.n;')}`,
+  "a flag, tested for more than the log: a getter that a type does not show": `let told = false;\nconst made = () => { let n = 0; return { get next() { return ++n; }, was: () => n }; };\n${q('const d = await item(ctx, id); const mine: { readonly next: number; was(): number } = made(); if (d && !told) { told = true; console.warn(mine.next); } return mine.was();')}`,
   "a flag, that is read into a name": `let told = false;\n${q('const d = await item(ctx, id); const was = told; if (d && !told) { told = true; console.info("once"); } return was ? "yes" : "no";')}`,
   "let flag": `let ok = false;\n${q('if (ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { ok = true; return "yes"; } return "no";')}`,
   record: `const ok: Record<string, boolean> = {};\n${q('if (ok[id]) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { ok[id] = true; return "yes"; } return "no";')}`,
@@ -273,6 +281,7 @@ const LEFT: Record<string, string> = {
   "a record of functions": `const HOW: Record<string, (n: number) => number> = { a: (n) => n + 1, b: (n) => n * 2 };\n${q('const d = await item(ctx, id); const f = HOW[id] ?? HOW.a!; return [f(d!.n), HOW["b"]!(d!.n)];')}`,
   "a list that is searched, copied and joined": `const ROLES = [{ name: "a", can: ["x"] }, { name: "b", can: [] }];\n${q('const d = await item(ctx, id); const r = ROLES.find((x) => x.name === d!.name) ?? ROLES[0]!; return [r.can.join(), ROLES.map((x) => x.name).sort(), ROLES.filter((x) => x.can.length).length, [...ROLES].reverse()[0]!.name];')}`,
   "a regular expression": `const WORD = /^a$/i;\n${q('const d = await item(ctx, id); return [WORD.test(d!.name), d!.name.replace(WORD, "b")];')}`,
+  "a function that calls another, that calls it: what it does not write": `const NAMES = { a: { key: "a" }, b: { key: "b" } };\nfunction one(s: { key: string }, n: number): string { return n > 2 ? s.key : two(s, n); }\nfunction two(s: { key: string }, n: number): string { return s.key + one(s, n + 1); }\n${q('const d = await item(ctx, id); return [one(NAMES.a, 0), d!.n];')}`,
   "a warning that is given once": `let warned = false;\nfunction warn() { if (!warned) { warned = true; console.warn("old"); } }\n${q("const d = await item(ctx, id); if (!d) warn(); return d;")}`,
   "a flag that only leaves out a line of the log": `let told = false;\n${q('const d = await item(ctx, id); if (d!.name.length > 1 && !told) { told = true; console.info("long", d!.name); } return d!.n;')}`,
   "the same, by a function that leaves early": `let told = false;\nfunction once(s: string) { if (told) return; told = true; console.info(\`once: \${s}\`); }\n${q('const d = await item(ctx, id); once(d!.name); return d!.n;')}`,
@@ -440,6 +449,13 @@ async function secondTenant(before: string, after: string): Promise<{ convex: Ou
 }
 
 describe("a value that outlives the call", () => {
+  it("a flag that another module reads by a name of the whole module: refused", () => {
+    const flag = `${HEAD}export let told = false;\n${q('const d = await item(ctx, id); if (d && !told) { told = true; console.info("once"); } return "yes";')}`;
+    const by = `${HEAD}import * as flags from "./flag";\nconst all = flags;\n${q('const d = await item(ctx, id); return d && all.told ? "yes" : "no";')}`;
+    const of = (files: Record<string, string>) => migrateFiles(files).findings.filter((x) => x.severity === "manual").map((x) => x.message).join("\n");
+    expect(of({ "flag.ts": flag })).toBe("");
+    expect(of({ "flag.ts": flag, "by.ts": by })).toMatch(STAYS);
+  });
   const refused = Object.keys(REFUSED).map((k, i) => [k, i] as const);
   it.each(refused.filter(([k]) => THROWS.has(k)))("frozen, and what writes to it throws: %s", async (_, i) => {
     const file = fileOf("refused", i);

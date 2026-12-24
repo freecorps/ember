@@ -231,32 +231,49 @@ export class ModuleState {
       const p = outer(r).parent;
       return ts.isBinaryExpression(p) && p.left === outer(r) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && isConstantValue(p.right) && ts.isExpressionStatement(p.parent);
     };
-    // (A test, or an argument of `console`, that cannot fail or leave anything: nothing is called, awaited or written there.)
-    const isGetter = (n: ts.Node): boolean => isMember(n) && (this.a.symbolOf(ts.isPropertyAccessExpression(n) ? n.name : n.argumentExpression)?.declarations ?? []).some((y) => ts.isGetAccessor(y) && this.a.inProject(y));
-    const isIdle = (e: ts.Expression): boolean => !mentions(e, (n) => isGetter(n) || ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n) || ts.isAwaitExpression(n) || ts.isYieldExpression(n) || ts.isDeleteExpression(n) || ts.isSpreadElement(n) || ts.isJsxOpeningLikeElement(n) || (ts.isBinaryExpression(n) && isAssign(n.operatorToken.kind)) || ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && writeOf(n.operand) !== undefined));
-    const isQuiet = (s: ts.Statement): boolean => {
-      if (ts.isBlock(s)) return s.statements.every(isQuiet);
+    // (A test, or an argument of `console`, that cannot fail or leave anything: names, texts, and members of what is there by
+    // its type, or that the test before has read already.)
+    const isIdle = (e: ts.Expression, read: ReadonlySet<string>): boolean => !this.a.held.unsafe(e, (n) => read.has(n.getText()));
+    const isQuiet = (s: ts.Statement, read: ReadonlySet<string> = new Set()): boolean => {
+      if (ts.isBlock(s)) return s.statements.every((x) => isQuiet(x, read));
       if (!ts.isExpressionStatement(s)) return false;
       const e = skipOuter(s.expression);
       if (ts.isBinaryExpression(e)) return refs.some((r) => outer(r) === e.left && isSet(r));
-      return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && this.isGlobal(e.expression) && e.arguments.every(isIdle);
+      return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && this.isGlobal(e.expression) && e.arguments.every((x) => isIdle(x, read));
+    };
+    /** The members that `e` reads whatever it answers: `d!.name` and `d!.name.length` of `d!.name.length > 1`. */
+    const reads = (e: ts.Expression, to: Set<string>): void => {
+      const x = skipOuter(e);
+      if (ts.isBinaryExpression(x)) {
+        reads(x.left, to);
+        if (!LOGICAL.has(x.operatorToken.kind)) reads(x.right, to);
+      } else if (ts.isPrefixUnaryExpression(x)) reads(x.operand, to);
+      else if (ts.isPropertyAccessExpression(x) && !x.questionDotToken) {
+        to.add(x.getText());
+        reads(x.expression, to);
+      }
     };
     const isTold = (r: ts.Expression): boolean => {
       let x: ts.Expression = outer(r);
+      const read = new Set<string>();
       for (let p = x.parent; ; x = outer(p as ts.Expression), p = x.parent) {
         if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) continue;
         // (What comes after it in the test runs or not by what it says.)
-        if (ts.isBinaryExpression(p) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(p.operatorToken.kind) && (p.right === x || isIdle(p.right))) continue;
+        if (ts.isBinaryExpression(p) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(p.operatorToken.kind) && (p.right === x || isIdle(p.right, read))) {
+          // (`d!.name.length > 1 && !told`: that is read whoever asks.)
+          if (p.right === x && !mentions(p.left, (n) => ts.isCallExpression(n))) reads(p.left, read);
+          continue;
+        }
         break;
       }
       const s = x.parent;
       if (!ts.isIfStatement(s) || s.expression !== x || s.elseStatement) return false;
-      if (isQuiet(s.thenStatement)) return true;
+      if (isQuiet(s.thenStatement, read)) return true;
       const f = fnOf(s);
       const only = ts.isBlock(s.thenStatement) && s.thenStatement.statements.length === 1 ? s.thenStatement.statements[0]! : s.thenStatement;
       if (!ts.isReturnStatement(only) || only.expression || !f?.body || s.parent !== f.body || (f as ts.FunctionDeclaration).asteriskToken) return false;
       const all = (f.body as ts.Block).statements;
-      return all.slice(all.indexOf(s) + 1).every(isQuiet);
+      return all.slice(all.indexOf(s) + 1).every((y) => isQuiet(y));
     };
     let v: ts.Node = d;
     while (!ts.isSourceFile(v) && !ts.isVariableStatement(v)) v = v.parent;
