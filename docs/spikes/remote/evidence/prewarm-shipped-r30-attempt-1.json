@@ -1,0 +1,87 @@
+{
+ "mode": "remote",
+ "startedAt": "2026-12-24T20:35:45.794Z",
+ "worker": "ember-bench-prewarm-204e80-run",
+ "checks": [],
+ "invalid": [
+  "Error: seed: 404 <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-\n    at makeTenant (<path>    at async <anonymous> (<path>    at async <anonymous> (<path>    at async each (<path>    at async questions (<path>    at processTicksAndRejections (native:7:39)"
+ ],
+ "commit": "1389fdb7b984434c5af0e433721ed46c2f78a3c9",
+ "runtimeCommit": "f14552e334444b1668c2893f17e4a04ba457af8d",
+ "load": {
+  "start": [
+   9.77392578125,
+   23.00048828125,
+   29.6845703125
+  ]
+ },
+ "deploys": [
+  {
+   "message": "the app with organizations",
+   "log": [
+    "  registry: created D1 database ember-bench-prewarm-204e80-registry",
+    "deploy ember-bench-prewarm-204e80-run: create (new DO classes: Shard, System, Auth)",
+    "  bundle 2420.8 KiB (main module 88.1 KiB + 51 chunks) sha256 8b0cfb51952c",
+    "  auth: <url> (EMBER_AUTH_SECRET generated now)",
+    "  instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload",
+    "  directory: a new environment, born bucketed (N = 32, incarnation i1e6b9378530f7daf6745)",
+    "  directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i1e6b9378530f7daf6745:born), EMBER_INSTANCE_ID from the registry",
+    "  uploaded ember-bench-prewarm-204e80-run (created Shard, System, Auth)",
+    "  cron triggers: none",
+    "  auth: embedded the JWKS (1 key) as EMBER_AUTH_JWKS",
+    "  registry: recorded bench-prewarm-204e80/run",
+    "\nember-bench-prewarm-204e80-run → <url>",
+    "waiting for shards to migrate (schema cde3f5ee965f)...",
+    "  shards ready: global:main"
+   ]
+  }
+ ],
+ "inventory": {
+  "workers": [
+   "ember-bench-prewarm-204e80-run"
+  ],
+  "queues": [],
+  "buckets": [],
+  "d1": [
+   "ember-bench-prewarm-204e80-registry"
+  ],
+  "namespaces": [
+   "ember-bench-prewarm-204e80-run/System",
+   "ember-bench-prewarm-204e80-run/Auth",
+   "ember-bench-prewarm-204e80-run/Shard"
+  ]
+ },
+ "teardown": {
+  "at": "2026-12-24T20:37:06.037Z",
+  "before": {
+   "workers": [
+    "ember-bench-prewarm-204e80-run"
+   ],
+   "queues": [],
+   "buckets": [],
+   "d1": [
+    "ember-bench-prewarm-204e80-registry"
+   ],
+   "namespaces": [
+    "ember-bench-prewarm-204e80-run/System",
+    "ember-bench-prewarm-204e80-run/Auth",
+    "ember-bench-prewarm-204e80-run/Shard"
+   ]
+  },
+  "after": {
+   "workers": [],
+   "queues": [],
+   "buckets": [],
+   "d1": [],
+   "namespaces": []
+  },
+  "ofAnyRun": {
+   "workers": 0,
+   "queues": 0,
+   "buckets": 0,
+   "d1": 0,
+   "namespaces": 0
+  },
+  "gone": true
+ }
+}

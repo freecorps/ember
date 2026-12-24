@@ -65,6 +65,11 @@ the shards were asleep (told by the object's own counter: an instance that has n
 pre-warm on, fewer than 95 % of the unknown client's sleeping shards were woken by the Worker (the object's `prewarms` counter); with it off, any did. One more
 attempt at most, after the cause is fixed in the harness and checked locally.
 
+**The first attempt was invalid, before any trial** ([`evidence/prewarm-shipped-r30-attempt-1.json`](evidence/prewarm-shipped-r30-attempt-1.json)).
+The setup began 1.4 s after the deploy, and one of its requests got a 404 page of Cloudflare's own: a new `workers.dev` name is served
+in some places before others. It was torn down at once. The driver now waits, before the setup, until the address has answered every
+probe for a minute. The rules, the trials and the app are the same, and no request of the setup or of a trial is ever sent again.
+
 **What it cannot say.** All requests come from one place in South America and all shards are in eastern North America. A wake is
 hidden at most for as long as the token's answer and the query travel: a user close to the shard gains less than this run shows.
 

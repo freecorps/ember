@@ -178,6 +178,24 @@ async function auth(path: string, o: { body?: unknown; session?: string } = {}) 
   if (!res.ok) throw new Error(`auth ${path}: ${res.status} ${JSON.stringify(json).slice(0, 200)}`);
   return { json, session: res.headers.get("set-auth-token"), colo: res.headers.get("cf-ray")?.split("-")[1] ?? "local" };
 }
+/**
+ * Waits until the address answered every probe for `quietMs`: a new workers.dev name is served in some places before others, and
+ * Cloudflare's own 404 page answers in the rest (the first attempt's setup met one 1.4 s after the deploy). Only before the
+ * setup: no request of the setup or of a trial is ever sent again.
+ */
+async function served(url: string, quietMs: number, maxMs: number) {
+  const started = Date.now();
+  let [since, probes, refused] = [started, 0, 0];
+  while (Date.now() - since < quietMs) {
+    if (Date.now() - started > maxMs) throw new Error(`the address does not answer everywhere after ${maxMs / 1000} s (${refused} of ${probes} probes refused)`);
+    const ok = await Promise.all(Array.from({ length: 8 }, () => fetch(new URL("/health", url), { headers: { connection: "close" }, signal: AbortSignal.timeout(10_000) }).then(async (r) => r.status === 200 && ((await r.json()) as { ok?: boolean }).ok === true).catch(() => false)));
+    probes += ok.length;
+    const no = ok.filter((x) => !x).length;
+    if (no) [refused, since] = [refused + no, Date.now()];
+    await sleep(500);
+  }
+  return { probes, refused, afterMs: since - started, quietMs };
+}
 /** `f` over `xs`, `k` at a time. */
 async function each<T>(xs: readonly T[], k: number, f: (x: T, i: number) => Promise<unknown>) {
   let next = 0;
@@ -425,6 +443,15 @@ if (LOCAL) {
   const session: DevSession = await dev(loadProject(ROOT), { port: 0, persist: false, log: (l) => say(`  dev: ${l}`) });
   st.url = session.url.origin;
   try {
+    // An address that answers one probe in three with a page of another server for its first 3 s: the wait ends 2 s after the last.
+    const until = Date.now() + 3_000;
+    let n = 0;
+    const late = Bun.serve({ port: 0, fetch: () => (Date.now() < until && n++ % 3 === 0 ? new Response("<!DOCTYPE html>", { status: 404 }) : Response.json({ ok: true })) });
+    const gate = await served(late.url.origin, 2_000, 20_000);
+    await late.stop(true);
+    if (!gate.refused || gate.afterMs < 2_000) invalid(`the wait for the address did not see its refusals: ${JSON.stringify(gate)}`);
+    ev.served = { lateAddress: gate, dev: await served(st.url, 1_000, 20_000) };
+    say("the address answers:", ev.served);
     await questions();
   } catch (e) {
     invalid(`${(e as Error).stack ?? e}`);
@@ -469,6 +496,8 @@ try {
   ev.inventory = names(await listed(OURS));
   say("inventory after the first deploy, before any trial:", ev.inventory);
   flush();
+  ev.served = await served(st.url, 60_000, 600_000);
+  say("the address answers:", ev.served);
   await questions();
   // Cloudflare's own count lags some minutes.
   await sleep(300_000);
