@@ -38,7 +38,7 @@ export function fakeIndexBuckets(n: number) {
         if (w.dead.has(b)) return { b, error: `index bucket ${b}: no answer` };
         const x = bucket(b);
         if (!ops.length && w.sweeps) x.work(1_000);
-        const run = (op: any) => op.op === "announce" ? x.announce(op.index, op.build, check!, op.since) : op.op === "ready" ? x.ready(op.index, op.build, op.incs[b - from], check!) : op.op === "inspect" ? x.inspect(op.index) : op.op === "forget" ? x.forget(op.shard) : op.op === "remove" ? x.remove(op.index, op.upTo) : x.withdraw(op.index, op.upTo);
+        const run = (op: any) => op.op === "announce" ? x.announce(op.index, op.build, check!, op.since) : op.op === "ready" ? x.ready(op.index, op.build, op.incs[b - from], check!) : op.op === "inspect" ? x.inspect(op.index) : op.op === "known" ? x.known(op.shard) : op.op === "forget" ? x.forget(op.shard) : op.op === "remove" ? x.remove(op.index, op.upTo) : x.withdraw(op.index, op.upTo);
         return { b, answers: ops.map(run), busy: x.erasing() };
       };
       return Response.json({ ok: true, n, incarnation: "i1", check, indexes: o.indexes ?? [], buckets: Array.from({ length: end - from }, (_, i) => answer(from + i)), next: end < n ? end : null });

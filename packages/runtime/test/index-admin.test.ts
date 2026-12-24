@@ -87,7 +87,10 @@ describe("a build, as the CLI drives it", () => {
     // A late `ready` of the same build has the `inc` from before.
     expect((await everywhere({ op: "ready", index: IX, build: 1 }, incs)).some((x) => x.answers[0] === true)).toBe(false);
 
+    const knowing = async (shard: string) => (await everywhere({ op: "known", shard })).filter((x) => x.answers[0] === true).length;
+    expect([await knowing("org:a"), await knowing("org:b")]).toEqual([1, 0]);
     expect((await everywhere({ op: "forget", shard: "org:a" })).filter((x) => x.answers[0] === true)).toHaveLength(1);
+    expect(await knowing("org:a")).toBe(0);
     expect(await lookup("a@example.test")).toEqual([[], false]);
     await everywhere({ op: "remove", index: IX, upTo: 1 });
     await vi.waitFor(async () => expect([...(await post("directory/buckets", { ops: [] })).buckets!, ...(await post("directory/buckets", { from: 64, ops: [] })).buckets!].some((x) => "busy" in x && x.busy)).toBe(false), { timeout: 15_000 });
@@ -124,6 +127,9 @@ describe("a build, as the CLI drives it", () => {
   it("`inspect` says what a bucket has of an index, before the layout is open and without the secret too, and writes nothing", async () => {
     const index = "d".repeat(16);
     const at = async (from: number) => (await post("directory/buckets", { from, limit: 1, ops: [{ op: "inspect", index }] })).buckets![0];
+    const root = vi.spyOn(Shard.prototype, "dirRootStatus").mockResolvedValue({ ok: true, root: "pending" } as never);
+    expect((await post("directory/buckets", { from: 5, limit: 1, ops: [{ op: "known", shard: "org:slow" }] })).buckets).toEqual([{ b: 5, answers: [false], busy: false }]);
+    root.mockRestore();
     expect(await at(5)).toEqual({ b: 5, answers: [null], busy: false });
     expect(await runInDurableObject(gidxStub(env as never, 5), (_, s) => s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_gidx_indexes WHERE index_id = ?", index).one().n)).toBe(0);
     await post("directory/buckets", { from: 5, limit: 1, ops: [{ op: "announce", index, build: 7, since: 3 }] });
@@ -170,7 +176,7 @@ describe("what refuses", () => {
 
   it("a malformed call", async () => {
     const bad = [
-      ...[{ op: "announce", index: IX, build: 0, since: 0 }, { op: "announce", index: "boxes", build: 1, since: 0 }, { op: "ready", index: IX, build: 1, incs: ["a"] }, { op: "remove", index: IX }, { op: "withdraw", index: IX }, { op: "forget", shard: "nobody" }, { op: "drop", index: IX }, null].map((o) => ({ ops: [o] })),
+      ...[{ op: "announce", index: IX, build: 0, since: 0 }, { op: "announce", index: "boxes", build: 1, since: 0 }, { op: "ready", index: IX, build: 1, incs: ["a"] }, { op: "remove", index: IX }, { op: "withdraw", index: IX }, { op: "forget", shard: "nobody" }, { op: "known", shard: "nobody" }, { op: "drop", index: IX }, null].map((o) => ({ ops: [o] })),
       { ops: "announce" }, {}, { from: N, ops: [] }, { from: -1, ops: [] }, { limit: GIDX_BUCKETS_PAGE + 1, ops: [] },
     ];
     for (const b of bad) expect([b, (await post("directory/buckets", b)).status]).toEqual([b, 400]);

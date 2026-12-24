@@ -179,10 +179,10 @@ describe("a bucket that does not answer", () => {
     // The alarm of the first retry, and no request before it.
     expect(at - Date.now()).toBeLessThanOrEqual(1100);
     await until(() => expect(tries).toBeGreaterThan(2));
-    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", build: 0, target: 1, waiting: 1, since: expect.any(Number), failing: 1, lastError: "Unavailable: the bucket is down" }]);
+    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 0, target: 1, waiting: 1, since: expect.any(Number), failing: 1, lastError: "Unavailable: the bucket is down" }]);
     up = true;
     await until(async () => expect(await claims(a)).toEqual([org]));
-    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", build: 1, target: 1, waiting: 0, since: null, failing: 0, lastError: null }]);
+    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 1, target: 1, waiting: 0, since: null, failing: 0, lastError: null }]);
   });
 
   it("a crash with a delivery under way: the alarm of the commit's own turn sends it again", async () => {

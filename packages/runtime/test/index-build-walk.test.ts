@@ -66,6 +66,7 @@ const target = {
   fetch: (async (input: string, init: RequestInit) => {
     const url = new URL(input);
     if (url.pathname.endsWith("/capabilities")) return json({ ok: true, features: [], directory: { protocol: 1 } });
+    if (url.pathname.endsWith("/inspect")) return json({ ok: true, shard: await shardStub(url.searchParams.get("shard")!).inspect() });
     const { shard } = JSON.parse(String(init.body)) as { shard?: string };
     if (shard && down.has(shard)) return error(503, "Unavailable", "busy");
     const r = await handleIndexAdmin(new Request(url, { method: "POST", body: String(init.body) }), url, { env: env as never, manifest: people(true).manifest, validShard: () => true, arm: (s) => shardStub(s).gidxArm(s), error, json });
@@ -157,7 +158,11 @@ it("a version without the index between two runs of the walk: its writes are nev
 
   // What the operator's commands see of the same objects (index-commands.ts).
   expect(await indexStatus(command)).toMatchObject({ warnings: [], indexes: [{ state: "complete", why: [], next: null }] });
-  expect(await indexForget(command, A, true)).toBe(true);
+  const forget = { ...command, known: async () => [...SHARDS] };
+  await expect(indexForget(forget, A, true)).rejects.toThrow("answers and has rows of people.by_email");
+  expect(await lookup("old@example.test")).toEqual([[A], true]);
+  await run(A, "clear");
+  expect(await indexForget(forget, A, true)).toBe(true);
   expect(lines.at(-1)).toContain("deleted from every index bucket");
   expect(await lookup("old@example.test")).toEqual([[], true]);
 

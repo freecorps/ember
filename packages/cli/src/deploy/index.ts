@@ -25,7 +25,7 @@ import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredP
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
 import { deployDirectory, openDirectoryDeploy, versionDirectoryReader, type DirectoryDeploy } from "./directory.ts";
-import { DIRECTORY_SECRET, IndexDeployError, planIndexDeploy, type IndexDeploy, type IndexDeployReport } from "./global-indexes.ts";
+import { DIRECTORY_SECRET, IndexDeployError, planIndexDeploy, rebuildProblem, type IndexDeploy, type IndexDeployReport } from "./global-indexes.ts";
 import { GIDX_VAR } from "../global-indexes.ts";
 import { directoryStatus } from "../directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
@@ -126,10 +126,10 @@ export interface DeployOptions {
    */
   allowStaleLookups?: boolean;
   /**
-   * `ember index rebuild` (index-commands.ts): a new build of these global indexes, from the bundle in service (`bundleHash`,
-   * of `version`): a rebuild must not put other code live, nor go over a version that came since.
+   * `--rebuild-index`: a new build of these global indexes (`table.index`) with this deploy, whatever is known of the last one.
+   * `deployExitCode` takes the names too: with the flag, a build that is not complete at the end is a failure.
    */
-  rebuildIndexes?: { names: readonly string[]; bundleHash: string; version: string };
+  rebuildIndexes?: readonly string[];
   /** How long the JWKS step waits for `<url>/api/auth/jwks` to answer after a deploy (default 90 s). */
   jwksTimeoutMs?: number;
   /**
@@ -245,9 +245,14 @@ export interface DeployResult {
   replicas?: { layout: "pull" | "migrating" | null; reason: string; note?: string; bucket?: string; created?: boolean };
 }
 
-/** `ember deploy`'s exit code: 1 for a dry run that found a schema rollback without --allow-schema-rollback. */
-export function deployExitCode(r: Pick<DeployResult, "schemaHistory">): 0 | 1 {
-  return r.schemaHistory?.status === "rollback" && !r.schemaHistory.allowed ? 1 : 0;
+/**
+ * `ember deploy`'s exit code: 1 for a dry run that found a schema rollback without --allow-schema-rollback, and for a deploy
+ * whose `--rebuild-index` (`rebuilt`) did not end with every one of those indexes built and complete.
+ */
+export function deployExitCode(r: Pick<DeployResult, "schemaHistory" | "indexes" | "dryRun">, rebuilt: readonly string[] = []): 0 | 1 {
+  if (r.schemaHistory?.status === "rollback" && !r.schemaHistory.allowed) return 1;
+  const { outcome, built = [] } = r.indexes ?? {};
+  return !r.dryRun && rebuilt.length && !(outcome?.state === "ready" && rebuilt.every((name) => built.some((b) => b.name === name))) ? 1 : 0;
 }
 
 /**
@@ -383,7 +388,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   refuseAuthTodos(build.authTodos, build.authTodosLeft);
   // `.due()` (#247) or `{ global: true }` (#248) on a runtime without support for it: refused before anything is uploaded.
   const tables = prepared.schema as { tables?: Record<string, unknown> } | undefined;
-  const unsupported = dueRuntimeProblem(tables, build.dueIndexes) ?? globalRuntimeProblem(tables, build.globalIndexes);
+  const unsupported = dueRuntimeProblem(tables, build.dueIndexes) ?? globalRuntimeProblem(tables, build.globalIndexes) ?? rebuildProblem((tables as SchemaManifest | undefined) ?? null, opts.rebuildIndexes ?? []);
   if (unsupported) throw new Error(unsupported);
   // A `--prebuilt` deploy runs no codegen: the build's own copy of its auth refresh warnings (#358).
   if (opts.prebuilt) for (const w of build.authRefreshNotes ?? []) log(`warning: ${w}`);
@@ -990,8 +995,6 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       if (opts.gradual !== undefined) throw new Error("internal: a migration deploys to 100%");
       if (build.sha256 !== locked.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the deployed version's (${locked.bundleHash.slice(0, 12)}); nothing was uploaded`);
     }
-    const again = opts.rebuildIndexes;
-    if (again && build.sha256 !== again.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the one in service (${again.bundleHash.slice(0, 12)}), and a rebuild puts no other code live; nothing was uploaded. Check out the code that was deployed, or deploy this one first and then run it again`);
     idx = await planIndexDeploy({
       client, project: c.project, env: env.name, worker, exec: dueExec, schema: (prepared.schema as unknown as SchemaManifest | undefined) ?? null,
       exists: current.exists, secrets: current.secrets ?? [], bucketed: dir?.secrets.EMBER_DIR_LAYOUT !== undefined,
@@ -999,7 +1002,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
         return adminToken && base ? { url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) } : null;
       },
-      gradual: opts.gradual !== undefined, migration: locked !== undefined, allowStale: !!opts.allowStaleLookups, ...(again ? { rebuild: again } : {}), ...(opts.sleep ? { sleep: opts.sleep } : {}), log,
+      gradual: opts.gradual !== undefined, migration: locked !== undefined, allowStale: !!opts.allowStaleLookups, ...(opts.rebuildIndexes ? { rebuild: opts.rebuildIndexes } : {}), ...(opts.sleep ? { sleep: opts.sleep } : {}), log,
     });
     if (idx?.var) metadata.bindings.push({ type: "plain_text", name: GIDX_VAR, text: idx.var });
     if (idx?.secret) metadata.bindings.push({ type: "secret_text", name: DIRECTORY_SECRET, text: idx.secret });

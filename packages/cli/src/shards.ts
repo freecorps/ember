@@ -229,7 +229,7 @@ export interface ShardReport {
   restores: unknown[];
 }
 
-type ShardIndex = { index: string; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null };
+type ShardIndex = { index: string; rows?: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null };
 
 type RawInspection = {
   epoch: string;

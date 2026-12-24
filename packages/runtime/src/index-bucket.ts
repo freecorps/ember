@@ -38,7 +38,11 @@ export type GidxOp =
   | { op: "withdraw"; index: string; upTo: number }
   | { op: "remove"; index: string; upTo: number }
   | { op: "forget"; shard: string }
-  | { op: "inspect"; index: string };
+  | { op: "inspect"; index: string }
+  | { op: "known"; shard: string };
+
+/** The operations that write nothing, so a bucket needs no open layout for them, and keeps none. */
+export const readsOnly = (o: { op: string }): boolean => o.op === "inspect" || o.op === "known";
 
 export type GidxOpAnswer = boolean | ReturnType<GidxBucket["announce"]> | ReturnType<GidxBucket["inspect"]>;
 
@@ -137,7 +141,7 @@ export class IndexBucket extends DirectoryObject {
     return { ok: true, ...r };
   }
 
-  /** The CLI's calls, saved together. `busy`: what was removed or forgotten is still being deleted, by the alarm; with no `ops` it only says that. `inspect` alone writes nothing. */
+  /** The CLI's calls, saved together. `busy`: what was removed or forgotten is still being deleted, by the alarm; with no `ops` it only says that. */
   manage(a: GidxManageArgs): DirAnswer<{ answers: GidxOpAnswer[]; busy: boolean }> {
     const bad = this.check(a);
     if (bad) return bad;
@@ -146,10 +150,11 @@ export class IndexBucket extends DirectoryObject {
       if (o.op === "ready") return this.gidx.ready(o.index, o.build, o.inc, o.check);
       if (o.op === "forget") return this.gidx.forget(o.shard);
       if (o.op === "inspect") return this.gidx.inspect(o.index);
+      if (o.op === "known") return this.gidx.known(o.shard);
       return o.op === "remove" ? this.gidx.remove(o.index, o.upTo) : this.gidx.withdraw(o.index, o.upTo);
     };
     // One that nobody wrote to keeps no layout because somebody looked.
-    const answers = a.ops.some((o) => o.op !== "inspect") ? this.write(a, () => a.ops.map(run)) : a.ops.map(run);
+    const answers = a.ops.some((o) => !readsOnly(o)) ? this.write(a, () => a.ops.map(run)) : a.ops.map(run);
     return { ok: true, answers, busy: this.gidx.erasing() };
   }
 

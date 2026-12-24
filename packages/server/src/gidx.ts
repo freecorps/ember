@@ -919,6 +919,11 @@ export class GidxBucket {
 
   // ---- erasure (§3.8)
 
+  /** Whether the bucket keeps `shard`'s name, and was not told to forget it since. */
+  known(shard: string): boolean {
+    return this.exec(`SELECT 1 AS x FROM _ember_gidx_sources WHERE shard = ? AND NOT (${IS_FORGOTTEN}) AND ix IN (SELECT ix FROM _ember_gidx_indexes) LIMIT 1`, shard).length > 0;
+  }
+
   /** Ends `shard`'s epochs from this side: its entries are void at once, and the sweep deletes them and its name. */
   forget(shard: string): boolean {
     const p = this.pass();

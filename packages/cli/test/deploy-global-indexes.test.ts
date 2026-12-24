@@ -1,13 +1,14 @@
 // `ember deploy` and global indexes (#248 slice 2c2, docs/design/routing.md §3.7): two versions for a new build, `ready` taken
 // back before a version without the index, and what a rollback or a killed deploy leaves. Against the fake Cloudflare
 // account; its Worker answers with the engine's own index buckets, as the version that Cloudflare says is live.
+import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineSchema, defineTable, globalIndexesOf, v } from "@freecorps/ember-server";
 import { afterAll, describe, expect, it } from "vitest";
 import { projectFrom, validateConfig } from "../src/config.ts";
 import { DeployLease, LEASE_MS } from "../src/deploy-lease.ts";
-import { deploy, type DeployOptions } from "../src/deploy/index.ts";
+import { deploy, deployExitCode, type DeployOptions } from "../src/deploy/index.ts";
 import { outcomeLines } from "../src/deploy/global-indexes.ts";
 import { readBuilds } from "../src/global-indexes.ts";
 import { fakeAccount } from "./fake-account.ts";
@@ -19,7 +20,6 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const WORKER = "ember-chat-prod";
 const N = 32;
-const CODE = "export default { fetch() { return new Response('ok') } }";
 const ORDERS = "orders.by_ref", USERS = "users.by_email";
 const table = (field: string, global: boolean) => defineTable({ [field]: v.string() }).index(`by_${field}`, [field], global ? { global: true } : {});
 const schemaOf = (...names: string[]) => defineSchema({ tables: { orders: table("ref", names.includes(ORDERS)), users: table("email", names.includes(USERS)) } as never }).manifest;
@@ -43,6 +43,8 @@ async function world() {
     ready: () => true,
     /** `.due()` bindings that every version has, and the shards asked to arm for them. */
     due: [] as string[], armed: [] as string[],
+    /** The checkout's code: the bundle's hash is of it. */
+    code: "export default { fetch() { return new Response('ok') } }",
     /** With local auth: the Worker answers its keys. */
     jwks: false,
     /** Instead of Cloudflare's answer to a call that puts a version in service. */
@@ -105,7 +107,7 @@ async function world() {
     clock.now += 1_000;
     return deploy(projectFrom(dir, config), {
       env: "prod", token: "t", accountId: "acc", fetch: fetchImpl, sleep: async (ms) => void (clock.now += ms), adminToken: "admin", log: (l) => lines.push(l),
-      prebuilt: { build: { code: CODE, entry: "entry.mjs", outFile: "index.js", bytes: CODE.length, sha256: "f".repeat(64), auth: live.jwks ? { kind: "local", project: "chat", syncShard: "global:main" } : null, directoryProtocol: 1, globalIndexes: 1, dueIndexes: 1 }, hasCrons: false, schemaVersion: "f".repeat(64), schema: schema as never },
+      prebuilt: { build: { code: live.code, entry: "entry.mjs", outFile: "index.js", bytes: live.code.length, sha256: createHash("sha256").update(live.code).digest("hex"), auth: live.jwks ? { kind: "local", project: "chat", syncShard: "global:main" } : null, directoryProtocol: 1, globalIndexes: 1, dueIndexes: 1 }, hasCrons: false, schemaVersion: "f".repeat(64), schema: schema as never },
       ...o,
     });
   };
@@ -191,30 +193,47 @@ describe("a deploy that ends between its two versions", () => {
   });
 });
 
-describe("ember index rebuild, as a deploy", () => {
-  it("gives the index a new build through both versions, and leaves the others' alone", async () => {
+describe("--rebuild-index", () => {
+  it("gives the index a new build through both versions of an ordinary deploy, whatever code that is, and leaves the others' alone", async () => {
     const w = await world();
     await w.run([ORDERS, USERS]);
     const [orders, users] = [(await w.record())!, (await w.record(B))!];
-    const r = await w.run([ORDERS, USERS], { rebuildIndexes: { names: [ORDERS], bundleHash: "f".repeat(64), version: w.serving()[0]! } });
-    expect(w.said()).toContain("orders.by_ref is built: ember index rebuild asked for it");
+    w.live.code = "export default { fetch() { return new Response('new') } }";
+    const r = await w.run([ORDERS, USERS], { rebuildIndexes: [ORDERS] });
+    expect(w.said()).toContain("orders.by_ref is built: --rebuild-index asked for it");
     expect(deployed(w.events)).toHaveLength(2);
     expect(r.indexes).toMatchObject({ kept: [{ id: B, build: users.build }], built: [{ id: A }], removed: [], outcome: { state: "ready" } });
     expect((await w.record())!.build).toBeGreaterThan(orders.build);
     expect(w.buckets.ready(A, (await w.record())!.build)).toBe(N);
     expect((await w.record(B))!.build).toBe(users.build);
+    expect([deployExitCode(r, [ORDERS]), deployExitCode(r, [ORDERS, USERS]), deployExitCode(r)]).toEqual([0, 1, 0]);
   });
 
-  it("puts no other code live, and no index that the schema does not have", async () => {
+  it("an index that the schema does not have is refused before anything is uploaded, in a dry run and without any index too", async () => {
     const w = await world();
     await w.run([ORDERS]);
-    const live = w.serving().join();
-    await expect(w.run([ORDERS], { rebuildIndexes: { names: [ORDERS], bundleHash: "e".repeat(64), version: live } })).rejects.toThrow("is not the one in service (eeeeeeeeeeee)");
-    await expect(w.run([ORDERS], { rebuildIndexes: { names: [USERS], bundleHash: "f".repeat(64), version: live } })).rejects.toThrow("the schema has no global index users.by_email (it has orders.by_ref)");
-    // Nor its own over a deploy that came since the command read what is in service.
-    await expect(w.run([ORDERS], { rebuildIndexes: { names: [ORDERS], bundleHash: "f".repeat(64), version: "v0" } })).rejects.toThrow("another version was put in service since this rebuild began");
-    expect(w.serving().join()).toBe(live);
-    expect(await w.record()).toMatchObject({ removed: 0 });
+    const calls = w.cf.calls.length;
+    for (const dryRun of [false, true]) await expect(w.run([ORDERS], { rebuildIndexes: [ORDERS, USERS], dryRun })).rejects.toThrow("--rebuild-index: the schema has no global index users.by_email (it has orders.by_ref); nothing was uploaded");
+    expect(w.cf.calls.length).toBe(calls);
+    const none = await world();
+    await expect(none.run([], { rebuildIndexes: [ORDERS] })).rejects.toThrow("(it has none)");
+    expect(none.serving()).toEqual([]);
+    expect(deployExitCode(await w.run([ORDERS], { rebuildIndexes: [ORDERS], dryRun: true }), [ORDERS])).toBe(0);
+  });
+
+  it("exits 1 when the index is not complete at the end, also when the build stopped with an error or no shard could be asked", async () => {
+    const w = await world();
+    await w.run([ORDERS]);
+    const code = async (o: Partial<DeployOptions> = {}) => deployExitCode(await w.run([ORDERS], { rebuildIndexes: [ORDERS], ...o }), [ORDERS]);
+    w.live.arm = () => ({ done: { [A]: 0 }, refused: { code: "MigrationRefused", message: "no" } });
+    expect(await code()).toBe(1);
+    w.live.arm = () => Response.json({ ok: false, error: { code: "unauthorized", message: "bad token" } }, { status: 401 });
+    const r = await w.run([ORDERS], { rebuildIndexes: [ORDERS] });
+    expect(w.said()).toContain("stopped (");
+    expect(r.indexes!.outcome).toMatchObject({ state: "incomplete" });
+    expect(deployExitCode(r, [ORDERS])).toBe(1);
+    w.live.arm = () => ({});
+    expect(await code()).toBe(0);
   });
 });
 

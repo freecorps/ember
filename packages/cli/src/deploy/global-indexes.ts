@@ -48,8 +48,8 @@ export interface IndexDeployOptions {
   migration: boolean;
   /** `--allow-stale-lookups`. */
   allowStale: boolean;
-  /** `ember index rebuild`: the names of indexes that get a new build whatever is known of the last one, and the version whose code this is. */
-  rebuild?: { names: readonly string[]; version: string };
+  /** `--rebuild-index`: the names of indexes that get a new build whatever is known of the last one (`rebuildProblem` checked them). */
+  rebuild?: readonly string[];
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   log(line: string): void;
@@ -106,6 +106,13 @@ export function whyNew(r: BuildRecord | undefined, served: readonly ServedVersio
   return r.incs === null ? "its last build is spent" : null;
 }
 
+/** What is wrong with the names of `--rebuild-index`, or null. */
+export function rebuildProblem(schema: SchemaManifest | null, names: readonly string[]): string | null {
+  const indexes = schema ? globalIndexesOf(schema) : [];
+  const unknown = names.filter((name) => !indexes.some((i) => i.name === name));
+  return unknown.length ? `--rebuild-index: the schema has no global index ${unknown.join(", ")} (${indexes.length ? `it has ${list(indexes)}` : "it has none"}); nothing was uploaded` : null;
+}
+
 /** Null: neither the schema nor the environment has, or had, a global index. */
 export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeploy | null> {
   const indexes: IndexRef[] = o.schema ? globalIndexesOf(o.schema).map(({ id, name }) => ({ id, name })) : [];
@@ -134,8 +141,6 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   if (indexes.length && !o.bucketed) throw new IndexDeployError(`${project}/${env}: global indexes (${list(indexes)}) live in the buckets of the shard catalog, and this environment's catalog is still in the global layout. Migrate it first: ember shards directory migrate --env ${env}; nothing was uploaded`);
 
   const report: IndexDeployReport = { kept: [], built: [], removed: [] };
-  const unknown = o.rebuild?.names.filter((name) => !indexes.some((i) => i.name === name)) ?? [];
-  if (unknown.length) throw new IndexDeployError(`the schema has no global index ${unknown.join(", ")}${indexes.length ? ` (it has ${list(indexes)})` : ""}; nothing was uploaded`);
   if (o.migration) {
     // The same code as the version in service, so the same builds, whatever they are.
     const same = serving.length > 0 && serving.every((v) => JSON.stringify(v.builds) === JSON.stringify(serving[0]!.builds)) ? serving[0]!.builds : {};
@@ -144,7 +149,6 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
     return { var: text, secret: null, twice: false, goLive: (call) => call(GO_LIVE_MS), recorded: nothing, second: nothing, finish: nothing, close: nothing, report };
   }
 
-  if (o.rebuild && (serving.length !== 1 || serving[0]!.id !== o.rebuild.version)) throw new IndexDeployError(`${project}/${env}: another version was put in service since this rebuild began, and it must not put older code over it; nothing was uploaded. Run it again`);
   const target = await o.admin();
   const caller = () => {
     if (!target) throw new IndexDeployError(`${project}/${env}: this deploy has to tell the index buckets about ${list([...starts, ...removals])}, and for that it needs EMBER_ADMIN_TOKEN and the Worker's URL (--url); nothing went live`);
@@ -158,7 +162,7 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   const starts: Array<IndexRef & { why: string }> = [];
   for (const i of indexes) {
     const r = records.get(i.id);
-    const why = o.rebuild?.names.includes(i.name) ? "ember index rebuild asked for it" : whyNew(r, seen.served.get(r?.liveSince ?? "") ?? null, { secret: hadSecret, check, unsure: seen.unsure, doubt: seen.doubts.get(r?.liveSince ?? "") ?? null });
+    const why = o.rebuild?.includes(i.name) ? "--rebuild-index asked for it" : whyNew(r, seen.served.get(r?.liveSince ?? "") ?? null, { secret: hadSecret, check, unsure: seen.unsure, doubt: seen.doubts.get(r?.liveSince ?? "") ?? null });
     if (why) starts.push({ ...i, why });
     else report.kept.push({ ...i, build: r!.build });
   }
@@ -326,7 +330,9 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   };
 
   const finish = async (before?: () => Promise<void>, stop?: string) => {
-    if (twice && !report.built.length) log(`  warning: global indexes: this deploy ended before its second version, so ${list(starts)} ${starts.length === 1 ? "has" : "have"} no build yet, and no lookup of ${starts.length === 1 ? "it" : "them"} is complete. Run ember deploy again: it goes on from here`);
+    const ended = twice && !report.built.length;
+    if (ended) report.outcome = { state: "incomplete", why: "this deploy ended before its second version", shards: 0 };
+    if (ended) log(`  warning: global indexes: this deploy ended before its second version, so ${list(starts)} ${starts.length === 1 ? "has" : "have"} no build yet, and no lookup of ${starts.length === 1 ? "it" : "them"} is complete. Run ember deploy again: it goes on from here`);
     const named = [...report.kept, ...report.built];
     if (!named.length) return;
     try {
@@ -339,15 +345,17 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
       }
       const why = target ? stop : "this deploy had no EMBER_ADMIN_TOKEN, or no URL of the Worker (--url), so it could ask no shard";
       if (why) {
-        report.outcome = { state: "incomplete", why, shards: 0 };
-        for (const l of outcomeLines(open, report.outcome, env)) log(l);
+        const r: BuildOutcome = { state: "incomplete", why, shards: 0 };
+        report.outcome ??= r;
+        for (const l of outcomeLines(open, r, env)) log(l);
         return;
       }
       await before?.().catch((e: unknown) => log(`  warning: ${(e as Error).message}`));
       const r = await finishBuilds({ ...caller(), exec, project, env, builds: open, served: (since) => servedVersions(o.client, o.worker, since), log, ...(o.now ? { now: o.now } : {}) });
-      report.outcome = r;
+      report.outcome ??= r;
       for (const l of outcomeLines(open, r, env)) log(l);
     } catch (e) {
+      report.outcome ??= { state: "incomplete", why: (e as Error).message, shards: 0 };
       log(`  warning: global indexes: the build of ${list(named)} stopped (${(e as Error).message}). Lookups that find nobody say complete: false until it ends. Run ember deploy again: it goes on from there`);
     }
   };
@@ -361,7 +369,7 @@ export const layoutSecretMissing = (env: string) =>
 /** What the operator reads at the end of a build that ran. */
 export function outcomeLines(builds: readonly IndexBuild[], r: BuildOutcome, env: string): string[] {
   const what = list(builds);
-  if (r.state === "ready") return [`  global indexes: ${what}: complete (${r.shards} shard${r.shards === 1 ? "" : "s"} asked)`];
+  if (r.state === "ready") return [`  global indexes: ${what}: complete (${r.shards} shard${r.shards === 1 ? "" : "s"} asked)${r.accepted ? `, without the rows of ${r.accepted.length} shard${r.accepted.length === 1 ? "" : "s"} accepted as missing: ${r.accepted.slice(0, 5).join(", ")}${r.accepted.length > 5 ? ", ..." : ""}` : ""}`];
   const out = [`  warning: global indexes: ${what} ${builds.length === 1 ? "is" : "are"} not complete yet: ${r.why}. ${"lookups" in r && r.lookups ? r.lookups : "Until then a lookup that finds nobody says complete: false"}`];
   if (r.state === "incomplete") for (const f of r.report?.failed.slice(0, 5) ?? []) out.push(`    ${f.shard}: ${f.error}`);
   out.push(r.state === "restart" || (r.state === "overtaken" && r.lookups) ? `    ember deploy --env ${env} builds it again, from the start` : r.state === "overtaken" ? "    the later deploy goes on with it" : `    ember deploy --env ${env} goes on where this stopped`);

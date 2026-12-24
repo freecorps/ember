@@ -272,7 +272,7 @@ describe("the walk", () => {
   it("says that the layout secret or the directory secret is missing", async () => {
     const w = await building("room:a");
     w.live.done["global:main"] = () => ({ done: { [A.id]: 0 }, blocked: "layout_secret" });
-    expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringContaining("EMBER_DIR_LAYOUT") });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringMatching(/does not reach the index buckets: .*EMBER_DIR_LAYOUT/), shards: 0 });
     w.live.done["global:main"] = () => ({ done: { [A.id]: 0 }, blocked: "directory_secret" });
     expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringContaining("EMBER_DIRECTORY_SECRET") });
     expect(w.live.asked).toEqual(["global:main"]);
