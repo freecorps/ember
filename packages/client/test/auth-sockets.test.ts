@@ -103,6 +103,19 @@ describe("a source that answers for someone else, with no setAuth", () => {
     });
   }
 
+  it("setAuth while a hello has no answer: another socket, that never says who was before", async () => {
+    const s = server();
+    const x = open(s, jwt("ana"));
+    x.watch();
+    await until(() => s.history.length === 1);
+    s.history[0]!.holdIncoming();
+    await until(() => !!s.history[0]!.heldIncoming?.length);
+    x.c.setAuth(() => jwt("bob"));
+    await until(() => x.shown.at(-1) === "bob");
+    expect([x.status(), x.shown.includes("ana"), s.history.length]).toEqual(["authenticated", false, 2]);
+    x.c.close();
+  });
+
   it("ana, then nobody, then bob, while the hello of ana has no answer", async () => {
     const s = server();
     const x = open(s, jwt("ana"));
@@ -361,9 +374,10 @@ describe("a source that fails while the token runs out", () => {
     x.c.close();
   }, 10_000);
 
-  it("past its `exp` with nothing refused yet: authenticated, and refreshing while the next try is due", async () => {
-    let fails = false;
-    const exp = Math.floor(Date.now() / 1000) + 1;
+  it("past its `exp` with nothing refused yet: authenticated, and refreshing until it is asked again and answers", async () => {
+    let fails = 0;
+    let down = false;
+    let exp = Math.floor(Date.now() / 1000) + 1;
     const c = new EmberClient({
       url: "https://ember.test",
       WebSocket: null,
@@ -371,18 +385,27 @@ describe("a source that fails while the token runs out", () => {
       defaultShard: SHARD,
       onError: () => {},
       auth: () => {
-        if (fails) throw new Error("offline");
+        if (down) {
+          fails++;
+          throw new Error("offline");
+        }
         return jwt("ana", { exp });
       },
     });
     const w = watchAuth(c);
     w.subscribe(() => {});
     await until(() => w.getSnapshot().status === "authenticated");
-    fails = true;
-    await until(() => w.getSnapshot().refreshing, 4000);
+    down = true;
+    await until(() => fails === 1 && Date.now() / 1000 > exp, 4000);
+    await tick(5);
     expect(w.getSnapshot()).toEqual({ status: "authenticated", refreshing: true });
+    down = false;
+    exp = EXP;
+    // Nobody asks: the renewal is tried again.
+    await until(() => !w.getSnapshot().refreshing, 6000);
+    expect(w.getSnapshot()).toEqual({ status: "authenticated", refreshing: false });
     c.close();
-  });
+  }, 10_000);
 });
 
 it("a listener that throws is reported, and neither the token nor the other listeners are lost", async () => {

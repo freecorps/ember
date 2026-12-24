@@ -50,11 +50,15 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   `connectionState` / `onConnectionStateChange`, `discardPending`, `fetchForHydration` / `hydrate` / `dehydrate` (SSR; `WebSocket: null` on the server),
   `files.upload` / `files.url`, `close`.
 - `watchPaginatedQuery` for paginated queries (what `usePaginatedQuery` is built on). When the server refuses a page's
-  cursor (`InvalidCursor`, after a deploy that changed the index) the list starts over from its first page.
+  cursor (`InvalidCursor`: a deploy moved the query between `paginate` and `mergeStreams`, for example) the list starts
+  over from its first page. A deploy that changes the index of the query is not refused: the server checks what kind of
+  cursor it is, not of which index.
 - `watchAuth(client)`: whether the client is signed in, as a store (`subscribe`, `getSnapshot`) of
   `{ status: "loading" | "authenticated" | "unauthenticated" | "refused", refreshing }`. It opens no connection, so
   `"authenticated"` means "there is a token and every request carries it"; one that the server then refuses, with
-  nothing newer to send, is `"refused"`.
+  nothing newer to send, is `"refused"`. A token past its `exp` that the source did not renew yet is `"authenticated"`
+  with `refreshing: true` (the source is asked again, later each time). When the source starts to answer for someone
+  else, the open sockets are given the new token before anybody is told, and the status is `"loading"` until each has it.
 - `mutateOverHttp(client, ref, args, { shard }?)`: a mutation as one `POST`, for scripts, servers and a page about to
   go. See "Mutations over HTTP".
 - Errors: `EmberError` (`code`, `data`, `kind: "app" | "system"`), `isError(e, ref, code)`, `isAppError`, `errorRef`.
@@ -97,6 +101,14 @@ try {
   if (e instanceof EmberError && e.outcome === "unknown") await checkOrder(cartId);
 }
 ```
+
+`"rejected"` is for the refusals that Ember is known to give instead of a commit (`NOTHING_WRITTEN` in
+`src/http-mutation.ts`) and for application errors (`defineErrors`); any other answer, a gateway's own error included, is
+`"unknown"`.
+
+It runs as who called it, or not at all: a `setAuth` or `clearAuth` between the call and the request, or a token source
+that now answers for someone else, rejects it with `identity_changed`, and a source that fails, with no token still good,
+with `auth_failed`. Nothing was sent in either case. `client.action` keeps the same rule.
 
 The only case it is sent again by itself is a token that the server refused before anything ran, with a newer token of
 the same user. It runs no optimistic update, keeps no order with other calls, and refuses a client whose plugin

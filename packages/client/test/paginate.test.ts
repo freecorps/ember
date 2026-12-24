@@ -1,7 +1,7 @@
 // Live pagination with fixed page boundaries (paginate.ts): pinning without a second download, one page per change,
 // splits, merges, args, loadMore during updates, and the order/uniqueness of the rows in every case (with a fuzz).
 import { describe, expect, it } from "vitest";
-import { unsafeRef, watchPaginatedQuery, type PaginatedQueryHandle, type PaginatedSnapshot } from "../src/index.ts";
+import { memorySnapshotCache, unsafeRef, watchPaginatedQuery, type EmberClientOptions, type PaginatedQueryHandle, type PaginatedSnapshot } from "../src/index.ts";
 import { FakeFunctionError, type FakeDb, type FakeSocket } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
@@ -42,7 +42,7 @@ const capped = (cap: number) => (db: FakeDb, a: Parameters<typeof paginate>[1]) 
   return { page: r.page.slice(0, cap), isDone: false, continueCursor: `c${last.n}|${last._id}` };
 };
 
-function setup(opts: { ident?: boolean; cap?: number } = {}) {
+function setup(opts: { ident?: boolean; cap?: number; client?: Partial<EmberClientOptions> | undefined } = {}) {
   const server = messagesServer({
     ident: opts.ident ?? true,
     batch: true,
@@ -52,7 +52,7 @@ function setup(opts: { ident?: boolean; cap?: number } = {}) {
       "items:remove": (db, { id }) => db.delete("items", id),
     },
   });
-  const client = makeClient(server);
+  const client = makeClient(server, opts.client);
   const ref = unsafeRef<"query">("items:page");
   const truth = new Map<string, Item>();
   const add = (n: number, list = "a") => {
@@ -325,23 +325,29 @@ describe("watchPaginatedQuery: fixed page boundaries", () => {
     }
   });
 
-  describe("a cursor the server refuses (a deploy changed the index)", () => {
-    /** Cursors carry the index they are of; `deploy` changes it, and every query runs again. */
-    function versioned(opts: { always?: boolean } = {}) {
-      const { server, client, ref, add } = setup();
-      let index = 1;
+  // The server tells a cursor of `ctx.db.paginate` from one of `mergeStreams` by its tag, and nothing else of it: a deploy
+  // that moves a query from one to the other refuses the cursors its lists hold (as does one it cannot decode).
+  describe("a cursor the server refuses (the query now pages in another way)", () => {
+    /** The cursors carry `kind`'s tag, and one of another kind is refused. `deploy` changes it. */
+    function versioned(opts: { always?: boolean; client?: Partial<EmberClientOptions> } = {}) {
+      const { server, client, ref, add, remove } = setup({ client: opts.client });
+      let kind = "k";
       const inner = server.queries["items:page"]!;
       server.queries["items:page"] = ((db: FakeDb, { list, paginationOpts: o }: Parameters<typeof paginate>[1]) => {
         const read = (c: string | null | undefined) => {
           if (typeof c !== "string") return c;
-          if (opts.always || !c.startsWith(`${index}:`)) throw new FakeFunctionError("InvalidCursor", "Invalid pagination cursor");
+          if (opts.always || !c.startsWith(`${kind}:`)) throw new FakeFunctionError("InvalidCursor", "Invalid pagination cursor");
           return c.slice(2);
         };
         const r = inner(db, { list, paginationOpts: { ...o, cursor: read(o.cursor) ?? null, ...(o.endCursor ? { endCursor: read(o.endCursor) } : {}) } }, {} as never) as { continueCursor: string };
-        return { ...r, continueCursor: `${index}:${r.continueCursor}` };
+        return { ...r, continueCursor: `${kind}:${r.continueCursor}` };
       }) as never;
-      return { server, client, ref, add, deploy: () => void index++ };
+      const deploy = (to = kind === "k" ? "m" : "k") => void (kind = to);
+      /** A deploy that changes no row: the sockets drop, and every query asks to resume from what it holds. */
+      const redeploy = () => (deploy(), server.dropAll());
+      return { server, client, ref, add, remove, deploy, redeploy };
     }
+    const newest = (n: number, count: number) => Array.from({ length: count }, (_, i) => n - i);
 
     it("the list starts over from its first page, with initialNumItems, and no error is shown", async () => {
       const { server, client, ref, add, deploy } = versioned();
@@ -374,6 +380,89 @@ describe("watchPaginatedQuery: fixed page boundaries", () => {
       const sent = n();
       await tick(30);
       expect(n()).toBe(sent);
+      w.off();
+      client.close();
+    });
+
+    // What the client still holds of the first page has a cursor of the old kind, and its rows did not change: the server
+    // would answer `unchanged`, and the list would be refused again.
+    it.each([
+      ["nothing kept", () => ({})],
+      ["snapshotCache", () => ({ snapshotCache: memorySnapshotCache() })],
+      ["unsubscribeGraceMs", () => ({ unsubscribeGraceMs: 60_000 })],
+    ] as const)("no row changed, %s: the first page is run again, not resumed", async (_, options) => {
+      const { client, ref, add, redeploy } = versioned({ client: options() });
+      for (let i = 0; i < 30; i++) add(i);
+      const h = watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 5 });
+      const w = watch(h);
+      // Deployed, rolled back, deployed again: a cursor refused once is not refused for good.
+      for (let round = 0; round < 4; round++) {
+        await loadPages(h, w, 2, 5);
+        expect(w.ns()).toEqual(newest(29, 10));
+        w.seen.length = 0;
+        redeploy();
+        await until(() => w.seen.some((s) => s.results.length < 10) && w.snap().status === "CanLoadMore");
+        await tick(20);
+        expect(w.ns()).toEqual(newest(29, 5));
+        expect(w.seen.filter((s) => s.error)).toEqual([]);
+      }
+      w.off();
+      client.close();
+    });
+
+    it("the first page is shown elsewhere too: both get the one the server ran again", async () => {
+      const { server, client, ref, add, redeploy } = versioned();
+      for (let i = 0; i < 30; i++) add(i);
+      const h = watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 5 });
+      const w = watch(h);
+      const other = client.watchQuery(ref, { list: "a", paginationOpts: { numItems: 5, cursor: null } });
+      const off = other.subscribe(() => {});
+      await loadPages(h, w, 2, 5);
+      redeploy();
+      await until(() => w.ns().length === 5 && w.snap().status === "CanLoadMore");
+      h.loadMore(5);
+      await until(() => w.ns().length === 10);
+      expect(w.ns()).toEqual(newest(29, 10));
+      expect(w.seen.filter((s) => s.error)).toEqual([]);
+      expect((other.getSnapshot().value as { continueCursor: string }).continueCursor).toMatch(/^m:/);
+      await tick(5);
+      expect(server.subscriptionCount(SHARD)).toBe(3);
+      off();
+      w.off();
+      client.close();
+    });
+
+    // Only what is on its way in is refused: the pages shown are not run again.
+    it.each([
+      ["a split's probe", "split", 1],
+      ["a split's halves", "split", 2],
+      ["a merge", "merge", 1],
+    ] as const)("refused on %s alone: the list starts over", async (_, change, nth) => {
+      const { server, client, ref, add, remove, deploy } = versioned();
+      const ids = Array.from({ length: 30 }, (_, i) => add(i * 10));
+      const h = watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 5 });
+      const w = watch(h);
+      await loadPages(h, w, 2, 5);
+      const ws = server.open(SHARD)[0]!;
+      const read = ws.send.bind(ws);
+      let subs = 0;
+      let deployed = 0;
+      ws.send = (data) => {
+        // The deploy lands right before the `nth` frame of the change is read.
+        if (typeof data === "string" && data.includes('"sub"') && ++subs === nth) deployed++, deploy();
+        read(data);
+      };
+      // The second page grows past twice its size, or is left empty.
+      if (change === "split") for (let i = 1; i <= 6; i++) add(200 + i);
+      else for (const id of ids.slice(20, 25)) remove(id);
+      await until(() => deployed === 1);
+      await until(() => w.snap().status === "CanLoadMore" && w.ns().length === 5);
+      await tick(20);
+      expect(w.seen.filter((s) => s.error)).toEqual([]);
+      expect(w.ns()).toEqual([290, 280, 270, 260, 250]);
+      expect(server.subscriptionCount(SHARD)).toBe(1);
+      h.loadMore(5);
+      await until(() => w.ns().length === 10);
       w.off();
       client.close();
     });

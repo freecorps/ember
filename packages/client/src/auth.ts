@@ -14,8 +14,9 @@ export interface AuthState {
   readonly status: "loading" | "authenticated" | "unauthenticated" | "refused";
   /**
    * The server refused the token as expired or revoked, and the source was asked for a newer one: what was refused
-   * waits for it. Not shown: a token renewed before it expires (nothing waits), and one call over HTTP refused as
-   * expired (only it waits).
+   * waits for it. Or the token expired and the source did not give a newer one yet (it failed, or answered the same):
+   * it is asked again, later each time. Not shown: a token renewed before it expires (nothing waits), and one call over
+   * HTTP refused as expired (only it waits).
    */
   readonly refreshing: boolean;
 }

@@ -222,6 +222,19 @@ describe("mutateOverHttp", () => {
       expect([await p, sent.length]).toEqual([["unauthenticated", "rejected"], 1]);
       c.close();
     });
+
+    it.each([...calls, ["client.query", (c: EmberClient) => c.query(unsafeRef<"query">("q:q"), {})]] as const)("%s: a sign-in while the refused token is renewed: not sent again", async (_, call) => {
+      let give!: (t: string) => void;
+      let asked = 0;
+      const { c, sent } = client([json(refusal("unauthenticated"), 401), ok()], { auth: () => (asked++ ? new Promise<string>((r) => (give = r)) : jwt("ana")) });
+      const p = outcome(call(c));
+      await vi.waitFor(() => expect(asked).toBe(2));
+      c.setAuth(() => jwt("ana", EXP, 2));
+      give(jwt("ana", EXP, 1));
+      expect(await p).not.toBe("sent");
+      expect(sent).toHaveLength(1);
+      c.close();
+    });
   });
 
   it("an action whose answer is not Ember's: unknown", async () => {
