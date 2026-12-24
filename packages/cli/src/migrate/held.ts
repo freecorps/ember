@@ -333,6 +333,20 @@ export class Held {
     return out;
   }
 
+  /** Whether the function that has `n` is one that converts or not by what is found in it. */
+  isDecided(n: ts.Node): boolean {
+    const f = fnOf(n);
+    return !!f && this.a.candidates.has(f);
+  }
+  /** Keeps the function that has the list `l` async, for what a cache would hold after it (kept.ts); whether that is new. */
+  refuse(l: ts.Expression, why: string): boolean {
+    const f = fnOf(l)!;
+    const all = this.hazards(f);
+    if (!this.a.sync.has(f) || all.some((h) => h.node === l)) return false;
+    all.push({ node: l, why, when: () => true, fired: true });
+    return true;
+  }
+
   // --------------------------------------------------------------- a cache, and a variable that is one (a, b, c)
 
   /** `const p = cache.get(id) ?? load(ctx, id)`, `pending ??= load(ctx)` of a function inside. */

@@ -1363,7 +1363,10 @@ export class Caches {
       const why = this.held.ofCache(c);
       const plan = why && !this.held.ofCache(c, true) ? planKeep(this.a, c) : undefined;
       delete c.keep;
-      if (plan && typeof plan !== "string") Object.assign(c, { keep: plan, keeps: why });
+      if (plan && typeof plan !== "string") {
+        Object.assign(c, { keep: plan, keeps: why });
+        for (const [l, at] of plan.stays) if (this.held.refuse(l, `the loads that ${this.what(c)} keeps, and ${at}. Await each in turn, or catch per element, inside of it`)) changed = true;
+      }
       else if (why) {
         this.drop(c, plan ? `${why}. \`keep\` (@freecorps/ember-server) holds the error too, but not here: ${plan}` : why);
         changed = true;

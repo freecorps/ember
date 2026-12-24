@@ -54,19 +54,23 @@ function rolled<T>(go: () => T): T {
   back();
   return r;
 }
-/** The converted `f` against the original: rows that are there, that are missing, that are asked for twice. */
+/** What the converted function answers and writes against the original: rows that are there, that are missing, that are asked for twice. */
+async function same(source: string, out: string, name = "f"): Promise<void> {
+  const rows = { items: ["a", "b", "c"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })), logs: [] };
+  for (const ids of [["items:a", "items:a", "items:b"], ["items:x", "items:x", "items:c"], ["items:c", "items:x", "items:a"], []])
+    for (const id of ["items:x", "items:b"]) {
+      const kept = rolled(() => runEmber(load(out, name, HELPERS), { ids, id }, rows));
+      expect(kept).toEqual(await rolled(() => runConvex(load(HEAD + source, name, HELPERS), { ids, id }, rows)));
+    }
+}
+/** `f` converts, with nothing left to do, and is the `same`. */
 async function converts(source: string, keeps?: RegExp): Promise<string> {
   const { out, why, kept } = run(source);
   expect(why).toBe("");
   if (keeps) expect(kept).toMatch(keeps);
   else expect(kept).toBe("");
   expect(out).toMatch(/export const f = \w+\(\{ (args: \{\}, )?handler: (go|\(ctx)/);
-  const rows = { items: ["a", "b", "c"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })), logs: [] };
-  for (const ids of [["items:a", "items:a", "items:b"], ["items:x", "items:x", "items:c"], ["items:c", "items:x", "items:a"], []])
-    for (const id of ["items:x", "items:b"]) {
-      const kept = rolled(() => runEmber(load(out, "f", HELPERS), { ids, id }, rows));
-      expect(kept).toEqual(await rolled(() => runConvex(load(HEAD + source, "f", HELPERS), { ids, id }, rows)));
-    }
+  await same(source, out);
   return out;
 }
 /** What would answer otherwise as a cache of results, for the reason `why`: it holds what `keep` gives, and does what the original does. */
@@ -956,6 +960,50 @@ async function firstOf(ctx: QueryCtx, run: Run): Promise<Item> {
     ["that are given to a package", app(EACH).replace("Promise.all(", "allOf(").replace("type Run", 'import { allOf } from "some-lists";\ntype Run'), /not all that waits for `\S+.*` \(\S+\) is seen: what `allOf\(.*` \(\S+\) does with it is not followed/],
   ])("%s: stays", (_, source, why) => {
     stays(source, why);
+  });
+});
+
+describe("a list of several loads that cannot be `runAll`, in one of the functions that ask a cache", () => {
+  /** `f` asks for the same load again once its failure is caught; `collect` has the list. */
+  const app = (jobs: string, { some = "", list = "all" } = {}) => `type Reach = { a: Item; n: number };
+type Box = { pending?: Promise<Reach> };
+const newBox = (): Box => ({});
+export async function reach(ctx: QueryCtx, id: ItemId, box: Box = newBox()): Promise<Reach> {
+  return (box.pending ??= (async () => { const [a, rows] = await Promise.all([sure(ctx, id), ctx.db.query("logs").collect()]); return { a, n: rows.length }; })());
+}
+${some}async function collect(ctx: ${list === "all" ? "QueryCtx" : "MutationCtx"}, id: ItemId, kinds: ReadonlySet<string>) {
+  const found = { items: [] as string[], isCut: false };
+  const box = newBox();
+  const jobs: Promise<void>[] = [];
+  ${jobs}
+  await Promise.all(jobs);
+  return found;
+}
+export const g = mutation({ args: {}, handler: async (ctx, { id }: { id: ItemId }) => { try { return await collect(ctx, id, new Set(["a", "b"])); } catch { return "no"; } } });
+${f('const out: string[] = []; const box = newBox(); for (const at of [0, 1]) { try { out.push((await reach(ctx, id, box)).a.name + at); } catch { out.push("no"); } for (const k of [id, ...ids]) await ctx.db.patch(k, { name: "late" }); } return out;')}`;
+  const push = (kind: string, more = "") => `if (kinds.has("${kind}")) jobs.push((async () => { const r = await reach(ctx, id, box); ${more}found.isCut ||= r.n > 9; found.items.push(r.a.name + "${kind}"); })());`;
+  it("of one element: all of it converts", async () => {
+    const out = await converts(app(push("a")), /in Convex `\S+` keeps the failed load/);
+    await same(app(push("a")), out, "g");
+    expect(out).toContain("return (box.pending ??= keep(() => {");
+    expect(out).toContain("function collect(ctx: QueryCtx");
+    expect(out).not.toContain("async");
+  });
+  it.each<[string, string, RegExp]>([
+    ["whose elements push to one list", app(`${push("a")} ${push("b")}`), /`jobs` \(a\.ts:\d+\) has several, and a failure is caught .*an element changes `found/],
+    ["one of which writes", app(`${push("a", 'await log(ctx, "x"); ')} ${push("b")}`, { list: "write" }), /`jobs` \(a\.ts:\d+\) has several, .*one may write what another one loads/],
+    ["one of which may fail before there is a Promise", app("jobs.push(early(ctx, id, box)); jobs.push(early(ctx, id, box));", { some: 'function early(ctx: QueryCtx, id: ItemId, box: Box): Promise<void> { if (id === "items:x") throw new Error("early"); return pass(ctx, id, box); }\nasync function pass(ctx: QueryCtx, id: ItemId, box: Box): Promise<void> { await reach(ctx, id, box); }\n' }), /may throw before it is a Promise/],
+  ])("%s: the function that has the list stays, and the load is kept for the others", async (_, source, why) => {
+    const { out, why: said } = run(source);
+    expect(said).toMatch(why);
+    expect(said).not.toMatch(/reach stays async|mutation f stays async/);
+    expect(out).toContain("async function collect(");
+    expect(out).toContain("return (box.pending ??= keep(() => {");
+    expect(out).toMatch(/export const f = mutation\(\{ handler: \(ctx/);
+    await same(source, out);
+  });
+  it("in the function that has the cache itself: nothing of it converts", () => {
+    stays(app(`${push("a")} ${push("b")}`).replace("await Promise.all(jobs);", 'if (box.pending) found.items.push("there"); await Promise.all(jobs);'), /found|jobs|box/);
   });
 });
 

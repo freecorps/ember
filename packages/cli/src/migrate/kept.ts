@@ -11,7 +11,8 @@
 //    and no `catch` can have it: with something else in between, what happens there depends on how long that takes;
 //  - an entry is only asked for whether it is there, given another name, put in the cache, or waited for: `await`, `return`,
 //    an element of an awaited `Promise.all`. Of several in one list whose failure is caught, all are loaded before the first
-//    failure is thrown, by `runAll`, where that is the same (`Held.keptAll`);
+//    failure is thrown, by `runAll`, where that is the same (`Held.keptAll`). Where it is not, the function that has the list
+//    stays async, which Ember refuses to run, and the cache is written for the others;
 //  - a load does not come back to its own cache. In Convex it would wait for itself, and the function ends with that; here it
 //    would call itself until the stack is full, which a `catch` may have.
 //
@@ -33,6 +34,11 @@ export interface KeepPlan {
   names: Set<ts.VariableDeclaration>;
   /** Each `Promise.all` of several loads whose failure is caught: all of them are loaded, then the first failure is thrown. */
   lists: Map<ts.CallExpression, RunAll>;
+  /**
+   * The lists of several loads that cannot be written so, and why. The function that has one stays async, whatever else it
+   * does: the cache is right for all the others that ask it.
+   */
+  stays: Map<ts.Expression, string>;
 }
 
 /** The `Promise`s of a type that are what an entry is: `Promise<T> | undefined`, `Map<K, Promise<T>>`. */
@@ -47,7 +53,7 @@ const ASSIGNS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuesti
 
 export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
   const { held, started } = a;
-  const plan: KeepPlan = { loads: new Set(), reads: new Map(), types: new Set(), names: new Set(), lists: new Map() };
+  const plan: KeepPlan = { loads: new Set(), reads: new Map(), types: new Set(), names: new Set(), lists: new Map(), stays: new Map() };
   const at = (n: ts.Node) => `\`${norm(n, 50)}\` (${a.where(n)})`;
   const { strict, strictNullChecks = strict } = a.program.getCompilerOptions();
   if (!strictNullChecks) return "without `strictNullChecks`, no type says where an entry may be missing";
@@ -71,15 +77,24 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     const each = (l: ts.Expression) => (ts.isCallExpression(l) ? (a.asyncMapOf(l)?.fn ?? l.arguments[0]) : undefined);
     const dark = lists.find((l) => ts.isCallExpression(l) && !(each(l) && a.callbackOf(each(l)!)));
     if (dark) return `${at(dark)} has several, and what each of them runs is not seen`;
-    const beside = lists.find((l) => (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(each(l)!)!)));
-    if (beside) return `${at(beside)} has several, which in Convex go on by turns, and one may write what another one loads`;
-    lists.forEach((l) => held.swallowed(l) && among.set(l, [...(among.get(l) ?? []), x]));
+    const beside = lists.filter((l) => (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(each(l)!)!)));
+    for (const l of beside) {
+      const why = `${at(l)} has several, which in Convex go on by turns, and one may write what another one loads`;
+      if (!held.isDecided(l)) return why;
+      plan.stays.set(l, why);
+    }
+    lists.forEach((l) => !plan.stays.has(l) && held.swallowed(l) && among.set(l, [...(among.get(l) ?? []), x]));
     plan.loads.add(x);
   }
   for (const [l, loads] of among) {
     const all = held.keptAll(l, loads);
     const by = `${at(l)} has several, and a failure is caught (${a.where(held.swallowed(l)!)}): the ones past it would not be loaded`;
-    if (typeof all === "string") return `${by}, and \`runAll\` cannot load them, for ${all}`;
+    if (typeof all === "string") {
+      const why = `${by}, and \`runAll\` cannot load them, for ${all}`;
+      if (!held.isDecided(l)) return why;
+      plan.stays.set(l, why);
+      continue;
+    }
     // (A load that starts later than the `catch` in Convex is there already.)
     const other = c.sees.find((n) => !held.isAsk(n));
     if (other) return `${by}, and ${at(other.parent)} asks whether one is there`;
