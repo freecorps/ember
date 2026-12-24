@@ -260,6 +260,7 @@ export const g = mutation({ args: {}, handler: async (ctx) => { await told(ctx);
     ["the ctx of a function that wraps a handler and hands it on", RUNS + WRAP() + f("return await labelsOf(ctx, ids);", "query")],
     ["what a function gives of the ctx that it is given", `${RUNS}function same<T>(x: T): T { return x; }\n${f("return await labelsOf(same(ctx), ids);", "query")}`],
     ["a list of any, and an object of any that is made there", `${RUNS}${f("const out: any = {}; for (const k of ids) out[k] = 1; const rows: any[] = await labelsOf(ctx, ids); return rows.map((r) => [r, out]);", "query")}`],
+    ["a ctx in an object of its own kind, and in what that has", `${RUNS}type Near = { ctx: QueryCtx; more?: Near };\ntype Far = { ctx: QueryCtx; more?: Far; at?: number };\nasync function mid(i: Near, ids: ItemId[]) { return await labelsOf(i.ctx, ids); }\n${f("const far: Far = { ctx, more: { ctx } }; return await mid(far, ids);", "query")}`],
     ["a class and a cast that have no such member", `${RUNS}class Names { all: string[] = []; add(n: any) { this.all.push(n as string); } }\n${f("const n = new Names(); n.add((ctx as { by?: string }).by); return [n.all, await labelsOf(ctx, ids)];", "query")}`],
   ])("only %s: converts", (_, source) => {
     const { out, why } = run(source);
@@ -279,10 +280,23 @@ export const wrapped = wrapping(query);\nexport const g = wrapped({ args: {}, ha
     ["a method in an object", f("return await labelsOf({ async runQuery(ref, args) { return await ctx.runQuery(ref, args); } }, ids);", "query"), /^$/],
     ["a name in an object", f(`const runQuery = ${own}; return await labelsOf({ runQuery }, ids);`, "query"), /^$/],
     ["a function of the app's that asks twice", f("return await labelsOf({ runQuery: async (ref: unknown, args: object) => { await ctx.runQuery(ref, {}); return await ctx.runQuery(ref, args); } }, ids);", "query"), /The app puts its own `ctx\.runQuery` here/],
-  ])("%s: is followed", (_, source, why) => {
+  ])("%s: is followed", async (_, source, why) => {
     const { out, why: said } = run(RUNS + source);
     expect(said).toMatch(why);
     expect(out).toContain("export function labelsOf(");
+    expect(out).toMatch(/export const f = query\(\{ args: \{\}, handler: \(ctx/);
+    // (Where the query gives its rows, and where it fails.)
+    const refs = "const refs = { byIds: (db, { ids = [] }) => ids.map((id) => { const d = db.get(id); if (!d) throw new Error('no item ' + id); return d; }) }";
+    const ready = (code: string) => {
+      expect(code.split("const refs = { byIds: {} as unknown }")).toHaveLength(2);
+      return load(code.replace("const refs = { byIds: {} as unknown }", refs), "f", HELPERS);
+    };
+    const rows = { items: ["a", "b"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })) };
+    for (const [ids, gives] of [[["items:b", "items:a"], { value: ["b", "a"] }], [["items:a", "items:x"], { error: "no item items:x" }], [[], { value: [] }]] as const) {
+      const answer = await runConvex(ready(HEAD + RUNS + source), { ids }, rows);
+      expect(answer).toMatchObject(gives);
+      expect(runEmber(ready(out), { ids }, rows)).toEqual(answer);
+    }
   });
   // (Each as before this rule: the type is no ctx's, and the helper stays async with what calls it.)
   it.each<[string, string]>([
@@ -339,6 +353,8 @@ export const wrapped = wrapping(query);\nexport const g = wrapped({ args: {}, ha
     ["a function that gives any, for one that gives a ctx", `const other = (): any => ({});\n${f("const c: () => QueryCtx = other; return await labelsOf(c(), ids);", "query")}`],
     ["a Promise of any, for one of a ctx", `const other: Promise<any> = Promise.resolve({});\n${f("const c: Promise<QueryCtx> = other; return await labelsOf(await c, ids);", "query")}`],
     ["an object that has any in it, for one that has a ctx", `const other: { in: { ctx: any } } = { in: { ctx: 1 } };\nasync function mid(i: { in: { ctx: QueryCtx } }, ids: ItemId[]) { return await labelsOf(i.in.ctx, ids); }\n${f("return await mid(other, ids);", "query")}`],
+    ["a type that grows as it is read, for another one", `type Near<T> = { ctx: QueryCtx; of?: T; more?: Near<T[]> };\ntype Far<T> = { ctx: QueryCtx; of?: T; more?: Far<T[]>; at?: number };\nasync function mid(i: Near<string>, ids: ItemId[]) { return await labelsOf(i.ctx, ids); }\n${f("const far: Far<string> = { ctx }; return await mid(far, ids);", "query")}`],
+    ["any, for an object that has another part of a ctx first", `type Writes = { runMutation: MutationCtx["runMutation"] };\nasync function told(c: Writes) { await c.runMutation(refs.byIds, {}); }\nexport const g = mutation({ args: {}, handler: async (ctx) => { await told(ctx); } });\nclass Out { runMutation: any; }\nconst other: any = {};\nasync function mid(i: { first: Writes; ctx: QueryCtx }, ids: ItemId[]) { return await labelsOf(i.ctx, ids); }\n${f("return await mid(other, ids);", "query")}`],
     ["a class that writes to what a ctx has", `class Quiet { constructor(readonly ctx: QueryCtx) { this.ctx.db.get = async () => null; } }\n${plain}`],
     ["a class that writes over a member of the ctx that it has", `class Quiet { constructor(readonly ctx: QueryCtx, how: any) { this.ctx.runQuery = how; } }\n${plain}`],
     ["a copy of the ctx with one of that name", `const more = (how: any) => ({ at: 1, runQuery: how });\n${f("return await labelsOf({ ...ctx, ...more(1) }, ids);", "query")}`],

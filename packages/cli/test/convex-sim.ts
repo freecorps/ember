@@ -50,6 +50,8 @@ class Db {
   }
 }
 type Handler = (ctx: unknown, args: unknown) => unknown;
+/** What `ctx.runQuery` is given here: the query itself. */
+type Ref = (db: Db, args: unknown) => unknown;
 
 /** Loads the handler `name` of a module's source; `modules`: what it imports. */
 export function load(source: string, name: string, modules: Record<string, unknown> = {}): Handler {
@@ -131,6 +133,7 @@ export async function runConvex(handler: Handler, args: unknown, rows: Rows): Pr
       patch: (id: string, doc: object) => step(false, () => db.patch(id, doc)),
       delete: (id: string) => step(false, () => db.delete(id)),
     },
+    runQuery: (ref: Ref, args: unknown) => step(false, () => ref(db, args)),
   };
   const unhandled: unknown[] = [];
   const onUnhandled = (e: unknown) => void unhandled.push(e);
@@ -165,7 +168,7 @@ export async function runConvex(handler: Handler, args: unknown, rows: Rows): Pr
 /** The converted handler as Ember runs it. */
 export function runEmber(handler: Handler, args: unknown, rows: Rows): Outcome {
   const db = new Db(rows);
-  const ctx = { db: { get: (id: string) => db.get(id), query: query((t) => db.collect(t)), insert: (t: string, d: object) => db.insert(t, d), patch: (id: string, d: object) => db.patch(id, d), delete: (id: string) => db.delete(id) } };
+  const ctx = { db: { get: (id: string) => db.get(id), query: query((t) => db.collect(t)), insert: (t: string, d: object) => db.insert(t, d), patch: (id: string, d: object) => db.patch(id, d), delete: (id: string) => db.delete(id) }, runQuery: (ref: Ref, args: unknown) => ref(db, args) };
   try {
     const value = syncRun("mutation", "f", () => handler(ctx, args)); // (which ends with a failure under `keep` that nothing read)
     if (typeof (value as { then?: unknown } | null)?.then === "function") return { error: "AsyncHandler", rows };

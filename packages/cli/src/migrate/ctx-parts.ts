@@ -15,6 +15,7 @@ const CONVEX = /\/(node_modules\/(convex|convex-helpers|@convex-dev\/[^/]+)|_gen
 
 /** The errors and validators of `convex/values`. */
 const VALUES = /\/node_modules\/convex\/dist\/[^/]+\/values\//;
+/** The most types that one is followed to, and the most pairs of them that one value is compared by. */
 const MOST_TYPES = 5_000;
 
 /** The members (`runQuery`) that only a ctx has in this app, of those for which it has a type `{ runQuery: QueryCtx["runQuery"] }`. */
@@ -67,7 +68,7 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
       if (!has) for (const y of inside(x)) seen.add(y);
       // (A type that grows as it is read: not known.)
       if (seen.size > MOST_TYPES) for (const m of names) out.add(m);
-      if (out.size === names.size) break;
+      if ([...names].every((m) => out.has(m))) break;
     }
     holding.set(t, [...out]);
     if (!out.size) for (const x of seen) holding.set(x, []);
@@ -100,11 +101,20 @@ export function ctxParts(a: Analysis, isPart: (m: ts.TypeElement) => string | un
 
   /** A value of the type `from` where `to` is asked for: `any` for one with such a member, `any[]` for a list of them. */
   const met = new Map<ts.Type, Set<ts.Type>>();
-  const meets = (from: ts.Type, to: ts.Type): void => {
-    const before = met.get(from) ?? new Set();
-    met.set(from, before);
-    if (from === to || before.has(to)) return;
-    before.add(to);
+  const meets = (value: ts.Type, asks: ts.Type): void => {
+    const all: Array<readonly [ts.Type, ts.Type]> = [[value, asks]];
+    let pairs = 0;
+    // (Each pair once in the app. Types that grow as they are read make new ones for ever: not known, as in `holds`.)
+    for (const [from, to] of all) {
+      const before = met.get(from) ?? new Set();
+      met.set(from, before);
+      if (from === to || before.has(to)) continue;
+      before.add(to);
+      if (++pairs > MOST_TYPES) return lose(names);
+      compare(from, to, (h, o) => void all.push([h, o]));
+    }
+  };
+  const compare = (from: ts.Type, to: ts.Type, meets: (from: ts.Type, to: ts.Type) => void): void => {
     const asked = holds(to);
     if (!asked.length || isNothing(from)) return;
     if (isAny(from)) return lose(asked);
