@@ -12,7 +12,7 @@
 // function as it was, with a manual item that says what to do. A variable of the function itself (`const p = load(ctx)`)
 // is judged by started.ts alone.
 import ts from "typescript";
-import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { repeatable, type Cache } from "./caches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
@@ -1188,7 +1188,7 @@ export class Held {
     const to = (y: ts.Expression): boolean => this.isPlain(y, at, more);
     if (isValueLiteral(x) || isNull(x) || isUndefined(x)) return true;
     if (ts.isIdentifier(x)) return this.isSet(x, at);
-    if (ts.isObjectLiteralExpression(x)) return x.properties.every((p) => (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) ? to(p.initializer) : ts.isShorthandPropertyAssignment(p) && this.isSet(p.name, at)));
+    if (ts.isObjectLiteralExpression(x)) return x.properties.every((p) => !(p.name && keyOf(p.name) === "then") && (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) ? to(p.initializer) : ts.isShorthandPropertyAssignment(p) && this.isSet(p.name, at)));
     if (ts.isArrayLiteralExpression(x)) return x.elements.every((y) => !ts.isSpreadElement(y) && to(y));
     return this.isText(x, at) || more(x);
   }

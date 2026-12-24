@@ -406,6 +406,7 @@ describe("what a rule accepts, and nothing beside it", () => {
     ["reads a member of what a check that checks nothing says is there", `const isItem = (x: Item | null): x is Item => x !== undefined;\n${ends("return x.name;", 'const x = (await ctx.db.get(id)) as Item | null; if (!isItem(x)) return "no";')}`],
     ["reads a member of what an assertion that asserts nothing says is there", `function sureOf(x: Item | null): asserts x is Item {}\n${ends("return x.name;", "const x: Item | null = (await ctx.db.get(id)) as Item | null; sureOf(x);")}`],
     ["reads a member of what the call made", ends("return s.n;", "const s = { n: 1 };")],
+    ["gives an object that a Promise waits for", ends("return { then: odd };", 'const odd = (): never => { throw new Error("no"); };')],
     ["gives a name that is declared after the `try`", ends("return late;").replace(LOOP, `const late = "a"; ${LOOP}`)],
     ["writes a symbol that a cast says is a text", ends("return `none of ${mark}`;", 'const mark = Symbol("a") as unknown as string;')],
     ["writes a text that it is given", through("console.warn(`none of ${s}`); return s;", "s: string", 'Symbol("a") as any')],
