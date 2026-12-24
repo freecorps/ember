@@ -645,3 +645,47 @@ export declare class Triggers<DM extends Tables> { register<T extends keyof DM>(
     expect(out).not.toContain("runAll(");
   });
 });
+
+describe("a row that goes by a part of its type, where the app has a `Proxy`", () => {
+  const app = (helper: string, given = "r", more = "") => ({
+    "a.ts": `import { mutation, type MutationCtx } from "./_generated/server";
+import { card, lazy } from "./p";
+interface Book { _id: string; _creationTime: number; owner: string }
+interface Shelf { _id: string; _creationTime: number; owner: string; floor: number }
+${helper}
+async function mark(ctx: MutationCtx, by: string) { const rows: Book[] = await ctx.db.query("books").collect(); await Promise.all(rows.map(async (r) => { if (owns(${given}, by)) await ctx.db.patch(r._id, { n: 1 }); })); }
+export const m = mutation({ args: {}, handler: async (ctx, { id }: { id: string }) => { try { await mark(ctx, id); } catch { return "no"; } return "yes"; } });
+${more}`,
+    "p.ts": `export const lazy = <T extends object>(make: () => T): T => new Proxy({} as T, { get: (_t, k) => Reflect.get(make(), k) });
+export const card = lazy(() => ({ owner: "a", send: (to: string) => to }));
+`,
+  });
+  const mark = (files: Record<string, string>) => {
+    const r = migrateFiles(files);
+    return { why: r.findings.filter((x) => x.code === "async-helper").map((x) => x.message).join("\n"), out: r.outputs["a.ts"] ?? "" };
+  };
+  const OWNS = "function owns(record: { owner: string }, by: string) { return record.owner === by; }";
+  it.each<[string, Record<string, string>]>([
+    ["a `Pick` of one of two rows", app('function owns(record: Pick<Book | Shelf, "owner">, by: string) { return record.owner === by; }')],
+    ["what has that member", app(OWNS)],
+    ["a `const` of it", app("function owns(record: { owner: string }, by: string) { const mine = record; return mine.owner === by; }")],
+    ["through a second helper", app(`${OWNS.replace("owns", "isOf")}\nconst owns = (one: { owner: string }, by: string) => isOf(one, by);`)],
+    ["which a second caller gives another row", app(OWNS, "r", 'export const n = mutation({ args: {}, handler: async (ctx) => { const s: Shelf | null = await ctx.db.query("shelves").first(); return !!s && owns(s, "a"); } });\n')],
+  ])("%s: it is a row, which runs nothing", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).toBe("");
+    expect(out).toContain("runAll(rows.map(");
+  });
+  it.each<[string, Record<string, string>]>([
+    ["which a second caller gives a `Proxy`", app(OWNS, "r", 'export const n = mutation({ args: {}, handler: async () => owns(card, "a") });\n')],
+    ["which a second caller gives what it is given", app(OWNS, "r", 'export const n = mutation({ args: {}, handler: async (_ctx, { one }: { one: any }) => owns(one, "a") });\n')],
+    ["which is the row or a `Proxy`", app(OWNS, "by ? r : card")],
+    ["which is set again", app("function owns(record: { owner: string }, by: string) { if (!by) record = lazy(() => ({ owner: by })); return record.owner === by; }")],
+    ["which goes where its calls are not seen", app(OWNS, "r", 'import { install } from "watch-rows";\ninstall(owns);\n')],
+    ["which is made of the row", app(OWNS, "{ ...r, ...card }")],
+  ])("%s: stays not known", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).toMatch(/what an element changes is not known, by `/);
+    expect(out).not.toContain("runAll(");
+  });
+});
