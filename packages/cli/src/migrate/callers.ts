@@ -193,6 +193,10 @@ export class Callers {
     };
     visit(sf);
   }
+  /** Whether a builder, or what registers a trigger, is given it: it runs it. */
+  isRegistered(fn: FnNode): boolean {
+    return this.registered.has(fn);
+  }
   /** A reference that is what registers `fn`: in the call that does, not in a function there. */
   registers(r: ts.Node, fn: FnNode): boolean {
     const calls = this.registered.get(fn);
