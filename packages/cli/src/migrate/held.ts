@@ -12,7 +12,7 @@
 // function as it was, with a manual item that says what to do. A variable of the function itself (`const p = load(ctx)`)
 // is judged by started.ts alone.
 import ts from "typescript";
-import { forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { repeatable, type Cache } from "./caches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
@@ -122,7 +122,7 @@ const isMap = (t: ts.Type) => (t.isUnion() ? t.types : [t]).some((p) => /^(Weak|
 export const OR = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken]);
 /** `p = x`, `p ??= x`, `p ||= x`. */
 const GIVES = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken]);
-const SAME = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
+export const SAME = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
 /** Operators that cannot fail on numbers and strings. */
 const CALCULATES = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken, ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken, ts.SyntaxKind.LessThanToken, ts.SyntaxKind.LessThanEqualsToken, ts.SyntaxKind.GreaterThanToken, ts.SyntaxKind.GreaterThanEqualsToken]);
 const isLoop = (n: ts.Node) => ts.isIterationStatement(n, false);
@@ -130,6 +130,9 @@ export const isNull = (e: ts.Expression) => skipOuter(e).kind === ts.SyntaxKind.
 /** What gives another value each time. */
 const RANDOM = /^(random|randomUUID|getRandomValues)$/;
 const isNullType = (t: ts.TypeNode) => ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword;
+/** `"a"`, `` `a` ``, `1`, `-1`, `true`. */
+const isValueLiteral = (x: ts.Expression): boolean =>
+  ts.isStringLiteralLike(x) || ts.isNumericLiteral(x) || x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword || (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(x.operand));
 export const isUndefined = (e: ts.Expression) => {
   const x = skipOuter(e);
   return (ts.isIdentifier(x) && x.text === "undefined") || ts.isVoidExpression(x);
@@ -742,7 +745,7 @@ export class Held {
   }
   /** Whether something that runs between `d` and `r` may write a variable or call a function (a loop may come round again). */
   private changedBetween(d: ts.VariableDeclaration, r: ts.Node, f: FnNode): boolean {
-    for (let p = r; p !== f && p.parent; p = p.parent) if (isLoop(p) && !(p.pos <= d.pos && p.end >= d.end)) return true;
+    for (let n = r, p = n.parent; n !== f && p; n = p, p = p.parent) if ((isLoop(p) && !(p.pos <= d.pos && p.end >= d.end)) || isForOver(p, n, d)) return true;
     let hit = false;
     const visit = (n: ts.Node): void => {
       if (hit || n.end <= d.end || n.pos >= r.pos) return;
@@ -1147,20 +1150,18 @@ export class Held {
     return e && ts.isIdentifier(e) && this.a.declOf(e) === f.parameters[0] ? undefined : (e ?? f);
   }
   /**
-   * What of an expression may throw or run code: anything but names, literals, and members of what is there by its type (or that `isThere` says).
-   * `isSure`: by what it is made of too (`isMade`), and with no spread. */
-  unsafe(n: ts.Node, isThere: (e: ts.Expression) => boolean = () => false, isSure = false): ts.Node | undefined {
+   * What of an expression may throw or run code: anything but names, literals, and members of what is there by its type.
+   */
+  private unsafe(n: ts.Node): ts.Node | undefined {
     const x = ts.isExpression(n) ? skipOuter(n) : n;
-    const to = (y: ts.Node): ts.Node | undefined => this.unsafe(y, isThere, isSure);
-    const has = (e: ts.Expression): boolean => this.isThere(e) && (!isSure || this.isMade(e));
+    const to = (y: ts.Node): ts.Node | undefined => this.unsafe(y);
     const parts = (ys: readonly ts.Node[]): ts.Node | undefined => ys.map(to).find((y) => y);
     if (ts.isIdentifier(x) || ts.isLiteralExpression(x) || x.kind === ts.SyntaxKind.ThisKeyword || x.kind === ts.SyntaxKind.NullKeyword || x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword || ts.isOmittedExpression(x) || isFnNode(x)) return undefined;
-    if (ts.isPropertyAccessExpression(x)) return to(x.expression) ?? (!this.a.references.isGetter(x) && (x.questionDotToken || has(x.expression) || isThere(x)) ? undefined : x);
-    if (ts.isElementAccessExpression(x)) return to(x.expression) ?? to(x.argumentExpression) ?? (!this.a.references.isGetter(x) && (x.questionDotToken || has(x.expression) || isThere(x)) ? undefined : x);
+    if (ts.isPropertyAccessExpression(x)) return to(x.expression) ?? (!this.a.references.isGetter(x) && (x.questionDotToken || this.isThere(x.expression)) ? undefined : x);
+    if (ts.isElementAccessExpression(x)) return to(x.expression) ?? to(x.argumentExpression) ?? (!this.a.references.isGetter(x) && (x.questionDotToken || this.isThere(x.expression)) ? undefined : x);
     if (ts.isObjectLiteralExpression(x)) return parts(x.properties);
     if (ts.isPropertyAssignment(x)) return (ts.isComputedPropertyName(x.name) ? to(x.name.expression) : undefined) ?? to(x.initializer);
     if (ts.isShorthandPropertyAssignment(x)) return undefined;
-    if (isSure && (ts.isSpreadAssignment(x) || ts.isSpreadElement(x))) return x;
     if (ts.isSpreadAssignment(x)) return to(x.expression) ?? (this.a.checker.getTypeAtLocation(x.expression).getProperties().some((p) => p.flags & ts.SymbolFlags.Accessor) ? x : undefined);
     if (ts.isSpreadElement(x)) return to(x.expression) ?? (this.a.checker.isArrayType(this.a.checker.getTypeAtLocation(x.expression)) ? undefined : x);
     if (ts.isArrayLiteralExpression(x)) return parts(x.elements);
@@ -1190,39 +1191,47 @@ export class Held {
     return !!rows && ts.isCallExpression(rows) && this.a.isQueryTerminal(rows) && /\.(collect|take)$/.test(rows.expression.getText());
   }
   /**
-   * Whether what a type says of `e` comes from no claim: `e` is a constant, or what a parameter is given each time, that is
-   * made with no cast, no `!`, no index and no list taken apart, by what a function of the app gives too. What is read of it
-   * is a member that its type names.
+   * Whether to have the value of `e` runs no code and cannot fail, by what is written there and by no type: literals, names
+   * that hold something by `at` (`isSet`), and objects and lists that are written out of these. In a text (`${x}`, `"a" + x`)
+   * only what is a text, a number or a boolean where it is made. `more`: what else is accepted, a member that a test has found.
    */
-  private isMade(e: ts.Expression, depth = 0): boolean {
-    const to = (y: ts.Expression): boolean => depth < 8 && this.isMade(y, depth + 1);
-    const x = ts.isParenthesizedExpression(e) ? e.expression : e;
-    if (x !== e) return to(x);
-    if (this.a.ctxPath(x) || ts.isObjectLiteralExpression(x) || ts.isArrayLiteralExpression(x) || ts.isNewExpression(x) || isFnNode(x) || ts.isLiteralExpression(x) || ts.isTemplateExpression(x)) return true;
-    if (ts.isAwaitExpression(x)) return to(x.expression);
-    if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
-    if (ts.isBinaryExpression(x) && OR.has(x.operatorToken.kind)) return to(x.left) && to(x.right);
-    if (ts.isPropertyAccessExpression(x)) return !!this.a.checker.getSymbolAtLocation(x.name)?.declarations?.length && to(x.expression);
-    if (ts.isCallExpression(x)) {
-      if (this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x)) return true;
-      const f = this.a.functionOf(x.expression);
-      const gives = f && this.a.returnsOf(f);
-      return !!gives?.length && gives.every((y) => !!y && to(y));
-    }
-    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
-    if (!d || this.a.reassigned(d)) return false;
-    if (ts.isVariableDeclaration(d)) return ts.isIdentifier(d.name) && !!d.initializer && to(d.initializer);
-    let p: ts.Declaration = d;
-    while (ts.isBindingElement(p)) p = p.parent.parent;
-    const f = p.parent;
-    if (!ts.isParameter(p) || p.dotDotDotToken || !isFnNode(f) || (d !== p && !(ts.isBindingElement(d) && ts.isObjectBindingPattern(d.parent) && d.parent.parent === p))) return false;
-    // (What a caller of Convex sends has been checked.)
-    if (this.a.candidates.get(f)?.role === "handler" && paramsOf(f)[1] === p) return !!this.callsTo(f) && !this.callsTo(f)!.length;
-    const calls = p.initializer || d !== p ? undefined : this.callsTo(f);
-    return !!calls?.length && calls.every((c) => !c.arguments.slice(0, paramsOf(f).indexOf(p) + 1).some(ts.isSpreadElement) && !!c.arguments[paramsOf(f).indexOf(p)] && to(c.arguments[paramsOf(f).indexOf(p)]!));
+  isPlain(e: ts.Expression, at: ts.Node, more: (x: ts.Expression) => boolean = () => false): boolean {
+    const x = skipOuter(e);
+    const to = (y: ts.Expression): boolean => this.isPlain(y, at, more);
+    if (isValueLiteral(x) || isNull(x) || isUndefined(x)) return true;
+    if (ts.isIdentifier(x)) return this.isSet(x, at);
+    if (ts.isObjectLiteralExpression(x)) return x.properties.every((p) => !(p.name && keyOf(p.name) === "then") && (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) ? to(p.initializer) : ts.isShorthandPropertyAssignment(p) && this.isSet(p.name, at)));
+    if (ts.isArrayLiteralExpression(x)) return x.elements.every((y) => !ts.isSpreadElement(y) && to(y));
+    return this.isText(x, at) || more(x);
   }
-  private isPrimitive(e: ts.Expression): boolean {
-    const t = this.a.checker.getTypeAtLocation(e);
+  /** A text, a number or a boolean that is written out: a literal, a template or a sum of these, or a constant that is made as one, with no type said. */
+  private isText(e: ts.Expression, at: ts.Node, depth = 0): boolean {
+    const x = ts.isParenthesizedExpression(e) ? e.expression : e;
+    const to = (y: ts.Expression): boolean => depth < 8 && this.isText(y, at, depth + 1);
+    if (x !== e) return to(x);
+    if (isValueLiteral(x)) return true;
+    if (ts.isTemplateExpression(x)) return x.templateSpans.every((y) => to(y.expression));
+    if (ts.isBinaryExpression(x)) return CALCULATES.has(x.operatorToken.kind) && to(x.left) && to(x.right);
+    const d = ts.isIdentifier(x) && this.isSet(x, at) ? this.a.declOf(x) : undefined;
+    return !!d && ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && !d.type && !!d.initializer && !this.a.reassigned(d) && to(d.initializer);
+  }
+  /**
+   * Whether a name can be read at `at`: a parameter, or a variable that is declared before it, in a function that has it
+   * around: not one that is called by its name from above the variable, or a \`case\` that another one may jump over.
+   */
+  private isSet(x: ts.Identifier, at: ts.Node): boolean {
+    const d = this.a.declOf(x);
+    let v: ts.Node | undefined = d;
+    while (v && ts.isBindingElement(v)) v = v.parent.parent;
+    if (!d || !v) return false;
+    if (ts.isParameter(v)) return isIn(at, v.parent) && !isIn(at, v);
+    if (!ts.isVariableDeclaration(v) || !ts.isVariableDeclarationList(v.parent) || ts.isCaseOrDefaultClause(v.parent.parent.parent)) return !!v && ts.isVariableDeclaration(v) && ts.isCatchClause(v.parent);
+    if (v.getSourceFile() !== at.getSourceFile()) return !fnOf(v);
+    if (v.end > at.pos) return false;
+    for (let f = fnOf(at); f && !isIn(v, f); f = fnOf(f)) if (ts.isFunctionDeclaration(f) && fnOf(v)) return false;
+    return true;
+  }
+  private isPrimitive(e: ts.Expression, t = this.a.checker.getTypeAtLocation(e)): boolean {
     return (t.isUnion() ? t.types : [t]).every((p) => (p.isIntersection() ? p.types : [p]).some((q) => !!(q.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined))));
   }
   /** Whether `n` may throw an error of its own, not one of the database. */
@@ -1266,8 +1275,8 @@ export class Held {
   }
   /**
    * Whether nothing after a `catch` runs in its function, but the `finally` blocks around it: it ends there, and none of them
-   * goes on by a `break` or a `continue`. With another `catch` of the function around it, only one that cannot fail itself:
-   * lines of the log, and a `return` of what is there.
+   * goes on by a `break` or a `continue`. With another `catch` of the function around it, only one with no `finally` there and
+   * that cannot fail itself: lines of the log and a `return`, of literals and of names that hold something by then (`isPlain`).
    */
   private endsHere(b: ts.Block): boolean {
     const own = b.parent.parent as ts.TryStatement;
@@ -1275,7 +1284,7 @@ export class Held {
     const last = [own, ...around].flatMap((t) => (t.finallyBlock ? [t.finallyBlock] : []));
     if (!leaves(b) || jumps(b) || last.some(jumps)) return false;
     if (!around.some((t) => t.catchClause && isIn(own, t.tryBlock))) return true;
-    const isSure = (e: ts.Expression): boolean => !this.unsafe(e, undefined, true);
+    const isSure = (e: ts.Expression): boolean => this.isPlain(e, own);
     return !last.length && b.statements.every((s) => (ts.isReturnStatement(s) ? !s.expression || isSure(s.expression) : ts.isExpressionStatement(s) && this.isLog(skipOuter(s.expression)) && (skipOuter(s.expression) as ts.CallExpression).arguments.every(isSure)));
   }
   /** `console.warn(...)`, of the language. */
@@ -1539,9 +1548,9 @@ export class Held {
     if (!ts.isIdentifier(name)) return name;
     const body = ts.isCatchClause(by) ? by.block : by.body!;
     const names = new Map<ts.Declaration, ts.Node>([[name.parent as ts.Declaration, body]]);
-    /** `e.message`, a text or a number by its type or by what is thrown. */
+    /** `e.message`, a text or a number by what is thrown: the type of `e` is what a cast says. */
     const isValue = (m: ts.Expression): boolean =>
-      ts.isPropertyAccessExpression(m) && /^(message|name|code)$/.test(m.name.text) && !this.a.references.isGetter(m) && (this.isPrimitive(m) || this.throwsErrors(start, m.name.text));
+      ts.isPropertyAccessExpression(m) && /^(message|name|code)$/.test(m.name.text) && !this.a.references.isGetter(m) && this.throwsErrors(start, m.name.text);
     const isWritten = (x: ts.Expression, p: ts.Node): boolean => (ts.isCallExpression(p) && p.expression.getText() === "String" && p.arguments[0] === x) || ts.isTemplateSpan(p) || (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.PlusToken);
     /** The error itself, or a value of it, in what a line of the log is given. */
     const isLogged = (e: ts.Expression, isWhole: boolean): boolean => {
@@ -1600,7 +1609,7 @@ export class Held {
       if (t.flags & ts.TypeFlags.Any) return /^(Convex)?Error$/.test(x.expression.getText()) && !this.a.inProject(this.a.declOf(x.expression) ?? x);
       if (!t.getProperty("message") || !t.getProperty("name")) return false;
       const of = s && this.a.checker.getTypeOfSymbolAtLocation(s, x);
-      return !s || (!(s.flags & ts.SymbolFlags.Accessor) && !!of && !!(of.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike)));
+      return !s || (!(s.flags & ts.SymbolFlags.Accessor) && !!of && this.isPrimitive(x, of));
     };
     const seen = new Set<ts.Node>([start]);
     for (const f of seen) {
@@ -1619,7 +1628,8 @@ export class Held {
   private text: boolean | undefined;
   /** Whether the app says itself what an object is as text: a class of errors may. */
   private get writesText(): boolean {
-    return (this.text ??= this.a.program.getSourceFiles().some((sf) => this.a.files.has(sf.fileName) && /(?<![.\w])toString\s*[(:=]|\btoPrimitive\b/.test(sf.text)));
+    // (`toString() {`, `["toString"]() {`, `Odd.prototype.toString = …`, and the `name` and `message` that an error is written with.)
+    return (this.text ??= this.a.program.getSourceFiles().some((sf) => this.a.files.has(sf.fileName) && /(?<![.\w])(toString|valueOf)\b|\.(toString|valueOf)\s*=(?!=)|\btoPrimitive\b|\bget\s+(\[\s*)?["'`]?(name|message)\b/.test(sf.text)));
   }
   /**
    * The loads that `start` may be, one for each caller that gives it what to run (`memoized(ctx, key, () => …)`), when each
@@ -1640,7 +1650,7 @@ export class Held {
       const list = ts.isVariableDeclaration(d) ? d.parent.parent : undefined;
       return !!list && ts.isVariableStatement(list) && list.parent === home.body;
     };
-    const go = (nodes: readonly ts.Node[], parts: readonly Part[], named: ReadonlySet<ts.Declaration>, f: FnNode | undefined, said: string, by: readonly ts.CallExpression[]): Load[] | string => {
+    const go = (nodes: readonly ts.Node[], parts: readonly Part[], named: ReadonlyMap<ts.Declaration, readonly Part[]>, f: FnNode | undefined, said: string, by: readonly ts.CallExpression[]): Load[] | string => {
       if (!isClear(parts, this.a)) return lost;
       const given = new Set<ts.ParameterDeclaration>();
       const says = [said];
@@ -1654,7 +1664,7 @@ export class Held {
           while (ts.isPropertyAccessExpression(top.parent) && top.parent.expression === top) [top, path] = [top.parent, `${path}.${top.parent.name.text}`];
           const i = parts.findIndex((p) => typeof p !== "string" && p.d === d && (`${path}.`).startsWith(`${p.path}.`));
           if (i >= 0) at.push([x, `<${i}>`]);
-          else if (named.has(d)) at.push([x, "<key>"]);
+          else if (named.has(d)) at.push([x, `<${named.get(d)!.map((p) => (typeof p === "string" ? JSON.stringify(p) : parts.findIndex((q) => typeof q !== "string" && q.d === p.d && q.path === p.path))).join(" ")}>`]);
           else if (isStill(d)) at.push([x, `<${this.a.where(d)} ${d.pos}>`]);
           else if (f && ts.isParameter(d) && d.parent === f && !this.a.reassigned(d) && this.a.checker.getTypeAtLocation(x).getCallSignatures().length) given.add(d);
           else return `\`${norm(top, 40)}\` (line ${this.a.line(x)}) is not in its key`;
@@ -1671,7 +1681,7 @@ export class Held {
           const i = paramsOf(f!).indexOf(d);
           return d.dotDotDotToken || c.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? undefined : c.arguments[i];
         };
-        const names = new Set<ts.Declaration>();
+        const names = new Map<ts.Declaration, readonly Part[]>();
         const to: Part[] = [];
         for (const p of parts) {
           if (typeof p === "string" || isStill(p.d) || !fnOf(p.d)) to.push(p);
@@ -1690,12 +1700,12 @@ export class Held {
       }
       return out;
     };
-    const names = new Set<ts.Declaration>();
+    const names = new Map<ts.Declaration, readonly Part[]>();
     const parts = key ? this.partsOf(key, names) : [];
     return parts ? go([skipOuter(start)], joined(parts), names, fnOf(start), "", []) : lost;
   }
-  /** What a key is made of, through the constants that hold it, which go to `names`; undefined when it is something else. */
-  private partsOf(e: ts.Expression, names: Set<ts.Declaration>, depth = 0): Part[] | undefined {
+  /** What a key is made of, through the constants that hold it or a part of it, which go to `names` with what each has; undefined when it is something else. */
+  private partsOf(e: ts.Expression, names: Map<ts.Declaration, readonly Part[]>, depth = 0): Part[] | undefined {
     const x = skipOuter(e);
     if (ts.isStringLiteralLike(x) || ts.isNumericLiteral(x)) return [x.text];
     const all = (ys: ReadonlyArray<ts.Expression | string>): Part[] | undefined => {
@@ -1713,7 +1723,7 @@ export class Held {
     const made = init && skipOuter(init);
     if (made && (ts.isStringLiteralLike(made) || ts.isTemplateExpression(made) || ts.isBinaryExpression(made) || ts.isIdentifier(made))) {
       const parts = this.partsOf(made, names, depth + 1);
-      if (parts) return names.add(d), parts;
+      if (parts) return names.set(d, parts), parts;
     }
     return [{ d, path, e: x }];
   }
