@@ -798,7 +798,7 @@ export class FileRewriter {
     } else if (this.a.isMerged(n)) {
       this.e.replace(n.expression.getStart(this.sf), n.arguments.pos, `${this.serverName("mergeStreams")}(`);
       this.count("mergedStream(…) → mergeStreams(…)");
-      this.find(n, "review", "merged-stream", "mergedStream(streams, order) became mergeStreams(streams, order) (contracts.md \"Merged streams\"): a document that two of the streams have comes once, not twice, and a cursor of convex-helpers that a client or a table still holds is refused");
+      this.find(n, "review", "merged-stream", "mergedStream(streams, order) became mergeStreams(streams, order) (contracts.md \"Merged streams\"): a document that two of the streams have comes once, not twice, and a cursor of convex-helpers that a client or a table still holds is refused. A last page that is exactly full has `isDone: true` (it was false, and an empty page came after it), a page has no `pageStatus` nor `splitCursor`, and `take(0)` gives `[]` (it gave every document)");
     } else if (ts.isPropertyAccessExpression(n.expression) && STREAM_ONLY.has(n.expression.name.text) && this.a.isQueryValue(n.expression.expression)) {
       this.find(n, "manual", "convex-helpers", `convex-helpers streams: \`.${n.expression.name.text}()\` is not one of Ember's queries or of mergeStreams. ${streamHint(n.expression.name.text)}`);
     }

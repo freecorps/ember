@@ -31,19 +31,30 @@ const fill = async (ctx: MutationCtx) => {
 };
 const ns = (docs: Array<{ n: number }>) => docs.map((d) => d.n);
 `;
-/** Every page of a list, read with the cursors it answers. */
+/** Every page of a list, the empty ones too, read with the cursors it answers. */
 const pages = (list: string, size: number) =>
-  `const out: number[][] = []; let cursor: string | null = null; for (let k = 0; k < 60; k++) { const got: any = await ${list}.paginate({ numItems: ${size}, cursor }); if (got.page.length) out.push(ns(got.page)); if (got.isDone) return out; cursor = got.continueCursor; } return "no end";`;
+  `const out: number[][] = []; let cursor: string | null = null; for (let k = 0; k < 60; k++) { const got: any = await ${list}.paginate({ numItems: ${size}, cursor }); out.push(ns(got.page)); if (got.isDone) return out; cursor = got.continueCursor; } return "no end";`;
 const files = { "schema.ts": SCHEMA };
 const run = (fns: Record<string, string>) => `${HEAD}${STREAMS}${Object.entries(fns).map(([name, body]) => `export const ${name} = mutation({ args: { id: v.id("docs") }, handler: async (ctx) => { await fill(ctx); ${body} } });\n`).join("")}`;
 const calls = (fns: object): Call[] => Object.keys(fns).map((fn) => ({ fn, kind: "mutation" }));
 
-/** What the reads answer. (Each function writes its own rows first, in tables the harness does not compare.) */
-const answers = async (a: App, fns: object) => {
+/**
+ * What the reads answer. (Each function writes its own rows first, in tables the harness does not compare.) A last page that is exactly
+ * full is the one difference between their pages: under convex-helpers an empty one comes after it. `full` has who had one.
+ */
+const answers = async (a: App, fns: Record<string, string>) => {
   const out = await compare(a, calls(fns));
-  for (const x of Object.values(out)) delete x.wrote;
-  return out;
+  const full: string[] = [];
+  for (const [fn, x] of Object.entries(out)) {
+    delete x.wrote;
+    const size = Number(/numItems: (\d+)/.exec(fns[fn]!)?.[1]);
+    const ends = x.original.map((y) => (y as { value?: unknown }).value).filter((got): got is unknown[][] => !!size && Array.isArray(got) && got.length > 1 && !got.at(-1)!.length && got.at(-2)!.length === size);
+    for (const got of ends) got.pop();
+    if (ends.length) full.push(fn);
+  }
+  return { out, full };
 };
+const manual = (a: Pick<App, "r">) => a.r.findings.filter((f) => f.severity === "manual");
 
 describe("ember migrate convex: convex-helpers streams", () => {
   it("one stream, several merged, held in names, given by helpers, and read in pages", async () => {
@@ -53,6 +64,7 @@ describe("ember migrate convex: convex-helpers streams", () => {
       paged: pages(`paginator(ctx.db, schema).query("loans").withIndex("by_at")`, 7),
       merged: `return ns(await mergedStream(${loansIn}, ["at"]).collect());`,
       mergedPages: pages(`mergedStream(${loansIn}, ["at"])`, 4),
+      fullPages: pages(`paginator(ctx.db, schema).query("loans").withIndex("by_at")`, 8),
       first: `const m = mergedStream(${loansIn}, ["at"]); const d = await m.first(); return d?.n ?? null;`,
       some: `return ns(await mergedStream(${loansIn}, ["at"]).take(5));`,
       loop: `let sum = 0; for await (const d of mergedStream(${loansIn}, ["at"])) sum = sum * 3 % 1009 + d.n; return sum;`,
@@ -65,18 +77,21 @@ describe("ember migrate convex: convex-helpers streams", () => {
     };
     const source = `${run(fns)}function loansOf(ctx: QueryCtx, reader: string) { return mergedStream(STATES.map((s) => stream(ctx.db, schema).query("loans").withIndex("by_reader", (q) => q.eq("reader", reader).eq("state", s))), ["at"]); }\n`;
     const a = await app("streams", source, files);
-    const out = await answers(a, fns);
+    const { out, full } = await answers(a, fns);
     // (Both refuse a merge of nothing, each in its words.)
     expect(out.none!.original[0]).toEqual({ error: "threw: Cannot union empty array of streams" });
     expect(out.none!.converted[0]).toMatchObject({ error: expect.stringContaining("mergeStreams takes a list of queries") });
     delete out.none;
     expect(holes(out)).toEqual({});
+    expect(full).toEqual(["fullPages"]);
     for (const [fn, x] of Object.entries(out)) expect(x.original[1], fn).toHaveProperty("value");
     expect(JSON.stringify(out.merged!.original[1]).length).toBeGreaterThan(30);
-    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    expect(manual(a)).toEqual([]);
     // Nothing of convex-helpers is left, nor the schema its streams were given.
     expect(a.text).not.toMatch(/convex-helpers|from "\.\/schema"|\bstream\(|mergedStream|paginator/);
-    expect(a.r.findings.filter((f) => f.code === "merged-stream").length).toBeGreaterThan(5);
+    const items = a.r.findings.filter((f) => f.code === "merged-stream");
+    expect(items.length).toBeGreaterThan(5);
+    for (const text of ["exactly full has `isDone: true`", "no `pageStatus` nor `splitCursor`", "`take(0)` gives `[]`"]) expect(items[0]!.message).toContain(text);
   }, 60_000);
 
   it("random merges read as under convex-helpers", async () => {
@@ -102,10 +117,11 @@ describe("ember migrate convex: convex-helpers streams", () => {
       ]);
     }
     const a = await app("random-streams", run(fns), files);
-    const out = await answers(a, fns);
+    const { out, full } = await answers(a, fns);
+    expect(full.length).toBeGreaterThan(0);
     expect(Object.fromEntries(Object.entries(holes(out)).map(([f, x]) => [fns[f], x]))).toEqual({});
     expect(Object.values(out).filter((x) => /\d/.test(JSON.stringify(x.converted[1]))).length).toBeGreaterThan(40);
-    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    expect(manual(a)).toEqual([]);
   }, 120_000);
 
   it("what Ember's queries do not have, and a stream over another database, are left to port with an item", async () => {
@@ -122,5 +138,77 @@ describe("ember migrate convex: convex-helpers streams", () => {
     for (const name of ["distinct", "filterWith", "map"]) expect(items.filter((m) => m.includes(`\`.${name}()\``)), name).toHaveLength(1);
     expect(items.filter((m) => m.includes("convex-helpers `stream`"))).toHaveLength(1);
     expect(r.outputs["b.ts"]).toContain("stream(secured(ctx) as any, schema)");
+  }, 60_000);
+
+  // `.withIndex()` and `.order()` give a new stream there, and one may be read twice; an Ember query changes itself and is read once.
+  const LOANS = `stream(ctx.db, schema).query("loans")`;
+  const reused = {
+    // Its own base in two orders, and two ranges of one table.
+    orders: [`const q = ${LOANS}.withIndex("by_at"); const up = q.order("asc"), down = q.order("desc"); return ns(await (READERS.length > 2 ? up : down).take(4));`, "q"],
+    ranges: [`const base = ${LOANS}; const ana = base.withIndex("by_reader", (q) => q.eq("reader", "ana")), bo = base.withIndex("by_reader", (q) => q.eq("reader", "bo")); return ns([...await ana.collect(), ...await bo.collect()]);`, "base"],
+    twice: [`const m = mergedStream([${LOANS}.withIndex("by_at")], ["at"]); return [ns(await m.take(2)), ns(await m.take(3))];`, "m"],
+    callback: [`const base = ${LOANS}; return ns(await mergedStream(READERS.map((r) => base.withIndex("by_reader", (q) => q.eq("reader", r))), ["state", "at"]).take(9));`, "base"],
+    loop: [`const base = ${LOANS}; const out: number[] = []; for (const r of READERS) out.push(...ns(await base.withIndex("by_reader", (q) => q.eq("reader", r)).take(2))); return out;`, "base"],
+    whiles: [`const base = ${LOANS}; const out: number[] = []; let k = 0; while (k++ < 2) out.push(...ns(await base.withIndex("by_at").take(k))); return out;`, "base"],
+    list: [`const list = READERS.map((r) => ${LOANS}.withIndex("by_reader", (q) => q.eq("reader", r).eq("state", "out"))); return [ns(await mergedStream(list, ["at"]).take(2)), ns(await mergedStream(list, ["at"]).take(3))];`, "list"],
+    bag: [`const by = { all: ${LOANS}.withIndex("by_at") }; return [ns(await by.all.take(2)), ns(await by.all.take(3))];`, "by"],
+    untyped: [`const q: any = ${LOANS}; return [ns(await q.withIndex("by_reader", (x: any) => x.eq("reader", "ana")).collect()), ns(await q.withIndex("by_reader", (x: any) => x.eq("reader", "bo")).collect())];`, "q"],
+    helped: [`const q = loansOf(ctx); return [ns(await q.order("desc").take(2)), ns(await q.order("asc").take(3))];`, "q"],
+    given: [`return await bothOf(${LOANS}.withIndex("by_at"));`, "given"],
+    loose: [`return anyOf(${LOANS}.withIndex("by_at"));`, "some"],
+    apart: [`const { q } = { q: ${LOANS} }; return [ns(await q.withIndex("by_at").order("desc").take(1)), ns(await q.withIndex("by_at").take(1))];`, "q"],
+  } satisfies Record<string, [string, string]>;
+  const HELPERS = `function loansOf(ctx: QueryCtx) { return stream(ctx.db, schema).query("loans").withIndex("by_at"); }
+type Loans = ReturnType<typeof loansOf>;
+async function bothOf(given: Loans) { return [ns(await given.order("desc").take(2)), ns(await given.take(2))]; }
+async function anyOf(some: any) { return [ns(await some.order("desc").take(2)), ns(await some.take(2))]; }
+`;
+
+  it("a stream that is used more than once, or where that may run again, is an item", async () => {
+    const fns = Object.fromEntries(Object.entries(reused).map(([k, x]) => [k, x[0]]));
+    const a = await app("reused-streams", run(fns) + HELPERS, files);
+    const items = manual(a).filter((f) => f.code === "stream-reused").map((f) => /^`(\w+)`/.exec(f.message)?.[1]);
+    expect(items.sort()).toEqual(Object.values(reused).map((x) => x[1]).sort());
+    // (Four stay async too: what they await was not followed to a read.)
+    expect(manual(a).filter((f) => f.code !== "stream-reused").map((f) => f.message.split(" stays async")[0])).toEqual(["mutation bag", "mutation given", "mutation loose", "mutation apart"]);
+    // Each does differ (an answer or an error of its own), or its item is for nothing: the original reads all of them.
+    const { out } = await answers(a, fns);
+    for (const [fn, x] of Object.entries(out)) expect(x.original[1], fn).toHaveProperty("value");
+    expect(Object.keys(holes(out)).sort()).toEqual(Object.keys(fns).sort());
+  }, 60_000);
+
+  it("a stream that is used once where it is made converts without one", async () => {
+    const fns = {
+      // In a branch, at the head of a loop, and in the callback or the loop that makes it.
+      branch: `const up = ${LOANS}.withIndex("by_at"); return READERS.length > 2 ? ns(await up.take(4)) : [];`,
+      head: `const q = ${LOANS}.withIndex("by_at"); const out: number[] = []; for await (const d of q) out.push(d.n); return out;`,
+      inside: `const out: number[] = []; for (const r of READERS) { const q = ${LOANS}.withIndex("by_reader", (x) => x.eq("reader", r)); out.push(...ns(await q.take(2))); } return out;`,
+      made: `const db = stream(ctx.db, schema); const of = () => db.query("loans").withIndex("by_at"); return [ns(await of().order("desc").take(2)), ns(await of().take(2))];`,
+      rows: `const rows = await ${LOANS}.withIndex("by_at").collect(); return [rows.length, ns(rows)];`,
+      listed: `const list = [${LOANS}.withIndex("by_at")]; if (!list.length) return []; return ns(await mergedStream(list, ["at"]).take(5));`,
+      plain: `const q = ctx.db.query("docs"); return [(await q.collect()).length];`,
+    };
+    const a = await app("streams-once", run(fns) + HELPERS.replace(/^async function .*\n/gm, ""), files);
+    expect(manual(a)).toEqual([]);
+    const { out } = await answers(a, fns);
+    expect(holes(out)).toEqual({});
+    for (const [fn, x] of Object.entries(out)) expect(x.original[1], fn).toHaveProperty("value");
+  }, 60_000);
+
+  it("a merge of what is no index range is an item: `mergeStreams` refuses it", async () => {
+    const of = (r: string) => `${LOANS}.withIndex("by_reader", (q) => q.eq("reader", "${r}"))`;
+    const fns = {
+      nested: `return ns(await mergedStream([mergedStream([${of("ana")}, ${of("bo")}], ["state", "at"]), ${of("cy")}], ["state", "at"]).take(9));`,
+      named: `const two = mergedStream([${of("ana")}, ${of("bo")}], ["state", "at"]); return ns(await mergedStream([two, ${of("cy")}], ["state", "at"]).take(9));`,
+      untyped: `const two: any = mergedStream([${of("ana")}, ${of("bo")}], ["state", "at"]); return ns(await mergedStream<any>([two, ${of("cy")}], ["state", "at"]).take(9));`,
+      listed: `const list = READERS.map((r) => mergedStream([${LOANS}.withIndex("by_reader", (q) => q.eq("reader", r))], ["state", "at"])); return ns(await mergedStream(list, ["state", "at"]).take(9));`,
+    };
+    const a = await app("nested-merges", run(fns), files);
+    expect(manual(a).map((f) => f.code)).toEqual(Object.keys(fns).map(() => "merged-stream"));
+    const { out } = await answers(a, fns);
+    for (const [fn, x] of Object.entries(out)) {
+      expect(x.original[1], fn).toHaveProperty("value");
+      expect(x.converted[1], fn).toMatchObject({ error: expect.stringContaining("is not a query") });
+    }
   }, 60_000);
 });

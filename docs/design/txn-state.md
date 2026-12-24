@@ -366,11 +366,23 @@ const page = mergeStreams([
   inside the page re-runs the query; one after the end does not. `endCursor` works as in `paginate`, so the clients' paginated hooks
   need no change.
 - **Rows read.** At most `N + 1 + k·b` for a page of `N` from `k` streams read in batches of `b`, plus what `.filter()` drops. The first batch
-  is about `max(8, 2(N+1)/k)`, at most `N + 1`. For 3 streams and a page of 50: 153 rows at most.
+  is about `max(8, 2(N+1)/k)`, at most `N + 1`. For 3 streams and a page of 50: 153 rows at most. `maximumRowsRead` is shared: the first
+  batch is at most `maximumRowsRead / k`, and at least 1.
+- **A page that ends early** (`maximumRowsRead`, `maximumBytesRead`) skips nothing. On bytes it ends after its last document, as a page of
+  one query does. On rows it ends at the last place that no stream has more of: where one stream's filter dropped a document, another
+  stream may have the same one and keep it, so that place is not done until the next is reached.
 - **A document in two streams** is returned once. convex-helpers returns it twice; the item says so.
 - **Codemod.** `stream(ctx.db, schema)` (and `paginator`, the same function) becomes `ctx.db`, and `mergedStream(streams, order)` becomes
   `mergeStreams`. `for await` over either reads `.collect()`. `filterWith`, `map`, `flatMap`, `distinct` and `narrow` stay manual, each with an item
   where it is called; so does a `stream` over a database that is not `ctx.db`.
+- **A stream that is used again** (`src/migrate/streams.ts`). `.withIndex()` and `.order()` of convex-helpers give a new stream, and one may be
+  read twice. A query of Ember changes itself and is read once, so `const up = q.order("asc"), down = q.order("desc")` would read both in one
+  order without a word. A name that has a stream (or a list, a member or a promise of one) converts when it is used once, where that runs
+  once for each value of it; else it is a manual item (`stream-reused`) that asks for a function that makes the query anew. Known by the
+  type, and by what the name is given where the type is `any`.
+- **A merge of a merge**, or of what `.distinct()` and the like give, is a manual item: `mergeStreams` takes index ranges only.
+- **What a page says.** A last page that is exactly full has `isDone: true` (convex-helpers says `false`, and an empty page follows); there
+  is no `pageStatus` nor `splitCursor`; and `take(0)` gives `[]`, not every document. The item says these too.
 
 Acceptance: 3 ranges paginated under random concurrent inserts and deletes against an oracle, with no gap and no duplicate; the same
 under pinned `endCursor`; one reactive test over a WebSocket; the rows-read bound asserted from the usage counters.

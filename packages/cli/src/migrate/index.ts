@@ -27,6 +27,7 @@ import { renderReport } from "./report.ts";
 import { reportReservedTables } from "./reserved-tables.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
+import { streamItems } from "./streams.ts";
 import { stateReadsItems, triggersItem } from "./trigger-writes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
@@ -411,6 +412,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   lostModules();
   inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => {
     a.reportBlocked();
+    streamItems(a);
     triggersItem(a);
     stateReadsItems(a);
     dbUsesItem(a);
