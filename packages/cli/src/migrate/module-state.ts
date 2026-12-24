@@ -12,7 +12,7 @@
 // @freecorps/ember-server), so a write that was not seen throws (`caught`: where a `try` has what it throws, which has an item of its own).
 import ts from "typescript";
 import { inType, isAsync, isFnNode, keyOf, LOGICAL, LOGICAL_ASSIGN, paramsOf, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
-import { outer } from "./held.ts";
+import { isNull, outer, SAME } from "./held.ts";
 import { isTest } from "./references.ts";
 
 /** One that is refused: `at`, where it is declared; `use`, the first use that is not known to be safe; `refs`, all that name it; `whole`, where its module or its class is taken whole. */
@@ -34,6 +34,8 @@ interface Home {
   /** What a package made: a method that is not known is refused only when it may keep something. */
   isPackages?: boolean | undefined;
 }
+/** The names that a test has found to be something: by a member of them that it read, or since it is true. */
+type Found = Map<ts.Declaration, "read" | "true">;
 interface Query {
   seen: Map<ts.Node, Set<string>>;
   back: Set<string>;
@@ -231,58 +233,92 @@ export class ModuleState {
       const p = outer(r).parent;
       return ts.isBinaryExpression(p) && p.left === outer(r) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && isConstantValue(p.right) && ts.isExpressionStatement(p.parent);
     };
-    // (A test, or an argument of `console`, that cannot fail or leave anything: names, texts, and members of what is there by
-    // what it is made of, or that the test before has read already. A spread runs the getters of what it is given.)
-    const isIdle = (e: ts.Expression, read: ReadonlySet<string>): boolean => !this.a.held.unsafe(e, (n) => read.has(n.getText()) || ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) && read.has(`${skipOuter(n.expression).getText()}?`)), true);
-    const isQuiet = (s: ts.Statement, read: ReadonlySet<string> = new Set()): boolean => {
-      if (ts.isBlock(s)) return s.statements.every((x) => isQuiet(x, read));
+    // (A test, or an argument of `console`, that cannot fail or leave anything: literals, names, and a member of a name that
+    // the test has just found, as `isPlain` says; in a test, what asks one of these whether it is there or the same.)
+    const isIdle = (e: ts.Expression, at: ts.Node, found: Found): boolean => this.a.held.isPlain(e, at, (x) => ts.isPropertyAccessExpression(x) && !this.a.references.isGetter(x) && this.isFound(x.expression, found));
+    const isAsked = (e: ts.Expression, at: ts.Node, found: Found): boolean => {
+      const x = skipOuter(e);
+      const to = (y: ts.Expression): boolean => isAsked(y, at, found);
+      if (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.ExclamationToken) return to(x.operand);
+      if (ts.isBinaryExpression(x) && (LOGICAL.has(x.operatorToken.kind) || SAME.has(x.operatorToken.kind))) return to(x.left) && to(x.right);
+      return isIdle(x, at, found);
+    };
+    const isQuiet = (s: ts.Statement, at: ts.Node, found: Found = new Map()): boolean => {
+      if (ts.isBlock(s)) return s.statements.every((x) => isQuiet(x, at, found));
       if (!ts.isExpressionStatement(s)) return false;
       const e = skipOuter(s.expression);
       if (ts.isBinaryExpression(e)) return refs.some((r) => outer(r) === e.left && isSet(r));
-      return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && this.isGlobal(e.expression) && e.arguments.every((x) => isIdle(x, read));
+      return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && this.isGlobal(e.expression) && e.arguments.every((x) => isIdle(x, at, found));
     };
-    /** The members that `e` reads whatever it answers: `d!.name` and `d!.name.length` of `d!.name.length > 1`. */
-    const reads = (e: ts.Expression, to: Set<string>, isTrue = false): void => {
+    /**
+     * The names that are something once `e` was asked: whatever it answered, since a member of it was read (`d!.name.length > 1`),
+     * or, with `isTrue`, since it is true (`d && !told`, `d !== null` of what `ctx.db` gave).
+     */
+    const finds = (e: ts.Expression, to: Found, isTrue: boolean): void => {
       const x = skipOuter(e);
-      // (`d && !told`: something, whose members may be read. Said as `d?`.)
-      if (isTrue && ts.isIdentifier(x)) to.add(`${x.text}?`);
-      if (isTrue && ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return reads(x.left, to, true), reads(x.right, to, true);
-      if (ts.isBinaryExpression(x)) {
-        reads(x.left, to);
-        if (!LOGICAL.has(x.operatorToken.kind)) reads(x.right, to);
-      } else if (ts.isPrefixUnaryExpression(x)) reads(x.operand, to);
-      else if (ts.isPropertyAccessExpression(x) && !x.questionDotToken) {
-        to.add(x.getText());
-        reads(x.expression, to);
+      const find = (y: ts.Expression, how: "read" | "true"): unknown => ((d) => d && to.get(d) !== "read" && to.set(d, how))(this.declared(y));
+      if (isTrue) find(x, "true");
+      if (ts.isPropertyAccessExpression(x) && !x.questionDotToken) find(x.expression, "read"), finds(x.expression, to, false);
+      else if (ts.isPrefixUnaryExpression(x)) {
+        const y = skipOuter(x.operand);
+        const isTwice = [x, y].every((z) => ts.isPrefixUnaryExpression(z) && z.operator === ts.SyntaxKind.ExclamationToken);
+        finds(isTwice ? (y as ts.PrefixUnaryExpression).operand : y, to, isTrue && isTwice); // (`!!d && !told`)
+      }
+      else if (ts.isBinaryExpression(x)) {
+        const op = x.operatorToken.kind;
+        const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
+        const other = isNull(x.left) ? x.right : isNull(x.right) ? x.left : undefined;
+        if (isTrue && other && (op === ts.SyntaxKind.ExclamationEqualsToken || (op === ts.SyntaxKind.ExclamationEqualsEqualsToken && this.isOfDb(other)))) find(other, "true");
+        finds(x.left, to, isTrue && isAnd);
+        if (!LOGICAL.has(op) || (isTrue && isAnd)) finds(x.right, to, isTrue && isAnd);
       }
     };
     const isTold = (r: ts.Expression): boolean => {
       let x: ts.Expression = outer(r);
-      const read = new Set<string>();
+      const found: Found = new Map();
       for (let p = x.parent; ; x = outer(p as ts.Expression), p = x.parent) {
+        const op = ts.isBinaryExpression(p) ? p.operatorToken.kind : undefined;
+        const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
         // (`!(d && !told)`, `(d && !told) || on`: it no longer says that `d` is something.)
-        if (!ts.isIfStatement(p) && !(ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)) for (const y of read) if (y.endsWith("?")) read.delete(y);
+        if (!ts.isIfStatement(p) && !isAnd) for (const [y, how] of found) if (how === "true") found.delete(y);
         if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) continue;
         // (What comes after it in the test runs or not by what it says.)
-        if (ts.isBinaryExpression(p) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(p.operatorToken.kind) && (p.right === x || isIdle(p.right, read))) {
+        if (ts.isBinaryExpression(p) && (isAnd || op === ts.SyntaxKind.BarBarToken) && (p.right === x || isAsked(p.right, p, found))) {
+          const other = p.right === x ? p.left : p.right;
           // (`d!.name.length > 1 && !told`: that is read whoever asks.)
-          if (p.right === x && !mentions(p.left, (n) => ts.isCallExpression(n))) reads(p.left, read, p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken);
+          if ((p.right === x || isAnd) && !mentions(other, (n) => ts.isCallExpression(n) || ts.isNewExpression(n) || (ts.isExpression(n) && writeOf(n) !== undefined))) finds(other, found, isAnd);
           continue;
         }
         break;
       }
       const s = x.parent;
       if (!ts.isIfStatement(s) || s.expression !== x || s.elseStatement) return false;
-      if (isQuiet(s.thenStatement, read)) return true;
+      if (isQuiet(s.thenStatement, s, found)) return true;
       const f = fnOf(s);
       const only = ts.isBlock(s.thenStatement) && s.thenStatement.statements.length === 1 ? s.thenStatement.statements[0]! : s.thenStatement;
       if (!ts.isReturnStatement(only) || only.expression || !f?.body || s.parent !== f.body || (f as ts.FunctionDeclaration).asteriskToken) return false;
       const all = (f.body as ts.Block).statements;
-      return all.slice(all.indexOf(s) + 1).every((y) => isQuiet(y));
+      return all.slice(all.indexOf(s) + 1).every((y) => isQuiet(y, s));
     };
     let v: ts.Node = d;
     while (!ts.isSourceFile(v) && !ts.isVariableStatement(v)) v = v.parent;
     return ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && ts.isVariableStatement(v) && ts.isSourceFile(v.parent) && isConstantValue(init) && refs.every((r) => isSet(r) || (!isTarget(r) && isTold(r)));
+  }
+  /** What a name was declared as; undefined for anything else. */
+  private declared(e: ts.Expression): ts.Declaration | undefined {
+    const x = skipOuter(e);
+    return ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+  }
+  private isFound(e: ts.Expression, found: Found): boolean {
+    const d = this.declared(e);
+    return !!d && found.has(d);
+  }
+  /** `const d = await ctx.db.get(id)`, `.first()`, `.unique()`, with no type said: a row, or \`null\`. */
+  private isOfDb(e: ts.Expression): boolean {
+    const d = this.declared(e);
+    const init = d && ts.isVariableDeclaration(d) && !d.type && ts.isIdentifier(d.name) && !this.a.reassigned(d) && d.initializer;
+    const x = init && ts.isAwaitExpression(init) ? init.expression : undefined;
+    return !!x && ts.isCallExpression(x) && (this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x)) && /\.(get|first|unique)$/.test(x.expression.getText());
   }
   private firstOf(refs: readonly ts.Expression[], home: Home, d: ts.Node): Query {
     const q = newQuery();

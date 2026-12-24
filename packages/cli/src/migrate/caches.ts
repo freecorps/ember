@@ -8,7 +8,7 @@
 // Here too: what a module-level variable keeps of the database (documents as much as Promises). One isolate serves
 // several shards, so one tenant's rows could answer another's call: every function that touches it stays as it was.
 import ts from "typescript";
-import { inType, isAsync, promiseText, isFnNode, keyOf, lazy, LOGICAL, norm, paramsOf, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
+import { inType, isAsync, promiseText, isFnNode, keyOf, lazy, LOGICAL, norm, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
@@ -70,6 +70,7 @@ const GIVES = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestion
 /** The name of what `const { a: x } = o` or `const [x] = o` takes; undefined for the rest, or a name that is computed. */
 const keyIn = (el: ts.BindingElement): string | undefined => (el.dotDotDotToken ? undefined : ts.isArrayBindingPattern(el.parent) ? String(el.parent.elements.indexOf(el)) : keyOf(el.propertyName ?? el.name));
 const accessOf = (n: ts.Node): ts.PropertyAccessExpression | undefined => (ts.isPropertyAccessExpression(n.parent) && n.parent.name === n ? n.parent : undefined);
+const exported = (v: ts.VariableDeclaration): boolean => ts.isVariableStatement(v.parent.parent) && !!ts.getModifiers(v.parent.parent)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
 const HARMLESS = new Set(["has", "delete", "clear", "keys"]);
 export const MODULE_WHY = "one isolate serves several shards, so one tenant's rows could answer another's call. Make it inside the function, or in a module-level `WeakMap` keyed by `ctx`";
 
@@ -513,7 +514,6 @@ export class Caches {
       if (m === "values" && !inner && this.awaitedTogether(call)) return void this.reads.set(call, c);
       lost(call);
     };
-    const exported = (v: ts.VariableDeclaration) => ts.isVariableStatement(v.parent.parent) && !!ts.getModifiers(v.parent.parent)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
     const weak: ts.Node[] = [];
 
     if (ts.isPropertySignature(root)) {
@@ -572,9 +572,9 @@ export class Caches {
    * (`{ ids: Id[]; run?: Run }`). Not one that the app calls by itself (`ship(ctx, { run })`), which Convex allowed. (What
    * the `input` of its builder adds under the same name is followed from where the app makes it.)
    */
-  private isSentTo(v: ts.ParameterDeclaration, f: FnNode, [key]: Path): boolean {
+  private isSentTo(v: ts.ParameterDeclaration, f: FnNode, path: Path): boolean {
     const a = this.a;
-    if (paramsOf(f)[1] !== v || v.dotDotDotToken || v.initializer || !isField(key) || !this.isLeft(v)) return false;
+    if (paramsOf(f)[1] !== v || v.dotDotDotToken || v.initializer || !isField(path[0]) || !this.isLeft(v, path)) return false;
     const own = outer(f as ts.Expression).parent;
     const o = ts.isPropertyAssignment(own) && keyOf(own.name) === "handler" ? own.parent : ts.isMethodDeclaration(f) && keyOf(f.name) === "handler" ? f.parent : undefined;
     const call = o ? (ts.isObjectLiteralExpression(o) ? outer(o).parent : undefined) : own;
@@ -583,28 +583,47 @@ export class Caches {
     // (Its name is given to nothing that could call it: a reference to it is by `api`.)
     return ts.isExportAssignment(d) ? false : ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && !a.references.of(d).length && !a.references.exposed(d);
   }
-  /** Whether a function leaves what it is given as it is: it reads members of it, spreads it, or hands it to one that does the same. */
-  private isLeft(v: ts.ParameterDeclaration, seen = new Set<ts.Node>()): boolean {
+  /**
+   * Whether the functions that have what `v` holds leave what `path` leads to in it as it was sent, with every other name of
+   * it. What is accepted: to read a member, to ask whether it is there, to give it another name, to copy it (what the copy
+   * holds deeper is the same, and is followed), to put it in an object that is written out, and to hand it to a function of
+   * the app, which is followed too. Anything else may write to it, or hand it to who does.
+   */
+  private isLeft(v: ts.ParameterDeclaration | ts.VariableDeclaration | ts.BindingElement, path: Path, seen = new Set<string>()): boolean {
     const a = this.a;
-    if (seen.has(v)) return true;
-    seen.add(v);
-    if (v.dotDotDotToken) return false;
-    const names = (n: ts.BindingName): ts.Declaration[] => (ts.isIdentifier(n) ? [n.parent as ts.Declaration] : n.elements.flatMap((y) => (ts.isBindingElement(y) ? names(y.name) : [])));
-    if (!ts.isIdentifier(v.name)) return names(v.name).every((d) => !a.reassigned(d));
-    if (a.reassigned(v)) return false;
-    return a.refsOf(v).every((r) => {
-      let x = outer(r);
+    if (!isField(path[0])) return true; // (What it leads to: no map, and nothing in one, is sent.)
+    const key = `${a.where(v)} ${v.pos} ${path.join("\n")}`;
+    if (seen.has(key)) return true;
+    seen.add(key);
+    if (ts.isObjectBindingPattern(v.name)) {
+      const isNamed = v.name.elements.some((el) => !el.dotDotDotToken && keyIn(el) === path[0]);
+      return v.name.elements.every((el) => {
+        const name = keyIn(el);
+        if (el.dotDotDotToken) return isNamed || path.length < 2 || this.isLeft(el, path, seen);
+        return name !== undefined && (name !== path[0] || this.isLeft(el, path.slice(1), seen));
+      });
+    }
+    if (!ts.isIdentifier(v.name) || (ts.isVariableDeclaration(v) && exported(v))) return false;
+    const isKept = (e: ts.Expression, [name, ...rest]: Path): boolean => {
+      const x = outer(e);
       const p = x.parent;
-      if (ts.isPropertyAccessExpression(p) && p.expression === x) {
-        while (ts.isPropertyAccessExpression(x.parent) && x.parent.expression === x) x = outer(x.parent);
-        return writeOf(x) === undefined && !ts.isDeleteExpression(x.parent);
+      if (!isField(name) || inType(x)) return true;
+      if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === x) {
+        const m = ts.isPropertyAccessExpression(p) ? p.name.text : ts.isStringLiteralLike(skipOuter(p.argumentExpression)) ? (skipOuter(p.argumentExpression) as ts.StringLiteralLike).text : undefined;
+        const at = outer(p);
+        return m !== undefined && (m !== name || (writeOf(at) === undefined && !ts.isDeleteExpression(at.parent) && isKept(p, rest)));
       }
-      if (ts.isSpreadAssignment(p)) return true;
-      if (ts.isVariableDeclaration(p)) return !ts.isIdentifier(p.name) && names(p.name).every((d) => !a.reassigned(d));
+      if (ts.isSpreadAssignment(p)) return !rest.length || isKept(p.parent, [name, ...rest]);
+      if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) return keyOf(p.name) !== undefined && isKept(p.parent as ts.Expression, [keyOf(p.name)!, name, ...rest]);
+      if (ts.isVariableDeclaration(p)) return this.isLeft(p, [name, ...rest], seen);
+      if (testOf(x) || ts.isExpressionStatement(p) || ts.isTypeOfExpression(p)) return true;
+      if (ts.isAwaitExpression(p) || (ts.isConditionalExpression(p) && p.condition !== x) || (ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind))) return isKept(p, [name, ...rest]);
       const f = ts.isCallExpression(p) && p.expression !== x && !p.arguments.some(ts.isSpreadElement) ? a.functionOf(p.expression) : undefined;
-      const to = f && paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)];
-      return !!to && this.isLeft(to, seen);
-    });
+      if (!f || usesArguments(f) || paramsOf(f).some((q) => q.dotDotDotToken)) return false;
+      const to = paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)];
+      return !to || this.isLeft(to, [name, ...rest], seen);
+    };
+    return a.refsOf(v as ts.VariableDeclaration).every((r) => isKept(r, path));
   }
   private isMap(e: ts.Expression): boolean {
     return this.parts(this.a.checker.getTypeAtLocation(e)).some((p) => MAPS.has(p.getSymbol()?.name ?? ""));

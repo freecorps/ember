@@ -377,6 +377,8 @@ describe("what a rule accepts, and nothing beside it", () => {
   const NEW = 'await ctx.db.insert("items", { name: "new" });';
   /** A `catch` that leaves inside another one, whose call goes on to write and to load again. */
   const inner = (body: string, before = "") => f(`${before} const out: string[] = []; try { for (const k of ids) { ${body} } } catch { out.push("none"); } ${NEW} ${LOOP} return out;`);
+  /** The same in a function that is given something more. */
+  const through = (then: string, param: string, given: string) => `async function go(ctx: MutationCtx, ids: ItemId[], id: ItemId, ${param}) {\n  const out: string[] = []; try { for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch { ${then} } } } catch { out.push("none"); } ${NEW} ${LOOP} return out;\n}\n${f(`return await go(ctx, ids, id, ${given});`)}`;
   const ends = (then: string, before = 'const last = (await ctx.db.get(id)) as Item | null;') => inner(`try { out.push((await known(ctx, k)).name); } catch { ${then} }`, before);
   it.each<[string, string]>([
     ["reads a member of what is not there", ends("return last!.name;")],
@@ -392,13 +394,44 @@ describe("what a rule accepts, and nothing beside it", () => {
     ["has a `finally` that leaves the loop", f(`const out: string[] = []; for (const k of ids) { try { out.push((await known(ctx, k)).name); } catch { return out; } finally { break; } } ${NEW} ${LOOP} return out;`)],
     ["has a `finally` that leaves a loop by its name", f(`const out: string[] = []; all: for (const k of ids) { for (const x of ids) { try { out.push((await known(ctx, x)).name + k); } catch { return out; } finally { break all; } } } ${NEW} ${LOOP} return out;`)],
     ["has a `finally` that writes and loads it again", f(`const out: string[] = []; try { out.push((await known(ctx, id)).name); } catch { return "?"; } finally { ${NEW} try { out.push((await known(ctx, id)).name); } catch (e) { await log(ctx, (e as Error).message); } } return out;`)],
+    ["reads what an object holds by a cast", ends("return s.row.name;", "const s = { row: (await ctx.db.get(id)) as Item };")],
+    ["reads what a helper puts in an object by a cast", `const held = (row: Item | null) => ({ row: row as Item });\n${ends("return s.row.name;", "const s = held((await ctx.db.get(id)) as Item | null);")}`],
+    ["reads a member of an `any` that a function takes as a row", through("return row.name;", "row: Item", "(await ctx.db.get(id)) as any")],
+    ["reads what an object holds by a `!`", ends("return s.row.name;", "const x = (await ctx.db.get(id)) as Item | null; const s = { row: x! };")],
+    ["reads an entry of a list that an object holds", ends("return s.first.name;", "const rows = [(await ctx.db.get(id)) as Item]; const s = { first: rows[ids.length] };")],
+    ["reads what a box is given by a cast", `class Box { constructor(readonly row: Item) {} }\n${ends("return s.row.name;", "const s = new Box((await ctx.db.get(id)) as Item);")}`],
+    ["reads a field that a class says is there", `class Box { row!: Item; }\n${ends("return s.row.name;", "const s = new Box();")}`],
+    ["reads a member of an `any` under a type", ends("return s.name;", "const raw: any = await ctx.db.get(id); const s: Item = raw;")],
+    ["reads what an object is given later by a cast", ends("return s.row.name;", 'const s = { row: { name: "a" } as Item }; s.row = (await ctx.db.get(id)) as Item;')],
+    ["reads a member of what a check that checks nothing says is there", `const isItem = (x: Item | null): x is Item => x !== undefined;\n${ends("return x.name;", 'const x = (await ctx.db.get(id)) as Item | null; if (!isItem(x)) return "no";')}`],
+    ["reads a member of what an assertion that asserts nothing says is there", `function sureOf(x: Item | null): asserts x is Item {}\n${ends("return x.name;", "const x: Item | null = (await ctx.db.get(id)) as Item | null; sureOf(x);")}`],
+    ["reads a member of what the call made", ends("return s.n;", "const s = { n: 1 };")],
+    ["gives a name that is declared after the `try`", ends("return late;").replace(LOOP, `const late = "a"; ${LOOP}`)],
+    ["writes a symbol that a cast says is a text", ends("return `none of ${mark}`;", 'const mark = Symbol("a") as unknown as string;')],
+    ["writes a text that it is given", through("console.warn(`none of ${s}`); return s;", "s: string", 'Symbol("a") as any')],
+    ["adds a text to what it is given", through('return "none of " + s;', "s: string", 'Symbol("a") as any')],
+    ["writes an `any` under a type", ends("return `none of ${s}`;", 'const raw: any = Symbol("a"); const s: string = raw;')],
   ])("a `catch` that ends the call, and %s: stays", (_, source) => {
     stays(ONE + source, /it reads a table that \w+ \(a\.ts:\d+\) writes/);
+  });
+  it.each<[string, string]>([
+    ["with no validator", ""],
+    ["that are checked for nothing", "args: { who: v.any() }, "],
+  ])("a `catch` that ends the call, and reads a member of the arguments, %s: stays", (_, args) => {
+    const source = f(`const out: string[] = []; try { try { out.push((await known(ctx, id)).name); } catch { return who.name; } } catch { out.push("none"); } ${NEW} ${LOOP} return out;`);
+    const r = run(`import { v } from "convex/values";\n${ONE}${source.replace("{ handler", `{ ${args}handler`).replace(ARGS, "{ ids, id, who }: { ids: ItemId[]; id: ItemId; who: { name: string } }")}`);
+    expect(r.why).toMatch(/it reads a table that \w+ \(a\.ts:\d+\) writes/);
+    expect(r.out).toContain("handler: async (ctx");
   });
   it.each<[string, string]>([
     ["gives a text", ends('return "?";')],
     ["gives a name, and logs", ends('console.warn("none", k, id); return out;')],
     ["gives nothing", ends("return;")],
+    ["gives an object that is written out", ends('return { ok: false, id, of: [k, -1, null] };')],
+    ["gives a name that a test has found, whole", ends('return last;')],
+    ["writes a text of what is made as one", ends('console.warn(`${what}: none`, last); return "none of " + what + n;', 'const last = (await ctx.db.get(id)) as Item | null; const what = "a"; const n = 2 * 3;')],
+    ["gives what a function is given", through("return s;", "s: string", '"a"')],
+    ["gives a constant of the module", `const NONE = "none";\n${ends("return NONE;")}`],
   ])("a `catch` that ends the call inside another one, and %s: converts", async (_, source) => {
     await converts(ONE + source);
   });
@@ -424,7 +457,12 @@ ${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}`;
     ["read by a `code` that counts, a number by its type", ODD + caught("out.push((e as Odd).code);")],
     ["read by a member that a cast says is a text", OF + caught("out.push((e as unknown as { of: string }).of === last); last = (e as unknown as { of: string }).of;", "let last: unknown;")],
     ["read by a `message` that is an object", LISTED + caught("out.push((e as any).message === last); last = (e as any).message;", "let last: unknown;")],
+    ["read by a `message` that is an object, which a cast says is a text", LISTED + caught("out.push((e as Error).message === last); last = (e as Error).message;", "let last: unknown;")],
     ["taken as text, by a class that counts", WRITTEN + caught("out.push(`${e}`);")],
+    ["taken as text, by a class that counts under a quoted name", WRITTEN.replace("toString()", '["toString"]()') + caught("out.push(`${e}`);")],
+    ["taken as text, by a class whose function is put there later", `${WRITTEN.replace("toString() {", "text() {").replace("async function odd", 'Odd.prototype.toString = function () { return "odd"; };\nasync function odd')}${caught("out.push(`${e}`);")}`],
+    ["logged as text, by a class whose value counts", WRITTEN.replace("toString()", "valueOf()") + caught('console.log("no " + e); out.push((e as Error).message);')],
+    ["taken as text, by a class whose `name` counts", WRITTEN.replace("toString()", "get name()") + caught("out.push(`${e}`);")],
     ["logged as text, by a class that counts", WRITTEN + caught('console.log("no " + e); out.push((e as Error).message);')],
     ["logged in a template, by a class that counts", WRITTEN + caught("console.log(`no ${e}`); out.push((e as Error).message);")],
   ])("an error that is %s: stays", (_, source) => {
@@ -444,6 +482,7 @@ ${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}`;
   it.each<[string, string, RegExp]>([
     ["the same load, under a key that another one's may be", pair('"s:" + s', 'const two = (ctx: QueryCtx, s: string, n: number) => memoized(ctx, "s:draft:" + s, () => by(ctx, s));'), /another load may have its key \(a\.ts:\d+\)/],
     ["the same load, under a key with a name more", pair("`s:${s}`", "const two = (ctx: QueryCtx, s: string, n: number) => memoized(ctx, `s:${s}:${n}`, () => by(ctx, s));"), /another load may have its key \(a\.ts:\d+\)/],
+    ["the same load by its words, of a part of the key in one and of the whole in the other", `${BY}${MEMO}const one = (ctx: QueryCtx, id: ItemId, n: number) => { const s = \`x:\${id}\`; return memoized(ctx, \`\${s}:\${n}\`, () => by(ctx, s)); };\nconst two = (ctx: QueryCtx, id: ItemId, n: number) => { const s = \`x:\${id}:\${n}\`; return memoized(ctx, s, () => by(ctx, s)); };\n${f('const out: string[] = []; try { out.push((await one(ctx, id, 1)).name); } catch { out.push("?"); } try { out.push((await two(ctx, id, 1)).name); } catch (e) { out.push((e as Error).message); } return out;', "query")}`, /another load may have its key \(a\.ts:\d+\)/],
     ["the same load, of a number and of a text", pair("`s:${s}`", "const two = (ctx: QueryCtx, _: string, n: number) => memoized(ctx, `s:${n}`, () => by(ctx, n));"), /another load may have its key \(a\.ts:\d+\)/],
     ["two texts, and the sign between them may be in one", `${BY}${MEMO}const two = (ctx: QueryCtx, s: string, t: string) => memoized(ctx, \`\${s}|\${t}\`, () => by(ctx, s, t));\n${f('const out: string[] = []; for (const [s, t] of [["1|2", "3"], ["1", "2|3"]] as [string, string][]) { try { out.push((await two(ctx, s, t)).name); } catch (e) { out.push((e as Error).message); } } return out;', "query")}`, /what its key says is not known/],
     ["a name that is a number or a text", `${BY}${MEMO}const two = (ctx: QueryCtx, id: ItemId, s: string | number) => memoized(ctx, \`\${id}:\${s}\`, () => by(ctx, s, typeof s));\n${f('const out: string[] = []; for (const s of [1, "1"]) { try { out.push((await two(ctx, id, s)).name); } catch (e) { out.push((e as Error).message); } } return out;', "query")}`, /what its key says is not known/],
@@ -455,6 +494,7 @@ ${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}`;
     stays(source, why);
   });
   it.each<[string, string]>([
+    ["written twice with the same part of its key", `${BY}${MEMO}const one = (ctx: QueryCtx, id: ItemId, n: number) => { const s = \`x:\${id}\`; return memoized(ctx, \`\${s}:\${n}\`, () => by(ctx, s)); };\nconst two = (ctx: QueryCtx, of: ItemId, n: number) => { const s = \`x:\${of}\`; return memoized(ctx, \`\${s}:\${n}\`, () => by(ctx, s)); };\n${f('const out: string[] = []; try { out.push((await one(ctx, id, 1)).name); } catch { out.push("?"); } try { out.push((await two(ctx, id, 1)).name); } catch (e) { out.push((e as Error).message); } return out;', "query")}`],
     ["written twice with the same key", pair('"s:" + s', "const two = (ctx: QueryCtx, one: string, n: number) => memoized(ctx, `s:${one}`, () => by(ctx, one));")],
     ["under keys that begin otherwise", pair('"one:" + s', 'const two = (ctx: QueryCtx, s: string, n: number) => memoized(ctx, "two:" + s, () => by(ctx, s));')],
   ])("a failed load %s: converts", async (_, source) => {
@@ -471,13 +511,59 @@ async function ship(ctx: MutationCtx, args: { ids: ItemId[]; run?: Run }) {
   return out;
 }
 `;
+  const MAP = 'new Map([["items:a", lost()]])';
   const g = (body: string, more = "") => `${RUN}${more}export const f = mutation({ args: {}, handler: async (ctx: MutationCtx, args: { ids: ItemId[]; run?: Run }) => { ${body} return await ship(ctx, args); } });\n`;
   it.each<[string, string]>([
     ["by a member", g('(args as any).run = { items: new Map([["items:a", lost()]]) };')],
     ["by `Object.assign`", g('Object.assign(args, { run: { items: new Map([["items:a", lost()]]) } });')],
     ["by another name", g('const all = args as any; all.run = { items: new Map([["items:a", lost()]]) };')],
     ["by a helper", g("fill(args);", 'function fill(args: any) { args.run = { items: new Map([["items:a", lost()]]) }; }\n')],
+    ["by a name that is taken out of them", g(`const { run } = args; if (run) run.items = ${MAP};`)],
+    ["by a name of its parameter", g(`if (run) run.items = ${MAP};`).replace("args: { ids", "{ ids, run }: { ids").replace("ship(ctx, args)", "ship(ctx, { ids, run })")],
+    ["by a name for a member", g(`const run = args.run; if (run) run.items = ${MAP};`)],
+    ["by a name for a name of a member", g(`const run = args.run; const all = run!; all.items = ${MAP};`)],
+    // (Through `any`, where no type says that it is the same field.)
+    ["by a name that is taken out of `any`", g(`const { run } = args as any; if (run) run.items = ${MAP};`)],
+    ["by a name of its parameter, an `any`", g(`if (run) run.items = ${MAP};`).replace("args: { ids: ItemId[]; run?: Run }) => {", "{ ids, run }: any) => {").replace("ship(ctx, args)", "ship(ctx, { ids, run })")],
+    ["by a name of its parameter, an `any` that is renamed", g(`if (all) all.items = ${MAP};`).replace("args: { ids: ItemId[]; run?: Run }) => {", "{ ids, run: all }: any) => {").replace("ship(ctx, args)", "ship(ctx, { ids, run: all })")],
+    ["by an `any` for a member", g(`const run = args.run as any; if (run) run.items = ${MAP};`)],
+    ["by an `any` for a member, by a computed name", g(`const run = args.run as any; const k = "items"; if (run) run[k] = ${MAP};`)],
+    ["by a helper that takes a member as `any`", g("fill(args.run);", `function fill(run: any) { if (run) run.items = ${MAP}; }\n`)],
+    ["by a helper that takes it apart as `any`", g("fill(args);", `function fill({ run }: any) { if (run) run.items = ${MAP}; }\n`)],
+    ["by `Object.assign` to an `any`", g(`Object.assign(args.run as any, { items: ${MAP} });`)],
+    ["by `Object.assign` of a run that is made elsewhere", g("const run = made(); Object.assign(args, { run });", `const made = (): any => ({ items: ${MAP} });\n`)],
+    ["by a copy as `any` that holds the same run", g(`const all = { ...args } as any; all.run.items = ${MAP};`)],
+    ["by the rest of its names as `any`", g(`const { ids, ...rest } = args as any; rest.run.items = ${MAP};`)],
+    ["by an object that holds them as `any`", g(`const all = { args } as any; all.args.run.items = ${MAP};`)],
+    ["by a function of a record", g("OF.fill(args.run);", `const OF: Record<string, any> = { fill: (run: any) => { run.items = ${MAP}; } };\n`)],
+    ["by a function in it", g(`const fill = () => { const run = args.run as any; run.items = ${MAP}; }; fill();`)],
+    ["by a list that holds an `any`", g(`for (const run of [args.run] as any[]) run.items = ${MAP};`)],
+    ["by a member of a member", g(`args.run!.items = ${MAP};`)],
+    ["by a member under a quoted name", g(`args["run"]!["items"] = ${MAP};`)],
+    ["by a member under a name that is computed", g(`const k = "run" as "run"; args[k]!.items = ${MAP};`)],
+    ["by a helper that is given a member", g("if (args.run) fill(args.run);", `function fill(run: Run) { run.items = ${MAP}; }\n`)],
+    ["by a helper that takes it apart", g("fill(args);", `function fill({ run }: { run?: Run }) { if (run) run.items = ${MAP}; }\n`)],
+    ["by a helper that is given all of them as `arguments`", g("const { run } = args as any; if (run) fill(run);", `function fill(_: any) { arguments[0].items = ${MAP}; }\n`)],
+    ["by a helper of another object", g("OF.fill(args.run!);", `const OF = { fill: (run: any) => { run.items = ${MAP}; } };\n`)],
+    ["by a package", g("fill(args.run!);", 'import { fill } from "some-runs";\n')],
+    ["by `Object.assign` to a member", g(`if (args.run) Object.assign(args.run, { items: ${MAP} });`)],
+    ["by a copy that holds the same run", g(`const all = { ...args }; all.run!.items = ${MAP};`)],
+    ["by the rest of its names", g(`const { ids, ...rest } = args; rest.run!.items = ${MAP};`)],
+    ["by an object that holds them", g(`const all = { args }; all.args.run!.items = ${MAP};`)],
+    ["by a list that holds one", g(`for (const run of [args.run!]) run.items = ${MAP};`)],
+    ["by one of two names", g(`const run = args.run ?? newRun(); run.items = ${MAP};`)],
+    ["by taking apart into a member", g(`({ items: args.run!.items } = { items: ${MAP} });`)],
+    ["by who made them anew", g(`(args.run as any) = { items: ${MAP} };`)],
   ])("a handler that puts a run in its own arguments, %s: stays", (_, source) => {
-    stays(source, /not every call of which can be followed|outlives a call|was not converted/);
+    stays(source, /not every call of which can be followed|which stays one of Promises/);
+  });
+  it.each<[string, string]>([
+    ["reads a member", g("const all = args as any; if (all.run && !all.run.names) await log(ctx, 'has');")],
+    ["takes them apart", g("const { run, ids } = args; if (run && !ids.length) return [];").replace("ship(ctx, args)", "ship(ctx, { ids, run })")],
+    ["copies them", g("").replace("ship(ctx, args)", "ship(ctx, { ...args })")],
+    ["writes to another member", g("args.ids = args.ids.slice(1); args.ids.reverse();")],
+    ["hands a member to who reads it", g("await told(ctx, (args as any).run);", "async function told(ctx: MutationCtx, run: any) { const mine = run; if (mine) await log(ctx, 'has'); }\n")],
+  ])("a handler that %s of its arguments: converts", async (_, source) => {
+    await converts(source);
   });
 });
