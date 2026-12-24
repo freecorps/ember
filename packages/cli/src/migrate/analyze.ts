@@ -2975,14 +2975,19 @@ export class Analysis {
     return all?.some((y) => this.candidates.get(y)?.mixed) ? undefined : all;
   }
   /** The returned expressions of `fn`'s own body (`null` for a bare `return;`). */
-  returnsOf(fn: FnNode): Array<ts.Expression | null> {
+  returnsOf(fn: FnNode): ReadonlyArray<ts.Expression | null> {
     if (fn.body && !ts.isBlock(fn.body)) return [fn.body];
+    // (Asked again and again of what many call, which may be long.)
+    const hit = this.returned.get(fn);
+    if (hit) return hit;
     const out: Array<ts.Expression | null> = [];
+    this.returned.set(fn, out);
     forEachDirect(fn, (n) => {
       if (ts.isReturnStatement(n)) out.push(n.expression ?? null);
     });
     return out;
   }
+  private readonly returned = new Map<FnNode, Array<ts.Expression | null>>();
   /** The first return of a function that is not a candidate which stays a Promise (undefined: none). */
   private badReturn(fn: FnNode, depth: number): Klass | undefined {
     for (const r of this.returnsOf(fn)) {

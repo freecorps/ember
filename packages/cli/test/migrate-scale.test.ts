@@ -132,12 +132,19 @@ ${Array.from({ length: n }, (_, i) => `  const s${i}: Shelf = { at: "a", all: []
   const note${i} = async () => { const { name } = await sure(ctx, id); pick(s${i}).at = name; await ctx.db.insert("notes", { name }); };
 `).join("")}${Array.from({ length: n }, (_, i) => `  await Promise.all([note${i}(), note${(i + 1) % n}()]);\n`).join("")}} });
 `;
+/** An object with `n` loads, made by each of `n` handlers and handed to a helper that asks for two of them, by way of another. */
+const desk = (n: number) => `${ITEMS}const once = <T>(load: () => Promise<T>) => { let p: Promise<T> | undefined; return () => (p ??= load()); };
+type Desk = { ${Array.from({ length: n }, (_, i) => `l${i}: () => Promise<Item>;`).join(" ")} };
+function newDesk(ctx: QueryCtx, id: Id): Desk { return { ${Array.from({ length: n }, (_, i) => `l${i}: once(async () => await sure(ctx, id)),`).join(" ")} }; }
+${Array.from({ length: n }, (_, i) => `async function u${i}(desk: Desk) { return (await desk.l${i}()).name + (await desk.l${(i + 1) % n}()).name; }\nconst by${i} = async (desk: Desk) => await u${i}(desk);\n`).join("")}${inTurn(1)}${handlers(n, "mutation", (i) => `const desk = newDesk(ctx, id); await by${i}(desk);`)}`;
 interface Work {
   nodes: number;
   names: number;
   types: number;
   /** How often a node is asked whether it is a name. */
   looks: number;
+  /** The steps by which functions are followed, of which an app has only so many (records.ts). */
+  followed: number;
   out: string;
   manual: string[];
   review: string[];
@@ -156,7 +163,7 @@ function workOf(files: Record<string, string>, most = Infinity): Work {
   try {
     const r = migrateConvex({ src: dir, dryRun: true });
     const of = (severity: string) => r.findings.filter((f) => f.severity === severity).map((f) => `${f.code}: ${f.message}`);
-    return { ...count, out: r.outputs["a.ts"] ?? "", manual: of("manual"), review: of("review") };
+    return { ...count, followed: r.followed, out: r.outputs["a.ts"] ?? "", manual: of("manual"), review: of("review") };
   } finally {
     count.most = Infinity;
     rmSync(join(dir, ".."), { recursive: true, force: true });
@@ -219,6 +226,13 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     expect(large.nodes / small.nodes).toBeLessThan(5);
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
+  });
+  it("grows with the loads of one object and with those who are handed it, not with the one times the other", () => {
+    const [small, large] = [40, 160].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": desk(n) })) as [Work, Work];
+    expect([small, large].map((w) => w.out.match(/= mutation\(\{ args: \{\}, handler: \(ctx/g)?.length)).toEqual([40, 160]);
+    expect(large.followed / small.followed).toBeLessThan(5);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
   });
   it.each<[string, (n: number) => string, RegExp]>([
     ["caught calls, each before the same chain of helpers", caught, /runAll\(/g],

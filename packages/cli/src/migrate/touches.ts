@@ -681,7 +681,7 @@ export class Database {
     const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
     const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
     // (What is asked for already is among what is given there.)
-    const once = (n: ts.Node, xs: () => Array<ts.Expression | null | undefined>): readonly Source[] => {
+    const once = (n: ts.Node, xs: () => ReadonlyArray<ts.Expression | null | undefined>): readonly Source[] => {
       if (seen.has(n)) return [];
       seen.add(n);
       const out = all(...xs());

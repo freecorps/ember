@@ -686,8 +686,8 @@ ${fnOf("query", "q", "await audit(ctx); await check(ctx);")}`, {}, true);
     expect(work(80)).toBeLessThan(2.2 * work(40));
   });
 
-  it("helpers that take helpers, each calling the next three times, end the reading of the whole app and not only of one function", () => {
-    const dir = join(root, "layers");
+  it.each([["is all read, since each is followed once", 0], ["ends the reading of the whole app, and not only of one function, when there is no room for it", WORK - 20]])("an app of helpers that take helpers, each calling the next three times, %s", (_, before) => {
+    const dir = join(root, `layers-${before}`);
     mkdirSync(dir, { recursive: true });
     const file = join(dir, "a.ts");
     const [layers, guards] = [12, 20];
@@ -695,9 +695,16 @@ ${fnOf("query", "q", "await audit(ctx); await check(ctx);")}`, {}, true);
     writeFileSync(file, `declare const ctx: any;\n${Array.from({ length: layers + 1 }, (_, i) => layer(i)).join("")}${Array.from({ length: guards }, (_, i) => `const guard${i} = async (c: any) => { await c.auth.getUserIdentity(); };\nexport const go${i} = async () => { await layer0(ctx, guard${i}); };\n`).join("")}`);
     const program = ts.createProgram([file], { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, strict: true, noEmit: true, types: [] });
     const a = new Analysis(program, new Set([file]), () => "a.ts");
+    a.followed = before;
     a.run();
     const of = program.getSourceFile(file)!.statements.flatMap((s) => (ts.isVariableStatement(s) && s.declarationList.declarations[0]!.name.getText().startsWith("guard") ? [s.declarationList.declarations[0]!.initializer as ts.ArrowFunction] : []));
     expect(of).toHaveLength(guards);
+    // (A walk of each way through the layers would be 3 ** 12 for each guard.)
+    if (!before) {
+      for (const fn of of) expect(a.callers.unseen(fn)).toBeUndefined();
+      expect(a.followed).toBeLessThan(5_000);
+      return;
+    }
     // What was not read is not known.
     for (const fn of of) expect(a.callers.unseen(fn)).toBeDefined();
     // (It ended because there was too much, not because nothing was read.)
@@ -729,5 +736,49 @@ export const calls = async () => { await RULES[k]!("a"); await RULES["one"]!("a"
     };
     visit(program.getSourceFile(file)!, false);
     expect(seen).toEqual([[`async (s) => s === "a"`, `(s) => s === "b"`], [`async (s) => s === "a"`], ["() => 1", "() => 2"], undefined, undefined, undefined]);
+  });
+
+  // Each `ask(…)` is one that is asked for: what it may call.
+  const asked = (name: string, code: string) => {
+    const dir = join(root, `asked-${name}`);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "a.ts");
+    writeFileSync(file, `import { query, type QueryCtx } from "./server";\ndeclare const n: number;\ntype Desk = { load: () => string; other?: () => string };\n${code}`);
+    writeFileSync(join(dir, "server.ts"), "export type QueryCtx = { db: { get(id: string): Promise<string> } };\nexport declare const query: (f: { args: {}; handler: (ctx: QueryCtx) => unknown }) => unknown;\n");
+    const program = ts.createProgram([file], { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, strict: true, noEmit: true, types: [] });
+    const a = new Analysis(program, new Set([file]), () => "a.ts");
+    a.run();
+    const seen: Record<string, string[] | undefined> = {};
+    const visit = (n: ts.Node): void => {
+      // (Marked by a comment: `/* one *\/ desk.load()`.)
+      const mark = ts.isCallExpression(n) ? /^\/\* (\w+) \*\/$/.exec(n.getFullText().trimStart().split(" desk")[0]!.split(" ctx")[0]!)?.[1] : undefined;
+      if (mark) seen[mark] ??= a.callers.records.calledAt((n as ts.CallExpression).expression)?.map((f) => f.getText()).sort();
+      ts.forEachChild(n, visit);
+    };
+    visit(program.getSourceFile(file)!);
+    return { seen, followed: a.followed };
+  };
+  it("what a helper may call is what each of its callers gives it, whichever is asked for first", () => {
+    const code = (order: readonly number[]) => `${order.map((i) => ["const a = () => { const desk: Desk = { load: () => \"a\" }; /* a */ desk.load(); give(desk); };", "const b = () => { const desk: Desk = { load: () => \"b\" }; /* b */ desk.load(); give(desk); };"][i]).join("\n")}
+function give(desk: Desk): void { /* both */ desk.load(); same(desk).load(); const back = same(desk); use(back); }
+function same(desk: Desk): Desk { return desk; }
+function use(desk: Desk): void { if (n) use(desk); /* through */ desk.load(); }
+const c = () => { const desk = same({ load: () => "c" }); /* c */ desk.load(); };`;
+    const both = ['() => "a"', '() => "b"'];
+    for (const [i, order] of [[0, 1], [1, 0]].entries()) expect(asked(`two-${i}`, code(order)).seen).toEqual({ a: ['() => "a"'], b: ['() => "b"'], both, through: both, c: ['() => "c"'] });
+  });
+  it("what a query is given comes from no call of the app: beside what one gives, it is not known", () => {
+    const code = (more: string) => `async function read(ctx: { db: { get(id: string): Promise<string> } }) { return await /* it */ ctx.db.get("a"); }
+export const f = async () => await read({ db: { get: async () => "mine" } });
+${more}`;
+    expect(asked("own", code("")).seen).toEqual({ it: ['async () => "mine"'] });
+    expect(asked("real", code("export const g = query({ args: {}, handler: async (ctx: QueryCtx) => await read(ctx) });")).seen).toEqual({ it: undefined });
+  });
+  it("two helpers that hand an object to each other: each is asked for once, and has what all give", () => {
+    const code = (n: number) => `${Array.from({ length: n }, (_, i) => `function h${i}(desk: Desk, left: number): void { /* h${i} */ desk.load(); if (left) { ${Array.from({ length: n }, (_, j) => `h${j}(desk, left - 1); `).join("")}} }\nexport const f${i} = () => { const desk: Desk = { load: () => "${i}" }; h${i}(desk, 1); };\n`).join("")}`;
+    const { seen, followed } = asked("circle", code(6));
+    const all = Array.from({ length: 6 }, (_, i) => `() => "${i}"`);
+    expect(seen).toEqual(Object.fromEntries(all.map((_, i) => [`h${i}`, all])));
+    expect(followed).toBeLessThan(2_000);
   });
 });
