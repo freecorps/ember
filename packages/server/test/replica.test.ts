@@ -9,6 +9,7 @@ import {
   defineTable,
   defineTxnState,
   EmberError,
+  forgetReplicas,
   internalMutationGeneric,
   makeId,
   MAX_AUTH_SHARDS,
@@ -140,6 +141,44 @@ describe("replica tables", () => {
     // Deltas the snapshot already covers are skipped; later ones apply.
     expect(apply({ source: "auth", prev: 2, rows: [up(9, "m1", { userId: "u1", role: "old", createdAt: 5 }), up(11, "m6", { userId: "u6", role: "member", createdAt: 5 })] }).value).toEqual({ seq: 11, applied: 1, skipped: 1 });
     expect(engine.runQuery("t:roleOf", { userId: "u1" }).value).toBe("owner");
+  });
+
+  test("a resync or a batch that runs late, after a newer one, changes nothing (#597)", () => {
+    const { engine, apply, driver } = setup();
+    const doc = (role: string) => ({ userId: "u", role, createdAt: 1 });
+    const page = (id: string, at: number, rows: string[], o: { first?: true; end?: { cut: number } } = {}) =>
+      apply({ source: "auth", snapshot: { id, at, ...o, rows: rows.map((m) => ({ table: "auth:member", id: m, doc: doc(id) })) } }).value;
+    const held = () => (engine.runQuery("t:all").value as Array<{ id: string; role: string }>).map((m) => `${m.id}:${m.role}`).sort();
+    const stale = (at: number) => ({ seq: expect.any(Number), applied: 0, skipped: 1, stale: true, at });
+
+    // The source gave up on `old` (at 5) and sent `new` (at 10). Then m2 was deleted, and `old` arrives.
+    page("new", 10, ["m1", "m2"], { first: true, end: { cut: 1 } });
+    apply({ source: "auth", prev: 1, rows: [del(2, "m2")] });
+    expect(page("old", 5, ["m2"], { first: true, end: { cut: 0 } })).toEqual(stale(10));
+    expect(held()).toEqual(["m1:new"]);
+    // Its first page came in time, `newer` began after it, and its last page is late.
+    page("half", 20, ["m1"], { first: true });
+    page("newer", 21, ["m1"], { first: true });
+    expect(page("half", 20, ["m2"], { end: { cut: 2 } })).toEqual(stale(21));
+    page("newer", 21, ["m3"], { end: { cut: 3 } });
+    expect(page("newer", 21, ["m2"], { end: { cut: 3 } }), "over already").toEqual(stale(21));
+    expect(held()).toEqual(["m1:newer", "m3:newer"]);
+    // A batch: what it carries is at or below the mark, so an old upsert never undoes a newer delete.
+    apply({ source: "auth", prev: 3, rows: [up(4, "m4", doc("batch"))] });
+    apply({ source: "auth", prev: 4, rows: [del(5, "m4")] });
+    expect(apply({ source: "auth", prev: 3, rows: [up(4, "m4", doc("batch"))] }).value).toEqual({ seq: 5, applied: 0, skipped: 1 });
+    expect(held()).toEqual(["m1:newer", "m3:newer"]);
+    expect(engine.runQuery("t:status").value).toMatchObject({ seq: 5 });
+
+    // Its number is nobody's source here, and outlives the marks (a half-saved transaction found: `forgetReplicas`).
+    expect(driver.db.prepare(`SELECT "source" FROM "_ember_replicas"`).all()).toEqual([{ source: "auth" }]);
+    forgetReplicas(driver);
+    expect(page("old", 5, ["m2"], { first: true, end: { cut: 0 } })).toEqual(stale(21));
+
+    // An Auth shard of an older version sends no `at`: applied as before, and what this shard holds stays.
+    apply({ source: "auth", snapshot: { id: "plain", first: true, rows: [{ table: "auth:member", id: "m5", doc: doc("plain") }], end: { cut: 6 } } });
+    expect(held()).toEqual(["m5:plain"]);
+    expect(page("old", 5, ["m2"], { first: true, end: { cut: 0 } })).toEqual(stale(21));
   });
 
   test("a resync keeps the rows of a table with numeric source ids (serial ids)", () => {
