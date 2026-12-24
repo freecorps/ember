@@ -44,17 +44,19 @@ const started = new WeakSet<object>();
 /** `initialToken`: what `getToken()` gave the page on the server. Read once, by the first component that uses it. */
 export function useBetterAuthToken(authClient: BetterAuthReactClient, initialToken?: string | null): BetterAuthToken {
   const { data, isPending } = authClient.useSession();
-  const [first] = useState(() => (initialToken && !started.has(authClient) ? { token: initialToken, sid: claimsOf(initialToken).sid } : undefined));
+  const [first, setFirst] = useState(() => (initialToken && !started.has(authClient) ? { token: initialToken, sid: claimsOf(initialToken).sid } : undefined));
   useEffect(() => void started.add(authClient), [authClient]);
 
   const session = data?.session as { id?: unknown } | null | undefined;
-  // The page's token stands for the session until the session itself is here.
   const waits = isPending && !session;
+  // The page's token stands for the session until the first answer about it, and never again: after a sign-out, Better
+  // Auth is as pending as at the start whenever it asks (the window has the focus again).
+  if (first && !waits) setFirst(undefined);
   const isAuthenticated = session ? true : waits && first !== undefined;
   const sid = session ? session.id : isAuthenticated ? first!.sid : undefined;
   const made = session ? madeOf(data!) : undefined;
   const [now, setNow] = useState({ sid, made, turn: 0 });
-  if (isAuthenticated && (now.sid !== sid || (made !== undefined && now.made !== made))) {
+  if (made !== undefined && now.made !== made) {
     // The session that the page's token is of, loaded: nothing new.
     const same = now.sid === sid && now.made === undefined;
     setNow({ sid, made, turn: same ? now.turn : now.turn + 1 });

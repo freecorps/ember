@@ -64,6 +64,27 @@ describe("useBetterAuthToken", () => {
     expect(auth.asked).toEqual([]);
   });
 
+  it("the page's token is over with the first answer about the session: a sign-out is not undone by the next question", async () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: jwt("s1") }));
+    auth.set(session("s1"));
+    auth.set(NONE);
+    expect(last()).toMatchObject({ isLoading: false, isAuthenticated: false });
+    // (Better Auth asks again when the window has the focus: no data, and pending.)
+    auth.set(PENDING);
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+    auth.set(NONE);
+    expect(seen.slice(-3).some((s) => s.isAuthenticated)).toBe(false);
+  });
+
+  it("a page's token whose session has ended is not used after the first answer either", () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: jwt("s1") }));
+    auth.set(NONE);
+    auth.set(PENDING);
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+  });
+
   it("without one it waits for the session, then asks once for all who want it", async () => {
     const auth = fake();
     render(createElement(Probe, { auth: auth.client }));
