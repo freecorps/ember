@@ -1,0 +1,237 @@
+{
+ "mode": "local",
+ "startedAt": "2026-12-24T15:47:35.351Z",
+ "worker": "ember-bench-gidx-7d72b7-run",
+ "checks": [
+  {
+   "q": "steady",
+   "rule": "from before the write is sent to the answer that has the row: p99 under 1 s, and every probe found",
+   "ok": true,
+   "got": {
+    "fromSend": {
+     "n": 96,
+     "p50": 17,
+     "p99": 44,
+     "max": 44
+    },
+    "fromAck": {
+     "n": 96,
+     "p50": 3,
+     "p99": 31,
+     "max": 31
+    },
+    "notFound": 0
+   }
+  },
+  {
+   "q": "steady",
+   "rule": "5 s after the last write, a lookup of each row finds it in its tenant and in no other",
+   "ok": true,
+   "got": {
+    "n": 196,
+    "missing": 0,
+    "missingComplete": 0,
+    "others": 0,
+    "incomplete": 0,
+    "errors": 0
+   }
+  },
+  {
+   "q": "steady",
+   "rule": "and none of those lookups says complete without the row",
+   "ok": true,
+   "got": {
+    "n": 196,
+    "missing": 0,
+    "missingComplete": 0,
+    "others": 0,
+    "incomplete": 0,
+    "errors": 0
+   }
+  },
+  {
+   "q": "burst",
+   "rule": "from before the write is sent to the answer that has the row: p99 under 1 s, and every probe found",
+   "ok": true,
+   "got": {
+    "fromSend": {
+     "n": 138,
+     "p50": 39,
+     "p99": 186,
+     "max": 218
+    },
+    "fromAck": {
+     "n": 138,
+     "p50": 30,
+     "p99": 169,
+     "max": 207
+    },
+    "notFound": 0
+   }
+  },
+  {
+   "q": "burst",
+   "rule": "5 s after the last write, a lookup of each row finds it in its tenant and in no other",
+   "ok": true,
+   "got": {
+    "n": 2138,
+    "missing": 0,
+    "missingComplete": 0,
+    "others": 0,
+    "incomplete": 0,
+    "errors": 0
+   }
+  },
+  {
+   "q": "burst",
+   "rule": "and none of those lookups says complete without the row",
+   "ok": true,
+   "got": {
+    "n": 2138,
+    "missing": 0,
+    "missingComplete": 0,
+    "others": 0,
+    "incomplete": 0,
+    "errors": 0
+   }
+  }
+ ],
+ "invalid": [],
+ "steady": {
+  "offeredPerSecond": 10,
+  "acceptedPerSecond": [
+   10,
+   10,
+   10,
+   10,
+   10,
+   10,
+   10,
+   10,
+   10,
+   10
+  ],
+  "accepted": 100,
+  "left": 0,
+  "colos": [
+   "local"
+  ],
+  "probes": 96,
+  "notFound": 0,
+  "commitToLookup": {
+   "fromSend": {
+    "n": 96,
+    "p50": 17,
+    "p99": 44,
+    "max": 44
+   },
+   "fromAck": {
+    "n": 96,
+    "p50": 3,
+    "p99": 31,
+    "max": 31
+   }
+  },
+  "lookupMs": {
+   "n": 143,
+   "p50": 1,
+   "p99": 6,
+   "max": 7
+  },
+  "lookupErrors": 0,
+  "completeWithoutTheRow": {
+   "probes": 47,
+   "lastMsAfterAck": 3
+  },
+  "sweep": {
+   "afterMs": 5002,
+   "tookMs": 64,
+   "n": 196,
+   "missing": 0,
+   "missingComplete": 0,
+   "others": 0,
+   "incomplete": 0,
+   "errors": 0
+  },
+  "rowsWrittenByTenants": [
+   {
+    "rows": 227,
+    "commits": 21
+   },
+   {
+    "rows": 236,
+    "commits": 21
+   },
+   {
+    "rows": 239,
+    "commits": 21
+   }
+  ]
+ },
+ "burst": {
+  "offeredPerSecond": 400,
+  "acceptedPerSecond": [
+   400,
+   400,
+   400,
+   400,
+   400
+  ],
+  "accepted": 2000,
+  "left": 0,
+  "colos": [
+   "local"
+  ],
+  "probes": 138,
+  "notFound": 0,
+  "commitToLookup": {
+   "fromSend": {
+    "n": 138,
+    "p50": 39,
+    "p99": 186,
+    "max": 218
+   },
+   "fromAck": {
+    "n": 138,
+    "p50": 30,
+    "p99": 169,
+    "max": 207
+   }
+  },
+  "lookupMs": {
+   "n": 264,
+   "p50": 2,
+   "p99": 8,
+   "max": 16
+  },
+  "lookupErrors": 0,
+  "completeWithoutTheRow": {
+   "probes": 109,
+   "lastMsAfterAck": 170
+  },
+  "sweep": {
+   "afterMs": 5002,
+   "tookMs": 438,
+   "n": 2138,
+   "missing": 0,
+   "missingComplete": 0,
+   "others": 0,
+   "incomplete": 0,
+   "errors": 0
+  },
+  "rowsWrittenByTenants": [
+   {
+    "rows": 324,
+    "commits": 10
+   },
+   {
+    "rows": 318,
+    "commits": 10
+   },
+   {
+    "rows": 315,
+    "commits": 10
+   }
+  ]
+ }
+}
