@@ -765,7 +765,11 @@ function lazyFiles(client: EmberClient): FilesApi {
     ));
   return {
     url: (pathOrUrl) => (/^https?:\/\//.test(pathOrUrl) ? pathOrUrl : `${client.url.replace(/^ws(s?):/, "http$1:")}${pathOrUrl.startsWith("/") ? "" : "/"}${pathOrUrl}`),
-    upload: async (data, opts) => (await load()).upload(data, opts),
+    upload: async (data, opts) => {
+      // (The arguments of its mutation as they are at the call, before the helper is loaded.)
+      const own = opts?.args ? { ...opts, args: copyArgs(opts.args) } : opts;
+      return (await load()).upload(data, own);
+    },
   };
 }
 
@@ -2804,9 +2808,16 @@ export class EmberClient {
     if (this.closed) return Promise.reject(new EmberError("closed", "client closed"));
     // `fromAuth` before the token is known: queued once it is, on the shard of its claim then (kept if it changes later).
     if (this.awaitsToken(ref, opts)) {
+      let a: Record<string, unknown>;
+      try {
+        // (Copied before the wait: the object is the caller's.)
+        a = copyArgs(toArgs(args));
+      } catch (e) {
+        return Promise.reject(e);
+      }
       return this.fetchToken()
         .catch(() => null)
-        .then(() => this.enqueueMutation(ref, args, opts));
+        .then(() => this.enqueueMutation(ref, a as M["_args"], opts));
     }
     return this.enqueueMutation(ref, args, opts);
   }
