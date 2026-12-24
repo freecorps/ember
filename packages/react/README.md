@@ -37,12 +37,13 @@ function Room({ roomId }: { roomId: Id<"rooms"> }) {
 | `useQuery(ref, args?, { shard?, select?, equals? }?)` | the live value (or `select(value)`), `undefined` while loading or with `"skip"`; errors go to the nearest error boundary |
 | `useQueryState(ref, args?)` | `{ status: "loading" \| "success" \| "error", data, error }` with the function's typed errors; never throws |
 | `useQuerySnapshot(ref, args?)` | the raw `QuerySnapshot` (`optimistic`, `source: "local" \| "cache"` included) |
+| `useQueries({ key: { query, args, shard? } })` | a number of live queries that is not fixed: `{ key: value }`, `undefined` while one loads, an `Error` for one that failed (never thrown) |
 | `useSuspenseQuery(ref, args?)` | the value, suspending while loading (wrap in `<Suspense>`) |
 | `useMutation(ref, { optimisticUpdate? }?)` | a stable function; `.withOptimisticUpdate(fn)`, `.safe(args)` (a `{ ok, value } \| { ok: false, error }` result) |
 | `useMutationState(ref, { optimisticUpdate? }?)` | `{ mutate, isPending, data, error, result, reset }` for forms and buttons (memoized) |
 | `useAction(ref)` | a function calling the action over HTTP; `.safe(args)` |
 | `useActionState(ref)` | `{ run, isPending, data, error, result, reset, reducer }`; `reducer` plugs into React 19's `useActionState` |
-| `usePaginatedQuery(ref, args, { initialNumItems })` | `{ results, status, isLoading, loadMore(n) }`; each page is its own live query |
+| `usePaginatedQuery(ref, args, { initialNumItems })` | `{ results, status, isLoading, loadMore(n) }`; each page is its own live query; new args start over with that render's `initialNumItems` |
 | `useConnectionState(select?, equals?)` | online flag, per-shard socket state, unconfirmed mutations (or the part `select` picks) |
 | `<EmberHydrate state>` | hands `client.dehydrate()` (as is or `encodeJson`ed) to the client before its children render |
 | `usePreloadedQuery(preloaded)` | the live value of a `preloadQuery(client, ref, args)` / `fetchForHydration` result: the preloaded value at once, then live |

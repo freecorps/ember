@@ -31,6 +31,7 @@ const REST_WEIGHTS = {
   "@freecorps/ember-analytics": 6,
   "@freecorps/ember-flags": 6,
   "@freecorps/ember-example-email-lite": 6,
+  "@freecorps/ember-convex-compat": 8,
   "@freecorps/ember-react-query": 5,
   "@freecorps/ember-workflows": 4,
   "@freecorps/ember-react-native": 4,

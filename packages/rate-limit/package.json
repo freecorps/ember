@@ -55,7 +55,9 @@
     "@freecorps/ember-values": "workspace:*"
   },
   "devDependencies": {
+    "@convex-dev/rate-limiter": "0.5.0",
     "@freecorps/ember-testing": "workspace:*",
+    "convex": "1.52.0",
     "esbuild": "0.28.2"
   }
 }

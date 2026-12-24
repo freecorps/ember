@@ -48,12 +48,17 @@ export interface PageHost {
   key(paginationOpts: Record<string, unknown>): string;
   /**
    * Ref-counted listener on the page query. `seedFrom`: the key of a subscription whose confirmed value is this one's
-   * too (pinning): the new subscription starts with it and asks the server to `resume` from it.
+   * too (pinning): the new subscription starts with it and asks the server to `resume` from it. `fresh`: nothing held
+   * for it here is shown or resumed from (a cache, a subscription waiting out its grace): the server runs it again.
    */
-  listen(paginationOpts: Record<string, unknown>, listener: () => void, seedFrom?: string): () => void;
+  listen(paginationOpts: Record<string, unknown>, listener: () => void, seedFrom?: string, fresh?: boolean): () => void;
   snapshot(key: string): QuerySnapshot;
   /** The confirmed server value of a subscription (no optimistic layers), or undefined. */
   confirmed(key: string): unknown;
+  /** The server answered this subscription, and not with an error (a value it started from says nothing yet). */
+  answered(key: string): boolean;
+  /** Calls `listener` once when the server says that the page's value did not change (nobody hears of that otherwise). */
+  onSame(key: string, listener: () => void): void;
 }
 
 interface Page {
@@ -93,10 +98,15 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
   private cache: { snaps: QuerySnapshot[]; shape: number; value: PaginatedSnapshot<T> } | null = null;
   /** Bumped on every structural change (pages added, replaced, removed). */
   private shape = 0;
+  /**
+   * Keys of the pages whose cursor the server refused, until it answers every page of the list: one refused again
+   * before that is an error, not another start over.
+   */
+  private readonly refused = new Set<string>();
 
   constructor(
     private readonly host: PageHost,
-    initialNumItems: number,
+    private readonly initialNumItems: number,
   ) {
     this.pages = [this.page(null, undefined, initialNumItems)];
   }
@@ -116,8 +126,10 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
     this.emit();
   };
 
-  private listen(p: Page, seedFrom?: string): void {
-    if (this.active && !p.off) p.off = this.host.listen(this.opts(p), this.onChange, seedFrom);
+  private readonly onSame = () => this.reconcile();
+
+  private listen(p: Page, seedFrom?: string, fresh?: boolean): void {
+    if (this.active && !p.off) p.off = this.host.listen(this.opts(p), this.onChange, seedFrom, fresh);
   }
 
   private release(p: Page): void {
@@ -189,6 +201,7 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
 
   /** One change, if any is due (true: something changed, look again). */
   private step(): boolean {
+    if (this.startOver()) return true;
     for (let i = 0; i < this.pages.length; i++) {
       const p = this.pages[i]!;
       // A replacement whose pages all have their values takes over.
@@ -222,6 +235,30 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
       if (v.page.length === 0 && this.pages.length > 1 && this.mergeStep(i)) return true;
     }
     return false;
+  }
+
+  /**
+   * The server refused a page's cursor (`InvalidCursor`: a deploy moved the query between `paginate` and `mergeStreams`,
+   * or its own code does not know the cursor any more; another index is not noticed): no page after the first can be
+   * read again, so the list starts from its first page, with `initialNumItems`, as `convex/react` does. A
+   * page on its way in (a split, a merge, a pin) counts as well. The first page held here has a cursor of the old kind
+   * and rows that may not have changed, so the server would call it current: it is asked for as if never seen.
+   */
+  private startOver(): boolean {
+    const keys = this.pages.flatMap((p) => [p.key, ...(p.probe ? [p.probe.key] : []), ...(p.swap?.pages.map((q) => q.key) ?? [])]);
+    const bad = keys.filter((k) => !this.refused.has(k) && this.host.snapshot(k).error?.code === "InvalidCursor");
+    if (!bad.length) {
+      // (The first page alone, not pinned yet, has no cursor: its answer says nothing of them.)
+      if (this.refused.size && this.pages.some((p) => p.cursor !== null || p.end !== undefined) && keys.every((k) => this.host.answered(k))) this.refused.clear();
+      // (An answer that changes nothing is one too: a deploy rolled back.)
+      if (this.refused.size) for (const k of keys) this.host.onSame(k, this.onSame);
+      return false;
+    }
+    for (const k of bad) this.refused.add(k);
+    const first = this.page(null, undefined, this.initialNumItems);
+    this.replace(0, this.pages.length, [first]);
+    this.listen(first, undefined, true);
+    return true;
   }
 
   /** A page past twice its size: probe for the middle cursor, then replace it by two pinned halves. */

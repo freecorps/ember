@@ -179,8 +179,8 @@ function currentExpiry(ctx: ReadCtx, r: RateLimitState & { name: string; expires
 export function save(ctx: Ctx, config: RateLimitConfig, name: string, key: string, cur: Row | null, state: RateLimitState, keepMs = 0): void {
   // An unchanged state (e.g. `count: 0` with nothing to refill) writes nothing.
   if (cur && cur.value === state.value && cur.ts === state.ts) return;
-  const full = fullAt(config, state);
-  // (Never full again, by a rate of 0: the row stays.)
+  // (Never full again, by a rate of 0; or full, and less later, by a negative one: the row stays.)
+  const full = config.rate < 0 || !(config.period > 0) ? Infinity : fullAt(config, state);
   const expiresAt = Number.isFinite(full) ? Math.max(full, keepMs && ctx.now + keepMs) : undefined;
   if (cur) ctx.db.patch(cur._id, { value: state.value, ts: state.ts, expiresAt });
   else ctx.db.insert("rateLimits", { name, key, value: state.value, ts: state.ts, ...(expiresAt !== undefined && { expiresAt }) });
