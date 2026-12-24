@@ -468,12 +468,12 @@ describe("retryReply.test.ts", () => {
 });
 
 describe("approvalClaims.test.ts", () => {
-  function approved() {
+  function approved(yes = true) {
     const threadId = mutation((ctx) => createThread(ctx, c));
     const save = (message: Message) => mutation((ctx) => saveMessage(ctx, c, { threadId, message })).messageId;
     save({ role: "user", content: "Order." });
     const requestId = save({ role: "assistant", content: [{ type: "tool-call", toolCallId: "c0", toolName: "place", input: {} }, { type: "tool-approval-request", approvalId: "a0", toolCallId: "c0" }] });
-    const { messageId } = mutation((ctx) => ctx.runMutation(c.messages.respondToToolCallApprovals, { threadId, decisions: [{ approvalId: "a0", approved: true }] }));
+    const { messageId } = mutation((ctx) => ctx.runMutation(c.messages.respondToToolCallApprovals, { threadId, decisions: [{ approvalId: "a0", approved: yes }] }));
     /** A generation that goes on from the decision, of an agent of its own: two may be under way. */
     const begin = (key: string) => {
       const r = mutation((ctx) => ctx.runMutation(c.generations.begin, { threadId, promptMessageId: messageId, replyKey: key, messages: [] })) as { runId: string; pending: MessageDoc };
@@ -497,6 +497,19 @@ describe("approvalClaims.test.ts", () => {
     expect(results()).toEqual(["placed"]);
     begin("3").answer("not run again");
     expect(results()).toEqual(["placed"]);
+  });
+
+  test("a generation that has ended begins no call, and leaves it to the one after it", () => {
+    const { begin } = approved();
+    const first = begin("1");
+    const second = begin("2");
+    expect(first.claim()).toEqual({ stopped: expect.any(String) });
+    expect(second.claim()).toEqual({ kind: "run" });
+  });
+
+  test("a denied call cannot be begun", () => {
+    const { begin } = approved(false);
+    expect(() => begin("1").claim()).toThrow(/no approval a0 of call c0 was found/);
   });
 
   test("a claim reuses the result its decision already holds", () => {
@@ -608,6 +621,8 @@ describe("an approved tool runs once, whatever dies", () => {
       expect(claims()).toEqual([1]);
       expect(await s.generate(decided)).toBe("Done");
       expect([ran, s.counts.guarded, s.told()]).toEqual([1, 0, [STARTED]]);
+      // And the user sees it.
+      expect(ui(s.threadId).flatMap((m) => m.parts).filter((p) => p.type === "tool-guarded")).toEqual([expect.objectContaining({ state: "output-error", errorText: STARTED.value })]);
     });
   });
 

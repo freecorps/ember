@@ -2,10 +2,11 @@
 // `agents/approval.ts` (./convex-example, unchanged but for what each file's header says), and their tests,
 // `chat/approval.test.ts` and `approval.test.ts` of the same folder and commit (Convex, Inc., Apache License 2.0,
 // ./convex-example/LICENSE), over `convexTest`. The second one had copies of the example's functions: here they are its own.
-import { internalActionGeneric, v } from "@freecorps/ember-server";
+import { internalActionGeneric, mutationGeneric, unsafeRef, v } from "@freecorps/ember-server";
 import { convexTest } from "@freecorps/ember-testing/convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { createThread, listMessages, saveMessages } from "../src/convex.ts";
+import { Agent, createThread, createTool, getThreadMetadata, listMessages, mockModel, saveMessage, saveMessages, stepCountIs } from "../src/convex.ts";
+import { z } from "zod/v4";
 import { api, components } from "./convex-example/_generated/api.ts";
 import * as approval from "./convex-example/chat/approval.ts";
 import app from "./convex-example/ember.config.ts";
@@ -142,4 +143,48 @@ describe("Example Approval E2E (exercises usageHandler + insertRawUsage)", () =>
     expect(r.asked).toEqual([]);
     expect(r.parts.at(-1)!.text).toBe("Transferred.");
   });
+});
+
+test("the example of the package's README: only the thread's user makes the tool run", async () => {
+  const removed: string[] = [];
+  const files = new Agent(components.agent, {
+    name: "Files",
+    languageModel: mockModel({ contentSteps: [[{ type: "tool-call", toolCallId: "c", toolName: "deleteFile", input: '{"name":"a.txt"}' }], [{ type: "text", text: "Deleted." }]] }),
+    tools: { deleteFile: createTool({ inputSchema: z.object({ name: z.string() }), needsApproval: true, execute: async (_ctx, { name }) => void removed.push(name) }) },
+    stopWhen: stepCountIs(5),
+  });
+  const decide = mutationGeneric({
+    args: { threadId: v.string(), decisions: v.array(v.object({ approvalId: v.string(), approved: v.boolean() })) },
+    handler: (ctx, { threadId, decisions }) => {
+      if (getThreadMetadata(ctx, components.agent, { threadId }).userId !== ctx.auth.require().subject) throw new Error("Not your thread");
+      const { messageId } = files.respondToToolCallApprovals(ctx, { threadId, decisions });
+      ctx.scheduler.runAfter(0, unsafeRef<"action">("files:goOn"), { threadId, promptMessageId: messageId });
+    },
+  });
+  const goOn = internalActionGeneric({
+    args: { threadId: v.string(), promptMessageId: v.string() },
+    handler: async (ctx, { threadId, promptMessageId }) => {
+      await files.generateText(ctx, { threadId }, { promptMessageId });
+    },
+  });
+  vi.useFakeTimers();
+  t = convexTest(schema, { files: { decide, goOn } }, { app });
+  const at = await t.run((ctx) => {
+    const threadId = createThread(ctx, components.agent, { userId: "ana" });
+    const { messageId: promptMessageId } = saveMessage(ctx, components.agent, { threadId, prompt: "go" });
+    ctx.scheduler.runAfter(0, unsafeRef<"action">("files:goOn"), { threadId, promptMessageId });
+    return { threadId };
+  });
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  const page = () => t.run((ctx) => listMessages(ctx, components.agent, { threadId: at.threadId, paginationOpts: { numItems: 30, cursor: null } }).page);
+  const [asked] = await page();
+  const decisions = (asked!.message!.content as Array<{ type: string; approvalId: string }>).filter((p) => p.type === "tool-approval-request").map(({ approvalId }) => ({ approvalId, approved: true }));
+  expect(decisions).toHaveLength(1);
+  const by = (subject: string) => t.withIdentity({ subject }).mutation(unsafeRef<"mutation">("files:decide"), { threadId: at.threadId, decisions });
+  await expect(by("bob")).rejects.toThrow("Not your thread");
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  expect([removed, (await page()).length]).toEqual([[], 2]);
+  await by("ana");
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  expect([removed, (await page())[0]!.text]).toEqual([["a.txt"], "Deleted."]);
 });
