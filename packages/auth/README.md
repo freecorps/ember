@@ -76,6 +76,155 @@ On the client, any Better Auth client works against `/api/auth/*`; `@freecorps/e
 | `@freecorps/ember-auth/reserved-tables` | `RESERVED_AUTH_TABLES`, `isReservedAuthTable`: the table names an app may not use with auth, with no Better Auth in its import graph: what `ember codegen` and `ember migrate convex` share |
 | `@freecorps/ember-auth/session-lookup` | `signSessionLookup` / `verifySessionLookupRequest`: the origin side of the signed session check a backend you are moving away from answers |
 
+## Better Auth's data in your functions
+
+Better Auth's tables live in the `Auth` object. Your functions reach them in four ways:
+
+| You want to | Use | Where |
+|---|---|---|
+| read an organization's members, teams, invitations or subscriptions | the `auth:*` tables (`ember.replicate`) | queries and mutations of the organization's shard |
+| write Better Auth's rows together with your own | `ctx.authCommands` | mutations |
+| read or write them and have the result at once | `ctx.authAdmin` | actions |
+| run code when one changes | triggers on `auth:*` tables, session events | mutations Ember runs for you |
+
+### Writing from a mutation: `ctx.authCommands`
+
+The mutation commits, then its shard sends the write to the `Auth` object, which applies it once through Better Auth's
+adapter and your database hooks. If the mutation throws, nothing is sent.
+
+```ts
+// ember/members.ts
+import { authCommandResult, fromAuth, v } from "@freecorps/ember-server";
+import { internal } from "./_generated/api";
+import { internalMutation, mutation } from "./_generated/server";
+import { errors } from "./errors"; // yours: defineErrors({ NotOwner: ... })
+
+/** Makes the user who accepts an invite link a member. The link decides the organization, so this is internal. */
+export const join = internalMutation({
+  shard: "org",
+  args: { userId: v.string(), organizationId: v.string() },
+  handler: (ctx, { userId, organizationId }) => {
+    ctx.authCommands.member.create(
+      { organizationId, userId, role: "member", createdAt: ctx.now },
+      { onComplete: internal.members.joined },
+    );
+  },
+});
+
+export const joined = internalMutation({
+  shard: "org",
+  args: authCommandResult,
+  handler: (_ctx, result) => {
+    if (!result.ok) console.warn("join failed", result.error?.code); // "Conflict", "USER_NOT_FOUND", ...
+  },
+});
+
+export const rename = mutation({
+  shard: { org: fromAuth("org") }, // the caller's active organization, never one they name
+  args: { name: v.string() },
+  handler: (ctx, { name }) => {
+    const { subject } = ctx.auth.require();
+    const me = ctx.db.query("auth:member").withIndex("by_userId", (q) => q.eq("userId", subject)).first();
+    if (me?.role !== "owner") throw errors.NotOwner();
+    ctx.authCommands.organization.update([{ field: "id", value: me.organizationId }], { name });
+  },
+});
+```
+
+- **The write is not there yet when the mutation returns.** `create` answers the new row's id (`rowId`) at once; the
+  row reaches the `auth:*` tables moments later. What it came to is `onComplete`'s to say; without one, a failure is
+  logged.
+- **The shard decides what may be written**, and the `Auth` object checks it. `global:main` writes any row. An
+  organization's shard (`org:<id>`) writes that organization's rows, and another's answer `NotFound`. A user's shard
+  writes that user's, once you name its kind in `ember.commands.userShard`. Every other shard is refused.
+- **Check the caller yourself.** A command has its shard's authority, not the caller's.
+- **It is a raw write.** `member.delete` leaves the user's `teamMember` rows, which Better Auth's own endpoint also
+  deletes: delete those too, or the user is back in their teams if they are added again.
+
+### Reading and writing from an action: `ctx.authAdmin`
+
+```ts
+// ember/support.ts
+import { v } from "@freecorps/ember-server";
+import { internalAction } from "./_generated/server";
+
+export const userByEmail = internalAction({
+  shard: "global",
+  args: { email: v.string() },
+  handler: async (ctx, { email }) => ctx.authAdmin.user.findOne([{ field: "email", value: email }], { select: ["id", "name"] }),
+});
+```
+
+- `findOne`, `findMany` (100 rows by default, at most 1000) and `count` read; `create`, `update`, `delete` and
+  `deleteMany` write and answer the result.
+- It follows the same rule: the action's shard decides. **An action without a `shard`, and one an HTTP route calls, can
+  run on `global:main`, which reads every row.** Make it internal, check the caller, or take the shard from their token.
+- Secret fields (session tokens, password hashes, provider tokens) never leave the `Auth` object.
+
+### When an organization's rows change
+
+`ember.replicate.organization` copies an organization's rows into its shard, where `defineTriggers` sees each change.
+With `@better-auth/stripe`, `subscription: true` adds its subscriptions:
+
+```ts
+// ember/auth.config.ts
+ember: { replicate: { organization: true, subscription: true } },
+```
+
+```ts
+// ember/triggers.ts
+import { defineTriggers } from "./_generated/server";
+
+export default defineTriggers({
+  "auth:subscription": (ctx, change) => {
+    if (change.newDoc?.status === "past_due") console.warn("past due", change.newDoc.referenceId);
+  },
+});
+```
+
+- The trigger runs after Better Auth's write, so it cannot undo it. Two quick changes may arrive as one.
+- Only an organization's subscriptions are copied. Read a user's with `ctx.authAdmin.subscription` on `global:main`.
+- The row carries Stripe's ids (`stripeCustomerId`, `stripeSubscriptionId`, `stripeScheduleId`): return the fields a
+  page needs, not the whole row.
+
+### When a user signs in or out: session events
+
+```ts
+// ember/auth.config.ts (with: import { internal } from "./_generated/api")
+ember: { replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: internal.sessions.onEvent } } } },
+```
+
+```ts
+// ember/sessions.ts
+import { authSessionEvent } from "@freecorps/ember-server";
+import { internalMutation } from "./_generated/server";
+
+export const onEvent = internalMutation({
+  shard: "user",
+  args: authSessionEvent,
+  handler: (ctx, event) => {
+    switch (event.kind) {
+      case "create": // event.session: id, userId, createdAt, expiresAt, ipAddress, userAgent, ...
+      case "update": // only with kinds: ["create", "update", "delete"]
+      case "delete":
+        break;
+      case "sessionsResync": // some events were lost: event.sessions are the user's sessions now
+        break;
+      case "userGone": // the user's last event
+        break;
+    }
+  },
+});
+```
+
+- One user's events come in order, each applied once. The session's token is never in one.
+- Handle `sessionsResync`: replace the sessions you hold for the user with its list (add only, if it says `truncated`).
+- A handler that throws is tried again and holds back that user's events only. `ember auth events skip <userId> --kind
+  session` passes one that can never succeed.
+
+The complete rules, error codes and limits are in contracts.md: "Auth commands", "Session events", "`ctx.authAdmin`" and
+"Organizations in the org shard".
+
 ## Better Auth plugins
 
 Ember pins Better Auth to a minor version (`~1.7.28`; tested with 1.7.28). Plugins go in `plugins` as in any Better
@@ -246,7 +395,7 @@ migrated, and that secret fields are hidden.
 - Turnstile on sign-up / sign-in: `ember.json` `auth.turnstile`. Rotating keys: `ember keys rotate`.
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):
-"Auth", "Turnstile in auth", "Key rotation". Examples:
+"Auth", "Auth commands", "Session events", "Turnstile in auth", "Key rotation". Examples:
 [`examples/files-auth-jobs`](https://github.com/freecorps/ember/tree/main/examples/files-auth-jobs),
 [`apps/example-expo`](https://github.com/freecorps/ember/tree/main/apps/example-expo).
 
