@@ -8487,6 +8487,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * `internal`: callers inside the deployment (actions) may run internal functions; clients may not.
    * `opts.caller`: the caller measures this RPC and records the point (`outcome.metrics` carries the rows).
+   * `opts.asGiven`: an answer of `null` that comes from a handler which returned nothing is `undefined` (`runQueryAsGiven`).
    */
   async query(
     shard: string,
@@ -8494,7 +8495,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     args: unknown,
     identity: Identity | null,
     internal = false,
-    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean } = {},
+    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean } = {},
   ): Promise<MutationOutcome> {
     this.setShardName(shard);
     const pulling = this.pullGate();
@@ -8521,7 +8522,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     args: unknown,
     identity: Identity | null,
     internal: boolean,
-    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean },
+    opts: { caller?: boolean; system?: boolean; resume?: { version: number; epoch: string; ik: string }; warm?: boolean; asGiven?: boolean },
   ): MutationOutcome {
     const denied = this.checkCallable(fn, "query", internal) ?? this.checkRevoked(identity);
     if (denied) return { ok: false, error: denied };
@@ -8530,10 +8531,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const metrics = (bytesOut: number, error?: { code: string }): CallMetrics => withSingletons({ rowsRead: this.driver.rowsRead - p!.r, rowsWritten: this.driver.rowsWritten - p!.w, bytesOut, ...usageMetrics(usage, error) });
     try {
       const ctx: AuthCtx = callerCtx(identity, internal && opts.system === true);
-      const cached = this.cachedValue(fn, args, ctx);
+      // (`runQueryAsGiven`: what is cached is the answer everyone else gets, which no longer says that nothing was returned.)
+      const cached = opts.asGiven ? undefined : this.cachedValue(fn, args, ctx);
       // A client query whose subscription follows (`httpFirst`): its run is kept for that `sub` (`takePrefetched`).
       const track: IdentityTrack = { read: false };
-      const r = cached ?? (opts.warm === true && !internal ? this.prefetchRun(fn, args, ctx, track) : this.engine.runQuery(fn, args, ctx, { identity: track }));
+      const r = cached ?? (opts.warm === true && !internal ? this.prefetchRun(fn, args, ctx, track) : this.engine.runQuery(fn, args, ctx, { identity: track, ...(opts.asGiven ? { asGiven: true as const } : {}) }));
       if (!cached) readWhole(r.value, track);
       if ("usage" in r) usage = r.usage;
       this.limitAdvice(fn, usage);

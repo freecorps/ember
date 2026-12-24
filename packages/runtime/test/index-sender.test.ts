@@ -872,7 +872,9 @@ describe("killed at a step (§5)", () => {
     await kill(shardStub(org));
     await wake(org);
     await until(async () => expect([await claims(before), await claims(a)]).toEqual([[org], [org]]));
-    expect([(await shardStub(org).gidxArm(org)).done, await waiting(org)]).toEqual([{ [IX]: 1 }, 0]);
+    // The bucket has them before its answer is back at the shard, which owes them until then.
+    await delivered(org);
+    expect((await shardStub(org).gidxArm(org)).done).toEqual({ [IX]: 1 });
   });
 });
 

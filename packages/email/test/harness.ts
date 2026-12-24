@@ -129,9 +129,9 @@ export function harness(config: Record<string, unknown> = {}) {
     if (r.cancelled?.length) jobs = jobs.filter((j) => !r.cancelled.includes(j.id));
     return r.value as any;
   };
-  const query = (name: string, args: unknown = {}) => {
+  const query = (name: string, args: unknown = {}, asGiven?: true) => {
     counters.calls[name] = (counters.calls[name] ?? 0) + 1;
-    const r = engine.runQuery(name, args);
+    const r = engine.runQuery(name, args, undefined, asGiven ? { asGiven } : undefined);
     counters.rowsRead += r.usage?.rowsRead ?? 0;
     return r.value as any;
   };
@@ -143,7 +143,7 @@ export function harness(config: Record<string, unknown> = {}) {
       return r.name;
     };
     return {
-      runQuery: async (ref: unknown, a?: unknown) => query(res(ref), a ?? {}),
+      runQuery: async (ref: unknown, a?: unknown, o?: { asGiven?: true }) => query(res(ref), a ?? {}, path.length ? o?.asGiven : undefined),
       runMutation: async (ref: unknown, a?: unknown) => mutate(res(ref), a ?? {}),
       runAction: async (ref: unknown, a?: unknown) => runAction(res(ref), a ?? {}),
       scheduler: { runAfter: async (ms: number, ref: unknown, a?: unknown) => jobs.push({ id: `j${jobs.length}`, fn: res(ref), args: a ?? {}, runAt: now + ms, kind: "action" }) },
