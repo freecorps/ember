@@ -378,10 +378,11 @@ const page = mergeStreams([
 - **A stream that is used again** (`src/migrate/streams.ts`). `.withIndex()` and `.order()` of convex-helpers give a new stream, and one may be
   read twice. A query of Ember changes itself and is read once, so `const up = q.order("asc"), down = q.order("desc")` would read both in one
   order without a word. A name that has a stream (or a list, a member or a promise of one) converts when it is used once, where that runs
-  once for each value of it; else it is a manual item (`stream-reused`) that asks for a function that makes the query anew. Known by the
-  type, and by what the name is given where the type is `any`. Uses of which one runs count as one: the two branches of a condition, what
-  follows an `if` that returns, and `if (last) q = q.order("desc")` before the read. `stream(ctx.db, schema)` itself is an item where it goes
-  anywhere but `.query()` or a `const` (an argument, a member, a return, a class): what gets it makes streams that are not known as such.
+  once for each value of it (what a `for` begins with is one value for all its turns); else it is a manual item (`stream-reused`) that
+  asks for a function that makes the query anew. Known by the type, and by what the name is given where the type is `any`. Uses of which
+  one runs count as one: the two branches of a condition, what follows an `if` that returns, and `if (last) q = q.order("desc")` before
+  the read. `stream(ctx.db, schema)` itself is an item where it goes anywhere but `.query()` or a `const` (an argument, a member, a
+  return, a class): what gets it makes streams that are not known as such.
 - **A merge of a merge**, or of what `.distinct()` and the like give, is a manual item: `mergeStreams` takes index ranges only.
 - **What a page says.** A last page that is exactly full has `isDone: true` (convex-helpers says `false`, and an empty page follows); there
   is no `pageStatus` nor `splitCursor`; and `take(0)` gives `[]`, not every document. The item says these too.

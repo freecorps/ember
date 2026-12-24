@@ -811,7 +811,8 @@ export class FileRewriter {
       const open = ts.isLeftHandSideExpression(db) ? "" : "(";
       this.e.replace(n.getStart(this.sf), db.getStart(this.sf), open);
       this.e.replace(db.end, n.end, open && ")");
-      const of = ts.isIdentifier(schema) ? this.a.symbolOf(schema) : undefined;
+      const name = skipOuter(schema);
+      const of = ts.isIdentifier(name) ? this.a.symbolOf(name) : undefined;
       if (of) this.schemas.add(of);
       this.count("stream(ctx.db, schema) → ctx.db");
     } else if (this.a.isMerged(n)) {

@@ -124,6 +124,21 @@ describe("ember migrate convex: convex-helpers streams", () => {
     expect(manual(a)).toEqual([]);
   }, 120_000);
 
+  it("the schema in parentheses or under a cast goes with its import", async () => {
+    const fns = {
+      cast: `return ns(await stream(ctx.db, schema as any).query("loans").withIndex("by_at").take(3) as any);`,
+      parens: `return ns(await stream(ctx.db, (schema)).query("loans").withIndex("by_at").order("desc").take(3));`,
+    };
+    for (const [fn, body] of Object.entries(fns)) {
+      const a = await app(`schema-${fn}`, run({ [fn]: body }), files);
+      expect(manual(a), fn).toEqual([]);
+      expect(a.text, fn).not.toMatch(/convex-helpers|from "\.\/schema"/);
+      const { out } = await answers(a, { [fn]: body });
+      expect(holes(out), fn).toEqual({});
+      expect(out[fn]!.original[1], fn).toHaveProperty("value");
+    }
+  }, 60_000);
+
   it("what Ember's queries do not have, and a stream over another database, are left to port with an item", async () => {
     const fns = {
       distinct: `return ns(await stream(ctx.db, schema).query("loans").withIndex("by_reader").distinct(["reader"]).collect());`,
@@ -150,6 +165,10 @@ describe("ember migrate convex: convex-helpers streams", () => {
     callback: [`const base = ${LOANS}; return ns(await mergedStream(READERS.map((r) => base.withIndex("by_reader", (q) => q.eq("reader", r))), ["state", "at"]).take(9));`, "base"],
     loop: [`const base = ${LOANS}; const out: number[] = []; for (const r of READERS) out.push(...ns(await base.withIndex("by_reader", (q) => q.eq("reader", r)).take(2))); return out;`, "base"],
     whiles: [`const base = ${LOANS}; const out: number[] = []; let k = 0; while (k++ < 2) out.push(...ns(await base.withIndex("by_at").take(k))); return out;`, "base"],
+    // What a `for` begins with is one value for all its turns: read in its body, its condition or its step.
+    forBody: [`const out: number[] = []; for (let base = ${LOANS}, k = 0; k < 2; k++) out.push(...ns(await base.withIndex("by_at").take(k + 1))); return out;`, "base"],
+    forTest: [`const out: number[] = []; for (let base = ${LOANS}, k = 0; (await base.withIndex("by_at").take(k + 1)).length < 3; k++) out.push(k); return out;`, "base"],
+    forStep: [`const out: number[] = []; for (let base = ${LOANS}, k = 0; k < 3; k += (await base.withIndex("by_at").take(1)).length) out.push(k); return out;`, "base"],
     list: [`const list = READERS.map((r) => ${LOANS}.withIndex("by_reader", (q) => q.eq("reader", r).eq("state", "out"))); return [ns(await mergedStream(list, ["at"]).take(2)), ns(await mergedStream(list, ["at"]).take(3))];`, "list"],
     bag: [`const by = { all: ${LOANS}.withIndex("by_at") }; return [ns(await by.all.take(2)), ns(await by.all.take(3))];`, "by"],
     untyped: [`const q: any = ${LOANS}; return [ns(await q.withIndex("by_reader", (x: any) => x.eq("reader", "ana")).collect()), ns(await q.withIndex("by_reader", (x: any) => x.eq("reader", "bo")).collect())];`, "q"],
@@ -183,6 +202,7 @@ async function anyOf(some: any) { return [ns(await some.order("desc").take(2)), 
       branch: `const up = ${LOANS}.withIndex("by_at"); return READERS.length > 2 ? ns(await up.take(4)) : [];`,
       head: `const q = ${LOANS}.withIndex("by_at"); const out: number[] = []; for await (const d of q) out.push(d.n); return out;`,
       inside: `const out: number[] = []; for (const r of READERS) { const q = ${LOANS}.withIndex("by_reader", (x) => x.eq("reader", r)); out.push(...ns(await q.take(2))); } return out;`,
+      begin: `const out: number[] = []; for (let q = ${LOANS}.withIndex("by_at"), rows = await q.take(3), k = 0; k < rows.length; k++) out.push(rows[k]!.n); return out;`,
       made: `const db = stream(ctx.db, schema); const of = () => db.query("loans").withIndex("by_at"); return [ns(await of().order("desc").take(2)), ns(await of().take(2))];`,
       rows: `const rows = await ${LOANS}.withIndex("by_at").collect(); return [rows.length, ns(rows)];`,
       listed: `const list = [${LOANS}.withIndex("by_at")]; if (!list.length) return []; return ns(await mergedStream(list, ["at"]).take(5));`,
