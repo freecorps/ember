@@ -15,6 +15,7 @@
  */
 import {
   AppError,
+  functionHandleFrom,
   internalMutationGeneric,
   v,
   type AnyDataModel,
@@ -28,7 +29,6 @@ import {
 } from "@freecorps/ember-server";
 import type { VString } from "@freecorps/ember-values";
 import { DEFAULT_RETRY, retryValidator, type RetryBehavior, type WorkState } from "./component.ts";
-import { handleOf } from "./handle.ts";
 import type { AsyncCtx, SyncReadCtx, SyncWriteCtx, WorkItem, WorkpoolComponentApi } from "./index.ts";
 import { NON_RETRYABLE, nonRetryable } from "./non-retryable.ts";
 
@@ -154,9 +154,9 @@ export function enqueueBatch<Ctx extends WriteCtx, Type extends "action" | "muta
   options: EnqueueOptions<Context, Return> & { retryBehavior?: RetryBehavior; maxParallelism?: number; logLevel?: LogLevel } = {},
 ): Out<Ctx, WorkId[]> {
   const { onComplete, onCompleteExcludeKinds: kinds, context, runAt, runAfter, retryBehavior, maxParallelism } = options;
-  const item: WorkItem = { kind: fnType, fn: handleOf(ctx, fn), convex: kinds ? { excludeKinds: [...kinds] } : {} };
+  const item: WorkItem = { kind: fnType, fn: functionHandleFrom(ctx, fn), convex: kinds ? { excludeKinds: [...kinds] } : {} };
   if (onComplete) {
-    item.onComplete = handleOf(ctx, onComplete);
+    item.onComplete = functionHandleFrom(ctx, onComplete);
     if (context !== undefined) item.context = context;
   }
   if (retryBehavior) item.retry = retryBehavior;

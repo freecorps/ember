@@ -331,7 +331,7 @@ bounded pool is a planned follow-up.
 `@freecorps/ember-agent/convex` has the names, shapes and types of `@convex-dev/agent` **0.7.14**
 ([`3d2a7be`](https://github.com/get-convex/agent/tree/3d2a7be81464cb9bdde693d64dd5cc155547b554)) over this package's
 threads and messages. **So far only the data**: threads, messages and their conversion to and from the AI SDK's. Its
-`Agent`, `createTool`, streaming, `toUIMessages`, the React hooks and tool approvals are not in it yet.
+`Agent`, `createTool`, streaming, the React hooks and tool approvals are not in it yet.
 
 ```ts
 // ember/ember.config.ts                                   // was: convex/convex.config.ts
@@ -351,7 +351,7 @@ export const start = mutation({
 ```
 
 `createThread`, `getThreadMetadata`, `updateThreadMetadata`, `saveMessage`, `saveMessages`, `listMessages`,
-`toModelMessage`, `docsToModelMessages`, `serializeDataOrUrl`, `extractText`, `isTool`, `sorted`, the validators
+`listUIMessages`, `toUIMessages`, `toModelMessage`, `docsToModelMessages`, `serializeDataOrUrl`, `extractText`, `isTool`, `sorted`, the validators
 (`vMessage`, `vMessageDoc`, `vThreadDoc`, ...) and their types. The component answers under Convex's own names too:
 `components.agent.threads` (`createThread`, `getThread`, `listThreadsByUserId`, `updateThread`,
 `deleteAllForThreadIdAsync`), `.messages` (`addMessages`, `listMessagesByThreadId`, `getMessagesByIds`, `updateMessage`,
@@ -372,6 +372,8 @@ What is not as in Convex:
 | `idempotencyKey`, `embedding`, `embeddings`, `pendingMessageId`, `failPendingSteps`, `metadata.fileIds` of a save | supported | refused with an error that names it; `status: "pending"` by the validator |
 | Tool approval parts | saved | refused, until approvals are here |
 | A file's bytes in a message | over 64 KB, moved to file storage by an action | stay in the message, up to the document limit (2 MiB; over it, `DocumentTooLarge`). Store a large file yourself and save its URL |
+| A file saved as base64, in a UI message | its `url` is the bare base64 | a `data:` URL |
+| A tool error of JSON with a `bigint`, in a UI message | `toUIMessages` throws | the bigint as digits in `errorText` |
 | A text of a message | up to 1 MiB in all | the same in practice: a row holds it twice, within 2 MiB |
 | Tool arguments and results with a field that starts with `$` | kept as text | refused: `Field names may not start with '$'` |
 | `v.bytes()` | `ArrayBuffer` | `Uint8Array` |
@@ -381,7 +383,7 @@ What is not as in Convex:
 | `zeroAccessHistory` | | refused at the first call: the seal does not cover `messageDetails`. Install `agent` from `@freecorps/ember-agent` to have it, after `purgeDetails` (below) |
 | A message the main entry had sealed | | listed with an empty content (`status` as it was); `updateMessage` refuses it |
 
-Not here: vector search and embeddings, `searchThreadTitles`, `cloneThread`, the playground, the file helpers
+Not here: `fromUIMessages`, vector search and embeddings, `searchThreadTitles`, `cloneThread`, the playground, the file helpers
 (`storeFile`, `getFile`, `guessMimeType`), and the actions `deleteAllForThreadIdSync` and `deleteAllForUserId` (use the
 `Async` ones).
 
