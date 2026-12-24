@@ -540,7 +540,9 @@ export const PERSON_CLAIMS: ReadonlySet<string> = new Set(["sid", "email", "name
 /** Names that Ember, Better Auth or the JWT itself give a meaning: a user chooses some of them, and none is a role of the platform. */
 const NO_OPERATOR_CLAIM: ReadonlySet<string> = new Set([...PERSON_CLAIMS, "org", "iss", "sub", "aud", "exp", "nbf", "iat", "jti"]);
 /** A claim that says what the caller is in their own organization, or which one that is. */
-const TENANT_CLAIM = /^(roles|permissions?|scopes?|groups?|owner|(org|organi[sz]ation|active_?org|member|team|tenant|workspace|company|customer).*)$/i;
+const TENANT_CLAIM = /^((is|current|active|user)_?)*(roles|permissions?|scopes?|groups?|owner|(org|organi[sz]ation|member|team|tenant|workspace|company|customer).*)$/i;
+/** Of those, the platform's own people all the same: the team that serves the customers, the company that runs it. */
+const STAFF_CLAIM = /^(is_?)?(customer|company)_?(support|success|care|service|staff)$/i;
 /** One that may: a role, of whatever. The claim of the operators themselves has such a name (`platformRole`). */
 const ROLE_CLAIM = /(roles?|^(is_?)?(admin|owner))$/i;
 
@@ -549,7 +551,7 @@ function operatorSpecOf(from: string, o: unknown): OperatorSpec {
   const { claim, in: values, keepClaims = [], ...rest } = (typeof o === "string" ? { claim: o, in: [true] } : typeof o === "object" && o !== null ? o : {}) as Record<string, unknown>;
   if (typeof claim !== "string" || !CLAIM_NAME.test(claim) || Object.keys(rest).length) throw new Error(`${where} must be a claim name or { claim, in, keepClaims? }`);
   if (claim === from || NO_OPERATOR_CLAIM.has(claim)) throw new Error(`${where}: the ${claim} claim cannot make an operator: issue one of its own (ember.claims in ember/auth.config.ts)`);
-  if (TENANT_CLAIM.test(claim)) throw new Error(`${where}: the ${claim} claim cannot make an operator: it says what somebody is in their own organization, and each has its admins. Issue one of its own, like platformRole (ember.claims in ember/auth.config.ts)`);
+  if (TENANT_CLAIM.test(claim) && !STAFF_CLAIM.test(claim)) throw new Error(`${where}: the ${claim} claim cannot make an operator: it says what somebody is in their own organization, and each has its admins. Issue one of its own, like platformRole (ember.claims in ember/auth.config.ts)`);
   if (!Array.isArray(values) || !values.length || values.some((x) => x !== true && (typeof x !== "string" || !x))) throw new Error(`${where}: in must list the values that make an operator (non-empty strings, or true)`);
   if (!Array.isArray(keepClaims) || keepClaims.some((x) => typeof x !== "string" || !CLAIM_NAME.test(x))) throw new Error(`${where}: keepClaims must be a list of claim names`);
   const tenant = (keepClaims as string[]).find((x) => x !== claim && (x === from || TENANT_CLAIM.test(x) || ROLE_CLAIM.test(x)));

@@ -120,13 +120,28 @@ const NOT_THE_USERS: ReadonlySet<string> = new Set(["id", "emailVerified", "crea
 const OPERATOR_TTL_S = 3_600;
 
 /** Names that say what somebody is, but not where: with organizations, `ember.claims` may take them from the member's row. */
-const ROLE_ANYWHERE = /^(role|(is_?)?admin)$/i;
+const ROLE_ANYWHERE = /^((is|current|active|user)_?)*(role|admin|owner)$/i;
+
+type MadeUp = { user: Record<string, unknown>; session: Record<string, unknown> };
+/**
+ * What somebody does without the leave of anyone, in fields that they do not write by themselves: a condition on one may
+ * hide a field that they do write, so `ember.claims` is asked about each combination. (Not `banned`: that user gets no
+ * token. `role` starts as the plugin gives it to everybody.)
+ */
+const DOES: ReadonlyArray<{ field?: string; says: string; to: (who: MadeUp) => void }> = [
+  { field: "emailVerified", says: "verified their email address", to: ({ user }) => void (user.emailVerified = true) },
+  { field: "phoneNumberVerified", says: "verified their phone number", to: ({ user }) => void Object.assign(user, { phoneNumber: "+15555550100", phoneNumberVerified: true }) },
+  { field: "twoFactorEnabled", says: "turned two-factor authentication on", to: ({ user }) => void (user.twoFactorEnabled = true) },
+  { field: "isAnonymous", says: "signed in as an anonymous user", to: ({ user }) => void (user.isAnonymous = true) },
+  { says: "made an organization of their own", to: ({ session }) => void Object.assign(session, { activeOrganizationId: "ember-codegen", activeTeamId: "ember-codegen" }) },
+];
 
 /**
  * What is wrong with an operator claim in this config (docs/design/operator-routing.md §5), for codegen. `error`: nothing
  * issues it, its tokens live too long, a user can give it to themselves, or a change of it would not reach the tokens in
  * time. `warnings`: what could not be told. `ember.claims` is asked about made-up users: one who set nothing, and others
- * whose fields hold a value that makes an operator, one field at a time (one may hide another) and all of them.
+ * whose fields hold a value that makes an operator, one field at a time (one may hide another) and all of them, each with
+ * and without what a user brings about by themselves (`DOES`).
  */
 export async function operatorClaimProblem(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, op: OperatorClaim): Promise<{ error: string } | { warnings: string[] } | null> {
   const resolved = resolveAuthConfig(config, {});
@@ -154,12 +169,37 @@ export async function operatorClaimProblem(config: EmberAuthConfig | EmberAuthFa
         };
       }),
   );
-  /** The claim's value for a user with these fields set. */
-  const ask = async (set: readonly Field[], v: string | true): Promise<string | true | undefined> => {
-    const who = { user: { id: "ember-codegen", email: "", name: "", emailVerified: false } as Record<string, unknown>, session: { id: "ember-codegen", userId: "ember-codegen", activeOrganizationId: null } as Record<string, unknown> };
+  /** What a new user's row, or a new session's, has where nobody gave a value. */
+  const defaults = (model: "user" | "session") =>
+    Object.fromEntries(
+      Object.entries(tables[model]?.fields ?? {}).flatMap(([key, f]) => {
+        const d = f.defaultValue as unknown;
+        const value = typeof d === "function" ? (d as () => unknown)() : d;
+        return value === undefined ? [] : [[key, value]];
+      }),
+    );
+  const plugins = ((resolved as { plugins?: unknown }).plugins ?? []) as Array<{ id?: string; options?: { defaultRole?: string } }>;
+  const adminPlugin = plugins.find((p) => p?.id === "admin");
+  const does = DOES.filter((d) => (d.field === undefined ? !!tables.organization : Object.hasOwn(tables.user?.fields ?? {}, d.field)));
+  const situations = Array.from({ length: 1 << does.length }, (_, i) => does.filter((_, bit) => i & (1 << bit)));
+  /** The claim's value for a user with these fields set, who did these things. */
+  const askOne = async (set: readonly Field[], v: string | true, did: typeof does): Promise<string | true | undefined> => {
+    const who: MadeUp = {
+      user: { ...(adminPlugin ? { role: adminPlugin.options?.defaultRole ?? "user" } : {}), ...defaults("user"), id: "ember-codegen", email: "codegen@example.com", name: "codegen", emailVerified: false },
+      session: { ...defaults("session"), id: "ember-codegen", userId: "ember-codegen", ...(tables.organization ? { activeOrganizationId: null } : {}) },
+    };
+    for (const d of did) d.to(who);
     for (const f of set) who[f.model][f.key] = f.value(v);
     const got = (await claims(who as unknown as AuthSession))?.[op.claim] as string | true;
     return op.in.includes(got) ? got : undefined;
+  };
+  /** The first of `situations` in which these fields make an operator. */
+  const ask = async (set: readonly Field[], v: string | true): Promise<{ got: string | true; did: typeof does } | undefined> => {
+    for (const did of situations) {
+      const got = await askOne(set, v, did);
+      if (got !== undefined) return { got, did };
+    }
+    return undefined;
   };
   const refresh = refreshOptionsOf(ember, "auth");
   const worker = refresh?.mode === "worker" && workerRefreshOffReason((resolved as { disabledPaths?: unknown }).disabledPaths, "/token") === null ? refresh : null;
@@ -170,12 +210,15 @@ export async function operatorClaimProblem(config: EmberAuthConfig | EmberAuthFa
   let watched = false;
   try {
     const nobody = await ask([], true);
-    if (nobody !== undefined) return { error: `ember.claims gives the ${op.claim} claim ${JSON.stringify(nobody)}, which makes an operator, to a user with nothing set` };
+    if (nobody !== undefined) {
+      const { got, did } = nobody;
+      return { error: `ember.claims gives the ${op.claim} claim ${JSON.stringify(got)}, which makes an operator, to a user ${did.length ? `who only ${did.map((d) => d.says).join(" and ")}: anybody can` : "with nothing set"}` };
+    }
     for (const v of op.in) {
       for (const set of [...own.map((f) => [f]), own]) {
         const got = await ask(set, v);
         const one = set.length === 1 ? set[0] : undefined;
-        if (got !== undefined) return { error: `a user can give themselves the ${op.claim} claim ${JSON.stringify(got)}: ember.claims takes it from ${one ? `${one.model}.${one.key}, which` : "fields that"} the user writes. Declare ${one ? "that field" : "them"} with input: false` };
+        if (got !== undefined) return { error: `a user can give themselves the ${op.claim} claim ${JSON.stringify(got.got)}: ember.claims takes it from ${one ? `${one.model}.${one.key}, which` : "fields that"} the user writes. Declare ${one ? "that field" : "them"} with input: false` };
       }
       if (!worker) continue;
       for (const f of fields.filter((x) => !x.users)) {

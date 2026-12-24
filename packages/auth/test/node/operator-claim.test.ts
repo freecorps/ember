@@ -1,5 +1,5 @@
 // `operatorClaimProblem` (docs/design/operator-routing.md §5): what codegen refuses of the claim that makes an operator.
-import { admin, organization } from "better-auth/plugins";
+import { admin, anonymous, organization, phoneNumber, twoFactor } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
 import { defineAuth, operatorClaimProblem, type EmberAuthConfig } from "../../src/index.ts";
 
@@ -25,9 +25,43 @@ describe("the claim that makes an operator", () => {
   it("the user's own name, email or image cannot decide it, by themselves or in part", async () => {
     expect(await problem(claims(({ user }) => ({ platformRole: user.name })))).toMatch(/a user can give themselves/);
     expect(await problem(claims(({ user }) => ({ platformRole: user.image === "support" ? "support" : null })))).toMatch(/a user can give themselves the platformRole claim "support"/);
-    // What the server sets, and a role that is none of the operators', are fine.
-    expect(await problem(claims(({ user }) => ({ platformRole: user.emailVerified ? "admin" : null })))).toBeNull();
+    // A role that is none of the operators' is fine.
     expect(await problem(claims(({ user }) => ({ platformRole: `team-${String(user.name)}` })))).toBeNull();
+  });
+
+  describe("what a user brings about by themselves", () => {
+    type Who = { user: Record<string, any>; session: Record<string, any> };
+    const all = [organization(), admin(), anonymous(), twoFactor(), phoneNumber({ sendOTP: () => {} })];
+    const config = (f: (s: Who) => unknown, field: object = {}, extra: object = {}, plugins: unknown[] = all) =>
+      defineAuth({ emailAndPassword: { enabled: true }, plugins, user: { additionalFields: { platformRole: { type: "string", required: false, ...field } } }, ember: { claims: (s: Who) => ({ platformRole: f(s) ?? null }), ...extra } } as never) as EmberAuthConfig;
+    const hiding: Array<[string, (s: Who) => unknown]> = [
+      ["emailVerified", ({ user }) => user.emailVerified],
+      ["an active organization", ({ session }) => session.activeOrganizationId],
+      ["an active team", ({ session }) => session.activeTeamId],
+      ["twoFactorEnabled", ({ user }) => user.twoFactorEnabled],
+      ["isAnonymous", ({ user }) => user.isAnonymous],
+      ["phoneNumberVerified", ({ user }) => user.phoneNumberVerified && user.phoneNumber],
+      ["the role that everybody gets", ({ user }) => user.role === "user"],
+      ["several at once, and one that is not", ({ user, session }) => user.emailVerified && session.activeOrganizationId && !user.isAnonymous && !user.twoFactorEnabled],
+    ];
+    it.each(hiding)("%s hides no field that a user writes", async (_, seen) => {
+      const role = (s: Who) => (seen(s) ? s.user.platformRole : null);
+      expect(await problem(config(role))).toMatch(/^error: a user can give themselves the platformRole claim "admin".*user\.platformRole/);
+      expect(await problem(config(role, { input: false }))).toBeNull();
+      // Nor one that the refresh feed leaves out.
+      expect(await problem(config(role, { input: false }, { refresh: { mode: "worker" } }))).toBeNull();
+      expect(await problem(config(role, { input: false }, { refresh: { mode: "worker", ignoreColumns: { user: ["platformRole"] } } }))).toMatch(/^error: .*ignoreColumns/);
+    });
+    it.each(hiding.filter(([name]) => !name.includes("role")))("%s alone makes no operator", async (_, seen) => {
+      expect(await problem(config((s) => (seen(s) ? "admin" : null)))).toMatch(/^error: ember\.claims gives the platformRole claim "admin", which makes an operator, to a user who only .*: anybody can/);
+    });
+    it("the default of a field counts as its value", async () => {
+      const tier = (defaultValue: unknown) =>
+        problem(defineAuth({ emailAndPassword: { enabled: true }, user: { additionalFields: { tier: { type: "string", input: false, defaultValue }, plan: { type: "string", required: false } } }, ember: { claims: ({ user }: Who) => ({ platformRole: user.tier === "free" ? user.plan : null }) } } as never) as EmberAuthConfig);
+      expect(await tier("free")).toMatch(/^error: a user can give themselves .*user\.plan/);
+      expect(await tier(() => "free")).toMatch(/^error: a user can give themselves .*user\.plan/);
+      expect(await tier("none")).toBeNull();
+    });
   });
 
   it("the short form is `true` and nothing like it", async () => {

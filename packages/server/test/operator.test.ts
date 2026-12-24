@@ -84,12 +84,12 @@ describe("the option", () => {
     [{ operator: {} }, /claim name or/],
     [{}, /second argument/],
     [null, /second argument/],
-    ...["orgRole", "org_role", "memberRole", "teamRole", "tenantAdmin", "companyId", "customerId", "groups", "permissions", "owner"].map((c) => [{ operator: { claim: c, in: ["admin"] } }, /claim cannot make an operator: it says what somebody is in their own/] as [unknown, RegExp]),
-    ...["org", "orgRole", "role", "roles", "organizationRole", "activeOrganizationId", "memberRole", "teamId", "permissions", "accessRole", "access_role", "isAdmin", "is_admin", "admin", "owner", "isOwner", "companyId", "groups"].map((c) => [{ operator: { claim: "platformRole", in: ["admin"], keepClaims: [c] } }, /keepClaims cannot have/] as [unknown, RegExp]),
+    ...["orgRole", "org_role", "memberRole", "teamRole", "tenantAdmin", "companyId", "customerId", "groups", "permissions", "owner", "isOrgAdmin", "is_org_admin", "isTeamOwner", "currentOrgRole", "userOrgRole", "activeTeam", "isOwner", "isMember", "isCurrentOrgAdmin", "companyRole", "customerAdmin"].map((c) => [{ operator: { claim: c, in: ["admin"] } }, /claim cannot make an operator: it says what somebody is in their own/] as [unknown, RegExp]),
+    ...["org", "orgRole", "role", "roles", "organizationRole", "activeOrganizationId", "memberRole", "teamId", "permissions", "accessRole", "access_role", "isAdmin", "is_admin", "admin", "owner", "isOwner", "companyId", "groups", "isOrgAdmin", "isTeamOwner", "isMember", "currentOrg", "userTeamId", "companyStaff"].map((c) => [{ operator: { claim: "platformRole", in: ["admin"], keepClaims: [c] } }, /keepClaims cannot have/] as [unknown, RegExp]),
   ])("%j is refused", (options, why) => {
     expect(() => fromAuth("org", options as never)).toThrow(why);
   });
-  test.each(["platformRole", "role", "isStaff", "isAdmin", "origin"])("%s can be the operator claim, also named again in keepClaims", (claim) => {
+  test.each(["platformRole", "role", "isStaff", "isAdmin", "origin", "customerSupport", "companyStaff", "is_company_staff", "userRole", "issuerRole"])("%s can be the operator claim, also named again in keepClaims", (claim) => {
     expect(fromAuth("org", { operator: { claim, in: ["admin"], keepClaims: [claim, "locale", "administrativeArea"] } }).operator).toMatchObject({ claim });
   });
   test("keepClaims cannot have the claim of the shard, whatever its name", () => {

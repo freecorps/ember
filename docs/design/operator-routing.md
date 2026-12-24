@@ -54,7 +54,8 @@ A list of what must go would need the runtime to know the name of the app's role
 
 `keepClaims: ["locale"]` keeps a claim that says something of the person. Codegen refuses the claim that `fromAuth` names and names that speak
 of an organization or a role (`org…`, `organization…`, `team…`, `tenant…`, `workspace…`, `company…`, `customer…`, `member…`, `…role`, `…roles`, `permissions`, `scopes`,
-`groups`, `admin`, `isAdmin`, `owner`). The same names cannot be the operator claim, except the ones that may be the platform's own (`platformRole`, `role`, `isAdmin`; §5).
+`groups`, `admin`, `isAdmin`, `owner`), also behind `is`, `current`, `active` or `user` (`isOrgAdmin`, `currentOrgRole`). The same names cannot be the operator claim, except the ones that may be the platform's own
+(`platformRole`, `role`, `isAdmin`, and its staff: `customerSupport`, `companyStaff`; §5).
 **A role claim under a name that this list does not know (`level`, say) can still be kept: whoever adds it to `keepClaims` takes on
 that every check on it, in every function they open, may be passed by an operator's own value.**
 
@@ -124,14 +125,16 @@ Codegen refuses the project when:
 
 - no `ember.claims` is there, or `ember.jwtTtl` is over an hour;
 - `ember.claims` gives an operator's value to a user with nothing set, or to one whose **own** fields hold it. It runs `ember.claims` on
-  made-up users in which the fields that Better Auth lets a user write (`input` not `false`, the name, the image, a field with `references`) hold one of the listed values: each field alone, then all of them;
-- the claim is `role`, `admin` or `isAdmin`, the app has organizations, and its users have no field of that name nor `role`: it would be the role in the organization, and every organization has its admins;
+  made-up users in which the fields that Better Auth lets a user write (`input` not `false`, the name, the image, a field with `references`) hold one of the listed values: each field alone, then all of them.
+  It asks about each of them with and without what a user brings about by themselves, since a condition on it may hide such a field: a verified email address or phone number, two-factor authentication, an anonymous sign-in, an organization of
+  their own (active in the session). Every other field has its default, `role` of the `admin()` plugin the one that everybody gets. So `user.emailVerified ? user.platformRole : null` is refused when a user can write `platformRole`, and `user.emailVerified ? "admin" : null` always;
+- the claim is `role`, `admin`, `isAdmin` or `userRole`, the app has organizations, and its users have no field of that name nor `role`: it would be the role in the organization, and every organization has its admins;
 - `ember.refresh.ignoreColumns` has the column that decides the claim (§4).
 
 It warns when `ember.claims` throws on such a user, when no column decides the claim in mode `"worker"` (§4), and with remote auth, whose issuer it cannot ask.
 
 **What it cannot see:** a value made from another one. `platformRole: user.tier === "staff" ? "support" : null` gives nothing for a `tier` of `"support"`, so a `tier` that a user can write goes unnoticed. And a role by email address. `user.email.endsWith("@example.com")` makes an operator of anybody who signs up with such an address: check `user.emailVerified` as well.
-And a row that a function of the app writes for a user.
+And a row that a function of the app writes for a user. And a condition on one value of its own next to a field that a user writes: `session.activeOrganizationId === "org_staff" ? user.platformRole : null`.
 
 `_generated/api.js` and `api.d.ts` name neither the claim nor its values.
 
