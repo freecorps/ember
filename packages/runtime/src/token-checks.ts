@@ -12,7 +12,7 @@ export interface Checked {
 /** A socket that asks. */
 export interface Asker {
   /** Read as a check begins. */
-  renewal: () => TokenRenewal;
+  renewal: () => Omit<TokenRenewal, "used">;
   /** Whether it still waits: a check that nobody waits for any more is not begun. */
   waits: () => boolean;
 }
@@ -49,8 +49,9 @@ export class TokenChecks {
   /**
    * `concurrent`: calls in flight at once. `attemptMs`: one call. `insistMs`: how long `insist` goes on. `quietMs`: after a
    * failure, or a token found invalid, nobody asks early again (nor for the invalid one at all) before it has passed.
+   * `totalMs`: past it since `insist` began, a token whose try failed is given up, its time in line included.
    */
-  readonly limits = { concurrent: 16, attemptMs: 10_000, insistMs: 30_000, quietMs: 5_000, firstWaitMs: 500, maxWaitMs: 8_000 };
+  readonly limits = { concurrent: 16, attemptMs: 10_000, insistMs: 30_000, totalMs: 60_000, quietMs: 5_000, firstWaitMs: 500, maxWaitMs: 8_000 };
   private readonly checks = new Map<string, Check>();
   private readonly line: Array<{ since: number; waits: () => boolean; turn: (go: boolean) => void }> = [];
   private busy = 0;
@@ -58,9 +59,25 @@ export class TokenChecks {
   /** Per call in flight, the revocations since it began. */
   private readonly revoked = new Set<Array<(identity: Identity) => boolean>>();
   private prunedAt = 0;
+  /** The tokens whose clients sent something since the last check that had an answer: of any of their sockets (`TokenRenewal.used`). */
+  private readonly inUse = new Set<string>();
+  private sweepAt = 1_000;
 
-  /** `verify` as the auth hook has it: null for an invalid token, a throw when it could not be checked. */
-  constructor(private readonly verify: (token: string, renewal: TokenRenewal) => Promise<Identity | null>) {}
+  /** `verify` as the auth hook has it: null for an invalid token, a throw when it could not be checked. `open`: the tokens of the open sockets. */
+  constructor(
+    private readonly verify: (token: string, renewal: TokenRenewal) => Promise<Identity | null>,
+    private readonly open: () => Iterable<string | undefined> = () => [],
+  ) {}
+
+  /** A client that holds `token` sent something. */
+  used(token: string): void {
+    if (this.inUse.size >= this.sweepAt) {
+      const open = new Set(this.open());
+      for (const t of this.inUse) if (!open.has(t)) this.inUse.delete(t);
+      this.sweepAt = Math.max(1_000, 2 * this.inUse.size);
+    }
+    this.inUse.add(token);
+  }
 
   /** For an identity that still holds until `exp` (seconds): one try, shared; null right away when the last one just failed. */
   early(token: string, exp: number, by: Asker): Promise<Checked | null> | null {
@@ -74,7 +91,7 @@ export class TokenChecks {
 
   /**
    * For an identity that ended: tries until there is an answer. Null when its own tries had none for
-   * `insistMs`, or nobody's had. A line that moves is waited for, however long it is.
+   * `insistMs`, or nobody's had, or one failed and `totalMs` are over. A line that moves is waited for by a first try, however long it is.
    */
   insist(token: string, by: Asker): Promise<Checked | null> {
     const c = this.of(token);
@@ -141,7 +158,9 @@ export class TokenChecks {
   private async attempt(token: string, c: Check, by: Asker, ms: number, exp: number): Promise<Checked | null | undefined> {
     if (!(await this.place(c))) return undefined;
     c.began = Date.now();
-    const renewal = by.renewal();
+    // What is sent from here on counts for the next check.
+    const used = this.inUse.delete(token);
+    const renewal = { ...by.renewal(), used };
     try {
       for (;;) {
         const revoked: Array<(identity: Identity) => boolean> = [];
@@ -160,6 +179,7 @@ export class TokenChecks {
       }
     } catch {
       c.failedAt = Date.now();
+      if (used) this.inUse.add(token);
       return null;
     } finally {
       this.leave();
@@ -170,15 +190,19 @@ export class TokenChecks {
     // Its time runs from when a try has its place: that many others ask too says nothing about the `Auth` object.
     let left = this.limits.insistMs;
     c.since = Date.now();
+    const end = c.since + this.limits.totalMs;
+    let failed = false;
     for (let wait = this.limits.firstWaitMs; ; wait = Math.min(wait * 2, this.limits.maxWaitMs)) {
       const from = Date.now();
-      const answer = await this.ask(token, c, by, Math.min(this.limits.attemptMs, left));
+      const asked = this.ask(token, c, by, Math.min(this.limits.attemptMs, left));
+      const answer = await (failed ? within(asked, end - from) : asked);
       if (answer !== null) return answer ?? null;
+      failed = true;
       left -= Date.now() - Math.max(from, c.began);
-      const pause = Math.min(left, wait * (0.5 + Math.random() / 2));
+      const pause = Math.min(left, end - Date.now(), wait * (0.5 + Math.random() / 2));
       if (pause > 0) await new Promise((r) => setTimeout(r, pause));
       left -= pause;
-      if (left <= 0 || !this.waits(c) || this.silent(c.since)) return null;
+      if (left <= 0 || Date.now() >= end || !this.waits(c) || this.silent(c.since)) return null;
     }
   }
 }

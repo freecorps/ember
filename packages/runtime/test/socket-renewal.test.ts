@@ -653,7 +653,7 @@ it("by the clock: an identity of a second goes on for longer, on one socket", as
   expect(asked.length).toBeLessThanOrEqual(8);
 }, 15_000);
 
-const asker = (waits = () => true): Asker => ({ renewal: () => ({ subject: "ann", used: false }), waits });
+const asker = (waits = () => true): Asker => ({ renewal: () => ({ subject: "ann" }), waits });
 
 describe("a line of checks (`TokenChecks`), on a clock of the test's own", () => {
   beforeEach(() => void vi.useFakeTimers());
@@ -678,6 +678,24 @@ describe("a line of checks (`TokenChecks`), on a clock of the test's own", () =>
     await vi.advanceTimersByTimeAsync(120 * SECOND);
     // 30 s, and the calls that were under way.
     expect(Math.max(...(await ends))).toBeLessThanOrEqual(40 * SECOND);
+    expect((checks as unknown as { busy: number }).busy).toBe(0);
+  });
+
+  it.each([40, 160, 640])("%i tokens whose checks hang (one Auth shard of several): they end within a minute, and the others have their answer or end within 40 s", async (hung) => {
+    const checks = new TokenChecks((token) => (token.startsWith("hung") ? new Promise(() => undefined) : sleep(100).then(() => ({ subject: token, exp: Date.now() / 1000 + HOUR }))));
+    const took = async (token: string, from = Date.now()) => ({ ok: !!(await checks.insist(token, asker())), ms: Date.now() - from });
+    const stuck = Promise.all(Array.from({ length: hung }, (_, i) => took(`hung${i}`)));
+    const others: ReturnType<typeof took>[] = [];
+    for (let i = 0; i < 60; i++) {
+      others.push(took(`t${i}`));
+      await vi.advanceTimersByTimeAsync(2.5 * SECOND);
+    }
+    await vi.advanceTimersByTimeAsync(120 * SECOND);
+    const [dead, live] = [await stuck, await Promise.all(others)];
+    expect(dead.some((x) => x.ok)).toBe(false);
+    expect(Math.max(...dead.map((x) => x.ms))).toBeLessThanOrEqual(checks.limits.totalMs);
+    expect(Math.max(...live.map((x) => x.ms))).toBeLessThanOrEqual(40 * SECOND);
+    expect(live.at(-1)!.ok).toBe(true);
     expect((checks as unknown as { busy: number }).busy).toBe(0);
   });
 
@@ -734,6 +752,54 @@ it("the hook is told whose the token was, and whether the client sent something 
   await commit(shard, "y");
   await until(() => known.length === 2, "asked again");
   expect(known).toEqual([{ subject: "ann", sid: "s1", used: true }, { subject: "ann", sid: "s1", used: false }]);
+});
+
+it("two sockets of one session: what the busy one sent counts, whichever of them asks", async () => {
+  const shard = newShard();
+  const token = session({ org: "a", sid: "s1" });
+  const idle = await open(shard, token);
+  const busy = await open(shard, token);
+  await sub(idle, "l");
+  await sub(busy, "l");
+  const used: (boolean | undefined)[] = [];
+  for (let period = 0; period < 5; period++) {
+    // In the last one the client sends nothing.
+    if (period < 4) add(busy, `m${period}`), await answer(busy, `m${period}`);
+    await inside(shard, (i) => i.tokenChecks.forget(() => true));
+    await pass(shard, "due");
+    known = [];
+    // Somebody else's commit reaches both, the idle one first.
+    await commit(shard, `other${period}`);
+    await until(async () => (await attachments(shard)).every((a) => a.renew! > 1), "renewed");
+    expect(known).toHaveLength(1);
+    used.push(known[0]!.used);
+  }
+  expect(used).toEqual([true, true, true, true, false]);
+});
+
+it("a check that failed does not lose what the client sent; the next one says it", async () => {
+  const said: boolean[] = [];
+  const checks = new TokenChecks(async (_token, { used }) => {
+    said.push(used);
+    if (said.length === 1) throw new Error("injected");
+    return { subject: "ann", exp: Date.now() / 1000 + HOUR };
+  });
+  checks.limits.firstWaitMs = 5;
+  checks.used("t");
+  expect(await checks.insist("t", asker())).not.toBeNull();
+  checks.forget(() => true);
+  await checks.insist("t", asker());
+  expect(said).toEqual([true, true, false]);
+});
+
+it("the tokens of sockets that are gone are not remembered as used", () => {
+  const open = ["here"];
+  const checks = new TokenChecks(async () => null, () => open);
+  checks.used("here");
+  for (let i = 0; i < 5_000; i++) checks.used(`gone${i}`);
+  const { inUse } = checks as unknown as { inUse: Set<string> };
+  expect(inUse.size).toBeLessThanOrEqual(1_001);
+  expect(inUse.has("here")).toBe(true);
 });
 
 it("many sessions at once: so many calls at a time, and a failed one gives its place on", async () => {

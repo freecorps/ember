@@ -75,7 +75,7 @@ export interface TokenRenewal {
   subject: string;
   /** The identity's `sid`: the session, or the API key. */
   sid?: string;
-  /** The client sent something since its socket last asked. */
+  /** A client of this token sent something, on any of its sockets, since the last check that had an answer. */
   used: boolean;
 }
 

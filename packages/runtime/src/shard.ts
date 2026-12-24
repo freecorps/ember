@@ -1142,9 +1142,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly tokenChecks = new TokenChecks(async (token, renewal) => {
     const identity = await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal });
     return identity ? outsideIdentity(identity) : null;
-  });
-  /** The sockets whose client sent something since they last asked about their token (`TokenRenewal.used`). */
-  private readonly used = new WeakSet<WebSocket>();
+  }, () => [...this.attachments.values()].map((a) => a.token));
   /** Sids whose identity still holds and is being asked about again: nothing waits for it. */
   private readonly renewingEarly = new Set<string>();
   /** Sids whose identity ended and is being asked about again (`renew`), with what came in meanwhile. */
@@ -7953,7 +7951,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     // An identity that the shard renews itself: the frame runs under the renewed one, in its place.
     if (att.renew !== undefined && (msg.t === "sub" || msg.t === "mut" || msg.t === "q" || msg.t === "join" || msg.t === "pub")) {
-      this.used.add(ws);
+      if (att.token) this.tokenChecks.used(att.token);
       while (att.renew !== undefined && isExpired(att.identity) && !this.isRevoked(att.identity)) {
         await this.renew(ws, att.sid);
         // Closed meanwhile, by either side: the frame was not answered, so its client sends it again.
@@ -8169,7 +8167,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private asker(ws: WebSocket, sid: string, token: string, { subject, claims }: Identity): Asker {
     const id = claims?.sid;
     return {
-      renewal: () => ({ subject, ...(typeof id === "string" ? { sid: id } : {}), used: this.used.delete(ws) }),
+      renewal: () => ({ subject, ...(typeof id === "string" ? { sid: id } : {}) }),
       waits: () => this.sockets.get(sid) === ws && this.attachmentOf(ws).token === token,
     };
   }

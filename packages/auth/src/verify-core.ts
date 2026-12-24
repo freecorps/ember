@@ -12,7 +12,6 @@
  * no Better Auth in its bundle. `verify.ts` is this with the decoder wired in.
  */
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JSONWebKeySet, type JWTPayload } from "jose";
-import { isSessionTokenShape } from "./routing.ts";
 import type { Identity } from "./types.ts";
 
 export type AuthVia = "jwt" | "cookie-cache" | "session";
@@ -34,7 +33,12 @@ export type SessionInfo = {
   claims?: Record<string, unknown>;
 };
 
-export type SessionQuery = { token: string } | { sessionId: string } | { headers: [string, string][] };
+/**
+ * `renewal`: a credential that was accepted is asked about again, by the id of its session or API key (`TokenRenewal`). Its
+ * `extend` is the credential itself when its client is there: a session is then looked up by it, as in a request of its own,
+ * which may extend the session. A key never is (that would count a use): the Auth object tells the one id from the other.
+ */
+export type SessionQuery = { token: string } | { sessionId: string; renewal?: { extend?: string } } | { headers: [string, string][] };
 
 /**
  * A Better Auth session as its API answers it (`get-session`, the session/user rows) → `SessionInfo`. The body may
@@ -499,7 +503,7 @@ export function createVerifier(cfg: VerifierConfig) {
       return (await fromCookieCache(headers, false, sensitive)) ?? null;
     }
     const { renewal } = o;
-    if (renewal?.sid && cfg.lookupBySessionId !== false && !(renewal.used && isSessionTokenShape(token))) return fromSession({ sessionId: renewal.sid }, renewal.subject);
+    if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, renewal.subject);
     return fromSession({ token });
   }
 

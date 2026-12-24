@@ -73,6 +73,8 @@ since the last time: a tab that only listens does not keep its session alive (on
 without `renews` a socket opened with a session token ends after `jwtTtl`, and its client has no other token to send. While the `Auth` object cannot answer, such a socket goes on
 until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, only the origin's
 JWTs have its claims.
+An API key that the api-key plugin keeps in its own `customStorage` cannot be asked about by its id: its socket ends
+after `jwtTtl` with `auth_expired`. Exchange such a key for JWTs at `/token` and connect with those.
 
 **`ember.claims` must not call this app with the session it is given** (`session.token`, its cookie). That call needs the
 very claims the function is making, so each waits for the other, until the time above is over: nobody gets a token. Read
