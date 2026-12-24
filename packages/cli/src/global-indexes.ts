@@ -386,8 +386,8 @@ export interface BuildRun extends BucketCaller {
 export type BuildOutcome =
   /** `accepted`: the shards whose rows are missing, accepted now or by an earlier run. */
   | { state: "ready"; shards: number; accepted?: string[] }
-  /** To be run again: it goes on where it stopped, and asks again the shards whose names are among others than then. `offered`: `report.failed` can be accepted now. */
-  | { state: "incomplete"; why: string; shards: number; report?: ShardWalkReport; offered?: true; lookups?: string }
+  /** `complete`: those of `builds` that another run has ended meanwhile. To be run again: it goes on where it stopped, and asks again the shards whose names are among others than then. `offered`: `report.failed` can be accepted now. */
+  | { state: "incomplete"; why: string; shards: number; report?: ShardWalkReport; offered?: true; lookups?: string; complete?: string[] }
   /** The builds of `spent` can never be `ready`, and the registry says so: each needs a new one. */
   | { state: "restart"; why: string; spent: Spent[]; lookups?: string }
   /** Another deploy changed the index since, or an earlier run found that the build is spent. `complete`: the indexes whose later build has ended. */
@@ -456,6 +456,11 @@ export async function finishBuilds(o: BuildRun): Promise<BuildOutcome> {
     throw e;
   }
   if (r.state === "incomplete") {
+    const now = await readBuilds(o.exec, o.project, o.env);
+    const ended = o.builds.flatMap((b) => now.get(b.id) ?? []).filter((x) => x.ready === x.build && x.removed < x.build);
+    const accepted = [...new Set(ended.flatMap((x) => x.accepted))];
+    if (ended.length === o.builds.length) return { state: "ready", shards: r.shards, ...(accepted.length ? { accepted } : {}) };
+    if (ended.length) r = { ...r, complete: ended.map((x) => x.name) };
     const lookups = await acceptedSoFar(o);
     return lookups === null ? r : { ...r, lookups };
   }

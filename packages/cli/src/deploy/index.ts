@@ -252,7 +252,7 @@ export interface DeployResult {
 export function deployExitCode(r: Pick<DeployResult, "schemaHistory" | "indexes" | "dryRun">, rebuilt: readonly string[] = []): 0 | 1 {
   if (r.schemaHistory?.status === "rollback" && !r.schemaHistory.allowed) return 1;
   const { outcome, built = [] } = r.indexes ?? {};
-  return !r.dryRun && rebuilt.length && !rebuilt.every((name) => (outcome?.state === "ready" && built.some((b) => b.name === name)) || (outcome?.state === "overtaken" && outcome.complete?.includes(name))) ? 1 : 0;
+  return !r.dryRun && rebuilt.length && !rebuilt.every((name) => (outcome?.state === "ready" && built.some((b) => b.name === name)) || ((outcome?.state === "overtaken" || outcome?.state === "incomplete") && outcome.complete?.includes(name))) ? 1 : 0;
 }
 
 /**

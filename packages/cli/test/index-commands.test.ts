@@ -311,6 +311,49 @@ describe("ember index ready", () => {
     }
   });
 
+  it("so does one whose build another run finished meanwhile, although it saw a shard that was not done", async () => {
+    const other = async (indexes: Array<typeof A>) => {
+      const w = await refusing();
+      const builds = indexes.length > 1 ? await w.start(...indexes) : w.builds;
+      if (indexes.length > 1) w.live.indexes = indexes, await w.deployed(builds);
+      let asked = 0;
+      w.live.done["room:b"] = async () => {
+        // It fails here, and is done when the other run asks.
+        if (asked++) return { done: map(builds) };
+        expect(await w.finish([builds[0]!])).toMatchObject({ state: "ready" });
+        return { refused: { code: "MigrationRefused", message: "no" } };
+      };
+      const ok = await indexReady({ ...deps(w), workingMs: 0 });
+      return { ok, text: w.lines.join("\n"), state: (await status(w)).indexes.map((x) => x.state) };
+    };
+    const one = await other([A]);
+    expect([one.ok, one.state]).toEqual([true, ["complete"]]);
+    expect(one.text).toContain("orders.by_ref: complete (");
+    expect(one.text).not.toMatch(/not complete|accept-missing/);
+    // Of two builds, the command that goes on is for the one that is left.
+    const two = await other([A, B]);
+    expect([two.ok, two.state]).toEqual([false, ["complete", "building"]]);
+    expect(two.text).toMatch(/orders\.by_ref: another run completed it\nusers\.by_email: not complete: 1 shard is not done[^]*ember index ready users\.by_email --env prod --accept-missing lists it/);
+  });
+
+  it("without a name it also speaks of an index in service whose build was removed, and says when there is nothing", async () => {
+    const w = await partial();
+    w.lose(9);
+    await indexReady({ ...deps(w), workingMs: 0 });
+    for (const index of [undefined, A.name]) {
+      w.lines.length = 0;
+      expect(await indexReady({ ...deps(w), ...(index ? { index } : {}), workingMs: 0 })).toBe(false);
+      expect(w.lines.join("\n")).toMatch(/orders\.by_ref: not complete: .*are incomplete until the next deploy builds it again\n    next: ember deploy --env prod$/);
+    }
+    // One that the version in service does not have is over; and an index without any build is not this command's.
+    for (const [indexes, ok, said] of [[[], true, "no global index"], [[B], false, "no build to go on with. ember index status --env prod says"]] as const) {
+      w.live.indexes = [...indexes];
+      w.lines.length = 0;
+      expect(await indexReady(deps(w))).toBe(ok);
+      expect(w.lines).toEqual([expect.stringContaining(said)]);
+    }
+  });
+
   it("so is one whose command died between the buckets and the registry", async () => {
     const w = await refusing();
     await accept(w);

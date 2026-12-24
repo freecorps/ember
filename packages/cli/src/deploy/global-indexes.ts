@@ -368,8 +368,8 @@ export const layoutSecretMissing = (env: string) =>
 
 /** What the operator reads at the end of a build that ran. */
 export function outcomeLines(builds: readonly IndexBuild[], r: BuildOutcome, env: string): string[] {
-  const later = r.state === "overtaken" ? builds.filter((b) => r.complete?.includes(b.name)) : [];
-  if (later.length) return [`  global indexes: ${list(later)}: complete, by a later deploy (${(r as { why: string }).why})`, ...(later.length < builds.length ? outcomeLines(builds.filter((b) => !later.includes(b)), { ...r, complete: [] } as BuildOutcome, env) : [])];
+  const ended = r.state === "overtaken" || r.state === "incomplete" ? builds.filter((b) => r.complete?.includes(b.name)) : [];
+  if (ended.length) return [`  global indexes: ${list(ended)}: complete, by ${r.state === "overtaken" ? `a later deploy (${r.why})` : "another run"}`, ...(ended.length < builds.length ? outcomeLines(builds.filter((b) => !ended.includes(b)), { ...r, complete: [] } as BuildOutcome, env) : [])];
   const what = list(builds);
   if (r.state === "ready") return [`  global indexes: ${what}: complete (${r.shards} shard${r.shards === 1 ? "" : "s"} asked)${r.accepted ? `, without the rows of ${r.accepted.length} shard${r.accepted.length === 1 ? "" : "s"} accepted as missing: ${r.accepted.slice(0, 5).join(", ")}${r.accepted.length > 5 ? ", ..." : ""}` : ""}`];
   const out = [`  warning: global indexes: ${what} ${builds.length === 1 ? "is" : "are"} not complete yet: ${r.why}. ${"lookups" in r && r.lookups ? r.lookups : "Until then a lookup that finds nobody says complete: false"}`];

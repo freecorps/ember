@@ -202,13 +202,19 @@ export async function indexReady(o: IndexCommand & { index?: string; acceptMissi
   const held = await heldLock(o.exec, o.project, env);
   if (held) throw new Error(held);
   const records = [...(await readBuilds(o.exec, o.project, env)).values()];
-  let asked = index === undefined ? records.filter((r) => r.build > r.removed) : records.filter((r) => r.name === index);
+  // One that was removed counts as long as the version in service has it: its build is spent, and lookups may still use it.
+  const live = index === undefined ? await inService(o) : null;
+  let asked = index === undefined ? records.filter((r) => r.build && (r.build > r.removed || live?.some((i) => i.id === r.id))) : records.filter((r) => r.name === index);
   if (index !== undefined && !asked.length) throw new Error(`${place(o)} has no build of ${index}${records.length ? ` (it has ${[...new Set(records.map((r) => r.name))].join(", ")})` : ""}: ember deploy begins one`);
   if (index !== undefined && asked.length > 1) {
     // The name had other fields before. What counts is the one in service, or the last one that was.
     const now = new Set((await inService(o))?.map((i) => i.id));
-    const live = asked.filter((r) => now.has(r.id));
-    asked = live.length ? live : [asked.reduce((a, b) => (Math.max(b.build, b.removed) > Math.max(a.build, a.removed) ? b : a))];
+    const serving = asked.filter((r) => now.has(r.id));
+    asked = serving.length ? serving : [asked.reduce((a, b) => (Math.max(b.build, b.removed) > Math.max(a.build, a.removed) ? b : a))];
+  }
+  if (!asked.length) {
+    o.log(live?.length ? `no build to go on with. ember index status --env ${env} says what the version in service has` : "no global index");
+    return !live?.length;
   }
   if (o.acceptMissing && o.yes && !asked[0]!.offered && !asked[0]!.accepted.length) throw new Error(`nothing was accepted: --yes takes the shards that ${acceptCommand(index!, env)} listed, and it has listed none for the build in service. Run that first`);
   const since = [...new Set(asked.flatMap((r) => r.liveSince ?? []))];
@@ -250,16 +256,16 @@ async function finishOpen(o: Parameters<typeof indexReady>[0], open: readonly Bu
     if (r.accepted) o.log("    A lookup may say that nobody has a key that one of them has. Each sends its rows by itself once it works again");
     return true;
   }
-  const later = r.state === "overtaken" ? (r.complete ?? []) : [];
-  if (later.length) o.log(`${later.join(", ")}: another run completed ${later.length > 1 ? "them" : "it"} (${r.why})`);
-  const left = open.filter((x) => !later.includes(x.name)).map((x) => x.name);
+  const ended = (r.state !== "restart" && r.complete) || [];
+  if (ended.length) o.log(`${ended.join(", ")}: another run completed ${ended.length > 1 ? "them" : "it"}${r.state === "overtaken" ? ` (${r.why})` : ""}`);
+  const left = open.filter((x) => !ended.includes(x.name)).map((x) => x.name);
   if (!left.length) return true;
   o.log(`${left.join(", ")}: not complete: ${r.why}. ${r.lookups ?? "Until then a lookup that finds nobody says complete: false"}`);
   if (r.state !== "incomplete") return o.log(`    next: ember deploy --env ${o.env}`), false;
   const failed = r.report?.failed ?? [];
   for (const f of failed.slice(0, 20)) o.log(`    ${f.shard}: ${f.error}`);
   const them = failed.length === 1 ? "it" : "them";
-  const accept = acceptCommand(o.index ?? open[0]!.name, o.env);
+  const accept = acceptCommand(o.index ?? left[0]!, o.env);
   if (failed.length > 20) o.log(`    and ${failed.length - 20} more${r.offered ? ": ember index status --json has all of them" : ""}`);
   if (r.offered) o.log(`    nothing was accepted. ${accept} --yes completes the index without the rows of ${them}, and a lookup may then say that nobody has a key that is there`);
   else if (!failed.length || r.report!.stopped !== undefined || r.report!.incomplete) o.log("    next: run this again");

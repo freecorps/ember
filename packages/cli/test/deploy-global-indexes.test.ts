@@ -789,6 +789,7 @@ describe("the last lines of a build", () => {
     expect(say({ state: "overtaken", why: "W" })).toBe(`  warning: global indexes: orders.by_ref is not complete yet: W. ${until}\n    the later deploy goes on with it`);
     const two = [...builds, { id: B, name: "users.by_email", build: 7 }];
     expect(outcomeLines(two, { state: "overtaken", why: "W", complete: ["users.by_email"] }, "prod")).toEqual(["  global indexes: users.by_email: complete, by a later deploy (W)", ...say({ state: "overtaken", why: "W" }).split("\n")]);
+    expect(outcomeLines(two, { state: "incomplete", why: "W", shards: 1, complete: ["users.by_email"] }, "prod")).toEqual(["  global indexes: users.by_email: complete, by another run", ...say({ state: "incomplete", why: "W", shards: 1 }).split("\n")]);
     const done = { indexes: { kept: [], built: [], removed: [], outcome: { state: "overtaken", why: "W", complete: [ORDERS] } } } as never;
     expect([deployExitCode(done, [ORDERS]), deployExitCode(done, [ORDERS, USERS])]).toEqual([0, 1]);
     for (const state of ["restart", "overtaken"] as const)
