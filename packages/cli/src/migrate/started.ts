@@ -532,7 +532,7 @@ export class StartedCalls {
     if (wait.by && !isAsync(wait.by) && !gives.has(wait.by)) gives.set(wait.by, root);
     const writes = fns.some((f) => f.body && !this.db.isRead(f.body));
     if (writes && this.catcher(wait.at, "any") && !this.runsAll(wait, n)) this.before(root, n, wait.at);
-    else for (const f of fns) if (this.amongItems(root, n, f)) break;
+    else for (const f of fns) if (this.amongItems(root, n, f, (by as ts.ForOfStatement).expression)) break;
     return true;
   }
   /** `i++;` or `i += 1;` in the loop `body`, of a `let` that nothing else than the arguments of `n` asks: `let i = 0; for (...) { out.push(fn(x, i)); i++; }`. */
@@ -548,7 +548,7 @@ export class StartedCalls {
     return [wait.at, n].some((x) => ts.isCallExpression(x) && !!this.a.held.runAllOf(x));
   }
   /** What the items of one list do to each other, which go on by turns too; whether the function has to stay as it is. */
-  private amongItems(root: Candidate, n: ts.CallExpression, each: FnNode): boolean {
+  private amongItems(root: Candidate, n: ts.CallExpression, each: FnNode, on = this.listOf(n)): boolean {
     if (!each.body) return false;
     if (!this.db.isOneTurn(each)) {
       const list = this.listOf(n);
@@ -559,7 +559,7 @@ export class StartedCalls {
       }
       if (does.adds || does.given) this.items.set(n, { root, ...does });
     }
-    const shared = this.db.sharedRead(each);
+    const shared = this.db.sharedRead(each, on);
     if (shared.length) this.shared.set(n, { root, shared });
     return false;
   }

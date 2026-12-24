@@ -116,6 +116,8 @@ export interface Outline {
   changes: ReadonlyMap<ts.Node, string>;
 }
 /** What is put in an object, and where it goes. */
+/** What an element has that no other one of its list has: a row that the database gave, or the id of one. */
+type Its = "row" | "id";
 interface Fills {
   put: ts.Expression[];
   given: Array<{ x: ts.CallExpression; f: FnNode; i: number }>;
@@ -145,6 +147,9 @@ const TAKES = new Set(["get", "has", "delete", "clear", "values", "keys", "entri
 const ANY_NAME = "*";
 /** The methods of a list that give each of its elements to a callback, first. */
 const EACH = new Set("map filter find some every forEach flatMap".split(" "));
+/** What gives some of the elements of a list, or all of them, in some order. */
+const KEEPS_EACH = new Set("filter slice sort toSorted reverse toReversed values".split(" "));
+const isEmpty = (e: ts.Expression): boolean => { const x = skipOuter(e); return ts.isArrayLiteralExpression(x) && !x.elements.length; };
 /** What a query of Convex's own has before it is asked: each gives the same rows, or fewer. */
 const NARROWS = new Set("withIndex withSearchIndex fullTableScan filter order".split(" "));
 const TO_TEXT = ["toString", "valueOf", "@@toPrimitive"];
@@ -2664,50 +2669,56 @@ export class Database {
    * names (`o.bump(ctx, id)`, `RULES[kind](ctx, id)`), and in a function once for each way that it is given what is the
    * element's own. A component that it writes is as a table (`componentTurns`).
    */
-  sharedRead(each: FnNode): SharedRow[] {
+  sharedRead(each: FnNode, list: ts.Expression | undefined): SharedRow[] {
     const { writes } = this.of(each.body!);
     if (!writes.size || this.isOneTurn(each)) return [];
     const hits = new Map<FnNode, SharedRow>();
     const seen = new Map<Runs, Set<string>>();
     /** `row`, or `_id` of `{ _id, ...rest }`: a name that is given nothing else, later or for want of one, of a row whose `_id` nothing writes. */
-    const named = (d: ts.VariableDeclaration | ts.ParameterDeclaration, to: Set<ts.Node>): void => {
-      const add = (x: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): void => void (!(!ts.isVariableDeclaration(x) && x.initializer) && !this.a.reassigned(x) && to.add(x));
-      if (ts.isIdentifier(d.name)) return add(d);
-      if (!ts.isObjectBindingPattern(d.name) || (ts.isParameter(d) && d.initializer) || this.takesId(this.a.checker.getTypeAtLocation(d.name))) return;
-      for (const x of d.name.elements) if (!x.dotDotDotToken && ts.isIdentifier(x.name) && nameOf(x.propertyName ?? x.name) === "_id") add(x);
+    const named = (d: ts.VariableDeclaration | ts.ParameterDeclaration, to: Map<ts.Node, Its>, is: Its): void => {
+      const add = (x: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, its: Its): void => void (!(!ts.isVariableDeclaration(x) && x.initializer) && !this.a.reassigned(x) && to.set(x, its));
+      if (ts.isIdentifier(d.name)) return add(d, is);
+      if (is !== "row" || !ts.isObjectBindingPattern(d.name) || (ts.isParameter(d) && d.initializer) || this.takesId(this.a.checker.getTypeAtLocation(d.name))) return;
+      for (const x of d.name.elements) if (!x.dotDotDotToken && ts.isIdentifier(x.name) && nameOf(x.propertyName ?? x.name) === "_id") add(x, "id");
     };
     /** `by`: `each`, or the one that it was given, which `f` runs for. */
-    const run = (f: Runs, items: ReadonlySet<ts.Node>, by: FnNode): void => {
+    const run = (f: Runs, items: ReadonlyMap<ts.Node, Its>, by: FnNode): void => {
       if (!f.body || hits.has(by)) return;
       const ways = seen.get(f) ?? new Set();
-      const way = [by, ...items].map((x) => `${x.pos}:${x.getSourceFile().fileName}`).sort().join();
+      const way = [by, ...items.keys()].map((x) => `${x.pos}:${x.getSourceFile().fileName}`).sort().join();
       if (ways.has(way)) return;
       seen.set(f, ways.add(way));
-      const mine = new Set(items);
-      /** The element, its id, the row that it is the id of, or one that is made here. */
-      const isMine = (e: ts.Expression | undefined): boolean => {
+      const mine = new Map(items);
+      /** The element, its id, the row that it is the id of, or one that is made here. (`_id` is an id only of a row that the database gave.) */
+      const its = (e: ts.Expression | undefined): Its | undefined => {
         const x = e && skipOuter(e);
-        if (!x) return false;
-        if (ts.isAwaitExpression(x)) return isMine(x.expression);
-        if (ts.isIdentifier(x)) return mine.has(this.a.declOf(x) as ts.Node);
-        if (ts.isPropertyAccessExpression(x)) return x.name.text === "_id" && isMine(x.expression) && !this.takesId(this.a.checker.getTypeAtLocation(x.expression));
+        if (!x) return undefined;
+        if (ts.isAwaitExpression(x)) return its(x.expression);
+        if (ts.isIdentifier(x)) return mine.get(this.a.declOf(x) as ts.Node);
+        if (ts.isPropertyAccessExpression(x)) return x.name.text === "_id" && its(x.expression) === "row" && !this.takesId(this.a.checker.getTypeAtLocation(x.expression)) ? "id" : undefined;
         const segs = ts.isCallExpression(x) ? this.a.ctxPath(x.expression) : undefined;
-        return segs?.[1] === "db" && (segs[2] === "insert" || (segs[2] === "get" && isMine(dbArgs(this.a.checker, "get", (x as ts.CallExpression).arguments).id)) || (segs[2] === "normalizeId" && isMine((x as ts.CallExpression).arguments[1])));
+        if (segs?.[1] !== "db") return undefined;
+        const args = (x as ts.CallExpression).arguments;
+        return segs[2] === "insert" || (segs[2] === "normalizeId" && its(args[1])) ? "id" : segs[2] === "get" && its(dbArgs(this.a.checker, "get", args).id) ? "row" : undefined;
       };
       const visit = (n: ts.Node): void => {
         if (hits.has(by)) return;
-        if (ts.isVariableDeclaration(n) && isMine(n.initializer)) named(n, mine);
+        const is = ts.isVariableDeclaration(n) ? its(n.initializer) : undefined;
+        if (is) named(n as ts.VariableDeclaration, mine, is);
         if (ts.isCallExpression(n)) {
           const segs = this.a.ctxPath(n.expression);
           const op = segs?.[1] === "db" && segs.length === 3 ? segs[2]! : undefined;
-          if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !isMine(dbArgs(this.a.checker, op, n.arguments).id))) {
+          if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !its(dbArgs(this.a.checker, op, n.arguments).id))) {
             const table = this.tableOf(n);
             if (isShared(new Set([table]), writes)) hits.set(by, { read: n, table: table === ALL ? [...writes][0]! : table, isWrite: !READS.has(op) });
           } else if (!segs) {
             const isGiven = !this.functionOf(n.expression) && !!this.a.handedTo(n.expression)?.length;
             for (const g of this.calleesOf(n)) {
-              const to = new Set<ts.Node>();
-              paramsOf(g).forEach((p, i) => !p.dotDotDotToken && !n.arguments.slice(0, i).some(ts.isSpreadElement) && isMine(n.arguments[i]) && named(p, to));
+              const to = new Map<ts.Node, Its>();
+              paramsOf(g).forEach((p, i) => {
+                const given = p.dotDotDotToken || n.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : its(n.arguments[i]);
+                if (given) named(p, to, given);
+              });
               run(g, to, isGiven ? g : by);
             }
           }
@@ -2718,16 +2729,133 @@ export class Database {
         visit(at);
         // (What runs there without a call of its name: `ids.map(load)`, an accessor. Not the triggers of a write: each write waits for those of the one before it.)
         for (const { f: g, x, on } of this.ownOf(at).calls)
-          if (on || (x && (!ts.isCallExpression(x) || !this.calleesOf(x).includes(g as FnNode) || x.arguments.some((y) => !isFnNode(skipOuter(y)) && this.targets(y)?.includes(g as FnNode))))) run(g, new Set(), by);
+          if (on || (x && (!ts.isCallExpression(x) || !this.calleesOf(x).includes(g as FnNode) || x.arguments.some((y) => !isFnNode(skipOuter(y)) && this.targets(y)?.includes(g as FnNode))))) run(g, new Map(), by);
       }
     };
-    const items = new Set<ts.Node>();
+    const items = new Map<ts.Node, Its>();
     const row = paramsOf(each)[0];
-    if (row) named(row, items);
+    const of = row && list && this.elementsOf(list);
+    if (of) named(row, items, of);
     run(each, items, each);
     const all = [...hits.values()];
     for (const t of writes) if (t.startsWith("_component:") || t === ALL) all.push(...this.componentTurns(each, t));
     return all;
+  }
+  /**
+   * What the elements of a list are, each another one: the rows that the database gave, their ids, or ids that the query or the
+   * mutation was given, or a row holds. (That such a list has one twice is not seen: docs/migrate-from-convex.md.) Undefined of
+   * any other list, which may be made of what is one for all of them: `ids.map((i) => ({ _id: id, i }))`, `ids.map(() => id)`.
+   */
+  private elementsOf(list: ts.Expression, seen = new Set<ts.Node>()): Its | undefined {
+    const { a } = this;
+    const x = skipOuter(list);
+    const to = (y: ts.Expression): Its | undefined => this.elementsOf(y, seen);
+    const both = (all: ReadonlyArray<Its | undefined>): Its | undefined => (all.length && all.every((y) => y === all[0]) ? all[0] : undefined);
+    if (this.isStored(x)) return "id";
+    if (ts.isAwaitExpression(x)) {
+      const y = skipOuter(x.expression);
+      if (this.isDbRead(y)) return "row";
+      const each = ts.isCallExpression(y) ? a.asyncMapOf(y) : undefined;
+      if (each) return this.madeOf(each.list, each.fn, seen);
+      if (ts.isCallExpression(y) && a.promiseStatic(y) === "all" && y.arguments[0]) return to(y.arguments[0]);
+      return ts.isCallExpression(y) ? this.givenBack(y, seen) : undefined;
+    }
+    if (ts.isConditionalExpression(x)) return both([x.whenTrue, x.whenFalse].filter((y) => !isEmpty(y)).map(to));
+    if (ts.isBinaryExpression(x)) return x.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && isEmpty(x.right) ? to(x.left) : undefined;
+    // (`(await query.paginate(opts)).page`)
+    if (ts.isPropertyAccessExpression(x)) return x.name.text === "page" ? to(x.expression) : undefined;
+    // (`[...ids]`)
+    if (ts.isArrayLiteralExpression(x)) return x.elements.length === 1 && ts.isSpreadElement(x.elements[0]!) ? to(x.elements[0].expression) : undefined;
+    if (ts.isNewExpression(x)) return ts.isIdentifier(x.expression) && x.expression.text === "Set" && this.isLibrary(a.declOf(x.expression)) && x.arguments?.length === 1 ? to(x.arguments[0]!) : undefined;
+    if (ts.isCallExpression(x)) {
+      const callee = skipOuter(x.expression);
+      if (!ts.isPropertyAccessExpression(callee) || !this.isLibrary(a.checker.getResolvedSignature(x)?.declaration)) return this.givenBack(x, seen);
+      if (callee.name.text === "map" && x.arguments.length === 1) return this.madeOf(callee.expression, x.arguments[0]!, seen);
+      if (callee.name.text === "from" && x.arguments.length === 1 && callee.expression.getText() === "Array") return to(x.arguments[0]!);
+      return KEEPS_EACH.has(callee.name.text) ? to(callee.expression) : undefined;
+    }
+    const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
+    if (!d || seen.has(d) || a.reassigned(d) || !this.isAsGiven(d)) return undefined;
+    seen.add(d);
+    // (`const { page } = await query.paginate(opts);`)
+    if (ts.isBindingElement(d)) return !d.initializer && !d.dotDotDotToken && nameOf(d.propertyName ?? d.name) === "page" && ts.isVariableDeclaration(d.parent.parent) && d.parent.parent.initializer ? to(d.parent.parent.initializer) : undefined;
+    if (ts.isVariableDeclaration(d)) return d.initializer && ts.getCombinedNodeFlags(d) & ts.NodeFlags.Const ? to(d.initializer) : undefined;
+    const calls = ts.isParameter(d) && ts.isIdentifier(d.name) && !d.initializer && !d.dotDotDotToken && isFnNode(d.parent) && !usesArguments(d.parent) ? this.callsOf(d) : undefined;
+    return calls && both(calls.map((c) => (c.x ? to(c.x) : undefined)));
+  }
+  /** The list that a function of the app gives: the same of each `return`. */
+  private givenBack(x: ts.CallExpression, seen: Set<ts.Node>): Its | undefined {
+    const f = x.questionDotToken ? undefined : this.only(x.expression);
+    if (!f?.body || f.asteriskToken || seen.has(f)) return undefined;
+    seen.add(f);
+    const all = this.a.returnsOf(f).map((r) => (r ? (isAsync(f) && this.isDbRead(r) ? "row" : this.elementsOf(r, seen)) : undefined));
+    return all.length && all.every((y) => y === all[0]) ? all[0] : undefined;
+  }
+  /** `ids.map((id) => ctx.db.get(id))`, `rows.map((row) => row._id)`: of each element itself, its id or its row. */
+  private madeOf(list: ts.Expression, fn: ts.Expression, seen: Set<ts.Node>): Its | undefined {
+    const f = skipOuter(fn);
+    const from = this.elementsOf(list, seen);
+    const p = isFnNode(f) && f.body && !f.asteriskToken ? paramsOf(f)[0] : undefined;
+    if (!from || !p || !isFnNode(f) || p.initializer || p.dotDotDotToken || this.a.reassigned(p)) return undefined;
+    const gives = (e: ts.Expression): Its | undefined => {
+      const x = skipOuter(e);
+      if (ts.isAwaitExpression(x)) return gives(x.expression);
+      if (ts.isIdentifier(x)) {
+        const d = this.a.declOf(x);
+        if (d === p) return from;
+        return !!d && from === "row" && ts.isBindingElement(d) && d.parent === p.name && !d.initializer && !d.dotDotDotToken && !this.a.reassigned(d) && nameOf(d.propertyName ?? d.name) === "_id" && !this.takesId(this.a.checker.getTypeAtLocation(p.name)) ? "id" : undefined;
+      }
+      if (ts.isPropertyAccessExpression(x)) return x.name.text === "_id" && gives(x.expression) === "row" && !this.takesId(this.a.checker.getTypeAtLocation(x.expression)) ? "id" : undefined;
+      return ts.isCallExpression(x) && this.isDbRead(x) && x.arguments.length > 0 && this.a.ctxPath(x.expression)?.[2] === "get" && gives(dbArgs(this.a.checker, "get", x.arguments).id ?? x) ? "row" : undefined;
+    };
+    const all = this.a.returnsOf(f).map((r) => (r ? gives(r) : undefined));
+    return all.length && all.every((y) => y === all[0]) ? all[0] : undefined;
+  }
+  /** `ids`, `args.ids` of what a query or a mutation is given; `shelf.bookIds` of a row that the database gave. */
+  private isStored(x: ts.Expression): boolean {
+    const { a } = this;
+    let e = x;
+    const names: Array<string | undefined> = [];
+    while (ts.isPropertyAccessExpression(e)) (names.push(e.name.text), (e = skipOuter(e.expression)));
+    let d = ts.isIdentifier(e) ? a.declOf(e) : undefined;
+    if (names.length && !names.includes("_id") && !names.includes("page") && this.originOf(x)?.read && !this.originOf(x)!.made && !this.originOf(x)!.told) return true;
+    if (d && ts.isBindingElement(d)) {
+      if (!this.isAsGiven(d)) return false;
+      while (ts.isBindingElement(d)) {
+        if (d.initializer || d.dotDotDotToken || a.reassigned(d)) return false;
+        names.push(nameOf(d.propertyName ?? d.name));
+        d = d.parent.parent;
+      }
+    }
+    if (!d || !names.length || !ts.isParameter(d) || !isFnNode(d.parent) || a.reassigned(d) || paramsOf(d.parent)[1] !== d) return false;
+    return a.candidates.get(d.parent)?.role === "handler" && !this.a.references.of(d).some((r) => r !== e && this.isWrittenIn(outerOf(r)));
+  }
+  /** `args.ids = …`, `args.ids.push(id)`: what is under a name gets something else. */
+  private isWrittenIn(e: ts.Node): boolean {
+    let x = e;
+    while (ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent)) {
+      if (x.parent.expression !== x) return false;
+      x = outerOf(x.parent);
+      if (writeOf(x as ts.Expression) !== undefined || (ts.isCallExpression(x.parent) && x.parent.expression === x && !KEEPS_EACH.has(memberName(x as ts.Expression) ?? "") && !isPure(memberName(x as ts.Expression) ?? ""))) return true;
+    }
+    return false;
+  }
+  /** Whether nothing is put in the list that `d` names, there or by a function that is given it. */
+  private isAsGiven(d: ts.Node, seen = new Set<ts.Node>()): boolean {
+    if (seen.has(d)) return true;
+    seen.add(d);
+    const { put, given, open, flat } = this.fills(d);
+    const isNoId = (y: ts.Expression): boolean => partsOf(this.a.checker.getTypeAtLocation(y)).every((t) => !!(t.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
+    const isLeft = (f: FnNode, i: number): boolean => {
+      const p = paramsOf(f)[i];
+      return !usesArguments(f) && !paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken) && (!p || (ts.isIdentifier(p.name) && this.isAsGiven(p, seen)));
+    };
+    // (`flat`: a list of texts, given to anything. A package may put something in it too; the language's own `new Set(ids)` does not.)
+    return !open && put.every(isNoId) && given.every(({ f, i }) => isLeft(f, i)) && flat.every(({ x, i }) => {
+      if (this.isLibrary(this.a.checker.getResolvedSignature(x)?.declaration)) return true;
+      const fs = ts.isCallExpression(x) && !x.arguments.slice(0, i).some(ts.isSpreadElement) ? this.targets(x.expression) : undefined;
+      return !!fs?.length && fs.every((f) => isLeft(f, i));
+    });
   }
   /** The functions of the app that a call may run by what it names: as `of` has them, and one that it is only seen to name. */
   private calleesOf(x: ts.CallExpression): readonly FnNode[] {
