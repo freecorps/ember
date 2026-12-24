@@ -13,6 +13,7 @@
 // is judged by started.ts alone.
 import ts from "typescript";
 import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { dbTable } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
@@ -1884,21 +1885,7 @@ export class Held {
   }
   /** The table of `ctx.db.<op>(...)`: named by its first argument, or by the type of the id. */
   private tableOf(op: string, args: readonly ts.Expression[]): string {
-    const a = args[0];
-    if (!a) return "*";
-    const x = skipOuter(a);
-    // (`patch("items", id, …)`; of `patch(id, …)` a literal is the id.)
-    if (ts.isStringLiteralLike(x) && (op === "insert" || op === "query" || args.length > (op === "get" || op === "delete" ? 1 : 2))) return x.text;
-    if (op === "insert" || op === "query") return "*";
-    const t = this.a.checker.getTypeAtLocation(x);
-    const names = new Set<string>();
-    for (const p of t.isUnion() ? t.types : [t]) {
-      const s = p.getProperty("__tableName");
-      const n = s && this.a.checker.getTypeOfSymbolAtLocation(s, x);
-      if (!n?.isStringLiteral()) return "*";
-      names.add(n.value);
-    }
-    return names.size === 1 ? [...names][0]! : "*";
+    return dbTable(this.a.checker, op, args) ?? "*";
   }
 
   private readonly laters = new Map<FnNode, Effects>();

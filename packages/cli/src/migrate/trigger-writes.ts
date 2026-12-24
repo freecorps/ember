@@ -14,6 +14,7 @@
 import { isBuiltin } from "node:module";
 import ts from "typescript";
 import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { dbArgs } from "./db-call.ts";
 import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 import { addersOf, appStates, chainFns, isMadeWith, keepsOf, otherUses, runsWith, TRIGGER_CTX, triggerReads, writtenBy } from "./builders.ts";
 import { componentRuns } from "./callers.ts";
@@ -1115,21 +1116,19 @@ function isRead(n: ts.Node): n is ts.Identifier {
 
 /** Whether a write may be to one of `tables`: by the name written there, or by the type of the id. */
 function mayBeOf(a: Analysis, call: ts.CallExpression, method: string, tables: ReadonlySet<string>): boolean {
-  const first = call.arguments[0] && skipOuter(call.arguments[0]);
-  if (!first) return true;
-  if (method === "insert" || call.arguments.length === WRITES[method]) {
-    if (ts.isStringLiteralLike(first)) return tables.has(first.text);
-    const t = a.checker.getTypeAtLocation(first);
-    const all = t.isUnion() ? t.types : [t];
-    return !all.every((x) => x.isStringLiteral()) || all.some((x) => tables.has((x as ts.StringLiteralType).value));
-  }
-  const t = a.checker.getTypeAtLocation(first);
-  return (t.isUnion() ? t.types : [t]).some((x) => {
-    if (x.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) return false;
-    const of = x.getProperty("__tableName");
-    const named = of && a.checker.getTypeOfSymbolAtLocation(of, first);
+  const { table, id } = dbArgs(a.checker, method, call.arguments);
+  const at = table ?? id;
+  if (!at) return true;
+  const x = skipOuter(at);
+  if (table && ts.isStringLiteralLike(x)) return tables.has(x.text);
+  const t = a.checker.getTypeAtLocation(x);
+  return (t.isUnion() ? t.types : [t]).some((y) => {
+    if (table) return !y.isStringLiteral() || tables.has(y.value);
+    if (y.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) return false;
+    const of = y.getProperty("__tableName");
+    const named = of && a.checker.getTypeOfSymbolAtLocation(of, x);
     const all = !named ? [] : named.isUnion() ? named.types : [named];
-    return !all.length || all.some((y) => !y.isStringLiteral() || tables.has(y.value));
+    return !all.length || all.some((z) => !z.isStringLiteral() || tables.has(z.value));
   });
 }
 
