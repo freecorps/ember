@@ -16,7 +16,7 @@
 
 import ts from "typescript";
 import { isFnNode, outerOf, skipOuter, writeOf, type Analysis } from "./analyze.ts";
-import { Blind } from "./blind.ts";
+import { Blind, hasPlainOnly } from "./blind.ts";
 import { isOwn, isTest } from "./references.ts";
 
 const isGenerated = (d: ts.Node): boolean => /\/_generated\//.test(d.getSourceFile().fileName);
@@ -109,7 +109,7 @@ export class Packaged {
   constructor(a: Analysis, keys: ReadonlySet<string>) {
     this.a = a;
     this.keys = keys;
-    this.blind = new Blind(a, keys);
+    this.blind = new Blind(a, keys, (d) => this.isUntouched(d));
   }
   /** Whether a call that is given a `ctx` only takes it, and answers data. */
   onlyTakes(n: ts.CallExpression, kept: Kept): boolean {
@@ -215,6 +215,9 @@ export class Packaged {
   isOnlyRead(r: ts.Identifier, gets: (call: Call) => boolean, depth = 0): boolean {
     let at = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
     if (isWritten(at)) return false;
+    // (`PLACE[book.kind]`, where the key is `any`.)
+    const init = ts.isElementAccessExpression(at.parent) && at.parent.expression === at && ts.isIdentifier(at) ? this.a.constInit(at) : undefined;
+    if (init && !isWritten(outerOf(at.parent)) && hasPlainOnly(this.a, skipOuter(init))) return true;
     for (let first = true; ; first = false) {
       const p = at.parent;
       if (!first && this.isPrimitive(at as ts.Expression)) return true;

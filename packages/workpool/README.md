@@ -108,6 +108,56 @@ component tables per shard, `<install>$work` (one row per item: status, attempts
 `<install>$pool` (settings and totals), and its jobs appear as `@<install>/lib:run`, `lib:runMutation` and
 `lib:tick` in the shard's jobs.
 
+## Coming from Convex
+
+`@freecorps/ember-workpool/convex` has the names, option shapes and types of `@convex-dev/workpool` **0.5.1** over the
+same component: change the imports, and install the pools in `ember/ember.config.ts`, one per name.
+
+```ts
+// ember/ember.config.ts                                  // was: convex/convex.config.ts
+import { workpool } from "@freecorps/ember-workpool/convex";
+export default defineApp().use(workpool, { name: "emailPool" }).use(workpool, { name: "scrapePool" });
+
+// ember/emails.ts
+import { vOnCompleteArgs, vWorkId, Workpool } from "@freecorps/ember-workpool/convex";
+const pool = new Workpool(components.emailPool, { maxParallelism: 10, retryActionsByDefault: true, defaultRetryBehavior: { maxAttempts: 3, initialBackoffMs: 1000, base: 2 } });
+
+pool.enqueueAction(ctx, internal.emails.send, { to }, { onComplete: internal.emails.sent, context: { to }, runAfter: 60_000 });
+```
+
+`enqueueAction`, `enqueueMutation`, `enqueueQuery`, their `...Batch`, `cancel`, `cancelAll`, `status`, `statusBatch`,
+`defineOnComplete`, `NonRetryableError`, and the validators and types. `defaultRetryBehavior` alone turns no retry on, as
+in Convex: that is `retryActionsByDefault`, or `retry` in the call. A thrown `ConvexError` is an application error here
+(`defineErrors`, `AppError`), and its payload is the result's `errorData`. So give an `onComplete` of a `/convex` pool the
+validators of `/convex`: the main entry's `vOnCompleteArgs` has no such field and refuses it.
+
+What is not as in Convex:
+
+| | Convex 0.5.1 | Here |
+|---|---|---|
+| In a query or a mutation | every call returns a Promise | every call returns its value (Ember's are synchronous); in an action, a Promise |
+| The cap | for the whole deployment | per pool **and per shard**; for one cap, see "one cap for all shards" above |
+| `maxParallelism` | 0 to 200; 0 starts nothing | 1 to 1000; 0 is refused |
+| A retry's delay | ±50% jitter | the same average, ±25% |
+| While a retry waits | another item may take its slot | the item keeps its slot |
+| `maxAttempts` or `base` below 1 | accepted | refused |
+| `onComplete` of an action or a query | in the transaction that completes the item; if it throws, it is undone and runs once more in one of its own | the same; if that one throws too, the error is stored as `onCompleteError` |
+| `onComplete` of a mutation | in a transaction after the mutation's | in the mutation's own; one that throws is undone, stored as `onCompleteError`, and leaves the mutation's writes |
+| `cancel` | an item that has not started, or that waits for a retry, is `canceled`; an action that runs ends as it ends (`success`, `failed`), and is `canceled` only if it would have been retried | the same (the main entry's `cancel` drops the result of an action that runs) |
+| An action whose worker died, or that ran out of time | that attempt has failed; it runs again only if it has a `retry` | the same: with `retry: false`, never twice. It is found when its lease ends, 15 minutes after it was handed out |
+| An action that returns what cannot be sent (a `Date`) | a failed attempt | the item is `failed`, not retried: the work was done |
+| `enqueue...Batch` from an action | one transaction, or several past 8 MB of arguments | several past 1,000 items: the first ones may be in when a later one fails. In a mutation, all or none in both |
+| `runAt` more than 4 years ahead | becomes a year from now | kept as it is |
+| `runAt` / `runAfter`, when due | joins the queue at its time | joins it at the place it was enqueued at: before what was enqueued later |
+| A finished item's status | `finished`, for good | the same (an id nobody knows is `finished` in both); its row, which has no return value, goes after `retentionMs` |
+| `logLevel`, `name`, `cancelAll`'s `limit` | logs, a label, a page size | accepted, no effect: see the dashboard; `cancelAll` cancels every item |
+| `enqueueMutationBatch(ctx, fn, [])` | an empty list | the same, nothing is written |
+
+**Going back to a release without `/convex`:** a pool that only the main entry used opens as before. One that has items
+of `/convex`, finished ones too, is refused by the earlier release's schema check (`field convex was removed but documents
+still have it`), and with it every shard that has such items. So first deploy a version that enqueues nothing through
+`/convex`, let the pool finish (or `cancelAll`), and wait for `retentionMs` (1 day by default).
+
 ## Testing
 
 `emberTest({ schema, modules, app })` from `@freecorps/ember-testing` composes the component in; `t.advance(ms)` runs

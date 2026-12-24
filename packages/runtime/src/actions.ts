@@ -34,6 +34,7 @@ import {
   type FanOutResult,
   type ShardsApi,
   ownIdentity,
+  handOver,
   actionTokens,
   type ActionTokens,
 } from "@freecorps/ember-server";
@@ -42,6 +43,7 @@ import { authAdminHost, type AuthAdminRun } from "./auth-admin.ts";
 import { appEnv, indexEnv, isValidShardName, type EmberConfig, type EmberEnv } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionImages, actionStorage, type FileRpc, type ImagesBindingLike } from "./files.ts";
+import { indexReader } from "./index-reader.ts";
 import { recordCall, recordExecution, recordTokenEvent } from "./metrics.ts";
 import { reportFunctionError } from "./on-error.ts";
 import type { aiSearch, ExternalIndexRpc, SearchDeps, vectorSearch } from "./ai-indexes.ts";
@@ -318,7 +320,7 @@ export class ActionRunner {
     try {
       const system = !!opts.system && identity === null;
       checkShard(fn, f.shard, shard, args, system ? { identity: null, system: true } : { identity });
-      const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }), opts.http);
+      const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }), opts.http, f.visibility === "public" ? fn : null);
       const value = await runHandler((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args));
       if (f.returns) {
         const r = this.validate(fn, f.returns, value, "return value");
@@ -416,9 +418,9 @@ export class ActionRunner {
   /**
    * `system`: a system run's ctx (no identity): its shard calls check no `fromAuth` claim. `http`: an HTTP action's, or
    * that of an action it runs. No `ctx.tokens.mint`: the shard is only the calls' target, `global:main` by default, where
-   * no token should lead.
+   * no token should lead. `publicFn`: the public action it is for, whoever started it: it has no `ctx.directory`.
    */
-  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false, run?: AuthAdminRun, http = false): ActionCtx {
+  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false, run?: AuthAdminRun, http = false, publicFn: string | null = null): ActionCtx {
     system &&= identity === null;
     const handle = this.handle(shard, identity, scope, system);
     const storage = actionStorage(this.env, shard, () => this.shardApi(shard));
@@ -430,6 +432,7 @@ export class ActionRunner {
       ...handle,
       storage,
       tokens: this.tokens(scope, http ? null : shard),
+      directory: indexReader({ env: this.env, manifest: this.config.schema.manifest, tables: scope.tables, forbidden: publicFn, budget: this.budget }),
       images,
       browser: lazyBrowser(this.env as Record<string, unknown>),
       auth: {
@@ -443,7 +446,8 @@ export class ActionRunner {
       runAction: async (ref: unknown, args?: unknown, o?: { /** `runActionAs`, from a component. */ runKey?: string }) => {
         const { name } = this.resolve(scope, ref, "action");
         const of = scope.path.length && o?.runKey !== undefined ? { job: JSON.stringify([...scope.path, o.runKey]), writes: new Map() } : run;
-        const out = await this.run(name, args ?? {}, shard, identity, { internal: true, ...(system ? { system } : {}), ...(of ? { run: of } : {}), ...(http ? { http } : {}) });
+        // (Copies both ways, as over an RPC: it runs here, and neither side may see what the other changes.)
+        const out = handOver(await this.run(name, handOver(args ?? {}), shard, identity, { internal: true, ...(system ? { system } : {}), ...(of ? { run: of } : {}), ...(http ? { http } : {}) })) as MutationOutcome;
         if (!out.ok) throw callError(out.error);
         return out.value;
       },
@@ -563,6 +567,8 @@ export class ActionRunner {
 
   private handle(shard: string, identity: Identity | null, scope: Scope, system = false): ShardHandle {
     const api = () => this.shardApi(shard);
+    // An action job that its own shard runs calls it with no RPC: without copies it would have the shard's cached results.
+    const own = <T>(x: T): T => (shard === this.o.local ? (handOver(x) as T) : x);
     const unwrap = (out: MutationOutcome) => {
       if (!out.ok) throw callError(out.error);
       return out.value;
@@ -573,7 +579,7 @@ export class ActionRunner {
       if (bad && !bad.ok) throw callError(bad.error);
       if (!Number.isFinite(runAt)) throw new ActionCallError("ValidationError", "Scheduled time must be a finite number");
       const jobId = makeId("job", Date.now(), Math.random);
-      const r = await api().enqueueJob(shard, { fn: name, args: args ?? {}, kind: f.type as "mutation" | "action", runAt, jobId });
+      const r = await api().enqueueJob(shard, { fn: name, args: own(args ?? {}), kind: f.type as "mutation" | "action", runAt, jobId });
       return r.id ?? jobId;
     };
     const scheduler: ActionScheduler = {
@@ -587,9 +593,9 @@ export class ActionRunner {
     const call = async (kind: "query" | "mutation", ref: unknown, args: unknown) => {
       const { name: fn } = this.resolve(scope, ref, kind);
       const t0 = performance.now();
-      const out = await api()[kind](shard, fn, args ?? {}, identity, true, { caller: true, ...(system ? { system } : {}) });
+      const out = await api()[kind](shard, fn, own(args ?? {}), identity, true, { caller: true, ...(system ? { system } : {}) });
       recordCall(this.env, kind, fn, shard, out, performance.now() - t0);
-      return unwrap(out);
+      return unwrap(own(out));
     };
     return {
       shard,

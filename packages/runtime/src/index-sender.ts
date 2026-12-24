@@ -10,20 +10,29 @@ import type { DoSqlDriver } from "./sql-driver.ts";
 export const INDEX_SENDER = {
   /** Lanes with a call under way. Each call holds up to 1 MiB of keys. */
   lanes: 8,
-  /** And beside them, of lanes whose last call failed: a bucket that hangs holds a slot for `timeoutMs`, and must not keep one from the others. */
-  failing: 2,
+  /** And beside them, of lanes whose last call got no answer: a bucket that hangs holds a slot for `timeoutMs`, and must not keep one from the others. */
+  hung: 2,
+  /** Of `lanes`, those that lanes which a bucket refused cannot take: 50 of them with slow answers must not keep out one that is well. */
+  fresh: 2,
   /** Between two calls of a lane, so that a burst of commits is one batch. */
   paceMs: 200,
   /** The alarm behind a drain that runs in memory. */
   fallbackMs: 30_000,
   timeoutMs: 10_000,
+  /** The longest wait of a lane between two calls that failed (`backoffMs`; the wait that a bucket asks for is 2 s at most). */
+  retryMs: 60_000,
   /** One run: then the alarm goes on, in an invocation of its own (the platform's limit is 1,000 calls in one). */
   runCalls: 400,
   runMs: 20_000,
 };
 
 /** After `attempts` failures in a row: 1 s doubled each time up to 60 s, less up to a fifth. */
-const backoffMs = (attempts: number): number => Math.min(60_000, 1000 * 2 ** Math.min(attempts - 1, 6)) * (1 - Math.random() / 5);
+const backoffMs = (attempts: number): number => Math.min(INDEX_SENDER.retryMs, 1000 * 2 ** Math.min(attempts - 1, 6)) * (1 - Math.random() / 5);
+
+const REFUSED = {
+  old: "old: this version's build is from before the index was removed",
+  secret: "secret: EMBER_DIRECTORY_SECRET is not the one this build began with. Put it back, or deploy: that builds the index again",
+};
 
 /** Meta: what the buckets have of this shard stopped being true while it knew of no open layout. Every one hears of it once it does (§3.6). */
 const BROKEN = "gidx_broken";
@@ -40,12 +49,13 @@ class Pause {
   }
 }
 
-type Group = { calls: GidxCall[]; failing: boolean };
+/** `refused`: how many of the calls are of lanes that a bucket refused before. */
+type Group = { calls: GidxCall[]; hung: boolean; refused: number };
 type Env = { EMBER_GIDX?: unknown; EMBER_DIRECTORY_SECRET?: unknown };
 type Digests = Awaited<ReturnType<typeof gidxDigests>>;
 
 /** `EMBER_GIDX`, set by the deploy: `{ "<index id>": build }`. An index it does not name is held back (§3.7). */
-function buildsOf(env: object): ReadonlyMap<string, number> {
+export function buildsOf(env: object): ReadonlyMap<string, number> {
   const raw = (env as Env).EMBER_GIDX;
   if (typeof raw !== "string" || !raw) return new Map();
   try {
@@ -109,8 +119,10 @@ export class IndexSender {
   private wake: (() => void) | null = null;
   /** A commit left pairs in this turn: a run starts as it ends. */
   private kicked = false;
-  /** Lanes with a call under way (`failing`: whose last one failed), and when each lane's last one left. */
-  private readonly busy = { well: 0, failing: 0 };
+  /** The alarm turn under way: the calls of the runs it started, which are of its own invocation, and what starts the next one. */
+  private turn: { calls: number; timer?: ReturnType<typeof setTimeout> } | null = null;
+  /** Lanes with a call under way (`hung`: whose last one got no answer; `refused`: those of `well` whose last one was refused), and when each lane's last one left. */
+  private readonly busy = { well: 0, hung: 0, refused: 0 };
   private readonly left = new Map<string, number>();
   /** The alarm behind the runs. It stays until it fires, also when nothing waits any more: so commits write one alarm in 30 s, not one each. */
   private fallback = 0;
@@ -235,20 +247,57 @@ export class IndexSender {
     return at.length ? Math.max(now, run.until, Math.min(...at)) : null;
   }
 
+  /**
+   * The alarm turn begins. It may take minutes, since actions can run in it, and the platform runs no other alarm meanwhile:
+   * what is due is sent now, and what becomes due during it then.
+   */
+  beginTurn(): void {
+    this.turn = { calls: 0 };
+    this.watch(0);
+  }
+
+  /** It ends, and what is due goes on: in this invocation, or in the next one if this one's calls are spent. */
+  endTurn(): void {
+    const t = this.turn;
+    if (t?.timer !== undefined) clearTimeout(t.timer);
+    this.turn = null;
+    this.kick(t ?? undefined);
+  }
+
+  /** In an alarm turn: starts the run that is due, or the timer for it, after `least` ms. No timer when nothing waits. */
+  private watch(least: number): void {
+    const t = this.turn;
+    if (!t) return;
+    if (t.timer !== undefined) clearTimeout(t.timer);
+    if (this.running || t.calls >= INDEX_SENDER.runCalls || !this.active || !this.secret || this.host.sendsAs() === null) return;
+    const now = Date.now();
+    const at = this.dueAt(now);
+    if (at === null) return;
+    const ms = Math.max(least, at - now);
+    if (!ms) return this.kick(t);
+    t.timer = setTimeout(() => {
+      try {
+        this.watch(0);
+      } catch (e) {
+        console.error("ember: the delivery to the index buckets could not begin", e);
+      }
+    }, ms);
+  }
+
   // ---- the run (§3.3 steps 2 to 5)
 
   /**
-   * Starts a run, or wakes the one that is going. What it cannot send is the alarm's. Without anything to do now it starts
+   * Starts a run, or wakes the one that is going. `turn`: the alarm turn that starts it. What it cannot send is the alarm's. Without anything to do now it starts
    * none: every alarm turn asks, and the alarm behind a run would wake an idle shard for ever.
    */
-  kick(): void {
+  kick(turn?: { calls: number }): void {
     this.wake?.();
-    if (this.running || !this.active || !this.canSend()) return;
+    if (this.running || !this.active || !this.canSend() || (turn && turn.calls >= INDEX_SENDER.runCalls)) return;
     const now = Date.now();
     if ((this.dueAt(now) ?? Infinity) > now) return;
     // Assigned before it starts: an arm in its first step has to see it.
     this.running = Promise.resolve()
-      .then(() => this.loop())
+      .then(() => this.loop(turn ?? { calls: 0 }))
       .then(
         () => this.pauses.run.went(),
         (e: unknown) => {
@@ -263,6 +312,7 @@ export class IndexSender {
         const at = this.host.sendsAs() === null ? null : this.dueAt(now);
         const armed = this.host.armedAt();
         if (at !== null && (armed === null || armed > at)) this.host.arm();
+        this.watch(INDEX_SENDER.paceMs);
       });
     this.host.keepAlive(this.running);
   }
@@ -288,16 +338,16 @@ export class IndexSender {
     if (this.onOpened.length && (over || !this.source!.unopened())) for (const tell of this.onOpened.splice(0)) tell();
   }
 
-  private async loop(): Promise<void> {
+  /** `spent`: the calls of its invocation, which the runs of one alarm turn share. */
+  private async loop(spent: { calls: number }): Promise<void> {
     const until = Date.now() + INDEX_SENDER.runMs;
     const active = new Set<Promise<void>>();
-    let calls = 0;
     for (;;) {
-      const over = calls >= INDEX_SENDER.runCalls || Date.now() >= until || this.host.sendsAs() === null;
+      const over = spent.calls >= INDEX_SENDER.runCalls || Date.now() >= until || this.host.sendsAs() === null;
       this.tellOpened(false);
       const { groups, wait, step } = over ? { groups: [], wait: null, step: false } : this.next(until - Date.now() >= INDEX_SENDER.timeoutMs);
       for (const { b, ...group } of groups) {
-        calls++;
+        spent.calls++;
         const p = this.deliver(b, group).finally(() => active.delete(p));
         // It is seen below, unless what comes before throws, too.
         p.catch(() => {});
@@ -324,20 +374,22 @@ export class IndexSender {
 
   /**
    * The calls that may leave now, by bucket. `wait`: ms until a lane that only waits for its pace. `step`: a part of the
-   * resend was done, so there may be more. `failing`: whether lanes that failed may go. Not in the end of a run, which
+   * resend was done, so there may be more. `hung`: whether lanes that got no answer may go. Not in the end of a run, which
    * would wait for one that hangs and start nothing else meanwhile; the next run begins with them.
    */
-  private next(failing: boolean): { groups: Array<Group & { b: number }>; wait: number | null; step: boolean } {
+  private next(hung: boolean): { groups: Array<Group & { b: number }>; wait: number | null; step: boolean } {
     const s = this.source!;
     const now = Date.now();
     const groups = new Map<string, Group & { b: number }>();
     let wait: number | null = null;
-    const room = { well: INDEX_SENDER.lanes - this.busy.well, failing: failing ? INDEX_SENDER.failing - this.busy.failing : 0 };
+    const room = { well: INDEX_SENDER.lanes - this.busy.well, hung: hung ? INDEX_SENDER.hung - this.busy.hung : 0 };
+    let refused = INDEX_SENDER.lanes - INDEX_SENDER.fresh - this.busy.refused;
     for (const [k, at] of this.left) if (at + INDEX_SENDER.paceMs <= now) this.left.delete(k);
     try {
-      for (const w of s.work(room.well && room.well + this.left.size, room.failing && room.failing + this.left.size)) {
-        const kind = w.nextAt ? "failing" : "well";
-        if (w.nextAt > now || !room[kind]) continue;
+      for (const w of s.work(room.well && room.well + this.left.size, room.hung && room.hung + this.left.size)) {
+        const kind = w.hung ? "hung" : "well";
+        const again = kind === "well" && w.nextAt > 0;
+        if (w.nextAt > now || !room[kind] || (again && refused <= 0)) continue;
         const lane = `${w.index}/${w.b}`;
         const paced = this.left.get(lane);
         if (paced !== undefined) {
@@ -347,17 +399,18 @@ export class IndexSender {
         const call = s.call(w.index, w.b, this.host.version());
         if (!call) continue;
         room[kind]--;
+        if (again) refused--;
         this.left.set(lane, now);
         const group = groups.get(`${kind}/${w.b}`);
-        if (group) group.calls.push(call);
-        else groups.set(`${kind}/${w.b}`, { b: w.b, calls: [call], failing: kind === "failing" });
+        if (group) group.refused += again ? 1 : 0, group.calls.push(call);
+        else groups.set(`${kind}/${w.b}`, { b: w.b, calls: [call], hung: !!w.hung, refused: again ? 1 : 0 });
       }
     } catch (e) {
       // Those before it were not sent: their lanes are free again.
       s.reset();
       throw e;
     }
-    for (const g of groups.values()) this.busy[g.failing ? "failing" : "well"] += g.calls.length;
+    for (const g of groups.values()) this.took(g, 1);
     const out = [...groups.values()];
     if (!room.well || this.pauses.step.until > now) return { groups: out, wait, step: false };
     // Room is left: the next buckets after a broken history, or the next page of a resend.
@@ -377,21 +430,27 @@ export class IndexSender {
     }
   }
 
+  private took(g: Group, n: 1 | -1): void {
+    this.busy[g.hung ? "hung" : "well"] += n * g.calls.length;
+    this.busy.refused += n * g.refused;
+  }
+
   /** One request: a bucket's calls, and their answers, saved together. */
-  private async deliver(b: number, { calls, failing }: Group): Promise<void> {
+  private async deliver(b: number, group: Group): Promise<void> {
+    const { calls } = group;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let late = false;
-    let out: { replies: GidxReply[] } | { error: string; afterMs: number };
+    let out: { replies: GidxReply[] } | { error: string; afterMs: number; refused: boolean };
     try {
       // The time counts from here: also the key's import may never settle.
       const over = new Promise<never>((_, no) => (timer = setTimeout(() => ((late = true), no(new Error(`no answer in ${INDEX_SENDER.timeoutMs / 1000} s`))), INDEX_SENDER.timeoutMs)));
       const r = await Promise.race([this.messages(b, calls).then((m) => (late ? over : this.host.send(b, m))), over]);
-      out = r.ok ? { replies: r.replies } : { error: `${r.code}: ${r.message}`, afterMs: (r as { retryAfterMs?: number }).retryAfterMs ?? 0 };
+      out = r.ok ? { replies: r.replies } : { error: `${r.code}: ${r.message}`, afterMs: (r as { retryAfterMs?: number }).retryAfterMs ?? 0, refused: true };
     } catch (e) {
-      out = { error: `Unavailable: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300), afterMs: 0 };
+      out = { error: `Unavailable: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300), afterMs: 0, refused: false };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      this.busy[failing ? "failing" : "well"] -= calls.length;
+      this.took(group, -1);
     }
     // Refused, or restored, since: the tables are not this instance's to write. The next one sends it again.
     if (this.host.sendsAs() === null) return this.source!.reset();
@@ -400,9 +459,9 @@ export class IndexSender {
     const record = () =>
       calls.forEach((c, i) => {
         const reply = "error" in out ? null : out.replies[i]!;
-        if (reply?.ok || (reply && reply.why !== "old")) return s.answer(c, reply, this.host.epoch());
-        const [error, afterMs] = "error" in out ? [out.error, out.afterMs] : ["old: this version's build is from before the index was removed", 0];
-        s.failed(c, error, (attempts) => now + Math.max(afterMs, backoffMs(attempts)));
+        if (reply && (reply.ok || (reply.why !== "old" && reply.why !== "secret"))) return s.answer(c, reply, this.host.epoch());
+        const { error, afterMs, refused } = "error" in out ? out : { error: REFUSED[(reply as { why: keyof typeof REFUSED }).why], afterMs: 0, refused: true };
+        s.failed(c, error, (attempts) => now + Math.max(afterMs, backoffMs(attempts)), refused);
       });
     // The usual batch, and a failure, are one statement: a transaction's guard would cost two rows more.
     if (calls.length === 1 && ("error" in out || s.answersInOne(calls[0]!, out.replies[0]!))) this.alone(record);
@@ -416,7 +475,7 @@ export class IndexSender {
     const messages = await Promise.all(
       calls.map(async (c) => {
         const { b: _b, pairs, ...rest } = c;
-        return { ...rest, shard, pairs: await Promise.all(pairs.map(async (p) => ({ dk: await d.of(c.index, p.key), id: p.id, present: p.present }))) } as GidxMessage;
+        return { ...rest, shard, check: d.check, pairs: await Promise.all(pairs.map(async (p) => ({ dk: await d.of(c.index, p.key), id: p.id, present: p.present }))) } as GidxMessage;
       }),
     );
     return { b, p: DIR_PROTOCOL, n: layout.n, incarnation: layout.incarnation, calls: messages };

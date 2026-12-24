@@ -12,7 +12,9 @@
 //       attempt. An onComplete that this, the tick or the pump sets off runs as a job of its own (lib:onComplete): one
 //       that always kills the shard then fails alone, not the job that settled the item.
 //   lib:tick (a mutation job, while the pool has work or retained results) ─ reclaims running items whose job is gone
-//       (finished without reporting, failed, vanished): the slot never leaks; deletes results past retentionMs.
+//       (finished without reporting, failed, vanished): the slot never leaks; deletes results past retentionMs. It is
+//       also what an item enqueued with `runAt`/`runAfter` waits for: until then it is at the end of the queue (`DELAYED`),
+//       where the pump does not look.
 //
 // Every run job carries the attempt it is for; `attempts` on the item is the fence, so duplicate deliveries and late
 // reports of an older attempt are no-ops.
@@ -23,6 +25,7 @@ import {
   defineSchema,
   defineTable,
   EmberError,
+  isAppError,
   jobFailedArgs,
   paginationOptsValidator,
   runActionAs,
@@ -33,6 +36,8 @@ import {
   type GenericId,
   type PatchValue,
 } from "@freecorps/ember-server";
+import { validate } from "@freecorps/ember-values";
+import { nonRetryable } from "./non-retryable.ts";
 
 // ---------------------------------------------------------------------------------------------------- shapes
 
@@ -44,6 +49,17 @@ export const vResultValidator = v.union(
   v.object({ kind: v.literal("failed"), error: v.string() }),
   v.object({ kind: v.literal("canceled") }),
 );
+
+/**
+ * Set on an item enqueued through `@freecorps/ember-workpool/convex`, which ends as Convex's workpool ends it:
+ * - its onComplete gets no `context` when none was given and `errorData` in a failed result, is not called for
+ *   `excludeKinds`, and has a second try when it is an action's or a query's and throws;
+ * - an attempt of an action runs at most once: one that was lost is a failed attempt, which `retry` answers;
+ * - canceled while it runs, it keeps the outcome it has; it is only not retried;
+ * - its return value goes to its onComplete and is not stored.
+ */
+const convexItem = { excludeKinds: v.optional(v.array(v.union(v.literal("success"), v.literal("failed"), v.literal("canceled")))) };
+const kind = v.union(v.literal("action"), v.literal("mutation"));
 
 const status = v.union(v.literal("pending"), v.literal("running"), v.literal("success"), v.literal("failed"), v.literal("canceled"));
 const FINISHED = ["success", "failed", "canceled"] as const;
@@ -61,8 +77,10 @@ const totals = v.object({
 
 const schema = defineSchema({
   tables: {
+    // An app that goes back to an earlier release opens these rows with the schema of that one. So nothing that release
+    // knows changes, and what only `/convex` needs is in optional fields that only its items have.
     work: defineTable({
-      kind: v.union(v.literal("action"), v.literal("mutation")),
+      kind,
       /** Function handle of the work (`&mod:fn`). */
       fn: v.string(),
       args: v.any(),
@@ -85,6 +103,10 @@ const schema = defineSchema({
       lastError: v.optional(v.string()),
       result: v.optional(vResultValidator),
       onCompleteError: v.optional(v.string()),
+      /** `query`: the work is a query (`kind` is "mutation": it runs as one). `begun`: the attempt that started to run. */
+      convex: v.optional(v.object({ ...convexItem, query: v.optional(v.literal(true)), begun: v.optional(v.number()) })),
+      /** Of an item that waits for its time (`DELAYED`): the rank and the seq it joins the queue with. */
+      delayed: v.optional(v.object({ rank: v.number(), seq: v.number() })),
       enqueuedAt: v.number(),
       startedAt: v.optional(v.number()),
       finishedAt: v.optional(v.number()),
@@ -122,9 +144,12 @@ export type WorkpoolInstallConfig = {
 };
 
 export type WorkStatus =
-  | { state: "pending"; /** Items ahead of this one (counted up to MAX_POSITION). */ position: number }
+  | { state: "pending"; /** Items ahead of this one (counted up to MAX_POSITION). */ position: number; /** Set while the item waits for its time, out of the queue (`runAt`/`runAfter` of the `/convex` entry). */ runAt?: number }
   | { state: "running"; attempt: number; /** Set while a retry waits for its backoff. */ retryAt?: number; lastError?: string; cancelRequested?: true }
   | { state: "finished"; result: WorkResult };
+
+/** `lib:states`: Convex's status shape. */
+export type WorkState = { state: "pending" | "running"; previousAttempts: number } | { state: "finished" };
 
 export type WorkpoolStats = {
   pending: number;
@@ -165,6 +190,11 @@ const GC_BATCH = 500;
 const PUMP_BUDGET = 200;
 /** A tick due this long ago that never ran is considered lost (a new one is scheduled). */
 const STALE_TICK_MS = 10 * 60_000;
+/**
+ * The rank of a pending item that waits for its time, with that time as its seq: `by_queue` has these after every other
+ * one (a priority is finite), the first due first.
+ */
+const DELAYED = Infinity;
 
 const { query, mutation, internalMutation, internalQuery, internalAction } = componentBuilders<typeof schema, WorkpoolInstallConfig | undefined>();
 
@@ -176,9 +206,20 @@ type Ctx = ComponentCtx<typeof schema, WorkpoolInstallConfig | undefined>["mutat
 type ReadCtx = ComponentCtx<typeof schema, WorkpoolInstallConfig | undefined>["query"];
 
 /** What a run reports. */
-export type RunOutcome = { ok: true; value: unknown } | { ok: false; error: string } | { canceled: true };
+export type RunOutcome = { ok: true; value: unknown } | { ok: false; error: string; errorData?: unknown; /** Not retried (`NonRetryableError`). */ final?: true } | { canceled: true };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * What a throw of the work reports: `/convex`'s `NonRetryableError` as final and, for its items, an app error with its
+ * payload (one that cannot be sent, e.g. a Date, is left out: the report has to arrive).
+ */
+function failure(e: unknown, convex: boolean): RunOutcome {
+  const m = nonRetryable(e);
+  const out: RunOutcome = { ok: false, error: m?.message ?? message(e), ...(m ? { final: true } : {}) };
+  const data = convex && isAppError(e) ? (e.data ?? null) : undefined;
+  return data !== undefined && validate({ kind: "any" }, data).ok ? { ...out, errorData: data } : out;
+}
 const bad = (m: string): never => {
   throw new EmberError("ValidationError", `workpool: ${m}`);
 };
@@ -399,6 +440,9 @@ function startItem(ctx: Ctx, w: Work, set: Settings) {
 /** How `finish` runs the item's onComplete: in this transaction, or in a job of its own (`later`). */
 type Callback = "here" | "later";
 
+/** What an item's onComplete is called with (`result` may have `errorData`, for `/convex`). */
+const callbackArgs = (w: Work, result: WorkResult) => ({ workId: w._id, ...(w.convex && w.context === undefined ? {} : { context: w.context ?? null }), result });
+
 /** Starts queued items while there is room (a canceled-by-cancelAll head is finished instead). */
 function pump(ctx: Ctx) {
   batched(ctx, () => pumpBuffered(ctx));
@@ -411,7 +455,7 @@ function pumpBuffered(ctx: Ctx) {
     const set = settingsOf(ctx, p);
     const room = set.maxParallelism - count(ctx, "running");
     if (room <= 0) return;
-    const heads = ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", "pending")).take(Math.min(room, budget));
+    const heads = ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", "pending").lt("rank", DELAYED)).take(Math.min(room, budget));
     if (!heads.length) return;
     for (const head of heads) {
       budget--;
@@ -426,22 +470,36 @@ function pumpBuffered(ctx: Ctx) {
 }
 
 /** The item is done: status, result, totals and onComplete (`Callback`) in this transaction. Does not pump. */
-function finish(ctx: Ctx, w: Work, result: WorkResult, extra: Partial<Work> = {}, how: Callback = "here") {
+function finish(ctx: Ctx, w: Work, result: WorkResult, extra: Onward & { lastError?: string } = {}, how: Callback = "here") {
   bump(ctx, result.kind === "success" ? "succeeded" : result.kind === "failed" ? "failed" : "canceled");
+  const onComplete = w.convex?.excludeKinds?.includes(result.kind) ? undefined : w.onComplete;
   // Without onComplete nothing reads the finished row before it goes: with no retention it is deleted unpatched.
-  if (!w.onComplete && settingsOf(ctx, pool(ctx)).retentionMs === 0) {
+  if (!onComplete && settingsOf(ctx, pool(ctx)).retentionMs === 0) {
     ctx.db.delete(w._id);
     return;
   }
-  const job = w.onComplete && how === "later" ? ctx.scheduler.runAfter(0, "lib:onComplete", { fn: w.onComplete, id: w._id, context: w.context ?? null, result }) : undefined;
-  ctx.db.patch(w._id, { ...extra, status: result.kind, result, finishedAt: ctx.now, job, attemptAt: undefined, cancelRequested: undefined });
-  if (w.onComplete && job === undefined) {
-    const onComplete = w.onComplete;
+  const args = callbackArgs(w, result);
+  const ownJob = () => {
+    const { workId: id, ...rest } = args;
+    return ctx.scheduler.runAfter(0, "lib:onComplete", { fn: onComplete, id, ...rest });
+  };
+  let job = onComplete && how === "later" ? ownJob() : undefined;
+  const stored: WorkResult = !w.convex ? result : result.kind === "success" ? { kind: "success", returnValue: null } : result.kind === "failed" ? { kind: "failed", error: result.error } : result;
+  ctx.db.patch(w._id, { ...extra, status: result.kind, result: stored, finishedAt: ctx.now, job, attemptAt: undefined, cancelRequested: undefined });
+  if (onComplete && job === undefined) {
     // In a savepoint: a failing callback is undone and recorded; the item stays finished and its slot is freed.
     unbuffered(ctx, () => {
       try {
-        ctx.runMutation(unsafeRef<"mutation">(onComplete), { workId: w._id, context: w.context ?? null, result });
+        ctx.runMutation(unsafeRef<"mutation">(onComplete), args);
       } catch (e) {
+        if (w.convex && (w.kind === "action" || w.convex.query)) {
+          try {
+            job = ownJob(); // which records its error, if it throws again
+            return ctx.db.patch(w._id, { job });
+          } catch {
+            job = undefined; // a result too big for a job's row
+          }
+        }
         console.error(`workpool ${ctx.component.name}: onComplete of ${w._id} failed: ${message(e)}`);
         ctx.db.patch(w._id, { onCompleteError: message(e) });
       }
@@ -473,16 +531,22 @@ function settle(ctx: Ctx, w: Work, o: RunOutcome, how: Callback = "here") {
 }
 
 function settleBuffered(ctx: Ctx, w: Work, o: RunOutcome, how: Callback) {
-  if (w.cancelRequested || "canceled" in o) finish(ctx, w, { kind: "canceled" }, {}, how);
+  if ("canceled" in o || (w.cancelRequested && !w.convex)) finish(ctx, w, { kind: "canceled" }, {}, how);
   else if (o.ok) finish(ctx, w, { kind: "success", returnValue: o.value ?? null }, {}, how);
-  else if (w.retry && w.attempts < w.retry.maxAttempts) {
-    const at = ctx.now + backoff(ctx, w.retry, w.attempts);
-    const attempt = w.attempts + 1;
-    const job = ctx.scheduler.runAt(at, w.kind === "action" ? "lib:run" : "lib:runMutation", { id: w._id, attempt });
-    ctx.db.patch(w._id, { attempts: attempt, job, attemptAt: at, lastError: o.error });
-    bump(ctx, "retries");
-  } else finish(ctx, w, { kind: "failed", error: o.error }, { lastError: o.error }, how);
+  else if (w.retry && !o.final && w.attempts < w.retry.maxAttempts) {
+    if (w.cancelRequested) finish(ctx, w, { kind: "canceled" }, { lastError: o.error }, how);
+    else retryLater(ctx, w, w.retry, o.error);
+  } else finish(ctx, w, { kind: "failed", error: o.error, ...(o.errorData !== undefined ? { errorData: o.errorData } : {}) }, { lastError: o.error }, how);
   pump(ctx);
+}
+
+/** Schedules the next attempt of `w`, which keeps its slot. */
+function retryLater(ctx: Ctx, w: Work, retry: RetryBehavior, error: string) {
+  const at = ctx.now + backoff(ctx, retry, w.attempts);
+  const attempt = w.attempts + 1;
+  const job = ctx.scheduler.runAt(at, w.kind === "action" ? "lib:run" : "lib:runMutation", { id: w._id, attempt });
+  ctx.db.patch(w._id, { attempts: attempt, job, attemptAt: at, lastError: error });
+  bump(ctx, "retries");
 }
 
 function load(ctx: ReadCtx, id: string): Work | null {
@@ -516,19 +580,26 @@ function fencedRef(ctx: ReadCtx, r: RunRef): Work | null {
   return null;
 }
 
+type Onward = { rank?: number; seq?: number; delayed?: undefined };
+/** The fields of an item in the queue, of one that may wait for its time (`DELAYED`). */
+const onTime = (w: Work): Onward => (w.delayed ? { ...w.delayed, delayed: undefined } : {});
+
 function cancelItem(ctx: Ctx, id: WId, how: Callback = "here"): boolean {
   // Fresh: an earlier cancel's onComplete may have changed this item.
   const w = ctx.db.get(id);
   if (!w) return false;
+  // In Convex the onComplete of a canceled item never runs in the transaction that cancels it.
+  if (w.convex) how = "later";
   if (w.status === "pending") {
-    finish(ctx, w, { kind: "canceled" }, {}, how);
+    finish(ctx, w, { kind: "canceled" }, onTime(w), how);
     return true;
   }
   if (w.status !== "running") return false;
   if (w.cancelRequested) return true;
   const job = w.job ? ctx.scheduler.get(w.job) : null;
   if (job && job.state.kind === "inProgress") {
-    // An action in flight cannot be stopped: it keeps its slot until it reports, and then finishes as canceled.
+    // An action in flight cannot be stopped: it keeps its slot until it reports, and then finishes as canceled (one of
+    // `/convex`: as it ended, unless it would be retried).
     ctx.db.patch(w._id, { cancelRequested: true });
     return true;
   }
@@ -545,10 +616,15 @@ function cancelPage(ctx: Ctx, before: number, how: Callback = "here"): number {
 
 function cancelPageBuffered(ctx: Ctx, before: number, how: Callback): number {
   let n = 0;
-  for (const s of ["running", "pending"] as const) {
-    for (const w of ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", s)).take(CANCEL_PAGE * 2)) {
+  const pages = [
+    ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", "running")),
+    ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", "pending").lt("rank", DELAYED)),
+    ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", "pending").eq("rank", DELAYED)),
+  ];
+  for (const page of pages) {
+    for (const w of page.take(CANCEL_PAGE * 2)) {
       if (n >= CANCEL_PAGE) break;
-      if (w.seq < before && !w.cancelRequested && cancelItem(ctx, w._id, how)) n++;
+      if ((w.delayed ?? w).seq < before && !w.cancelRequested && cancelItem(ctx, w._id, how)) n++;
     }
   }
   if (n >= CANCEL_PAGE) ctx.scheduler.runAfter(0, "lib:cancelAllNext", { before });
@@ -559,7 +635,7 @@ function cancelPageBuffered(ctx: Ctx, before: number, how: Callback): number {
 // ---------------------------------------------------------------------------------------------------- functions
 
 const itemValidator = v.object({
-  kind: v.union(v.literal("action"), v.literal("mutation")),
+  kind: v.union(kind, v.literal("query")),
   fn: v.string(),
   args: v.optional(v.any()),
   onComplete: v.optional(v.string()),
@@ -567,6 +643,10 @@ const itemValidator = v.object({
   retry: v.optional(retryValidator),
   priority: v.optional(v.number()),
   key: v.optional(v.string()),
+  /** Not before this time (ms), or this long from now: the item waits out of the queue, without a slot. */
+  runAt: v.optional(v.number()),
+  runAfter: v.optional(v.number()),
+  convex: v.optional(v.object(convexItem)),
 });
 
 const optionsArgs = {
@@ -597,7 +677,7 @@ export const functions = {
         if (ri !== undefined && ri !== p.reclaimIntervalMs) patch.reclaimIntervalMs = ri;
         const set: Settings = { maxParallelism: mp ?? before.maxParallelism, retentionMs: rt ?? before.retentionMs, reclaimIntervalMs: ri ?? before.reclaimIntervalMs };
 
-        type New = { it: (typeof a.items)[number]; seq: number };
+        type New = { it: (typeof a.items)[number]; seq: number; /** A delayed item's time. */ at?: number };
         const ids: Array<string | New> = [];
         const fresh: New[] = [];
         const keys = new Map<string, New>();
@@ -607,6 +687,8 @@ export const functions = {
           if (it.onComplete !== undefined && !it.onComplete.startsWith("&")) bad("onComplete must be a function handle (createFunctionHandle)");
           if (it.priority !== undefined && !Number.isFinite(it.priority)) bad("priority must be a finite number");
           if (it.retry) checkRetry(it.retry);
+          const at = it.runAt ?? (it.runAfter === undefined ? ctx.now : ctx.now + it.runAfter);
+          if (!Number.isFinite(at)) bad("runAt and runAfter must be finite numbers of ms");
           if (it.key !== undefined) {
             const inBatch = keys.get(it.key);
             if (inBatch) {
@@ -620,7 +702,7 @@ export const functions = {
               continue;
             }
           }
-          const n: New = { it, seq: seq++ };
+          const n: New = at > ctx.now ? { it, seq: seq++, at } : { it, seq: seq++ };
           if (it.key !== undefined) keys.set(it.key, n);
           ids.push(n);
           fresh.push(n);
@@ -629,18 +711,18 @@ export const functions = {
         // With nothing queued, the new items that fit start right away, in the order the pump would take them
         // (priority, then enqueue order): each is inserted as running with its job (one write instead of an insert
         // and a patch). The job is scheduled first, so it names the item by (rank, seq), unique in the pool.
-        const queued = ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", "pending")).first() !== null;
+        const queued = ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", "pending").lt("rank", DELAYED)).first() !== null;
         const room = queued || !fresh.length ? 0 : Math.max(0, set.maxParallelism - count(ctx, "running"));
         // Inserted (and their jobs scheduled) in the pump's order too, so same-time jobs start highest priority first;
         // the ids still come back in input order (`inserted`).
         const order = room > 0 ? [...fresh].sort((x, y) => (y.it.priority ?? 0) - (x.it.priority ?? 0) || x.seq - y.seq) : fresh;
-        const direct = new Set(order.slice(0, room));
+        const direct = new Set(order.filter((n) => n.at === undefined).slice(0, room));
         const inserted = new Map<New, string>();
         for (const n of order) {
           const it = n.it;
           const rank = -(it.priority ?? 0);
           const doc = {
-            kind: it.kind,
+            kind: it.kind === "action" ? it.kind : ("mutation" as const),
             fn: it.fn,
             args: it.args ?? {},
             rank,
@@ -650,16 +732,20 @@ export const functions = {
             ...(it.onComplete ? { onComplete: it.onComplete } : {}),
             ...(it.context !== undefined ? { context: it.context } : {}),
             ...(it.key !== undefined ? { key: it.key } : {}),
+            ...(it.convex || it.kind === "query" ? { convex: { ...it.convex, ...(it.kind === "query" ? { query: true as const } : {}) } } : {}),
           };
           if (direct.has(n)) {
             const job = ctx.scheduler.runAfter(0, it.kind === "action" ? "lib:run" : "lib:runMutation", { seq: n.seq, rank, attempt: 1 });
             inserted.set(n, ctx.db.insert("work", { ...doc, status: "running", attempts: 1, job, attemptAt: ctx.now, startedAt: ctx.now }));
-          } else inserted.set(n, ctx.db.insert("work", { ...doc, status: "pending", attempts: 0 }));
+          } else if (n.at !== undefined) inserted.set(n, ctx.db.insert("work", { ...doc, status: "pending", attempts: 0, rank: DELAYED, seq: n.at, delayed: { rank, seq: n.seq } }));
+          else inserted.set(n, ctx.db.insert("work", { ...doc, status: "pending", attempts: 0 }));
         }
-        // One write of the pool row: changed settings, nextSeq, totals and the reclaim tick of the items started here.
+        // One write of the pool row: changed settings, nextSeq, totals and the tick: the reclaim of the items started
+        // here, or the first of the delayed ones.
         if (seq !== p.nextSeq) patch.nextSeq = seq;
         if (fresh.length) patch.totals = { ...p.totals, enqueued: p.totals.enqueued + fresh.length };
-        if (direct.size) Object.assign(patch, tickPatch(ctx, p, ctx.now + set.reclaimIntervalMs));
+        const tick = fresh.reduce((t, n) => Math.min(t, n.at ?? Infinity), direct.size ? ctx.now + set.reclaimIntervalMs : Infinity);
+        if (tick !== Infinity) Object.assign(patch, tickPatch(ctx, p, tick));
         if (Object.keys(patch).length) ctx.db.patch(p._id, patch);
         // Items already queued may start now (a raised maxParallelism, slots freed meanwhile); without a queue, every
         // new item that fit has started and the rest found no room.
@@ -682,6 +768,7 @@ export const functions = {
         const w = load(ctx, id);
         if (!w) return null;
         if (w.status === "pending") {
+          if (w.delayed) return { state: "pending", position: 0, runAt: w.seq };
           const higher = ctx.db.aggregate("work", "by_status").range((q) => q.eq("status", "pending").lt("rank", w.rank)).reduce((n, g) => n + g.count, 0);
           const same = ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", "pending").eq("rank", w.rank).lt("seq", w.seq)).take(MAX_POSITION).length;
           return { state: "pending", position: Math.min(MAX_POSITION, higher + same) };
@@ -695,6 +782,22 @@ export const functions = {
         }
         return { state: "finished", result: w.result ?? (w.status === "success" ? { kind: "success", returnValue: null } : w.status === "failed" ? { kind: "failed", error: w.lastError ?? "" } : { kind: "canceled" }) };
       },
+    }),
+
+    /**
+     * The state of many items at once, without queue positions or results (what `status`/`statusBatch` of the
+     * `/convex` entry answer). `pending`: not started, or waiting for a retry; an unknown id is `finished`.
+     */
+    states: query({
+      args: { ids: v.array(v.string()) },
+      handler: (ctx, { ids }): WorkState[] =>
+        ids.map((id) => {
+          const w = load(ctx, id);
+          if (w?.status === "pending") return { state: "pending", previousAttempts: 0 };
+          if (w?.status !== "running") return { state: "finished" };
+          const started = !w.job || ctx.scheduler.get(w.job)?.state.kind !== "pending";
+          return { state: started ? "running" : "pending", previousAttempts: w.attempts - 1 };
+        }),
     }),
 
     /** Counts for dashboards and alerts (reactive). */
@@ -714,7 +817,8 @@ export const functions = {
 
     /**
      * Cancels an item: a pending one (or a running one whose job has not started) finishes as canceled now; an action
-     * in flight finishes as canceled when it returns (its result is dropped). False if unknown or already finished.
+     * in flight finishes as canceled when it returns (its result is dropped), or, enqueued through `/convex`, with the
+     * outcome it has (canceled only if it would be retried). False if unknown or already finished.
      */
     cancel: mutation({
       args: { id: v.string() },
@@ -787,7 +891,23 @@ export const functions = {
       args: runRefArgs,
       handler: (ctx, ref) => {
         const w = fencedRef(ctx, ref);
-        return w ? { id: w._id, fn: w.fn, args: w.args, cancel: w.cancelRequested === true, again: !!w.job && ctx.scheduler.get(w.job)?.lastError !== undefined } : null;
+        return w ? { id: w._id, fn: w.fn, args: w.args, cancel: w.cancelRequested === true, again: !!w.job && ctx.scheduler.get(w.job)?.lastError !== undefined, ...(w.convex ? { convex: true } : {}) } : null;
+      },
+    }),
+
+    /**
+     * Marks attempt `attempt` of an action of `/convex` as started, before it runs. False: an earlier run of its job had
+     * started it (its lease ran out, or the shard lost it). The job itself does not say so: a run that the Queue never
+     * delivered, which has to run now, looks the same.
+     */
+    begin: internalMutation({
+      args: { id: v.id("work"), attempt: v.number() },
+      returns: v.boolean(),
+      handler: (ctx, { id, attempt }) => {
+        const w = fenced(ctx, id, attempt);
+        if (!w || w.convex?.begun === attempt) return false;
+        ctx.db.patch(id, { convex: { ...w.convex, begun: attempt } });
+        return true;
       },
     }),
 
@@ -795,34 +915,45 @@ export const functions = {
      * Runs attempt `attempt` of an action item, then reports (at least once: a lease that runs out runs it again). An
      * onComplete that kills the shard takes the report back with it, so once a report failed, or an earlier run of this
      * job was lost (`again`), the item is reported with its onComplete in a job of its own.
+     *
+     * An action of `/convex` runs at most once per attempt, as in Convex: if an earlier run started it, it is reported as
+     * failed instead, and a report that cannot be stored becomes a failed item instead of a failed job.
      */
     run: internalAction({
       args: runRefArgs,
       leaseMs: RUN_LEASE_MS,
       handler: async (ctx, ref) => {
-        const w = (await ctx.runQuery(unsafeRef<"query">("lib:load"), ref)) as { id: WId; fn: string; args: Record<string, unknown>; cancel: boolean; again: boolean } | null;
+        const w = (await ctx.runQuery(unsafeRef<"query">("lib:load"), ref)) as { id: WId; fn: string; args: Record<string, unknown>; cancel: boolean; again: boolean; convex?: true } | null;
         if (!w) return;
         const { id } = w;
         const { attempt } = ref;
         let outcome: RunOutcome;
-        if (w.cancel) outcome = { canceled: true };
+        const lost = w.convex && !(await ctx.runMutation(unsafeRef<"mutation">("lib:begin"), { id, attempt }));
+        if (lost) outcome = { ok: false, error: `workpool: attempt ${attempt} was lost: it started, and did not report` };
+        else if (w.cancel) outcome = { canceled: true };
         else {
           try {
             // Every attempt is a new job: the item is what `ctx.authAdmin`'s writes keep their ids by.
             outcome = { ok: true, value: (await runActionAs(ctx, unsafeRef<"action">(w.fn), w.args, id)) ?? null };
           } catch (e) {
-            outcome = { ok: false, error: message(e) };
+            outcome = failure(e, !!w.convex);
           }
         }
-        const report = (apart: boolean) => ctx.runMutation(unsafeRef<"mutation">("lib:complete"), { id, attempt, outcome, ...(apart ? { apart } : {}) });
+        const report = (apart: boolean, o = outcome) => ctx.runMutation(unsafeRef<"mutation">("lib:complete"), { id, attempt, outcome: o, ...(apart ? { apart } : {}) });
         try {
-          return void (await report(w.again));
+          return void (await report(lost || w.again));
         } catch (e) {
           console.warn(`workpool: the report of ${id} failed: ${message(e)}; reporting it apart from its onComplete`);
         }
         // Fenced by the attempt: nothing to do if the first one committed and only its answer was lost. If this one
         // fails too, the job fails and the scheduler runs it again (the work runs again: at least once).
-        await report(true);
+        try {
+          await report(true);
+        } catch (e) {
+          if (!w.convex || !("ok" in outcome)) throw e;
+          // Work that was done is not done again for a result that has no place.
+          await report(true, outcome.ok ? { ok: false, final: true, error: `workpool: the action succeeded, but its result could not be recorded: ${message(e)}` } : { ok: false, error: outcome.error.slice(0, 1000), ...(outcome.final ? { final: true } : {}) });
+        }
       },
     }),
 
@@ -834,7 +965,7 @@ export const functions = {
       },
     }),
 
-    /** A mutation item: the work (in a savepoint), its result and onComplete commit together, exactly once. */
+    /** A mutation (or query) item: the work (in a savepoint), its result and onComplete commit together, exactly once. */
     runMutation: internalMutation({
       args: runRefArgs,
       handler: (ctx, ref) => {
@@ -843,9 +974,10 @@ export const functions = {
         if (w.cancelRequested) return settle(ctx, w, { canceled: true });
         let outcome: RunOutcome;
         try {
-          outcome = { ok: true, value: ctx.runMutation(unsafeRef<"mutation">(w.fn), w.args as Record<string, unknown>) };
+          const args = w.args as Record<string, unknown>;
+          outcome = { ok: true, value: w.convex?.query ? ctx.runQuery(unsafeRef<"query">(w.fn), args) : ctx.runMutation(unsafeRef<"mutation">(w.fn), args) };
         } catch (e) {
-          outcome = { ok: false, error: message(e) };
+          outcome = failure(e, !!w.convex);
         }
         settle(ctx, w, outcome);
       },
@@ -853,11 +985,11 @@ export const functions = {
 
     /** An onComplete in a job of its own (`Callback`). If it throws, its writes are undone and the item records it. */
     onComplete: internalMutation({
-      args: { fn: v.string(), id: v.id("work"), context: v.any(), result: v.any() },
-      handler: (ctx, { fn, id, context, result }) => {
+      args: { fn: v.string(), id: v.id("work"), context: v.optional(v.any()), result: v.any() },
+      handler: (ctx, { fn, id, ...rest }) => {
         let error: string | undefined;
         try {
-          ctx.runMutation(unsafeRef<"mutation">(fn), { workId: id, context, result });
+          ctx.runMutation(unsafeRef<"mutation">(fn), { workId: id, ...rest });
         } catch (e) {
           error = message(e);
         }
@@ -881,7 +1013,7 @@ export const functions = {
       },
     }),
 
-    /** Reclaims lost slots, deletes expired results, pumps, and schedules the next tick while there is work. */
+    /** Reclaims lost slots, queues the items whose time has come, deletes expired results, pumps, and schedules the next tick while there is work. */
     tick: internalMutation({
       args: {},
       handler: (ctx) => batched(ctx, () => tickBuffered(ctx)),
@@ -904,7 +1036,7 @@ function left(ctx: ReadCtx, w: Work): boolean {
   return state !== "pending" && state !== "inProgress";
 }
 
-/** `lib:tick`: reclaims lost slots, deletes expired results, pumps, and schedules the next tick while there is work. */
+/** `lib:tick`: reclaims lost slots, queues due items, deletes expired results, pumps, and schedules the next tick while there is work. */
 function tickBuffered(ctx: Ctx) {
   let set = settingsOf(ctx, pool(ctx));
   writePool(ctx, { tickAt: undefined, tickJob: undefined });
@@ -930,11 +1062,14 @@ function tickBuffered(ctx: Ctx) {
     budget -= old.length;
   }
   const more = budget <= 0;
+  const waiting = (now?: number) => ctx.db.query("work").withIndex("by_queue", (q) => (now === undefined ? q.eq("status", "pending").eq("rank", DELAYED) : q.eq("status", "pending").eq("rank", DELAYED).lte("seq", now)));
+  for (const w of waiting(ctx.now).take(GC_BATCH)) ctx.db.patch(w._id, onTime(w));
   pump(ctx);
   set = settingsOf(ctx, pool(ctx));
-  // Next: soon while items run (reclaim) or a GC batch was full; else when the oldest retained result expires.
+  // Next: soon while items run (reclaim) or a GC batch was full; when the first delayed item is due (now, if this batch
+  // of them was full); else when the oldest retained result expires.
   // (The oldest retained result's GC is on a boundary: results expiring in the same window go in one tick.)
-  const next = Math.min(count(ctx, "running") > 0 || more ? ctx.now + set.reclaimIntervalMs : Infinity, nextGc(ctx, set));
+  const next = Math.min(count(ctx, "running") > 0 || more ? ctx.now + set.reclaimIntervalMs : Infinity, waiting().first()?.seq ?? Infinity, nextGc(ctx, set));
   if (next !== Infinity) ensureTick(ctx, next);
 }
 
@@ -943,9 +1078,11 @@ function itemView(w: Work) {
   return {
     _id: w._id,
     fn: w.fn.startsWith("&") ? w.fn.slice(1) : w.fn,
-    kind: w.kind,
+    kind: w.convex?.query ? "query" : w.kind,
     status: w.status,
-    priority: -w.rank,
+    /** When a delayed item joins the queue. */
+    runAt: w.delayed ? w.seq : null,
+    priority: -(w.delayed ?? w).rank,
     attempts: w.attempts,
     key: w.key ?? null,
     cancelRequested: w.cancelRequested === true,
@@ -1015,7 +1152,7 @@ export const workpool = defineComponent({
                 { kind: "json", label: "Result", path: "result" },
               ],
             },
-            rowActions: [{ id: "cancel", label: "Cancel", fn: lib.cancel, fromRow: { id: "_id" }, description: "A pending item is canceled now; an action in flight when it returns." }],
+            rowActions: [{ id: "cancel", label: "Cancel", fn: lib.cancel, fromRow: { id: "_id" }, description: "A pending item is canceled now; an action in flight when it returns (one of a /convex pool only if it would be retried)." }],
           },
           { kind: "actions", id: "bulk", actions: [{ id: "cancelAll", label: "Cancel all", fn: lib.cancelAll, destructive: true, description: "Cancels every item enqueued so far in this shard." }] },
         ],

@@ -231,7 +231,7 @@ export class FileRewriter {
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
       else if (ts.isTypeReferenceNode(n)) this.typeRef(n);
       else if (isFnNode(n)) this.hookType(n);
-      else if (ts.isObjectLiteralExpression(n) && isHeldObject(this.a, n)) for (const p of n.properties) if (ts.isPropertyAssignment(p) && keyOf(p.name) === "args") this.writeOutArgs(p.initializer);
+      else if (ts.isIdentifier(n) || ts.isPropertyAccessExpression(n)) this.helperArgs(n);
       this.identity(n);
       ts.forEachChild(n, visit);
     };
@@ -651,7 +651,6 @@ export class FileRewriter {
       this.e.replace(base.end, held.getStart(sf), `${close}.use({ ${custom.args ? `args: ${name}.args, ` : ""}${start}`);
       this.e.replace(held.end, n.end, `.input${end} })`);
     } else {
-      if (custom.args) this.writeOutArgs(custom.args);
       this.e.replace(base.end, m.getStart(sf), `${close}.use(`);
       if (ts.isCallExpression(skipOuter(n.arguments[1]!))) this.e.replace(m.end, n.end, ")");
       if (ts.isPropertyAssignment(input)) {
@@ -663,9 +662,10 @@ export class FileRewriter {
         this.e.replace(input.name.getStart(sf), input.name.end, "function ");
         this.e.insert(input.end, `)${end}`);
       } else {
-        // (`input` may have a synchronous copy, whose name was written there as `input: inputSync`.)
+        // (`input` may have a synchronous copy, whose name was written there as `input: inputSync`: here, or in the copy of the function around.)
         const copy = [...this.a.twins.values()].flatMap((t) => t.refs).find((r) => r.id === input.name)?.local;
-        this.e.override(input.getStart(sf), input.end, `${start}${copy ?? input.name.text}${end}`);
+        for (const e of [this.e, ...[...this.a.twins.values()].filter((t) => t.c.node.getSourceFile() === sf).map((t) => t.edits)]) e.drop(input.getStart(sf), input.end);
+        this.e.replace(input.getStart(sf), input.end, `${start}${copy ?? input.name.text}${end}`);
       }
     }
     if (plan.states) this.keptItem(n, plan.states.states);
@@ -931,7 +931,6 @@ export class FileRewriter {
     const mod = !isWrapped && n.arguments[1] ? skipOuter(n.arguments[1]) : undefined;
     const inline = mod && ts.isObjectLiteralExpression(mod) ? mod.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && keyOf(p.name) === "args") : undefined;
     const args = inline && !(ts.isObjectLiteralExpression(skipOuter(inline.initializer)) && !(skipOuter(inline.initializer) as ts.ObjectLiteralExpression).properties.length) ? inline.initializer : undefined;
-    if (args) this.writeOutArgs(args);
     const added = isWrapped ? undefined : addedCtxType(this.a, n);
     const refuse = this.serverName("notMigrated");
     for (const t of ["Doc", "Id"]) {
@@ -957,10 +956,14 @@ export class FileRewriter {
     this.e.insert(start, `// TODO(ember-migrate): ${builder} refuses every call until it is ported: ${why}. It was:\n${original}\n${indent}`);
     return [builder, behind];
   }
-  /** `args: SessionIdArg` of convex-helpers → `args: { sessionId: v.string() }`. */
-  private writeOutArgs(e: ts.Expression): void {
-    const text = helperArgs(this.a, e);
-    if (!text) return;
+  /** `args: SessionIdArg` of convex-helpers → `args: { sessionId: v.string() }`, and `{ ...SessionIdArg, id }` → `{ sessionId: v.string(), id }`. */
+  private helperArgs(n: ts.Identifier | ts.PropertyAccessExpression): void {
+    const e = outerOf(n);
+    const p = e.parent;
+    const isSpread = ts.isSpreadAssignment(p);
+    if (!isSpread && !((ts.isPropertyAssignment(p) || ts.isVariableDeclaration(p)) && p.initializer === e) && !(ts.isCallExpression(p) && p.expression !== e)) return;
+    const helper = helperArgs(this.a, n);
+    if (!helper) return;
     let v: string | undefined;
     for (const s of this.sf.statements) {
       const names = ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "convex/values" ? s.importClause?.namedBindings : undefined;
@@ -968,7 +971,13 @@ export class FileRewriter {
     }
     // (A name of the code around it may hide the import: `(v: string) => customQuery(…)`.)
     const seen = v && this.a.checker.resolveName(v, e, ts.SymbolFlags.Value | ts.SymbolFlags.Alias, false)?.declarations?.some(ts.isImportSpecifier);
-    this.e.replace(e.getStart(this.sf), e.end, text(v && seen ? v : this.serverName("v")));
+    // (Nothing else may use it.)
+    if (v && seen) this.addImport(EMBER_SERVER, "v", false, v);
+    const text = helper.text(v && seen ? v : this.serverName("v"));
+    // (Beside another of its name it stays a spread: which of the two counts is as it was.)
+    const isBeside = isSpread && p.parent.properties.some((x) => x !== p && helper.names.includes(keyOf(x.name) ?? ""));
+    const at = isSpread && !isBeside ? p : e;
+    this.e.replace(at.getStart(this.sf), at.end, at === p ? text : `{ ${text} }`);
   }
   /** The customizations of refused builders, now in a comment: nothing in them is rewritten but the arguments kept. */
   readonly dropped = new Map<ts.Node, ts.Node | undefined>();
@@ -1075,11 +1084,27 @@ export class FileRewriter {
     return hit;
   }
 
-  /** Whether `n` is a use of `s`: `{ asyncMap }` and `export { asyncMap }` have a symbol of their own beside that of the name. */
+  /** Whether `n` is a use of `s`: `{ asyncMap }` and `export { asyncMap }` have a symbol of their own beside that of the name (`symbolOf` knows the first). */
   private names(n: ts.Identifier, s: ts.Symbol | undefined): boolean {
     const p = n.parent;
     if (ts.isExportSpecifier(p)) return !p.parent.parent.moduleSpecifier && n === (p.propertyName ?? p.name) && this.a.checker.getExportSpecifierLocalTargetSymbol(p) === s;
-    return (this.a.symbolOf(n) === s && !!s) || (ts.isShorthandPropertyAssignment(p) && this.a.symbolOf(p) === s);
+    return !!s && this.a.symbolOf(n) === s;
+  }
+
+  /** The uses of an imported namespace that no edit replaced, with the member each is of: `helpers.nullThrows`. */
+  private usesLeft(name: ts.Identifier): ts.Node[] {
+    const s = this.a.symbolOf(name);
+    const out: ts.Node[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n)) return;
+      if (ts.isIdentifier(n) && n.text === name.text && this.names(n, s) && !this.e.consumed(n.getStart(this.sf), n.end)) {
+        const p = n.parent;
+        out.push((ts.isPropertyAccessExpression(p) && p.expression === n) || (ts.isQualifiedName(p) && p.left === n) ? p : n);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(this.sf);
+    return out;
   }
 
   /** Whether an imported name had uses and every one is in code an edit replaced. */
@@ -1200,6 +1225,13 @@ export class FileRewriter {
         continue;
       }
       if (m === "convex-helpers" || m.startsWith("convex-helpers/")) {
+        // (`import * as helpers`: what it is still used for.)
+        const whole = clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings) ? clause.namedBindings.name : clause?.name;
+        const left = whole ? this.usesLeft(whole) : [];
+        if (left.length) {
+          for (const x of new Map(left.map((y) => [this.text(y), y])).values()) this.find(x, "manual", "convex-helpers", `convex-helpers \`${this.text(x)}\` (${m}): no automatic port. ${helperHint(ts.isPropertyAccessExpression(x) || ts.isQualifiedName(x) ? (ts.isQualifiedName(x) ? x.right : x.name).text : "")}`);
+          continue;
+        }
         const rest = specs.filter((s) => used(s) && !this.replaced(s.node));
         for (const s of rest) this.find(s.node, "manual", "convex-helpers", `convex-helpers \`${s.imported}\` (${m}): no automatic port. ${helperHint(s.imported)}`);
         if (rest.length === specs.length && specs.length) continue;
@@ -1233,7 +1265,7 @@ export class FileRewriter {
     const emptied = new Set<ts.ImportSpecifier>();
     for (const t of this.a.twins.values()) {
       for (const r of t.refs) {
-        const spec = r.module && r.id.getSourceFile() === sf ? this.a.symbolOf(ts.isShorthandPropertyAssignment(r.id.parent) ? r.id.parent : r.id)?.declarations?.[0] : undefined;
+        const spec = r.module && r.id.getSourceFile() === sf ? this.a.symbolOf(r.id)?.declarations?.[0] : undefined;
         const sym = spec && ts.isImportSpecifier(spec) ? this.a.symbolOf(spec.name) : undefined;
         if (spec && ts.isImportSpecifier(spec) && sym && !this.refsOutside(sym)) emptied.add(spec);
       }

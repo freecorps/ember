@@ -23,6 +23,7 @@ import {
   checkShard,
   composeApp,
   createEngine,
+  directoryReader,
   jobFailedNotice,
   makeId,
   resolveReference,
@@ -35,6 +36,7 @@ import {
   errorInfo,
   flattenFunctions,
   getFunctionName,
+  handOver,
   isAppError,
   matchRoute,
   type HttpRouter,
@@ -98,6 +100,7 @@ import {
 import { collectFiles, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN, testSigner } from "./storage.ts";
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
+import { HarnessDirectory } from "./directory.ts";
 import { HarnessDue, type DueRow } from "./due.ts";
 
 export type { DueRow } from "./due.ts";
@@ -237,11 +240,18 @@ export interface EmberTest {
    * job `finishScheduled`/`advance`/`runScheduled` ran), or null before any.
    */
   lastStats(): ExecutionStats | null;
-  /** The shard catalog `ctx.shards` reads (docs/design/catalog.md §9.6). */
+  /** The shard catalog that `ctx.shards` reads (docs/design/catalog.md §9.6), and the global indexes of `ctx.directory`. */
   directory: {
     /**
+     * From now on a mutation's changes to global indexes wait in their shard, as in the moments after a commit, and
+     * `ctx.directory.lookup` does not see them. Without it, each lookup sees everything committed before.
+     */
+    hold(): void;
+    /** Delivers every change that waits. After `hold()`, later ones wait for the next `deliver()`. */
+    deliver(): Promise<void>;
+    /**
      * The next `n` catalog reads (`ctx.shards.list` pages, `fanOut`'s listing; not `list("global")`, answered without
-     * one) throw `Unavailable` with `data.reason` (default `"directory"`, a page whose buckets cannot be read;
+     * one) and `ctx.directory.lookup`s throw `Unavailable` with `data.reason` (default `"directory"`, a page whose buckets cannot be read;
      * `"subrequests"`, a page the invocation's subrequest budget stopped).
      */
     failNext(n: number, reason?: "directory" | "subrequests"): void;
@@ -497,6 +507,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const bcastAt = new Map<string, { scanned: number; delivered: number }>();
   const logChanges = (shard: string, changes: readonly RowChange[]) => {
     due.onChanges(shard, changes);
+    globalIndexes.onChanges(shard, changes);
     logReplicated(shard, changes);
   };
   const logReplicated = (shard: string, changes: readonly RowChange[]) => {
@@ -506,6 +517,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       bcast.push({ seq: bcast.length + 1, table: c.table, id: c.id, op: c.after ? "upsert" : "delete", ...(c.after ? { doc: structuredClone(c.after) as Record<string, unknown> } : {}) });
     }
   };
+  const globalIndexes = new HarnessDirectory(schema.manifest, now);
   const jobs: Array<Job & { shard: string }> = [];
   /** Every job scheduled so far and its state, for `ctx.scheduler.get/list` (kept for the whole test). */
   const history = new Map<string, ScheduledFunction & { shard: string }>();
@@ -516,7 +528,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const h = history.get(id);
     if (!h) return;
     const done = state.kind === "success" || state.kind === "failed" || state.kind === "canceled";
-    history.set(id, { ...h, state, ...(done ? { completedTime: now() } : {}), ...(state.kind === "inProgress" ? { attempts: h.attempts + 1 } : {}) });
+    // An attempt is charged when it ends, as in the runtime: a job on its first run reads `attempts: 0`.
+    const charged = h.state.kind === "inProgress" && (state.kind === "success" || state.kind === "failed");
+    history.set(id, { ...h, state, ...(done ? { completedTime: now() } : {}), ...(charged ? { attempts: h.attempts + 1 } : {}) });
   };
   const readerOf = (shard: string): ScheduledReader => ({
     get: (id) => {
@@ -551,6 +565,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       }
     }
     drivers.clear();
+    globalIndexes.close();
     engines.clear();
     bucket.clear();
   };
@@ -582,6 +597,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       });
       e.migrate();
       engines.set(shard, e);
+      globalIndexes.opened(shard, driver);
       if (!touched.has(shard)) touched.set(shard, now());
     }
     return e;
@@ -607,6 +623,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const asClientError = (e: unknown): never => {
     throw errorFromWire(errorInfo(e));
   };
+
+  /** Arguments as the function gets them: a copy, as over the wire. The test, or a job that is retried, uses its own again. */
+  const sent = (args: unknown): unknown => handOver(args ?? {});
 
   const queue = (shard: string, scheduled: Job[], cancelled: string[]) => {
     for (const id of cancelled) {
@@ -643,6 +662,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       }
     },
     committed: (shard, r) => {
+      globalIndexes.onChanges(shard, r.changes);
       logReplicated(shard, r.changes);
       queue(shard, r.scheduled, r.cancelled);
     },
@@ -744,7 +764,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const runMutation = (name: AnyFunctionReference | string, args: unknown, shard: string) => {
       let r;
       try {
-        r = outsideAction(() => engineOf(shard).runMutation(name as never, args ?? {}, auth));
+        r = outsideAction(() => engineOf(shard).runMutation(name as never, sent(args), auth));
       } catch (e) {
         return asClientError(e);
       }
@@ -757,12 +777,12 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const runAction = async (name: string, args: unknown, shard: string, internal: boolean, http = false): Promise<unknown> => {
       const f = fns.get(name) as AnyRegisteredFunction | undefined;
       if (!f || f.type !== "action" || (!internal && f.visibility !== "public")) throw errorFromWire({ code: "FunctionNotFound", message: `Function ${name} not found` });
-      const a = withDefaults(f.args, args ?? {});
+      const a = withDefaults(f.args, sent(args));
       const r = validate(f.args, a);
       if (!r.ok) throw errorFromWire({ code: "ValidationError", message: `Invalid arguments for ${name}: ${r.path}: ${r.message}`, data: { path: r.path, issues: [{ path: r.path, message: r.message }] } });
       try {
         checkShard(name, f.shard, shard, a, auth);
-        return await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http)), fail: failApi(f) }, a));
+        return await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null)), fail: failApi(f) }, a));
       } catch (e) {
         return asClientError(e);
       }
@@ -772,10 +792,17 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       const f = fns.get(name);
       if (!f || (f.type !== "mutation" && f.type !== "action")) throw new Error(`Cannot schedule ${name}: not a mutation or action`);
       const id = `job_test_${++seq}`;
-      queue(shard, [{ id, fn: name, args: args ?? {}, runAt, kind: f.type }], []);
+      queue(shard, [{ id, fn: name, args: sent(args), runAt, kind: f.type }], []);
       return id;
     };
-    const actionCtx = (shard: string, scope: readonly string[] = [], http = false): Record<string, unknown> => {
+    /** A catalog read or a lookup that `t.directory.failNext` makes fail. */
+    const failRead = (what: string) => {
+      if (failReads <= 0) return;
+      failReads--;
+      throw errorFromWire({ code: "Unavailable", message: `ember: ${what} (t.directory.failNext); retry`, data: { reason: failReason } });
+    };
+    /** `publicFn`: the public action it is for (the runtime's `ActionRunner.ctx`): it has no `ctx.directory`. */
+    const actionCtx = (shard: string, scope: readonly string[] = [], http = false, publicFn: string | null = null): Record<string, unknown> => {
       const handle = (s: string) => ({
         shard: s,
         runQuery: async (ref: AnyFunctionReference, args?: unknown) => runQuery(resolve(scope, ref), args, s),
@@ -803,10 +830,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         return listPage(kind, o.cursor ?? null, limit);
       };
       const listPage = async (kind: string, cursor: string | null, limit: number) => {
-        if (kind !== "global" && failReads > 0) {
-          failReads--;
-          throw errorFromWire({ code: "Unavailable", message: `ember: the shard catalog could not be read (t.directory.failNext); retry`, data: { reason: failReason } });
-        }
+        if (kind !== "global") failRead("the shard catalog could not be read");
         // Code-point order, as SQLite's BINARY collation gives the runtime's catalog (catalog §6.1).
         const all =
           kind === "global"
@@ -864,6 +888,16 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           now,
         }),
         tokens: tokensOf(scope.join("/"), http ? null : shard),
+        directory: directoryReader({
+          manifest: schema.manifest,
+          tables: scopesOf(schema).scope(scope)?.tables ?? new Map(),
+          forbidden: publicFn,
+          digest: (index, key) => globalIndexes.digest(index, key),
+          ask: async (index, key, dk, cursor) => {
+            failRead("the index bucket did not answer");
+            return globalIndexes.ask(index, key, dk, cursor);
+          },
+        }),
         images: unsupported("ctx.images"),
         browser: unsupported("ctx.browser"),
         authAdmin: new Proxy({}, { get: (_t, m) => (typeof m === "string" && m !== "then" ? unsupported(`ctx.authAdmin.${m}`) : undefined) }),
@@ -890,8 +924,6 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         if (e instanceof Deferred) {
           // Not run (no attempt counted): back in the queue 30 s later, as the runtime defers due mutation jobs.
           setState(j.id, { kind: "pending" });
-          const h = history.get(j.id);
-          if (h) history.set(j.id, { ...h, attempts: Math.max(0, h.attempts - 1) });
           jobs.push({ ...j, runAt: now() + 30_000 });
           jobs.sort((a, b) => a.runAt - b.runAt);
           return;
@@ -1113,6 +1145,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         },
       },
       directory: {
+        hold: () => void (globalIndexes.held = true),
+        deliver: () => globalIndexes.deliver(),
         failNext(n: number, reason: "directory" | "subrequests" = "directory") {
           if (!Number.isInteger(n) || n < 0) throw new Error("t.directory.failNext: n must be a non-negative integer");
           if (reason !== "directory" && reason !== "subrequests") throw new Error('t.directory.failNext: reason must be "directory" or "subrequests"');

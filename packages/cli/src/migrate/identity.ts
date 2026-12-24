@@ -596,7 +596,7 @@ function usesIn(a: Analysis, name: ts.Identifier): ts.Identifier[] {
   if (!s || !d) return [];
   const out: ts.Identifier[] = [];
   const visit = (n: ts.Node): void => {
-    if (ts.isIdentifier(n) && n.text === name.text && n !== (d as ts.VariableDeclaration).name && a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === s && !(ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)) out.push(n);
+    if (ts.isIdentifier(n) && n.text === name.text && n !== (d as ts.VariableDeclaration).name && a.symbolOf(n) === s && !(ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken)) out.push(n);
     ts.forEachChild(n, visit);
   };
   visit(enclosing(d) ?? d.getSourceFile());

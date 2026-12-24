@@ -593,8 +593,9 @@ describe("a command writes one shard (§4.4, #408)", () => {
     const team = { id: taggedRandom(3), organizationId: here.id, name: "Synthetic team", createdAt: Date.now() };
     expect(await until(3, wire({ model: "member", op: "create", data: m }))).toMatchObject({ ok: true });
     expect(await send1(3, wire({ model: "team", op: "create", data: team }))).toMatchObject({ ok: true });
-    for (const [model, id] of [["member", m.id], ["team", team.id]] as const) {
-      expect(codeOf(await send1(3, wire({ model, op: "update", where: by("id", id), data: { organizationId: far.id } }))), model).toBe("CommandNotRoutable");
+    // A team is refused before its new owner is looked at (#605).
+    for (const [model, id, refused] of [["member", m.id, "CommandNotRoutable"], ["team", team.id, "CommandRefused"]] as const) {
+      expect(codeOf(await send1(3, wire({ model, op: "update", where: by("id", id), data: { organizationId: far.id } }))), model).toBe(refused);
     }
     cmdHooks.on = async (model) => {
       if (model !== "member") return;

@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 describe.each([1, CMD_SHARDS])("N = %i", (N) => {
-  const { stub, at, on, idOn, to, update, remove, rowOf, answer, code, applied, make, rowsOf, session, userOn, tenant } = tenantWorld(N);
+  const { double, stub, at, on, idOn, to, update, remove, rowOf, answer, code, applied, make, rowsOf, session, userOn, tenant } = tenantWorld(N);
   let X: Tenant;
   let Y: Tenant;
   // X on shard 1 with its user on 2, Y on shard 3 with its user on 0: the member read crosses shards.
@@ -226,8 +226,7 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       applied(other.a);
       expect(code(await update(MAIN, "member", other.id, { userId: X.user }))).toBe("Conflict");
       expect((await rowOf("member", other.id))!.userId).toBe(user);
-      const twin = idOn(at(X.id));
-      await on(at(X.id), `INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") SELECT ?, "organizationId", "userId", "role", "createdAt" FROM "member" WHERE "id" = ?`, twin, X.member);
+      const twin = await double(X.member);
       applied(await update(X.from, "member", twin, { role: "admin" }));
       applied(await update(MAIN, "member", twin, { userId: X.user, role: "member" }));
     });
