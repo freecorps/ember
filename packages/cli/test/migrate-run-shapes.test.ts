@@ -124,6 +124,7 @@ ${tail}`;
     ["taken as a list", g("return Object.values(ctx);"), /`Object\.values\(ctx\)`/],
     ["kept in a list", g("const all: any[] = []; all.push(ctx); return all[0][key];"), /`all\.push\(ctx\)`/],
     ["kept in a class", g("return new Of(ctx).by(key);", "class Of { constructor(readonly c: any) {} by(k: string) { return this.c[k]; } }\n"), /`new Of\(ctx\)`/],
+    ["given to a method that a class which extends it has too", g("const by: By = key ? new ByKey() : new By(); return by.of(ctx, key);", "class By { of(_c: any, key: string): unknown { return key; } }\nclass ByKey extends By { of(c: any, key: string): unknown { return c[key]; } }\n"), /`by\.of\(ctx, key\)`/],
     ["given to a package with a function", g("return await notes.each(ctx, (c: any) => c[key]);", 'import { notes } from "some-notes";\n'), /`notes\.each\(/],
     ["given to a package with an object that has one", g("return await notes.each(ctx, by);", 'import { notes } from "some-notes";\nconst by = { of: (c: any, key: string) => c[key] };\n'), /`notes\.each\(/],
     ["given to a package that a function was given before", g("return await notes.go(ctx, key);", 'import { notes } from "some-notes";\nnotes.on((c: MutationCtx, key: string) => (c as any)[key]);\n'), /`\(c as any\)\[key\]`/],
@@ -181,6 +182,7 @@ ${f("const cache: Cache = { items: new Map() }; const out: unknown[] = []; for (
     ["one of which gives what it is not known not to wait for", app(`{ a: { open: ${open} }, b: { open: ({ id }) => same(later(id)) } }`, undefined, "const same = <T,>(x: T): T => x;\nconst later = (id: ItemId): any => Promise.resolve(id.length > 7);\n"), /mayOpen|RULES/],
     ["one of which is put there later", `${app(`{ a: { open: ${open} }, b: null }`)}export function add(rule: Rule) { RULES.b = rule; }\n`, /mayOpen|RULES|items/],
     ["one of which a package makes", app(`{ a: { open: ${open} }, b: made }`, undefined, 'import { made } from "some-rules";\n'), /mayOpen|RULES|items/],
+    ["one of which gives it to a method that a class which extends it has too", app(`{ a: { open: async ({ ctx, cache, id }) => { const by: By = id ? new Keeps() : new By(); by.see(cache); return await (cache.items.get(id) ?? isOpen(ctx, id)); } }, b: null }`, undefined, "class By { see(_c: Cache): void {} }\nclass Keeps extends By { kept: unknown; see(c: Cache): void { this.kept = [...c.items.values()].map((p) => p.then((x) => !x)); } }\n"), /mayOpen|RULES|items/],
   ])("%s: stays", (_, source, why) => {
     stays(source, why);
   });

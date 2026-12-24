@@ -869,7 +869,7 @@ export class Analysis {
   runsAt(callee: ts.Expression): FnNode[] | undefined {
     const x = skipOuter(callee);
     const f = this.functionOf(x);
-    if (f && (isFnNode(x) || this.declaredAs(ts.isPropertyAccessExpression(x) ? x.name : x).length < 2)) return [f];
+    if (f && !this.references.hasKin(f) && (isFnNode(x) || this.declaredAs(ts.isPropertyAccessExpression(x) ? x.name : x).length < 2)) return [f];
     if (this.typeless || !this.mayBeOwn(x)) return undefined;
     let out = this.runBy.get(x);
     if (out === undefined) this.runBy.set(x, (out = this.callers.records.calledAt(x) ?? null));
