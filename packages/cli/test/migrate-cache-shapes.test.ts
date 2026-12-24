@@ -353,7 +353,8 @@ describe("what a mutation writes, that does not run once the load has failed", (
   it.each<[string, string, RegExp]>([
     ["before the load, by the next element of a list", f('const out: string[] = []; await Promise.all(ids.map(async (k) => { if (k !== id) await ctx.db.patch(id, { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } })); return out;'), /mutation f stays async .* has several, which in Convex go on by turns/],
     ["before the load, by the next element that a function is given, by its name", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } await Promise.all(ids.map(one)); return out;'), /mutation f stays async .* has several, which in Convex go on by turns/],
-    ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;'), /mutation f stays async .*`JOBS\.one` is not a function the analysis can see/],
+    ["before the load, by the next element that a function of a record is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = { one }; await Promise.all(ids.map(JOBS.one)); return out;'), /mutation f stays async .* has several, which in Convex go on by turns/],
+    ["before the load, by the next element that a function of a `Map` is given", f('const out: string[] = []; async function one(k: ItemId) { if (k !== id) await ctx.db.insert("items", { name: k }); try { out.push((await known(ctx, id)).name); } catch { out.push("?"); } } const JOBS = new Map([["one", one]]); await Promise.all(ids.map(JOBS.get("one")!)); return out;'), /mutation f stays async .*`JOBS\.get\("one"\)!` is not a function the analysis can see/],
   ])("%s: stays, and the cache converts", async (_, source, why) => {
     await staysAlone(ONE + source, why);
   });
@@ -1049,7 +1050,8 @@ ${f('const out: string[] = []; const box = newBox(); for (const at of [0, 1]) { 
     ["a list that is made of something else too", app(`jobs.push(${el}); await log(ctx as MutationCtx, "x"); jobs.push(${el});`), UNSEEN],
     ["a list of a package", app("await settleAll([reach(ctx, id, box), reach(ctx, id, box)]);", { some: TOOLS }), /collect stays async because it awaits `settleAll\(/],
     ["what a package runs", app("await retry(() => reach(ctx, id, box));", { some: TOOLS }), /collect stays async because it awaits `retry\(/],
-    ["a list whose elements are of a record", app("await Promise.all([{ ctx, id }, { ctx, id }].map(HOW.one));", { some: "const HOW = { one: async (o: { ctx: QueryCtx; id: ItemId }) => { await reach(o.ctx, o.id, newBox()); } };\n" }), /`HOW\.one` is not a function the analysis can see/],
+    ["a list whose elements are of a record that is written to", app("await Promise.all([{ ctx, id }, { ctx, id }].map(HOW.one));", { some: "const HOW = { one: async (o: { ctx: QueryCtx; id: ItemId }) => { await reach(o.ctx, o.id, newBox()); } };\nHOW.one = async () => {};\n" }), /collect stays async because it awaits `Promise\.all`, over/],
+    ["a list whose elements are of a record, by a key that has no type", app("await Promise.all([{ ctx, id }, { ctx, id }].map((HOW as any)[id === \"items:x\" ? \"one\" : \"one\"]));", { some: "const HOW = { one: async (o: { ctx: QueryCtx; id: ItemId }) => { await reach(o.ctx, o.id, newBox()); } };\n" }), /collect stays async because it awaits `Promise\.all`, over/],
   ])("a load that goes on in %s, which is not followed: that function stays, and the load is kept for the others", async (_, source, why) => {
     const { out, why: said } = run(source);
     expect(said).toMatch(why);
@@ -1059,6 +1061,14 @@ ${f('const out: string[] = []; const box = newBox(); for (const at of [0, 1]) { 
     expect(out).toMatch(/export const g = mutation\(\{ args: \{\}, handler: async \(ctx/);
     expect(out).toMatch(/export const f = mutation\(\{ handler: \(ctx/);
     await same(source, out);
+  });
+  it("elements that a function of a record makes: all of it converts", async () => {
+    const source = app("await Promise.all([{ ctx, id }, { ctx, id }].map(HOW.one));", { some: "const HOW = { one: async (o: { ctx: QueryCtx; id: ItemId }) => { await reach(o.ctx, o.id, newBox()); } };\n" });
+    const out = await converts(source, /in Convex `\S+` keeps the failed load/);
+    await same(source, out, "g");
+    expect(out).toContain("runAll([{ ctx, id }, { ctx, id }].map((x) => () => HOW.one(x)))");
+    expect(out).toContain("function collect(ctx: QueryCtx");
+    expect(out).not.toContain("async");
   });
   it.each<[string, string]>([
     ["a function that a package makes at module level", app("await fromAll(ctx, id);", { some: `${TOOLS}const fromAll = retry((ctx: QueryCtx, id: ItemId) => reach(ctx, id));\n` })],
