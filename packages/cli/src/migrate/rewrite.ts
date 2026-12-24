@@ -1050,12 +1050,19 @@ export class FileRewriter {
     }
   }
 
+  /** Whether an identifier is a use of what `s` is: also in `export { s }`. */
+  private names(n: ts.Identifier, s: ts.Symbol | undefined): boolean {
+    const p = n.parent;
+    if (ts.isExportSpecifier(p)) return !p.parent.parent.moduleSpecifier && (p.propertyName ?? p.name) === n && this.a.checker.getExportSpecifierLocalTargetSymbol(p) === s;
+    return this.a.symbolOf(n) === s;
+  }
+
   /** Whether some reference to `s` is outside `except` and not inside code an edit replaced. */
   refsOutside(s: ts.Symbol, except?: ts.Node): boolean {
     let hit = false;
     const visit = (n: ts.Node) => {
       if (hit) return;
-      if (ts.isIdentifier(n) && !ts.isImportSpecifier(n.parent) && n !== (s.declarations?.[0] as ts.NamedDeclaration | undefined)?.name && (this.a.symbolOf(n) === s || (ts.isShorthandPropertyAssignment(n.parent) && this.a.symbolOf(n.parent) === s))) {
+      if (ts.isIdentifier(n) && !ts.isImportSpecifier(n.parent) && n !== (s.declarations?.[0] as ts.NamedDeclaration | undefined)?.name && this.names(n, s)) {
         const inside = except && n.getStart(this.sf) >= except.getStart(this.sf) && n.end <= except.end;
         if (!inside && !this.e.consumed(n.getStart(this.sf), n.end)) hit = true;
       }
@@ -1071,7 +1078,7 @@ export class FileRewriter {
     const out: ts.Node[] = [];
     const visit = (n: ts.Node): void => {
       if (ts.isImportDeclaration(n)) return;
-      if (ts.isIdentifier(n) && n.text === name.text && (this.a.symbolOf(n) === s || (ts.isShorthandPropertyAssignment(n.parent) && this.a.symbolOf(n.parent) === s)) && !this.e.consumed(n.getStart(this.sf), n.end)) {
+      if (ts.isIdentifier(n) && n.text === name.text && this.names(n, s) && !this.e.consumed(n.getStart(this.sf), n.end)) {
         const p = n.parent;
         out.push((ts.isPropertyAccessExpression(p) && p.expression === n) || (ts.isQualifiedName(p) && p.left === n) ? p : n);
       }
@@ -1088,7 +1095,7 @@ export class FileRewriter {
     let uses = 0;
     const visit = (n: ts.Node): void => {
       if (ts.isImportDeclaration(n)) return;
-      if (ts.isIdentifier(n) && n.text === name.text && (this.a.symbolOf(n) === s || (ts.isShorthandPropertyAssignment(n.parent) && this.a.symbolOf(n.parent) === s))) uses++;
+      if (ts.isIdentifier(n) && n.text === name.text && this.names(n, s)) uses++;
       ts.forEachChild(n, visit);
     };
     visit(this.sf);
@@ -1226,7 +1233,7 @@ export class FileRewriter {
     const emptied = new Set<ts.ImportSpecifier>();
     for (const t of this.a.twins.values()) {
       for (const r of t.refs) {
-        const spec = r.module && r.id.getSourceFile() === sf ? this.a.symbolOf(ts.isShorthandPropertyAssignment(r.id.parent) ? r.id.parent : r.id)?.declarations?.[0] : undefined;
+        const spec = r.module && r.id.getSourceFile() === sf ? this.a.symbolOf(r.id)?.declarations?.[0] : undefined;
         const sym = spec && ts.isImportSpecifier(spec) ? this.a.symbolOf(spec.name) : undefined;
         if (spec && ts.isImportSpecifier(spec) && sym && !this.refsOutside(sym)) emptied.add(spec);
       }

@@ -302,7 +302,7 @@ function isWrappedWithReal(a: Analysis, d: ts.VariableDeclaration): boolean {
 export function isAssigned(a: Analysis, fn: FnNode, name: ts.Node): boolean {
   if (!ts.isIdentifier(name)) return true;
   const s = a.symbolOf(name);
-  const visit = (n: ts.Node): boolean => (ts.isIdentifier(n) && n.text === name.text && n !== name && isWritten(outerOf(n)) && a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === s) || !!ts.forEachChild(n, visit);
+  const visit = (n: ts.Node): boolean => (ts.isIdentifier(n) && n.text === name.text && n !== name && isWritten(outerOf(n)) && a.symbolOf(n) === s) || !!ts.forEachChild(n, visit);
   return visit(fn);
 }
 /** `x = …`, `x++`, `[x] = …`, `({ x } = …)`, `for (x of …)`, `delete x`. */

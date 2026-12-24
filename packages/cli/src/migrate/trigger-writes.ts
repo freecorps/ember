@@ -1016,13 +1016,16 @@ function mayBeOf(a: Analysis, call: ts.CallExpression, method: string, tables: R
 export function heldBuildersItems(a: Analysis): void {
   const told = new Set<ts.Node>();
   // `let build = customQuery(…)`, only called: each function it builds converts, or has an item of its own (`builtByAssigned`).
-  const isOnlyCalled = (by: ts.Node, kind: BuilderKind): boolean => {
+  const isOnlyCalled = (at: ts.Node, kind: BuilderKind): boolean => {
+    const by = at.parent;
+    if (a.builderKind(at as ts.Expression) !== kind) return false;
     const name = ts.isVariableDeclaration(by) ? by.name : ts.isBinaryExpression(by) && ts.isExpressionStatement(by.parent) ? skipOuter(by.left) : undefined;
     const d = name && ts.isIdentifier(name) ? a.declOf(name) : undefined;
     const uses = d && ts.isVariableDeclaration(d) ? a.usesOf(d) : undefined;
     return !!uses?.every((r) => {
       const x = outerOf(r);
-      if (writeOf(x as ts.Expression)) return true;
+      const w = writeOf(x as ts.Expression);
+      if (w) return w !== "other";
       const call = x.parent;
       return ts.isCallExpression(call) && call.expression === x && (a.builderKind(x as ts.Expression) === kind || (a.reassigned(d!) && !!a.handlerOf(call)));
     });
@@ -1031,6 +1034,7 @@ export function heldBuildersItems(a: Analysis): void {
   // of the functions there too. What converted code takes from it is said here: `export const B = { m: query }`.
   const isElsewhere = (at: ts.Node): boolean => {
     if (a.inProject(at)) return false;
+    if (ts.isExportDeclaration(at)) return false;
     if (ts.isCallExpression(at.parent) && at.parent.expression === at) return true;
     const isTaken = (d: ts.Node): boolean => {
       if (ts.isVariableDeclaration(d) && !ts.isIdentifier(d.name)) return d.name.elements.some((e) => ts.isBindingElement(e) && isTaken(e));
@@ -1042,13 +1046,16 @@ export function heldBuildersItems(a: Analysis): void {
     return !holder || !isTaken(holder);
   };
   for (const u of otherUses(a)) {
-    const by = u.at.parent;
-    // (What a package of Convex's own is given a builder for has its item.)
-    const module = ts.isCallExpression(by) || ts.isNewExpression(by) ? a.importOf(by.expression)?.module : undefined;
-    if (u.kind === "action" || told.has(by) || /^(convex|convex-helpers|@convex-dev)(\/|$)/.test(module ?? "") || (u.builder && runsWith(a, u.builder).refuses) || isOnlyCalled(by, u.kind) || isElsewhere(u.at)) continue;
+    // (`export * as server from "./_generated/server"` is a statement.)
+    const by = ts.isSourceFile(u.at.parent) ? u.at : u.at.parent;
+    // (What a package of Convex's own is given a builder for has its item: also in an object, `new Migrations(it, { internalMutation })`.)
+    let given: ts.Node = by;
+    while (ts.isPropertyAssignment(given) || ts.isShorthandPropertyAssignment(given) || ts.isObjectLiteralExpression(given) || ts.isAsExpression(given) || ts.isParenthesizedExpression(given)) given = given.parent;
+    const module = ts.isCallExpression(given) || ts.isNewExpression(given) ? a.importOf(given.expression)?.module : undefined;
+    if (u.kind === "action" || told.has(by) || /^(convex|convex-helpers|@convex-dev)(\/|$)/.test(module ?? "") || (u.builder && runsWith(a, u.builder).refuses) || isOnlyCalled(u.at, u.kind) || isElsewhere(u.at)) continue;
     told.add(by);
     const what = ts.isVariableDeclaration(by) || ts.isSourceFile(by.parent) ? u.at : by;
-    a.find(u.at, "manual", "unread-handler", `\`${norm(what, 60)}\`: where this ${u.kind} builder goes was not followed, so what is defined with it was not converted. Ember runs queries and mutations synchronously (PLAN D6), so a handler that is still async fails on every call with "returned a Promise". Call the builder by its name where each function is defined, and run the codemod again`);
+    a.find(u.at, "manual", "unread-handler", `\`${norm(what, 60)}\`: where ${u.isWhole ? "this module, which has function builders," : `this ${u.kind} builder`} goes was not followed, so what is defined with it was not converted. Ember runs queries and mutations synchronously (PLAN D6), so a handler that is still async fails on every call with "returned a Promise". Call the builder by its name where each function is defined, and run the codemod again`);
   }
 }
 

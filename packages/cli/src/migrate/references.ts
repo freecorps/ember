@@ -247,7 +247,7 @@ export class References {
   /** `import { x } from "…"`, when nothing is known to be that `x`. (What Convex generates, and may not be there, is no module of the app.) */
   private seek(s: ts.ImportSpecifier | ts.ExportSpecifier): void {
     const from = ts.isImportSpecifier(s) ? s.parent.parent.parent.moduleSpecifier : s.parent.parent.moduleSpecifier;
-    if (from && ts.isStringLiteral(from) && /(^|\/)_generated\/\w+(\.js)?$/.test(from.text)) return;
+    if (from && ts.isStringLiteral(from) && /(^|\/)_generated\/(api|dataModel|server)(\.js)?$/.test(from.text)) return;
     const x = this.checker.getSymbolAtLocation(s.name);
     if (!x || !this.target(x).declarations?.length) this.lost.names.set((s.propertyName ?? s.name).text, s);
   }
