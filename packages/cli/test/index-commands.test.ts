@@ -268,9 +268,9 @@ describe("ember index rebuild", () => {
     const deployed = (version: string, hash: string) => w.exec("INSERT INTO deployments (project, env, worker, version_id, schema_version, strategy, at, bundle_hash) VALUES ('chat', 'prod', ?, ?, 's', 'x', 0, ?)", WORKER, version, hash);
     await deployed("v1", "one");
     await deployed("v2", "two");
-    expect(await run(w, ["v1"])).toEqual([{ names: [A.name], bundleHash: "one" }]);
+    expect(await run(w, ["v1"])).toEqual([{ names: [A.name], bundleHash: "one", version: "v1" }]);
     expect(w.lines).toEqual([]);
-    expect(await run(w, ["v9"])).toEqual([{ names: [A.name], bundleHash: "two" }]);
+    expect(await run(w, ["v9"])).toEqual([{ names: [A.name], bundleHash: "two", version: "v9" }]);
     expect(w.lines).toEqual([expect.stringContaining("is not one that this CLI uploaded")]);
     await expect(run(w, ["v1", "v2"])).rejects.toThrow("split between versions");
     await expect(run(w, ["v1"], "x.y")).rejects.toThrow("never had a build of x.y");

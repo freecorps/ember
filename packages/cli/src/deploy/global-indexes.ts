@@ -48,8 +48,8 @@ export interface IndexDeployOptions {
   migration: boolean;
   /** `--allow-stale-lookups`. */
   allowStale: boolean;
-  /** `ember index rebuild`: the names of indexes that get a new build whatever is known of the last one. */
-  rebuild?: readonly string[];
+  /** `ember index rebuild`: the names of indexes that get a new build whatever is known of the last one, and the version whose code this is. */
+  rebuild?: { names: readonly string[]; version: string };
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   log(line: string): void;
@@ -133,7 +133,7 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   if (indexes.length && !o.bucketed) throw new IndexDeployError(`${project}/${env}: global indexes (${list(indexes)}) live in the buckets of the shard catalog, and this environment's catalog is still in the global layout. Migrate it first: ember shards directory migrate --env ${env}; nothing was uploaded`);
 
   const report: IndexDeployReport = { kept: [], built: [], removed: [] };
-  const unknown = o.rebuild?.filter((name) => !indexes.some((i) => i.name === name)) ?? [];
+  const unknown = o.rebuild?.names.filter((name) => !indexes.some((i) => i.name === name)) ?? [];
   if (unknown.length) throw new IndexDeployError(`the schema has no global index ${unknown.join(", ")}${indexes.length ? ` (it has ${list(indexes)})` : ""}; nothing was uploaded`);
   if (o.migration) {
     // The same code as the version in service, so the same builds, whatever they are.
@@ -143,6 +143,7 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
     return { var: text, secret: null, twice: false, goLive: (call) => call(GO_LIVE_MS), recorded: nothing, second: nothing, finish: nothing, close: nothing, report };
   }
 
+  if (o.rebuild && (serving.length !== 1 || serving[0]!.id !== o.rebuild.version)) throw new IndexDeployError(`${project}/${env}: another version was put in service since this rebuild began, and it must not put older code over it; nothing was uploaded. Run it again`);
   const target = await o.admin();
   const caller = () => {
     if (!target) throw new IndexDeployError(`${project}/${env}: this deploy has to tell the index buckets about ${list([...starts, ...removals])}, and for that it needs EMBER_ADMIN_TOKEN and the Worker's URL (--url); nothing went live`);
@@ -156,7 +157,7 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   const starts: Array<IndexRef & { why: string }> = [];
   for (const i of indexes) {
     const r = records.get(i.id);
-    const why = o.rebuild?.includes(i.name) ? "ember index rebuild asked for it" : whyNew(r, seen.served.get(r?.liveSince ?? "") ?? null, { secret: hadSecret, check, unsure: seen.unsure });
+    const why = o.rebuild?.names.includes(i.name) ? "ember index rebuild asked for it" : whyNew(r, seen.served.get(r?.liveSince ?? "") ?? null, { secret: hadSecret, check, unsure: seen.unsure });
     if (why) starts.push({ ...i, why });
     else report.kept.push({ ...i, build: r!.build });
   }

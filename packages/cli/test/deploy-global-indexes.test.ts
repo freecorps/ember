@@ -196,7 +196,7 @@ describe("ember index rebuild, as a deploy", () => {
     const w = await world();
     await w.run([ORDERS, USERS]);
     const [orders, users] = [(await w.record())!, (await w.record(B))!];
-    const r = await w.run([ORDERS, USERS], { rebuildIndexes: { names: [ORDERS], bundleHash: "f".repeat(64) } });
+    const r = await w.run([ORDERS, USERS], { rebuildIndexes: { names: [ORDERS], bundleHash: "f".repeat(64), version: w.serving()[0]! } });
     expect(w.said()).toContain("orders.by_ref is built: ember index rebuild asked for it");
     expect(deployed(w.events)).toHaveLength(2);
     expect(r.indexes).toMatchObject({ kept: [{ id: B, build: users.build }], built: [{ id: A }], removed: [], outcome: { state: "ready" } });
@@ -209,8 +209,10 @@ describe("ember index rebuild, as a deploy", () => {
     const w = await world();
     await w.run([ORDERS]);
     const live = w.serving().join();
-    await expect(w.run([ORDERS], { rebuildIndexes: { names: [ORDERS], bundleHash: "e".repeat(64) } })).rejects.toThrow("is not the one in service (eeeeeeeeeeee)");
-    await expect(w.run([ORDERS], { rebuildIndexes: { names: [USERS], bundleHash: "f".repeat(64) } })).rejects.toThrow("the schema has no global index users.by_email (it has orders.by_ref)");
+    await expect(w.run([ORDERS], { rebuildIndexes: { names: [ORDERS], bundleHash: "e".repeat(64), version: live } })).rejects.toThrow("is not the one in service (eeeeeeeeeeee)");
+    await expect(w.run([ORDERS], { rebuildIndexes: { names: [USERS], bundleHash: "f".repeat(64), version: live } })).rejects.toThrow("the schema has no global index users.by_email (it has orders.by_ref)");
+    // Nor its own over a deploy that came since the command read what is in service.
+    await expect(w.run([ORDERS], { rebuildIndexes: { names: [ORDERS], bundleHash: "f".repeat(64), version: "v0" } })).rejects.toThrow("another version was put in service since this rebuild began");
     expect(w.serving().join()).toBe(live);
     expect(await w.record()).toMatchObject({ removed: 0 });
   });

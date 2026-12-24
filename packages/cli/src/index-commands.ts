@@ -229,8 +229,8 @@ export async function indexReady(o: IndexCommand & { index?: string; acceptMissi
 export interface RebuildDeps extends Pick<IndexCommand, "exec" | "project" | "env" | "log"> {
   /** The versions with traffic. */
   active(): Promise<string[]>;
-  /** `ember deploy` with a new build of `names`; refused unless its bundle is `bundleHash`. */
-  deploy(o: { names: string[]; bundleHash: string }): Promise<void>;
+  /** `ember deploy` with a new build of `names`; refused unless its bundle is `bundleHash` and `version` is still in service. */
+  deploy(o: { names: string[]; bundleHash: string; version: string }): Promise<void>;
 }
 
 /** A new build of an index from the code in service: for a bucket that lost its data, or any doubt. */
@@ -249,7 +249,7 @@ export async function indexRebuild(o: RebuildDeps, index: string, yes: boolean):
   const bundleHash = own ?? (await hash(""));
   if (!bundleHash) throw new Error(`${place(o)}: this CLI deployed nothing here yet, so it cannot tell which code is in service; run ember deploy first`);
   if (!own) o.log(`the version in service (${active[0]!.slice(0, 8)}) is not one that this CLI uploaded (a secret changed since, for example): taking its code to be the last deploy's`);
-  await o.deploy({ names: [index], bundleHash });
+  await o.deploy({ names: [index], bundleHash, version: active[0]! });
 }
 
 // ------------------------------------------------------------------ forget
