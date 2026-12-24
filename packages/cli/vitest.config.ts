@@ -28,6 +28,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-held.test.ts": 41.8,
   "test/migrate-module-state.test.ts": 31.2,
   "test/migrate-races-found.test.ts": 25,
+  "test/migrate-races-packages.test.ts": 35,
   "test/migrate-held-forms.test.ts": 22.6,
   "test/migrate-callback-names.test.ts": 22,
   "test/migrate-rule-records.test.ts": 22,
