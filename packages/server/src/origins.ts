@@ -57,7 +57,7 @@ function problemOf(entry: unknown): string | null {
 /** The visitor's own machine, whatever listens there. */
 const LOCAL = /^https?:\/\/(?:(?:[^/]*\.)?localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1\])(?::\d+)?$/;
 
-/** Takes the place of an empty variable, to see which entries it is a part of. */
+/** Takes the place of a variable without a value, to see which entries it is a part of. */
 const MARK = "ember-empty";
 
 interface Read {
@@ -72,12 +72,13 @@ function read(input: OriginsInput, env: object, secrets: ReadonlySet<string>): R
   const view = new Proxy({} as Record<string, string | undefined>, {
     get(_, name) {
       if (typeof name !== "string") return undefined;
-      if (mark && values.get(name) === "") return mark;
+      if (name === mark) return MARK;
       let value = (env as Record<string, unknown>)[name];
       // Something to stand for it, by which the entry made of it is known.
       if (value === undefined && secrets.has(name)) hidden.set(name, (value = hidden.get(name) ?? `https://ember-secret-${hidden.size}.invalid`) as string);
       const text = typeof value === "string" ? value : undefined;
-      values.set(name, text);
+      // (What the function reads only because something is marked is nothing that this list is made of.)
+      if (!mark) values.set(name, text);
       return text;
     },
   });
@@ -93,37 +94,43 @@ function read(input: OriginsInput, env: object, secrets: ReadonlySet<string>): R
     }
   }
   if (!Array.isArray(list)) return { origins: new Set(), problems: [{ level: "error", entry: 0, message: "the function did not return a list", unset: [] }] };
-  // An empty variable leaves no trace in a text: `https://shop${env.SUFFIX}.example.com`. Asked again with something in
-  // its place, the function says which entries it is a part of.
-  const empty = [...values].flatMap(([name, v]) => (v === "" ? [name] : []));
-  const glued = new Set<string>();
-  if (empty.length) {
-    mark = MARK;
+  // Copied first: the function may give the same list again, with more in it.
+  const entries = Array.from(list as unknown[]);
+  // A variable without a value may leave no trace in a text. Asked again with something in its place, one variable at a
+  // time (each of them may choose another branch, or throw), the function says which entries it is a part of.
+  const glued = new Map<string, string[]>();
+  for (const name of typeof input === "function" ? unset() : []) {
+    mark = name;
     try {
-      for (const e of (input as (env: unknown) => unknown[])(view)) if (typeof e === "string" && e.includes(MARK)) glued.add(e.replaceAll(MARK, ""));
+      const again = Array.from((input as (env: unknown) => unknown[])(view));
+      for (const e of again) {
+        const without = typeof e === "string" && e.includes(MARK) ? e.replaceAll(MARK, "") : "";
+        // (Also there as it is: then it does not need the variable.)
+        if (without && !again.includes(without)) glued.set(without, [...new Set([...(glued.get(without) ?? []), name])]);
+      }
     } catch {
       // (It takes no such value: then no entry has it as a part.)
     }
-    mark = "";
   }
+  mark = "";
   const missing = [...values].flatMap(([name, v]) => (v === undefined ? [name] : []));
   const origins = new Set<string>();
   const problems: OriginProblem[] = [];
   // (`from`, not `forEach`: a hole in the list is an entry that is not set.)
-  Array.from(list as unknown[]).forEach((entry, i) => {
+  entries.forEach((entry, i) => {
     const text = typeof entry === "string" ? entry : "";
     const from = [...values].flatMap(([name, v]) => (v && text && (text.includes(v) || v.includes(text)) ? [name] : []));
     if (from.some((name) => hidden.has(name))) return void problems.push({ level: "unknown", entry: i + 1, message: `entry ${i + 1} comes from ${from.join(", ")}`, unset: [] });
     // (Anywhere in the host while a variable has no value: anybody may own the `shopundefined.example.com` that it makes.)
     const holed = /undefined|null/.test(text);
-    const wrong = problemOf(entry) ?? (holed && missing.length ? HOLE : glued.has(text) ? "has an empty variable in it: put the whole origin in one variable" : null);
+    const wrong = problemOf(entry) ?? (holed && missing.length ? HOLE : glued.has(text) ? "is made with a variable that has no value: put the whole origin in one variable" : null);
     const shown = !text ? "" : from.length ? `, from ${from.join(", ")},` : typeof input === "function" ? "" : ` ${JSON.stringify(text.slice(0, 200))}`;
     if (wrong === null) {
       origins.add(text);
       if (LOCAL.test(text)) problems.push({ level: "local", entry: i + 1, message: `entry ${i + 1}${shown} is an origin of the visitor's own machine`, unset: [] });
       return;
     }
-    const names = !text || holed ? unset() : glued.has(text) ? empty : [];
+    const names = !text || holed ? unset() : (glued.get(text) ?? []);
     problems.push({ level: "error", entry: i + 1, message: `entry ${i + 1}${shown} ${wrong}${named(names, " (no value: ", ")")}`, unset: names });
   });
   return { origins, problems };

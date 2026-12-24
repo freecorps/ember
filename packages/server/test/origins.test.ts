@@ -104,7 +104,7 @@ test("a part without a value never makes another origin that somebody may own", 
   expect(said(name, { WEB_URL: "https://a.com" })).toEqual([]);
 
   // Empty, it leaves no trace in the text.
-  const glued = "has an empty variable in it: put the whole origin in one variable (no value: WEB_URL)";
+  const glued = "is made with a variable that has no value: put the whole origin in one variable (no value: WEB_URL)";
   expect(said(parts, { WEB_URL: "" })).toEqual([1, 2, 3].map((n) => `error: entry ${n} ${glued}`));
   expect(allowed(parts, { WEB_URL: "" })).toEqual(["https://ok.com"]);
   expect(app(parts).check({ WEB_URL: "" })[0]!.unset).toEqual(["WEB_URL"]);
@@ -112,6 +112,45 @@ test("a part without a value never makes another origin that somebody may own", 
   const asked: OriginsInput<typeof vars> = (env) => ["https://a.com", env.WEB_URL ? "https://b.com" : "https://c.com", ...(env.WEB_URL ? [new URL(env.WEB_URL).origin] : [])];
   expect(allowed(asked, { WEB_URL: "" })).toEqual(["https://a.com", "https://c.com"]);
   expect(allowed((env) => ["https://a.com", env.WEB_URL], { WEB_URL: "" })).toEqual(["https://a.com"]);
+});
+
+describe("a part without a value, however the function gets to it", () => {
+  const p = (part: string) => `https://shop${part}.example.com`;
+  const why = (...names: string[]) => [`error: entry 1 is made with a variable that has no value: put the whole origin in one variable (no value: ${names.join(", ")})`];
+  const none = { WEB_URL: "", ADMIN_URL: "", LIST: "" };
+  test.each<[string, OriginsInput<typeof vars>, object, string[]]>([
+    // Another empty one, with a value in its place, would hide it.
+    ["a fallback of an empty one", (env) => [env.WEB_URL || p(env.LIST!)], none, ["LIST"]],
+    ["beside an empty one that has to be a URL", (env) => [p(env.LIST!), ...(env.WEB_URL ? [new URL(env.WEB_URL).origin] : [])], none, ["LIST"]],
+    ["in the branch of an empty one", (env) => (env.WEB_URL ? ["https://a.com"] : [p(env.LIST!)]), none, ["LIST"]],
+    ["two parts", (env) => [p(env.WEB_URL! + env.LIST!)], none, ["WEB_URL", "LIST"]],
+    // Not set, and no "undefined" to tell it by.
+    ["not set, with an empty default", (env) => [p(env.WEB_URL ?? "")], {}, ["WEB_URL"]],
+    ["not set, joined", (env) => [["https://shop", env.WEB_URL, ".example.com"].join("")], {}, ["WEB_URL"]],
+  ])("%s", (_, list, env, names) => {
+    logs();
+    expect([allowed(list, env), said(list, env)]).toEqual([[], why(...names)]);
+  });
+
+  // (Such a function gives what it made in earlier calls too: that is not checked, contracts.md "Origins".)
+  test("what the function is asked again with never gets on the list, also of a function that adds to one it keeps", () => {
+    logs();
+    const kept: string[] = [];
+    expect(allowed((env) => (kept.push("https://a.com", p(env.WEB_URL!)), kept), none)).toEqual(["https://a.com", p("")]);
+  });
+
+  test("the same origin written whole stays", () => {
+    logs();
+    expect(allowed((env) => [p(""), p(env.WEB_URL!)], none)).toEqual([p("")]);
+    expect(allowed((env) => [p(env.WEB_URL ?? ""), p("")])).toEqual([p("")]);
+  });
+
+  test("a whole default, a condition, a filter and a list are no parts", () => {
+    const lists: OriginsInput<typeof vars>[] = [(env) => [env.WEB_URL || "https://a.com"], (env) => [env.WEB_URL ? "https://b.com" : "https://a.com"], (env) => ["https://a.com", env.WEB_URL, env.LIST].filter(Boolean), (env) => ["https://a.com", ...(env.LIST ? env.LIST.split(",") : [])]];
+    for (const list of lists) for (const env of [none, {}]) expect([allowed(list, env), said(list, env)]).toEqual([["https://a.com"], []]);
+    // Read only when another has a value: it is no reason to refuse a name.
+    expect(said((env) => ["https://nullable.example.com", ...(env.WEB_URL ? [env.LIST] : [])], { WEB_URL: "" })).toEqual([]);
+  });
 });
 
 test("the visitor's own machine: allowed, never logged, and told to who asks", () => {
