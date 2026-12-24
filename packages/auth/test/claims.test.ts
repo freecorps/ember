@@ -6,6 +6,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { APIError } from "better-auth/api";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EmberAuth, SessionInfo, SessionQuery } from "../src/worker.ts";
+import { appClaimsOf } from "../src/app-claims.ts";
 import { authStub } from "../src/stub.ts";
 import { ORIGIN, rnd } from "./helpers.ts";
 import { claimsAuth, claimsShardsAuth, claimsSwitch, plainAuth, PlainAuth } from "./worker.ts";
@@ -196,19 +197,21 @@ describe.each([
     expect((await a.verify(u.token))?.claims?.ok).toBe(true);
   });
 
-  it("many checks of one session at once: each has its own run, some after others, and all are answered", async () => {
+  it("a reset of the Auth object takes the runs it had with it: the session's next checks have their places", async () => {
     const u = await signedUp(a);
-    let [runs, now, most] = [0, 0, 0];
-    claimsSwitch.claims = async () => {
-      most = Math.max(most, ++now);
-      const run = ++runs;
-      await sleep(5);
-      now--;
-      return { run };
-    };
-    const got = await Promise.all(Array.from({ length: 60 }, () => a.verify(u.token)));
-    expect(new Set(got.map((i) => i?.claims?.run)).size).toBe(60);
-    expect(most).toBeLessThanOrEqual(16);
+    for (let i = 0; i < 2; i++) {
+      let runs = 0;
+      claimsSwitch.claims = () => (runs++, new Promise(() => undefined));
+      const lost = Array.from({ length: 10 }, () => a.verify(u.token).then(() => "answered", () => "failed"));
+      while (runs < 10) await sleep(1);
+      for (let k = 0; k < n; k++) {
+        const stub = n === 1 ? env[binding].get(env[binding].idFromName("auth")) : authStub(env as unknown as Record<string, unknown>, binding, "auth", { shard: k });
+        await runInDurableObject(stub as never, (_i, s: DurableObjectState) => s.abort("test: a reset")).catch(() => {});
+      }
+      expect(new Set(await Promise.all(lost))).toEqual(new Set(["failed"]));
+    }
+    claimsSwitch.claims = async () => (await sleep(1), { ok: true });
+    expect(await Promise.all([a.verify(u.token), u.jwt().then((jwt) => a.verify(jwt))])).toMatchObject([{ claims: { ok: true } }, { claims: { ok: true } }]);
   });
 
   it("a check by cookies does not extend the session, whose cookie it cannot renew; a session token's does", async () => {
@@ -264,4 +267,66 @@ it("without ember.claims nothing is added: the cookie cache answers alone, and a
   } finally {
     proto.lookupSession = own;
   }
+});
+
+describe("the time of ember.claims (`appClaimsOf`)", () => {
+  const session = { session: { id: "s1" }, user: { id: "u1" } } as never;
+  const run = (claims: () => Promise<Record<string, unknown>>, fetchTimeoutMs: number) => appClaimsOf({ ember: { claims, fetchTimeoutMs } } as never)!;
+  const outcome = (p: Promise<unknown>) => p.then(() => "answered", (e: Error) => e.message);
+
+  it("a run that hangs takes nobody with it while others end: those in line go on", async () => {
+    let ms = 0;
+    const claims = run(() => (ms ? sleep(ms).then(() => ({})) : new Promise(() => undefined)), 600);
+    const hung = outcome(claims(session));
+    ms = 30;
+    expect(await outcome(claims(session))).toBe("answered");
+    await sleep(520);
+    // At the end of the hung one, some 50 ms from now, many of these are in line.
+    const others = Array.from({ length: 60 }, () => outcome(claims(session)));
+    expect(await hung).toMatch(/did not settle within 600 ms/);
+    expect(new Set(await Promise.all(others))).toEqual(new Set(["answered"]));
+  });
+
+  it("many at once: each has its own run, some after others, and all are answered", async () => {
+    let [runs, now, most] = [0, 0, 0];
+    const claims = run(async () => {
+      most = Math.max(most, ++now);
+      const n = ++runs;
+      await sleep(5);
+      now--;
+      return { n };
+    }, 5_000);
+    const got = (await Promise.all(Array.from({ length: 60 }, () => claims(session)))) as { n: number }[];
+    expect(new Set(got.map((x) => x.n)).size).toBe(60);
+    expect(most).toBe(16);
+  });
+
+  it.each([1, 30])("one that calls itself through the app, %d ms at each step: it ends as a whole, and the next one has its answer", async (ms) => {
+    let [runs, calls] = [0, true];
+    const claims = run(async () => {
+      runs++;
+      await sleep(ms);
+      return calls ? { mine: await claims(session) } : {};
+    }, 150);
+    expect(await outcome(claims(session))).toMatch(/must not call this app/);
+    // The last one ends within a step.
+    await sleep(100);
+    const before = runs;
+    expect(before).toBeLessThanOrEqual(16);
+    await sleep(300);
+    expect(runs).toBe(before);
+    calls = false;
+    expect(await outcome(claims(session))).toBe("answered");
+  });
+
+  it("nobody waits for longer than the time of one, in line or not", async () => {
+    const claims = run(() => sleep(140).then(() => ({})), 200);
+    const from = Date.now();
+    const all = await Promise.all(Array.from({ length: 200 }, () => outcome(claims(session)).then((o) => ({ o, at: Date.now() - from }))));
+    expect(Math.max(...all.map((x) => x.at))).toBeLessThan(400);
+    expect(all.filter((x) => x.o === "answered").length).toBeGreaterThanOrEqual(16);
+    // Every place is free again.
+    await sleep(200);
+    expect(new Set(await Promise.all(Array.from({ length: 16 }, () => outcome(claims(session)))))).toEqual(new Set(["answered"]));
+  });
 });

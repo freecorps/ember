@@ -77,8 +77,10 @@ export interface EmberAuthHook {
    * Verify a bearer token. Return the identity, or null for an invalid token (expired, forged, an ended session,
    * unknown): the caller gets 401 `unauthenticated`. Throw only when the token could not be checked (the session
    * store, the origin or the signing keys out of reach): the Worker answers 503 `auth_unavailable` with `Retry-After`
-   * and tells `onError`, never 401 (#424); a sensitive mutation over a socket is refused `auth_unavailable`. A hook
-   * that throws on a malformed or invalid token turns every such request into a 503 and an `onError` report.
+   * and tells `onError`, never 401 (#424); a sensitive mutation over a socket is refused `auth_unavailable`. A socket whose
+   * `hello` or `auth` token throws is told `auth_unavailable` and closed (1013): its client keeps the session and comes
+   * back, again and again, until there is an answer. A hook that throws on a malformed or invalid token turns every such
+   * request into a 503 and an `onError` report, and such a socket into one that never opens.
    * Runs in the Worker (HTTP and WS upgrade) and in the Shard (`hello`/`auth`, sensitive mutations).
    */
   verify(token: string, opts?: EmberAuthVerifyOptions): Promise<Identity | null> | Identity | null;

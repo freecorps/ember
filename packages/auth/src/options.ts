@@ -9,7 +9,7 @@ import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { bearer, jwt, magicLink, organization } from "better-auth/plugins";
 import { acceptOnce, cleanRefusal, refuseMember } from "./accept-invitation.ts";
-import { appClaimsOf } from "./app-claims.ts";
+import { appClaimsOf, type AppClaims } from "./app-claims.ts";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
@@ -43,6 +43,8 @@ export interface ResolveOptions {
   /** Project name: becomes `advanced.cookiePrefix` (PLAN §21). */
   project: string;
   secret?: string;
+  /** `ember.claims` as this Auth object runs it (`appClaimsOf`): the mint and the lookups count its runs together. */
+  appClaims?: AppClaims;
   /**
    * Rotated secrets, newest first (`EMBER_AUTH_SECRET_R<n>`): Better Auth's versioned `secrets` (the first signs and
    * encrypts, the others decrypt); `secret` stays as the legacy key for payloads encrypted before any rotation.
@@ -340,8 +342,7 @@ export function userPasswordHooks(config: EmberAuthConfig | BetterAuthOptions): 
  * With one, all of it goes through what a JWT's payload does (`jose`: a structured clone, then JSON), so a value that no
  * JWT can carry throws for every credential, and one that JSON changes is changed for every one.
  */
-export function sessionClaims(config: EmberAuthConfig | BetterAuthOptions, local?: boolean): (session: AuthSession) => Promise<Record<string, unknown>> {
-  const claims = appClaimsOf(config);
+export function sessionClaims(config: EmberAuthConfig | BetterAuthOptions, local?: boolean, claims: AppClaims | undefined = appClaimsOf(config)): (session: AuthSession) => Promise<Record<string, unknown>> {
   // Registered names (`iss`, `exp`, ...) from `ember.claims` are dropped in every mode (#217): they used to override
   // Better Auth's own (a `claims` returning `exp` could outlive the 5 min TTL), and the Worker minter could not agree.
   // So is `sid` (#217 b4): revocation and the final check of a request nothing was captured for key on it.
@@ -379,7 +380,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   }
   const baseURL = r.baseURL ?? (typeof options.baseURL === "string" ? options.baseURL : undefined);
   const issuer = jwtIssuer(baseURL);
-  const payload = sessionClaims(config, r.local);
+  const payload = sessionClaims(config, r.local, r.appClaims);
   plugins.push(
     jwt({
       jwt: {

@@ -8806,7 +8806,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.arriving.add(meanwhile);
     let then: Identity | null;
     try {
-      then = next?.(await p) ?? null;
+      const value = await p; // on a line of its own: as an argument of `next?.()` it is skipped when there is no `next`
+      then = next?.(value) ?? null;
     } finally {
       this.arriving.delete(meanwhile);
     }

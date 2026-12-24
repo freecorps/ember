@@ -4,55 +4,77 @@ import { DEFAULT_FETCH_TIMEOUT_MS, fetchTimeoutOf, type AuthSession, type EmberA
 import type { BetterAuthOptions } from "better-auth";
 
 type ClaimsFn = NonNullable<NonNullable<EmberAuthConfig["ember"]>["claims"]>;
+export type AppClaims = (session: AuthSession) => Promise<unknown>;
 
 /** How many runs one session has at once; the next ones wait in line. */
 const AT_ONCE = 16;
 
 interface Session {
   running: number;
-  line: Array<{ go: () => void; stop: (e: Error) => void }>;
+  /** Runs that came to an end by themselves, with an answer or a throw. */
+  ended: number;
+  line: Set<{ go: () => void; stop: (e: Error) => void }>;
+  /** Nothing starts: see `over` below. Until a run has an answer, or none is left. */
+  stuck: boolean;
 }
-
-const bounded = new WeakMap<ClaimsFn, (session: AuthSession) => Promise<unknown>>();
 
 /**
- * The `ember.claims` of `config`, undefined without one. Each run has `ember.fetchTimeoutMs` (its default where that is
- * off). When one runs out of it, those waiting in line behind it fail too: a function that calls the app with this very
- * session is such a line, each run waiting for the next, and it has to end as a whole.
+ * The `ember.claims` of `config`, undefined without one. Each call has `ember.fetchTimeoutMs` (its default where that is
+ * off) from its start, the time in line included. A run that is out of time gives its place to the next in line, though
+ * the app's function goes on.
+ *
+ * One per Auth object: a reset (`ctx.abort()`) runs no timer and no `finally` of what was going on, so what is counted here
+ * has to go with the object, and not stay with the isolate.
  */
-export function appClaimsOf(config: EmberAuthConfig | BetterAuthOptions): ((session: AuthSession) => Promise<unknown>) | undefined {
+export function appClaimsOf(config: EmberAuthConfig | BetterAuthOptions): AppClaims | undefined {
   const claims = (config as EmberAuthConfig).ember?.claims;
-  if (!claims) return undefined;
-  let run = bounded.get(claims);
-  if (!run) bounded.set(claims, (run = withEnd(claims, fetchTimeoutOf(config) || DEFAULT_FETCH_TIMEOUT_MS)));
-  return run;
+  return claims && withEnd(claims, fetchTimeoutOf(config) || DEFAULT_FETCH_TIMEOUT_MS);
 }
 
-function withEnd(claims: ClaimsFn, ms: number): (session: AuthSession) => Promise<unknown> {
+function withEnd(claims: ClaimsFn, ms: number): AppClaims {
   const sessions = new Map<string, Session>();
+  const late = () => new Error(`it did not settle within ${ms} ms (it must not call this app with the session it is given: that call would wait for these claims)`);
+  /** A place in `line`, for `ms` at most. Whoever leaves hands its place on, so the one taken here is counted already. */
+  const place = (line: Session["line"]) =>
+    new Promise<void>((resolve, reject) => {
+      const leave = () => (clearTimeout(timer), line.delete(me));
+      const me = { go: () => (leave(), resolve()), stop: (e: Error) => (leave(), reject(e)) };
+      const timer = setTimeout(() => me.stop(late()), ms);
+      line.add(me);
+    });
   return async (session) => {
     const id = session.session.id;
+    const until = Date.now() + ms;
     let s = sessions.get(id);
-    if (!s) sessions.set(id, (s = { running: 0, line: [] }));
+    if (!s) sessions.set(id, (s = { running: 0, ended: 0, line: new Set(), stuck: false }));
     const { line } = s;
-    // Whoever leaves hands its place on, so a place taken from the line is counted already.
-    if (s.running >= AT_ONCE) await new Promise<void>((go, stop) => line.push({ go, stop }));
+    if (s.stuck) throw late();
+    if (s.running >= AT_ONCE) await place(line);
     else s.running++;
+    const ended = s.ended;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let out = false;
     try {
       const answer = claims(session);
       if (typeof (answer as { then?: unknown } | null | undefined)?.then !== "function") return answer;
-      const late = new Promise<never>((_, reject) => {
+      const over = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          const e = new Error(`it did not settle within ${ms} ms (it must not call this app with the session it is given: that call would wait for these claims)`);
-          reject(e);
-          for (const w of line.splice(0)) w.stop(e);
-        }, ms);
+          out = true;
+          reject(late());
+          // Not one run ended while this one was going: a function that calls the app with this very session makes such a
+          // chain, each run waiting for the next. It has to end as a whole, or its last one would start another for ever.
+          if (s.ended !== ended) return;
+          s.stuck = true;
+          for (const w of [...line]) w.stop(late());
+        }, until - Date.now());
       });
-      return await Promise.race([answer, late]);
+      const said = await Promise.race([answer, over]);
+      s.stuck = false;
+      return said;
     } finally {
       clearTimeout(timer);
-      const next = line.shift();
+      if (!out) s.ended++;
+      const [next] = line;
       if (next) next.go();
       else if (--s.running === 0) sessions.delete(id);
     }
