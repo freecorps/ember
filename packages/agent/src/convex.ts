@@ -23,6 +23,7 @@
 export { agent, type AgentComponent } from "./convex/component.ts";
 export { createThread, getThreadMetadata, listMessages, saveMessage, saveMessages, updateThreadMetadata, type SaveMessageArgs, type SaveMessagesArgs } from "./convex/client.ts";
 export { docsToModelMessages, extractText, isTool, serializeDataOrUrl, sorted, toModelMessage, toModelMessage as deserializeMessage } from "./convex/content.ts";
+export { listUIMessages, toUIMessages, type UIMessage } from "./convex/ui.ts";
 export {
   vAssistantMessage,
   vContent,

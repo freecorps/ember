@@ -17,7 +17,8 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { SENTINEL_KEY } from "./directory-migrate.ts";
-import { D1_NOW_MS, DirectoryLock, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "./directory-registry.ts";
+import { heldLock } from "./deploy-lease.ts";
+import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "./directory-registry.ts";
 import type { MigrationStatus } from "./directory.ts";
 import type { ReadVersionDirectory } from "./deploy/directory.ts";
 
@@ -232,25 +233,26 @@ export async function deletePreviousRows(exec: RegistryExec, project: string, en
 
 /**
  * `ember destroy`'s registry step, after the Worker's deletion succeeded (§7.3): the environment's `shards` rows
- * (sentinels included), `shard_buckets` and `dir_deployments` rows, and its directory, instance, `root_do_id` and
+ * (sentinels included), `shard_buckets`, `dir_deployments`, `due_armed` and `gidx_builds` rows, and its directory, instance, `root_do_id` and
  * `shard_ns_id` columns. Idempotent: a destroy that crashed in it is completed by its re-run. The environment's row
- * itself and its deploy history stay. The reset is a compare-and-set on a free directory lock: an operation that took
- * it since `destroy` checked keeps its state, and nothing is deleted (an error naming it).
+ * itself and its deploy history stay. The reset is a compare-and-set on both locks being free (the directory's, and a
+ * deploy's that is not over): whoever took one since `destroy` checked keeps its state, and nothing is deleted (an error naming it).
  */
 export async function forgetEnvironment(exec: RegistryExec, project: string, env: string): Promise<number> {
   // A lock released between the compare-and-set and the read: the reset is tried again before anything is deleted.
   for (let attempt = 0; ; attempt++) {
-    const [reset] = await exec(`UPDATE environments SET ${RESET}, instance_id = NULL, instance_at = 0 WHERE project = ? AND env = ? AND dir_op IS NULL RETURNING 1 AS ok`, project, env);
+    const [reset] = await exec(`UPDATE environments SET ${RESET}, instance_id = NULL, instance_at = 0 WHERE project = ? AND env = ? AND dir_op IS NULL AND (deploy_op IS NULL OR deploy_op_until <= ${D1_NOW_MS}) RETURNING 1 AS ok`, project, env);
     if (reset) break;
-    const d = await readDirectoryEnv(exec, project, env);
-    if (!d) break;
-    if (d.op) throw new Error(lockedMessage(project, env, d));
-    if (attempt === 2) throw new Error(`${project}/${env}: the registry's directory state could not be reset (the directory lock kept changing)`);
+    if (!(await readDirectoryEnv(exec, project, env))) break;
+    const by = await heldLock(exec, project, env);
+    if (by) throw new Error(by);
+    if (attempt === 2) throw new Error(`${project}/${env}: the registry's directory state could not be reset (its locks kept changing)`);
   }
   const n = await deleteAllShardRows(exec, project, env);
   await exec("DELETE FROM shard_buckets WHERE project = ? AND env = ?", project, env);
   await exec("DELETE FROM dir_deployments WHERE project = ? AND env = ?", project, env);
   await exec("DELETE FROM due_armed WHERE project = ? AND env = ?", project, env);
+  await exec("DELETE FROM gidx_builds WHERE project = ? AND env = ?", project, env);
   return n;
 }
 

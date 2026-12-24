@@ -88,7 +88,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean; d1Now
       const uuid = `db-${dbs.size + 1}`;
       const db = new DatabaseSync(":memory:");
       // `d1Now`: D1's clock (ms) is the test's, so D1-stamped times (`unixepoch('subsec')`) are known to the test.
-      if (o.d1Now) db.function("unixepoch", { varargs: true, deterministic: false }, () => o.d1Now!() / 1000);
+      if (o.d1Now) db.function("unixepoch", { varargs: true, deterministic: false }, (...a: unknown[]) => (a.includes("subsec") ? o.d1Now!() / 1000 : Math.floor(o.d1Now!() / 1000)));
       dbs.set(uuid, { name: call.json.name, db });
       return ok({ uuid, name: call.json.name });
     }
