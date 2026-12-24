@@ -47,7 +47,7 @@
  * schema holds an `E2eeFileRef` (a new File DEK on every re-seal; an `EMBERF1` bare id upgraded where a reference fits).
  */
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
-import { v } from "@freecorps/ember-values";
+import { redirected, v } from "@freecorps/ember-values";
 import { commitLabels, commitment, committingKeys } from "./commit.ts";
 import { aesGcmDecrypt, aesGcmEncrypt, GCM_TAG_LENGTH } from "./crypto/aes.ts";
 import { concat, constantTimeEqual, hex, i2osp, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
@@ -811,8 +811,17 @@ function fireTeardown(...steps: Array<Promise<unknown> | undefined>): void {
 
 async function multipart(client: EncryptedFilesClient, source: Source, sealOpts: SealFileOptions, o: UploadEncryptedFileOptions, meta: { name?: string; type?: string; thumb?: E2eeThumbnail }): Promise<E2eeFileRef> {
   const send = o.fetch ?? globalThis.fetch.bind(globalThis);
-  // The upload's token goes to the address of the ticket and to no other: a redirect is a refusal (never `ok`).
-  const doFetch = (url: string, init: RequestInit) => send(url, { ...init, redirect: "manual" });
+  // The upload's token goes to the address of the ticket and to no other: a redirect is a refusal, also when the `fetch`
+  // followed it all the same (React Native's own knows no `redirect`) and another address took the parts.
+  let away = false;
+  const doFetch = async (url: string, init: RequestInit) => {
+    const res = await send(url, { ...init, redirect: "manual" });
+    if (redirected(res, url, !o.fetch)) {
+      away = true;
+      throw invalidInput("upload", "mismatch");
+    }
+    return res;
+  };
   const s = sealFileStream(source, sealOpts);
   const total = s.file.sealedSize;
   // Bound: `EmberClient.mutation` is a class method that reads `this` (CodeRabbit r4733696655; a closure fake hid it).
@@ -874,7 +883,7 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
       try {
         res = await doFetch(await urlFor(n), { method: "PUT", body: body as BodyInit, signal: parts.signal });
       } catch (e) {
-        if (parts.signal.aborted) throw e;
+        if (parts.signal.aborted || away) throw e; // (a redirect: the same again, with the part)
       }
       if (res?.ok) {
         const etag = res.headers.get("etag") ?? ((await res.json().catch(() => ({}))) as { etag?: string }).etag;

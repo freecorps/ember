@@ -27,13 +27,17 @@ describe("ConvexHttpClient", () => {
   test("a redirect is not followed: the arguments and the token go to one address", async () => {
     const seen: unknown[] = [];
     const redirects = async (_: unknown, init?: RequestInit) => (seen.push(init?.redirect), new Response(null, { status: 307, headers: { location: "https://elsewhere.test" } }));
+    // (Made before the global `fetch` is replaced: it is looked up at each call, as Convex's client does.)
+    const clients = [redirects, undefined].map((fetch) => new ConvexHttpClient("https://ember.test", { logger: false, auth: jwt("ana"), ...(fetch && { fetch }) }));
     const global = vi.spyOn(globalThis, "fetch").mockImplementation(redirects);
     try {
-      for (const fetch of [redirects, undefined]) {
-        const c = new ConvexHttpClient("https://ember.test", { logger: false, auth: jwt("ana"), ...(fetch && { fetch }) });
+      for (const c of clients) {
         await expect(c.query(api.me)).rejects.toMatchObject({ code: "bad_response", message: "HTTP 307: a redirect to https://elsewhere.test, not an answer of Ember's" });
         await expect(c.mutation(api.add, { list: "a", n: 1 })).rejects.toMatchObject({ code: "bad_response", outcome: "unknown" });
       }
+      // One that follows it all the same (React Native's): another address's answer is no result.
+      global.mockImplementation(async () => Object.defineProperty(Response.json({ ok: true, value: "theirs" }), "url", { value: "https://elsewhere.test/" }));
+      await expect(clients[1]!.query(api.me)).rejects.toMatchObject({ code: "bad_response" });
     } finally {
       global.mockRestore();
     }

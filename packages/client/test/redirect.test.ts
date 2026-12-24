@@ -2,7 +2,8 @@
 // asked. Chromium's part is in examples/tanstack-start/test/origins.test.ts.
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { EmberClient, mutateOverHttp, redirected, unsafeRef, uploadFile, type EmberClientOptions } from "../src/index.ts";
+import { redirected } from "@freecorps/ember-values";
+import { EmberClient, mutateOverHttp, unsafeRef, uploadFile, type EmberClientOptions } from "../src/index.ts";
 import { RumCollector } from "../src/rum.ts";
 import { makeClient, messagesServer, SHARD, until } from "./helpers.ts";
 
@@ -131,6 +132,12 @@ describe("what the error says", () => {
     expect(await said({ fetch: (async () => opaque) as unknown as typeof fetch })).toBe("a redirect, not an answer of Ember's");
   });
 
+  it("a body that knows no `cancel` (a stream of Node's): the same error, and whether it may have run", async () => {
+    const res = { type: "default", status: 307, url: "", headers: new Headers({ location: other }), body: { pipe() {} }, text: async () => FAKE };
+    const c = http({ fetch: (async () => res) as unknown as typeof fetch });
+    expect(await failure(mutateOverHttp(c, MUTATION, { channel: "a", body: "x" }))).toEqual({ code: "bad_response", outcome: "unknown", message: `HTTP 307: a redirect to ${other}, not an answer of Ember's` });
+  });
+
   it("another status is no redirect", async () => {
     for (const s of [200, 304, 400, 404, 502]) expect(redirected(new Response(null, { status: s }), ember, true)).toBeUndefined();
   });
@@ -146,7 +153,7 @@ describe("a fetch that follows them all the same", () => {
     const real = fetch;
     vi.stubGlobal("fetch", (url: string, init: RequestInit) => (init.redirect === "follow" ? real(url, init) : native(url, init)));
     const c = http();
-    expect(await failure(c.action(ACTION, {}))).toEqual({ code: "bad_response", outcome: "unknown", message: "HTTP 200: a redirect, not an answer of Ember's" });
+    expect(await failure(c.action(ACTION, {}))).toEqual({ code: "bad_response", outcome: "unknown", message: "a redirect, not an answer of Ember's" });
     expect(elsewhere).toEqual([`POST ${SECRET}`]);
   });
 

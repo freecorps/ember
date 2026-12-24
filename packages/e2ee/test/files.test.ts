@@ -3,7 +3,7 @@
  * dropped final chunk, flipped bits), streaming both ways, range reads, thumbnails and the multipart upload against a
  * fake storage protocol. Node and workerd (vitest.workerd.config.ts). The real R2 runs are test/workerd/files.test.ts.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   decryptFileStream,
   E2EE_FILE_CONTENT_TYPE,
@@ -395,6 +395,41 @@ describe("uploadEncryptedFile", () => {
     expect([...seen]).toEqual([["/api/storage/multipart", "manual"], ["/part", "manual"]]);
     const redirects = (async () => new Response(null, { status: 307, headers: { location: "https://elsewhere.test" } })) as unknown as typeof fetch;
     await rejectsWith(uploadEncryptedFile(f.client, pieces(plain, 999), { ...o, fetch: redirects }), "E2eeInvalidInput", { what: "upload" });
+  });
+
+  it("a fetch of the app's that sends to an address of its own is no redirect", async () => {
+    const f = fakeStorage();
+    const own = (async (input: string, init?: RequestInit) => Object.defineProperty(await f.fetchImpl(input, init), "url", { value: "https://proxy.test/" })) as typeof fetch;
+    const plain = bytes(10 * CHUNK, 12);
+    const ref = await uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, fetch: own });
+    expect(await openFileBytes(f.objects.get("_storage_m")!, ref)).toEqual(plain);
+  });
+
+  // React Native's own `fetch` knows no `redirect`, and an app's may follow too: another address must not take the upload.
+  it.each([
+    ["the platform's, which followed", undefined, { url: "https://elsewhere.test/" }],
+    ["the app's, which says that it did", true, { redirected: true }],
+  ])("a fetch of %s: the upload fails, and nothing more is sent", async (_, own, says) => {
+    const plain = bytes(10 * CHUNK, 12);
+    for (const [path, calls] of [["/api/storage/multipart", ["create"]], ["/part", ["create", "/part", "abort"]]] as const) {
+      const f = fakeStorage({ partSize: 1 << 20 });
+      const seen: string[] = [];
+      const follows = (async (input: string, init?: RequestInit) => {
+        const at = new URL(input).pathname;
+        const op = at === "/part" ? at : (JSON.parse(String(init!.body)) as { op: string }).op;
+        seen.push(op);
+        const res = await f.fetchImpl(input, init);
+        return at === path && op !== "abort" ? Object.defineProperties(res, Object.fromEntries(Object.entries(says).map(([k, value]) => [k, { value }]))) : res;
+      }) as typeof fetch;
+      if (!own) vi.stubGlobal("fetch", follows);
+      try {
+        const up = uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, ...(own && { fetch: follows }) });
+        await rejectsWith(up, "E2eeInvalidInput", { what: "upload" });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      expect(seen).toEqual(calls);
+    }
   });
 
   it("above the threshold: multipart from a stream, parts in flight bounded, a 503 part retried with the same bytes", async () => {

@@ -17,9 +17,9 @@
 // Bytes are never copied to upload them: an `ArrayBuffer` or `Uint8Array` goes as it is, and a part of one is a view
 // over it (`subarray` / `new Uint8Array(buffer, offset, length)`), not a copy (`ArrayBuffer.slice`).
 
+import { redirected } from "@freecorps/ember-values";
 import type { EmberClient, FilesApi } from "./client.ts";
 import { EmberError } from "./errors.ts";
-import { redirected } from "./redirect.ts";
 import type { FunctionReference } from "./functions.ts";
 import { copyArgs } from "./wire.ts";
 

@@ -33,8 +33,8 @@
  * every session slide), or an answer for a session signed out or switched away while it was in flight. Answers that
  * start a session (sign-in, sign-up, impersonation) are never re-issues.
  */
-import { redirected, type EmberClient } from "@freecorps/ember-client";
-import { base64ToBytes } from "@freecorps/ember-values";
+import type { EmberClient } from "@freecorps/ember-client";
+import { base64ToBytes, redirected } from "@freecorps/ember-values";
 import { loadAsyncStorage, type AsyncStorageLike } from "./modules.ts";
 import { defaultTokenStore, type TokenStore } from "./storage.ts";
 
@@ -140,6 +140,7 @@ const MAX_RESET_REMINTS = 3;
 
 export class AuthError extends Error {
   constructor(
+    /** Of Better Auth's answer; 0 for `REDIRECTED`, which is none. */
     readonly status: number,
     readonly code: string,
     message: string,
@@ -148,6 +149,9 @@ export class AuthError extends Error {
     this.name = "AuthError";
   }
 }
+
+/** Better Auth itself says that the session is over: never what another address answered (a hotel's sign-in page). */
+const isRevoked = (e: unknown): boolean => e instanceof AuthError && e.status === 401 && e.code !== "REDIRECTED";
 
 /**
  * The `exp` of a JWT, in ms. Its payload is base64url (`base64ToBytes` reads either alphabet, padding optional): no
@@ -336,7 +340,7 @@ export class EmberAuthClient {
     }
     // Before anything of it is read: another address may have answered, with a session of its own.
     const redirect = redirected(res, url, !this.opts.fetch);
-    if (redirect) throw new AuthError(res.status, "REDIRECTED", `auth: ${path} answered ${redirect}`);
+    if (redirect) throw new AuthError(0, "REDIRECTED", `auth: ${path} answered ${redirect}`);
     const text = await res.text();
     let data: any = null;
     try {
@@ -494,7 +498,7 @@ export class EmberAuthClient {
     try {
       r = await this.request("/get-session");
     } catch (e) {
-      if (e instanceof AuthError && e.status === 401 && token === this.sessionToken) await this.setSession(null, null);
+      if (isRevoked(e) && token === this.sessionToken) await this.setSession(null, null);
       throw e;
     }
     // Another session meanwhile, unless it is the one this very answer re-issued (its user is the state's).
@@ -563,7 +567,7 @@ export class EmberAuthClient {
         return t;
       }
     } catch (e) {
-      if (e instanceof AuthError && e.status === 401 && session === this.sessionToken) {
+      if (isRevoked(e) && session === this.sessionToken) {
         await this.setSession(null, null);
         return null;
       }

@@ -143,6 +143,18 @@ const getAuth = createServerFn({ method: "GET" }).handler(async () => (await get
   and the values in it are not downloaded again. After that it asks `/token` itself. `EmberClient` must be made without
   `auth`, and `EmberQueryClient` without `subscribeTo: "cached"`, which would subscribe before the token is there.
 
+**Redirects.** `/token`, as `EmberAuthProvider` asks for it, follows none. The rest of Better Auth's client is yours, and it
+does: a 307 or a 308 in front of your auth address would take a sign-in's password to where it points. Turn that off for
+the whole client:
+
+```ts
+export const authClient = createAuthClient({ fetchOptions: { redirect: "manual" } });
+```
+
+Sign-in works as before, and a redirect is an `error` of the call. That goes also for a call that Better Auth itself answers
+with one, such as `verifyEmail` with a `callbackURL`: the server has done its part, and the client reports an error. React
+Native's own `fetch` ignores the option.
+
 **Which address is whose.** Visitors only see the web app's address. Put it in `trustedOrigins`, and in `ember.json` as
 `"auth": { "url": "https://app.example.com" }`: links in mails and OAuth callbacks are made from it, and their cookies
 have to be set there. (`ember deploy` then reads the JWT keys through the web app. If that is not up yet, it warns, and the

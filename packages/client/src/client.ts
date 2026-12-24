@@ -12,10 +12,9 @@ import {
   type ArgsAndOptions,
   type FunctionReference,
 } from "./functions.ts";
-import { applyRowDiff, applyValueDiff, claimKey, reuseUnchanged, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
+import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
 import { jwtPayload } from "./jwt.ts";
 import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
-import { redirected } from "./redirect.ts";
 import type { RumCollector, RumMetric, RumOptions } from "./rum.ts";
 import {
   isStorageAdapter,
@@ -1065,7 +1064,8 @@ export class EmberClient {
         );
       }
     }
-    this.fetchImpl = options.fetch ?? (typeof fetch === "function" ? fetch.bind(globalThis) : undefined);
+    // (The global one is looked up at each call: an app or a test may replace it after this.)
+    this.fetchImpl = options.fetch ?? (typeof fetch === "function" ? (input, init) => fetch(input, init) : undefined);
     this.offline = isStorageAdapter(options.storage) ? options.storage : null;
     this.storage = this.offline ? this.offline.persistPending : ((options.storage as PendingStorage | undefined) ?? new MemoryPendingStorage());
     this.snapshots = this.offline ? null : (options.snapshotCache ?? null);
