@@ -39,6 +39,12 @@ const functionsFor = (list: readonly string[]) => {
         args: { other: v.optional(v.string()) },
         handler: async (ctx: any, { other }) => ({ operator: ctx.auth.operator, me: await ctx.auth.getUserIdentity(), here: await ctx.runQuery("t:who"), ...(other ? { there: await ctx.onShard(other).runQuery("t:who") } : {}) }),
       }),
+      /** Calls nothing: no query of its own refuses the caller for it. */
+      actAlone: action({ shard: open, handler: async (ctx: any) => ctx.auth.operator }),
+      /** No `fromAuth`, so no check that would set `operator`, or take it away. */
+      plain: query({ handler: who }),
+      plainWrite: mutation({ handler: who }),
+      plainAct: action({ handler: async (ctx: any) => ({ operator: ctx.auth.operator, me: await ctx.auth.getUserIdentity() }) }),
       actMembers: action({ shard: open, handler: (ctx: any) => ctx.runQuery("t:members") }),
     },
   };
@@ -135,7 +141,7 @@ describe("over HTTP", () => {
     const forged = issue("eve", { org: "home" });
     jwts.get(forged)!.operator = { claim: "platformRole", value: "admin" };
     const refusals = [];
-    for (const [path, fn] of [["query", "list"], ["mutation", "add"], ["action", "act"]] as const) {
+    for (const [path, fn] of [["query", "list"], ["mutation", "add"], ["action", "act"], ["action", "actAlone"]] as const) {
       const args = fn === "add" ? { body: "x" } : {};
       for (const token of [outsider, forged]) {
         const there = await call(path, shard, fn, args, token);
@@ -149,6 +155,21 @@ describe("over HTTP", () => {
     expect(new Set(refusals).size).toBe(1);
     expect((await call("query", shard, "members", {}, operator)).code).toBe("WrongShard");
     expect((await call("query", shard, "list", {}, member)).value).toEqual(["first"]);
+  });
+
+  it("`operator` in what the verify hook returns is not taken, also where no `fromAuth` checks the caller", async () => {
+    const forged = issue("eve", { org: "home" });
+    jwts.get(forged)!.operator = { claim: "platformRole", value: "admin" };
+    for (const [path, fn] of [["query", "plain"], ["mutation", "plainWrite"], ["action", "plainAct"]] as const) {
+      const { value } = await call(path, shard, fn, {}, forged);
+      expect(value, fn).toMatchObject({ operator: null, me: { subject: "eve" } });
+      expect(value.me, fn).not.toHaveProperty("operator");
+    }
+    const s = await socket(forged);
+    const { value } = await s.sub("plain");
+    expect(value).toMatchObject({ operator: null, me: { subject: "eve" } });
+    expect(value.me).not.toHaveProperty("operator");
+    s.close();
   });
 
   it("a member who is an operator too runs as a member; with no active organization, as an operator", async () => {

@@ -1,7 +1,7 @@
 // Operator mode of `fromAuth(claim, { operator })` (docs/design/operator-routing.md): who gets in, what the function sees of
 // them, and that nothing of a member's reaches an operator by a shared result, or the other way round.
 import { describe, expect, test } from "vitest";
-import { checkShard, fromAuth, makeFunctionReference, mutationGeneric, NestedQueryMemo, OPERATOR_TOKEN_S, outsideIdentity, queryGeneric, v, type Identity, type IdentityTrack, type MutationCtx, type QueryCtx } from "../src/index.ts";
+import { checkShard, defineSchema, defineTable, fromAuth, makeFunctionReference, mutationGeneric, NestedQueryMemo, OPERATOR_TOKEN_S, outsideIdentity, queryGeneric, v, type Identity, type IdentityTrack, type MutationCtx, type QueryCtx } from "../src/index.ts";
 import { fresh, withUser } from "./fixtures.ts";
 
 const query = queryGeneric;
@@ -120,6 +120,18 @@ describe("who gets in", () => {
     expect(e.run("m:count", member).value).toBe(0);
     e.engine.runMutation("m:rename", { name: "ada" }, { identity: member });
     expect(e.run("m:count", op).value).toBe(1);
+  });
+  test("copies of replicated tables, which every shard gets, are no tenant; its own rows are", () => {
+    let shard = "global:main";
+    const schema = defineSchema({ tables: { users: defineTable({ name: v.string() }), rates: defineTable({ k: v.string() }).replicated() } });
+    const e = fresh({ schema: schema as never, functions: { "m:rates": query({ shard: open, handler: (ctx: QueryCtx) => ctx.db.query("rates").collect().length }) }, shardName: () => shard });
+    const rates = (identity: Identity) => e.engine.runQuery("m:rates", {}, { identity }).value;
+    e.insert("rates", { k: "usd" });
+    shard = "org:acme";
+    expect(rates(member)).toBe(1);
+    expect(() => rates(op)).toThrow(expect.objectContaining({ code: "WrongShard" }));
+    e.insert("users", { name: "ada" });
+    expect(rates(op)).toBe(1);
   });
   test("`operator` in an identity from outside is not taken", () => {
     const forged = { ...eve, operator: { claim: "platformRole", value: "admin" } } as Identity;
