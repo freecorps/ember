@@ -988,7 +988,8 @@ nothing, while lookups may still say `complete: true`: exception (c) of §4.
 | Deliveries admitted while lookups arrive at 2 to 10 times their limit | 2b, workerd | all, up to their own limit |
 | Cost added to a mutation, with and without a global index | 2b, local benchmark | reported |
 | Bytes per entry; rows per second of a resend | 2b, local | reported |
-| Commit to lookup, p50 and p99, at 100 and 5,000 indexed writes/s over many shards; lookup p50 and p99, also under a flood of one key; what the admission limits should be | 2d, Cloudflare | p99 under 1 s at 5,000/s (#228's target) |
+| Commit to lookup, p50 and p99, at 100 and 5,000 indexed writes/s over many shards; lookup p50 and p99 | 2d, Cloudflare: [R29](../spikes/remote/gidx-shipped-r29.md) | p99 under 1 s at 5,000/s (#228's target). **Failed at 100/s for 120 s: 1,009 ms** (max 6.3 s; most slow ones in one minute in which calls between objects were slow everywhere). 493 ms in a burst of 10 s at 5,000/s. Open: #705 |
+| Lookup p50 and p99 under a flood of one key; what the admission limits should be | not measured | #705 |
 
 The Cloudflare run gets its plan, cost and pass criteria approved first, as every remote run.
 
