@@ -1,0 +1,35 @@
+// The markdown report of `ember migrate convex-client`: what is half moved first, then what needs a person.
+
+import type { ClientResult } from "./index.ts";
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+export function renderReport(r: Omit<ClientResult, "report">): string {
+  const manual = r.findings.filter((f) => f.severity === "manual");
+  const review = r.findings.filter((f) => f.severity === "review");
+  const imports = r.files.reduce((n, f) => n + f.imports, 0);
+  const out = ["# ember migrate convex-client", "", `\`${r.convexDir}/\` → \`${r.emberDir}/\`${r.dryRun ? " (nothing written)" : ""}`, ""];
+  for (const m of r.mixed)
+    out.push(`> **\`${m.package}\` is half moved.** Its hooks use Ember now, and this still uses Convex: ${m.stays.map((s) => `\`${s}\``).join(", ")}. The two do not share a provider, a session or a cache. Do not ship it while these do.`, "");
+  out.push("| | |", "|---|---|");
+  out.push(`| Files read | ${r.read} |`);
+  out.push(`| Files ${r.dryRun ? "to edit" : "edited"} | ${r.files.length} (${plural(imports, "import")}) |`);
+  out.push(`| **Needs a decision** | **${manual.length}** manual, ${review.length} to review |`, "");
+  for (const p of r.packages) out.push(`\`${p.file}\` ${r.dryRun ? "needs" : "got"} ${p.added.map((n) => `\`${n}\``).join(", ")}. Install ${p.added.length === 1 ? "it" : "them"}.`, "");
+  if (r.foreign.length) out.push(`Other functions folders, left as they are: ${r.foreign.map((f) => `\`${f}\``).join(", ")}.`, "");
+
+  // The same thing said in many files is said once.
+  const list = (findings: typeof manual, box: string) => {
+    const by = new Map<string, string[]>();
+    for (const f of findings) {
+      const key = `**${f.code}**: ${f.message}`;
+      by.set(key, [...(by.get(key) ?? []), `\`${f.file}:${f.line}\``]);
+    }
+    return [...by].map(([message, at]) => (at.length === 1 ? `- ${box}${at[0]} ${message}` : `- ${box}${message}\n${at.map((a) => `  - ${a}`).join("\n")}`));
+  };
+  out.push("## Needs a decision", "", ...(manual.length ? list(manual, "[ ] ") : ["Nothing."]), "");
+  if (review.length) out.push("## To review", "", ...list(review, ""), "");
+  if (r.files.length) out.push("## Files", "", ...r.files.map((f) => `- \`${f.file}\`: ${plural(f.imports, "import")}`), "");
+  out.push("## Next steps", "", "1. Install the packages above.", "2. Type-check the clients: a name that did not move, and a function whose caller has to name its shard, are type errors.", "3. Give the clients the address of the Ember app.", "4. Remove `convex` once nothing imports it.", "");
+  return out.join("\n");
+}

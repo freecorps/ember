@@ -20,7 +20,8 @@ npm install @freecorps/ember-convex-compat
 | `@convex-dev/react-query` | `@freecorps/ember-convex-compat/react-query` (with `@freecorps/ember-react-query` and `@tanstack/react-query` installed) |
 
 Names, options and types are those of `convex` 1.52.0 and `@convex-dev/react-query` 0.1.0. The backend's own imports
-(`defineSchema`, `query`, `mutation`) are the work of `ember migrate convex`, not of this package.
+(`defineSchema`, `query`, `mutation`) are the work of `ember migrate convex`, not of this package. `ember migrate convex-client` moves the clients' imports
+to the table's right side, and lists what it does not know.
 
 ## Example
 

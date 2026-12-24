@@ -50,7 +50,11 @@
         "@freecorps/ember-migrations",
         "@freecorps/ember-rate-limit",
         "@freecorps/ember-workpool",
-        "convex-helpers"
+        "convex-helpers",
+        "@freecorps/ember-convex-compat",
+        "@freecorps/ember-react-query",
+        "@convex-dev/react-query",
+        "@tanstack/react-query"
       ]
     },
     "packages/client": {
