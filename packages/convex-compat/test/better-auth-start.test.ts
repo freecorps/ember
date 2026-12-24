@@ -2,6 +2,8 @@
 // `/better-auth/react-start`: the visitor's token on the server's calls, inside Start's own store of the request. (The
 // token itself and the proxy are @freecorps/ember-auth's, tested there. examples/tanstack-start runs a whole app.)
 import "@tanstack/start-server-core/request-response";
+import { once } from "node:events";
+import { createServer, type Server } from "node:http";
 import { keepTokenPrivate } from "@freecorps/ember-auth/react-start";
 import { expect, test, vi } from "vitest";
 import { convexBetterAuthReactStart } from "../src/better-auth/react-start.ts";
@@ -82,8 +84,35 @@ test("an address that is missing or still Convex's is refused", () => {
       " https://happy-otter-1.convex.site ",
       "https://happy-otter-1.eu-west-1.convex.cloud",
     ]) expect(() => convexBetterAuthReactStart({ [other]: URL_, [name]: url, fetch } as never)).toThrow("an address of Convex");
-    for (const url of ["happy-otter-1.convex.site", "happy-otter-1.convex.site:443", "localhost:8787", "/api", "wss://app.test"]) expect(() => convexBetterAuthReactStart({ [other]: URL_, [name]: url, fetch } as never), url).toThrow(`\`${name}\` is ${url}, which is not an`);
-    // Only the host counts.
-    for (const url of ["https://x.convex.site.app.test", "https://myconvex.site", "http://localhost:8787"]) expect(() => convexBetterAuthReactStart({ [other]: URL_, [name]: url, fetch } as never), url).not.toThrow();
+    // Not an address with a host and nothing else: what would be sent, and where, is not what it says.
+    const bare = ["happy-otter-1.convex.site", "happy-otter-1.convex.site:443", "localhost:8787", "/api", "wss://app.test", "https://a:b@app.test", "https://a@app.test", "https://:b@app.test", "https://app.test/api", "https://app.test/?a", "https://app.test/#a"];
+    for (const url of bare) expect(() => convexBetterAuthReactStart({ [other]: URL_, [name]: url, fetch } as never), url).toThrow(`\`${name}\` is not an address with no path`);
+  }
+  // Only the host counts.
+  for (const url of ["https://x.convex.site.app.test", "https://myconvex.site/", "http://localhost:8787"]) expect(() => convexBetterAuthReactStart({ convexUrl: url, convexSiteUrl: url, fetch }), url).not.toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test("two addresses that are not one are refused: the token of one would go to the other", () => {
+  for (const [convexUrl, convexSiteUrl] of [["https://a.test", "https://b.test"], ["http://a.test", "https://a.test"], ["https://a.test", "https://a.test:8443"]] as const)
+    expect(() => convexBetterAuthReactStart({ convexUrl, convexSiteUrl })).toThrow("are not the same address");
+  expect(() => convexBetterAuthReactStart({ convexUrl: "https://a.test", convexSiteUrl: "HTTPS://A.test:443/" })).not.toThrow();
+});
+
+test("a redirect is not followed, with or without a `fetch` of the app", async () => {
+  const other = vi.fn();
+  const elsewhere = createServer((req, res) => (other(req.url, req.headers.authorization), res.end('{"ok":true,"value":"theirs"}'))).listen(0);
+  const to = (server: Server) => `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const ember = createServer((req, res) => (req.url!.includes("/token") ? res.end(JSON.stringify({ token: jwt("ana") })) : res.writeHead(307, { location: `${to(elsewhere)}${req.url}` }).end())).listen(0);
+  try {
+    await Promise.all([elsewhere, ember].map((x) => x.listening || once(x, "listening")));
+    for (const own of [{}, { fetch: (request: Request) => fetch(request) }]) {
+      const app = convexBetterAuthReactStart({ convexUrl: to(ember), convexSiteUrl: to(ember), ...own });
+      const calls: (() => Promise<unknown>)[] = [() => app.fetchAuthQuery(api.me), () => app.fetchAuthMutation(api.add, { list: "a", n: 1 }), () => app.fetchAuthAction(act, { n: 1 })];
+      for (const call of calls) await expect(inPage("s=ana", call)).rejects.toMatchObject({ code: "bad_response", message: expect.stringContaining("HTTP 307") as string });
+    }
+    expect(other).not.toHaveBeenCalled();
+  } finally {
+    for (const x of [elsewhere, ember]) x.close();
   }
 });

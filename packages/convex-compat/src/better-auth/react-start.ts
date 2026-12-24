@@ -3,7 +3,7 @@ import { emberAuthReactStart } from "@freecorps/ember-auth/react-start";
 import { ConvexHttpClient } from "../http-client.ts";
 import type { CallableHere, FunctionReference, FunctionReturnType, OptionalRestArgs } from "../types.ts";
 
-/** An address of Ember's: a token never goes to the Convex deployment that a setting still names. */
+/** The origin of an address of Ember's: a token never goes to the Convex deployment that a setting still names. */
 function emberUrl(name: "convexUrl" | "convexSiteUrl", url: string): string {
   if (!url) throw new Error(`convexBetterAuthReactStart: \`${name}\` is not set. On Ember it is the address of the app's Worker, the same for both`);
   // By the host, as a request goes: a path, a port, capitals or the root's dot make no other address of it.
@@ -13,9 +13,9 @@ function emberUrl(name: "convexUrl" | "convexSiteUrl", url: string): string {
   } catch {
     // Refused below.
   }
-  if (!at || !/^https?:$/.test(at.protocol)) throw new Error(`convexBetterAuthReactStart: \`${name}\` is ${url}, which is not an \`https://\` address: set it to the address of the Ember app`);
-  if (/(^|\.)convex\.(cloud|site)\.?$/.test(at.hostname)) throw new Error(`convexBetterAuthReactStart: \`${name}\` is ${url}, an address of Convex: set it to the address of the Ember app`);
-  return url;
+  if (at && /(^|\.)convex\.(cloud|site)\.?$/.test(at.hostname)) throw new Error(`convexBetterAuthReactStart: \`${name}\` is an address of Convex: set it to the address of the Ember app`);
+  if (!at || !/^https?:$/.test(at.protocol) || at.username || at.password || at.pathname !== "/" || at.search || at.hash) throw new Error(`convexBetterAuthReactStart: \`${name}\` is not an address with no path, such as https://api.example.com: set it to the address of the Ember app`);
+  return at.origin;
 }
 
 /**
@@ -40,7 +40,10 @@ export function convexBetterAuthReactStart(options: {
 }) {
   const { basePath, fetch, defaultShard } = options;
   const convexUrl = emberUrl("convexUrl", options.convexUrl);
-  const { getToken, handler } = emberAuthReactStart({ url: emberUrl("convexSiteUrl", options.convexSiteUrl), ...(basePath !== undefined && { basePath }), ...(fetch && { fetch }) });
+  const url = emberUrl("convexSiteUrl", options.convexSiteUrl);
+  // (Or the token that one gave would go to the other.)
+  if (url !== convexUrl) throw new Error("convexBetterAuthReactStart: `convexUrl` and `convexSiteUrl` are not the same address: Ember has one for both");
+  const { getToken, handler } = emberAuthReactStart({ url, ...(basePath !== undefined && { basePath }), ...(fetch && { fetch }) });
   /** A client for one call, as the visitor of the page. */
   const client = async () => {
     const auth = await getToken();
