@@ -136,15 +136,16 @@ function modelContentPart(p: Fields): unknown {
 
 /** Whether a saved call or result is of a dynamic tool (MCP): Convex marks it in the part's options. */
 export const isDynamic = (p: Fields): boolean => ((p.providerOptions as ProviderOptions | undefined)?.convexAgent as Fields | undefined)?.dynamic === true;
-export const markDynamic = (p: Fields): Fields => {
+/** `p` with something of ours in its options, where Convex has it: `dynamic`, `inputSchemaInput` (`withInput`). */
+export const marked = (p: Fields, mark: Fields): Fields => {
   const options = p.providerOptions as ProviderOptions | undefined;
-  return { ...p, providerOptions: { ...options, convexAgent: { ...options?.convexAgent, dynamic: true } } };
+  return { ...p, providerOptions: { ...options, convexAgent: { ...options?.convexAgent, ...mark } } };
 };
 /** The options of a saved part as the model gets them: without what is not for it (`isDynamic`). */
 export function sentOptions(options: ProviderOptions | undefined): ProviderOptions | undefined {
   if (!options?.convexAgent) return options;
   const { convexAgent, ...others } = options;
-  const { dynamic: _, toolMetadata: _m, toolMetadataEncoding: _e, ...rest } = convexAgent as Fields;
+  const { dynamic: _, inputSchemaInput: _i, toolMetadata: _m, toolMetadataEncoding: _e, ...rest } = convexAgent as Fields;
   const kept = Object.keys(rest).length ? { ...others, convexAgent: rest } : others;
   return Object.keys(kept).length ? (kept as ProviderOptions) : undefined;
 }
@@ -243,7 +244,7 @@ function fromEmberPart(p: MessagePart, url: (file: string) => string | null): Fi
  */
 export type Overlay = { form?: "text" | "parts"; parts?: Array<{ at: number; own?: true; part: Fields }> };
 
-const same = (a: unknown, b: unknown) => encodeJsonStable(a) === encodeJsonStable(b);
+export const same = (a: unknown, b: unknown) => encodeJsonStable(a) === encodeJsonStable(b);
 /** The form Convex gives a content of only one text: a string, but for the assistant's. */
 const defaultForm = (role: string, content: readonly Fields[]) => (role === "system" || (role === "user" && content.length === 1 && content[0]!.type === "text") ? "text" : "parts");
 

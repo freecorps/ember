@@ -90,7 +90,7 @@ describe("generateText", () => {
     answer();
     await going;
     expect(list(id)[1]).toMatchObject({ _id: pending, status: "success", text: "hello" });
-    expect(h.sql(`SELECT * FROM "agent$messages" WHERE "runId" IS NOT NULL`)).toEqual([]);
+    expect(h.sql(`SELECT "status" FROM "agent$messages"`)).toEqual([{ status: "success" }, { status: "success" }]);
   });
 
   test("each step of a tool's use, one row a result; its ctx has whose it is", async () => {
@@ -271,7 +271,7 @@ describe("a generation that does not end", () => {
           if (how === "dies") return never;
           throw new Error("cut");
         };
-        return bot(model([call("a")], [call("b")], [text("done")])).generateText(Object.assign(Object.create(ctx), { runMutation }), { threadId: id }, { promptMessageId });
+        return bot(model([call("a")], [call("b")], [text("done")])).generateText({ ...ctx, runMutation } as unknown as ActionCtx, { threadId: id }, { promptMessageId });
       });
       if (how === "throws") await expect(cut).rejects.toThrow("cut");
       else {
@@ -315,7 +315,7 @@ describe("a generation that does not end", () => {
         if ("next" in (args as object)) await never;
         return r;
       };
-      return make(model([text("done")])).generateText(Object.assign(Object.create(ctx), { runMutation }), { threadId: id }, { promptMessageId });
+      return make(model([text("done")])).generateText({ ...ctx, runMutation } as unknown as ActionCtx, { threadId: id }, { promptMessageId });
     });
     void saved;
     await vi.waitFor(() => expect(short(id)).toEqual(["0.0 user go", "0.1 assistant done"]));
@@ -387,7 +387,7 @@ describe("the same call again", () => {
         if (how === "dies") return never;
         throw new Error("cut");
       };
-      return go(Object.assign(Object.create(ctx), { runMutation }), failing);
+      return go({ ...ctx, runMutation } as unknown as ActionCtx, failing);
     });
     const saved = ["0.0 user go", "0.1 assistant tool-call:a", "0.2 tool tool-result:a"];
     if (how === "throws") await expect(cut).rejects.toThrow("cut");
@@ -416,13 +416,13 @@ describe("the same call again", () => {
     expect([found, short(id)]).toEqual([["a"], ["0.0 user go", "0.1 assistant tool-call:a", "0.2 tool tool-result:a", "0.3 assistant failed(Restarting)", "0.4 assistant two"]]);
   });
 
-  test("regenerate leaves what the app saved after the reply", async () => {
+  test("regenerate leaves what the app saved after the prompt; what answers the reply goes with it", async () => {
     const id = thread();
     const promptMessageId = ask(id, "go");
     const bot = make(model([text("one")], [text("two")]));
     const go = (args = {}) => action((ctx) => bot.generateText(ctx, { threadId: id }, { promptMessageId, ...args }));
     const reply = (await go()).savedMessages!.at(-1)!._id;
-    run((ctx) => bot.saveMessage(ctx, { threadId: id, promptMessageId: reply, message: { role: "assistant", content: "a note" } }));
+    for (const [to, content] of [[promptMessageId, "a note"], [reply, "on the reply"]] as const) run((ctx) => saveMessage(ctx, c, { threadId: id, promptMessageId: to, message: { role: "assistant", content } }));
     await go({ regenerate: true });
     expect(short(id)).toEqual(["0.0 user go", "0.2 assistant a note", "0.3 assistant two"]);
   });

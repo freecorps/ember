@@ -57,7 +57,7 @@ type Asked = { userId: string | undefined; threadId: string | undefined; targetM
 
 async function recentMessages(ctx: ReadsCtx, component: AgentComponent, { threadId, userId, targetMessageId, contextOptions: o }: Asked): Promise<MessageDoc[]> {
   const window = o.recentMessages ?? RECENT;
-  const byId = async (where: object) => ((await ctx.runQuery(component.messages.getMessagesByIds as never, { messageIds: [targetMessageId], ...where } as never)) as Array<MessageDoc | null>)[0];
+  const byId = async (where: object) => ((await ctx.runQuery(component.messages.getMessagesByIds as never, { messageIds: [targetMessageId], forModel: true, ...where } as never)) as Array<MessageDoc | null>)[0];
   if (!threadId) {
     // Without a thread, only the prompt itself, if it is the user's.
     const target = targetMessageId && userId ? await byId({ userId }) : null;
@@ -68,7 +68,7 @@ async function recentMessages(ctx: ReadsCtx, component: AgentComponent, { thread
   let cursor: string | null = null;
   let isDone = false;
   const more = async (numItems: number) => {
-    const r = (await ctx.runQuery(component.messages.listMessagesByThreadId as never, defined({ threadId, order: "desc", statuses: ["success"], excludeToolMessages: o.excludeToolMessages, upToAndIncludingMessageId: targetMessageId, paginationOpts: { numItems, cursor } }))) as { page: MessageDoc[]; isDone: boolean; continueCursor: string };
+    const r = (await ctx.runQuery(component.messages.listMessagesByThreadId as never, defined({ threadId, order: "desc", statuses: ["success"], excludeToolMessages: o.excludeToolMessages, upToAndIncludingMessageId: targetMessageId, forModel: true, paginationOpts: { numItems, cursor } }))) as { page: MessageDoc[]; isDone: boolean; continueCursor: string };
     docs.push(...r.page);
     ({ isDone, continueCursor: cursor } = r);
   };
@@ -96,10 +96,11 @@ async function contextDocs(ctx: ReadsCtx, component: AgentComponent, asked: Aske
   if (!o.searchOptions?.textSearch || !o.searchOptions.limit) return { recent, search: [] };
   let text = asked.searchText;
   if (!text && targetMessageId) {
-    const [target] = recent.some((d) => d._id === targetMessageId) ? recent.filter((d) => d._id === targetMessageId) : ((await ctx.runQuery(component.messages.getMessagesByIds as never, defined({ messageIds: [targetMessageId], threadId, userId: threadId ? undefined : userId }))) as Array<MessageDoc | null>);
+    const [target] = recent.some((d) => d._id === targetMessageId) ? recent.filter((d) => d._id === targetMessageId) : ((await ctx.runQuery(component.messages.getMessagesByIds as never, defined({ messageIds: [targetMessageId], forModel: true, threadId, userId: threadId ? undefined : userId }))) as Array<MessageDoc | null>);
     text = target?.text || recent.find((d) => d.order === target?.order && d.message?.role === "user")?.text;
   }
-  const user = o.searchOtherThreads || !threadId ? (userId ?? ((await ctx.runQuery(component.threads.getThread as never, { threadId } as never)) as { userId?: string } | null)?.userId) : undefined;
+  // Without a thread too, the user's others only when asked: else the search refuses, as in Convex.
+  const user = o.searchOtherThreads ? (userId ?? ((await ctx.runQuery(component.threads.getThread as never, { threadId } as never)) as { userId?: string } | null)?.userId) : undefined;
   if (!text?.trim()) return { recent, search: [] };
   const found = (await ctx.runQuery(component.messages.searchMessages as never, defined({ text, threadId, searchAllMessagesForUserId: user, targetMessageId, limit: o.searchOptions.limit }))) as MessageDoc[];
   const known = new Set(kept.map((d) => d._id));

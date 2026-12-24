@@ -1,7 +1,8 @@
 // Going back from `/convex` to the main entry, or to a release without `/convex` (#239): the same tables but one, which
 // stays (`packages/cli/test/schema-fingerprints.test.ts` holds the main entry's). And forward again.
-import { componentsOf, defineApp, defineSchema, mutationGeneric, unsafeRef, type MutationCtx } from "@freecorps/ember-server";
+import { actionGeneric, componentsOf, defineApp, defineSchema, mutationGeneric, unsafeRef, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
+import { jsonSchema } from "ai";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as convex from "../src/convex.ts";
 import { zeroAccessHistory } from "../src/e2ee.ts";
@@ -24,7 +25,8 @@ const sealing = new Agent(api, {
 const all = { numItems: 100, cursor: null };
 
 let op: (ctx: MutationCtx) => unknown;
-const functions = { api: { mutate: mutationGeneric({ args: {}, handler: (ctx) => op(ctx) }), generate: main.action(), seal: sealing.action() } };
+let act: (ctx: ActionCtx) => Promise<unknown>;
+const functions = { api: { mutate: mutationGeneric({ args: {}, handler: (ctx) => op(ctx) }), act: actionGeneric({ args: {}, handler: (ctx) => act(ctx) }), generate: main.action(), seal: sealing.action() } };
 type Driver = ReturnType<typeof harness>["driver"];
 /** A shard with either entry's component; `driver`: the one another release left. */
 function open(component: typeof agent | typeof convex.agent, driver?: Driver) {
@@ -62,6 +64,31 @@ test("back to the main entry and forward: every message is whole, with no index 
   await forward.tick();
   expect(forward.details()).toBe(2);
   expect(forward.list(kept).slice(1)).toEqual(docs);
+});
+
+// A generation's rows say whose they are in `runId`, which the main entry's component only reads of a row under way.
+test("a generation of `/convex`, opened by the main entry's component and back: the same call still finds its reply", async () => {
+  const says = convex.mockModel({ contentSteps: [[{ type: "tool-call", toolCallId: "a", toolName: "look", input: "{}" }], [{ type: "text", text: "found" }]] });
+  const look = convex.createTool({ inputSchema: jsonSchema({}), execute: async () => "x" });
+  const bot = new convex.Agent(c, { name: "bot", languageModel: says, tools: { look }, maxSteps: 3 });
+  const go = (h: ReturnType<typeof open>, args: object) => ((act = (ctx) => bot.generateText(ctx, { threadId }, args)), h.runAction("api:act", {}) as Promise<{ text: string }>);
+  const before = open(convex.agent);
+  const threadId = before.run((ctx) => convex.createThread(ctx, c));
+  const { messageId: promptMessageId } = before.run((ctx) => convex.saveMessage(ctx, c, { threadId, prompt: "go" }));
+  await go(before, { promptMessageId });
+  const docs = before.list(threadId);
+
+  const back = open(agent, before.driver);
+  expect(back.run((ctx) => main.listMessages(ctx, { threadId, paginationOpts: all })).page.map((m) => [m.role, m.status, m.text])).toEqual([["assistant", "success", "found"], ["tool", "success", ""], ["assistant", "success", ""], ["user", "success", "go"]]);
+  const { responseId } = back.run((ctx) => main.sendMessage(ctx, { threadId, text: "and now" }));
+  await back.tick();
+  expect(back.run((ctx) => main.listMessages(ctx, { threadId, paginationOpts: all })).page[0]).toMatchObject({ _id: responseId, status: "success", text: "again" });
+
+  const forward = open(convex.agent, before.driver);
+  expect(forward.list(threadId).slice(2)).toEqual(docs);
+  expect([(await go(forward, { promptMessageId })).text, says.doGenerateCalls.length]).toEqual(["found", 2]);
+  await go(forward, { promptMessageId, regenerate: true });
+  expect(forward.list(threadId).filter((m) => m.order === 0).map((m) => m.message!.role)).toEqual(["assistant", "tool", "assistant", "user"]);
 });
 
 // The main entry's `retry` writes another answer over a message whose details it does not know.

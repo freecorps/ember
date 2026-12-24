@@ -396,6 +396,13 @@ messages are those of `ai`.
 It is the main entry's component with one table more, `messageDetails`: what an AI SDK message has and Ember's `parts` do
 not (a file by its URL or bytes, provider options, sources, citations). The main entry's `Agent` works over it, on the
 same threads, and sees each message's `parts`, in its lists and in what its model reads: a file by its URL is not in them.
+It also sends its model a tool call your app has not answered yet, which some providers refuse: answer it first.
+
+**This entry seals nothing.** In a thread whose history the main entry had sealed (`zeroAccessHistory`), what you save or
+generate here is stored in clear, beside the sealed messages.
+
+`streamText` without an `onError` is the AI SDK's: it writes the error with `console.error`, and a provider's error may hold
+the request, with the messages in it. Give it an `onError` of yours if your logs may not have them.
 
 What is not as in Convex:
 
@@ -421,12 +428,14 @@ What is not as in Convex:
 | `searchOptions.textSearch` | always there | needs the install's `{ config: { search: true } }`; an error without it |
 | An answer to a prompt that had failed | saved as failed, after the model was asked | an error before the model is asked, nothing written |
 | A step that ends after its generation was stopped (called again, message deleted) | saved, as failed | not saved: the call throws why it was stopped |
-| `regenerate`: what goes with the reply it replaces | the messages that answer it, whoever saved them, and those saved under the agent's name without a generation | the results of its calls only; a message your app saved after it stays |
+| A result your app saved for a call, when a later step uses the same `toolCallId` | goes on with any reply to that prompt that waits on the id | is for the last call before it with that id. Save it with the call's message as its `promptMessageId`, and it is for that call |
+| `regenerate`, and a result your app saved for a call of the reply with the prompt, or nothing, as its `promptMessageId` | stays, without its call | goes with the call, and what answered it too |
+| `regenerate` of a reply too large for one transaction (some 6 MB of messages, or 200 of them) | fails | goes from its end, in several: see below |
 | Citations a provider put on an empty text | kept, on an empty text part | dropped; the message's `sources` are kept |
 | A tool result over the document limit | moved to file storage | the step cannot be saved, and the generation fails (`DocumentTooLarge`) |
 | An `Agent`'s thread and message methods in a query or a mutation | Promises | values, as above; `fetchContextMessages` only in an action |
 | `zeroAccessHistory` | | refused: by this `Agent` when it is made, by the main entry's over this component at the first call: the seal does not cover `messageDetails`. Install `agent` from `@freecorps/ember-agent` to have it, after `purgeDetails` (below) |
-| A message the main entry had sealed | | listed with an empty content (`status` as it was); `updateMessage` refuses it |
+| A message the main entry had sealed | | listed with an empty content (`status` as it was); `updateMessage` refuses it, and so does a generation that is to answer it. It is left out of every context |
 
 Of an `Agent`, not here (a type error): `generateAction` and `retryGeneration` (Convex's durable turns), `asTextAction`,
 `asObjectAction`, `createThreadMutation`, `asSaveMessagesMutation`, `syncStreams`, `deleteThreadSync`, `addToolOutput`, the
@@ -453,6 +462,16 @@ same call made again goes on from what was saved.
 - If all of the answer had been saved, the same call gives it again without the model (`regenerate: true` for another).
 - `regenerate: true` deletes the reply first, as in Convex: if the action dies then, the old one is gone. Called again, it
   goes on from the new one's steps; called again after that one ended, it makes another.
+- What goes with a reply is what Convex deletes with it: its steps, the messages that answer them, and those that answer
+  these (a generation at a tool result's `promptMessageId`), whoever saved them; and, for a call without `prompt`,
+  `messages`, `output` or `replyKey`, a message saved at the prompt under the agent's name outside a generation. Another reply to
+  the prompt stays, also with the same `toolCallId`s. A reply that still waits for your app is not replaced. A result saved without
+  a `promptMessageId` once the thread has gone on to another prompt is among the messages of that one, and is
+  not found here: always give it one.
+- A very large reply is deleted from its last message back, a batch a transaction, before the model is asked. A reader may
+  see it get shorter meanwhile, never a tool result without its call. If the action dies in between, a job deletes the rest,
+  and the same call made before that ends the deletion itself: nothing goes on from half a reply.
+- `finalizeMessage` with `success` on the row a dead call left makes it the reply, an empty one: the same call gives that.
 - The dead call, if it was only late, saves nothing more: it throws.
 - A call with `prompt` and no `promptMessageId` saves that prompt again each time it is made.
 

@@ -371,7 +371,7 @@ const SEAL_SCAN = SEAL_BATCH + 1;
 const SEAL_OVERHEAD = 4096;
 const GCM_TAG = 16;
 /** The engine's document limit (`DEFAULT_LIMITS.documentSize`, 2 MiB; a project can only lower it). */
-const DOCUMENT_SIZE = DEFAULT_LIMITS.documentSize;
+export const DOCUMENT_SIZE = DEFAULT_LIMITS.documentSize;
 
 // ------------------------------------------------------------------------------------------------ read budget (#236)
 

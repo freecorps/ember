@@ -2,11 +2,13 @@
 // a model, for the AI SDK to give its result again.
 import type { CallWarning, GenerateObjectResult, LanguageModelUsage, ModelMessage, StepResult, ToolSet } from "ai";
 import type { Context } from "./tools.ts";
-import { markDynamic, sentOptions, storedMessage, type AnyMessage } from "./content.ts";
+import { marked, same, sentOptions, storedMessage, type AnyMessage } from "./content.ts";
 import type { ModelContent, Model } from "./mock.ts";
 import type { Message, MessageDoc, MessageWithMetadata, ProviderOptions, Usage } from "./validators.ts";
 
 type Fields = Record<string, unknown>;
+/** What the model said each call's input is, as its text, by the call's id. */
+export type ModelInputs = Map<string, { toolName: string; input: string }>;
 export type ModelOrMetadata = string | { modelId: string; provider: string } | { model: string; provider: string };
 /** `"openai/gpt-5"`, a gateway's name of a model: the model, and its provider. */
 export const modelName = (m: ModelOrMetadata) => (typeof m === "string" ? m.slice(m.indexOf("/") + 1) : "modelId" in m ? m.modelId : m.model);
@@ -34,8 +36,24 @@ const usageOf = (u: LanguageModelUsage): Usage =>
   }) as Usage;
 const warningsOf = (w: CallWarning[] | undefined) => (w?.length ? (clean(w) as MessageWithMetadata["warnings"]) : undefined);
 
+/**
+ * What the model said a call's input is, where the tool's schema made something else of it: kept with the call, as Convex
+ * does, for the call to be given again as the model made it (`answerOf`).
+ */
+function withInput(p: Fields, inputs: ModelInputs): Fields {
+  const said = inputs.get(String(p.toolCallId));
+  if (said?.toolName !== p.toolName) return p;
+  let input: unknown;
+  try {
+    input = said!.input.trim() ? JSON.parse(said!.input) : {};
+  } catch {
+    return p; // the AI SDK keeps it as it is
+  }
+  return same(input, clean(p.input ?? {})) ? p : marked(p, { inputSchemaInput: JSON.stringify(input) });
+}
+
 /** What a step's own content says of its parts and its response messages do not: a call's title, that its tool is dynamic, a text's citations. */
-function withDetails(content: readonly Fields[], messages: Message[]): Message[] {
+function withDetails(content: readonly Fields[], messages: Message[], inputs: ModelInputs): Message[] {
   const calls = new Map(content.flatMap((p) => (p.type === "tool-call" ? [[p.toolCallId, p] as const] : [])));
   // A text that is empty may not be in the messages. Texts that do not match one to one keep no citations.
   const isText = (p: Fields) => p.type === "text" && p.text !== "";
@@ -48,20 +66,20 @@ function withDetails(content: readonly Fields[], messages: Message[]): Message[]
       ...m,
       content: (m.content as Fields[]).map((p) => {
         const { title, toolMetadata, dynamic } = calls.get(p.toolCallId) ?? ({} as Fields);
-        if (p.type === "tool-result") return dynamic ? markDynamic(p) : p;
-        return { ...(dynamic ? markDynamic(p) : p), ...(title !== undefined ? { title } : {}), ...(toolMetadata !== undefined ? { toolMetadata } : {}), ...(cited.get(p) !== undefined ? { citations: cited.get(p) } : {}) };
+        if (p.type === "tool-result") return dynamic ? marked(p, { dynamic: true }) : p;
+        return { ...(p.type === "tool-call" ? withInput(dynamic ? marked(p, { dynamic: true }) : p, inputs) : p), ...(title !== undefined ? { title } : {}), ...(toolMetadata !== undefined ? { toolMetadata } : {}), ...(cited.get(p) !== undefined ? { citations: cited.get(p) } : {}) };
       }),
     } as Message;
   });
 }
 
 /** The rows of a step: the assistant's, then one per tool result. With an `error`, failed ones. */
-export function stepMessages<TOOLS extends ToolSet, C extends Context>(step: StepResult<TOOLS, C>, model: ModelOrMetadata, error?: string, response: readonly ModelMessage[] = step.response.messages): MessageWithMetadata[] {
+export function stepMessages<TOOLS extends ToolSet, C extends Context>(step: StepResult<TOOLS, C>, model: ModelOrMetadata, error?: string, response: readonly ModelMessage[] = step.response.messages, inputs: ModelInputs = new Map()): MessageWithMetadata[] {
   const by = step.model ?? model;
   const sources = step.sources.length ? { sources: step.sources } : {};
   const failed = error === undefined ? {} : { status: "failed" as const, error };
   const hasTools = response.at(-1)?.role === "tool";
-  const messages = withDetails(step.content as unknown as Fields[], (response.length ? response : [{ role: "assistant" as const, content: [] }]).map((m) => storedMessage(m as AnyMessage)));
+  const messages = withDetails(step.content as unknown as Fields[], (response.length ? response : [{ role: "assistant" as const, content: [] }]).map((m) => storedMessage(m as AnyMessage)), inputs);
   const said = { model: modelName(by), provider: providerName(by), providerMetadata: step.providerMetadata, usage: usageOf(step.usage), warnings: warningsOf(step.warnings), finishReason: step.finishReason, ...(hasTools ? {} : sources) };
   let first = true;
   return clean(
@@ -105,7 +123,7 @@ export function answerOf(doc: MessageDoc, object?: { output?: unknown }): Genera
       case "reasoning-file":
         return [{ type: p.type, mediaType: p.mediaType, data: fileData(p.url ?? p.data), ...meta }];
       case "tool-call":
-        return [{ type: "tool-call", toolCallId: p.toolCallId, toolName: p.toolName, input: JSON.stringify(p.input ?? {}), ...(p.providerExecuted ? { providerExecuted: true } : {}), ...meta }];
+        return [{ type: "tool-call", toolCallId: p.toolCallId, toolName: p.toolName, input: (p.providerOptions as ProviderOptions | undefined)?.convexAgent?.inputSchemaInput ?? JSON.stringify(p.input ?? {}), ...(p.providerExecuted ? { providerExecuted: true } : {}), ...meta }];
       case "tool-result": {
         const o = p.output as { type: string; value?: unknown };
         return [{ type: "tool-result", toolCallId: p.toolCallId, toolName: p.toolName, result: o.value ?? null, ...(o.type.startsWith("error-") ? { isError: true } : {}), ...meta }];

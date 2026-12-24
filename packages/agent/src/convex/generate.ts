@@ -2,12 +2,13 @@
 // 0.7.14's `startGeneration` does. A generation ends once: answered, or failed with what it had finished saved.
 import { EmberError, type ActionCtx as AnyActionCtx } from "@freecorps/ember-server";
 import { asSchema, isStepCount, jsonSchema, NoObjectGeneratedError, tool, type GenerateObjectResult, type Instructions, type LanguageModel, type LanguageModelCallOptions, type LanguageModelRequestMetadata, type LanguageModelResponseMetadata, type LanguageModelUsage, type ModelMessage, type PrepareStepFunction, type RequestOptions, type StepResult, type StopCondition, type ToolSet } from "ai";
+import { resolveLanguageModel } from "ai/internal";
 import type { AgentComponent } from "./component.ts";
 import { defined, type WritesCtx } from "./client.ts";
-import { isTool, storedMessage, type AnyMessage } from "./content.ts";
+import { storedMessage, type AnyMessage } from "./content.ts";
 import { fetchContextWithPrompt, promptArray, type ContextHandlerArgs, type ContextOptions } from "./context.ts";
 import { streamParts, type Model } from "./mock.ts";
-import { answerOf, clean, modelName, objectMessage, providerName, stepMessages, type ModelOrMetadata } from "./steps.ts";
+import { answerOf, clean, modelName, objectMessage, providerName, stepMessages, type ModelInputs, type ModelOrMetadata } from "./steps.ts";
 import { refuseApprovals, withCtx, type Context, type ToolCtx } from "./tools.ts";
 import type { Agent } from "./agent.ts";
 import type { MessageDoc, MessageWithMetadata, ProviderMetadata, ProviderOptions } from "./validators.ts";
@@ -85,6 +86,9 @@ export type CallArgs = AgentPrompt & {
   providerOptions?: ProviderOptions | undefined;
   include?: Record<string, boolean | undefined> | undefined;
   experimental_include?: Record<string, boolean | undefined> | undefined;
+  repairToolCall?: unknown;
+  /** The name of `repairToolCall` before. */
+  experimental_repairToolCall?: unknown;
   toolApproval?: unknown;
   output?: unknown;
   schema?: unknown;
@@ -125,15 +129,43 @@ async function formatOf({ output, schema, enum: values }: CallArgs): Promise<unk
   }
   return output === undefined && schema === undefined && values === undefined ? undefined : { output, schema: schema === undefined ? undefined : await asSchema(schema as Parameters<typeof asSchema>[0]).jsonSchema, enum: values };
 }
-/** Names a call's reply among those to its prompt: the same call, made again, has the same. */
-async function replyKeyOf(args: CallArgs, agentName: string, kind: Kind): Promise<string> {
-  const key = `${kind === "start" ? "start" : kind.endsWith("Object") ? "object" : "text"}:${JSON.stringify(agentName)}`;
-  if (args.replyKey !== undefined) return `${key}:key:${JSON.stringify(args.replyKey)}`;
-  const format = await formatOf(args);
-  if (args.prompt === undefined && !args.messages?.length && format === undefined) return key;
-  const asked = JSON.stringify([args.prompt, args.messages, format], (_, x: unknown) => (x instanceof ArrayBuffer ? [...new Uint8Array(x)] : x));
-  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(asked)));
-  return `${key}:${[...hash].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+/** Names a call's reply among those to its prompt: the same call, made again, has the same. `plain`: it asks for nothing but an answer. */
+async function replyKeyOf(args: CallArgs, agentName: string, kind: Kind): Promise<{ replyKey: string; plain: boolean }> {
+  const format = args.replyKey === undefined ? await formatOf(args) : undefined;
+  const plain = args.replyKey === undefined && args.prompt === undefined && !args.messages?.length && format === undefined;
+  const asked = args.replyKey !== undefined ? { key: args.replyKey } : plain ? null : [args.prompt, args.messages, format];
+  const whole = JSON.stringify([kind === "start" ? "start" : kind.endsWith("Object") ? "object" : "text", agentName, asked], (_, x: unknown) => (x instanceof ArrayBuffer ? [...new Uint8Array(x)] : x));
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(whole)));
+  return { replyKey: [...hash.subarray(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join(""), plain };
+}
+
+/** `model`, with what it says each call's input is put in `inputs` by the call's id: the AI SDK gives it as the tool's schema made it. */
+function heard(model: AgentLanguageModel, inputs: ModelInputs, wrapped: WeakSet<object>): AgentLanguageModel {
+  const m = typeof model === "string" ? resolveLanguageModel(model) : model;
+  if (wrapped.has(m)) return m;
+  const hear = (p: { type: string }) => {
+    const { type, toolCallId, toolName, input } = p as { type: string; toolCallId: string; toolName: string; input: string };
+    if (type === "tool-call") inputs.set(toolCallId, { toolName, input });
+  };
+  const own = <T>(value: T) => ({ value, enumerable: true });
+  const out = Object.create(m, {
+    // Read from the model itself: a getter of its class may need more than its prototype.
+    provider: own(m.provider),
+    modelId: own(m.modelId),
+    supportedUrls: own(m.supportedUrls),
+    doGenerate: own(async (options: Parameters<Model["doGenerate"]>[0]) => {
+      const r = await m.doGenerate(options);
+      r.content.forEach(hear);
+      return r;
+    }),
+    doStream: own(async (options: Parameters<Model["doStream"]>[0]) => {
+      const r = await m.doStream(options);
+      const listen = new TransformStream<{ type: string }, { type: string }>({ transform: (p, controller) => (hear(p), controller.enqueue(p)) });
+      return { ...r, stream: (r.stream as ReadableStream<{ type: string }>).pipeThrough(listen) };
+    }),
+  }) as Model;
+  wrapped.add(out);
+  return out;
 }
 
 /** A model that gives a saved answer, in place of one that would be asked. */
@@ -148,12 +180,25 @@ function answering(doc: MessageDoc, object?: { output?: unknown }): Model {
     doStream: async () => ({ stream: new ReadableStream({ start: (c) => (streamParts(answer).forEach((p) => c.enqueue(p)), c.close()) }) }),
   };
 }
-/** The tools of a call whose answer is a saved one: nothing runs, a tool it no longer has is there. */
+/** The tools of a call whose answer is a saved one: nothing runs. A call of a tool that is gone, still waiting for the app, says so. */
 function answered(tools: ToolSet, doc: MessageDoc): ToolSet {
   const there = Object.fromEntries(Object.entries(tools).map(([name, t]) => [name, { ...t, execute: undefined, onInputStart: undefined, onInputDelta: undefined, onInputAvailable: undefined } as unknown as ToolSet[string]]));
   const content = doc.message?.content;
-  for (const p of typeof content === "string" || !content ? [] : (content as Array<{ type: string; toolName?: string }>)) if (p.type === "tool-call" && !(p.toolName! in there)) there[p.toolName!] = tool({ inputSchema: jsonSchema({}) });
+  for (const p of typeof content === "string" || !content ? [] : (content as Array<{ type: string; toolName: string; providerExecuted?: boolean }>)) {
+    if (p.type !== "tool-call" || p.toolName in there) continue;
+    const execute = async () => {
+      throw new Error(`The client's output for this call never came, and the tool ${p.toolName} is no longer available`);
+    };
+    there[p.toolName] = { ...tool({ inputSchema: jsonSchema({}) }), ...(p.providerExecuted ? {} : { execute }) } as ToolSet[string];
+  }
   return there;
+}
+
+/** Whether a call in `docs` waits for the app: nothing answers it, and no provider runs it. */
+function waits(docs: MessageDoc[]): boolean {
+  const parts = docs.flatMap((d) => (typeof d.message?.content === "string" ? [] : ((d.message?.content ?? []) as Array<{ type: string; toolCallId?: string; providerExecuted?: boolean }>)));
+  const results = new Set(parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : [])));
+  return parts.some((p) => p.type === "tool-call" && !p.providerExecuted && !results.has(p.toolCallId));
 }
 
 const refuse = (what: string) => {
@@ -167,6 +212,7 @@ export function refuseOptions(o: object) {
 
 class Stopped extends Error {}
 type Begun = { messages: MessageDoc[]; pending: MessageDoc; runId: string } | { reply: MessageDoc };
+type Repair = (options: { toolCall: { toolCallId: string } }) => Promise<{ toolCallId: string; toolName: string; input: string } | null>;
 type Saved = { messages: MessageDoc[]; pending: MessageDoc | null } | { stopped: string };
 
 /**
@@ -190,11 +236,15 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
   let read = args.promptMessageId === undefined ? await context() : undefined;
   const input = promptArray(args.prompt);
   const given = args.promptMessageId !== undefined ? [] : store === "all" ? [...(args.messages ?? []), ...input] : input.length ? input : (args.messages ?? []).slice(-1);
-  const replyKey = saves && args.promptMessageId !== undefined ? await replyKeyOf(args, agentName, kind) : undefined;
+  const whichReply = saves && args.promptMessageId !== undefined ? await replyKeyOf(args, agentName, kind) : undefined;
   const call = <R>(ref: unknown, a: object) => (ctx as unknown as WritesCtx).runMutation(ref as never, defined(a)) as Promise<R>;
-  const begun = saves
-    ? await call<Begun>(component.generations.begin, { threadId, userId, agentName, promptMessageId: args.promptMessageId, replyKey, regenerate: args.regenerate || kind === "start" || undefined, messages: given.map((m) => ({ message: clean(storedMessage(m)) })) })
-    : undefined;
+  let begun: Begun | undefined;
+  // More than once when what answers the prompt is too much for one transaction.
+  for (let look: unknown; saves && !begun; ) {
+    const r = await call<Begun | { look: unknown }>(component.generations.begin, { threadId, userId, agentName, promptMessageId: args.promptMessageId, ...whichReply, regenerate: args.regenerate || kind === "start" || undefined, messages: given.map((m) => ({ message: clean(storedMessage(m)) })), look });
+    if ("look" in r) look = r.look;
+    else begun = r;
+  }
   const reply = begun && "reply" in begun ? begun.reply : undefined;
   const open = begun && "pending" in begun ? begun : undefined;
   const promptMessageId = open?.messages.at(-1)?._id ?? args.promptMessageId;
@@ -219,11 +269,19 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
 
   // One at a time, in the order they are made: each is written in the row the one before it opened.
   let saving: Promise<unknown> = Promise.resolve();
-  const persist = (messages: MessageWithMetadata[], next: boolean): Promise<void> => {
+  // A save made again after it failed may have been written: its number tells the component, which answers what it saved.
+  const numbered = new Map<object, { save: number; made: "no" | "unsure" | "yes" }>();
+  const persist = (what: object, messages: MessageWithMetadata[], next: boolean): Promise<void> => {
     if (!open) return Promise.resolve();
+    const it = numbered.get(what) ?? { save: numbered.size + 1, made: "no" as const };
+    numbered.set(what, it);
     const done = saving.then(async () => {
-      const r = await call<Saved>(component.generations.saveStep, { threadId, order: open.pending.order, messageId: pending, runId: open.runId, userId, agentName, promptMessageId, replyKey, messages, next });
+      if (it.made === "yes") return;
+      const again = it.made === "unsure" || undefined;
+      it.made = "unsure";
+      const r = await call<Saved>(component.generations.saveStep, { threadId, order: open.pending.order, messageId: pending, runId: open.runId, save: it.save, again, userId, agentName, messages, next });
       if ("stopped" in r) throw new Stopped(r.stopped);
+      it.made = "yes";
       pending = r.pending?._id;
       lastSaved = r.messages;
       savedMessages.push(...r.messages);
@@ -231,7 +289,8 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
     saving = done.catch(() => {});
     return done;
   };
-  const rowsOf = (o: Output, error?: string) => ("step" in o ? stepMessages(o.step, active, error, o.responseMessages) : [objectMessage(o.object, active)]);
+  const inputs: ModelInputs = new Map();
+  const rowsOf = (o: Output, error?: string) => ("step" in o ? stepMessages(o.step, active, error, o.responseMessages, inputs) : [objectMessage(o.object, active)]);
   const report = async (o: Output) => {
     const out = "step" in o ? o.step : o.object;
     const whose = { userId, threadId, agentName, promptMessageId };
@@ -258,7 +317,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
       if (!broken && !failed) {
         unsaved = undefined; // saved here, or not at all: the save may have been written
         try {
-          if (last) await persist(rowsOf(last, last.error), false);
+          if (last) await persist(last.step, rowsOf(last, last.error), false);
           state.answered = true;
           return;
         } catch (error) {
@@ -268,7 +327,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
       state.error = (failed ?? broken)!.error;
       try {
         // A step that ended keeps its messages, and the one after it fails.
-        if (unsaved && !broken) await persist(rowsOf(unsaved, unsaved.error), unsaved.error === undefined);
+        if (unsaved && !broken) await persist(unsaved.step, rowsOf(unsaved, unsaved.error), unsaved.error === undefined);
       } finally {
         await failOpen(state.error);
       }
@@ -287,29 +346,40 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
 
   // -------------------------------------------------------------------------------------------- the AI SDK's args
 
-  const toolCtx: ToolCtx = Object.assign(Object.create(ctx) as ToolCtx, defined({ userId, threadId, promptMessageId, agent: opts.agent }));
+  const toolCtx: ToolCtx = { ...ctx, ...(defined({ userId, threadId, promptMessageId, agent: opts.agent }) as object) } as ToolCtx;
   const tools = withCtx(args.tools, toolCtx);
   const forText = kind !== "generateObject" && kind !== "streamObject";
+  const wrapped = new WeakSet<object>();
+  const listening = (m: LanguageModel) => heard(m as AgentLanguageModel, inputs, wrapped) as LanguageModel;
+  // A call the app repaired is saved as repaired: given again, it needs no other repair.
+  const repair = (args.repairToolCall ?? args.experimental_repairToolCall) as Repair | undefined;
+  const repairToolCall: Repair | undefined = repair && (async (o) => {
+    const r = await repair(o);
+    if (r) inputs.set(r.toolCallId, { toolName: r.toolName, input: r.input });
+    return r;
+  });
   const agentStep = opts.agentPrepareStep;
   const chosen: PrepareStep | undefined = args.prepareStep ?? (agentStep && forText ? (step) => agentStep(toolCtx, step) : undefined);
   const prepareStep: PrepareStep = async (step) => {
     if (ended || broken) await over();
-    return reply ? undefined : chosen?.(step);
+    const r = reply ? undefined : await chosen?.(step);
+    return r?.model ? { ...r, model: listening(r.model) } : r;
   };
-  const { promptMessageId: _, messages: _m, prompt: _p, system, instructions, onStepFinish: _f, regenerate: _r, replyKey: _k, toolApproval: _t, include, experimental_include, ...rest } = args;
+  const { promptMessageId: _, messages: _m, prompt: _p, system, instructions, onStepFinish: _f, regenerate: _r, replyKey: _k, toolApproval: _t, include, experimental_include, repairToolCall: _c, experimental_repairToolCall: _e, ...rest } = args;
   const raw = opts.rawRequestResponseHandler ? { requestBody: true, ...(kind === "generateText" || kind === "generateObject" ? { responseBody: true } : {}) } : undefined;
   const wanted = { ...raw, ...(defined({ ...experimental_include, ...include }) as object) } as Record<string, boolean>;
   const aiArgs = {
     ...opts.callSettings,
     ...rest,
     providerOptions: "providerOptions" in args ? args.providerOptions : opts.providerOptions,
-    model: (reply ? answering(reply, forText ? undefined : args) : model) as LanguageModel,
+    model: reply ? (answering(reply, forText ? undefined : args) as LanguageModel) : listening(model as LanguageModel),
     messages: reply ? [{ role: "user" as const, content: "-" }] : read.messages,
     instructions: instructions ?? system,
     allowSystemInMessages: args.allowSystemInMessages ?? true,
     stopWhen: reply ? isStepCount(1) : [...[args.stopWhen ?? isStepCount(opts.maxSteps ?? 1)].flat(), () => held?.error !== undefined],
     tools: reply ? answered(tools, reply) : tools,
     ...(Object.keys(wanted).length ? { include: wanted } : {}),
+    ...(repairToolCall && !reply ? { repairToolCall } : {}),
     prepareStep,
   };
 
@@ -331,7 +401,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
       held = undefined;
       if (!last) return;
       try {
-        await persist(rowsOf(last, last.error), true);
+        await persist(last.step, rowsOf(last, last.error), true);
       } catch (error) {
         broken ??= { error };
         throw error;
@@ -347,7 +417,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
     fail: async (error: unknown) => {
       if (reply) return;
       // An answer the AI SDK refuses once it is saved is no answer: the same call asks the model again.
-      if (ended?.answered && NoObjectGeneratedError.isInstance(error) && !lastSaved.some((m) => m.message && isTool(m.message))) {
+      if (ended?.answered && NoObjectGeneratedError.isInstance(error) && !waits(lastSaved)) {
         for (const m of lastSaved.splice(0)) await call(component.messages.updateMessage, { messageId: m._id, patch: { status: "failed", error: errorToString(error) } });
       }
       return settle({ error });
@@ -361,7 +431,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
       }
       let stopped: Stopped | undefined;
       try {
-        await persist(rowsOf(o), next);
+        await persist("step" in o ? o.step : o.object, rowsOf(o), next);
       } catch (error) {
         if (!(error instanceof Stopped)) throw error;
         stopped = error;

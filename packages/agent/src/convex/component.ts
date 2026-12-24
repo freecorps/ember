@@ -12,8 +12,6 @@ type Row = main.MessageDoc;
 /** The fields of a doc that are not the row's: as they were saved. */
 type Kept = Pick<MessageDoc, "providerMetadata" | "sources" | "warnings" | "reasoning" | "reasoningDetails" | "providerOptions" | "usage"> & {
   messageOptions?: Message["providerOptions"];
-  /** A generation's: which of the replies `to` a prompt it is a step of (`begin`). */
-  reply?: { key: string; to: string };
 };
 type Details = { content?: Overlay; fields?: Kept };
 /** `of`: the content they belong to (`contentKey`). */
@@ -63,8 +61,12 @@ function splitUsage(u: Usage): { usage: main.Usage; kept?: Usage } {
   return whole ? { usage } : { usage, kept: u };
 }
 
+/** `zeroAccessHistory` of the main entry: its content is not in the row any more, or was dropped. */
+const isSealed = (m: Row) => m.sealed !== undefined || m.sealedAt !== undefined;
+const sealedPrompt = (id: string) => bad(`message ${id} is sealed (zeroAccessHistory): its content cannot be given to a model`);
+
 function docOf(ctx: ReadCtx, m: Row, d: Details | null = detailsOf(ctx, m)): MessageDoc {
-  const { messageOptions, reply: _, ...kept } = d?.fields ?? {};
+  const { messageOptions, ...kept } = d?.fields ?? {};
   const content = joinContent(m.role, m.parts, d?.content, (file) => ctx.storage.getUrl(file));
   const message = defined({ role: m.role, content, providerOptions: messageOptions }) as Message;
   const reasoning = typeof content === "string" ? [] : (content as Array<{ type: string; text?: string }>).filter((p) => p.type === "reasoning");
@@ -110,6 +112,21 @@ function writeDetails(ctx: Ctx, m: Row, { content, fields }: Details, known = tr
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------- links
+
+/**
+ * Where a row comes from, in its `runId`: the generation that made it (`run`), the message it answers (`to`), which of
+ * the replies to that one it is a step of (`key`) and which of the run's saves wrote it (`save`). A row the app saved with
+ * `promptMessageId` has only `to`. The main entry's component reads `runId` of a row under way only, and clears it on the
+ * rows it ends. `cut`, on a prompt: `key:stepOrder` of each reply to it that is being deleted, up to that step.
+ */
+type Link = { run?: string | undefined; to?: string | undefined; key?: string | undefined; save?: string | undefined; cut?: string | undefined };
+const linked = (l: Link): string | undefined => [l.run, l.to, l.key, l.save, l.cut].map((x) => x ?? "").join("|").replace(/\|+$/, "") || undefined;
+function linkOf({ runId = "" }: { runId?: string | undefined }) {
+  const [run = "", to = "", key = "", save = "", cut = ""] = runId.split("|");
+  return { run, to, key, save, cut };
+}
+
 // ---------------------------------------------------------------------------------------------------------- saves
 
 /** The last message of a thread, or of one of its orders. */
@@ -122,20 +139,19 @@ const lastOf = (ctx: ReadCtx, t: Row["thread"], order?: number) =>
 
 type Who = { userId?: string | undefined; agentName?: string | undefined };
 /** A message given to a save: its row's fields, its details, its tokens. `failure`: what it answers failed. */
-function rowOf({ message: given, status, text: _, usage: used, model, provider, finishReason, error, ...fields }: MessageWithMetadata, who: Who, failure?: string, reply?: Kept["reply"]) {
+function rowOf({ message: given, status, text: _, usage: used, model, provider, finishReason, error, ...fields }: MessageWithMetadata, who: Who, failure?: string) {
   const stored = storedMessage(given);
   const { parts, overlay } = splitContent(stored);
   const tokens = used && splitUsage(used);
-  const mine = stored.role === "assistant" ? reply : undefined;
   return {
     row: defined({ role: stored.role, parts, text: main.textOf(parts), status: failure !== undefined ? ("failed" as const) : (status ?? "success"), error: failure ?? error, userId: who.userId, agentName: who.agentName, model, provider, finishReason, usage: tokens?.usage }),
-    details: { ...(overlay ? { content: overlay } : {}), fields: defined({ ...fields, usage: tokens?.kept, messageOptions: stored.providerOptions, reply: mine }) as Kept } satisfies Details,
+    details: { ...(overlay ? { content: overlay } : {}), fields: defined({ ...fields, usage: tokens?.kept, messageOptions: stored.providerOptions }) as Kept } satisfies Details,
     usage: tokens?.usage,
   };
 }
 type At = { order: number; stepOrder: number };
-function insertRow(ctx: Ctx, t: Row["thread"], at: At, { row, details }: ReturnType<typeof rowOf>): MessageDoc {
-  const saved = ctx.db.get(ctx.db.insert("messages", { thread: t, ...at, ...row }))!;
+function insertRow(ctx: Ctx, t: Row["thread"], at: At, { row, details }: ReturnType<typeof rowOf>, link: Link): MessageDoc {
+  const saved = ctx.db.get(ctx.db.insert("messages", defined({ thread: t, ...at, ...row, runId: linked(link) })))!;
   writeDetails(ctx, saved, details, false);
   return docOf(ctx, saved, details);
 }
@@ -172,7 +188,7 @@ function save(ctx: Ctx, a: SaveArgs): { messages: MessageDoc[]; at: At } {
     else [order, step] = [Math.max(order, 0), step + 1];
     const x = rowOf(given, who, failure);
     if (x.usage) usage = main.addUsage(usage, x.usage);
-    return insertRow(ctx, t._id, { order, stepOrder: step }, x);
+    return insertRow(ctx, t._id, { order, stepOrder: step }, x, { to: a.promptMessageId });
   });
   ctx.db.patch(t._id, { lastOrder: Math.max(lastOrder, order), updatedAt: ctx.now, ...(usage !== t.usage ? { usage } : {}) });
   return { messages, at: { order, stepOrder: step } };
@@ -188,26 +204,161 @@ function openStep(ctx: Ctx, t: Row["thread"], at: At, who: Who, runId: string): 
   const id = ctx.db.insert("messages", defined({ thread: t, ...at, role: "assistant" as const, parts: [], text: "", status: "streaming" as const, runId, userId: who.userId, agentName: who.agentName }));
   return docOf(ctx, ctx.db.get(id)!, null);
 }
-/** The end of the `runId`s of one reply: a step under way has no details to keep its key in. */
-const replyTag = (reply: Kept["reply"]) => (reply ? `-${stableHash(encodeJsonStable([reply.key, reply.to])).toString(36)}` : "");
-type CallPart = { toolCallId: string };
 const callsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : []));
-const resultsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-result" ? [(p as CallPart).toolCallId] : []));
-/** The calls of a step that nothing in it answers: a tool without `execute`, for the app to answer. */
-const openCalls = (m: Row) => callsOf(m).filter((id) => !resultsOf(m).includes(id));
-
-/** What a prompt has after it, oldest first, the steps of `reply` among them (the ended ones), and its last good one. */
-function answersOf(ctx: ReadCtx, prompt: Row, reply: NonNullable<Kept["reply"]>) {
-  const rows = ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", prompt.thread).eq("order", prompt.order).gt("stepOrder", prompt.stepOrder)).collect();
-  const steps = rows.filter((m) => {
-    if (m.role !== "assistant" || STATUS[m.status] === "pending") return false;
-    const of = detailsOf(ctx, m)?.fields?.reply;
-    return of ? of.key === reply.key && of.to === reply.to : (m.runId?.endsWith(replyTag(reply)) ?? false); // one that failed keeps its run's id
-  });
-  return { rows, steps, last: steps.findLast((m) => m.status === "success") };
+const resultsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : []));
+/** The calls of a step that wait for the app: nothing in it answers them, and the provider does not run them (its details say which). */
+function waitingCalls(ctx: ReadCtx, m: Row): Set<string> {
+  const results = resultsOf(m);
+  const open = new Set(callsOf(m).filter((id) => !results.includes(id)));
+  if (!open.size) return open;
+  const content = joinContent(m.role, m.parts, detailsOf(ctx, m)?.content, () => null);
+  for (const p of typeof content === "string" ? [] : (content as Array<{ toolCallId?: string; providerExecuted?: boolean }>)) if (p.providerExecuted) open.delete(p.toolCallId!);
+  return open;
 }
-/** Whether a reply's last step ended it: the model does not go on from it, as it does once a call of it is answered. */
-const endsReply = ({ rows, last }: ReturnType<typeof answersOf>) => !!last && !rows.some((m) => m.stepOrder > last.stepOrder && m.status === "success" && resultsOf(m).some((id) => callsOf(last).includes(id)));
+
+/** What a look at a prompt's answers keeps free of the read budget, in documents: for what follows it in the transaction. */
+const SPARE = 3;
+/** The rows of `range`, while the budget has room for them; its return: whether these were all. */
+function* rowsWithin(ctx: ReadCtx, range: () => OrderedQuery<main.MessagesInfo>): Generator<Row, boolean> {
+  let cursor: string | null = null;
+  for (let numItems = 4; ; numItems = Math.min(numItems * 4, 256)) {
+    const { bytesRead, documentsRead } = ctx.meta.getTransactionMetrics();
+    // A page reads one row more than it gives.
+    const room = bytesRead.remaining - (SPARE + 1) * main.DOCUMENT_SIZE;
+    if (cursor !== null && (room <= 0 || documentsRead.remaining < SPARE_DOCUMENTS)) return false;
+    const r: PaginationResult<Row> = range().paginate({ numItems, cursor, maximumBytesRead: Math.max(1, room) });
+    yield* r.page;
+    if (r.isDone) return true;
+    cursor = r.continueCursor;
+  }
+}
+/** What is kept of a row that comes after a reply: enough to tell whether it answers a call of it. */
+type Later = { to: string; app: boolean; calls: string[]; results: string[] };
+/**
+ * A look at a prompt's answers that one transaction could not end: the generation's action goes on with it (`begin`).
+ * `top`: the last message of the order when it began; another one there now, and the look begins again. `ids`: what is to
+ * be deleted, once that is known.
+ */
+type Look = { top?: string; before?: number; later?: Later[]; after?: number; chain?: string[]; calls?: Array<[id: string, goes: boolean]>; last?: string; ids?: string[] };
+const topOf = (ctx: ReadCtx, prompt: Row) => {
+  const m = lastOf(ctx, prompt.thread, prompt.order);
+  return m ? `${m._id}:${m.status}` : "";
+};
+const answers = (ctx: ReadCtx, prompt: Row) => (from: number, to: number, order: "asc" | "desc") => () =>
+  ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", prompt.thread).eq("order", prompt.order).gt("stepOrder", from).lt("stepOrder", to)).order(order);
+
+/**
+ * The finished reply `key` to a prompt, if there is one: its last good step, when the model does not go on from it, as
+ * it does from a tool's result, or once a call the app answers has its result. Read from the newest row.
+ *
+ * A result the app saved is for the last call before it with its id, whichever reply that call is of; saved with the
+ * call's message as its `promptMessageId`, for that one.
+ */
+function finishedReply(ctx: ReadCtx, prompt: Row, key: string, look: Look): { reply: Row | null } | { look: Look } {
+  const later = [...(look.later ?? [])];
+  let before = look.before ?? Infinity;
+  const rows = rowsWithin(ctx, answers(ctx, prompt)(prompt.stepOrder, Math.min(before, Number.MAX_SAFE_INTEGER), "desc"));
+  for (;;) {
+    const next = rows.next();
+    if (next.done) return next.value ? { reply: null } : { look: { before, later } };
+    const m = next.value;
+    before = m.stepOrder;
+    if (m.status !== "success") continue;
+    const l = linkOf(m);
+    if (l.key !== key || l.to !== prompt._id) {
+      later.push({ to: l.to, app: !l.run, calls: callsOf(m), results: resultsOf(m) });
+      continue;
+    }
+    if (m.role !== "assistant") return { reply: null };
+    const waiting = waitingCalls(ctx, m);
+    if (!waiting.size) return { reply: m };
+    for (const x of later.reverse()) {
+      if (x.to === m._id ? x.calls.length + x.results.length > 0 : x.app && (!x.to || x.to === prompt._id) && x.results.some((id) => waiting.has(id))) return { reply: null };
+      for (const id of x.calls) waiting.delete(id);
+    }
+    return { reply: m };
+  }
+}
+
+type Whose = { key: string; /** Of a call that asks for nothing but an answer: a keyless message its agent saved there is its reply too, as in Convex. */ plain?: string | undefined };
+/**
+ * What a reply to a prompt is made of, oldest first: its steps, what answers any of them, and what answers that, whoever
+ * saved it; the results the app saved for its calls (as `finishedReply` tells them). `upTo`: only up to that step, of a
+ * reply that is being deleted; else nothing, unless its last good message ends it.
+ */
+function replyChain(ctx: ReadCtx, prompt: Row, { key, plain }: Whose, look: Look, upTo?: number): { chain: string[]; upTo: number } | { look: Look } {
+  const chain = new Set(look.chain);
+  const calls = new Map(look.calls);
+  let { after = prompt.stepOrder, last } = look;
+  const rows = rowsWithin(ctx, answers(ctx, prompt)(after, upTo === undefined ? Number.MAX_SAFE_INTEGER : upTo + 1, "asc"));
+  for (;;) {
+    const next = rows.next();
+    if (next.done) {
+      if (!next.value) return { look: { after, chain: [...chain], calls: [...calls], ...(last !== undefined ? { last } : {}) } };
+      break;
+    }
+    const m = next.value;
+    after = m.stepOrder;
+    if (STATUS[m.status] === "pending") continue;
+    const l = linkOf(m);
+    const results = resultsOf(m);
+    const goes =
+      m.role === "tool" && !l.run && (!l.to || l.to === prompt._id)
+        ? results.length > 0 && results.every((id) => calls.get(id))
+        : l.to === prompt._id
+          ? l.key === key || (!l.key && plain !== undefined && m.agentName === plain)
+          : chain.has(l.to);
+    if (goes) chain.add(m._id);
+    if (m.status !== "success") continue;
+    for (const id of callsOf(m)) calls.set(id, goes);
+    if (goes) last = m._id;
+  }
+  const end = last === undefined ? null : message(ctx, last);
+  const ends = upTo !== undefined || (end?.role === "assistant" && !waitingCalls(ctx, end).size);
+  return { chain: ends ? [...chain] : [], upTo: after };
+}
+
+/** The steps up to which replies to a prompt are being deleted, by key. */
+const cutsOf = (prompt: Row) => new Map(linkOf(prompt).cut.split(",").flatMap((x) => (x ? [[x.split(":")[0]!, Number(x.split(":")[1])] as const] : [])));
+/** Marks a reply to `prompt` as one that is being deleted, or (undefined) no longer. */
+function setCut(ctx: Ctx, prompt: Row, key: string, upTo: number | undefined) {
+  const cuts = cutsOf(prompt);
+  if (cuts.get(key) === upTo || STATUS[prompt.status] === "pending") return;
+  if (upTo === undefined) cuts.delete(key);
+  else cuts.set(key, upTo);
+  ctx.db.patch(prompt._id, { runId: linked({ ...linkOf(prompt), cut: [...cuts].map((x) => x.join(":")).join(",") }) });
+}
+/** Deletes `ids` from the last one, as many as a transaction may: what is left. A result goes before its call. */
+function deleteLast(ctx: Ctx, ids: string[]): string[] {
+  const left = [...ids];
+  // A message and its details are read twice each; the rest is for what follows.
+  for (let n = 0; n < DELETE_BATCH && left.length && fitting(ctx) >= 6; n++) {
+    const m = message(ctx, left.pop()!);
+    if (m) deleteMessage(ctx, m);
+  }
+  return left;
+}
+
+/** The rows a repeated save (`saveStep`) had written, when its answer was lost; null when it had not. */
+function savedBefore(ctx: ReadCtx, t: Row["thread"], a: { order: number; runId: string; save: number; messages: unknown[]; next: boolean }, first: Row | null): { messages: MessageDoc[]; pending: MessageDoc | null } | { stopped: string } | null {
+  const { run } = linkOf(a);
+  const inOrder = () => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", t).eq("order", a.order).gte("stepOrder", first?.stepOrder ?? 0));
+  const found: Row[] = [];
+  for (const m of rowsWithin(ctx, () => inOrder().order(first ? "asc" : "desc"))) {
+    const l = linkOf(m);
+    if (l.run !== run || !l.save) continue;
+    if (Number(l.save) === a.save) found.push(m);
+    else if (!first) break;
+    if (found.length === a.messages.length) break;
+  }
+  if (!found.length) return null;
+  if (!first) found.reverse();
+  const messages = found.map((m) => docOf(ctx, m));
+  if (!a.next) return { messages, pending: null };
+  const opened = ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", t).eq("order", a.order).gt("stepOrder", found.at(-1)!.stepOrder)).first();
+  if (opened?.runId === a.runId && opened.status === "streaming") return { messages, pending: docOf(ctx, opened, null) };
+  return { stopped: (opened?.runId === a.runId ? opened.error : undefined) ?? "The pending message is gone" };
+}
 
 // -------------------------------------------------------------------------------------------------------- deletes
 
@@ -240,7 +391,7 @@ function stopGenerations(ctx: Ctx, deleted: Row[]) {
 /** Ends a message under way with what it had streamed: with an `error`, failed. */
 function end(ctx: Ctx, m: Row, error?: string) {
   main.stop(ctx, m, error ?? "", false);
-  ctx.db.patch(m._id, error === undefined ? { status: "success", error: undefined, runId: undefined } : { status: "failed" });
+  ctx.db.patch(m._id, error === undefined ? { status: "success", error: undefined, runId: m.runId?.includes("|") ? m.runId : undefined } : { status: "failed" });
 }
 /** One batch of a thread's deletion; the thread's row goes with the last one. */
 function deleteThreadStep(ctx: Ctx, threadId: string, max?: number): boolean {
@@ -433,66 +584,118 @@ const functions = {
     /**
      * Opens a generation: saves its input, or takes the message `promptMessageId`, and adds the row its first step goes
      * in. At a prompt, what was under way there fails ("Restarting"). `reply`: a finished reply with the same `replyKey`,
-     * and nothing is written; with `regenerate` that one is deleted, for the new one to take its place.
+     * and nothing is written; with `regenerate` that one is deleted, for the new one to take its place. `look`: this
+     * transaction could not read, or delete, all it has to; called again with it, it goes on.
+     *
+     * A reply too large to be deleted at once goes from its end, a batch a transaction. Its prompt says so from the first
+     * one (`cut`) and a job deletes the rest whatever becomes of the action: the same call, made meanwhile, ends the
+     * deletion before it generates, and never goes on from what is left.
      */
     begin: mutation({
-      args: { threadId, userId: v.optional(v.string()), agentName: v.optional(v.string()), promptMessageId: v.optional(v.string()), messages: v.array(vMessageWithMetadata), replyKey: v.optional(v.string()), regenerate: v.optional(v.boolean()) },
-      handler: (ctx, a): { messages: MessageDoc[]; pending: MessageDoc; runId: string } | { reply: MessageDoc } => {
+      args: {
+        threadId,
+        userId: v.optional(v.string()),
+        agentName: v.optional(v.string()),
+        promptMessageId: v.optional(v.string()),
+        messages: v.array(vMessageWithMetadata),
+        replyKey: v.optional(v.string()),
+        /** `Whose.plain` */
+        plain: v.optional(v.boolean()),
+        regenerate: v.optional(v.boolean()),
+        look: v.optional(v.any()),
+      },
+      handler: (ctx, a): { messages: MessageDoc[]; pending: MessageDoc; runId: string } | { reply: MessageDoc } | { look: unknown } => {
         const t = mustThread(ctx, a.threadId);
         const who = { userId: a.userId || t.userId, agentName: a.agentName };
-        const reply = a.promptMessageId !== undefined && a.replyKey !== undefined ? { key: a.replyKey, to: a.promptMessageId } : undefined;
-        const runId = `${ctx.now.toString(36)}-${Math.floor(ctx.random() * 2 ** 48).toString(36)}${replyTag(reply)}`;
+        const run = `${ctx.now.toString(36)}-${Math.floor(ctx.random() * 2 ** 48).toString(36)}`;
         if (a.promptMessageId === undefined) {
           const { messages, at } = save(ctx, a);
           if (at.order < 0) ctx.db.patch(t._id, { lastOrder: 0 });
+          const runId = linked({ run, to: messages.at(-1)?._id })!;
           return { messages, pending: openStep(ctx, t._id, { order: Math.max(at.order, 0), stepOrder: at.stepOrder + 1 }, who, runId), runId };
         }
         const prompt = message(ctx, a.promptMessageId);
         if (!prompt || prompt.thread !== t._id) throw bad(`parent message ${a.promptMessageId} not found`);
         if (STATUS[prompt.status] === "failed") throw bad(prompt.error ?? "the prompt message failed");
-        const answers = reply && answersOf(ctx, prompt, reply);
-        if (answers?.last && endsReply(answers)) {
-          const { rows, steps, last } = answers;
-          const underWay = rows.some((m) => STATUS[m.status] === "pending" && m.runId?.endsWith(replyTag(reply)));
-          if (!a.regenerate && !underWay) return { reply: docOf(ctx, last) };
-          if (a.regenerate && !openCalls(last).length) {
-            const calls = new Set(steps.flatMap(callsOf));
-            const results = rows.filter((m) => m.role === "tool" && resultsOf(m).some((id) => calls.has(id)));
-            for (const m of [...steps, ...results]) deleteMessage(ctx, m);
-          }
+        if (isSealed(prompt)) throw sealedPrompt(prompt._id);
+        const key = a.replyKey;
+        const underWay = [...running(ctx, t._id, "pending"), ...running(ctx, t._id, "streaming")].filter((m) => m.order === prompt.order);
+        if (key !== undefined) {
+          const given = (a.look ?? {}) as Look;
+          const look = given.top !== undefined && given.top !== topOf(ctx, prompt) ? {} : given;
+          const again = (x: Look) => ({ look: { ...x, top: look.top ?? topOf(ctx, prompt) } });
+          let { ids } = look;
+          const cut = cutsOf(prompt).get(key);
+          if (ids === undefined) {
+            if (a.regenerate || cut !== undefined) {
+              const r = replyChain(ctx, prompt, { key, plain: a.plain ? a.agentName : undefined }, look, cut);
+              if ("look" in r) return again(r.look);
+              ids = r.chain;
+              if (ids.length) {
+                const left = deleteLast(ctx, ids);
+                if (left.length) {
+                  setCut(ctx, prompt, key, r.upTo);
+                  ctx.scheduler.runAfter(0, "generations:_deleteReply", { promptMessageId: prompt._id, key, ids: left });
+                  return { look: { ids: left } };
+                }
+              }
+            } else {
+              const r = finishedReply(ctx, prompt, key, look);
+              if ("look" in r) return again(r.look);
+              const same = (m: Row) => linkOf(m).key === key && linkOf(m).to === prompt._id;
+              if (r.reply && !underWay.some(same)) return { reply: docOf(ctx, r.reply) };
+            }
+          } else if (ids.length) ids = deleteLast(ctx, ids);
+          if (ids?.length) return { look: { ids } };
+          if (fitting(ctx) < 2) return ids ? { look: { ids } } : again({ ids: [] });
+          setCut(ctx, prompt, key, undefined);
         }
-        for (const m of [...running(ctx, t._id, "pending"), ...running(ctx, t._id, "streaming")]) if (m.order === prompt.order) end(ctx, m, "Restarting");
+        for (const m of underWay) end(ctx, m, "Restarting");
         ctx.db.patch(t._id, { updatedAt: ctx.now });
+        const runId = linked({ run, to: prompt._id, key })!;
         return { messages: [], pending: openStep(ctx, t._id, { order: prompt.order, stepOrder: lastOf(ctx, t._id, prompt.order)!.stepOrder + 1 }, who, runId), runId };
+      },
+    }),
+    /** The rest of a reply `begin` had begun to delete. */
+    _deleteReply: internalMutation({
+      args: { promptMessageId: v.string(), key: v.string(), ids: v.array(v.string()) },
+      handler: (ctx, a) => {
+        const ids = deleteLast(ctx, a.ids);
+        const prompt = ids.length ? null : message(ctx, a.promptMessageId);
+        if (ids.length) ctx.scheduler.runAfter(0, "generations:_deleteReply", { ...a, ids });
+        else if (prompt) setCut(ctx, prompt, a.key, undefined);
       },
     }),
     /**
      * Saves a step at the end of the generation's order, its first message in the row opened for it (`messageId`), and
-     * with `next` opens the row of the next one. `stopped`: why nothing was written, once that row, or the prompt, is no
-     * longer there for it.
+     * with `next` opens the row of the next one. `save`: its number among the run's; one that was made already, whose
+     * answer was lost (`again`: the caller saw it fail), is answered as it was, and nothing is written. `stopped`: why
+     * nothing was written, once that row, or the prompt, is no longer there for it.
      */
     saveStep: mutation({
-      args: { threadId, order: v.number(), messageId: v.optional(v.string()), runId: v.string(), userId: v.optional(v.string()), agentName: v.optional(v.string()), promptMessageId: v.optional(v.string()), replyKey: v.optional(v.string()), messages: v.array(vMessageWithMetadata), next: v.boolean() },
+      args: { threadId, order: v.number(), messageId: v.optional(v.string()), runId: v.string(), save: v.number(), again: v.optional(v.boolean()), userId: v.optional(v.string()), agentName: v.optional(v.string()), messages: v.array(vMessageWithMetadata), next: v.boolean() },
       handler: (ctx, a): { messages: MessageDoc[]; pending: MessageDoc | null } | { stopped: string } => {
         const t = thread(ctx, a.threadId);
-        const m = t && a.messageId !== undefined ? main.owned(ctx, a.messageId, a.runId) : null;
-        if (!t || (a.messageId !== undefined ? !m : a.promptMessageId !== undefined && !message(ctx, a.promptMessageId))) {
-          const now = a.messageId === undefined ? null : message(ctx, a.messageId);
-          return { stopped: now ? (now.error ?? "The pending message has its answer already") : "The prompt message was deleted" };
+        const at = t && a.messageId !== undefined ? message(ctx, a.messageId) : null;
+        const m = at && main.owned(ctx, at._id, a.runId);
+        const link = { ...linkOf(a), save: String(a.save) };
+        if (t && !m && (at ? at.runId === linked(link) : a.messageId === undefined && a.again)) {
+          const before = savedBefore(ctx, t._id, a, at);
+          if (before) return before;
         }
-        const reply = a.promptMessageId !== undefined && a.replyKey !== undefined ? { key: a.replyKey, to: a.promptMessageId } : undefined;
+        if (!t || (a.messageId !== undefined ? !m : link.to && !message(ctx, link.to))) return { stopped: at ? (at.error ?? "The pending message has its answer already") : "The prompt message was deleted" };
         const who = { userId: a.userId || t.userId, agentName: a.agentName };
-        const given = a.messages.map((x) => rowOf(x, who, undefined, reply));
+        const given = a.messages.map((x) => rowOf(x, who));
         const messages: MessageDoc[] = [];
         if (m && given[0]) {
           main.clearDeltas(ctx, m);
-          ctx.db.patch(m._id, { ...given[0].row, runId: undefined });
+          ctx.db.patch(m._id, { ...given[0].row, runId: linked(link) });
           const row = ctx.db.get(m._id)!;
           writeDetails(ctx, row, given[0].details, false);
           messages.push(docOf(ctx, row, given[0].details));
         }
         let step = given.length > messages.length || a.next ? (lastOf(ctx, t._id, a.order)?.stepOrder ?? -1) : 0;
-        for (const x of given.slice(messages.length)) messages.push(insertRow(ctx, t._id, { order: a.order, stepOrder: ++step }, x));
+        for (const x of given.slice(messages.length)) messages.push(insertRow(ctx, t._id, { order: a.order, stepOrder: ++step }, x, link));
         const usage = given.reduce((sum, x) => (x.usage ? main.addUsage(sum, x.usage) : sum), t.usage);
         ctx.db.patch(t._id, { updatedAt: ctx.now, ...(usage !== t.usage ? { usage } : {}) });
         return { messages, pending: a.next ? openStep(ctx, t._id, { order: a.order, stepOrder: step + 1 }, who, a.runId) : null };
@@ -525,6 +728,8 @@ const functions = {
         paginationOpts: v.optional(paginationOptsValidator),
         statuses: v.optional(v.array(vMessageStatus)),
         upToAndIncludingMessageId: v.optional(v.string()),
+        /** For a model: without the sealed messages, which say nothing here, and not up to one of them. */
+        forModel: v.optional(v.boolean()),
       },
       handler: (ctx, a): PaginationResult<MessageDoc> => {
         const t = ctx.db.normalizeId("threads", a.threadId);
@@ -532,22 +737,25 @@ const functions = {
         // Bounds the orders, not the steps, and keeps the tool messages of its own order: as Convex.
         const last = a.upToAndIncludingMessageId === undefined ? undefined : message(ctx, a.upToAndIncludingMessageId);
         const upTo = last?.thread === t ? last.order : undefined;
+        if (a.forModel && last && isSealed(last)) throw sealedPrompt(last._id);
         const tools = (m: Row) => m.role === "tool" || (m.role === "assistant" && m.parts.some((p) => p.type === "tool-call"));
         return pageOf(
           ctx,
           () => ctx.db.query("messages").withIndex("by_thread", (q) => (upTo === undefined ? q.eq("thread", t) : q.eq("thread", t).lte("order", upTo))).order(a.order),
-          (m) => (!a.statuses || a.statuses.includes(STATUS[m.status])) && !(a.excludeToolMessages && m.order !== upTo && tools(m)),
+          (m) => !(a.forModel && isSealed(m)) && (!a.statuses || a.statuses.includes(STATUS[m.status])) && !(a.excludeToolMessages && m.order !== upTo && tools(m)),
           a.paginationOpts ?? { numItems: 100, cursor: null },
         );
       },
     }),
 
     getMessagesByIds: query({
-      args: { messageIds: v.array(v.string()), threadId: v.optional(v.string()), userId: v.optional(v.string()) },
+      args: { messageIds: v.array(v.string()), threadId: v.optional(v.string()), userId: v.optional(v.string()), forModel: v.optional(v.boolean()) },
       handler: (ctx, a): Array<MessageDoc | null> =>
         a.messageIds.map((id) => {
           const m = message(ctx, id);
-          return m && (a.threadId === undefined || m.thread === a.threadId) && (a.userId === undefined || m.userId === a.userId) ? docOf(ctx, m) : null;
+          if (!m || (a.threadId !== undefined && m.thread !== a.threadId) || (a.userId !== undefined && m.userId !== a.userId)) return null;
+          if (a.forModel && isSealed(m)) throw sealedPrompt(id);
+          return docOf(ctx, m);
         }),
     }),
 
@@ -558,7 +766,7 @@ const functions = {
         const m = message(ctx, a.messageId);
         if (!m) throw bad(`message ${a.messageId} not found`);
         if (STATUS[m.status] === "pending") throw bad(`message ${a.messageId} is pending: its generation ends it`);
-        if (m.sealed !== undefined || m.sealedAt !== undefined) throw bad(`message ${a.messageId} is sealed (zeroAccessHistory): its content is not changed here`);
+        if (isSealed(m)) throw bad(`message ${a.messageId} is sealed (zeroAccessHistory): its content is not changed here`);
         const { message: given, status, error, model, provider, finishReason, ...fields } = a.patch;
         const before = detailsOf(ctx, m);
         const stored = given && storedMessage(given);
@@ -594,7 +802,7 @@ const functions = {
         if (t === null) return [];
         const target = a.targetMessageId === undefined ? null : message(ctx, a.targetMessageId);
         const before = (m: Row) => !target || m.thread !== target.thread || m.order < target.order || (m.order === target.order && m.stepOrder < target.stepOrder);
-        const usable = (m: Row) => m.status === "success" && !isTool({ role: m.role, content: m.parts }) && before(m);
+        const usable = (m: Row) => m.status === "success" && !isSealed(m) && !isTool({ role: m.role, content: m.parts }) && before(m);
         // The filter comes after the index: more is taken while it leaves too few.
         for (let n = a.limit * 2; ; n *= 2) {
           const hits = main.takeWithin(ctx, (k) => ctx.db.query("messages").withSearchIndex("search_text", (q) => (t ? q.search("text", a.text).eq("thread", t) : q.search("text", a.text).eq("userId", user!))).take(k), n);
