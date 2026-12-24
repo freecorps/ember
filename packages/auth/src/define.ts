@@ -13,7 +13,7 @@
 import type { BetterAuthOptions } from "better-auth";
 import { commandClassesOf, type EmberAuthCommands } from "./command-classes.ts";
 import { installFetchTimeout } from "./fetch-timeout.ts";
-import { prewarmOf, type PrewarmOption } from "./minted.ts";
+import { prewarmOf } from "./minted.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
 import type { ReservedClaim } from "./refresh/claims.ts";
 import { claimsVersionOf, refreshOptionsOf, type RefreshSettings } from "./refresh/options.ts";
@@ -158,7 +158,7 @@ export interface EmberAuthExtras {
    * request to the shard, at most once per 30 s and shard in each Worker isolate, after the answer. A kind listed here is
    * woken for every user with the claim, which makes a shard that has never been used: list only kinds the app opens with.
    */
-  prewarm?: PrewarmOption;
+  prewarm?: false | Readonly<Record<string, string>>;
 }
 
 /** Options Ember owns; setting them in auth.config.ts is an error. */
