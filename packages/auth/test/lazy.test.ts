@@ -52,7 +52,7 @@ describe("emberAuthLazy", () => {
   let sessionToken = "";
 
   it("static settings come from the config (value form) and not from the function form", () => {
-    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: true, worker: { hasher: "default" } });
+    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: 300, worker: { hasher: "default" } });
     expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", worker: { hasher: "default" } });
     expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", worker: { hasher: "default" } });
     expect(authStaticSettings(defineAuth({ basePath: "/auth", baseURL: "https://x.test", session: { cookieCache: { enabled: true, strategy: "jwe" } } }))).toEqual({

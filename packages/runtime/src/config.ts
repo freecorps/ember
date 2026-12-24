@@ -83,6 +83,12 @@ export interface EmberAuthHook {
    */
   verify(token: string, opts?: EmberAuthVerifyOptions): Promise<Identity | null> | Identity | null;
   /**
+   * Whether the `exp` of an opaque token's identity says how long that answer holds, not when the token ends (#651): a
+   * socket on such a token has the shard call `verify` with it again around `exp` (docs/design/contracts.md "Renewal").
+   * Absent or false: the token ends at `exp`, and its client is asked for another. A JWT is never asked about again.
+   */
+  renews?(): boolean;
+  /**
    * Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. `ctx`: the request's,
    * for work that outlives the answer (`ember.refresh`'s background feed refreshes).
    */

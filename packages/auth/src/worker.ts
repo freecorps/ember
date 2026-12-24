@@ -465,6 +465,8 @@ export interface EmberAuth {
    * reach, #424). A caller that is not the Ember Worker fails closed on that throw (a 500 unless it answers 503 itself).
    */
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
+  /** `EmberAuthHook.renews`: true with `ember.claims`, whose session identities end after `ember.jwtTtl` (#651). */
+  renews(): boolean;
   /** Always the authoritative DO lookup (revocation-exact). Null or `AuthUnavailable`, as `verify`. */
   verifySensitive(token: string): Promise<Identity | null>;
   /** The request's bearer, cookie cache or session cookie. Null or `AuthUnavailable`, as `verify`. */
@@ -3011,6 +3013,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     fetchGated: (request: Request, env?: AuthEnv, ctx?: WaitUntil, rateLimitChecked?: boolean) => fetchHandler(request, env, true, ctx, rateLimitChecked),
     /** `EmberAuthHook.verify`: JWT → cookie-cache value → session token. */
     verify: (token: string, o?: VerifyOptions): Promise<Identity | null> => getVerifier().verify(token, o),
+    renews: () => staticSettings.appClaims !== undefined,
     verifySensitive: (token: string) => getVerifier().verify(token, { sensitive: true }),
     verifyRequest: (request: Request, o?: VerifyOptions) => getVerifier().verifyRequest(request, o),
     verifyDetailed: (token: string, o?: VerifyOptions): Promise<VerifyResult | null> => getVerifier().verifyDetailed(token, o),

@@ -96,9 +96,10 @@ export interface VerifierConfig {
   sensitive?: boolean;
   /**
    * The app has `ember.claims`: (b) is not used, since a cookie cache has none of what it returns (#651). A cached session
-   * is looked up instead, as for `sensitive`.
+   * is looked up instead, as for `sensitive`. The value is how long, in seconds, what a session token answered may be used
+   * (`ember.jwtTtl`): its identity ends then, or with the session, as a JWT minted now would.
    */
-  appClaims?: boolean;
+  appClaims?: number;
   /** Can the lookup resolve `{ sessionId }`? (false for SSO: sensitive + JWT fails closed, unless `sessionCheck`). */
   lookupBySessionId?: boolean;
   /**
@@ -153,7 +154,8 @@ export function classifyToken(token: string): TokenKind {
   return "session-token";
 }
 
-const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined): Identity => {
+/** `until`: the latest `exp` it may have (`VerifierConfig.appClaims`). */
+const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined, until = Infinity): Identity => {
   const claims: Record<string, unknown> = { ...s.claims, sid: s.sessionId };
   if (!s.claims) {
     if (s.email !== undefined) claims.email = s.email;
@@ -161,7 +163,7 @@ const sessionIdentity = (s: SessionInfo, issuer: string | null | undefined): Ide
     if (s.emailVerified !== undefined) claims.emailVerified = s.emailVerified;
     if (s.org) claims.org = s.org;
   }
-  const id: Identity = { subject: s.userId, exp: Math.floor(s.expiresAt / 1000), claims };
+  const id: Identity = { subject: s.userId, exp: Math.min(Math.floor(s.expiresAt / 1000), until), claims };
   if (issuer) id.issuer = issuer;
   return id;
 };
@@ -413,7 +415,8 @@ export function createVerifier(cfg: VerifierConfig) {
     const s = await cfg.lookup(q);
     if (!s || s.expiresAt <= now()) return null;
     if (expectUser !== undefined && s.userId !== expectUser) return null;
-    return { identity: sessionIdentity(s, cfg.issuer), via: "session" };
+    const until = cfg.appClaims === undefined ? undefined : Math.floor(now() / 1000) + cfg.appClaims;
+    return { identity: sessionIdentity(s, cfg.issuer, until), via: "session" };
   }
 
   async function cookieCachePayload(headers: Headers, secure: boolean | "both") {

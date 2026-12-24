@@ -221,8 +221,11 @@ export interface AuthStaticSettings {
   /** `baseURL` of the config when it is a string (the issuer falls back to it after `EMBER_AUTH_URL`). */
   baseURL?: string;
   cookieStrategy: "jwe" | "compact";
-  /** The config has `ember.claims`: the Worker takes no identity from a cookie cache, which lacks them (#651). */
-  appClaims?: true;
+  /**
+   * The config has `ember.claims`: the Worker takes no identity from a cookie cache, which lacks them (#651). In seconds,
+   * how long they may be used: `ember.jwtTtl`, or its default where that is an absolute time.
+   */
+  appClaims?: number;
   /**
    * The oauth-provider plugin is on: it answers the issuer metadata (`/.well-known/openid-configuration`,
    * `/.well-known/oauth-authorization-server`) at the origin's root, outside `basePath`, where OAuth clients look for it.
@@ -288,6 +291,12 @@ export function isAuthPath(path: string, s: AuthStaticSettings): boolean {
   return s.issuerMetadata === true && ISSUER_METADATA_PATHS.has(path);
 }
 
+/** `AuthStaticSettings.appClaims`: `ember.jwtTtl` in seconds; a time that is no lifetime (a number, one in the past) counts as the default. */
+const claimsTtl = (jwtTtl: unknown): number => {
+  const s = jwtTtlSeconds(jwtTtl);
+  return s !== null && s > 0 ? s : jwtTtlSeconds(undefined)!;
+};
+
 /** From a resolved Better Auth config (`EmberAuthConfig`, the value form). */
 export function staticSettingsOfResolved(config: {
   basePath?: string | undefined;
@@ -313,7 +322,7 @@ export function staticSettingsOfResolved(config: {
     basePath: authBasePath(config.basePath),
     ...(typeof config.baseURL === "string" ? { baseURL: config.baseURL } : {}),
     cookieStrategy: config.session?.cookieCache?.strategy === "jwe" ? "jwe" : "compact",
-    ...(config.ember?.claims ? { appClaims: true as const } : {}),
+    ...(config.ember?.claims ? { appClaims: claimsTtl(config.ember.jwtTtl) } : {}),
     ...(config.plugins?.some((p) => p?.id === "oauth-provider") ? { issuerMetadata: true as const } : {}),
     // `userPasswordHooks`: the config's hooks are used only when it gives both.
     worker: {
@@ -384,7 +393,7 @@ export function makeVerifier(o: {
     },
     cookie: { secret: secretOf(o.settings, o.env), prefix: o.project, strategy: o.config.cookieStrategy },
     lookup: (q) => o.stub(q).lookupSession(q),
-    ...(o.config.appClaims ? { appClaims: true } : {}),
+    ...(o.config.appClaims ? { appClaims: o.config.appClaims } : {}),
     ...(o.settings.sensitive !== undefined ? { sensitive: o.settings.sensitive } : {}),
   });
 }

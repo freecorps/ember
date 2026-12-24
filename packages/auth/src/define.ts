@@ -71,10 +71,11 @@ export interface EmberAuthExtras {
    * Extra claims of the identity (keep them small: they ride along with every request / socket). It runs in the Auth DO,
    * for each JWT minted and each check of a session (a session token, a cookie, an API key, `sensitive`): the same user and
    * session give the same claims whichever credential came (#651). A throw mints nothing and answers 503. Registered JWT
-   * names (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) and `sid` are dropped: Ember sets them itself.
+   * names (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) and `sid` are dropped: Ember sets them itself. A WebSocket on a
+   * session token asks again before `jwtTtl` has passed, so a changed claim counts there within `jwtTtl` too.
    */
   claims?: (session: AuthSession) => Record<string, unknown> | Promise<Record<string, unknown>>;
-  /** JWT lifetime. Default "5m" (PLAN §9). */
+  /** JWT lifetime, and how long the claims of `claims` are used for any other credential. Default "5m" (PLAN §9). */
   jwtTtl?: string | number;
   /** Cookie-cache lifetime in seconds. Default 300. */
   cookieCacheMaxAge?: number;

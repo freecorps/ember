@@ -87,6 +87,8 @@ export interface EmberAuthLazy {
   fetch(request: Request, env?: AuthEnv, ctx?: WaitUntil): Promise<Response | null>;
   /** See `EmberAuth.verify`: null when invalid, `AuthUnavailable` thrown when it could not be checked (#424); every `verify*` alike. */
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
+  /** See `EmberAuth.renews`; true while the config is not known (its function form, before the first load). */
+  renews(): boolean;
   verifySensitive(token: string): Promise<Identity | null>;
   verifyRequest(request: Request, o?: VerifyOptions): Promise<Identity | null>;
   verifyDetailed(token: string, o?: VerifyOptions): Promise<VerifyResult | null>;
@@ -519,6 +521,7 @@ export function emberAuthLazy(
       return send(forward, env, ctx, plan, r.shard, r.opts);
     },
     verify: async (token, o) => (await getVerifier()).verify(token, o),
+    renews: () => (loaded ? loaded.renews() : active ? active.appClaims !== undefined : true),
     verifySensitive: async (token) => (await getVerifier()).verify(token, { sensitive: true }),
     verifyRequest: async (request, o) => (await getVerifier()).verifyRequest(request, o),
     verifyDetailed: async (token, o) => (await getVerifier()).verifyDetailed(token, o),
