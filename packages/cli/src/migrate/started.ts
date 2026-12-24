@@ -33,7 +33,7 @@ import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
 import { testOf } from "./held.ts";
 import { ownCtx } from "./own-ctx.ts";
-import { clash, Database, type SharedRow } from "./touches.ts";
+import { clash, Database, type SharedRow, type Touches } from "./touches.ts";
 
 /** Why a function stays async: `verb` and `klass.why` are the sentence ("uses `p` ..."). */
 export interface Started {
@@ -655,9 +655,16 @@ export class StartedCalls {
   keepsCtx(n: ts.Node): ts.Node | undefined {
     return this.db.keepsCtx(n);
   }
+  ofKeeper(n: ts.Node, isLater: boolean): ts.Node | undefined {
+    return this.db.ofKeeper(n, isLater);
+  }
   /** Whether Convex does `n` whole where it is called too: a call on the ctx. Only its error comes later. */
   isAtOnce(n: ts.Expression): boolean {
     return this.db.isAtOnce(n);
+  }
+  /** What `n` reads, writes and changes as it runs. */
+  touches(n: ts.Node): Touches {
+    return this.db.of(n);
   }
   /** Whether `n` only reads, and what it reads besides tables cannot be changed. */
   onlyReads(n: ts.Node): boolean {

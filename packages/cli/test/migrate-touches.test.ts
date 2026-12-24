@@ -254,6 +254,10 @@ const EFFECTS: Record<string, Effect> = {
   "a method of what makes a `Proxy` of all that it has": log("void named.title;", "interface Listing { (): void; title: string }\ninterface Lists { list: Listing }\ndeclare const plain: Lists;\nconst wrap = <T extends object>(x: T): T => new Proxy(x, { get(target, k) { LOG.n++; return wrap(Reflect.get(target, k, target) as object); } });\nconst named: { title: string } = wrap(plain).list;\n"),
   "a method of what makes a `Proxy` of all that is a function": log("void named.title;", "interface Listing { (): void; title: string }\ninterface Lists { list: Listing }\ndeclare const plain: Lists;\nconst wrap = <T extends object>(x: T): T => new Proxy(x, { get(target, k) { LOG.n++; const value = Reflect.get(target, k, target) as unknown; if (typeof value !== \"function\") return value; return wrap(value); } });\nconst named: { title: string } = wrap(plain).list;\n"),
   "a `Proxy` of what a row has, behind the type of a row": log("void row.title;", `interface Titled { title: string }\ninterface Row extends Titled { _id: string & { __tableName: "docs" } }\nconst titled: Titled = new Proxy<Titled>({ title: "a" }, ${TRAPS});\nconst row = titled as Row;\n`),
+  "an accessor that a constructor puts on what is a row in the end": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\nclass Base { constructor() { Object.defineProperty(this, "title", { get: () => { LOG.n++; return "a"; } }); } save(): void {} }\nclass Model extends Base { _id = "docs:a" as Row["_id"]; declare title: string; }\nrows.push(new Model());\n`),
+  "a `Proxy` that a constructor gives for what is a row in the end": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\nclass Base { constructor() { return new Proxy(this, ${TRAPS}); } save(): void {} }\nclass Model extends Base { _id = "docs:a" as Row["_id"]; title = "a"; }\nrows.push(new Model());\n`),
+  "a `Proxy` that is given an id later": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\ninterface Titled { title: string; save(): void }\nconst watch = <T extends object>(x: T): T => new Proxy(x, ${TRAPS});\nrows.push(Object.assign(watch<Titled>({ title: "a", save() {} }), { _id: "docs:a" as Row["_id"] }));\n`),
+  "an accessor that a function puts on what has an id too": log("void rows[0]!.title;", `interface Row { _id: string & { __tableName: "docs" }; title: string }\nconst rows: Row[] = [];\ninterface Titled { title: string; save(): void }\nfunction count(x: Titled) { Object.defineProperty(x, "title", { get: () => { LOG.n++; return "a"; } }); }\nconst made = { _id: "docs:a" as Row["_id"], title: "a", save() {} };\ncount(made);\nrows.push(made);\n`),
   "a `Proxy` of a list, by a number": log("void names[0];", `const names = new Proxy(["a"], ${TRAPS});\n`),
   "a `Proxy` of a list, gone over": log("for (const x of names) void x;", `const names = new Proxy(["a"], ${TRAPS});\n`),
   "a `Proxy`, in a field of a class": log("new Uses().ask();", `${CLIENT}class Uses { inner = client; ask() { return this.inner.name; } }\n`),
@@ -478,6 +482,7 @@ export type Doc<T extends string> = { _id: Id<T>; _creationTime: number; body: s
 `;
 const SERVER = `import type { Doc, Id } from "./dataModel";
 interface Query { collect(): Promise<Doc<"docs">[]>; first(): Promise<Doc<"docs"> | null> }
+export interface GenericDatabaseReader { query(t: "docs"): Query; system: { query(t: string): Query; stats: { isReady: boolean } } }
 export interface QueryCtx { db: { query(t: "docs"): Query; get(id: Id<"docs">): Promise<Doc<"docs"> | null> }; auth: { getUserIdentity(): Promise<{ subject: string } | null> } }
 export interface MutationCtx extends QueryCtx {}
 export declare const query: (f: { args: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;
@@ -489,7 +494,8 @@ export class Noise { get noise() { return ++n; } set noise(x: number) { n = x; }
 export const steps = { noisy: true, *[Symbol.iterator]() { yield ++n; } };
 `;
 /** One that traps what is read of a few objects of its own. */
-const TRAPPED = `let n = 0;
+const TRAPPED = `import type { GenericDatabaseReader } from "./_generated/server";
+let n = 0;
 interface Store { insert(table: string): void; patch(table: string, row: object): void; size: number }
 const store: Store = { insert() {}, patch() {}, size: 0 };
 function insert() { n++; }
@@ -514,7 +520,7 @@ export function narrow(db: Db): { db: Db } {
 }
 export const deep = <R extends object>(reader: R): R => new Proxy(reader, { get(target, key) { n++; const value = Reflect.get(target, key, target) as unknown; if (typeof value === "function") return value.bind(target); return typeof value === "object" && value !== null ? deep(value) : value; } });
 export const other = <R extends object>(reader: R): R => new Proxy(reader, { get(target, key) { const value = Reflect.get(target, key, target) as unknown; if (key !== "system") return typeof value === "function" ? value.bind(target) : value; return other(value as object); } });
-export const both = (db: Db) => [deep(db), other(db)];
+export const both = (db: GenericDatabaseReader) => [deep(db), other(db)];
 export const lazy = new Proxy({} as Store, { get: () => ++n }) as Store;
 Object.defineProperty(store, "size", { get: () => ++n });
 Object.setPrototypeOf(store, { drop() { n++; } });

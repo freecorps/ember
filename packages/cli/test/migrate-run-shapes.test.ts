@@ -170,6 +170,8 @@ ${f(`const runs = createRuns(); const out: unknown[] = []; for (let i = 0; i < i
     ["one of which is said to be a list", app({ ...TYPED, type: "type Runs = { tour: Tour; trip: string[] };\n", end: "return failed(runs.trip);" })],
     ["one of which is said to be a list, by a helper too", app({ ...TYPED, type: "type Runs = { tour: Tour; trip: string[] };\n", more: "const ofNames = (names: string[]) => failed(names);\n", end: "return ofNames(runs.trip);" })],
     ["the rest of which has one that is said to be an object", app({ ...TYPED, type: "type Runs = { tour: Tour; trip: object };\n", end: "const { tour, ...rest } = runs; return failed(rest.trip);" })],
+    ["one of which is a number by its type only, and is given to a function", app({ make: "Object.fromEntries(NAMES.map((k) => [k, newTour()])) as Record<string, unknown> as Runs", type: "type Runs = { tour: Tour; trip: number };\n", of: "runs.tour", more: "const seen = (x: unknown): number => failed(x as object);\n", end: "return seen(runs.trip);" })],
+    ["one of which is a number by its type only, and is given to a function by another name", app({ make: "Object.fromEntries(NAMES.map((k) => [k, newTour()])) as Record<string, unknown> as Runs", type: "type Runs = { tour: Tour; trip: number };\n", of: "runs.tour", more: "const seen = (x: unknown): number => failed(x as object);\n", end: "const { trip } = runs; const one = trip; return seen(one);" })],
     ["one of which has a method that looks into it", app({ make: "Object.fromEntries(NAMES.map((k) => [k, { items: new Map(), failed() { return failed(this); } }])) as Runs", type: "type Runs = { tour: Tour & { failed(): number }; trip: Tour };\n", of: "runs.tour", end: "return runs.tour.failed();" })],
     ["one of which has a function of the app for a method", app({ make: "Object.fromEntries(NAMES.map((k) => [k, { items: new Map(), failed: ofThis }])) as Runs", type: "type Runs = { tour: Tour & { failed(): number }; trip: Tour };\n", of: "runs.tour", more: "function ofThis(this: object): number { return failed(this); }\n", end: "return runs.tour.failed();" })],
   ])("%s: hold Promises", (_, source) => {
@@ -225,10 +227,95 @@ describe("a helper of one member of the ctx, which is given something else", () 
     ["an object of a class, through another helper", `${RUNS}${Q}async function named(ctx: Pick<QueryCtx, "runQuery">, ids: ItemId[]) { return await labelsOf(ctx, ids); }\n${f("return await named(new Q(ctx), ids);", "query")}`],
     ["what a helper gives", `${RUNS}${Q}const asks = (ctx: QueryCtx) => new Q(ctx);\n${f("return await labelsOf(asks(ctx), ids);", "query")}`],
     ["an object of a class, in some calls", RUNS + Q + f("return ids.length ? await labelsOf(ctx, ids) : await labelsOf(new Q(ctx), ids);", "query")],
-  ])("%s: stays", (_, source) => {
-    const { out, why } = run(source);
-    expect(why).toMatch(/labelsOf/);
-    expect(out).toContain("export async function labelsOf(");
+    ["a variable that gets another one later", `${RUNS}${Q}${f('let q: { runQuery: QueryCtx["runQuery"] } = ctx; q = new Q(ctx); return await labelsOf(q, ids);', "query")}`],
+    ["a variable of any type that gets another one later", `${RUNS}${Q}${f("let q: any = ctx; q = new Q(ctx); return await labelsOf(q, ids);", "query")}`],
+    ["an object that is written over by `Object.assign`", RUNS + f("const c = { runQuery: ctx.runQuery }; Object.assign(c, { runQuery: async (ref: unknown, args: object) => await ctx.runQuery(ref, args) }); return await labelsOf(c, ids);", "query")],
+    ["an object that is written over by its name", RUNS + f("const c = { runQuery: ctx.runQuery }; c.runQuery = async (ref: unknown, args: object) => await ctx.runQuery(ref, args); return await labelsOf(c, ids);", "query")],
+    ["a parameter that is one by default", `${RUNS}${Q}async function mid(c: QueryCtx, ids: ItemId[], q: { runQuery: QueryCtx["runQuery"] } = new Q(c)) { return await labelsOf(q, ids); }\n${f("return await mid(ctx, ids);", "query")}`],
+    ["the elements of a list, by the name of the function", LABELS('{ runQuery: QueryCtx["runQuery"] }', "await ctx.runQuery(refs.byIds, { ids: [] })").replace("ids: ItemId[]", "_at: number") + Q + f("return await Promise.all([new Q(ctx)].map(labelsOf));", "query")],
+    ["an object that is said to be a ctx, in another one", `${RUNS}${Q}async function mid(i: { ctx: QueryCtx }, ids: ItemId[]) { return await labelsOf(i.ctx, ids); }\n${f("const q = new Q(ctx); return await mid({ ctx: { db: ctx.db, runQuery: (r, a) => q.runQuery(r, a) } }, ids);", "query")}`],
+    ["an object that is said to be a ctx, in a field that a constructor names", `${RUNS}${Q}class Labels { constructor(readonly ctx: QueryCtx) {} async of(ids: ItemId[]) { return await labelsOf(this.ctx, ids); } }\n${f("const q = new Q(ctx); return await new Labels({ db: ctx.db, runQuery: (r, a) => q.runQuery(r, a) }).of(ids);", "query")}`],
+    ["an object that is said to be a ctx, in a field that is written", `${RUNS}${Q}class Labels { ctx: QueryCtx; constructor(c: QueryCtx) { this.ctx = c; } async of(ids: ItemId[]) { return await labelsOf(this.ctx, ids); } }\n${f("const q = new Q(ctx); return await new Labels({ db: ctx.db, runQuery: (r, a) => q.runQuery(r, a) }).of(ids);", "query")}`],
+    ["an object of a class, by a cast to any", `${RUNS}${Q}async function mid(c: QueryCtx, ids: ItemId[]) { return await labelsOf(c, ids); }\n${f("return await mid(new Q(ctx) as any, ids);", "query")}`],
+    ["an object of a class, by a cast in another one", `${RUNS}${Q}async function mid(i: { ctx: QueryCtx }, ids: ItemId[]) { return await labelsOf(i.ctx, ids); }\n${f("return await mid({ ctx: new Q(ctx) as unknown as QueryCtx }, ids);", "query")}`],
+  ])("%s: an item where it is given, and the helper converts", (_, source) => {
+    const { out, why } = run(`${source}export const plain = query({ args: {}, handler: async (ctx: QueryCtx, { ids }: { ids: ItemId[] }) => (await ctx.db.get(ids[0]!)) as unknown });\n`);
+    expect(why.split("\n")).toHaveLength(1);
+    expect(why).toMatch(/is what `(labelsOf|named|mid)` \(a\.ts:\d+\) gets for its `ctx`, and it is not known to be the one that Ember makes/);
+    expect(out).toContain("export function labelsOf(");
+  });
+  it("one call that gives another one takes nothing from the others", () => {
+    const { out, why } = run(`${RUNS}${Q}${f("return await labelsOf(new Q(ctx), ids);", "query", "odd")}${f("return await labelsOf(ctx, ids);", "query")}`);
+    expect(why).toMatch(/^`new Q\(ctx\)` is what `labelsOf` \(a\.ts:\d+\) gets/);
+    expect(out).toMatch(/export const f = query\(\{ args: \{\}, handler: \(ctx/);
+  });
+});
+
+
+describe("a ctx that the app gives with members of its own, or in an object", () => {
+  const NOTE = 'async function note(ctx: Pick<MutationCtx, "db">, name: string): Promise<number> { const rows = (await ctx.db.query("logs").collect()) as Item[]; await ctx.db.insert("logs", { name }); return rows.length; }\n';
+  const PLAIN = 'export const plain = mutation({ args: {}, handler: async (ctx: MutationCtx, { name }: { name: string }) => { await note(ctx, name); } });\n';
+  const INSERT = `const insert = (async (table: string, value: object) => { if (table !== "logs") return await (db.insert as Fn)(table, value); return await (db.insert as Fn)(table, { ...value, by }); }) as MutationCtx["db"]["insert"];`;
+  const TRAP = 'if (p === "insert") return insert; const v = Reflect.get(t, p, r); return typeof v === "function" ? v.bind(t) : v;';
+  const stamped = ({ own = INSERT, trap = TRAP, head = "function stamped<Ctx extends MutationCtx>(ctx: Ctx, by: string): Ctx", traps = "", back = "return { ...ctx, db: wrapped };" } = {}) =>
+    `${NOTE}type Fn = (...args: any[]) => Promise<any>;\n${head} {\n  const db = ctx.db;\n  ${own}\n  const wrapped = new Proxy(db, { get(t, p, r) { ${trap} }${traps} });\n  ${back}\n}\n`;
+  const go = f('const audited = stamped(ctx, "me"); const out: unknown[] = []; for (const k of ids) out.push(await note(audited, k)); out.push(await note(ctx, id)); return [...out, ...(await ctx.db.query("logs").collect())];');
+
+  it.each<[string, string]>([
+    ["what a wrapper gives", stamped() + go],
+    ["what a wrapper of a named type gives, its database taken out of the ctx", stamped({ head: "function stamped(ctx: MutationCtx, by: string): MutationCtx" }).replace("const db = ctx.db;", "const { db } = ctx;") + go],
+    ["the same with the member as it is, and more on the ctx", stamped({ trap: 'if (p === "insert") { return insert; } return Reflect.get(t, p);', back: "return { ...ctx, by, db: wrapped };" }) + go],
+    ["what a wrapper gives, one of whose functions looks at what it wrote", stamped({ own: 'const insert = (async (table: string, value: object) => { const id = await (db.insert as Fn)(table, { ...value, by }); return id as string; }) as MutationCtx["db"]["insert"];' }) + go],
+    ["what a wrapper gives, through functions of a record", `${stamped()}const RUN: Record<string, (ctx: MutationCtx, k: ItemId) => Promise<number>> = { a: async (ctx, k) => await note(ctx, k), b: async (ctx, k) => (await note(ctx, k)) + 1 };\n${f('const audited = stamped(ctx, "me"); const out: unknown[] = []; for (const k of ids) out.push(await RUN[k === id ? "a" : "b"]!(audited, k)); return [...out, ...(await ctx.db.query("logs").collect())];')}`],
+    ["what a wrapper gives of what a wrapper gives", stamped() + f('const twice = stamped(stamped(ctx, "me"), "you"); const out: unknown[] = []; for (const k of ids) out.push(await note(twice, k)); return [...out, ...(await ctx.db.query("logs").collect())];')],
+    ["the ctx, out of an object", `${NOTE}type Input = { ctx: MutationCtx; k: ItemId };\nconst RULES: Record<string, { run: (i: Input) => Promise<number> }> = { a: { run: async ({ ctx, k }) => await note(ctx, k) }, b: { run: async (input) => { const { ctx, k } = input; return (await note(ctx, k)) + 1; } } };\n${f('const out: unknown[] = []; for (const k of ids) out.push(await RULES[k === id ? "a" : "b"]!.run({ ctx, k })); return out;')}`],
+    ["the ctx, out of an object that has a part of it by its type", `${NOTE}async function named({ ctx, k }: { ctx: Pick<MutationCtx, "db">; k: ItemId }) { return await note(ctx, k); }\n${f("const out: unknown[] = []; for (const k of ids) out.push(await named({ ctx, k })); return out;")}`],
+    ["the ctx, in a closure", `${NOTE}async function each(ctx: Pick<MutationCtx, "db">, ids: ItemId[]) { const one = async (k: ItemId) => await note(ctx, k); const out: number[] = []; for (const k of ids) out.push(await one(k)); return out; }\n${f("return await each(ctx, ids);")}`],
+    ["the ctx, by a type that extends it", `${NOTE}async function named<C extends MutationCtx>(ctx: C, k: ItemId) { return await note(ctx, k); }\n${f("const out: unknown[] = []; for (const k of ids) out.push(await named(ctx, k)); return out;")}`],
+  ])("%s: converts", async (_, source) => {
+    expect(await converts(source)).toContain("function note(ctx");
+  });
+  it("the ctx that a package gives a function of a mutation: does not hold back the others", () => {
+    const { out, why } = run(`import { Migrations } from "@convex-dev/migrations";\nimport { components } from "./_generated/api";\n${NOTE}const migrations = new Migrations(components.migrations);\nexport const fill = migrations.define({ table: "items", migrateOne: async (ctx, row) => { await note(ctx, row.name); } });\n${PLAIN}`);
+    expect(why).not.toMatch(/its `ctx`/);
+    expect(out).toContain("\nfunction note(ctx");
+  });
+  const MORE = /`stamped\(ctx, "me"\)` is what `note` \(a\.ts:\d+\) gets for its `ctx`, and it has `insert` \(a\.ts:\d+\), which does more than the `ctx\.db\.insert` that it is asked for/;
+  const OTHER = /is what `note` \(a\.ts:\d+\) gets for its `ctx`, and it is not known to be the one that Ember makes/;
+  it.each<[string, string, RegExp]>([
+    ["what it puts there waits for something else", stamped({ own: INSERT.replace("{ if", '{ await fetch("https://x.test"); if') }), /insert mixes database access and I\/O[^]*`stamped\(ctx, "me"\)` is what `note` \(a\.ts:\d+\) gets for its `ctx`, and it has `insert` \(a\.ts:\d+\), which stays async/],
+    ["what it puts there writes something else after it", stamped({ own: INSERT.replace(/return await (.*?);/g, 'const r = await $1; await db.insert("items", { name: "more" }); return r;') }), MORE],
+    ["what it puts there writes something else before it", stamped({ own: INSERT.replace("{ if", '{ await db.insert("items", { name: "more" }); if') }), MORE],
+    ["what it puts there reads", stamped({ own: INSERT.replace("{ if", '{ const n = (await db.query("items").collect()).length; if (n > 9) return "x"; if') }), MORE],
+    ["what it puts there writes twice", stamped({ own: INSERT.replace("{ if", "{ await (db.insert as Fn)(table, value); if") }), MORE],
+    ["what it puts there writes to a table of its own choice", stamped({ own: INSERT.replace("(table, value); return", '("logs", value); return') }), MORE],
+    ["what it puts there keeps what it is given", stamped({ own: INSERT.replace("{ if", "{ seen.push(table); if") }).replace("function stamped", "const seen: string[] = [];\nfunction stamped"), /`stamped\(ctx, "me"\)` is what `note` \(a\.ts:\d+\) gets for its `ctx`, and it has `insert` \(a\.ts:\d+\), which stays async/],
+    ["every other member goes through a function of the app", stamped({ trap: 'if (p === "insert") return insert; return async (...args: any[]) => await (t as any)[p](...args);' }), OTHER],
+    ["another member is not the database's", stamped({ trap: 'if (p === "insert") return insert; return Reflect.get(other, p);' }).replace("function stamped", "const other: any = { query: async () => [] };\nfunction stamped"), OTHER],
+    ["it asks more than the name", stamped({ trap: `if (p === "insert" && by) return insert; ${TRAP.slice(TRAP.indexOf("const v"))}` }), OTHER],
+    ["it has another trap", stamped({ traps: ", has() { return true; }" }), OTHER],
+    ["it is a proxy of another object", stamped().replace("new Proxy(db, {", "new Proxy(other, {").replace("function stamped", "const other: any = { query: async () => [] };\nfunction stamped"), OTHER],
+    ["it puts the ctx's own members after its own", stamped({ back: "return { db: wrapped, ...ctx };" }), OTHER],
+    ["it puts another member there", stamped({ back: "return { ...ctx, db: wrapped, runQuery: async (r: unknown, a: object) => await ctx.runQuery(r, a) };" }), OTHER],
+    ["it gives something else in some calls", stamped({ back: "if (!by) return other;\n  return { ...ctx, db: wrapped };" }).replace("function stamped", "const other: any = {};\nfunction stamped"), OTHER],
+    ["what it puts there is written again", stamped({ own: `${INSERT.replace("const insert", "let insert")} if (!by) insert = db.insert;` }), OTHER],
+    ["what it puts there is kept elsewhere too", stamped({ back: "kept.push(insert);\n  return { ...ctx, db: wrapped };" }).replace("function stamped", "const kept: unknown[] = [];\nfunction stamped"), OTHER],
+    ["what it puts there may be a function that is not seen", stamped({ own: 'const insert = pick(db) as MutationCtx["db"]["insert"];' }).replace("function stamped", "const pick = (db: any) => (globalThis as any).insert ?? db.insert;\nfunction stamped"), OTHER],
+    ["an action calls it too", `${stamped()}export const act = action({ args: {}, handler: async (ctx) => { stamped(ctx as any, "x"); return 1; } });\n`, OTHER],
+  ])("a wrapper, when %s: an item", (_, source, why) => {
+    const { out, why: said } = run(`${source}${f('return await note(stamped(ctx, "me"), id);')}${PLAIN}`);
+    expect(said).toMatch(why);
+    expect(out).toContain("\nfunction note(ctx");
+  });
+  it("what waits is told where who takes a whole ctx is given it, too", () => {
+    const { why } = run(`${stamped({ own: INSERT.replace("{ if", '{ await fetch("https://x.test"); if') })}async function whole(ctx: MutationCtx, k: ItemId) { await ctx.db.insert("logs", { name: k }); }\n${f('await whole(stamped(ctx, "me"), id); return 1;')}`);
+    expect(why).toMatch(/`stamped\(ctx, "me"\)` is what `whole` \(a\.ts:\d+\) gets for its `ctx`, and it has `insert`/);
+  });
+  it("something else, out of an object and through helpers: one item, where it is written", () => {
+    const Q = 'class Q { db: any; constructor(readonly inner: MutationCtx) { this.db = { query: () => inner.db.query("items"), insert: async () => "x" }; } }\n';
+    const { out, why } = run(`${NOTE}${Q}async function inner(ctx: Pick<MutationCtx, "db">, k: ItemId) { return await note(ctx, k); }\nasync function named({ ctx, k }: { ctx: Pick<MutationCtx, "db">; k: ItemId }) { return await inner(ctx, k); }\n${f("return [await named({ ctx, k: id }), await named({ ctx: new Q(ctx), k: id })];")}`);
+    expect(why).toMatch(/^`new Q\(ctx\)` is what `inner` \(a\.ts:\d+\) gets for its `ctx`, and it is not known[^\n]*$/);
+    expect(out).toContain("\nfunction note(ctx");
   });
 });
 
@@ -284,6 +371,9 @@ export const f = own({ args: {}, handler: async (ctx: MutationCtx, ${ARGS}) => {
     ["and a row is written afterwards, whose trigger adds too", app({ after: 'await ctx.db.insert("logs", { name: "x" }); return 1;' })],
     ["and a helper is given the ctx before and afterwards", app({ before: "const first = await sure(ctx, id); const { db } = ctx; const all = await countOf({ ctx, id });", after: "const d = await sure(ctx, id); await db.patch(id, { name: first.name + all }); return d.name;", more: "async function countOf({ ctx, id }: { ctx: MutationCtx; id: ItemId }): Promise<number> { return (await sure(ctx, id)).name.length; }\n" })],
     ["in a helper, whose caller goes on with its own rows", app({ before: "await quiet(ctx, ids);", after: "await quiet(ctx, ids); return ids.length;", more: "async function quiet(ctx: MutationCtx, ids: ItemId[]) { try { await tellAll(ctx, ids); } catch {} }\n" })],
+    ["and a component of Convex asks the ctx before, and has a name afterwards", app({ before: 'await limiter.limit(ctx, "send");', after: 'return typeof limiter;', more: 'import { RateLimiter } from "@convex-dev/rate-limiter";\nimport { components } from "./_generated/api";\nconst limiter = new RateLimiter(components.rateLimiter, {});\n' })],
+    ["and a package was given the ctx before", app({ before: 'await limiter.limit(ctx, "send");', more: 'import { Limits } from "some-limits";\nconst limiter = new Limits();\n' })],
+    ["and a package was given the ctx before, and another is asked afterwards", app({ before: 'await limiter.limit(ctx, "send");', after: 'return slug("a") as string;', more: 'import { Limits } from "some-limits";\nimport { slug } from "some-texts";\nconst limiter = new Limits();\n' })],
   ])("%s: runs all of them", (_, source) => {
     const { out, why } = run(source);
     expect(why).not.toMatch(/Promise\.all/);
@@ -315,6 +405,13 @@ export const f = own({ args: {}, handler: async (ctx: MutationCtx, ${ARGS}) => {
     ["read of what a helper of a helper kept before", app({ before: "outer(ctx); const k = keeper;", after: "return k.size();", more: "const keeper: { run?: Run; size(): number } = { size: () => keeper.run?.names.size ?? 0 };\nfunction inner(ctx: MutationCtx) { keeper.run = (ctx as unknown as RunCtx).run; }\nfunction outer(ctx: MutationCtx) { inner(ctx); }\n" })],
     ["read by the database, that a list has", app({ before: "const all: object[] = []; all.push(ctx.db); const k = keeper;", after: "return k.size(all[0]!);", more: "const RUNS = new WeakMap<object, Run>();\nconst keeper = { size: (db: object) => RUNS.get(db)?.names.size ?? 0 };\n" })],
     ["that a package may read afterwards", app({ after: "done(ctx); return 1;", more: 'import { done } from "some-runs";\n' })],
+    ["that a package kept", app({ before: "hold(ctx);", after: "return held().run.names.size;", more: 'import { hold, held } from "ctx-hold";\n' })],
+    ["that a package kept, of which the types are known", app({ before: "hold(ctx);", after: "return sizeOf();", more: 'import { hold, sizeOf } from "ctx-hold";\ndeclare module "ctx-hold" { function hold(x: object): void; function sizeOf(): number; }\n' })],
+    ["that a package kept, asked by a helper", app({ before: "hold(ctx);", after: "return size();", more: 'import { hold, held } from "ctx-hold";\nconst size = (): number => held().run.names.size;\n' })],
+    ["that a package kept, in what it gave before", app({ before: "hold(ctx); const it = held();", after: "return it.run.names.size;", more: 'import { hold, held } from "ctx-hold";\n' })],
+    ["that a package kept, by its whole name", app({ before: "pkg.hold(ctx);", after: "return pkg.last.run.names.size;", more: 'import * as pkg from "ctx-hold";\n' })],
+    ["that a package kept, by an object of it", app({ before: "box.hold(ctx);", after: "return box.last.run.names.size;", more: 'import { Box } from "ctx-hold";\nconst box = new Box();\n' })],
+    ["that a package kept where a helper gave it", app({ before: "keep(ctx);", after: "return held().run.names.size;", more: 'import { hold, held } from "ctx-hold";\nfunction keep(ctx: MutationCtx) { hold(ctx); }\n' })],
     ["that decides what the trigger does", app({ trigger: 'const run = (ctx as { run?: Run }).run; if (run && change.newDoc && !run.names.has(change.newDoc.name)) { run.names.add(change.newDoc.name); await ctx.db.patch("items:a", { name: "touched" }); }' })],
     ["whose size the trigger reads", app({ trigger: "const run = (ctx as { run?: Run }).run; if (run && change.newDoc) { const all = run.names.add(change.newDoc.name); if (all.size > 1) throw new Error(\"two\"); }" })],
     ["that the trigger takes a name out of", app({ trigger: "const run = (ctx as { run?: Run }).run; if (run && change.newDoc) run.names.delete(change.newDoc.name);" })],

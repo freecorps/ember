@@ -23,7 +23,8 @@ import type { State } from "./module-state.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
-import { givenOther, ownCtx } from "./own-ctx.ts";
+import { type CtxWrapper, ctxWrapper } from "./given-ctx.ts";
+import { ownCtx, reportOther } from "./own-ctx.ts";
 import { StartedCalls, STAYS } from "./started.ts";
 import { References } from "./references.ts";
 import { Wrapped } from "./wrapped.ts";
@@ -1595,6 +1596,26 @@ export class Analysis {
       this.at = sf;
       visit(sf);
     }
+    // 2d. Functions that give the ctx back with functions of their own on it: these are what a caller of `ctx.db.insert` calls.
+    const wrappers = new Map<FnNode, CtxWrapper>();
+    for (const sf of sources) {
+      if (!sf.text.includes("Proxy")) continue;
+      const visit = (n: ts.Node) => {
+        const w = isFnNode(n) && !this.actionHandlers.has(n) ? ctxWrapper(this, n) : undefined;
+        if (w) {
+          wrappers.set(w.fn, w);
+          this.bind(w.param.name, ["ctx"]);
+          this.bindLocals(w.fn);
+          for (const { fn, passes } of w.own) {
+            this.add(fn, "mutation", "helper", this.nameOf(fn));
+            for (const call of passes) this.passesOn.add(call);
+          }
+        }
+        ts.forEachChild(n, visit);
+      };
+      this.at = sf;
+      visit(sf);
+    }
     // 3. Nested functions, local ctx aliases; then 4. functions awaiting candidates, to a fixed point. A mixed-ctx
     // helper makes no caller a candidate (an untyped caller may be handed an ActionCtx); a pure one makes pure callers.
     for (const c of [...this.candidates.values()]) {
@@ -1631,16 +1652,14 @@ export class Analysis {
       this.at = c.node;
       if (!c.parent) this.bindLocals(c.node);
     }
-    this.others = givenOther(this);
     this.caches.find(sources);
     this.at = undefined;
     this.settle();
     this.awaits = new Awaits(this, ownCtx(this));
+    reportOther(this, wrappers);
     this.planTwins();
   }
 
-  /** The functions that are given something else than a ctx for one (own-ctx.ts). */
-  private others: ReadonlyMap<FnNode, ts.Node> = new Map();
   /** Whether an expression is a whole `ctx` of Ember's own, on which nothing of the app's is put (own-ctx.ts). */
   isOwnCtx(e: ts.Expression): boolean {
     return this.ctxPath(e)?.length === 1 && this.awaits.isOwn(e);
@@ -3034,10 +3053,11 @@ export class Analysis {
     while (root.parent) root = root.parent;
     const caller = c.role === "helper" || c.role === "transitive" || root.pure ? undefined : this.callers.unseen(c.node);
     if (caller) return [{ node: caller, why: `cannot change, since ${OTHERS} (${this.useWhat(c.node)}): in an action ${ALWAYS_TRUE}`, io: false, unseen: true }];
-    const other = this.others.get(c.node);
-    if (other) return [{ node: other, why: `is given \`${norm(other, 50)}\` (${this.where(other)}) for its \`ctx\`, which is not known to be the one that Ember makes: what it has under the same names may still be asynchronous. Give it the \`ctx\` itself, or an object that has its own members (\`{ runQuery: ctx.runQuery }\`)`, io: false }];
     return this.ownBlocks(c.node).map(({ node, klass: r, verb }) => ({ node, why: `${verb} ${r.why ?? "a Promise"}`, io: !!r.io || r.k === "unknown", ...(r.via ? { via: r.via } : {}) }));
   }
+
+  /** The calls of the database that a function which stands for them makes with what it was asked for (given-ctx.ts). */
+  readonly passesOn = new Set<ts.Node>();
 
   /**
    * The awaits and returns of `fn`'s own body that stay a Promise (given the current `sync` set), in source order; then
