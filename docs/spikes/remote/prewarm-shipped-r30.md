@@ -7,7 +7,47 @@ asleep and measures the time to the first value, with the pre-warm on and off, i
 
 Driver and app: [`scripts/prewarm-shipped.ts`](scripts/prewarm-shipped.ts) (`local | plan | remote | destroy`).
 
-**Status: approved, not run yet.** It runs on `main` after #724 was merged; the evidence names the commit.
+**Status: run on 2026-12-24, valid. Three of the four rules pass; 1b, that the pre-warm halves the cold penalty, fails.**
+
+## Result
+
+520 trials, all requests through one Cloudflare location, no failed request. Medians in ms, cold / awake:
+
+| Client | Pre-warm on | Pre-warm off | Cold penalty, on / off |
+|---|---|---|---|
+| **unknown** (200 each) | 341 / 289 | 355 / 291 | 51 / 65 |
+| **known** (60 each) | 297 / 291 | 297 / 291 | 6 / 7 |
+
+| # | Verdict | Read, with its 95 % interval |
+|---|---|---|
+| 1a | **pass** | the first value comes 14.4 ms sooner (3.7 to 24.6) |
+| 1b | **fail: more than half of the penalty is left** | 50.8 ms are left of 65.2; half would be 32.6. Over half by 18.2 ms (11.4 to 25.0) |
+| 2 | **pass** | the known client's difference is 0.6 ms (−5.0 to 5.9) |
+| 3 | **pass** | the token request takes as long: 0.0 ms (−0.8 to 0.6) |
+
+All 520 shards were asleep. With the pre-warm on, the Worker woke all 200 of the unknown client's shards, and 55 of the 60 of the known
+client's; with it off, none.
+
+**Why more than half is left (inferred, not isolated by a test).** The wake starts when the Worker sends the token's answer. The client's
+first request for the shard starts when that answer arrives, and goes through the same location. So the wake is ahead by about one round
+trip between the client and Cloudflare, plus what the client does in between, and the gain cannot be much larger than that. The known
+client shows the other end: its socket opens with the token request, 142 ms earlier, and nearly all of the wake is hidden. To halve the
+penalty for the unknown client, the wake has to start before the token is handed out, for example at the sign-in or at the change of
+organization. Nothing here tests that.
+
+**How far to trust the gain.** It was not even over the run: 2.0 ms (−5.1 to 15.1) in the first half of the trials and 25.7 (13.6 to 35.3)
+in the second. This split was looked at after the run, and is no rule of the plan. The sign of the gain is shown, its size only roughly.
+
+**Also read.** The sign-in takes as long in both groups (difference −0.8 ms, −3.0 to 2.4), which is expected: nothing is woken at it.
+The shards were left alone for 212 to 711 s, longer than the 100 s that the plan asks for.
+
+**Rows.** Cloudflare's own count is 55,740 rows written, read twice after the teardown with the same answer; the driver's reading, 5 minutes
+after the last trial, was 39,968 and came too early. The shards' own counters say 67,080 for the setup alone. The difference is
+not explained; both are far under the limit.
+
+**Teardown.** Verified by listing: no Worker, queue, bucket, database or namespace of any run of this driver is left.
+
+Evidence: [`evidence/prewarm-shipped-r30.json`](evidence/prewarm-shipped-r30.json), every trial raw, with the commit that was deployed.
 
 ## Plan (written before the run)
 
