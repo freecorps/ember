@@ -577,7 +577,7 @@ after each reload that adds a binding.
 **Which bindings, and when a walk is done.** The registry's table `due_armed(project, env, version_id, state, at)` has one
 row per environment. `state` holds the bindings every shard is armed for and, while a walk is not finished, how far it
 went: its bindings, the last shard before which every one was asked, and those of them still to ask (at most 500 names:
-with more, the walk goes on from the last that fits). A deploy walks only for the schema's bindings that are not armed,
+the groups, below, of the others count as changed, so all of theirs are asked again). A deploy walks only for the schema's bindings that are not armed,
 and only over what the recorded walk left, so one shard that never arms costs each later deploy one call, and `ember due
 arm --resume` or the next deploy goes on from any machine. A shard created before that last shard since was never asked, so the
 row keeps a digest of the names up to it for each group of about 32, and the groups in which a name is new or gone are asked

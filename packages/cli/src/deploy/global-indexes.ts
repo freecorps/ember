@@ -5,7 +5,7 @@
 import { randomBytes } from "node:crypto";
 import { compareCodePoints, globalIndexesOf, type SchemaManifest } from "@freecorps/ember-server";
 import { DeployLease } from "../deploy-lease.ts";
-import { deploymentsWith, putLive } from "../directory-losses.ts";
+import { deploymentsWith, latestVersion, onlyOwn, type OwnDeployments, putLive } from "../directory-losses.ts";
 import type { RegistryExec } from "../directory-registry.ts";
 import { type BuildOutcome, type BuildRecord, finishBuilds, type GidxArmAnswer, GIDX_VAR, type IndexBuild, type IndexRef, NOT_LISTED, readBuilds, recordLive, recordRemoval, removeIndexes, type ServedVersion, servedVersions, startBuilds, withdrawReady } from "../global-indexes.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "../shards.ts";
@@ -68,7 +68,7 @@ export interface IndexDeploy {
   /** Runs the one call that puts a version in service, under the deploy lock, once no answer can be wrong because of it. */
   goLive<T>(call: (withinMs: number) => Promise<T>): Promise<T>;
   /** The deploy is in the registry. `split`: another version still takes traffic. `own`: the deployments it made after `versionId`'s. */
-  recorded(split: boolean, versionId: string | null, own: number): Promise<void>;
+  recorded(split: boolean, versionId: string | null, own: OwnDeployments): Promise<void>;
   /**
    * The second version: `deploy` uploads it with that `EMBER_GIDX`, puts it in service through `goLive`, records it and answers its id.
    * It sends no secret: one that was changed since the first version would come back.
@@ -186,6 +186,8 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
   let withdrawn: readonly IndexRef[] = [];
   /** Cloudflare's id of the deployment in service once the first version was recorded; `overtaken`: why there is none to go on from. */
   let mine: string | null = null;
+  /** Its version: the latest upload, until somebody else uploads one. */
+  let base: string | null = null;
   let overtaken = "Cloudflare's list does not show its first version in service";
   const facts = (r: Awaited<ReturnType<typeof read>>) => JSON.stringify([[...(r?.records.values() ?? [])].map((x) => [x.id, x.build, x.removed]), r?.deployment]);
   const take = async () => {
@@ -245,13 +247,13 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
     }
   };
 
-  const recorded = async (split: boolean, versionId: string | null, own: number) => {
+  const recorded = async (split: boolean, versionId: string | null, own: OwnDeployments) => {
     // Under the lock: whatever is put in service from here on is another deploy's, also with the very same builds.
     if (twice) {
       try {
-        const all = await deploymentsWith(o.client, o.worker, (x) => putLive(x, versionId) >= own, o.sleep);
+        const all = await deploymentsWith(o.client, o.worker, (x) => putLive(x, versionId) >= own.length, o.sleep);
         const at = putLive(all, versionId);
-        if (at === own && (all[at + 1]?.id ?? null) === seen.deployment) mine = all[0]!.id;
+        if (onlyOwn(all, versionId, own) && (all[at + 1]?.id ?? null) === seen.deployment) (mine = all[0]!.id), (base = all[0]!.versions[0]!);
         else if (at >= 0) overtaken = OVERTAKEN;
       } catch (e) {
         overtaken = `Cloudflare's list of deployments could not be read (${(e as Error).message})`;
@@ -301,11 +303,18 @@ export async function planIndexDeploy(o: IndexDeployOptions): Promise<IndexDeplo
       if (report.kept.some((b) => now.get(b.id)?.build !== b.build || now.get(b.id)!.removed > b.build)) throw new Overtaken("another deploy changed a global index since its first version");
       await lease!.renew();
       const built = await startBuilds({ ...caller(), exec, lease: lease!, indexes: starts });
+      // The second version takes its secrets from the latest upload, which may be of a deploy that waits for this one's lock: its admin
+      // token would go live, though it says that nothing did. What is left is an upload between this answer and ours.
+      const latest = await latestVersion(o.client, o.worker);
+      if (latest !== base) throw new Overtaken(latest === null ? "Cloudflare did not say which version was uploaded last, and the second one takes its secrets from that" : `the version ${latest.slice(0, 8)} was uploaded since its first one, and the second one would take its secrets from that`);
+      const before = mine;
       const id = await deploy(gidxVar([...report.kept, ...built]));
       report.built = built;
       // The version is new, so the oldest deployment that has it is this one. Without this record the walk below says so, and the next deploy builds again.
       const all = await deploymentsWith(o.client, o.worker, (x) => !!x[putLive(x, id)]?.id, o.sleep);
       const d = all[putLive(all, id)];
+      const under = all[putLive(all, id) + 1];
+      if (d && under && under.id !== before) log(`  warning: global indexes: the deployment ${under.id?.slice(0, 8)} (version ${under.versions.map((v) => v.slice(0, 8)).join(" + ")}) went live right before the second version of this deploy, which replaced its code. If that code should be in service, deploy it again`);
       if (d?.id) await recordLive(exec, lease!, built, d.id);
     } catch (e) {
       if (report.built.length) return void log(`  warning: global indexes: the deployment of ${list(starts)} was not recorded (${(e as Error).message})`);
