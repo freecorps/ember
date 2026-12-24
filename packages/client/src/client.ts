@@ -131,6 +131,13 @@ export interface EmberClientOptions {
   httpFirstLimit?: number;
   /** Refresh a JWT this long before its `exp` and send `{t:"auth"}`. Default 30 s. `false` disables. */
   refreshAuthBeforeExpiryMs?: number | false;
+  /**
+   * For `@freecorps/ember-convex-compat`, not for an app: every refusal of a token is handled as one marked `revoked`.
+   * The source is asked at once with `{ fresh: true }`, then later each time, and nothing is shown, asked or written as
+   * nobody meanwhile. Its source counts the refusals and signs out (`clearAuth`).
+   * @internal
+   */
+  retryRefusedAuth?: boolean;
   /** Stable client id (else read from storage, else generated and stored). */
   clientId?: string;
   /** Errors not tied to a call (`err` without qid, failed auth refresh, ...). */
@@ -1870,7 +1877,7 @@ export class EmberClient {
     conn.next = undefined;
     if (asked) conn.unsure = false;
     // #217 b4 (§5.1): refused as revoked (a token issued before a revocation): again with a fresh token, with backoff.
-    if (m.revoked === true && this.retryRevoked(conn)) {
+    if ((m.revoked === true || this.options.retryRefusedAuth) && this.retryRevoked(conn)) {
       // Nobody's values are not shown in the meantime.
       if (asked && conn.as === null) for (const sub of this.takeSubs(conn)) (conn.authRefused ??= new Set()).add(sub);
       return;
@@ -3057,7 +3064,7 @@ export class EmberClient {
       }
       const refusal = (body as { error?: { code?: unknown; revoked?: unknown } } | null)?.error;
       const unauthenticated = refusal?.code === "unauthenticated";
-      const revoked = unauthenticated && refusal?.revoked === true && (res.status === 401 || res.status === 400);
+      const revoked = unauthenticated && (refusal?.revoked === true ? res.status === 401 || res.status === 400 : res.status === 401 && this.options.retryRefusedAuth === true);
       if (token && gen === this.authGen && (revoked ? tries < 2 : tries === 0 && unauthenticated && res.status === 401)) {
         let fresh: string | null;
         if (revoked && tries === 1) {
@@ -4557,7 +4564,7 @@ export class EmberClient {
         if (m.code === "unauthenticated" && conn.ready) return this.authRefusal(conn, m, err);
         if (m.code === "unauthenticated") {
           // Refused as revoked: a `hello` starts the socket over with a fresh token (instead of running signed out).
-          if (m.revoked === true && this.restartRevoked(conn)) return;
+          if ((m.revoked === true || this.options.retryRefusedAuth) && this.restartRevoked(conn)) return;
           this.refusedOn(conn);
           // The shard refused the hello's token: this socket runs signed out. Values cached for that identity are not
           // shown (its access may have been revoked) and are forgotten.

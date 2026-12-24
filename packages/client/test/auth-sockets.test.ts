@@ -550,6 +550,90 @@ describe("answers of the shard that cross with another change", () => {
   });
 });
 
+describe("`retryRefusedAuth` (@freecorps/ember-convex-compat)", () => {
+  /** Refuses the tokens in `bad` (null: every one), none of them as revoked. */
+  const refusing = (bad: string[] | null) => server({ verify: (t) => (bad === null || bad.includes(t) ? null : verify(t)) });
+
+  it("a refused hello starts over with a fresh token: nothing of nobody's is shown, and a write waits", async () => {
+    const s = refusing([jwt("ana")]);
+    const asked: unknown[] = [];
+    const c = makeClient(s, { retryRefusedAuth: true, auth: (o) => (asked.push(o?.fresh), jwt("ana", { jti: asked.length - 1 || undefined! })) });
+    const shown: unknown[] = [];
+    c.subscribe(me, {}, {}, (x) => void shown.push(x.status === "success" ? x.value : x.status));
+    await c.mutation(send, { channel: "a", body: "x" });
+    await until(() => shown.at(-1) === "ana");
+    expect(shown).not.toContain(null);
+    expect(by(s)).toEqual(["ana"]);
+    expect(asked).toEqual([undefined, true]);
+    c.close();
+  });
+
+  it("an `auth` refused on a ready socket, and an action over HTTP: the same", async () => {
+    const s = refusing([jwt("bob")]);
+    const token = { now: jwt("ana") };
+    const asked: unknown[] = [];
+    const c = makeClient(s, { retryRefusedAuth: true, auth: (o) => (asked.push(o?.fresh), o?.fresh ? jwt("bob", { jti: 1 }) : token.now) });
+    const shown: unknown[] = [];
+    c.subscribe(me, {}, {}, (x) => void shown.push(x.status === "success" ? x.value : x.status));
+    await until(() => shown.at(-1) === "ana");
+    token.now = jwt("bob");
+    shown.length = 0;
+    await ask(c);
+    await c.mutation(send, { channel: "a", body: "x" });
+    await until(() => shown.at(-1) === "bob");
+    expect(shown).not.toContain(null);
+    expect(by(s)).toEqual(["bob"]);
+    // Over HTTP: one refusal, one fresh token, the same call again.
+    (c as unknown as { token: string }).token = jwt("bob");
+    asked.length = 0;
+    s.httpRequests.length = 0;
+    expect(await c.query(me, {}, { transport: "http" })).toBe("bob");
+    expect(asked).toEqual([true]);
+    expect(s.httpRequests).toHaveLength(2);
+    c.close();
+  });
+
+  // A server that refuses every token of one user (a deleted account).
+  it.each([[false], [true]])("every token refused, on several shards and over reconnects: the source is not asked for ever (it signs out after three: %s)", async (signsOut) => {
+    vi.useFakeTimers();
+    try {
+      const s = refusing(null);
+      const shards = ["org:1", "org:2", "org:3"];
+      let n = 0;
+      let refused = 0;
+      const c: ReturnType<typeof makeClient> = makeClient(s, {
+        retryRefusedAuth: true,
+        onError: () => {},
+        auth: (o) => {
+          n++;
+          if (signsOut && o?.fresh && ++refused === 3) c.clearAuth();
+          return jwt("ana", { jti: n });
+        },
+      });
+      for (const shard of shards) c.subscribe(me, {}, { shard }, () => {});
+      // At most the first one and a schedule of 7 for each shard, then nothing by itself.
+      await vi.advanceTimersByTimeAsync(70_000);
+      let asked = n;
+      expect(asked).toBeLessThanOrEqual(signsOut ? 4 : 22);
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(n).toBe(asked);
+      expect(watchAuth(c).getSnapshot()).toEqual({ status: signsOut ? "unauthenticated" : "refused", refreshing: false });
+      // A reconnect tries once more, as long; signed out, never.
+      for (let i = 0; i < 3; i++) {
+        for (const shard of shards) s.dropAll(shard);
+        await vi.advanceTimersByTimeAsync(70_000);
+        expect(n - asked).toBeLessThanOrEqual(signsOut ? 0 : 8 * shards.length);
+        asked = n;
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        expect(n).toBe(asked);
+      }
+      c.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("a source that takes long, or fails", () => {
   const soon = (s: number) => Math.floor(Date.now() / 1000) + s;
   const http = { url: "https://ember.test", WebSocket: null, connectivity: null, defaultShard: SHARD } as const;
