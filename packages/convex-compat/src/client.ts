@@ -209,6 +209,12 @@ export class ConvexReactClient {
     let held: string | null | undefined;
     let forced = 0;
     let forcedAt = -Infinity;
+    /** Asked for another token, the app gave the same one. */
+    let same = false;
+    const take = (token: string | null) => {
+      same = token === held;
+      return (held = token);
+    };
     let signedIn: boolean | undefined;
     let refreshing = false;
     const tell = (now: boolean, busy: boolean) => {
@@ -235,18 +241,20 @@ export class ConvexReactClient {
         forced = before && before === this.inside.lastAccepted ? 1 : forced + 1;
         forcedAt = now;
         const token = forced > MAX_FORCED ? null : await fetchToken({ forceRefreshToken: true }).catch((e: unknown) => this.logger.error(e));
-        if (token && token !== before) return (held = token);
+        if (token && token !== before) return take(token);
         signOut();
         return null;
       }
       const renew = auth.getSnapshot().refreshing;
       if (before === null || (before && !renew && !this.expires(before))) return before;
-      return (held = (before === undefined && (await fetchToken({ forceRefreshToken: false }))) || (await fetchToken({ forceRefreshToken: true })) || null);
+      return take((before === undefined && (await fetchToken({ forceRefreshToken: false }))) || (await fetchToken({ forceRefreshToken: true })) || null);
     };
     const moved = () => {
       const { status, refreshing: busy } = auth.getSnapshot();
       if (!current || status === "loading") return;
-      if (status === "authenticated") tell(true, busy);
+      // (A shard that keeps refusing what the others take is given up alone: `source` ends the session when no shard
+      // takes the tokens.)
+      if (status === "authenticated" || (held && !same)) tell(true, busy);
       else signOut();
     };
     if (this.firstToken) {
