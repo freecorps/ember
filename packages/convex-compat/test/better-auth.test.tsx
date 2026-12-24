@@ -2,7 +2,7 @@
 // on this package's hooks here, so what differs is the component. README, "Better Auth".
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { createAuthClient } from "better-auth/react";
-import { Component, useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { Component, Fragment, StrictMode, useEffect, useSyncExternalStore, type FunctionComponent, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as theirs from "@convex-dev/better-auth/react";
@@ -10,7 +10,7 @@ import { convexClient as theirPlugin } from "@convex-dev/better-auth/client/plug
 import { FakeFunctionError } from "@freecorps/ember-client/testing";
 import * as ours from "../src/better-auth/react.ts";
 import { convexClient } from "../src/better-auth/client/plugins.ts";
-import { Authenticated, useConvexAuth, useQuery } from "../src/react.ts";
+import { Authenticated, useConvexAuth, useMutation, useQuery } from "../src/react.ts";
 import type { FunctionReference } from "../src/server.ts";
 import { api, makeClient, makeServer, ref, subjectOf, tick, until } from "./helpers.tsx";
 
@@ -314,6 +314,49 @@ describe.each([
       expect(await asked).toBe("ana o2");
       await until(() => who() === "ana o2");
       expect(kept()).toEqual(["half", 1, []]);
+      await leave(convex);
+    });
+
+    /** Below `Authenticated`, a component that writes in its effect, at first and for each active organization. */
+    async function writer(Around: FunctionComponent<{ children: ReactNode }>) {
+      const claims = (t: string) => JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string; org: string };
+      const s = makeServer({ verify: (t) => ({ subject: claims(t).sub, claims: claims(t) }), mutations: { "auth:write": (db, { meant }) => db.insert("writes", { meant }) } });
+      const { client: convex } = makeClient(s);
+      const auth = realAuth(plugin);
+      const write = ref<FunctionReference<"mutation", "public", { meant: string }, string>>("auth:write", { kind: "org", fromClaim: "org" });
+      const calls: Promise<unknown>[] = [];
+      const Writer = () => {
+        const org = (auth.client.useSession().data?.session as { activeOrganizationId?: string } | undefined)?.activeOrganizationId;
+        const run = useMutation(write);
+        useEffect(() => void (org && calls.push(run({ meant: org }))), [org, run]);
+        return null;
+      };
+      render(
+        <Around>
+          <ConvexBetterAuthProvider client={convex} authClient={auth.client}>
+            <Authenticated>
+              <Writer />
+            </Authenticated>
+          </ConvexBetterAuthProvider>
+        </Around>,
+      );
+      await until(() => calls.length);
+      const stored = async () => (await Promise.all(calls), ["o1", "o2"].map((o) => s.rows(`org:${o}`, "writes").map((r) => r.meant)));
+      return { ...auth, convex, calls, stored };
+    }
+
+    // (Strict mode runs the effects of what is new twice.)
+    test.each([
+      ["", Fragment, ["o1"]],
+      [", in strict mode", StrictMode, ["o1", "o1"]],
+    ])("a mutation in a child's effect goes to the organization that the child sees%s", async (_, Around, first) => {
+      const { on, changed, stored, calls, convex } = await writer(Around);
+      // The first render after the sign-in.
+      expect(await stored()).toEqual([first, []]);
+      on.session = { ...on.session, activeOrganizationId: "o2" };
+      changed();
+      await until(() => calls.length > first.length);
+      expect(await stored()).toEqual([first, ["o2"]]);
       await leave(convex);
     });
   }
