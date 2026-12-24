@@ -3,7 +3,7 @@
  * for one at its `/token`. First against a real Ember origin (`claimsAuth`), then against made-up ones.
  */
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { remoteAuth, type SsoSettings } from "../src/remote.ts";
 import { ORIGIN, rnd } from "./helpers.ts";
 import { claimsAuth, claimsSwitch } from "./worker.ts";
@@ -17,7 +17,8 @@ describe("an Ember origin", () => {
   const asked: string[] = [];
   const sso = remoteAuth({
     from: ORIGIN,
-    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => (asked.push(new URL(String(input)).pathname), (await claimsAuth.fetch(new Request(input, init)))!)) as typeof fetch,
+    // Without its signal: the request goes to the Auth object by RPC, which carries none.
+    fetch: (async (input: RequestInfo | URL, { signal: _signal, ...init }: RequestInit = {}) => (asked.push(new URL(String(input)).pathname), (await claimsAuth.fetch(new Request(input, init)))!)) as typeof fetch,
   });
   const signedUp = async () => {
     const res = (await claimsAuth.fetch(new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json" }, body: JSON.stringify({ email: `r-${rnd()}@x.test`, password: "correct horse battery staple", name: "Remy" }) })))!;
@@ -154,6 +155,30 @@ describe("made-up origins", () => {
       else await expect(auth.verify("opaque"), name).rejects.toMatchObject({ code: "AuthUnavailable" });
       expect(asked, name).not.toContain("get-session");
     }
+  });
+
+  it("an origin that hangs has ten seconds, then it could not check; its headers alone are no answer", async () => {
+    vi.useFakeTimers();
+    try {
+      const never = () => new Promise<Response>(() => undefined);
+      const half = () => new Response(new ReadableStream({ start: () => undefined }), { headers: { "content-type": "application/json" } });
+      const good = async () => Response.json({ token: await mint() });
+      for (const routes of [{ token: never }, { token: half }, { "get-session": never }, { token: good, "get-session": never }, { "get-session": session, jwks: never }]) {
+        const said = origin(routes).auth.verify("opaque", { sensitive: "get-session" in routes }).then(() => "an answer", (e: { code?: string }) => e.code);
+        await vi.advanceTimersByTimeAsync(9_900);
+        expect(await Promise.race([said, Promise.resolve("waiting")]), JSON.stringify(Object.keys(routes))).toBe("waiting");
+        await vi.advanceTimersByTimeAsync(200);
+        expect(await said).toBe("AuthUnavailable");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a renewal answered with somebody else's JWT is no renewal", async () => {
+    const { auth } = origin({ token: async () => Response.json({ token: await mint({ sid: "s1" }) }), jwks: keys });
+    expect(await auth.verify("opaque", { renewal: { subject: "u1", sid: "s1", used: true } })).toMatchObject({ subject: "u1" });
+    expect(await auth.verify("opaque", { renewal: { subject: "u2", sid: "s1", used: true } })).toBeNull();
   });
 
   it("a JWT without `sid` or without an end: the same claims, and an end all the same", async () => {

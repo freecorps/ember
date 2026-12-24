@@ -43,6 +43,8 @@ export interface SsoSettings {
 const NO_TOKEN_ROUTE_MS = 60_000;
 /** The life of an identity whose JWT says none. */
 const NO_EXP_MS = 300_000;
+/** How long the origin has for one answer about a session token. */
+const ORIGIN_MS = 10_000;
 
 /**
  * SSO (`auth: { from: "<identity-project-url>" }`, PLAN §21), or the backend an app is moving from (L14): verify
@@ -58,31 +60,45 @@ export function remoteAuth(sso: SsoSettings) {
   const sessions = sso.sessionLookup
     ? createSessionCheck(sso.sessionLookup, { fetch: doFetch as typeof fetch, env: () => sso.env ?? (workerEnv as unknown as AuthEnv) })
     : null;
+  /** One question to the origin, the answer read whole (`body` undefined: not JSON). Not there in `ORIGIN_MS`: could not check. */
+  const ask = async (path: string, token?: string): Promise<{ status: number; ok: boolean; body: unknown }> => {
+    const stop = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Cleared after the answer: a timer left behind would keep a Durable Object from hibernating.
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(authUnavailable(`${base}${path} gave no answer within ${ORIGIN_MS} ms`));
+        stop.abort();
+      }, ORIGIN_MS);
+    });
+    const answer = async () => {
+      const r = await doFetch(`${base}${path}`, { signal: stop.signal, ...(token === undefined ? {} : { headers: { authorization: `Bearer ${token}` } }) });
+      return { status: r.status, ok: r.ok, body: r.ok ? ((await r.json().catch(() => undefined)) as unknown) : undefined };
+    };
+    return Promise.race([late, answer()]).finally(() => clearTimeout(timer));
+  };
   /** The JWT that the origin mints for this session token now; "none": it has no such route; null: no session. */
   const exchange = async (token: string): Promise<string | "none" | null> => {
-    const r = await doFetch(`${base}/token`, { headers: { authorization: `Bearer ${token}` } });
+    const r = await ask("/token", token);
     if (r.status === 404 || r.status === 405) return "none";
     // As for `get-session`: its own trouble says nothing about the token, a refusal does.
     if (r.status >= 500 || r.status === 429) throw authUnavailable(`token at ${base} answered HTTP ${r.status}`);
     if (!r.ok) return null;
-    const body: unknown = await r.json().catch(() => undefined);
-    if (body === null) return null;
-    const jwt = (body as { token?: unknown } | undefined)?.token;
+    if (r.body === null) return null;
+    const jwt = (r.body as { token?: unknown } | undefined)?.token;
     if (typeof jwt !== "string" || classifyToken(jwt) !== "jwt") throw authUnavailable(`token at ${base} answered no JWT`);
     return jwt;
   };
   /** What the origin's `get-session` says of this session token; null: no session. */
   const sessionOf = async (token: string): Promise<SessionInfo | null> => {
-    const r = await doFetch(`${base}/get-session?disableCookieCache=true`, { headers: { authorization: `Bearer ${token}` } });
+    const r = await ask("/get-session?disableCookieCache=true", token);
     // The origin out of reach (5xx, 429): could not check (#424), never "no session". Any other refusal: no session.
     if (r.status >= 500 || r.status === 429) throw authUnavailable(`get-session at ${base} answered HTTP ${r.status}`);
     if (!r.ok) return null;
     // A 200 the origin's get-session would not answer (not JSON, or neither null nor a session): could not check.
-    const body: unknown = await r.json().catch(() => {
-      throw authUnavailable(`get-session at ${base} answered a body that is not JSON`);
-    });
-    if (body === null) return null;
-    const info = toSessionInfo(body);
+    if (r.body === undefined) throw authUnavailable(`get-session at ${base} answered a body that is not JSON`);
+    if (r.body === null) return null;
+    const info = toSessionInfo(r.body);
     if (!info) throw authUnavailable(`get-session at ${base} answered a malformed session`);
     return info;
   };
@@ -91,9 +107,9 @@ export function remoteAuth(sso: SsoSettings) {
   const hasJwts = async (): Promise<boolean> => {
     if (sso.jwks) return true;
     if (jwts && Date.now() < jwts.until) return jwts.are;
-    const r = await doFetch(`${base}/jwks`);
+    const r = await ask("/jwks");
     if (!r.ok && r.status !== 404 && r.status !== 405) throw authUnavailable(`jwks at ${base} answered HTTP ${r.status}`);
-    const keys = r.ok ? ((await r.json().catch(() => null)) as { keys?: unknown } | null)?.keys : [];
+    const keys = r.ok ? (r.body as { keys?: unknown } | null | undefined)?.keys : [];
     if (!Array.isArray(keys)) throw authUnavailable(`jwks at ${base} answered no key set`);
     jwts = { are: keys.length > 0, until: Date.now() + NO_TOKEN_ROUTE_MS };
     return jwts.are;

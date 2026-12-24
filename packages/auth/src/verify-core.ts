@@ -504,7 +504,7 @@ export function createVerifier(cfg: VerifierConfig) {
     }
     const { renewal } = o;
     if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, sensitive, renewal.subject);
-    return fromSession({ token }, sensitive);
+    return fromSession({ token }, sensitive, renewal?.subject);
   }
 
   /**
