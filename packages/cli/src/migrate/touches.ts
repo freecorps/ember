@@ -16,6 +16,7 @@ import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { dbArgs, dbTable } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
+import { Knots } from "./knots.ts";
 
 const ALL = "*";
 const READS = new Set(["get", "query", "normalizeId"]);
@@ -289,7 +290,7 @@ export class Database {
     if (d === (f as ts.Node)) return ts.isNewExpression(x) ? [] : callee.kind === ts.SyntaxKind.SuperKeyword || on[0]?.kind === ts.SyntaxKind.SuperKeyword ? [undefined] : on;
     if (callee !== f && !ts.isNewExpression(x) && !this.targets(callee)?.includes(f as FnNode)) {
       // (A callback: what the array, or the function of a package, has.)
-      return this.functionOf(callee) ? [undefined] : [...on, ...args.filter((e) => !isFnNode(skipOuter(e)) && this.callback(e) !== f)];
+      return this.functionOf(callee) ? [undefined] : [...on, ...args.filter((e) => !isFnNode(skipOuter(e)) && !this.callbacks(e)?.includes(f as FnNode))];
     }
     const i = paramsOf(f).indexOf(d as ts.ParameterDeclaration);
     const spread = args.findIndex((e) => ts.isSpreadElement(e));
@@ -398,6 +399,10 @@ export class Database {
     if (hit) return hit;
     const own: Own = { reads: new Set(), writes: new Set(), changes: new Map(), sees: new Set(), runs: [], calls: [] };
     this.own.set(n, own);
+    if (this.knots.isCut(() => this.read(n, own))) this.own.delete(n);
+    return own;
+  }
+  private read(n: ts.Node, own: Own): void {
     const all = (): void => {
       own.reads.add(ALL);
       own.writes.add(ALL);
@@ -457,7 +462,6 @@ export class Database {
       ts.forEachChild(x, visit);
     };
     visit(n);
-    return own;
   }
 
   /**
@@ -1137,7 +1141,7 @@ export class Database {
     // (`authComponent.getAuthUser(ctx)`: of the component's own tables.)
     if (ts.isCallExpression(x) && a.auth?.classify(x)?.k === "sync" && !(ts.isPropertyAccessExpression(callee) && callee.name.text === "setUserId")) return void own.reads.add("_auth");
     for (const e of x.arguments ?? []) {
-      const f = isFnNode(skipOuter(e)) ? undefined : this.callback(e);
+      const f = isFnNode(skipOuter(e)) ? undefined : this.callbacks(e);
       const all_ = f && this.targets(e);
       if (all_) for (const g of all_) run(g, x); // (`ids.map(load)`, `rows.filter(R.isOpen)`)
       else if (f) all();
@@ -1236,6 +1240,10 @@ export class Database {
     if (hit) return hit;
     const all: Fills = { put: [], given: [], open: false };
     this.filled.set(d, all);
+    if (this.knots.isCut(() => this.fill(d, all))) this.filled.delete(d);
+    return all;
+  }
+  private fill(d: ts.Node, all: Fills): void {
     const names = new Set<ts.Node>([d]);
     const under = (n: ts.BindingName): void => (ts.isIdentifier(n) ? void names.add(n.parent) : n.elements.forEach((y) => ts.isBindingElement(y) && under(y.name)));
     const flows = new Set<ts.Node>();
@@ -1253,8 +1261,8 @@ export class Database {
         const name = ts.isPropertyAccessExpression(e) ? e.name.text : "";
         if (this.functionOf(e as ts.Expression)) return void (all.open = all.open || !this.isStill(p));
         for (const y of p.arguments) {
-          const f = this.callback(y);
-          if (f) f.parameters.forEach((q) => under(q.name));
+          const fns = this.callbacks(y);
+          if (fns) for (const f of fns) f.parameters.forEach((q) => under(q.name));
           else if (!isPure(name)) all.put.push(y);
         }
         return isValue(this.a.checker.getTypeAtLocation(p)) ? undefined : flow(p);
@@ -1292,7 +1300,6 @@ export class Database {
       all.open = true;
     };
     for (const x of names) for (const r of this.a.references.of(x)) flow(r); // (a `Set` goes on to what is added)
-    return all;
   }
   private readonly filled = new Map<ts.Node, Fills>();
   /** A list of texts, an object of numbers: nothing that is put in it can be changed there. */
@@ -1313,13 +1320,8 @@ export class Database {
   }
   /** Whether all of it is `isOwn`. */
   private isFilledOwn(d: ts.VariableDeclaration, isOwn: (x: ts.Expression) => boolean): boolean {
-    if (this.asking.has(d)) return (this.isCut = true);
-    this.asking.add(d);
     const { put, given, open } = this.fills(d);
-    const ok = !open && !given.length && put.every(isOwn);
-    this.asking.delete(d);
-    this.isWhole();
-    return ok;
+    return !open && !given.length && put.every(isOwn);
   }
   /** `new Denied("...")`: what making one of a class of the app runs. False when it is not all seen. */
   private made(callee: ts.Expression, own: Own, depth = 0): boolean {
@@ -1377,6 +1379,11 @@ export class Database {
     const x = skipOuter(e);
     return isFnNode(x) ? x : ts.isIdentifier(x) || (ts.isPropertyAccessExpression(x) && this.a.declaredAs(x.name).length <= 1) ? this.functionOf(x) : undefined;
   }
+  /** The function that `ids.map(e)` runs, or those that all who call the function around it hand over as `e`, a parameter of it. */
+  private callbacks(e: ts.Expression): readonly FnNode[] | undefined {
+    const f = this.callback(e);
+    return f ? [f] : this.a.handedTo(e);
+  }
   /** Of the language, or of what runs it: `console` and `Buffer` are declared by `@types/node` and the like. */
   private isLibrary(d: ts.Node | undefined): boolean {
     const sf = d?.getSourceFile();
@@ -1389,7 +1396,7 @@ export class Database {
   /** A function that is given to be called, and is not seen: `ids.map(load)`, of a `load` that came by a parameter. */
   private isUnseen(e: ts.Expression): boolean {
     const x = skipOuter(e);
-    if (isFnNode(x) || this.callback(x) || !this.a.checker.getContextualType(e)?.getCallSignatures().length) return false;
+    if (isFnNode(x) || this.callbacks(x) || !this.a.checker.getContextualType(e)?.getCallSignatures().length) return false;
     return !(ts.isIdentifier(x) && this.isLibrary(this.a.declOf(x))); // (`filter(Boolean)`)
   }
   /** Whether a call that is not followed may come to a ctx: what it is given, or what it is a member of, may hold one. */
@@ -1412,7 +1419,7 @@ export class Database {
     if (ts.isArrayLiteralExpression(x)) return x.elements.some((y) => this.holds(y));
     if (ts.isObjectLiteralExpression(x))
       return x.properties.some((p) => (ts.isPropertyAssignment(p) ? this.holds(p.initializer) : ts.isSpreadAssignment(p) ? this.holds(p.expression) : ts.isShorthandPropertyAssignment(p) ? this.holds(p.name) : false));
-    return !this.callback(x) && this.mayHold(this.a.checker.getTypeAtLocation(x), x, 2);
+    return !this.callbacks(x) && this.mayHold(this.a.checker.getTypeAtLocation(x), x, 2);
   }
   /** The types that are being looked at. */
   private readonly openTypes = new Set<ts.Type>();
@@ -1465,31 +1472,17 @@ export class Database {
   }
   /** `d`, and what its value was made of: `const wrap = { box }` holds `box` too. (`isPart` false: what `d` itself may be.) */
   private names(d: ts.Declaration, to: { has(x: Held): boolean; add(x: Held): unknown }, isPart = true): void {
-    const known = this.holding[isPart ? 1 : 0];
-    let all = known.get(d);
-    if (all && this.busy.has(d)) this.isCut = true;
-    if (!all) {
-      this.busy.add(d);
-      known.set(d, (all = new Set([d])));
-      this.valuesOf(d, all, (x) => this.roots(x, x, all!, isPart), isPart);
+    const all = this.knots.ask(this.holding[isPart ? 1 : 0], d, (found) => {
+      found.add(d);
+      this.valuesOf(d, found, (x) => this.roots(x, x, found, isPart), isPart);
       // (Put there by a function, of what it was given: whose that is, is not known here.)
-      for (const x of [...all]) if (x !== d && typeof x !== "string" && (ts.isParameter(x) || isFnNode(x)) && !this.isIn(d, ts.isParameter(x) ? x.parent : x)) all.add("any");
-      this.busy.delete(d);
-      if (!this.isWhole()) known.delete(d);
-    }
+      for (const x of [...found]) if (x !== d && typeof x !== "string" && (ts.isParameter(x) || isFnNode(x)) && !this.isIn(d, ts.isParameter(x) ? x.parent : x)) found.add("any");
+    });
     for (const x of all) to.add(x);
   }
-  private readonly busy = new Set<ts.Node>();
-  private isCut = false;
-  /**
-   * Whether what was just found may be kept. `a.b = b; b.a = a`: what is found on the way of the one is not all that the
-   * other holds, and neither is what a function gives while it is asked. Only the first that was asked has it all.
-   */
-  private isWhole(): boolean {
-    if (!this.busy.size && !this.asking.size) this.isCut = false;
-    return !this.isCut;
-  }
-  private readonly holding = [new Map<ts.Node, Set<Held>>(), new Map<ts.Node, Set<Held>>()] as const;
+  /** What a variable holds, what a function gives and what a call changes are made of each other: `a.b = b; b.a = a`. */
+  private readonly knots = new Knots<Held>();
+  private readonly holding = [new Map<ts.Node, ReadonlySet<Held>>(), new Map<ts.Node, ReadonlySet<Held>>()] as const;
   /** What `d` may hold: what it is made of, set to, and filled with. */
   private valuesOf(d: ts.Declaration, to: Set<Held>, visit: (x: ts.Expression) => void, isPart: boolean): void {
     if (ts.isExportAssignment(d)) return isPart ? visit(d.expression) : undefined; // (`export default { box }`)
@@ -1513,16 +1506,7 @@ export class Database {
   private readonly inside = new Map<ts.Node, ReadonlySet<Held>>();
   /** What `ask` finds in the body of `f`, seen from its call `x`: for a parameter, what the call gives. (`of`: `f`, or its parameter that is asked for. What is found there is the same for every call.) */
   private through(x: ts.CallExpression, f: FnNode, of: ts.Node, to: Set<Held>, visit: (x: ts.Expression) => void, ask: (visit: (x: ts.Expression) => void, all: Set<Held>) => void): void {
-    let all = this.inside.get(of);
-    if (!all) {
-      if (this.asking.has(f)) return void to.add("any"); // (it calls itself, maybe with its arguments the other way round)
-      this.asking.add(f);
-      const found = new Set<Held>();
-      ask((y) => this.roots(y, f.body!, found), found);
-      this.asking.delete(f);
-      if (this.isWhole()) this.inside.set(of, found);
-      all = found;
-    }
+    const all = this.knots.ask(this.inside, of, (found) => ask((y) => this.roots(y, f.body!, found), found));
     for (const h of all) {
       if (typeof h === "string" || !(h === (f as ts.Node) || (ts.isParameter(h) && h.parent === f))) to.add(h);
       else for (const e of this.argsOf({ f, x }, h)) e && ts.isExpression(e) ? visit(e) : to.add(e ?? "any");
@@ -1551,10 +1535,11 @@ export class Database {
         if (d && !this.isLibrary(d)) to.add(d);
         // (`ids.map((id) => CACHE[id])`: what the callback gives.)
         for (const e of x.arguments) {
-          const cb = this.callback(e);
-          const gives = (y: (r: ts.Expression) => void): void => (cb ? a.returnsOf(cb).forEach((r) => r && y(r)) : undefined);
-          if (cb && cb === skipOuter(e)) gives(visit);
-          else if (cb?.body) this.through(x, cb, cb, to, visit, gives);
+          for (const cb of this.callbacks(e) ?? []) {
+            const gives = (y: (r: ts.Expression) => void): void => a.returnsOf(cb).forEach((r) => r && y(r));
+            if (cb === skipOuter(e)) gives(visit);
+            else if (cb.body) this.through(x, cb, cb, to, visit, gives);
+          }
         }
       }
       const ofModule = ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) ? this.variableOf(x) : undefined;
@@ -1631,13 +1616,10 @@ export class Database {
     const kept = this.heldBy[deep ? 1 : 0];
     let of = kept.get(e);
     if (!of) kept.set(e, (of = new Map()));
-    let all = of.get(n); // (asked again for each that comes to the call)
-    if (!all) {
-      const found = new Set<Held>();
+    // (Asked again for each that comes to the call.)
+    const all = this.knots.ask(of, n, (found) => {
       if (!this.isOwn(e, n, deep)) this.roots(ts.isSpreadElement(x) ? x.expression : x, n, found, deep || !ts.isIdentifier(x));
-      if (this.isWhole()) of.set(n, found);
-      all = found;
-    }
+    });
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     for (const y of all) change(to, y, y === d ? how : "");
   }
@@ -1646,11 +1628,25 @@ export class Database {
     return !!d && n.pos <= d.pos && d.end <= n.end && d.getSourceFile() === n.getSourceFile();
   }
   /** Whether nothing outside of `n` has the value of `e`: it was made in `n`. `deep`: nor anything that is in it. */
-  private isOwn(e: ts.Expression, n: ts.Node, deep = false, depth = 0): boolean {
+  private isOwn(e: ts.Expression, n: ts.Node, deep = false): boolean {
+    const known = this.owned[deep ? 1 : 0];
+    let of = known.get(n);
+    if (!of) known.set(n, (of = new Map()));
+    let is = of.get(e);
+    if (is === undefined && !this.knots.isCut(() => (is = this.isMadeIn(e, n, deep, 0, [new Map(), new Map()])))) of.set(e, is!);
+    return is!;
+  }
+  private readonly owned = [new Map<ts.Node, Map<ts.Node, boolean>>(), new Map<ts.Node, Map<ts.Node, boolean>>()] as const;
+  /** `seen`: what was asked on the way (by `deep`, and of which `n`). All of it has to be so: one that is not has ended it already. */
+  private isMadeIn(e: ts.Expression, n: ts.Node, deep: boolean, depth: number, seen: ReadonlyArray<Map<ts.Node, Set<ts.Node>>>): boolean {
     const a = this.a;
-    const to = (y: ts.Expression, d = deep): boolean => this.isOwn(y, n, d, depth + 1);
+    const to = (y: ts.Expression, d = deep): boolean => this.isMadeIn(y, n, d, depth + 1, seen);
     const x = skipOuter(e);
     if (depth > 12) return false;
+    const of = seen[deep ? 1 : 0]!;
+    const asked = of.get(n) ?? of.set(n, new Set()).get(n)!;
+    if (asked.has(x)) return true;
+    asked.add(x);
     if (isFnNode(x) || isValue(a.checker.getTypeAtLocation(x))) return true;
     if (ts.isAwaitExpression(x)) return to(x.expression);
     if (ts.isSpreadElement(x)) return to(x.expression);
@@ -1683,7 +1679,7 @@ export class Database {
     if (ts.isCallExpression(x) && (a.isSyncCtxCall(x) || a.isQueryTerminal(x) || this.isQuery(x))) return true; // (a row is read anew each time)
     const f = ts.isCallExpression(x) ? this.functionOf(x.expression) : undefined;
     if (f?.asteriskToken) return false;
-    if (f?.body) return !!this.targets(x.expression)?.every((g) => !g.asteriskToken && a.returnsOf(g).every((r) => !r || this.isOwn(r, g.body!, deep, depth + 1)));
+    if (f?.body) return !!this.targets(x.expression)?.every((g) => !g.asteriskToken && a.returnsOf(g).every((r) => !r || this.isMadeIn(r, g.body!, deep, depth + 1, seen)));
     if (!this.isLibrary(a.checker.getResolvedSignature(x)?.declaration)) return false;
     const callee = skipOuter(x.expression);
     if (ts.isNewExpression(x)) return !(deep || VIEW.test(callee.getText())) || (x.arguments ?? []).every((y) => to(y));
@@ -1818,7 +1814,7 @@ export class Database {
       if (own) return void all.push({ at: n, what: own.what });
       if (this.a.ctxPath(n.expression)) return;
       for (const to of this.targets(n.expression) ?? []) all.push({ at: n, to, isGiven: false });
-      for (const e of n.arguments) if (!isFnNode(skipOuter(e)) && this.callback(e)) for (const to of this.targets(e) ?? []) all.push({ at: n, to, isGiven: true });
+      for (const e of n.arguments) if (!isFnNode(skipOuter(e)) && this.callbacks(e)) for (const to of this.targets(e) ?? []) all.push({ at: n, to, isGiven: true });
     };
     if (f.body) visit(f.body);
     return all;

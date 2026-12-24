@@ -32,14 +32,15 @@ function existing(driver: SqlDriver): Set<string> {
 /**
  * `opts.jobs`: for `_jobs` only, `"open"` pages the jobs that have not ended (pending, dispatched, claimed, running)
  * plus the failed ones, `"done"` the finished ones (success, failed, canceled): finished jobs stay for
- * `scheduler.retainMs` (7 days) and would push the open ones off the first page.
+ * `scheduler.retainMs` (7 days) and would push the open ones off the first page. `opts.elsewhere`: the tables whose
+ * rows are in another shard, which are left out here.
  */
-export function browse(driver: SqlDriver, manifest: SchemaManifest, table: string | null, cursor: string | null, limit = BROWSE_DEFAULT_LIMIT, opts: { jobs?: "open" | "done" } = {}): BrowseResult {
+export function browse(driver: SqlDriver, manifest: SchemaManifest, table: string | null, cursor: string | null, limit = BROWSE_DEFAULT_LIMIT, opts: { jobs?: "open" | "done"; elsewhere?: (table: string) => boolean } = {}): BrowseResult {
   const have = existing(driver);
   if (table === null) {
     const tables: TableInfo[] = [];
     for (const name of Object.keys(manifest.tables).sort()) {
-      if (!have.has(name)) continue;
+      if (!have.has(name) || opts.elsewhere?.(name)) continue;
       tables.push({ name, kind: "schema", rows: Number(driver.exec(`SELECT COUNT(*) AS n FROM ${q(name)}`).rows[0]?.n ?? 0) });
     }
     for (const name of BROWSABLE_INTERNAL) {
@@ -49,7 +50,7 @@ export function browse(driver: SqlDriver, manifest: SchemaManifest, table: strin
   }
   const t = manifest.tables[table];
   const internal = (BROWSABLE_INTERNAL as readonly string[]).includes(table);
-  if ((!t && !internal) || !have.has(table)) return { ok: false, error: { code: "not_found", message: `unknown table ${JSON.stringify(table)}` } };
+  if ((!t && !internal) || !have.has(table) || opts.elsewhere?.(table)) return { ok: false, error: { code: "not_found", message: `unknown table ${JSON.stringify(table)}` } };
   const n = Math.max(1, Math.min(BROWSE_MAX_LIMIT, Math.floor(limit) || BROWSE_DEFAULT_LIMIT));
   const after = cursor === null || cursor === "" ? 0 : Number(cursor);
   if (!Number.isSafeInteger(after) || after < 0) return { ok: false, error: { code: "bad_cursor", message: "invalid cursor" } };

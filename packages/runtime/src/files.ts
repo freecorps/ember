@@ -16,6 +16,7 @@ import { readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { isRefusedCommit } from "./turn-guard.ts";
 import {
+  EmberError,
   EMPTY_SHA256,
   ORPHAN_CLAIM_MS,
   emberObjectKey,
@@ -47,7 +48,7 @@ import {
 } from "@freecorps/ember-server";
 import type { EmberEnv } from "./config.ts";
 
-/** Insecure fallback for proxy-mode download signatures (local dev only; deploy sets EMBER_STORAGE_SECRET). */
+/** Signs proxy-mode download URLs under `ember dev` only. Published here: anywhere else, anybody could sign with it. */
 export const DEV_STORAGE_SECRET = "ember-dev-storage-secret-do-not-use-in-production";
 
 /** Minimal Images binding surface (`env.IMAGES`, https://developers.cloudflare.com/images/transform-images/bindings/). */
@@ -114,8 +115,6 @@ export function s3ConfigFromEnv(env: EmberEnv): S3Config | null {
   return { accountId, bucket, credentials: { accessKeyId, secretAccessKey }, ...(endpoint ? { endpoint } : {}) };
 }
 
-let warnedDevSecret = false;
-
 /**
  * Rotated secrets (`ember keys rotate`): `<NAME>` is generation 0 and `<NAME>_R<n>` generation n. The highest
  * generation signs; every one still bound verifies (the CLI keeps the current and the previous generation), so
@@ -136,25 +135,34 @@ export function secretGenerations(env: Record<string, unknown>, name: string): A
   return gens.sort((a, b) => b[0] - a[0]);
 }
 
+/** The secrets of proxy-mode download URLs, newest first. None without `EMBER_STORAGE_SECRET`, except under `ember dev`. */
+function storageSecrets(env: EmberEnv): string[] {
+  const secrets = rotatedSecrets(env, "EMBER_STORAGE_SECRET");
+  return secrets.length || !isLocalDev(env) ? secrets : [DEV_STORAGE_SECRET];
+}
+
 /**
  * S3 presign when credentials are configured, else proxy mode through this Worker. Proxy URLs are relative to the
  * runtime (`/api/storage/...`, which the client joins with its `url`), or absolute under `EMBER_PUBLIC_URL` with the
- * mount `basePath` in them. Null without a bucket.
+ * mount `basePath` in them. Null without a bucket. Without a secret (`storageSecrets`) a download URL is refused; an
+ * upload, which its own token authorizes, is not.
  */
 export function fileSignerFromEnv(env: EmberEnv, basePath = ""): FileSigner | null {
   if (!r2BucketOf(env)) return null;
   const s3 = s3ConfigFromEnv(env);
   if (s3) return s3Signer(s3);
-  let secret = rotatedSecrets(env, "EMBER_STORAGE_SECRET")[0];
-  if (!secret) {
-    if (!warnedDevSecret && !isLocalDev(env)) console.warn("ember: EMBER_STORAGE_SECRET is not set; file download URLs use an insecure dev secret");
-    warnedDevSecret = true;
-    secret = DEV_STORAGE_SECRET;
-  }
+  const secret = storageSecrets(env)[0];
   const baseUrl = str(env.EMBER_PUBLIC_URL);
   // Relative URLs are relative to the runtime's own URL (the client joins them with its `url`, mount included);
   // absolute ones (EMBER_PUBLIC_URL, the origin) need the mount spelled out.
-  return proxySigner({ secret, ...(baseUrl ? { baseUrl, ...(basePath ? { basePath: `${basePath}/api/storage` } : {}) } : {}) });
+  const signer = proxySigner({ secret: secret ?? "", ...(baseUrl ? { baseUrl, ...(basePath ? { basePath: `${basePath}/api/storage` } : {}) } : {}) });
+  if (secret) return signer;
+  return {
+    ...signer,
+    getUrl() {
+      throw new EmberError("StorageError", "EMBER_STORAGE_SECRET is not set, so file download URLs cannot be signed: set it as a secret of the Worker, to at least 32 random bytes (`ember deploy` does)");
+    },
+  };
 }
 
 const CORS: Record<string, string> = {
@@ -377,8 +385,7 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
     const ct = url.searchParams.get("ct") ?? "";
     const dl = url.searchParams.get("dl") ?? "";
     // Key rotation (`ember keys rotate --files`): URLs signed with the previous generation stay valid until they expire.
-    const secrets = rotatedSecrets(deps.env, "EMBER_STORAGE_SECRET");
-    if (!secrets.length) secrets.push(DEV_STORAGE_SECRET);
+    const secrets = storageSecrets(deps.env);
     const sig = url.searchParams.get("sig") ?? "";
     if (!key || !Number.isFinite(exp) || !secrets.some((s) => equalText(sig, proxyGetSignature(s, key, exp, ct, dl)))) return fail(403, "bad_signature", "invalid signature");
     if (exp * 1000 < Date.now()) return fail(403, "expired", "the URL has expired");

@@ -988,7 +988,8 @@ nothing, while lookups may still say `complete: true`: exception (c) of §4.
 | Deliveries admitted while lookups arrive at 2 to 10 times their limit | 2b, workerd | all, up to their own limit |
 | Cost added to a mutation, with and without a global index | 2b, local benchmark | reported |
 | Bytes per entry; rows per second of a resend | 2b, local | reported |
-| Commit to lookup, p50 and p99, at 100 and 5,000 indexed writes/s over many shards; lookup p50 and p99, also under a flood of one key; what the admission limits should be | 2d, Cloudflare | p99 under 1 s at 5,000/s (#228's target) |
+| Commit to lookup, p50 and p99, at 100 and 5,000 indexed writes/s over many shards; lookup p50 and p99 | 2d, Cloudflare: [R29](../spikes/remote/gidx-shipped-r29.md) | p99 under 1 s at 5,000/s (#228's target). **Failed at 100/s for 120 s: 1,009 ms** (max 6.3 s; most slow ones in one minute in which calls between objects were slow everywhere). 493 ms in a burst of 10 s at 5,000/s. Open: #705 |
+| Lookup p50 and p99 under a flood of one key; what the admission limits should be | not measured | #705 |
 
 The Cloudflare run gets its plan, cost and pass criteria approved first, as every remote run.
 
@@ -999,7 +1000,9 @@ The Cloudflare run gets its plan, cost and pass criteria approved first, as ever
 | A forged, expired or rotated-out token is refused in the Worker without a Durable Object request | 1a, counting stubs; also wrong purpose, wrong `bind`, wrong kind, each byte flipped, and every shorter length |
 | The 6 app-minted patterns route by the token alone; the 3 provider patterns through the directory | 1b (`packages/testing/test/token-patterns.test.ts`; the invitation over the real Auth object in `examples/files-auth-jobs`) and 2d (`packages/testing/test/provider-patterns.test.ts`, one test per pattern) |
 | An entry appears after an insert, moves on an update, disappears on a delete; crash and resync tests match `.replicated()` | §4, §5 |
-| One directory write per indexed write, measured | 2b (§3.10) |
+| One directory write per indexed write, measured | 2b (§3.10, `packages/runtime/test/index-sender.test.ts` "the cost"): one delivery per indexed write. In the bucket one entry for an insert or a delete, plus the batch's mark; for a key that moves two entries, plus the mark |
+
+None of them is about latency. #228's target of p99 under 1 s from commit to lookup is not met yet (§6, #705).
 
 ## 8. What others may build on, and what stays out
 

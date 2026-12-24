@@ -59,6 +59,7 @@ import {
   syncRun,
   REPLICATED_SOURCE,
   shardKindOf,
+  withProjectionTables,
   withReplicas,
   type RowChange,
   type ReplicaRow,
@@ -454,7 +455,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const componentRoutes = composed ? composed.routes.filter((r) => r.scope.length > 0) : [];
   const routesNow = () => [...(options.http?.routes ?? []).map((r) => ({ ...r, scope: [] as string[] })), ...componentRoutes];
   // Components first (their tables join the app's), then the replica tables, as the Worker builds it.
-  const schema = withReplicas(composed?.schema ?? options.schema, options.replicas);
+  const schema = withProjectionTables(withReplicas(composed?.schema ?? options.schema, options.replicas), options.app?.projections ?? []);
   const applier = replicaApplyFunction(() => schema.manifest);
   /** Seeds count as one source each, with their own increasing seq. */
   const seeded = new Map<string, number>();
@@ -784,6 +785,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       queue(shard, r.scheduled, r.cancelled);
       return r.value;
     };
+    /** Before anything runs in `global:main`: the tables of its projections, as `ctx.directory.projection` is brought up to date. */
+    const filled = async (shard: string) => {
+      engineOf(shard);
+      await globalIndexes.deliver();
+    };
     /** `http`: an HTTP action called it (the runtime's `RunActionOptions.http`): it mints no token. */
     const runAction = async (name: string, args: unknown, shard: string, internal: boolean, http = false): Promise<unknown> => {
       const f = fns.get(name) as AnyRegisteredFunction | undefined;
@@ -819,10 +825,12 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       const handle = (s: string) => ({
         shard: s,
         runQuery: async (ref: AnyFunctionReference, args?: unknown, o?: { /** `runQueryAsGiven`, from a component. */ asGiven?: true }) => {
+          if (globalIndexes.fills(s)) await filled(s);
           for (let w; (w = runs.wait("ctx.runQuery of an action")); ) await w;
           return runQuery(resolve(scope, ref), args, s, scope.length > 0 && o?.asGiven === true);
         },
         runMutation: async (ref: AnyFunctionReference, args?: unknown) => {
+          if (globalIndexes.fills(s)) await filled(s);
           for (let w; (w = runs.wait("ctx.runMutation of an action")); ) await w;
           return gated(s, "rpc", () => runMutation(resolve(scope, ref), args, s));
         },
@@ -870,6 +878,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         if (o.limit !== undefined) targets = targets.slice(0, o.limit);
         const out = [];
         for (const s of targets) {
+          if (globalIndexes.fills(s)) await filled(s);
           for (let w; (w = runs.wait("ctx.shards.fanOut")); ) await w;
           try {
             out.push({ shard: s, ok: true as const, value: f.type === "query" ? runQuery(ref, args, s) : gated(s, "rpc", () => runMutation(ref, args, s)) });
@@ -973,8 +982,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     };
 
     const runInline = async <R>(fn: (ctx: MutationCtx) => R, opts?: Options): Promise<R> => {
-      for (let w; (w = runs.wait("t.run")); ) await w;
       const shard = opts?.shard ?? defaultShard;
+      if (globalIndexes.fills(shard)) await filled(shard);
+      for (let w; (w = runs.wait("t.run")); ) await w;
       // A callback that returns a Promise (`async (ctx) => { await ctx.db.insert(...) }`, as Convex tests write it):
       // what runs before its first real await is the mutation; the rest runs after the commit, each statement on
       // its own (fine for setup and inspection, not atomic). Jobs it schedules are queued once it settles.
@@ -1032,6 +1042,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const runHeld = (fn: (ctx: HeldRunCtx) => unknown, opts?: Options): Promise<unknown> =>
       runs.alone("t.run", async () => {
         const shard = opts?.shard ?? defaultShard;
+        if (globalIndexes.fills(shard)) await filled(shard);
         const engine = engineOf(shard);
         const db = drivers.get(shard)!.db;
         let open = true;
@@ -1102,14 +1113,17 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       query: (ref, ...rest) =>
         tracked(async () => {
           const { args, opts } = split(rest);
+          const shard = shardOf(ref, args, opts?.shard, identity);
+          if (globalIndexes.fills(shard)) await filled(shard);
           for (let w; (w = runs.wait("t.query")); ) await w;
-          return runQuery(ref, args, shardOf(ref, args, opts?.shard, identity));
+          return runQuery(ref, args, shard);
         }),
       mutation: (ref, ...rest) =>
         tracked(async () => {
           const { args, opts } = split(rest);
-          for (let w; (w = runs.wait("t.mutation")); ) await w;
           const shard = shardOf(ref, args, opts?.shard, identity);
+          if (globalIndexes.fills(shard)) await filled(shard);
+          for (let w; (w = runs.wait("t.mutation")); ) await w;
           return gated(shard, system ? "job" : "client", () => runMutation(ref, args, shard));
         }),
       action: (ref, ...rest) =>

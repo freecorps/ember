@@ -2,7 +2,7 @@
 // walk of a build), of the index buckets (a page of them at a time), and a lookup for an operator. The CLI knows neither the
 // secret nor the layout for sure, so this Worker adds both.
 
-import { DIR_PROTOCOL, EmberError, globalIndexesOf, type ProjectionDefinition, type SchemaManifest } from "@freecorps/ember-server";
+import { DIR_PROTOCOL, EmberError, globalIndexesOf, partitionOf, targetsOf, type ProjectionDefinition, type SchemaManifest } from "@freecorps/ember-server";
 import type { GidxArmAnswer } from "./admin-api.ts";
 import type { EmberEnv } from "./config.ts";
 import { dirLayoutOf, type DirAnswer, type DirRootStatus } from "./directory.ts";
@@ -10,7 +10,8 @@ import { RpcBudget, withTimeout } from "./directory-merge.ts";
 import { type GidxManageArgs, type GidxOp, type GidxOpAnswer, type IndexBucket, readsOnly } from "./index-bucket.ts";
 import { indexReader } from "./index-reader.ts";
 import { digestsOf, directorySecretOf } from "./index-sender.ts";
-import { gidxStub, rootStub } from "./stubs.ts";
+import type { Shard } from "./shard.ts";
+import { gidxStub, rootStub, singletonStub } from "./stubs.ts";
 import { isValidShardName } from "./shard-name.ts";
 import { parse } from "./wire.ts";
 
@@ -20,6 +21,8 @@ export const INDEX_ADMIN_FEATURES = ["directory/arm", "directory/buckets", "dire
 export const GIDX_BUCKETS_PAGE = 64;
 const OPS_MAX = 100;
 const BUCKET_TIMEOUT_MS = 10_000;
+/** Two questions to the bucket at most, behind one that may be under way. */
+const ERASE_TIMEOUT_MS = 30_000;
 
 export interface IndexAdminDeps {
   env: EmberEnv;
@@ -110,6 +113,7 @@ async function buckets(body: Record<string, unknown>, { env, manifest, projectio
     if (refused) return error(409, "directory_not_open", refused);
   }
   const check = secret ? (await digestsOf(secret)).check : null;
+  const targets = targetsOf(projections).length > 0;
   const toOp = (o: PageOp, i: number): GidxOp => {
     if (o.op === "ready") return { op: "ready", index: o.index, build: o.build, inc: o.incs[i]!, check: o.projection ? "" : check! };
     if (o.op === "announce") return { op: "announce", index: o.index, build: o.build, since: o.since, check: o.projection ? "" : check! };
@@ -125,13 +129,20 @@ async function buckets(body: Record<string, unknown>, { env, manifest, projectio
       };
       try {
         const r = await withTimeout((gidxStub(env, b) as unknown as { gidxManage(a: GidxManageArgs): Promise<ReturnType<IndexBucket["manage"]>> }).gidxManage(args), BUCKET_TIMEOUT_MS, `index bucket ${b}`);
-        return r.ok ? { b, answers: r.answers, busy: r.busy } : { b, error: `${r.code} (${r.reason}): ${r.message}` };
+        if (!r.ok) return { b, error: `${r.code} (${r.reason}): ${r.message}` };
+        // The tables of `global:main` have the row of an erased shard until its bucket was asked about it: only then it counts as forgotten.
+        for (const o of targets ? args.ops : []) {
+          if (o.op !== "forget" || partitionOf(o.shard, layout.n) !== b) continue;
+          const main = await withTimeout((singletonStub(env, "global", manifest) as unknown as Pick<Shard, "projErase">).projErase(o.shard), ERASE_TIMEOUT_MS, "global:main");
+          if (!main.ok) return { b, error: `global:main may still have rows of ${o.shard}: ${main.message}` };
+        }
+        return { b, answers: r.answers, busy: r.busy };
       } catch (e) {
         return { b, error: String((e as Error)?.message ?? e).slice(0, 300) };
       }
     }),
   );
-  return json({ ok: true, n: layout.n, incarnation: layout.incarnation, check, indexes: globalIndexesOf(manifest).map(({ id, name }) => ({ id, name })), projections: projections.map(({ manifest: { id, name, shard, version } }) => ({ id, name, shard, version })), buckets: answers, next: end < layout.n ? end : null });
+  return json({ ok: true, n: layout.n, incarnation: layout.incarnation, check, indexes: globalIndexesOf(manifest).map(({ id, name }) => ({ id, name })), projections: projections.map(({ manifest: { id, name, shard, version, to, maxRows } }) => ({ id, name, shard, version, ...(to ? { to, maxRows } : {}) })), buckets: answers, next: end < layout.n ? end : null });
 }
 
 /** Why no bucket may be written yet, or null: the root says `open` for the record of this Worker's secret. */

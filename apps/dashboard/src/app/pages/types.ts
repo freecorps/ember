@@ -109,6 +109,8 @@ export interface SchemaTable {
   shard?: unknown;
   /** `.replicated()` (level 16): the shard kinds it goes to (null: every kind). */
   replicated?: { to: string[] | null };
+  /** Copies that only their source writes (`auth:*`, a projection's table). Absent from an older runtime, which refuses the write. */
+  readOnly?: true;
   /** Its SQLite table and columns (level 16), for the SQL Explorer. */
   sql?: { table: string; columns: string[] };
   /** `.e2ee()` (docs/design/e2ee.md §9.2): the encrypted fields are never shown nor edited here (runtime with E2EE). */

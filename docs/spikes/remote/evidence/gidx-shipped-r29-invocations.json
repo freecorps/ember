@@ -1,0 +1,807 @@
+{
+ "how": "Cloudflare's own per-object analytics (GraphQL, durableObjectsInvocationsAdaptiveGroups), read after the run: one group per object, second, type, status and location; a group's time is its longest wall time. Percentiles are over groups. Counts can be low: some seconds are thinner than the load. slowProbes comes from the times in the stored rows: a prober writes its next row once the last one was found, so a wide gap is a slow probe or a slow next write.",
+ "steady": [
+  {
+   "fromSecond": 0,
+   "bucketCalls": 1195,
+   "bucketCallMs": {
+    "p50": 81,
+    "p90": 114,
+    "p99": 121,
+    "max": 222
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 952,
+   "tenantAlarmMs": {
+    "p50": 171,
+    "p90": 195,
+    "p99": 217,
+    "max": 244
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 134,
+    "p90": 161,
+    "p99": 229,
+    "max": 241
+   }
+  },
+  {
+   "fromSecond": 10,
+   "bucketCalls": 1187,
+   "bucketCallMs": {
+    "p50": 83,
+    "p90": 114,
+    "p99": 319,
+    "max": 1424
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 961,
+   "tenantAlarmMs": {
+    "p50": 168,
+    "p90": 195,
+    "p99": 715,
+    "max": 2250
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 136,
+    "p90": 178,
+    "p99": 658,
+    "max": 2185
+   }
+  },
+  {
+   "fromSecond": 20,
+   "bucketCalls": 1231,
+   "bucketCallMs": {
+    "p50": 80,
+    "p90": 114,
+    "p99": 139,
+    "max": 209
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 1000,
+   "tenantAlarmMs": {
+    "p50": 168,
+    "p90": 191,
+    "p99": 212,
+    "max": 307
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 135,
+    "p90": 178,
+    "p99": 324,
+    "max": 804
+   }
+  },
+  {
+   "fromSecond": 30,
+   "bucketCalls": 486,
+   "bucketCallMs": {
+    "p50": 83,
+    "p90": 116,
+    "p99": 327,
+    "max": 349
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 490,
+   "tenantAlarmMs": {
+    "p50": 168,
+    "p90": 195,
+    "p99": 294,
+    "max": 449
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 136,
+    "p90": 212,
+    "p99": 371,
+    "max": 371
+   }
+  },
+  {
+   "fromSecond": 40,
+   "bucketCalls": 738,
+   "bucketCallMs": {
+    "p50": 80,
+    "p90": 114,
+    "p99": 133,
+    "max": 225
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 604,
+   "tenantAlarmMs": {
+    "p50": 167,
+    "p90": 191,
+    "p99": 209,
+    "max": 216
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 138,
+    "p90": 212,
+    "p99": 265,
+    "max": 265
+   }
+  },
+  {
+   "fromSecond": 50,
+   "bucketCalls": 1093,
+   "bucketCallMs": {
+    "p50": 128,
+    "p90": 1071,
+    "p99": 12195,
+    "max": 20821
+   },
+   "bucketCallsCutOff": 5,
+   "tenantAlarmTurns": 972,
+   "tenantAlarmMs": {
+    "p50": 184,
+    "p90": 1000,
+    "p99": 11905,
+    "max": 20673
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 148,
+    "p90": 949,
+    "p99": 8034,
+    "max": 8034
+   }
+  },
+  {
+   "fromSecond": 60,
+   "bucketCalls": 1152,
+   "bucketCallMs": {
+    "p50": 374,
+    "p90": 971,
+    "p99": 12056,
+    "max": 12353
+   },
+   "bucketCallsCutOff": 4,
+   "tenantAlarmTurns": 990,
+   "tenantAlarmMs": {
+    "p50": 189,
+    "p90": 1000,
+    "p99": 4357,
+    "max": 16384
+   },
+   "tenantAlarmsCutOff": 9,
+   "tenantRequestMs": {
+    "p50": 148,
+    "p90": 801,
+    "p99": 1407,
+    "max": 1407
+   }
+  },
+  {
+   "fromSecond": 70,
+   "bucketCalls": 1082,
+   "bucketCallMs": {
+    "p50": 101,
+    "p90": 639,
+    "p99": 1843,
+    "max": 12521
+   },
+   "bucketCallsCutOff": 2,
+   "tenantAlarmTurns": 939,
+   "tenantAlarmMs": {
+    "p50": 181,
+    "p90": 1000,
+    "p99": 2516,
+    "max": 13166
+   },
+   "tenantAlarmsCutOff": 3,
+   "tenantRequestMs": {
+    "p50": 159,
+    "p90": 471,
+    "p99": 6522,
+    "max": 6522
+   }
+  },
+  {
+   "fromSecond": 80,
+   "bucketCalls": 1208,
+   "bucketCallMs": {
+    "p50": 105,
+    "p90": 662,
+    "p99": 2165,
+    "max": 6699
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 977,
+   "tenantAlarmMs": {
+    "p50": 179,
+    "p90": 503,
+    "p99": 1915,
+    "max": 14798
+   },
+   "tenantAlarmsCutOff": 9,
+   "tenantRequestMs": {
+    "p50": 140,
+    "p90": 294,
+    "p99": 7028,
+    "max": 7028
+   }
+  },
+  {
+   "fromSecond": 90,
+   "bucketCalls": 1202,
+   "bucketCallMs": {
+    "p50": 90,
+    "p90": 329,
+    "p99": 2642,
+    "max": 7776
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 1063,
+   "tenantAlarmMs": {
+    "p50": 176,
+    "p90": 216,
+    "p99": 1514,
+    "max": 7854
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 140,
+    "p90": 228,
+    "p99": 940,
+    "max": 1683
+   }
+  },
+  {
+   "fromSecond": 100,
+   "bucketCalls": 1204,
+   "bucketCallMs": {
+    "p50": 94,
+    "p90": 567,
+    "p99": 3955,
+    "max": 8647
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 980,
+   "tenantAlarmMs": {
+    "p50": 177,
+    "p90": 240,
+    "p99": 1499,
+    "max": 8745
+   },
+   "tenantAlarmsCutOff": 2,
+   "tenantRequestMs": {
+    "p50": 139,
+    "p90": 228,
+    "p99": 1087,
+    "max": 1278
+   }
+  },
+  {
+   "fromSecond": 110,
+   "bucketCalls": 1198,
+   "bucketCallMs": {
+    "p50": 87,
+    "p90": 116,
+    "p99": 686,
+    "max": 1159
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 989,
+   "tenantAlarmMs": {
+    "p50": 171,
+    "p90": 208,
+    "p99": 801,
+    "max": 2219
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 141,
+    "p90": 222,
+    "p99": 491,
+    "max": 514
+   }
+  }
+ ],
+ "burst": [
+  {
+   "fromSecond": 0,
+   "bucketCalls": 18491,
+   "bucketCallMs": {
+    "p50": 131,
+    "p90": 338,
+    "p99": 620,
+    "max": 835
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 1971,
+   "tenantAlarmMs": {
+    "p50": 219,
+    "p90": 282,
+    "p99": 441,
+    "max": 975
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 137,
+    "p90": 216,
+    "p99": 336,
+    "max": 708
+   }
+  },
+  {
+   "fromSecond": 5,
+   "bucketCalls": 23465,
+   "bucketCallMs": {
+    "p50": 129,
+    "p90": 161,
+    "p99": 282,
+    "max": 297
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 2410,
+   "tenantAlarmMs": {
+    "p50": 215,
+    "p90": 269,
+    "p99": 315,
+    "max": 438
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 137,
+    "p90": 189,
+    "p99": 311,
+    "max": 350
+   }
+  },
+  {
+   "fromSecond": 10,
+   "bucketCalls": 4664,
+   "bucketCallMs": {
+    "p50": 126,
+    "p90": 142,
+    "p99": 214,
+    "max": 214
+   },
+   "bucketCallsCutOff": 0,
+   "tenantAlarmTurns": 481,
+   "tenantAlarmMs": {
+    "p50": 212,
+    "p90": 255,
+    "p99": 300,
+    "max": 313
+   },
+   "tenantAlarmsCutOff": 0,
+   "tenantRequestMs": {
+    "p50": 122,
+    "p90": 149,
+    "p99": 230,
+    "max": 265
+   }
+  }
+ ],
+ "cutOff": [
+  {
+   "second": 53,
+   "object": "gidx:15",
+   "type": "jsrpc",
+   "colo": "MIA",
+   "ms": 12478
+  },
+  {
+   "second": 53,
+   "object": "gidx:23",
+   "type": "jsrpc",
+   "colo": "EWR",
+   "ms": 16416
+  },
+  {
+   "second": 55,
+   "object": "gidx:29",
+   "type": "jsrpc",
+   "colo": "MIA",
+   "ms": 12083
+  },
+  {
+   "second": 56,
+   "object": "gidx:2",
+   "type": "jsrpc",
+   "colo": "EWR",
+   "ms": 20821
+  },
+  {
+   "second": 56,
+   "object": "gidx:7",
+   "type": "jsrpc",
+   "colo": "MIA",
+   "ms": 12195
+  },
+  {
+   "second": 60,
+   "object": "org:t95",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 338
+  },
+  {
+   "second": 60,
+   "object": "gidx:19",
+   "type": "jsrpc",
+   "colo": "MIA",
+   "ms": 12056
+  },
+  {
+   "second": 61,
+   "object": "org:t73",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 2225
+  },
+  {
+   "second": 61,
+   "object": "org:t17",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 457
+  },
+  {
+   "second": 61,
+   "object": "org:t52",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 280
+  },
+  {
+   "second": 61,
+   "object": "org:t8",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 326
+  },
+  {
+   "second": 61,
+   "object": "org:t93",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 417
+  },
+  {
+   "second": 61,
+   "object": "gidx:12",
+   "type": "jsrpc",
+   "colo": "MIA",
+   "ms": 12304
+  },
+  {
+   "second": 62,
+   "object": "gidx:8",
+   "type": "jsrpc",
+   "colo": "MIA",
+   "ms": 12262
+  },
+  {
+   "second": 62,
+   "object": "org:t47",
+   "type": "alarm",
+   "colo": "EWR",
+   "ms": 129
+  },
+  {
+   "second": 62,
+   "object": "org:t58",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 722
+  },
+  {
+   "second": 65,
+   "object": "org:t75",
+   "type": "alarm",
+   "colo": "EWR",
+   "ms": 828
+  },
+  {
+   "second": 65,
+   "object": "gidx:0",
+   "type": "jsrpc",
+   "colo": "MIA",
+   "ms": 12353
+  },
+  {
+   "second": 70,
+   "object": "gidx:15",
+   "type": "jsrpc",
+   "colo": "MIA",
+   "ms": 12118
+  },
+  {
+   "second": 71,
+   "object": "org:t76",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 254
+  },
+  {
+   "second": 71,
+   "object": "org:t95",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 780
+  },
+  {
+   "second": 71,
+   "object": "org:t34",
+   "type": "alarm",
+   "colo": "IAD",
+   "ms": 784
+  },
+  {
+   "second": 72,
+   "object": "gidx:24",
+   "type": "jsrpc",
+   "colo": "MIA",
+   "ms": 12521
+  },
+  {
+   "second": 80,
+   "object": "org:t85",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 351
+  },
+  {
+   "second": 80,
+   "object": "org:t98",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 342
+  },
+  {
+   "second": 80,
+   "object": "org:t48",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 383
+  },
+  {
+   "second": 80,
+   "object": "org:t77",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 362
+  },
+  {
+   "second": 80,
+   "object": "org:t56",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 366
+  },
+  {
+   "second": 80,
+   "object": "org:t83",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 356
+  },
+  {
+   "second": 80,
+   "object": "org:t79",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 363
+  },
+  {
+   "second": 82,
+   "object": "org:t94",
+   "type": "alarm",
+   "colo": "EWR",
+   "ms": 721
+  },
+  {
+   "second": 87,
+   "object": "org:t54",
+   "type": "alarm",
+   "colo": "IAD",
+   "ms": 251
+  },
+  {
+   "second": 101,
+   "object": "org:t95",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 195
+  },
+  {
+   "second": 101,
+   "object": "org:t0",
+   "type": "alarm",
+   "colo": "MIA",
+   "ms": 195
+  }
+ ],
+ "bucketsWithACallOver1s": {
+  "fromSecond": 50,
+  "toSecond": 110,
+  "buckets": 29,
+  "of": 32
+ },
+ "tenantRequestsOver1500ms": [
+  {
+   "second": 11,
+   "object": "org:t27",
+   "colo": "ATL",
+   "ms": 2185
+  },
+  {
+   "second": 53,
+   "object": "org:t48",
+   "colo": "MIA",
+   "ms": 8034
+  },
+  {
+   "second": 54,
+   "object": "org:t60",
+   "colo": "EWR",
+   "ms": 1989
+  },
+  {
+   "second": 54,
+   "object": "org:t51",
+   "colo": "EWR",
+   "ms": 2190
+  },
+  {
+   "second": 55,
+   "object": "org:t71",
+   "colo": "IAD",
+   "ms": 2307
+  },
+  {
+   "second": 55,
+   "object": "org:t73",
+   "colo": "MIA",
+   "ms": 6406
+  },
+  {
+   "second": 57,
+   "object": "org:t97",
+   "colo": "EWR",
+   "ms": 5125
+  },
+  {
+   "second": 70,
+   "object": "org:t76",
+   "colo": "MIA",
+   "ms": 1761
+  },
+  {
+   "second": 70,
+   "object": "org:t95",
+   "colo": "MIA",
+   "ms": 2498
+  },
+  {
+   "second": 71,
+   "object": "org:t2",
+   "colo": "MIA",
+   "ms": 6522
+  },
+  {
+   "second": 81,
+   "object": "org:t20",
+   "colo": "EWR",
+   "ms": 7028
+  },
+  {
+   "second": 99,
+   "object": "org:t95",
+   "colo": "MIA",
+   "ms": 1683
+  }
+ ],
+ "probesByTime": {
+  "0-50 s": 550,
+  "50-110 s": 541,
+  "110-120 s": 109
+ },
+ "slowProbes": [
+  {
+   "tenant": "t27",
+   "committedAtMs": 11745,
+   "nextCommitOfProberMs": 2384,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 2185
+  },
+  {
+   "tenant": "t34",
+   "committedAtMs": 12171,
+   "nextCommitOfProberMs": 946,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 149
+  },
+  {
+   "tenant": "t58",
+   "committedAtMs": 25486,
+   "nextCommitOfProberMs": 975,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 182
+  },
+  {
+   "tenant": "t92",
+   "committedAtMs": 57275,
+   "nextCommitOfProberMs": 4722,
+   "nextTenantStoodStillMs": 4256,
+   "writeRequestOpenMs": 133
+  },
+  {
+   "tenant": "t55",
+   "committedAtMs": 67027,
+   "nextCommitOfProberMs": 1465,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 1407
+  },
+  {
+   "tenant": "t2",
+   "committedAtMs": 71236,
+   "nextCommitOfProberMs": 6295,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 6522
+  },
+  {
+   "tenant": "t91",
+   "committedAtMs": 71437,
+   "nextCommitOfProberMs": 1006,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 144
+  },
+  {
+   "tenant": "t55",
+   "committedAtMs": 77950,
+   "nextCommitOfProberMs": 2106,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 400
+  },
+  {
+   "tenant": "t11",
+   "committedAtMs": 78025,
+   "nextCommitOfProberMs": 3423,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 145
+  },
+  {
+   "tenant": "t1",
+   "committedAtMs": 82427,
+   "nextCommitOfProberMs": 799,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 685
+  },
+  {
+   "tenant": "t3",
+   "committedAtMs": 82492,
+   "nextCommitOfProberMs": 748,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": null
+  },
+  {
+   "tenant": "t73",
+   "committedAtMs": 98714,
+   "nextCommitOfProberMs": 1402,
+   "nextTenantStoodStillMs": 2808,
+   "writeRequestOpenMs": 563
+  },
+  {
+   "tenant": "t76",
+   "committedAtMs": 100116,
+   "nextCommitOfProberMs": 2810,
+   "nextTenantStoodStillMs": 1207,
+   "writeRequestOpenMs": 1278
+  },
+  {
+   "tenant": "t83",
+   "committedAtMs": 109672,
+   "nextCommitOfProberMs": 1157,
+   "nextTenantStoodStillMs": 0,
+   "writeRequestOpenMs": 1087
+  }
+ ]
+}

@@ -30,7 +30,9 @@ export async function world() {
     check: "check",
     /** The live version's global indexes. */
     indexes: [A] as Array<{ id: string; name: string }>,
-    projections: [] as Array<{ id: string; name: string; shard: string; version: number }>,
+    projections: [] as Array<{ id: string; name: string; shard: string; version: number; to?: string }>,
+    /** What `global:main` says of their tables. */
+    targets: undefined as object[] | null | undefined,
     /** What the shards say of those. */
     owed: (_shard: string): object[] => [],
     /** Instead of the Worker's answer to a lookup. */
@@ -43,12 +45,12 @@ export async function world() {
   };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const path = new URL(String(input)).pathname.slice("/api/_ember/".length);
-    if (path === "capabilities") return Response.json({ ok: true, level: 44, features: live.features, directory: { protocol: 1 } });
+    if (path === "capabilities") return Response.json({ ok: true, level: 45, features: live.features, directory: { protocol: 1 } });
     if (live.api[path]) return Response.json(live.api[path]());
     if (path === "inspect") {
       const shard = new URL(String(input)).searchParams.get("shard")!;
       if (live.down.has(shard)) return Response.json({ ok: false, error: { code: "Unavailable", message: "no answer" } }, { status: 503 });
-      return Response.json({ ok: true, shard: { globalIndexes: live.mute.has(shard) ? [] : live.indexes.map((i) => ({ index: i.name, rows: live.rows.has(shard), waiting: live.waiting })), projections: live.owed(shard) } });
+      return Response.json({ ok: true, shard: { globalIndexes: live.mute.has(shard) ? [] : live.indexes.map((i) => ({ index: i.name, rows: live.rows.has(shard), waiting: live.waiting })), projections: live.owed(shard), ...(shard === "global:main" ? { projectionTargets: live.targets } : {}) } });
     }
     const body = JSON.parse(String(init?.body ?? "{}"));
     if (path === "directory/arm") {

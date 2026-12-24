@@ -1,0 +1,238 @@
+{
+ "mode": "local",
+ "startedAt": "2026-12-24T16:32:18.467Z",
+ "worker": "ember-bench-proj-d6c124-run",
+ "checks": [
+  {
+   "q": "1",
+   "rule": "each tenant's row reaches a subscriber of the table within 10 s of the request that made it",
+   "ok": true,
+   "got": {
+    "min": 6038,
+    "p50": 6040,
+    "p95": 6076,
+    "max": 6076
+   }
+  },
+  {
+   "q": "2",
+   "rule": "global:main applies at most one page a second for each of the 32 buckets, whatever the number of tenants",
+   "ok": true,
+   "got": {
+    "commitsPerSecond": 3.6394776279169343
+   }
+  },
+  {
+   "q": "2",
+   "rule": "its other work goes on: no ping fails, and their p95 is at most twice the idle one plus 50 ms",
+   "ok": true,
+   "got": {
+    "idle": {
+     "n": 20,
+     "failed": 0,
+     "colos": [
+      "local"
+     ],
+     "p50": 5,
+     "p95": 18,
+     "max": 20
+    },
+    "busy": {
+     "n": 54,
+     "failed": 0,
+     "colos": [
+      "local"
+     ],
+     "p50": 5,
+     "p95": 23,
+     "max": 27
+    }
+   }
+  },
+  {
+   "q": "2",
+   "rule": "within 30 s the table and the list have exactly the tenants' own numbers, of version 1, and the list and the table's status say complete",
+   "ok": true,
+   "got": {
+    "tenants": 46,
+    "left": 0,
+    "table": 46,
+    "list": 46,
+    "complete": true,
+    "failing": 0,
+    "target": {
+     "proj": "f700aac15f36c6af",
+     "rows": 46,
+     "maxRows": 1000,
+     "short": false,
+     "waiting": 0,
+     "invalid": {
+      "n": 0,
+      "shards": []
+     },
+     "failing": [],
+     "complete": true
+    },
+    "afterMs": 6337
+   }
+  },
+  {
+   "q": "3",
+   "rule": "`ember index forget` says that the tenant is gone, and then the table does not have it",
+   "ok": true,
+   "got": {
+    "done": true,
+    "rows": 45
+   }
+  },
+  {
+   "q": "4",
+   "rule": "no answer and no push has a row of another version than the code that gave it",
+   "ok": true,
+   "got": {
+    "deployMs": 2780,
+    "lists": 26,
+    "errors": 0,
+    "incomplete": 1,
+    "codes": [
+     1,
+     2
+    ],
+    "pushed": 37,
+    "pushedCodes": [
+     1,
+     2
+    ],
+    "fewestRowsPushed": 4
+   }
+  },
+  {
+   "q": "4",
+   "rule": "no list that says complete lacks a tenant",
+   "ok": true,
+   "got": []
+  },
+  {
+   "q": "4",
+   "rule": "within 30 s the table and the list have exactly the tenants' own numbers, of version 2, and the list and the table's status say complete",
+   "ok": true,
+   "got": {
+    "tenants": 45,
+    "left": 0,
+    "table": 45,
+    "list": 45,
+    "complete": true,
+    "failing": 0,
+    "target": {
+     "proj": "f700aac15f36c6af",
+     "rows": 45,
+     "maxRows": 1000,
+     "short": false,
+     "waiting": 0,
+     "invalid": {
+      "n": 0,
+      "shards": []
+     },
+     "failing": [],
+     "complete": true
+    },
+    "afterMs": 227
+   }
+  },
+  {
+   "q": "5",
+   "rule": "in 10.011 s without a change global:main commits nothing, and no call of a projection is made",
+   "ok": true,
+   "got": {
+    "seconds": 10.011,
+    "commits": 0,
+    "projectionCallsInTail": null,
+    "tailAliveAfter": null
+   }
+  }
+ ],
+ "invalid": [],
+ "q1": {
+  "probes": 6,
+  "lagMs": {
+   "min": 6038,
+   "p50": 6040,
+   "p95": 6076,
+   "max": 6076
+  }
+ },
+ "tenants": [
+  {
+   "commits": 9,
+   "rows": 218,
+   "commitsInLoad": 7,
+   "rowsInLoad": 98
+  },
+  {
+   "commits": 9,
+   "rows": 218,
+   "commitsInLoad": 7,
+   "rowsInLoad": 98
+  },
+  {
+   "commits": 9,
+   "rows": 218,
+   "commitsInLoad": 7,
+   "rowsInLoad": 98
+  }
+ ],
+ "q2": {
+  "orgs": 40,
+  "changesPerSecond": 20,
+  "seconds": 14.013,
+  "idle": {
+   "n": 20,
+   "failed": 0,
+   "colos": [
+    "local"
+   ],
+   "p50": 5,
+   "p95": 18,
+   "max": 20
+  },
+  "busy": {
+   "n": 54,
+   "failed": 0,
+   "colos": [
+    "local"
+   ],
+   "p50": 5,
+   "p95": 23,
+   "max": 27
+  },
+  "main": {
+   "commitsPerSecond": 3.6394776279169343,
+   "rowsWrittenPerSecond": 43.03147077713552,
+   "restarted": false
+  },
+  "noticesInTail": null,
+  "tailEvents": null
+ },
+ "q4": {
+  "deployMs": 2780,
+  "lists": 26,
+  "errors": 0,
+  "incomplete": 1,
+  "codes": [
+   1,
+   2
+  ],
+  "pushed": 37,
+  "pushedCodes": [
+   1,
+   2
+  ],
+  "fewestRowsPushed": 4
+ },
+ "q5": {
+  "seconds": 10.011,
+  "commits": 0,
+  "projectionCallsInTail": null,
+  "tailAliveAfter": null
+ }
+}
