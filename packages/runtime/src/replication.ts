@@ -392,7 +392,8 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
   };
 
   const underWay = chains.get(sql) ?? new Map<string, Chain>();
-  chains.set(sql, underWay);
+  // By both handles of the storage: the guarded one, and the object's own, which `requestSnapshot` may be given.
+  for (const handle of [sql, storage.sql]) chains.set(handle, underWay);
   /** `serve`, which the turn waits for, or, past `late.waitMs`, goes on without. */
   const turnOf = async (t: Target): Promise<void> => {
     const chain: Chain = { live: true };

@@ -534,7 +534,18 @@ describe("auth replication at N > 1: a member's user fields not current yet (#21
         async alarm() { order.push("own"); }
       }
       const Wrapped = outbox.wrap(Base) as unknown as new (ctx: DurableObjectState, env: unknown) => { alarm(): Promise<void> };
-      const done = new Wrapped(state, env).alarm().then(() => void order.push("done"));
+      const wrapped = new Wrapped(state, env);
+      // A first turn with no organization, which arms the alarm at once (a new object's epoch): one that is due ends the
+      // wait for the asks (#597). Then the turn measured, with no other alarm due, as the platform runs it.
+      const { sql } = state.storage;
+      const orgs = sql.exec(`SELECT * FROM organization`).toArray();
+      sql.exec(`DELETE FROM organization`);
+      await wrapped.alarm();
+      for (const o of orgs) sql.exec(`INSERT INTO organization VALUES (?, ?)`, o.id, o.name);
+      sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, at) VALUES ('*', '*', 'resync', 0)`);
+      await state.storage.setAlarm(Date.now() + 60_000);
+      order.length = 0;
+      const done = wrapped.alarm().then(() => void order.push("done"));
       for (let i = 0; i < 200 && !order.includes("own"); i++) await new Promise((r) => setTimeout(r, 0));
       order.push("released");
       release();

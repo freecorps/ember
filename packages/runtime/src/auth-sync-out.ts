@@ -137,7 +137,7 @@ export const lastOutboxSeq = (sql: StorageSql): number => Number(sql.exec(`SELEC
 export type LineageEnd = { why: "self-check" } | { why: "refused"; above: string | null };
 
 /** What an app shard answers a delivery: the mark alone (a runtime before #396, or a delivery without lineage), or `InboxAnswer`. */
-type SendAnswer = number | InboxAnswer;
+export type SendAnswer = number | InboxAnswer;
 
 /**
  * The rows `answer` acknowledges, or the end of the lineage it proves (#396). The rows up to the mark go only when the

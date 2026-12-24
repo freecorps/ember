@@ -30,6 +30,9 @@ export const probes = {
   /** Deliveries of the replication test DO (`ReplicaBox`). */
   /** Its targets that never answer (#597). */
   replicaHangs: new Set<string>(),
+  /** #597: a target that answers after so many ms, if the alarm that called it is still open then (`cut`: how often not). */
+  replicaSlow: new Map<string, number>(),
+  replicaCut: 0,
   replicaDeliveries: [] as Array<{ target: string; args: import("@freecorps/ember-server").ReplicaApplyArgs }>,
 };
 
@@ -150,6 +153,7 @@ export const outbox = authOutbox({
   backoffBaseMs: 20,
   backoffMaxMs: 40,
   journalGraceMs: 300,
+  sendTimeoutMs: 1_500,
 });
 class OutboxBase extends DurableObject {
   /** The outbox this object's hook calls (the one that wraps its class). */
@@ -231,11 +235,20 @@ export const replicaSpec: AuthReplicaSpec = {
     { name: "auth:member", source: "auth", idType: "string", fields: [{ name: "organizationId", type: "string", optional: false }, { name: "role", type: "string", optional: false }], model: "member", table: "member", columns: { organizationId: { column: "organizationId", kind: "string" }, role: { column: "role", kind: "string" } } },
   ],
 };
+/** The alarm of a `ReplicaBox` that ran last. */
+let replicaAlarm = { over: false };
 const replication: AuthOutboxOptions["replication"] = {
   backoffBaseMs: 1_000,
   backoffMaxMs: 4_000,
+  timeoutMs: 4_000,
   deliver: async (_env, target, args) => {
     if (probes.replicaHangs.has(target)) return new Promise(() => {});
+    const slow = probes.replicaSlow.get(target);
+    if (slow !== undefined) {
+      const alarm = replicaAlarm;
+      await new Promise((r) => setTimeout(r, slow));
+      if (alarm.over) return new Promise(() => void probes.replicaCut++);
+    }
     probes.replicaDeliveries.push({ target, args });
     if ("snapshot" in args && args.snapshot) return { seq: args.snapshot.end?.cut ?? 0, applied: args.snapshot.rows.length, skipped: 0 };
     const rows = (args as { rows: Array<{ seq: number }> }).rows;
@@ -258,7 +271,16 @@ class ReplicaBase extends DurableObject {
     this.#write(org);
   }
 }
-export class ReplicaBox extends (replicaOutbox.wrap(ReplicaBase) as unknown as new (ctx: DurableObjectState, env: unknown) => ReplicaBase) {}
+export class ReplicaBox extends (replicaOutbox.wrap(ReplicaBase) as unknown as new (ctx: DurableObjectState, env: unknown) => ReplicaBase & { alarm(): Promise<void> }) {
+  override async alarm() {
+    const mine = (replicaAlarm = { over: false });
+    try {
+      await super.alarm();
+    } finally {
+      mine.over = true;
+    }
+  }
+}
 export type ReplicaBoxInstance = ReplicaBase & {
   alarm(): Promise<void>;
   replicaStatus(shard?: string): Promise<AuthReplicationStatus>;
