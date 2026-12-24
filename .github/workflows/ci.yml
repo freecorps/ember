@@ -190,7 +190,7 @@ jobs:
 
   # The global indexes' model check (docs/design/routing.md §4, #248): Node, every job and every seeded bug of
   # packages/runtime/test/gidx-model/job.ts, on all of the runner's cores (held under 2 minutes). Then the projections'
-  # (docs/design/projections.md §2, #249), which share their builds with it: seconds. Gated on their own paths
+  # (docs/design/projections.md §2, #249), which share their builds with it: about a minute. Gated on their own paths
   # (the models, the checker and the protocols' files); required through `Check` when it runs.
   test_gidx_model:
     name: test (gidx-model)

@@ -2013,7 +2013,7 @@ class EngineImpl implements Engine {
     let value: unknown;
     try {
       const { db } = this.reader(tx, touched);
-      value = deterministicSection("query", name, () => p.map({ db } as unknown as ProjectionCtx));
+      value = deterministicSection("projection", p.name, () => p.map({ db } as unknown as ProjectionCtx));
     } finally {
       tx.ended = name;
     }

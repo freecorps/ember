@@ -6,12 +6,14 @@
 import type { JSONValue } from "@freecorps/ember-values";
 import type { GidxBucket } from "./gidx.ts";
 import type { ProjectionManifest } from "./projection.ts";
-import { adopt, answered, broken, failed, isComplete, isVoid, judge, NO_PROJECTION, stampOf, suspect, touch, type ProjectionReply, type ProjectionStamp, type ProjectionState } from "./projection-rules.ts";
+import { adopt, answered, broken, failed, isComplete, judge, NO_PROJECTION, stampOf, stands, suspect, tells, touch, type ProjectionReply, type ProjectionStamp, type ProjectionState } from "./projection-rules.ts";
 import { hex, hexToBytes } from "./sigv4.ts";
 import type { SqlDriver, SqlRow, SqlValue } from "./driver.ts";
 
-/** A row on its way to a bucket. `order`: the keys of the fields that lists are ordered by (`encodeKey`). */
-export type ProjectionCall = ProjectionStamp & { proj: string; value: JSONValue; order: Record<string, Uint8Array> };
+/** A row as `map` gives it. `order`: the keys of the fields that lists are ordered by (`encodeKey`). */
+export type ProjectionValue = { value: JSONValue; order: Record<string, Uint8Array> };
+/** What a shard tells its bucket. No error text: it can hold data, and stays in the shard (`lag`). */
+export type ProjectionCall = ProjectionStamp & { proj: string } & (({ says: "value" } & ProjectionValue) | { says: "none" | "failing" });
 export type { ProjectionReply } from "./projection-rules.ts";
 /** A call as the bucket gets it: with the source shard's name. */
 export type ProjectionMessage = ProjectionCall & { shard: string };
@@ -23,7 +25,7 @@ const randomNonce = (): string => hex(crypto.getRandomValues(new Uint8Array(12))
 export const PROJECTION_SOURCE_DDL: readonly string[] = [
   // One row per projection: `ProjectionState`, and the engine's epoch that it belongs to.
   `CREATE TABLE IF NOT EXISTS _ember_proj_state (proj TEXT PRIMARY KEY, epoch TEXT NOT NULL, build INTEGER NOT NULL, version INTEGER NOT NULL, nonce TEXT NOT NULL, held TEXT,
-    done INTEGER NOT NULL, due REAL, attempts INTEGER NOT NULL, error TEXT) WITHOUT ROWID`,
+    done INTEGER NOT NULL, due REAL, attempts INTEGER NOT NULL, error TEXT, failing INTEGER NOT NULL) WITHOUT ROWID`,
 ];
 
 export type ProjectionSourceOptions = {
@@ -38,8 +40,11 @@ export type ProjectionSourceOptions = {
   nonce?: () => string;
 };
 
-/** A run that `begin` allowed. `counted`: its failure is on disk already. */
-type Run = { at: number; counted: boolean; touched: boolean; sent: ProjectionStamp | null };
+/** The longest that a mark waits after a start, beside its window: a clock that was ahead at a commit must not leave a row waiting for days. */
+export const PROJECTION_WAIT_MS = 60_000;
+
+/** A run that `begin` allowed. `counted`: its failure is on disk already. `again`: a call of it was answered `held`. */
+type Run = { counted: boolean; touched: boolean; sent: ProjectionCall | null; again: boolean };
 
 /** The source shard's side. What it holds in memory can be lost at each moment: the mark is on disk until the answer. */
 export class ProjectionSource {
@@ -47,6 +52,9 @@ export class ProjectionSource {
   private readonly runs = new Map<string, Run>();
   /** The projections whose `map` ran since the boot: an overdue mark of theirs is no sign of a crash. */
   private readonly tried = new Set<string>();
+  /** The projections known to have a mark on disk, so that the commits of an open window read nothing. */
+  private readonly marked = new Set<string>();
+  private there: boolean | undefined;
   private readonly nonce: () => string;
 
   constructor(
@@ -59,11 +67,13 @@ export class ProjectionSource {
 
   private readonly exec = (sql: string, ...p: SqlValue[]): SqlRow[] => this.driver.exec(sql, ...p).rows;
 
+  /** Asked again until it is there: a transaction that made it can roll back. */
   private hasTable(): boolean {
-    return this.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_proj_state'").length > 0;
+    return (this.there ||= this.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_proj_state'").length > 0);
   }
 
   private load(id: string): (ProjectionState & { epoch: string }) | undefined {
+    if (!this.hasTable()) return undefined;
     const r = this.exec("SELECT * FROM _ember_proj_state WHERE proj = ?", id)[0];
     return (
       r && {
@@ -76,12 +86,14 @@ export class ProjectionSource {
         due: r.due === null ? null : Number(r.due),
         attempts: Number(r.attempts),
         error: r.error as string | null,
+        failing: r.failing === 1,
       }
     );
   }
 
   private save(id: string, s: ProjectionState, epoch: string): void {
-    this.exec("INSERT OR REPLACE INTO _ember_proj_state (proj, epoch, build, version, nonce, held, done, due, attempts, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, epoch, s.build, s.version, s.nonce, s.held, s.done, s.due, s.attempts, s.error);
+    this.exec("INSERT OR REPLACE INTO _ember_proj_state (proj, epoch, build, version, nonce, held, done, due, attempts, error, failing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", id, epoch, s.build, s.version, s.nonce, s.held, s.done, s.due, s.attempts, s.error, s.failing ? 1 : 0);
+    if (s.due === null) this.marked.delete(id);
   }
 
   private now(p: ProjectionManifest) {
@@ -101,7 +113,9 @@ export class ProjectionSource {
     let wrote = !there;
     for (const [id, p] of this.byId) {
       const s = this.load(id);
-      const next = s && s.epoch !== epoch ? broken(s, this.now(p), this.nonce, at) : adopt(s ?? NO_PROJECTION, this.now(p), this.nonce, at, p.from.every((t) => this.o.empty(t)));
+      let next = s && s.epoch !== epoch ? broken(s, this.now(p), this.nonce, at) : adopt(s ?? NO_PROJECTION, this.now(p), this.nonce, at, this.isEmpty(p));
+      const latest = at + Math.max(p.debounceMs, PROJECTION_WAIT_MS);
+      if (!next && s && s.due !== null && s.due > latest) next = { ...s, due: latest };
       if (next) this.save(id, next, epoch);
       wrote ||= !!next;
     }
@@ -122,15 +136,19 @@ export class ProjectionSource {
     this.forgetRuns();
     if (!this.byId.size && !this.hasTable()) return;
     for (const s of PROJECTION_SOURCE_DDL) this.exec(s);
-    for (const [id, p] of this.byId) this.save(id, broken(this.load(id) ?? NO_PROJECTION, this.now(p), this.nonce, at), epoch);
+    for (const [id, p] of this.byId) this.save(id, broken(this.load(id), this.now(p), this.nonce, at), epoch);
   }
 
-  /** The tables changed without a commit of their own (a migration that rewrites rows): the same version is another value now. */
-  rewritten(tables: ReadonlySet<string>, at: number): boolean {
+  /**
+   * The tables changed without a commit of their own (a migration that rewrites rows; null: any may have): the same version
+   * is another value now. A shard with nothing to send that the bucket has no row of still has nothing. Before `open` made
+   * the state, there is nothing to change: it sends every row then.
+   */
+  rewritten(tables: ReadonlySet<string> | null, at: number): boolean {
     let wrote = false;
     for (const [id, p] of this.byId) {
-      const s = p.from.some((t) => tables.has(t)) ? this.load(id) : undefined;
-      if (!s) continue;
+      const s = !tables || p.from.some((t) => tables.has(t)) ? this.load(id) : undefined;
+      if (!s || (s.held === null && s.due === null)) continue;
       this.runs.delete(id);
       this.save(id, broken(s, this.now(p), this.nonce, at), s.epoch);
       wrote = true;
@@ -146,9 +164,20 @@ export class ProjectionSource {
   /** Every run under way is over for this side: its answer finds none. After a restore or an aborted transaction. */
   forgetRuns(): void {
     this.runs.clear();
+    this.marked.clear();
   }
 
-  /** In a commit's transaction: the first change since the last run marks its projections. Whether it wrote. */
+  /** After a transaction, or a part of one, that rolled back: what it marked is not on disk. */
+  rolledBack(): void {
+    this.marked.clear();
+    this.there = undefined;
+  }
+
+  private isEmpty(p: ProjectionManifest): boolean {
+    return p.from.every((t) => this.o.empty(t));
+  }
+
+  /** In a commit's transaction, after `open`: the first change since the last run marks its projections. Whether it wrote. */
   touched(tables: ReadonlySet<string>, at: number): boolean {
     let wrote = false;
     for (const [id, p] of this.byId) {
@@ -156,9 +185,12 @@ export class ProjectionSource {
       const run = this.runs.get(id);
       // Also when this commit rolls back: one run too many.
       if (run) run.touched = true;
-      const s = this.load(id)!;
+      if (this.marked.has(id)) continue;
+      const s = this.load(id);
+      if (!s) throw new Error("ProjectionSource.touched before open");
       const next = touch(s, at + p.debounceMs);
       if (next) this.save(id, next, s.epoch);
+      this.marked.add(id);
       wrote ||= !!next;
     }
     return wrote;
@@ -172,7 +204,7 @@ export class ProjectionSource {
   }
 
   private waiting(): Array<{ p: ProjectionManifest; due: number }> {
-    if (!this.byId.size) return [];
+    if (!this.byId.size || !this.hasTable()) return [];
     return this.exec("SELECT proj, due FROM _ember_proj_state WHERE due IS NOT NULL AND build > 0 ORDER BY due, proj").flatMap((r) => {
       const p = this.byId.get(r.proj as string);
       return p && !this.runs.has(p.id) ? [{ p, due: Number(r.due) }] : [];
@@ -181,7 +213,7 @@ export class ProjectionSource {
 
   /**
    * The next projection whose `map` is to run at `at`, or null. `sync`: it was counted as a failure just now, since an
-   * earlier run may have ended the isolate, and that has to be on disk before `map` runs.
+   * earlier run may have ended the isolate, and that has to be on disk before `call` runs `map`.
    */
   begin(at: number): { id: string; name: string; sync: boolean } | null {
     const next = this.waiting()[0];
@@ -191,42 +223,79 @@ export class ProjectionSource {
     const counted = !this.tried.has(p.id) && suspect(s, at);
     if (counted) this.save(p.id, failed(s, s.error ?? "the shard restarted while the projection was due", s.attempts + 1, at + this.o.backoffMs(s.attempts + 1)), s.epoch);
     this.tried.add(p.id);
-    this.runs.set(p.id, { at, counted, touched: false, sent: null });
+    this.runs.set(p.id, { counted, touched: false, sent: null, again: false });
     return { id: p.id, name: p.name, sync: counted };
   }
 
-  /** The call for what `map` gave at the shard's version `v`; null: the run is over (`forgetRuns`). In the turn in which `map` ran. */
-  call(id: string, v: number, value: JSONValue, order: Record<string, Uint8Array>): ProjectionCall | null {
+  /**
+   * What to send of a run, at the shard's version `v`: what `map` gives, or that the shard is empty, or that `map` fails. Null: nothing, since the run is over (`forgetRuns`), or `map` threw and the bucket need not know
+   * yet. In a transaction, and what it wrote has to be on disk before the call goes out. A run that comes after what looks like a killed one tells the bucket first, if it has to know, and runs `map` in
+   * the next.
+   */
+  call(id: string, v: number, at: number, map: () => ProjectionValue): ProjectionCall | null {
     const run = this.runs.get(id);
     if (!run) return null;
     run.touched = false;
-    run.sent = stampOf(this.load(id)!, v);
-    return { ...run.sent, proj: id, value, order };
+    const s = this.load(id)!;
+    const send = (c: { says: "none" | "failing" } | ({ says: "value" } & ProjectionValue)): ProjectionCall => (run.sent = { ...stampOf(s, v), proj: id, ...c });
+    const p = this.byId.get(id)!;
+    if (this.isEmpty(p)) return send({ says: "none" });
+    if (run.counted && !s.failing && tells(s)) return send({ says: "failing" });
+    let row: ProjectionValue;
+    try {
+      row = map();
+    } catch (e) {
+      const after = this.failure(s, run, e instanceof Error ? e.message : String(e), at);
+      this.save(id, after, s.epoch);
+      if (tells(after)) return send({ says: "failing" });
+      this.runs.delete(id);
+      return null;
+    }
+    return send({ says: "value", ...row });
   }
 
-  /** The bucket's answer to `call`. One to an earlier call finds another run, or none, and changes nothing. */
-  answer(call: ProjectionCall, r: ProjectionReply, at: number): void {
-    if (!r.ok && r.why === "old") return this.failed(call.proj, "the projection was removed since this version was deployed", at, call);
-    const run = this.runOf(call.proj, call);
+  private failure(s: ProjectionState, run: Run, error: string, at: number): ProjectionState {
+    const attempts = run.counted ? s.attempts : s.attempts + 1;
+    return failed(s, error.slice(0, 500), attempts, at + this.o.backoffMs(attempts));
+  }
+
+  /**
+   * The bucket's answer to `call`, in a transaction. The call to send next, at once, or null: the run is over. An answer to
+   * an earlier call finds another run, or none, and changes nothing.
+   */
+  answer(call: ProjectionCall, r: ProjectionReply, at: number): ProjectionCall | null {
+    if (!r.ok && r.why === "old") return this.failed(call, "the projection was removed since this version was deployed", at), null;
+    const run = this.runOf(call);
+    if (!run) return null;
+    const { proj } = call;
+    const s = this.load(proj)!;
+    const next = answered(s, run.sent!, call.says, r, run.touched ? at + this.byId.get(proj)!.debounceMs : null, this.nonce, at);
+    this.save(proj, next, s.epoch);
+    if (!r.ok && r.why === "held" && !run.again && stands(call.says, run.touched)) {
+      run.again = true;
+      return (run.sent = { ...call, nonce: next.nonce, was: next.held });
+    }
+    // Twice in a row: somebody else is at this row, or the bucket does not keep what it says.
+    if (!r.ok && r.why === "held" && run.again) return this.failed(run.sent!, "the bucket had another row at each call", at), null;
+    this.runs.delete(proj);
+    return null;
+  }
+
+  /** The call had no answer, in a transaction. What the bucket has stays, as old as it is. */
+  failed(call: ProjectionCall, error: string, at: number): void {
+    const run = this.runOf(call);
     if (!run) return;
     this.runs.delete(call.proj);
+    // That `map` failed is counted already, and at its next failure the bucket is told again.
+    if (call.says === "failing") return;
     const s = this.load(call.proj)!;
-    this.save(call.proj, answered(s, run.sent!, r, run.touched ? at + this.byId.get(call.proj)!.debounceMs : null, this.nonce, at), s.epoch);
+    this.save(call.proj, this.failure(s, run, error, at), s.epoch);
   }
 
-  /** `map` threw, or the call had no answer. The row in the bucket stays, as old as it is. */
-  failed(id: string, error: string, at: number, call?: ProjectionCall): void {
-    const run = this.runOf(id, call);
-    if (!run) return;
-    this.runs.delete(id);
-    const s = this.load(id)!;
-    const attempts = run.counted ? s.attempts : s.attempts + 1;
-    this.save(id, failed(s, error.slice(0, 500), attempts, at + this.o.backoffMs(attempts)), s.epoch);
-  }
-
-  private runOf(id: string, call: ProjectionCall | undefined): Run | undefined {
-    const run = this.runs.get(id);
-    return run && (!call || (run.sent?.nonce === call.nonce && run.sent.v === call.v && run.sent.was === call.was)) ? run : undefined;
+  private runOf(call: ProjectionCall): Run | undefined {
+    const run = this.runs.get(call.proj);
+    const sent = run?.sent;
+    return sent && sent.nonce === call.nonce && sent.v === call.v && sent.was === call.was ? run : undefined;
   }
 
   /** Per projection: the build that this shard is done with (0: its row is still to be sent). The walk of a build asks this. */
@@ -234,29 +303,33 @@ export class ProjectionSource {
     return new Map([...this.byId.keys()].map((id) => [id, this.load(id)?.done ?? 0]));
   }
 
-  /** For `inspect()`: since when the row is due, and why it was not sent. */
-  lag(id: string): { due: number | null; attempts: number; error: string | null } {
-    const s = this.byId.has(id) && this.hasTable() ? this.load(id) : undefined;
-    return { due: s?.due ?? null, attempts: s?.attempts ?? 0, error: s?.error ?? null };
+  /** For `inspect()`: since when the row is due, why it was not sent, and whether the bucket knows that `map` fails. */
+  lag(id: string): { due: number | null; attempts: number; error: string | null; failing: boolean } {
+    const s = this.byId.has(id) ? this.load(id) : undefined;
+    return { due: s?.due ?? null, attempts: s?.attempts ?? 0, error: s?.error ?? null, failing: s?.failing ?? false };
   }
 }
 
 // ------------------------------------------------------------------------------------------------ the bucket
 
-/** How long the mark of a forgotten shard stays: longer than any call can still be on its way. */
+/** How long the mark of a shard without a row stays: longer than any call can still be on its way. */
 export const PROJECTION_GONE_MS = 3_600_000;
 export const PROJECTION_PAGE = 100;
+/** The most failing shards that a bucket counts for an answer. */
+export const PROJECTION_FAILING_MAX = 1_000;
 /** How the nonce of a forgotten shard's mark begins. A shard's own begins with a hex digit. */
 const FORGOTTEN = "-";
 
 export const PROJECTION_BUCKET_DDL: readonly string[] = [
   // `ix`: the projection's number in `_ember_gidx_indexes`, never given twice. `ord`: the keys of its rows in `_ember_proj_ord`, as
-  // JSON pairs [field, hex]. `at`: when the bucket took the value. `gone`: when the shard was forgotten; the value is then null.
+  // JSON pairs [field, hex]. `at`: when the bucket took the value. `gone`: when the shard was forgotten, or said that it is empty; the value is then
+  // null. `failing`: 1, the shard's `map` fails and the value is of before; 2, it fails and there is no value (null).
   `CREATE TABLE IF NOT EXISTS _ember_proj (ix INTEGER NOT NULL, shard TEXT NOT NULL, nonce TEXT NOT NULL, v INTEGER NOT NULL, build INTEGER NOT NULL, version INTEGER NOT NULL,
-    value TEXT NOT NULL, ord TEXT NOT NULL, at REAL NOT NULL, gone REAL, PRIMARY KEY (ix, shard)) WITHOUT ROWID`,
+    value TEXT NOT NULL, ord TEXT NOT NULL, at REAL NOT NULL, gone REAL, failing INTEGER NOT NULL, PRIMARY KEY (ix, shard)) WITHOUT ROWID`,
   // What a sweep and `complete` look for. Their columns change with a build, not with a value.
   "CREATE INDEX IF NOT EXISTS _ember_proj_build ON _ember_proj (ix, build)",
   "CREATE INDEX IF NOT EXISTS _ember_proj_version ON _ember_proj (ix, version)",
+  "CREATE INDEX IF NOT EXISTS _ember_proj_failing ON _ember_proj (ix, failing, build) WHERE failing > 0",
   "CREATE INDEX IF NOT EXISTS _ember_proj_gone ON _ember_proj (gone) WHERE gone IS NOT NULL",
   "CREATE TABLE IF NOT EXISTS _ember_proj_ord (ix INTEGER NOT NULL, f TEXT NOT NULL, key BLOB NOT NULL, shard TEXT NOT NULL, PRIMARY KEY (ix, f, key, shard)) WITHOUT ROWID",
 ];
@@ -280,19 +353,39 @@ export class ProjectionBucket {
 
   private readonly exec = (sql: string, ...p: SqlValue[]): SqlRow[] => this.driver.exec(sql, ...p).rows;
 
-  /** A shard's row, in the caller's transaction. */
+  /**
+   * A shard's call, in the caller's transaction, which has to commit whatever the answer is: one that is not taken can write
+   * too (the bucket's own nonce, which the shard has to name next).
+   */
   receive(m: ProjectionMessage, at: number): ProjectionReply {
     const known = this.registry.index(m.proj);
     if (known && m.build < known.since) return { ok: false, why: "old" };
-    const row = known && this.exec("SELECT nonce, v, value, ord FROM _ember_proj WHERE ix = ? AND shard = ?", known.ix, m.shard)[0];
-    const value = JSON.stringify(m.value);
-    // Also when nothing is taken: the `inc` that a shard without a row has to name is of this line.
+    const row = known && this.exec("SELECT nonce, v, build, version, value, ord, gone, failing FROM _ember_proj WHERE ix = ? AND shard = ?", known.ix, m.shard)[0];
+    // The highest build heard of, not the call's: a shard that was rolled back still counts.
     const { ix, inc, build } = this.registry.heard(m.proj, m.build, "");
-    const verdict = judge(row && { nonce: row.nonce as string, v: Number(row.v), same: row.value === value }, m, inc);
+    const held = row && { gone: row.gone !== null, failing: Number(row.failing), version: Number(row.version), build: Number(row.build), ord: JSON.parse(row.ord as string) as [string, string][] };
+    let value = "null";
+    let ord: [string, string][] = [];
+    let { version } = m;
+    let failing = 0;
+    let taken = at;
+    if (m.says === "value") {
+      value = JSON.stringify(m.value);
+      ord = Object.entries(m.order).map(([f, key]): [string, string] => [f, hex(key)]);
+    } else if (m.says === "failing") {
+      failing = 2;
+      if (held && !held.gone && held.failing < 2) [value, ord, version, failing, taken] = [row!.value as string, held.ord, held.version, 1, NaN];
+    }
+    const same = !!held && (m.says === "none" ? held.gone : m.says === "failing" ? held.failing > 0 : !held.gone && !held.failing && row!.value === value);
+    const verdict = judge(row && { nonce: row.nonce as string, v: Number(row.v), same, failing: held!.failing > 0 }, m, inc);
     if (verdict !== "take") return verdict;
-    const order = Object.entries(m.order).map(([f, key]): [string, string] => [f, hex(key)]);
-    this.reorder(ix, m.shard, row ? (JSON.parse(row.ord as string) as [string, string][]) : [], order);
-    this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)", ix, m.shard, m.nonce, m.v, build, m.version, value, JSON.stringify(order), at);
+    this.reorder(ix, m.shard, held?.ord ?? [], ord);
+    const gone = m.says === "none" ? at : null;
+    if (Number.isNaN(taken)) this.exec("UPDATE _ember_proj SET nonce = ?, v = ?, build = ?, failing = ? WHERE ix = ? AND shard = ?", m.nonce, m.v, build, failing, ix, m.shard);
+    // Naming a column of an index writes that index, also when the value is the same: the usual row is one write.
+    else if (held && held.build === build && held.version === version && held.failing === failing && !held.gone && gone === null) this.exec("UPDATE _ember_proj SET nonce = ?, v = ?, value = ?, ord = ?, at = ? WHERE ix = ? AND shard = ?", m.nonce, m.v, value, JSON.stringify(ord), at, ix, m.shard);
+    else this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone, failing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ix, m.shard, m.nonce, m.v, build, version, value, JSON.stringify(ord), at, gone, failing);
+    if (gone !== null) this.owed();
     return { ok: true };
   }
 
@@ -304,26 +397,28 @@ export class ProjectionBucket {
 
   /**
    * The rows of `shards`, all of this bucket. `complete`: a shard that is not in `rows` has none. False: a row may be
-   * missing or left over (a build is running, the bucket lost its data), or is another `version`'s.
+   * missing or left over (a build is running, the bucket lost its data), is another `version`'s, or is of a shard whose
+   * `map` never gave one. `failing`: the shards whose `map` fails, also those with a value of before.
    */
-  get(q: ProjectionAsk & { shards: readonly string[] }, at: number): { rows: ProjectionRead[]; complete: boolean } {
+  get(q: ProjectionAsk & { shards: readonly string[] }, at: number): { rows: ProjectionRead[]; complete: boolean; failing: number } {
     const heard = this.registry.index(q.proj);
-    if (!heard) return { rows: [], complete: false };
-    const found = this.exec("SELECT shard, value, at, version FROM _ember_proj WHERE ix = ? AND shard IN (SELECT value FROM json_each(?)) AND build >= ? AND gone IS NULL ORDER BY shard", heard.ix, JSON.stringify(q.shards), heard.ready);
-    const rows = found.filter((r) => Number(r.version) === q.version);
-    return { rows: rows.map(readOf), complete: isComplete(heard, q, rows.length < found.length, at) };
+    if (!heard) return { rows: [], complete: false, failing: 0 };
+    const found = this.exec("SELECT shard, value, at, version, failing FROM _ember_proj WHERE ix = ? AND shard IN (SELECT value FROM json_each(?)) AND build >= ? AND gone IS NULL ORDER BY shard", heard.ix, JSON.stringify(q.shards), heard.ready);
+    const rows = found.filter((r) => Number(r.version) === q.version && Number(r.failing) < 2);
+    return { rows: rows.map(readOf), complete: isComplete(heard, q, rows.length < found.length, at), failing: found.filter((r) => Number(r.failing) > 0).length };
   }
 
   /**
-   * A page of every shard's row, by the value's field `order` (null: by the shard's name), after `after`. `complete` as in
-   * `get`, of the whole bucket. A row that changes between two pages can be on both, or on none.
+   * A page of every shard's row, by the value's field `order` (null: by the shard's name), after `after`. `complete` and
+   * `failing` as in `get`, of the whole bucket (up to `PROJECTION_FAILING_MAX`). A row that changes between two pages can be on
+   * both, or on none.
    */
-  list(q: ProjectionAsk & { order: string | null; desc: boolean; after: ProjectionPlace | null; limit: number }, at: number): { rows: ProjectionListed[]; more: boolean; complete: boolean } {
+  list(q: ProjectionAsk & { order: string | null; desc: boolean; after: ProjectionPlace | null; limit: number }, at: number): { rows: ProjectionListed[]; more: boolean; complete: boolean; failing: number } {
     const heard = this.registry.index(q.proj);
-    if (!heard) return { rows: [], more: false, complete: false };
+    if (!heard) return { rows: [], more: false, complete: false, failing: 0 };
     const limit = Math.max(1, Math.min(q.limit, PROJECTION_PAGE));
     const [op, dir] = q.desc ? ["<", "DESC"] : [">", "ASC"];
-    const live = "p.version = ? AND p.build >= ? AND p.gone IS NULL";
+    const live = "p.version = ? AND p.build >= ? AND p.gone IS NULL AND p.failing < 2";
     const found =
       q.order === null
         ? this.exec(`SELECT p.shard, p.value, p.at, NULL AS key FROM _ember_proj p WHERE p.ix = ? ${q.after ? `AND p.shard ${op} ?` : ""} AND ${live} ORDER BY p.shard ${dir} LIMIT ?`, heard.ix, ...(q.after ? [q.after.shard] : []), q.version, heard.ready, limit + 1)
@@ -333,29 +428,39 @@ export class ProjectionBucket {
             heard.ix, q.order, ...(q.after ? [q.after.key!, q.after.shard] : []), q.version, heard.ready, limit + 1,
           );
     const ready = isComplete(heard, q, false, at);
-    // Two ranges, each at its first row: the rows of the asked version are not read for it.
-    const others = ready && ["<", ">"].some((other) => this.exec(`SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND version ${other} ? AND build >= ? AND gone IS NULL LIMIT 1`, heard.ix, q.version, heard.ready).length > 0);
-    return { rows: found.slice(0, limit).map((r) => ({ ...readOf(r), key: r.key === null ? null : new Uint8Array(r.key as Uint8Array) })), more: found.length > limit, complete: ready && !others };
+    // Ranges, each at its first row: the rows of the asked version are not read for it.
+    const others =
+      ready &&
+      (["<", ">"].some((other) => this.exec(`SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND version ${other} ? AND build >= ? AND gone IS NULL LIMIT 1`, heard.ix, q.version, heard.ready).length > 0) ||
+        this.exec("SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND failing = 2 AND build >= ? LIMIT 1", heard.ix, heard.ready).length > 0);
+    const failing = [1, 2].reduce((n, f) => n + Number(this.exec("SELECT COUNT(*) AS n FROM (SELECT 1 FROM _ember_proj WHERE ix = ? AND failing = ? AND build >= ? LIMIT ?)", heard.ix, f, heard.ready, PROJECTION_FAILING_MAX - n)[0]!.n), 0);
+    return { rows: found.slice(0, limit).map((r) => ({ ...readOf(r), key: r.key === null ? null : new Uint8Array(r.key as Uint8Array) })), more: found.length > limit, complete: ready && !others, failing };
+  }
+
+  /** For the operator: the shards whose `map` fails, and whether they have a value of before. The errors are in the shards (`lag`). */
+  failingShards(proj: string, limit: number): Array<{ shard: string; value: boolean }> {
+    const heard = this.registry.index(proj);
+    return heard ? this.exec("SELECT shard, failing FROM _ember_proj WHERE ix = ? AND failing > 0 AND build >= ? LIMIT ?", heard.ix, heard.ready, limit).map((r) => ({ shard: r.shard as string, value: r.failing === 1 })) : [];
   }
 
   /**
-   * The shard's tenant was deleted: its rows go at once, since they are in clear. A mark stays in the place of each of the
-   * projections `ids`, so that a call that was on its way does not bring the row back. A shard that goes on after this sends
-   * its row again with its next change.
+   * The shard's tenant was deleted: its rows go at once, since they are in clear. A mark stays in the place of each, and for
+   * every other projection that the bucket knows, so that a call that was on its way does not bring a row back. A shard that
+   * goes on after this sends its row again with its next change, and one whose tables are empty has none.
    */
-  forget(shard: string, ids: readonly string[], at: number): void {
-    const mark = (ix: number) =>
-      this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone) VALUES (?, ?, ?, 0, 0, 0, 'null', '[]', ?, ?)", ix, shard, FORGOTTEN + this.nonce(), at, at);
-    const known = new Set(ids.flatMap((id) => this.registry.index(id)?.ix ?? []));
-    for (const ix of this.numbers()) {
+  forget(shard: string, at: number): void {
+    // A projection's builds are announced without a secret (`check`): that is how the bucket tells them from the indexes.
+    const known = new Set([...this.numbers(), ...this.exec("SELECT ix FROM _ember_gidx_indexes WHERE index_id IS NOT NULL AND secret = ''").map((r) => Number(r.ix))]);
+    for (const ix of known) {
       const row = this.exec("SELECT ord, gone FROM _ember_proj WHERE ix = ? AND shard = ?", ix, shard)[0];
-      if (!row) continue;
-      known.delete(ix);
-      if (row.gone !== null) continue;
-      this.reorder(ix, shard, JSON.parse(row.ord as string) as [string, string][], []);
-      mark(ix);
+      if (row && (row.gone ?? null) !== null) {
+        // The mark of an empty shard is under that shard's own nonce, which its late calls name.
+        this.exec("UPDATE _ember_proj SET nonce = ?, gone = ? WHERE ix = ? AND shard = ?", FORGOTTEN + this.nonce(), at, ix, shard);
+        continue;
+      }
+      if (row) this.reorder(ix, shard, JSON.parse(row.ord as string) as [string, string][], []);
+      this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone, failing) VALUES (?, ?, ?, 0, 0, 0, 'null', '[]', ?, ?, 0)", ix, shard, FORGOTTEN + this.nonce(), at, at);
     }
-    for (const ix of known) mark(ix);
     this.owed();
   }
 

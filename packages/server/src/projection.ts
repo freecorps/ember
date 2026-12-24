@@ -2,7 +2,7 @@
 // console can list and sort them. This file is the definition: its checks, its manifest and its types. What each side
 // keeps is projection-state.ts, and what it decides projection-rules.ts; calls, alarms and reads are the runtime's.
 
-import { storageShape, toJSONValue, type GenericValidator, type Infer, type JSONValue, type ObjectShape, type Shape } from "@freecorps/ember-values";
+import { hasDefaults, storageShape, toJSONValue, type GenericValidator, type Infer, type JSONValue, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { canonicalJson } from "./canonical-json.ts";
 import type { DatabaseReader, TableNamesIn } from "./functions.ts";
 import type { AnyDataModel, GenericDataModel, SchemaManifest } from "./schema.ts";
@@ -78,7 +78,22 @@ const flat = (s: Shape): Shape[] => (s.kind === "union" ? s.members.flatMap(flat
 const ORDERED = new Set<Shape["kind"]>(["string", "number", "int64", "boolean", "null", "id", "literal"]);
 const intIn = (x: unknown, min: number, max: number): x is number => typeof x === "number" && Number.isInteger(x) && x >= min && x <= max;
 
-/** Untyped; `_generated/server` will re-export it with the app's DataModel. */
+/**
+ * One small computed row per source shard (a tenant), kept where an action can get it, or list the rows of every tenant in
+ * order, without a call to each shard (docs/design/projections.md). It is sent a moment after a change (`debounceMs`), so
+ * it is eventual.
+ *
+ * - **A row is clear data of a tenant, and whoever reads the projection can read every tenant's.** `map` runs without a
+ *   caller, and `authorize` of the source's functions says nothing here: the action that reads has to check who calls it.
+ * - **A shard whose tables of `from` are all empty has no row**, also when it had one: a deleted tenant is in no list, and
+ *   neither is one that never wrote to those tables.
+ * - `map` reads the tables of `from` and nothing else: no clock, no randomness, no `env`. Each of them would change without
+ *   a change of the row.
+ * - While `map` throws, the row stays as it was and the answers count it as `failing`; a shard that never had a row makes
+ *   them say `complete: false`.
+ *
+ * Untyped; `_generated/server` will re-export it with the app's DataModel.
+ */
 export const defineProjection: DefineProjection<AnyDataModel> = (name, options) => {
   const o = (options ?? {}) as unknown as Record<string, unknown>;
   const fail = (message: string): never => {
@@ -95,6 +110,7 @@ export const defineProjection: DefineProjection<AnyDataModel> = (name, options) 
   if (typeof o.map !== "function") return fail("map: a function (ctx) => value");
   const value = (o.value as GenericValidator | undefined)?.shape as Shape | undefined;
   if (value?.kind !== "object") return fail("value: a v.object({ ... })");
+  if (hasDefaults(value)) return fail("value: .default() is for function arguments (a row has what map returned)");
   const orderBy = o.orderBy ?? [];
   if (!strings(orderBy) || orderBy.length > ORDER_MAX) return fail(`orderBy: up to ${ORDER_MAX} fields of value, each once`);
   for (const f of orderBy) {
@@ -118,17 +134,21 @@ export const defineProjection: DefineProjection<AnyDataModel> = (name, options) 
 };
 
 /** Checks an app's projections against its schema, and each other. */
-export function checkProjections(projections: readonly ProjectionDefinition[], schema: Pick<SchemaManifest, "tables">): readonly ProjectionDefinition[] {
+export function checkProjections(projections: readonly ProjectionDefinition[], schema: Pick<SchemaManifest, "tables"> & Partial<Pick<SchemaManifest, "shards">>): readonly ProjectionDefinition[] {
   if (projections.length > PROJECTIONS_MAX) throw new Error(`${projections.length} projections: at most ${PROJECTIONS_MAX} in an app`);
   const names = new Set<string>();
   for (const p of projections) {
     if (!isProjection(p)) throw new Error("projections: each one is what defineProjection(name, options) returns");
     if (names.has(p.name)) throw new Error(`Two projections are named ${p.name}`);
     names.add(p.name);
+    const { shard } = p.manifest;
+    const kinds = Object.keys(schema.shards ?? {});
+    if (kinds.length && shard !== "global" && !kinds.includes(shard)) throw new Error(`Projection ${p.name}: shard: the schema defines no shards of the kind ${shard} (it has ${kinds.join(", ")})`);
     for (const table of p.manifest.from) {
       const t = Object.hasOwn(schema.tables, table) ? schema.tables[table] : undefined;
       if (!t) throw new Error(`Projection ${p.name}: from: the schema has no table ${table}`);
       if (t.replicated) throw new Error(`Projection ${p.name}: from: ${table} is .replicated(), so one change to it would make every shard send its row`);
+      if (t.shard && t.shard.name !== shard) throw new Error(`Projection ${p.name}: from: ${table} is in the shards of ${t.shard.name}, not in those of ${shard}`);
     }
   }
   return projections;

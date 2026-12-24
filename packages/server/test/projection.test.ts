@@ -1,16 +1,18 @@
 // Projections without a runtime (docs/design/projections.md, #249): the definition's checks, `map` in the engine, and the two sides
 // over SQL, by hand and in random histories of the real code. The exhaustive model of what they decide is
 // packages/runtime/test/projection-model.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   checkProjections,
   createEngine,
   defineProjection,
   defineSchema,
+  defineShard,
   defineTable,
   GIDX_BUCKET_DDL,
   GidxBucket,
   gidxKeyOf,
+  moduleEnv,
   mutationGeneric,
   PROJECTION_BUCKET_DDL,
   PROJECTION_GONE_MS,
@@ -88,6 +90,7 @@ describe("the definition", () => {
       [{ orderBy: ["n"], value: v.object({ n: v.optional(v.number()) }) }, /n is optional/],
       [{ orderBy: ["n"], value: v.object({ n: v.array(v.number()) }) }, /n has to be a string/],
       [{ orderBy: ["n"], value: v.object({ n: v.union(v.number(), v.any()) }) }, /n has to be a string/],
+      [{ value: v.object({ n: v.number().default(0) }), orderBy: [] }, /value: \.default\(\) is for function arguments/],
       [{ to: "global:main" }, /unknown option "to"/],
     ];
     for (const [o, why] of bad) expect(() => define(o), JSON.stringify(o)).toThrow(why);
@@ -101,6 +104,14 @@ describe("the definition", () => {
     expect(() => check(define({ from: ["orders", "gone"] }))).toThrow(/no table gone/);
     expect(() => check(define({ from: ["toString"] }))).toThrow(/no table toString/);
     expect(() => check(define({ from: ["settings"] }))).toThrow(/settings is \.replicated\(\)/);
+    // The kinds of shard that the schema names, when it names any: a wrong one would have no rows, and nobody would say so.
+    const placed = defineSchema({
+      tables: { orders: defineTable({ org: v.string() }).shard("org", "org"), accounts: defineTable({ plan: v.string() }), mine: defineTable({ user: v.string() }).shard("user", "user") },
+      shards: { org: defineShard({ key: v.string() }), user: defineShard({ key: v.string() }) },
+    }).manifest;
+    expect(checkProjections([define(), define({ from: ["accounts"], shard: "global" }, "other")], placed)).toHaveLength(2);
+    expect(() => checkProjections([define({ shard: "orgs" })], placed)).toThrow(/no shards of the kind orgs \(it has org, user\)/);
+    expect(() => checkProjections([define({ from: ["orders", "mine"] })], placed)).toThrow(/mine is in the shards of user, not in those of org/);
     expect(() => check({ name: "summary" })).toThrow(/what defineProjection/);
     expect(() => check(...Array.from({ length: 33 }, (_, i) => define({}, `p${i}`)))).toThrow(/at most 32/);
   });
@@ -125,6 +136,11 @@ describe("`map` in the engine", () => {
     const reads: ((db: Db) => unknown)[] = [(db) => db.query("notes").collect(), (db) => db.get(note), (db) => db.sql`SELECT * FROM notes`, (db) => db.query("notes")];
     for (const read of reads) expect(() => n((db) => (read(db), 1))).toThrow(/map read notes, which from does not name/);
     expect(() => n((db) => db.aggregate("orders", "total").get([])!.sum.amount, { from: ["accounts"] })).toThrow(/map read orders__total/);
+  });
+  it("reads no env, a public var neither: a change of it would not make the row due", () => {
+    const env = moduleEnv({ publicEnv: ["PATH"] });
+    expect(() => n(() => (env.PATH, 1))).toThrow(/projection summary read env PATH: map may read none/);
+    expect(n(() => Object.keys(env).length + ("PATH" in env ? 1 : 0)).value).toEqual({ n: 0 });
   });
   it("writes nothing, waits for nothing, and gives what it declared", () => {
     expect(() => n((db) => (db.insert("orders", { amount: 1 }), 1))).toThrow(/not a function/);
@@ -176,14 +192,22 @@ class World {
   get(shards = this.shards.map((s) => s.name)) {
     return this.bucket.get({ ...this.asked(), shards }, this.now);
   }
+  /** The tenant is deleted: what the app calls after its rows went. */
+  forget(shard: string): void {
+    this.driver.transaction(() => this.bucket.forget(shard, this.now));
+  }
+  /** Shards with something in clear here. */
+  clear(): unknown[] {
+    return this.driver.exec("SELECT shard FROM _ember_proj WHERE value <> 'null' UNION SELECT shard FROM _ember_proj_ord ORDER BY shard").rows.map((r) => r.shard);
+  }
   /** Every page of a list, `limit` rows each. */
-  list(order: string | null, desc = false, limit = 2): { rows: ProjectionListed[]; complete: boolean } {
+  list(order: string | null, desc = false, limit = 2): { rows: ProjectionListed[]; complete: boolean; failing: number } {
     const rows: ProjectionListed[] = [];
     for (;;) {
       const last = rows.at(-1);
       const page = this.bucket.list({ ...this.asked(), order, desc, limit, after: last ? { key: last.key, shard: last.shard } : null }, this.now);
       rows.push(...page.rows);
-      if (!page.more) return { rows, complete: page.complete };
+      if (!page.more) return { rows, complete: page.complete, failing: page.failing };
     }
   }
   /** Every shard with something due sends it, until there is nothing. */
@@ -193,12 +217,10 @@ class World {
       for (let turn = 0; ; turn++) {
         if (turn > 50) throw new Error(`${s.name} never ends: ${JSON.stringify(s.source.lag(ID))}`);
         const at = s.source.nextAt();
-        if (at === null) break;
+        // One whose `map` fails is tried for ever.
+        if (at === null || (s.broken && !s.empty && s.source.lag(ID).failing)) break;
         this.now = Math.max(this.now, at);
-        const call = s.run();
-        if (!call) continue;
-        calls.push(call);
-        s.answer(call, this.receive(s, call));
+        calls.push(...s.send(s.run()));
       }
     return calls;
   }
@@ -235,6 +257,8 @@ class Shard {
   epoch = "e0";
   private epochs = 0;
   runs = 0;
+  /** `map` throws, with this. */
+  broken: string | null = null;
   constructor(
     readonly name: string,
     readonly world: World,
@@ -272,12 +296,33 @@ class Shard {
   run(): ProjectionCall | null {
     const due = this.driver.transaction(() => this.source.begin(this.world.now));
     if (!due) return null;
-    this.runs++;
-    const { value, order } = this.engine.runProjection(this.code!);
-    return this.source.call(due.id, this.version, value, order);
+    return this.driver.transaction(() =>
+      this.source.call(due.id, this.version, this.world.now, () => {
+        this.runs++;
+        if (this.broken) throw new Error(this.broken);
+        return this.engine.runProjection(this.code!);
+      }),
+    );
   }
-  answer(call: ProjectionCall, r: ProjectionReply): void {
-    this.driver.transaction(() => this.source.answer(call, r, this.world.now));
+  /** The call to send next, at once. */
+  answer(call: ProjectionCall, r: ProjectionReply): ProjectionCall | null {
+    return this.driver.transaction(() => this.source.answer(call, r, this.world.now));
+  }
+  fail(call: ProjectionCall, error = "no answer"): void {
+    this.driver.transaction(() => this.source.failed(call, error, this.world.now));
+  }
+  /** `call`, and those that its answers ask for. */
+  send(call: ProjectionCall | null): ProjectionCall[] {
+    const sent: ProjectionCall[] = [];
+    for (; call; call = this.answer(call, this.world.receive(this, call))) sent.push(call);
+    return sent;
+  }
+  /** Every row of the tenant. */
+  clear(): void {
+    for (const t of ["orders", "accounts"]) for (const { _id: id } of this.driver.exec(`SELECT _id FROM ${t}`).rows) this.commit("del", { id });
+  }
+  get empty(): boolean {
+    return !this.driver.exec("SELECT 1 AS x FROM orders UNION ALL SELECT 1 FROM accounts").rows.length;
   }
   truth = () => this.engine.runProjection(this.code!).value;
   snapshot(): Snapshot {
@@ -316,15 +361,19 @@ describe("the source shard", () => {
     const at = s.source.nextAt()!;
     expect(at).toBe(w.now + 1_000);
     const writes = () => Number(s.driver.exec("SELECT total_changes() AS n").rows[0]!.n);
+    const sql = vi.spyOn(s.driver, "exec");
     for (let i = 0; i < 1_000; i++) {
       w.now += 0.5;
-      s.driver.transaction(() => expect(s.source.touched(new Set(["orders"]), w.now)).toBe(false));
+      expect(s.source.touched(new Set(["orders"]), w.now)).toBe(false);
     }
+    // They read nothing either.
+    expect(sql).not.toHaveBeenCalled();
+    sql.mockRestore();
     const before = writes();
     s.source.touched(new Set(["notes"]), w.now);
     expect([s.source.nextAt(), writes() - before]).toEqual([at, 0]);
     expect(w.drain()).toHaveLength(1);
-    expect([s.runs, s.source.nextAt(), w.get()]).toEqual([3, null, { rows: [{ shard: "org:0", value: value(2), at: w.now }], complete: true }]);
+    expect([s.runs, s.source.nextAt(), w.get()]).toEqual([2, null, { rows: [{ shard: "org:0", value: value(2), at: w.now }], complete: true, failing: 0 }]);
     w.close();
   });
 
@@ -353,10 +402,10 @@ describe("the source shard", () => {
     s.put(2);
     w.now += 1_000;
     const lost = s.run()!;
-    s.source.failed(ID, `no answer ${"x".repeat(600)}`, w.now, lost);
-    expect(s.source.lag(ID)).toEqual({ due: w.now + 2_000, attempts: 1, error: expect.stringMatching(/^no answer x{490}$/) });
+    s.fail(lost, `no answer ${"x".repeat(600)}`);
+    expect(s.source.lag(ID)).toEqual({ due: w.now + 2_000, attempts: 1, error: expect.stringMatching(/^no answer x{490}$/), failing: false });
     expect(w.get()).toMatchObject({ rows: [{ value: value(1) }], complete: true });
-    s.answer(lost, { ok: true });
+    expect(s.answer(lost, { ok: true })).toBeNull();
     expect(s.source.lag(ID).attempts).toBe(1);
     // It did arrive.
     expect(w.receive(s, lost)).toEqual({ ok: true });
@@ -364,7 +413,7 @@ describe("the source shard", () => {
     const again = s.run()!;
     expect(again).toMatchObject({ nonce: lost.nonce, v: lost.v });
     s.answer(again, w.receive(s, again));
-    expect(s.source.lag(ID)).toEqual({ due: null, attempts: 0, error: null });
+    expect(s.source.lag(ID)).toEqual({ due: null, attempts: 0, error: null, failing: false });
     w.close();
   });
 
@@ -383,9 +432,18 @@ describe("the source shard", () => {
       expect(begin()).toMatchObject({ sync: true, name: "summary" });
       expect(s.source.lag(ID)).toMatchObject({ attempts: n, due: w.now + 1_000 * 2 ** n });
     }
-    // This one lives, and throws: it is not counted twice.
-    s.source.failed(ID, "thrown", w.now);
-    expect(s.source.lag(ID)).toMatchObject({ attempts: 3, error: "thrown" });
+    // The bucket has no row of it, so it is told before `map` runs again: that may be the last thing this isolate does.
+    s.boot();
+    w.now = s.source.nextAt()! + 2_000;
+    s.broken = "thrown";
+    const told = s.run()!;
+    expect([told.says, s.runs]).toEqual(["failing", 0]);
+    s.send(told);
+    expect([w.get(), s.source.lag(ID)]).toMatchObject([{ rows: [], complete: false, failing: 1 }, { attempts: 4, failing: true }]);
+    // The next one lives, and throws: it is not counted twice.
+    s.boot();
+    w.now = s.source.nextAt()! + 2_000;
+    expect([s.run(), s.runs, s.source.lag(ID)]).toMatchObject([null, 1, { attempts: 5, error: "thrown" }]);
     w.now = s.source.nextAt()!;
     expect(begin()).toMatchObject({ sync: false });
     w.close();
@@ -454,6 +512,351 @@ describe("the source shard", () => {
     const call = s.run()!;
     s.answer(call, w.receive(s, call));
     expect(s.source.lag(ID)).toMatchObject({ attempts: 1, error: expect.stringMatching(/removed/) });
+    w.close();
+  });
+});
+
+describe("the source shard, when it goes wrong", () => {
+  /** One shard whose row is there, and what it holds. */
+  const settled = (): [World, Shard] => {
+    const w = new World();
+    const s = w.shards[0]!;
+    s.put(1);
+    w.drain();
+    return [w, s];
+  };
+  const rowOf = (w: World) => w.get().rows[0]?.value;
+
+  it("a table that is rewritten while a call is on its way: the answer to that call is of the value before", () => {
+    const [w, s] = settled();
+    s.put(1);
+    w.now += 1_000;
+    const call = s.run()!;
+    s.driver.exec("UPDATE orders SET amount = 7");
+    expect(s.source.rewritten(new Set(["orders"]), w.now)).toBe(true);
+    expect(s.answer(call, w.receive(s, call))).toBeNull();
+    expect(s.source.nextAt()).toBe(w.now);
+    w.drain();
+    expect(rowOf(w)).toEqual(value(14));
+    w.close();
+  });
+
+  it("an answer counts for the call that it answers, and for no later one", () => {
+    const [w, s] = settled();
+    s.put(1);
+    w.now += 1_000;
+    const first = s.run()!;
+    s.fail(first);
+    s.put(5);
+    w.now += 2_000;
+    const second = s.run()!;
+    expect(s.answer(first, { ok: true })).toBeNull();
+    expect(s.source.lag(ID).due).not.toBeNull();
+    s.fail(first);
+    expect(s.source.lag(ID).attempts).toBe(1);
+    s.send(second);
+    expect([s.source.nextAt(), rowOf(w)]).toEqual([null, value(7)]);
+    w.close();
+  });
+
+  it("a restore to before the shard had the projection: the row of what was goes", () => {
+    const w = new World();
+    w.code = null;
+    const s = new Shard("org:0", w);
+    w.shards[0] = s;
+    const before = s.snapshot();
+    w.code = V1;
+    s.boot();
+    s.put(1);
+    w.drain();
+    s.restore(before);
+    expect(s.source.nextAt()).toBe(w.now);
+    w.drain();
+    expect(w.get()).toEqual({ rows: [], complete: true, failing: 0 });
+    w.close();
+  });
+
+  it("another `version` under the same build sends the row again too, and no answer is complete meanwhile", () => {
+    const [w, s] = settled();
+    w.code = V2;
+    s.boot();
+    expect([w.get().complete, s.source.builds().get(ID)]).toEqual([false, 0]);
+    w.drain();
+    expect(w.get()).toMatchObject({ rows: [{ value: value(1_001) }], complete: true });
+    w.close();
+  });
+
+  it("writes that were lost, and nobody noticed: the shard is not done until its row is of its own history again", () => {
+    const [w, s] = settled();
+    const before = s.snapshot();
+    s.put(1);
+    w.drain();
+    s.restore(before, false);
+    s.put(5);
+    w.now += 1_000;
+    const call = s.run()!;
+    const reply = w.receive(s, call);
+    expect(reply).toEqual({ ok: false, why: "behind" });
+    expect(s.answer(call, reply)).toBeNull();
+    expect(s.source.builds().get(ID)).toBe(0);
+    w.drain();
+    expect([rowOf(w), s.source.builds().get(ID)]).toEqual([value(6), 1]);
+    w.close();
+  });
+
+  it("`held` twice in a row waits like a failure", () => {
+    const [w, s] = settled();
+    s.put(1);
+    w.now += 1_000;
+    const again = s.answer(s.run()!, { ok: false, why: "held", nonce: "x" })!;
+    expect(again.was).toBe("x");
+    expect(s.answer(again, { ok: false, why: "held", nonce: "y" })).toBeNull();
+    expect(s.source.lag(ID)).toMatchObject({ attempts: 1, due: w.now + 2_000, error: expect.stringMatching(/another row at each call/) });
+    w.drain();
+    expect(rowOf(w)).toEqual(value(2));
+    w.close();
+  });
+
+  it("a value that was `held` goes out again only if nothing changed since: else `map` runs again", () => {
+    const [w, s] = settled();
+    s.put(1);
+    w.now += 1_000;
+    const call = s.run()!;
+    // The tenant is deleted while the call is on its way.
+    s.clear();
+    w.forget("org:0");
+    expect(s.answer(call, w.receive(s, call))).toBeNull();
+    expect(s.source.nextAt()).toBeLessThanOrEqual(w.now);
+    expect(w.drain().map((c) => c.says)).toEqual(["none"]);
+    expect([w.clear(), w.get().complete]).toEqual([[], true]);
+    w.close();
+  });
+
+  it("a mark that a clock ahead of time left does not wait for days; the state is there before the first commit", () => {
+    const [w, s] = settled();
+    const now = w.now;
+    w.now += 86_400_000;
+    s.put(1);
+    w.now = now;
+    s.boot();
+    expect(s.source.nextAt()).toBe(now + 60_000);
+    const early = new ProjectionSource(createNodeSqliteDriver(), { projections: [V1.manifest], buildOf: () => 1, backoffMs: () => 0, empty: () => true });
+    expect(() => early.touched(new Set(["orders"]), 0)).toThrow(/before open/);
+    expect([early.rewritten(null, 0), early.nextAt(), early.lag(ID).due]).toEqual([false, null, null]);
+    w.close();
+  });
+
+  it("a commit that rolls back leaves no mark, and the next one makes it", () => {
+    const [w, s] = settled();
+    expect(() =>
+      s.driver.transaction(() => {
+        expect(s.source.touched(new Set(["orders"]), w.now)).toBe(true);
+        throw new Error("rolled back");
+      }),
+    ).toThrow("rolled back");
+    s.source.rolledBack();
+    expect(s.source.nextAt()).toBeNull();
+    s.put(1);
+    expect(s.source.nextAt()).toBe(w.now + 1_000);
+    w.close();
+  });
+});
+
+describe("a tenant that is deleted has no row (P10)", () => {
+  const two = () => {
+    const w = new World(2);
+    w.shards.forEach((s, i) => s.put(i + 1));
+    w.drain();
+    return [w, w.shards[0]!] as const;
+  };
+  const only = (w: World) => {
+    expect(w.clear()).toEqual(["org:1"]);
+    for (const got of [w.get(), w.list("n"), w.list(null)]) expect(got).toMatchObject({ rows: [{ shard: "org:1" }], complete: true, failing: 0 });
+  };
+
+  it("a shard whose tables became empty says so, with or without a `forget`, and says it once", () => {
+    const [w, s] = two();
+    s.clear();
+    expect(w.drain()).toMatchObject([{ says: "none" }]);
+    only(w);
+    // Nothing is left to send, for a later build either.
+    expect(s.source.builds().get(ID)).toBe(1);
+    expect(w.walk(w.deploy())).toBe(true);
+    only(w);
+    w.sweep();
+    expect(w.driver.exec("SELECT shard FROM _ember_proj").rows).toEqual([{ shard: "org:1" }]);
+    // It has rows again.
+    s.put(3);
+    w.drain();
+    expect(w.get()).toMatchObject({ rows: [{ value: value(3) }, {}], complete: true });
+    w.close();
+  });
+
+  it("`forget` inside the window of the deletions, and the call after it", () => {
+    const [w, s] = two();
+    s.clear();
+    w.forget("org:0");
+    only(w);
+    expect(w.drain().map((c) => c.says)).toEqual(["none", "none"]);
+    only(w);
+    expect(w.walk(w.deploy(V2))).toBe(true);
+    only(w);
+    w.close();
+  });
+
+  it("`forget` once the shard is quiet, then a build, then a restart", () => {
+    const [w, s] = two();
+    s.clear();
+    w.drain();
+    w.forget("org:0");
+    expect(w.walk(w.deploy())).toBe(true);
+    s.boot();
+    w.drain();
+    only(w);
+    w.sweep();
+    only(w);
+    w.close();
+  });
+
+  it("`forget` takes every projection that the bucket knows, whatever the caller's version has", () => {
+    const [w, s] = two();
+    const other = define({}, "other").manifest.id;
+    w.registry.announce(other, 1, "");
+    // Not a projection: an index has a secret.
+    w.registry.announce("00000000000000ff", 1, "a-secret");
+    s.put(1);
+    w.now += 1_000;
+    const call = s.run()!;
+    w.forget("org:0");
+    expect(w.driver.exec("SELECT COUNT(*) AS n FROM _ember_proj WHERE shard = 'org:0' AND gone IS NOT NULL").rows[0]!.n).toBe(2);
+    expect(w.receive(s, { ...call, proj: other, was: null })).toMatchObject({ ok: false, why: "held", nonce: expect.stringMatching(/^-/) });
+    w.close();
+  });
+
+  it("a late call of an emptied shard, before its mark goes and after a `forget`", () => {
+    const [w, s] = two();
+    s.put(1);
+    w.now += 1_000;
+    const late = s.run()!;
+    s.fail(late);
+    s.clear();
+    w.drain();
+    expect(w.receive(s, late)).toEqual({ ok: false, why: "behind" });
+    w.forget("org:0");
+    expect(w.receive(s, { ...late, v: late.v + 100 })).toMatchObject({ ok: false, why: "held" });
+    only(w);
+    w.close();
+  });
+});
+
+describe("a tenant whose `map` fails is not left out in silence (P11)", () => {
+  const SECRET = "the plan of Ada";
+  const turn = (w: World, s: Shard) => {
+    w.now = Math.max(w.now, s.source.nextAt()!);
+    return s.send(s.run());
+  };
+
+  it("one that never had a row: told at the first failure, `complete: false` until it has one", () => {
+    const w = new World(2);
+    const [a, b] = w.shards as [Shard, Shard];
+    b.put(2);
+    w.drain();
+    a.put(1);
+    a.broken = SECRET;
+    const sent = turn(w, a);
+    expect(sent.map((c) => c.says)).toEqual(["failing", "failing"]);
+    // Its error can hold data: it stays in the shard.
+    expect(JSON.stringify(sent)).not.toContain(SECRET);
+    expect(a.source.lag(ID)).toMatchObject({ attempts: 1, error: SECRET, failing: true });
+    for (const got of [w.get(), w.list("n"), w.list(null)]) expect(got).toMatchObject({ rows: [{ shard: "org:1" }], complete: false, failing: 1 });
+    expect(w.get(["org:1"])).toMatchObject({ complete: true, failing: 0 });
+    expect(w.bucket.failingShards(ID, 10)).toEqual([{ shard: "org:0", value: false }]);
+    // Told once: later failures call nobody.
+    expect([turn(w, a), turn(w, a)]).toEqual([[], []]);
+    a.broken = null;
+    w.drain();
+    for (const got of [w.get(), w.list("n")]) expect(got).toMatchObject({ rows: [{ value: value(1) }, {}], complete: true, failing: 0 });
+    expect(w.bucket.failingShards(ID, 10)).toEqual([]);
+    w.close();
+  });
+
+  it("one that has a row keeps it, and is counted once the tries are slow", () => {
+    const w = new World(2);
+    const [a, b] = w.shards as [Shard, Shard];
+    for (const s of [a, b]) s.put(1);
+    w.drain();
+    a.put(1);
+    a.broken = SECRET;
+    for (let n = 1; n < 7; n++) expect(turn(w, a), `${n}`).toEqual([]);
+    expect(w.get().failing).toBe(0);
+    expect(turn(w, a).map((c) => c.says)).toEqual(["failing"]);
+    for (const got of [w.get(), w.list("n")]) expect(got).toMatchObject({ rows: [{ value: value(1) }, {}], complete: true, failing: 1 });
+    expect(w.bucket.failingShards(ID, 10)).toEqual([{ shard: "org:0", value: true }]);
+    // A good value whose answer was lost clears it in the bucket: the next failure is told again.
+    a.broken = null;
+    w.now = a.source.nextAt()!;
+    const call = a.run()!;
+    expect(w.receive(a, call)).toEqual({ ok: true });
+    a.fail(call);
+    expect(w.get()).toMatchObject({ rows: [{ value: value(2) }, {}], failing: 0 });
+    a.broken = SECRET;
+    expect([...turn(w, a), ...turn(w, a)]).toMatchObject([{ says: "failing" }, { says: "failing" }]);
+    expect(w.get()).toMatchObject({ rows: [{ value: value(2) }, {}], complete: true, failing: 1 });
+    // Its tables are emptied: `map` is not asked.
+    a.clear();
+    w.drain();
+    expect(w.get()).toMatchObject({ rows: [{ shard: "org:1" }], complete: true, failing: 0 });
+    w.close();
+  });
+
+  it("under another `version` it does not keep the build from its end, and its row is missing", () => {
+    const w = new World(2);
+    for (const s of w.shards) s.put(1);
+    w.drain();
+    w.shards[0]!.broken = SECRET;
+    expect(w.walk(w.deploy(V2))).toBe(true);
+    for (const got of [w.get(), w.list("n")]) expect(got).toMatchObject({ rows: [{ shard: "org:1", value: value(1_001) }], complete: false, failing: 1 });
+    // The build after it, too; and it has the value of a `version` that it kept.
+    expect(w.walk(w.deploy(V1))).toBe(true);
+    expect(w.get()).toMatchObject({ rows: [{ value: value(1) }, { value: value(1) }], complete: true, failing: 1 });
+    w.close();
+  });
+
+  it("one that the bucket was told to forget says it again", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    s.put(1);
+    s.broken = SECRET;
+    turn(w, s);
+    w.forget("org:0");
+    expect(w.get().complete).toBe(true);
+    while (s.source.lag(ID).attempts < 7) turn(w, s);
+    expect(w.get()).toMatchObject({ rows: [], complete: false, failing: 1 });
+    const writes = () => Number(w.driver.exec("SELECT total_changes() AS n").rows[0]!.n);
+    const before = writes();
+    expect(turn(w, s)).toMatchObject([{ says: "failing" }]);
+    expect(writes()).toBe(before);
+    w.close();
+  });
+
+  it("a value that comes late: of this version, it is the row; of an earlier one, it is not taken", () => {
+    const w = new World();
+    const [s] = w.shards as [Shard];
+    s.put(1);
+    w.now += 1_000;
+    const first = s.run()!;
+    const late = s.answer(first, w.receive(s, first))!;
+    s.fail(late);
+    s.broken = SECRET;
+    turn(w, s);
+    expect(w.get()).toMatchObject({ rows: [], complete: false, failing: 1 });
+    expect(w.receive(s, late)).toEqual({ ok: true });
+    expect(w.get()).toMatchObject({ rows: [{ value: value(1) }], complete: true, failing: 0 });
+    // It still fails, and says so again.
+    s.put(1);
+    while (s.source.lag(ID).attempts < 7) turn(w, s);
+    expect(w.receive(s, late)).toEqual({ ok: false, why: "behind" });
+    expect(w.get()).toMatchObject({ rows: [{ value: value(1) }], complete: true, failing: 1 });
     w.close();
   });
 });
@@ -533,18 +936,16 @@ describe("the bucket", () => {
     never.put(9);
     w.now += 1_000;
     const first = never.run()!;
-    w.driver.transaction(() => w.bucket.forget("org:0", [ID], w.now));
-    w.driver.transaction(() => w.bucket.forget("org:never", [ID], w.now));
-    const clear = () => w.driver.exec("SELECT shard FROM _ember_proj WHERE value <> 'null' UNION SELECT shard FROM _ember_proj_ord ORDER BY shard").rows.map((r) => r.shard);
-    expect(clear()).toEqual(["org:1"]);
+    w.driver.transaction(() => w.bucket.forget("org:0", w.now));
+    w.driver.transaction(() => w.bucket.forget("org:never", w.now));
+    expect(w.clear()).toEqual(["org:1"]);
     expect(w.get()).toMatchObject({ rows: [{ shard: "org:1" }], complete: true });
     for (const [s, call] of [[a, late], [never, first]] as const) expect(w.receive(s, call)).toMatchObject({ ok: false, why: "held" });
-    expect(clear()).toEqual(["org:1"]);
+    expect(w.clear()).toEqual(["org:1"]);
     // The marks go after longer than a call can be on its way, and not before.
     expect(w.bucket.nextAt(w.now)).toBe(w.now + PROJECTION_GONE_MS);
     // This one was not deleted after all: it goes on where the mark says.
-    a.answer(late, w.receive(a, late));
-    w.drain();
+    expect(a.send(late)).toHaveLength(2);
     expect(w.get()).toMatchObject({ rows: [{ shard: "org:0", value: value(2, "a") }, { shard: "org:1" }], complete: true });
     w.sweep();
     expect(w.driver.exec("SELECT COUNT(*) AS n FROM _ember_proj WHERE gone IS NOT NULL").rows[0]!.n).toBe(0);
@@ -558,9 +959,8 @@ describe("the bucket", () => {
     shard.put(9);
     w.now += 1_000;
     const first = shard.run()!;
-    shard.answer(first, w.receive(shard, first));
-    const second = shard.run()!;
-    w.driver.transaction(() => w.bucket.forget("org:never", [ID], w.now));
+    const second = shard.answer(first, w.receive(shard, first))!;
+    w.driver.transaction(() => w.bucket.forget("org:never", w.now));
     w.wipe();
     for (const call of [first, second]) expect(w.receive(shard, call)).toMatchObject({ ok: false, why: "held" });
     expect(w.driver.exec("SELECT COUNT(*) AS n FROM _ember_proj").rows[0]!.n).toBe(0);
@@ -574,11 +974,14 @@ describe("the bucket", () => {
     w.shards.shift()!.driver.close();
     expect(w.walk(w.deploy())).toBe(true);
     expect(w.list("n")).toMatchObject({ rows: [{ shard: "org:1" }, { shard: "org:2" }], complete: true });
+    // Its row is still there, and nobody gets it.
+    expect(count()).toEqual([3, 6]);
+    expect(w.get(["org:0"])).toEqual({ rows: [], complete: true, failing: 0 });
     w.sweep();
     expect(count()).toEqual([2, 4]);
     // Its number is of no other projection, also once the registry's row is gone.
     expect(w.registry.remove(ID, w.build)).toBe(true);
-    expect(w.get()).toEqual({ rows: [], complete: false });
+    expect(w.get()).toEqual({ rows: [], complete: false, failing: 0 });
     while (w.registry.drop(10));
     w.sweep();
     expect([count(), w.bucket.nextAt(w.now)]).toEqual([[0, 0], null]);
@@ -592,7 +995,7 @@ describe("the bucket", () => {
     w.now += 700;
     expect(w.get().complete).toBe(true);
     w.wipe();
-    expect([w.get(), w.list(null)]).toEqual([{ rows: [], complete: false }, { rows: [], complete: false }]);
+    expect([w.get(), w.list(null)]).toEqual([{ rows: [], complete: false, failing: 0 }, { rows: [], complete: false, failing: 0 }]);
     w.close();
   });
 });
@@ -613,6 +1016,7 @@ describe("random histories", () => {
     const w = new World(3);
     const late: [Shard, ProjectionCall][] = [];
     const saved = new Map<Shard, Snapshot>(w.shards.map((s) => [s, s.snapshot()]));
+    const forgotten = new Set<Shard>();
     let walk: string | null = null;
     let repair = false;
     const served = [{ build: 1, code: V1 }];
@@ -634,6 +1038,17 @@ describe("random histories", () => {
       },
       () => void (w.now += Math.floor(rnd() * 3_000)),
       () => pick(w.shards).boot(),
+      () => {
+        const s = pick(w.shards);
+        s.broken = s.broken || rnd() < 0.6 ? null : "no";
+      },
+      () => {
+        if (rnd() < 0.7) return;
+        const s = pick(w.shards);
+        s.clear();
+        // From then on that it fails is said again at the slow pace only.
+        if (rnd() < 0.5) w.forget(s.name), forgotten.add(s);
+      },
       () => void saved.set(pick(w.shards), pick(w.shards).snapshot()),
       () => {
         if (rnd() < 0.3) w.driver.transaction(() => w.bucket.work(2, w.now));
@@ -643,15 +1058,15 @@ describe("random histories", () => {
     ];
     const send = () => {
       const s = pick(w.shards);
-      const call = s.run();
-      if (!call) return;
-      if (rnd() < 0.2) late.push([s, call]);
-      if (rnd() < 0.2) s.put(1);
-      const lost = rnd();
-      const reply = lost < 0.15 ? null : w.receive(s, call);
-      if (lost < 0.3) s.driver.transaction(() => s.source.failed(ID, "no answer", w.now, call));
-      else if (lost < 0.35) s.boot();
-      else s.answer(call, reply!);
+      for (let call = s.run(); call; ) {
+        if (rnd() < 0.2) late.push([s, call]);
+        if (rnd() < 0.2) s.put(1);
+        const lost = rnd();
+        const reply = lost < 0.15 ? null : w.receive(s, call);
+        if (lost < 0.3) s.fail(call);
+        else if (lost < 0.35) s.boot();
+        call = lost < 0.35 ? null : s.answer(call, reply!);
+      }
     };
     const check = (step: string) => {
       for (const x of served) {
@@ -660,13 +1075,16 @@ describe("random histories", () => {
         const got = w.bucket.get({ ...asked, shards: names }, w.now);
         const list = w.bucket.list({ ...asked, order: "n", desc: false, after: null, limit: 100 }, w.now);
         expect(list.complete, step).toBe(got.complete);
+        expect(list.failing, step).toBe(got.failing);
         expect(list.rows.map((r) => r.shard).sort(), step).toEqual(got.rows.map((r) => r.shard));
         if (!got.complete) continue;
         for (const s of w.shards) {
           const row = got.rows.find((r) => r.shard === s.name);
-          if (s.source.lag(ID).due !== null) continue;
+          const { due, failing } = s.source.lag(ID);
+          if (failing && !row && !s.empty && !forgotten.has(s)) throw new Error(`${step}: complete, and ${s.name}, which said that it fails, has no row`);
+          if (due !== null) continue;
           const now = s.truth();
-          if (row ? JSON.stringify(row.value) !== JSON.stringify(now) : s.driver.exec("SELECT 1 AS x FROM orders UNION ALL SELECT 1 FROM accounts").rows.length) throw new Error(`${step}: complete, and ${s.name} has ${JSON.stringify(row?.value)}, not ${JSON.stringify(now)}, with nothing to send`);
+          if (s.empty ? row : JSON.stringify(row?.value) !== JSON.stringify(now)) throw new Error(`${step}: complete, and ${s.name} has ${JSON.stringify(row?.value)}, not ${JSON.stringify(now)}, with nothing to send`);
         }
       }
     };
@@ -697,11 +1115,17 @@ describe("random histories", () => {
     for (const l of late) w.receive(...l);
     deploy(pick([V1, V2]));
     for (const s of w.shards) s.boot();
+    // Also with those whose `map` fails.
     expect(w.walk(walk!), `seed ${seed}`).toBe(true);
+    const lacks = w.shards.filter((s) => s.broken && !s.empty);
+    expect(w.get(), `seed ${seed}`).toMatchObject({ failing: lacks.length, complete: lacks.every((s) => w.get().rows.some((r) => r.shard === s.name)) });
+    for (const s of w.shards) s.broken = null;
+    w.drain();
     w.sweep();
     check(`seed ${seed}, at the end`);
     const { rows, complete } = w.get();
     expect(complete, `seed ${seed}`).toBe(true);
+    expect(rows.map((r) => r.shard), `seed ${seed}`).toEqual(w.shards.filter((s) => !s.empty).map((s) => s.name));
     for (const r of rows) expect(r.value, `seed ${seed}`).toEqual(w.shards.find((s) => s.name === r.shard)!.truth());
     for (const s of w.shards) expect([s.source.nextAt(), s.source.lag(ID).attempts], `seed ${seed}`).toEqual([null, 0]);
     expect(w.driver.exec("SELECT COUNT(*) AS n FROM _ember_proj_ord").rows[0]!.n, `seed ${seed}`).toBe(2 * rows.length);
