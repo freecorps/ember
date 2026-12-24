@@ -387,11 +387,13 @@ Not here: vector search and embeddings, `searchThreadTitles`, `cloneThread`, the
 
 **Deletes** take a message's row, its details, what it streamed and its job, together: by ids, by order, a thread, a
 user, from `/convex` or from the main entry's `deleteThread`. By ids and by order, they also stop what is being generated
-in the orders of the deleted messages (`failed`, "Message deleted"), as in Convex.
+in the orders of the deleted messages (`failed`, "Message deleted"), as in Convex, and drop what it had streamed.
 
 **Going back** to the main entry, or to a release without `/convex`: every thread and message opens as before, without
 what `messageDetails` holds, which stays in its table. Coming forward, the messages are whole again, with no index to
-wait for; a message that was given another answer meanwhile (`retry`) has nothing of the one before. But a component that
+wait for; a message that was given another answer meanwhile (`retry`) has nothing of the one before. (One case is not told
+apart: a failed reply that `updateMessage` had given only a source, and whose `retry` failed again in the very same way,
+has that source back.) But a component that
 does not know the table leaves the details of what it deletes or replaces: after coming forward, run this once in every
 shard, from a mutation (it goes on in jobs of its own):
 
@@ -405,8 +407,11 @@ A thread being deleted when you go back goes on being deleted, unless the deleti
 **`zeroAccessHistory` and the two components.** Do these around the switch, in every shard:
 
 - *From the main entry to `/convex`*: let the turns of an `Agent` with `zeroAccessHistory` end, or abort them, **before**
-  the deploy. One still in flight fails after it with no answer stored, but its prompt stays in clear, as `/convex` has no
-  sealer. Go back and retry it, or delete it.
+  the deploy. One still in flight fails after it with nothing more of its answer stored, but its prompt, and the steps it
+  had finished, stay in clear, as `/convex` has no sealer. Go back and retry it, or delete it. A reply that was being
+  streamed drops what it had when its run ends, when that run expires (`maxRunMs`, an hour) and its job comes again, when
+  its prompt is deleted, or when you abort it with **the same `Agent`**: the `abort` of one without `zeroAccessHistory`
+  keeps the text, as it does for its own.
 - *From `/convex` to the main entry*: a message written through `/convex` **is not zero-access after the switch**, even
   though the main entry seals its row and says so: its details stay in clear in `messageDetails`, which that component does
   not know. Stop writing through `/convex`, then delete every message's details, and only then deploy the main entry:

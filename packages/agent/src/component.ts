@@ -748,6 +748,9 @@ function runStart(runId: string | undefined): number | undefined {
   return Number.isSafeInteger(t) ? t : undefined;
 }
 
+/** A `streaming` message whose run started more than `maxRunMs` ago. */
+export const runExpired = (ctx: ReadCtx, m: MessageDoc, maxRunMs: number): boolean => ctx.now - (runStart(m.runId) ?? Infinity) > maxRunMs;
+
 /**
  * `expireRuns`: how long past `maxRunMs` a `pending` message whose job the scheduler no longer knows may wait before it
  * is taken as dead (the job's retries with backoff, an hour at most each by default, and the actions Queue's lease).
@@ -1033,8 +1036,7 @@ export const functions = {
         if (!m) return 0;
         let n = 0;
         for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", "streaming")).collect()) {
-          const started = runStart(x.runId);
-          if (started === undefined || ctx.now - started <= a.maxRunMs) continue;
+          if (!runExpired(ctx, x, a.maxRunMs)) continue;
           stop(ctx, x, RUN_EXPIRED, a.zeroAccess === true);
           n++;
         }

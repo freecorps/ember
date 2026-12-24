@@ -2,7 +2,7 @@
 // stays (`packages/cli/test/schema-fingerprints.test.ts` holds the main entry's). And forward again.
 import { componentsOf, defineApp, defineSchema, mutationGeneric, unsafeRef, type MutationCtx } from "@freecorps/ember-server";
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as convex from "../src/convex.ts";
 import { zeroAccessHistory } from "../src/e2ee.ts";
 import { Agent, agent, mockModel, type AgentComponentApi } from "../src/index.ts";
@@ -171,6 +171,56 @@ test.each(["finishStep", "toolResults", "fail"] as const)("a step running at the
   expect(texts(now)).toEqual(["secret-prompt", ""]);
   // What it cost is still counted.
   if (end !== "toolResults") expect(now.run((ctx) => main.getThread(ctx, threadId))!.usage).toEqual(usage);
+});
+
+describe("a run that was streaming at the switch", () => {
+  /** Its reply, with what it streamed; `clear`: the tables of the component that have any of it. */
+  function streaming() {
+    const { h, threadId, responseId, job } = inFlight();
+    const { runId } = h.run((ctx) => ctx.runMutation(c.lib.start, { messageId: responseId, recentMessages: 1 })) as { runId: string };
+    h.run((ctx) => ctx.runMutation(c.lib.appendDelta, { messageId: responseId, runId, seq: 0, text: "secret-answer", reasoning: "secret-answer" }));
+    const now = open(convex.agent, h.driver);
+    const clear = () => ["threads", "messages", "messageDetails", "deltas"].filter((t) => now.sql(`SELECT * FROM "agent$${t}"`).some((r) => Object.values(r).some((x) => String(x).includes("secret-answer"))));
+    expect(clear()).toEqual(["deltas"]);
+    return { now, threadId, responseId, runId, job, clear };
+  }
+  const ended = (error: RegExp) => ({ status: "failed", error: expect.stringMatching(error), message: { role: "assistant", content: [] } });
+
+  test("and died: its job, delivered again, ends it with nothing of the answer", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { now, threadId, job, clear } = streaming();
+    // Not before its time: it may still be alive.
+    now.advance(30 * 60_000);
+    await now.runAction(job.fn, job.args);
+    expect(now.list(threadId)[0]).toMatchObject({ status: "pending" });
+    expect(clear()).toEqual(["deltas"]);
+    now.advance(3 * 60 * 60_000);
+    await now.runAction(job.fn, job.args);
+    expect(now.list(threadId)[0]).toMatchObject(ended(/run expired/));
+    expect(clear()).toEqual([]);
+    // What the job cannot do here is said: nothing of the thread is sealed.
+    expect(log.mock.calls.join()).toMatch(/zeroAccessHistory is not available/);
+    expect(stream).not.toHaveBeenCalled();
+  });
+
+  test.each(["messageId", "threadId"] as const)("aborted by its agent, by %s", (by) => {
+    const { now, threadId, responseId, clear } = streaming();
+    expect(now.run((ctx) => sealing.abort(ctx, by === "messageId" ? { messageId: responseId } : { threadId }))).toBe(1);
+    expect(now.list(threadId)[0]).toMatchObject(ended(/^aborted$/));
+    expect(clear()).toEqual([]);
+    // No job to seal it: there is no sealer here.
+    expect(now.jobs()).toEqual([]);
+  });
+
+  test.each(["by ids", "by order"])("and alive, its prompt deleted %s", (how) => {
+    const { now, threadId, responseId, runId, clear } = streaming();
+    const prompt = now.list(threadId)[1]!._id;
+    now.run((ctx): unknown => (how === "by ids" ? ctx.runMutation(c.messages.deleteByIds, { messageIds: [prompt] }) : ctx.runMutation(c.messages.deleteByOrder, { threadId, startOrder: 0, endOrder: 0, endStepOrder: 1 })));
+    expect(now.list(threadId)).toMatchObject([ended(/^Message deleted$/)]);
+    expect(clear()).toEqual([]);
+    expect(now.run((ctx) => ctx.runMutation(c.lib.appendDelta, { messageId: responseId, runId, seq: 1, text: "secret-answer" }))).toBe(false);
+    expect(clear()).toEqual([]);
+  });
 });
 
 test("purgeDetails, before going back: the main entry seals all there is of a message", async () => {

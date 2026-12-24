@@ -373,10 +373,12 @@ describe("a delete leaves nothing of the content", () => {
       const id = thread();
       const { messageId, responseId } = send(id);
       const { runId } = call((ctx) => ctx.runMutation(c.lib.start, { messageId: responseId!, recentMessages: 1 })) as { runId: string };
+      call((ctx) => ctx.runMutation(c.lib.appendDelta, { messageId: responseId!, runId, seq: 0, text: "half a reply" }));
       run((ctx) => remove[how]!(ctx, id, messageId!));
       const parts = [{ type: "text" as const, text: "late" }];
       expect(call((ctx) => ctx.runMutation(c.lib.finishStep, { messageId: responseId!, runId, parts }))).toEqual({ ok: false });
-      expect(list(id).page).toMatchObject([{ _id: responseId, status: "failed", error: "Message deleted" }]);
+      expect(list(id).page).toMatchObject([{ _id: responseId, status: "failed", error: "Message deleted", message: { content: [] } }]);
+      expect(stored().join()).not.toContain("half a reply");
     });
   });
 
@@ -507,9 +509,9 @@ test("zeroAccessHistory is refused at the first call, with nothing written", () 
   for (const [f, args] of [["turnToSeal", { messageId: "m" }], ["sealTurn", { items: [] }]] as const) expect(() => run((ctx) => (f === "turnToSeal" ? ctx.runQuery(c.lib[f], args as never) : ctx.runMutation(c.lib[f], args as never)))).toThrow(/zeroAccessHistory is not available/);
   expect(stored("messages")).toEqual([]);
   const { responseId } = run((ctx) => main.sendMessage(ctx, { threadId: id, text: "hi" }));
-  expect(() => run((ctx) => sealed.abort(ctx, { messageId: responseId! }))).toThrow(/zeroAccessHistory is not available/);
-  expect(() => run((ctx) => ctx.runMutation(c.lib.expireRuns, { messageId: responseId!, maxRunMs: 1, zeroAccess: true }))).toThrow(/zeroAccessHistory is not available/);
-  expect(run((ctx) => main.abort(ctx, { messageId: responseId! }))).toBe(1);
+  // What ends a turn is not refused: it stores nothing (convex-rollback.test.ts), and schedules no sealer.
+  expect(run((ctx) => sealed.abort(ctx, { messageId: responseId! }))).toBe(1);
+  expect(h.jobs()).toEqual([]);
 });
 
 test("the main entry bundles nothing of /convex, and /convex nothing of the AI SDK", async () => {

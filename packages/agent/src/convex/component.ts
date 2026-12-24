@@ -119,12 +119,18 @@ function deleteMessage(ctx: Ctx, m: Row) {
   deleteDetails(ctx, m);
   ctx.db.delete(m._id);
 }
-/** Stops what is being generated in the orders of deleted messages, as Convex: nothing answers a prompt that is gone. */
+const running = (ctx: Ctx, t: Row["thread"], status: "pending" | "streaming") => ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t).eq("status", status)).collect();
+/**
+ * Stops what is being generated in the orders of deleted messages, as Convex: nothing answers a prompt that is gone.
+ * What it streamed goes too, where `main.stop` would keep it: the row does not say whether its agent seals its history.
+ */
 function stopGenerations(ctx: Ctx, deleted: Row[]) {
   for (const t of new Set(deleted.map((m) => m.thread))) {
     const orders = new Set(deleted.flatMap((m) => (m.thread === t ? [m.order] : [])));
-    for (const status of ["pending", "streaming"] as const) {
-      for (const m of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t).eq("status", status)).collect()) if (orders.has(m.order)) main.stop(ctx, m, "Message deleted", false);
+    for (const m of [...running(ctx, t, "pending"), ...running(ctx, t, "streaming")]) {
+      if (!orders.has(m.order)) continue;
+      main.clearDeltas(ctx, m);
+      main.stop(ctx, m, "Message deleted", false);
     }
   }
 }
@@ -188,7 +194,7 @@ type Fn = { handler: (ctx: Ctx, args: never) => unknown };
 const over = <F extends object>(f: F, handler: (ctx: Ctx, args: never) => unknown): F => ({ ...f, handler });
 const call = (f: object, ctx: Ctx, args: object) => (f as Fn).handler(ctx, args as never);
 /** `f` refused, before it writes anything, when its args ask for a seal. */
-const unsealed = <F extends object>(f: F, asks: (args: { zeroAccess?: boolean; seal?: boolean }) => boolean = (a) => a.zeroAccess === true || a.seal === true): F =>
+const unsealed = <F extends object>(f: F, asks: (args: { zeroAccess?: boolean }) => boolean): F =>
   over(f, (ctx, args) => {
     if (asks(args)) throw new EmberError("ValidationError", NO_SEAL);
     return call(f, ctx, args);
@@ -229,9 +235,19 @@ const functions = {
     deleteThread: over(lib.deleteThread, (ctx, a: { threadId: string }) => thread(ctx, a.threadId) !== null && (deleteThread(ctx, a.threadId), true)),
     /** The jobs of a deletion the main entry's component had started. */
     deleteBatch: over(lib.deleteBatch, (ctx, a: { threadId: string }) => void deleteThread(ctx, a.threadId)),
-    send: unsealed(lib.send),
-    abort: unsealed(lib.abort),
-    expireRuns: unsealed(lib.expireRuns),
+    send: unsealed(lib.send, (a) => a.zeroAccess === true),
+    /** Asked for a seal, these two end a step without what it streamed: that takes no sealer, and nothing else would. */
+    abort: over(lib.abort, (ctx, { seal, action: _, ...a }: { messageId?: string; threadId?: string; reason?: string; seal?: boolean; action?: string }) => {
+      const t = seal && a.messageId === undefined ? thread(ctx, a.threadId ?? "") : null;
+      const one = seal && a.messageId !== undefined ? message(ctx, a.messageId) : null;
+      for (const m of t ? running(ctx, t._id, "streaming") : one ? [one] : []) main.clearDeltas(ctx, m);
+      return call(lib.abort, ctx, a);
+    }),
+    expireRuns: over(lib.expireRuns, (ctx, a: { messageId: string; maxRunMs: number; zeroAccess?: boolean }) => {
+      const m = a.zeroAccess ? message(ctx, a.messageId) : null;
+      for (const x of m ? running(ctx, m.thread, "streaming") : []) if (main.runExpired(ctx, x, a.maxRunMs)) main.clearDeltas(ctx, x);
+      return call(lib.expireRuns, ctx, a);
+    }),
     /** Another answer in the same row: nothing of the one before stays. */
     retry: over(lib.retry, (ctx, a: { messageId: string }) => {
       const again = call(lib.retry, ctx, a);
