@@ -62,7 +62,7 @@ export interface AuthOutboxOptions {
    */
   replicate?: AuthReplicaSpec;
   /** Delivery tuning of the replication (replication.ts). */
-  replication?: Pick<ReplicationOptions, "maxAttempts" | "backoffBaseMs" | "backoffMaxMs" | "batch" | "pageSize" | "deliver">;
+  replication?: Pick<ReplicationOptions, "maxAttempts" | "backoffBaseMs" | "backoffMaxMs" | "batch" | "pageSize" | "timeoutMs" | "deliver">;
   /** DO namespace binding of the `Auth` class (admin resyncs reach it). Default "AUTH". */
   binding?: string;
 }

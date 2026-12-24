@@ -273,7 +273,8 @@ class ReplicaBase extends DurableObject {
 }
 export class ReplicaBox extends (replicaOutbox.wrap(ReplicaBase) as unknown as new (ctx: DurableObjectState, env: unknown) => ReplicaBase & { alarm(): Promise<void> }) {
   override async alarm() {
-    const mine = (replicaAlarm = { over: false });
+    const mine: { over: boolean } = { over: false };
+    replicaAlarm = mine;
     try {
       await super.alarm();
     } finally {

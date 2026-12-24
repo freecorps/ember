@@ -134,7 +134,7 @@ describe("replication: a late answer", () => {
   const world = async (run: (w: {
     sql: SqlStorage;
     calls: Array<{ args: ReplicaApplyArgs; answer(r?: Partial<ReplicaApplyResult>): void }>;
-    drain(o?: Partial<ReplicationOptions>): ReturnType<typeof drainReplication>;
+    drain(o?: Partial<ReplicationOptions>, wait?: false): ReturnType<typeof drainReplication>;
     settle(): Promise<unknown>;
     target(): ReturnType<typeof replicationTargets>[number];
     due(): void;
@@ -147,8 +147,8 @@ describe("replication: a late answer", () => {
       await run({
         sql,
         calls,
-        drain: (o) => drainReplication(state.storage, env as never, {
-          source: "test", snapshot: () => [], late, maxAttempts: 4, backoffBaseMs: 1,
+        drain: (o, wait) => drainReplication(state.storage, env as never, {
+          source: "test", snapshot: () => [], ...(wait === false ? {} : { late }), maxAttempts: 4, backoffBaseMs: 1,
           deliver: (_e, _t, args) => new Promise((r) => calls.push({ args, answer: (x) => r({ seq: 0, applied: 0, skipped: 0, ...x }) })),
           ...o,
         }),
@@ -234,7 +234,7 @@ describe("replication: a late answer", () => {
       };
       const resync = async () => {
         requestSnapshot(w.sql, "org:t", 0);
-        await w.drain({ deliver, late: undefined });
+        await w.drain({ deliver }, false);
       };
       await resync();
       await resync();
@@ -246,7 +246,7 @@ describe("replication: a late answer", () => {
       await resync();
       expect(w.target()).toMatchObject({ snapshot: 1, attempts: 1, dead: 0 });
       w.due();
-      await w.drain({ deliver, late: undefined });
+      await w.drain({ deliver }, false);
       expect(sent.slice(3)).toEqual([T - 5_000, T + 4]);
       expect(w.target()).toMatchObject({ snapshot: 0, attempts: 0 });
       // With the clock right, the first one after a restore is above all.

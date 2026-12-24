@@ -213,8 +213,9 @@ const turns: Record<string, OwnTurn> = {
     run: (_i, s) => outbox.drain(s.storage, {}),
   },
   "replicated rows delivered": { units: ["_ember_replication _ember_replication_targets"], stub: box, setup: (_i, s) => seedReplicas(s), run: async (_i, s) => expect(await drainTo(s, applied)).toMatchObject({ delivered: 3 }) },
+  // Its number first, saved before it is sent (#597).
   "a snapshot delivered": {
-    units: ["_ember_replication _ember_replication_targets"],
+    units: ["_ember_replication_meta", "_ember_replication _ember_replication_targets"],
     stub: box,
     setup: (_i, s) => (seedReplicas(s), requestSnapshot(s.storage.sql, "org:a")),
     run: async (_i, s) => expect(await drainTo(s, applied)).toMatchObject({ snapshots: 1 }),

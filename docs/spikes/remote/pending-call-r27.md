@@ -39,4 +39,35 @@ both at the end, and lists what is left. Synthetic data only.
 
 ## Result
 
-Not run on Cloudflare yet.
+Run once, 2026-12-23 23:37 UTC, both Workers deleted after. **Within 30 s, the answer of a call the alarm did not await
+arrived on both dates. At 120 and 240 s it arrived only with compatibility date 2026-10-01.** The run lost half of its
+objects, so every case has 0 to 3 samples.
+
+Of 72 objects, 20 were never armed: their request got a 404 or a 500 page. In 17 more the call failed within 200 ms with
+`internal error; reference = …`, 7 on the old date and 10 on the new one, in all three ways of calling. A guess, not
+checked: the Workers and their namespaces had just been created and were not everywhere yet. 35 calls are left.
+
+Each cell: answered / answer lost / call failed at once / never armed, of 3.
+
+| Date | How | 5 s | 30 s | 120 s | 240 s |
+| --- | --- | --- | --- | --- | --- |
+| 2026-09-30 | not awaited | 1 / 0 / 0 / 2 | 1 / 0 / 0 / 2 | 0 / 1 / 1 / 1 | 0 / 3 / 0 / 0 |
+| 2026-09-30 | `waitUntil` | 3 / 0 / 0 / 0 | 1 / 0 / 1 / 1 | 0 / 1 / 2 / 0 | 0 / 1 / 1 / 1 |
+| 2026-09-30 | awaited | 3 / 0 / 0 / 0 | 1 / 0 / 1 / 1 | 2 / 0 / 1 / 0 | 2 / 0 / 0 / 1 |
+| 2026-10-01 | not awaited | 2 / 0 / 0 / 1 | 0 / 0 / 2 / 1 | 2 / 0 / 1 / 0 | 1 / 0 / 1 / 1 |
+| 2026-10-01 | `waitUntil` | 0 / 0 / 1 / 2 | 1 / 0 / 0 / 2 | 1 / 0 / 1 / 1 | 1 / 0 / 1 / 1 |
+| 2026-10-01 | awaited | 3 / 0 / 0 / 0 | 1 / 0 / 1 / 1 | 1 / 0 / 1 / 1 | 2 / 0 / 1 / 0 |
+
+1. **Does the answer arrive?** All 29 that did reached the instance that asked. The 6 lost ones are all calls not awaited
+   (`waitUntil` or not) on the old date, at 120 s (2 of 2) and 240 s (4 of 4).
+2. **Does the next alarm run on time?** Yes when the call is not awaited: the alarm returned at once, and the next one came
+   at its second, whatever became of the call. When it is awaited, the next one waited for the answer.
+3. **Does the called object finish?** Yes when its answer arrived. Of the 6 lost, the two that work 120 s finished; the four
+   that work 240 s did not.
+
+**What it does not say.** Nothing between 30 and 120 s on the old date, and nothing about an object that gets requests
+meanwhile, which stays in memory. Few samples per case; the run is not to be repeated.
+
+**What follows for #597.** An answer counts for 10 s there, which is inside what arrived on both dates. The alarm still
+stays open for a slow send while nothing else is due, so that a target slower than a second does not depend on this
+(auth-sharding.md §5.2, "A target that does not answer").
