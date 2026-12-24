@@ -18,6 +18,12 @@ const lazy = <T>(load: () => Promise<T>) => { const get = () => load(); function
 const eager = <T>(load: () => Promise<T>) => { const p = load(); return () => p; };
 const early = <T>(load: () => Promise<T>) => { const get = () => load(); void get(); return get; };
 const desk = (ctx: any) => ({ seats: once(async () => { await wait(); await ctx.db.insert("audit", { by: "seats" }); }) });
+function startAny(ctx: any): void { void note(ctx); }
+const startArrow = (ctx: any) => { note(ctx).catch(() => {}); };
+const startNumber = ({ ctx }: { ctx: any }): number => { void note(ctx, "n"); return 1; };
+const startTwice = (ctx: any) => startAny(ctx);
+class Box { ctx: any; constructor(ctx: any) { this.ctx = ctx; } start(): void { void note(this.ctx); } size() { return 1; } }
+const keepIt = ({ ctx, x }: { ctx: any; x: string }) => { void send(x); const p = send(x); return { p, of: () => note(ctx) }; };
 const titles = async (ctx: QueryCtx) => (await ctx.db.query("docs").collect()).map((d) => d.body);
 `;
 const ROW = `await ctx.db.insert("audit", { by: "row" });`;
@@ -40,6 +46,11 @@ const LEFT: Array<[what: string, body: string, call: string]> = [
   ["a function of the app that runs what it is given", `const get = eager(async () => { await wait(); ${ROW} });`, "eager("],
   ["one that runs it by the function that it gives back", `const get = early(async () => { await wait(); ${ROW} });`, "early("],
   ["what runs it later", "const d = desk(ctx); void d.seats();", "d.seats()"],
+  ["a helper whose ctx has no type, and that gives nothing", "startAny(ctx);", "startAny(ctx)"],
+  ["the same with `.catch`", "startArrow(ctx);", "startArrow(ctx)"],
+  ["the same with a value of its own", "const n = startNumber({ ctx });", "startNumber({ ctx })"],
+  ["the same through another", "startTwice(ctx);", "startTwice(ctx)"],
+  ["the same in a method", "const box = new Box(ctx); box.start();", "box.start()"],
   ["new Promise", "void new Promise<void>((done) => { void note(ctx).then(done); });", "new Promise<void>("],
 ];
 const handler = (kind: string, name: string, body: string) => `export const ${name} = ${kind}({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { ${body} return null; } });\n`;
@@ -80,6 +91,7 @@ const FINE: Array<[what: string, body: string]> = [
   ["what a helper answers", "const all = await titles(ctx); void send(all); void send(all.length);"],
   ["a function that has no ctx", `const twice = async (x: string) => { await wait(); return x + x; }; void twice(id); void wait().then(() => id);`],
   ["a function that is kept for later", `const seats = once(async () => { await wait(); ${ROW} }); const l = lazy(async () => { await wait(); ${ROW} }); void typeof seats; void typeof l.get; void typeof desk(ctx).seats;`],
+  ["a helper whose ctx has no type, and that starts nothing with it", "const kept = keepIt({ ctx, x: id }); void typeof kept; void new Box(ctx).size();"],
   ["what gives no Promise", "void ctx; void ctx.db; void plain(ctx); plain(ctx.db);"],
 ];
 describe("what is not", () => {

@@ -8,7 +8,7 @@
 //
 // What holds the `ctx` is read from where the value comes (`holds`); a type only says what cannot: a text, a document.
 import ts from "typescript";
-import { type Analysis, type FnNode, isFnNode, norm, outerOf, paramsOf, skipOuter } from "./analyze.ts";
+import { type Analysis, type FnNode, forEachDirect, isFnNode, norm, outerOf, paramsOf, skipOuter } from "./analyze.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { fnOf } from "./held.ts";
 import type { Database } from "./touches.ts";
@@ -22,9 +22,14 @@ export class LeftUnderWay {
   private readonly capturing = new Map<FnNode, boolean>();
   private readonly a: Analysis;
   private readonly db: Database;
-  constructor(a: Analysis, db: Database) {
+  /** Parameters that have the ctx, whatever their type says: those of a function that is asked for a call of it (`within`). */
+  private readonly given: ReadonlySet<ts.Node>;
+  private readonly depth: number;
+  constructor(a: Analysis, db: Database, given: ReadonlySet<ts.Node> = new Set(), depth = 0) {
     this.a = a;
     this.db = db;
+    this.given = given;
+    this.depth = depth;
   }
 
   /** What `n`, in a function that is synchronous now, starts with the ctx and leaves: the sentence after "calls". */
@@ -36,14 +41,34 @@ export class LeftUnderWay {
       const f = a.callbackOf(x);
       return !!f && !(f as ts.FunctionDeclaration).asteriskToken && a.candidates.has(f) && !a.sync.has(f) && this.isGiven(x) && !this.isPutOff(n, i);
     });
-    if (!each && !(this.isPromise(n) && [...args, ...this.on(n)].some((x) => this.isGiven(x)))) return undefined;
-    return `\`${norm(n, 60)}\`, which ${each ? "runs a function that waits, and has" : "has"} the \`ctx\`, and does not wait for it: in Ember the \`ctx\` works only until this function ends, so what goes on after it is refused, and what it would write is lost. Await it, or start it with \`ctx.scheduler.runAfter(0, ...)\``;
+    const has = !!each || [...args, ...this.on(n)].some((x) => this.isGiven(x));
+    const by = has && !each && !this.isPromise(n) ? this.within(n) : undefined;
+    if (!has || (!each && !by && !this.isPromise(n))) return undefined;
+    return `\`${norm(n, 60)}\`, which ${each ? "runs a function that waits, and has" : by ? `starts \`${norm(by, 60)}\` (${a.where(by)}) with` : "has"} the \`ctx\`, and does not wait for it: in Ember the \`ctx\` works only until this function ends, so what goes on after it is refused, and what it would write is lost. Await it, or start it with \`ctx.scheduler.runAfter(0, ...)\``;
   }
   /** (What stays as it was, and gives by its type no Promise, has none to leave: `wrap(ctx.db)`.) */
   private isPromise(n: ts.CallExpression | ts.NewExpression): boolean {
     const { checker } = this.a;
     const t = checker.getTypeAtLocation(n);
     return this.a.classify(n).k === "promise" && (t.isUnion() ? t.types : [t]).some((x) => !!(x.flags & (ANY | ts.TypeFlags.Instantiable)) || !!checker.getPropertyOfType(checker.getApparentType(x), "then"));
+  }
+  /**
+   * What a function of the app that is not looked into (its ctx has no type), and gives no Promise, starts with what `n` gives it:
+   * `note(ctx)` of `function start(ctx: any): void { void note(ctx); }`. Only as a statement: what is kept may be waited for elsewhere.
+   */
+  private within(n: ts.CallExpression | ts.NewExpression): ts.Node | undefined {
+    const { a } = this;
+    const f = ts.isCallExpression(n) && this.depth < 6 ? a.functionOf(skipOuter(n.expression)) : undefined;
+    if (!f?.body || a.candidates.has(f)) return undefined;
+    const inner = new LeftUnderWay(a, this.db, new Set(paramsOf(f).filter((_, i) => n.arguments?.[i] && this.isGiven(n.arguments[i]!))), this.depth + 1);
+    let hit: ts.Node | undefined;
+    forEachDirect(f, (x) => {
+      if (hit || !ts.isCallExpression(x) || !inner.why(x)) return;
+      let y = outerOf(x);
+      while (ts.isPropertyAccessExpression(y.parent) || (ts.isCallExpression(y.parent) && y.parent.expression === y) || ts.isVoidExpression(y.parent)) y = outerOf(y.parent);
+      if (ts.isExpressionStatement(y.parent) || y.parent === f) hit = x;
+    });
+    return hit;
   }
   /**
    * `once(load)`, a function of the app that only gives back others that call `load`: nothing runs yet, and what they start is asked of
@@ -127,7 +152,7 @@ export class LeftUnderWay {
     let v: ts.Node = d;
     while (ts.isBindingElement(v)) v = v.parent.parent;
     // (Of a parameter only the type says something, and nothing when it is not known: `rows.map((row) => ...)`, `args.id`.)
-    if (ts.isParameter(v)) return this.db.mayHold(a.checker.getTypeAtLocation(x), x, 2, false);
+    if (ts.isParameter(v)) return this.db.mayHold(a.checker.getTypeAtLocation(x), x, 2, this.given.has(v));
     if (!ts.isVariableDeclaration(v)) return false;
     const of = ts.isVariableDeclarationList(v.parent) && ts.isForOfStatement(v.parent.parent) ? [v.parent.parent.expression] : (a.held.assigned(v) ?? (v.initializer ? [v.initializer] : []));
     return of.some((y) => this.holds(y));
