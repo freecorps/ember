@@ -753,7 +753,7 @@ export const claimsDts = (claims: string | null) =>
 export type Claims = Record<string, unknown>;
 `
     : `${HEADER}// The claims of a signed-in identity, from ember/auth.config.ts (\`ClaimsOf\` of @freecorps/ember-auth): Better Auth's,
-// \`org\` with the organization plugin, and what \`ember.claims\` returns (optional: only a JWT carries those). They type
+// \`org\` with the organization plugin, and what \`ember.claims\` returns (optional: with \`remoteAuth\`, only the origin's JWTs have those). They type
 // \`ctx.auth.getUserIdentity()\`, \`ctx.auth.require()\` and \`fromAuth("...")\` (./server). No imports: safe for clients.
 export type Claims = ${claims};
 `;

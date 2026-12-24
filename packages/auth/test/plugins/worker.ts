@@ -14,6 +14,7 @@ import { emberAuth, type ProfileSyncHook } from "../../src/worker.ts";
 import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN, PRICE_PRO, stripeClient } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
 import * as app from "./app.ts";
+import * as claims from "./claims-app.ts";
 import { shapes } from "./shapes.ts";
 import { subsReplicas, subsTriggers } from "./subscriptions-world.ts";
 
@@ -293,7 +294,7 @@ export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMa
 // One app Worker serves the N = 1 plugin tests and the Auth shards above (N = 2): their profile rows reach
 // `global:main`'s inbox (#217 c5c), which a deployment's app Worker accepts from its own `emberAuth`'s `appSync`. The
 // N = 1 deliveries are unchanged by it (they never use the inbox).
-const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, authCommands: COMMANDS, replicas: subsReplicas, triggers: subsTriggers, createEngine });
+const worker = createEmberWorker({ schema: app.schema, functions: { app, claims, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, authCommands: COMMANDS, replicas: subsReplicas, triggers: subsTriggers, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);
 
 export default worker;
