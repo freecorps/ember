@@ -36,6 +36,7 @@ import {
   errorInfo,
   flattenFunctions,
   getFunctionName,
+  answerOf,
   handOver,
   isAppError,
   matchRoute,
@@ -780,7 +781,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       if (!r.ok) throw errorFromWire({ code: "ValidationError", message: `Invalid arguments for ${name}: ${r.path}: ${r.message}`, data: { path: r.path, issues: [{ path: r.path, message: r.message }] } });
       try {
         checkShard(name, f.shard, shard, a, auth);
-        return await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null)), fail: failApi(f) }, a));
+        return answerOf(await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null)), fail: failApi(f) }, a)));
       } catch (e) {
         return asClientError(e);
       }

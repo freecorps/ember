@@ -34,6 +34,7 @@ import {
   type FanOutResult,
   type ShardsApi,
   ownIdentity,
+  answerOf,
   handOver,
   actionTokens,
   type ActionTokens,
@@ -321,7 +322,7 @@ export class ActionRunner {
       const system = !!opts.system && identity === null;
       checkShard(fn, f.shard, shard, args, system ? { identity: null, system: true } : { identity });
       const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }), opts.http, f.visibility === "public" ? fn : null);
-      const value = await runHandler((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args));
+      const value = answerOf(await runHandler((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args)));
       if (f.returns) {
         const r = this.validate(fn, f.returns, value, "return value");
         if (r) return r;

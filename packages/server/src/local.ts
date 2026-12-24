@@ -21,7 +21,7 @@ import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { docKey, dbIndexesOf, indexFields, indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { passes } from "./filter.ts";
 import { EmberError } from "./errors.ts";
-import { handOver } from "./hand-over.ts";
+import { answerOf, handOver } from "./hand-over.ts";
 import { authApi, failApi, flattenFunctions, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import { foreignTableOf, isForeignId, type ForeignIds } from "./foreignIds.ts";
 import { idPrefix } from "./ids.ts";
@@ -250,7 +250,7 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
       throw new EmberError("AsyncHandler", "query authorize must be synchronous");
     }
   }
-  const value = syncRun("query", "(local)", () => fn.handler(ctx, a));
+  const value = answerOf(syncRun("query", "(local)", () => fn.handler(ctx, a)));
   if (value && typeof (value as PromiseLike<unknown>).then === "function") {
     Promise.resolve(value).catch(() => {});
     throw new EmberError("AsyncHandler", "query handlers must be synchronous");

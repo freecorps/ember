@@ -1,6 +1,9 @@
 // What crosses from one function to another (#614): a copy, as in Convex. Neither side sees what the other changes in it
 // afterwards, nor may it change an object of the module that came with it, which the calls of every shard of the isolate share.
 
+/** What a function answers (#616): one that returns nothing answers `null`, to every caller, as in Convex. */
+export const answerOf = (value: unknown): unknown => (value === undefined ? null : value);
+
 /** The parts of an identity whose token fields are accessors that note the read (`watched`, functions.ts). */
 export const WATCHED = new WeakSet<object>();
 

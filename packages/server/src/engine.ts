@@ -31,7 +31,7 @@ import {
   type Visibility,
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
-import { handOver } from "./hand-over.ts";
+import { answerOf, handOver } from "./hand-over.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { Importer } from "./importer.ts";
@@ -2007,7 +2007,7 @@ class EngineImpl implements Engine {
       }
       if (phase === "authorize") return undefined;
     }
-    const value = deterministicSection("query", fnName, () => fn.handler(c, args ?? {}));
+    const value = answerOf(deterministicSection("query", fnName, () => fn.handler(c, args ?? {})));
     if (isThenable(value)) {
       Promise.resolve(value).catch(() => {});
       throw new EmberError("AsyncHandler", `Query ${fnName} returned a Promise: query handlers must be synchronous`);
@@ -2200,7 +2200,7 @@ class EngineImpl implements Engine {
     const c = this.mutationCtx(scope, st, applier);
     c.fail = failApi(fn);
     try {
-      const value = fn.handler(c, args ?? {});
+      const value = answerOf(fn.handler(c, args ?? {}));
       if (isThenable(value)) {
         Promise.resolve(value).catch(() => {});
         throw new EmberError("AsyncHandler", `Mutation ${fnName} returned a Promise: mutation handlers must be synchronous`);
