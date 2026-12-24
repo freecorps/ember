@@ -86,6 +86,27 @@ describe("emberTest", () => {
     expect(await t.query(api.messages.list, { room: "a" })).toEqual(["ok"]);
   });
 
+  it("a function that empties its arguments does not change the test's, nor a job's that an action scheduled", async () => {
+    const got: string[][] = [];
+    const take = (_: unknown, { xs }: { xs: string[] }) => void got.push(xs.splice(0));
+    const args = { xs: v.array(v.string()) };
+    const m = {
+      m: mutation({ args, handler: take }),
+      q: query({ args, handler: take }),
+      a: action({ args, handler: async (_, a) => take(_, a) }),
+      later: action({ args, handler: async (ctx, a) => { await ctx.scheduler.runAfter(0, unsafeRef<"mutation">("m:m"), a); a.xs.push("late"); } }),
+    };
+    const t = emberTest({ schema, modules: { m } });
+    const mine = { xs: ["a"] };
+    await t.mutation(unsafeRef<"mutation">("m:m"), mine);
+    await t.query(unsafeRef<"query">("m:q"), mine);
+    await t.action(unsafeRef<"action">("m:a"), mine);
+    await t.action(unsafeRef<"action">("m:later"), mine);
+    await t.finishScheduled();
+    expect(got).toEqual([["a"], ["a"], ["a"], ["a"]]);
+    expect(mine).toEqual({ xs: ["a"] });
+  });
+
   it("identities, scheduled jobs and the clock", async () => {
     const t = emberTest({ schema, modules: { messages } });
     const ana = t.withIdentity({ subject: "ana" });

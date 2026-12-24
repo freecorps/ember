@@ -5,13 +5,17 @@ import {
   EmberError,
   mutationGeneric,
   overlayReader,
+  prepareLocalDatabase,
   queryGeneric,
   runLocalMutation,
   runLocalQuery,
+  sqlLocalReader,
+  sqlReplicaWriter,
   v,
   type Doc,
   type LocalReader,
 } from "../src/index.ts";
+import { createNodeSqliteDriver } from "../src/testing.ts";
 import { schema } from "./fixtures.ts";
 
 const EMPTY: LocalReader = { scan: () => [], get: () => null };
@@ -53,6 +57,23 @@ describe("runLocalMutation", () => {
     expect(out.changes).toEqual([{ table: "messages", id: ids[1], before: expect.objectContaining({ body: "two" }), after: null }]);
     expect((runLocalQuery(byChannel, { channel: "a" }, { schema, reader: r }).value as Doc[]).map((m) => m.body)).toEqual(["uno", "three"]);
     expect(r.get("messages", ids[0]!)).toMatchObject({ _id: ids[0], body: "uno", channel: "a", author });
+  });
+
+  it("runs over a local SQLite replica: every way to read a few rows of an index", () => {
+    const local = createNodeSqliteDriver();
+    prepareLocalDatabase(local, schema);
+    const r = overlayReader(EMPTY, schema);
+    const author = runLocalMutation(mutation((ctx) => ctx.db.insert("users", { name: "Ada", email: "ada@x.dev", admin: false })), {}, { schema, reader: r }).value as string;
+    const send = mutation((ctx) => ["a", "b", "c"].forEach((body) => ctx.db.insert("messages", { channel: "a", body, likes: 0, author })));
+    const w = sqlReplicaWriter(local, schema);
+    for (const c of runLocalMutation(send, {}, { schema, reader: r }).changes) w.upsert(c.table, c.after!);
+    const read = mutation((ctx) => {
+      const all = () => ctx.db.query("messages").withIndex("by_channel", (x: any) => x.eq("channel", "a"));
+      const page = all().paginate({ numItems: 2, cursor: null });
+      const next = all().paginate({ numItems: 2, cursor: page.continueCursor });
+      return [[all().first()], all().take(2), page.page, next.page, all().collect()].map((docs) => docs.map((d: any) => d.body).join(""));
+    });
+    expect(runLocalMutation(read, {}, { schema, reader: overlayReader(sqlLocalReader(local, schema), schema) }).value).toEqual(["a", "ab", "ab", "c", "abc"]);
   });
 
   it("insert(table, (id) => doc) builds the document from its id, as on the server", () => {

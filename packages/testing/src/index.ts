@@ -36,6 +36,7 @@ import {
   errorInfo,
   flattenFunctions,
   getFunctionName,
+  handOver,
   isAppError,
   matchRoute,
   type HttpRouter,
@@ -621,6 +622,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     throw errorFromWire(errorInfo(e));
   };
 
+  /** Arguments as the function gets them: a copy, as over the wire. The test, or a job that is retried, uses its own again. */
+  const sent = (args: unknown): unknown => handOver(args ?? {});
+
   const queue = (shard: string, scheduled: Job[], cancelled: string[]) => {
     for (const id of cancelled) {
       const i = jobs.findIndex((j) => j.id === id);
@@ -758,7 +762,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const runMutation = (name: AnyFunctionReference | string, args: unknown, shard: string) => {
       let r;
       try {
-        r = outsideAction(() => engineOf(shard).runMutation(name as never, args ?? {}, auth));
+        r = outsideAction(() => engineOf(shard).runMutation(name as never, sent(args), auth));
       } catch (e) {
         return asClientError(e);
       }
@@ -771,7 +775,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const runAction = async (name: string, args: unknown, shard: string, internal: boolean, http = false): Promise<unknown> => {
       const f = fns.get(name) as AnyRegisteredFunction | undefined;
       if (!f || f.type !== "action" || (!internal && f.visibility !== "public")) throw errorFromWire({ code: "FunctionNotFound", message: `Function ${name} not found` });
-      const a = withDefaults(f.args, args ?? {});
+      const a = withDefaults(f.args, sent(args));
       const r = validate(f.args, a);
       if (!r.ok) throw errorFromWire({ code: "ValidationError", message: `Invalid arguments for ${name}: ${r.path}: ${r.message}`, data: { path: r.path, issues: [{ path: r.path, message: r.message }] } });
       try {
@@ -786,7 +790,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       const f = fns.get(name);
       if (!f || (f.type !== "mutation" && f.type !== "action")) throw new Error(`Cannot schedule ${name}: not a mutation or action`);
       const id = `job_test_${++seq}`;
-      queue(shard, [{ id, fn: name, args: args ?? {}, runAt, kind: f.type }], []);
+      queue(shard, [{ id, fn: name, args: sent(args), runAt, kind: f.type }], []);
       return id;
     };
     /** A catalog read or a lookup that `t.directory.failNext` makes fail. */

@@ -9,7 +9,8 @@
 import { componentBuilders, defineComponent, defineErrors, defineSchema, defineTable, EmberError, paginationOptsValidator, v, type ComponentCtx, type GenericId } from "@freecorps/ember-server";
 import { checkChecked, checkConfig, consumeChecked, fullAt, refill, HOUR, type RateLimitConfig, type RateLimitState } from "./algorithms.ts";
 
-const schema = defineSchema({
+// Also the parts of `/convex`'s component (convex.ts): what is exported here and not from index.ts is for it.
+export const schema = defineSchema({
   tables: {
     /**
      * One row per (name, key) that has been limited; `key` "" is the global limit of `name`. `expiresAt`: when the
@@ -87,7 +88,7 @@ export const DEFAULT_GC_INTERVAL_MS = HOUR;
 /** Most rows one GC job deletes (a job stays well under the shard's write limits). */
 export const MAX_GC_BATCH = 4000;
 
-const { query, mutation, internalMutation, internalQuery } = componentBuilders<typeof schema, RateLimitInstallConfig | undefined>();
+export const { query, mutation, internalMutation, internalQuery } = componentBuilders<typeof schema, RateLimitInstallConfig | undefined>();
 
 const callArgs = {
   /** Limit name ("sendEmail"). */
@@ -100,8 +101,8 @@ const callArgs = {
   config: v.optional(rateLimitConfigValidator),
 };
 
-type Ctx = ComponentCtx<typeof schema, RateLimitInstallConfig | undefined>["mutation"];
-type ReadCtx = ComponentCtx<typeof schema, RateLimitInstallConfig | undefined>["query"];
+export type Ctx = ComponentCtx<typeof schema, RateLimitInstallConfig | undefined>["mutation"];
+export type ReadCtx = ComponentCtx<typeof schema, RateLimitInstallConfig | undefined>["query"];
 
 /** The limit's config, checked once here: the algorithms below take it as checked (`consumeChecked`/`checkChecked`). */
 function configFor(ctx: ReadCtx, name: string, given: RateLimitConfig | undefined): RateLimitConfig {
@@ -115,10 +116,12 @@ function configFor(ctx: ReadCtx, name: string, given: RateLimitConfig | undefine
   return c;
 }
 
-const row = (ctx: ReadCtx, name: string, key: string) =>
+type Row = RateLimitState & { _id: GenericId<"rateLimits">; name: string; key: string; expiresAt?: number };
+
+export const row = (ctx: ReadCtx, name: string, key: string) =>
   // `.first()`: one row read (a limiter writes a single row per name/key; `.unique()` would read a second to check).
   ctx.db.query("rateLimits").withIndex("by_name_key", (q) => q.eq("name", name).eq("key", key)).first() as
-    | (RateLimitState & { _id: GenericId<"rateLimits">; name: string; key: string; expiresAt?: number })
+    | Row
     | null;
 
 /** The code of `rateLimitErrors.RateLimited`, thrown by `limit({ throws: true })`: `data = { name, retryAfter }`. */
@@ -169,6 +172,22 @@ function currentExpiry(ctx: ReadCtx, r: RateLimitState & { name: string; expires
   return r.expiresAt === undefined || at > r.expiresAt ? at : null;
 }
 
+/**
+ * Writes `state` for `name`/`key` (its row: `cur`), with the time its bucket is full again and a GC job for it.
+ * `keepMs`: the least time the row stays, for a caller whose next call may bring a slower config (`/convex`).
+ */
+export function save(ctx: Ctx, config: RateLimitConfig, name: string, key: string, cur: Row | null, state: RateLimitState, keepMs = 0): void {
+  // An unchanged state (e.g. `count: 0` with nothing to refill) writes nothing.
+  if (cur && cur.value === state.value && cur.ts === state.ts) return;
+  const expiresAt = Math.max(fullAt(config, state), keepMs && ctx.now + keepMs);
+  if (cur) ctx.db.patch(cur._id, { value: state.value, ts: state.ts, expiresAt });
+  else ctx.db.insert("rateLimits", { name, key, value: state.value, ts: state.ts, expiresAt });
+  // Every write makes sure this shard has a GC job (one row read when it does): rows written while the GC
+  // was off, or before it existed, are collected once it is on.
+  const gc = gcOf(ctx);
+  if (gc) ensureGc(ctx, gc, expiresAt);
+}
+
 const refused = (name: string, retryAfter: number) => rateLimitErrors.RateLimited({ name, retryAfter });
 
 export const functions = {
@@ -197,16 +216,7 @@ export const functions = {
           if (a.throws) throw refused(a.name, result.retryAfter);
           return { ok: false, retryAfter: result.retryAfter };
         }
-        // An unchanged state (e.g. `count: 0` with nothing to refill) writes nothing.
-        if (state && !(cur && cur.value === state.value && cur.ts === state.ts)) {
-          const expiresAt = fullAt(config, state);
-          if (cur) ctx.db.patch(cur._id, { value: state.value, ts: state.ts, expiresAt });
-          else ctx.db.insert("rateLimits", { name: a.name, key, value: state.value, ts: state.ts, expiresAt });
-          // Every write makes sure this shard has a GC job (one row read when it does): rows written while the GC
-          // was off, or before it existed, are collected once it is on.
-          const gc = gcOf(ctx);
-          if (gc) ensureGc(ctx, gc, expiresAt);
-        }
+        if (state) save(ctx, config, a.name, key, cur, state);
         return result.retryAfter !== undefined ? { ok: true, retryAfter: result.retryAfter } : { ok: true };
       },
     }),
@@ -309,7 +319,7 @@ export function edgeBindingsOf(config: RateLimitInstallConfig | undefined): Arra
 // ------------------------------------------------------------------------------------------------ dashboard
 
 /** What the dashboard's screen reads (module `dashboard`, internal: never part of the component's API). */
-const dashboardFunctions = {
+export const dashboardFunctions = {
   /**
    * Buckets in this shard by limit and key, a page of `by_name_key` at a time: all, one limit's (a prefix of the
    * index) or one key of a limit. A key alone is refused (it would scan every limit's buckets). A row is a bucket not
@@ -352,47 +362,49 @@ const dashboardFunctions = {
   }),
 };
 
+// The limiter's screen in the Ember Dashboard (contracts.md "Declarative screens"): buckets live per shard.
+export const dashboard: NonNullable<Parameters<typeof defineComponent>[0]["dashboard"]> = {
+  label: "Rate limits",
+  icon: "gauge",
+  description: "Buckets kept in this shard (a missing one is a full bucket); reset one to give its key a full bucket now.",
+  tabs: [
+    {
+      id: "buckets",
+      label: "Buckets",
+      blocks: [
+        {
+          kind: "table",
+          id: "buckets",
+          query: dashboardFunctions.buckets,
+          columns: [
+            { label: "Limit", path: "name", format: "code" },
+            { label: "Key", path: "key", format: "code" },
+            { label: "Tokens now", path: "value", format: "number" },
+            { label: "Stored", path: "stored", format: "number" },
+            { label: "Updated", path: "updatedAt", format: "ago" },
+            { label: "Kept until", path: "expiresAt", format: "date" },
+          ],
+          rowActions: [{ id: "reset", label: "Reset", fn: functions.lib.reset, fromRow: { name: "name", key: "key" }, destructive: true, description: "Deletes the bucket: the key gets a full bucket now." }],
+        },
+        { kind: "actions", id: "manual", label: "Reset a key", actions: [{ id: "resetKey", label: "Reset…", fn: functions.lib.reset, destructive: true }] },
+      ],
+    },
+    {
+      id: "config",
+      label: "Configuration",
+      blocks: [
+        { kind: "stats", id: "state", query: dashboardFunctions.config, items: [{ label: "Buckets", path: "buckets", format: "number" }, { label: "GC", path: "gc", format: "badge" }, { label: "Next GC", path: "gcAt", format: "date" }] },
+        { kind: "table", id: "limits", label: "Limits named in the install config", query: dashboardFunctions.config, rows: "limits", rowKey: "name", columns: [{ label: "Limit", path: "name", format: "code" }, { label: "Kind", path: "kind" }, { label: "Rate", path: "rate", format: "number" }, { label: "Period", path: "period", format: "ms" }, { label: "Capacity", path: "capacity", format: "number" }] },
+      ],
+    },
+  ],
+};
+
 export const rateLimit = defineComponent({
   name: "rateLimit",
   schema,
   functions: { ...functions, dashboard: dashboardFunctions },
   config: v.optional(installConfigValidator),
   bindings: (config) => edgeBindingsOf(config),
-  // The limiter's screen in the Ember Dashboard (contracts.md "Declarative screens"): buckets live per shard.
-  dashboard: {
-    label: "Rate limits",
-    icon: "gauge",
-    description: "Buckets not full again yet in this shard (a missing one is a full bucket); reset one to give its key a full bucket now.",
-    tabs: [
-      {
-        id: "buckets",
-        label: "Buckets",
-        blocks: [
-          {
-            kind: "table",
-            id: "buckets",
-            query: dashboardFunctions.buckets,
-            columns: [
-              { label: "Limit", path: "name", format: "code" },
-              { label: "Key", path: "key", format: "code" },
-              { label: "Tokens now", path: "value", format: "number" },
-              { label: "Stored", path: "stored", format: "number" },
-              { label: "Updated", path: "updatedAt", format: "ago" },
-              { label: "Full again", path: "expiresAt", format: "date" },
-            ],
-            rowActions: [{ id: "reset", label: "Reset", fn: functions.lib.reset, fromRow: { name: "name", key: "key" }, destructive: true, description: "Deletes the bucket: the key gets a full bucket now." }],
-          },
-          { kind: "actions", id: "manual", label: "Reset a key", actions: [{ id: "resetKey", label: "Reset…", fn: functions.lib.reset, destructive: true }] },
-        ],
-      },
-      {
-        id: "config",
-        label: "Configuration",
-        blocks: [
-          { kind: "stats", id: "state", query: dashboardFunctions.config, items: [{ label: "Buckets", path: "buckets", format: "number" }, { label: "GC", path: "gc", format: "badge" }, { label: "Next GC", path: "gcAt", format: "date" }] },
-          { kind: "table", id: "limits", label: "Limits named in the install config", query: dashboardFunctions.config, rows: "limits", rowKey: "name", columns: [{ label: "Limit", path: "name", format: "code" }, { label: "Kind", path: "kind" }, { label: "Rate", path: "rate", format: "number" }, { label: "Period", path: "period", format: "ms" }, { label: "Capacity", path: "capacity", format: "number" }] },
-        ],
-      },
-    ],
-  },
+  dashboard,
 });
