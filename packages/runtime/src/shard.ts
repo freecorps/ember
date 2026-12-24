@@ -1868,7 +1868,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * waits for the start alone, not for what else follows a registration. Without an answer the alarm asks again.
    */
   private async openIndexes(ms: number): Promise<void> {
-    if (!(this.gidx.closed || this.lostMarker()) || this.refused || this.readOnlyStop || !this.bucketLayout()) return;
+    if (!this.gidx.closed || this.refused || this.readOnlyStop || !this.bucketLayout()) return;
     this.openAgainAt = Date.now() + OPEN_INDEXES_RETRY_MS;
     if (!this.opening) {
       let done = () => {};
@@ -1879,22 +1879,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.gidx.mustOpen) this.armAlarm();
   }
 
-  /**
-   * `global:main` has the layout secret and no marker: before `open`, or restored to before it (catalog §4.6). One in a born
-   * environment writes its own, unless it has legacy rows: that one needs `migrate`, whatever the root says.
-   */
-  private lostMarker(): boolean {
-    return this.isReplicatedSource && !this.catalogMoved && dirLayoutOf(this.env)?.born === false;
-  }
-
-  /** At the end of a boot, and once a new shard has its name. */
+  /** At the end of a boot, and once a new shard has its name. Without a global index nothing asks, and no marker is written again. */
   private indexesBoot(): void {
     if (!this.shardName || this.refused || this.readOnlyStop) return;
     // A new `global:main` has just learned its name.
     if (this.isReplicatedSource) this.indexesOpened();
-    if (this.gidx.mustOpen || this.lostMarker() || (this.isReplicatedSource && this.gidx.closed)) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
+    if (this.gidx.mustOpen || (this.isReplicatedSource && this.gidx.closed)) this.ctx.waitUntil(this.openIndexes(GATE_ATTEMPT_MS));
   }
 
+  /**
+   * `global:main` without its record of `open`: before it, or restored to before it (catalog §4.6). One in a born
+   * environment writes its own, unless it has legacy rows: that one needs `migrate`, whatever the root says.
+   */
   private async askRootWhetherOpen(): Promise<void> {
     const rec = dirLayoutOf(this.env);
     if (!rec || (rec.born && !this.catalogMoved)) return;

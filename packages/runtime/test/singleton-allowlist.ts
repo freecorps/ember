@@ -91,7 +91,7 @@ export const ALLOWED_BUCKETS = {
   lostMarker: {
     expect: { counts: { global: 0, system: 0, auth: 0, root: 1 }, calls: ["root.dirRootStatus"] },
     reason:
-      "global:main with the layout secret and without its record of `open` (a restore to before it, a marker from a runtime that stored no record beside it while the schema has a global index, or a migration under way) asks the root whether the layout is open: once per boot, in `restoreFinish` and in the walk of an index's build; at most once a minute while its index entries may be wrong. The answer `open` is stored, and no later boot asks (routing.md §3.2, catalog.md §4.6)",
+      "in an app with a global index, global:main with the layout secret and without its record of `open` (a restore to before it, a marker from a runtime that stored no record beside it, or a migration under way) asks the root whether the layout is open: once per boot, in `restoreFinish` and in the walk of an index's build; at most once a minute while its index entries may be wrong. The answer `open` is stored, and no later boot asks (routing.md §3.2, catalog.md §4.6)",
     removedBy: "by design (#248)",
   },
 } satisfies Record<string, { expect: Calls; reason: string; removedBy: string }>;
