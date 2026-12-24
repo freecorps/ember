@@ -853,6 +853,44 @@ export class Analysis {
     const uses = this.usesOf(f);
     return uses?.every((u) => (u.parent as ts.CallExpression).expression === u) ? uses.map((u) => u.parent as ts.CallExpression) : null;
   }
+  private readonly calledBy = new Map<FnNode, { calls: ts.CallExpression[]; built: boolean } | null>();
+  /**
+   * The same, through the records and the lists that hold `f` too (`RULES[kind].open(input)`), and whether a builder of the
+   * app or of Convex runs it as well, as a handler or an `input`; null when some use of it is neither.
+   */
+  runOf(f: FnNode): { calls: ts.CallExpression[]; built: boolean } | null {
+    const named = this.callsOf(f);
+    if (named) return { calls: named, built: false };
+    // (What a record holds is the function itself, never its synchronous copy.)
+    if (this.typeless || this.candidates.get(f)?.mixed || (ts.isMethodDeclaration(f) && ts.isClassLike(f.parent))) return null;
+    let out = this.calledBy.get(f);
+    if (out !== undefined) return out;
+    out = null;
+    const ends = this.callers.records.ends(f);
+    const calls = ends.flatMap(({ at, call }) => (call && ts.isCallExpression(at.parent) && at.parent.expression === at ? [at.parent] : []));
+    const others = ends.length - calls.length;
+    const built = this.callers.isRegistered(f);
+    if (ends.length || built) out = others === ends.filter((e) => !e.call && this.callers.registers(e.at, f)).length ? { calls, built } : null;
+    this.calledBy.set(f, out);
+    return out;
+  }
+  private readonly runBy = new Map<ts.Expression, FnNode[] | null>();
+  /** Every function a call may run, one by its name or those that a record holds; undefined when some are out of sight. */
+  heldAt(callee: ts.Expression): FnNode[] | undefined {
+    const x = skipOuter(callee);
+    const f = this.functionOf(x);
+    if (f && !this.references.hasKin(f) && (isFnNode(x) || this.declaredAs(ts.isPropertyAccessExpression(x) ? x.name : x).length < 2)) return [f];
+    if (this.typeless || !this.mayBeOwn(x)) return undefined;
+    let out = this.runBy.get(x);
+    if (out === undefined) this.runBy.set(x, (out = this.callers.records.calledAt(x) ?? null));
+    return out ?? undefined;
+  }
+  /** The same, each of which is there what the codemod makes of it: not one that an action may call too, which stays asynchronous there (`functionOf`). */
+  runsAt(callee: ts.Expression): FnNode[] | undefined {
+    const named = this.functionOf(callee);
+    const fns = this.heldAt(callee);
+    return fns?.some((f) => f !== named && this.candidates.get(f)?.mixed) ? undefined : fns;
+  }
   private index: { ids: Map<string, Map<ts.SourceFile, ts.Identifier[]>>; as: Map<string, Set<string>> } | undefined;
   /**
    * The project's identifiers by their text, in source order, and the other names one is imported or exported under
@@ -2128,7 +2166,15 @@ export class Analysis {
     }
     if (ts.isIdentifier(x)) {
       const init = this.constInit(x);
-      return init ? sub(init) : undefined;
+      if (init) return sub(init);
+      // (`let p = cache.get(id); if (!p) cache.set(id, (p = load(ctx, id)));`. In a class, whose cache is not followed, who calls it says why.)
+      const d = this.declOf(x);
+      const given = d && ts.isVariableDeclaration(d) && fnOf(d) === self && !ts.isClassLike(self.parent) ? this.held.assigned(d) : undefined;
+      for (const y of given ?? []) {
+        const c = sub(y);
+        if (c) return c;
+      }
+      return undefined;
     }
     if (!ts.isCallExpression(x)) return undefined;
     const ps = this.promiseStatic(x);
@@ -2248,7 +2294,11 @@ export class Analysis {
         return is;
       }
       const k = this.byType(e);
-      return k.k === "promise" ? ((this.typeless ? undefined : this.inField(e)) ?? this.unfollowed(e, k)) : k;
+      if (k.k !== "promise") return k;
+      // `const rule = RULES[kind]; await rule.open(input)`: each function that the records hold there.
+      const fns = this.runsAt(callee);
+      if (fns) return fns.map((g) => this.callOf(g, e, depth) ?? this.neverWaits(g, k)).reduce(join);
+      return (this.typeless ? undefined : this.inField(e)) ?? this.unfollowed(e, k);
     }
     if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Promise") return { k: "promise", why: "`new Promise` (only an action can wait on it)", io: true, root: { kind: "new-promise", at: e } };
     if (ts.isIdentifier(e)) {
@@ -2352,6 +2402,33 @@ export class Analysis {
   private madeBy(e: ts.CallExpression, f: FnNode): Klass {
     const k = this.byType(e);
     return k.k === "promise" && !this.typeless ? (this.inClass(e, f) ?? this.inFactory(e, f) ?? k) : k;
+  }
+
+  /**
+   * What a function that never was async gives, one of several that a call typed as a Promise (`k`) may run. (By what it returns:
+   * its own type may say `boolean` of an `any`.)
+   */
+  private neverWaits(f: FnNode, k: Klass): Klass {
+    // (Not `T`, `object` or `{}`, which a Promise may be too.)
+    const isPlain = (p: ts.Type): boolean =>
+      !(p.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) && (!(p.flags & ts.TypeFlags.Object) || p.getProperties().length > 0 || !!p.getStringIndexType()) && !this.checker.getPropertyOfType(p, "then");
+    const gives = (e: ts.Expression | null, depth: number): boolean => {
+      const x = e && skipOuter(e);
+      if (!x) return true;
+      const t = this.checker.getTypeAtLocation(x);
+      if (depth > 6 || !(t.isUnion() ? t.types : [t]).every(isPlain)) return false;
+      if (ts.isConditionalExpression(x)) return gives(x.whenTrue, depth + 1) && gives(x.whenFalse, depth + 1);
+      if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return gives(x.left, depth + 1) && gives(x.right, depth + 1);
+      const d = ts.isIdentifier(x) ? this.declOf(x) : undefined;
+      const init = ts.isIdentifier(x) ? this.constInit(x) : undefined;
+      if (d && ts.isVariableDeclaration(d)) return !!init && gives(init, depth + 1);
+      if (!ts.isCallExpression(x)) return true;
+      const g = this.functionOf(x.expression);
+      if (g) return !isAsync(g) && this.returnsOf(g).every((r) => gives(r, depth + 1));
+      const by = this.checker.getResolvedSignature(x)?.declaration;
+      return !!by && !this.inProject(by);
+    };
+    return !isAsync(f) && this.returnsOf(f).every((r) => gives(r, 0)) ? { k: "sync" } : k;
   }
 
   private readonly handing = new Set<FnNode>();
