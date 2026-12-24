@@ -195,6 +195,51 @@ async function anyOf(some: any) { return [ns(await some.order("desc").take(2)), 
     for (const [fn, x] of Object.entries(out)) expect(x.original[1], fn).toHaveProperty("value");
   }, 60_000);
 
+  it("a stream that one of several branches uses converts: how a direction is chosen", async () => {
+    const fns = {
+      either: `const q = ${LOANS}.withIndex("by_at"); return ns(await (READERS.length > 2 ? q.order("desc") : q.order("asc")).take(4));`,
+      or: `const q = ${LOANS}.withIndex("by_at"); return ns(await (READERS.length > 3 ? q.order("desc") : q.order("asc")).take(4));`,
+      changed: `let q: any = ${LOANS}.withIndex("by_at"); if (READERS.length > 2) q = q.order("desc"); return ns(await q.take(4));`,
+      kept: `let q: any = ${LOANS}.withIndex("by_at"); if (READERS.length > 3) q = q.order("desc"); return ns(await q.take(4));`,
+      early: `const q = ${LOANS}.withIndex("by_at"); if (READERS.length > 2) return ns(await q.order("desc").take(4)); return ns(await q.take(4));`,
+      elses: `const q = ${LOANS}.withIndex("by_at"); if (READERS.length > 3) { return ns(await q.order("desc").take(4)); } else { return ns(await q.take(4)); }`,
+    };
+    const a = await app("streams-branches", run(fns), files);
+    expect(manual(a)).toEqual([]);
+    const { out } = await answers(a, fns);
+    expect(holes(out)).toEqual({});
+    for (const [fn, x] of Object.entries(out)) expect(x.original[1], fn).toHaveProperty("value");
+  }, 60_000);
+
+  it("the database of a stream that goes anywhere but `.query()` or a `const` is an item", async () => {
+    const helpers = `type Db = QueryCtx["db"];
+async function orders(db: Db) { const q = db.query("loans").withIndex("by_at"); const up = q.order("asc"), down = q.order("desc"); return ns(await (READERS.length > 2 ? up : down).take(4)); }
+async function ranges(db: Db) { const base = db.query("loans"); const ana = base.withIndex("by_reader", (q) => q.eq("reader", "ana")), bo = base.withIndex("by_reader", (q) => q.eq("reader", "bo")); return [ns(await (READERS.length > 2 ? ana : bo).collect())]; }
+async function inBag(bag: { db: Db }) { const q = bag.db.query("loans").withIndex("by_at"); const up = q.order("asc"), down = q.order("desc"); return ns(await (READERS.length > 2 ? up : down).take(4)); }
+async function inCtx(ctx: QueryCtx) { const q = ctx.db.query("loans").withIndex("by_at"); const up = q.order("asc"), down = q.order("desc"); return ns(await (READERS.length > 2 ? up : down).take(4)); }
+const dbOf = (ctx: QueryCtx) => stream(ctx.db, schema);
+class Desk { db: Db; constructor(db: Db) { this.db = db; } }
+`;
+    const fns = {
+      argument: `return await orders(stream(ctx.db, schema) as any);`,
+      twoRanges: `return await ranges(stream(ctx.db, schema) as any);`,
+      member: `return await inBag({ db: stream(ctx.db, schema) as any });`,
+      ctxOf: `return await inCtx({ ...ctx, db: stream(ctx.db, schema) } as unknown as QueryCtx);`,
+      named: `const db = stream(ctx.db, schema); return await orders(db as any);`,
+      short: `const db: any = stream(ctx.db, schema); return await inBag({ db });`,
+      returned: `const q = dbOf(ctx).query("loans").withIndex("by_at"); return ns(await q.take(2));`,
+      classed: `const desk = new Desk(stream(ctx.db, schema) as any); return ns(await desk.db.query("loans").withIndex("by_at").take(2));`,
+      lets: `let db: any = stream(ctx.db, schema); return ns(await db.query("loans").withIndex("by_at").take(2));`,
+    };
+    const a = await app("stream-dbs", run(fns) + helpers, files);
+    const lines = a.text.length ? run(fns).split("\n") : [];
+    const at = manual(a).filter((f) => f.code === "stream-reused").map((f) => /export const (\w+)/.exec(lines[f.line - 1] ?? "")?.[1] ?? "dbOf");
+    expect(at.sort()).toEqual(["dbOf", ...Object.keys(fns).filter((k) => k !== "returned")].sort());
+    // The four that the review had: a wrong answer each, and with no word of it before.
+    const { out } = await answers(a, fns);
+    for (const fn of ["argument", "twoRanges", "member", "ctxOf"]) expect(Object.keys(holes(out)), fn).toContain(fn);
+  }, 60_000);
+
   it("a merge of what is no index range is an item: `mergeStreams` refuses it", async () => {
     const of = (r: string) => `${LOANS}.withIndex("by_reader", (q) => q.eq("reader", "${r}"))`;
     const fns = {

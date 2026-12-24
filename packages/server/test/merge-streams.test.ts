@@ -205,7 +205,7 @@ describe("mergeStreams", () => {
   test("random streams, budgets and writes", () => {
     const r = rng(0xb00c);
     const pick = <T>(xs: readonly T[]): T => xs[r(xs.length)]!;
-    let [cuts, changed, quiet] = [0, 0, 0];
+    let [cuts, changed, quiet, short] = [0, 0, 0, 0];
     for (let seed = 0; seed < 250; seed++) {
       const s = setup();
       const put = (at: number) => s.add(pick(["loans", "loans", "fines"] as const), at);
@@ -241,9 +241,12 @@ describe("mergeStreams", () => {
       }
       expect(got, what).toEqual(model());
       // Each write is at the end of what was read, or next to it. When the answer changes, the write is in what it read.
+      // (Also of a page that ended on a budget.)
       const pin = pick(pages);
-      const reads: Array<(ctx: Ctx) => unknown> = [(ctx) => merge(ctx).take(n), (ctx) => merge(ctx).first(), (ctx) => merge(ctx).collect(), (ctx) => merge(ctx).paginate({ numItems: 1 + n, cursor: pin.cursor }), (ctx) => merge(ctx).paginate({ numItems: 1 + n, ...pin })];
+      const budget = pick([{}, { maximumRowsRead: 1 + r(6) }, { maximumBytesRead: 1 + r(400) }]);
+      const reads: Array<(ctx: Ctx) => unknown> = [(ctx) => merge(ctx).take(n), (ctx) => merge(ctx).first(), (ctx) => merge(ctx).collect(), (ctx) => merge(ctx).paginate({ numItems: 1 + n, cursor: pin.cursor, ...budget }), (ctx) => merge(ctx).paginate({ numItems: 1 + n, ...pin, ...budget })];
       const read = pick(reads);
+      const budgeted = reads.indexOf(read) > 2 && Object.keys(budget).length > 0;
       for (let i = 0; i < 12; i++) {
         const before = s.run(read);
         const index = createMatchIndex<string>(schema);
@@ -253,14 +256,17 @@ describe("mergeStreams", () => {
         const all = [...s.live.values()].sort((a, b) => a.at - b.at);
         const next = all.filter((d) => Math.abs(d.at - near) < 2);
         const write = next.length && r(2) ? s.remove(pick(next)._id) : put(Math.max(0, near + r(3) - 1)).change;
-        const isSame = JSON.stringify(s.run(read).value) === JSON.stringify(before.value);
+        // (Where a page ends by its budget depends on the rows it passed, which a filter may drop: what it has is told, not where it could end now.)
+        const page = budgeted ? (before.value as Page) : undefined;
+        const isSame = page ? JSON.stringify((s.run((ctx) => merge(ctx).paginate({ numItems: 99, cursor: pin.cursor, endCursor: page.continueCursor })).value as Page).page) === JSON.stringify(page.page) : JSON.stringify(s.run(read).value) === JSON.stringify(before.value);
+        if (page && !isSame) short++;
         const isTold = index.match(write.changes as never).exact.has("q");
         if (!isSame) expect(isTold, `${what} ${read} ${i}`).toBe(true);
         isSame ? isTold || quiet++ : changed++;
       }
     }
     // (All of it did happen.)
-    expect([cuts > 100, changed > 500, quiet > 500]).toEqual([true, true, true]);
+    expect([cuts > 100, changed > 500, quiet > 500, short > 50], String([cuts, changed, quiet, short])).toEqual([true, true, true, true]);
   });
 
   test("reads the rows of the page and little more", () => {
@@ -356,6 +362,29 @@ describe("mergeStreams", () => {
           }
           expect(got, JSON.stringify([limits, opts, order, first])).toEqual(order === "asc" ? [...Array(12).keys()] : [...Array(12).keys()].reverse());
         }
+  });
+
+  test("a page that ends early has read up to its cursor, past its last document, and no further", () => {
+    for (const order of ["asc", "desc"] as const)
+      for (const opts of [{ maximumRowsRead: 9 }, { maximumBytesRead: 1 }]) {
+        // One loan to begin with, then fines that the filter drops, and a loan at the end.
+        const times = Array.from({ length: 12 }, (_, i) => (order === "asc" ? 10 + i : 30 - i));
+        const told = times.map((t) => {
+          const s = setup();
+          times.forEach((at, i) => s.add(i % 11 ? "fines" : "loans", at));
+          const read = s.page(order, { numItems: 5, cursor: null, ...opts }, true);
+          const { page, isDone, continueCursor } = read.value as Page;
+          expect([page.map((d) => d.at), isDone]).toEqual([[times[0]], false]);
+          const index = createMatchIndex<string>(schema);
+          index.set("q", read.readSet);
+          const isTold = index.match(s.add("loans", t + (order === "asc" ? 0.5 : -0.5)).change.changes as never).exact.has("q");
+          // What it has is the documents from its start to its cursor: that is what a client asks for again.
+          expect((s.page(order, { numItems: 5, cursor: null, endCursor: continueCursor }, true).value as Page).page.length).toBe(isTold ? 2 : 1);
+          return isTold;
+        });
+        expect([told.indexOf(false), told.lastIndexOf(true)], JSON.stringify([order, opts])).toEqual("maximumRowsRead" in opts ? [expect.any(Number), told.indexOf(false) - 1] : [0, -1]);
+        if ("maximumRowsRead" in opts) expect(told.indexOf(false)).toBeGreaterThan(1);
+      }
   });
 
   test("maximumRowsRead is shared by the streams, so a page has about as many rows as it may read", () => {

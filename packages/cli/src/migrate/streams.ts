@@ -1,6 +1,7 @@
 // The streams of convex-helpers that an app keeps (`ember migrate convex`, #240). `.withIndex()` and `.order()` give a new stream there, and
 // one may be read twice. An Ember query changes itself, and is read once: `const up = q.order("asc"), down = q.order("desc")` would
-// read both in one order. So a stream in a name converts only when that name is used once, where that runs once; else it is an item.
+// read both in one order. So a stream in a name converts only when that name is used once, where that runs once; else it is an item. And so
+// is `stream(ctx.db, schema)` itself where it goes anywhere but `.query()` or a `const`: what is made of it there is not known as a stream.
 
 import ts from "typescript";
 import { isFnNode, outerOf, skipOuter, writeOf, type Analysis } from "./analyze.ts";
@@ -11,7 +12,22 @@ const RANGES = new Set(["StreamQueryInitializer", "StreamQuery", "OrderedStreamQ
 const STREAMS = new Set([...RANGES, "QueryStream", "MergedStream", "SingletonStream", "EmptyStream"]);
 /** What a list is asked that reads none of its streams. */
 const PUTS = new Set(["push", "unshift"]);
+/** What gives the stream it is called on, changed. */
+const BUILDS = new Set(["order", "withIndex"]);
 const DEEP = 6;
+
+const holds = (n: ts.Node | undefined, x: ts.Node): boolean => !!n && n.pos <= x.pos && x.end <= n.end;
+/** Whether what comes after a statement does not run when it has. */
+const leaves = (s: ts.Statement): boolean => ts.isReturnStatement(s) || ts.isThrowStatement(s) || (ts.isBlock(s) && s.statements.length > 0 && leaves(s.statements.at(-1)!));
+/** Whether only one of two places runs, each time what has both does. (`x` comes first.) */
+function exclude(x: ts.Node, y: ts.Node): boolean {
+  let n = x.parent;
+  while (!holds(n, y)) n = n.parent;
+  if (ts.isConditionalExpression(n)) return holds(n.whenTrue, x) && holds(n.whenFalse, y);
+  if (ts.isIfStatement(n)) return holds(n.thenStatement, x) && holds(n.elseStatement, y);
+  // (`if (late) return q.order("desc").take(4); return q.take(4);`)
+  return ts.isBlock(n) && n.statements.some((s) => ts.isIfStatement(s) && holds(s.thenStatement, x) && leaves(s.thenStatement));
+}
 
 class Streams {
   private readonly a: Analysis;
@@ -99,6 +115,25 @@ class Streams {
     return false;
   }
 
+  /** `q = q.order("desc");`: the name has the stream it had, changed, and nothing else has it. */
+  private isChange(use: ts.Node, d: ts.Node): boolean {
+    let x = outerOf(use);
+    let calls = 0;
+    while (ts.isPropertyAccessExpression(x.parent) && x.parent.expression === x && BUILDS.has(x.parent.name.text) && ts.isCallExpression(x.parent.parent) && x.parent.parent.expression === x.parent) {
+      x = outerOf(x.parent.parent);
+      calls++;
+    }
+    const p = x.parent;
+    return calls > 0 && ts.isBinaryExpression(p) && p.right === x && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(p.left) && this.a.declOf(p.left) === d && ts.isExpressionStatement(p.parent);
+  }
+  /** Whether no two of the uses run for one value. */
+  private isOnce(uses: readonly ts.Node[], d: ts.Node): boolean {
+    const sorted = [...uses].sort((x, y) => x.pos - y.pos);
+    const first = sorted.findIndex((r) => !this.isChange(r, d));
+    const rest = first < 0 ? [] : sorted.slice(first);
+    return rest.every((x, i) => rest.slice(i + 1).every((y) => exclude(x, y)));
+  }
+
   private name(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): void {
     const { references } = this.a;
     const uses = references.of(d).filter((r) => {
@@ -108,8 +143,20 @@ class Streams {
       return !writeOf(x as ts.Expression) && !(ts.isPropertyAccessExpression(p) && p.expression === x && (p.name.text === "length" || (PUTS.has(p.name.text) && ts.isCallExpression(p.parent) && ts.isExpressionStatement(p.parent.parent))));
     });
     const again = uses.find((r) => Streams.repeats(r, d));
-    if (uses.length < 2 && !again && !references.exposed(d)) return;
+    if (!again && !references.exposed(d) && this.isOnce(uses, d)) return;
     this.item(d, `\`${d.name.getText()}\``, uses.length > 1 ? `is used ${uses.length} times (${[...new Set(uses.map((r) => this.a.where(r)))].slice(0, 6).join(", ")})` : again ? `is used in a function or a loop that may run more than once (${this.a.where(again)})` : "is exported");
+  }
+  /** `stream(ctx.db, schema)`, or a `const` of it, where it is no `.query(…)`, and no `const` again. */
+  private db(use: ts.Node): void {
+    const x = outerOf(use);
+    const p = x.parent;
+    if (ts.isPropertyAccessExpression(p) && p.expression === x && (p.name.text !== "query" || ts.isCallExpression(outerOf(p).parent))) return;
+    if (ts.isVariableDeclaration(p) && p.initializer === x && ts.isIdentifier(p.name) && p.parent.flags & ts.NodeFlags.Const && !this.a.references.exposed(p)) {
+      for (const r of this.a.references.of(p)) this.db(r);
+      return;
+    }
+    if (ts.isExpressionStatement(p)) return;
+    this.a.find(use, "manual", "stream-reused", `the database of convex-helpers' \`stream\` goes where it was not followed. Its queries give a new stream for each \`.withIndex()\` and \`.order()\`, and may be read twice. Ember's change themselves, and are read once, so what gets it may read another range or order than the one meant. Give \`ctx.db\`, and make the query anew for each use there`);
   }
   private item(n: ts.Node, what: string, how: string): void {
     this.a.find(n, "manual", "stream-reused", `${what} has a stream of convex-helpers, and ${how}. There \`.withIndex()\` and \`.order()\` give a new stream, and one may be read twice. In Ember they change the query they are called on, and it is read once, so another range or order than the one meant may be read. Make the query anew for each use: \`const q = () => ctx.db.query(…)\``);
@@ -129,7 +176,10 @@ class Streams {
     let some = false;
     const calls = (n: ts.Node): void => {
       if (ts.isCallExpression(n)) {
-        some ||= a.isStreamDb(n);
+        if (a.isStreamDb(n)) {
+          some = true;
+          this.db(n);
+        }
         if (a.isMerged(n)) {
           some = true;
           if (this.isMergeOfOther(n)) a.find(n, "manual", "merged-stream", "a stream of this merge may be no index range (another `mergedStream`, or what `.map()`, `.distinct()` and the like give): `mergeStreams` takes queries only, and throws. Give it all the ranges at once: `mergeStreams([...inner, other], orderBy)`");
