@@ -293,10 +293,12 @@ export class StartedCalls {
     }
     const run = runOf(call);
     const by = isFnNode(run) ? a.candidates.get(run) : undefined;
-    if (by && !a.sync.has(by.node)) return; // (It stays async: nothing it does goes unseen.)
+    // (It stays async: nothing it does goes unseen. But a function that only hashes is synchronous there too.)
+    const stays = !!by && !a.sync.has(by.node);
+    if (stays && !(root.pure && !root.mixed)) return;
     const each = made ? (this.a.asyncMapOf(made) ? undefined : "from") : methodOf(call as ts.CallExpression, e.at);
     if (each && SETTLES.has(each)) return; // (`x.then(f)`: what that gives is asked there.)
-    this.judge(call as ts.CallExpression, each, by ? rootOf(by) : root, gives);
+    this.judge(call as ts.CallExpression, each, by && !stays ? rootOf(by) : root, gives);
   }
   /** `asyncMap(ids, f)` of convex-helpers, `Array.from(ids, f)`: the call that `f`, at `at`, is given to, and that calls it for each. */
   private madeBy(at: ts.Node): ts.CallExpression | undefined {

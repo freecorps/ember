@@ -13,7 +13,7 @@ const add = (call = "hash(id)", name = "add") => `export const ${name} = mutatio
 const ask = (body: string, name = "ask") => `export const ${name} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx, _args: any) => { const id: string = "secret"; ${body} } });\n`;
 const manualOf = (r: Awaited<ReturnType<typeof app>>["r"]) => r.findings.filter((f) => f.severity === "manual").map((f) => f.message);
 /** An app of several cases, each with functions of its own: `hash` is `hash3` in the fourth. */
-const own = (i: number, code: string) => code.replace(/\b(hash|digest|add|ask|toHex|NAME)\b(?!\()(?!: )|\b(hash|digest|add|ask|toHex)(?=\()/g, (m, _a, _b, at: number) => (code.slice(at - 7, at) === "subtle." ? m : `${m}${i}`));
+const own = (i: number, code: string) => code.replace(/\b(hash|digest|add|ask|toHex|NAME|ticket|inner)\b(?!\()(?!: )|\b(hash|digest|add|ask|toHex|ticket|inner)(?=\()/g, (m, _a, _b, at: number) => (code.slice(at - 7, at) === "subtle." ? m : `${m}${i}`));
 const CASES: Array<[what: string, body: string]> = [
   ["beside something else", `const [x, y] = await Promise.all([hash(id), wait(id)]); return x + y;`],
   ["after it", `const [x, y] = await Promise.all([wait(id), hash(id)]); return x + y;`],
@@ -53,6 +53,33 @@ const READS: Array<[what: string, helper: string, buffer: boolean]> = [
   ["by who calls it", `async function digest(text: string) { return crypto.subtle.digest("SHA-256", encoder.encode(text)); }\nasync function hash(text: string) { return hex(new Uint8Array(await digest(text))); }`, true],
   ["as bytes, with the algorithm in a `const`", `const NAME = "SHA-256";\nasync function hash(text: string) { const d = await crypto.subtle.digest(NAME, encoder.encode(text)); return hex(new Uint8Array(d)); }`, false],
   ["a signature, by Node's Buffer", `async function hash(text: string) { const key = await crypto.subtle.importKey("raw", encoder.encode("k"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]); const d = await crypto.subtle.sign("HMAC", key, encoder.encode(text)); return Buffer.from(d).toString("hex"); }`, true],
+];
+/** Functions that are not `async`, and give back the Promise of the hash. */
+const GIVES: Array<[what: string, code: string, converted: string]> = [
+  ["with no type written", `${HASH}function ticket(seat: string) { return hash(\`seat:\${seat}\`); }`, "function ticket(seat: string) { return hash("],
+  ["with its type written", `${HASH}function ticket(seat: string): Promise<string> { const at = seat.length; return hash(\`\${at}.\${seat}\`); }`, "function ticket(seat: string): string {"],
+  ["a `const`", `${HASH}const ticket = (seat: string): Promise<string> => hash(seat);`, "const ticket = (seat: string): string => hash("],
+  ["through another", `${HASH}const inner = (seat: string) => hash(seat + "!");\nfunction ticket(seat: string): Promise<string> { return inner(seat); }`, "function ticket(seat: string): string { return inner("],
+  ["in a branch", `${HASH}function ticket(seat: string): Promise<string> | string { if (!seat) return "none"; return seat === "a" ? hash("first") : hash(seat); }`, "function ticket(seat: string): string { if"],
+  ["what WebCrypto gives", `function digest(text: string) { return crypto.subtle.digest("SHA-256", encoder.encode(text)); }\nasync function ticket(seat: string) { return hex(new Uint8Array(await digest(seat))); }`, "function ticket(seat: string) { return hex(new Uint8Array(digest("],
+];
+const check = `export const NAME = mutation({ args: { id: v.id("docs") }, handler: async (ctx: MutationCtx, args: any) => { const id: string = (await ctx.db.get(args.id as any) as any).body; const key = await ticket(id); if (key !== (await ticket(id)) || key === (await ticket(id + 1))) throw new Error("no ticket"); await ctx.db.insert("audit", { by: key }); return \`\${id}.\${await ticket(id)}\`; } });\n`;
+/** What keeps it: the use of it that is named, in an action or beside it. */
+const SIGN = `${HASH}function ticket(seat: string) { return hash(seat); }\n`;
+const KEPT: Array<[what: string, code: string, use: string]> = [
+  ["its Promise in a name", SIGN + ask("const p = ticket(id); await wait(id); return await p;"), "`ticket(id)`"],
+  ["in a list", SIGN + ask("const all = [ticket(id)]; return await all[0];"), "`ticket(id)`"],
+  ["in an object", SIGN + ask("const seen = { of: ticket(id) }; return await seen.of;"), "`ticket(id)`"],
+  ["compared", SIGN + ask(`return (ticket(id) as unknown) === "x";`), "`ticket(id)`"],
+  ["`.then`", SIGN + ask("return await ticket(id).then((x) => x + 1);"), "`ticket(id)`"],
+  ["given to another function", SIGN + ask("const twice = async (f: (x: string) => Promise<string>) => f(await f(id)); return await twice(ticket);"), "`twice(ticket)`"],
+  ["through another", `${SIGN}const inner = (seat: string) => ticket(seat);\n${ask("const p = inner(id); await wait(id); return await p;")}`, "`inner(id)`"],
+  ["a type that is written apart from it", `${HASH}const ticket : (seat: string) => Promise<string> = (seat) => hash(seat);\n`, "`hash(seat)`"],
+  ["a Promise in another branch", `${HASH}function ticket(seat: string): Promise<string> { return seat ? hash(seat) : wait(seat); }\n`, "it returns `wait`"],
+  ["what may fail, beside something else", `async function hash(text: string) { if (!text) throw new Error("empty"); return hex(new Uint8Array(${DIGEST})); }\nfunction ticket(seat: string) { return hash(seat); }\n${ask("const [x, y] = await Promise.all([ticket(id), wait(id)]); return x + y;")}`, "`[ticket(id), wait(id)]`"],
+  ["what may fail, in a `try` that does not see it", `async function hash(text: string) { if (!text) throw new Error("empty"); return hex(new Uint8Array(${DIGEST})); }\nfunction ticket(seat: string): Promise<string> | string { try { return hash(seat); } catch { return "none"; } }\n`, "it calls `hash(seat)` inside a `try`"],
+  ["code of an action that says a Promise", `${HASH}async function ticket(seat: string) { return await hash(seat); }\n${ask("const inner = (x: string): Promise<string> => hash(x); return await inner(id);")}`, "is given back as a Promise by `inner`"],
+  ["one that actions call too, with a ctx", `${HASH}function ticket(_ctx: MutationCtx | ActionCtx, seat: string): Promise<string> { return hash(seat); }\nasync function inner(seat: string) { return await hash(seat); }\n${ask("return await ticket(_ctx, id);")}`, "is given back as a Promise by `ticket`"],
 ];
 const OTHERS = ["SHA-1", "SHA-384", "SHA-512"];
 /** The text of a converted function. */
@@ -128,5 +155,39 @@ describe("how the hash is read", () => {
     else expect(text).toContain(`function digest4(text: string) { return sha256(encoder.encode(text)).buffer; }`);
     expect(holes({ add: out[`add${i}`]! })).toEqual({});
     expect(out[`add${i}`]!.original[1]).toHaveProperty("value");
+  });
+});
+
+describe("a function that is not async, and gives back the hash's Promise", () => {
+  let a: Awaited<ReturnType<typeof app>>;
+  let out: Awaited<ReturnType<typeof compare>>;
+  let items: string[];
+  const cases = GIVES.map(([, code], i) => own(i, `${code}\n${check}${ask("const [x, y] = await Promise.all([ticket(id), wait(id)]); return [x, y, await ticket(id)];")}`));
+  beforeAll(async () => {
+    const lib = `${HEX}export ${HASH}export function sign(seat: string, at: number): Promise<string> { return hash(\`\${seat}|\${at}\`); }\n`;
+    const far = `import * as lib from "./lib";\nimport { sign } from "./lib";\n${add("sign(id, 1)", "far")}${add("lib.sign(id, 2)", "farther")}${ask("return [await lib.sign(id, 1), ...(await Promise.all([1, 2].map((at) => sign(id, at))))];", "farAsk")}`;
+    a = await app("hash-gives", HEAD + HEX + WAIT + far + cases.join(""), { "lib.ts": lib });
+    out = await compare(a, [...GIVES.flatMap((_, i) => [{ fn: `NAME${i}`, kind: "mutation" as const }, { fn: `ask${i}`, kind: "action" as const }]), { fn: "far", kind: "mutation" }, { fn: "farther", kind: "mutation" }, { fn: "farAsk", kind: "action" }]);
+    items = manualOf((await app("hash-kept", HEAD + HEX + WAIT + KEPT.map(([, code], i) => own(i, `${code}${add(code.includes("_ctx: MutationCtx") ? "inner(id)" : "ticket(id)")}`)).join(""), {}, true)).r);
+  });
+  it.each(GIVES.map(([what, , converted], i) => [what, converted, i] as const))("%s", (_, converted, i) => {
+    expect(manualOf(a.r)).toEqual([]);
+    expect(a.r.outputs["b.ts"]).toContain(converted.replace(/\b(ticket|hash|inner|digest)\b/g, `$1${i}`));
+    expect(a.r.outputs["b.ts"]).toContain(`if (key !== ticket${i}(id) || key === ticket${i}(id + 1)) throw`);
+    expect(holes({ add: out[`NAME${i}`]! })).toEqual({});
+    expect(out[`NAME${i}`]!.original[1]).toHaveProperty("value");
+    expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);
+    expect(out[`ask${i}`]!.original[1]).toHaveProperty("value");
+  });
+  it("in another file, by its name and by the module's", () => {
+    expect(a.r.outputs["lib.ts"]).toContain("export function sign(seat: string, at: number): string { return hash(");
+    expect(a.r.outputs["b.ts"]).toContain("const key = lib.sign(id, 2);");
+    expect(holes({ far: out.far!, farther: out.farther! })).toEqual({});
+    expect(out.farAsk!.converted).toEqual(out.farAsk!.original);
+  });
+  it.each(KEPT.map(([what, , use], i) => [what, use, i] as const))("stays, with an item that says why: %s", (_, use, i) => {
+    const [m, ...rest] = items.filter((x) => x.includes(`mutation add${i} `));
+    expect(rest).toEqual([]);
+    expect(m).toContain(use.replace(/\b(ticket|hash|inner)\b/g, `$1${i}`));
   });
 });

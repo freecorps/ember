@@ -1546,7 +1546,7 @@ export class Analysis {
     // 2b. Pure helpers: async functions without a ctx that await WebCrypto calls with a synchronous form.
     for (const sf of sources) {
       const visit = (n: ts.Node) => {
-        if (isFnNode(n) && this.mayBePure(n) && this.awaitsCrypto(n) && this.awaitedOnly(n)) this.add(n, "query", "helper", this.nameOf(n)).pure = true;
+        if (isFnNode(n) && (this.mayBePure(n) || this.mayPassOn(n)) && this.awaitsCrypto(n) && this.awaitedOnly(n)) this.add(n, "query", "helper", this.nameOf(n)).pure = true;
         ts.forEachChild(n, visit);
       };
       this.at = sf;
@@ -1580,7 +1580,7 @@ export class Analysis {
                 this.addNested(this.add(n, callee.kind, "transitive", this.nameOf(n)));
                 grew = true;
               }
-            } else if (anyPure && this.mayBePure(n) && this.usesCandidate(n, (c) => !!c.pure) && this.awaitedOnly(n)) {
+            } else if (anyPure && (this.mayBePure(n) || this.mayPassOn(n)) && this.usesCandidate(n, (c) => !!c.pure) && this.awaitedOnly(n)) {
               const c = this.add(n, "query", "transitive", this.nameOf(n));
               c.pure = true;
               this.addNested(c);
@@ -1758,6 +1758,15 @@ export class Analysis {
   private mayBePure(fn: FnNode): boolean {
     return isAsync(fn) && !this.candidates.has(fn) && !this.actionHandlers.has(fn) && !this.insideAction(fn) && !this.takesAction(fn);
   }
+  /** The same of one that is not `async`, and has given back the Promise of a function that hashes (`passedOn`). */
+  private mayPassOn(fn: FnNode): boolean {
+    return !isAsync(fn) && this.canPassOn(fn) && !this.candidates.has(fn) && !this.insideAction(fn) && !this.takesAction(fn) && this.mayGivePromise(fn);
+  }
+  /** Whether one of the types a function returns is a Promise (`Promise<string> | null`). */
+  private mayGivePromise(fn: FnNode): boolean {
+    const t = this.checker.getSignatureFromDeclaration(fn)?.getReturnType();
+    return !!t && this.hasPromise(t);
+  }
   /** A call or a name that stays one when it is rewritten (no `?.`, whose short circuit parentheses end). */
   private plainCall(x: ts.Expression): boolean {
     if (ts.isIdentifier(x)) return true;
@@ -1781,15 +1790,29 @@ export class Analysis {
    * The first use of `fn` that may tell its value from its Promise; null when its uses cannot all be found. The others are a call whose
    * result, itself or in a branch (`own ? hash(own) : undefined`), is awaited, returned by an async function, or an item of the list of
    * a `Promise.all`: one that is written there, or what `list.map((x) => hash(x))` or `list.map(hash)` gives. (Whether the calls beside
-   * it there see a difference is asked once it is synchronous: `StartedCalls`.)
+   * it there see a difference is asked once it is synchronous: `StartedCalls`.) A function that is not `async` may give it back too
+   * (`const sign = (loan: string) => hash(loan)`), when the same is so of each use of that one: else, the use of that one is given.
    */
   asPromise(fn: FnNode): ts.Identifier | null | undefined {
+    if (this.asking.has(fn)) return undefined; // (one that calls itself)
+    this.asking.add(fn);
+    const use = this.useAsPromise(fn);
+    this.asking.delete(fn);
+    return use;
+  }
+  private readonly asking = new Set<FnNode>();
+  /** The functions that are not `async` and give back the Promise of one that `asPromise` was asked of. */
+  private readonly givesBack = new Set<FnNode>();
+  /** Of each function, those that give back its Promise and may be synchronous with it. */
+  private readonly passedOn = new Map<FnNode, Set<FnNode>>();
+  private useAsPromise(fn: FnNode): ts.Identifier | null | undefined {
     const isItem = (list: ts.Node): boolean => {
       const u = upParens(list);
       const p = u.parent;
       if (ts.isSpreadElement(p)) return ts.isArrayLiteralExpression(p.parent) && isItem(p.parent);
       return ts.isCallExpression(p) && this.promiseStatic(p) === "all" && p.arguments[0] === u;
     };
+    let of: ts.Identifier | undefined;
     const awaited = (call: ts.Node): boolean => {
       if (awaitOf(call)) return true;
       const u = upParens(call);
@@ -1799,7 +1822,16 @@ export class Analysis {
       let home: ts.Node | undefined = p;
       if (ts.isReturnStatement(p)) while (home && !isFnNode(home)) home = home.parent;
       if (!home || !isFnNode(home) || !(ts.isReturnStatement(p) || home.body === u)) return false;
-      return isAsync(home) || mapped(home);
+      return isAsync(home) || mapped(home) || passes(home);
+    };
+    const passes = (home: FnNode): boolean => {
+      this.givesBack.add(home);
+      if (!this.canPassOn(home)) return false;
+      const use = this.asPromise(home);
+      if (use) of = use;
+      if (use !== undefined) return false;
+      this.passedOn.set(fn, (this.passedOn.get(fn) ?? new Set()).add(home));
+      return true;
     };
     /** Given to the `map` of a list. */
     const mapped = (f: ts.Node): boolean => {
@@ -1808,11 +1840,37 @@ export class Analysis {
       return ts.isCallExpression(to) && to.arguments[0] === u && ts.isPropertyAccessExpression(to.expression) && to.expression.name.text === "map" && !ts.isOptionalChain(to) && this.isArray(to.expression.expression) && isItem(to);
     };
     const refs = this.refsTo(fn);
-    return refs && refs.find((r) => {
+    const use = refs && refs.find((r) => {
       const callee = ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r;
       const call = upParens(callee).parent;
       return !(ts.isCallExpression(call) && upParens(call.expression) === upParens(callee) ? awaited(call) : mapped(callee));
     });
+    return of ?? use;
+  }
+  /** `const sign: Sign = (loan) => hash(loan)`: that type would still say a Promise. */
+  private isTypedElsewhere(fn: FnNode): boolean {
+    const d = this.declName(fn)?.parent;
+    return !!d && ts.isVariableDeclaration(d) && !!d.type;
+  }
+  private canPassOn(fn: FnNode): boolean {
+    return !(fn as ts.FunctionDeclaration).asteriskToken && !this.overloads(fn).length && !this.isTypedElsewhere(fn);
+  }
+  /** Whether a call is what `fn` returns, itself or in a branch. */
+  private isReturned(call: ts.Node, fn: FnNode): boolean {
+    const u = upParens(call);
+    const p = u.parent;
+    return ts.isConditionalExpression(p) && p.condition !== u ? this.isReturned(p, fn) : ts.isReturnStatement(p) || fn.body === u;
+  }
+  /** Whether the type of a call has a Promise. */
+  private mayWait(call: ts.Expression): boolean {
+    return this.hasPromise(this.checker.getTypeAtLocation(call));
+  }
+  private hasPromise(t: ts.Type): boolean {
+    return (t.isUnion() ? t.types : [t]).some((x) => !!this.checker.getPropertyOfType(this.checker.getApparentType(x), "then"));
+  }
+  /** Those that give back the Promise of `fn`, say so in the type they are written with, and stay as they are. */
+  private *staysPassed(fn: FnNode): Generator<FnNode> {
+    for (const f of this.passedOn.get(fn) ?? []) if (!this.becomesSync(f) && promiseText(f.type) !== undefined) yield f;
   }
 
   /** The name a function is declared under (`function f`, `const f = ...`), or undefined (a default export too). */
@@ -2369,7 +2427,7 @@ export class Analysis {
   private callOf(f: FnNode, e: ts.CallExpression, depth: number): Klass | undefined {
     const c = this.candidateOf(f);
     if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
-    return isAsync(f) || promiseReturn(f) || this.candidates.get(f)?.callbacks ? { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } : undefined;
+    return isAsync(f) || promiseReturn(f) || this.candidates.get(f)?.callbacks || this.hashStays(f) ? { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } : undefined;
   }
   /** What a call of a function that never waited gives, by its type: a Promise that a class or a factory keeps may be a value now. */
   private madeBy(e: ts.CallExpression, f: FnNode): Klass {
@@ -2451,7 +2509,7 @@ export class Analysis {
     const u = upParens(call);
     let home: ts.Node = u.parent;
     if (ts.isReturnStatement(home)) while (!isFnNode(home) && !ts.isSourceFile(home)) home = home.parent;
-    return isFnNode(home) && (ts.isReturnStatement(u.parent) || home.body === u) && isAsync(home);
+    return isFnNode(home) && (ts.isReturnStatement(u.parent) || home.body === u) && (isAsync(home) || (this.mayPassOn(home) && this.awaitedOnly(home)));
   }
   /** Typed as bytes (Uint8Array, Buffer); in the report's typeless mode, built as bytes (`new Uint8Array`, `.encode(...)`). */
   private isBytes(e: ts.Expression, depth = 0): boolean {
@@ -2991,34 +3049,47 @@ export class Analysis {
     return f.parameters.some((p) => this.ctxType(p.type)?.kinds.has("action"));
   }
   /**
-   * Of an async function that awaits nothing but hashes (or others like it): what keeps it as it is, there or in one of those. A call
+   * Of an async function that awaits nothing but hashes (or others like it), or one that gives back the Promise of such: what keeps it as it is, there or in one of those. A call
    * that has no synchronous form, or the use that would see its value where its Promise was.
    */
-  hashStays(f: FnNode, seen: ReadonlySet<FnNode> = new Set()): { why: string; root: NonNullable<Klass["root"]> } | undefined {
+  hashStays(f: FnNode): { why: string; root: NonNullable<Klass["root"]> } | undefined {
+    if (this.asked.has(f)) return undefined;
+    this.asked.add(f);
+    const out = this.stays(f);
+    this.asked.delete(f);
+    return out;
+  }
+  private readonly asked = new Set<FnNode>();
+  private stays(f: FnNode): { why: string; root: NonNullable<Klass["root"]> } | undefined {
     const c = this.candidates.get(f);
-    if (seen.has(f) || !isAsync(f) || this.takesAction(f)) return undefined;
+    if (!(isAsync(f) || this.givesBack.has(f)) || this.takesAction(f)) return undefined;
     if (c) {
-      const [own] = c.pure && !this.sync.has(f) ? this.ownBlocks(f) : [];
-      return own?.klass.root && { why: `stays async because it ${own.verb} ${own.klass.why}`, root: own.klass.root };
+      // (What gives back the Promise of another stays for its own reason, and the other for this one.)
+      const all = c.pure && !this.sync.has(f) ? this.ownBlocks(f) : [];
+      const own = all.find(({ klass: { root } }) => !(root?.decl && this.passedOn.get(root.decl)?.has(f))) ?? all[0];
+      return own?.klass.root && { why: `stays ${isAsync(f) ? "async" : "as it is"} because it ${own.verb} ${own.klass.why}`, root: own.klass.root };
     }
     let out: ReturnType<Analysis["hashStays"]>;
     let isHash = true;
     let waits = false;
     forEachDirect(f, (n) => {
       if (ts.isForOfStatement(n) && n.awaitModifier) isHash = false;
-      const x = ts.isAwaitExpression(n) ? skipOuter(n.expression) : ts.isCallExpression(n) && this.subtleMethod(n) ? n : undefined;
+      const returned = ts.isCallExpression(n) && !isAsync(f) && this.isReturned(n, f);
+      const x = ts.isAwaitExpression(n) ? skipOuter(n.expression) : ts.isCallExpression(n) && (this.subtleMethod(n) || (returned && this.mayWait(n))) ? n : undefined;
       if (!x) return;
+      const verb = returned ? "returns" : "awaits";
       waits = true;
       const method = this.subtleMethod(x);
       const own = ts.isCallExpression(x) && !method ? this.functionOf(skipOuter(x.expression)) : undefined;
-      if (method && !this.cryptoPlan(x as ts.CallExpression)) out ??= { why: `awaits ${cryptoWhy(method, x as ts.CallExpression)}`, root: { kind: "promise-method", at: (x as ts.CallExpression).expression } };
+      if (method && !this.cryptoPlan(x as ts.CallExpression)) out ??= { why: `${verb} ${cryptoWhy(method, x as ts.CallExpression)}`, root: { kind: "promise-method", at: (x as ts.CallExpression).expression } };
       else if (own && !(this.candidates.get(own)?.pure && this.sync.has(own))) {
-        const inner = this.hashStays(own, new Set(seen).add(f));
-        if (inner) out ??= { why: `awaits \`${this.nameOf(own)}\` (${this.where(own)}), which ${inner.why}`, root: inner.root };
+        const inner = this.hashStays(own);
+        if (inner) out ??= { why: `${verb} \`${this.nameOf(own)}\` (${this.where(own)}), which ${inner.why}`, root: inner.root };
         else isHash = false;
       } else if (!method && !own) isHash = false;
     });
     if (!waits || !isHash || out) return isHash ? out : undefined;
+    if (!isAsync(f) && this.isTypedElsewhere(f)) return { why: "only gives back what one that hashes does, and has its type written apart from it: write it on the function, or make it `async`", root: { kind: "async-function", at: f, decl: f } };
     const use = this.asPromise(f);
     if (use === null) return { why: "only hashes, and is exported in a way that hides who calls it (a default export, or under another name)", root: { kind: "async-function", at: f, decl: f } };
     return use && { why: `only hashes, and has a use that is not known to do the same with its value as with its Promise: \`${useText(use)}\` (${this.where(use)}). Await that call where it is`, root: { kind: "started-promise", at: outerOf(use).parent } };
@@ -3053,6 +3124,7 @@ export class Analysis {
    */
   ownBlocks(fn: FnNode): Array<{ node: ts.Node; klass: Klass; verb: string }> {
     const out: Array<{ node: ts.Node; klass: Klass; verb: string }> = [];
+    const { home } = this; // (what a call of another is may ask this of that one)
     this.home = fn;
     const waits = this.waitsOnReturn(fn);
     const add = (n: ts.Node, r: Klass, returned: boolean) => {
@@ -3075,7 +3147,11 @@ export class Analysis {
     if (fn.body && !ts.isBlock(fn.body)) check(fn.body, fn.body, true);
     for (const h of this.held.hazards(fn)) if (h.fired) out.push({ node: h.node, klass: { k: "promise", why: h.why, root: { kind: "held-promise", at: h.node } }, verb: "awaits" });
     for (const k of this.caches.blocks(fn, out.map((x) => x.klass))) out.push({ ...k, verb: "uses" });
-    this.home = undefined;
+    this.home = home;
+    for (const f of this.staysPassed(fn)) {
+      const b = this.candidates.get(f)?.blockers[0];
+      out.push({ node: f, verb: "is given back as a Promise by", klass: { k: "promise", why: `\`${this.nameOf(f)}\` (${this.where(f)})${b ? `, which ${b.why}` : ", whose written type says so, and which stays as it is for actions"}`, root: (b && this.hashStays(f)?.root) ?? { kind: "async-function", at: f, decl: f } } });
+    }
     return [...out, ...this.started.of(fn)];
   }
 
@@ -3185,7 +3261,8 @@ export class Analysis {
       }
       if (!promised && fn.type) {
         const rs = this.returnsOf(fn);
-        if (rs.length === 1) this.madeType(fn.type, rs[0], e);
+        if (this.givesBack.has(fn)) this.unpromise(fn.type, e);
+        else if (rs.length === 1) this.madeType(fn.type, rs[0], e);
       }
       for (const p of c.callbacks ?? []) this.unpromise(promiseFn(p.type)!.type, e);
       const checked: ts.Node[] = [];
@@ -3500,7 +3577,7 @@ export class Analysis {
     if (ts.isUnionTypeNode(t))
       for (const [i, x] of t.types.entries()) {
         // `Promise<Item | null> | null`: `null` once.
-        const twice = i > 0 && !empty && (x.kind === ts.SyntaxKind.UndefinedKeyword || (ts.isLiteralTypeNode(x) && x.literal.kind === ts.SyntaxKind.NullKeyword)) && t.types.slice(0, i).some((y) => (promiseText(y) ?? "").split("|").some((m) => m.trim() === x.getText()));
+        const twice = i > 0 && !empty && t.types.slice(0, i).some((y) => (promiseText(y) ?? "").split("|").some((m) => m.trim() === x.getText()));
         if (twice) e.delete(t.types[i - 1]!.end, x.end);
         else this.unpromise(x, e, empty);
       }
