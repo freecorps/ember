@@ -50,10 +50,9 @@ type AnyArgs = Loose & { threadId: string };
 const useLoose = useQuery as unknown as (ref: unknown, args: Loose | "skip", o: Loose) => { streams?: SyncStreamsReturnValue | undefined } | undefined;
 const shardOf = (o: { shard?: string | undefined } | undefined) => (o?.shard === undefined ? {} : { shard: o.shard });
 const keyOf = (query: unknown, args: Loose | "skip", shard: string | undefined) => (args === "skip" ? undefined : `${getFunctionName(query as never)}:${shard ?? ""}:${encodeJsonStable(args)}`);
-const NO_ROWS: LiveRow[] = [];
 
-/** The streams of a thread beside the messages `rows` shows. Undefined before the first listing. */
-function useLive(query: unknown, args: AnyArgs | "skip", o: StreamFilter, rows: readonly LiveRow[] = NO_ROWS): LiveStream[] | undefined {
+/** The streams of a thread, beside the messages `rows` when the hook shows them too. Undefined before the first listing. */
+function useLive(query: unknown, args: AnyArgs | "skip", o: StreamFilter, rows?: readonly LiveRow[]): LiveStream[] | undefined {
   const key = keyOf(query, args, o.shard);
   const [stored, setState] = useState<LiveState>(() => nothingLive(key));
   const state = stored.key === key ? stored : nothingLive(key);

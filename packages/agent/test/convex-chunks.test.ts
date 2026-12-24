@@ -16,7 +16,7 @@ async function theirs(chunks: UIMessageChunk[]): Promise<unknown[]> {
   return chunks.at(-1)?.type === "start-step" ? [...last.parts, { type: "step-start" }] : last.parts;
 }
 /** Without the id later versions of the AI SDK give a text, which `@convex-dev/agent` and a saved message do not. */
-const plain = (x: unknown): unknown => JSON.parse(JSON.stringify(x), (_, p: Record<string, unknown> | null) => (p?.type === "text" || p?.type === "reasoning" ? { ...p, id: undefined } : p));
+const plain = (x: unknown): unknown => JSON.parse(JSON.stringify(x), (_, p: Record<string, unknown> | null) => (p?.type === "text" ? { ...p, id: undefined } : p));
 function random(seed: number) {
   let x = seed + 1;
   return (n: number) => ((x = Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) + 0x9e3779b9), Math.floor((((x ^= x >>> 13) >>> 0) / 2 ** 32) * n));

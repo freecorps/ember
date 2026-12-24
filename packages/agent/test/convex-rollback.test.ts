@@ -130,7 +130,42 @@ test("a reply that was streaming at the switch: read, deleted and answered again
   act = (ctx) => bot.streamText(ctx, { threadId: kept }, { promptMessageId }, deltas);
   await forward.runAction("api:act", {});
   expect(streams()).toEqual([0, 0]);
-  expect(forward.list(kept).slice(2).map((m) => [m.status, m.text])).toEqual([["success", "One, two, three, four, five."], ["failed", "One, "], ["success", "go"]]);
+  expect(forward.list(kept).slice(2).map((m) => [m.status, m.text])).toEqual([["success", "One, two, three, four, five."], ["failed", "One, two, "], ["success", "go"]]);
+});
+
+test("a stream whose timeout came due while away: purgeOrphans gives it another, and it ends", async () => {
+  const before = open(convex.agent);
+  const begin = () => {
+    const threadId = before.run((ctx) => convex.createThread(ctx, c));
+    const { streamId } = before.run((ctx) => ctx.runMutation(c.generations.begin, { threadId, messages: [{ message: { role: "user", content: "go" } }], stream: {} })) as { streamId: string };
+    const say = (h: typeof before, start: number, parts: object[]) => h.run((ctx) => ctx.runMutation(c.streams.append, { streamId, start, end: start + 1, parts: JSON.stringify(parts), steps: start ? [] : [0] }));
+    say(before, 0, [{ type: "start-step" }, { type: "text-start", id: "a" }, { type: "text-delta", id: "a", delta: "Some." }]);
+    return { threadId, say };
+  };
+  const one = begin();
+  const back = open(agent, before.driver);
+  // The job is not known there: it fails, and is not made again.
+  const [job] = before.jobs();
+  expect(() => back.mutate(job!.fn, job!.args)).toThrow(/not found/);
+  const forward = open(convex.agent, before.driver);
+  const live = begin();
+  forward.advance(9 * 60_000);
+  live.say(forward, 1, [{ type: "text-delta", id: "a", delta: " More." }]);
+  forward.advance(2 * 60_000);
+  const status = (id: string) => forward.list(id)[0]!;
+  expect([one, live].map((x) => status(x.threadId).status)).toEqual(["pending", "pending"]);
+  forward.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await forward.tick();
+  expect(status(one.threadId)).toMatchObject({ status: "failed", error: "Stream timed out", text: "Some." });
+  expect(status(live.threadId).status).toBe("pending");
+  // One job each, whatever it had.
+  forward.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await forward.tick();
+  expect(forward.jobs()).toHaveLength(1);
+  forward.advance(9 * 60_000);
+  await forward.tick();
+  expect(status(live.threadId)).toMatchObject({ status: "failed", text: "Some. More." });
+  expect(forward.jobs()).toEqual([]);
 });
 
 // The main entry's `retry` writes another answer over a message whose details it does not know.

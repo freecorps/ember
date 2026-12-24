@@ -91,13 +91,22 @@ export function heartbeat(ctx: Ctx, streamId: string): boolean {
   if (c) db(ctx).patch(c._id, { tail: { ...c.tail, at: ctx.now } });
   return !!c;
 }
+const lookAgain = (ctx: Ctx, c: Chunk & { tail: Tail }, streamId: string, left: number) =>
+  db(ctx).patch(c._id, { tail: { ...c.tail, job: ctx.scheduler.runAfter(Math.max(0, left), "streams:_timeout", { streamId }) } });
+const leftOf = (ctx: Ctx, c: { tail: Tail }) => c.tail.at + TIMEOUT_MS - ctx.now;
 /** Whether nothing was written for `TIMEOUT_MS`; else its job looks again when that could be. */
 export function timedOut(ctx: Ctx, streamId: string): boolean {
   const c = tailOf(ctx, streamId);
-  const left = c ? c.tail.at + TIMEOUT_MS - ctx.now : 0;
-  if (!c || left <= 0) return true;
-  db(ctx).patch(c._id, { tail: { ...c.tail, job: ctx.scheduler.runAfter(left, "streams:_timeout", { streamId }) } });
+  if (!c || leftOf(ctx, c) <= 0) return true;
+  lookAgain(ctx, c, streamId, leftOf(ctx, c));
   return false;
+}
+/** Gives a stream its timeout again, in place of the one it may have lost. */
+export function rearm(ctx: Ctx, streamId: string) {
+  const c = tailOf(ctx, streamId);
+  if (!c) return;
+  if (c.tail.job) ctx.scheduler.cancel(c.tail.job);
+  lookAgain(ctx, c, streamId, leftOf(ctx, c));
 }
 /** One more step of the stream is saved as messages. */
 export function stepSaved(ctx: Ctx, streamId: string) {
@@ -105,14 +114,16 @@ export function stepSaved(ctx: Ctx, streamId: string) {
   if (c) db(ctx).patch(c._id, { tail: { ...c.tail, saved: c.tail.saved + 1 } });
 }
 
-/** The deltas from `cursor` on, while `room` says that another chunk may be read; whether these are all. */
-function* deltasFrom(ctx: ReadCtx, c: Chunk & { tail: Tail }, cursor: number, room: () => boolean): Generator<Delta, boolean> {
+/** The deltas from `cursor` on, while `room` says that another chunk may be given (`read`: it was read); whether these are all. */
+function* deltasFrom(ctx: ReadCtx, c: Chunk & { tail: Tail }, cursor: number, room: (read?: true) => boolean): Generator<Delta, boolean> {
   for (const [id, end] of c.tail.full) {
     if (end <= cursor) continue;
     if (!room()) return false;
     yield* (chunkAt(ctx, sibling(c._id, "streamChunks", id))?.deltas ?? []).filter((d) => d.end > cursor);
   }
-  yield* c.deltas.filter((d) => d.end > cursor);
+  const last = c.deltas.filter((d) => d.end > cursor);
+  if (last.length && !room(true)) return false;
+  yield* last;
   return true;
 }
 const partsOf = (d: Delta) => decodeJson(d.parts) as unknown as unknown[];
@@ -121,12 +132,15 @@ const partsOf = (d: Delta) => decodeJson(d.parts) as unknown as unknown[];
 export function listDeltas(ctx: ReadCtx, threadId: string, cursors: Array<{ streamId: string; cursor: number }>): { deltas: StreamDelta[]; more?: true } {
   const deltas: StreamDelta[] = [];
   let chars = 0;
-  for (const { streamId, cursor } of cursors) {
+  // One answer per stream, whatever is asked.
+  const from = new Map<string, number>();
+  for (const x of cursors) from.set(x.streamId, Math.min(x.cursor, from.get(x.streamId) ?? Infinity));
+  for (const [streamId, cursor] of from) {
     // A client may ask for one that has ended.
     if (streamAt(ctx, streamId)?.thread !== threadId) continue;
     const c = tailOf(ctx, streamId);
     if (!c) continue;
-    const all = deltasFrom(ctx, c, cursor, () => chars < PAGE && fitting(ctx) >= 3);
+    const all = deltasFrom(ctx, c, cursor, (read) => chars < PAGE && (read || fitting(ctx) >= 3));
     for (let next = all.next(); ; next = all.next()) {
       if (next.done) {
         if (next.value) break;
@@ -150,7 +164,7 @@ export function deleteChunks(ctx: Ctx, ids: string[]) {
   }
   if (left.length) ctx.scheduler.runAfter(0, "streams:_deleteChunks", { ids: left });
 }
-/** Ends a stream and deletes it. With `keep`, the messages of the steps that no save has: what they had said. */
+/** Ends a stream and deletes it. With `keep`, the messages of the steps that no save has: what they had said, if it can be read. */
 export function endStream(ctx: Ctx, streamId: string, keep: boolean): ReturnType<typeof messagesOf> {
   const s = streamAt(ctx, streamId);
   if (!s) return [];
@@ -159,10 +173,13 @@ export function endStream(ctx: Ctx, streamId: string, keep: boolean): ReturnType
   if (!c) return [];
   if (c.tail.job) ctx.scheduler.cancel(c.tail.job);
   const from = c.tail.steps[c.tail.saved];
-  const parts: unknown[] = [];
   // Each step begins a delta.
-  if (keep && from !== undefined) for (const d of deltasFrom(ctx, c, from, () => fitting(ctx) >= 5)) parts.push(...partsOf(d));
+  const deltas = keep && from !== undefined ? [...deltasFrom(ctx, c, from, (read) => read || fitting(ctx) >= 5)] : [];
   deleteChunks(ctx, [c._id, ...c.tail.full.map(([id]) => sibling(c._id, "streamChunks", id))]);
-  return messagesOf(reduceChunks(NOTHING, parts).parts);
+  try {
+    return messagesOf(reduceChunks(NOTHING, deltas.flatMap(partsOf)).parts);
+  } catch {
+    return [];
+  }
 }
 export const chunkJson = (parts: unknown): string => encodeJson(parts as never);

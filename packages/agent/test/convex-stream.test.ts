@@ -13,10 +13,11 @@ let act: (ctx: ActionCtx) => Promise<unknown>;
 const functions = { api: { mutate: mutationGeneric({ args: {}, handler: (ctx) => op(ctx) }), act: actionGeneric({ args: {}, handler: (ctx) => act(ctx) }) } };
 let h: ReturnType<typeof harness>;
 let before: (name: string, args: any) => Promise<void> | undefined;
-beforeEach(() => {
+const shard = (limits?: Record<string, number>) => {
   before = () => undefined;
-  h = harness({ schema: defineSchema({ tables: {} }), functions, app, beforeMutation: (name, a) => before(name.replace("@agent/", ""), a) });
-});
+  h = harness({ schema: defineSchema({ tables: {} }), functions, app, beforeMutation: (name, a) => before(name.replace("@agent/", ""), a), ...(limits ? { limits } : {}) });
+};
+beforeEach(() => shard());
 afterEach(() => void vi.useRealTimers());
 const run = <R>(f: (ctx: MutationCtx) => R): R => ((op = f), h.mutate("api:mutate", {}) as R);
 const action = <R>(f: (ctx: ActionCtx) => Promise<R>): Promise<R> => ((act = f), h.runAction("api:act", {}) as Promise<R>);
@@ -190,6 +191,38 @@ describe("a long stream", () => {
     await h.tick();
     expect(left()).toEqual(NONE);
   });
+  it("answers once per stream, and no more than a page, whatever is asked", () => {
+    const { id, streamId, append } = open();
+    append(0, "x".repeat(7000));
+    append(1, "y");
+    const ask = (cursors: Array<{ streamId: string; cursor: number }>) => run((ctx) => syncStreams(ctx, c, { threadId: id, streamArgs: { kind: "deltas", cursors } })) as { deltas: StreamDelta[]; more?: true };
+    expect(ask(Array.from({ length: 1000 }, (_, i) => ({ streamId, cursor: i % 2 }))).deltas.map((d) => d.start)).toEqual([0, 1]);
+    // The end of a stream counts too: 320 that have 7.5 KB each in it.
+    const many = Array.from({ length: 320 }, () => {
+      const s = open(id);
+      s.append(0, "x".repeat(7500));
+      return s.streamId;
+    });
+    const got = new Set<string>();
+    let answers = 0;
+    for (let left = many; left.length; answers++) {
+      const r = ask(left.map((s) => ({ streamId: s, cursor: 0 })));
+      expect(JSON.stringify(r).length).toBeLessThan(2.2 * 1024 * 1024);
+      for (const d of r.deltas) got.add(d.streamId);
+      expect(!!r.more).toBe(got.size < many.length);
+      left = many.filter((s) => !got.has(s));
+    }
+    expect([answers, got.size]).toEqual([2, 320]);
+  });
+  it("is kept up to 512 KB when it is stopped, and of more nothing", () => {
+    const kept = [100, 300].map((kb) => {
+      const { id, streamId } = open();
+      for (let i = 0; i < 2; i++) run((ctx) => ctx.runMutation(c.streams.append, { streamId, start: i, end: i + 1, parts: JSON.stringify([...(i ? [] : [{ type: "start-step" }, { type: "text-start", id: "t" }]), { type: "text-delta", id: "t", delta: "x".repeat(kb * 512) }]), steps: i ? [] : [0] }));
+      run((ctx) => abortStream(ctx, c, { streamId, reason: "x" }));
+      return docs(id)[1]!.text?.length;
+    });
+    expect(kept).toEqual([100 * 1024, undefined]);
+  });
   it("is stopped by its order only: not another's, nor a reply that writes none", () => {
     const { id, streamId } = open();
     const { streamId: other } = open(id);
@@ -222,6 +255,136 @@ describe("a long stream", () => {
     append(0, "a");
     expect(deltasOf(thread(), streamId).deltas).toEqual([]);
     for (const bad of ["", "x", id, streamId.replace("streams_", "streamChunks_")]) expect(deltasOf(id, bad).deltas).toEqual([]);
+  });
+});
+
+describe("a stream that says what cannot be stored", () => {
+  const TEXT = "Let me look, now.";
+  /** Replies with an answer of the tool, or an input, that no document may hold. */
+  const stepsOf = (input: string) => [[said(TEXT), { ...call("a"), input }], [said("It is here.")]];
+  const answering = (output: unknown) => ({ tools: { find: createTool({ inputSchema: jsonSchema({}), execute: async () => output as never }) } });
+  const REF = { schema: { $ref: "#/x" } };
+  const inResult = () => botOf(modelOf(stepsOf('{"q":"x"}')), answering(REF));
+  const inInput = () => botOf(modelOf(stepsOf('{"$filter":"x"}')), answering("ok"));
+  const rowsOf = (id: string) => docs(id).slice(1).map((m) => [m.message!.role, m.status, m.text ?? "", (m.message!.content as any[]).map((p) => p.type).join()]);
+
+  it.each([
+    ["a tool's result", inResult, [["assistant", "failed", TEXT, "text,tool-call"]]],
+    ["a call's input", inInput, [["assistant", "failed", TEXT, "text"]]],
+  ])("in %s: the reply fails with why, as without deltas, and keeps the rest", async (_, bot, rows) => {
+    const id = thread();
+    await expect(go(id, bot())).rejects.toThrow("may not start with '$'");
+    expect(rowsOf(id)).toEqual(rows);
+    expect(docs(id)[1]!.error).toMatch(/may not start with '\$'/);
+    expect(left()).toEqual(NONE);
+    const plain = thread();
+    await action(async (ctx) => (await bot().streamText(ctx, { threadId: plain }, { prompt: "go" }, {})).consumeStream()).catch(() => {});
+    expect(docs(plain)[1]!.error).toBe(docs(id)[1]!.error);
+    // The same call again is not kept from its answer by what the first one left.
+    await action((ctx) => botOf(modelOf([[said("Fine.")]])).streamText(ctx, { threadId: id }, { promptMessageId: docs(id)[0]!._id }, { saveStreamDeltas: NOW }));
+    expect(docs(id).at(-1)).toMatchObject({ status: "success", text: "Fine." });
+  });
+
+  /** A stream that has said `output` for its call, or a call with `input`, and that nobody writes any more. */
+  function stuck(input: object = { q: "x" }, output: unknown = REF) {
+    const id = thread();
+    const { streamId } = run((ctx) => ctx.runMutation(c.generations.begin, { threadId: id, messages: [{ message: { role: "user", content: "go" } }], stream: {} })) as { streamId: string };
+    const parts = [{ type: "start-step" }, { type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: TEXT }, { type: "text-end", id: "t" }, { type: "tool-input-available", toolCallId: "a", toolName: "find", input }, { type: "tool-output-available", toolCallId: "a", output }, { type: "finish-step" }];
+    run((ctx) => ctx.runMutation(c.streams.append, { streamId, start: 0, end: parts.length, parts: JSON.stringify(parts), steps: [0] }));
+    return { id, streamId };
+  }
+  it.each<[string, (x: { id: string; streamId: string }) => unknown, string]>([
+    ["abortStream", ({ streamId }) => run((ctx) => abortStream(ctx, c, { streamId, reason: "enough" })), "enough"],
+    ["abortStream by the order", ({ id }) => run((ctx) => abortStream(ctx, c, { threadId: id, order: 0, reason: "enough" })), "enough"],
+    ["finalizeMessage", ({ id }) => run((ctx) => ctx.runMutation(c.messages.finalizeMessage, { messageId: docs(id).at(-1)!._id, result: { status: "failed", error: "enough" } })), "enough"],
+    ["finalizeMessage, as one that ended well", ({ id }) => run((ctx) => ctx.runMutation(c.messages.finalizeMessage, { messageId: docs(id).at(-1)!._id, result: { status: "success" } })), "agent: not all of what the reply had said could be stored"],
+    ["lib.abort", ({ id }) => run((ctx) => ctx.runMutation(c.lib.abort, { threadId: id })), "aborted"],
+    ["its timeout", () => (h.advance(11 * 60_000), h.tick()), "Stream timed out"],
+    ["another reply to its prompt", ({ id }) => action((ctx) => botOf(modelOf([[said("Fine.")]])).streamText(ctx, { threadId: id }, { promptMessageId: docs(id)[0]!._id, regenerate: true }, { saveStreamDeltas: NOW })), "Restarting"],
+  ])("%s ends it", async (_, stop, error) => {
+    for (const [x, types] of [[stuck(), "text,tool-call"], [stuck({ $filter: "x" }), "text"]] as const) {
+      await stop(x);
+      expect(rowsOf(x.id)[0]).toEqual(["assistant", "failed", TEXT, types]);
+      expect(docs(x.id)[1]!.error).toBe(error);
+      expect(streams(x.id)).toEqual([]);
+    }
+    expect(left()).toEqual(NONE);
+  });
+  it("one that cannot be read ends too", () => {
+    const { id, streamId } = stuck();
+    run((ctx) => ctx.runMutation(c.streams.append, { streamId, start: 7, end: 8, parts: "[{", steps: [] }));
+    expect(run((ctx) => abortStream(ctx, c, { streamId, reason: "enough" }))).toBe(true);
+    expect(rowsOf(id)).toEqual([["assistant", "failed", "", ""]]);
+    expect(left()).toEqual(NONE);
+  });
+  it("one that ended well by hand is a success when all of it is kept", () => {
+    const { id } = stuck({ q: "x" }, "found");
+    run((ctx) => ctx.runMutation(c.messages.finalizeMessage, { messageId: docs(id).at(-1)!._id, result: { status: "success" } }));
+    expect(rowsOf(id)).toEqual([["assistant", "success", TEXT, "text,tool-call"], ["tool", "success", "", "tool-result"]]);
+  });
+
+  it("in a project whose documents are smaller: it fails without its text", async () => {
+    shard({ documentSize: 64 * 1024 });
+    const id = thread();
+    await expect(go(id, botOf(modelOf([[said("word ".repeat(8000))]], 0)), {}, { throttleMs: 100 })).rejects.toMatchObject({ code: "DocumentTooLarge" });
+    expect(rowsOf(id)).toEqual([["assistant", "failed", "", ""]]);
+    expect(left()).toEqual(NONE);
+    // The same when it is stopped: the stream could hold it, in rows of 8 KB.
+    const other = thread();
+    const { streamId } = run((ctx) => ctx.runMutation(c.generations.begin, { threadId: other, messages: [{ message: { role: "user", content: "go" } }], stream: {} })) as { streamId: string };
+    for (let i = 0; i < 6; i++) {
+      const parts = [...(i ? [] : [{ type: "start-step" }, { type: "text-start", id: "t" }]), { type: "text-delta", id: "t", delta: "x".repeat(8000) }];
+      run((ctx) => ctx.runMutation(c.streams.append, { streamId, start: i, end: i + 1, parts: JSON.stringify(parts), steps: i ? [] : [0] }));
+    }
+    expect(run((ctx) => abortStream(ctx, c, { streamId, reason: "enough" }))).toBe(true);
+    expect(rowsOf(other)).toEqual([["assistant", "failed", "", ""]]);
+    expect(docs(other)[1]!.error).toBe("enough");
+    expect(left()).toEqual(NONE);
+  });
+
+  it("in such a project a reply goes on when a delta does not fit, in smaller ones, without what fits in none", async () => {
+    shard({ documentSize: 24 * 1024 });
+    const id = thread();
+    const seen: Array<{ type: string; delta?: string }> = [];
+    // The first write takes long: what comes meanwhile is more than a document.
+    let slow = true;
+    before = (name) => {
+      if (name === "generations:saveStep") seen.push(...chunksOf(id, streams(id)[0]!.streamId));
+      if (name !== "streams:append" || !slow) return undefined;
+      slow = false;
+      return new Promise((r) => setTimeout(r, 60));
+    };
+    const words = Array.from({ length: 6 }, (_, i) => said(String(i).repeat(1500)));
+    await go(id, botOf(modelOf([[...words, call("a")], [said("Done.")]], 0), answering("z".repeat(9000))));
+    expect(docs(id).map((m) => m.status)).toEqual(["success", "success", "success", "success"]);
+    const text = seen.flatMap((p) => (p.type === "text-delta" ? [p.delta] : [])).join("");
+    expect(text.length).toBeGreaterThan(9000);
+    expect(left()).toEqual(NONE);
+  });
+
+  const cyclic: Record<string, unknown> = {};
+  cyclic.me = cyclic;
+  let deep: unknown = 1;
+  for (let i = 0; i < 3000; i++) deep = [deep];
+  it.each([["a function", { f: () => 1 }], ["a circle", cyclic], ["a very deep list", deep]])("%s that a tool gave: it ends as without deltas", async (_, output) => {
+    const errors: unknown[] = [];
+    const on = (e: unknown) => void errors.push(e);
+    process.on("unhandledRejection", on);
+    const ends: unknown[] = [];
+    for (const saveStreamDeltas of [undefined, NOW]) {
+      const id = thread();
+      const threw = await action(async (ctx) => {
+        const r = await botOf(undefined, answering(output)).streamText(ctx, { threadId: id }, { prompt: "go", onError: () => {} }, saveStreamDeltas ? { saveStreamDeltas } : {});
+        await r.consumeStream();
+      }).then(() => "", (e: Error) => e.message);
+      await new Promise((r) => setTimeout(r, 10));
+      ends.push(docs(id).map((m) => [m.message!.role, m.status, m.error]));
+      if (saveStreamDeltas) expect(docs(id).every((m) => m.status !== "pending"), threw).toBe(true);
+      expect(left()).toEqual(NONE);
+    }
+    process.off("unhandledRejection", on);
+    expect(ends[1]).toEqual(ends[0]);
+    expect(errors).toEqual([]);
   });
 });
 
