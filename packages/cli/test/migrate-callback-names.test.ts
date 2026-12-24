@@ -87,8 +87,15 @@ const STAYS: Record<string, { code: string; item: RegExp }> = {
       ["that is written to by its name", "const may = rules(ctx, 'ana'); may['lent'] = far;"],
       ["that a helper writes to", "const may = rules(ctx, 'ana'); swap(may);"],
       ["that is merged into", "const may = rules(ctx, 'ana'); Object.assign(may, { lent: far });"],
+      ["of a copy that is written to", "const may = { ...rules(ctx, 'ana') }; may.lent = far;"],
+      ["of a copy with one of its own", "const may = { ...rules(ctx, 'ana'), lent: far };"],
       ["of an object that may be another", "let may = rules(ctx, 'ana'); if (ids.length) may = { lent: far, named: far };"],
     ] as const).map(([what, body]) => [`a member of what a factory gives, ${what}`, { code: `${RULES}\n${allowed(RULE)}\nfunction swap(of: Rules) { of.lent = far; }\n${query(`${body} return await allowed(ctx, ids, 1, may.lent);`)}`, item: /see stays async/ }]),
+    // (One of them hands over what the type names; the other, of the same type, what does I/O.)
+    ...[allowed('Rules["lent"]'), called(allowed('Rules["lent"]'))].map((by, i) => [
+      `a member of an object that another factory gives by the same type${i ? ", called there" : ""}`,
+      { code: `${RULES}\nfunction others(): Rules { return { lent: far, named: far }; }\n${by}\n${query("const may = rules(ctx, 'ana'); return await allowed(ctx, ids, 1, may.lent);")}${query("const may = others(); return await allowed(ctx, ids, 1, may.lent);", "other")}`, item: /see stays async.*other stays async/s },
+    ]),
   ),
   ...Object.fromEntries(
     ([

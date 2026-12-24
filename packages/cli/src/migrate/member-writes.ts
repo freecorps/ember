@@ -7,6 +7,7 @@
 // `Object.defineProperty(x, "book", ...)`, `Reflect.set(x, "book", f)`. It may be the member that is asked for when the type of `x`
 // has that very declaration, or when the object that has it may go by that type (`function swap(m: Rules) { m.book = ... }`).
 // Which object `x` is, is not asked: a write to one of them counts for all that one literal makes.
+// Not seen: a write by a key through plain `any` (`const loose: any = may; loose[key] = f`), which is how most apps fill a record.
 import ts from "typescript";
 import { type Analysis, outerOf, skipOuter, writeOf } from "./analyze.ts";
 
