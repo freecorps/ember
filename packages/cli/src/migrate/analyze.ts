@@ -28,6 +28,7 @@ import { Edits, skipSpace } from "./edits.ts";
 import { ownCtx } from "./own-ctx.ts";
 import { StartedCalls, STAYS } from "./started.ts";
 import { WrittenTypes } from "./written-types.ts";
+import { MemberWrites } from "./member-writes.ts";
 import { References } from "./references.ts";
 import { Wrapped } from "./wrapped.ts";
 
@@ -665,6 +666,8 @@ export class Analysis {
   /** The calls that are not awaited where they are made (started.ts). */
   readonly started = new StartedCalls(this);
   readonly written = new WrittenTypes(this);
+  /** The members that are given another function after their declaration (member-writes.ts). */
+  private readonly memberWrites = new MemberWrites(this);
   /** The builders whose handler a function is (`query`, a custom one). */
   private readonly builders = new Map<FnNode, ts.Expression[]>();
   builtOver(f: FnNode): readonly ts.Expression[] {
@@ -676,7 +679,8 @@ export class Analysis {
     const d = ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) ? this.declOf(ts.isPropertyAccessExpression(x) ? x.name : x) : undefined;
     if (!d || !this.inProject(d)) return k;
     if (isFnNode(d) && !this.fnOfDecl(d)) return { k: "promise", why: `\`${this.nameOf(d)}\` (${this.where(d)}), whose declaration has no body: what runs is not seen`, root: { kind: "async-function", at: e, decl: d } };
-    return this.reassigned(d) ? { ...k, why: `\`${norm(e, 60)}\`, whose function is assigned again (${this.where(d)})`, io: false } : k;
+    const again = this.reassigned(d) ? d : this.memberWrites.of(d);
+    return again ? { ...k, why: `\`${norm(e, 60)}\`, whose function is assigned again (${this.where(again)})`, io: false } : k;
   }
   /** The other declarations of a function or a method in the same place: its overloads. */
   private overloads(fn: FnNode): FnNode[] {
@@ -702,7 +706,11 @@ export class Analysis {
       }
       return ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && d.initializer && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && ts.isCallExpression(skipOuter(d.initializer)) ? this.made(d.initializer, depth + 1) : undefined;
     }
-    if (ts.isPropertyAccessExpression(x)) return this.fnOfDecl(this.declOf(x.name)) ?? this.member(x.expression, x.name.text, depth + 1);
+    if (ts.isPropertyAccessExpression(x)) {
+      const d = this.declOf(x.name);
+      const f = this.fnOfDecl(d);
+      return f ? (this.memberWrites.of(d!) ? undefined : f) : this.member(x.expression, x.name.text, depth + 1);
+    }
     const r = ts.isCallExpression(x) ? this.returnedBy(x, depth) : undefined;
     return r && this.made(r, depth + 1);
   }
