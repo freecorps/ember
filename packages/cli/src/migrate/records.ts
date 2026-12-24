@@ -50,6 +50,8 @@ const OF_FUNCTIONS = new Set(["call", "apply", "bind"]);
 const DEPTH = 10;
 /** How many are asked for on the way to one: past it the language itself may run out of room. */
 export const MOST_DEEP = 500;
+/** The same for the helpers that hand one object on to each other: each takes more of that room than the rest (`Records.changes`). */
+export const MOST_HANDED = 200;
 /** A function that is not seen, or a change of what is asked for. */
 const OTHER: unique symbol = Symbol("other");
 /** It goes back to every call of a function, of which one may be what is asked for and others not. */
@@ -78,6 +80,7 @@ export class Records {
   /** `walk(desk)` in `walk` itself: what `desk` is there is made of itself. */
   private readonly knots = new Knots<FnNode | Change>();
   private depth = 0;
+  private handed = 0;
   private readonly ids = new Map<ts.Node, number>();
   private written: ReadonlyMap<string, ts.Node[]> | undefined;
 
@@ -376,8 +379,9 @@ export class Records {
       const [k, ...rest] = path;
       if (k === undefined || k === ITEM || !this.keepsOwn(x, k)) return undefined;
       if (x.properties.some((p) => p.name && keyOf(p.name) === "__proto__")) return undefined;
-      // (`{ ...row, slip }`: whatever `row` has under that name, this is what is there. Not `{ slip, ...row }`.)
-      const own = x.properties.findLastIndex((p) => !ts.isSpreadAssignment(p) && !ts.isAccessor(p) && keyOf(p.name) === k);
+      // (`{ ...row, slip }`: whatever `row` has under that name, this object is what is there. Not `{ slip, ...row }`, nor a
+      // function put over one of the same name: `{ ...ctx, runQuery: mine }`.)
+      const own = !rest.length ? -1 : x.properties.findLastIndex((p) => !ts.isSpreadAssignment(p) && !ts.isAccessor(p) && keyOf(p.name) === k);
       return all(
         x.properties.slice(Math.max(own, 0)).map((p) => {
           if (ts.isSpreadAssignment(p)) return to(p.expression, path);
@@ -532,6 +536,7 @@ export class Records {
     const known = this.changed.get(key) ?? new Map<ts.Node, ReadonlySet<FnNode | Change>>();
     this.changed.set(key, known);
     this.depth++;
+    this.handed++;
     // (A helper that hands it to one that hands it back: both are asked until neither has more.)
     const all = this.knots.ask(known, n, (found) => {
       if (found.has(OTHER)) return;
@@ -542,11 +547,12 @@ export class Records {
       if (lost) found.add(OTHER), this.changedAt.set(n, lost.at);
     });
     this.depth--;
+    this.handed--;
     return all.has(OTHER) ? all : NONE;
   }
   /** Whether it is time to ask no further on the way to another answer. */
   get isDeep(): boolean {
-    return this.depth > MOST_DEEP;
+    return this.depth > MOST_DEEP || this.handed > MOST_HANDED;
   }
 }
 
@@ -642,12 +648,14 @@ class Walk {
     if (open) return this.lost(open);
     // (Of a name outside the helper the value came into, another call of it may be the one that reads it.)
     const own = this.frame && isIn(d, this.frame.fn) ? this.frame : undefined;
-    this.within(own, () => {
-      for (const r of this.r.references.of(d)) this.use(r, path);
-    });
+    // (Not by `within` and `use`: this is on the way to each next one, and `MOST_DEEP` of them have to fit.)
+    const outer = this.frame;
+    this.frame = own;
+    for (const r of this.r.references.of(d)) this.follow(whole(r), path);
+    this.frame = outer;
   }
   use(r: ts.Identifier, path: Path): void {
-    this.follow(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r, path);
+    this.follow(whole(r), path);
   }
   /** From a member of an object literal, or what it holds. */
   member(p: ts.ObjectLiteralElementLike, path: Path): void {
@@ -878,7 +886,11 @@ class Walk {
     const key = `${this.r.idOf(p)}|${path.map(keyText).join("")}`;
     const known = this.frames.get(key);
     // (What a helper does with it is the same for whoever calls: asked once for all. Where it goes back, only to this call.)
-    if (this.asksWrites && !known && ts.isIdentifier(p.name) && !this.r.isDeep) {
+    if (this.asksWrites && !known && ts.isIdentifier(p.name)) {
+      if (this.r.isDeep) {
+        this.a.tooFar ??= given;
+        return this.lost(given);
+      }
       const all = this.r.changes(p, path);
       if (!all.has(OTHER)) return;
       if (!all.has(BACK)) return this.lost(given);
@@ -971,6 +983,8 @@ class Walk {
   }
 }
 
+/** `rules.check` for the name `check` in it. */
+const whole = (r: ts.Identifier): ts.Node => (ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
 const isIn = (n: ts.Node, outer: ts.Node): boolean => n.getSourceFile() === outer.getSourceFile() && n.pos >= outer.pos && n.end <= outer.end;
 const isIndex = (k: Key | undefined): boolean => typeof k === "string" && /^\d+$/.test(k);
 /** An element of a list, whichever or by its index. */
