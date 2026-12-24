@@ -75,6 +75,8 @@ export const NAME_HINTS: Readonly<Record<string, string>> = {
   BaseConvexClient: "use `EmberClient` of `@freecorps/ember-client`",
   usePaginatedQuery_experimental: "use `usePaginatedQuery`",
   WithoutSystemFields: "write `Omit<Doc<\"table\">, \"_id\" | \"_creationTime\">`",
+  components: "Ember has it in `_generated/server`",
+  DataModel: "Ember has it in `_generated/server`",
   convexToJson: "use `encodeJson` of `@freecorps/ember-client`",
   jsonToConvex: "use `decodeJson` of `@freecorps/ember-client`",
 };
@@ -101,5 +103,7 @@ export const CLIENT_MODULES: ReadonlySet<string> = new Set(["convex/react", "con
 
 /** A module of Convex's or over it, by its name. */
 export const isConvex = (specifier: string): boolean => /^(convex|convex-helpers|@convex-dev\/[^/]+)(\/|$)/.test(specifier);
+/** What the tests of Convex's functions run on. */
+export const isHarness = (specifier: string): boolean => /^convex-test(\/|$)/.test(specifier);
 /** `@scope/name` or `name` of a bare specifier. */
 export const packageOf = (specifier: string): string => specifier.split("/").slice(0, specifier.startsWith("@") ? 2 : 1).join("/");

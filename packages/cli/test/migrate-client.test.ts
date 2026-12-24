@@ -134,7 +134,72 @@ describe("moves", () => {
   test("an alias from another package: no relative path out of the package", () => {
     const source = 'import { api } from "@convex/_generated/api";\n';
     const r = run({ "web/package.json": '{ "name": "web" }', "web/tsconfig.json": '{ "compilerOptions": { "paths": { "@convex/*": ["../convex/*"] } } }', "web/a.ts": source });
-    expect([r.text("web/a.ts"), r.items]).toEqual([source, ["web/a.ts:1 manual unresolved", "web/tsconfig.json:1 review alias"]]);
+    expect([r.text("web/a.ts"), r.items]).toEqual([source, ["web/tsconfig.json:1 manual alias"]]);
+  });
+
+  describe("what leads to the Convex folder and does not carry its name is said once, where it is", () => {
+    const web = (config: Files, files: Files) => run({ "web/package.json": '{ "name": "web" }', ...config, ...files });
+    const alias: Files = { "web/tsconfig.json": '{\n  "compilerOptions": {\n    "paths": {\n      "*": ["./types/*"],\n      "@/*": ["./src/*"],\n      "@server/*": ["../convex/*"]\n    }\n  }\n}' };
+
+    test("an alias: with how many imports go through it, and the package is half moved until it is changed", () => {
+      const files: Files = {
+        "web/a.ts": 'import { api } from "@server/_generated/api";\nimport { format } from "@server/lib/format";\nimport { all } from "@server/lib";\n',
+        "web/b.ts": 'import type { Id } from "@server/_generated/dataModel";\nimport { useQuery } from "convex/react";\n',
+      };
+      const r = web(alias, files);
+      expect(r.items).toEqual(["web/tsconfig.json:6 manual alias"]);
+      expect(r.findings[0]!.message).toBe("the alias `@server/*` leads to the Convex folder. Point it at the same place in `../ember`, here and in the config of the bundler and of the tests if they have it: 4 imports in 2 files go through it, and need no edit");
+      expect([r.text("web/a.ts"), r.files]).toEqual([files["web/a.ts"], [{ file: "web/b.ts", imports: 1 }]]);
+      expect(r.mixed).toEqual([{ package: "web", stays: ["@server/*"] }]);
+      // Changed as it says, nothing is left.
+      put(r.cwd, { "web/tsconfig.json": alias["web/tsconfig.json"]!.replace("../convex/*", "../ember/*") });
+      const again = migrateClient({ cwd: r.cwd, force: true });
+      expect([again.findings, again.files, again.mixed]).toEqual([[], [], []]);
+    });
+
+    test("only its types: nothing of Convex's runs", () => {
+      const r = web(alias, { "web/b.ts": 'import type { Id } from "@server/_generated/dataModel";\nimport { useQuery } from "convex/react";\n' });
+      expect([r.items, r.mixed]).toEqual([["web/tsconfig.json:6 manual alias"], []]);
+    });
+
+    test("the rest of the file is read as if the imports had moved", () => {
+      const r = web(alias, {
+        "web/a.ts": 'import { api, components } from "@server/_generated/api";\nimport type { DataModel } from "@server/_generated/dataModel";\nimport * as all from "@server/_generated/api"; use(all);\nawait convex.mutation(api.files.makeUrl);\nif (e.name === "ConvexError") show();\n',
+        "web/b.ts": 'import { makeUrl } from "@server/files";\n',
+        "web/c.ts": 'vi.mock("@server/_generated/api", () => ({ api: {}, components: {} }));\n',
+      });
+      expect(r.items).toEqual(["web/a.ts:1 manual name", "web/a.ts:2 manual name", "web/a.ts:3 review whole-module", "web/a.ts:4 manual upload", "web/a.ts:5 manual error-text", "web/b.ts:1 manual unresolved", "web/tsconfig.json:6 manual alias"]);
+      expect(r.findings[0]!.message).toBe("`components` of `@server/_generated/api` is not in `ember/_generated/api`: the import fails until it is replaced (Ember has it in `_generated/server`)");
+      expect(r.findings.at(-1)!.message).toContain("4 imports in 2 files");
+    });
+
+    test("the config that says it: one it extends, one it references, over a `baseUrl`; each once", () => {
+      const source = 'import { api } from "@server/_generated/api";\n';
+      const base = '{\n"compilerOptions": { "baseUrl": "..", "paths": {\n"@server/*": ["convex/*"] } } }';
+      const r = web(
+        { "web/tsconfig.json": '{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }', "web/tsconfig.app.json": '{ "extends": "./tsconfig.base.json" }', "web/tsconfig.base.json": base, "app/package.json": '{ "name": "app2" }', "app/tsconfig.json": '{ "compilerOptions": { "paths": { "@server/_generated/api": ["../convex/_generated/api"], "@server/*": ["./nowhere/*"] } } }' },
+        { "web/a.ts": source, "app/a.ts": source },
+      );
+      expect(r.items.sort()).toEqual(["app/tsconfig.json:1 manual alias", "web/tsconfig.base.json:3 manual alias"]);
+      expect(r.findings.map((f) => f.message).join()).toContain("`@server/_generated/api` leads");
+    });
+
+    test.each([
+      ["exports", '{\n  "name": "@acme/db",\n  "exports": { "./*": "./convex/_generated/*.d.ts" }\n}', "@acme/db/api", 3],
+      ["main", '{\n  "name": "@acme/db",\n  "main": "./convex/_generated/api"\n}', "@acme/db", 3],
+    ])("a package, by its `%s`", (_, json, specifier, line) => {
+      const cwd = app({ "package.json": json, "web/package.json": '{ "name": "web" }', "web/a.ts": `import { api, components } from "${specifier}";\n`, "web/b.ts": `import { api } from "${specifier}";\n` });
+      mkdirSync(join(cwd, "web/node_modules/@acme"), { recursive: true });
+      symlinkSync(cwd, join(cwd, "web/node_modules/@acme/db"));
+      const r = migrateClient({ cwd, dryRun: true });
+      expect(r.findings.map((f) => `${f.file}:${f.line} ${f.severity} ${f.code}`)).toEqual(["web/a.ts:1 manual name", `package.json:${line} manual alias`]);
+      expect(r.findings[1]!.message).toBe("`@acme/db` leads to the Convex folder. Make it lead to the same modules in `ember`: 2 imports in 2 files go through it, and need no edit");
+    });
+
+    test("the package's own `imports` reach no other package: a relative path", () => {
+      const r = run({ "package.json": '{ "name": "app", "imports": { "#db/*": "./convex/_generated/*.d.ts" } }', "src/a.ts": 'import { api } from "#db/api";\n' });
+      expect([r.text("src/a.ts"), r.items]).toEqual(['import { api } from "../ember/_generated/api";\n', []]);
+    });
   });
 
   test("the paths of a config that `tsconfig.json` references, and of one it extends", () => {
@@ -274,6 +339,54 @@ describe("leaves to a person", () => {
     // (Vite's: the root has none of its own, the app's says bundler.)
     expect(run({ ...files, "tsconfig.json": '{ "files": [], "references": [{ "path": "./app.json" }] }', "app.json": '{ "compilerOptions": { "moduleResolution": "bundler" } }' }).items).toEqual([]);
     expect(run({ ...files, "tsconfig.json": '{ "files": [], "references": [{ "path": "./app.json" }, { "path": "./base.json" }] }', "app.json": '{ "compilerOptions": { "moduleResolution": "bundler" } }' }).items).toEqual([]);
+  });
+
+  describe("the tests of the functions", () => {
+    const uses = 'import { api, components } from "../../convex/_generated/api";\nimport type { DataModel } from "../../convex/_generated/dataModel";\nimport { ConvexError } from "convex/values";\n';
+
+    test("left whole, with one item each, whatever is in them; and so are the helpers that only they use", () => {
+      const files: Files = {
+        "tests/convex/a.test.ts": `import { convexTest } from "convex-test";\n${uses}await t.mutation(api.files.makeUrl);\nconst site = "https://a.convex.site";\n`,
+        // By a module over it, and by one of the functions folder.
+        "tests/convex/setup.ts": 'import { convexTest } from "convex-test";\nexport const setup = () => convexTest();\n',
+        "tests/convex/b.test.ts": `import { setup } from "./setup";\n${uses}`,
+        "convex/test.setup.ts": 'import { convexTest } from "convex-test";\nexport const t = convexTest();\n',
+        "convex/test.more.ts": 'export { t } from "./test.setup";\n',
+        "tests/convex/c.test.ts": `${uses}import { t } from "../../convex/test.more";\n`,
+        // Helpers.
+        "tests/convex/lib/seed.ts": `import { plain } from "./plain";\n${uses.replaceAll("../../", "../../../")}`,
+        "tests/convex/lib/plain.ts": "export const plain = 1;\n",
+        "tests/convex/d.test.ts": 'import { convexTest } from "convex-test";\nimport { seed } from "./lib/seed";\n',
+      };
+      const r = run(files);
+      expect(r.items).toEqual(["tests/convex/a.test.ts:1 review functions-test", "tests/convex/b.test.ts:2 review functions-test", "tests/convex/c.test.ts:1 review functions-test", "tests/convex/d.test.ts:1 review functions-test", "tests/convex/lib/seed.ts:2 review functions-test", "tests/convex/setup.ts:1 review functions-test"]);
+      expect([r.files, r.packages, r.mixed]).toEqual([[], [], []]);
+      expect(r.findings[4]!.message).toContain("only the tests of the functions use it");
+    });
+
+    test("a file that the app uses too is the app's, and so is one with hooks, or away from the tests", () => {
+      const values = 'import { ConvexError } from "convex/values";\n';
+      const r = run({
+        "src/a.test.ts": 'import { convexTest } from "convex-test";\nimport "./shared";\nimport "./Board";\nimport "../lib/away";\n',
+        "src/shared.ts": `import "./deep";\n${values}`,
+        "src/deep.ts": values,
+        "src/main.ts": 'import "./shared";\n',
+        "src/Board.tsx": hooks,
+        "lib/away.ts": values,
+      });
+      expect(r.items).toEqual(["src/a.test.ts:1 review functions-test"]);
+      expect(r.files.map((f) => f.file)).toEqual(["lib/away.ts", "src/Board.tsx", "src/deep.ts", "src/shared.ts"]);
+    });
+
+    test("one that runs on Ember's `convex-test` already is a file like any other", () => {
+      const r = run({ "tests/a.test.ts": 'import { convexTest } from "@freecorps/ember-testing/convex-test";\nimport { api } from "../convex/_generated/api";\n' });
+      expect([r.items, r.files]).toEqual([[], [{ file: "tests/a.test.ts", imports: 1 }]]);
+    });
+
+    test("they do not count for an alias", () => {
+      const r = run({ "web/package.json": '{ "name": "web" }', "web/tsconfig.json": '{ "compilerOptions": { "paths": { "@s/*": ["../convex/*"] } } }', "web/a.test.ts": 'import "convex-test";\nimport { api } from "@s/_generated/api";\n' });
+      expect(r.items).toEqual(["web/a.test.ts:1 review functions-test", "web/tsconfig.json:1 review alias"]);
+    });
   });
 
   test("half moved: only for what holds a client", () => {

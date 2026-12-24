@@ -2,8 +2,8 @@
 // a module's name is ever replaced.
 
 import ts from "typescript";
-import type { Resolver } from "./find.ts";
-import { BACKEND, CLIENT_MODULES, isConvex, LEFT, MODULES, NAME_HINTS, packageOf } from "./names.ts";
+import { moduleOf, type Resolver, type Through } from "./find.ts";
+import { BACKEND, CLIENT_MODULES, isConvex, isHarness, LEFT, MODULES, NAME_HINTS, packageOf } from "./names.ts";
 
 export type Severity = "manual" | "review";
 export interface Finding {
@@ -28,6 +28,16 @@ export interface FileResult {
   /** It uses the functions folder that was converted. */
   ours: boolean;
   needs: Set<string>;
+  /** Imports that go on as they are: what they go through has to change. */
+  through: (Through & { types: boolean })[];
+  /** The app's own files that it imports. */
+  imports: string[];
+  /** It runs the functions with `convex-test`, itself or by a module of the functions folder. */
+  harness: boolean;
+  /** It imports a client of Convex's. */
+  client: boolean;
+  /** The first line that imports from Convex or from the functions. */
+  line: number;
   /** Packages that work with Convex's own client, with the line that imports each. */
   wrappers: Map<string, number>;
 }
@@ -183,6 +193,8 @@ export interface Context {
   resolver: Resolver;
   /** `module:function` (`files:generateUploadUrl`) of the functions that give an upload's address. */
   uploads: ReadonlySet<string>;
+  /** Modules of the functions folder that work over `convex-test`. */
+  harnesses: ReadonlySet<string>;
 }
 
 const TEXTS: ReadonlyArray<readonly [RegExp, string, string]> = [
@@ -193,7 +205,7 @@ const CLIENTS = new Set(["ConvexReactClient", "ConvexHttpClient", "ConvexClient"
 
 export function rewriteFile(file: string, source: string, cx: Context): FileResult {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, /\.[cm]?tsx?$/.test(file) ? (file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS) : ts.ScriptKind.JSX);
-  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), ours: false, needs: new Set(), wrappers: new Map() };
+  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), ours: false, needs: new Set(), through: [], imports: [], harness: false, client: false, line: 1, wrappers: new Map() };
   const find = (n: ts.Node, severity: Severity, code: string, message: string) => {
     const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
     if (!r.findings.some((f) => f.line === line && f.code === code && f.message === message)) r.findings.push({ line, severity, code, message });
@@ -209,13 +221,18 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
   });
 
   r.ours = known.some((u) => u.module !== undefined || (u.resolved !== undefined && cx.resolver.ofEmber(u.resolved)));
+  r.imports = known.flatMap((u) => (u.resolved !== undefined && u.module === undefined && !/[/\\]node_modules[/\\]/.test(u.resolved) ? [u.resolved] : []));
+  r.harness = known.some((u) => isHarness(u.specifier) || (u.module !== undefined && cx.harnesses.has(moduleOf(u.resolved!))));
+  r.client = known.some((u) => u.theirs && CLIENT_MODULES.has(u.specifier));
+  const first = known.find((u) => u.theirs || u.module !== undefined || isHarness(u.specifier));
+  if (first) r.line = sf.getLineAndCharacterOfPosition(first.node.getStart(sf)).line + 1;
   /** Goes on using it: its types and its stylesheets hold no client. */
   const stay = (u: (typeof known)[number]) => {
     if (!u.types && !/\.(css|scss|less|svg|png|json)$/.test(u.specifier)) r.stayed.add(u.specifier);
   };
 
   const backend = known.filter((u) => u.module === "_generated/server" || (u.theirs && u.specifier === "convex/server" && u.names.some((n) => BACKEND.has(n))));
-  if (backend.length && !known.some((u) => u.theirs && CLIENT_MODULES.has(u.specifier))) {
+  if (backend.length && !r.client) {
     find(backend[0]!.node, "review", "backend", "backend code outside the functions folder: `ember migrate convex` converts such code, this command leaves the file as it is");
     return r;
   }
@@ -230,6 +247,7 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
       find(u.node, "manual", "name", `\`${n}\` of \`${u.specifier}\` is not in \`${to}\`: the import fails until it is replaced${hint ? ` (${hint})` : ""}`);
     }
   };
+  const whole = (u: (typeof known)[number], to: string) => find(u.node, "review", "whole-module", `takes \`${u.specifier}\` as a whole: a name that \`${to}\` does not have is missing without a word if nothing type-checks it`);
   for (const u of known) {
     if (u.module !== undefined || u.theirs) {
       const lib = u.theirs ? MODULES[u.specifier] : undefined;
@@ -242,6 +260,17 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
       if (u.module === "_generated/server") {
         find(u.node, "manual", "backend", `\`${u.specifier}\` is for backend code, and stays`);
         stay(u);
+        continue;
+      }
+      const through = !to && u.module !== undefined ? cx.resolver.through(u.specifier, file, u.resolved!) : undefined;
+      if (through) {
+        r.through.push({ ...through, types: !!u.types });
+        // What the module lacks is missing then too. (A mock follows the name: it is one of the module either way.)
+        if (names && !u.mock) {
+          const there = cx.resolver.emberName(u.module!);
+          missing(u, names, there);
+          if (u.open) whole(u, there);
+        }
         continue;
       }
       if (!to) {
@@ -259,7 +288,7 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
       }
       move(u, to);
       if (names) missing(u, names, to);
-      if (u.open && names) find(u.node, "review", "whole-module", `takes \`${u.specifier}\` as a whole: a name that \`${to}\` does not have is missing without a word if nothing type-checks it`);
+      if (u.open && names) whole(u, to);
       if (lib) {
         r.moved.add(u.specifier);
         for (const n of lib.needs) r.needs.add(n);

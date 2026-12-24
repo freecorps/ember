@@ -10,7 +10,7 @@ export function renderReport(r: Omit<ClientResult, "report">): string {
   const imports = r.files.reduce((n, f) => n + f.imports, 0);
   const out = ["# ember migrate convex-client", "", `\`${r.convexDir}/\` → \`${r.emberDir}/\`${r.dryRun ? " (nothing written)" : ""}`, ""];
   for (const m of r.mixed)
-    out.push(`> **\`${m.package}\` is half moved.** Its hooks use Ember now, and this still uses Convex: ${m.stays.map((s) => `\`${s}\``).join(", ")}. The two do not share a provider, a session or a cache. Do not ship it before these are gone.`, "");
+    out.push(`> **\`${m.package}\` is half moved.** Its hooks use Ember now, and this still uses Convex: ${m.stays.map((s) => `\`${s}\``).join(", ")}. The two do not share a provider, a session or a cache. Do not ship it while these do.`, "");
   out.push("| | |", "|---|---|");
   out.push(`| Files read | ${r.read} |`);
   out.push(`| Files ${r.dryRun ? "to edit" : "edited"} | ${r.files.length} (${plural(imports, "import")}) |`);

@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
+import { isHarness, packageOf } from "./names.ts";
 
 export interface ClientOptions {
   /** Default: the current directory. */
@@ -109,13 +110,26 @@ export function findLayout(options: ClientOptions): Layout {
   return { cwd, convexDir, emberDir, code: client.filter((f) => CODE.test(f)), other: client.filter((f) => OTHER.test(f)), json: client.filter((f) => JSON_CONFIG.test(posix(f))), foreign: [...foreign] };
 }
 
+/** The line of a JSON file that has the key `key`. */
+const lineOf = (text: string, key: string): number => Math.max(text.split("\n").findIndex((l) => l.includes(`${JSON.stringify(key)}`)), 0) + 1;
 const noExt = (path: string): string => path.replace(/(\.d)?\.[cm]?[jt]sx?$/, "");
 /** Without its extension, and without `/index`. */
 export const moduleOf = (path: string): string => noExt(path).replace(/[/\\]index$/, "");
 
+/** What an import goes through on its way to the Convex folder, and would lead to the Ember one if it were changed. */
+export interface Through {
+  /** Where it is said: a `tsconfig.json`, a `package.json`. */
+  file: string;
+  line: number;
+  /** The alias (`@server/*`), or the package. */
+  name: string;
+  package: boolean;
+}
+
 /** Resolves imports as the app's own bundler and `tsc` do, by the nearest `tsconfig.json` of each file. */
 export class Resolver {
-  private readonly configs = new Map<string, ts.CompilerOptions[]>();
+  private readonly configs = new Map<string, { options: ts.CompilerOptions; files: string[] }[]>();
+  private readonly resolved = new Map<string, string | undefined>();
   private readonly packages = new Map<string, string | undefined>();
   private readonly host: ts.ModuleResolutionHost;
   private readonly layout: Layout;
@@ -147,18 +161,21 @@ export class Resolver {
   }
 
   /** The options of the nearest config, and those of the configs it references (Vite's `tsconfig.app.json`). */
-  private options(dir: string): ts.CompilerOptions[] {
+  private options(dir: string): { options: ts.CompilerOptions; files: string[] }[] {
     let found = this.configs.get(dir);
     if (found) return found;
     const file = ["tsconfig.json", "jsconfig.json"].map((n) => join(dir, n)).find((f) => existsSync(f));
-    if (!file) found = dir === dirname(dir) ? [{}] : this.options(dirname(dir));
+    if (!file) found = dir === dirname(dir) ? [{ options: {}, files: [] }] : this.options(dirname(dir));
     else {
-      const read = (path: string) =>
-        // (Which files a config has is not asked: only its options.)
-        ts.parseJsonConfigFileContent(ts.readConfigFile(path, (f) => ts.sys.readFile(f)).config ?? {}, { ...ts.sys, readDirectory: () => [] }, dirname(path), undefined, path);
+      const read = (path: string) => {
+        const source = ts.readJsonConfigFile(path, (f) => ts.sys.readFile(f));
+        // (Which files a config has is not asked: only its options, and which configs say them.)
+        const { options, projectReferences } = ts.parseJsonSourceFileConfigFileContent(source, { ...ts.sys, readDirectory: () => [] }, dirname(path), undefined, path);
+        return { options, projectReferences, files: [path, ...(source.extendedSourceFiles ?? [])] };
+      };
       const own = read(file);
       const referenced = (own.projectReferences ?? []).map((r) => ts.resolveProjectReferencePath(r)).filter((f) => existsSync(f));
-      found = [own, ...referenced.map(read)].map((c) => c.options);
+      found = [own, ...referenced.map(read)];
     }
     this.configs.set(dir, found);
     return found;
@@ -166,14 +183,20 @@ export class Resolver {
 
   /** The config that `file` is checked with, if it says that packages are looked up without their `exports`. */
   ignoresExports(file: string): string | undefined {
-    const set = this.options(dirname(file)).flatMap((o) => (o.moduleResolution === undefined ? [] : [o.moduleResolution]));
+    const set = this.options(dirname(file)).flatMap(({ options: o }) => (o.moduleResolution === undefined ? [] : [o.moduleResolution]));
     if (!set.length || !set.every((k) => k === ts.ModuleResolutionKind.Node10 || k === ts.ModuleResolutionKind.Classic)) return undefined;
     for (let d = dirname(file); ; d = dirname(d)) for (const n of ["tsconfig.json", "jsconfig.json"]) if (existsSync(join(d, n))) return join(d, n);
   }
 
   /** The file that `specifier` means in `file`. */
   resolve(specifier: string, file: string): string | undefined {
-    for (const o of this.options(dirname(file))) {
+    const key = `${dirname(file)}\0${specifier}`;
+    if (!this.resolved.has(key)) this.resolved.set(key, this.find(specifier, file));
+    return this.resolved.get(key);
+  }
+
+  private find(specifier: string, file: string): string | undefined {
+    for (const { options: o } of this.options(dirname(file))) {
       const options: ts.CompilerOptions = { ...o, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true, resolveJsonModule: true };
       const hit = ts.resolveModuleName(specifier, file, options, this.host).resolvedModule;
       if (hit) return hit.resolvedFileName;
@@ -220,6 +243,69 @@ export class Resolver {
       const hit = this.resolve(c, file);
       return hit !== undefined && moduleOf(hit) === wanted;
     });
+  }
+
+  /** The name that a module of the functions has in the Ember folder. */
+  emberName(module: string): string {
+    return posix(relative(this.layout.cwd, join(this.layout.emberDir, module)));
+  }
+
+  /**
+   * The alias or the package that takes `specifier` to the Convex folder, when the Ember folder has that module too:
+   * then it is the alias that has to change, once, and not the import.
+   */
+  through(specifier: string, file: string, resolved: string): Through | undefined {
+    const module = this.functionsModule(resolved);
+    const wanted = module !== undefined && moduleOf(join(this.layout.emberDir, module));
+    const there = wanted && this.resolve(wanted, file);
+    if (!there || moduleOf(there) !== wanted || /^\.\.?(\/|$)/.test(specifier)) return undefined;
+    for (const { options, files } of this.options(dirname(file))) {
+      // (As TypeScript takes one: the name itself, else the longest text before the `*`.)
+      const alias = Object.keys(options.paths ?? {})
+        .filter((p) => {
+          const [before, after] = p.split("*");
+          return after === undefined ? p === specifier : specifier.length >= p.length - 1 && specifier.startsWith(before!) && specifier.endsWith(after);
+        })
+        .sort((a, b) => Number(a.includes("*")) - Number(b.includes("*")) || b.indexOf("*") - a.indexOf("*"))[0];
+      if (alias === undefined) continue;
+      const [before, after] = alias.split("*");
+      const star = after === undefined ? "" : specifier.slice(before!.length, specifier.length - after.length);
+      for (const f of files) {
+        const text = readFileSync(f, "utf8");
+        const own = (ts.parseConfigFileTextToJson(f, text).config as { compilerOptions?: { paths?: Record<string, unknown> } } | undefined)?.compilerOptions?.paths?.[alias];
+        if (!Array.isArray(own)) continue;
+        const leads = own.some((to) => {
+          const hit = typeof to === "string" && this.resolve(resolve(options.baseUrl ?? dirname(f), to.replace("*", () => star)), file);
+          return hit && this.functionsModule(real(hit)) === module;
+        });
+        if (leads) return { file: f, line: lineOf(text, alias), name: alias, package: false };
+        break;
+      }
+    }
+    for (let own = this.packageJson(resolved); own; own = this.packageJson(dirname(own))) {
+      const json = readJson(own);
+      if (json?.name === packageOf(specifier)) return { file: own, line: lineOf(readFileSync(own, "utf8"), json.exports ? "exports" : json.main ? "main" : "name"), name: json.name as string, package: true };
+    }
+    return undefined;
+  }
+
+  /** The modules of the Convex folder that the tests of its functions run on: `convex-test`, or a module over it. */
+  harnesses(): ReadonlySet<string> {
+    const { convexDir } = this.layout;
+    const found = new Set<string>();
+    if (!existsSync(convexDir)) return found;
+    const files = ts.sys.readDirectory(convexDir, [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"], ["**/node_modules", "**/_generated"]).map((path) => ({ path, source: readFileSync(path, "utf8") }));
+    const imports = (path: string, source: string) => ts.preProcessFile(source, true, true).importedFiles.map((i) => (isHarness(i.fileName) ? i.fileName : this.resolve(i.fileName, path)));
+    for (let names = ["convex-test"]; names.length; ) {
+      const next: string[] = [];
+      for (const { path, source } of files) {
+        if (found.has(moduleOf(path)) || !names.some((n) => source.includes(n)) || !imports(path, source).some((i) => i !== undefined && (isHarness(i) || found.has(moduleOf(i))))) continue;
+        found.add(moduleOf(path));
+        next.push(basename(moduleOf(path)));
+      }
+      names = next;
+    }
+    return found;
   }
 
   /** Whether the installed package `name` works with Convex's own client: `convex` is among what it depends on. */
