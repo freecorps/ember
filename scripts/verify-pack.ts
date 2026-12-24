@@ -270,7 +270,7 @@ try {
        c.close();`,
     ),
     nodeCheck(
-      "runtime imports on node (values, server, server/testing, client, push, rate-limit, workflows, migrations, email, email/cloudflare, email/schema, agent, workpool, presence, flags, flags/eval, webhooks, webhooks/verify, expo-updates, dashboard-sdk, sentry, sentry/client)",
+      "runtime imports on node (values, server, server/testing, client, push, rate-limit, workflows, migrations, migrations/convex, email, email/cloudflare, email/schema, agent, workpool, presence, flags, flags/eval, webhooks, webhooks/verify, expo-updates, dashboard-sdk, sentry, sentry/client)",
       `const m = await Promise.all(["@freecorps/ember-values", "@freecorps/ember-server", "@freecorps/ember-server/testing", "@freecorps/ember-client", "@freecorps/ember-push", "@freecorps/ember-rate-limit", "@freecorps/ember-workflows", "@freecorps/ember-email", "@freecorps/ember-email/cloudflare", "@freecorps/ember-email/schema", "@freecorps/ember-migrations"].map((p) => import(p)));
        if (typeof m[1].defineSchema !== "function" || typeof m[0].v?.string !== "function" || typeof m[2].createNodeSqliteDriver !== "function" || typeof m[3].EmberClient !== "function") throw new Error("missing exports");
        if (typeof m[1].defineComponent !== "function" || m[5].rateLimit?.name !== "rateLimit" || m[6].workflows?.name !== "workflows" || m[4].pushComponent?.name !== "push" || m[10].migrations?.name !== "migrations" || typeof m[10].Migrations !== "function") throw new Error("missing component exports");
@@ -278,6 +278,8 @@ try {
        const p = await m[7].parseInbound("From: a@b.test\\r\\nSubject: hi\\r\\n\\r\\nbody"); if (p.text.trim() !== "body") throw new Error("postal-mime did not parse");
        const ag = await import("@freecorps/ember-agent");
        if (ag.agent?.name !== "agent" || typeof ag.Agent !== "function" || typeof ag.workersAi !== "function" || typeof ag.aiSdk !== "function") throw new Error("missing agent exports");
+       const mc = await import("@freecorps/ember-migrations/convex");
+       if (mc.migrations?.name !== "migrations" || typeof mc.Migrations !== "function" || mc.Migrations === m[10].Migrations) throw new Error("missing migrations/convex exports");
        const wp = await import("@freecorps/ember-workpool");
        if (wp.workpool?.name !== "workpool" || typeof wp.Workpool !== "function") throw new Error("missing workpool exports");
        const pr = await import("@freecorps/ember-presence");
