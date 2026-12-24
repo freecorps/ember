@@ -831,12 +831,21 @@ const functions = {
         const target = a.targetMessageId === undefined ? null : message(ctx, a.targetMessageId);
         const before = (m: Row) => !target || m.thread !== target.thread || m.order < target.order || (m.order === target.order && m.stepOrder < target.stepOrder);
         const usable = (m: Row) => m.status === "success" && !isSealed(m) && !isTool({ role: m.role, content: m.parts }) && before(m);
-        // The filter comes after the index: more is taken while it leaves too few.
-        for (let n = a.limit * 2; ; n *= 2) {
-          const hits = main.takeWithin(ctx, (k) => ctx.db.query("messages").withSearchIndex("search_text", (q) => (t ? q.search("text", a.text).eq("thread", t) : q.search("text", a.text).eq("userId", user!))).take(k), n);
-          const found = hits.filter(usable).slice(0, a.limit);
-          if (found.length === a.limit || hits.length < n || n > 400) return sortedByThread(found.map((m) => docOf(ctx, m)));
+        // What cannot be used is left out after the index, so the search goes on past it: to 1,024 hits (the engine's limit,
+        // and Convex's) or as far as the transaction can read.
+        const hits = main.takeWithin(
+          ctx,
+          (k) => ctx.db.query("messages").withSearchIndex("search_text", (q) => (t ? q.search("text", a.text).eq("thread", t) : q.search("text", a.text).eq("userId", user!))).take(k),
+          1024,
+          (found) => found.filter(usable).length >= a.limit,
+          1,
+        );
+        const docs: MessageDoc[] = [];
+        for (const m of hits.filter(usable).slice(0, a.limit)) {
+          if (docs.length && fitting(ctx) < 1) break; // its details might not fit
+          docs.push(docOf(ctx, m));
         }
+        return sortedByThread(docs);
       },
     }),
 

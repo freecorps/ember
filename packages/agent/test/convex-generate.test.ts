@@ -1,7 +1,7 @@
 // The `Agent` of `/convex` on the real engine, with the AI SDK's own calls over scripted models: what a generation saves and
 // when, what is left of one that dies, is called again, or is stopped.
 import { actionGeneric, componentsOf, defineApp, defineSchema, defineTable, mutationGeneric, unsafeRef, v, type ActionCtx, type FunctionReference, type MutationCtx } from "@freecorps/ember-server";
-import { dynamicTool, generateText, jsonSchema, NoObjectGeneratedError, Output, tool } from "ai";
+import { dynamicTool, generateText, jsonSchema, NoObjectGeneratedError, Output, streamText, tool } from "ai";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { Agent, agent, createThread, createTool, hasSuccessfulToolCall, listMessages, listUIMessages, mockModel, saveMessage, saveMessages, startGeneration, stepCountIs, type AgentComponent, type AgentOptions, type Message, type MessageDoc, type MockModelArgs } from "../src/convex.ts";
 import { harness } from "./harness.ts";
@@ -491,6 +491,36 @@ describe("streamText", () => {
     expect(list(id)[1]).toMatchObject({ status: "failed", error: expect.stringContaining("cut off"), text: "half" });
   });
 
+  test("an error part is of its own step: no step comes after it, and one the AI SDK tries again is not failed", async () => {
+    /** The first call's stream with an error before `at`: the provider goes on after it. */
+    const erring = (at: string, ...steps: Parameters<typeof model>) => {
+      const m = model(...steps);
+      const doStream = m.doStream.bind(m);
+      let n = 0;
+      m.doStream = async (o) => {
+        const r = await doStream(o);
+        return n++ ? r : { ...r, stream: r.stream.pipeThrough(new TransformStream({ transform: (p, k) => (p.type === at && k.enqueue({ type: "error", error: new Error("hiccup") }), k.enqueue(p)) })) };
+      };
+      return m;
+    };
+    const tools = { find: find() };
+    const go = async (m: ReturnType<typeof model>, args = {}) => {
+      const id = thread();
+      await action(async (ctx) => (await make(m, { tools, maxSteps: 3 }).streamText(ctx, { threadId: id }, { prompt: "go", onError: () => {}, ...args })).consumeStream());
+      return short(id);
+    };
+    // The AI SDK alone goes on to the next step; here the reply ends with the step that failed.
+    const alone = erring("finish", [call("a")], [text("done")]);
+    await streamText({ model: alone, prompt: "go", tools: { find: tool({ inputSchema: query, execute: () => "x" }) }, stopWhen: stepCountIs(3), onError: () => {} }).consumeStream();
+    expect(alone.doStreamCalls).toHaveLength(2);
+    const m = erring("finish", [call("a")], [text("done")]);
+    expect(await go(m)).toEqual(["0.0 user go", "0.1 assistant failed(hiccup) tool-call:a", "0.2 tool failed(hiccup) tool-result:a"]);
+    expect(m.doStreamCalls).toHaveLength(1);
+    const retried = erring("text-start", [text("half")], [text("whole")]);
+    expect(await go(retried, { streamRetries: 1 })).toEqual(["0.0 user go", "0.1 assistant whole"]);
+    expect(retried.doStreamCalls).toHaveLength(2);
+  });
+
   test("an abort ends it: failed, with the reason", async () => {
     const id = thread();
     const stop = new AbortController();
@@ -725,6 +755,38 @@ describe("context", () => {
     const other = thread();
     await expect(action((ctx) => make(m, { contextOptions }).generateText(ctx, { threadId: other }, { prompt: "pears" }))).rejects.toThrow("search is off");
     expect(list(other)).toEqual([]);
+  });
+  test("a search goes on past the hits it cannot use, as far as it can read", async () => {
+    const pears = Array.from({ length: 400 }, () => ({ message: { role: "assistant" as const, content: "pears" }, status: "failed" as "failed" | "success" }));
+    // The one to find says it once among other words: every other hit ranks before it.
+    const filled = (after: typeof pears) => {
+      const id = thread();
+      run((ctx) => saveMessages(ctx, c, { threadId: id, messages: [{ role: "user", content: `pears ${"and other fruit ".repeat(20)}` }] }));
+      const target = ask(id, "what of them?");
+      for (let i = 0; i < after.length; i += 100) run((ctx) => ctx.runMutation(c.messages.addMessages, { threadId: id, messages: after.slice(i, i + 100) }));
+      return (targetMessageId?: string) => run((ctx) => ctx.runQuery(c.messages.searchMessages, { threadId: id, text: "pears", limit: 5, ...(targetMessageId ? { targetMessageId } : {}) })).map((m) => m.text!.slice(0, 15)).concat(targetMessageId ? [] : [target]);
+    };
+    const failed = filled(pears)();
+    expect(failed[0]).toBe("pears and other");
+    const later = filled(pears.map((m) => ({ ...m, status: "success" })));
+    const all = later();
+    expect(all.slice(0, 5)).toEqual(Array(5).fill("pears"));
+    expect(later(all[5])).toEqual(["pears and other"]);
+    // Past what one transaction reads: nothing, and no error (the README's row).
+    expect(filled([...pears, ...pears])()).toHaveLength(1);
+  });
+  test("a search of messages with large details gives fewer, instead of failing", () => {
+    const id = thread();
+    for (let i = 0; i < 8; i++) run((ctx) => saveMessages(ctx, c, { threadId: id, messages: [{ role: "assistant", content: `pears ${"x".repeat(900_000)}`, providerOptions: { p: { v: "o".repeat(1_500_000) } } }] }));
+    const found = run((ctx) => ctx.runQuery(c.messages.searchMessages, { threadId: id, text: "pears", limit: 8 }));
+    expect(found.length).toBeGreaterThan(1);
+    expect(found.length).toBeLessThan(8);
+  });
+  test("a search goes on past the texts of tool calls", async () => {
+    const id = thread();
+    run((ctx) => saveMessages(ctx, c, { threadId: id, messages: [{ role: "user", content: `pears ${"and other fruit ".repeat(20)}` }] }));
+    for (let i = 0; i < 100; i++) run((ctx) => saveMessages(ctx, c, { threadId: id, messages: [{ role: "assistant", content: [text("pears"), { type: "tool-call", toolCallId: `c${i}`, toolName: "find", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: `c${i}`, toolName: "find", output: { type: "text", value: "x" } }] }] }));
+    expect(run((ctx) => ctx.runQuery(c.messages.searchMessages, { threadId: id, text: "pears", limit: 5 })).map((m) => m.text)).toEqual([expect.stringContaining("and other fruit")]);
   });
   test("vectorSearch is refused, and the model is not asked", async () => {
     const contextOptions = { searchOptions: { limit: 5, vectorSearch: true } };

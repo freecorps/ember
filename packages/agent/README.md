@@ -3,7 +3,7 @@
 AI assistants for Ember apps, as a component. You get threads and messages stored in the caller's shard, responses
 streamed to every live client through ordinary reactive queries, tool calls, and token usage tracking. Models can
 be Workers AI (`env.EMBER_AI`, optionally through an AI Gateway) or any Vercel AI SDK model your app passes in.
-The `ai` package is not a dependency (an optional peer, for the types of [`/convex`](#coming-from-convex)).
+The `ai` package is not a dependency: only [`/convex`](#coming-from-convex) needs it, and an app that uses that entry installs it.
 
 ## Setup
 
@@ -334,8 +334,14 @@ threads and messages: threads, messages and their conversion to and from the AI 
 tools. **Not in it yet**: `saveStreamDeltas` and the React hooks (a client sees a step when it is saved, not while it is
 written), and tool approvals. Both are refused with an error, before anything is written.
 
-Install [`ai`](https://www.npmjs.com/package/ai) `^7.0.129` with it, and a provider: it is an optional peer that this
-entry's `Agent` calls. An app that uses only the data functions bundles nothing of it, and the main entry never does.
+```sh
+bun add @freecorps/ember-agent ai@^7.0.129   # and a provider, such as @ai-sdk/openai
+```
+
+This entry needs [`ai`](https://www.npmjs.com/package/ai), also in an app that only reads threads: it imports it, and
+without it `ember codegen`, `ember dev` and `ember deploy` stop at an error that names `ai`. It is an optional peer of the
+package because the main entry never imports it, so your package manager says nothing when it is missing. The Worker of an
+app that uses only the data functions holds nothing of it.
 
 ```ts
 // ember/ember.config.ts                                   // was: convex/convex.config.ts
@@ -426,6 +432,7 @@ What is not as in Convex:
 | A tool with `needsApproval`, `toolApproval` | asks the user | refused, until approvals are here |
 | `embeddingModel`, `textEmbeddingModel`, `onSaveMessages`, `searchOptions.vectorSearch` | supported | refused with an error that names it |
 | `searchOptions.textSearch` | always there | needs the install's `{ config: { search: true } }`; an error without it |
+| A text search with many hits it cannot use (pending or failed messages, texts of tool calls, what comes after the prompt) | the first two are left out by the index: it looks at the best 1,024 others | looks at them one by one, best first, as far as one transaction reads: about 400 hits of a few words, 190 of 1,000 characters, 90 of 4,000. One behind more than that is not found |
 | An answer to a prompt that had failed | saved as failed, after the model was asked | an error before the model is asked, nothing written |
 | A step that ends after its generation was stopped (called again, message deleted) | saved, as failed | not saved: the call throws why it was stopped |
 | A result your app saved for a call, when a later step uses the same `toolCallId` | goes on with any reply to that prompt that waits on the id | is for the last call before it with that id. Save it with the call's message as its `promptMessageId`, and it is for that call; with any other message than the prompt, it counts for no call here |

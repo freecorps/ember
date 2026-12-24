@@ -194,7 +194,7 @@ export class Agent<CustomCtx extends object = object, AgentTools extends ToolSet
   async streamText<TOOLS extends ToolSet | undefined = undefined, OUTPUT extends AnyOutput = TextOutput, C extends Context = Context>(ctx: ActionCtx & CustomCtx, thread: Whose, args: StreamingTextArgs<AgentTools, TOOLS, OUTPUT, C>, options?: Options): Promise<StreamTextResult<ToolsOf<AgentTools, TOOLS>, C, OUTPUT> & Meta> {
     const given = args as Hooks & { experimental_transform?: StreamTextTransform<ToolSet> | Array<StreamTextTransform<ToolSet>>; output?: unknown; abortSignal?: AbortSignal };
     const g = await this.begin(ctx, args, { ...thread, ...options }, "streamText");
-    let failure: { error: unknown } | undefined; // of the step under way: an error part, or its finish reason
+    let failure: { error: unknown } | undefined; // an error part: of the last step, as none comes after one that failed (`stopWhen`)
     let stepError: string | undefined;
     let finished = false;
     let stopped = false;

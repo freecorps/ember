@@ -389,17 +389,20 @@ export const bytesUsed = (ctx: ReadCtx): number => ctx.meta.getTransactionMetric
 /**
  * `take(n)` of a search within the read budget: a search has no cursor, so it runs again for more, each run reading
  * again what the one before read (at what that cost) plus as many more as what is left can hold. Best first, as
- * before; fewer results once another might not fit.
+ * before; fewer results once another might not fit, or once they are `enough`. `spare` documents stay free for the caller.
  */
-export function takeWithin<T>(ctx: ReadCtx, take: (n: number) => T[], n: number): T[] {
-  let k = Math.min(n, fitting(ctx));
+export function takeWithin<T>(ctx: ReadCtx, take: (n: number) => T[], n: number, enough: (out: T[]) => boolean = () => false, spare = 0): T[] {
+  const kept = spare * DOCUMENT_SIZE;
+  let k = Math.min(n, fitting(ctx, kept));
   if (k < 1) return [];
-  let before = bytesUsed(ctx);
+  let before = ctx.meta.getTransactionMetrics();
   let out = take(k);
-  while (out.length === k && k < n) {
-    const more = Math.min(n, k + fitting(ctx, bytesUsed(ctx) - before));
-    if (more <= k) break;
-    before = bytesUsed(ctx);
+  while (out.length === k && k < n && !enough(out)) {
+    const now = ctx.meta.getTransactionMetrics();
+    const more = Math.min(n, k + fitting(ctx, kept + now.bytesRead.used - before.bytesRead.used));
+    // Small documents: their number is what runs out first (and SQLite's rows, two or three for each).
+    if (more <= k || now.documentsRead.remaining < 2 * more || now.rowsRead.remaining < 2 * (now.rowsRead.used - before.rowsRead.used)) break;
+    before = now;
     out = take(more);
     k = more;
   }
