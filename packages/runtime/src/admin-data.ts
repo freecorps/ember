@@ -237,6 +237,8 @@ export function schemaSummary(manifest: SchemaManifest) {
         return { name: i.name, kind: i.kind, fields: i.fields, ...(i.sparse ? { sparse: true } : {}), ...(c?.searchField ? { searchField: c.searchField, filterFields: c.filterFields ?? [] } : {}) };
       }),
       shard: t.shard ?? null,
+      // Copies that only their source writes: `auth:*`, and a projection's table.
+      ...(t.replica ? { readOnly: true } : {}),
       ...(t.replicated ? { replicated: { to: t.replicated.to ?? null } } : {}),
       // `.e2ee()`: what the Data Browser badges and refuses to edit (no key, no secret: the schema's own metadata).
       ...(t.e2ee ? { e2ee: { mode: t.e2ee.mode, scope: t.e2ee.scope, fields: t.e2ee.fields, wkms: t.e2ee.wkms, ...(t.e2ee.blindIndexes ? { blindIndexes: Object.keys(t.e2ee.blindIndexes) } : {}) } } : {}),

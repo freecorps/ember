@@ -218,6 +218,19 @@
         "wrangler": "^4.157.0",
       },
     },
+    "examples/webhooks": {
+      "name": "@freecorps/ember-example-webhooks",
+      "version": "0.0.0",
+      "dependencies": {
+        "@freecorps/ember-server": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "^5.20261104.1",
+        "@freecorps/ember-cli": "workspace:*",
+        "@freecorps/ember-runtime": "workspace:*",
+        "@freecorps/ember-testing": "workspace:*",
+      },
+    },
     "packages/agent": {
       "name": "@freecorps/ember-agent",
       "version": "0.11.0",
@@ -368,6 +381,37 @@
         "@freecorps/ember-server": "workspace:*",
         "wrangler": "^4.157.0",
       },
+    },
+    "packages/convex-compat": {
+      "name": "@freecorps/ember-convex-compat",
+      "version": "0.11.0",
+      "dependencies": {
+        "@freecorps/ember-client": "workspace:*",
+        "@freecorps/ember-react": "workspace:*",
+        "@freecorps/ember-values": "workspace:*",
+      },
+      "devDependencies": {
+        "@freecorps/ember-react-query": "workspace:*",
+        "@tanstack/react-query": "5",
+        "@testing-library/react": "^16.3.3",
+        "@types/react": "19",
+        "@types/react-dom": "19",
+        "convex": "1.52.0",
+        "esbuild": "0.28.2",
+        "happy-dom": "^21.0.4",
+        "react": "19",
+        "react-dom": "19",
+        "typescript": "^5.9.3",
+      },
+      "peerDependencies": {
+        "@freecorps/ember-react-query": "workspace:^",
+        "@tanstack/react-query": ">=5.89.0",
+        "react": ">=18",
+      },
+      "optionalPeers": [
+        "@freecorps/ember-react-query",
+        "@tanstack/react-query",
+      ],
     },
     "packages/dashboard-sdk": {
       "name": "@freecorps/ember-dashboard-sdk",
@@ -1175,6 +1219,8 @@
 
     "@freecorps/ember-client": ["@freecorps/ember-client@workspace:packages/client"],
 
+    "@freecorps/ember-convex-compat": ["@freecorps/ember-convex-compat@workspace:packages/convex-compat"],
+
     "@freecorps/ember-dashboard": ["@freecorps/ember-dashboard@workspace:apps/dashboard"],
 
     "@freecorps/ember-dashboard-sdk": ["@freecorps/ember-dashboard-sdk@workspace:packages/dashboard-sdk"],
@@ -1198,6 +1244,8 @@
     "@freecorps/ember-example-testing": ["@freecorps/ember-example-testing@workspace:examples/_testing"],
 
     "@freecorps/ember-example-todo": ["@freecorps/ember-example-todo@workspace:examples/todo"],
+
+    "@freecorps/ember-example-webhooks": ["@freecorps/ember-example-webhooks@workspace:examples/webhooks"],
 
     "@freecorps/ember-expo-push": ["@freecorps/ember-expo-push@workspace:packages/expo-push"],
 

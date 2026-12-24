@@ -56,7 +56,7 @@ describe("the role", () => {
     expect(await lookup(1, 7)).toEqual(found);
     await evictDurableObject(stub(1));
     expect(await lookup(1, 7)).toEqual(found);
-    expect(await onStorage(stub(1), tables)).toEqual(["_ember_gidx", "_ember_gidx_indexes", "_ember_gidx_sources", "_ember_gidx_sweep", "_ember_guard", "_ember_never", "_ember_proj", "_ember_proj_ord", "_ember_rt_meta"]);
+    expect(await onStorage(stub(1), tables)).toEqual(["_ember_gidx", "_ember_gidx_indexes", "_ember_gidx_sources", "_ember_gidx_sweep", "_ember_guard", "_ember_never", "_ember_proj", "_ember_proj_feed", "_ember_proj_news", "_ember_proj_ord", "_ember_rt_meta"]);
     expect(await rows(1, "SELECT k, v FROM _ember_rt_meta ORDER BY k")).toEqual([["dir_layout", JSON.stringify({ layout: "buckets", n: N, incarnation: "inc-1" })], ["dir_role", "gidx:1"], ["rt_schema", "dir"]]);
   });
 
@@ -179,6 +179,12 @@ describe("the limits", () => {
     const take = async (n: number, call: () => Promise<{ ok: boolean }>) => (await Promise.all(Array.from({ length: n }, call))).filter((r) => r.ok).length;
     expect(await take(GIDX_LIMITS.lookups + 50, () => lookup(b, 1))).toBe(GIDX_LIMITS.lookups);
     expect(await take(GIDX_LIMITS.deliveries + 50, () => receive(b))).toBe(GIDX_LIMITS.deliveries);
+    // An app that lists a projection all the time does not keep `global:main` from its rows, nor an operator from a `forget`.
+    const proj = "00000000000000b2";
+    const s = stub(b) as unknown as Shard;
+    const list = async () => s.projRead({ ...L, b, q: { kind: "get", proj, build: 1, version: 1, shards: [] } as never });
+    expect(await take(GIDX_LIMITS.reads + 50, list)).toBe(GIDX_LIMITS.reads);
+    expect(await take(GIDX_LIMITS.pulls + 50, async () => s.projPull({ ...L, b, proj, version: 1, ask: { token: null, follow: true } }))).toBe(GIDX_LIMITS.pulls);
     const shed = await lookup(b, 1);
     expect(shed).toMatchObject({ ok: false, code: "DirectoryBusy", reason: "lookups" });
     expect((shed as { retryAfterMs: number }).retryAfterMs).toBeGreaterThanOrEqual(1000);

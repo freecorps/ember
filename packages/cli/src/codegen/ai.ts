@@ -24,10 +24,12 @@ const RULES = `## Rules of Ember (read before writing functions)
 - After changing \`ember/\`, run \`ember codegen\` (the dev server does it) and fix its warnings: \`any\`/\`unknown\` results and undeclared errors.
 `;
 
-function table(name: string, t: { document: Shape; variants?: Shape[]; indexes?: Array<{ kind: string; name: string; fields: string[]; sparse?: boolean }> }): string {
+function table(name: string, t: { document: Shape; variants?: Shape[]; indexes?: Array<{ kind: string; name: string; fields: string[]; sparse?: boolean }>; replica?: { source: string } }): string {
   // Sparse: a scan of it only sees documents with every field present.
   const idx = (t.indexes ?? []).map((i) => `- \`${i.name}\` (${i.kind === "db" ? "" : `${i.kind}: `}${i.fields.join(", ")}${i.sparse ? "; sparse: only documents with every field" : ""})`);
-  return `### \`${name}\`\n\n\`\`\`ts\n${shapeToTs(t.variants ? { kind: "union", members: t.variants } : t.document)}\n\`\`\`\n${idx.length ? `\nIndexes:\n${idx.join("\n")}\n` : ""}`;
+  // docs/design/projections.md §2.1: the table of a projection with `to`.
+  const note = t.replica?.source === "projection" ? "\nRead-only, in `global:main` alone (`shard: \"global\"`): one row per shard that its projection covers. Rows may be missing, and the table does not say so: `ctx.directory.projection` does.\n" : "";
+  return `### \`${name}\`\n\n\`\`\`ts\n${shapeToTs(t.variants ? { kind: "union", members: t.variants } : t.document)}\n\`\`\`\n${idx.length ? `\nIndexes:\n${idx.join("\n")}\n` : ""}${note}`;
 }
 
 export function aiGuidelines(manifest: EmberManifest, contracts: Map<string, string>): string {

@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import type { ForeignIds, ImportExportPage, ImportFileRow, ImportMeta, SchemaManifest } from "@freecorps/ember-server";
+import { isProjectionTable, type ForeignIds, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
 import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
 import { AdminClient, type ImportTarget } from "./import-convex.ts";
@@ -58,6 +58,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         await zip.add(`shards/${b64url(shard)}/${t.name}/documents.jsonl`, pages(shard, t.name, (k) => (n += k)));
         entry.tables[t.name] = n;
       }
+      if (meta.projections?.length) log(`${shard}: ${meta.projections.join(", ")} left out: a projection's rows are other shards', and come back by themselves`);
       if (meta.files) {
         let n = 0;
         const rows = pages(shard, "_storage", (k) => (n += k));
@@ -128,7 +129,9 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
         r.skippedTables.push(t);
         return false;
       });
-      if (r.skippedTables.length) log(`warning: ${s.name}: tables not in ember/schema.ts, not imported: ${r.skippedTables.join(", ")}`);
+      const own = r.skippedTables.filter((t) => !isProjectionTable(t));
+      if (own.length < r.skippedTables.length) log(`${s.name}: ${r.skippedTables.filter(isProjectionTable).join(", ")} not imported: a projection's rows come back by themselves, from the index buckets`);
+      if (own.length) log(`warning: ${s.name}: tables not in ember/schema.ts, not imported: ${own.join(", ")}`);
       await admin.call("POST", "/api/_ember/import/begin", { shard: s.name, tables, ...(s.foreignIds ? { foreignIds: s.foreignIds } : {}) });
       for (const t of tables) {
         const key = `${s.name}\u0000${t}`;

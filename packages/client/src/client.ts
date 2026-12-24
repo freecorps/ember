@@ -286,6 +286,12 @@ export function optimisticUpdatesFor(...entries: OptimisticEntry[]): Record<stri
 
 export interface MutationOptions<Args = Record<string, unknown>> extends ShardOptions {
   optimisticUpdate?: OptimisticUpdate<Args>;
+  /**
+   * For `@freecorps/ember-convex-compat`: asked once the optimistic update ran for the first time. An error: the call
+   * rejects with it, and nothing is sent.
+   * @internal
+   */
+  veto?: () => unknown;
 }
 
 export type ShardConnectionState = "idle" | "connecting" | "open" | "waiting" | "offline";
@@ -432,6 +438,8 @@ interface Conn {
   fence?: string | undefined;
   /** An `auth` with a token went out, and nothing says that the shard answered all of them. */
   unsure?: boolean;
+  /** `retryRefusedAuth`: the marker sent after the last `auth` of the same user, and its token: its answer says it is accepted. */
+  proof?: readonly [id: string, token: string] | undefined;
   shard: string;
   ws: WebSocketLike | null;
   gen: number;
@@ -1364,8 +1372,12 @@ export class EmberClient {
     this.authMoved();
   }
 
+  /** The last token the server said it takes. */
+  private lastAccepted: string | null | undefined;
+
   /** The server accepted `token`: if it had refused it before, it does no more, and the sockets it was refused on get it again. */
   private accepted(token: string | null | undefined): void {
+    this.lastAccepted = token;
     if (!token || token !== this.refused) return;
     // One that a socket keeps refusing (HTTP takes it) is not sent to it at every call.
     for (const { tokenRefused, bad } of this.conns.values()) if (tokenRefused && bad?.token === token && Date.now() < bad.until) return;
@@ -1813,6 +1825,8 @@ export class EmberClient {
     const { gen } = conn;
     if (out) this.send(conn, { t: "auth", token: null });
     this.send(conn, { t: "auth", token });
+    // (Whether a renewed token is good, nothing else says: no write waits for it.)
+    conn.proof = renewal && this.options.retryRefusedAuth ? [this.marker(conn), token] : undefined;
     // (A tab's socket through its leader closes itself instead, for another user's.)
     if (gen !== conn.gen) return;
     // Channels the shard refused (another identity may be let in) try again after it.
@@ -1859,7 +1873,12 @@ export class EmberClient {
 
   /** What a frame with a qid says of the `auth` frames before it. True: it answers a marker. */
   private answered(conn: Conn, id: string, snap: boolean): boolean {
-    const { fence, next } = conn;
+    const { fence, next, proof } = conn;
+    if (id === proof?.[0]) {
+      conn.proof = undefined;
+      this.accepted(proof[1]);
+      return true;
+    }
     if (id === fence) conn.fence = undefined;
     else if (next) {
       const sub = conn.qids.get(id);
@@ -1874,7 +1893,7 @@ export class EmberClient {
     // One replaced since: nobody waits for it.
     if (conn.fence !== undefined || conn.lastToken === null) return;
     const asked = conn.next;
-    conn.next = undefined;
+    conn.next = conn.proof = undefined;
     if (asked) conn.unsure = false;
     // #217 b4 (§5.1): refused as revoked (a token issued before a revocation): again with a fresh token, with backoff.
     if ((m.revoked === true || this.options.retryRefusedAuth) && this.retryRevoked(conn)) {
@@ -3283,6 +3302,8 @@ export class EmberClient {
         }
       } else put();
       if (p.update) this.recompute();
+      const no = opts?.veto?.();
+      if (no) return this.drop(p, no as EmberError);
       send();
       this.emitState();
     });

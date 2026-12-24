@@ -114,19 +114,26 @@ export function replicaTableManifest(spec: ReplicaTableSpec): TableManifest {
  */
 export function withReplicas<S extends SchemaDefinition<GenericTables, GenericShards>>(schema: S, specs: readonly ReplicaTableSpec[] | undefined): S {
   if (!specs?.length) return schema;
-  const base = schema.manifest;
-  const tables: Record<string, TableManifest> = { ...base.tables };
+  const tables: Record<string, TableManifest> = {};
   for (const spec of specs) {
-    if (tables[spec.name]) throw new Error(`Replica table ${spec.name} is declared twice (or collides with a table)`);
+    if (tables[spec.name] || schema.manifest.tables[spec.name]) throw new Error(`Replica table ${spec.name} is declared twice (or collides with a table)`);
     tables[spec.name] = replicaTableManifest(spec);
   }
+  const replicaKinds = Object.fromEntries(specs.flatMap((s) => (s.shardKind === undefined ? [] : [[s.name, s.shardKind]])));
+  return Object.assign(withTables(schema, tables), { replicaKinds });
+}
+
+/** @internal The schema with these tables added to its manifest. Without any, the schema itself. */
+export function withTables<S extends SchemaDefinition<GenericTables, GenericShards>>(schema: S, added: Record<string, TableManifest>): S {
+  if (!Object.keys(added).length) return schema;
+  const base = schema.manifest;
+  const tables: Record<string, TableManifest> = { ...base.tables, ...added };
   const { hash: _h, version: _v, ...rest } = base;
   const body: Omit<SchemaManifest, "hash" | "version"> = { ...rest, tables };
   const hash = manifestHash(body);
   const manifest: SchemaManifest = Object.freeze({ version: hash, hash, ...body });
   const out = Object.create(Object.getPrototypeOf(schema) as object) as S;
-  const replicaKinds = Object.fromEntries(specs.flatMap((s) => (s.shardKind === undefined ? [] : [[s.name, s.shardKind]])));
-  Object.assign(out, schema, { manifest, replicaKinds });
+  Object.assign(out, schema, { manifest });
   return out;
 }
 
@@ -424,13 +431,20 @@ type ReplicaDb = {
   query(t: string): { withIndex(i: string, f: (q: { eq(f: string, x: unknown): unknown }) => unknown): { first(): { _id: string } | null } };
 };
 
-/** The applier functions `replicaApplyFunction` made (registered functions are frozen: no flag on them). */
+/** The applier functions `registerApplier` was given (registered functions are frozen: no flag on them). */
 const APPLIERS = new WeakSet<object>();
 
 /** @internal The engine gives the applier (and only it) a writer that may write replica tables, plus `ctx[REPLICA_SQL]`. */
 export const isReplicaApplier = (fn: unknown): boolean => typeof fn === "object" && fn !== null && APPLIERS.has(fn);
 /** @internal */
+export function registerApplier<F extends object>(fn: F): F {
+  APPLIERS.add(fn);
+  return fn;
+}
+/** @internal */
 export const REPLICA_SQL = Symbol("ember.replicaSql");
+/** @internal With it: `(fn) => T`, a part of the applier's transaction that is undone alone when it throws. */
+export const REPLICA_PART = Symbol("ember.replicaPart");
 /** @internal The applier's insert that keeps the source's `_id` and `_creationTime` (`.replicated()` tables). */
 export const REPLICA_INSERT = Symbol("ember.replicaInsert");
 
@@ -676,12 +690,10 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
  * the Worker's own code (the source's drain, the admin endpoints, `@freecorps/ember-testing`) calls it.
  */
 export function replicaApplyFunction(manifest: () => SchemaManifest) {
-  const fn = internalMutationGeneric({
+  return registerApplier(internalMutationGeneric({
     args: { source: v.string(), prev: v.optional(v.number()), rows: v.optional(v.array(v.any())), snapshot: v.optional(v.any()), pull: v.optional(v.any()) },
     handler: (ctx, args) => applyArgs(ctx as unknown as Record<string | symbol, unknown>, args as unknown as ReplicaApplyArgs, manifest()),
-  });
-  APPLIERS.add(fn);
-  return fn;
+  }));
 }
 
 // ------------------------------------------------------------------------------------------------ cost (L5)
