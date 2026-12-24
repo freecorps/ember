@@ -18,6 +18,7 @@ import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 import { addersOf, appStates, chainFns, isMadeWith, keepsOf, otherUses, runsWith, TRIGGER_CTX, triggerReads, writtenBy } from "./builders.ts";
 import { componentRuns } from "./callers.ts";
 import { classesOf } from "./classes.ts";
+import { Loads } from "./loads.ts";
 import { ctxPathOf, Packaged } from "./packaged.ts";
 import { readsOfState, type BuilderStates } from "./states.ts";
 
@@ -84,6 +85,10 @@ interface Watch {
   from: ReadonlySet<BuilderKind | "host">;
   /** Only a `db` that this `Triggers` wraps fires one, and the triggers of the others are followed too. */
   by?: ts.VariableDeclaration;
+  /** What is defined in these files fires none of its triggers. */
+  notIn?: ReadonlySet<ts.SourceFile>;
+  /** The file whose functions are followed next. */
+  file?(sf: ts.SourceFile): void;
   /** A write through a `db` that fires no triggers. */
   write?(name: string, call: ts.CallExpression, method: string): void;
   /** A `ctx` or a `db` goes where it is not followed; `keeps`: what every `ctx` in it has of the builders. */
@@ -141,7 +146,13 @@ function follow(a: Analysis, watch: Watch): void {
   let isOther = false;
   const tellLost: NonNullable<Watch["lost"]> = (...x) => void (isOther || watch.lost?.(...x));
   /** Whether a `db` that a `Triggers` wraps fires the triggers that are asked about. */
-  const firedBy = (d: ts.VariableDeclaration | boolean): boolean => !!d && (!watch.by || d === watch.by);
+  const firedBy = (d: ts.VariableDeclaration | boolean): boolean => !!d && (!watch.by || d === watch.by) && !(file && watch.notIn?.has(file));
+  /** The file of the function that is followed. */
+  let file: ts.SourceFile | undefined;
+  const enter = (sf: ts.SourceFile | undefined): void => {
+    file = sf;
+    if (sf) watch.file?.(sf);
+  };
   const runsIn = (builder: ts.Expression): { refuses: boolean; fires: boolean } => {
     const { refuses, fires } = runsWith(a, builder);
     return { refuses, fires: firedBy(fires) };
@@ -852,7 +863,8 @@ function follow(a: Analysis, watch: Watch): void {
     const isCtx = (u: ts.Type): boolean => (u.isUnionOrIntersection() ? u.types.some(isCtx) : ["db", "runMutation", "ctx"].some((k) => !!a.checker.getPropertyOfType(u, k)));
     return isCtx(t);
   };
-  a.eachFile(visit);
+  a.eachFile((sf) => (enter(sf), visit(sf)));
+  enter(undefined);
   if (watch.of) {
     const { of } = watch;
     a.each(a.triggerRegistrations, (r) => r.call, (r) => void (r.fn && start(r.fn, r.call, true, own)));
@@ -869,6 +881,7 @@ function follow(a: Analysis, watch: Watch): void {
   if (watch.other)
     for (const u of otherUses(a)) {
       if (!watch.from.has(u.kind)) continue;
+      enter(u.at.getSourceFile());
       const { refuses, fires } = u.builder && u.kind === "mutation" ? runsIn(u.builder) : { refuses: false, fires: false };
       // (A record, or another name: the functions are where it is called.)
       const p = u.at.parent;
@@ -1090,4 +1103,70 @@ export function triggersItem(a: Analysis): void {
   if (others.size) parts.push(`${others.size === 1 ? "One may write" : `${others.size} may write`} to a table whose trigger is of another \`Triggers\` than the one that wraps their \`ctx.db\` (${[...reached].join(", ")}). In Convex that trigger did not run then, and in Ember it does: ${list([...others])}. Decide whether it may run there`);
   if (twice.length) parts.push(`${twice.join(", ")}: more than one \`Triggers\` has a trigger on it. In Convex a write runs those of the one it is wrapped with, and in Ember all of them`);
   a.find(at, writes.length || others.size || twice.length ? "manual" : "review", "trigger-builder", parts.join(". "));
+}
+
+/** What may write, by the file it is defined in; `call`, `method`: the write, when it was found. */
+interface Writer {
+  name: string;
+  file: ts.SourceFile | undefined;
+  call?: ts.CallExpression;
+  method?: string;
+  /** Its handler was not found, and it has an item for that. */
+  unread?: boolean;
+}
+/** The writes that run no trigger of `by`, the ones of the functions in `notIn` too. */
+function writersWithout(a: Analysis, by: ts.VariableDeclaration, notIn: ReadonlySet<ts.SourceFile>): Map<string, Writer> {
+  const out = new Map<string, Writer>();
+  let file: ts.SourceFile | undefined;
+  const add = (name: string, call?: ts.CallExpression, method?: string, unread?: boolean): void => void out.set(`${name} ${call ? a.where(call) : ""} ${call?.pos}`, { name, file, ...(call ? { call } : {}), ...(method ? { method } : {}), ...(unread ? { unread } : {}) });
+  follow(a, {
+    from: new Set(["mutation"]),
+    by,
+    notIn,
+    file: (sf) => void (file = sf),
+    write: add,
+    lost: (name) => add(name),
+    unread: (name, _kind, fires, isRun, call) => void (isRun && !fires && add(name, call, undefined, true)),
+    other: (name, _kind, fires) => void (fires || add(name)),
+  });
+  return out;
+}
+
+/**
+ * The items about triggers that Convex did not always load. There one runs when the file that registers it was loaded with the function
+ * that writes, and in Ember for every write. (Registered in the file of the `Triggers`, it is there wherever that wraps.)
+ */
+export function unloadedTriggersItems(a: Analysis): void {
+  const loads = new Loads(a);
+  for (const s of new Set(a.triggerRegistrations.map((r) => r.registry))) {
+    const by = s.valueDeclaration;
+    if (!by || !ts.isVariableDeclaration(by)) continue;
+    const own = a.triggerRegistrations.filter((r) => r.registry === s);
+    const away = new Map<ts.SourceFile, Set<ts.SourceFile>>();
+    for (const at of new Set(own.map((r) => r.call.getSourceFile()))) {
+      const without = new Set<ts.SourceFile>();
+      a.eachFile((sf) => void (loads.with(sf).has(at) || without.add(sf)));
+      if (at !== by.getSourceFile()) away.set(at, without);
+    }
+    if (!away.size) continue;
+    const before = writersWithout(a, by, new Set());
+    const writers = [...writersWithout(a, by, new Set([...away.values()].flatMap((x) => [...x])))].filter(([key]) => !before.has(key)).map(([, w]) => w);
+    for (const [at, without] of away) {
+      const regs = own.filter((r) => r.call.getSourceFile() === at);
+      const on = new Set(regs.map((r) => r.table));
+      // (A write may run one through another's: that of `loans` writes to `events`.)
+      const tables = new Set(on);
+      for (let n = -1; n !== tables.size; ) {
+        n = tables.size;
+        for (const r of own) if (r.call.getSourceFile() !== at && r.fn && [...writtenBy(a, r.fn, 0)].some((t) => t === undefined || tables.has(t))) tables.add(r.table);
+      }
+      const names = new Set<string>();
+      const what = `${regs.length > 1 ? "triggers" : "the trigger"} on ${[...on].map((t) => `\`${t}\``).join(", ")}`;
+      for (const w of writers) {
+        if (!w.file || !without.has(w.file) || (w.call && w.method && !mayBeOf(a, w.call, w.method, tables))) continue;
+        if (!w.unread || !a.addToUnread(w.call!, `. Its file does not load \`${a.where(regs[0]!.call)}\`, so in Convex it ran without ${what} registered there, and in Ember it runs with it`)) names.add(w.name);
+      }
+      if (names.size) a.find(regs[0]!.call, "manual", "trigger-builder", `this file registers ${what}. In Convex a trigger runs only for a function whose own file loads the one that registers it, by its imports, and in Ember for every write to its table. ${names.size === 1 ? "This may write there from a file that" : `These ${names.size} may write there from files that`} did not load it for sure (an \`import()\` may not run, and one that is only of types is left out): ${list([...names])}. Decide whether ${regs.length > 1 ? "the triggers" : "the trigger"} may run there`);
+    }
+  }
 }

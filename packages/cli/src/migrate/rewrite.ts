@@ -1023,7 +1023,6 @@ export class FileRewriter {
     const used = new Map<string, number>();
     const registries = new Set<ts.Symbol>();
     for (const r of regs) {
-      registries.add(r.registry);
       const stmt = r.call.parent;
       const fnExpr = r.call.arguments[1] && skipOuter(r.call.arguments[1]);
       if (!stmt || !ts.isExpressionStatement(stmt) || stmt.parent !== sf || !r.fn || !fnExpr || !isFnNode(fnExpr)) {
@@ -1080,7 +1079,11 @@ export class FileRewriter {
       this.st.triggers.push({ module: this.rel.replace(/\.(ts|tsx|js|mjs)$/, ""), name, table: r.table });
       this.count("triggers.register → export (ember/triggers.ts)");
     }
-    // The registry itself goes once nothing else uses it.
+    // The registry itself goes once nothing else uses it. (One that others register on too, when all of them went.)
+    for (const r of this.a.triggerRegistrations) {
+      const by = r.registry.valueDeclaration;
+      if (by?.getSourceFile() === sf && (r.call.getSourceFile() === sf || (ts.isVariableDeclaration(by) && this.a.registrationsMove(by)))) registries.add(r.registry);
+    }
     for (const s of registries) {
       const d = s.valueDeclaration;
       const stmt = d?.parent?.parent;
