@@ -60,6 +60,7 @@ const WORKSPACE_WEIGHTS: Record<string, { weight: number; workerd?: boolean; slo
   "@freecorps/ember-presence": { weight: 6, workerd: true },
   "@freecorps/ember-flags": { weight: 6, workerd: true },
   "@freecorps/ember-example-email-lite": { weight: 6, workerd: true },
+  "@freecorps/ember-example-webhooks": { weight: 6 },
   "@freecorps/ember-audit": { weight: 5, workerd: true },
   "@freecorps/ember-analytics": { weight: 5, workerd: true },
 };
