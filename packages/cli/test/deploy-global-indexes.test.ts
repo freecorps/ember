@@ -299,16 +299,16 @@ describe("projections", () => {
     const w = await world();
     await w.run([], {}, [summary()]);
     const [was, next] = [summary(), summary({ version: 2 })];
-    let polls = 0;
+    let since: number | null = null;
     const at: number[] = [];
-    w.live.onLive = async (apply) => { const r = await apply(); if (!polls) w.live.projections = [was]; return r; };
+    w.live.onLive = async (apply) => { const r = await apply(); if (since === null) (since = w.clock.now), (w.live.projections = [was]); return r; };
     w.buckets.before = (b) => {
-      if (!b.ops.length && ++polls === 3) w.live.projections = [next];
+      if (since !== null && w.clock.now >= since + 1_500) w.live.projections = [next];
       if (b.ops[0]?.op === "announce") at.push(w.live.projections[0]!.version);
     };
     await w.run([], {}, [next]);
-    expect(polls).toBeGreaterThan(3);
-    expect(at.every((v) => v === 2)).toBe(true);
+    expect(at.length).toBeGreaterThan(0);
+    expect(new Set(at)).toEqual(new Set([2]));
   });
 
   it("a registry that lost its rows is no reason to leave a projection's in the buckets: the version in service names the build", async () => {

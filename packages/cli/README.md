@@ -140,8 +140,12 @@ Between the deploy and the end of a projection's build:
 - `list` shows the rows that have arrived so far, and every answer says `complete: false`. After a raised `version` a list
   starts empty: the rows of the old one are not shown to the new code.
 - `ember index status` says `building`, and exits 1. If the walk stopped or a shard is not done, the deploy names it as a
-  warning and does not fail, and `ember index ready <name>` goes on.
-- The deploy ends with `projections: <name>: complete`. From then on `complete` is true, but for an answer that misses a shard whose `map` never worked.
+  warning, and `ember index ready <name>` goes on. The deploy does not fail for it, except with `--rebuild-index`, which then exits 1.
+- The deploy ends with `projections: <name>: complete`. From then on `complete` is true, except while a shard has no row of
+  this `version`: its `map` never worked, or worked only for the `version` before. If that is so at the end of the build, the
+  deploy says "`<name>` is built, but `map` fails in ..." instead, and `--rebuild-index` exits 1; `status` names such shards at any time.
+- A deploy that builds a global index too completes the projection when the index is done, which takes every shard. To have the
+  projection earlier, run `ember index ready <name>` meanwhile: it asks the shards of that kind alone.
 
 ## MCP server
 
