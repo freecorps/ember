@@ -12,7 +12,7 @@
 // function as it was, with a manual item that says what to do. A variable of the function itself (`const p = load(ctx)`)
 // is judged by started.ts alone.
 import ts from "typescript";
-import { forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { repeatable, type Cache } from "./caches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
@@ -742,7 +742,7 @@ export class Held {
   }
   /** Whether something that runs between `d` and `r` may write a variable or call a function (a loop may come round again). */
   private changedBetween(d: ts.VariableDeclaration, r: ts.Node, f: FnNode): boolean {
-    for (let p = r; p !== f && p.parent; p = p.parent) if (isLoop(p) && !(p.pos <= d.pos && p.end >= d.end)) return true;
+    for (let n = r, p = n.parent; n !== f && p; n = p, p = p.parent) if ((isLoop(p) && !(p.pos <= d.pos && p.end >= d.end)) || isForOver(p, n, d)) return true;
     let hit = false;
     const visit = (n: ts.Node): void => {
       if (hit || n.end <= d.end || n.pos >= r.pos) return;
