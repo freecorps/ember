@@ -62,15 +62,14 @@ export async function answerToken(path: string, response: Response): Promise<unk
 
 /**
  * Tells `minted` the claims of the JWT that `response` hands out, after the answer (`ctx.waitUntil`; without one, never):
- * that JWT's own claims, and nothing of the request. Not told: `?renewal=1`, a client that says its sockets are open
- * (only a hint: without it a shard that is awake is asked once more), and `?disableCookieCache=true`, another
- * deployment's check of a session (`remoteAuth`), whose shards are not here.
+ * that JWT's own claims, and nothing of the request. Not told: `?disableCookieCache=true`, another deployment's check of
+ * a session (`remoteAuth`), whose shards are not here.
  */
 export function tellMinted(request: Request, response: Response | null, basePath: string, prewarm: PrewarmOption | undefined, ctx: WaitUntil | undefined, minted: Minted | undefined): void {
   if (!minted || prewarm === false || response?.status !== 200 || request.method !== "GET" || typeof ctx?.waitUntil !== "function") return;
   const url = new URL(request.url);
   const route = url.pathname.startsWith(basePath) ? url.pathname.slice(basePath.length) : url.pathname;
-  if (!mintsJwt(route, response) || url.searchParams.get("renewal") === "1" || url.searchParams.get("disableCookieCache") === "true") return;
+  if (!mintsJwt(route, response) || url.searchParams.get("disableCookieCache") === "true") return;
   ctx.waitUntil(
     // The body is cloned before this returns: the answer is still unread.
     answerToken(route, response)

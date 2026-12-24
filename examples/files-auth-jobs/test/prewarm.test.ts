@@ -29,12 +29,10 @@ async function signUp() {
 const newOrg = async (session: string) => (await auth("/organization/create", { session, body: { name: "O", slug: `pw-${crypto.randomUUID().slice(0, 8)}` } })).json.id as string;
 
 describe("pre-warm of the tenant's shard (#243)", () => {
-  it("sign-in and a change of organization wake each organization's shard once; a renewal and a second token do not", async () => {
+  it("sign-in and a change of organization wake each organization's shard once in the window; a second token does not", async () => {
     const session = await signUp();
     const [a, b] = [await newOrg(session), await newOrg(session)];
     // `create` made `b` the active one; no JWT was handed out yet, so no shard was woken.
-    expect([await woken(a), await woken(b)]).toEqual([0, 0]);
-    expect((await auth("/token?renewal=1", { session })).status).toBe(200);
     expect([await woken(a), await woken(b)]).toEqual([0, 0]);
     for (let i = 0; i < 3; i++) expect(orgOf((await auth("/token", { session })).json.token)).toBe(b);
     expect([await woken(a), await woken(b)]).toEqual([0, 1]);

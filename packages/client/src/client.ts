@@ -54,12 +54,8 @@ export type WebSocketConstructor = new (url: string) => WebSocketLike;
  * (`revoked: true`), so a cached or Worker-refreshed JWT may predate the revocation; a fetcher that can should skip its
  * cache and mint at the Auth DO (`EmberAuthClient.fetchToken`, `/token` with `x-ember-grant: none`). A fetcher that
  * ignores it still works: the retries back off.
- *
- * `renewal` (#243): the token is about to end and a socket is open, so the shard is awake. A fetcher that calls
- * `/api/auth/token` may say so (`?renewal=1`, as `EmberAuthClient.fetchToken` does), and the Worker does not wake the
- * tenant's shard for it. Only a hint: a fetcher that ignores it costs one more request to the shard.
  */
-export type AuthTokenFetcher = (opts?: { fresh?: boolean; renewal?: boolean }) => Promise<string | null | undefined> | string | null | undefined;
+export type AuthTokenFetcher = (opts?: { fresh?: boolean }) => Promise<string | null | undefined> | string | null | undefined;
 
 export interface EmberClientOptions {
   /** Deployment URL: `https://app.example.com` (or `wss://...`). Sockets go to `/ws`, one-shots to `/api/*`. */
@@ -1399,7 +1395,7 @@ export class EmberClient {
    * The fetcher's token, one fetch in flight at a time. `fresh` (a refusal as revoked) never joins a plain fetch in
    * flight (it may answer a token from before the revocation); a plain fetch joins either.
    */
-  private fetchToken(fresh = false, renewal = false): Promise<string | null> {
+  private fetchToken(fresh = false): Promise<string | null> {
     if (!this.authFetcher) {
       // A request goes out anonymously: signing in later is an identity change.
       this.answeredAs ??= "anon";
@@ -1414,8 +1410,8 @@ export class EmberClient {
     let settled = false;
     p = (async () => {
       try {
-        // Called with no argument but for these two: a fetcher written before them sees what it always saw.
-        const t = (await (fresh ? fetcher({ fresh: true }) : renewal ? fetcher({ renewal: true }) : fetcher())) ?? null;
+        // Called with no argument unless fresh: a fetcher written before the option sees what it always saw.
+        const t = (await (fresh ? fetcher({ fresh: true }) : fetcher())) ?? null;
         // A fetch started later answered first (a fresh one overtaking a plain one): its token stays.
         if (gen === this.authGen && seq > this.tokenApplied) {
           this.tokenApplied = seq;
@@ -1714,15 +1710,13 @@ export class EmberClient {
       this.refreshTimer = null;
       // A retry waits for the network and the screen (`onConnectivity`).
       if (this.refreshMisses && (this.hidden || !this.online)) this.refreshOwed = true;
-      // A token about to end, and a socket that runs with it: a renewal. (One long over, as after a night asleep, is not:
-      // its sockets may be gone and the shard asleep.)
-      else void this.reauthAll(!!this.token && !this.expired() && [...this.conns.values()].some((c) => c.ready));
+      else void this.reauthAll();
     }, delay);
   }
 
   /** Fetch a token and send it on every open socket (`{t:"auth"}`; `token: null` when there is none: sign out). */
-  private async reauthAll(renewal = false): Promise<void> {
-    const asked = this.fetchToken(false, renewal);
+  private async reauthAll(): Promise<void> {
+    const asked = this.fetchToken();
     const seq = this.tokenSeq;
     try {
       await asked;

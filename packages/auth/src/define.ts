@@ -152,8 +152,8 @@ export interface EmberAuthExtras {
    */
   refresh?: RefreshSettings;
   /**
-   * Wake the caller's tenant shard when an answer hands out a JWT (`/token`, `/get-session`): after a sign-in, a change of
-   * the active organization or a renewal, it is awake by the app's first query. `{ "<shard kind>": "<claim>" }`, as in
+   * Wake the caller's tenant shard when an answer hands out a JWT (`/token`, `/get-session`): after a sign-in or a change of
+   * the active organization, it is awake by the app's first query. `{ "<shard kind>": "<claim>" }`, as in
    * `shard: { org: fromAuth("org") }`; default `{ org: "org" }`, in an app that has the kind. `false`: never. It costs one
    * request to the shard, at most once per 30 s and shard in each Worker isolate, after the answer. A kind listed here is
    * woken for every user with the claim, which makes a shard that has never been used: list only kinds the app opens with.

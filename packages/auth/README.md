@@ -409,10 +409,9 @@ migrated, and that secret fields are hidden.
 - **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
   wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
   awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.
+  A tab that stays open renews its JWT every `jwtTtl` (5 minutes by default), and each time is one such request.
   Set `ember: { prewarm: { tenant: "tenantId" } }` (shard kind: claim) when your tenant is not the `org` claim in the
-  `org` shard, or `ember: { prewarm: false }` to turn it off. If you wrote the client's `auth` function yourself, pass its
-  mark on so that open tabs do not ask for nothing:
-  `o?.renewal` is true for a token that is only being renewed, and the URL is then `/api/auth/token?renewal=1`.
+  `org` shard, or `ember: { prewarm: false }` to turn it off.
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with

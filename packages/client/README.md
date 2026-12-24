@@ -59,9 +59,6 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   nothing newer to send, is `"refused"`. A token past its `exp` that the source did not renew yet is `"authenticated"`
   with `refreshing: true` (the source is asked again, later each time). When the source starts to answer for someone
   else, the open sockets are given the new token before anybody is told, and the status is `"loading"` until each has it.
-- The `auth` function is called with `{ fresh: true }` after a refusal as revoked (skip your cache), and with
-  `{ renewal: true }` when the token is about to end and a socket is open: put `?renewal=1` on `/api/auth/token` then, and
-  the server does not wake the organization's shard for a tab that is only staying signed in. Both may be ignored.
 - `mutateOverHttp(client, ref, args, { shard }?)`: a mutation as one `POST`, for scripts, servers and a page about to
   go. See "Mutations over HTTP".
 - Errors: `EmberError` (`code`, `data`, `kind: "app" | "system"`), `isError(e, ref, code)`, `isAppError`, `errorRef`.

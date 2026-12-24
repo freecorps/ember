@@ -47,16 +47,10 @@ describe("ember.prewarm (#243)", () => {
         }
       });
 
-      it("Better Auth ignores the renewal mark, and a marked renewal tells nothing; any other value is no mark", async () => {
+      it("a parameter that /token does not know changes nothing; another deployment's check of the session tells nothing", async () => {
         const { session, org, a } = await world(lazy);
-        const marked = await ask(a, "/api/auth/token?renewal=1", bearer(session));
-        expect(marked).toMatchObject({ status: 200, told: [] });
-        const plain = await ask(a, "/api/auth/token?renewal=0&whatever=x", bearer(session));
-        expect(plain.told).toEqual([[expect.objectContaining({ org }), { org: "org" }]]);
-        const claims = (t: string) => { const { iat: _i, exp: _e, ...c } = JSON.parse(atob(t.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))); return c; };
-        expect(claims(marked.json!.token!)).toEqual(claims(plain.json!.token!));
-        // Another deployment's check of the session (remoteAuth).
-        expect((await ask(a, "/api/auth/token?disableCookieCache=true", bearer(session))).told).toEqual([]);
+        expect((await ask(a, "/api/auth/token?whatever=x", bearer(session))).told).toEqual([[expect.objectContaining({ org }), { org: "org" }]]);
+        expect(await ask(a, "/api/auth/token?disableCookieCache=true", bearer(session))).toMatchObject({ status: 200, told: [] });
       });
 
       it("an answer that hands out no JWT tells nothing, whatever the request carries", async () => {

@@ -115,7 +115,7 @@ export function createAuth(opts: AuthOptions) {
      * server answered 401: the session ended). Any other failure (network, 5xx) throws: the client keeps the token it
      * has and tries again, and the identity does not change (null would read as a sign-out and lock the E2EE keys).
      */
-    async fetchToken(o?: { fresh?: boolean; renewal?: boolean }): Promise<string | null> {
+    async fetchToken(o?: { fresh?: boolean }): Promise<string | null> {
       if (!session) return null;
       if (!o?.fresh && jwt && jwt.expiresAt - REFRESH_MARGIN_MS > Date.now()) return jwt.token;
       const used = session;
@@ -123,7 +123,7 @@ export function createAuth(opts: AuthOptions) {
         for (let tries = 0; ; tries++) {
           const before = resets;
           const mine = ++mints;
-          const { data } = await call(o?.renewal ? "/token?renewal=1" : "/token", undefined, o?.fresh ? (grantSeen ? "none" : null) : grant);
+          const { data } = await call("/token", undefined, o?.fresh ? (grantSeen ? "none" : null) : grant);
           const token = data?.token;
           if (!token) return null;
           // A reset arrived while it was in flight: its claims may predate our write, so it is minted again; past the

@@ -61,8 +61,7 @@ if (r.status === "granted") {
   Until NetInfo's first answer the network is taken as online (the cold start connects at once); after it,
   `isOnline()` is what NetInfo last said.
 - `createEmberAuthClient({ url })` / `EmberAuthClient`: `signUpEmail`, `signInEmail`, `signOut`, `getSession`,
-  `fetchToken` (short JWTs minted from the stored session; pass it as `auth`, and it hands `EmberClient`'s `fresh` and
-  `renewal` on to the server), `subscribe` / `getState`; `bindEmberAuth(client, auth)`.
+  `fetchToken` (short JWTs minted from the stored session), `subscribe` / `getState`; `bindEmberAuth(client, auth)`.
   Concurrent `getSession()` calls share one `/get-session`, and a `fetchToken()` made meanwhile (the app start) waits
   for it and takes the JWT Better Auth sends in `set-auth-jwt` instead of calling `/token` too (only while the session
   the request was sent with is still the current one). Binding the same client and auth client twice (`createEmberClient`
