@@ -41,7 +41,7 @@ const root = (s: DurableObjectState, persisted = true, host: Partial<RootHost> =
 const indexBucket = (s: DurableObjectState, persisted = true) => new IndexBucket(s.storage, { kind: "gidx", b: 3 }, persisted);
 const IX = ["00000000000000a1", "00000000000000b2"] as const;
 /** A shard's request to an index bucket: the first call of two indexes. */
-const openings = (nonce: string, was: string | null, more: boolean) => ({ ...L, b: 3, calls: IX.map((index) => ({ kind: "open" as const, shard: "org:a", index, build: 1, was, nonce, v: 1, more, pairs: ["d1", "d2"].map((id) => ({ dk: new Uint8Array(16), id, present: true })) })) });
+const openings = (nonce: string, was: string | null, more: boolean) => ({ ...L, b: 3, calls: IX.map((index) => ({ kind: "open" as const, check: "s", shard: "org:a", index, build: 1, was, nonce, v: 1, more, pairs: ["d1", "d2"].map((id) => ({ dk: new Uint8Array(16), id, present: true })) })) });
 /** Entries to delete, and an alarm to do it. */
 const sweepArmed = (d: string) => !/rows _ember_gidx_sweep \[\[/.test(d) || !d.endsWith("alarm null");
 const ok = <T extends { ok: boolean }>(a: T): T => (expect(a).toMatchObject({ ok: true }), a);
