@@ -132,6 +132,16 @@ export class FileRewriter {
     for (let n = 2; used.has(name) || this.hasWord(name); n++) name = `${base}${n}`;
     return name;
   }
+  /** The name that the file already gives a type of Convex, or of `_generated`, which is of the same name in Ember. */
+  private typeHere(from: "ember" | "generated", name: string): string | undefined {
+    const of = from === "ember" ? /^(convex\/server|@freecorps\/ember-server)$/ : /(^|\/)_generated\/(dataModel|server)(\.js)?$/;
+    for (const st of this.sf.statements) {
+      const nb = ts.isImportDeclaration(st) && of.test((st.moduleSpecifier as ts.StringLiteral).text) ? st.importClause?.namedBindings : undefined;
+      const own = nb && ts.isNamedImports(nb) ? nb.elements.find((s) => (s.propertyName ?? s.name).text === name) : undefined;
+      if (own) return own.name.text;
+    }
+    return undefined;
+  }
   /** The local name for an added import: `imported`, or `ember<Imported>` when the file already uses the word. */
   private freeName(module: string, imported: string): string {
     if (this.adds.get(module)?.some((s) => s.imported === imported)) return this.adds.get(module)!.find((s) => s.imported === imported)!.local;
@@ -226,6 +236,12 @@ export class FileRewriter {
         this.addImport(module, imported, false, name);
         return name;
       },
+      (from, name) => {
+        const module = from === "ember" ? EMBER_SERVER : `${this.prefix}_generated/server`;
+        const local = this.typeHere(from, name) ?? this.freeName(module, name);
+        this.addImport(module, name, true, local);
+        return local;
+      },
     );
     this.st.auth?.apply(this);
     const visit = (n: ts.Node) => {
@@ -242,6 +258,10 @@ export class FileRewriter {
       } else if (ts.isNewExpression(n)) this.newExpr(n);
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
       else if (ts.isTypeReferenceNode(n)) this.typeRef(n);
+      else if (ts.isBindingElement(n) && keyOf(n.propertyName ?? n.name) === "table") {
+        const from = n.parent.parent;
+        if (ts.isVariableDeclaration(from) && from.initializer && this.a.ctxPath(skipOuter(from.initializer))?.join(".") === "ctx.db") this.dbTable(n, "table");
+      }
       else if (isFnNode(n)) this.hookType(n);
       else if (ts.isIdentifier(n) || ts.isPropertyAccessExpression(n)) this.helperArgs(n);
       this.identity(n);
@@ -350,7 +370,11 @@ export class FileRewriter {
     return false;
   }
 
-  /** `ctx.db.get("table", id)` (table first) and `ctx.db.system.*`. */
+  /** `ctx.db.table("books")` of Convex: the database of one table (#668). */
+  private dbTable(n: ts.Node, table: string): void {
+    this.find(n, "manual", "db-table", `\`${this.text(n).slice(0, 60)}\`: Ember's ctx.db has no \`table()\`, so this throws when it runs. Write \`ctx.db.query(${table})\`, \`ctx.db.insert(${table}, value)\`, \`ctx.db.get(id)\`, \`ctx.db.patch(id, value)\` (an id says which table it is of)`);
+  }
+  /** `ctx.db.get("table", id)` (table first), `ctx.db.table(name)` and `ctx.db.system.*`. */
   private dbCall(n: ts.CallExpression, callee: ts.PropertyAccessExpression, segs: string[]): void {
     const sf = this.sf;
     const method = segs[2];
@@ -361,6 +385,7 @@ export class FileRewriter {
       this.count(`ctx.db.${method}(table, id) → ctx.db.${method}(id)`);
       return;
     }
+    if (method === "table" && segs.length === 3) return this.dbTable(n, args[0] ? this.text(args[0]) : "table");
     if (method !== "system" || segs.length !== 4) return;
     // callee = <ctx>.db.system.<op>
     const sys = callee.expression;
@@ -1096,7 +1121,8 @@ export class FileRewriter {
       if ((missing.length || writes || who) && fn.body) {
         const names = missing.map((x) => `ctx.${x}`).join(", ");
         const why = [...(names ? [`it reads ${names}, which a function builder added in Convex`] : []), ...(writes ? ["it may write through ctx.innerDb, which fires no triggers"] : []), ...(who ? ["it asks who is calling, by a ctx.auth that may be another in Convex"] : [])].join(", and ");
-        const refuse = `throw new Error(${JSON.stringify(`the trigger on ${on} is not migrated yet: ${why}`)});`;
+        // (`if`: TypeScript does not narrow `change` by its operation in code that nothing reaches.)
+        const refuse = `${/\.[cm]?jsx?$/.test(sf.fileName) ? "" : "if (true as boolean) "}throw new Error(${JSON.stringify(`the trigger on ${on} is not migrated yet: ${why}`)});`;
         if (ts.isBlock(fn.body)) this.e.insert(fn.body.getStart(sf) + 1, ` ${refuse}`);
         else {
           this.e.insert(fn.body.getStart(sf), `{ ${refuse} return `);

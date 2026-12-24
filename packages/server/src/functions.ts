@@ -165,6 +165,13 @@ export interface ActionAuth<Claims = AnyClaims> {
 }
 
 /**
+ * The claims in the `ctx` that a component hands to a callback of the app (`migrateOne` of a migration): a component's types
+ * do not know them, and whatever helper the app calls there takes its own `MutationCtx`, whose claims are its own. `any`: they
+ * are the ones of that helper, or of what the callback reads.
+ */
+export type AppClaims = any;
+
+/**
  * `ctx.scheduler` of a mutation: schedule and cancel, plus the reads of `SchedulerReader` (`get(id)`, `list()`), which
  * also see the jobs this mutation scheduled or cancelled so far.
  */
@@ -488,7 +495,7 @@ export interface RegisteredHttpAction {
 }
 
 export const isRegisteredFunction = (x: unknown): x is AnyRegisteredFunction | RegisteredHttpAction =>
-  typeof x === "object" && x !== null && (x as any)[IS_FUNCTION] === true;
+  typeof x === "object" && x !== null && (x as { [IS_FUNCTION]?: unknown })[IS_FUNCTION] === true;
 
 /** Args: an object of validators, or a `v.object(...)`. */
 export type ArgsValidator = PropertyValidators | Validator<any, "required", any, any>;

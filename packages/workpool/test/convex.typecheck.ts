@@ -1,5 +1,5 @@
 // The types of `/convex`, as Convex's: checked by `tsc -b`, never run.
-import { v, type ActionCtx, type FunctionReference, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
+import { v, type ActionCtx, type AnyDataModel, type FunctionReference, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { vOnCompleteArgs, Workpool, type OnCompleteArgs, type RunResult, type Status, type WorkId, type WorkpoolComponent } from "../src/convex.ts";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -57,3 +57,7 @@ pool.defineOnComplete({ handler: async () => {} });
 
 const args = vOnCompleteArgs(v.string());
 assert<Equal<NonNullable<(typeof args)["type"]>["context"], string>>();
+
+// A helper of the app takes the app's own `MutationCtx`, whose claims are typed (`_generated/claims.d.ts`).
+declare function note(ctx: MutationCtx<AnyDataModel, { sid: string; org?: string }>): null;
+pool.defineOnComplete({ handler: (ctx) => note(ctx) });

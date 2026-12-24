@@ -23,6 +23,7 @@ import {
   type GenericDataModel,
   type GenericValidator,
   type Infer,
+  type AppClaims,
   type MutationCtx,
   type RegisteredMutation,
   type Visibility,
@@ -252,11 +253,11 @@ export class Workpool {
     context?: Context;
     returnValue?: Return;
     /** Synchronous, as every mutation. */
-    handler: (ctx: MutationCtx<DataModel>, args: { workId: WorkId; context: Infer<Context>; result: RunResult<Infer<Return>> }) => void | null;
+    handler: (ctx: MutationCtx<DataModel, AppClaims>, args: { workId: WorkId; context: Infer<Context>; result: RunResult<Infer<Return>> }) => void | null;
   }): RegisteredMutation<"internal", OnCompleteArgs<Infer<Context>, Infer<Return>>, null> {
     return internalMutationGeneric({
       args: vOnCompleteArgs(o.context, o.returnValue),
-      handler: o.handler as (ctx: MutationCtx<DataModel>, args: unknown) => null,
+      handler: o.handler as (ctx: MutationCtx<DataModel, AppClaims>, args: unknown) => null,
     }) as unknown as RegisteredMutation<"internal", OnCompleteArgs<Infer<Context>, Infer<Return>>, null>;
   }
 }

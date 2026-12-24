@@ -64,3 +64,7 @@ assert<Equal<typeof allCanceled, Promise<MigrationStatus[]>>>();
 assert<Equal<typeof completed, Promise<MigrationStatus>>>();
 // @ts-expect-error a query ctx starts nothing
 migrations.runOne(q, ref);
+
+// A helper of the app takes the app's own `MutationCtx`, whose claims are typed (`_generated/claims.d.ts`).
+declare function rename(ctx: MutationCtx<DataModel, { sid: string; org?: string }>, id: string): void;
+migrations.define({ table: "orgs", migrateOne: (ctx, doc) => rename(ctx, doc._id) });
