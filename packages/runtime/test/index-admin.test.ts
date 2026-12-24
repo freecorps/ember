@@ -30,7 +30,7 @@ const post = async (path: string, body: unknown): Promise<Answer> => {
   const url = new URL(`http://ember/api/_ember/${path}`);
   const json = (b: unknown, status = 200) => Response.json(b, { status });
   const r = await handleIndexAdmin(new Request(url, { method: "POST", body: JSON.stringify(body) }), url, {
-    env: env as never, manifest: schema.manifest, json,
+    env: env as never, manifest: schema.manifest, projections: [], json,
     validShard: (s) => /^(?!dropped:)[a-z]+:.+$/.test(s),
     arm: (s) => shardStub(s).gidxArm(s),
     error: (status, code, message) => json({ ok: false, error: { code, message } }, status),

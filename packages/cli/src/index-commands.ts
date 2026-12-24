@@ -1,12 +1,13 @@
 // `ember index status | lookup | ready | forget` (#248 slice 2c3, docs/design/routing.md §3.7 to §3.9): what an
-// operator sees of an environment's global indexes and does about them. What a build is, and when it may count, is
+// operator sees of an environment's global indexes, and of its projections (#249), and does about them. What a build is, and when it may count, is
 // `global-indexes.ts` and `deploy/global-indexes.ts`: `status` asks the deploy's own rule (`whyNew`), so it says what the
 // next deploy would do.
 
+import { compareCodePoints, shardKindOf } from "@freecorps/ember-server";
 import { heldLock } from "./deploy-lease.ts";
 import { layoutSecretMissing, whyNew } from "./deploy/global-indexes.ts";
 import { preflightSupport } from "./deploy/preflight.ts";
-import { ACCEPT_MAX, acceptedText, type BucketIndex, type BuildRecord, bucketsKnowing, countsIn, erasingBuckets, finishBuilds, forgetInBuckets, type GidxArmAnswer, type IndexRef, inspectBuckets, readBuilds, type Served } from "./global-indexes.ts";
+import { ACCEPT_MAX, acceptedText, type BucketIndex, type BuildRecord, bucketsKnowing, countsIn, erasingBuckets, finishBuilds, forgetInBuckets, type GidxArmAnswer, incompleteText, type IndexRef, inspectBuckets, nounOf, readBuilds, refsOf, type Served } from "./global-indexes.ts";
 import type { RegistryExec } from "./directory-registry.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
@@ -48,15 +49,17 @@ export type IndexStatus = {
   /** Every shard accepted as missing (`ember index ready --accept-missing --yes`), and every one that the last `--accept-missing` listed. */
   accepted: string[];
   offered: string[];
+  /** Of a projection, some of its shards: `without` have no row of `version`, and each keeps it from being complete; `failing` keep one of before while their `map` fails. */
+  projection?: { version: number; shard: string; without: string[]; failing: string[] };
   /** The command that goes on from here. */
   next: string | null;
 };
 export type IndexesStatus = { indexes: IndexStatus[]; buckets: number; warnings: string[] };
 
-/** The global indexes of the version in service; null: its Worker has no layout of the shard catalog's buckets. */
+/** The global indexes and the projections of the version in service; null: its Worker has no layout of the shard catalog's buckets. */
 async function inService(o: Pick<IndexCommand, "target">): Promise<IndexRef[] | null> {
   try {
-    return (await adminRequest<{ indexes: IndexRef[] }>(o.target, "POST", "/api/_ember/directory/buckets", { limit: 1, ops: [] })).indexes;
+    return refsOf(await adminRequest<Parameters<typeof refsOf>[0]>(o.target, "POST", "/api/_ember/directory/buckets", { limit: 1, ops: [] }));
   } catch (e) {
     if (e instanceof AdminApiError && e.code === "not_bucketed") return null;
     throw e;
@@ -93,6 +96,8 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
     const index = names.get(id) ?? id;
     const at = seen.at.map((a) => a[i] ?? null);
     const s: IndexStatus = { index, id, state: "incomplete", build: r?.build ?? 0, why: [], stale: 0, holding: [...new Set(at.flatMap((x) => x?.holding ?? []))], accepted: r?.accepted ?? [], offered: r?.offered ?? [], next: null };
+    const p = seen.indexes.find((x) => x.id === id)?.projection ?? r?.projection;
+    if (p) s.projection = { version: p.version, shard: p.shard, without: at.flatMap((x) => x?.without ?? []).sort(compareCodePoints), failing: at.flatMap((x) => x?.failing ?? []).sort(compareCodePoints) };
     if (!seen.indexes.some((x) => x.id === id)) {
       if (!r || r.removed < r.build) s.why.push("the version in service does not have it: a rollback, or a deploy made outside this CLI"), (s.next = deploy);
       else if (r.erased >= r.removed) continue;
@@ -101,7 +106,7 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
       continue;
     }
     const from = r?.liveSince ? since.indexOf(r.liveSince) : -1;
-    const spent = whyNew(r, live.versions[from] ?? null, { secret: seen.check !== null, check: seen.check, unsure, doubt: live.doubts?.[from] ?? null });
+    const spent = whyNew(r, live.versions[from] ?? null, { ...(p ? { secret: true, check: null, version: p.version } : { secret: seen.check !== null, check: seen.check }), unsure, doubt: live.doubts?.[from] ?? null });
     if (spent) {
       s.why.push(spent);
       s.next = deploy;
@@ -126,9 +131,14 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
         s.next ??= `ember shards inspect ${s.holding[0]} --env ${o.env}`;
       }
       const shed = Math.max(0, ...at.map((x) => x?.shed ?? 0));
+      const without = s.projection?.without ?? [];
+      if (without.length) {
+        s.why.push(`map fails in shards that have no row of version ${s.projection!.version}: ${some(without)}`);
+        s.next ??= `ember shards inspect ${without[0]} --env ${o.env}`;
+      }
       if (shed > now) s.why.push(`an index bucket refused a delivery; complete again at ${new Date(shed).toISOString()}, unless it refuses another`);
     }
-    if (main.blocked) s.why.unshift(main.blocked === "layout_secret" ? "global:main sends nothing (above)" : main.blocked === "directory_secret" ? "the Worker has no EMBER_DIRECTORY_SECRET" : "global:main knows no open bucket layout yet");
+    if (main.blocked && !(s.projection && main.blocked === "directory_secret")) s.why.unshift(main.blocked === "layout_secret" ? "global:main sends nothing (above)" : main.blocked === "directory_secret" ? "the Worker has no EMBER_DIRECTORY_SECRET" : "global:main knows no open bucket layout yet");
     if (!s.why.length) s.state = seen.missed.length ? "incomplete" : "complete";
     if (s.state === "incomplete" && !s.why.length) s.why.push("not every index bucket answered");
     out.push(s);
@@ -147,12 +157,14 @@ const level44 = <T>(target: AdminTarget, answer: Promise<T>): Promise<T> =>
 
 export function statusLines(s: IndexesStatus, env: string): string[] {
   const out = s.warnings.map((w) => `warning: ${w}`);
-  if (!s.indexes.length) out.push("no global index");
+  if (!s.indexes.length) out.push("no global index, and no projection");
   for (const x of s.indexes) {
     const build = x.build ? ` (build ${x.build})` : "";
     out.push(x.state === "complete" ? `${x.index}: complete${build}${x.accepted.length ? `, without the rows of ${plural(x.accepted.length, "shard")} that ${x.accepted.length === 1 ? "was" : "were"} accepted as missing: ${someOf(x.accepted)}` : ""}` : `${x.index}: ${x.state === "incomplete" ? "not complete" : x.state}${build}: ${x.why[0]}`);
     for (const w of x.why.slice(1)) out.push(`    also: ${w}`);
-    if (x.stale && !(x.state === "building" && x.accepted.length)) out.push(`    ${plural(x.stale, "index bucket")} still ${x.stale === 1 ? "calls" : "call"} its lookups complete, although rows may be missing. To end that now: ember index ready ${x.index} --env ${env}`);
+    const old = x.projection?.failing ?? [];
+    if (old.length) out.push(`    map fails in shards that keep a row of before: ${some(old)}. ember shards inspect ${old[0]} --env ${env} says why`);
+    if (x.stale && !(x.state === "building" && x.accepted.length)) out.push(`    ${plural(x.stale, "index bucket")} still ${x.stale === 1 ? "calls" : "call"} its ${x.projection ? "answers" : "lookups"} complete, although rows may be missing. To end that now: ember index ready ${x.index} --env ${env}`);
     if (x.state === "building" && x.holding.length) out.push(`    still sending: ${some(x.holding)}`);
     if (x.state === "building" && x.offered.length) out.push(`    listed by the last --accept-missing: ${someOf(x.offered)}`);
     if (x.next) out.push(`    next: ${x.next}`);
@@ -213,7 +225,7 @@ export async function indexReady(o: IndexCommand & { index?: string; acceptMissi
     asked = serving.length ? serving : [asked.reduce((a, b) => (Math.max(b.build, b.removed) > Math.max(a.build, a.removed) ? b : a))];
   }
   if (!asked.length) {
-    o.log(live?.length ? `no build to go on with. ember index status --env ${env} says what the version in service has` : "no global index");
+    o.log(live?.length ? `no build to go on with. ember index status --env ${env} says what the version in service has` : "no global index, and no projection");
     return !live?.length;
   }
   if (o.acceptMissing && o.yes && !asked[0]!.offered && !asked[0]!.accepted.length) throw new Error(`nothing was accepted: --yes takes the shards that ${acceptCommand(index!, env)} listed, and it has listed none for the build in service. Run that first`);
@@ -250,24 +262,25 @@ const acceptCommand = (index: string, env: string) => `ember index ready ${index
 /** The walk and `ready` for `open`, and what the operator does if it did not end. */
 async function finishOpen(o: Parameters<typeof indexReady>[0], open: readonly BuildRecord[]): Promise<boolean> {
   const names = open.map((r) => r.name).join(", ");
-  const r = await finishBuilds({ ...o, builds: open.map(({ id, name, build }) => ({ id, name, build })), ...(o.acceptMissing ? { accept: o.yes ? "yes" : "offer" } : {}) });
+  const r = await finishBuilds({ ...o, builds: open.map(({ id, name, build, projection }) => ({ id, name, build, ...(projection ? { projection } : {}) })), ...(o.acceptMissing ? { accept: o.yes ? "yes" : "offer" } : {}) });
   if (r.state === "ready") {
-    o.log(`${names}: complete (${plural(r.shards, "shard")} asked)${r.accepted ? `, without the rows of ${plural(r.accepted.length, "shard")}: ${someOf(r.accepted, 20)}` : ""}`);
-    if (r.accepted) o.log("    A lookup may say that nobody has a key that one of them has. Each sends its rows by itself once it works again");
+    // What is not complete all the same is said by the status, which `indexReady` reads next.
+    o.log(`${names}: ${r.rowless ? "built" : "complete"} (${plural(r.shards, "shard")} asked)${r.accepted ? `, without the rows of ${plural(r.accepted.length, "shard")}: ${someOf(r.accepted, 20)}` : ""}`);
+    if (r.accepted) o.log(`    ${open[0]!.projection ? "An answer may say complete: true without them" : "A lookup may say that nobody has a key that one of them has"}. Each sends its rows by itself once it works again`);
     return true;
   }
   const ended = (r.state !== "restart" && r.complete) || [];
-  if (ended.length) o.log(`${ended.join(", ")}: another run completed ${ended.length > 1 ? "them" : "it"}${r.state === "overtaken" ? ` (${r.why})` : ""}`);
+  if (ended.length) o.log(`${ended.join(", ")}: another run ${r.rowless ? "built" : "completed"} ${ended.length > 1 ? "them" : "it"}${r.state === "overtaken" ? ` (${r.why})` : ""}`);
   const left = open.filter((x) => !ended.includes(x.name)).map((x) => x.name);
   if (!left.length) return true;
-  o.log(`${left.join(", ")}: not complete: ${r.why}. ${r.lookups ?? "Until then a lookup that finds nobody says complete: false"}`);
+  o.log(`${left.join(", ")}: not complete: ${r.why}. ${r.lookups ?? `Until then ${incompleteText(open)}`}`);
   if (r.state !== "incomplete") return o.log(`    next: ember deploy --env ${o.env}`), false;
   const failed = r.report?.failed ?? [];
   for (const f of failed.slice(0, 20)) o.log(`    ${f.shard}: ${f.error}`);
   const them = failed.length === 1 ? "it" : "them";
   const accept = acceptCommand(o.index ?? left[0]!, o.env);
   if (failed.length > 20) o.log(`    and ${failed.length - 20} more${r.offered ? ": ember index status --json has all of them" : ""}`);
-  if (r.offered) o.log(`    nothing was accepted. ${accept} --yes completes the index without the rows of ${them}, and a lookup may then say that nobody has a key that is there`);
+  if (r.offered) o.log(`    nothing was accepted. ${accept} --yes completes ${open[0]!.projection ? `the projection without ${them}, and its answers may then say complete: true` : `the index without the rows of ${them}, and a lookup may then say that nobody has a key that is there`}`);
   else if (!failed.length || r.report!.stopped !== undefined || r.report!.incomplete) o.log("    next: run this again");
   else if (failed.length > ACCEPT_MAX) o.log(`    next: repair them and run this again. More than ${ACCEPT_MAX} shards cannot be accepted as missing`);
   else o.log(`    next: repair ${them} and run this again, or go on without the rows of ${them}: ${accept} lists ${them} to be accepted`);
@@ -286,13 +299,15 @@ export interface ForgetCommand extends Pick<IndexCommand, "target" | "sleep" | "
   env: string | null;
 }
 
-/** The global indexes in whose tables the shard has rows, and the changes it still has to send; `why`: it does not say. */
+/** The global indexes and projections in whose tables the shard has rows, and the changes it still has to send; `why`: it does not say. */
 async function rowsOf(o: ForgetCommand, shard: string): Promise<{ rows: string[]; waiting: number } | { why: string }> {
   if (!(await o.known()).includes(shard)) return { why: "the shard catalog does not have it, so it was not asked" };
-  const indexes = (await inService(o)) ?? [];
+  // A shard says nothing of the projections of another kind.
+  const indexes = ((await inService(o)) ?? []).filter((i) => !i.projection || i.projection.shard === shardKindOf(shard));
   let said: Array<{ index: string; rows?: boolean; waiting: number }>;
   try {
-    said = (await adminRequest<{ shard: { globalIndexes?: typeof said } }>(o.target, "GET", `/api/_ember/inspect?shard=${encodeURIComponent(shard)}`)).shard.globalIndexes ?? [];
+    const { globalIndexes = [], projections = [] } = (await adminRequest<{ shard: { globalIndexes?: typeof said; projections?: Array<{ projection: string; rows: boolean; due: number | null }> } }>(o.target, "GET", `/api/_ember/inspect?shard=${encodeURIComponent(shard)}`)).shard;
+    said = [...globalIndexes, ...projections.map((p) => ({ index: p.projection, rows: p.rows, waiting: p.due === null ? 0 : 1 }))];
   } catch (e) {
     if (e instanceof AdminApiError && (e.status === 401 || e.status === 403)) throw e;
     return { why: `it does not answer (${(e as Error).message})` };
@@ -308,13 +323,16 @@ export async function indexForget(o: ForgetCommand, shard: string, yes: boolean)
   const known = await level44(o.target, bucketsKnowing(o, shard));
   const has = await rowsOf(o, shard);
   if ("rows" in has && has.rows.length) {
+    // An index is named by its table: `table.index`.
+    const indexed = has.rows.some((x) => x.includes("."));
     const missed = known.had || known.missed.length || has.waiting ? "" : `. No index bucket knows it now, so lookups miss those rows already, unless it is about to send them: ${rebuild(has.rows[0])} repairs that`;
-    throw new Error(`${shard} answers and has rows of ${has.rows.join(", ")}: if the index buckets forgot it, a lookup would say that nobody has a key that is there. Delete its rows, which deletes their entries, and run this again; nothing was forgotten${missed}`);
+    throw new Error(`${shard} answers and has rows of ${has.rows.join(", ")}: if the index buckets forgot it, ${indexed ? "a lookup would say that nobody has a key that is there" : "the projection would have no row of it"}. Delete its rows, which deletes ${indexed ? "their entries" : "that row"}, and run this again; nothing was forgotten${missed}`);
   }
   if ("rows" in has && has.waiting) throw new Error(`${shard} has no rows, and ${plural(has.waiting, "change")} that it has not sent to the index buckets yet: they would know it again. Run this again in a while (ember shards inspect ${shard} says why its calls fail, if they do); nothing was forgotten`);
   const risk = "why" in has ? ` ${shard}: ${has.why}. If it has rows, a lookup may then say that nobody has a key that is there, until the shard writes to the index again or the index is built again: ${rebuild()}.` : "";
   if (!yes) throw new Error(`every index bucket forgets ${shard}: no lookup finds it, and its entries and its name are deleted.${risk} Its own rows stay, and if it writes to a global index again it sends them again. Run it with --yes`);
   if (risk) o.log(`warning:${risk}`);
+  const projections = ((await inService(o)) ?? []).some((i) => i.projection);
   const r = await forgetInBuckets(o, shard);
   o.log(`${shard}: ${r.had ? `${plural(r.had, "index bucket")} knew it, and no lookup finds it there any more` : "no index bucket knew it"}`);
   if (!r.had && !r.missed.length) return true;
@@ -327,7 +345,7 @@ export async function indexForget(o: ForgetCommand, shard: string, yes: boolean)
   }
   if ("rows" in now && now.waiting) return o.log(`${shard}: it wrote meanwhile, and has ${plural(now.waiting, "change")} to send: the index buckets will know it again. Run this again`), false;
   if ("why" in now && !risk) return o.log(`warning: ${shard} had no rows before, and now nobody can say: ${now.why}. Run this again`), false;
-  if (gone) o.log(`${shard}: its entries and its name are deleted from every index bucket. Cloudflare keeps 30 days of a Durable Object's history, which nobody can shorten, and the shard catalog still has the name`);
+  if (gone) o.log(`${shard}: its entries and its name are deleted from every index bucket${projections ? " (a projection keeps the name for an hour, against calls that come late)" : ""}. Cloudflare keeps 30 days of a Durable Object's history, which nobody can shorten, and the shard catalog still has the name`);
   return gone;
 }
 

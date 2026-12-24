@@ -792,13 +792,13 @@ describe("a tenant whose `map` fails is not left out in silence (P11)", () => {
     expect(a.source.lag(ID)).toMatchObject({ attempts: 1, error: SECRET, failing: true });
     for (const got of [w.get(), w.list("n"), w.list(null)]) expect(got).toMatchObject({ rows: [{ shard: "org:1" }], complete: false, failing: 1 });
     expect(w.get(["org:1"])).toMatchObject({ complete: true, failing: 0 });
-    expect(w.bucket.failingShards(ID, 10)).toEqual([{ shard: "org:0", value: false }]);
+    expect(w.bucket.standing(ID, 1, 10)).toEqual({ without: ["org:0"], failing: [] });
     // Told once: later failures call nobody.
     expect([turn(w, a), turn(w, a)]).toEqual([[], []]);
     a.broken = null;
     w.drain();
     for (const got of [w.get(), w.list("n")]) expect(got).toMatchObject({ rows: [{ value: value(1) }, {}], complete: true, failing: 0 });
-    expect(w.bucket.failingShards(ID, 10)).toEqual([]);
+    expect(w.bucket.standing(ID, 1, 10)).toEqual({ without: [], failing: [] });
     w.close();
   });
 
@@ -813,7 +813,7 @@ describe("a tenant whose `map` fails is not left out in silence (P11)", () => {
     expect(w.get().failing).toBe(0);
     expect(turn(w, a).map((c) => c.says)).toEqual(["failing"]);
     for (const got of [w.get(), w.list("n")]) expect(got).toMatchObject({ rows: [{ value: value(1) }, {}], complete: true, failing: 1 });
-    expect(w.bucket.failingShards(ID, 10)).toEqual([{ shard: "org:0", value: true }]);
+    expect(w.bucket.standing(ID, 1, 10)).toEqual({ without: [], failing: ["org:0"] });
     // A good value whose answer was lost clears it in the bucket: the next failure is told again.
     a.broken = null;
     w.now = a.source.nextAt()!;
@@ -838,9 +838,41 @@ describe("a tenant whose `map` fails is not left out in silence (P11)", () => {
     w.shards[0]!.broken = SECRET;
     expect(w.walk(w.deploy(V2))).toBe(true);
     for (const got of [w.get(), w.list("n")]) expect(got).toMatchObject({ rows: [{ shard: "org:1", value: value(1_001) }], complete: false, failing: 1 });
+    // The operator is told of the row that no reader gets, by the version asked for.
+    expect(w.bucket.standing(ID, 2, 10)).toEqual({ without: ["org:0"], failing: [] });
+    expect(w.bucket.standing(ID, 1, 10)).toEqual({ without: ["org:1"], failing: ["org:0"] });
     // The build after it, too; and it has the value of a `version` that it kept.
     expect(w.walk(w.deploy(V1))).toBe(true);
     expect(w.get()).toMatchObject({ rows: [{ value: value(1) }, { value: value(1) }], complete: true, failing: 1 });
+    w.close();
+  });
+
+  it("one without a row is named, however many shards fail and keep theirs", () => {
+    const w = new World(9);
+    for (const s of w.shards.slice(0, 8)) s.put(1);
+    w.drain();
+    for (const s of w.shards) s.broken = SECRET, s.put(1);
+    for (const s of w.shards) for (let n = 0; n < 8; n++) turn(w, s);
+    expect(w.list("n")).toMatchObject({ complete: false, failing: 9 });
+    const { without, failing } = w.bucket.standing(ID, 1, 6);
+    expect([without, failing.length]).toEqual([["org:8"], 6]);
+    expect(w.walk(w.deploy(V2))).toBe(true);
+    expect(w.bucket.standing(ID, 2, 6)).toMatchObject({ without: { length: 6 }, failing: [] });
+    expect(w.bucket.standing(ID, 2, 20).without).toHaveLength(9);
+    w.close();
+  });
+
+  it("one that keeps its row is named among many that keep one of another `version`", () => {
+    const w = new World(8);
+    for (const s of w.shards) s.put(1);
+    w.drain();
+    for (const s of w.shards.slice(0, 7)) s.broken = SECRET;
+    expect(w.walk(w.deploy(V2))).toBe(true);
+    const last = w.shards[7]!;
+    last.broken = SECRET;
+    last.put(1);
+    for (let n = 0; n < 8; n++) turn(w, last);
+    expect(w.bucket.standing(ID, 2, 6)).toMatchObject({ without: { length: 6 }, failing: ["org:7"] });
     w.close();
   });
 

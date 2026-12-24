@@ -547,6 +547,7 @@ describe("ember destroy: the registry's catalog after the Worker (§7.3)", () =>
     for (const env of ["prod", "staging"]) {
       w.sql(`INSERT INTO gidx_builds (project, env, index_id, name, build) VALUES ('chat', '${env}', 'a', 'orders.by_ref', 7)`);
       w.sql(`INSERT INTO gidx_accepted (project, env, index_id, build, accepted) VALUES ('chat', '${env}', 'a', 7, '["org:a"]')`);
+      w.sql(`INSERT INTO proj_versions (project, env, proj_id, shard, version, shapes) VALUES ('chat', '${env}', 'p', 'org', 1, '{}')`);
     }
     // Another environment's rows stay.
     w.sql("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES ('chat', 'staging', 'org:s', 'org', 's', 1)");
@@ -578,7 +579,7 @@ describe("ember destroy: the registry's catalog after the Worker (§7.3)", () =>
     expect(w.sql("SELECT COUNT(*) AS n FROM deployments")[0]!.n).toBe(history);
     expect(w.sql("SELECT shard FROM shards WHERE env = 'staging'")).toEqual([{ shard: "org:s" }]);
     // A shard's name, and what the next environment of this name would take for its own.
-    for (const table of ["gidx_builds", "gidx_accepted"]) expect([table, w.sql(`SELECT env FROM ${table}`)]).toEqual([table, [{ env: "staging" }]]);
+    for (const table of ["gidx_builds", "gidx_accepted", "proj_versions"]) expect([table, w.sql(`SELECT env FROM ${table}`)]).toEqual([table, [{ env: "staging" }]]);
     // A new Worker later: nothing stale, a plain fresh reservation.
     w.lines.length = 0;
     w.clock.ms = T0 + 5000;

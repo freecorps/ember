@@ -86,7 +86,8 @@ it("a page of a list reads what it shows, however many rows the projection has; 
     const list = (version: number, order: string | null) => () => bucket.list({ proj: ID, build: 1, version, order, desc: false, after: null, limit: 10 }, 2);
     expect(read(list(1, "n"))).toBeLessThan(40);
     expect(read(list(1, null))).toBeLessThan(30);
-    expect(read(() => bucket.failingShards(ID, 6))).toBeLessThan(5);
+    const standing = (version: number) => () => bucket.standing(ID, version, 6);
+    expect(read(standing(1))).toBeLessThan(10);
     expect(read(() => bucket.get({ proj: ID, build: 1, version: 1, shards: ["org:5"] }, 2))).toBeLessThan(5);
     expect(read(() => bucket.nextAt(2))).toBeLessThan(20);
     // Failing shards, with a value and without: each is found by the index, and counted.
@@ -94,6 +95,8 @@ it("a page of a list reads what it shows, however many rows the projection has; 
     d.exec("UPDATE _ember_proj SET failing = 2 WHERE shard = 'org:9'");
     expect(list(1, "n")()).toMatchObject({ complete: false, failing: 3 });
     expect(read(list(1, "n"))).toBeLessThan(40);
+    expect(standing(1)()).toEqual({ without: ["org:9"], failing: ["org:7", "org:8"] });
+    for (const version of [1, 2]) expect(read(standing(version))).toBeLessThan(20);
     // A `version` that is still being built: docs/design/projections.md §4.
     expect(read(list(2, "n"))).toBeGreaterThan(60_000);
   }));
