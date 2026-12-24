@@ -2,11 +2,11 @@
 // already answers it, as `@convex-dev/agent` 0.7.14 puts them together. In an action.
 import { EmberError } from "@freecorps/ember-server";
 import type { ModelMessage } from "ai";
-import { assertAnswered, continuationContext, denyUnresolved, partsOf } from "./approvals.ts";
+import { assertAnswered, continuationContext, denyUnresolved, partsOf, withoutApprovals, type Part } from "./approvals.ts";
 import type { Decided } from "./claims.ts";
 import type { AgentComponent } from "./component.ts";
 import { defined, type ReadsCtx } from "./client.ts";
-import { docsToModelMessages, extractText, isDynamic, sorted, toModelMessage, type AnyMessage } from "./content.ts";
+import { assertMessages, docsToModelMessages, extractText, isDynamic, sorted, toModelMessage, type AnyMessage } from "./content.ts";
 import type { Message, MessageDoc } from "./validators.ts";
 
 export type ContextOptions = {
@@ -115,6 +115,7 @@ export async function fetchContextMessages(
   args: Omit<Asked, "contextOptions"> & { contextOptions?: ContextOptions | undefined; messages?: AnyMessage[] | undefined; /** The name of `targetMessageId` before. */ upToAndIncludingMessageId?: string | undefined },
 ): Promise<MessageDoc[]> {
   const targetMessageId = args.targetMessageId ?? args.upToAndIncludingMessageId;
+  assertMessages(args.messages ?? []);
   const last = args.messages?.at(-1);
   const { recent, search } = await contextDocs(ctx, component, { ...args, targetMessageId, searchText: args.searchText ?? (targetMessageId || !last ? undefined : extractText(last as never)), contextOptions: args.contextOptions ?? {} });
   return [...search, ...recent];
@@ -140,11 +141,13 @@ function continuation(at: MessageDoc, docs: MessageDoc[]): { approvalIds: Set<st
   const approvalIds = new Set(asked.map((p) => p.approvalId!));
   if (!request || [...answers].some((id) => !approvalIds.has(id!))) throw new EmberError("ValidationError", "agent: Approval continuation requires one complete request message");
   const decisions = new Map(inOrder.flatMap((d) => (d.message?.role === "tool" ? partsOf(d.message).flatMap((p) => (p.type === "tool-approval-response" ? [[p.approvalId!, d._id] as const] : [])) : [])));
-  const dynamic = new Set(partsOf(request.message).flatMap((p) => (p.type === "tool-call" && isDynamic(p) ? [p.toolCallId] : [])));
+  const callsThat = (are: (p: Part) => boolean) => new Set(partsOf(request.message).flatMap((p) => (p.type === "tool-call" && are(p) ? [p.toolCallId] : [])));
+  const dynamic = callsThat(isDynamic);
+  const byProvider = callsThat((p) => !!p.providerExecuted);
   const calls: Decided["calls"] = new Map();
   for (const { approvalId, toolCallId } of asked) {
     const messageId = decisions.get(approvalId!);
-    if (messageId !== undefined && !results.has(toolCallId)) calls.set(toolCallId!, { approvalId: approvalId!, messageId, dynamic: dynamic.has(toolCallId), twice: asked.filter((p) => p.toolCallId === toolCallId).length > 1 });
+    if (messageId !== undefined && !results.has(toolCallId)) calls.set(toolCallId!, { approvalId: approvalId!, messageId, dynamic: dynamic.has(toolCallId), byProvider: byProvider.has(toolCallId), twice: asked.filter((p) => p.toolCallId === toolCallId).length > 1 });
   }
   return { approvalIds, claimed: new Set(asked.flatMap((p) => (calls.has(p.toolCallId!) ? [p.approvalId!] : []))), decided: { requestId: request._id, calls } };
 }
@@ -168,6 +171,7 @@ type PromptArgs<Ctx> = {
 export async function fetchContextWithPrompt<Ctx extends ReadsCtx>(ctx: Ctx, component: AgentComponent, args: PromptArgs<Ctx>): Promise<{ messages: ModelMessage[]; order: number | undefined; stepOrder: number | undefined; decided?: Decided }> {
   const { userId, threadId, promptMessageId } = args;
   let prompt = promptArray(args.prompt);
+  assertMessages([...(args.messages ?? []), ...prompt]);
   const last = prompt.at(-1) ?? (promptMessageId ? undefined : args.messages?.at(-1));
   const docs = await contextDocs(ctx, component, { userId, threadId, targetMessageId: promptMessageId, searchText: last && extractText(last as never), contextOptions: args.contextOptions ?? {} });
   const at = promptMessageId ? docs.recent.findIndex((d) => d._id === promptMessageId) : -1;
@@ -178,9 +182,11 @@ export async function fetchContextWithPrompt<Ctx extends ReadsCtx>(ctx: Ctx, com
   const from = args.prompt === undefined && target?.message?.role === "tool" ? target : ends?.message?.role === "tool" ? ends : undefined;
   const goesOn = from && continuation(from, docs.recent);
   const saves = threadId !== undefined && args.storageOptions?.saveMessages !== "none";
+  // An approval is of its thread: what a search finds in the user's others asks for nothing here.
+  const found = docs.search.flatMap((d) => (d.threadId === threadId || !d.message ? [d] : withoutApprovals([d.message]).map((message) => ({ ...d, message }))));
   // Read before the handler is given messages that share their objects.
-  const stored = docsToModelMessages(structuredClone([...docs.search, ...docs.recent]));
-  const search = docsToModelMessages(docs.search);
+  const stored = docsToModelMessages(structuredClone([...found, ...docs.recent]));
+  const search = docsToModelMessages(found);
   const recent = docsToModelMessages(target ? docs.recent.slice(0, at) : docs.recent);
   const inputMessages = (args.messages ?? []).map(toModelMessage);
   const inputPrompt = prompt.map(toModelMessage);

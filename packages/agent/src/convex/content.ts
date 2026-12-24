@@ -101,8 +101,18 @@ function storedPart(p: Fields): Fields[] {
   return [out];
 }
 
+/** Throws for what is no message of the AI SDK's: a `UIMessage` has `parts` and no `content`. */
+export function assertMessages(messages: readonly unknown[]): void {
+  for (const m of messages) {
+    const content = isRecord(m) ? m.content : undefined;
+    if (typeof content !== "string" && !Array.isArray(content)) throw new EmberError("ValidationError", "agent: a message needs a content, a text or an array of parts: a UIMessage goes through convertToModelMessages first");
+    if (Array.isArray(content) && !content.every((p) => isRecord(p) && typeof p.type === "string")) throw new EmberError("ValidationError", "agent: each part of a message's content needs a type, a string");
+  }
+}
+
 /** A message as it is stored: no URL nor `ArrayBuffer`, today's names. The same when it is stored already. */
 export function storedMessage(m: AnyMessage): Message {
+  assertMessages([m]);
   const content = typeof m.content === "string" ? m.content : (m.content as unknown as Fields[]).flatMap(storedPart);
   return { role: m.role, content, ...(m.providerOptions ? { providerOptions: m.providerOptions } : {}) } as Message;
 }

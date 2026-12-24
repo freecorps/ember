@@ -9,7 +9,7 @@ import type { Message, MessageDoc, StreamDelta, StreamMessage } from "./validato
 
 type Placed = { order: number; stepOrder: number };
 /** What is read of a saved message, a doc or a UI message. */
-export type LiveRow = Placed & { status: string; text?: string | undefined; stream?: MessageDoc["stream"] };
+export type LiveRow = Placed & { status: string; role?: string; message?: { role: string } | undefined; text?: string | undefined; stream?: MessageDoc["stream"] };
 export type LiveStream = {
   info: StreamMessage;
   /** The end of what was received, and the one asked from: it follows behind, since a new one is a new subscription. */
@@ -69,7 +69,7 @@ export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefine
     const info = infos.get(id) ?? before!.info;
     if (isOver(info, marks)) continue;
     const marked = marks.some((m) => m.streamId === id);
-    const next: LiveStream = { ...(before ?? { cursor: 0, asked: 0, since: 0, said: NOTHING, ready: false, seen: false, open: false, over: false, createdAt: now.at }), info: before?.info ?? info, gone: !infos.has(id) };
+    const next: LiveStream = { ...(before ?? { cursor: 0, asked: 0, since: 0, said: NOTHING, ready: false, seen: false, open: false, over: false, createdAt: now.at }), info: before?.info.stepOrder === info.stepOrder ? before.info : info, gone: !infos.has(id) };
     next.seen ||= marked;
     const mine = rows.filter((r) => r.order === info.order);
     // Of one that went on after another, a UI message begins where that one did: then all of the order says it.
@@ -92,7 +92,7 @@ export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefine
       if (next.cursor > next.asked && (now.answer.more || next.since >= ASK_AGAIN)) Object.assign(next, { asked: next.cursor, since: 0 });
     }
     const text = next.open && !placed.length && !mine.some((r) => r.stream || isOpen(r)) ? joinText(next.said.parts) : "";
-    next.over = text !== "" && mine.some((r) => r.text?.includes(text));
+    next.over = text !== "" && mine.some((r) => r.status === "success" && (r.role ?? r.message?.role) === "assistant" && r.text?.endsWith(text));
     streams[id] = before && (Object.keys(next) as Array<keyof LiveStream>).every((k) => next[k] === before[k]) ? before : next;
   }
   const ids = Object.keys(streams);
@@ -173,12 +173,28 @@ export const shownOf = (s: LiveState, o: { startOrder?: number | undefined; skip
   Object.values(s.streams)
     .filter(({ info, ready, over }) => ready && !over && info.order >= (o.startOrder ?? 0) && !o.skipStreamIds?.includes(info.streamId))
     .sort((a, b) => a.info.order - b.info.order || a.info.stepOrder - b.info.stepOrder);
-/** The saved messages that no shown stream says: one says its order from its start on, but for what another ended with. */
-export function withoutStreamed<R extends Placed & { stream?: MessageDoc["stream"] }>(rows: readonly R[], streams: readonly StreamMessage[]): R[] {
+type Saved = Placed & { stream?: MessageDoc["stream"]; message?: { role: string } | undefined; parts?: readonly { type: string }[] };
+/** Of a row that begins with results, those: a tool message, or the UI message of a page that begins with one. */
+function resultsOf<R extends Saved>(r: R): R | undefined {
+  if (!r.parts) return r.message?.role === "tool" ? r : undefined;
+  const end = r.parts.findIndex((p) => !isToolPart(p as UIPart));
+  return end === 0 || !r.parts.length ? undefined : end < 0 ? r : { ...r, parts: r.parts.slice(0, end), text: "" };
+}
+/**
+ * The saved messages that no shown stream says: one says its order from its start on, but for what another ended with,
+ * and for results before its first message: they took its place, and the listing, which is behind, has it there yet.
+ */
+export function withoutStreamed<R extends Saved>(rows: readonly R[], streams: readonly StreamMessage[]): R[] {
   const from = new Map<number, number>();
   const shown = new Set(streams.map((s) => s.streamId));
   for (const s of streams) from.set(s.order, Math.min(s.stepOrder, from.get(s.order) ?? Infinity));
-  return rows.filter((r) => r.stepOrder < (from.get(r.order) ?? Infinity) || (r.stream?.live === false && !shown.has(r.stream.streamId)));
+  const isBefore = (r: R) => r.stepOrder < (from.get(r.order) ?? Infinity);
+  const first = new Map<number, number>();
+  for (const r of rows) if (!isBefore(r) && resultsOf(r) !== r) first.set(r.order, Math.min(r.stepOrder, first.get(r.order) ?? Infinity));
+  return rows.flatMap((r) => {
+    if (isBefore(r) || (r.stream?.live === false && !shown.has(r.stream.streamId))) return [r];
+    return r.stepOrder <= (first.get(r.order) ?? Infinity) ? (resultsOf(r) ?? []) : [];
+  });
 }
 
 /** Joins again a reply that the end of a page, or a stream that goes on after its first messages, cut in two. */

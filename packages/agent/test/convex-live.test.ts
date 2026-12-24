@@ -211,6 +211,24 @@ describe.each<[string, Query]>([
     for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed, "all");
   });
 
+  it("nor of one whose approved calls each have a message for their result, which puts the stream further on", async () => {
+    const threadId = thread();
+    const find = createTool({ inputSchema: jsonSchema<object>({ type: "object" }), needsApproval: true, execute: async () => "x".repeat(1_200_000) });
+    const versions = await record(threadId, async (ctx) => {
+      const r = await botOf([[said("Let me look, if I may."), call("a"), call("b")]], { tools: { find } }).streamText(ctx, { threadId }, { prompt: "go" }, NOW);
+      const parts = r.savedMessages!.flatMap((m) => m.message!.content as Array<{ type: string; approvalId?: string }>);
+      const bot = botOf([[said("It is here, and there. Done.")]], { tools: { find } });
+      const { messageId } = await bot.respondToToolCallApprovals(ctx, { threadId, decisions: parts.filter((p) => p.type === "tool-approval-request").map((p) => ({ approvalId: p.approvalId!, approved: true })) });
+      await bot.streamText(ctx, { threadId }, { promptMessageId: messageId }, NOW);
+    });
+    // The first stream's place, and the two of the second one.
+    expect([...new Set(versions.flatMap((v) => v.list.map((s) => s.stepOrder)))]).toEqual([1, 3, 4]);
+    expect(replies(toUIMessages(versions.at(-1)!.docs))).toMatchObject({ 0: { calls: ["a", "b"], results: 2, text: "Let me look, if I may.It is here, and there. Done." } });
+    for (let seed = 0; seed < 40; seed++) walk(threadId, versions, seed, "steady");
+    if (query.mapped && !query.docs) return;
+    for (let seed = 0; seed < 100; seed++) walk(threadId, versions, seed, "all");
+  });
+
   it("nor of one that is asked again while it is written", async () => {
     const threadId = thread();
     const versions = await askedAgain(threadId, "It is here, and there. ");
@@ -346,6 +364,27 @@ describe("a stream beside its messages", () => {
     expect(shownOf(advance(behind, { listed: [], rows: [row(0, 1, "success")], at: 0 }))).toHaveLength(1);
     const late = advance(having([info("s2", 0, 3)], [row(0, 1, "success")]), { listed: [], rows: [row(0, 1, "success")], at: 0 });
     expect([shownOf(late).length, heldOf(late)]).toEqual([1, ["s2"]]);
+  });
+  it("goes where the listing puts it, when a result took its place", () => {
+    const s = having([info("s1", 0, 3)]);
+    const moved = advance(s, { listed: [info("s1", 0, 4)], at: 0 });
+    expect(shownOf(moved).map((x) => [x.info.stepOrder, x.said])).toEqual([[4, shownOf(s)[0]!.said]]);
+    // The same object while it says the same: nothing is shown again.
+    expect(advance(moved, { listed: moved.listed, at: 0 })).toBe(moved);
+    expect(advance(moved, { listed: [info("s1", 0, 4)], at: 0 }).streams).toBe(moved.streams);
+  });
+  it("is hidden for a finished reply that ends with what it says, and for nothing else with its words", () => {
+    const ui = (stepOrder: number, role: string, status: string, text: string): LiveRow => ({ ...row(0, stepOrder, status), role, text });
+    const doc = (stepOrder: number, role: string, status: string, text: string): LiveRow => ({ ...row(0, stepOrder, status), message: { role }, text });
+    for (const says of [ui, doc]) {
+      const s = having([info("s2", 0, 2)], [says(1, "assistant", "pending", "")]);
+      const shown = (...rows: LiveRow[]) => shownOf(advance(s, { rows, at: 0 })).length;
+      const go = says(0, "user", "success", "go");
+      expect(shown(go, says(1, "assistant", "success", "Well. of s2"))).toBe(0);
+      expect(shown(go, says(1, "assistant", "success", "of s2, or not"))).toBe(1);
+      expect(shown(go, says(1, "assistant", "failed", "of s2"))).toBe(1);
+      expect(shown(says(0, "user", "success", "say: of s2"), says(1, "assistant", "failed", ""))).toBe(1);
+    }
   });
   it("whose messages the app's query leaves out is held, then forgotten", () => {
     const s = advance(having([info("s1", 0, 1)]), { listed: [], rows: [], at: 0 });

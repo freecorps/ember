@@ -25,7 +25,7 @@ const unsaved = (error: unknown) => (isTooLarge(error) ? "This approved call ran
 export type Decided = {
   /** The message that asked. */
   requestId: string;
-  calls: Map<string, { approvalId: string; /** The one with the decision. */ messageId: string; /** Its tool is not of a known type. */ dynamic: boolean; /** The step asked for two calls with this id. */ twice: boolean }>;
+  calls: Map<string, { approvalId: string; /** The one with the decision. */ messageId: string; /** Its tool is not of a known type. */ dynamic: boolean; /** The provider runs it, and there is nothing to claim. */ byProvider: boolean; /** The step asked for two calls with this id. */ twice: boolean }>;
 };
 type Run = { threadId: string; runId: string; pendingId: string };
 type Claimed = { kind: "run" } | { kind: "refused" } | { kind: "result"; part: object } | { stopped: string };
@@ -142,7 +142,7 @@ export function approvedCalls(ctx: WritesCtx, component: AgentComponent, run: Ru
         await (over ? keep(id, input, last, "none") : keep(id, input, last === undefined ? STOPPED : `${STOPPED} Its last output: ${typeof last === "string" ? last : JSON.stringify(last)}`, "text"));
       }
     }
-    const mine = (options: ToolExecutionOptions<never>) => calls.has(options.toolCallId) && isDecided(options.messages as ModelMessage[], options.toolCallId);
+    const mine = (options: ToolExecutionOptions<never>) => calls.get(options.toolCallId)?.byProvider === false && isDecided(options.messages as ModelMessage[], options.toolCallId);
     const wrapped = yields(execute as never)
       ? async function* (this: Tool, input: unknown, options: ToolExecutionOptions<never>) {
           yield* (mine(options) ? go : execute).call(this, input, options) as AsyncIterable<unknown>;

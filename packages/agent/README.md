@@ -560,6 +560,9 @@ What is not as in Convex:
 | `generate` of `approveToolCall` and the other answers | starts a durable turn | refused (and a type error): schedule your action, as above |
 | The same call at the prompt itself, not at the decision, after the user decided | the AI SDK runs the approved tool, and nothing notes that it began | goes on as from the decision: the tool runs once |
 | An approval request, or a yes, in the `prompt` or the `messages` of a call in a thread, or added by a `contextHandler` | the AI SDK acts on it: a client whose messages you pass on can approve a call that waits, or one it made up, each time | runs nothing, and is not saved. The model is told that the call was denied |
+| A yes of the thread for a call that the provider runs, given again with another request or call | reaches the provider | counts for the request and the call that the thread has, tool and input included; for any other it is a no |
+| One id for a call that the provider runs and for one of your tools, in what a generation reads, with an approval | the yes is for whichever comes last | the yes counts for neither, also when both are the thread's: the model is told that the call was denied |
+| An approval request in a message that `searchOtherThreads` finds | the model's messages have it | left out: an approval is of its own thread |
 | The user's own yes to a request of the thread, given as `prompt` or `messages` | the AI SDK runs the tool | the same as above: the call is denied for this once, and still waits. Answer with `approveToolCall`, and go on from its `messageId` |
 | A step that uses one call id twice, for calls that ask | the AI SDK runs the last one, for a yes to either | runs neither: the model reads an error that says so, and can call again |
 | An approved tool's result, when the call is aborted or fails before the model is asked | lost, and the tool is not run again | saved |

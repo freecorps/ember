@@ -330,33 +330,55 @@ export function continuationContext(messages: ModelMessage[], approvalIds: Reado
   return out;
 }
 
+/** The approvals that `stored` says yes to, each with the call that its request is for there (`signed`). */
+function approvedIn(stored: readonly ModelMessage[]): Map<string, Set<string>> {
+  const yes = new Map(stored.flatMap(partsOf).flatMap((p) => (p.type === "tool-approval-response" && p.approved ? [[p.approvalId!, new Set<string>()]] : [])));
+  const of = owners(stored);
+  for (const [i, m] of stored.entries()) for (const [j, p] of partsOf(m).entries()) if (p.type === "tool-call") yes.get(of[i]![j]!)?.add(signed(p));
+  return yes;
+}
+
 const AUTO_DENIED = "auto-denied: new generation started";
 /**
  * `messages` with an answer for every approval that the AI SDK will not act on: it does so for the decisions of the last
  * message only, and refuses a call of ours without a result that anything follows. So a call of ours gets a denied
  * result, and a provider's a denial. Only for the model: what is saved still waits. `counts`: the only decisions the AI
- * SDK may act on, of a call of ours the ones that are `claimed`, and of a provider's the ones that are `stored`.
+ * SDK may act on, of a call of ours the ones that are `claimed`, and of a provider's the ones the thread has (`stored`),
+ * for the request and the call that it has. None counts for an id that is both a provider's call and one of ours: which
+ * of the two is meant would be the AI SDK's to say.
  */
 export function denyUnresolved(given: ModelMessage[], counts?: { stored: readonly ModelMessage[]; claimed: ReadonlySet<string> }): ModelMessage[] {
+  /** The last call of each id so far: in the end, the ones the AI SDK takes. */
   const calls = new Map<string, Part>();
   const requests: Array<{ p: Part; at: number; call: Part | undefined }> = [];
-  const results = new Set<string>();
+  const results = new Map<string, number>();
+  /** Where the last call of ours with each id is. */
+  const ours = new Map<string, number>();
+  const providers = new Set<string>();
   for (const [at, m] of given.entries()) {
     for (const p of partsOf(m)) {
-      if (p.type === "tool-call") calls.set(p.toolCallId!, p);
-      else if (p.type === "tool-approval-request") requests.push({ p, at, call: calls.get(p.toolCallId!) });
-      else if (p.type === "tool-result") results.add(p.toolCallId!);
+      if (p.type === "tool-call") {
+        calls.set(p.toolCallId!, p);
+        if (p.providerExecuted) providers.add(p.toolCallId!);
+        else ours.set(p.toolCallId!, at);
+      } else if (p.type === "tool-approval-request") requests.push({ p, at, call: calls.get(p.toolCallId!) });
+      else if (p.type === "tool-result") results.set(p.toolCallId!, at);
     }
   }
   // A request may come before its call in what a caller gives.
   for (const r of requests) r.call ??= calls.get(r.p.toolCallId!);
-  const callOf = new Map(requests.map((r) => [r.p.approvalId!, r.call]));
-  const yes = new Set((counts?.stored ?? []).flatMap(partsOf).flatMap((p) => (p.type === "tool-approval-response" && p.approved ? [p.approvalId!] : [])));
+  const isBoth = (toolCallId: string) => providers.has(toolCallId) && ours.has(toolCallId);
+  const approved = approvedIn(counts?.stored ?? []);
   const acts = given.at(-1);
   const isNone = (p: Part, m: ModelMessage) => {
-    const call = callOf.get(p.approvalId!);
-    if (!counts || p.type !== "tool-approval-response" || !call) return false;
-    return call.providerExecuted ? !!p.approved && !yes.has(p.approvalId!) : m === acts && !counts.claimed.has(p.approvalId!);
+    if (!counts || p.type !== "tool-approval-response") return false;
+    const asked = requests.filter((r) => r.p.approvalId === p.approvalId);
+    // What it was asked for, and, where the AI SDK acts on it, the call that it takes for that.
+    const about = asked.flatMap((r) => [r.call, m === acts ? calls.get(r.p.toolCallId!) : undefined]).filter((call) => call !== undefined);
+    if (!about.length) return false;
+    if (asked.some((r) => isBoth(r.p.toolCallId!))) return true;
+    if (!about.some((call) => call.providerExecuted)) return m === acts && !counts.claimed.has(p.approvalId!);
+    return !!p.approved && !about.every((call) => approved.get(p.approvalId!)?.has(signed(call)));
   };
   const messages = given.flatMap((m, at) => {
     const parts = partsOf(m);
@@ -373,16 +395,20 @@ export function denyUnresolved(given: ModelMessage[], counts?: { stored: readonl
   for (const { p, at, call } of requests) {
     const { approvalId, toolCallId } = p as { approvalId: string; toolCallId: string };
     const decision = decisions.get(approvalId);
-    if (!call || results.has(toolCallId) || acted.has(approvalId) || (call.providerExecuted && decision)) continue;
+    const both = counts && isBoth(toolCallId);
+    // One of ours among them is answered as ours: after the last of them, or the AI SDK would miss its result.
+    if (!call || (both ? results.get(toolCallId)! > ours.get(toolCallId)! : results.has(toolCallId)) || acted.has(approvalId) || (call.providerExecuted && decision && !both)) continue;
     // Two requests for one call, one of them a client's own.
-    if (!call.providerExecuted && (denied.has(call) || requests.some((r) => r.call === call && acted.has(r.p.approvalId)))) continue;
-    denied.add(call);
+    const once = both ? calls.get(toolCallId)! : call;
+    if ((both || !call.providerExecuted) && (denied.has(once) || requests.some((r) => r.call === call && acted.has(r.p.approvalId)))) continue;
+    denied.add(once);
     const no = decision?.approved === false;
     if (!no) console.warn(`agent: Auto-denying unresolved tool approval ${approvalId} (toolCallId: ${toolCallId}): new generation started`);
     const reason = no ? decision.reason : AUTO_DENIED;
     const because = reason !== undefined ? { reason } : {};
-    const denial = call.providerExecuted ? { type: "tool-approval-response", approvalId, approved: false, ...because, providerExecuted: true } : { type: "tool-result", toolCallId, toolName: call.toolName, output: { type: "execution-denied", ...because } };
-    denials.set(at, [...(denials.get(at) ?? []), denial]);
+    const denial = call.providerExecuted && !both ? { type: "tool-approval-response", approvalId, approved: false, ...because, providerExecuted: true } : { type: "tool-result", toolCallId, toolName: call.toolName, output: { type: "execution-denied", ...because } };
+    const after = both ? ours.get(toolCallId)! : at;
+    denials.set(after, [...(denials.get(after) ?? []), denial]);
   }
   return messages.flatMap(({ m, at, empty }): ModelMessage[] => {
     const more = denials.get(at);
