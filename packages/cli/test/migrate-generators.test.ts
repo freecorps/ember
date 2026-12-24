@@ -109,7 +109,6 @@ describe("a generator that waits for a kept load, which goes where it is not fol
     ["kept in an object", `async function all(box: { rows: AsyncIterable<Item> }) { let n = 0; for await (const row of box.rows) n += row.name.length; return n; }\n${go("return [n, await all({ rows: open(ctx, cache) })];")}`],
     ["given to what is not seen", `declare const lib: { size(rows: AsyncIterable<Item>): Promise<number> };\n${go("return [n, await lib.size(open(ctx, cache))];")}`],
     ["put in a variable that gets another", go("let rows = open(ctx, cache);\n  if (ids.length > 3) rows = open(ctx, {});\n  for await (const row of rows) n += row.name.length;\n  return n;")],
-    ["given back by a function", `const opened = (ctx: QueryCtx, cache: Cache): AsyncGenerator<Item> => open(ctx, cache);\n${go("return [n, await firstOf(ctx, opened(ctx, cache), 2)];")}`],
     ["given in a list", go("const [rows] = [open(ctx, cache)];\n  for await (const row of rows!) n += row.name.length;\n  return n;")],
   ])("%s: who has it stays, and the load is kept for the others", async (_, source) => {
     const more = `${FIRST}${source}${f(`${CAUGHT}try { return [n, await mayRead(ctx, cache, { _id: id, _creationTime: 0, name: "a" })]; } catch (e) { return [n, (e as Error).message]; }`, "g")}`;
@@ -121,6 +120,12 @@ describe("a generator that waits for a kept load, which goes where it is not fol
     for (const ids of [["items:a", "items:b"], ["items:a", "items:b", "items:c"]])
       for (const id of ["items:x", "items:b"]) expect(runEmber(load(out, "g", HELPERS), { ids, id }, rows)).toEqual(await runConvex(load(HEAD + more, "g", HELPERS), { ids, id }, rows));
     expect(out).toMatch(/export const f = mutation\(\{ handler: async \(ctx/);
+  });
+  it("given back by a function that is not async: nothing of it converts", () => {
+    const { out, why } = run(`${FIRST}const opened = (ctx: QueryCtx, cache: Cache): AsyncGenerator<Item> => open(ctx, cache);\n${go("return [n, await firstOf(ctx, opened(ctx, cache), 2)];")}`);
+    expect(why).toMatch(/keeps the failed load/);
+    expect(out).toContain("async function* open(");
+    expect(out).not.toContain("keep(");
   });
   it.each<[string, string]>([
     ["a query, beside a generator", `${FIRST}${f('const cache: Cache = {};\n  return [await firstOf(ctx, open(ctx, cache), 2), await firstOf(ctx, ctx.db.query("items") as any, 2)];')}`],

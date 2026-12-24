@@ -1056,6 +1056,9 @@ ${f('const out: string[] = []; const box = newBox(); for (const at of [0, 1]) { 
   });
   it.each<[string, string]>([
     ["a function that a package makes at module level", app("await fromAll(ctx, id);", { some: `${TOOLS}const fromAll = retry((ctx: QueryCtx, id: ItemId) => reach(ctx, id));\n` })],
+    ["a function that is not async, whose caller does not wait", app("warm(ctx, id, box);", { some: `${TOOLS}function warm(ctx: QueryCtx, id: ItemId, box: Box): void { retry(reach(ctx, id, box)); }\n` })],
+    ["a function that is not async and gives what a package makes", app("const got = warm(ctx, id, box); found.isCut = !got;", { some: `${TOOLS}function warm(ctx: QueryCtx, id: ItemId, box: Box) { return retry(reach(ctx, id, box)); }\n` })],
+    ["an async function that one which is not async drops", app("go(ctx, id, box);", { some: `${TOOLS}async function warm(ctx: QueryCtx, id: ItemId, box: Box) { retry(reach(ctx, id, box)); }\nfunction go(ctx: QueryCtx, id: ItemId, box: Box): number { void warm(ctx, id, box); return 1; }\n` })],
     ["a function that an action runs too", app(`for (const k of kinds) { const name = k + "!"; found.items.push(name); jobs.push(${el}); }`) + 'export const act = action({ args: {}, handler: async (ctx) => await collect(ctx as unknown as QueryCtx, "items:a" as ItemId, new Set(["a"])) });\n'],
   ])("a load that goes on in %s: nothing of it converts, for Ember runs that one", (_, source) => {
     const { out, why } = run(source);

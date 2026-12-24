@@ -335,15 +335,37 @@ export class Held {
   }
 
   /**
-   * The function that has `n` and converts or not by what is found in it, where Ember refuses to run one that does not: only
-   * queries, mutations and triggers may call it, as far as every call of it is seen. (An action waits for it as it did.)
+   * The outermost function around `n`, where what it does with `n` does not count once it stays as it is, for Ember refuses to
+   * run it: it is a query, a mutation or a trigger, or one that whoever calls it has to wait for (`isWaited`). Undefined
+   * where an action may run it, which waits for it as it did, or not every call of it is seen.
    */
   decided(n: ts.Node): FnNode | undefined {
-    let f = fnOf(n);
-    while (f && !this.a.candidates.has(f)) f = fnOf(f);
-    let root = f && this.a.candidates.get(f);
-    while (root?.parent) root = root.parent;
-    return root && !root.pure && !root.mixed && !this.a.callers.unseen(root.node) ? f : undefined;
+    let f: FnNode | undefined;
+    for (let g = fnOf(n); g; g = fnOf(g)) if (this.a.candidates.has(g)) f = g;
+    const c = f && this.a.candidates.get(f);
+    return f && c && !c.pure && !c.mixed && !this.a.callers.unseen(f) && this.isWaited(f) ? f : undefined;
+  }
+  private readonly waited = new Map<FnNode, boolean>();
+  /**
+   * Whether all that calls `f` stays async with it, up to the query, the mutation or the trigger: each function on the way is
+   * `async`, or says that it gives a Promise. (One that gives something else at once gets an item when it drops that Promise,
+   * but who calls that one converts, and runs it.)
+   */
+  private isWaited(f: FnNode): boolean {
+    const hit = this.waited.get(f);
+    if (hit !== undefined) return hit;
+    this.waited.set(f, true); // (one that comes back to itself: by its other callers)
+    const c = this.a.candidates.get(f);
+    const isRun = c?.role === "handler" || c?.role === "trigger";
+    const is = isRun || (!!c && (isAsync(f) || promiseReturn(f)) && !!this.callsTo(f)?.every((call) => {
+      let g: FnNode | undefined;
+      for (let x = fnOf(call); x; x = fnOf(x)) g = x;
+      return !!g && this.isWaited(g);
+    }));
+    // (What was found on the way may count on this one.)
+    if (!is) for (const [g, yes] of this.waited) if (yes) this.waited.delete(g);
+    this.waited.set(f, is);
+    return is;
   }
   /** Whether `n` is in a function that stays async already, and that Ember refuses for it. */
   isRefused(n: ts.Node): boolean {
