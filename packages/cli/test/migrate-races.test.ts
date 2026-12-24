@@ -1,0 +1,61 @@
+// What an action does after it awaits a hash that became synchronous, beside a call that changes what it reads there (#696).
+import { beforeAll, describe, expect, it } from "vitest";
+import { app, compare, HEAD } from "./migrate-app.ts";
+
+const S = `const shelf = { at: "a" };`;
+const M = `const moves = async () => { await turn(); shelf.at = "b"; return ""; };`;
+const L = `const looks = async () => { const key = await hash("x"); return key + shelf.at; };`;
+/** `[what, body of the action, what comes after the hash, what is beside it]` */
+const RACES: Array<[what: string, body: string, late: string, by: string]> = [
+  ["in a list", `${S} ${M} ${L} return await Promise.all([looks(), moves()]);`, "shelf.at", "moves()"],
+  ["in the other order", `${S} ${M} ${L} return await Promise.all([moves(), looks()]);`, "shelf.at", "moves()"],
+  ["what it is given", `${S} ${M} const looks = async (s: { at: string }) => { const key = await hash("x"); return key + s.at; }; return await Promise.all([looks(shelf), moves()]);`, "s.at", "moves()"],
+  ["what both are given", `${S} const moves = async (s: { at: string }) => { await turn(); s.at = "b"; return ""; }; const looks = async (s: { at: string }) => { const key = await hash("x"); return key + s.at; }; return await Promise.all([looks(shelf), moves(shelf)]);`, "s.at", "moves(shelf)"],
+  ["a `let`", `let at = "a"; const moves = async () => { await turn(); at = "b"; return ""; }; const looks = async () => (await hash("x")) + at; return await Promise.all([looks(), moves()]);`, "at", "moves()"],
+  ["a list", `const out: string[] = []; const puts = async () => { await turn(); out.push("b"); return ""; }; const looks = async () => { const key = await hash("x"); return key + out.length; }; return await Promise.all([looks(), puts()]);`, "out.length", "puts()"],
+  ["each with a name", `${S} ${M} ${L} const p = looks(); const q = moves(); return [await p, await q];`, "shelf.at", "const q = moves();"],
+  ["one with a name", `${S} ${M} ${L} const p = looks(); return await Promise.all([p, moves()]);`, "shelf.at", "moves()"],
+  ["started before", `${S} ${M} const p = moves(); const key = await hash("x"); const at = shelf.at; await p; return key + at;`, "shelf.at", "moves()"],
+  ["changed by what comes after its call", `${S} ${L} const p = looks(); await turn(); shelf.at = "b"; return await p;`, "shelf.at", `shelf.at = "b";`],
+  ["through another", `${S} ${M} const keyOf = async () => await hash("x"); const looks = async () => { const key = await keyOf(); return key + shelf.at; }; return await Promise.all([looks(), moves()]);`, "shelf.at", "moves()"],
+  ["beside who calls it", `${S} ${M} ${L} const outer = async () => { return await looks(); }; return await Promise.all([outer(), moves()]);`, "shelf.at", "moves()"],
+  ["for each of a list", `${S} ${M} return await Promise.all([...["x", "y"].map(async (x) => { const key = await hash(x); return key + shelf.at; }), moves()]);`, "shelf.at", "moves()"],
+  ["written there", `${S} return await Promise.all([(async () => { const key = await hash("x"); return key + shelf.at; })(), (async () => { await turn(); shelf.at = "b"; return ""; })()]);`, "shelf.at", `(async () => { await turn(); shelf.at = "b"; return ""; })()`],
+  ["changed in a `then`", `${S} ${L} return await Promise.all([looks(), turn().then(() => { shelf.at = "b"; return ""; })]);`, "shelf.at", "turn().then("],
+  ["read by a function that it calls then", `${S} ${M} const label = () => shelf.at; const looks = async () => { const key = await hash("x"); return key + label(); }; return await Promise.all([looks(), moves()]);`, "shelf.at", "moves()"],
+  ["after two hashes", `${S} ${M} const looks = async () => { const [x, y] = await Promise.all([hash("x"), hash("y")]); return x + y + shelf.at; }; return await Promise.all([looks(), moves()]);`, "shelf.at", "moves()"],
+  ["the other way round", `${S} const puts = async () => { shelf.at = await hash("x"); return ""; }; const reads = async () => { await turn(); return shelf.at; }; return await Promise.all([puts(), reads()]);`, "shelf.at", "reads()"],
+];
+/** The hash is synchronous, and the action answers as it did. */
+const SAME: Array<[what: string, body: string]> = [
+  ["in turn", `${S} ${M} ${L} const was = await looks(); await moves(); return was + shelf.at;`],
+  ["read before", `${S} ${M} const looks = async () => { const at = shelf.at; return at + (await hash("x")); }; return await Promise.all([looks(), moves()]);`],
+  ["changed without a wait", `${S} ${L} const sets = async () => { shelf.at = "c"; return ""; }; return await Promise.all([looks(), sets()]);`],
+  ["calls of one function", `const seen = new Set<string>(); return await Promise.all(["x", "x", "y"].map(async (x) => { const key = await hash(x); if (seen.has(key)) return null; seen.add(key); return key; }));`],
+  ["each puts its own", `const out: Record<string, string> = {}; await Promise.all([(async () => { out.a = await hash("x"); })(), (async () => { await turn(); out.b = "b"; })()]); return [out.a, out.b];`],
+  ["what the other does not change", `${S} ${M} const looks = async (x: string) => { const key = await hash(x); return key + x.length; }; const all = await Promise.all([looks("x"), moves()]); return [...all, shelf.at];`],
+];
+const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
+export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
+const code = (cases: ReadonlyArray<readonly [string, string, ...string[]]>) =>
+  `${HEAD}const encoder = new TextEncoder();\nconst turn = () => Promise.resolve();\n${cases.map(([, body], i) => `${PRE(i)}export const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body.replace(/\bhash\(/g, `hash${i}(`)} } });\n`).join("")}`;
+const manualOf = (r: Awaited<ReturnType<typeof app>>["r"]) => r.findings.filter((f) => f.severity === "manual").map((f) => f.message);
+
+describe.each([["is an item", RACES], ["is none", SAME]] as const)("a race of an action that awaits a hash %s", (_, cases) => {
+  let a: Awaited<ReturnType<typeof app>>;
+  let out: Awaited<ReturnType<typeof compare>>;
+  beforeAll(async () => {
+    a = await app(`races-${cases.length}`, code(cases));
+    out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
+  });
+  it.each(cases.map((c, i) => [c[0], i, c[2], c[3]] as const))("%s", (_, i, late, by) => {
+    expect(out[`ask${i}`]!.original[0]).toHaveProperty("value");
+    expect(out[`ask${i}`]!.converted).toEqual(out[`ask${i}`]!.original);
+    const items = manualOf(a.r).filter((m) => m.includes(`mutation add${i} `));
+    if (!late || !by) return expect(items).toEqual([]);
+    expect(items).toEqual([expect.stringContaining(`which stays async because it is awaited (b.ts:`)]);
+    expect(items[0]).toContain(`) before \`${late}\` (b.ts:`);
+    expect(items[0]).toMatch(/is (read|changed), which `/);
+    expect(items[0]!.split(/is (?:read|changed), which `/)[1]).toMatch(new RegExp(`^${by.replace(/[^\w ]/g, "\\$&").slice(0, 60)}`));
+  });
+});

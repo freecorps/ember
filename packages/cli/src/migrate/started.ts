@@ -34,6 +34,7 @@ import { Awaits } from "./awaits.ts";
 import { testOf } from "./held.ts";
 import { LeftUnderWay } from "./left.ts";
 import { ownCtx } from "./own-ctx.ts";
+import { Races } from "./races.ts";
 import { clash, Database, type SharedRow } from "./touches.ts";
 
 /** Why a function stays async: `verb` and `klass.why` are the sentence ("uses `p` ..."). */
@@ -116,10 +117,12 @@ export class StartedCalls {
   private readonly alone = new Set<ts.CallExpression>();
   private count = 0;
   private awaits: Awaits;
+  private readonly races: Races;
   constructor(a: Analysis) {
     this.a = a;
     this.db = new Database(a);
     this.left = new LeftUnderWay(a, this.db);
+    this.races = new Races(a, this.db);
     this.awaits = new Awaits(a, new Set());
   }
 
@@ -304,6 +307,15 @@ export class StartedCalls {
     const each = made ? (this.a.asyncMapOf(made) ? undefined : "from") : methodOf(call as ts.CallExpression, e.at);
     if (each && SETTLES.has(each)) return; // (`x.then(f)`: what that gives is asked there.)
     this.judge(call as ts.CallExpression, each, by && !stays ? rootOf(by) : root, gives);
+    if (!by || stays) this.sooner(root, call as ts.CallExpression);
+  }
+  /** `const key = await hash(title); return key + shelf.at`, in a function that stays async, beside a call that changes `shelf` (races.ts). */
+  private sooner(root: Candidate, n: ts.CallExpression): void {
+    const { a } = this;
+    const race = root.pure && !root.mixed && a.total.hashes(root.node) ? this.races.of(n) : undefined;
+    if (!race) return;
+    const [late, by] = [race.late, race.by].map((x) => `\`${norm(x, 60)}\` (${a.where(x)})`);
+    this.add(root, n, "is awaited", `(${a.where(n)}) before ${late} ${race.isRead ? "is read, which" : "is changed, which"} ${by}, beside it, ${race.isRead ? "changes" : "reads"}: WebCrypto took longer than a call that waits for little, and once synchronous nothing is waited for, so this comes sooner. ${race.isRead ? "Read it before the `await`" : "Change it before the `await`"}, or await the two calls in turn`, n);
   }
   /** `asyncMap(ids, f)` of convex-helpers, `Array.from(ids, f)`: the call that `f`, at `at`, is given to, and that calls it for each. */
   private madeBy(at: ts.Node): ts.CallExpression | undefined {
