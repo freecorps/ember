@@ -3,7 +3,7 @@
 // Without them a function that sorts what it got would change it for its caller, and a caller that changes a result would
 // change the constant it came from, which the calls of every shard of the isolate share.
 import { beforeEach, describe, expect, test } from "vitest";
-import { composeApp, componentBuilders, createEngine, defineApp, defineComponent, defineErrors, defineSchema, type Identity, type IdentityTrack, makeFunctionReference, mutationGeneric, NestedQueryMemo, queryGeneric, v } from "../src/index.ts";
+import { AppError, composeApp, componentBuilders, createEngine, defineApp, defineComponent, defineErrors, defineSchema, errorInfo, type Identity, type IdentityTrack, makeFunctionReference, mutationGeneric, NestedQueryMemo, queryGeneric, v } from "../src/index.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 
 type Shelf = { name: string; tags: string[] };
@@ -228,25 +228,53 @@ describe("a nested call hands over copies", () => {
     });
   });
 
-  test("the data of an error is a copy: the one who catches it changes nothing of the function that threw it", () => {
+  describe("the data of an error is a copy: the one who catches it changes nothing of the function that threw it", () => {
     const LIMIT = { of: ["a"] };
-    const errors = defineErrors({ Full: { data: v.object({ of: v.array(v.string()) }) } });
+    const errors = defineErrors({ Full: { data: v.object({ of: v.array(v.string()) }), status: 409 } });
+    /** An error that is itself a constant. */
+    const FULL = errors.Full(LIMIT, { message: "no room" });
+    const cause = new Error("why");
+    FULL.cause = cause;
+    beforeEach(() => void (LIMIT.of = ["a"]));
     const caught = (run: () => unknown): unknown => {
       try {
         return run();
-      } catch (e) {
-        const { data } = e as { data: typeof LIMIT };
-        data.of.push("late");
-        return data.of.length;
+      } catch (x) {
+        const e = x as typeof FULL;
+        e.data.of.push("late");
+        return [e.data.of.length, e instanceof AppError, errors.Full.is(e), e.code, e.message, e.status, e.name, e.cause === cause, e.stack === FULL.stack];
       }
     };
+    const SEEN = [2, true, true, "Full", "no room", 409, "AppError", true, true];
     const e = engineOf({
-      full: mutationGeneric({ errors: [errors.Full], handler: (ctx) => (ctx.fail as unknown as Record<string, (x: unknown) => never>).Full!(LIMIT) }) as unknown as Fns[string],
-      thrown: queryGeneric({ handler: () => { throw errors.Full(LIMIT); } }),
-      top: mutationGeneric({ handler: (ctx) => [caught(() => ctx.runMutation(m("full"))), caught(() => ctx.runQuery(q("thrown"))), caught(() => ctx.runMutation(m("full")))] }),
+      fullQ: queryGeneric({ handler: () => { throw FULL; } }),
+      fullM: mutationGeneric({ handler: () => { throw FULL; } }),
+      viaQ: queryGeneric({ handler: (ctx) => ctx.runQuery(q("fullQ")) }),
+      viaM: mutationGeneric({ handler: (ctx) => ctx.runMutation(m("fullM")) }),
+      failing: mutationGeneric({ errors: [errors.Full], handler: (ctx) => (ctx.fail as unknown as Record<string, (x: unknown) => never>).Full!(LIMIT) }) as unknown as Fns[string],
+      own: queryGeneric({ handler: () => { try { throw FULL; } catch (x) { return x === FULL; } } }),
+      query: queryGeneric({ args: { of: v.string() }, handler: (ctx, a) => [caught(() => ctx.runQuery(q(a.of))), caught(() => ctx.runQuery(q(a.of)))] }),
+      mutation: mutationGeneric({ args: { of: v.string(), isQuery: v.boolean() }, handler: (ctx, a) => [1, 2].map(() => caught(() => (a.isQuery ? ctx.runQuery(q(a.of)) : ctx.runMutation(m(a.of))))) }),
     });
-    expect(e.runMutation("m:top").value).toEqual([2, 2, 2]);
-    expect(LIMIT).toEqual({ of: ["a"] });
+    const check = (value: unknown) => {
+      expect(value).toEqual([SEEN, SEEN]);
+      expect(LIMIT).toEqual({ of: ["a"] });
+    };
+    test.each(["fullQ", "viaQ"])("of a query (%s): called by a query, with a memo or not, and by a mutation", (of) => {
+      check(e.runQuery("m:query", { of }).value);
+      check(e.runQuery("m:query", { of }, undefined, { nested: new NestedQueryMemo() }).value);
+      check(e.runMutation("m:mutation", { of, isQuery: true }).value);
+    });
+    test.each(["fullM", "viaM"])("of a mutation (%s)", (of) => check(e.runMutation("m:mutation", { of, isQuery: false }).value));
+    test("by `ctx.fail`; and what a client gets is the same", () => {
+      const { value } = e.runMutation("m:mutation", { of: "failing", isQuery: false });
+      expect((value as unknown[][]).map((x) => x.slice(0, 4))).toEqual([[2, true, true, "Full"], [2, true, true, "Full"]]);
+      expect(LIMIT).toEqual({ of: ["a"] });
+      const wire = (name: string) => { try { return e.runMutation(name); } catch (x) { return errorInfo(x); } };
+      expect(wire("m:viaM")).toEqual({ code: "Full", message: "no room", kind: "app", status: 409, data: { of: ["a"] } });
+      expect(wire("m:viaM")).toEqual(wire("m:fullM"));
+    });
+    test("one that a function catches itself is its own", () => expect(e.runQuery("m:own").value).toBe(true));
   });
 
   test.each([false, true])("what `authorize` and the handler change in the arguments is not the caller's (with a memo: %s)", (isKept) => {

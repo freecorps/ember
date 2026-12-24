@@ -8,7 +8,7 @@ import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
-import { EmberError, errorInfo, type WireError } from "./errors.ts";
+import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
@@ -312,6 +312,24 @@ export function copyValue(x: unknown, meter?: { bytes: number; limit: number }):
     else out[k] = v;
   }
   return out;
+}
+/**
+ * A nested call as its caller sees it: an application error it throws comes with a copy of its `data`, which may be a
+ * constant of the module that threw it. The error is a new one of the same class, with all the other one has (its stack
+ * too): that one may be a constant itself.
+ */
+function nestedCall<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (e) {
+    if (!(e instanceof AppError) || typeof e.data !== "object" || e.data === null) throw e;
+    const out = Reflect.construct(Error, [e.message], e.constructor) as Error;
+    for (const k of Reflect.ownKeys(e)) if (k !== "stack") Object.defineProperty(out, k, Object.getOwnPropertyDescriptor(e, k)!);
+    if (e.stack !== undefined) out.stack = e.stack;
+    // (`true`: the identity may be in it.)
+    Object.defineProperty(out, "data", { value: handOver(e.data, true), enumerable: true, writable: true, configurable: true });
+    throw out;
+  }
 }
 export type MutationBatchItem = { name: string; args: unknown; ctx: AuthCtx };
 export type MutationBatchResult = ({ ok: true } & MutationResult) | { ok: false; error: WireError };
@@ -1964,11 +1982,11 @@ class EngineImpl implements Engine {
       this.nestedNames.add(target.name);
       const from = claim === undefined || vouched ? st : { ...st, vouched: [...(st.vouched ?? []), claim] };
       const memo = st.memo;
-      if (!memo) {
+      return nestedCall(() => {
+        if (memo) return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
         const value = this.query(target.name, target.fn, handOver(a ?? {}), { ...from, depth: st.depth + 1 });
         return handOver(value, st.track?.read); // (after the run, which may be what read it)
-      }
-      return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
+      });
     };
     const scheduler = this.schedulerReader(st.tx, st.touched);
     const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, scope, db, st.track), now: st.now, storage, scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
@@ -2304,13 +2322,13 @@ class EngineImpl implements Engine {
       runQuery: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "query");
-        return handOver(this.query(target.name, target.fn, handOver(a ?? {}), { tx: st.tx, now: st.now, auth: st.auth, touched: undefined, depth: st.depth + 1 }));
+        return nestedCall(() => handOver(this.query(target.name, target.fn, handOver(a ?? {}), { tx: st.tx, now: st.now, auth: st.auth, touched: undefined, depth: st.depth + 1 })));
       },
       // Same transaction, inside a savepoint: a failing callee is undone alone (and the caller may catch).
       runMutation: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "mutation");
-        return handOver(this.savepoint(st, () => this.mutateIn(target.name, target.fn, handOver(a ?? {}), { ...st, depth: st.depth + 1, txn: st.txn.nested() })));
+        return nestedCall(() => handOver(this.savepoint(st, () => this.mutateIn(target.name, target.fn, handOver(a ?? {}), { ...st, depth: st.depth + 1, txn: st.txn.nested() }))));
       },
       sql: this.privateSqlCtx(st),
       meta: st.tx.meta,
