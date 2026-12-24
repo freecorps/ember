@@ -81,8 +81,9 @@ export function migrationsInstall(manifest: EmberManifest, component?: string): 
 
 /** `migrations.addPlan`, `migrations:addPlan`, or `addPlan` when only one module defines it; must be a `Migrations.define`. */
 export function resolveMigration(manifest: EmberManifest, name: string): string {
+  // Of `/convex`, a `runner` has the args of a migration, but for `batch`.
   const isMigration = (f: EmberManifest["functions"][number]) =>
-    !f.component && f.type === "mutation" && f.visibility === "internal" && !!f.args && "cursor" in f.args.fields && "dryRun" in f.args.fields;
+    !f.component && f.type === "mutation" && f.visibility === "internal" && !!f.args && "cursor" in f.args.fields && "dryRun" in f.args.fields && (!("fn" in f.args.fields) || "batch" in f.args.fields);
   let fn: string;
   if (!/[:./]/.test(name)) {
     const found = manifest.functions.filter((f) => isMigration(f) && f.name.endsWith(`:${name}`));
@@ -266,7 +267,9 @@ export async function cancelMigration(o: MigrationsOptions, name: string): Promi
   const shards = await shardsOf(o);
   const outs = await pool(shards, o.concurrency ?? 8, async (shard) => {
     try {
-      return { shard, canceled: await adminRun<boolean>(o, `@${install}/lib:cancel`, { name: fn }, shard) };
+      // `/convex` answers with the status it leaves.
+      const r = await adminRun<boolean | { state: string }>(o, `@${install}/lib:cancel`, { name: fn }, shard);
+      return { shard, canceled: typeof r === "boolean" ? r : r.state === "canceled" };
     } catch (e) {
       return { shard, canceled: false, error: (e as Error).message };
     }

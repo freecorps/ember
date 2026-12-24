@@ -529,6 +529,10 @@
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
       },
+      "devDependencies": {
+        "@freecorps/ember-testing": "workspace:*",
+        "esbuild": "0.28.2",
+      },
     },
     "packages/offline": {
       "name": "@freecorps/ember-offline",
