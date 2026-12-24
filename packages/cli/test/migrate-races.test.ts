@@ -58,6 +58,13 @@ const begin = async (${sig}, title: string) => { await check(); const key = awai
 const mid = async (count: () => number, title: string) => { await turn(); return await begin(count as any, title); };
 const all = await Promise.all(["x", "y", "z"].map(async (t, i) => { const mine: string[] = []; for (let k = 0; k < i * 3; k++) await turn(); return await ${given.startsWith("mid(") ? given : `begin(${given}, t)`}; })); return [all, log];`;
 const COUNTS = "another run of that function changes before its own hash, `lent++`";
+/** Helpers that call each other with the function that they are given: `tell` calls it after its call of `again`. */
+const CIRCLE = `const zero = () => 0; const tell = (f: () => number, n: number): number => { const more = n > 0 ? again(f, n - 1) : 0; return more + f(); }; const again = (f: () => number, n: number): number => (n > 0 ? tell(f, n - 1) : 0);
+const first = (f: () => number, g: () => number, h: () => number, n: number): number => (n > 0 ? second(f, g, h, n - 1) : 0) + h(); const second = (f: () => number, g: () => number, h: () => number, n: number): number => (n > 0 ? first(g, h, f, n - 1) : 0);`;
+/** Two functions, given to one helper: one reads `lent` after its hash, the other changes it after its wait. */
+const ONE = "async () => { const key = await hash('x'); return key + lent; }";
+const TWO = "async () => { await turn(); lent++; return ''; }";
+const BOTH = (body: string, use = `await both(${ONE}, ${TWO})`, more = "") => `let lent = 0; const other = async () => { await turn(); return ""; }; const both = async (f: () => Promise<string>, g: () => Promise<string>) => ${body}; ${more} return ${use};`;
 /** What a helper that keeps what it reads does with the rest of what it is given (`Input`). */
 const FILLS: ReadonlyArray<readonly [what: string, body: string]> = [
   ["some by a pattern, some by name", `const { row, phase, actor } = input; const account = input.account ?? (await accountOf(row.id)); input.cache?.set(account.id, { open: new Map(), reasons: [] }); return row.id + phase + actor.who + (input.note ?? "") + account.credit;`],
@@ -118,8 +125,16 @@ const RACES: Array<[what: string, body: string, late: string, by: string]> = [
   ["read by one that is handed on after the hash", CALLS("count: () => number", "return [key, tell(count)];", "() => lent", "const tell = (f: () => number) => `${f()}`;"), "count", COUNTS],
   ["read by one that comes from two calls above", CALLS("count: () => number", "return [key, count()];", "mid(() => lent, t)"), "count()", COUNTS],
   ["changed by a function that is given", CALLS("mark: () => void", "mark(); return key;", "() => { lent++; }", "", "log.push(lent);"), "mark()", COUNTS],
+  ["read by one that goes round two helpers, the second asked after the first", CALLS("count: () => number", "return [key, tell(zero, 1), again(count, 2)];", "() => lent", CIRCLE), "count", COUNTS],
+  ["read by one that goes round two helpers, which give it on in another place", CALLS("count: () => number", "return [key, first(count, zero, zero, 5)];", "() => lent", CIRCLE), "count", COUNTS],
   ["read by a function that is given, beside a change", `let lent = 0; const begin = async (count: () => number) => { const key = await hash("x"); return [key, count()]; }; const moves = async () => { await turn(); lent++; return ""; }; return await Promise.all([begin(() => lent), moves()]);`, "count()", "moves()"],
   ["changed by a function that is given, beside a read", `let lent = 0; const begin = async (mark: () => void) => { const key = await hash("x"); mark(); return key; }; const looks = async () => { await turn(); return lent; }; return await Promise.all([begin(() => { lent++; }), looks()]);`, "mark()", "looks()"],
+  ["two functions that are given to one helper", BOTH("await Promise.all([f(), g()])"), "lent", "g()"],
+  ["the same, one started first", BOTH("{ const a = f(); await g(); return await a; }"), "lent", "await g();"],
+  ["the same, handed on by another", BOTH("await Promise.all([f(), g()])", `await mid(${TWO})`, `const mid = async (g: () => Promise<string>) => await both(${ONE}, g);`), "lent", "g()"],
+  ["the same, that have names", BOTH("await Promise.all([f(), g()])", "await both(one, two)", `const one = ${ONE}; const two = ${TWO};`), "lent", "g()"],
+  ["the same, the other way round", BOTH("await Promise.all([f(), g()])", "await both(async () => { const key = await hash('x'); lent++; return key; }, async () => { await turn(); return `${lent}`; })"), "lent++", "g()"],
+  ["functions out of a table, one beside the other", `let lent = 0; const RUNS: Record<string, () => Promise<string>> = { a: ${ONE}, b: ${TWO} }; return await Promise.all(["a", "b"].map(async (k) => await RUNS[k]!()));`, "lent", "another run of that function changes before its own hash, `lent++`"],
   ["runs of functions out of a table, which are given one row", TABLE({ org: "sharedOf", check: "kept.tags.push(t);" }), "org.who", "another run of that function changes before its own hash, `kept.tags.push(t)`"],
   ["the same, all in the call", TABLE({ call: "await sharedOf(name), await resolved(name, name, { day: `1-${i}` })", check: "kept.tags.push(t);" }), "org.who", "another run of that function changes before its own hash, `kept.tags.push(t)`"],
   ["the same, in a list that is spread", TABLE({ call: "...([await sharedOf(name), { day: `1-${i}`, name }] as [Org, Given])", check: "kept.tags.push(t);" }), "org.who", "another run of that function changes before its own hash, `kept.tags.push(t)`"],
@@ -147,6 +162,11 @@ const SAME: Array<[what: string, body: string]> = [
   ["runs beside a function that calls the same one", `${T} const one = async (t: string) => { let own = 0; const more = () => { own++; }; await turn(); more(); const key = await hash(t); return key + own; }; const again = async (t: string) => { await turn(); return await one(t); }; return await Promise.all([one("x"), again("y")]);`],
   ...PARTS.filter(([, , isAll]) => !isAll).map(([what, put]) => [`a part that it does not change, ${what}`, beside(put, "box: mine, other: shelf")] as [string, string]),
   ["a function that is given and reads what is the run's own", CALLS("count: () => number", "return [key, count()];", "() => t.length + mine.length")],
+  ["a function that goes round two helpers, and reads what is the run's own", CALLS("count: () => number", "return [key, tell(zero, 1), again(count, 2), first(count, zero, zero, 5)];", "() => t.length", CIRCLE)],
+  ["two functions that are given to one helper, and have nothing in common", BOTH("await Promise.all([f(), g()])", `await both(${ONE}, other)`)],
+  ["two functions that are given to one helper, which waits for the first", BOTH("{ const a = await f(); return [a, await g()]; }")],
+  ["functions out of a table that have nothing in common", `let lent = 0; const RUNS: Record<string, () => Promise<string>> = { a: ${ONE}, b: async () => { await turn(); return ""; } }; return await Promise.all(["a", "b"].map(async (k) => await RUNS[k]!()));`],
+  ["functions out of a table, one after the other", `let lent = 0; const RUNS: Record<string, () => Promise<string>> = { a: ${ONE}, b: ${TWO} }; const out: string[] = []; for (const k of ["a", "b"]) out.push(await RUNS[k]!()); return out;`],
   ["a function that is given and not called", CALLS("count: () => number", "return [key, count.length];", "() => lent")],
   ["a function that is given and reads what nobody changes", CALLS("count: () => number", "return [key, count()];", "() => fixed.length", "const fixed = [1, 2];")],
   ["a function that is given and fills what is the run's own", CALLS("mark: (k: string) => void", "mark(key); return key;", "(k) => { mine.push(k); }")],

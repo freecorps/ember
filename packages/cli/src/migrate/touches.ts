@@ -265,14 +265,15 @@ export class Database {
     return out;
   }
   private readonly origins = new Map<ts.Node, ReadonlySet<ts.Node>>();
-  /** What the function that `e` is, or the functions in it, change when they are called; and the parameters around it that they call. */
-  changedBy(e: ts.Expression): { changes: ReadonlySet<ts.Node>; calls: ReadonlySet<ts.Node> } {
+  /** What the function that `e` is, or the functions in it, read and change when they are called; and the parameters around it that they call. */
+  changedBy(e: ts.Expression): { sees: ReadonlySet<ts.Node>; changes: ReadonlySet<ts.Node>; calls: ReadonlySet<ts.Node> } {
     const own = this.paramOf(e);
-    if (own) return { changes: new Set(), calls: new Set([own]) };
+    if (own) return { sees: new Set(), changes: new Set(), calls: new Set([own]) };
     const g = this.callback(e);
     const n = g?.body ?? e;
-    if (!g && !this.mayRun(e)) return { changes: new Set(), calls: new Set() };
-    return { changes: new Set([...this.outline(n).changes.keys()].filter((d) => !g || !this.isOf(d, g))), calls: this.calledIn(n) };
+    if (!g && !this.mayRun(e)) return { sees: new Set(), changes: new Set(), calls: new Set() };
+    const of = (ds: Iterable<ts.Node>) => new Set([...ds].filter((d) => !g || !this.isOf(d, g)));
+    return { sees: of(this.outline(n).sees), changes: of(this.outline(n).changes.keys()), calls: this.calledIn(n) };
   }
   /** The parameter that `e` names, of a function or an object with one: what runs is what a call of the function around it gives. */
   private paramOf(e: ts.Expression): ts.Declaration | undefined {
@@ -287,8 +288,26 @@ export class Database {
   calledIn(n: ts.Node): ReadonlySet<ts.Node> {
     const hit = this.callees.get(n);
     if (hit) return hit;
-    const out = new Set<ts.Node>();
-    this.callees.set(n, out); // (one that calls itself: nothing new)
+    // (In a circle of functions, each of them has what the others call: all of them again, until none has more.)
+    const found = new Map<ts.Node, Set<ts.Node>>();
+    for (let more = true; more; ) {
+      const round = { found, seen: new Set<ts.Node>(), open: new Set<ts.Node>(), isCircle: false, grew: false };
+      this.calledFrom(n, round);
+      more = round.isCircle && round.grew;
+    }
+    for (const [x, calls] of found) this.callees.set(x, calls);
+    return found.get(n)!;
+  }
+  private calledFrom(n: ts.Node, round: { found: Map<ts.Node, Set<ts.Node>>; seen: Set<ts.Node>; open: Set<ts.Node>; isCircle: boolean; grew: boolean }): ReadonlySet<ts.Node> {
+    const whole = this.callees.get(n);
+    if (whole) return whole;
+    const out = round.found.get(n) ?? new Set<ts.Node>();
+    round.found.set(n, out);
+    if (round.open.has(n)) round.isCircle = true;
+    if (round.seen.has(n)) return out;
+    round.seen.add(n);
+    round.open.add(n);
+    const { size } = out;
     const add = (e: ts.Expression): void => {
       let x = skipOuter(e);
       while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) x = skipOuter(x.expression);
@@ -301,11 +320,13 @@ export class Database {
         const fs = this.targets(x.expression);
         const by = this.a.checker.getResolvedSignature(x)?.declaration;
         if (!fs && by && this.isSeen(by)) add(x.expression);
-        for (const f of fs ?? []) if (f.body) for (const d of this.calledIn(f.body)) if (this.isOf(d, f)) for (const e of this.argsOf({ f, x }, ownerOf(d))) e && ts.isExpression(e) && add(e);
+        for (const f of fs ?? []) if (f.body) for (const d of this.calledFrom(f.body, round)) if (this.isOf(d, f)) for (const e of this.argsOf({ f, x }, ownerOf(d))) e && ts.isExpression(e) && add(e);
       }
       ts.forEachChild(x, visit);
     };
     visit(n);
+    round.open.delete(n);
+    if (out.size > size) round.grew = true;
     return out;
   }
   private readonly callees = new Map<ts.Node, Set<ts.Node>>();

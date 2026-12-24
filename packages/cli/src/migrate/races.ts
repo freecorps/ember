@@ -184,7 +184,7 @@ export class Races {
   private clash(f: FnNode, d: ts.Node, isRead: boolean): ts.Node | undefined {
     return this.search(this.clashes, f, d, isRead, ({ others }, _f, _d, ys) => {
       for (const y of ys) {
-        const x = others.find((z) => (isRead ? this.db.outline(z).changes.has(y) : this.db.outline(z).sees.has(y) && this.useIn(z, y, true) !== null));
+        const x = others.find((z) => (isRead ? this.doneBy(z).changes.has(y) : this.doneBy(z).sees.has(y) && this.useIn(z, y, true) !== null));
         if (x) return x;
       }
       return undefined;
@@ -198,7 +198,7 @@ export class Races {
       first(this.givenFor(d, f, x), (e) => {
         const { changes, calls } = this.db.changedBy(e);
         return (
-          first([...changes], (y) => x.others.find((z) => this.db.outline(z).sees.has(y) && this.useIn(z, y, true) !== null) ?? this.clash(x.home, y, false)) ?? first([...calls], (y) => this.clashOf(x.home, y, seen))
+          first([...changes], (y) => x.others.find((z) => this.doneBy(z).sees.has(y) && this.useIn(z, y, true) !== null) ?? this.clash(x.home, y, false)) ?? first([...calls], (y) => this.clashOf(x.home, y, seen))
         );
       }),
     );
@@ -256,8 +256,9 @@ export class Races {
     seen.add(f);
     for (const x of this.around(f)) {
       const { c, home, isCallee, again, isLate } = x;
-      const given = this.givenBy(run, f, x);
-      if (!given.late().length) continue;
+      const own = this.givenBy(run, f, x);
+      if (!own.late().length) continue;
+      const given: Run = { late: own.late, early: once(() => ({ ...own.early(), mid: [...own.early().mid, ...this.instead(f, x)] })) };
       const found = (again && this.twice(given, again, again !== c && this.waitsAt(again, home))) ?? first(x.twins, (y) => this.twice(given, y, this.waits(home).some((w) => Math.min(c.end, y.end) <= w.pos && w.end <= Math.max(c.pos, y.pos))));
       if (found) return found;
       const early = once((): Early => {
@@ -271,6 +272,15 @@ export class Races {
       if (up) return up;
     }
     return undefined;
+  }
+  /** What the other functions do that the call may run in place of `f`: `keys.map((key) => RUNS[key](ctx))` runs one beside another. */
+  private instead(f: FnNode, { c, isCallee }: Around): Does[] {
+    return (isCallee ? (this.a.callers.records.calledAt(c.expression) ?? []) : []).flatMap((g) => {
+      if (g === f || !g.body || !this.goesOn(g.body)) return [];
+      const out = does();
+      this.put(g.body, out);
+      return [out];
+    });
   }
   /** Each call of `f`, or that `f` is given to, and what is known of it whatever `f` does. */
   private readonly around = kept((f: FnNode): Around[] =>
@@ -536,7 +546,7 @@ export class Races {
     const seen = new Set<ts.Node>([x]);
     for (const y of seen) {
       if (waitsIn(y)) return true;
-      for (const b of this.callsIn(y)) if (!this.atOnce.has(b)) seen.add(b);
+      for (const b of [...this.callsIn(y), ...this.givenIn(y).map((e) => this.a.callbackOf(e)?.body ?? e)]) if (!this.atOnce.has(b)) seen.add(b);
     }
     for (const y of seen) this.atOnce.add(y);
     return false;
@@ -562,12 +572,36 @@ export class Races {
     const t = checker.getTypeAtLocation(n);
     return !(t.flags & ts.TypeFlags.Any) && (t.isUnion() ? t.types : [t]).some((x) => !!checker.getPropertyOfType(checker.getApparentType(x), "then"));
   }
+  /** What the functions around `n` are given for those that it calls, by each call of them: `() => lent`, of `count()`. */
+  private readonly givenIn = kept((n: ts.Node): readonly ts.Expression[] => {
+    const out = new Set<ts.Expression>();
+    const seen = new Set<ts.Node>(this.db.calledIn(n));
+    for (const d of seen) {
+      const f = homeOf(d);
+      const i = f && this.names(f).get(d);
+      if (!f || i === undefined) continue;
+      for (const c of this.callsOf(f)) {
+        const isCallee = this.a.functionOf(skipOuter(c.expression)) === f || this.isRunBy(c, f);
+        for (const e of isCallee ? this.givenAt(c, f, i) : []) {
+          out.add(e);
+          for (const y of this.db.changedBy(e).calls) seen.add(y);
+        }
+      }
+    }
+    return [...out];
+  });
+  /** What `n` reads and changes, also in those. */
+  private readonly doneBy = kept((n: ts.Node): { sees: ReadonlySet<ts.Node>; changes: ReadonlySet<ts.Node> } => {
+    const { sees, changes } = this.db.outline(n);
+    const given = this.givenIn(n).map((e) => this.db.changedBy(e));
+    return { sees: new Set([...sees, ...given.flatMap((x) => [...x.sees])]), changes: new Set([...changes.keys(), ...given.flatMap((x) => [...x.changes])]) };
+  });
   /** What of `others` runs beside `run`, in the function that it is of. */
   private held(run: Run, others: readonly ts.Node[]): Race | undefined {
     if (!others.length) return undefined;
     const late = run.late();
     for (const x of others) {
-      const { sees, changes } = this.db.outline(x);
+      const { sees, changes } = this.doneBy(x);
       for (const l of late) {
         const found =
           common(l.sees, changes, (d) => ((at) => at && { late: at, by: x, isRead: true })(this.place(l.sees.get(d)!, true))) ??
