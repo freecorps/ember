@@ -42,6 +42,12 @@ test("calls go out as the page's visitor, by the app's own `fetch`; the token is
   expect(new Set(s.httpRequests.map((r) => r.authorization))).toEqual(new Set([`Bearer ${jwt("ana")}`, `Bearer ${jwt("bo")}`]));
 });
 
+test("`basePath` as auth.config.ts has it", async () => {
+  const { asked, app } = setup({ basePath: "/auth" });
+  await inPage("s=ana", app.getToken);
+  expect(asked).toEqual(["/auth/token"]);
+});
+
 test("nobody signed in: the calls go out without a token, and give the functions' errors", async () => {
   const { s, asked, app } = setup();
   expect(await inPage(undefined, () => app.fetchAuthQuery(api.me))).toBe(null);

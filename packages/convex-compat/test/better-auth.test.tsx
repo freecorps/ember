@@ -30,9 +30,9 @@ function fakeAuth(first: State) {
   const listeners = new Set<() => void>();
   const asked: string[] = [];
   const answers: (() => unknown)[] = [];
-  const token = async () => {
+  const token = async (_path?: unknown, options?: { query?: object }) => {
     const id = now.data!.session.id;
-    asked.push(id);
+    asked.push(options?.query ? `${id} ${Object.keys(options.query).join()}` : id);
     return (await (answers.shift() ?? (() => ({ data: { token: jwt(id) } })))()) as { data?: unknown };
   };
   const getSession = vi.fn(async () => ({ data: now.data }));
@@ -42,7 +42,9 @@ function fakeAuth(first: State) {
       () => now,
       () => PENDING,
     );
-  return { client: { useSession, getSession, $fetch: token, convex: { token } }, getSession, asked, answers, set: (s: State) => act(() => ((now = s), listeners.forEach((l) => l()))) };
+  const signals = new Set<() => void>();
+  const $store = { notify: () => signals.forEach((l) => l()), atoms: { $sessionSignal: { listen: (l: () => void) => (signals.add(l), () => void signals.delete(l)) } } };
+  return { client: { useSession, getSession, $fetch: token, convex: { token }, $store }, signOut: () => act($store.notify), getSession, asked, answers, set: (s: State) => act(() => ((now = s), listeners.forEach((l) => l()))) };
 }
 type Auth = ReturnType<typeof fakeAuth>;
 
@@ -191,6 +193,36 @@ test("a server that cannot be reached signs nobody out (Convex's does)", async (
   );
   await until(() => shown() === "in ana");
   expect([states.includes("out"), auth.asked.length]).toEqual([false, 2]);
+  await leave(client);
+});
+
+test("a token that the server refuses is made anew, not taken from Better Auth's cookie cache", async () => {
+  const refused = jwt("ana");
+  const { client } = makeClient(makeServer({ verify: (t) => (t === refused ? null : { subject: subjectOf(t).sub }) }));
+  const auth = fakeAuth(session("ana"));
+  auth.answers.push(() => ({ data: { token: refused } }));
+  render(
+    <ours.ConvexBetterAuthProvider client={client} authClient={auth.client}>
+      <Me />
+    </ours.ConvexBetterAuthProvider>,
+  );
+  await until(() => shown() === "in ana");
+  expect(auth.asked).toEqual(["ana", "ana disableCookieCache"]);
+  await leave(client);
+});
+
+test("a sign-out before the first answer about the session, which never comes: nobody", async () => {
+  const s = server();
+  const { client } = makeClient(s, { expectAuth: true });
+  const auth = fakeAuth(PENDING);
+  render(
+    <ours.ConvexBetterAuthProvider client={client} authClient={auth.client} initialToken={jwt("ana")}>
+      <Me />
+    </ours.ConvexBetterAuthProvider>,
+  );
+  await until(() => shown() === "in ana");
+  auth.signOut();
+  await until(() => shown() === "loading null");
   await leave(client);
 });
 

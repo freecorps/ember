@@ -58,7 +58,7 @@ Convex answers a page on any origin. Ember's WebSocket does too, but its HTTP AP
 - Queries, mutations and signing in work: they go over the socket.
 - **An action, and any call of a `ConvexHttpClient`, fails.** On a server, or in React Native, both work.
 
-For an app that calls them from the browser, serve Ember from the page's own origin: routes of the web app's domain
+([#729](https://github.com/freecorps/ember/issues/729) is about changing that.) For an app that calls them from the browser, serve Ember from the page's own origin: routes of the web app's domain
 (`/api/*` and `/ws`) that lead to Ember's Worker, or a proxy, as Vite's in development. On TanStack Start a server
 function with `fetchAuthAction` does it too.
 
@@ -104,14 +104,21 @@ Start, `convexBetterAuthReactStart` with `getToken`, `handler`, `fetchAuthQuery`
 `fetchAuthAction`. They stand on [`@freecorps/ember-auth`](../auth), whose README ("TanStack Start") says how the web
 app's address, its caches and the visitor's IP address have to be set. Three things are the app's to do:
 
-1. **`src/start.ts`** needs `keepTokenPrivate` among its request middleware, or a page with a visitor's token may be
-   cached. Without it a call for a signed-in visitor is an error in development, and a warning in production:
+1. **`src/start.ts`** needs `keepTokenPrivate` as the first of its request middleware, or a page with a visitor's token
+   may be cached. Without it a call for a signed-in visitor is an error in development, and a warning in production. If
+   the app has the file, add that line to its list. If you make the file, add the second line too: Start checks by itself
+   that server functions are called from the app's own pages, but only while there is no `src/start.ts`.
 
    ```ts
    import { keepTokenPrivate } from "@freecorps/ember-auth/react-start";
-   import { createMiddleware, createStart } from "@tanstack/react-start";
+   import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/react-start";
 
-   export const startInstance = createStart(() => ({ requestMiddleware: [createMiddleware().server(keepTokenPrivate)] }));
+   export const startInstance = createStart(() => ({
+     requestMiddleware: [
+       createMiddleware().server(keepTokenPrivate),
+       createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" }),
+     ],
+   }));
    ```
 2. **`convexUrl` and `convexSiteUrl`** are both the address of the Ember app. An address of Convex is refused.
 3. **On Cloudflare**, give `convexBetterAuthReactStart` a service binding: `fetch: (request) => env.EMBER.fetch(request)`.
@@ -119,7 +126,8 @@ app's address, its caches and the visitor's IP address have to be set. Three thi
 What is not the same as in Convex:
 
 - **When the token cannot be had** (Ember is out of reach, a 5xx), `getToken()` and the `fetchAuth` functions throw, and
-  the provider asks again. Convex takes the visitor for signed out in both places.
+  the provider asks again. Convex takes the visitor for signed out in both places. The same when the first
+  `/get-session` of a page fails: the page's token goes on until it is known who is signed in.
 - `jwtCache` and `cookiePrefix` have no effect. The token is asked for once for each page.
 - `authClient.convex.token()` asks Ember's `/token`. `authClient.convex.jwks()` and the OpenID configuration are not there,
   and the user of a session has no `userId` field of Convex's.

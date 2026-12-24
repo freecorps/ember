@@ -95,7 +95,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       continue;
     }
     if (r.start !== undefined && !guarded)
-      r.findings.push({ line: r.start, severity: "manual", code: "start", message: `add \`${GUARD}\` of \`@freecorps/ember-auth/react-start\` to the request middleware of \`src/start.ts\`: without it a call for a signed-in visitor fails in development, and a page with a token may be cached in production. README of the compat package, "Better Auth"` });
+      r.findings.push({ line: r.start, severity: "manual", code: "start", message: `in \`src/start.ts\`, add \`createMiddleware().server(${GUARD})\`, of \`@freecorps/ember-auth/react-start\`, as the first of \`requestMiddleware\`: without it a call for a signed-in visitor fails in development, and a page with a token may be cached in production. If you make the file for this, add \`createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" })\` after it: Start's own check of who calls a server function is only there while the app has no \`src/start.ts\`. README of the compat package, "Better Auth"` });
     const p = packageOf(path);
     for (const { types, ...t } of r.through) {
       const key = `${t.file}\0${t.name}`;
