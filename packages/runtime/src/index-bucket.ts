@@ -5,7 +5,7 @@
 // Everything it holds can be sent again by the shards. So where a catalog bucket keeps what it finds, this one empties
 // itself: after a transaction saved halfway, when an older runtime took the empty object for an app shard, and when its role is gone.
 
-import { GIDX_BUCKET_DDL, GidxBucket, q, type GidxLookup, type GidxMessage, type GidxReply, type SqlDriver, type SqlRow } from "@freecorps/ember-server";
+import { askProjectionBucket, GIDX_BUCKET_DDL, GidxBucket, PROJECTION_BUCKET_DDL, ProjectionBucket, q, type GidxLookup, type GidxMessage, type GidxReply, type ProjectionCall, type ProjectionPage, type ProjectionQuery, type ProjectionReply, type SqlDriver, type SqlRow } from "@freecorps/ember-server";
 import { isSavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { DirectoryObject, dirNow, dirRandom, dirRoleText, refuse, type DirAnswer, type DirLayoutArgs, type DirRefusal } from "./directory.ts";
 import { RateWindow } from "./directory-recovery.ts";
@@ -14,10 +14,13 @@ import { INDEX_SENDER } from "./index-sender.ts";
 /**
  * What a bucket admits per second (§3.5): lookups and deliveries apart, so that strangers who drive lookups cannot keep the
  * shards from delivering. In units of work, since a bucket has one thread and a request can cost 100 times another.
+ * `upserts` and `reads` are those of the projections (docs/design/projections.md, #249), apart for the same reason.
  */
-export const GIDX_LIMITS = { lookups: 400, deliveries: 500 } as const;
+export const GIDX_LIMITS = { lookups: 400, deliveries: 500, upserts: 400, reads: 200 } as const;
 /** A lookup beyond its first unit, known once it ran: a shard with many void entries of the key costs rows, not sources. */
 const lookupUnits = (w: { sources: number; rowsRead: number }): number => Math.floor(w.sources / 10 + w.rowsRead / 1000);
+/** The same for a read of projections: while a new `version` builds, a list passes the rows of the old one. */
+const readUnits = (w: { sent: number; rowsRead: number }): number => Math.floor(w.sent / 25 + w.rowsRead / 1000);
 const deliveryUnits = (calls: ReadonlyArray<{ pairs: readonly unknown[] }>): number => Math.max(1, Math.ceil(calls.reduce((n, c) => n + c.pairs.length, 0) / 50 + calls.length / 8));
 /**
  * After a delivery that was shed, or refused as `old` or `secret`, the indexes it named are not complete for this long: that
@@ -37,6 +40,7 @@ export type GidxOp =
   | { op: "ready"; index: string; build: number; inc: string; check: string }
   | { op: "withdraw"; index: string; upTo: number }
   | { op: "remove"; index: string; upTo: number }
+  /** From the indexes, and from every projection that the bucket knows. */
   | { op: "forget"; shard: string }
   | { op: "inspect"; index: string }
   | { op: "known"; shard: string };
@@ -49,6 +53,9 @@ export type GidxOpAnswer = boolean | ReturnType<GidxBucket["announce"]> | Return
 export type GidxReceiveArgs = DirLayoutArgs & { calls: GidxMessage[] };
 export type GidxLookupArgs = DirLayoutArgs & GidxLookup;
 export type GidxManageArgs = DirLayoutArgs & { ops: GidxOp[] };
+/** A shard's rows of its projections that are due, all of this bucket. */
+export type ProjectionReceiveArgs = DirLayoutArgs & { shard: string; calls: ProjectionCall[] };
+export type ProjectionReadArgs = DirLayoutArgs & { q: ProjectionQuery };
 
 /**
  * Whether the object has to be emptied before it takes its role, and why. "app": it holds a row, a file or a job, so it stays
@@ -76,18 +83,30 @@ const driverOf = (db: DirectoryObject["db"]): SqlDriver => ({
 
 export class IndexBucket extends DirectoryObject {
   private readonly gidx: GidxBucket;
+  private readonly projections: ProjectionBucket;
   private readonly lookups = new RateWindow();
   private readonly deliveries = new RateWindow();
+  private readonly upserts = new RateWindow();
+  private readonly reads = new RateWindow();
 
   constructor(storage: DurableObjectStorage, role: { kind: "gidx"; b: number }, persisted: boolean) {
     super(storage, role, persisted);
-    this.firstTransaction(GIDX_BUCKET_DDL);
-    this.gidx = new GidxBucket(driverOf(this.db), undefined, () => this.armNext());
+    this.firstTransaction([...GIDX_BUCKET_DDL, ...PROJECTION_BUCKET_DDL]);
+    // A bucket from before the projections has none of these, and gets them together too. Only then: a transaction with a `CREATE` costs the guard's two rows.
+    if (persisted && this.db.sql.exec("SELECT 1 FROM sqlite_master WHERE name GLOB '_ember_proj*'").toArray().length < PROJECTION_BUCKET_DDL.length) {
+      this.db.transaction(() => {
+        for (const s of PROJECTION_BUCKET_DDL) this.db.sql.exec(s);
+      });
+    }
+    const driver = driverOf(this.db);
+    this.gidx = new GidxBucket(driver, undefined, () => this.armNext());
+    this.projections = new ProjectionBucket(driver, this.gidx, () => this.armNext());
   }
 
   /** When the alarm has work (null: none). At boot the platform may have given up on it. */
   nextAt(): number | null {
-    return this.gidx.nextAt();
+    const at = [this.gidx.nextAt(), this.projections.nextAt(dirNow())].filter((x) => x !== null);
+    return at.length ? Math.min(...at) : null;
   }
 
   /** The one alarm, at the earliest of what is owed: a pass that waits must not postpone a removal. */
@@ -141,6 +160,21 @@ export class IndexBucket extends DirectoryObject {
     return { ok: true, ...r };
   }
 
+  /** A shard's rows (docs/design/projections.md §2), saved together. One that is shed is sent again, and is only late: `complete` does not speak of that. */
+  receiveRows(a: ProjectionReceiveArgs): DirAnswer<{ replies: ProjectionReply[] }> {
+    const bad = this.check(a) ?? this.busy("upserts", Math.max(1, Math.ceil(a.calls.length / 4)));
+    return bad ?? { ok: true, replies: this.write(a, () => a.calls.map((c) => this.projections.receive({ ...c, shard: a.shard }, dirNow()))) };
+  }
+
+  readRows(a: ProjectionReadArgs): DirAnswer<ProjectionPage> {
+    const bad = this.check(a) ?? this.busy("reads", 1);
+    if (bad) return bad;
+    const before = this.projections.rowsRead;
+    const page = askProjectionBucket(this.projections, a.q, dirNow());
+    this.reads.charge(readUnits({ sent: page.rows.length, rowsRead: this.projections.rowsRead - before }));
+    return { ok: true, ...page };
+  }
+
   /** The CLI's calls, saved together. `busy`: what was removed or forgotten is still being deleted, by the alarm; with no `ops` it only says that. */
   manage(a: GidxManageArgs): DirAnswer<{ answers: GidxOpAnswer[]; busy: boolean }> {
     const bad = this.check(a);
@@ -148,18 +182,27 @@ export class IndexBucket extends DirectoryObject {
     const run = (o: GidxOp): GidxOpAnswer => {
       if (o.op === "announce") return this.gidx.announce(o.index, o.build, o.check, o.since);
       if (o.op === "ready") return this.gidx.ready(o.index, o.build, o.inc, o.check);
-      if (o.op === "forget") return this.gidx.forget(o.shard);
+      if (o.op === "forget") return this.projections.forget(o.shard, dirNow()), this.gidx.forget(o.shard);
       if (o.op === "inspect") return this.gidx.inspect(o.index);
       if (o.op === "known") return this.gidx.known(o.shard);
       return o.op === "remove" ? this.gidx.remove(o.index, o.upTo) : this.gidx.withdraw(o.index, o.upTo);
     };
     // One that nobody wrote to keeps no layout because somebody looked.
-    const answers = a.ops.some((o) => !readsOnly(o)) ? this.write(a, () => a.ops.map(run)) : a.ops.map(run);
-    return { ok: true, answers, busy: this.gidx.erasing() };
+    const answers = a.ops.some((o) => !readsOnly(o)) ? this.write(a, () => {
+          const done = a.ops.map(run);
+          // `ready` leaves the rows of shards that the build did not find, and only the indexes' own say so themselves.
+          this.armNext();
+          return done;
+        }) : a.ops.map(run);
+    return { ok: true, answers, busy: this.gidx.erasing() || (this.projections.nextAt(dirNow()) ?? Infinity) <= dirNow() };
   }
 
   /** The alarm: one page of what is void, and the next turn: at once while there is more. */
   work(): void {
-    this.db.transaction(() => this.armNext(this.gidx.work(WORK_ROWS)));
+    this.db.transaction(() => {
+      this.gidx.work(WORK_ROWS);
+      this.projections.work(WORK_ROWS, dirNow());
+      this.armNext();
+    });
   }
 }
