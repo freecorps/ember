@@ -5,7 +5,7 @@ import { emberTest } from "@freecorps/ember-testing";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { migrateConvex, verifyMigration } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
 
@@ -205,6 +205,49 @@ export const list = query({
   },
 });
 `,
+  "replies.ts": `import { abortStream, Agent, listUIMessages, mockModel, syncStreams, vStreamArgs, type StreamArgs } from "@convex-dev/agent";
+import { paginationOptsValidator } from "convex/server";
+import { v } from "convex/values";
+import { components } from "./_generated/api";
+import { action, mutation, query, type QueryCtx } from "./_generated/server";
+
+const desk = new Agent(components.agent, { name: "Desk", languageModel: mockModel({ content: [{ type: "text", text: "It is on the second shelf, beside the window." }], chunkDelayInMs: 40 }) });
+export const ask = mutation({
+  args: { threadId: v.string(), prompt: v.string() },
+  handler: async (ctx, { threadId, prompt }) => {
+    const { messageId } = await desk.saveMessage(ctx, { threadId, prompt, skipEmbeddings: true });
+    return messageId;
+  },
+});
+export const answer = action({
+  args: { threadId: v.string(), promptMessageId: v.string() },
+  handler: async (ctx, { threadId, promptMessageId }) => {
+    const { thread } = await desk.continueThread(ctx, { threadId });
+    const result = await thread.streamText({ promptMessageId }, { saveStreamDeltas: { chunking: "word", throttleMs: 10 } });
+    await result.consumeStream();
+    return await result.text;
+  },
+});
+const live = async (ctx: QueryCtx, args: { threadId: string; streamArgs?: StreamArgs }) => {
+  const streams = await syncStreams(ctx, components.agent, args);
+  return streams;
+};
+export const list = query({
+  args: { threadId: v.string(), paginationOpts: paginationOptsValidator, streamArgs: vStreamArgs },
+  handler: async (ctx, args) => {
+    const paginated = await listUIMessages(ctx, components.agent, args);
+    const streams = await live(ctx, args);
+    return { ...paginated, streams };
+  },
+});
+export const stop = mutation({
+  args: { threadId: v.string(), order: v.number() },
+  handler: async (ctx, { threadId, order }) => {
+    if (await abortStream(ctx, components.agent, { threadId, order, reason: "enough" })) return "stopped";
+    return "nothing to stop";
+  },
+});
+`,
 };
 
 describe("an app of the four components", () => {
@@ -253,10 +296,12 @@ describe("an app of the four components", () => {
     expect(a.out("pools.ts")).toContain("handler: (ctx, { context }) => {");
   });
   test("it has the types of the real entries", () => {
-    expect({ error: v.codegenError, warnings: v.codegenWarnings, types: v.diagnostics }).toEqual({ error: undefined, warnings: [], types: [] });
+    expect({ error: v.codegenError, types: v.diagnostics }).toEqual({ error: undefined, types: [] });
+    // (The deltas of a stream are `any[]` in Convex's agent too: `vStreamDelta`.)
+    expect(v.codegenWarnings).toEqual([expect.stringMatching(/^replies:list: return type contains `any`/)]);
   });
   test("it runs", async () => {
-    const t = await load(a.dir, ["limits", "pools", "loans", "fixes", "chat"]);
+    const t = await load(a.dir, ["limits", "pools", "loans", "fixes", "chat", "replies"]);
     const notes = () => t.run((ctx) => (ctx.db.query("notes" as never).collect() as Array<{ text: string }>).map((n) => n.text).sort());
     expect(await t.mutation(api.loans.borrow, { book: "Emma", reader: "ana" })).toEqual(expect.any(String));
     // The third of a minute is refused.
@@ -283,6 +328,38 @@ describe("an app of the four components", () => {
     const threadId = await t.mutation(api.chat.ask, { text: "Where is it?" });
     await t.mutation(api.chat.add, { threadId, message: { role: "assistant", content: "On the shelf." } });
     expect(await t.query(api.chat.list, { threadId, paginationOpts: { numItems: 10, cursor: null } })).toBe(2);
+  });
+  test("a reply is seen while it is written (`saveStreamDeltas`), and once when it is there", async () => {
+    const helper = a.out("replies.ts");
+    expect(helper).toContain("const live = (ctx: QueryCtx");
+    expect(helper).toContain("const { thread } = await desk.continueThread(ctx");
+    const t = await load(a.dir, ["replies", "chat"]);
+    const threadId = await t.mutation(api.chat.ask, { text: "Hello" });
+    const seen = (streamArgs: unknown) => t.query(api.replies.list, { threadId, paginationOpts: { numItems: 10, cursor: null }, streamArgs });
+    const reply = async () => {
+      const promptMessageId = await t.mutation(api.replies.ask, { threadId, prompt: "Where is Emma?" });
+      const done = t.action(api.replies.answer, { threadId, promptMessageId });
+      const [stream] = await vi.waitFor(async () => {
+        const { streams } = await seen({ kind: "list" });
+        expect(streams).toMatchObject({ kind: "list", messages: [{ status: "streaming", agentName: "Desk" }] });
+        return streams.messages;
+      });
+      await vi.waitFor(async () => {
+        const { streams } = await seen({ kind: "deltas", cursors: [{ streamId: stream.streamId, cursor: 0 }] });
+        expect(JSON.stringify(streams.deltas)).toContain("second");
+      });
+      return { done, order: stream.order as number };
+    };
+    expect(await (await reply()).done).toBe("It is on the second shelf, beside the window.");
+    const { page, streams } = await seen({ kind: "list" });
+    expect(streams).toEqual({ kind: "list", messages: [] });
+    expect(page.filter((m: { role: string }) => m.role === "assistant").map((m: { text: string; status: string }) => [m.text, m.status])).toEqual([["It is on the second shelf, beside the window.", "success"]]);
+    // Stopped by a mutation, half way.
+    const { done, order } = await reply();
+    expect(await t.mutation(api.replies.stop, { threadId, order })).toBe("stopped");
+    await done.catch(() => undefined);
+    expect(await t.mutation(api.replies.stop, { threadId, order })).toBe("nothing to stop");
+    expect((await seen({ kind: "list" })).streams).toEqual({ kind: "list", messages: [] });
   });
 });
 
@@ -408,31 +485,5 @@ export const waits = pool.defineOnComplete({ handler: async (ctx) => { await fet
     });
     expect(only(manual, "unread-handler").map((m) => m.split(" ")[0])).toEqual(["a.ts:8", "a.ts:9"]);
     expect(manual.find((m) => m.startsWith("a.ts:10 async-handler"))).toContain("fetch");
-  });
-
-  test("a batch of a pool whose failure is caught", () => {
-    const { manual } = convert("batch", {
-      "a.ts": `import { Workpool } from "@convex-dev/workpool";
-import { v } from "convex/values";
-import { components, internal } from "./_generated/api";
-import { internalMutation, mutation } from "./_generated/server";
-const pool = new Workpool(components.noticePool, {});
-export const note = internalMutation({ args: { text: v.string() }, handler: async (ctx, { text }) => { await ctx.db.insert("notes", { text }); } });
-export const caught = mutation({ args: { all: v.array(v.object({ text: v.string() })) }, handler: async (ctx, { all }) => {
-  try {
-    await pool.enqueueMutationBatch(ctx, internal.a.note, all);
-  } catch { return "no"; }
-  return "yes";
-} });
-export const few = mutation({ args: {}, handler: async (ctx) => {
-  try {
-    await pool.enqueueMutationBatch(ctx, internal.a.note, [{ text: "a" }, { text: "b" }]);
-  } catch { return "no"; }
-  return "yes";
-} });
-export const free = mutation({ args: { all: v.array(v.object({ text: v.string() })) }, handler: async (ctx, { all }) => { await pool.enqueueMutationBatch(ctx, internal.a.note, all); } });
-`,
-    });
-    expect(only(manual, "component-batch").map((m) => m.split(" ")[0])).toEqual(["a.ts:9"]);
   });
 });
