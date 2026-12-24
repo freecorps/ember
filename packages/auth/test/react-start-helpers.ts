@@ -12,13 +12,13 @@ export const PASSWORD = "correct horse battery";
 
 /** TanStack Start's own store of the request being served, and what its response helpers wrote. */
 type StartEvent = { request: Request; requestUrl: URL; responseState?: { headers: Headers } };
-/** `f` as Start runs the code of a page, below the app's request middleware unless `guarded` is false. */
-export async function inPage<T>(request: Request, f: () => Promise<T>, guarded = true): Promise<{ value: T; headers: Headers }> {
+/** `f` as Start runs the code of a page, below the app's request middleware unless `guarded` is false. `handed`: the request that a middleware before it made. */
+export async function inPage<T>(request: Request, f: () => Promise<T>, guarded = true, handed = request): Promise<{ value: T; headers: Headers }> {
   const events = (globalThis as Record<symbol, unknown>)[Symbol.for("tanstack-start:event-storage")] as { run<R>(event: StartEvent, f: () => R): R };
   const event: StartEvent = { request, requestUrl: new URL(request.url) };
   const headers = () => event.responseState?.headers ?? new Headers();
   try {
-    return { value: await events.run(event, () => (guarded ? keepTokenPrivate({ request, next: f }) : f())), headers: headers() };
+    return { value: await events.run(event, () => (guarded ? keepTokenPrivate({ request: handed, next: f }) : f())), headers: headers() };
   } catch (e) {
     throw Object.assign(e as Error, { headers: headers() });
   }

@@ -35,6 +35,11 @@ describe("the path", () => {
     }
   });
 
+  it("basePath is a path, as the URL parser reads it", () => {
+    for (const basePath of ["/", "//", "/a?x=1", "/a#x", "/a/%2e%2e", "/a/../b", "/a/./b", "/a//b", "/a\\b", "/a%2fb", "/a b", "https://a.test/x", "\t/a"]) expect(() => emberAuthReactStart({ url: EMBER, basePath }), basePath).toThrow("`basePath` is a path");
+    for (const basePath of ["", "/a/b-c_d.e", "/a%20b"]) expect(() => emberAuthReactStart({ url: EMBER, basePath })).not.toThrow();
+  });
+
   it("the address of Ember is one, with no path", () => {
     for (const url of ["", "https://a.test/api", "https://u:p@a.test", "ftp://a.test", "https://a.test?x"]) expect(() => emberAuthReactStart({ url })).toThrow(/url/i);
     expect(() => emberAuthReactStart({ url: "https://a.test/" })).not.toThrow();
@@ -42,7 +47,7 @@ describe("the path", () => {
 });
 
 describe("the headers", () => {
-  const forged = { "cf-connecting-ip": "6.6.6.6", "x-real-ip": "6.6.6.6", "x-forwarded-for": "6.6.6.6", "x-forwarded-host": "evil.example", "x-forwarded-proto": "http", forwarded: "for=6.6.6.6", "true-client-ip": "6.6.6.6", "cf-ray": "x" };
+  const forged = { "cf-connecting-ip": "6.6.6.6", "x-real-ip": "6.6.6.6", "x-forwarded-for": "6.6.6.6", "x-forwarded-host": "evil.example", "x-forwarded-proto": "http", forwarded: "for=6.6.6.6", "true-client-ip": "6.6.6.6", "x-client-ip": "6.6.6.6", "cf-ray": "x", "cdn-loop": "x" };
 
   it("the visitor's address goes on only when the edge wrote it, and only to the app's own fetch", async () => {
     const app = echo();
@@ -131,6 +136,16 @@ describe("the message", () => {
     const app = start({ answer: () => new Response("plain", { headers: { "content-length": "999", "cache-control": "max-age=60" } }) });
     const real = await app.handler(get("/api/auth/x"));
     expect([await real.text(), real.headers.get("content-length"), real.headers.get("cache-control")]).toEqual(["plain", null, "max-age=60"]);
+  });
+
+  it("a visitor who leaves ends the call to Ember", async () => {
+    const visitor = new AbortController();
+    let seen!: AbortSignal;
+    const app = start({ fetch: (r) => ((seen = r.signal), new Promise((_, no) => r.signal.addEventListener("abort", () => no(new Error("gone"))))) });
+    const answer = app.handler(get("/api/auth/x", { signal: visitor.signal }));
+    await new Promise((r) => setTimeout(r, 5));
+    visitor.abort();
+    expect([(await answer).status, seen.aborted]).toEqual([502, true]);
   });
 
   it("Ember out of reach is a 502 that says nothing of the request", async () => {

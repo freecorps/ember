@@ -28,8 +28,9 @@
 // It is about workers.dev addresses of one account; two zones of an app's own are not tried.
 // `local` has no edge in front, so `forger` is not judged there: whatever Miniflare does with that header is its own.
 //
-// `remote` refuses while any `ember-bench-bip-*` Worker exists, uploads two, deletes both in a `finally` and lists the
-// account until none is left. It exits with 1 unless both rules pass and nothing is left.
+// `remote` works on the one account named FreeCorps, or on none. It refuses while any `ember-bench-bip-*` Worker exists,
+// uploads two, deletes both (after an error or a signal too) and lists the account until none is left. It exits with 1
+// unless both rules pass and nothing is left (stopped by a signal: 1, or 3 when something is left).
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -104,9 +105,10 @@ if (MODE === "local") {
   }
 } else {
   const token = resolveToken();
-  const accounts = (await (await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: { authorization: `Bearer ${token}` } })).json()) as { result?: Array<{ id: string }> };
-  const account = accounts.result?.[0]?.id;
-  if (!account) throw new Error("no account visible to the token (wrangler login?)");
+  const accounts = (await (await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: { authorization: `Bearer ${token}` } })).json()) as { result?: Array<{ id: string; name: string }> };
+  const named = (accounts.result ?? []).filter((a) => /freecorps/i.test(a.name));
+  if (named.length !== 1) throw new Error(`refusing to pick a Cloudflare account: ${accounts.result?.length ?? 0} visible, ${named.length} named FreeCorps`);
+  const account = named[0]!.id;
   const cf = new CfClient({ accountId: account, token });
   const ours = async () => (await cf.call<Array<{ id: string }>>("GET", "/workers/scripts")).map((s) => s.id).filter((n) => n.startsWith(PREFIX));
   const before = await ours();
@@ -119,6 +121,22 @@ if (MODE === "local") {
     await cf.call("POST", `/workers/scripts/${name}/subdomain`, { enabled: true, previews_enabled: false });
   };
   const text = (name: string, value: string) => ({ type: "plain_text", name, text: value });
+  // One end, whatever comes first: the run's, an error, or a signal (Miniflare's own listener would exit at once).
+  let ended: Promise<void> | undefined;
+  const end = () =>
+    (ended ??= (async () => {
+      for (const name of [WEB, ECHO]) await cf.request("DELETE", `/workers/scripts/${name}?force=true`).catch((e: unknown) => console.error(String(e)));
+      for (let i = 0; i < 5 && (left = await ours()).length; i++) await new Promise((r) => setTimeout(r, 2_000));
+      console.log("left on the account:", left);
+    })());
+  const stopped = (signal: string) => {
+    console.error(`${signal}: deleting the two Workers first`);
+    end().then(
+      () => process.exit(left.length ? 3 : 1),
+      (e: unknown) => (console.error(`verify the account by hand (${PREFIX}*):`, e), process.exit(3)),
+    );
+  };
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeAllListeners(signal).on(signal, () => stopped(signal));
   try {
     await put(ECHO, [text("ROLE", "echo")]);
     await put(WEB, [text("ROLE", "web"), text("ECHO_URL", `https://${ECHO}.${subdomain}.workers.dev`), { type: "secret_text", name: "TOKEN", text: TOKEN }, { type: "service", name: "ECHO", service: ECHO }]);
@@ -127,9 +145,7 @@ if (MODE === "local") {
     for (let i = 0; i < 30 && !complete(await ask(base, "usual")); i++) await new Promise((r) => setTimeout(r, 2_000));
     out = await rounds(base);
   } finally {
-    for (const name of [WEB, ECHO]) await cf.request("DELETE", `/workers/scripts/${name}?force=true`).catch((e: unknown) => console.error(String(e)));
-    for (let i = 0; i < 5 && (left = await ours()).length; i++) await new Promise((r) => setTimeout(r, 2_000));
-    console.log("left on the account:", left);
+    await end();
   }
 }
 const verdict = judge(out);

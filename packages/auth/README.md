@@ -120,8 +120,13 @@ export const { getToken, handler } = emberAuthReactStart({
 // src/routes/api/auth/$.ts: the web app's own /api/auth/*, sent on to Ember
 export const Route = createFileRoute("/api/auth/$")({ server: { handlers: { ANY: ({ request }) => handler(request) } } });
 
-// src/start.ts: required, and the first of the list (see "Caches")
-export const startInstance = createStart(() => ({ requestMiddleware: [createMiddleware().server(keepTokenPrivate)] }));
+// src/start.ts: required. If you have one, add the first line to its list, as the first (see "src/start.ts")
+export const startInstance = createStart(() => ({
+  requestMiddleware: [
+    createMiddleware().server(keepTokenPrivate),
+    createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" }),
+  ],
+}));
 
 // src/routes/__root.tsx
 const getAuth = createServerFn({ method: "GET" }).handler(async () => (await getToken()) ?? null);
@@ -131,7 +136,7 @@ const getAuth = createServerFn({ method: "GET" }).handler(async () => (await get
 
 - **`getToken()`** gives the token of the page's visitor, `undefined` when nobody is signed in. It sends the page's
   cookie (and a bearer) to Ember's `/token`, once for each page. When Ember cannot say who the visitor is (out of reach, a
-  5xx), it throws: a signed-in visitor is not sent to the sign-in page by a network error.
+  5xx, no answer within 10 s), it throws: a signed-in visitor is not sent to the sign-in page by a network error.
 - **`handler`** sends what is below `basePath` to Ember, and nothing else. Cookies and redirects come back as they are, and
   Better Auth checks the `Origin` of each call as it does without the web app in between.
 - **`EmberAuthProvider`** starts from the page's token, so the socket opens as the visitor that the page was rendered for
@@ -143,9 +148,16 @@ const getAuth = createServerFn({ method: "GET" }).handler(async () => (await get
 have to be set there. (`ember deploy` then reads the JWT keys through the web app. If that is not up yet, it warns, and the
 next deploy does it.)
 
+**`src/start.ts`.** Start refuses calls of server functions that come from another site, but does it by itself only while
+the app has no `src/start.ts`. An app that adds the file has to add that check too, or another site can call its server
+functions with the visitor's cookie: `createCsrfMiddleware` above, from `@tanstack/react-start`. If your app already has
+the file, keep its list, put `createMiddleware().server(keepTokenPrivate)` first, and look whether `createCsrfMiddleware` is
+in it.
+
 **Caches.** The visitor's token is in the page, so a cache that keeps the page gives one visitor's session to another. A
-page (or a server function's answer) with a token leaves with `Cache-Control: private, no-store`, and `no-store` in the
-two headers that CDNs read first (`CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`). `keepTokenPrivate` writes them
+page (or a server function's answer) with a token leaves with `Cache-Control: private, no-store`, and says the same in
+the headers that a CDN reads before it: `CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`, `Netlify-CDN-Cache-Control`,
+`Vercel-CDN-Cache-Control`, `Surrogate-Control` and `X-Accel-Expires`. `keepTokenPrivate` writes them
 last, over any `s-maxage` of a route, a loader or a middleware after it. Without it `getToken()` throws, and so it does once
 the page's headers are sent (a deferred loader); with `NODE_ENV=production` each is one warning instead, and the token is
 given. Do not cache pages by a rule of the CDN that ignores these headers. A page without a token keeps its own headers.
@@ -170,6 +182,8 @@ browser's own `/get-session` does (`authClient.useSession()`, which `EmberAuthPr
   visitor who keeps trying locks the others out. `session.ipAddress` and Turnstile's `remoteip` are not the visitor's
   either. See "Server-to-server callers" in [Better Auth plugins](#better-auth-plugins) for the ways out, and
   [#723](https://github.com/freecorps/ember/issues/723).
+- A rate-limit rule of your own for every path (`"/**"` in `rateLimit.customRules`) counts `/token` too. In the shared bucket
+  one visitor could then make `getToken()` throw for all: leave `/token` out, with `"/token": false` before that rule.
 - If your `fetch` goes over the internet instead of a binding, the header is Cloudflare's to write ([its
   rules](https://developers.cloudflare.com/fundamentals/reference/http-headers/)): expect the shared bucket too.
 - The handler drops `x-real-ip`, `x-forwarded-*`, `forwarded` and every other `cf-*` header always. Inside one zone
