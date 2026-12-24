@@ -72,7 +72,14 @@ export type Identity<Claims = AnyClaims> = {
   /** When the token was issued, seconds since epoch (JWT `iat`): tells a new sign-in from a revoked token. */
   iat?: number;
   claims?: Claims;
+  /**
+   * Set by the runtime on the identity of a run in operator mode (`ctx.auth.operator`), never by a token or a `verify`
+   * hook (`outsideIdentity`). It is part of the identity so that it goes wherever the caller goes.
+   */
+  operator?: Operator;
 };
+/** What makes the caller of a `fromAuth(claim, { operator })` function an operator: the claim and the value it has. */
+export type Operator = { readonly claim: string; readonly value: string | true };
 /**
  * The names `fromAuth` takes for these claims: any string when they are not declared (`AnyClaims`), and also when the
  * declared claims have a string index signature (`{ tenant?: string; [k: string]: unknown }` says any name may be one).

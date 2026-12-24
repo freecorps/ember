@@ -5,13 +5,13 @@
 import type { BetterAuthOptions } from "better-auth";
 import { getAuthTables } from "better-auth/db";
 import type { DBFieldAttribute } from "@better-auth/core/db";
-import { resolveAuthConfig, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
+import { resolveAuthConfig, type AuthSession, type EmberAuthConfig, type EmberAuthExtras, type EmberAuthFactory } from "./define.ts";
 import { resolveAuthOptions } from "./options.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf } from "./hidden.ts";
 import { feedDDL } from "./refresh/feed.ts";
 import { betterAuthPath, disabledPathsOf, workerRefreshOffReason } from "./disabled-paths.ts";
 import { getSessionStaticOf, type GetSessionStatic } from "./refresh/get-session-static.ts";
-import { refreshOptionsOf } from "./refresh/options.ts";
+import { jwtTtlSeconds, refreshOptionsOf } from "./refresh/options.ts";
 import { authBasePath } from "./types.ts";
 import { refreshSettingsOf } from "./refresh/test-flag.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
@@ -110,6 +110,58 @@ export function authRefreshNotes(config: EmberAuthConfig | EmberAuthFactory | Be
     .filter((p) => betterAuthPath(p, basePath) === "/token")
     .map((p) => `auth: disabledPaths lists ${JSON.stringify(p)}, which Better Auth never matches (it compares entries verbatim with the path after ${JSON.stringify(basePath)}, without a trailing slash): /token stays served, by the Worker refresh too; list "/token" to disable it`);
 }
+
+/** The operators of a `fromAuth(claim, { operator })` function, as `@freecorps/ember-server` keeps them (`OperatorSpec`). */
+export type OperatorClaim = { claim: string; in: readonly (string | true)[] };
+
+/** User fields that no request of the user sets by itself. */
+const NOT_THE_USERS: ReadonlySet<string> = new Set(["id", "emailVerified", "createdAt", "updatedAt"]);
+/** The longest `ember.jwtTtl` of an app with operators, in seconds (`OPERATOR_TOKEN_S` of `@freecorps/ember-server`). */
+const OPERATOR_TTL_S = 3_600;
+
+/**
+ * What is wrong with an operator claim in this config (docs/design/operator-routing.md §5), for codegen. `error`: nothing
+ * issues it, its tokens live too long, or a user can give it to themselves: `ember.claims` is asked about a made-up user
+ * whose own fields (the ones Better Auth lets a user write: `input` is not false, the name, the image) all hold a value
+ * that makes an operator, and about one who set nothing. `warning`: that could not be asked.
+ */
+export async function operatorClaimProblem(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, op: OperatorClaim): Promise<{ error: string } | { warning: string } | null> {
+  const resolved = resolveAuthConfig(config, {});
+  const { claims, jwtTtl } = ((resolved as { ember?: Pick<EmberAuthExtras, "claims" | "jwtTtl"> }).ember ?? {});
+  if (!claims) return { error: `no token has the ${op.claim} claim: issue it in ember.claims (ember/auth.config.ts)` };
+  const ttl = jwtTtlSeconds(jwtTtl);
+  if (ttl === null || ttl > OPERATOR_TTL_S) return { error: `ember.jwtTtl must be a duration of at most one hour in an app with operators: until its token ends, somebody who lost the ${op.claim} claim is still one` };
+  const tables = getAuthTables(codegenOptions(resolved, {}));
+  const own = (model: "user" | "session", v: string | true) =>
+    Object.fromEntries(
+      Object.entries(tables[model]?.fields ?? {})
+        .filter(([k, f]) => f.input !== false && !f.references && !(model === "user" ? NOT_THE_USERS : SESSION_FIELDS).has(k))
+        .map(([k, f]) => {
+          const t = Array.isArray(f.type) ? "string" : f.type;
+          return [k, t === "boolean" ? true : t === "number" ? 1 : t === "date" ? new Date(0) : t === "string[]" ? [String(v)] : t === "json" ? { [op.claim]: v } : String(v)];
+        }),
+    );
+  const base = { user: { id: "ember-codegen", email: "", name: "", emailVerified: false }, session: { id: "ember-codegen", userId: "ember-codegen", activeOrganizationId: null } };
+  const nobody = { ...base };
+  const probes = [nobody, ...op.in.map((v) => ({ user: { ...base.user, ...own("user", v) }, session: { ...base.session, ...own("session", v) } }))];
+  for (const probe of probes) {
+    let got: unknown;
+    try {
+      got = (await claims(probe as unknown as AuthSession))?.[op.claim];
+    } catch (e) {
+      return { warning: `could not ask ember.claims whether a user can give themselves the ${op.claim} claim (it threw: ${e instanceof Error ? e.message : String(e)}): make sure that no field a user can write decides it` };
+    }
+    if (!op.in.includes(got as string | true)) continue;
+    return {
+      error:
+        probe === nobody
+          ? `ember.claims gives the ${op.claim} claim ${JSON.stringify(got)}, which makes an operator, to a user with nothing set`
+          : `a user can give themselves the ${op.claim} claim ${JSON.stringify(got)}: ember.claims takes it from a field that the user writes. Declare that field with input: false`,
+    };
+  }
+  return null;
+}
+const SESSION_FIELDS: ReadonlySet<string> = new Set(["id", "token", "userId", "expiresAt", "createdAt", "updatedAt", "ipAddress", "userAgent", "activeOrganizationId", "activeTeamId"]);
 
 export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}): AuthTableDescriptor[] {
   const resolved = resolveAuthConfig(config, {});

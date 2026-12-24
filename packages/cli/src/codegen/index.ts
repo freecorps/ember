@@ -45,6 +45,8 @@ export interface FunctionManifest {
   errorsDeclared?: true;
   /** The shard kind it runs in (`shard:`); `fromArg`: the argument clients route by; `fromClaim`: the identity's claim. */
   shard?: { kind: string; fromArg?: string; fromClaim?: string };
+  /** Who besides the members of the shard may name it (`fromAuth(claim, { operator })`). Never in a file that a client imports. */
+  operator?: { claim: string; in: readonly (string | true)[]; keepClaims: readonly string[] };
   /** Public queries: anonymous `GET /api/query/<fn>` is edge-cached (`query({ cache })`, seconds). */
   cache?: { maxAge: number; swr?: number };
   /**
@@ -193,7 +195,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const manifest = buildManifest(loaded);
   const errorCodes = errorsOf(loaded.modules);
   if (errorCodes.length) manifest.errors = errorCodes;
-  const auth = await authManifest(project, loaded, Object.keys(manifest.schema.tables), warnings).catch((e) => explainAuthTodos(loaded.authTodos ?? [], () => { throw e; }));
+  const auth = await authManifest(project, loaded, manifest, warnings).catch((e) => explainAuthTodos(loaded.authTodos ?? [], () => { throw e; }));
   // What ember/auth.config.ts is missing (`todo()`): the types are made from the rest, and a deploy refuses.
   for (const t of loaded.authTodos ?? []) (opts.strict ? errors : warnings).push(authTodoWarning(t));
   // Builders `ember migrate convex` left refusing every call: a warning in strict mode too, since they let nobody in.
@@ -407,7 +409,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
   const functions: FunctionManifest[] = [];
   for (const [name, x] of Object.entries(composed.functions)) {
     if (!x || typeof x !== "object" || (x as unknown as Record<symbol, unknown>)[IS_FUNCTION] !== true) continue;
-    const fn = x as unknown as { type: FunctionManifest["type"]; visibility?: FunctionManifest["visibility"]; args?: ObjectShape; returns?: Shape; sensitive?: true; errors?: Array<{ code: string }>; declaresErrors?: true; shard?: { kind: string; fromArg?: string; fromClaim?: string }; cache?: { maxAge: number; swr?: number }; retainMs?: 0; e2ee?: { table: string; id?: string; middlewareArgs?: readonly string[] } };
+    const fn = x as unknown as { type: FunctionManifest["type"]; visibility?: FunctionManifest["visibility"]; args?: ObjectShape; returns?: Shape; sensitive?: true; errors?: Array<{ code: string }>; declaresErrors?: true; shard?: { kind: string; fromArg?: string; fromClaim?: string; operator?: NonNullable<FunctionManifest["operator"]> }; cache?: { maxAge: number; swr?: number }; retainMs?: 0; e2ee?: { table: string; id?: string; middlewareArgs?: readonly string[] } };
     const entry: FunctionManifest = { name, type: fn.type, visibility: fn.visibility ?? "public" };
     if (name.startsWith("@")) entry.component = splitFunctionName(name).path.join("/");
     if (fn.sensitive) entry.sensitive = true;
@@ -449,6 +451,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
           : fn.shard.fromClaim !== undefined
             ? { kind: fn.shard.kind, fromClaim: fn.shard.fromClaim }
             : { kind: fn.shard.kind };
+      if (fn.shard.operator) entry.operator = fn.shard.operator;
     }
     functions.push(entry);
   }
@@ -545,15 +548,25 @@ async function sessionSubscriberWarning(loaded: LoadedProject, functions: readon
  * Auth part of the manifest (PLAN §9): with `ember/auth.config.ts`, the tables the Auth DO will create (from
  * `getAuthTables`), and a check that no user table takes a reserved auth name.
  */
-async function authManifest(project: Project, loaded: LoadedProject, userTables: string[], warnings: string[]): Promise<EmberManifest["auth"] | undefined> {
+async function authManifest(project: Project, loaded: LoadedProject, manifest: EmberManifest, warnings: string[]): Promise<EmberManifest["auth"] | undefined> {
   const mode = authModeOf(project, loaded.files);
   if (!mode) return undefined;
-  if (mode.kind === "remote") return { mode: "remote", from: mode.from };
+  const operators = new Map(manifest.functions.flatMap((f) => (f.operator ? [[JSON.stringify([f.operator.claim, f.operator.in]), f] as const] : [])));
+  if (mode.kind === "remote") {
+    if (operators.size) warnings.push(`operator functions: ${mode.from} issues the tokens, so check there that no user can write the claim that makes an operator, and that a token lives at most one hour (docs/design/operator-routing.md)`);
+    return { mode: "remote", from: mode.from };
+  }
   const mod = await import("@freecorps/ember-auth");
   const { assertNoReservedTables, authTablesManifest, isEmberAuthConfig } = mod;
   const cfg = loaded.authConfig;
   if (!isEmberAuthConfig(cfg)) throw new Error("ember/auth.config.ts must `export default defineAuth({...})` from @freecorps/ember-auth");
-  assertNoReservedTables(userTables, cfg);
+  assertNoReservedTables(Object.keys(manifest.schema.tables), cfg);
+  for (const f of operators.values()) {
+    if (!("operatorClaimProblem" in mod)) throw new Error(`${f.name}: operator functions need a newer @freecorps/ember-auth`);
+    const p = await mod.operatorClaimProblem(cfg, f.operator!);
+    if (p && "error" in p) throw new Error(`${f.name}: ${p.error}`);
+    if (p) warnings.push(`${f.name}: ${p.warning}`);
+  }
   // An older @freecorps/ember-auth has no replication.
   // #358: `ember.refresh` mode "worker" against Better Auth's `disabledPaths` (an older @freecorps/ember-auth says nothing).
   if ("authRefreshNotes" in mod && typeof mod.authRefreshNotes === "function") warnings.push(...(mod.authRefreshNotes(cfg) as string[]));
@@ -670,6 +683,7 @@ import type {
   DueArgsBuilder,
   Change as GenericChange,
   FromAuth,
+  OperatorOption,
   TriggerCtx as GenericTriggerCtx,
   DatabaseReader as GenericDatabaseReader,
   EnvOf,
@@ -730,9 +744,10 @@ export declare const defineTxnState: DefineTxnState<DataModel>;
 export declare const dueArgs: DueArgsBuilder<DataModel>;
 /**
  * \`shard: { org: fromAuth("org") }\`: the shard key is a claim of the caller's verified identity. With
- * ember/auth.config.ts the name is one of its claims (./claims): another is a type error.
+ * ember/auth.config.ts the name is one of its claims (./claims): another is a type error. \`operator\`: who else may run the
+ * function, on the shard that they name (\`{ operator: { claim: "platformRole", in: ["admin"] } }\`, \`ctx.auth.operator\`).
  */
-export declare const fromAuth: <const C extends ClaimName<Claims>>(claim: C) => FromAuth<C>;
+export declare const fromAuth: <const C extends ClaimName<Claims>>(claim: C, options?: { operator: OperatorOption<ClaimName<Claims>> }) => FromAuth<C>;
 
 export type QueryCtx = GenericQueryCtx<DataModel, Claims>;
 export type MutationCtx = GenericMutationCtx<DataModel, Claims>;
@@ -954,7 +969,7 @@ function docLines(f: FunctionManifest, info: FunctionTypeInfo | undefined, outDi
     const how = f.shard.fromArg
       ? ` (key: args.${f.shard.fromArg}, routed automatically)`
       : f.shard.fromClaim
-        ? ` (key: the signed-in identity's ${f.shard.fromClaim} claim, routed automatically)`
+        ? ` (key: the signed-in identity's ${f.shard.fromClaim} claim, routed automatically${f.operator ? `; an operator names it: { shard: "${f.shard.kind}:<key>" }` : ""})`
         : ` (pass { shard: "${f.shard.kind}:<key>" })`;
     extra.push(`@shard ${f.shard.kind}${how}`);
   }

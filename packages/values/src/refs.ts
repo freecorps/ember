@@ -16,7 +16,14 @@ export type ErrorSpec<Code extends string = string, Data = unknown> = { readonly
  * `fromArg`: the argument holding the shard key (the client routes by it); `fromClaim`: the claim of the verified
  * identity holding it (`fromAuth("org")`: the Worker and the client route by it). Neither: the caller names the shard.
  */
-export type ShardSpec = { readonly kind: string; readonly fromArg?: string; readonly fromClaim?: string };
+export type ShardSpec = { readonly kind: string; readonly fromArg?: string; readonly fromClaim?: string; readonly operator?: OperatorSpec };
+
+/**
+ * Who may run a `fromAuth` function on a shard that is not their own (docs/design/operator-routing.md): the claim `claim`
+ * equals one of `in`. `keepClaims`: the claims it sees then, besides the ones about the person. Server side only: no
+ * generated client file has it.
+ */
+export type OperatorSpec = { readonly claim: string; readonly in: readonly (string | true)[]; readonly keepClaims: readonly string[] };
 
 /** Made on first use: importing this module must not need `TextDecoder` (absent from older Hermes builds). */
 let utf8: TextDecoder | undefined;

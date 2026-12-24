@@ -1,4 +1,4 @@
-import { claimShardOf, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
@@ -499,10 +499,23 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     const opts: EmberAuthVerifyOptions = sensitive ? { sensitive: true } : {};
     if (typeof ctx?.waitUntil === "function") opts.waitUntil = (p) => ctx.waitUntil(p);
     try {
-      return (await config.auth.verify(token, opts)) ?? null;
+      const identity = (await config.auth.verify(token, opts)) ?? null;
+      return identity && outsideIdentity(identity);
     } catch (e) {
       throw new PlatformFailure("auth_unavailable", call, e);
     }
+  };
+
+  /**
+   * Whom a call of `spec`'s function on `shard` runs as, `identity` being what `verify` answered. A sensitive check answers with
+   * the live session, which has no claim of the app's (`ember.claims` is only in the JWT), so no operator either: the session is
+   * alive, and the JWT it came with goes on, as on a socket. Never to make a member of one whose session is elsewhere by now.
+   */
+  const callerOf = async (identity: Identity | undefined, spec: ShardSpec | undefined, shard: string, token: string | null, sensitive: boolean, ctx: ExecutionContext, call: PlatformCall): Promise<Identity | undefined> => {
+    if (!sensitive || !identity || !spec?.operator || claimShardOf(spec, identity) === shard) return identity;
+    const own = await verify(token, false, ctx, call);
+    if (!own || own.subject !== identity.subject || own.claims?.sid !== identity.claims?.sid || claimShardOf(spec, own) === shard) return identity;
+    return own;
   };
 
   /**
@@ -1036,8 +1049,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
 
         if (kindPath === "/api/action") {
           // Actions run here, in the Worker; they reach shards through ctx.runQuery/runMutation (RPC).
-          const identity = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
-          if (identity === null) return error(401, "unauthenticated", "invalid token");
+          const caller = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
+          if (caller === null) return error(401, "unauthenticated", "invalid token");
+          const identity = await callerOf(caller, spec, shard, tok, sensitive, ctx, call);
           const runner = actions(env);
           // An unknown or invalid call fails here, before the shard is asked about the identity: it wakes no DO.
           const ready = runner.prepare(fnName, args);
@@ -1059,8 +1073,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const s = stub(env, shard);
         // Pre-warm while the token is verified (not awaited: the call below queues behind the boot).
         if (!verified) prewarm(env, ctx, shard, tok, sensitive);
-        const identity = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
-        if (identity === null) return error(401, "unauthenticated", "invalid token");
+        const caller = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
+        if (caller === null) return error(401, "unauthenticated", "invalid token");
+        const identity = await callerOf(caller, spec, shard, tok, sensitive, ctx, call);
         reached(shard);
         // Wall time around the RPC (the DO's own clock does not advance during synchronous SQLite work): metrics.ts.
         const kind = kindPath === "/api/query" ? "query" : "mutation";

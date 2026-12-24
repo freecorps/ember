@@ -18,6 +18,7 @@ import {
   TOKEN_FIELDS,
   type IdentityTrack,
   checkShard,
+  type OperatorCheck,
   failApi,
   flattenFunctions,
   getFunctionName,
@@ -142,6 +143,8 @@ export interface CreateEngineOptions {
    * `MAX_ID_SKEW_MS` ahead are always refused.
    */
   maxIdAgeMs?: number;
+  /** Operator mode for an identity without a short-lived token (`OPERATOR_TOKEN_S`): a test harness, whose identities have none. */
+  anyOperatorToken?: boolean;
 }
 
 /** `usage`: what the call used against the limits it ran with (nested calls included). */
@@ -354,8 +357,32 @@ export type FunctionInfo = {
 /** Queries the runtime gates per caller (`phase: "authorize"`) before sharing the handler's result. */
 const gated = (fn: AnyRegisteredFunction): boolean => fn.type === "query" && (!!fn.authorize || fn.shard?.fromClaim !== undefined);
 
-/** The claim that a `fromAuth` function's caller must hold, with its shard's kind; undefined for any other function. */
-const claimOf = (fn: AnyRegisteredFunction): string | undefined => (fn.shard?.fromClaim === undefined ? undefined : `${fn.shard.kind}\u0000${fn.shard.fromClaim}`);
+/**
+ * The claim that a `fromAuth` function's caller must hold, with its shard's kind, and the operators it lets in (one part
+ * each, sorted); undefined for any other function.
+ */
+const claimOf = (fn: AnyRegisteredFunction): string | undefined => {
+  const s = fn.shard;
+  if (s?.fromClaim === undefined) return undefined;
+  const member = `${s.kind}\u0000${s.fromClaim}`;
+  const op = s.operator;
+  if (!op) return member;
+  let c = operatorClaims.get(op);
+  if (c === undefined) operatorClaims.set(op, (c = [member, ...op.in.map((x) => JSON.stringify([op.claim, x])).sort()].join("\u0000\u0000")));
+  return c;
+};
+const operatorClaims = new WeakMap<object, string>();
+
+/**
+ * Whether one of the checks `by` lets nobody in whom the check `claim` would refuse: the same claim, and no operator that
+ * `claim` does not have. A function that lets no operator in is not opened to one by the query that calls it.
+ */
+const covered = (claim: string, by: readonly string[] | undefined): boolean => {
+  if (!by) return false;
+  if (by.includes(claim)) return true;
+  const all = claim.split("\u0000\u0000");
+  return by.some((b) => b.split("\u0000\u0000").every((part) => all.includes(part)));
+};
 
 type Tx = { exec(sql: string, ...params: SqlValue[]): SqlRow[] };
 type TxState = ReturnType<EngineImpl["tx"]>;
@@ -433,6 +460,8 @@ export interface Engine {
   backfillStep(limit?: number): BackfillProgress;
   /** Whether a db index of `table` is ready: not staged (being backfilled after a schema change, `IndexNotReady`). */
   indexReady(table: string, index: string): boolean;
+  /** Whether the shard holds anything of the app's: without it, `fromAuth` lets no operator in. */
+  occupied(): boolean;
   runQuery(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: RunQueryOptions): QueryResult;
   /**
    * `lateCtx`: asked when the mutation ends without an error. True: its ctx goes on working, each write on its own, with no version and no
@@ -779,6 +808,7 @@ class EngineImpl implements Engine {
     this.authShards = o.authShards ?? 1;
     this.tokenKeys = o.tokens ?? (() => tokenKeys([]));
     this.jobs = o.scheduledFunctions;
+    this.operatorCheck = { occupied: () => this.occupied(), ...(o.anyOperatorToken ? { anyToken: true } : {}) };
     this.scopes = scopesOf(o.schema);
     this.compact = (o.tableStorage ?? "compact") === "compact";
     this.compactFormat = o.compactFormat;
@@ -1888,6 +1918,24 @@ class EngineImpl implements Engine {
     };
   }
 
+  private readonly operatorCheck: OperatorCheck;
+  private isOccupied = false;
+
+  /**
+   * Whether this shard holds a row of one of the app's tables or of Better Auth's copies (`auth:*`), but not of those that
+   * `global:main` sends to every shard, nor of a component's. What tells the shard of a tenant from one that somebody only
+   * named, which is enough to register it in the catalog. A yes is remembered for this engine's life; a no is asked again.
+   */
+  occupied(): boolean {
+    if (this.isOccupied) return true;
+    const copy = this.shardName() !== REPLICATED_SOURCE;
+    for (const name of this.scopes.root.tables.values()) {
+      if (copy && this.tables.get(name)?.manifest.replicated) continue;
+      if (this.driver.exec(`SELECT 1 AS x FROM "${name}" LIMIT 1`).rows.length) return (this.isOccupied = true);
+    }
+    return false;
+  }
+
   private authOf(ctx: AuthCtx | undefined, scope: Scope, db: Record<string, unknown>, track?: IdentityTrack) {
     return authApi(ctx?.identity ?? null, track, (identity) => this.signedInUser(identity, scope, db as unknown as DatabaseReader<AnyDataModel>));
   }
@@ -1964,7 +2012,7 @@ class EngineImpl implements Engine {
     // Unless a query around this one declares the same claim: that check gave the only answer this one could give, so
     // it is not repeated, and the caller's result stays one for everyone (#575).
     const claim = claimOf(fn);
-    const vouched = claim !== undefined && st.vouched?.includes(claim) === true;
+    const vouched = claim !== undefined && covered(claim, st.vouched);
     if (phase !== "handler" && claim !== undefined) {
       if (vouched) st.relied?.add(claim);
       else if (st.track) {
@@ -1972,7 +2020,9 @@ class EngineImpl implements Engine {
         if (TOKEN_FIELDS.has(fn.shard!.fromClaim!)) markTokenRead(st.track);
       }
     }
-    checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { claims: phase !== "handler" && !vouched });
+    // An operator goes on in operator mode, here and in every call from here: also in the handler phase, which checks nothing.
+    const auth = checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { ...this.operatorCheck, now: st.now, claims: phase !== "handler" && !vouched });
+    if (auth !== st.auth) st = { ...st, auth };
     if (phase === "authorize" && !fn.authorize) return undefined;
     const scope = this.scopeOf(fnName);
     const { db } = this.reader(st.tx, st.touched, scope, st.profile);
@@ -2031,7 +2081,7 @@ class EngineImpl implements Engine {
     if (gated(fn)) this.query(name, fn, handOver(args), inner, "authorize");
     const key = NestedQueryMemo.key(name, args);
     const hit = memo.get(key);
-    if (hit && hit.relied.every((c) => st.vouched?.includes(c))) {
+    if (hit && hit.relied.every((c) => covered(c, st.vouched))) {
       memo.hits++;
       for (const c of hit.relied) st.relied?.add(c);
       if (st.tx.readSet) for (const e of hit.readSet) st.tx.readSet.push(e);
@@ -2052,7 +2102,7 @@ class EngineImpl implements Engine {
       // What the nested run read is the caller's too.
       if (track.read && st.track) st.track.read = true;
       if (st.touched) for (const t of touched) st.touched.add(t);
-      if (own !== undefined) relied.delete(own);
+      if (own !== undefined) for (const c of relied) if (covered(c, [own])) relied.delete(c);
       for (const c of relied) st.relied?.add(c);
     }
     if (!track.read && st.tx.readSet) memo.set(key, value, st.tx.readSet.slice(from), touched, [...relied]);
@@ -2192,7 +2242,8 @@ class EngineImpl implements Engine {
     const shape = fn.e2ee ? this.e2eeArgs(fnName, fn, args) : fn.args;
     args = withDefaults(shape, args ?? {});
     this.checkArgs(fnName, shape, args);
-    checkShard(fnName, fn.shard, this.shardName(), args, st.auth);
+    const auth = checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { ...this.operatorCheck, now: st.now });
+    if (auth !== st.auth) st = { ...st, auth };
     // The replication applier (replica.ts) alone may write replica tables; its triggers' ctx may not. It runs in a
     // scope that also sees component tables, so a component's `.replicated()` table is copied like an app's.
     const applier = isReplicaApplier(fn);

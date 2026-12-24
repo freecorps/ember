@@ -25,6 +25,7 @@ import {
   type Scope,
   type ActionScheduler,
   type AnyRegisteredFunction,
+  type AuthCtx,
   type RegisteredHttpAction,
   type ShardHandle,
   type ListScheduledOptions,
@@ -60,6 +61,8 @@ import { refusedCommit } from "./turn-guard.ts";
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
   query(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean }): Promise<MutationOutcome>;
   mutation(shard: string, fn: string, args: unknown, identity: Identity | null, internal?: boolean, opts?: { caller?: boolean; system?: boolean }): Promise<MutationOutcome>;
+  /** Whether the shard holds anything of the app's (`Engine.occupied`): asked before an operator's action. */
+  holdsRows(shard: string): Promise<boolean>;
   enqueueJob(shard: string, job: JobInput): Promise<{ id: string | null }>;
   cancelJob(shard: string, id: string): Promise<boolean>;
   getScheduled(shard: string, id: string): Promise<ScheduledFunction | null>;
@@ -319,7 +322,14 @@ export class ActionRunner {
     }
     try {
       const system = !!opts.system && identity === null;
-      checkShard(fn, f.shard, shard, args, system ? { identity: null, system: true } : { identity });
+      const auth: AuthCtx = system ? { identity: null, system: true } : { identity };
+      const as = checkShard(fn, f.shard, shard, args, auth);
+      if (as && as !== auth) {
+        // An operator: only its shard knows whether there is a tenant there. The action and all it calls run in operator mode.
+        const occupied = await this.shardApi(shard).holdsRows(shard);
+        checkShard(fn, f.shard, shard, args, auth, { occupied: () => occupied });
+        identity = as.identity;
+      }
       const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }), opts.http, f.visibility === "public" ? fn : null);
       const value = await runHandler((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args));
       if (f.returns) {
@@ -436,6 +446,7 @@ export class ActionRunner {
       images,
       browser: lazyBrowser(this.env as Record<string, unknown>),
       auth: {
+        operator: identity?.operator ?? null,
         getUserIdentity: async () => me(),
         require: async () => {
           const who = me();

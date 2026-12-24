@@ -16,6 +16,7 @@ import {
   shardKindOf,
   type ReplicaApplyResult,
   newQueryProfile,
+  outsideIdentity,
   ownIdentity,
   type IdentityTrack,
   type QueryProfile,
@@ -8187,7 +8188,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const hook = this.cfg.auth;
     if (!hook) return { identity: null, revoked: false };
     try {
-      const identity = (await hook.verify(token, { waitUntil: this.waitUntil })) ?? null;
+      const verified = (await hook.verify(token, { waitUntil: this.waitUntil })) ?? null;
+      const identity = verified && outsideIdentity(verified);
       if (isExpired(identity)) return { identity: null, revoked: false };
       if (this.isRevoked(identity)) return { identity: null, revoked: true };
       return { identity: identity && kept(identity), revoked: false };
@@ -8725,6 +8727,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // (RuntimeSchemaTooNew: `_ember_revoked` belongs to a newer runtime, so the revocation cannot be checked either.)
     if (this.refused) return { code: this.refused.code, message: this.refused.message };
     return this.checkRevoked(identity);
+  }
+
+  /** `Engine.occupied`, for the Worker before it runs an operator's action here. A refused shard runs nothing: no. */
+  async holdsRows(shard: string): Promise<boolean> {
+    this.setShardName(shard);
+    return !this.refused && this.engine.occupied();
   }
 
   /** The refusal for a revoked identity on an RPC call (HTTP and actions pass identities the Worker verified). */
@@ -9756,6 +9764,7 @@ export const SHARD_ENTRY_POINTS = [
   "authSessionEvents",
   "authSessionSkip",
   "checkIdentity",
+  "holdsRows",
   "enqueueJob",
   "cancelJob",
   "dueArm",
