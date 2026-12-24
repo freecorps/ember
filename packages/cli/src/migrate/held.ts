@@ -158,7 +158,9 @@ function leaves(b: ts.Block): boolean {
 /** Whether nothing after a block runs in its function, but the `finally` blocks around it: it ends there, and no `break` or `continue` leaves it. */
 function endsHere(b: ts.Block): boolean {
   const jumps = (n: ts.Node): boolean => !isFnNode(n) && (ts.isBreakStatement(n) || ts.isContinueStatement(n) || !!ts.forEachChild(n, (x) => jumps(x) || undefined));
-  return leaves(b) && !jumps(b);
+  // (What it calls may throw: another `catch` of the function gets that. A `throw` of its own is asked for by who gets it.)
+  const calls = (n: ts.Node): boolean => ts.isCallExpression(n) ? !/^console\.\w+$/.test(n.expression.getText()) || n.arguments.some(calls) : ts.isNewExpression(n) || ts.isAwaitExpression(n) || !!ts.forEachChild(n, (x) => calls(x) || undefined);
+  return leaves(b) && !jumps(b) && !(calls(b) && triesAround(b.parent.parent, fnOf(b)!).some((t) => t.catchClause));
 }
 /** Whether a `catch` never lets the code after it run: it ends in a `throw` and leaves in no other way. */
 function rethrows(block: ts.Block): boolean {
