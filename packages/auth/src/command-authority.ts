@@ -215,6 +215,8 @@ export async function checkActive(a: CommandAuthority, db: Reads, row: Row, data
  */
 export function tenantFields(a: CommandAuthority, c: Command): readonly string[] {
   if (c.model === "teamMember") return a.as === "system" && c.op === "create" ? [] : ["teamId", "userId"];
+  // A team's members would stay behind in the old organization's shard (#605).
+  if (a.as === "system" && c.model === "team" && c.op === "update") return ["organizationId"];
   if (a.as === "system") return setsActive(c) ? ["userId", ...ACTIVE] : [];
   if (c.model === "session") return ["userId", ...ACTIVE];
   if (c.model === "member") return ["organizationId", "userId"];
