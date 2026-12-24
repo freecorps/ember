@@ -591,16 +591,16 @@ export class ActionRunner {
       list: (o?: ListScheduledOptions) => api().listScheduled(shard, o ?? {}),
     } as ActionScheduler;
     // Each call is recorded here with the wall time around the RPC (`timing: "rpc"`, metrics.ts).
-    const call = async (kind: "query" | "mutation", ref: unknown, args: unknown) => {
+    const call = async (kind: "query" | "mutation", ref: unknown, args: unknown, asGiven = false) => {
       const { name: fn } = this.resolve(scope, ref, kind);
       const t0 = performance.now();
-      const out = await api()[kind](shard, fn, own(args ?? {}), identity, true, { caller: true, ...(system ? { system } : {}) });
+      const out = await api()[kind](shard, fn, own(args ?? {}), identity, true, { caller: true, ...(system ? { system } : {}), ...(asGiven ? { asGiven } : {}) });
       recordCall(this.env, kind, fn, shard, out, performance.now() - t0);
       return unwrap(own(out));
     };
     return {
       shard,
-      runQuery: ((ref: unknown, args?: unknown) => call("query", ref, args)) as ShardHandle["runQuery"],
+      runQuery: ((ref: unknown, args?: unknown, o?: { /** `runQueryAsGiven`, from a component. */ asGiven?: true }) => call("query", ref, args, !!scope.path.length && o?.asGiven === true)) as ShardHandle["runQuery"],
       runMutation: ((ref: unknown, args?: unknown) => call("mutation", ref, args)) as ShardHandle["runMutation"],
       scheduler,
     };

@@ -18,7 +18,7 @@
  * All the component's state lives in ONE shard (`config.shard`, default `global:main`): the queue and email()
  * hooks write there, so app code that calls `send` must run on that shard too.
  */
-import { componentBuilders, cronJobs, defineComponent, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
+import { componentBuilders, cronJobs, defineComponent, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, runQueryAsGiven, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
 import { rateLimit } from "@freecorps/ember-rate-limit";
 import {
   bareMessageId,
@@ -2996,7 +2996,8 @@ async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, b
   const za = c.zeroAccess!;
   let answer: ZeroAccessKey;
   try {
-    answer = (await ctx.runQuery(unsafeRef<"query">(za.key), { mailbox })) as ZeroAccessKey;
+    // (As given: a query that returned nothing is a malformed answer below, not the `null` of "no key", #616.)
+    answer = (await runQueryAsGiven(ctx, unsafeRef<"query">(za.key), { mailbox })) as ZeroAccessKey;
   } catch (e) {
     console.error(`ember email: the zero-access key query failed for mailbox ${mailbox}: ${(e as Error).message}: message refused`);
     return "refuse";

@@ -180,8 +180,10 @@ export type MutationResult = { value: unknown; changes: RowChange[]; scheduled: 
  * `nested`: results of queries that did not read the identity, reused by every run handed the same memo while the
  * data cannot have changed (the runtime keeps one per shard version): a nested `ctx.runQuery` of such a query costs a
  * copy of its value instead of a run (see `NestedQueryMemo`).
+ * `asGiven`: the value as the handler gave it, `undefined` when it returned nothing (`runQueryAsGiven`), here and in the
+ * calls nested in the run.
  */
-export type RunQueryOptions = { touched?: Set<string>; identity?: IdentityTrack; phase?: "authorize" | "handler"; readSet?: ReadSet; profile?: QueryProfile; nested?: NestedQueryMemo };
+export type RunQueryOptions = { touched?: Set<string>; identity?: IdentityTrack; phase?: "authorize" | "handler"; readSet?: ReadSet; profile?: QueryProfile; nested?: NestedQueryMemo; asGiven?: true };
 
 /** Default byte budget of a `NestedQueryMemo` (estimated: `copyValue`'s meter): a bounded share of a 128 MB isolate. */
 export const NESTED_MEMO_MAX_BYTES = 12 * 1024 * 1024;
@@ -1920,11 +1922,11 @@ class EngineImpl implements Engine {
     const tx = this.tx(readSet, this.limitsOf(fn));
     const phase = opts?.phase;
     if (phase && !gated(fn)) throw new EmberError("InvalidFunction", `${fnName} has no authorize`);
-    const memo = opts?.nested;
+    const memo = opts?.asGiven ? undefined : opts?.nested; // (which holds what everyone else gets)
     let value: unknown;
     try {
       // (A copy: the caller runs a subscription again with these, and they are the memo's key below.)
-      value = this.query(fnName, fn, handOver(args), { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo }, phase);
+      value = this.query(fnName, fn, handOver(args), { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo, asGiven: opts?.asGiven }, phase);
     } finally {
       tx.ended = fnName;
     }
@@ -1954,6 +1956,8 @@ class EngineImpl implements Engine {
       vouched?: readonly string[] | undefined;
       /** Filled with the claims of `vouched` whose check a nested call skipped (`NestedQueryMemo`'s `relied`). */
       relied?: Set<string> | undefined;
+      /** `RunQueryOptions.asGiven`: of the calls nested in it too (a query that hands on what another one gave). */
+      asGiven?: true | undefined;
     },
     phase?: "authorize" | "handler",
   ): unknown {
@@ -2007,13 +2011,14 @@ class EngineImpl implements Engine {
       }
       if (phase === "authorize") return undefined;
     }
-    const value = answerOf(deterministicSection("query", fnName, () => fn.handler(c, args ?? {})));
+    const given = deterministicSection("query", fnName, () => fn.handler(c, args ?? {}));
+    const value = answerOf(given);
     if (isThenable(value)) {
       Promise.resolve(value).catch(() => {});
       throw new EmberError("AsyncHandler", `Query ${fnName} returned a Promise: query handlers must be synchronous`);
     }
     this.checkReturns(fnName, fn.returns, value);
-    return value;
+    return st.asGiven ? given : value;
   }
 
   /**

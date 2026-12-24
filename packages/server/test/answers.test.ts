@@ -112,6 +112,22 @@ test("`returns` is checked against null: `v.null()` takes nothing, another type 
   expect(() => e.runMutation("m:stringM")).toThrow("Invalid return value of m:stringM: $: Expected string, got null");
 });
 
+test("asked as given (`runQueryAsGiven`), nothing is `undefined`, in the calls nested in it too; null is null", () => {
+  const e = engineOf();
+  const asked = (name: string, args = {}, more = {}) => e.runQuery(name, args, undefined, { asGiven: true, ...more }).value;
+  expect(asked("m:nothingQ")).toBeUndefined();
+  expect(asked("m:orNullQ")).toBeUndefined();
+  expect(asked("m:maybeQ", { is: true })).toBe("yes");
+  // (Whatever a memo has for the others, and it leaves nothing there.)
+  const nested = new NestedQueryMemo();
+  const usual = () => e.runQuery("m:askQ", { fn: "m:nothingQ" }, undefined, { nested, identity: { read: false } }).value;
+  expect(usual()).toStrictEqual({ got: null });
+  expect(asked("m:askQ", { fn: "m:nothingQ" }, { nested, identity: { read: false } })).toStrictEqual({ got: undefined });
+  expect(asked("m:nothingQ", {}, { nested, identity: { read: false } })).toBeUndefined();
+  expect(usual()).toStrictEqual({ got: null });
+  expect(() => asked("m:stringQ")).toThrow("Expected string, got null");
+});
+
 test("a member that is `undefined` is still left out", () => {
   expect(engineOf().runQuery("m:askQ", { fn: "m:memberQ" }).value).toStrictEqual({ got: { kept: null } });
 });

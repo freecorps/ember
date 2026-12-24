@@ -4,6 +4,16 @@
 /** What a function answers (#616): one that returns nothing answers `null`, to every caller, as in Convex. */
 export const answerOf = (value: unknown): unknown => (value === undefined ? null : value);
 
+/**
+ * @internal `ctx.runQuery(fn, args)` of a component's action, with the answer as the handler gave it: `undefined` for a
+ * query that returned nothing, not the `null` that everyone else gets (`answerOf`). For a security check in which `null` is
+ * an answer the app chose (no key: store in clear) and a forgotten `return` is not: that one must refuse. The queries that
+ * the asked one calls answer it the same way, or one that hands on what another gave would turn nothing into `null`. Only
+ * for a component's action: the app's own `ctx.runQuery` ignores it.
+ */
+export const runQueryAsGiven = (ctx: { runQuery: unknown }, fn: unknown, args: unknown): Promise<unknown> =>
+  (ctx.runQuery as (fn: unknown, args: unknown, o: { asGiven: true }) => Promise<unknown>)(fn, args, { asGiven: true });
+
 /** The parts of an identity whose token fields are accessors that note the read (`watched`, functions.ts). */
 export const WATCHED = new WeakSet<object>();
 

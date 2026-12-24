@@ -1,7 +1,7 @@
 // A function that returns nothing answers `null` (#616), as in Convex, however it is called.
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { action, defineApp, defineSchema, httpAction, httpRouter, mutation, query, unsafeRef, v } from "@freecorps/ember-server";
+import { action, defineApp, defineComponent, defineSchema, httpAction, httpRouter, mutation, query, runQueryAsGiven, unsafeRef, v } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { createEmberWorker } from "../src/index.ts";
 import { connect, hello, is, shardStub, sleep } from "./helpers.ts";
@@ -15,7 +15,17 @@ const asked = async (ctx: Ctx) => [await ctx.runQuery(ref("app:query")), await c
 const NULLS = [null, null, null];
 /** What the job below got. */
 const seen: unknown[] = [];
+/** A component that asks for the answer as the handler gave it, and in the ordinary way. */
+const asker = defineComponent({
+  name: "asker",
+  schema: defineSchema({}),
+  functions: { lib: { ask: action({ args: {}, handler: async (ctx) => ({ given: String(await runQueryAsGiven(ctx, ref("&app:query"), {})), none: String(await runQueryAsGiven(ctx, ref("&app:none"), {})), usual: String(await ctx.runQuery(ref<"query">("&app:query"))) }) }) } },
+});
 const app = {
+  none: query({ handler: () => null }),
+  /** Not of a component: the app's own calls have one answer. */
+  tries: action({ handler: async (ctx) => String(await runQueryAsGiven(ctx, ref("app:query"), {})) }),
+  asksBy: action({ handler: (ctx) => ctx.runAction(ref<"action">("@asker/lib:ask"), {}) }),
   query: query({ returns: v.null(), handler: () => {} }),
   mutation: mutation({ returns: v.null(), handler: () => {} }),
   action: action({ returns: v.null(), handler: async () => {} }),
@@ -31,7 +41,7 @@ http.route({ path: "/asked", method: "GET", handler: httpAction(async (ctx) => R
 let worker: ReturnType<typeof createEmberWorker>;
 beforeAll(() => {
   const { crons: _c, triggers: _t, ...base } = config;
-  worker = createEmberWorker({ ...base, app: defineApp({}), schema: defineSchema({}), functions: { app }, http } as typeof config);
+  worker = createEmberWorker({ ...base, app: defineApp({}).use(asker), schema: defineSchema({}), functions: { app }, http } as typeof config);
 });
 afterAll(() => void setEmberConfig(config));
 
@@ -70,4 +80,19 @@ it("in an action its own shard runs", async () => {
   expect(await shardStub(shard).mutation(shard, "app:later", {}, null)).toMatchObject({ ok: true });
   for (let i = 0; i < 200 && !seen.length; i++) await sleep(25);
   expect(seen).toEqual([NULLS]);
+});
+
+it("a component's check gets what the handler gave, whatever the shard has cached for the others", async () => {
+  const shard = "answers:given";
+  const asked = () => fetchJson("/api/action", { fn: "app:asksBy", args: {}, shard });
+  const want = { value: { given: "undefined", none: "null", usual: "null" } };
+  expect(await asked()).toMatchObject(want);
+  // A subscription to the same query: its cached answer is `null`.
+  const c = await connect(shard);
+  await hello(c);
+  c.send({ t: "sub", qid: 1, fn: "app:query", args: {} });
+  expect(await c.waitFor(is("snap"))).toHaveProperty("value", null);
+  expect(await asked()).toMatchObject(want);
+  c.close();
+  expect(await fetchJson("/api/action", { fn: "app:tries", args: {}, shard })).toMatchObject({ value: "null" });
 });
