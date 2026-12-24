@@ -141,6 +141,14 @@ export class Caches {
   usedBy(n: ts.Node): Cache | undefined {
     return this.used.get(n);
   }
+  /** `run.books ??= new Map()`, of the field of a cache that is followed: it runs no code of the app. */
+  isOwnMap(x: ts.BinaryExpression): boolean {
+    const to = skipOuter(x.left);
+    const put = skipOuter(x.right);
+    if (!ts.isPropertyAccessExpression(to) || !ts.isIdentifier(skipOuter(to.expression)) || !ts.isNewExpression(put) || put.arguments?.length || !ts.isIdentifier(put.expression) || !MAPS.has(put.expression.text)) return false;
+    const d = this.a.declOf(to.name);
+    return !!d && this.all.some((c) => !c.fail && c.fields.get(d)?.length === 0);
+  }
   /** Whether `n` is the value that `.set(key, n)` or `caches.pending = n` puts in a cache. */
   storedBy(by: ts.Node, n: ts.Node): boolean {
     return this.sets.get(by) === n;
@@ -595,7 +603,8 @@ export class Caches {
       }
       if (ts.isConditionalExpression(x)) return [x.whenTrue, x.whenFalse].forEach((y) => from(y, path));
       if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return (x.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ? [x.right] : [x.left, x.right]).forEach((y) => from(y, path));
-      if (ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.EqualsToken) return from(x.right, path);
+      // (`const books = (run.books ??= new Map())`: what is there, or what is put there.)
+      if (ts.isBinaryExpression(x) && GIVES.has(x.operatorToken.kind)) return (x.operatorToken.kind === ts.SyntaxKind.EqualsToken ? [x.right] : [x.left, x.right]).forEach((y) => from(y, path));
       if (ts.isCallExpression(x)) {
         const callee = skipOuter(x.expression);
         if (this.a.promiseStatic(x) === "all" && x.arguments[0] && isField(path[0])) return from(x.arguments[0], path);

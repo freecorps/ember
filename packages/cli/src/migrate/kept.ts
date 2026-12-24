@@ -198,6 +198,7 @@ function comesBack(a: Analysis, c: Cache, loads: ReadonlySet<ts.CallExpression>)
     const x = e && skipOuter(e);
     if (!x || !areApart) return undefined;
     if (ts.isIdentifier(x)) return fieldOf(a.constInit(x));
+    if (ts.isBinaryExpression(x) && ASSIGNS.has(x.operatorToken.kind)) return fieldOf(x.left); // (what is put there is made there)
     const d = ts.isPropertyAccessExpression(x) ? a.declOf(x.name) : undefined;
     return d && c.fields.get(d)?.length === 0 ? (x as ts.PropertyAccessExpression).name.text : undefined;
   };

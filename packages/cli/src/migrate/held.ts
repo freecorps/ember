@@ -1521,7 +1521,8 @@ export class Held {
       const x = uses ? (u as ts.Expression) : outer(ts.isPropertyAccessExpression(u.parent) && u.parent.name === u ? u.parent : u);
       const q = x.parent;
       if (ts.isCallExpression(q)) {
-        if (q.expression !== x && (this.a.builderKind(q.expression) || seen.has(q))) continue;
+        // (`triggers.register("shelves", changed)`: as of one that is written there.)
+        if (q.expression !== x && (this.a.builderKind(q.expression) || seen.has(q) || this.a.callers.triggers.includes(q))) continue;
         const runs = q.expression !== x && !this.passes(q) ? this.runsOf(q, x) : [q];
         if (q.expression !== x && this.passes(q)) lists?.add(q);
         if (!runs) yield unseen(q.expression);

@@ -788,9 +788,10 @@ export class StartedCalls {
     return this.db.isAtOnce(e) || (isList ? to(this.listOf(e)!) : e.arguments.every(to));
   }
 
-  /** `cache.set(id, p)`, `last = p`: of what is followed. */
+  /** `cache.set(id, p)`, `last = p`: of what is followed. And `run.books ??= new Map()`, the map of a cache where there is none yet. */
   private isPut(e: ts.Expression): boolean {
     const x = skipOuter(e);
+    if (ts.isBinaryExpression(x) && (x.operatorToken.kind === K.QuestionQuestionEqualsToken || x.operatorToken.kind === K.BarBarEqualsToken) && this.a.caches.isOwnMap(x)) return true;
     const y = ts.isCallExpression(x) ? x.arguments[1] : ts.isBinaryExpression(x) ? x.right : undefined;
     const isName = (z: ts.Expression): boolean => ts.isIdentifier(skipOuter(z)) || ts.isStringLiteralLike(skipOuter(z)) || (ts.isPropertyAccessExpression(skipOuter(z)) && isName((skipOuter(z) as ts.PropertyAccessExpression).expression));
     return !!y && this.a.held.keeps(x, y) && isName(y) && (!ts.isCallExpression(x) || isName(x.arguments[0]!));

@@ -918,3 +918,44 @@ async function firstOf(ctx: QueryCtx, run: Run): Promise<Item> {
     stays(source, why);
   });
 });
+
+describe("a map of a cache that is made where it is first needed", () => {
+  const RUN = "type Run = { items?: Map<ItemId, Promise<Item>>; size?: number };\n";
+  const app = (body: string, more = "") =>
+    `${RUN}${more}async function itemOf(ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> {\n  ${body}\n}\n${f('const run: Run = {}; const out: string[] = []; for (const k of [...ids, id]) { try { out.push((await itemOf(ctx, run, k)).name); } catch { out.push("none"); } await ctx.db.patch("items:b" as ItemId, { name: "late" }); } return out;')}`;
+  const KEPT = /in Convex `\S+` keeps the failed load/;
+  const PUT = "if (hit) return await hit; const p = sure(ctx, id);";
+  it.each<[string, string]>([
+    ["with its value taken there", app(`const items = (run.items ??= new Map()); const hit = items.get(id); ${PUT} items.set(id, p); return await p;`)],
+    ["and asked for an entry there", app(`const hit = (run.items ??= new Map()).get(id); ${PUT} run.items.set(id, p); return await p;`)],
+    ["and given an entry there", app(`const hit = run.items?.get(id); ${PUT} (run.items ??= new Map()).set(id, p); return await p;`)],
+    ["before a load is put in it", app(`const hit = run.items?.get(id); ${PUT} run.items ??= new Map(); run.items.set(id, p); return await p;`)],
+    ["by an assignment of what is there or a new one", app(`const items = (run.items = run.items ?? new Map()); const hit = items.get(id); ${PUT} items.set(id, p); return await p;`)],
+  ])("%s: keeps", async (_, source) => {
+    expect(await converts(source, KEPT)).toContain("items?: Map<ItemId, Kept<Item>>");
+  });
+  it.each<[string, string, RegExp]>([
+    ["a new one for each load, while it goes on", app(`const hit = run.items?.get(id); ${PUT} run.items = new Map(); run.items.set(id, p); return await p;`), /it is waited for later/],
+    ["by a function of the app, while the load goes on", app(`const hit = run.items?.get(id); ${PUT} run.items ??= made(run); run.items.set(id, p); return await p;`, "const made = (run: Run) => { run.size = 1; return new Map<ItemId, Promise<Item>>(); };\n"), /it is waited for later/],
+    ["and the load asks whether it is there", app(`const hit = run.items?.get(id); ${PUT.replace("sure(ctx, id)", "seen(ctx, run, id)")} run.items ??= new Map(); run.items.set(id, p); return await p;`, 'async function seen(ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> { const d = await sure(ctx, id); return run.items ? d : { ...d, name: "first" }; }\n'), /it is waited for later|run\.items/],
+    ["by a value that may hold what the app did not put there", app(`const items = (run.items ??= JSON.parse("{}")); const hit = items.get(id); ${PUT} items.set(id, p); return await p;`), /items/],
+  ])("%s: stays", (_, source, why) => {
+    stays(source, why);
+  });
+});
+
+it("a load that a trigger waits for, by a function given to `register` by its name, is followed as in one that is written there", () => {
+  const source = (given: string) => `import { Triggers } from "convex-helpers/server/triggers";
+type Run = { first?: Promise<Item> };
+async function firstOf(ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> { return (run.first ??= sure(ctx, id)); }
+async function changed(ctx: MutationCtx, change: { id: string }) { const run: Run = {}; await firstOf(ctx, run, "items:a" as ItemId); }
+const triggers = new Triggers<any, MutationCtx>();
+triggers.register("logs", ${given});
+const own = customMutation(mutation, customCtx(triggers.wrapDB));
+${f('const run: Run = {}; let n = 0; try { await firstOf(ctx, run, id); } catch { n = 1; } await log(ctx, "x"); await ctx.db.patch(id, { name: "late" }); try { return (await firstOf(ctx, run, id)).name; } catch { return n; }', "own")}`;
+  for (const given of ["changed", "async (ctx, change) => { await changed(ctx, change); }"]) {
+    const r = run(source(given));
+    expect(r.why).not.toMatch(/firstOf stays async/);
+    expect(r.kept).toMatch(/in Convex `\S+` keeps the failed load/);
+  }
+});
