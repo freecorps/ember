@@ -21,7 +21,7 @@
  * - `assets(sha256, file, contentType, size)`: content-addressed (hex SHA-256) over Ember's files (R2, PLAN §7):
  *   uploaded once, whatever the number of updates that use them.
  */
-import { componentBuilders, cronJobs, defineComponent, defineErrors, defineSchema, defineTable, EmberError, httpRouter, paginationOptsValidator, unsafeRef, v, type ComponentCtx } from "@freecorps/ember-server";
+import { componentBuilders, cronJobs, defineComponent, defineErrors, defineSchema, defineTable, EmberError, httpRouter, paginationOptsValidator, storedFileHeaders, unsafeRef, v, type ComponentCtx } from "@freecorps/ember-server";
 import { buildManifest, finalOutcome, isSha256Hex, isUuid, parseUpdateRequest, ProtocolError, renderResponse, rsaSigner, SigningKeyMissing, type Platform, type RenderedResponse, type StoredAsset, type UpdateRequest } from "./protocol.ts";
 import { resolvePlan, type BranchPlan, type Plan, type PlanEntry } from "./rollout.ts";
 
@@ -934,6 +934,8 @@ const assetsAction = httpAction(async (ctx, request) => {
     const hit = await edge.match(cacheKey).catch(() => undefined);
     if (hit) {
       const res = new Response(hit.body, hit);
+      // Also for a copy the edge has from before these headers (an asset stays there for a year).
+      for (const [k, v] of Object.entries(storedFileHeaders(hit.headers.get("content-type")))) res.headers.set(k, v);
       res.headers.set("x-ember-cache", "HIT");
       return res;
     }
@@ -943,7 +945,7 @@ const assetsAction = httpAction(async (ctx, request) => {
   const file = a ? await ctx.storage.get(a.file) : null;
   if (!a || !file) return text(404, "unknown asset");
   // Content-addressed (the URL is the SHA-256): never changes, cached for a year at the edge and on the device.
-  const headers = { "content-type": a.contentType, "content-length": String(file.size), "cache-control": "public, max-age=31536000, immutable", etag: `"${key}"` };
+  const headers = { ...storedFileHeaders(a.contentType), "content-length": String(file.size), "cache-control": "public, max-age=31536000, immutable", etag: `"${key}"` };
   // Streamed, never buffered (an asset may be larger than the isolate's memory): the R2 stream fills the edge cache,
   // and the response is that cache entry; without a cache, or when the put fails (too large for it), a fresh stream.
   if (edge) {

@@ -1548,6 +1548,10 @@ Outside the table: `username` and `phoneNumber` (password sign-in) are omitted h
   - JSON bodies for `multipart` and `confirm` are capped at 1 MiB in bytes (`MAX_STORAGE_JSON_BYTES`, matching API calls; read before verifying upload token): above that, 413 `too_large`, via `content-length` without reading or mid-stream canceling on overflow. `put`/`part` bodies (file bytes) stream directly to R2 without buffering.
   - `POST /api/storage/confirm {shard, storageId, token}` → `{ok, file: FileMetadata}`. Missing object → 409 `not_uploaded`. Wrong size or checksum → 400, and object is deleted.
   - `GET /api/storage/get`: proxy; supports `Range`.
+    - **Headers** (`storedFileHeaders`, server `files.ts`): the type is the uploader's word, so it decides only within a closed list. Raster images, audio, video, PDF and `text/plain` are shown by the browser; any other type (HTML, SVG and XML included), or one that does not parse as a single type, is `content-disposition: attachment` (an SVG in an `<img>` still shows). A type that does not parse is sent as `application/octet-stream`. `getUrl({ download })` makes any type a download under that name.
+    - Every answer, errors, 206 and 304 included, has `x-content-type-options: nosniff` and `content-security-policy: default-src 'none'; media-src 'self'; sandbox` (`STORED_FILE_POLICY`). Of what the object stores, only its type, `content-encoding` and `content-language` are sent; `cache-control` is the route's.
+    - **S3 mode:** the presigned URL carries the same type and disposition (`response-content-type`, `response-content-disposition`). R2 answers it, so the two headers above are not there. `getUrl` of a file whose ticket had no type is always a download.
+    - An app that serves stored HTML as a page does it from an HTTP action, with its own headers. The Expo updates component's assets route and `@freecorps/ember-testing` use the same function.
 - **Confirmation** (`confirmUpload`, idempotent):
   - `f/` key: verifies stored R2 sha256 checksum or re-hashes.
   - `t/` key: hashes via `DigestStream`, copies to `f/<sha>` if not yet present, marks `ready`, and deletes `t/`.

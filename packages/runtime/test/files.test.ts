@@ -3,7 +3,7 @@
 // refcounts and alarm GC, action helpers (store/get/thumbnail with a mock Images binding).
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_PART_SIZE, fileKey, s3Signer, tmpKey, type UploadTicket } from "@freecorps/ember-server";
+import { DEFAULT_PART_SIZE, fileKey, proxySigner, s3Signer, STORED_FILE_POLICY, tmpKey, type UploadTicket } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { actionStorage, confirmUpload, type FileRpc, deleteOrphans, handleStorageRequest } from "../src/files.ts";
 import { fileSignerFromEnv, type R2EventMessage, type Shard } from "../src/index.ts";
@@ -111,6 +111,58 @@ describe("files: single upload (proxy mode), confirm, download", () => {
     const obj = await env.EMBER_FILES.get(fileKey(shard, file.sha256));
     expect(await obj!.text()).toBe("no hash known up front");
     expect(obj!.httpMetadata?.contentType).toBe("text/plain");
+  });
+});
+
+describe("files: the headers a stored file is served with (proxy mode)", () => {
+  const headersOf = async (r: Response) => {
+    await r.arrayBuffer();
+    const h = (k: string) => r.headers.get(k);
+    return { status: r.status, type: h("content-type"), disposition: h("content-disposition"), policy: { "x-content-type-options": h("x-content-type-options"), "content-security-policy": h("content-security-policy") } };
+  };
+  const policy = { ...STORED_FILE_POLICY };
+
+  it.each([
+    ["a type in the ticket that may be shown", "image/png", "image/png", "image/png", null],
+    ["HTML in the ticket", "text/html", "text/html", "text/html", "attachment"],
+    ["SVG in the ticket", "image/svg+xml", "image/svg+xml", "image/svg+xml", "attachment"],
+    ["none in the ticket, HTML in the upload's own header", undefined, "text/html; charset=utf-8", "text/html; charset=utf-8", "attachment"],
+    ["none at all", undefined, undefined, "application/octet-stream", "attachment"],
+    ["two types in one", "image/png, text/html", "image/png, text/html", "application/octet-stream", "attachment"],
+  ])("%s: 200, 206, 304 and HEAD", async (name, declared, sent, type, disposition) => {
+    const shard = "org:headers";
+    const data = enc.encode(`<script>1</script> ${name}`);
+    const t = (await mutate(shard, "files:generate", { size: data.length, ...(declared ? { contentType: declared } : {}) })) as UploadTicket;
+    expect((await SELF.fetch(abs(t.url!), { method: "PUT", headers: sent ? { "content-type": sent } : {}, body: data })).status).toBe(200);
+    expect((await confirm(shard, t)).status).toBe(200);
+    const url = abs((await query(shard, "files:url", { id: await mutate(shard, "files:add", { title: name, file: t.storageId }) })) as string);
+    const full = await SELF.fetch(url);
+    const etag = full.headers.get("etag")!;
+    expect(await headersOf(full)).toEqual({ status: 200, type, disposition, policy });
+    expect(await headersOf(await SELF.fetch(url, { headers: { range: "bytes=0-3" } }))).toEqual({ status: 206, type, disposition, policy });
+    // A browser takes these for the copy it already has.
+    expect(await headersOf(await SELF.fetch(url, { headers: { "if-none-match": etag } }))).toEqual({ status: 304, type, disposition, policy });
+    expect(await headersOf(await SELF.fetch(url, { method: "HEAD" }))).toEqual({ status: 200, type, disposition, policy });
+  });
+
+  it("what the upload stored beside the type does not decide; a download name does; errors have the policy too", async () => {
+    const key = fileKey("org:headers", "c".repeat(64));
+    await env.EMBER_FILES.put(key, "<p>stored</p>", { httpMetadata: { contentType: "text/html", contentDisposition: "inline", cacheControl: "public, max-age=99", contentLanguage: "pt-BR" } });
+    const signer = fileSignerFromEnv(env as never)!;
+    const get = (o: { contentType?: string; download?: string }, change = (u: URL) => u) => SELF.fetch(change(new URL(abs(signer.getUrl(key, { ...o, now: Date.now(), expiresIn: 60 })))));
+    const r = await get({});
+    expect(r.headers.get("cache-control")).toBe("private, max-age=3600, immutable");
+    expect(r.headers.get("content-language")).toBe("pt-BR");
+    expect(await headersOf(r)).toEqual({ status: 200, type: "text/html", disposition: "attachment", policy });
+    // A type the app signs into the URL is under the same rule.
+    expect(await headersOf(await get({ contentType: "application/xhtml+xml" }))).toEqual({ status: 200, type: "application/xhtml+xml", disposition: "attachment", policy });
+    expect((await headersOf(await get({ contentType: "text/plain" }))).disposition).toBeNull();
+    expect((await headersOf(await get({ contentType: "image/png", download: "a.png" }))).disposition).toBe(`attachment; filename="a.png"; filename*=UTF-8''a.png`);
+    const set = (k: string, v: string) => (u: URL) => (u.searchParams.set(k, v), u);
+    const expired = proxySigner({ secret: (env as unknown as { EMBER_STORAGE_SECRET: string }).EMBER_STORAGE_SECRET }).getUrl(key, { now: 0, expiresIn: 1 });
+    const missing = signer.getUrl(fileKey("org:headers", "d".repeat(64)), { now: Date.now(), expiresIn: 60 });
+    const answers = [await get({}, set("ct", "text/html")), await SELF.fetch(abs(expired)), await SELF.fetch(abs(missing)), await SELF.fetch(abs(missing), { method: "DELETE" }), await SELF.fetch("http://ember/api/storage/none")];
+    expect(await Promise.all(answers.map(headersOf))).toEqual([403, 403, 404, 405, 404].map((status) => ({ status, type: "application/json", disposition: null, policy })));
   });
 });
 

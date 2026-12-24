@@ -33,6 +33,8 @@ import {
   sha256HexOf,
   signRequest,
   toHex,
+  STORED_FILE_POLICY,
+  storedFileHeaders,
   type ActionImages,
   type ActionStorage,
   type FileMetadata,
@@ -174,7 +176,7 @@ const CORS: Record<string, string> = {
 };
 
 const json = (body: unknown, status = 200, extra: Record<string, string> = {}) =>
-  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...CORS, ...extra } });
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...CORS, ...STORED_FILE_POLICY, ...extra } });
 const fail = (status: number, code: string, message: string) => json({ ok: false, error: { code, message } }, status);
 
 async function hashObject(bucket: R2Bucket, key: string): Promise<string | null> {
@@ -391,10 +393,12 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
     if (exp * 1000 < Date.now()) return fail(403, "expired", "the URL has expired");
     const obj = await bucket.get(key, { range: request.headers, onlyIf: request.headers });
     if (!obj) return fail(404, "not_found", "no such file");
-    const headers = new Headers(CORS);
-    obj.writeHttpMetadata(headers);
-    if (ct) headers.set("content-type", ct);
-    if (dl) headers.set("content-disposition", `attachment; filename*=UTF-8''${encodeURIComponent(dl)}`);
+    // Of what is stored with the object only its type (which decides how it is served) and how its bytes are encoded: the
+    // upload may have set the others, a `content-disposition: inline` among them.
+    const meta = obj.httpMetadata;
+    const headers = new Headers({ ...CORS, ...storedFileHeaders(ct || meta?.contentType, dl) });
+    if (meta?.contentEncoding) headers.set("content-encoding", meta.contentEncoding);
+    if (meta?.contentLanguage) headers.set("content-language", meta.contentLanguage);
     headers.set("etag", obj.httpEtag);
     headers.set("cache-control", "private, max-age=3600, immutable");
     if (!("body" in obj)) return new Response(null, { status: 304, headers });
