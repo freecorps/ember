@@ -35,14 +35,14 @@ type Source = (opts?: { fresh?: boolean }) => Promise<string | null>;
 
 /** `EmberClient`'s calls as these use them: a reference that `refHere` passed, and what the caller's types checked. */
 interface Calls {
-  watchQuery<T>(ref: unknown, args: unknown): { subscribe(listener: () => void): () => void; getSnapshot(): QuerySnapshot<T> };
+  watchQuery<T>(ref: unknown, args: unknown, options?: unknown): { subscribe(listener: () => void): () => void; getSnapshot(): QuerySnapshot<T> };
   subscribe<T>(ref: unknown, args: unknown, options: { shard?: string } | undefined, listener: (snapshot: QuerySnapshot<T>) => void): () => void;
   mutation<T>(ref: unknown, args: unknown, options: unknown): Promise<T>;
   action<T>(ref: unknown, args: unknown): Promise<T>;
 }
 
 /** What Convex does otherwise inside its client: Ember's own methods, taken over by `convexWays`. */
-interface Inside {
+interface Inside extends Calls {
   lastAccepted: string | null | undefined;
   authWatchers: Set<() => void> | undefined;
   readonly hydrated: ReadonlyMap<string, { snapshot: QuerySnapshot }>;
@@ -119,23 +119,23 @@ const ANY = unsafeRef<"query">("a:b");
 const JUST_FORCED_MS = 1_000;
 
 export class ConvexReactClient {
+  // (`declare`: set by the constructor, and nothing of it in the bundle.)
   /** The Ember client underneath: for what Convex has no name for (`{ shard }`, channels, files). */
-  readonly ember: EmberClient;
-  readonly logger: Logger;
+  declare readonly ember: EmberClient;
+  declare readonly logger: Logger;
   /** @internal The shard of a function that names none. */
-  readonly defaultShard: string;
+  declare readonly defaultShard: string;
   /** @internal */
-  readonly fetch: typeof globalThis.fetch | undefined;
-  private readonly calls: Calls;
-  private readonly leeway: number;
-  private stopAuth: (() => void) | undefined;
+  declare readonly fetch: typeof globalThis.fetch | undefined;
+  private declare readonly calls: Inside;
+  private declare readonly leeway: number;
+  private declare stopAuth: (() => void) | undefined;
   /** `expectAuth`: what the calls made before `setAuth` wait for. */
-  private firstToken: ((source: Source) => void) | undefined;
-  private readonly inflight = new Set<{ at: Date; action: boolean }>();
+  private declare firstToken: ((source: Source) => void) | undefined;
+  private readonly inflight = new Set<{ at: Date; kind: "mutation" | "action" }>();
   private readonly watchers = new Set<(state: ConnectionState) => void>();
   private readonly sockets = { open: new Set<string>(), waiting: new Set<string>(), count: 0, retries: 0 };
-  private state: ConnectionState | undefined;
-  private readonly inside: Inside;
+  private declare state: ConnectionState;
   private closed = false;
   /** The actions that wait for the connection. */
   private readonly offline = new Set<() => void>();
@@ -162,8 +162,31 @@ export class ConvexReactClient {
       defaultShard: this.defaultShard,
       url,
     });
-    this.calls = this.ember as unknown as Calls;
-    this.inside = convexWays(this.ember, () => (this.connected() ? undefined : new Promise((go) => this.offline.add(go))));
+    const calls = (this.calls = convexWays(this.ember, () => (this.connected() ? undefined : new Promise((go) => this.offline.add(go)))));
+    // On Ember's client, for Ember's own hooks below `ConvexProvider` too: what a call takes, and that it is under way.
+    const watch = calls.watchQuery.bind(calls);
+    calls.watchQuery = (ref, args, options) => {
+      // (These hooks know their arguments by Ember's encoding, where every `ArrayBuffer` is the same.)
+      if (wire(args) !== args) throw new Error("ArrayBuffer is not supported here: use Uint8Array");
+      return watch(ref, args, options);
+    };
+    for (const kind of ["mutation", "action"] as const) {
+      const run = calls[kind].bind(calls) as (...call: unknown[]) => Promise<never>;
+      calls[kind] = (ref: unknown, args: unknown, options?: unknown) => {
+        // (What it cannot take rejects the call, as what the server refuses.)
+        const result = (async () => run(ref, wire(args), options))();
+        const request = { at: new Date(), kind };
+        const done = () => {
+          this.inflight.delete(request);
+          this.moved();
+        };
+        this.inflight.add(request);
+        this.moved();
+        result.then(done, done);
+        return result;
+      };
+    }
+    this.moved();
     this.ember.onConnectionStateChange(() => this.socketsMoved());
     if (options.unsavedChangesWarning !== false) {
       if (typeof window !== "undefined" && window.addEventListener) {
@@ -178,7 +201,7 @@ export class ConvexReactClient {
 
   /** @internal Called at each step of the sign-in: the token may be known since, well before a socket answered it. */
   readonly onToken = (moved: () => void): (() => void) => {
-    const all = (this.inside.authWatchers ??= new Set());
+    const all = (this.calls.authWatchers ??= new Set());
     all.add(moved);
     return () => void all.delete(moved);
   };
@@ -200,7 +223,7 @@ export class ConvexReactClient {
    * server has seen the token.
    */
   setAuth(fetchToken: AuthTokenFetcher, onChange: (isAuthenticated: boolean) => void = () => {}, onRefreshChange: (isRefreshing: boolean) => void = () => {}): void {
-    if (typeof fetchToken === "string") throw new Error("ConvexReactClient.setAuth takes an async function that gives the token, not the token");
+    if (typeof fetchToken === "string") throw new Error("ConvexReactClient: setAuth takes a function that gives the token");
     this.alive();
     this.stopAuth?.();
     const auth = watchAuth(this.ember);
@@ -238,7 +261,7 @@ export class ConvexReactClient {
         const now = Date.now();
         if (before && now - forcedAt < JUST_FORCED_MS) return before;
         // Refused, but not before it was accepted: it was good, and has been revoked or has expired since.
-        forced = before && before === this.inside.lastAccepted ? 1 : forced + 1;
+        forced = before && before === this.calls.lastAccepted ? 1 : forced + 1;
         forcedAt = now;
         const token = forced > MAX_FORCED ? null : await fetchToken({ forceRefreshToken: true }).catch((e: unknown) => this.logger.error(e));
         if (token && token !== before) return take(token);
@@ -288,7 +311,7 @@ export class ConvexReactClient {
   // ------------------------------------------------------------------------------------------------ calls
 
   watchQuery<Query extends FunctionReference<"query">>(query: Query & CallableHere<Query>, ...args: OptionalRestArgs<Query>): Watch<FunctionReturnType<Query>> {
-    if ((args as unknown[])[1]) throw new Error("ConvexReactClient.watchQuery takes no options on Ember (`journal`)");
+    if ((args as unknown[])[1]) throw new Error("ConvexReactClient: journal is not supported on Ember");
     const { subscribe, getSnapshot } = this.calls.watchQuery<FunctionReturnType<Query>>(refHere(this, query), wire(args[0] ?? {}));
     return {
       onUpdate: (callback) => {
@@ -348,30 +371,12 @@ export class ConvexReactClient {
         }
         ran = true;
       });
-    const ref = refHere(this, mutation);
-    return this.track(
-      false,
-      // (What it cannot take rejects the call, as what the server refuses.)
-      (async () => this.calls.mutation(ref, wire(args), { optimisticUpdate, veto: () => thrown }))() as Promise<FunctionReturnType<Mutation>>,
-    );
+    return this.calls.mutation(refHere(this, mutation), args, { optimisticUpdate, veto: () => thrown });
   }
 
   action<Action extends FunctionReference<"action">>(action: Action & CallableHere<Action>, ...args: OptionalRestArgs<Action>): Promise<FunctionReturnType<Action>> {
     this.alive();
-    const ref = refHere(this, action);
-    return this.track(true, (async () => this.calls.action(ref, wire(args[0])))() as Promise<FunctionReturnType<Action>>);
-  }
-
-  private track<T>(action: boolean, call: Promise<T>): Promise<T> {
-    const request = { at: new Date(), action };
-    this.inflight.add(request);
-    this.moved();
-    const done = () => {
-      this.inflight.delete(request);
-      this.moved();
-    };
-    call.then(done, done);
-    return call;
+    return this.calls.action(refHere(this, action), args[0]);
   }
 
   // ------------------------------------------------------------------------------------------------ connection
@@ -379,14 +384,14 @@ export class ConvexReactClient {
   /** The same object until something of it changes. */
   connectionState(): ConnectionState {
     this.alive();
-    return this.stateNow();
+    return this.state;
   }
 
-  private stateNow(): ConnectionState {
+  private moved(): void {
     const all = [...this.inflight];
     const { open, count, retries } = this.sockets;
-    const actions = all.filter((r) => r.action).length;
-    return (this.state ??= {
+    const actions = all.filter((r) => r.kind === "action").length;
+    const state = {
       hasInflightRequests: all.length > 0,
       isWebSocketConnected: open.size > 0,
       timeOfOldestInflightRequest: all[0]?.at ?? null,
@@ -395,7 +400,10 @@ export class ConvexReactClient {
       connectionRetries: retries,
       inflightMutations: all.length - actions,
       inflightActions: actions,
-    });
+    };
+    if (JSON.stringify(state) === JSON.stringify(this.state)) return;
+    this.state = state;
+    for (const w of [...this.watchers]) w(state);
   }
 
   subscribeToConnectionState(callback: (state: ConnectionState) => void): () => void {
@@ -428,13 +436,6 @@ export class ConvexReactClient {
   private send(): void {
     for (const go of this.offline) go();
     this.offline.clear();
-  }
-
-  private moved(): void {
-    const before = JSON.stringify(this.state);
-    this.state = undefined;
-    const state = this.stateNow();
-    if (before !== JSON.stringify(state)) for (const w of [...this.watchers]) w(state);
   }
 
   async close(): Promise<void> {

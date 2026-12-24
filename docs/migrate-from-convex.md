@@ -121,7 +121,7 @@ Run the codemod again on the Convex source, not on what it wrote: a call that is
 - state at module level in an object that a package made (`const cache = new LRU({ max: 100 })`), by whatever name it goes: a method has an item only when its name says that it keeps something (`set`, `add`, `push`, `delete`...) or when nothing is done with what it gives (`registry.allow(id)`), and none that is given `ctx`, or that is waited for in a part of it (`await api.users.update(id)`). `const all = index.addAll(rows)` has none;
 - a field that is written on a function under another name of it (`const c = get as any; c.cache ??= {}`), or on an `enum`;
 - between two such calls, code of the app that runs where nothing names it: a `toString` run by a key (`counts[row]`, `{ [row]: 1 }`) or by `encodeURIComponent(row)`, a getter behind `as unknown as`, and `Atomics` on a shared buffer;
-- in an action, a function that awaits a hash helper which became synchronous, and then reads something that a call beside it changes: `const key = await hash(title); return key + shelf.at` beside one that writes `shelf.at` after an `await`. WebCrypto took longer than that `await`, and now nothing is waited for, so the read may come before the write.
+- in an action that awaits a hash helper which became synchronous, a call beside it that changes what is read after that `await`, when the change is made by code that is not followed (a function of a package, one that comes by `any`), or when the read is made by a function that the awaiting one is given and calls there (`return key + count()`). WebCrypto took longer than a call that waits for little, and now nothing is waited for, so the read may come before the change. Where the change is seen, the helper stays async, with an item.
 
 **A constant of a module that is frozen** (code: `frozen-constant`, to review). Nothing is seen to write to it, and a use of it cannot be followed to the end: it is returned, given to a package, kept in a field. The module then ends with `deepFreeze({ PLANS })` (`@freecorps/ember-server`), so a write that was not seen throws, instead of staying for the next tenant. Types do not change. There is one item for each file, with the constants and the first use that is not followed.
 
@@ -227,7 +227,7 @@ Queries and mutations cannot await WebCrypto. `@freecorps/ember-server` exports 
 
 The algorithm may be in a `const` (`const NAME = "SHA-256"`). The inputs have to be typed as bytes (`Uint8Array`, `Buffer`). The result is an `ArrayBuffer` in WebCrypto and a `Uint8Array` here: where it is read only through `new Uint8Array(x)` or `x.byteLength` (directly or through a `const`) it stays as it is, and where it is returned or read in another way (`Buffer.from(x)`, a `DataView`, a parameter that takes an `ArrayBuffer`) it is `sha256(bytes).buffer`, those same 32 bytes. The import is added as `sha256`, or `emberSha256` when the file already uses the name.
 
-A helper that only hashes becomes synchronous when every use of it does the same with its value as with its Promise: it is awaited, returned by an async function, in a branch of a conditional that is, or an item of what `Promise.all` is given, also through the `map` of a list (`Promise.all(titles.map((t) => hash(t)))`, `titles.map(hash)`). A function that is not `async` and gives back that Promise (`const sign = (loan: string): Promise<string> => hash(loan)`) is one more such helper, when the same is so of each call of it, and its written type changes with it. An action may call it beside something that stays asynchronous (`Promise.all([hash(title), fetch(url)])`) when the helper cannot fail: one that throws would now do so before the `fetch` is started. What is known not to fail is a list: hashing, methods of texts, numbers and lists, operators, the base64 of bytes (`btoa` of a text made of `String.fromCharCode(b)` for each `b` of a `Uint8Array`), and functions of the app made of these; an HMAC (which refuses an empty key), a `throw`, or a member of what may not be there is not, nor `String.fromCharCode(...bytes)` of any number of bytes (some 100,000 are too many arguments). Nor may it read, after it has waited, what something else may have changed by then: an object or a list that it is given, a variable that is written, an object of the module. (Read before its first `await` it is what it was.) The item names what may fail, or what is read. Where all that is in the list is synchronous, in a query or a mutation, the calls are held to each other as any others are. A helper made synchronous this way is listed under info (`sync-helper`): a caller outside the functions folder that uses its result as a Promise must await it.
+A helper that only hashes becomes synchronous when every use of it does the same with its value as with its Promise: it is awaited, returned by an async function, in a branch of a conditional that is, or an item of what `Promise.all` is given, also through the `map` of a list (`Promise.all(titles.map((t) => hash(t)))`, `titles.map(hash)`). A function that is not `async` and gives back that Promise (`const sign = (loan: string): Promise<string> => hash(loan)`) is one more such helper, when the same is so of each call of it, and its written type changes with it. An action may call it beside something that stays asynchronous (`Promise.all([hash(title), fetch(url)])`) when the helper cannot fail: one that throws would now do so before the `fetch` is started. What is known not to fail is a list: hashing, methods of texts, numbers and lists, operators, the base64 of bytes (`btoa` of a text made of `String.fromCharCode(b)` for each `b` of a `Uint8Array`), and functions of the app made of these; an HMAC (which refuses an empty key), a `throw`, or a member of what may not be there is not, nor `String.fromCharCode(...bytes)` of any number of bytes (some 100,000 are too many arguments). Nor may it read, after it has waited, what something else may have changed by then: an object or a list that it is given, a variable that is written, an object of the module. (Read before its first `await` it is what it was.) The item names what may fail, or what is read. And it stays async when an action goes on sooner by it in a way that shows: `const key = await hash(title); return key + shelf.at` beside a call that waits and then changes `shelf` (or the other way round: the change comes after the hash, and the call beside it reads). Two runs of one function (`titles.map(async (title) => ...)`) are such calls only where they come to the hash one by one, after another wait or started apart, and one changes before its hash what the other reads after its own. Where all that is in the list is synchronous, in a query or a mutation, the calls are held to each other as any others are. A helper made synchronous this way is listed under info (`sync-helper`): a caller outside the functions folder that uses its result as a Promise must await it.
 
 What stays asynchronous, with an item that names the call or the use that keeps it: another algorithm (`SHA-1`, `SHA-384`, `SHA-512`), a key imported with a `length`, a key that a `crypto.subtle.verify` call also takes (having `"verify"` among its usages beside `"sign"` is fine), a key whose usages do not include `"sign"`; and a helper whose Promise, or that of a function that gives it back, is kept in a name, given to `.then`, `Promise.race` or `Promise.allSettled`, or that is handed to another function; and one whose Promise is given back by a function with a type that stays (written apart from it, or code of an action).
 
@@ -313,7 +313,7 @@ What an entry has, and the options of each function, is in `packages/cli/src/mig
 | Sweep (`due-index`, manual) | an index range that ends at the clock (`q.eq("state", "leased").lt("leaseExpiresAt", Date.now())`), in the handler or in what it calls, runs or schedules, over rows the handler then writes or hands on | the `.index(...).due(...)` lines (literal equalities as `where`, a subtracted constant as `after`, `.take(n)` as `batch`, the cron's period as `coalesceMs`, at most 1 h) and the handler over `dueArgs(table)`; when it does I/O per row, an action's job as the lease (`{ leaseJob }`) |
 | Scan (`due-index`, to review) | the same comparison in the `.filter()` of a full scan | the index to add, then the same |
 | Per-tenant schedule (`due-schedule`, manual) | runs or schedules a function for every row of a table of tenants (`.collect()`, or pages the function continues itself), with that row's id or the field that names the tenant | a settings row per tenant with its next run, `.due()` on it, and a handler that sets the next time from the cron's schedule (`nextCronMatch(parseCron(...), now, "UTC")`) |
-| Kept on `global:main` | everything else | nothing: one line says why (no range on `Date.now()`, a window ahead of now, a retention read from a row or a tenant's policy, a read model over several tables, an equality that is not a literal, a handler that was not found...) |
+| Kept on `global:main` | everything else | nothing: one line says why (no range on `Date.now()`, a window ahead of now, a retention read from a row or a tenant's policy, a read model over several tables ("A cron that counts for every tenant" below), an equality that is not a literal, a handler that was not found...) |
 
 How a handler is read:
 
@@ -324,6 +324,37 @@ How a handler is read:
 A fan-out that skips rows in code is still a per-tenant schedule; a skip by the tenant's local hour becomes the next time in that row's own time zone, and the suggestion says so. What the codemod could not read (a schedule that is not a literal, an argument that is not one) is left as a hole that does not compile, or that throws when the module loads, never as a default.
 
 An index has one `.due()`, so a second sweep over it gets a copy of the index. Convex's `lt` also matches rows where an optional field is absent, and `.due()` never delivers those: the suggestion says so when it applies. A handler is read statically and nothing is guessed: check the crons listed under "Crons kept on global:main" too, above all in an app that builds its functions or index ranges dynamically.
+
+**A cron that counts for every tenant.** A platform console often has a table of counters per tenant, and a cron that goes over all the tenants, counts in each and writes them. The codemod keeps such a cron on `global:main` (a read model over several tables), where it reads one shard. In Ember it is a [projection](design/projections.md), and there is no cron:
+
+```ts
+// ember/projections.ts
+export const orgStats = defineProjection("orgStats", {   // from ./_generated/server
+  from: ["members", "orders", "invoices"],               // a change in one of them computes the tenant's row again
+  shard: "org",
+  version: 1,                                            // raise it when `map` changes meaning
+  value: v.object({ staff: v.number(), revenue: v.number(), overdue: v.number() }),
+  orderBy: ["overdue"],
+  map: ({ db }) => ({
+    staff: db.query("members").withIndex("by_active", (q) => q.eq("active", true)).collect().length,
+    revenue: db.aggregate("orders", "byStatus").get(["done"])?.sum.total ?? 0,
+    overdue: db.aggregate("invoices", "byStatus").get(["overdue"])?.count ?? 0,
+  }),
+});
+// ember.config.ts: defineApp({ projections: [orgStats] })
+```
+
+| In the cron | In the projection |
+|---|---|
+| goes over the tenants, page by page, and starts again where it stopped | nothing: each shard sends its own row, 5 s after its first change (`debounceMs`). An idle tenant costs nothing |
+| the tenant's id in every index range (`q.eq("orgId", org._id)`) | nothing: `map` runs in the tenant's shard |
+| counts by reading the rows | the same, or an `.aggregate()` where a tenant has many. `map` has a query's limits |
+| compares a date with `Date.now()` | **`map` has no clock**, since nothing would run it when a date passes. `.due()` on the date's index writes the change (`status: "overdue"`), and that change is projected |
+| a row of zeros for a tenant without rows | no row |
+| a query over the table of counters | `ctx.directory.projection(orgStats).list({ orderBy: "overdue", order: "desc" })` in an internal action. For a page that stays live, `to: "global:main"` with `maxRows` (up to 10,000 tenants) and an ordinary query over `projection:orgStats` with `shard: "global"` |
+| the button that counts one tenant again | nothing; after a changed `map`, a higher `version` counts every tenant again at the next deploy |
+
+Whoever reads a projection reads every tenant: check the operator first. It needs the shard catalog in the bucket layout, as every new environment has. `packages/testing/test/counters-cron.test.ts` has such a cron and its projection side by side, and holds that random histories leave both with the same rows.
 
 ## Better Auth
 

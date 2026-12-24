@@ -1,4 +1,5 @@
-import { runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { MAX_ANSWER_BYTES } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { probes } from "./app.ts";
 import type { ServerMessage } from "../src/protocol.ts";
@@ -121,5 +122,134 @@ describe("group commit", () => {
     expect((await shardStub(shard).inspect()).version).toBe(0);
     expect(new Set(probes.late)).toEqual(new Set(["AsyncHandler"]));
     expect(probes.late.length).toBeGreaterThanOrEqual(3);
+  });
+
+  describe("an answer that cannot be encoded is that mutation's own failure (#520)", () => {
+    const rows = (shard: string) =>
+      runInDurableObject(shardStub(shard) as unknown as DurableObjectStub<Shard>, (_s, state) =>
+        state.storage.sql.exec("SELECT body FROM messages ORDER BY body").toArray().map((r) => r.body),
+      );
+    /** Sends the mutations as one array frame (one event, so one group) and collects their answers. */
+    async function group(shard: string, calls: Array<{ fn: string; args: unknown }>, clientId = "dev-520") {
+      const c = await connect(shard);
+      await hello(c, clientId, undefined, ["batch", "ack"]);
+      c.send(JSON.stringify(calls.map((m, mid) => ({ t: "mut", mid, ...m }))));
+      const out: Mres[] = [];
+      for (let i = 0; i < calls.length; i++) out.push(await c.waitFor<Mres>(is("mres", (m) => m.mid === i)));
+      c.close();
+      return out;
+    }
+    const send = (body: string) => ({ fn: "messages:send", args: { channel: "u", body } });
+    const answers = (kind: string) => ({ fn: "misc:answers", args: { channel: "u", kind } });
+    const refused = (message: string) => ({
+      ok: false,
+      error: { code: "ResultNotEncodable", message: expect.stringMatching(new RegExp(`misc:answers.*${message}`)) },
+    });
+
+    for (const [kind, why] of [
+      ["getter", "no rows"],
+      ["late", "misc:answers"],
+      ["function", "function"],
+      ["symbol", "symbol"],
+      ["cycle", ""],
+      ["huge", "4194306 bytes, and the limit is 4194304"],
+      ["hugeWide", "419430\\d bytes, and the limit is 4194304"],
+    ] as const) {
+      it(`${kind}: its neighbours of the socket's group commit, it does not; the same over HTTP`, async () => {
+        const shard = `chat:gc-answer-${kind}`;
+        const [a, b, c] = await group(shard, [send("first"), answers(kind), send("third")]);
+        expect(b).toMatchObject(refused(why));
+        // Each neighbour is answered with its own: the `_id` of the row it stored.
+        const ids = await runInDurableObject(shardStub(shard) as unknown as DurableObjectStub<Shard>, (_s, state) => state.storage.sql.exec("SELECT _id FROM messages ORDER BY body").toArray().map((r) => r._id));
+        expect([a, c]).toMatchObject(ids.map((value) => ({ ok: true, value, version: 1 })));
+        expect((await shardStub(shard).inspect()).stats.batchSizes).toEqual([3]);
+        expect(await rows(shard)).toEqual(["first", "third"]);
+
+        const http = await api("mutation", { ...answers(kind), shard });
+        expect(http.status).toBe(400);
+        expect(http.body).toMatchObject(refused(why));
+        expect(await rows(shard)).toEqual(["first", "third"]);
+        expect((await shardStub(shard).inspect()).version).toBe(1);
+      });
+    }
+
+    it("a retry of the refused mutation gets the same answer and stores nothing", async () => {
+      const shard = "chat:gc-answer-retry";
+      const [first] = await group(shard, [answers("getter")]);
+      expect(first).toMatchObject(refused("no rows"));
+      expect((await group(shard, [answers("getter")]))[0]).toEqual(first);
+      expect(await rows(shard)).toEqual([]);
+    });
+
+    it("calls over RPC in one group: the refused one alone, and what is stored is answered", async () => {
+      const shard = "chat:gc-answer-rpc";
+      const stub = shardStub(shard);
+      await stub.warm(shard);
+      const outcomes = await runInDurableObject(stub, (instance: Shard) =>
+        Promise.all(["plain", "getter", "twice"].map((kind) => instance.mutation(shard, "misc:answers", answers(kind).args, null))),
+      );
+      expect(outcomes[0]).toMatchObject({ ok: true, value: { a: [1, "two", null], n: 5n, b: new Uint8Array([1, 2]) } });
+      expect(outcomes[1]).toMatchObject(refused("no rows"));
+      // The caller gets what was read for the encoding, not the getter.
+      for (let i = 0; i < 3; i++) expect((outcomes[2] as { value: { rows: number } }).value.rows).toBe(7);
+      expect((await stub.inspect()).stats).toMatchObject({ batches: 1, batchSizes: [3] });
+      expect(await rows(shard)).toEqual(["plain", "twice"]);
+    });
+
+    it("what the encoding accepts is answered over HTTP too: an instance of a class, a getter that stops working later", async () => {
+      const shard = "chat:gc-answer-instance";
+      const value = { at: { x: 1 }, points: [{ x: 2 }] };
+      expect((await group(shard, [answers("instance")]))[0]).toMatchObject({ ok: true, value });
+      expect((await api("mutation", { ...answers("instance"), shard })).body).toEqual({ ok: true, value, version: 2 });
+      expect((await api("mutation", { ...answers("twice"), shard })).body).toEqual({ ok: true, value: { rows: 7 }, version: 3 });
+      expect(await rows(shard)).toEqual(["instance", "instance", "twice"]);
+    });
+
+    it("answers that fit alone are kept, one by one, when their group's do not fit in one row; a retry finds each", async () => {
+      const shard = "chat:gc-answer-large";
+      const calls = [send("first"), ...Array.from({ length: 4 }, () => answers("large")), send("last")];
+      const first = await group(shard, calls);
+      expect(first).toMatchObject(calls.map(() => ({ ok: true, version: 1 })));
+      expect(first.slice(1, 5).every((m) => (m as { value: string }).value.length === MAX_ANSWER_BYTES - 2)).toBe(true);
+      expect((await shardStub(shard).inspect()).stats.batchSizes).toEqual([6]);
+      expect(await rows(shard)).toEqual(["first", "large", "large", "large", "large", "last"]);
+      const kept = await runInDurableObject(shardStub(shard) as unknown as DurableObjectStub<Shard>, (_s, state) => state.storage.sql.exec("SELECT MAX(length(dedup)) AS n FROM _ember_changes").one().n);
+      expect(kept).toBeLessThan(10_000);
+      await evictDurableObject(shardStub(shard) as unknown as DurableObjectStub);
+      expect(await group(shard, calls)).toEqual(first);
+      expect(await rows(shard)).toHaveLength(6);
+    });
+
+    it("a getter that changes: over RPC the caller and a retry get the same answer", async () => {
+      const shard = "chat:gc-answer-counting";
+      const stub = shardStub(shard);
+      await stub.warm(shard);
+      const call = () => runInDurableObject(stub, async (instance: Shard) => JSON.stringify(await instance.mutation(shard, "misc:answers", answers("counting").args, null, true, { dedupKey: "k" })));
+      const once = await call();
+      expect(JSON.parse(once)).toMatchObject({ ok: true, value: { n: 1 } });
+      expect(await call()).toBe(once);
+      expect(await rows(shard)).toEqual(["counting"]);
+    });
+
+    it("an error that is too large, or that cannot be read, is one mutation's failure: its neighbours commit", async () => {
+      const shard = "chat:gc-answer-thrown";
+      const [a, large, bare, getter, e] = await group(shard, [send("first"), answers("hugeError"), answers("nullError"), answers("getterError"), send("last")]);
+      expect([a!.ok, e!.ok]).toEqual([true, true]);
+      const error = (large as { error: { message: string } }).error;
+      expect(error).toEqual({ code: "Refused", kind: "app", message: `${"m".repeat(64 * 1024)}…` });
+      for (const x of [bare, getter]) expect(x).toMatchObject({ ok: false, error: { message: "What was thrown cannot be read" } });
+      expect(await rows(shard)).toEqual(["first", "last"]);
+    });
+
+    it("an error whose data cannot be encoded: the app's error without the data, its neighbours commit", async () => {
+      const shard = "chat:gc-answer-error";
+      const error = { code: "Refused", message: "refused", kind: "app" };
+      const [a, b, c] = await group(shard, [send("first"), answers("errorData"), send("third")]);
+      expect((b as { error: unknown }).error).toEqual(error);
+      expect([a!.ok, c!.ok]).toEqual([true, true]);
+      expect((await api("mutation", { ...answers("errorData"), shard })).body).toEqual({ ok: false, error });
+      expect((await api("mutation", { ...answers("errorInstance"), shard })).body).toEqual({ ok: false, error: { ...error, data: { at: { x: 1 } } } });
+      expect(await rows(shard)).toEqual(["first", "third"]);
+    });
   });
 });
