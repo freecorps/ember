@@ -1441,7 +1441,13 @@ export class Held {
     return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && !this.a.inProjectDecl((e.expression as ts.PropertyAccessExpression).expression as ts.Identifier);
   }
   /** Each place an error of `n` may be caught, from the inside out. `lists`: what `listsOf` asks, also of the code around the last one. */
-  private *catchers(n: ts.Expression, seen = new Set<ts.Node>(), ran: ts.Node[] = [], lists?: Set<ts.Expression>): Generator<Catcher, void> {
+  private *catchers(n: ts.Expression, seen = new Set<ts.Node>(), ran: ts.Node[] = [], lists?: Set<ts.Expression>, by?: ReadonlyMap<FnNode, ts.CallExpression>): Generator<Catcher, void> {
+    // (A generator's steps run where it is read, in the function that this very call of it was handed to: `by`.)
+    if (this.a.generators.isCall(n)) {
+      const r = this.a.generators.readerOf(n);
+      if (!r) return yield { node: n, looks: true, unseen: true, handed: true, had: [undefined], after: () => [undefined] };
+      if (r.at !== n) return yield* this.catchers(r.at, seen, ran, lists, new Map([...(by ?? []), ...r.by]));
+    }
     let p: ts.Node = n;
     // Until it is awaited (or thrown, once in a caller), the error is in a Promise: a handler or a function may take it.
     let promise = true;
@@ -1477,6 +1483,8 @@ export class Held {
       } else if (ts.isCallExpression(q) && q.expression !== p && !this.passes(q) && !this.a.caches.storedBy(q, p)) return yield unseen(p);
       else if (ts.isCallExpression(q) && q.expression !== p && this.passes(q) && !this.a.promiseStatic(q)) lists?.add(q); // (`list.concat(known(ctx, id))`)
     }
+    const handed = isFnNode(p) ? by?.get(p) : undefined;
+    if (handed) return yield* this.catchers(handed, seen, ran, lists, by);
     if (!isFnNode(p) || seen.has(p)) return;
     seen.add(p);
     const fn = p;
@@ -1521,8 +1529,8 @@ export class Held {
       const x = uses ? (u as ts.Expression) : outer(ts.isPropertyAccessExpression(u.parent) && u.parent.name === u ? u.parent : u);
       const q = x.parent;
       if (ts.isCallExpression(q)) {
-        // (`triggers.register("shelves", changed)`: as of one that is written there.)
-        if (q.expression !== x && (this.a.builderKind(q.expression) || seen.has(q) || this.a.callers.triggers.includes(q))) continue;
+        // (`triggers.register("shelves", changed)`: no list has it. What catches the write that wakes it may have its error.)
+        if (q.expression !== x && (this.a.builderKind(q.expression) || seen.has(q) || (lists && this.a.callers.triggers.includes(q)))) continue;
         const runs = q.expression !== x && !this.passes(q) ? this.runsOf(q, x) : [q];
         if (q.expression !== x && this.passes(q)) lists?.add(q);
         if (!runs) yield unseen(q.expression);
@@ -1962,6 +1970,9 @@ export class Held {
     const runs = new Set<ts.Node>();
     const visit = (y: ts.Node): void => {
       if (ts.isCallExpression(y) || ts.isNewExpression(y)) merge(effects, this.direct(y, (f) => void runs.add(f)));
+      // (A loop runs the steps of the generator that it reads.)
+      const loop = ts.isForOfStatement(y) || (ts.isYieldExpression(y) && y.asteriskToken) ? y.expression : undefined;
+      for (const c of loop && !this.a.generators.isCall(skipOuter(loop)) ? this.a.generators.given(loop).calls : []) merge(effects, this.direct(c, (f) => void runs.add(f)));
       ts.forEachChild(y, visit);
     };
     visit(n);

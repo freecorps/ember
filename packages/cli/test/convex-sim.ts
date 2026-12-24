@@ -93,9 +93,16 @@ export function unchecked(code: string): string {
   return out + code.slice(at);
 }
 
-const query = (collect: (table: string) => unknown) => (table: string) => {
+const query = (collect: (table: string) => unknown, next?: () => Promise<unknown>) => (table: string) => {
   const q = { withIndex: () => q, filter: () => q, order: () => q, collect: () => collect(table) };
-  return q;
+  // (`for await`: each row is asked for.)
+  const rows = async function* () {
+    for (const row of (await collect(table)) as unknown[]) {
+      await next!();
+      yield row;
+    }
+  };
+  return next ? Object.assign(q, { [Symbol.asyncIterator]: rows }) : q;
 };
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -119,7 +126,7 @@ export async function runConvex(handler: Handler, args: unknown, rows: Rows): Pr
   const ctx = {
     db: {
       get: (id: string) => step(true, () => db.get(id)),
-      query: query((t) => step(true, () => db.collect(t))),
+      query: query((t) => step(true, () => db.collect(t)), () => step(true, () => undefined)),
       insert: (t: string, doc: object) => step(false, () => db.insert(t, doc)),
       patch: (id: string, doc: object) => step(false, () => db.patch(id, doc)),
       delete: (id: string) => step(false, () => db.delete(id)),

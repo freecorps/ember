@@ -20,6 +20,7 @@ import { Awaits } from "./awaits.ts";
 import { Callers } from "./callers.ts";
 import { Caches, MODULE_WHY } from "./caches.ts";
 import type { State } from "./module-state.ts";
+import { Generators } from "./generators.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
@@ -660,6 +661,8 @@ export class Analysis {
   private awaits!: Awaits;
   /** The calls that are not awaited where they are made (started.ts). */
   readonly started = new StartedCalls(this);
+  /** Where the value of an `async function*` is read (generators.ts). */
+  readonly generators = new Generators(this);
   /** The builders whose handler a function is (`query`, a custom one). */
   private readonly builders = new Map<FnNode, ts.Expression[]>();
   builtOver(f: FnNode): readonly ts.Expression[] {
@@ -2195,6 +2198,12 @@ export class Analysis {
       if (hit) return;
       const e = ts.isAwaitExpression(n) ? n.expression : ts.isReturnStatement(n) ? n.expression : n === fn.body && !ts.isBlock(n) ? (n as ts.Expression) : undefined;
       if (e) hit = this.candidateIn(e, fn, 0, ok);
+      // (`for await (const row of rows)`, of a generator that a caller hands it.)
+      const loop = (ts.isForOfStatement(n) && n.awaitModifier) || (ts.isYieldExpression(n) && n.asteriskToken) ? n.expression : undefined;
+      for (const c of loop ? this.generators.given(loop).calls : []) {
+        const by = this.candidates.get(this.functionOf(c.expression)!);
+        if (by && ok(by)) hit = by;
+      }
     });
     return hit;
   }
@@ -3165,11 +3174,18 @@ export class Analysis {
     if (ts.isArrayLiteralExpression(list) || (ts.isCallExpression(list) && ts.isPropertyAccessExpression(list.expression) && ["map", "flatMap"].includes(list.expression.name.text))) return this.allBlocks(x)[0]?.klass ?? k;
     const f = ts.isCallExpression(list) ? this.functionOf(list.expression) : undefined;
     if (f && (f as ts.FunctionDeclaration).asteriskToken && (!isAsync(f) || this.sync.has(f))) return k; // (each `yield` is asked there)
+    if (this.givesSync(x)) return k;
     const t = this.checker.getTypeAtLocation(x);
     const of = this.checker.isArrayType(t) || this.checker.isTupleType(t) ? this.checker.getIndexTypeOfType(t, ts.IndexKind.Number) : undefined;
     // (Only of an array: `syncValues` would use up an iterator.)
     const promise = !of || (of.isUnion() ? of.types : [of]).some((p) => this.checker.getPropertyOfType(this.checker.getApparentType(p), "then"));
     return promise ? { k: "promise", why: `the elements of \`${norm(e, 60)}\` (${this.checker.typeToString(t).slice(0, 60)})`, root: { kind: "promise-type", at: x } } : k;
+  }
+
+  /** Whether what a loop reads is what generators give that are synchronous, and nothing else: `for await (const row of rows)` of a parameter. */
+  givesSync(e: ts.Expression): boolean {
+    const { calls, isAll } = this.generators.given(e);
+    return isAll && calls.every((c) => this.sync.has(this.functionOf(c.expression)!));
   }
 
   /** Greatest fixed point: start with every candidate sync, drop the blocked ones until nothing changes. */
@@ -3251,6 +3267,10 @@ export class Analysis {
         promised ||= type === fn.type;
         count("Promise<T> → T");
       }
+      // (`function* open(): Generator<Doc>`, and the parameter that is given one.)
+      const over = [...((fn as ts.FunctionDeclaration).asteriskToken ? [fn, ...this.overloads(fn)] : []), ...paramsOf(fn).filter((p) => this.givesSync(this.generators.useOf(p) ?? (p.name as ts.Expression)))];
+      for (const { type } of over)
+        if (type && ts.isTypeReferenceNode(type) && /^Async(Generator|Iterable|IterableIterator)$/.test(type.typeName.getText(sf))) e.delete(type.getStart(sf), type.getStart(sf) + "Async".length);
       if (!promised && fn.type) {
         const rs = this.returnsOf(fn);
         if (rs.length === 1) this.madeType(fn.type, rs[0], e);

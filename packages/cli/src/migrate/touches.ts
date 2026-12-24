@@ -1002,6 +1002,9 @@ export class Database {
       const x = skipOuter(e);
       // (A generator that is called there: read with the call. And what the language gives.)
       if (this.a.isQueryValue(e) || (ts.isCallExpression(x) && (this.functionOf(x.expression)?.asteriskToken || this.isLibrary(this.a.checker.getResolvedSignature(x)?.declaration)))) return;
+      // (One that was called elsewhere runs here.)
+      const { calls, isAll } = this.a.generators.given(e);
+      if (isAll) return calls.forEach((c) => this.call(c, own, e, all));
     }
     if (ts.isExpression(e) && t === this.a.checker.getTypeAtLocation(e) ? this.isTrap(e) : this.isTrapped(t)) return all();
     const isAtOnce = (p: ts.Type): boolean => isValue(p) || this.a.checker.isArrayType(p) || this.a.checker.isTupleType(p) || (this.isOfLibrary(p) && !LAZY.test(p.symbol.name));
