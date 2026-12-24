@@ -8185,6 +8185,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const revoked = await this.revokedWhile(att.identity, verified, (now) => now ?? null);
       if (revoked) return revoked;
       fresh = (await verified) ?? null;
+      if (fresh) fresh = outsideIdentity(fresh);
     } catch (e) {
       const message = messageOf(e);
       console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);

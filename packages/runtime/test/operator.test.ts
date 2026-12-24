@@ -48,6 +48,7 @@ const functionsFor = (list: readonly string[]) => {
       /** No `fromAuth`, so no check that would set `operator`, or take it away. */
       plain: query({ handler: who }),
       plainWrite: mutation({ handler: who }),
+      plainSensitive: mutation({ sensitive: true, handler: who }),
       plainAct: action({ handler: async (ctx: any) => ({ operator: ctx.auth.operator, me: await ctx.auth.getUserIdentity() }) }),
       actMembers: action({ shard: open, handler: (ctx: any) => ctx.runQuery("t:members") }),
     },
@@ -87,7 +88,7 @@ const configFor = (list: readonly string[]) => {
         if (!jwt || jwt.exp! <= Date.now() / 1000) return null;
         if (!opts?.sensitive) return jwt;
         const live = sessions.get(jwt.claims!.sid as string);
-        return live ? { subject: jwt.subject, iat: jwt.iat!, exp: Math.min(end, jwt.exp!), claims: { sid: jwt.claims!.sid, ...live } } : null;
+        return live ? { subject: jwt.subject, iat: jwt.iat!, exp: Math.min(end, jwt.exp!), claims: { sid: jwt.claims!.sid, ...live }, ...(jwt.operator ? { operator: jwt.operator } : {}) } : null;
       },
     },
   } as unknown as typeof config;
@@ -172,7 +173,7 @@ describe("over HTTP", () => {
   it("`operator` in what the verify hook returns is not taken, also where no `fromAuth` checks the caller", async () => {
     const forged = issue("eve", { org: "home" });
     jwts.get(forged)!.operator = { claim: "platformRole", value: "admin" };
-    for (const [path, fn] of [["query", "plain"], ["mutation", "plainWrite"], ["action", "plainAct"]] as const) {
+    for (const [path, fn] of [["query", "plain"], ["mutation", "plainWrite"], ["mutation", "plainSensitive"], ["action", "plainAct"]] as const) {
       const { value } = await call(path, shard, fn, {}, forged);
       expect(value, fn).toMatchObject({ operator: null, me: { subject: "eve" } });
       expect(value.me, fn).not.toHaveProperty("operator");
@@ -181,6 +182,11 @@ describe("over HTTP", () => {
     const { value } = await s.sub("plain");
     expect(value).toMatchObject({ operator: null, me: { subject: "eve" } });
     expect(value.me).not.toHaveProperty("operator");
+    // A sensitive one runs with what the hook says now, not with the socket's identity.
+    s.send({ t: "mut", mid: 1, fn: "t:plainSensitive", args: {} } as never);
+    const live = (await s.waitFor((f) => f.t === "mres")) as { value?: any };
+    expect(live.value).toMatchObject({ operator: null, me: { subject: "eve" } });
+    expect(live.value.me).not.toHaveProperty("operator");
     s.close();
   });
 
