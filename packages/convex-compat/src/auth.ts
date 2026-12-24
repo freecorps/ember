@@ -1,5 +1,5 @@
 // `ConvexProviderWithAuth` and `useConvexAuth` (convex 1.52.0). Internal: `/react` exports them.
-import { createContext, createElement, Fragment, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, createElement, Fragment, useContext, useEffect, useInsertionEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AuthTokenFetcher, ConvexReactClient } from "./client.ts";
 import { ConvexProvider } from "./hooks.ts";
 
@@ -64,16 +64,21 @@ export function ConvexProviderWithAuth({
   const signOut = () => {
     if (!providerSignedIn) return;
     return () => {
-      client.clearAuth();
+      // Another `fetchAccessToken` takes the place of this one in `signIn`: the same user's values stay on the screen.
+      if (now.current !== client) client.clearAuth();
       // Loading again: another `fetchAccessToken` is another sign-in (an org switch), unless the provider says signed out.
       setConfirmed(null);
       setRefreshing(false);
     };
   };
+  /** The client that this render signs in, once it is on the screen; none when the provider left it. */
+  const now = useRef<Client | null>(null);
+  useInsertionEffect(() => void (now.current = providerSignedIn ? client : null));
   const deps = [providerSignedIn, fetchAccessToken, providerLoading, client];
   return createElement(
     ConvexAuthContext.Provider,
     { value: state },
+    createElement(Effect, { run: () => () => void (now.current = null), deps: [] }),
     // Effects run in order: signed in before the children subscribe, signed out after they unsubscribed.
     createElement(Effect, { run: signIn, deps }),
     createElement(ConvexProvider, { client: client as ConvexReactClient }, children),

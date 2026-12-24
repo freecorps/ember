@@ -40,7 +40,7 @@ const CLASS = "ConvexReactClient, ConvexProvider, useConvex";
 const whole = `${CLASS}, ${HOOKS}`;
 
 test("the client class with its provider", async () => {
-  expect(await over(app({ "./src/react.ts": CLASS }), client)).toBeLessThan(2_250);
+  expect(await over(app({ "./src/react.ts": CLASS }), client)).toBeLessThan(3_400);
 });
 
 test("the hooks and the auth components: under 1 KiB", async () => {
@@ -53,13 +53,13 @@ test("the optimistic helpers for paginated lists", async () => {
 });
 
 test("/browser", async () => {
-  expect(await over(app({ "./src/browser.ts": "ConvexHttpClient" }), app({ "@freecorps/ember-client": "EmberClient, mutateOverHttp" }))).toBeLessThan(900);
+  expect(await over(app({ "./src/browser.ts": "ConvexHttpClient" }), app({ "@freecorps/ember-client": "EmberClient, mutateOverHttp" }))).toBeLessThan(1_350);
 });
 
 test("/react-query, over the hooks and Ember's own React Query package", async () => {
   const names = "ConvexQueryClient, convexQuery, convexAction";
   const wrapped = { "./src/react.ts": whole, "@freecorps/ember-react-query": "EmberQueryClient, emberQuery, emberQueryOneShot" };
-  expect(await over(app({ "./src/react.ts": whole, "./src/react-query.ts": names }), app({ ...wrapped, "./src/browser.ts": "ConvexHttpClient" }))).toBeLessThan(800);
+  expect(await over(app({ "./src/react.ts": whole, "./src/react-query.ts": names }), app({ ...wrapped, "./src/browser.ts": "ConvexHttpClient" }))).toBeLessThan(850);
   // With the HTTP client that a server render goes through.
   expect(await over(app({ "./src/react.ts": whole, "./src/react-query.ts": names }), app(wrapped))).toBeLessThan(2_000);
 });

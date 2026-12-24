@@ -1,7 +1,7 @@
 // Convex's own tests of `convex/react`, `src/react/use_paginated_query.test.tsx` (get-convex/convex-js at npm/1.28.0; Convex, Inc.,
 // Apache License 2.0, ./LICENSE), over `@freecorps/ember-convex-compat`. What changed: the imports, `JSON.stringify` for
 // `convexToJson`, and the types that this repository's stricter settings ask for. Its tests of the hook itself need the
-// inside of Convex's client: ../react.test.tsx has them over a server.
+// inside of Convex's client: ../hooks.test.tsx has them over a server.
 import { describe, expect, expectTypeOf, test } from "vitest";
 import { insertAtPosition, insertAtTop, type PaginatedQueryArgs, type PaginatedQueryItem, type PaginatedQueryReference } from "../../src/react.ts";
 import type { OptimisticLocalStore } from "../../src/browser.ts";

@@ -2,7 +2,32 @@
 import { isAppError } from "@freecorps/ember-client";
 
 export { v, compareValues } from "@freecorps/ember-values";
-export type { GenericId, GenericValidator, Infer, ObjectType, PropertyValidators } from "@freecorps/ember-values";
+export type {
+  GenericId,
+  GenericValidator,
+  Infer,
+  ObjectType,
+  Optionality as OptionalProperty,
+  PropertyValidators,
+  VAny,
+  VArray,
+  VBoolean,
+  VBytes,
+  VFloat64,
+  VId,
+  VInt64,
+  VLiteral,
+  VNull,
+  VObject,
+  VOptional,
+  VRecord,
+  VString,
+  VUnion,
+  Validator,
+} from "@freecorps/ember-values";
+
+export type JSONValue = null | boolean | number | string | JSONValue[] | { [key: string]: JSONValue };
+export type NumericValue = bigint | number;
 
 /** What a function takes and returns. Bytes are `Uint8Array` on Ember, not `ArrayBuffer`. */
 export type Value = null | bigint | number | boolean | string | Uint8Array | Value[] | { [key: string]: undefined | Value };

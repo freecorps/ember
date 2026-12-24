@@ -6,9 +6,10 @@ import {
   useQuery as useEmberQuery,
   useQueryState,
 } from "@freecorps/ember-react";
-import { getFunctionName } from "@freecorps/ember-client";
-import { createContext, createElement, useCallback, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
+import { getFunctionName, unsafeRef, type HydratedQuery } from "@freecorps/ember-client";
+import { createContext, createElement, useCallback, useContext, useMemo, useRef, useSyncExternalStore, type ReactNode } from "react";
 import type { ConnectionState, ConvexReactClient, MutationOptions } from "./client.ts";
+import { copy, wire } from "./copy.ts";
 import { refHere } from "./refs.ts";
 import type {
   Any,
@@ -44,10 +45,11 @@ function useClient(hook: string): ConvexReactClient {
 
 // Ember's hooks, as these call them: the types were checked by Convex's signatures.
 type Hook = (...args: unknown[]) => Any;
+/** (`wire` leaves a text as it is: `"skip"` too.) */
 
 /** The live value: `undefined` while it loads or with `"skip"`. An error is thrown to the error boundary. */
 export function useQuery<Query extends FunctionReference<"query">>(query: Query & CallableHere<Query>, ...args: OptionalRestArgsOrSkip<Query>): FunctionReturnType<Query> | undefined {
-  return (useEmberQuery as Hook)(refHere(useClient("useQuery"), query), args[0]);
+  return (useEmberQuery as Hook)(refHere(useClient("useQuery"), query), wire(args[0]));
 }
 
 export type UseQueryResult<QueryResult, ThrowOnError extends boolean = false> =
@@ -61,7 +63,7 @@ export function useQuery_experimental<Query extends FunctionReference<"query">, 
   args: FunctionArgs<Query> | "skip";
   throwOnError?: ThrowOnError;
 }): UseQueryResult<FunctionReturnType<Query>, ThrowOnError> {
-  const { status, data, error } = (useQueryState as Hook)(refHere(useClient("useQuery_experimental"), options.query), options.args);
+  const { status, data, error } = (useQueryState as Hook)(refHere(useClient("useQuery_experimental"), options.query), wire(options.args));
   if (status === "error") {
     if (options.throwOnError) throw error;
     return { status, error } as UseQueryResult<FunctionReturnType<Query>, ThrowOnError>;
@@ -74,8 +76,8 @@ export type RequestForQueries = Record<string, { query: FunctionReference<"query
 /** A value for each entry: `undefined` while it loads, an `Error` if it failed (never thrown). */
 export function useQueries(queries: RequestForQueries): Record<string, Any | undefined | Error> {
   const client = useClient("useQueries");
-  for (const { query } of Object.values(queries)) refHere(client, query);
-  return (useEmberQueries as Hook)(queries);
+  const requests = useMemo(() => Object.fromEntries(Object.entries(queries).map(([key, { query, args }]) => [key, { query: refHere(client, query), args: wire(args) }])), [client, queries]);
+  return (useEmberQueries as Hook)(requests);
 }
 
 export type UsePaginatedQueryResult<Item> = {
@@ -94,7 +96,48 @@ export function usePaginatedQuery<Query extends PaginatedQueryReference>(
 ): UsePaginatedQueryReturnType<Query> {
   const n: unknown = options?.initialNumItems;
   if (typeof n !== "number" || n < 0) throw new Error(`\`options.initialNumItems\` must be a positive number. Received \`${String(n)}\`.`);
-  return (useEmberPaginatedQuery as Hook)(refHere(useClient("usePaginatedQuery"), query), args, { initialNumItems: n });
+  const list = (useEmberPaginatedQuery as Hook)(refHere(useClient("usePaginatedQuery"), query), wire(args), { initialNumItems: n }) as UsePaginatedQueryReturnType<Query>;
+  const { results, status, loadMore: more } = list;
+  const uses = useRef(0);
+  // As on Convex: a new function for each state of the last page (an effect that lists it runs again), and each loads
+  // one page. The last row is another object when its page changed.
+  const loadMore = useMemo(() => {
+    let ready = status === "CanLoadMore";
+    return (numItems: number) => {
+      if (!ready) return;
+      ready = false;
+      uses.current++;
+      more(numItems);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [more, status, results[results.length - 1], uses.current]);
+  return useMemo(() => ({ ...list, loadMore }), [list, loadMore]);
+}
+
+/** Who a preloaded value is of: the first user the client had while it was shown. */
+const shownTo = new WeakMap<object, string>();
+
+/**
+ * The live value of a query that was read on the server (Ember's `preloadQuery`); until it comes, the one read there. A
+ * value that was shown to somebody else is not: the component suspends.
+ */
+export function usePreloadedQuery<Query extends FunctionReference<"query">>(preloaded: HydratedQuery<FunctionReturnType<Query>>): FunctionReturnType<Query> {
+  const client = useClient("usePreloadedQuery");
+  const { fn, args, shard, value } = preloaded;
+  const ref = useMemo(() => unsafeRef<"query">(fn), [fn]);
+  const { status, data, error } = (useQueryState as Hook)(ref, args, { shard });
+  const get = () => client.who();
+  // (Its own to change, as on Convex: `value` may be shown again.)
+  const rendered = useMemo(() => copy(value), [value]) as FunctionReturnType<Query>;
+  const who = useSyncExternalStore(client.onToken, get, get);
+  // (Before the token says who it is, it may well be them.)
+  const known = who !== "?" && who !== "anon";
+  if (known && !shownTo.has(preloaded)) shownTo.set(preloaded, who);
+  if (status === "success") return data;
+  if (status === "error") throw error;
+  if ((shownTo.get(preloaded) ?? who) === who) return rendered;
+  // eslint-disable-next-line @typescript-eslint/only-throw-error
+  throw client.first(ref, args, { shard }).catch(() => {});
 }
 
 // (The properties of a React event: a mutation given to `onClick` as it is.)

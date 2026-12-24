@@ -16,8 +16,12 @@ export type { FunctionArgs, FunctionReturnType, FunctionType, FunctionVisibility
 /** What Convex types as `any`: the arguments and results of a reference that says nothing of them. */
 export type Any = FunctionReturnType<EmberReference>;
 
-/** Convex's `FunctionReference`: a reference of `_generated/api` is one, whatever its errors and its shard. */
-export type FunctionReference<Type extends FunctionType, Visibility extends FunctionVisibility = "public", Args = Any, ReturnType = Any> = EmberReference<Type, Visibility, Args, ReturnType>;
+/**
+ * Convex's `FunctionReference`: a reference of `_generated/api` is one, whatever its errors and its shard. (Convex's
+ * fifth parameter says which component a function is of. No client calls one, so nothing depends on it.)
+ */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+export type FunctionReference<Type extends FunctionType, Visibility extends FunctionVisibility = "public", Args = Any, ReturnType = Any, _ComponentPath = string | undefined> = EmberReference<Type, Visibility, Args, ReturnType>;
 
 /**
  * `unknown`, or, for a function whose caller names the shard (`shard: "org"`), a text that no argument matches: none of
@@ -30,6 +34,8 @@ export type EmptyObject = Record<string, never>;
 export type OptionalRestArgs<F extends EmberReference> = FunctionArgs<F> extends EmptyObject ? [args?: EmptyObject] : [args: FunctionArgs<F>];
 export type OptionalRestArgsOrSkip<F extends EmberReference> = FunctionArgs<F> extends EmptyObject ? [args?: EmptyObject | "skip"] : [args: FunctionArgs<F> | "skip"];
 export type ArgsAndOptions<F extends EmberReference, Options> = FunctionArgs<F> extends EmptyObject ? [args?: EmptyObject, options?: Options] : [args: FunctionArgs<F>, options?: Options];
+
+export type QueryOptions<Query extends FunctionReference<"query">> = { query: Query; args: FunctionArgs<Query> };
 
 /** A query that takes `paginationOpts` and returns a `PaginationResult`. */
 export type PaginatedQueryReference = FunctionReference<"query", "public", { paginationOpts: PaginationOptions }, PaginationResult<Any>>;

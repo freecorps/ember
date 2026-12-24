@@ -1,5 +1,6 @@
 // How a call without a shard runs on Ember. Internal.
 import { getFunctionName, getFunctionShard, type AnyFunctionReference, type OptimisticLocalStore as EmberStore } from "@freecorps/ember-client";
+import { wire } from "./copy.ts";
 import type { OptimisticLocalStore } from "./types.ts";
 
 /** The shard of the functions that name none. */
@@ -31,9 +32,9 @@ export function storeOf(home: Home, store: EmberStore): OptimisticLocalStore {
   const at = (ref: AnyFunctionReference) => (routed(ref) ? undefined : { shard: home.defaultShard });
   const s = store as unknown as Record<keyof OptimisticLocalStore, (...x: unknown[]) => unknown>;
   const own = {
-    getQuery: (ref: AnyFunctionReference, args?: unknown) => s.getQuery(ref, args ?? {}, at(ref)),
+    getQuery: (ref: AnyFunctionReference, args?: unknown) => s.getQuery(ref, wire(args ?? {}), at(ref)),
     getAllQueries: (ref: AnyFunctionReference) => s.getAllQueries(ref, at(ref)),
-    setQuery: (ref: AnyFunctionReference, args: unknown, value: unknown) => void s.setQuery(ref, args, value, at(ref)),
+    setQuery: (ref: AnyFunctionReference, args: unknown, value: unknown) => void s.setQuery(ref, wire(args), value, at(ref)),
   };
   return own as unknown as OptimisticLocalStore;
 }

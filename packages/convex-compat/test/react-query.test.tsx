@@ -97,6 +97,26 @@ describe("ConvexQueryClient", () => {
     expect(seen.slice(seen.findIndex((v) => v !== "ana"))).not.toContain("ana");
   });
 
+  test("the same user with another source of tokens: the value stays, as on Convex", async () => {
+    const { client, wrapper, queryClient } = setup(makeServer({ verify: (t) => ({ subject: subjectOf(t).sub }) }));
+    client.setAuth(async () => jwt("ana"));
+    const { result } = renderHook(() => useQuery(convexQuery(api.me)), { wrapper });
+    await until(() => result.current.data === "ana");
+    const seen: unknown[] = [];
+    queryClient.getQueryCache().subscribe(() => void seen.push(queryClient.getQueryData(["convexQuery", "items:me", {}])));
+    await act(async () => client.setAuth(async () => jwt("ana", 4e9, 2)));
+    await act(() => tick(40));
+    expect(result.current.data).toBe("ana");
+    expect(seen.filter((x) => x !== "ana")).toEqual([]);
+    // Somebody else after that, and then nobody: nothing of the one before.
+    await act(async () => client.setAuth(() => tick(20).then(() => jwt("bob"))));
+    await until(() => result.current.data === "bob");
+    expect(seen).toContain(undefined);
+    act(() => client.clearAuth());
+    expect(queryClient.getQueryData(["convexQuery", "items:me", {}])).toBeUndefined();
+    await until(() => result.current.data === null);
+  });
+
   test("not connected, or connected twice: Convex's errors", async () => {
     const { client } = makeClient(makeServer());
     const c = new ConvexQueryClient(client);
@@ -120,6 +140,17 @@ describe("ConvexQueryClient", () => {
     new ConvexQueryClient(client).connect(bare);
     bare.setQueryData(["convexQuery", "f:f", { a: 1n }], 1);
     expect(bare.getQueryData(["convexQuery", "f:f", { a: 1n }])).toBe(1);
+  });
+
+  test("without a `queryKeyHashFn` an action's key takes what its arguments take", async () => {
+    const { client } = makeClient(makeServer());
+    const convex = new ConvexQueryClient(client);
+    const queryClient = new QueryClient();
+    convex.connect(queryClient);
+    const { queryKey } = convexAction(api.count as never, { n: 1n, b: new Uint8Array([1]) } as never);
+    queryClient.setQueryData(queryKey, 7);
+    expect(queryClient.getQueryData([...queryKey])).toBe(7);
+    expect(queryClient.getQueryData(convexAction(api.count as never, { n: 2n, b: new Uint8Array([1]) } as never).queryKey)).toBeUndefined();
   });
 
   test("Suspense", async () => {

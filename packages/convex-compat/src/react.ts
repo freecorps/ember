@@ -7,6 +7,7 @@ export {
   useConvexConnectionState,
   useMutation,
   usePaginatedQuery,
+  usePreloadedQuery,
   useQueries,
   useQuery,
   useQuery_experimental,
@@ -20,5 +21,5 @@ export {
 } from "./hooks.ts";
 export { AuthLoading, AuthRefreshing, Authenticated, ConvexProviderWithAuth, Unauthenticated, useConvexAuth, type ConvexAuthState } from "./auth.ts";
 export { insertAtBottomIfLoaded, insertAtPosition, insertAtTop, optimisticallyUpdateValueInPaginatedQuery } from "./optimistic.ts";
-export type { OptionalRestArgsOrSkip, PaginatedQueryArgs, PaginatedQueryItem, PaginatedQueryReference } from "./types.ts";
-export { usePreloadedQuery, type Preloaded } from "@freecorps/ember-react";
+export type { OptionalRestArgsOrSkip, PaginatedQueryArgs, PaginatedQueryItem, PaginatedQueryReference, QueryOptions } from "./types.ts";
+export type { Preloaded } from "@freecorps/ember-react";

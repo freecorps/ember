@@ -1,10 +1,10 @@
 // The types, as an app with Convex's calls meets them. Checked by `tsgo -b`, never run.
 import type { FunctionReference as EmberReference } from "@freecorps/ember-client";
 import { ConvexHttpClient } from "../src/browser.ts";
-import { ConvexReactClient, usePaginatedQuery, useAction, useMutation, useQueries, useQuery, useQuery_experimental, type OptionalRestArgsOrSkip, type PaginatedQueryArgs, type PaginatedQueryItem, type ReactMutation } from "../src/react.ts";
+import { ConvexReactClient, usePaginatedQuery, useAction, useMutation, useQueries, useQuery, useQuery_experimental, type OptionalRestArgsOrSkip, type PaginatedQueryArgs, type PaginatedQueryItem, type QueryOptions, type ReactMutation } from "../src/react.ts";
 import { convexAction, convexQuery } from "../src/react-query.ts";
 import { anyApi, makeFunctionReference, type FunctionArgs, type FunctionReference, type FunctionReturnType, type PaginationOptions, type PaginationResult } from "../src/server.ts";
-import type { GenericId, Value } from "../src/values.ts";
+import { v, type GenericId, type Infer, type JSONValue, type NumericValue, type OptionalProperty, type VId, type VObject, type VString, type Validator, type Value } from "../src/values.ts";
 import type * as Convex from "convex/server";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -111,6 +111,20 @@ is<Equal<PaginatedQueryItem<typeof page>, Row>>();
 is<Equal<OptionalRestArgsOrSkip<typeof list>, [args: { list: string } | "skip"]>>();
 void http.query(anyApi.items!.list!, { any: "thing" });
 export const value: Value = { a: [1, 1n, null, new Uint8Array()], b: undefined };
+// Types that an app names itself: the fifth parameter, the validators, plain JSON.
+declare const inComponent: FunctionReference<"query", "public", { list: string }, Row[], string | undefined>;
+is<Equal<typeof inComponent, typeof list>>();
+export const nullable = <T extends Validator<any, "required", any>>(inner: T) => v.union(inner, v.null());
+is<Equal<Infer<ReturnType<typeof nullable<VString>>>, string | null>>();
+export const name: Validator<string> = v.string();
+export const maybe: Validator<string | undefined, OptionalProperty> = v.optional(v.string());
+export const id: VId<GenericId<"items">> = v.id("items");
+export const row: VObject<{ n: number }, { n: ReturnType<typeof v.number> }> = v.object({ n: v.number() });
+// @ts-expect-error of another type
+export const wrong: Validator<string> = v.number();
+export const json: JSONValue = { a: [1, "b", null, true] };
+export const numeric: NumericValue[] = [1, 1n];
+export const options: QueryOptions<typeof list> = { query: list, args: { list: "a" } };
 // The kinds and the visibility are Convex's.
 is<Equal<Convex.FunctionType, import("../src/server.ts").FunctionType>>();
 is<Equal<Convex.FunctionVisibility, import("../src/server.ts").FunctionVisibility>>();

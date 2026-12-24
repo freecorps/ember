@@ -1,5 +1,6 @@
 // `ConvexHttpClient` (convex 1.52.0) over `EmberClient` without a socket. Internal: `/browser` exports it.
 import { EmberClient, mutateOverHttp } from "@freecorps/ember-client";
+import { wire } from "./copy.ts";
 import { loggerOf, type Logger } from "./logger.ts";
 import { refHere } from "./refs.ts";
 import type { ArgsAndOptions, CallableHere, FunctionReference, FunctionReturnType, OptionalRestArgs } from "./types.ts";
@@ -79,12 +80,13 @@ export class ConvexHttpClient {
   }
 
   async query<Query extends FunctionReference<"query">>(query: Query & CallableHere<Query>, ...args: OptionalRestArgs<Query>): Promise<FunctionReturnType<Query>> {
-    return (this.client.query.bind(this.client) as Call)(refHere(this, query), args[0]);
+    return (this.client.query.bind(this.client) as Call)(refHere(this, query), wire(args[0]));
   }
 
   /** Sent once: `outcome` of the error says whether it may have run (`mutateOverHttp` of @freecorps/ember-client). */
   async mutation<Mutation extends FunctionReference<"mutation">>(mutation: Mutation & CallableHere<Mutation>, ...rest: ArgsAndOptions<Mutation, HttpMutationOptions>): Promise<FunctionReturnType<Mutation>> {
-    const [args, options] = rest;
+    const args = wire(rest[0]);
+    const options = rest[1];
     const { client } = this;
     const run = () => (mutateOverHttp as Call)(client, refHere(this, mutation), args);
     if (options?.skipQueue) return run();
@@ -94,6 +96,6 @@ export class ConvexHttpClient {
   }
 
   async action<Action extends FunctionReference<"action">>(action: Action & CallableHere<Action>, ...args: OptionalRestArgs<Action>): Promise<FunctionReturnType<Action>> {
-    return (this.client.action.bind(this.client) as Call)(refHere(this, action), args[0]);
+    return (this.client.action.bind(this.client) as Call)(refHere(this, action), wire(args[0]));
   }
 }

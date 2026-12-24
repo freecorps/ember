@@ -75,6 +75,9 @@ has confirmed it. What an app can see of that:
   `setAuth`. A forced token that is the same as the refused one signs out at once.
 - A query that was already on screen before the sign-in shows its signed-out value until the new one arrives. On Convex
   the two change together.
+- Another `fetchAccessToken` for the same user (the same issuer and subject in the token) changes nothing on the screen.
+- When another user signs in, or the user signs out, a query on the screen is `undefined` until the server answered.
+  Convex shows the value of the user before until then.
 
 ## Differences
 
@@ -89,11 +92,17 @@ What is not the same as in Convex, and is not refused either:
 - **`ConvexError`.** `e instanceof ConvexError` and `e.data` hold for the errors that a function throws with
   `defineErrors`, which `ember migrate convex` makes of `throw new ConvexError(data)`. `e.name` is `"EmberError"`, and
   `e.code` is there too. Other error messages are Ember's, not Convex's.
-- **Bytes** are `Uint8Array`, not `ArrayBuffer`.
+- **Bytes** come back as `Uint8Array`, not as `ArrayBuffer`. An argument may be either.
+- **Mutations to two shards** may run in another order than they were called. In one shard they run in call order.
+  `await` the first when the second, in another shard, needs it.
+- **Actions** go over HTTP. One that is called without a connection waits for it, as on Convex, and one that was sent and
+  lost its answer rejects. An action that waited is refused (`identity_changed`) when somebody else is signed in by then.
+  An app that has no query on the screen has no socket that says whether the server can be reached: only the browser's
+  own "offline" makes an action wait there, and otherwise it rejects.
 - **Connection state.** Ember has a socket per shard and closes idle ones: `isWebSocketConnected` is true while any is
   open, and `connectionCount` counts them all.
-- **`usePreloadedQuery`** takes what Ember's `preloadQuery` made (`@freecorps/ember-react`), and suspends when the page
-  was rendered for someone else.
+- **`usePreloadedQuery`** takes what Ember's `preloadQuery` made (`@freecorps/ember-react`). The value of the page stays
+  until the live one comes, but only for the first user who signs in with it: for another one the component suspends.
 - **Token renewal.** The first token is used until it is about to expire; Convex asks for another one right after the
   first is confirmed. `initialAuthTokenReuse` has no effect.
 - **Pages** have no `id`, and a cursor that the server refuses starts the list over, with no warning in the console.
@@ -103,22 +112,26 @@ What is not the same as in Convex, and is not refused either:
 - **References by name** (`makeFunctionReference("messages")`) are not completed with `:default`.
 - **`skipConvexDeploymentUrlCheck`** has no effect: an Ember address has no form to check.
 - **React Query.** A server render reads each query's latest state, so two queries of one page may be of two moments:
-  `dangerouslyUseInconsistentQueriesDuringSSR` has no effect. When another user signs in, the queries of the one before
-  leave the cache.
+  `dangerouslyUseInconsistentQueriesDuringSSR` has no effect. When another user signs in, or the user signs out, the
+  queries of the one before leave the cache.
 
 These throw, and are type errors: `consistentQuery` of `ConvexHttpClient`, and the options `reportDebugInfoToConvex` and
 `onServerDisconnectError` of `ConvexReactClient` (`ember: { onError }` hears of every error that is no call's). The
-option `baseClient` throws.
+option `baseClient` and the options of `watchQuery` (`journal`) throw.
 
 ## Not provided
 
 An import of one of these fails to build:
 
-- `convex/react`: `usePaginatedQuery_experimental`, and what Convex marks as internal: `convexQueryOptions`,
-  `includePage`, `page`, `resetPaginationId`, `usePaginatedQueryInternal`, `useSubscription`.
-- `convex/browser`: `ConvexClient` and `BaseConvexClient` (use `EmberClient` of `@freecorps/ember-client`).
+- `convex/react`: `usePaginatedQuery_experimental` with its types `UsePaginatedQueryOptions` and
+  `UsePaginatedQueryObjectReturnType`; the type `WatchQueryOptions`; and what Convex marks as internal:
+  `convexQueryOptions`, `includePage`, `page`, `resetPaginationId`, `usePaginatedQueryInternal`, `useSubscription`.
+- `convex/browser`: `ConvexClient` and `BaseConvexClient` (use `EmberClient` of `@freecorps/ember-client`), and their
+  types `ConvexClientOptions`, `BaseConvexClientOptions`, `SubscribeOptions`, `QueryJournal`, `QueryToken` and
+  `FunctionResult`.
 - `convex/values`: `convexToJson`, `jsonToConvex`, `getConvexSize`, `getDocumentSize`, `asObjectValidator`, `Base64`,
-  `CommitTsPlaceholder`.
+  `CommitTsPlaceholder`, `VCommitTs`, `VFunction`, and the types `AsObjectValidator`, `ObjectFieldType`,
+  `ValidatorJSON`, `RecordKeyValidatorJSON` and `RecordValueValidatorJSON`.
 - `convex/server`: what a backend uses.
 - `convex/react-clerk`, `convex/react-auth0` (use `ConvexProviderWithAuth` with the provider's own hook) and
   `convex/nextjs`.
@@ -130,11 +143,11 @@ Minified and gzip, over the same app written with Ember's names. `test/bundle.te
 
 | | |
 |---|---|
-| The hooks and the auth components | 0.6 KiB |
-| `ConvexReactClient` with `ConvexProvider` | 2.1 KiB |
+| The hooks and the auth components | 0.7 KiB |
+| `ConvexReactClient` with `ConvexProvider` | 3.2 KiB |
 | The optimistic helpers for paginated lists | 1.0 KiB |
-| `/browser` | 0.8 KiB |
-| `/react-query`, over `@freecorps/ember-react-query` | 0.7 KiB, and 1.1 KiB for the HTTP client of a server render |
+| `/browser` | 1.2 KiB |
+| `/react-query`, over `@freecorps/ember-react-query` | 0.8 KiB, and 1.0 KiB for the HTTP client of a server render |
 
 An app pays only for what it imports.
 

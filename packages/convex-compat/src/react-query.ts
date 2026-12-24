@@ -1,7 +1,8 @@
 // `@convex-dev/react-query` (0.1.0) over @freecorps/ember-react-query. README, "Differences".
-import { getFunctionName, unsafeRef } from "@freecorps/ember-client";
+import { getFunctionName, stableStringify, unsafeRef } from "@freecorps/ember-client";
 import { EmberQueryClient, emberQuery, emberQueryOneShot, type EmberQueryKey } from "@freecorps/ember-react-query";
 import { hashKey, type QueryClient, type QueryFunction, type QueryFunctionContext, type QueryKey, type UseQueryOptions, type UseSuspenseQueryOptions } from "@tanstack/react-query";
+import { wire } from "./copy.ts";
 import { ConvexReactClient, type ConvexReactClientOptions } from "./client.ts";
 import { ConvexHttpClient } from "./http-client.ts";
 import { refHere } from "./refs.ts";
@@ -43,7 +44,7 @@ const kindOf = (key: QueryKey): "query" | "action" | undefined => (key.length < 
 function readKey(client: ConvexReactClient, key: QueryKey): EmberQueryKey | undefined {
   if (kindOf(key) !== "query") return undefined;
   const name = named(key[1] as Query | string);
-  const args = (key[2] ?? {}) as Record<string, unknown> | "skip";
+  const args = wire(key[2] ?? {}) as Record<string, unknown> | "skip";
   const ref = refs.get(name);
   return ref ? emberQuery(refHere(client, ref) as Query, args).queryKey : ["ember", null, name, args];
 }
@@ -83,8 +84,33 @@ export class ConvexQueryClient {
     this.connected = queryClient;
     const own = queryClient.getDefaultOptions().queries?.queryKeyHashFn;
     this.ember.connect(queryClient);
-    // (`connect` sets Ember's; an app that set `hashFn(other)` keeps its `other`.)
-    if (own) queryClient.setDefaultOptions({ ...queryClient.getDefaultOptions(), queries: { ...queryClient.getDefaultOptions().queries, queryKeyHashFn: own } });
+    this.keepForTheSameUser();
+    // (In place of Ember's, which `connect` sets; an app that set `hashFn(other)` keeps its `other`.)
+    queryClient.setDefaultOptions({ ...queryClient.getDefaultOptions(), queries: { ...queryClient.getDefaultOptions().queries, queryKeyHashFn: own ?? this.hashFn() } });
+  }
+
+  /**
+   * Ember empties the cache as soon as there is another source of tokens. Convex's stays, and here it does until the
+   * source says who it is: the same user's stays for good.
+   */
+  private keepForTheSameUser(): void {
+    const ember = this.ember as unknown as { identityChanged(): void };
+    const empty = ember.identityChanged;
+    let owed = false;
+    let of: string | undefined;
+    const settle = () => {
+      const who = this.convexClient.who();
+      if (who === "?") return;
+      if (owed && who !== of) empty.call(ember);
+      owed = false;
+      of = who;
+    };
+    ember.identityChanged = () => {
+      owed = true;
+      settle();
+    };
+    this.convexClient.onToken(settle);
+    settle();
   }
 
   /** For the QueryClient's `queryFn`: runs the queries and actions of Convex, and `otherFetch` for other keys. */
@@ -107,12 +133,19 @@ export class ConvexQueryClient {
 
   /** For the QueryClient's `queryKeyHashFn`; `otherHashKey` is for the keys that are not Convex's. */
   hashFn(otherHashKey: (queryKey: readonly unknown[]) => string = hashKey) {
-    return (queryKey: readonly unknown[]): string => (kindOf(queryKey) === "query" || String(queryKey[0]).startsWith("ember") ? this.ember.hashKey(queryKey) : otherHashKey(queryKey));
+    return (queryKey: readonly unknown[]): string => {
+      const kind = kindOf(queryKey);
+      if (!kind) return String(queryKey[0]).startsWith("ember") ? this.ember.hashKey(queryKey) : otherHashKey(queryKey);
+      // By the arguments as they are sent. (The very key when it has them already: Ember knows it by the array.)
+      const args = wire(queryKey[2]);
+      if (kind === "action") return stableStringify([queryKey[0], getFunctionName(queryKey[1] as Action | string), args]);
+      return this.ember.hashKey(args === queryKey[2] ? queryKey : [queryKey[0], queryKey[1], args]);
+    };
   }
 
   /** `convexQuery`, with this client's `queryFn` in it. */
   queryOptions = <Q extends Query>(funcRef: Q & CallableHere<Q>, queryArgs: FunctionArgs<Q>): Exact<Pick<Options<"convexQuery", Q>, "queryKey" | "queryFn" | "staleTime">> => ({
-    queryKey: ["convexQuery", named(funcRef) as unknown as Q, queryArgs],
+    queryKey: ["convexQuery", named(funcRef) as unknown as Q, wire(queryArgs)],
     queryFn: this.queryFn(),
     staleTime: Infinity,
   });
@@ -122,7 +155,7 @@ function notConvex(context: QueryFunctionContext<readonly unknown[]>): never {
   throw new Error(`Query key is not for a Convex Query: ${String(context.queryKey)}`);
 }
 
-const options = (kind: string, ref: Query | Action, args: unknown, skipped: unknown): Any => ({ queryKey: [kind, named(ref), args === "skip" ? skipped : (args ?? {})], staleTime: Infinity, ...(args === "skip" && { enabled: false }) });
+const options = (kind: string, ref: Query | Action, args: unknown, skipped: unknown): Any => ({ queryKey: [kind, named(ref), args === "skip" ? skipped : wire(args ?? {})], staleTime: Infinity, ...(args === "skip" && { enabled: false }) });
 
 /** TanStack options for a live query. The QueryClient's `queryFn` must be `convexQueryClient.queryFn()`. */
 export function convexQuery<Q extends Query, A extends ArgsOrSkip<Q>>(
