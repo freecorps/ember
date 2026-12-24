@@ -502,6 +502,20 @@ test("a batch past what one enqueue takes, in one mutation; an empty one", () =>
   expect(mutate((ctx) => pool().enqueueActionBatch(ctx, act, []))).toEqual([]);
 });
 
+test("a batch that fails past its first thousand, whose error the mutation catches, leaves nothing in the pool", () => {
+  const items = Array.from({ length: 1001 }, (_, i) => ({ label: i < 1000 ? `${i}` : "x".repeat(3 * 1024 * 1024) }));
+  const went = mutate((ctx) => {
+    try {
+      return pool().enqueueMutationBatch(ctx, mut, items);
+    } catch (e) {
+      return String(e);
+    }
+  });
+  expect(went).toMatch(/Document for pool\$work is \d+ bytes/);
+  expect(h.sql(`SELECT 1 FROM "pool$work"`)).toEqual([]);
+  expect(h.pendingJobs()).toEqual([]);
+});
+
 test("in an action every call is a Promise", async () => {
   const sent: unknown[] = [];
   const ctx = { runMutation: async (_f: unknown, a: { items?: unknown[] }) => (sent.push(a), (a.items ?? []).map((_, i) => `id${i}`)), runQuery: async () => [{ state: "finished" }] };

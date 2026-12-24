@@ -1,7 +1,8 @@
 // Going back from `/convex` to the main entry, or to a release without `/convex` (#239): the same tables but one, which
 // stays (`packages/cli/test/schema-fingerprints.test.ts` holds the main entry's). And forward again.
-import { componentsOf, defineApp, defineSchema, mutationGeneric, unsafeRef, type MutationCtx } from "@freecorps/ember-server";
+import { actionGeneric, componentsOf, defineApp, defineSchema, mutationGeneric, unsafeRef, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
+import { jsonSchema } from "ai";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import * as convex from "../src/convex.ts";
 import { zeroAccessHistory } from "../src/e2ee.ts";
@@ -24,11 +25,12 @@ const sealing = new Agent(api, {
 const all = { numItems: 100, cursor: null };
 
 let op: (ctx: MutationCtx) => unknown;
-const functions = { api: { mutate: mutationGeneric({ args: {}, handler: (ctx) => op(ctx) }), generate: main.action(), seal: sealing.action() } };
+let act: (ctx: ActionCtx) => Promise<unknown>;
+const functions = { api: { mutate: mutationGeneric({ args: {}, handler: (ctx) => op(ctx) }), act: actionGeneric({ args: {}, handler: (ctx) => act(ctx) }), generate: main.action(), seal: sealing.action() } };
 type Driver = ReturnType<typeof harness>["driver"];
 /** A shard with either entry's component; `driver`: the one another release left. */
-function open(component: typeof agent | typeof convex.agent, driver?: Driver) {
-  const h = harness({ schema: defineSchema({ tables: {} }), functions, app: defineApp().use(component as typeof agent), ...(driver ? { driver } : {}) });
+function open(component: typeof agent | typeof convex.agent, driver?: Driver, beforeMutation?: (name: string) => Promise<void> | undefined) {
+  const h = harness({ schema: defineSchema({ tables: {} }), functions, app: defineApp().use(component as typeof agent), ...(driver ? { driver } : {}), ...(beforeMutation ? { beforeMutation } : {}) });
   const run = <R>(f: (ctx: MutationCtx) => R): R => ((op = f), h.mutate("api:mutate", {}) as R);
   return { ...h, run, list: (threadId: string) => run((ctx) => convex.listMessages(ctx, c, { threadId, paginationOpts: all }).page), details: () => h.sql(`SELECT * FROM "agent$messageDetails"`).length };
 }
@@ -62,6 +64,108 @@ test("back to the main entry and forward: every message is whole, with no index 
   await forward.tick();
   expect(forward.details()).toBe(2);
   expect(forward.list(kept).slice(1)).toEqual(docs);
+});
+
+// A generation's rows say whose they are in `runId`, which the main entry's component only reads of a row under way.
+test("a generation of `/convex`, opened by the main entry's component and back: the same call still finds its reply", async () => {
+  const says = convex.mockModel({ contentSteps: [[{ type: "tool-call", toolCallId: "a", toolName: "look", input: "{}" }], [{ type: "text", text: "found" }]] });
+  const look = convex.createTool({ inputSchema: jsonSchema({}), execute: async () => "x" });
+  const bot = new convex.Agent(c, { name: "bot", languageModel: says, tools: { look }, maxSteps: 3 });
+  const go = (h: ReturnType<typeof open>, args: object) => ((act = (ctx) => bot.generateText(ctx, { threadId }, args)), h.runAction("api:act", {}) as Promise<{ text: string }>);
+  const before = open(convex.agent);
+  const threadId = before.run((ctx) => convex.createThread(ctx, c));
+  const { messageId: promptMessageId } = before.run((ctx) => convex.saveMessage(ctx, c, { threadId, prompt: "go" }));
+  await go(before, { promptMessageId });
+  const docs = before.list(threadId);
+
+  const back = open(agent, before.driver);
+  expect(back.run((ctx) => main.listMessages(ctx, { threadId, paginationOpts: all })).page.map((m) => [m.role, m.status, m.text])).toEqual([["assistant", "success", "found"], ["tool", "success", ""], ["assistant", "success", ""], ["user", "success", "go"]]);
+  const { responseId } = back.run((ctx) => main.sendMessage(ctx, { threadId, text: "and now" }));
+  await back.tick();
+  expect(back.run((ctx) => main.listMessages(ctx, { threadId, paginationOpts: all })).page[0]).toMatchObject({ _id: responseId, status: "success", text: "again" });
+
+  const forward = open(convex.agent, before.driver);
+  expect(forward.list(threadId).slice(2)).toEqual(docs);
+  expect([(await go(forward, { promptMessageId })).text, says.doGenerateCalls.length]).toEqual(["found", 2]);
+  await go(forward, { promptMessageId, regenerate: true });
+  expect(forward.list(threadId).filter((m) => m.order === 0).map((m) => m.message!.role)).toEqual(["assistant", "tool", "assistant", "user"]);
+});
+
+// The tables of a stream are not known there: they stay as they are, in no reader's way.
+test("a reply that was streaming at the switch: read, deleted and answered again on each side", async () => {
+  const bot = new convex.Agent(c, { name: "bot", languageModel: convex.mockModel({ contentSteps: [[{ type: "text", text: "One, two, three, four, five." }]], chunkDelayInMs: 1 }) });
+  const deltas = { saveStreamDeltas: { throttleMs: 0 } };
+  let writes = 0;
+  let cut = () => {};
+  const before = open(convex.agent, undefined, (name) => {
+    if (!name.endsWith("streams:append") || ++writes % 5) return undefined;
+    cut();
+    return new Promise(() => {});
+  });
+  const streams = () => ["streams", "streamChunks"].map((t) => before.sql(`SELECT "_id" FROM "agent$${t}"`).length);
+  const [kept, gone] = before.run((ctx) => [convex.createThread(ctx, c), convex.createThread(ctx, c)]) as [string, string];
+  for (const threadId of [kept, gone]) {
+    const died = new Promise<void>((r) => (cut = r));
+    act = (ctx) => bot.streamText(ctx, { threadId }, { prompt: "go" }, deltas);
+    void before.runAction("api:act", {});
+    await died;
+  }
+  expect(streams()).toEqual([2, 2]);
+
+  const back = open(agent, before.driver);
+  back.run((ctx) => main.sendMessage(ctx, { threadId: kept, text: "and now" }));
+  await back.tick();
+  expect(back.run((ctx) => main.listMessages(ctx, { threadId: kept, paginationOpts: all })).page.map((m) => [m.role, m.status, m.text])).toEqual([["assistant", "success", "again"], ["user", "success", "and now"], ["assistant", "streaming", ""], ["user", "success", "go"]]);
+  back.run((ctx) => main.deleteThread(ctx, gone));
+  await back.tick();
+  expect(streams()).toEqual([2, 2]);
+
+  const forward = open(convex.agent, before.driver);
+  expect([kept, gone].map((threadId) => forward.run((ctx) => convex.listStreams(ctx, c, { threadId })).length)).toEqual([1, 0]);
+  forward.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await forward.tick();
+  expect(streams()).toEqual([1, 1]);
+  // Another answer to its prompt ends the one that no action writes any more, with what it had said.
+  const promptMessageId = forward.list(kept).at(-1)!._id;
+  act = (ctx) => bot.streamText(ctx, { threadId: kept }, { promptMessageId }, deltas);
+  await forward.runAction("api:act", {});
+  expect(streams()).toEqual([0, 0]);
+  expect(forward.list(kept).slice(2).map((m) => [m.status, m.text])).toEqual([["success", "One, two, three, four, five."], ["failed", "One, two, "], ["success", "go"]]);
+});
+
+test("a stream whose timeout came due while away: purgeOrphans gives it another, and it ends", async () => {
+  const before = open(convex.agent);
+  const begin = () => {
+    const threadId = before.run((ctx) => convex.createThread(ctx, c));
+    const { streamId } = before.run((ctx) => ctx.runMutation(c.generations.begin, { threadId, messages: [{ message: { role: "user", content: "go" } }], stream: {} })) as { streamId: string };
+    const say = (h: typeof before, start: number, parts: object[]) => h.run((ctx) => ctx.runMutation(c.streams.append, { streamId, start, end: start + 1, parts: JSON.stringify(parts), steps: start ? [] : [0] }));
+    say(before, 0, [{ type: "start-step" }, { type: "text-start", id: "a" }, { type: "text-delta", id: "a", delta: "Some." }]);
+    return { threadId, say };
+  };
+  const one = begin();
+  const back = open(agent, before.driver);
+  // The job is not known there: it fails, and is not made again.
+  const [job] = before.jobs();
+  expect(() => back.mutate(job!.fn, job!.args)).toThrow(/not found/);
+  const forward = open(convex.agent, before.driver);
+  const live = begin();
+  forward.advance(9 * 60_000);
+  live.say(forward, 1, [{ type: "text-delta", id: "a", delta: " More." }]);
+  forward.advance(2 * 60_000);
+  const status = (id: string) => forward.list(id)[0]!;
+  expect([one, live].map((x) => status(x.threadId).status)).toEqual(["pending", "pending"]);
+  forward.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await forward.tick();
+  expect(status(one.threadId)).toMatchObject({ status: "failed", error: "Stream timed out", text: "Some." });
+  expect(status(live.threadId).status).toBe("pending");
+  // One job each, whatever it had.
+  forward.run((ctx) => ctx.runMutation(c.messages.purgeOrphans, {}));
+  await forward.tick();
+  expect(forward.jobs()).toHaveLength(1);
+  forward.advance(9 * 60_000);
+  await forward.tick();
+  expect(status(live.threadId)).toMatchObject({ status: "failed", text: "Some. More." });
+  expect(forward.jobs()).toEqual([]);
 });
 
 // The main entry's `retry` writes another answer over a message whose details it does not know.
@@ -237,6 +341,36 @@ test("purgeDetails, before going back: the main entry seals all there is of a me
   back.run((ctx) => sealing.sendMessage(ctx, { threadId, text: "secret-prompt" }));
   await back.tick();
   expect(new Set(texts(back))).toEqual(new Set([""]));
+});
+
+test("the main entry's seal leaves no hash of what a call of `/convex` asked for", async () => {
+  const before = open(convex.agent);
+  const threadId = before.run((ctx) => convex.createThread(ctx, c, { userId: "u" }));
+  const { messageId: promptMessageId } = before.run((ctx) => convex.saveMessage(ctx, c, { threadId, prompt: "go" }));
+  const look = convex.createTool({ inputSchema: jsonSchema({}), execute: async () => "x" });
+  const languageModel = convex.mockModel({ contentSteps: [[{ type: "tool-call", toolCallId: "a", toolName: "look", input: "{}" }], [{ type: "text", text: "found" }]] });
+  const bot = new convex.Agent(c, { name: "bot", languageModel, tools: { look }, maxSteps: 3, callSettings: { maxRetries: 0 } });
+  const go = (args: object) => ((act = (ctx) => bot.generateText(ctx, { threadId }, args)), before.runAction("api:act", {}));
+  await go({ promptMessageId, prompt: "guess me" });
+  // One that failed, and one too large to be sealed: its content is dropped.
+  await expect(go({ promptMessageId, prompt: "guess me too", model: convex.mockModel({ fail: true }) })).rejects.toThrow();
+  const links = before.sql(`SELECT "runId" FROM "agent$messages" WHERE "runId" IS NOT NULL`).map((r) => String(r.runId).split("|"));
+  const keys = new Set(links.map((l) => l[2]!));
+  expect([links.length, keys.size, keys.has("")]).toEqual([4, 2, false]);
+  before.sql(`UPDATE "agent$messages" SET "runId" = '|||||' WHERE "role" = 'user' RETURNING "_id"`);
+  before.run((ctx) => ctx.runMutation(c.messages.purgeDetails, {}));
+  await before.tick();
+
+  const back = open(agent, before.driver);
+  const found = back.sql(`SELECT "_id" FROM "agent$messages" WHERE "text" = 'found'`)[0]!._id as string;
+  const { messages } = back.run((ctx) => ctx.runQuery(c.lib.turnToSeal, { messageId: found })) as { messages: Array<{ _id: string; hash: string }> };
+  back.run((ctx) => ctx.runMutation(c.lib.sealTurn, { items: messages.filter((m) => m._id === found).map(({ _id: id, hash }) => ({ id, hash, unsealable: "too-large" as const })) }));
+  back.run((ctx) => sealing.sendMessage(ctx, { threadId, text: "secret-prompt" }));
+  await back.tick();
+  expect(new Set(texts(back))).toEqual(new Set([""]));
+  expect(back.sql(`SELECT "runId" FROM "agent$messages" WHERE "runId" IS NOT NULL`)).toEqual([]);
+  const kept = ["threads", "messages", "messageDetails", "deltas"].flatMap((t) => back.sql(`SELECT * FROM "agent$${t}"`)).map((r) => JSON.stringify(r)).join();
+  for (const key of keys) expect(kept).not.toContain(key);
 });
 
 test("a message sealed by the main entry: its doc is empty, and it is not changed", async () => {

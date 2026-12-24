@@ -92,7 +92,7 @@ export type Outcome = { value: unknown } | { error: string };
 export const REFUSED: Outcome = { error: "refused" };
 /** What the codemod wrote to refuse a call: a builder's `notMigrated`, a trigger's `throw`. */
 const refusal = (code: string | undefined, message: string): boolean =>
-  (code === "InvalidFunction" && message.includes("is not migrated yet")) || /^the trigger on \w+ is not migrated yet: /.test(message);
+  (code === "InvalidFunction" && message.includes("is not migrated yet")) || /^the trigger on [\w ]+ is not migrated yet: /.test(message);
 /** `ofRefused`: the function is of a builder that refuses, so its arguments may be refused before the call is. */
 export const outcome = async (run: () => Promise<unknown>, ofRefused = false): Promise<Outcome> => {
   try {

@@ -5,113 +5,9 @@ import { partitionOf } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { DeployLease, LEASE_MS } from "../src/deploy-lease.ts";
 import { DirectoryLock } from "../src/directory-registry.ts";
-import { type BuildRun, finishBuilds, type GidxArmAnswer, type IndexBuild, readBuilds, recordLive, recordRemoval, removeIndexes, servedVersions, startBuilds, withdrawReady } from "../src/global-indexes.ts";
-import { D1Registry } from "../src/registry.ts";
+import { type BuildRun, type IndexBuild, recordLive, recordRemoval, removeIndexes, servedVersions, withdrawReady } from "../src/global-indexes.ts";
 import { type WalkProgress, walkShards } from "../src/shard-walk.ts";
-import { fakeAccount } from "./fake-account.ts";
-import { fakeIndexBuckets } from "./fake-index-buckets.ts";
-
-const N = 128;
-const WORKER = "ember-chat-prod";
-const BASE = `https://${WORKER}.acme.workers.dev`;
-const A = { id: "a".repeat(16), name: "orders.by_ref" };
-const B = { id: "b".repeat(16), name: "users.by_email" };
-const START = Date.UTC(2026, 11, 1);
-const seconds = START / 1000;
-
-async function world() {
-  const clock = { now: START };
-  const cf = fakeAccount({ versions: true, d1Now: () => clock.now });
-  const registry = await D1Registry.open(cf.client);
-  const exec = (sql: string, ...p: unknown[]) => registry.exec(sql, ...p);
-  await exec("INSERT INTO environments (project, env, worker, created_at, updated_at) VALUES ('chat', 'prod', ?, 0, 0)", WORKER);
-  cf.workers.add(WORKER);
-  const buckets = fakeIndexBuckets(N);
-  const live = {
-    /** What a shard is done with; `others`: the shards not named. */
-    done: {} as Record<string, () => Partial<GidxArmAnswer> | Response | Promise<Partial<GidxArmAnswer>>>, others: (): Partial<GidxArmAnswer> => ({ done: {} }),
-    asked: [] as string[],
-    /** The check value of the live version's directory secret. */
-    check: "check",
-    api: {} as Record<string, () => unknown>, features: [] as string[],
-    /** The version of the last deploy from here. */
-    since: "",
-  };
-  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-    const path = new URL(String(input)).pathname.slice("/api/_ember/".length);
-    if (path === "capabilities") return Response.json({ ok: true, features: live.features, directory: { protocol: 1 } });
-    if (live.api[path]) return Response.json(live.api[path]());
-    const body = JSON.parse(String(init?.body ?? "{}"));
-    if (path === "directory/arm") {
-      live.asked.push(body.shard);
-      const a = await (live.done[body.shard] ?? live.others)();
-      return a instanceof Response ? a : Response.json({ ok: true, shard: body.shard, done: {}, refused: null, ...a });
-    }
-    if (path !== "directory/buckets") return Response.json({ ok: false }, { status: 404 });
-    return buckets.answer(body, { get check() { return live.check; } });
-  }) as typeof fetch;
-  const target = { url: BASE, adminToken: "admin", fetch: fetchImpl };
-  const waits: number[] = [];
-  const sleep = async (ms: number) => { waits.push(ms); clock.now += ms; };
-  const now = () => clock.now;
-  const lines: string[] = [];
-  /** A deployment of versions that name `builds`. */
-  const goLive = (...versions: Array<Record<string, number> | null>) => {
-    const ids = versions.map((v) => cf.addVersion(WORKER, v ? [{ type: "plain_text", name: "EMBER_GIDX", text: JSON.stringify(v) }] : []));
-    serve(...ids);
-    return ids;
-  };
-  const serve = (...ids: string[]) => cf.deployNow(WORKER, ids.map((version_id) => ({ version_id, percentage: 100 / ids.length })));
-  /** `ember deploy` of a version that names `builds`, whose shards are done with them. */
-  const deployed = async (builds: IndexBuild[]) => {
-    live.since = goLive(map(builds))[0]!;
-    live.others = () => ({ done: map(builds) });
-    const l = await lease();
-    await recordLive(exec, l, builds, deployment());
-    await l.release();
-  };
-  /** Cloudflare's id of the deployment in service. */
-  const deployment = () => `d-${WORKER}-${cf.history.get(WORKER)!.length}`;
-  /** Cloudflare keeps only the last `n` deployments in its list. */
-  const listed = (n: number) => async (since: readonly string[]) =>
-    servedVersions({ call: async (...a: Parameters<typeof cf.client.call>) => {
-      const x = await cf.client.call<any>(...a);
-      return x.deployments ? { deployments: x.deployments.slice(0, n) } : x;
-    } } as never, WORKER, since);
-  const lease = (by = "deploy") => DeployLease.acquire(exec, "chat", "prod", by, now);
-  const start = async (...indexes: Array<{ id: string; name: string; above?: number }>): Promise<IndexBuild[]> => {
-    const l = await lease();
-    try {
-      return await startBuilds({ exec, lease: l, target, sleep, indexes });
-    } finally {
-      await l.release();
-    }
-  };
-  const remove = async (index: typeof A) => {
-    const l = await lease();
-    const n = await recordRemoval(exec, l, index);
-    await l.release();
-    return n;
-  };
-  const finish = (builds: IndexBuild[], o: Partial<BuildRun> = {}) => {
-    live.asked.length = buckets.calls.length = 0;
-    return finishBuilds({ exec, project: "chat", env: "prod", target, sleep, now, builds, served: (since) => servedVersions(cf.client, WORKER, since), log: (l) => lines.push(l), ...o });
-  };
-  const shards = async (...names: string[]) => {
-    for (const s of names) await exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES ('chat', 'prod', ?, 'room', ?, 0)", s, s.slice(5));
-  };
-  const record = async (index = A) => (await readBuilds(exec, "chat", "prod")).get(index.id)!;
-  return { clock, cf, exec, live, target, sleep, now, waits, lines, goLive, serve, deployed, deployment, listed, lease, start, remove, finish, shards, ...buckets, buckets, record };
-}
-const map = (builds: IndexBuild[]) => Object.fromEntries(builds.map((b) => [b.id, b.build]));
-/** One build of A whose version is live and whose shards are done with it. */
-async function building(...names: string[]) {
-  const w = await world();
-  await w.shards(...names);
-  const builds = await w.start(A);
-  await w.deployed(builds);
-  return { ...w, builds, build: builds[0]!.build };
-}
+import { A, B, building, map, N, seconds, START, WORKER, world } from "./index-world.ts";
 
 describe("the deploy lock", () => {
   it("refuses a second holder and names the first, since when and until when", async () => {
@@ -376,7 +272,7 @@ describe("the walk", () => {
   it("says that the layout secret or the directory secret is missing", async () => {
     const w = await building("room:a");
     w.live.done["global:main"] = () => ({ done: { [A.id]: 0 }, blocked: "layout_secret" });
-    expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringContaining("EMBER_DIR_LAYOUT") });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringMatching(/does not reach the index buckets: .*EMBER_DIR_LAYOUT/), shards: 0 });
     w.live.done["global:main"] = () => ({ done: { [A.id]: 0 }, blocked: "directory_secret" });
     expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringContaining("EMBER_DIRECTORY_SECRET") });
     expect(w.live.asked).toEqual(["global:main"]);
@@ -652,7 +548,7 @@ describe("what was in service decides `ready`", () => {
     await w.deployed(again);
     expect(await w.finish(again)).toMatchObject({ state: "ready", shards: 3 });
     // The run of the build before says nothing of the one that is complete.
-    expect(await w.finish(w.builds)).toEqual({ state: "overtaken", why: `orders.by_ref: its build is ${again[0]!.build} now, not ${w.build}` });
+    expect(await w.finish(w.builds)).toEqual({ state: "overtaken", why: `orders.by_ref: its build is ${again[0]!.build} now, not ${w.build}`, complete: [A.name] });
   });
 
   it("spends only the builds that such a version does not name, and never one that another deploy began meanwhile", async () => {
@@ -662,7 +558,7 @@ describe("what was in service decides `ready`", () => {
     w.goLive({ [A.id]: builds[0]!.build });
     let next: IndexBuild[] = [];
     const exec: typeof w.exec = async (sql, ...p) => {
-      if (!next.length && sql.includes("SET removed = MAX(build + 1")) next = await w.start(B);
+      if (!next.length && sql.includes("SET removed = CASE")) next = await w.start(B);
       return w.exec(sql, ...p);
     };
     expect(await w.finish(builds, { exec })).toMatchObject({ state: "restart", spent: [{ index: B.id }] });

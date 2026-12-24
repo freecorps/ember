@@ -802,12 +802,17 @@ describe("builds, removal and erasure", () => {
     for (const x of w.shards) x.insert(...Array.from({ length: 4 }, (_, i) => ({ k: `k${i}`, n: 1 })));
     w.drain();
     w.build();
+    const known = () => [s.name, other.name, "t:none"].map((x) => w.bucket(0).known(x));
+    expect(known()).toEqual([true, true, false]);
     expect([w.bucket(0).forget(s.name), w.bucket(0).forget("t:none")]).toEqual([true, false]);
+    // Before the sweep as well.
+    expect(known()).toEqual([false, true, false]);
     expect(w.valid(BY_K)).toEqual(w.truth(BY_K, [other]));
     const count = (t: string) => Number(w.buckets[0]!.driver.exec(`SELECT count(*) AS n FROM ${t}`).rows[0]!.n);
     expect([w.sweep(0, 3), count("_ember_gidx"), count("_ember_gidx_sources")]).toEqual([6, 8, 2]);
     s.insert({ k: "back", n: 1 });
     w.drain();
+    expect(known()).toEqual([true, true, false]);
     for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
     // The same, when it writes before the sweep.
     w.bucket(0).forget(s.name);

@@ -1,11 +1,11 @@
 // The docs of a thread as the AI SDK's UI messages, as `@convex-dev/agent` 0.7.14 shows them: a reply with its tool calls
 // and their results is one message.
-import type { PaginationOpts, PaginationResult } from "@freecorps/ember-server";
+import { v, type PaginationOpts, type PaginationResult, type Validator } from "@freecorps/ember-server";
 import type { UIMessage as AIUIMessage, UIDataTypes, UITools } from "ai";
 import type { AgentComponent } from "./component.ts";
 import { listMessages, whenDone, type Out, type ReadsCtx } from "./client.ts";
 import { base64, extractText, isDynamic, joinText, modelPart, sorted, storedMessage } from "./content.ts";
-import type { MessageDoc, MessageStatus, ProviderMetadata, SourcePart } from "./validators.ts";
+import { vMessageDoc, vMessageStatus, vPaginationResult, vSyncStreamsReturnValue, type MessageDoc, type MessageStatus, type ProviderMetadata, type SourcePart, type SyncStreamsReturnValue } from "./validators.ts";
 
 type Fields = Record<string, unknown>;
 export type UIStatus = "streaming" | MessageStatus;
@@ -20,21 +20,27 @@ export type UIMessage<METADATA = unknown, DATA_PARTS extends UIDataTypes = UIDat
   /** The text parts, joined with a space. */
   text: string;
   _creationTime: number;
+  /** Of a reply written with `saveStreamDeltas`: the last stream its messages name. */
+  stream?: MessageDoc["stream"];
 };
 type Doc<METADATA> = MessageDoc & { streaming?: boolean | undefined; metadata?: METADATA | undefined };
 
 const defined = (x: Fields): Fields => Object.fromEntries(Object.entries(x).filter(([, y]) => y !== undefined));
 
-/** The docs of each UI message. A reply goes on over its tool calls and their results; after a failure, a retry is new. */
+/**
+ * The docs of each UI message. A reply goes on over its tool calls and their results; after a failure, a retry is new. What
+ * a stream still says is a message of its own, for the hooks to put the stream in its place (and join the two again).
+ */
 function grouped<D extends MessageDoc>(docs: D[]): D[][] {
   const groups: D[][] = [];
+  const starts = new Set(docs.flatMap((d) => (d.stream?.live ? [d.stream.streamId.split("_").at(-1)] : [])));
   let reply: D[] | undefined;
   for (const d of sorted(docs)) {
     const role = d.message?.role;
     if (!role) continue;
     const last = reply?.at(-1);
     const isReply = role === "assistant" || role === "tool";
-    if (reply && last && isReply && last.order === d.order && (last.status !== "failed" || role === "tool")) reply.push(d);
+    if (reply && last && isReply && !starts.has(d._id.split("_").at(-1)) && last.order === d.order && (last.status !== "failed" || role === "tool")) reply.push(d);
     else groups.push((reply = [d]));
     if (!isReply || (role === "assistant" && !d.tool)) reply = undefined;
   }
@@ -162,6 +168,7 @@ export function toUIMessages<METADATA = unknown, DATA_PARTS extends UIDataTypes 
       userId: first.userId,
       parts: parts.map(defined),
       metadata: group.find((d) => d.metadata)?.metadata,
+      stream: group.findLast((d) => d.stream)?.stream,
     }) as unknown as UIMessage<METADATA, DATA_PARTS, TOOLS>;
   });
 }
@@ -170,3 +177,26 @@ export function toUIMessages<METADATA = unknown, DATA_PARTS extends UIDataTypes 
 export function listUIMessages<Ctx extends ReadsCtx>(ctx: Ctx, component: AgentComponent, args: { threadId: string; paginationOpts: PaginationOpts }): Out<Ctx, PaginationResult<UIMessage>> {
   return whenDone<Ctx, PaginationResult<MessageDoc>, PaginationResult<UIMessage>>(listMessages(ctx, component, args), (r) => ({ ...r, page: toUIMessages(r.page) }));
 }
+
+// ----------------------------------------------------------------------------------------------------------- returns
+
+/** The `returns` of a query for `useThreadMessages`: `listMessages`, with `streams` from `syncStreams`. */
+export const vStreamMessagesReturnValue = v.object({ ...vPaginationResult(vMessageDoc).fields, streams: vSyncStreamsReturnValue });
+// The parts and the metadata depend on the app's tools and data: they are not checked, but typed.
+const vUIMessage = v.object({
+  id: v.string(),
+  role: v.union(v.literal("system"), v.literal("user"), v.literal("assistant")),
+  parts: v.array(v.any()),
+  metadata: v.optional(v.any()),
+  key: v.string(),
+  order: v.number(),
+  stepOrder: v.number(),
+  status: v.union(v.literal("streaming"), vMessageStatus),
+  agentName: v.optional(v.string()),
+  userId: v.optional(v.string()),
+  text: v.string(),
+  _creationTime: v.number(),
+  stream: vMessageDoc.fields.stream,
+});
+/** The `returns` of a query for `useUIMessages`: `listUIMessages`, with `streams` from `syncStreams`. */
+export const vStreamUIMessagesReturnValue = v.object({ ...vPaginationResult(vUIMessage).fields, streams: vSyncStreamsReturnValue }) as unknown as Validator<PaginationResult<UIMessage> & { streams?: SyncStreamsReturnValue }>;

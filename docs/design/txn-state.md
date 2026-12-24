@@ -209,6 +209,8 @@ The codemod decides per table, over the writes the app's triggers make, those in
 | All through the wrapped `ctx.db`, or `t` has no trigger | `ctx.db`, no flag |
 | Some of each | Manual: the trigger that writes through `innerDb` refuses every write to its table, and its item names `t` |
 | Table not known (no name, and an id whose type is not `Id<"t">`), or what a builder added to `ctx` that is more than data (`ctx.put(...)`) | Counts as a write to every table with triggers |
+| In a function that is handed `{ db: ctx.innerDb, scheduler: ctx.scheduler }` | `{ db: ctx.db, … }`, and its writes count as the trigger's own through `innerDb`: the rows above decide. In this form only: the object is written in the call, with nothing but members of the trigger's `ctx`, and the function, and each that it gives the object to, only uses its members, and no `db.system`: that becomes a call of `storage` or `scheduler`, which the object may not have |
+| `ctx.innerDb` handed on in any other way (by itself, in a constant, with `...ctx`), or to a function that keeps the object | Manual: the trigger refuses every write to its table |
 | `innerDb` in a flush | The builder is a stub |
 | `innerDb` in a handler | The function stays async and has a manual item naming the call |
 
@@ -345,6 +347,47 @@ Each key becomes a slot, with `order` its place in the record. The codemod recog
 not), the function that creates one of each, spread into the ctx given to `wrapDB`, and the loop in `onSuccess`. The app's own "gained work after its
 flush" check (`if (RUNS[k].pending(ctx[k])) throw ...`, in a loop too) stays at the end of each slot's `flush`. Triggers that read `ctx.search` and hand it to a helper read `ctx.txn.get(search)`.
 If the loop cannot be proven to flush each key once and in order, the builder is a stub and its item says to write the slots by hand.
+
+### Triggers registered in a loop
+
+A trigger is registered at the top level, with its table and its function written there, or by a loop in this form:
+
+```ts
+const TABLES = ["loans", "holds"] as const;
+const watch = (table: (typeof TABLES)[number]) => triggers.register(table, async (ctx, change) => { ... });
+for (const table of TABLES) watch(table);
+```
+
+becomes
+
+```ts
+const watch = (table: (typeof TABLES)[number]) => (ctx: TriggerCtx, change: Change<"loans" | "holds">) => { ... };
+export const loansTrigger = watch("loans");
+export const holdsTrigger = trigger(watch("holds"), { nested: false });   // when the table asks for it
+```
+
+A `change` that is `any` there, or has documents that are, stays `any`: a field of one table is an error in `Change<"loans" | "holds">`. An export is
+named `loansTrigger2`, `loansTrigger3`, … when the file has that word already.
+
+The list is texts under `as const`, and only loops go through it. The function only registers, and only the loop calls it. Any other loop, `forEach`, a list made of
+others or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.
+
+### What still refuses, and why
+
+A larger shape was tried part by part: a record of `{ create, flush, pending }` flushed by a helper, over triggers registered in a loop that hand `ctx.innerDb` on. These are
+the parts that stop it. 1 and 2 convert, and are of use by themselves. Its builders need all six, so 3 to 6 were left: each fits that one shape, and none of them frees a builder alone.
+
+| # | What stops it | What a safe conversion would be |
+| --- | --- | --- |
+| 1 | Triggers registered in a loop | Converts, in the form above |
+| 2 | `ctx.innerDb` handed on in an object | Converts, as in "`innerDb` writes" (§2) |
+| 3 | The value in that object: `note({ db: ctx.innerDb, touched: ctx.touched }, id)`. The helper's `c.touched` counts as a read of a `ctx` | `ctx.txn.get(touchedState)` in the object, and the helper as it is, if every caller of it passes such an object |
+| 4 | The values given to the flush as an argument: `flushRuns(ctx, runs)` | One more kind of value, read only as `runs[k]` |
+| 5 | A map of what was `pending` after each flush, compared at the end | Drop it with an item, in that form only: a flush that adds to a value that was flushed refuses already, and fails in Ember with `TxnStateFlushed` |
+| 6 | The builder's function called by itself, by a helper for tests | When no code of the app calls the helper, its body becomes a refusal with an item |
+
+What does not stop it: the record, a function that gives back its argument (`pass({ ... })`), a list of its keys, making the values by key, `input` as a named function, and one
+customization given to two builders. A helper whose `db` is of type `any` keeps its trigger asynchronous, and so manual: `MutationCtx["db"]`, or a `Pick` of `MutationCtx`, does not.
 
 ## 4. C: `mergeStreams`
 

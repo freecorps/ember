@@ -221,11 +221,15 @@ export interface ShardReport {
     bookmarks: number;
     files: Record<string, number>;
     outbox: Record<string, number>;
+    /** Its global indexes (docs/design/routing.md §3.9): the build it is done with, the version's, and what waits. */
+    globalIndexes: ShardIndex[];
   } | null;
   liveError?: string;
   /** Pending restores of this shard (System DO journal). */
   restores: unknown[];
 }
+
+type ShardIndex = { index: string; rows?: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null };
 
 type RawInspection = {
   epoch: string;
@@ -239,6 +243,7 @@ type RawInspection = {
   bookmarks: number;
   files: Record<string, number>;
   outbox: Record<string, number>;
+  globalIndexes?: ShardIndex[];
 };
 
 /** One shard, live: three admin GETs at once; the status is required, tables and counters are best effort. */
@@ -276,6 +281,7 @@ export async function inspectShard(t: AdminTarget, shard: string): Promise<Shard
           bookmarks: i.bookmarks,
           files: i.files,
           outbox: i.outbox,
+          globalIndexes: i.globalIndexes ?? [],
         }
       : null,
     ...(err(live) ? { liveError: err(live)! } : {}),
@@ -303,6 +309,8 @@ export function formatShardReport(r: ShardReport): string {
     if (f.total) out.push(`  files       ${f.total} (${f.ready ?? 0} ready, ${f.pending ?? 0} pending, ${f.unreferenced ?? 0} unreferenced)`);
     const o = l.outbox;
     if ((o.pending ?? 0) + (o.inFlight ?? 0) + (o.parked ?? 0)) out.push(`  outbox      ${o.pending ?? 0} pending, ${o.inFlight ?? 0} in flight, ${o.parked ?? 0} parked`);
+    for (const g of l.globalIndexes)
+      out.push(`  index       ${g.index}: ${g.build === g.target && g.target ? "done" : g.target ? `not done with the build ${g.target}` : "this version names no build of it"}; ${g.waiting} waiting${g.since ? ` since ${when(g.since)}` : ""}${g.failing ? `; ${g.failing} index buckets fail: ${g.lastError ?? ""}` : g.lastError ? `; ${g.lastError}` : ""}`);
     out.push(`  bookmarks   ${l.bookmarks}${l.backfilling ? "; backfilling" : ""}`);
   } else if (r.liveError) out.push(`  live        unavailable (${r.liveError})`);
   if (r.restores.length) out.push(`  restores    ${r.restores.length} pending (ember restore --list)`);
