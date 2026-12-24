@@ -2081,7 +2081,15 @@ export class Analysis {
     }
     if (ts.isIdentifier(x)) {
       const init = this.constInit(x);
-      return init ? sub(init) : undefined;
+      if (init) return sub(init);
+      // (`let p = cache.get(id); if (!p) cache.set(id, (p = load(ctx, id)));`)
+      const d = this.declOf(x);
+      const given = d && ts.isVariableDeclaration(d) && fnOf(d) === self ? this.held.assigned(d) : undefined;
+      for (const y of given ?? []) {
+        const c = sub(y);
+        if (c) return c;
+      }
+      return undefined;
     }
     if (!ts.isCallExpression(x)) return undefined;
     const ps = this.promiseStatic(x);

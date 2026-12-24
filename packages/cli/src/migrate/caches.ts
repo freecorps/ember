@@ -78,6 +78,7 @@ const memberOf = (x: ts.ElementAccessExpression): string => {
   return ts.isStringLiteralLike(key) || ts.isNumericLiteral(key) ? key.text : ANY;
 };
 const accessOf = (n: ts.Node): ts.PropertyAccessExpression | undefined => (ts.isPropertyAccessExpression(n.parent) && n.parent.name === n ? n.parent : undefined);
+const exported = (v: ts.VariableDeclaration): boolean => ts.isVariableStatement(v.parent.parent) && !!ts.getModifiers(v.parent.parent)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
 const HARMLESS = new Set(["has", "delete", "clear", "keys"]);
 export const MODULE_WHY = "one isolate serves several shards, so one tenant's rows could answer another's call. Make it inside the function, or in a module-level `WeakMap` keyed by `ctx`";
 
@@ -219,6 +220,108 @@ export class Caches {
     const pairs = this.a.returnsOf(f).map((r) => r && skipOuter(r));
     return pairs.every((r) => r && ts.isArrayLiteralExpression(r) && r.elements.length === 2 && !r.elements.some(ts.isSpreadElement)) ? pairs.map((r) => (r as ts.ArrayLiteralExpression).elements[1]!) : undefined;
   }
+  private strays: { at: ts.Node | undefined } | undefined;
+  /**
+   * The first place where the ctx of a handler or of a trigger goes where a member of it could be read without its name, so
+   * that `onCtx` would not see it; undefined when there is none. What is accepted: `ctx.name` and `ctx["name"]`, another name
+   * for it, a copy (`{ ...ctx, user }`), an argument of functions of the app (followed there, in an object too:
+   * `open({ ctx, id })`), what these give back, a question (`if (ctx)`), and an argument of a package, which knows no name of
+   * the app's, unless it is given a function too. Anything else is such a place.
+   */
+  private strayCtx(): ts.Node | undefined {
+    if (this.strays) return this.strays.at;
+    const { a } = this;
+    let bad: ts.Node | undefined;
+    const seen = new Map<ts.Node, Set<string>>();
+    const isNew = (n: ts.Node, key: string): boolean => {
+      const at = seen.get(n) ?? new Set();
+      if (bad || at.has(key)) return false;
+      seen.set(n, at.add(key));
+      return true;
+    };
+    const stray = (n: ts.Node): void => void (bad ??= n);
+    /** `key`: "" for the ctx itself, or the member of an object that has it. */
+    const hold = (d: ts.Declaration & { name?: ts.Node }, key: string): void => {
+      if (!isNew(d, key)) return;
+      if (ts.isVariableDeclaration(d) && exported(d)) return stray(d);
+      const name = d.name!;
+      if (ts.isIdentifier(name)) return a.refsOf(d as ts.VariableDeclaration).forEach((r) => use(r, key));
+      if (!ts.isObjectBindingPattern(name)) return stray(d);
+      for (const el of name.elements) {
+        const of = keyIn(el);
+        if (el.dotDotDotToken) hold(el, key);
+        else if (of === undefined) stray(el);
+        else if (key && of === key) hold(el, "");
+      }
+    };
+    const isOfPackage = (x: ts.CallExpression | ts.NewExpression): boolean => {
+      if (x.arguments?.some((e) => a.callbackOf(e) && !!paramsOf(a.callbackOf(e)!).length)) return false;
+      const d = a.checker.getResolvedSignature(x)?.declaration;
+      if (d) return !a.program.isSourceFileDefaultLibrary(d.getSourceFile()) && !a.inProject(d);
+      let e = skipOuter(x.expression);
+      while (ts.isPropertyAccessExpression(e)) e = skipOuter(e.expression);
+      const init = ts.isIdentifier(e) ? a.constInit(e) : undefined;
+      const by = init && skipOuter(init);
+      const of = by && (ts.isCallExpression(by) || ts.isNewExpression(by)) ? skipOuter(by.expression) : e;
+      return ts.isIdentifier(of) && !!a.importOf(of) && !a.declOf(of);
+    };
+    const given = (x: ts.Expression, p: ts.CallExpression | ts.NewExpression, key: string): void => {
+      const fns = ts.isCallExpression(p) ? (a.runsAt(p.expression) ?? a.handedTo(p.expression)) : undefined;
+      if (!fns) return isOfPackage(p) ? undefined : stray(p);
+      const i = p.arguments!.indexOf(x);
+      if (p.arguments!.slice(0, i).some(ts.isSpreadElement)) return stray(p);
+      for (const f of fns) {
+        const to = paramsOf(f)[i];
+        if (usesArguments(f) || paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken)) return stray(p);
+        if (to) hold(to, key);
+      }
+    };
+    const back = (f: FnNode, key: string): void => {
+      if (!isNew(f, key)) return;
+      if (key === "ctx" && a.callers.isInput(f)) return; // (the ctx of a handler, which is asked by itself)
+      const calls = a.runOf(f)?.calls;
+      if (!calls) return stray(f);
+      calls.forEach((c) => use(c, key));
+    };
+    const use = (e: ts.Expression, key: string): void => {
+      const x = outer(e);
+      const p = x.parent;
+      if (bad || inType(x)) return;
+      if (ts.isPropertyAccessExpression(p) && p.expression === x) return key && p.name.text === key ? use(p, "") : undefined;
+      if (ts.isElementAccessExpression(p) && p.expression === x) return memberOf(p) === ANY ? stray(p) : key && memberOf(p) === key ? use(p, "") : undefined;
+      if (ts.isCallExpression(p) && p.expression !== x && a.isWrapDB(p)) return use(p, key);
+      if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== x) return given(x, p, key);
+      if (ts.isSpreadAssignment(p)) return use(p.parent, key);
+      if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) return key || keyOf(p.name) === undefined ? stray(p) : use(p.parent as ts.Expression, keyOf(p.name)!);
+      if (ts.isVariableDeclaration(p)) return hold(p, key);
+      if (ts.isAwaitExpression(p)) return use(p, key);
+      if (ts.isConditionalExpression(p)) return p.condition === x ? undefined : use(p, key);
+      if (ts.isReturnStatement(p)) return back(fnOf(p)!, key);
+      if (isFnNode(p) && p.body === x) return back(p, key);
+      if (ts.isExpressionStatement(p) || ts.isTypeOfExpression(p) || ts.isPrefixUnaryExpression(p) || ts.isIfStatement(p)) return;
+      if (ts.isBinaryExpression(p)) {
+        const op = p.operatorToken.kind;
+        if (LOGICAL.has(op)) return use(p, key);
+        if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.InKeyword) return;
+      }
+      stray(p);
+    };
+    const inputs: FnNode[] = [];
+    const visit = (n: ts.Node): void => {
+      // (`onSuccess: async ({ ctx }) => …`, of a builder.)
+      if (ts.isPropertyAssignment(n) || ts.isMethodDeclaration(n)) {
+        const f = keyOf(n.name) !== "onSuccess" ? undefined : ts.isMethodDeclaration(n) ? n : a.callbackOf(n.initializer);
+        if (f) inputs.push(f);
+      }
+      ts.forEachChild(n, visit);
+    };
+    a.eachFile(visit);
+    for (const f of inputs) if (paramsOf(f)[0]) hold(paramsOf(f)[0]!, "ctx");
+    for (const [f, c] of a.candidates) if ((c.role === "handler" || c.role === "trigger") && paramsOf(f)[0]) hold(paramsOf(f)[0]!, "");
+    for (const f of a.actionHandlers) if (paramsOf(f)[0]) hold(paramsOf(f)[0]!, "");
+    this.strays = { at: bad };
+    return bad;
+  }
   private objects: Array<ts.SpreadAssignment | ts.ElementAccessExpression | ts.PropertyAssignment> | undefined;
   /** Each spread in an object of the app, each `x[key]`, and each member under a quoted name. */
   private get onObjects(): NonNullable<Caches["objects"]> {
@@ -281,6 +384,8 @@ export class Caches {
       if (byName.has(key)) return;
       byName.add(key);
       if (!isField(name) || name === ANY) return lost(root);
+      const stray = this.strayCtx();
+      if (stray) return lost(stray);
       const has = (e: ts.Node) => this.leads(a.checker.getTypeAtLocation(e), rest, e) !== "no";
       for (const n of a.spelled(name)) {
         const p = n.parent;
@@ -648,7 +753,6 @@ export class Caches {
       if (m === "values" && !inner && this.awaitedTogether(call)) return void this.reads.set(call, c);
       lost(call);
     };
-    const exported = (v: ts.VariableDeclaration) => ts.isVariableStatement(v.parent.parent) && !!ts.getModifiers(v.parent.parent)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
     const weak: ts.Node[] = [];
 
     if (ts.isPropertySignature(root)) {

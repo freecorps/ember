@@ -1529,14 +1529,16 @@ export class Held {
   }
   /**
    * What a `catch` or a handler does with its error but to log it, to throw it again, to ask what it is (`instanceof`) and
-   * to read its `message`, its `name` or its `code` as a text or a number: kept, compared, handed on or written to, it shows
-   * that it is another object. `start`: the load that failed.
+   * to read its `message`, its `name` or its `code` as a text or a number, under another name (`const err = e as Error`) or in
+   * a function of the app that is given it too: kept, compared, handed on or written to, it shows that it is another object.
+   * `start`: the load that failed.
    */
   private keepsError(by: ts.CatchClause | FnNode, start: ts.Expression): ts.Node | undefined {
     const name = ts.isCatchClause(by) ? by.variableDeclaration?.name : paramsOf(by)[0]?.name;
     if (!name) return undefined;
     if (!ts.isIdentifier(name)) return name;
     const body = ts.isCatchClause(by) ? by.block : by.body!;
+    const names = new Map<ts.Declaration, ts.Node>([[name.parent as ts.Declaration, body]]);
     /** `e.message`, a text or a number by its type or by what is thrown. */
     const isValue = (m: ts.Expression): boolean =>
       ts.isPropertyAccessExpression(m) && /^(message|name|code)$/.test(m.name.text) && !this.a.references.isGetter(m) && (this.isPrimitive(m) || this.throwsErrors(start, m.name.text));
@@ -1555,25 +1557,37 @@ export class Held {
     const isRead = (e: ts.Identifier): boolean => {
       const x = outer(e);
       const p = x.parent;
+      // (`const err = e as Error;`)
+      if (ts.isVariableDeclaration(p) && p.initializer === x && ts.isIdentifier(p.name) && ts.isVariableStatement(p.parent.parent) && !this.a.reassigned(p)) return !!names.set(p, fnOf(p)?.body ?? body);
+      // (`tell(e)`: what it does with its parameter.)
+      const f = ts.isCallExpression(p) && p.expression !== x && !p.arguments.some(ts.isSpreadElement) ? this.a.functionOf(p.expression) : undefined;
+      const to = f?.body && !f.asteriskToken ? paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)] : undefined;
+      if (to && ts.isIdentifier(to.name) && !to.initializer && !to.dotDotDotToken && !this.a.reassigned(to)) return !!names.set(to, f!.body!);
+      if (ts.isTypeOfExpression(p)) return true;
+      if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InKeyword) return p.right === x && ts.isStringLiteralLike(p.left);
       // (To the \`catch\` around this one, which is asked for by itself: with none in it that may have it first.)
-      if (ts.isThrowStatement(p)) return fnOf(p) === (ts.isCatchClause(by) ? fnOf(by) : by) && !triesAround(p, body).length;
+      if (ts.isThrowStatement(p)) return this.a.declOf(e) === name.parent && fnOf(p) === (ts.isCatchClause(by) ? fnOf(by) : by) && !triesAround(p, body).length;
       if (isLogged(x, true)) return true;
       if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) return p.left === x;
       if ((ts.isCallExpression(p) && isWritten(x, p)) || ts.isTemplateSpan(p)) return !this.writesText;
       if (!ts.isPropertyAccessExpression(p) || p.expression !== x) return false;
       const m = outer(p);
       const q = m.parent;
+      if (p.name.text === "toString" && ts.isCallExpression(q) && q.expression === m) return !this.writesText;
       if (p.name.text === "stack" || p.name.text === "data") return !this.a.references.isGetter(p) && isLogged(m, true);
       if (!isValue(p) || writeOf(m) !== undefined || ts.isDeleteExpression(q)) return false;
       // (`e.message.includes("no item")`, `e.message.length`: of a text.)
       return true;
     };
     let hit: ts.Node | undefined;
-    const visit = (n: ts.Node): void => {
-      if (ts.isIdentifier(n) && n !== name && n.text === name.text && this.a.declOf(n) === name.parent && !isRead(n)) hit = n;
-      if (!hit) ts.forEachChild(n, visit);
-    };
-    visit(body);
+    for (const [d, where] of names) {
+      const visit = (n: ts.Node): void => {
+        if (ts.isIdentifier(n) && n !== (d as ts.VariableDeclaration).name && n.text === (d as ts.VariableDeclaration).name.getText() && this.a.declOf(n) === d && !isRead(n)) hit = n;
+        if (!hit) ts.forEachChild(n, visit);
+      };
+      visit(where);
+      if (hit) break;
+    }
     return hit;
   }
   /** Whether all that `start` throws of its own is `new` of a class of errors, whose `member` is a text or a number, or is not there. */
