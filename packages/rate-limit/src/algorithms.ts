@@ -113,6 +113,11 @@ export function consumeChecked(
   reserve = false,
 ): { result: ReserveResult; state: RateLimitState | null } {
   checkCount(c, count);
+  return takeChecked(c, prev, now, count, reserve);
+}
+
+/** `consumeChecked` for a count already checked too (`/convex` lets a reservation be larger than the capacity). */
+export function takeChecked(c: RateLimitConfig, prev: RateLimitState | null, now: number, count: number, reserve: boolean): { result: ReserveResult; state: RateLimitState | null } {
   const s = refill(c, prev, now);
   if (s.value >= count) return { result: { ok: true }, state: { value: s.value - count, ts: s.ts } };
   if (reserve) {

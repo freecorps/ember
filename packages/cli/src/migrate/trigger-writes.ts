@@ -13,9 +13,9 @@
 
 import { isBuiltin } from "node:module";
 import ts from "typescript";
-import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
-import { addersOf, appStates, chainFns, isMadeWith, keepsOf, otherUses, readFn, runsWith, TRIGGER_CTX, triggerReads, writtenBy } from "./builders.ts";
+import { addersOf, appStates, chainFns, isMadeWith, keepsOf, otherUses, runsWith, TRIGGER_CTX, triggerReads, writtenBy } from "./builders.ts";
 import { componentRuns } from "./callers.ts";
 import { classesOf } from "./classes.ts";
 import { ctxPathOf, Packaged } from "./packaged.ts";
@@ -97,7 +97,7 @@ interface Watch {
   /** The kind of a function whose handler is followed. */
   kind?(name: string, kind: BuilderKind): void;
   /** One whose handler is not found: `handler: logged(async (ctx) => …)`, `mutation(def)`. */
-  unread?(name: string, kind: BuilderKind, fires: boolean, isRun: boolean): void;
+  unread?(name: string, kind: BuilderKind, fires: boolean, isRun: boolean, call: ts.CallExpression): void;
   /** A builder is used for more than what is followed: what is defined with it is not known. */
   other?(name: string, kind: BuilderKind, fires: boolean): void;
   /** A write inside a `try` with a `catch`, or a promise with one. */
@@ -116,7 +116,14 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>, by?: t
     ...(by ? { by } : {}),
     write: (name, call, method) => void (mayBeOf(a, call, method, tables) && out.add(name)),
     lost: (name) => void out.add(name),
-    unread: (name, _kind, fires, isRun) => void (isRun && !fires && out.add(name)),
+    unread: (name, kind, fires, isRun, call) => {
+      if (!isRun || fires) return;
+      // (With `by`: one that fires no trigger at all was told of all the tables.)
+      const isOther = !!by && kind === "mutation" && !!runsWith(a, call.expression).fires;
+      const of = [...tables].map((t) => `\`${t}\``).join(", ");
+      const text = isOther ? `. In Convex its writes did not fire the triggers of another \`Triggers\` than its own, and in Ember they do (${of})` : `. In Convex its writes fired no trigger, and in Ember they do (${of})`;
+      if (by && !isOther ? !a.addToUnread(call, "") : !a.addToUnread(call, text)) out.add(name);
+    },
     other: (name, _kind, fires) => void (fires || out.add(name)),
     // (What a migration returns is patched into the row.)
     patches: (name, table) => void (tables.has(table) && out.add(name)),
@@ -130,6 +137,9 @@ function follow(a: Analysis, watch: Watch): void {
   /** The one whose handler is followed. */
   let name = "";
   let isRun = true;
+  /** Another handler than the one that is followed may run: `unread` says it of all that the function does with its `ctx`. */
+  let isOther = false;
+  const tellLost: NonNullable<Watch["lost"]> = (...x) => void (isOther || watch.lost?.(...x));
   /** Whether a `db` that a `Triggers` wraps fires the triggers that are asked about. */
   const firedBy = (d: ts.VariableDeclaration | boolean): boolean => !!d && (!watch.by || d === watch.by);
   const runsIn = (builder: ts.Expression): { refuses: boolean; fires: boolean } => {
@@ -149,7 +159,7 @@ function follow(a: Analysis, watch: Watch): void {
   /** What the `ctx` of the one that is followed has of the builders. */
   let kept = none;
   /** A use that is not followed, when all of them count: the `ctx` may come to a read there. */
-  const use = watch.of ? watch.of.use : watch.every && ((_: ts.Node): void => watch.lost?.(name, kept, isRun));
+  const use = watch.of ? watch.of.use : watch.every && ((_: ts.Node): void => tellLost(name, kept, isRun));
   /** Of what a value may be: the one that is asked about, or all. */
   const worst = use ? eitherOf : worstOf;
   /** Whether `key` of it is what a builder kept. */
@@ -161,7 +171,7 @@ function follow(a: Analysis, watch: Watch): void {
   const lost = (...hs: ReadonlyArray<Held | undefined>): void => {
     if (watch.of) return void (reading && watch.of.use(reading));
     const all = hs.flatMap(ctxsIn).map((h) => h.keeps ?? none);
-    watch.lost?.(name, new Set([...(all[0] ?? kept)].filter((k) => all.every((x) => x.has(k)))), isRun);
+    tellLost(name, new Set([...(all[0] ?? kept)].filter((k) => all.every((x) => x.has(k)))), isRun);
   };
 
   const lostAt = (n: ts.Node, h: Held): void => {
@@ -685,19 +695,22 @@ function follow(a: Analysis, watch: Watch): void {
       const kind = a.builderKind(n.expression);
       const h = kind && watch.from.has(kind) ? a.handlerOf(n) : undefined;
       if (watch.of) {
-        if (watch.of.made.has(n)) kind === "mutation" && !a.builderKind(n) && h && isFixed(n, h) ? (begun.add(n), start(h, n, true, own)) : watch.of.use(n);
+        if (watch.of.made.has(n)) kind === "mutation" && !a.builderKind(n) && h && a.isFixed(n, h) ? (begun.add(n), start(h, n, true, own)) : watch.of.use(n);
       } else if (kind && watch.from.has(kind) && !h && !a.builderKind(n)) {
         const { refuses, fires } = kind === "mutation" ? runsIn(n.expression) : { refuses: false, fires: false };
         name = `\`${a.nameOf(n)}\` (${a.where(n)})`;
-        watch.unread?.(name, kind, fires, !refuses);
+        watch.unread?.(name, kind, fires, !refuses, n);
       } else if (h) {
         const { refuses, fires } = kind === "mutation" ? runsIn(n.expression) : { refuses: false, fires: false };
         isRun = !refuses;
+        // (`{ handler, ...base }`, `let handler`: another may run.)
+        const isFixed = a.isFixed(n, h);
+        isOther = !isFixed && !fires && !!watch.unread;
         if (isRun || watch.read) start(h, n, fires, watch.read && kind === "mutation" ? keepsOf(a, n.expression) : none, 0, undefined, watch.every && addedBy(chainFns(a, n.expression)));
         isRun = true;
+        isOther = false;
         if (kind !== "mutation") watch.kind?.(name, kind!);
-        // (`{ handler, ...base }`, `let handler`: another may run.)
-        if (!isFixed(n, h)) watch.unread?.(`\`${a.nameOf(n)}\` (${a.where(n)})`, kind!, fires, !refuses);
+        if (!isFixed) watch.unread?.(`\`${a.nameOf(n)}\` (${a.where(n)})`, kind!, fires, !refuses, n);
       } else if (!kind && watch.from.has("mutation")) component(n), handed(n);
       const base = watch.from.has("host") && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "") ? n.arguments[0] : undefined;
       const fn = base && n.arguments[1] && a.middlewareOf(n.arguments[1]);
@@ -719,16 +732,6 @@ function follow(a: Analysis, watch: Watch): void {
     // `hooks.forEach(onHit)`: a call of it that is not seen.
     else if (ts.isIdentifier(n) && !watch.of && watch.from.has("mutation") && packaged.isValue(n) && runsWhat(n)) watch.lost?.(`a function given to \`${norm(outerOf(n), 60)}\` (${a.where(n)}) (it is used as a value: call it in place)`, none, true);
     ts.forEachChild(n, visit);
-  };
-  /** Whether the handler of a definition is that one and no other: nothing after it may have another, and nothing writes to its name. */
-  const isFixed = (n: ts.CallExpression, h: FnNode): boolean => {
-    const x = skipOuter(n.arguments[0]!);
-    const isIt = (e: ts.Expression) => skipOuter(e) === h || readFn(a, e) === h;
-    if (n.arguments.length !== 1 || !ts.isObjectLiteralExpression(x)) return n.arguments.length === 1 && isIt(x);
-    const at = x.properties.findIndex((p) => keyOf(p.name) === "handler");
-    const p = x.properties[at];
-    if (!p || x.properties.slice(at + 1).some((y) => ts.isSpreadAssignment(y) || [undefined, "handler"].includes(keyOf(y.name)))) return false;
-    return p === h || (ts.isPropertyAssignment(p) && isIt(p.initializer)) || (ts.isShorthandPropertyAssignment(p) && isIt(p.name));
   };
   /** `customCtx(fn)`: what it answers is put on the `ctx`; that of `{ args, input }` has it as `ctx`. */
   const isCustomCtx = (e: ts.Expression): boolean => {
@@ -790,7 +793,9 @@ function follow(a: Analysis, watch: Watch): void {
   };
   /** Any package may run what it is given in a mutation of its own: `new Pool(components.pool, { onComplete: async (ctx, job) => … })`. */
   const handed = (n: ts.CallExpression | ts.NewExpression): void => {
-    if (runsWhat(n.expression)) for (const x of n.arguments ?? []) given(x, n);
+    // (`define(mutation, { handler })` is named as a use of `mutation`, where its writes fire no trigger.)
+    const isNamed = !!watch.other && otherUses(a).some((u) => u.kind === "mutation" && u.at.parent === n && !(u.builder && (({ refuses, fires }) => refuses || fires)(runsIn(u.builder))));
+    if (runsWhat(n.expression) && !isNamed) for (const x of n.arguments ?? []) if (!a.builderKind(x)) given(x, n);
   };
   /** The functions of the app in it, each that may take a `ctx`. What is not seen whole, and is not safe (packaged.ts), may have one. */
   const given = (e: ts.Expression, at: ts.CallExpression | ts.NewExpression, depth = 0, told = new Set<ts.Node>()): void => {
@@ -865,7 +870,10 @@ function follow(a: Analysis, watch: Watch): void {
     for (const u of otherUses(a)) {
       if (!watch.from.has(u.kind)) continue;
       const { refuses, fires } = u.builder && u.kind === "mutation" ? runsIn(u.builder) : { refuses: false, fires: false };
-      if (!refuses) watch.other(`what is defined through \`${norm(ts.isVariableDeclaration(u.at.parent) || ts.isSourceFile(u.at.parent.parent) ? u.at : u.at.parent, 60)}\` (${a.where(u.at)})`, u.kind, fires);
+      // (A record, or another name: the functions are where it is called.)
+      const p = u.at.parent;
+      const isMade = ts.isCallExpression(p) && (p.expression === u.at || p.arguments.length > 1);
+      if (!refuses) watch.other(`what is defined through \`${norm(ts.isVariableDeclaration(u.at.parent) || ts.isSourceFile(u.at.parent.parent) ? u.at : u.at.parent, 60)}\` (${a.where(u.at)}${isMade ? "" : ": look for what calls it"})`, u.kind, fires);
     }
   if (watch.from.has("host") && !watch.of) {
     const { states, flushes } = appStates(a);
@@ -943,14 +951,15 @@ export function stateReadsItems(a: Analysis): void {
   const starts = new Set<ts.Node>();
   const away = new Map(states.map((s) => [s.key, new Set<string>()]));
   const outside = new Set<string>();
+  const unread: Array<{ name: string; call: ts.CallExpression; kind: BuilderKind }> = [];
   follow(a, {
     start: (fn) => void starts.add(fn),
     lost: (name, keeps, isRun) => {
-      if (isRun) for (const [key, names] of away) if (!keeps.has(key)) names.add(`${name}${CTX_LOST}`);
+      if (isRun) for (const [key, names] of away) if (!keeps.has(key)) names.add(`${name}, whose \`ctx\` goes where it is not followed`);
     },
     // (One of the builder's own has none that is not found: `strayUse`.)
-    unread: (name, kind, _fires, isRun) => {
-      if (isRun) for (const names of away.values()) names.add(`${name}${UNREAD}`);
+    unread: (name, kind, _fires, isRun, call) => {
+      if (isRun) unread.push({ name: `${name}, whose handler is not followed`, call, kind });
       if (kind !== "mutation") outside.add(name);
     },
     other: (name, kind) => {
@@ -969,16 +978,15 @@ export function stateReadsItems(a: Analysis): void {
     const without = [...by.get(s.key)!];
     const { reads } = readsOfState(a, s.key);
     for (const r of reads) if (!told.has(r)) without.push(`what calls ${a.where(r)}, which is not seen`);
+    const isShared = reads.some((r) => !ts.findAncestor(r, (n) => starts.has(n)));
+    // (What has an item that its handler was not found is told there.)
+    for (const u of isShared ? unread : []) if (!a.addToUnread(u.call, `. It is built without the builder that made \`ctx.${s.key}\`, and may come to a read of it: ${u.kind === "mutation" ? "it had none, and now it has one" : "it has no `ctx.txn`, so that read fails"}`)) away.get(s.key)!.add(u.name);
     // (One whose `ctx` goes out of sight may come to a read in a function that others call.)
-    if (reads.some((r) => !ts.findAncestor(r, (n) => starts.has(n)))) without.push(...oneReason(away.get(s.key)!).filter((n) => !without.some((w) => n.startsWith(w))));
+    if (isShared) without.push(...[...away.get(s.key)!].filter((n) => !without.some((w) => n.startsWith(w))));
     if (!without.length) continue;
     a.find(reads.find((r) => !told.has(r)) ?? s.at, "manual", "txn-state", `\`ctx.${s.key}\` was there only in what is built with the builder that made it, and \`ctx.txn.get(${s.name})\` is there in every mutation. So where the code does without it (\`?.\`, \`if (ctx.${s.key})\`, a parameter that may be missing), it now has it, and ${s.flush ? "what it puts there is flushed" : "keeps what it puts there"}: ${list(without)}. ${without.some((w) => [...outside].some((n) => w.startsWith(n))) ? "A query or an action among them has no `ctx.txn`, and fails if it comes to one. " : ""}Decide what these do`);
   }
 }
-const CTX_LOST = ", whose `ctx` goes where it is not followed";
-const UNREAD = ", whose handler is not followed";
-/** One reason for each function: a handler that is not followed says it all, also where a part of it was read (`logged(async (ctx) => …)`). */
-const oneReason = (names: ReadonlySet<string>): string[] => [...names].filter((n) => !n.endsWith(CTX_LOST) || !names.has(n.slice(0, -CTX_LOST.length) + UNREAD));
 const list = (xs: readonly string[]) => `${xs.slice(0, 40).join(", ")}${xs.length > 40 ? `, and ${xs.length - 40} more` : ""}`;
 
 /** A name that is read as a value (not one that is declared, a key, or a member's). */
@@ -1010,6 +1018,53 @@ function mayBeOf(a: Analysis, call: ts.CallExpression, method: string, tables: R
   });
 }
 
+/** `const B = { m: mutation }`, `test ? query : internalQuery`: what is defined with a builder that is not followed is not converted, nor said to be. */
+export function heldBuildersItems(a: Analysis): void {
+  const told = new Set<ts.Node>();
+  // `let build = customQuery(…)`, only called: each function it builds converts, or has an item of its own (`builtByAssigned`).
+  const isOnlyCalled = (at: ts.Node, kind: BuilderKind): boolean => {
+    const by = at.parent;
+    if (a.builderKind(at as ts.Expression) !== kind) return false;
+    const name = ts.isVariableDeclaration(by) ? by.name : ts.isBinaryExpression(by) && ts.isExpressionStatement(by.parent) ? skipOuter(by.left) : undefined;
+    const d = name && ts.isIdentifier(name) ? a.declOf(name) : undefined;
+    const uses = d && ts.isVariableDeclaration(d) ? a.constUses(d) : undefined;
+    return !!uses?.every((r) => {
+      const x = outerOf(r);
+      const w = writeOf(x as ts.Expression);
+      if (w) return w !== "other";
+      const call = x.parent;
+      return ts.isCallExpression(call) && call.expression === x && (a.builderKind(x as ts.Expression) === kind || (a.reassigned(d!) && !!a.handlerOf(call)));
+    });
+  };
+  // A file that is not converted (a local component, one that the codemod failed on, another package) has an item of its own, which is
+  // of the functions there too. What converted code takes from it is said here: `export const B = { m: query }`.
+  const isElsewhere = (at: ts.Node): boolean => {
+    if (a.inProject(at)) return false;
+    if (ts.isExportDeclaration(at)) return false;
+    if (ts.isCallExpression(at.parent) && at.parent.expression === at) return true;
+    const isTaken = (d: ts.Node): boolean => {
+      if (ts.isVariableDeclaration(d) && !ts.isIdentifier(d.name)) return d.name.elements.some((e) => ts.isBindingElement(e) && isTaken(e));
+      const { references } = a.callers;
+      const whole = references.exposed(d);
+      return (!!whole && a.inProject(whole)) || references.of(d).some((r) => a.inProject(r));
+    };
+    const holder = ts.findAncestor(at, (n) => (ts.isVariableDeclaration(n) || ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n) || ts.isExportAssignment(n)) && !ts.findAncestor(n.parent, isFnNode));
+    return !holder || !isTaken(holder);
+  };
+  for (const u of otherUses(a)) {
+    // (`export * as server from "./_generated/server"` is a statement.)
+    const by = ts.isSourceFile(u.at.parent) ? u.at : u.at.parent;
+    // (What a package of Convex's own is given a builder for has its item: also in an object, `new Migrations(it, { internalMutation })`.)
+    let given: ts.Node = by;
+    while (ts.isPropertyAssignment(given) || ts.isShorthandPropertyAssignment(given) || ts.isObjectLiteralExpression(given) || ts.isAsExpression(given) || ts.isParenthesizedExpression(given)) given = given.parent;
+    const module = ts.isCallExpression(given) || ts.isNewExpression(given) ? a.importOf(given.expression)?.module : undefined;
+    if (u.kind === "action" || told.has(by) || /^(convex|convex-helpers|@convex-dev)(\/|$)/.test(module ?? "") || (u.builder && runsWith(a, u.builder).refuses) || isOnlyCalled(u.at, u.kind) || isElsewhere(u.at)) continue;
+    told.add(by);
+    const what = ts.isVariableDeclaration(by) || ts.isSourceFile(by.parent) ? u.at : by;
+    a.find(u.at, "manual", "unread-handler", `\`${norm(what, 60)}\`: where ${u.isWhole ? "this module, which has function builders," : `this ${u.kind} builder`} goes was not followed, so what is defined with it was not converted. Ember runs queries and mutations synchronously (PLAN D6), so a handler that is still async fails on every call with "returned a Promise". Call the builder by its name where each function is defined, and run the codemod again`);
+  }
+}
+
 /** The item about triggers, one for the app: what else fires them in Ember. */
 export function triggersItem(a: Analysis): void {
   const all = a.triggerRegistrations;
@@ -1020,7 +1075,7 @@ export function triggersItem(a: Analysis): void {
   const writes = unwrappedWrites(a, new Set(tables.keys()));
   const twice = [...tables].filter(([, by]) => by.size > 1).map(([t]) => `\`${t}\``);
   const parts = ["`triggers.wrapDB(ctx)` became `ctx`: Ember fires triggers on the writes of every mutation, also of those built without it, and not on a write that changes nothing (`ctx.db.patch(id, {})`). Check that no trigger is there to refuse one of these"];
-  if (writes.length) parts.push(`${writes.length === 1 ? "This function writes" : `These ${writes.length} functions write`}, or may write, to a table with a trigger (${[...tables.keys()].map((t) => `\`${t}\``).join(", ")}) without \`wrapDB\`. In Convex that ran no trigger, and in Ember it does: ${list(writes)}. Decide whether the trigger may run there`);
+  if (writes.length) parts.push(`${writes.length === 1 ? "This may write" : `These ${writes.length} may write`} to a table with a trigger (${[...tables.keys()].map((t) => `\`${t}\``).join(", ")}) without \`wrapDB\`. In Convex that ran no trigger, and in Ember it does: ${list(writes)}. Decide whether the trigger may run there`);
   // (Of a table that has them of two, `twice` says it.)
   const registries = new Set(all.map((r) => r.registry));
   const others = new Set<string>();
@@ -1032,7 +1087,7 @@ export function triggersItem(a: Analysis): void {
     for (const w of found) others.add(w);
     if (found.length) for (const t of own) reached.add(`\`${t}\``);
   }
-  if (others.size) parts.push(`${others.size === 1 ? "One function writes" : `${others.size} functions write`}, or may write, to a table whose trigger is of another \`Triggers\` than the one that wraps their \`ctx.db\` (${[...reached].join(", ")}). In Convex that trigger did not run then, and in Ember it does: ${list([...others])}. Decide whether it may run there`);
+  if (others.size) parts.push(`${others.size === 1 ? "One may write" : `${others.size} may write`} to a table whose trigger is of another \`Triggers\` than the one that wraps their \`ctx.db\` (${[...reached].join(", ")}). In Convex that trigger did not run then, and in Ember it does: ${list([...others])}. Decide whether it may run there`);
   if (twice.length) parts.push(`${twice.join(", ")}: more than one \`Triggers\` has a trigger on it. In Convex a write runs those of the one it is wrapped with, and in Ember all of them`);
   a.find(at, writes.length || others.size || twice.length ? "manual" : "review", "trigger-builder", parts.join(". "));
 }

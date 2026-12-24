@@ -41,6 +41,7 @@ import type { ActionImages, ActionStorage } from "./actionFiles.ts";
 import type { ActionBrowser } from "./actionBrowser.ts";
 import type { StorageReader, StorageWriter } from "./files.ts";
 import type { ActionTokens, TokenMinter } from "./tokens.ts";
+import type { DirectoryReader } from "./global-index.ts";
 import type { ListScheduledOptions, ScheduledFunction, SchedulerReader } from "./scheduled.ts";
 import type { AggregateRangeOptions } from "./aggregate.ts";
 import type { FieldTypeFromPath, IndexRange, IndexRangeBuilder, QueryInitializer } from "./query.ts";
@@ -374,6 +375,12 @@ export interface ActionCtx<DM extends GenericDataModel = AnyDataModel, Claims = 
    * its shard with no request. `mint` as in a mutation, for this action's shard (not in an HTTP action).
    */
   tokens: ActionTokens;
+  /**
+   * Global indexes (contracts.md "Global indexes"): `await ctx.directory.lookup("mailboxes.by_address", [address])` names the shards
+   * that say they hold the key. Candidates, never proof: each shard has to check something the caller cannot make up. In
+   * HTTP and internal actions only (`DirectoryForbidden` in a public one).
+   */
+  directory: DirectoryReader<DM>;
   /** Images binding helpers (thumbnails). Throws when the Worker has no `EMBER_IMAGES` binding. */
   images: ActionImages;
   /**
