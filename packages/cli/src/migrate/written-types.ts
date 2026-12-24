@@ -71,6 +71,7 @@ export class WrittenTypes {
     };
     /** A function that is given where a type of the app says what it is; no `fn`: a value that is not known to be one of the app's. */
     const read = (at: ts.Expression | ts.MethodDeclaration | ts.ShorthandPropertyAssignment, fn?: FnNode) => {
+      if (this.isOutside(at)) return;
       const d = a.givenSignature(at);
       if (!isWritten(d) || a.isHelpersOwn(d)) return;
       if (promiseOf(d.type)) {
@@ -92,7 +93,7 @@ export class WrittenTypes {
       else if (ts.isAsExpression(n) || ts.isSatisfiesExpression(n)) put(this.held(n.expression, n.type));
       else if (this.isGiven(n)) {
         const fn = ts.isCallExpression(n) ? undefined : a.functionOf(ts.isShorthandPropertyAssignment(n) ? n.name : n);
-        if (fn || !this.isPlain(n)) read(n, fn);
+        if (fn || (!this.isOutside(n) && !this.isPlain(n))) read(n, fn);
       } else if (ts.isVariableDeclaration(n) && n.type && n.initializer && this.isOfQuery(n.type) && this.areQueries(n.initializer, n.type)) put(this.query(n.type));
       else if (ts.isVariableDeclaration(n) && n.type && n.initializer) put(this.held(n.initializer, n.type));
       ts.forEachChild(n, visit);
@@ -143,10 +144,30 @@ export class WrittenTypes {
     let x: ts.Node = n;
     while (ts.isParenthesizedExpression(x.parent) || ts.isAsExpression(x.parent) || ts.isConditionalExpression(x.parent) || (ts.isBinaryExpression(x.parent) && LOGICAL.has(x.parent.operatorToken.kind))) x = x.parent;
     const p = x.parent;
-    if (ts.isPropertyAssignment(p) || ts.isVariableDeclaration(p)) return p.initializer === x;
+    if (ts.isPropertyAssignment(p) || ts.isVariableDeclaration(p)) return p.initializer === x && (!ts.isVariableDeclaration(p) || !!p.type);
     if (ts.isCallExpression(p) || ts.isNewExpression(p)) return p.expression !== x;
     if (ts.isBinaryExpression(p)) return p.right === x;
     return ts.isArrayLiteralExpression(p) || ts.isReturnStatement(p) || ts.isSatisfiesExpression(p) || (ts.isArrowFunction(p) && p.body === x);
+  }
+  /**
+   * Whether a value is given to a function of a package, whose types are no types of the app: also as a member of an object. (The checker
+   * is not asked: a builder made from a thousand others is too deep for it.)
+   */
+  private isOutside(n: ts.Node): boolean {
+    let x = n;
+    for (; !((ts.isCallExpression(x.parent) || ts.isNewExpression(x.parent)) && x.parent.expression !== x); x = x.parent) {
+      const p = x.parent;
+      const isPart = ts.isParenthesizedExpression(p) || ts.isObjectLiteralExpression(p) || ts.isArrayLiteralExpression(p) || ts.isPropertyAssignment(p) || ts.isConditionalExpression(p) || (ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind));
+      if (!isPart) return false;
+    }
+    const call = x.parent as ts.CallExpression | ts.NewExpression;
+    if (call.typeArguments) return false;
+    let root = skipOuter(call.expression);
+    while (ts.isPropertyAccessExpression(root) || ts.isCallExpression(root)) root = skipOuter(root.expression);
+    let d: ts.Node | undefined = ts.isIdentifier(root) ? this.a.symbolOf(root)?.declarations?.[0] : undefined;
+    if (!d || !(ts.isImportSpecifier(d) || ts.isNamespaceImport(d) || ts.isImportClause(d))) return false;
+    while (!ts.isImportDeclaration(d)) d = d.parent;
+    return !this.a.moduleOf(d.moduleSpecifier);
   }
   /** `class Shelf implements Store`: its methods are of the interface's types too. */
   private implemented(c: ts.ClassLikeDeclaration, gives: (d: Written, sync: boolean) => void): void {
