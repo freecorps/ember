@@ -175,8 +175,9 @@ export class ComponentOptions {
       if (checker.getIndexTypeOfType(bound, ts.IndexKind.String)) return false;
       for (const p of checker.getPropertiesOfType(bound)) {
         if (!Object.hasOwn(names, p.name)) {
-          // (One that neither has is read by nobody; a function of a component refuses it.)
-          if (to.isStrict || gone?.has(p.name)) return p.name;
+          // (One that neither has is read by nobody; a function of a component refuses it. The `id` in Convex's type of
+          // `paginationOpts` is for its own client, and no page that is asked for in Ember has one.)
+          if ((to.isStrict && !(p.name === "id" && Object.hasOwn(names, "numItems"))) || gone?.has(p.name)) return p.name;
           continue;
         }
         const own = checker.getTypeOfSymbolAtLocation(p, x);

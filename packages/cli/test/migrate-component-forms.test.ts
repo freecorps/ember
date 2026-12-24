@@ -199,6 +199,7 @@ describe("the component itself", () => {
   const run = (kind: "runQuery" | "runMutation", ref: string, args = "{}") => `async (ctx: any, id: any) => await ctx.${kind}(${ref}, ${args});`;
   const wrong = {
     status: run("runQuery", "components.noticePool.lib.status", "{ id }"),
+    paged: `async (ctx: any, { paginationOpts }: { paginationOpts: Page & { token: string } }) => await ctx.runQuery(components.agent.threads.listThreadsByUserId, { paginationOpts });`,
     level: run("runMutation", "components.noticePool.lib.cancel", `{ id, logLevel: "INFO" }`),
     limit: run("runMutation", "components.noticePool.lib.cancelAll", "{ limit: 10 }"),
     args: run("runMutation", "components.noticePool.lib.cancel", "id"),
@@ -210,16 +211,19 @@ describe("the component itself", () => {
     all: `components;`,
     named: `components.noticePool;`,
   };
+  // (As Convex's own type of `paginationOpts`, whose `id` its client alone gives.)
+  const PAGE = "interface Page { numItems: number; cursor: string | null; endCursor?: string | null; id?: number; maximumRowsRead?: number }\n";
   const right = {
     cancel: run("runMutation", "components.noticePool.lib.cancel", "{ id }"),
     cancelAll: run("runMutation", "components.noticePool.lib.cancelAll", "{}"),
     reset: run("runMutation", "components.rateLimiter.lib.resetRateLimit", `{ name: "ask" }`),
     thread: run("runQuery", "components.agent.threads.getThread", `{ threadId: "t" }`),
     list: run("runQuery", "components.agent.messages.listMessagesByThreadId", `{ threadId: "t", order: "desc", paginationOpts: { cursor: null, numItems: 5 } }`),
+    page: `async (ctx: any, { paginationOpts }: { paginationOpts: Page }) => await ctx.runQuery(components.agent.threads.listThreadsByUserId, { userId: "u", paginationOpts });`,
     later: `async (ctx: any, id: any) => ctx.scheduler.runAfter(0, components.noticePool.lib.cancel, { id });`,
     made: `new Workpool(components.noticePool, {});`,
   };
-  const file = lines(`${HEAD}import { Workpool } from "@convex-dev/workpool";\n`, { ...Object.fromEntries([...Object.entries(wrong), ...Object.entries(right)].map(([k, x]) => [k, `export const ${k} = ${x}`])), pattern: `const { rateLimiter } = components; export const pattern = rateLimiter;` });
+  const file = lines(`${HEAD}import { Workpool } from "@convex-dev/workpool";\n${PAGE}`, { ...Object.fromEntries([...Object.entries(wrong), ...Object.entries(right)].map(([k, x]) => [k, `export const ${k} = ${x}`])), pattern: `const { rateLimiter } = components; export const pattern = rateLimiter;` });
   const { manual } = convert("functions-forms", { "a.ts": file.text });
 
   test("a function that has not Convex's arguments and result, or a use that is not its whole path, is an item", () => {
