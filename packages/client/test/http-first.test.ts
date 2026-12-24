@@ -1,6 +1,6 @@
 // `httpFirst`: while a shard's socket opens, a new subscription's first value comes over HTTP (one round trip instead
 // of the upgrade plus `sub`), and the socket's `sub` resumes from it (the server answers `unchanged`).
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 import { unsafeRef } from "../src/index.ts";
 import type { FakeEmberServer } from "../src/testing.ts";
@@ -17,6 +17,30 @@ async function seeded(opts: { ident: boolean }) {
 }
 
 describe("httpFirst", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  // (The client's address in these tests: `https://ember.test`.)
+  it.each([
+    ["no page (Node, a Worker)", undefined, {}, 1],
+    ["a page on its origin", "https://ember.test/app", {}, 1],
+    ["a page on another host", "https://web.test/", {}, 0],
+    ["a page on another port", "https://ember.test:8443/", {}, 0],
+    ["a page without an origin", "about:blank", {}, 0],
+    ["a page on another host that asks for it", "https://web.test/", { httpFirst: true }, 1],
+    ["a page on its origin that wants none", "https://ember.test/", { httpFirst: false }, 0],
+    ["React Native with a `location`", "http://localhost:8081/", {}, 1],
+  ])("%s", async (what, page, options, asked) => {
+    const server = await seeded({ ident: true });
+    vi.stubGlobal("location", page && new URL(page));
+    if (what.startsWith("React Native")) vi.stubGlobal("navigator", { product: "ReactNative" });
+    const before = server.httpRequests.length;
+    const client = makeClient(server, { httpFirst: undefined as never, ...options });
+    const seen: unknown[] = [];
+    client.subscribe(list, { channel: "x" }, {}, (s) => s.status === "success" && seen.push(s.value));
+    await until(() => seen.length);
+    expect([server.httpRequests.length - before, seen.at(-1)]).toEqual([asked, ["hello"]]);
+    client.close();
+  });
+
   it("shows the HTTP value first and subscribes with resume: the socket only confirms it", async () => {
     const server = await seeded({ ident: true });
     const before = server.httpRequests.length;

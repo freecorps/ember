@@ -12,8 +12,9 @@ import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_D
 import { devDirectory, devDirectoryMismatch, type DevDirectory } from "./dev-directory.ts";
 import { DevIndexes } from "./dev-indexes.ts";
 import { armLocal, dueBindingKeys } from "./due.ts";
-import type { ProjectionManifest, SchemaManifest } from "@freecorps/ember-server";
+import type { AppOrigins, ProjectionManifest, SchemaManifest } from "@freecorps/ember-server";
 import { DEV_VARS_FILE, loadDevVars } from "./env.ts";
+import { originsOf, refuseOrigins } from "./origins.ts";
 import { planRemote, remoteEnv, remoteFingerprint, startRemote, type RemoteSession } from "./remote.ts";
 import type { SchemaManifestLike } from "./deploy/ai.ts";
 import { miniflareOptions, startLocal, type LocalOptions } from "./local.ts";
@@ -68,7 +69,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   // One TypeScript program for the whole session: each save re-checks incrementally.
   const oracle = new TypeOracle();
   /** A build of `p` and what the session takes from it once it is running (`adopt`). */
-  type Built = { build: WorkerBuild; schema: SchemaManifestLike; projections: ProjectionManifest[]; schemaVersion: string | null; env: typeof declaredEnv; components: LocalOptions["components"] };
+  type Built = { build: WorkerBuild; schema: SchemaManifestLike; projections: ProjectionManifest[]; schemaVersion: string | null; env: typeof declaredEnv; components: LocalOptions["components"]; origins: AppOrigins | undefined };
   const rebuild = async (p: Project): Promise<Built> => {
     const t = Date.now();
     const gen = await codegen(p, { oracle });
@@ -88,6 +89,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       schemaVersion: (gen.manifest.schema as { version?: string }).version ?? null,
       env: gen.manifest.env ?? [],
       components: (gen.manifest.schema as { components?: LocalOptions["components"] }).components,
+      origins: originsOf(gen.loaded.app),
     };
   };
   let schemaVersion: string | null = null;
@@ -97,9 +99,11 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     schemaVersion = b.schemaVersion;
     declaredEnv = b.env;
     components = b.components;
+    origins = b.origins;
   };
 
   let components: LocalOptions["components"];
+  let origins: AppOrigins | undefined;
   // Local secrets and vars: `.dev.vars` (gitignored), re-read on every rebuild.
   const devVars = (p: Project = project) => {
     const d = loadDevVars(p);
@@ -116,6 +120,12 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     throw e;
   }
   const dv = devVars();
+  try {
+    refuseOrigins(origins, dv.vars, DEV_VARS_FILE);
+  } catch (e) {
+    await buildContext.dispose();
+    throw e;
+  }
   if (dv.file) log(`${DEV_VARS_FILE}: ${Object.keys(dv.vars).length} value(s) (${Object.keys(dv.vars).join(", ") || "none"})`);
   const missingEnv = declaredEnv.filter((e) => !e.optional && dv.vars[e.name] === undefined).map((e) => e.name);
   if (missingEnv.length) log(`warning: ${DEV_VARS_FILE} lacks ${missingEnv.join(", ")} (declared in defineApp({ env })): actions reading them throw EnvMissing`);
@@ -217,6 +227,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     try {
       if (kind === "vars") {
         const dv = devVars();
+        refuseOrigins(origins, dv.vars, DEV_VARS_FILE);
         await apply(project, current, dv.vars, components);
         log(`${DEV_VARS_FILE}: reloaded (${Object.keys(dv.vars).length} value(s))`);
         await settleIndexes();
@@ -231,8 +242,10 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       }
       const target = pending ?? project;
       const b = await rebuild(target);
+      const { vars } = devVars(target);
+      refuseOrigins(b.origins, vars, DEV_VARS_FILE);
       indexes.plan(b.schema as unknown as SchemaManifest, b.projections, log);
-      await apply(target, b.build, devVars(target).vars, b.components);
+      await apply(target, b.build, vars, b.components);
       adopt(b);
       project = target;
       pending = null;

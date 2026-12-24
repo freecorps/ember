@@ -337,6 +337,8 @@ export function workerEntrySource(
   // Only with `users:sync` (the outbox's function): without it every user write would journal rows nobody reads.
   const origin = (a: Extract<AuthMode, { kind: "remote" }>) => (a.issuer === undefined ? "" : `, issuer: ${JSON.stringify(a.issuer)}`) + (a.sessionsWithoutClaims ? ", sessionsWithoutClaims: true" : "");
   const sync = (a: Extract<AuthMode, { kind: "local" }>) => (a.profileSync === false ? "" : ", onUserChange: outbox.onUserChange");
+  // `defineApp({ origins })`: Better Auth trusts them too.
+  const origins = files.appConfig ? ", origins: app.origins" : "";
   if (!files.schema) throw new Error("ember/schema.ts is missing (it must `export default defineSchema(...)`)");
   const lazyMods = files.modules.filter((m) => lazy.has(m.path));
   if (auth?.kind === "local" && !files.authConfig) throw new Error("internal: local auth without ember/auth.config.ts");
@@ -347,7 +349,7 @@ export function workerEntrySource(
           `import { emberAuth } from "@freecorps/ember-auth/worker";`,
           `import authConfig from ${spec(files.authConfig!)};`,
           `const outbox = authOutbox({ shard: ${JSON.stringify(auth.syncShard)} });`,
-          `const auth = emberAuth(authConfig, { project: ${JSON.stringify(auth.project)}${sync(auth)}${auth.turnstile ? `, turnstile: ${JSON.stringify(auth.turnstile)}` : ""} });`,
+          `const auth = emberAuth(authConfig, { project: ${JSON.stringify(auth.project)}${origins}${sync(auth)}${auth.turnstile ? `, turnstile: ${JSON.stringify(auth.turnstile)}` : ""} });`,
           "export const Auth = outbox.wrap(auth.Auth);",
         ]
       : auth?.kind === "local"
@@ -361,7 +363,7 @@ export function workerEntrySource(
           ...(replicate ? ["// Organization replication (PLAN §22 L3): Better Auth's org tables, read-only in each org shard (`auth:*`)."] : []),
           `const outbox = authOutbox(${outboxOpts(auth)});`,
           ...(auth.turnstile ? ["// Turnstile (ember.json auth.turnstile): checked in the Worker; secret TURNSTILE_SECRET_KEY."] : []),
-          `const auth = emberAuthLazy(() => import(${spec(files.authConfig!)}), { project: ${JSON.stringify(auth.project)}${sync(auth)}${auth.turnstile ? `, turnstile: ${JSON.stringify(auth.turnstile)}` : ""}, static: ${JSON.stringify(authStatic)}${auth.sessionEvents ? ", sessionEvents: true" : ""} });`,
+          `const auth = emberAuthLazy(() => import(${spec(files.authConfig!)}), { project: ${JSON.stringify(auth.project)}${origins}${sync(auth)}${auth.turnstile ? `, turnstile: ${JSON.stringify(auth.turnstile)}` : ""}, static: ${JSON.stringify(authStatic)}${auth.sessionEvents ? ", sessionEvents: true" : ""} });`,
           "export const Auth = outbox.wrap(auth.Auth);",
         ]
       : auth?.kind === "remote"

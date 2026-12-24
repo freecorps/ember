@@ -343,6 +343,26 @@ export const onEvent = internalMutation({
 The complete rules, error codes and limits are in contracts.md: "Auth commands", "Session events", "`ctx.authAdmin`" and
 "Organizations in the org shard".
 
+## Origins
+
+`defineApp({ origins })` lists the other origins whose pages may call the app's functions over HTTP. Better Auth gets the
+same origins, after the ones of your `trustedOrigins`; what you write in `trustedOrigins` is not added to `origins`. So a
+listed origin may also do what Better Auth 1.7 lets a trusted one do. List only origins whose pages you control:
+
+- **Send requests with the visitor's session cookie** to `/api/auth/*`: they pass the check of the `Origin`. The browser
+  decides whether the cookie goes along. It is `SameSite=Lax` by default, so it goes from another subdomain of the same
+  site and not from another site. The page cannot read the answers: `/api/auth/*` sends no CORS header.
+- **Be redirected to** after a sign-in, a sign-up or a mail's link: `callbackURL`, `errorCallbackURL`,
+  `newUserCallbackURL` and `redirectTo`. Some of these addresses get a token in the URL (a password reset's).
+- **With the plugin:** `oauthPopup` opens for its pages and hands them the outcome, the session's token included;
+  `oAuthProxy` takes it for the address where a sign-in ends; `@better-auth/passkey` accepts a passkey used on its pages;
+  `@better-auth/sso` accepts it as a place to go to after SAML, and as an identity provider's address even when that is on a
+  private network; `@better-auth/oauth-provider` accepts a client's keys (`jwks_uri`) from it.
+
+What a cookie is made with does not change. An app whose sign-in is another project's (`auth.from`) has no Better Auth of its
+own: list the origin at that project too, if its pages go there to sign in. In a Worker of your own, give it to
+`emberAuth(config, { origins: app.origins })`.
+
 ## Better Auth plugins
 
 Ember pins Better Auth to a minor version (`~1.7.28`; tested with 1.7.28). Plugins go in `plugins` as in any Better

@@ -696,7 +696,7 @@ describe("the options, the routes and the triggers", () => {
     expect(r.outputs["auth.config.ts"]).not.toContain("crossDomain");
     // For a person to decide on, not a note: the app's sign-in fails until one of the two ways out is taken.
     const of = (severity: string, code: string) => r.findings.filter((f) => f.severity === severity && f.code === code).map((f) => f.message);
-    const says = /browser refuses .*`\/api\/auth\/\*`, actions, and calls of an HTTP client\. `trustedOrigins` does not change that.*page's own origin.*`@freecorps\/ember-auth\/react-start`/;
+    const says = /browser refuses .*`\/api\/auth\/\*`, actions, and calls of an HTTP client\. `trustedOrigins` does not change that.*`defineApp\(\{ origins: \[\.\.\.\] \}\)`.* opens actions and the calls of an HTTP client, and not `\/api\/auth\/\*`.*page's own origin.*`@freecorps\/ember-auth\/react-start`/;
     expect(of("review", "auth-config")).toEqual([expect.stringMatching(new RegExp(/^the `crossDomain\(\)` plugin left out.*/.source + says.source))]);
     expect(of("info", "auth-routes")).toEqual([expect.stringMatching(says)]);
     // `convex()` alone is still only a note.

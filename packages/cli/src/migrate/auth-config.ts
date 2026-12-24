@@ -17,7 +17,7 @@ import { envWrites, loadedBy, outer, quiet, type OptionsPath, type Problem, shar
 import { Edits, reindent } from "./edits.ts";
 
 /** What a page on another origin than Ember's can do (#729): said of `crossDomain()` and of `registerRoutes`. */
-export const OTHER_ORIGIN = "From a page on another origin a browser refuses the answers of Ember's HTTP API: signing in and all of `/api/auth/*`, actions, and calls of an HTTP client. `trustedOrigins` does not change that: it only says which origins Better Auth takes requests from. Queries and mutations go over the WebSocket and work. Serve Ember from the page's own origin (`/api/*` and `/ws` of its domain, or a proxy), or let the web app's server call it: `@freecorps/ember-auth/react-start` serves `/api/auth/*` on TanStack Start, and an action can go through a function of that server";
+export const OTHER_ORIGIN = "From a page on another origin a browser refuses the answers of Ember's HTTP API: signing in and all of `/api/auth/*`, actions, and calls of an HTTP client. `trustedOrigins` does not change that: it only says which origins Better Auth takes requests from. Queries and mutations go over the WebSocket and work. `defineApp({ origins: [...] })` in ember/ember.config.ts, with the page's origin, opens actions and the calls of an HTTP client, and not `/api/auth/*`. For that, serve Ember from the page's own origin (`/api/*` and `/ws` of its domain, or a proxy), or let the web app's server call it: `@freecorps/ember-auth/react-start` serves `/api/auth/*` on TanStack Start, and an action can go through a function of that server";
 export const BETTER_AUTH_PKG = /^@convex-dev\/better-auth(\/|$)/;
 const CONVEX = /^convex(-helpers|-test)?(\/|$)/;
 

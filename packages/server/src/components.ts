@@ -36,6 +36,7 @@ import { rewriteComponentDue } from "./due.ts";
 import { checkGlobalIndexes, rewriteComponentGlobal } from "./global-index.ts";
 import type { ActionCtx } from "./functions.ts";
 import { checkChannels, type ChannelsConfig } from "./channels.ts";
+import { appOrigins, type AppOrigins, type OriginsInput } from "./origins.ts";
 import { checkProjections, type ProjectionDefinition } from "./projection.ts";
 import { checkDashboardShape, mountDashboard, prefixDashboard, resolveDashboard, type DashboardManifest, type DashboardSpec, type DashboardSpecInput } from "./dashboard.ts";
 
@@ -326,6 +327,8 @@ export interface AppDefinition<Components extends Record<string, AnyComponentDef
   readonly dashboard: DashboardSpecInput | undefined;
   /** `defineApp({ onError })`: told of every unhandled function error (off when not given). */
   readonly onError: FunctionErrorHandler | undefined;
+  /** `defineApp({ origins })`: whose pages may read the functions' HTTP answers (absent when not given). */
+  readonly origins?: AppOrigins;
   use<C extends AnyComponentDefinition, const N extends string = C["name"]>(
     component: C,
     opts?: InstallOptions<ConfigOf<C>> & { name?: N },
@@ -369,6 +372,7 @@ function checkStorage(storage: unknown): Readonly<AppStorage> {
  * ephemeral channels sockets may join (`{ "room:*": { authorize: (identity, { param, shard }) => boolean, payload?, state? } }`).
  * `onError`: called with each unhandled function error (`FunctionErrorReport`; not application errors, not refusals),
  * after the caller got its failure: an error tracker's hook (`sentryErrorReporter` of `@freecorps/ember-sentry`).
+ * `origins`: the other origins whose pages may call the functions over HTTP (actions, one-shot calls).
  */
 export function defineApp<const Env extends PropertyValidators = {}>(
   opts: {
@@ -396,6 +400,16 @@ export function defineApp<const Env extends PropertyValidators = {}>(
      * happened; it never changes the caller's result, and its own failures are only logged. Off when not given.
      */
     onError?: FunctionErrorHandler;
+    /**
+     * The other origins whose pages may call the functions over HTTP and read the answers (CORS), such as
+     * `["https://app.example.com"]` or `(env) => [env.WEB_URL]`: exact origins, `http:` only for localhost. List only
+     * origins whose pages you control: with the app's own auth, Better Auth takes them as `trustedOrigins` too, so they may
+     * also send requests with the visitor's cookie, be redirected to after a sign-in (`callbackURL`), and do what the
+     * `oauthPopup`, `oAuthProxy`, passkey, SSO and OAuth provider plugins let a trusted origin do (README of
+     * @freecorps/ember-auth, "Origins"). A page on the Worker's own origin, the WebSocket and code that runs on a server
+     * need none of it. contracts.md "Origins".
+     */
+    origins?: OriginsInput<Env>;
   } = {},
 ): AppDefinition<{}, Env> {
   const env = (opts.env ?? {}) as Env;
@@ -409,6 +423,7 @@ export function defineApp<const Env extends PropertyValidators = {}>(
   const projections = Object.freeze([...(opts.projections ?? [])]);
   if (opts.onError !== undefined && typeof opts.onError !== "function") throw new Error("defineApp: onError must be a function ((report, env) => void | Promise<void>)");
   const onError = opts.onError;
+  const origins = appOrigins(opts.origins);
   const publicEnv = checkPublicEnv(opts.publicEnv, env);
   for (const [k, val] of Object.entries(env)) {
     if (!ENV_NAME.test(k)) throw new Error(`defineApp: env ${JSON.stringify(k)} must be UPPER_SNAKE_CASE`);
@@ -428,6 +443,7 @@ export function defineApp<const Env extends PropertyValidators = {}>(
       projections,
       dashboard,
       onError,
+      ...(origins ? { origins } : {}),
       use(c: AnyComponentDefinition, opts: InstallOptions<unknown> = {}) {
         return make([...components, install(c, opts, components)]);
       },

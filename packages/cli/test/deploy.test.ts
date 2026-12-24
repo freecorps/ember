@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { defineApp, v } from "@freecorps/ember-server";
 import { afterAll, describe, expect, it } from "vitest";
 import { projectFrom, validateConfig, type EmberConfigFile } from "../src/config.ts";
 import { buildMetadata, deploy, desiredExports, loadDeployments, MigrationRefusedError, MissingEnvError, missingEnv, NEW_MODULE_REGISTRY_DEFAULT_DATE, planDeploy, waitForShards, workerCompatibilityFlags, workerForm, workerObservability, type DeployOptions, type ShardStatus } from "../src/deploy/index.ts";
@@ -304,6 +305,48 @@ describe("ember deploy (mocked Cloudflare API)", () => {
     await run(fresh.fetchImpl, { prebuilt: withEnv, dryRun: true, log: (l) => dry.push(l) });
     expect(dry.join("\n")).toMatch(/env: RESEND_KEY, STRIPE_KEY/);
     expect(missingEnv(env, ["RESEND_KEY", "STRIPE_KEY"])).toEqual([]);
+  });
+
+  it("defineApp({ origins }): an entry that is no exact origin stops the deploy before anything is written; one of a secret is a warning", async () => {
+    const env = { WEB_URL: v.string(), ADMIN_URL: v.string() };
+    const { origins } = defineApp({ env, origins: (e) => [e.WEB_URL, e.ADMIN_URL] });
+    const go = async (vars: Record<string, string>, o: { secrets?: string[]; exists?: boolean } & Partial<DeployOptions> = {}) => {
+      const { secrets = [], exists = true, ...more } = o;
+      const cf = fakeCloudflare({ exists, classes: exists ? ["Shard", "System"] : [], secrets });
+      const lines: string[] = [];
+      const project = projectFrom(root, { ...config, environments: { prod: { vars }, dev: {} } });
+      const err = await deploy(project, { env: "prod", token: "test-token", fetch: cf.fetchImpl, prebuilt: { ...prebuilt, origins }, registry: false, log: (l) => lines.push(l), ...more }).then(() => null, (e: Error) => e);
+      return { err, writes: cf.calls.filter((c) => c.method !== "GET").length, said: lines.filter((l) => l.includes("origins")) };
+    };
+    const [WEB_URL, ADMIN_URL] = ["https://app.example.com", "https://admin.example.com"];
+    const good = await go({ WEB_URL, ADMIN_URL });
+    expect([good.err, good.writes > 0, good.said]).toEqual([null, true, []]);
+
+    for (const exists of [true, false]) {
+      const wrong = await go({ WEB_URL: `${WEB_URL}/`, ADMIN_URL }, { exists });
+      expect([wrong.err?.name, wrong.writes]).toEqual(["OriginsError", 0]);
+      expect(wrong.err!.message).toMatch(/^defineApp\(\{ origins \}\): entry 1, from WEB_URL, is not an exact origin/);
+      const unset = await go({ WEB_URL }, { exists });
+      expect([unset.err?.message, unset.writes]).toEqual([
+        "defineApp({ origins }): entry 2 is not set (no value: ADMIN_URL).\n  Set ADMIN_URL as a var in ember.json (`ember env set ADMIN_URL <value> --var --env prod`: an origin is no secret),\n  or deploy anyway with --allow-missing-env (the origin is left out: its pages cannot call Ember over HTTP).",
+        0,
+      ]);
+    }
+    // --allow-missing-env is about what is missing, not about what is wrong.
+    const allowed = await go({ WEB_URL }, { allowMissingEnv: true });
+    expect([allowed.err, allowed.writes > 0, allowed.said]).toEqual([null, true, ["  warning: defineApp({ origins }): entry 2 is not set (no value: ADMIN_URL): it is left out (--allow-missing-env)"]]);
+    const still = await go({ WEB_URL: "x" }, { allowMissingEnv: true });
+    expect([still.err?.message, still.writes]).toEqual(["defineApp({ origins }): entry 1, from WEB_URL, is not an origin, such as https://app.example.com.", 0]);
+
+    const unknown = "entry 2 comes from ADMIN_URL, a secret: whether it is an exact origin could not be checked. If it is not, it is left out at run time, and logged";
+    const secret = await go({ WEB_URL }, { secrets: ["ADMIN_URL"] });
+    expect([secret.err, secret.writes > 0, secret.said]).toEqual([null, true, [`  warning: defineApp({ origins }): ${unknown}`]]);
+
+    // The dry run knows no secrets: what ember.json does not set may be one.
+    const declared = Object.keys(env).map((name) => ({ name, optional: false }));
+    const dry = await go({ WEB_URL }, { dryRun: true, prebuilt: { ...prebuilt, origins, env: declared } });
+    expect([dry.err, dry.said]).toEqual([null, [`  origins: ${unknown}`]]);
+    expect((await go({ WEB_URL: "*", ADMIN_URL }, { dryRun: true })).err?.message).toContain("has a wildcard");
   });
 
   it("exports change (new class): one Script PUT at 100% (a version binding the new class is refused), even when --gradual is asked", async () => {
