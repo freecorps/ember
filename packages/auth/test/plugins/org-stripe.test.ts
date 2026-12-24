@@ -145,8 +145,8 @@ describe.each([1, ORG_STRIPE_SHARDS])("N = %i", (N) => {
     const w = await world();
     orgLog.length = 0;
     expect(await auth.api("addMember", { body: { userId: w.user.id, organizationId: w.id, role: "member" } }, env as never)).toMatchObject({ ok: true });
-    // `auth.api` runs it on the user's home, and only the organization's shard registers: right before the member's row.
-    expect(orgLog).toEqual(["app beforeAddMember", ...registered(3), "app afterAddMember", ...w.seatSync]);
+    // `auth.api` runs it on the organization's shard (#604), which registers the user before the app's hook, as over HTTP.
+    expect(orgLog).toEqual([...registered(3), "app beforeAddMember", "app afterAddMember", ...w.seatSync]);
     expect(await w.seats()).toEqual([2, 2]);
   });
 

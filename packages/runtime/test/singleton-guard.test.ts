@@ -355,6 +355,37 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard: "global:main" }))).toEqual(ALLOWED.routedToGlobal.expect);
   });
 
+  it.runIf(BUCKETS)(`buckets: global:main without its marker (${ALLOWED_BUCKETS.lostMarker.removedBy}): with a global index it asks the root once, and no later start does; without one it asks nothing and stays as it is`, async () => {
+    const main = shardStub("global:main");
+    const ask = () => api("query", { fn: "runs:list", args: {}, shard: "global:main" });
+    const { global } = ALLOWED.routedToGlobal.expect.counts;
+    const marker = () => runInDurableObject(main, (_i: Shard, s) => s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'rt_schema'").one().v);
+    await ask();
+    // As in a migrated environment: a born one writes its marker itself.
+    dirTest.layout = BORN.replace(":born", "");
+    try {
+      await runInDurableObject(main, (_i: Shard, s) => {
+        s.storage.sql.exec("UPDATE _ember_rt_meta SET v = replace(v, '+catalog', '') WHERE k = 'rt_schema'");
+        s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_open_record'");
+      });
+      await evictDurableObject(main);
+      expect(await singletonCalls(ask)).toEqual(ALLOWED.routedToGlobal.expect);
+      expect(await marker()).toMatch(/^\d+$/);
+      const keys = defineTable({ k: v.string() }).index("by_k", ["k"], { global: true });
+      setEmberConfig({ ...config, schema: defineSchema({ tables: { ...config.schema.tables, guard_keys: keys }, shards: config.schema.shards }) } as EmberConfig);
+      await evictDurableObject(main);
+      const { counts, calls } = ALLOWED_BUCKETS.lostMarker.expect;
+      expect(await singletonCalls(ask)).toEqual({ counts: { ...counts, global }, calls: [...ALLOWED.routedToGlobal.expect.calls, ...calls] });
+      expect(await marker()).toMatch(/\+catalog$/);
+      await evictDurableObject(main);
+      expect(await singletonCalls(ask)).toEqual(ALLOWED.routedToGlobal.expect);
+    } finally {
+      dirTest.layout = BORN;
+      setEmberConfig(config);
+      await evictDurableObject(main);
+    }
+  });
+
   it.runIf(!BUCKETS)(`global: ctx.shards (${ALLOWED.ctxShards.removedBy})`, async () => {
     const runner = shardsRunner();
     let out: { ok: boolean } | undefined;
