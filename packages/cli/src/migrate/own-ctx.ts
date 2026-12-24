@@ -79,7 +79,7 @@ const isOdd = (node: ts.Node, why?: string): Gives => ({ odd: [{ node, ...(why ?
  * of it (`{ runQuery: QueryCtx["runQuery"] }`, `Pick<QueryCtx, "db">`), which any object with such a member fits, has an item.
  */
 export function reportOther(a: Analysis, wrappers: ReadonlyMap<FnNode, CtxWrapper>): void {
-  const changes = changesOf(a);
+  const changes = changesOf(a, true);
   const all = (xs: readonly Gives[]): Gives => {
     const dark = xs.find((x) => x.dark)?.dark;
     return { odd: xs.flatMap((x) => x.odd), ...(dark ? { dark } : {}) };
@@ -357,32 +357,45 @@ function holderOf(d: ts.Declaration | undefined, path: readonly string[]): [ts.P
   return [n && (ts.isParameter(n) || ts.isVariableDeclaration(n)) && !(ts.isParameter(n) && n.initializer) ? n : undefined, whole];
 }
 
-/** Whether something puts another member on the ctx a name stands for: `ctx.db = x`, `Object.assign(ctx, ...)`, `install(ctx)`. */
-function changesOf(a: Analysis): (d: ts.Declaration) => boolean {
-  const known = new Map<ts.Declaration, boolean>();
-  const changes = (d: ts.Declaration): boolean => {
-    const hit = known.get(d);
+/**
+ * Whether something puts another member on the ctx a name stands for: `ctx.db = x`, `Object.assign(ctx, ...)`, `install(ctx)`.
+ * `ofEmber`: another of those that Ember makes. What the app has there under a name of its own is the app's: `ctx.run.asked += 1`.
+ */
+function changesOf(a: Analysis, ofEmber = false): (d: ts.Declaration) => boolean {
+  /** By declaration: whether the ctx itself is asked for, or (`isIn`) what a member of it has. */
+  const known = [new Map<ts.Declaration, boolean>(), new Map<ts.Declaration, boolean>()] as const;
+  const changes = (d: ts.Declaration, isIn: boolean): boolean => {
+    const at = known[isIn ? 1 : 0];
+    const hit = at.get(d);
     if (hit !== undefined) return hit;
-    known.set(d, false);
-    const is = a.references.of(d).some(changed);
-    known.set(d, is);
+    at.set(d, false);
+    const is = a.references.of(d).some((r) => changed(r, isIn));
+    at.set(d, is);
     return is;
   };
-  const named = (name: ts.BindingName): boolean => (ts.isIdentifier(name) ? changes(name.parent as ts.Declaration) : name.elements.some((x) => ts.isBindingElement(x) && named(x.name)));
-  const changed = (id: ts.Expression): boolean => {
+  /** Whether a member of the ctx is the app's. (One under a computed name may be any.) */
+  const isApps = (name: string | undefined): boolean => ofEmber && name !== undefined && !MEMBERS.has(name) && name !== "__proto__";
+  const named = (name: ts.BindingName, isIn: boolean): boolean => {
+    if (ts.isIdentifier(name)) return changes(name.parent as ts.Declaration, isIn);
+    return name.elements.some((x) => ts.isBindingElement(x) && !(!isIn && !x.dotDotDotToken && isApps(keyOf(x.propertyName ?? x.name))) && named(x.name, isIn || !x.dotDotDotToken));
+  };
+  const changed = (id: ts.Expression, isIn: boolean): boolean => {
     let n = outerOf(id) as ts.Expression;
     while ((ts.isPropertyAccessExpression(n.parent) || ts.isElementAccessExpression(n.parent)) && n.parent.expression === n) {
-      n = outerOf(n.parent) as ts.Expression;
+      const p: ts.PropertyAccessExpression | ts.ElementAccessExpression = n.parent;
+      if (!isIn && isApps(ts.isPropertyAccessExpression(p) ? p.name.text : ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : undefined)) return false;
+      isIn = true;
+      n = outerOf(p) as ts.Expression;
       if (writeOf(n) !== undefined || ts.isDeleteExpression(n.parent)) return true;
     }
     const p = n.parent;
-    if (ts.isVariableDeclaration(p) && p.initializer === n) return named(p.name);
+    if (ts.isVariableDeclaration(p) && p.initializer === n) return named(p.name, isIn);
     if (!ts.isCallExpression(p) || p.expression === n) return false;
     const at = p.arguments.indexOf(n);
     if (writes(p)) return at === 0;
-    return (a.callers.records.calledAt(p.expression) ?? []).some((f) => !!paramsOf(f)[at] && named(paramsOf(f)[at]!.name));
+    return (a.callers.records.calledAt(p.expression) ?? []).some((f) => !!paramsOf(f)[at] && named(paramsOf(f)[at]!.name, isIn));
   };
-  return changes;
+  return (d) => changes(d, false);
 }
 /** `Object.assign(x, ...)`, `Reflect.set(x, ...)`. */
 function writes(call: ts.CallExpression): boolean {

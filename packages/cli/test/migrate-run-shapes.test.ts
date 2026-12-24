@@ -275,6 +275,35 @@ describe("a ctx that the app gives with members of its own, or in an object", ()
   ])("%s: converts", async (_, source) => {
     expect(await converts(source)).toContain("function note(ctx");
   });
+  // (The run of a transaction, that the app's own builder puts on the ctx, and which a helper asks for and writes to.)
+  const jobs = (before: string, more = "") => `import { Migrations } from "@convex-dev/migrations";\nimport { components } from "./_generated/api";\n${NOTE}type Run = { asked: number; names: Set<string> };\n${more}const migrations = new Migrations(components.migrations);
+async function queue(ctx: MutationCtx, row: Item) { ${before} await note(ctx, row.name as ItemId); return undefined; }
+export const one = migrations.define({ table: "items", migrateOne: (ctx, row) => queue(ctx, row) });
+export const two = migrations.define({ table: "logs", migrateOne: (ctx, row) => queue(ctx, row) });\n${PLAIN}`;
+  it.each<[string, string]>([
+    ["by an assertion", jobs("const run = (ctx as { run?: Run }).run; if (run) { run.asked += 1; run.names.add(row.name); }")],
+    ["in its place", jobs("(ctx as unknown as { run: Run }).run.asked += 1;")],
+    ["taken apart", jobs("const { run } = ctx as unknown as { run: Run }; run.asked += 1;")],
+    ["by a helper that is given it", jobs("count((ctx as unknown as { run: Run }).run);", "const count = (run: Run) => { run.asked += 1; };\n")],
+    ["put there under a name of its own", jobs("(ctx as unknown as { run: Run }).run = { asked: 1, names: new Set() };")],
+  ])("the ctx of a package, of which the app's own run is written to, %s: is one", (_, source) => {
+    const { out, why } = run(source);
+    expect(why).not.toMatch(/gets for its `ctx`/);
+    expect(out).toContain("\nfunction queue(ctx");
+  });
+  it.each<[string, string]>([
+    ["by its name", jobs("(ctx as any).db = other;", "const other: any = {};\n")],
+    ["in what it has", jobs("(ctx as any).db.insert = other;", "const other: any = {};\n")],
+    ["by its text", jobs('(ctx as any)["db"] = other;', "const other: any = {};\n")],
+    ["by a name that is worked out", jobs("(ctx as any)[row.name] = other;", "const other: any = {};\n")],
+    ["taken apart", jobs("const { db } = ctx as any; db.insert = other;", "const other: any = {};\n")],
+    ["in the rest of it", jobs("const { run, ...rest } = ctx as any; rest.db.insert = other; void run;", "const other: any = {};\n")],
+    ["with others", jobs("Object.assign(ctx, { run: 1, db: other });", "const other: any = {};\n")],
+    ["by a helper", jobs("install(ctx);", "const other: any = {};\nfunction install(c: any) { c.db = other; }\n")],
+    ["by a helper that is given its `db`", jobs("install(ctx.db);", "const other: any = {};\nfunction install(db: any) { db.insert = other; }\n")],
+  ])("the ctx of a package, of which a member of Ember's is written to, %s: an item at each call", (_, source) => {
+    expect(run(source).why.match(/`ctx` is what `queue` \(a\.ts:\d+\) gets for its `ctx`/g)).toHaveLength(2);
+  });
   it("the ctx that a package gives a function of a mutation: does not hold back the others", () => {
     const { out, why } = run(`import { Migrations } from "@convex-dev/migrations";\nimport { components } from "./_generated/api";\n${NOTE}const migrations = new Migrations(components.migrations);\nexport const fill = migrations.define({ table: "items", migrateOne: async (ctx, row) => { await note(ctx, row.name); } });\n${PLAIN}`);
     expect(why).not.toMatch(/its `ctx`/);
