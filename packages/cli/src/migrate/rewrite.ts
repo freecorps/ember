@@ -226,8 +226,10 @@ export class FileRewriter {
         if (kept) visit(kept);
         return;
       }
-      if (ts.isCallExpression(n)) this.call(n);
-      else if (ts.isNewExpression(n)) this.newExpr(n);
+      if (ts.isCallExpression(n)) {
+        this.call(n);
+        this.streams(n);
+      } else if (ts.isNewExpression(n)) this.newExpr(n);
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
       else if (ts.isTypeReferenceNode(n)) this.typeRef(n);
       else if (isFnNode(n)) this.hookType(n);
@@ -800,6 +802,28 @@ export class FileRewriter {
     if (last < all.length - 1) this.e.delete(last < 0 ? all[0]!.getStart(this.sf) : all[last]!.end, all.at(-1)!.end);
   }
 
+  /** Names whose module may have had them imported for `stream(ctx.db, schema)` alone. */
+  private readonly schemas = new Set<ts.Symbol>();
+  /** The streams of convex-helpers: `stream(ctx.db, schema)` → `ctx.db`, `mergedStream(streams, order)` → `mergeStreams(…)`. */
+  private streams(n: ts.CallExpression): void {
+    if (this.a.isStreamDb(n)) {
+      const [db, schema] = n.arguments as unknown as [ts.Expression, ts.Expression];
+      const open = ts.isLeftHandSideExpression(db) ? "" : "(";
+      this.e.replace(n.getStart(this.sf), db.getStart(this.sf), open);
+      this.e.replace(db.end, n.end, open && ")");
+      const name = skipOuter(schema);
+      const of = ts.isIdentifier(name) ? this.a.symbolOf(name) : undefined;
+      if (of) this.schemas.add(of);
+      this.count("stream(ctx.db, schema) → ctx.db");
+    } else if (this.a.isMerged(n)) {
+      this.e.replace(n.expression.getStart(this.sf), n.arguments.pos, `${this.serverName("mergeStreams")}(`);
+      this.count("mergedStream(…) → mergeStreams(…)");
+      this.find(n, "review", "merged-stream", "mergedStream(streams, order) became mergeStreams(streams, order) (contracts.md \"Merged streams\"): a document that two of the streams have comes once, not twice, and a cursor of convex-helpers that a client or a table still holds is refused. A last page that is exactly full has `isDone: true` (it was false, and an empty page came after it), a page has no `pageStatus` nor `splitCursor`, and `take(0)` gives `[]` (it gave every document)");
+    } else if (ts.isPropertyAccessExpression(n.expression) && STREAM_ONLY.has(n.expression.name.text) && this.a.isQueryValue(n.expression.expression)) {
+      this.find(n, "manual", "convex-helpers", `convex-helpers streams: \`.${n.expression.name.text}()\` is not one of Ember's queries or of mergeStreams. ${streamHint(n.expression.name.text)}`);
+    }
+  }
+
   /** `let build = customQuery(…); build = …; build({ … })`: what builds it is not followed, so its handler stays as it was. */
   private builtByAssigned(n: ts.CallExpression): void {
     const by = skipOuter(n.expression);
@@ -1276,7 +1300,13 @@ export class FileRewriter {
     for (const d of decls) for (const spec of d.importClause?.namedBindings && ts.isNamedImports(d.importClause.namedBindings) ? d.importClause.namedBindings.elements : []) {
       const sym = this.a.symbolOf(spec.name);
       const of = sym && this.a.declOf(spec.name);
-      if (of && (removed.has(of) || gone.has(of) || gone.has(of.parent?.parent)) && !this.refsOutside(sym)) emptied.add(spec);
+      if (of && (removed.has(of) || gone.has(of) || gone.has(of.parent?.parent) || this.schemas.has(sym)) && !this.refsOutside(sym)) emptied.add(spec);
+    }
+    // (`import schema from "./schema"`, for the streams alone.)
+    for (const d of decls) {
+      const name = d.importClause?.name;
+      const sym = name && !d.importClause!.namedBindings ? this.a.symbolOf(name) : undefined;
+      if (sym && this.schemas.has(sym) && !replaced.includes(d) && !this.refsOutside(sym, d)) replaced.push(d);
     }
     // The same for names only Better Auth's own code used (createClient, the options): it went to auth.config.ts.
     const auth = this.st.auth;
@@ -1376,11 +1406,23 @@ export function pascal(raw: string): string {
   return (/^[0-9]/.test(out) ? `E${out}` : out).slice(0, 64) || "AppError";
 }
 
+/** What a stream of convex-helpers has and a query has not. */
+const STREAM_ONLY = new Set(["filterWith", "map", "flatMap", "distinct", "narrow", "reflect", "iterWithKeys", "getOrder", "getIndexFields", "getEqualityIndexFilter"]);
+function streamHint(name: string): string {
+  if (name === "filterWith") return "Use .filter() on each query, or filter the page (it may come short).";
+  if (name === "map") return "Map the page or the documents after they are read.";
+  if (name === "flatMap") return "Read the page of the outer query, and the inner ones for each of its documents.";
+  if (name === "narrow") return "Give the narrower range to `.withIndex()`.";
+  if (name === "distinct") return "Read .first() of the range past the last value found, in a loop, or keep a table of the values.";
+  return "";
+}
+
 function helperHint(name: string): string {
   if (name === "Triggers") return "Ember has triggers natively: ember/triggers.ts with defineTriggers (contracts.md \"Triggers\").";
   if (/^custom(Query|Mutation|Action|Ctx)$/.test(name)) return "Use builder.use(...) middlewares (docs/design/dx.md §3.8).";
   if (/^get(All|OneFrom|ManyFrom|ManyVia)/.test(name)) return "Reads are synchronous: `ids.map((id) => ctx.db.get(id))` or `ctx.db.query(t).withIndex(...).collect()`.";
-  if (name === "paginator" || name === "stream" || name === "mergedStream") return "Use ctx.db.query(...).paginate(opts).";
+  if (name === "paginator" || name === "stream") return "Given `ctx.db`, it is `ctx.db`: `ctx.db.query(...).withIndex(...).paginate(opts)`.";
+  if (/^([Mm]erged|Concat|Query|Empty|Singleton)Stream/.test(name)) return "Use mergeStreams([q1, q2], orderBy) of @freecorps/ember-server over `ctx.db.query(...)` (contracts.md \"Merged streams\").";
   if (/rowLevelSecurity|wrapDatabase/i.test(name)) return "Check access in a .use() middleware or in `authorize` (queries).";
   if (/^z[A-Z]/.test(name) || name === "zid") return "Use v validators (Ember's v has refinements: .min/.max/.email..., docs/design/dx.md §3.10).";
   return "";

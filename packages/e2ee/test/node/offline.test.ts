@@ -7,7 +7,7 @@
 //   the SAME mid (a member), dropped (a removed member: `E2eePolicyRefused { epoch }`, nothing sent), or, restored
 //   while locked, refused by the server (`E2eeStaleEpoch`) and sealed again once unlocked.
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
-import { encodeJson, type PendingMutationRecord, type PendingStorage, type StorageAdapter } from "@freecorps/ember-client";
+import { unsafeRef, encodeJson, type PendingMutationRecord, type PendingStorage, type StorageAdapter } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { describe, expect, it } from "vitest";
@@ -1111,6 +1111,43 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     expect(s.rows(SHARD, "messages").map((x) => x._id)).toEqual([sends[2]]);
     await until(() => backend.pending.size === 0);
     r.c.close();
+  });
+
+  it("the app itself sends what `resealFreshId` and `reseal` gave: stored with the identity of its generated id, and refused under another org", async () => {
+    const w = world();
+    // Only "mail" is encrypted: notes go in clear.
+    w.event({ type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false });
+    const e2ee = e2eeClient({ manifest });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const { s, sends } = slotServer();
+    const inner = memoryStorage({ schema, backend: new MemoryBackend(schema), queries: {} });
+    const stored: Record<string, unknown>[] = [];
+    const put = inner.persistPending.put.bind(inner.persistPending);
+    inner.persistPending.put = (r) => (stored.push(r as never), put(r));
+    const c = client(s, [e2ee.plugin], { storage: e2eeOfflineStorage(inner, { e2ee }) });
+    const send = (fn: string, args: Record<string, unknown>) => c.mutation(unsafeRef<"mutation">(fn), args, { shard: SHARD });
+    const call = { fn: "messages:send", shard: SHARD };
+    const seal = async (fn: string, args: Record<string, unknown>) => e2ee.seal(args, { kind: "mutation", fn, shard: SHARD }).wireArgs;
+    const message = { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[0]! };
+    const wire = await seal("messages:send", message);
+    const fresh = await e2ee.resealFreshId(call, wire, e2ee.generatedOrigin(wire)!);
+    // (Its epoch is the current one: the same args.)
+    const same = await e2ee.reseal(call, await seal("messages:send", message));
+    await send("messages:send", fresh);
+    await send("messages:send", same);
+    const mine = { userId: "ana", orgId: "acme", chainGen: 1 };
+    expect(stored.map((r) => [(r.args as { id: string }).id, r.e2eeGenId])).toEqual([[fresh.id, mine], [same.id, mine]]);
+
+    const note = await seal("notes:add", { text: "in clear" });
+    const again = await e2ee.resealFreshId({ fn: "notes:add", shard: SHARD }, note, e2ee.generatedOrigin(note)!);
+    expect(again._e2ee).toBeUndefined();
+    const other = world({ user: w.ana, orgId: "globex" });
+    other.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: other.verify() });
+    await expect(send("notes:add", again)).rejects.toMatchObject({ code: "E2eeLocked" });
+    expect(sends.map((x) => x.table)).toEqual(["messages", "messages"]);
+    c.close();
   });
 
   it("a crash after the parked copy was stored, before the refused record was removed: one logical mutation, one document", async () => {

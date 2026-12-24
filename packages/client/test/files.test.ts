@@ -91,6 +91,18 @@ describe("client.files.upload", () => {
     client.close();
   });
 
+  it("the mutation gets `args` as they were at the call, whatever the caller does to them while the file is hashed", async () => {
+    const { client, seen } = setup(() => ({ exists: true }));
+    for (const upload of [client.files.upload.bind(client.files), (data: Uint8Array, opts: object) => uploadFile(client, data, opts)]) {
+      const args = { folder: { name: "first" } };
+      const p = upload(new Uint8Array([1, 2, 3]), { fetch: storageFetch().fetchImpl, args });
+      args.folder.name = "changed";
+      await p;
+      expect(seen.pop()).toMatchObject({ folder: { name: "first" }, size: 3 });
+    }
+    client.close();
+  });
+
   it("existing content: nothing is uploaded", async () => {
     const { client } = setup(() => ({ exists: true }));
     const s = storageFetch();

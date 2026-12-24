@@ -360,6 +360,12 @@ const RESEAL = new WeakSet<object>();
  * The same identity unlocked again after a `lock()` is not another one (the same org's keys, scope and shard).
  */
 const ORIGIN = new WeakMap<object, Session>();
+/**
+ * What `reseal` and `resealFreshId` gave: the client queues these very objects (`ClientPlugin.ownsArgs`), not copies.
+ * The marks above, and the replacement `@freecorps/ember-e2ee/offline` finds by its envelope, are of the object.
+ */
+const RESEALED = new WeakSet<object>();
+const resealed = <T extends object>(args: T): T => (RESEALED.add(args), args);
 const sameIdentity = (a: Session, b: Session) => a.userId === b.userId && a.orgId === b.orgId && a.chainGen === b.chainGen;
 
 /**
@@ -492,6 +498,7 @@ export class E2eeClient {
       name: "e2ee",
       attach: (host) => void this.hosts.add(host),
       mutationArgs: (args, call) => self.seal(args, call),
+      ownsArgs: (args) => RESEALED.has(args),
       restoredArgs: (wire, call) => self.restored(wire, call),
       retry: (m, e) => self.retry(m, e),
       result: (value, call) => self.decode(value, call),
@@ -1179,12 +1186,13 @@ export class E2eeClient {
    * document id, `_bi_*` computed again. The same args when already current. `E2eeLocked` while locked;
    * `E2eeKeyMissing` when the old or the current epoch's key is not held (a member removed: drop the call);
    * `E2eeInvalidInput { envelope }` for args that are not a sealed call of an E2EE mutation of the manifest.
+   * `client.mutation` sends the object given back, not a copy of it: do not change it after the call.
    */
   async reseal(call: { fn: string; shard: string }, wireArgs: Record<string, unknown>): Promise<Record<string, unknown>> {
     const u = await this.unseal(call, wireArgs, true);
-    if (!u) return wireArgs;
+    if (!u) return resealed(wireArgs);
     try {
-      return await this.seal(u.plain, { kind: "mutation", fn: call.fn, shard: call.shard }, true).wireArgs;
+      return resealed(await this.seal(u.plain, { kind: "mutation", fn: call.fn, shard: call.shard }, true).wireArgs);
     } finally {
       zeroBytes(u.fields);
     }
@@ -1239,7 +1247,7 @@ export class E2eeClient {
    * with the pending record): another user, org or chain generation is `E2eePolicyRefused { identity }`, nothing
    * sealed; locked, `E2eeLocked`. Never for an id the app gave nor for an exact id that exists (`slot` absent): the
    * caller (`e2eeRestoredMutations`) checks both. The result is never retried by the plugin's own `retry`: a slot
-   * refusal of it goes back to the caller, whose parked copy owns every retry.
+   * refusal of it goes back to the caller, whose parked copy owns every retry. Sent as it is, like `reseal`'s.
    */
   async resealFreshId(call: { fn: string; shard: string }, wireArgs: Record<string, unknown>, origin: E2eeIdOrigin): Promise<Record<string, unknown>> {
     const f = this.o.manifest.functions[call.fn];
@@ -1266,7 +1274,7 @@ export class E2eeClient {
     // copy owns every retry of a restored call, so a crash never leaves a retry it does not link (a second document).
     TRIES.set(plain, MAX_ID_RETRIES);
     try {
-      return await this.seal(plain, { kind: "mutation", fn: call.fn, shard: call.shard }, env !== undefined).wireArgs;
+      return resealed(await this.seal(plain, { kind: "mutation", fn: call.fn, shard: call.shard }, env !== undefined).wireArgs);
     } finally {
       if (opened) zeroBytes(opened.fields);
     }

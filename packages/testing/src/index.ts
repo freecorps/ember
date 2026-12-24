@@ -529,7 +529,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const h = history.get(id);
     if (!h) return;
     const done = state.kind === "success" || state.kind === "failed" || state.kind === "canceled";
-    history.set(id, { ...h, state, ...(done ? { completedTime: now() } : {}), ...(state.kind === "inProgress" ? { attempts: h.attempts + 1 } : {}) });
+    // An attempt is charged when it ends, as in the runtime: a job on its first run reads `attempts: 0`.
+    const charged = h.state.kind === "inProgress" && (state.kind === "success" || state.kind === "failed");
+    history.set(id, { ...h, state, ...(done ? { completedTime: now() } : {}), ...(charged ? { attempts: h.attempts + 1 } : {}) });
   };
   const readerOf = (shard: string): ScheduledReader => ({
     get: (id) => {
@@ -923,8 +925,6 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         if (e instanceof Deferred) {
           // Not run (no attempt counted): back in the queue 30 s later, as the runtime defers due mutation jobs.
           setState(j.id, { kind: "pending" });
-          const h = history.get(j.id);
-          if (h) history.set(j.id, { ...h, attempts: Math.max(0, h.attempts - 1) });
           jobs.push({ ...j, runAt: now() + 30_000 });
           jobs.sort((a, b) => a.runAt - b.runAt);
           return;

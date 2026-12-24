@@ -133,6 +133,8 @@ export type LocalMutationOptions = {
   random?: () => number;
   /** Seed of the default `ctx.random` (the same seed replays the same values). */
   seed?: number;
+  /** The `_creationTime` of the last document inserted before this run: its own inserts come after it, as the engine's do. */
+  lastCreationTime?: number;
   /** Documents read per run (default: the function's `limits.documentsRead`, else 16 384, like the server). */
   rowsRead?: number;
   /** The shard's table-number map of imported foreign ids (see `LocalQueryOptions.foreignIds`). */
@@ -150,9 +152,9 @@ export function assertLocalMutation(name: string, fn: unknown): asserts fn is An
 /**
  * Runs a registered mutation handler over an overlay of a replica. Synchronous; throws like `engine.runMutation`
  * (a throw leaves the overlay as it was: writes go to a private layer first). Returns the handler's value and the
- * documents it changed.
+ * documents it changed (and `lastCreationTime`, for the next run's option).
  */
-export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: LocalMutationOptions): { value: unknown; changes: LocalRowChange[]; jobs: Array<{ id: string; fn: string; args: unknown; runAt: number }> } {
+export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: LocalMutationOptions): { value: unknown; changes: LocalRowChange[]; jobs: Array<{ id: string; fn: string; args: unknown; runAt: number }>; lastCreationTime: number } {
   assertLocalMutation("(local)", fn);
   if (o.maxIdAgeMs !== undefined && !isMaxIdAge(o.maxIdAgeMs)) throw new Error("runLocalMutation: maxIdAgeMs is a finite number of ms >= 0");
   const m = o.schema.manifest;
@@ -259,7 +261,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     if (!t || !doc) throw new EmberError("NotFound", `Document ${id} not found`);
     return { table: t, doc };
   };
-  let lastCreationTime = 0;
+  let lastCreationTime = o.lastCreationTime ?? 0;
   const db = {
     get: getById,
     query: (name: string) => QueryImpl.of(env, table(name)),
@@ -440,7 +442,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     if (c.after) o.reader.put(c.table, c.after);
     else o.reader.remove(c.table, c.id);
   }
-  return { value, changes, jobs };
+  return { value, changes, jobs, lastCreationTime };
 }
 
 
