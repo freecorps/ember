@@ -3,7 +3,7 @@
 // packages/runtime/test/gidx-model.
 import { encodeKey } from "@freecorps/ember-values";
 import { afterEach, describe, expect, test } from "vitest";
-import { GIDX_BATCH, GIDX_BYTES, GIDX_SWEEP_MS, GidxBucket, gidxBucketOf, gidxDigests, gidxKey, gidxKeyOf, type Doc, type GidxCall, type GidxMessage } from "../src/index.ts";
+import { GIDX_BATCH, GIDX_BYTES, GIDX_SWEEP_MS, GidxBucket, gidxBucketOf, gidxDigests, gidxKey, gidxKeyOf, gidxLane, type Doc, type GidxCall, type GidxMessage } from "../src/index.ts";
 import { BY_K, BY_N_K, digest, INDEXES, World, type Sent, type Snapshot } from "./gidx-world.ts";
 
 let world: World | undefined;
@@ -218,6 +218,15 @@ describe("from a commit to the bucket", () => {
     s.source.failed(w.send(s, five[3]!.call.index, five[3]!.call.b)!.call, "DirectoryBusy", () => 9000, true);
     expect(s.source.work(2, 1).map((x) => [x.nextAt, x.hung])).toEqual([[9000, undefined], [0, undefined], [0, undefined], [5000, true]]);
     expect(s.source.work(0, 1).map((x) => x.nextAt)).toEqual([5000]);
+    // Those of the caller's list come after the refused ones and before all others, up to the limit, and are not among the hung ones.
+    const [cut, soonest] = [new Set([0, 1].map((i) => gidxLane(five[i]!.call.index, five[i]!.call.b))), gidxLane(five[4]!.call.index, five[4]!.call.b)];
+    expect(s.source.work(2, 1, cut).map((x) => [x.nextAt, x.hung, x.cut])).toEqual([[9000, undefined, undefined], [60_000, true, true], [60_000, true, true], [0, undefined, undefined], [0, undefined, undefined], [5000, true, undefined]]);
+    expect(s.source.work(1, 2, cut).map((x) => x.nextAt)).toEqual([9000, 60_000, 0, 5000, 60_000]);
+    expect(s.source.work(1, 0, new Set([soonest, ...cut])).map((x) => x.nextAt)).toEqual([9000, 5000, 0]);
+    expect(s.source.work(0, 9, cut)).toHaveLength(2);
+    // One without a failure, or that a bucket refused, is what it was.
+    const ok = s.source.work(100, 0).filter((x) => !x.nextAt).map((x) => gidxLane(x.index, x.b));
+    expect(s.source.work(100, 0, new Set([...ok, gidxLane(five[3]!.call.index, five[3]!.call.b)]))).toEqual(s.source.work(100, 0));
   });
 
   test("a lane that failed and has nothing left to say is no work: its page went with a restart, and the row is gone", () => {

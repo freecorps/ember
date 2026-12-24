@@ -8,6 +8,7 @@ import { setEmberConfig } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
 import type { EmberConfig } from "../src/index.ts";
 import { INDEX_SENDER, IndexSender } from "../src/index-sender.ts";
+import { recordDeliveryEvent, setMetricsSink } from "../src/metrics.ts";
 import { Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { gidxStub } from "../src/stubs.ts";
@@ -180,11 +181,11 @@ describe("a bucket that does not answer", () => {
     // The alarm of the first retry, and no request before it.
     expect(at - Date.now()).toBeLessThanOrEqual(1100);
     await until(() => expect(tries).toBeGreaterThan(2));
-    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 0, target: 1, waiting: 1, since: expect.any(Number), failing: 1, lastError: "Unavailable: the bucket is down" }]);
+    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 0, target: 1, waiting: 1, since: expect.any(Number), failing: 1, lastError: "Unavailable: the bucket is down", retried: 0, lastFailure: { at: expect.any(Number), reason: "threw", bucket: down, error: "Unavailable: the bucket is down" } }]);
     up = true;
     await until(async () => expect(await claims(a)).toEqual([org]));
     await delivered(org);
-    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 1, target: 1, waiting: 0, since: null, failing: 0, lastError: null }]);
+    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 1, target: 1, waiting: 0, since: null, failing: 0, lastError: null, retried: 1, lastFailure: { at: expect.any(Number), reason: "threw", bucket: down, error: "Unavailable: the bucket is down" } }]);
   });
 
   it("a crash with a delivery under way: the alarm of the commit's own turn sends it again", async () => {
@@ -334,10 +335,10 @@ describe("a bucket that does not answer", () => {
     await until(async () => expect(await claims(a)).toEqual([org]));
   });
 
-  it("a run starts no failing lane that could outlast it: the commits to a bucket that answers do not wait for one", async () => {
+  it.each([["hung", 2000], ["cut off", 200]])("a run starts no failing lane that could outlast it (%s): the commits to a bucket that answers do not wait for one", async (_what, first) => {
     const [org, { some, other }] = [fresh(), spread(3)];
-    const { timeoutMs, runMs } = INDEX_SENDER;
-    Object.assign(INDEX_SENDER, { timeoutMs: 1500, runMs: 2000 });
+    const { timeoutMs, runMs, firstMs } = INDEX_SENDER;
+    Object.assign(INDEX_SENDER, { timeoutMs: 1500, runMs: 2000, firstMs: first });
     try {
       const down = some.map(bucketOf);
       let hung = 0;
@@ -360,7 +361,7 @@ describe("a bucket that does not answer", () => {
       // They are tried all the same.
       expect(hung - before).toBeGreaterThanOrEqual(3);
     } finally {
-      Object.assign(INDEX_SENDER, { timeoutMs, runMs });
+      Object.assign(INDEX_SENDER, { timeoutMs, runMs, firstMs });
     }
   });
 
@@ -407,6 +408,132 @@ describe("a bucket that does not answer", () => {
     await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]).toMatchObject({ failing: 1, lastError: "DirectoryBusy: busy" }));
     const [lane] = await sql(org, "SELECT next_at FROM _ember_gidx_lanes");
     expect(Number(lane!.next_at) - Date.now()).toBeGreaterThan(40_000);
+  });
+});
+
+describe("a call that does not come back (#706)", () => {
+  const { firstMs, timeoutMs } = INDEX_SENDER;
+  afterEach(() => {
+    Object.assign(INDEX_SENDER, { firstMs, timeoutMs });
+    setMetricsSink(null);
+  });
+  const said = async (org: string) => (await shardStub(org).inspect()).globalIndexes[0]!;
+  const again = (org: string) => inside(org, (i) => (i as unknown as { gidx: { kick(): void } }).gidx.kick());
+  /** The points of the deliveries of `org` that failed. */
+  const points = (org: string) => {
+    const seen: Array<{ blobs: unknown[]; doubles: number[] | undefined }> = [];
+    setMetricsSink({ writeDataPoint: (p) => void (p?.blobs?.[4] === "delivery" && p.blobs[7] === org && seen.push({ blobs: p.blobs, doubles: p.doubles })) });
+    return seen;
+  };
+
+  it("is sent again after 2 s and one backoff, and the shard and the metrics say so once it went through", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    const seen = points(org);
+    let calls = 0;
+    network(org, (_a, pass) => (calls++ ? pass() : new Promise(() => {})));
+    const t = Date.now();
+    await run(org, "put", { addresses: [a] });
+    await until(async () => expect(await claims(a)).toEqual([org]));
+    const took = Date.now() - t;
+    expect(took).toBeGreaterThan(firstMs);
+    // The backoff is 1 s at most.
+    expect(took).toBeLessThan(firstMs + 1000 + 700);
+    await delivered(org);
+    const error = "Unavailable: no answer in 2 s";
+    expect(await said(org)).toMatchObject({ waiting: 0, failing: 0, lastError: null, retried: 1, lastFailure: { reason: "time-out", bucket: bucketOf(a), error } });
+    expect((await said(org)).lastFailure!.at - t).toBeGreaterThanOrEqual(firstMs - 50);
+    expect(seen).toEqual([{ blobs: [expect.any(String), expect.any(String), "org", "boxes.by_address", "delivery", "time-out", "Unavailable", org, ""], doubles: [...new Array(12).fill(0), 1, bucketOf(a), 1, expect.any(Number)] }]);
+    expect(seen[0]!.doubles![15]).toBeGreaterThanOrEqual(firstMs - 50);
+    // Nothing is written for it: the lane is one at rest.
+    expect(await sql(org, "SELECT attempts, next_at, last_error FROM _ember_gidx_lanes")).toEqual([{ attempts: 0, next_at: 0, last_error: null }]);
+  });
+
+  it("a bucket that refuses is named, too, with its reason", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    const seen = points(org);
+    let calls = 0;
+    network(org, async (x, pass) => (calls++ ? pass() : ({ ok: true, replies: x.calls.map(() => ({ ok: false, why: "old" })) } as unknown as Awaited<ReturnType<Receive>>)));
+    await run(org, "put", { addresses: [a] });
+    await delivered(org);
+    expect(await said(org)).toMatchObject({ failing: 0, retried: 1, lastFailure: { reason: "refused", bucket: bucketOf(a), error: expect.stringContaining("old: ") } });
+    expect(seen.map((p) => p.blobs.slice(5, 7))).toEqual([["refused", "old"]]);
+  });
+
+  it("a bucket that is only slow gets its time at the second attempt, beside 16 that hang, and from then on at the first", async () => {
+    const [org, { some, other }] = [fresh(), spread(16)];
+    const down = new Set(some.map(bucketOf));
+    let calls = 0;
+    network(org, async (a, pass) => {
+      if (down.has(a.b)) return new Promise(() => {});
+      calls++;
+      await sleep(600);
+      return pass();
+    });
+    // The 16 had the whole time, so they hang.
+    Object.assign(INDEX_SENDER, { firstMs: 300, timeoutMs: 300 });
+    await run(org, "put", { addresses: some });
+    await until(async () => expect((await said(org)).failing).toBe(16));
+    Object.assign(INDEX_SENDER, { firstMs: 200, timeoutMs: 5000 });
+    await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0");
+    await again(org);
+    const t = Date.now();
+    const [id] = (await run(org, "put", { addresses: [other] })) as [string];
+    // Cut off (it lands all the same, but the shard does not hear of it), a backoff, its answer: it waited for none of the calls that hang.
+    await until(async () => expect((await said(org)).retried).toBe(1));
+    expect([calls, Date.now() - t < 200 + 1000 + 600 + 700]).toEqual([2, true]);
+    expect(await claims(other)).toEqual([org]);
+    const same = Array.from({ length: 4000 }, (_, i) => `w${i}-${org}@example.test`).find((x) => bucketOf(x) === bucketOf(other))!;
+    await run(org, "patch", { id, f: { address: same } });
+    await until(async () => expect(await claims(same)).toEqual([org]));
+    await until(async () => expect(await sql(org, `SELECT attempts FROM _ember_gidx_lanes WHERE b = ${bucketOf(other)}`)).toEqual([{ attempts: 0 }]));
+    expect([calls, (await said(org)).retried]).toEqual([3, 1]);
+  });
+
+  it("many that were cut off leave two slots to the others, and go after one that a bucket refused", async () => {
+    const [org, { some, other }] = [fresh(), spread(17)];
+    const [shed, ...cut] = some as [string, ...string[]];
+    const down = new Set(cut.map(bucketOf));
+    Object.assign(INDEX_SENDER, { firstMs: 150, timeoutMs: 1500 });
+    let [under, most, first] = [0, 0, true];
+    const order: number[] = [];
+    network(org, async (a, pass) => {
+      if (!first) order.push(a.b);
+      if (down.has(a.b)) {
+        if (first) return new Promise(() => {});
+        most = Math.max(most, ++under);
+        return new Promise(() => {});
+      }
+      if (first && a.b === bucketOf(shed)) return { ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 60_000 } as unknown as Awaited<ReturnType<Receive>>;
+      return pass();
+    });
+    await run(org, "put", { addresses: some });
+    // Nobody is tried again before all 17 failed.
+    await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1e15 WHERE attempts > 0");
+    await until(async () => {
+      await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1e15 WHERE attempts > 0");
+      expect((await said(org)).failing).toBe(17);
+    });
+    await sleep(200);
+    first = false;
+    await sql(org, `UPDATE _ember_gidx_lanes SET next_at = CASE b WHEN ${bucketOf(shed)} THEN 2 ELSE 1 END WHERE attempts > 0`);
+    await again(org);
+    await until(() => expect(under).toBeGreaterThan(0));
+    const t = Date.now();
+    await run(org, "put", { addresses: [other] });
+    await until(async () => expect(await claims(other)).toEqual([org]));
+    expect(Date.now() - t).toBeLessThan(1000);
+    expect(order[0]).toBe(bucketOf(shed));
+    expect(most).toBe(INDEX_SENDER.lanes - INDEX_SENDER.fresh);
+  });
+
+  it("the points go under the sample rate", () => {
+    const doubles: Array<number[] | undefined> = [];
+    setMetricsSink({ writeDataPoint: (p) => void doubles.push(p?.doubles) });
+    const e = { shard: "org:a", index: "boxes.by_address", bucket: 7, reason: "threw", errorCode: "Unavailable", attempts: 2, durationMs: 5 } as const;
+    recordDeliveryEvent({ EMBER_METRICS_SAMPLE: "0.25" }, e, () => 0.3);
+    expect(doubles).toEqual([]);
+    recordDeliveryEvent({ EMBER_METRICS_SAMPLE: "0.25" }, e, () => 0.2);
+    expect(doubles).toEqual([[...new Array(12).fill(0), 4, 7, 2, 5]]);
   });
 });
 

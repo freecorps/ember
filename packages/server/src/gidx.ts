@@ -125,7 +125,10 @@ export async function gidxDigests(secret: string): Promise<{ of(index: string, k
 const randomNonce = (): string => [...crypto.getRandomValues(new Uint8Array(12))].map((x) => x.toString(16).padStart(2, "0")).join("");
 /** The bytes of a row as it was read, near enough. */
 const rowBytes = (r: SqlRow): number => Object.values(r).reduce<number>((n, x) => n + (typeof x === "string" || x instanceof Uint8Array ? x.length : 8), 0);
-const laneKey = (index: string, b: number): string => `${index}/${b}`;
+/** No lane: `work`'s default. */
+const NONE: ReadonlySet<string> = new Set();
+/** The name of a lane, an index in a bucket. */
+export const gidxLane = (index: string, b: number): string => `${index}/${b}`;
 const flag = (x: boolean): number => (x ? 1 : 0);
 
 // ------------------------------------------------------------------------------------------------ the source shard
@@ -158,8 +161,11 @@ type IndexState = { epoch: string; build: number; since: number };
 type Job = { index: string | null; b: number | null; build: number; cursor: number | null; open: Uint8Array | null };
 type Bound = GidxIndex & { layout: Layout; select: string };
 
-/** A lane with something to send, not before `nextAt`: 0, unless its last call failed. `hung`: that one got no answer, else it was refused. */
-export type GidxWork = { index: string; b: number; nextAt: number; hung?: true };
+/**
+ * A lane with something to send, not before `nextAt`: 0, unless its last call failed. `hung`: that one got no answer, else it was refused.
+ * `cut`: it got none in a short time only (the caller's own list, by `gidxLane`), so the bucket may be slow and well.
+ */
+export type GidxWork = { index: string; b: number; nextAt: number; hung?: true; cut?: true };
 
 export type GidxSourceOptions = {
   manifest: SchemaManifest;
@@ -350,19 +356,20 @@ export class GidxSource {
   }
 
   /**
-   * The lanes with something to send and no call in flight, in three groups. First up to `limit` of those that a bucket
-   * refused, the soonest first: it says `complete: false` only until their next call is due (§3.5). Then up to `limit` that did not
-   * fail, and of them first the ones to be opened: no resend's page matters before a bucket knows of it. Then up to `hung`
+   * The lanes with something to send and no call in flight, in four groups. First up to `limit` of those that a bucket
+   * refused, the soonest first: it says `complete: false` only until their next call is due (§3.5). Then up to `limit` of `cut`, the
+   * soonest first. Then up to `limit` that did not
+   * fail, and of them first the ones to be opened: no resend's page matters before a bucket knows of it. Then up to `hung` of the others
    * that got no answer, the soonest first: counted apart, so that they hide no lane of a bucket that answers (§3.3).
    */
-  work(limit = Infinity, hung = limit): GidxWork[] {
+  work(limit = Infinity, hung = limit, cut: ReadonlySet<string> = NONE): GidxWork[] {
     if (!this.hasTables()) return [];
     const job = this.job();
     const states = this.states();
-    const free = (index: string, b: number) => this.target(index) > 0 && !this.inFlight.has(laneKey(index, b));
+    const free = (index: string, b: number) => this.target(index) > 0 && !this.inFlight.has(gidxLane(index, b));
     const lanes = new Map<string, GidxWork>();
-    const add = (index: string, b: number) => void (free(index, b) && lanes.set(laneKey(index, b), { index, b, nextAt: 0 }));
-    const well = (index: string, b: number) => void (!lanes.has(laneKey(index, b)) && !this.lane(index, b)?.nextAt && add(index, b));
+    const add = (index: string, b: number) => void (free(index, b) && lanes.set(gidxLane(index, b), { index, b, nextAt: 0 }));
+    const well = (index: string, b: number) => void (!lanes.has(gidxLane(index, b)) && !this.lane(index, b)?.nextAt && add(index, b));
     // One more for each that a call in flight, or the resend in progress, takes out.
     const most = (n: number) => (n === Infinity ? -1 : n + this.inFlight.size + 1);
     const some = (where: string, index: string) => this.exec(`SELECT b FROM _ember_gidx_lanes WHERE index_id = ? AND ${where} AND next_at = 0 LIMIT ?`, index, most(limit));
@@ -380,15 +387,17 @@ export class GidxSource {
       well(at[1], at[0]);
     }
     for (const { id } of this.indexes) if (lanes.size < limit && told(id)) for (const r of some("more = 1 AND owed = 0", id)) if (jobOf(id) !== Number(r.b)) add(id, Number(r.b));
-    const failed = (hung: boolean, limit: number): GidxWork[] => (limit ? this.indexes : []).flatMap(({ id }) => {
+    const cuts = [...cut].map((k) => ({ index: k.slice(0, k.lastIndexOf("/")), b: Number(k.slice(k.lastIndexOf("/") + 1)) }));
+    const failed = (hung: boolean, limit: number, isCut = false): GidxWork[] => (limit ? this.indexes : []).flatMap(({ id }) => {
       const rows = this.exec(
         `SELECT b, next_at FROM _ember_gidx_lanes l WHERE index_id = ?1 AND next_at > 0 AND hung = ?6 AND (ep = 0 OR b IN (SELECT value FROM json_each(?2))
-          OR EXISTS (SELECT 1 FROM _ember_gidx_out o WHERE o.b = l.b AND o.index_id = ?1) OR (?3 AND more = 1 AND owed = 0 AND b IS NOT ?4)) ORDER BY next_at LIMIT ?5`,
+          OR EXISTS (SELECT 1 FROM _ember_gidx_out o WHERE o.b = l.b AND o.index_id = ?1) OR (?3 AND more = 1 AND owed = 0 AND b IS NOT ?4)) AND (b IN (SELECT value FROM json_each(?7))) = ?8 ORDER BY next_at LIMIT ?5`,
         id, JSON.stringify(paged.filter(([i]) => i === id).map(([, b]) => b)), flag(told(id)), jobOf(id), most(limit), flag(hung),
+        JSON.stringify(hung ? cuts.filter((c) => c.index === id).map((c) => c.b) : []), flag(isCut),
       );
-      return rows.filter((r) => free(id, Number(r.b))).map((r): GidxWork => ({ index: id, b: Number(r.b), nextAt: Number(r.next_at), ...(hung ? { hung } : {}) }));
+      return rows.filter((r) => free(id, Number(r.b))).map((r): GidxWork => ({ index: id, b: Number(r.b), nextAt: Number(r.next_at), ...(hung ? { hung } : {}), ...(isCut ? { cut: true } : {}) }));
     }).sort((x, y) => x.nextAt - y.nextAt).slice(0, limit);
-    return [...failed(false, limit), ...lanes.values(), ...failed(true, hung)];
+    return [...failed(false, limit), ...(cut.size ? failed(true, limit, true) : []), ...lanes.values(), ...failed(true, hung)];
   }
 
   /**
@@ -396,7 +405,7 @@ export class GidxSource {
    * Ends with `answer` or `failed`.
    */
   call(index: string, b: number, v: number): GidxCall | null {
-    const k = laneKey(index, b);
+    const k = gidxLane(index, b);
     if (!this.hasTables() || this.inFlight.has(k)) return null;
     const mine = this.byId.get(index);
     if (!mine || !this.target(index)) return null;
@@ -453,13 +462,13 @@ export class GidxSource {
   /** Whether `answer` will be one statement at most, which needs no transaction around it: the usual batch. */
   answersInOne(call: GidxCall, reply: GidxReply): boolean {
     const lane = this.lane(call.index, call.b);
-    return reply.ok && call.kind === "batch" && !!lane && lane.more === call.more && !lane.attempts && !this.inFlight.get(laneKey(call.index, call.b))?.page;
+    return reply.ok && call.kind === "batch" && !!lane && lane.more === call.more && !lane.attempts && !this.inFlight.get(gidxLane(call.index, call.b))?.page;
   }
 
   /** The bucket's answer to `call`. `epoch`: the engine's, for a bucket that says this shard went back. */
   answer(call: GidxCall, reply: Exclude<GidxReply, { why: "old" } | { why: "secret" }>, epoch: string): void {
     const { index, b } = call;
-    const k = laneKey(index, b);
+    const k = gidxLane(index, b);
     const mine = this.inFlight.get(k);
     if (mine?.call !== call) return;
     this.inFlight.delete(k);
@@ -503,7 +512,7 @@ export class GidxSource {
    * row). One statement. `error` must not hold a key (§3.9).
    */
   failed(call: GidxCall, error: string, nextAt: (attempts: number) => number, refused = false): void {
-    const k = laneKey(call.index, call.b);
+    const k = gidxLane(call.index, call.b);
     if (this.inFlight.get(k)?.call !== call) return;
     this.inFlight.delete(k);
     const at = nextAt((this.lane(call.index, call.b)?.attempts ?? 0) + 1);
@@ -575,7 +584,7 @@ export class GidxSource {
         bytes += rowBytes(r);
         const b = key && gidxBucketOf(i.id, key, this.o.buckets);
         if (b === null || (job.b !== null && job.b !== b)) continue;
-        const k = laneKey(i.id, b);
+        const k = gidxLane(i.id, b);
         const pairs = lanes.get(k);
         if (pairs) pairs.push({ key: key!, id: r._id as string });
         else lanes.set(k, [{ key: key!, id: r._id as string }]);
