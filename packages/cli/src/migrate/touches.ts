@@ -1406,20 +1406,20 @@ export class Database {
       return x.properties.some((p) => (ts.isPropertyAssignment(p) ? this.holds(p.initializer) : ts.isSpreadAssignment(p) ? this.holds(p.expression) : ts.isShorthandPropertyAssignment(p) ? this.holds(p.name) : false));
     return !this.callback(x) && this.mayHold(this.a.checker.getTypeAtLocation(x), x, 2);
   }
-  /** Whether a value of the type may hold a ctx, up to `depth` levels in: a ctx, a function (made with one), or no type. */
-  private mayHold(t: ts.Type, at: ts.Node, depth: number): boolean {
+  /** Whether a value of the type may hold a ctx, up to `depth` levels in: a ctx, a function (made with one), or no type (`unknown`). */
+  mayHold(t: ts.Type, at: ts.Node, depth: number, unknown = true): boolean {
     const { checker } = this.a;
-    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) return !(t.flags & ts.TypeFlags.StringLike);
-    if (t.isUnion()) return t.types.some((x) => this.mayHold(x, at, depth));
-    if (t.isIntersection()) return !t.types.some((x) => x.flags & VALUE) && t.types.some((x) => this.mayHold(x, at, depth));
+    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) return unknown && !(t.flags & ts.TypeFlags.StringLike);
+    if (t.isUnion()) return t.types.some((x) => this.mayHold(x, at, depth, unknown));
+    if (t.isIntersection()) return !t.types.some((x) => x.flags & VALUE) && t.types.some((x) => this.mayHold(x, at, depth, unknown));
     if (!(t.flags & ts.TypeFlags.Object)) return false;
     const args = (t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference) : [];
     // (After those it declares comes its own `this`.)
-    if (args.slice(0, checker.isTupleType(t) ? undefined : ((t as ts.TypeReference).target?.typeParameters?.length ?? 0)).some((x) => this.mayHold(x, at, depth))) return true;
+    if (args.slice(0, checker.isTupleType(t) ? undefined : ((t as ts.TypeReference).target?.typeParameters?.length ?? 0)).some((x) => this.mayHold(x, at, depth, unknown))) return true;
     if (checker.isArrayType(t) || checker.isTupleType(t) || this.isOfLibrary(t)) return t.getCallSignatures().length > 0;
     if (t.getCallSignatures().length || OF_CTX.some((k) => t.getProperty(k))) return true;
     if (!depth) return false;
-    return [...t.getProperties().map((p) => checker.getTypeOfSymbolAtLocation(p, at)), ...checker.getIndexInfosOfType(t).map((i) => i.type)].some((x) => this.mayHold(x, at, depth - 1));
+    return [...t.getProperties().map((p) => checker.getTypeOfSymbolAtLocation(p, at)), ...checker.getIndexInfosOfType(t).map((i) => i.type)].some((x) => this.mayHold(x, at, depth - 1, unknown));
   }
   /** Whether `d`, that `x` names and is no variable of the app, is an object that may be changed: `Box.count++`, `config.n++`. */
   /** `globalThis.hits`: a variable that everything has, and that the language does not. */

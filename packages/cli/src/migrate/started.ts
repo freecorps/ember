@@ -32,6 +32,7 @@ import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isF
 import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
 import { testOf } from "./held.ts";
+import { LeftUnderWay } from "./left.ts";
 import { ownCtx } from "./own-ctx.ts";
 import { clash, Database, type SharedRow } from "./touches.ts";
 
@@ -101,6 +102,7 @@ const isMarked = (f: FnNode): boolean => {
 export class StartedCalls {
   private readonly a: Analysis;
   private readonly db: Database;
+  private readonly left: LeftUnderWay;
   private readonly found = new Map<FnNode, Started[]>();
   /** The sets that two calls of a list add to. */
   private readonly adds = new Map<ts.Node, { root: Candidate; n: ts.Node; x: ts.Node }>();
@@ -117,6 +119,7 @@ export class StartedCalls {
   constructor(a: Analysis) {
     this.a = a;
     this.db = new Database(a);
+    this.left = new LeftUnderWay(a, this.db);
     this.awaits = new Awaits(a, new Set());
   }
 
@@ -150,6 +153,8 @@ export class StartedCalls {
         const then = isSettle(n) ? a.thenStays(n as ts.CallExpression) : undefined;
         if (then) this.add(root, n, "calls", then.why, n);
         if (ts.isCallExpression(n) && waits) this.call(n, root, gives);
+        const left = (ts.isCallExpression(n) || ts.isNewExpression(n)) && !a.typeless ? this.left.why(n) : undefined;
+        if (left) this.add(root, n, "calls", left, n);
         if (ts.isExpression(n) && waits && this.holds(n)) this.taken(n, n, root, gives);
       });
       if (!c.parent) this.names(root);

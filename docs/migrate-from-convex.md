@@ -95,9 +95,17 @@ Everything else stays:
 | `ids.forEach(async (id) => { await ctx.db.patch(id, ...) })` | nothing waits for them, and each now ends before the next line | `for (const id of ids) await ctx.db.patch(id, ...)` |
 | `list.map((x) => check(ctx, x))`, where nothing shows that `list` is an array | another `map` may keep the Promises | `[...list].map(...)` |
 | `const ps = [check(ctx), log(ctx)]; await Promise.all(ps);` in a `try`, or in a function that is called in one | in Convex the others had started when one throws, and what they write stays; one after the other, they have not. A list that is written in the `Promise.all` itself becomes `runAll` (below) | the list inside the `Promise.all`, `await` each in turn, or leave the `catch` out |
+| `void note(ctx)`, where `note` stays async (it awaits what is no database's, or its `ctx` has no type) | it goes on after the function has ended (below) | `await note(ctx)`, or `ctx.scheduler.runAfter(0, internal.audit.note, {})` |
 | `for await (const x of given)` and `yield* given` | an iterator is read once, so it cannot be checked first | a query, an array written there, or a direct call of a generator that converts |
 
 A function that calls one of these without waiting for it stays async too. A `Promise.all` over a list that has a name gives a new array (`[...batch]`), so `batch.length = 0` after it empties only `batch`.
+
+**What a query or a mutation leaves under way with its `ctx` is a manual item** (code: `migrate/left.ts`; tests: `test/migrate-left-under-way.test.ts`). In Ember a `ctx` works until its function ends, and a function that is synchronous now ends without waiting for anything: of `void note(ctx)`, where `note` stays async, only the part before its first `await` that waits runs, and the rest is refused, so what it would have written is lost. The function that starts it stays async, with an item that names the call:
+
+- the call gives a Promise, and has the `ctx`: as an argument, a part of it (`ctx.db`), in an object, a list or an instance that was made with it (`new Log(ctx).add(...)`), or in a function that uses it (`wait().then(() => ctx.db.insert(...))`, `new Promise(...)`);
+- or the call runs a function of this kind for each of a list: `rows.forEach(async (row) => { await send(row); await ctx.db.patch(row._id, ...); })`.
+
+A name that is awaited on only some of the ways out (`const p = note(ctx); if (!id) return null; await p;`) keeps the function async for that `await`, with the same item as any other. Not items: a call that is synchronous now (`void ctx.db.insert(...)`, `ctx.scheduler.runAfter(...)`), one that has only what was read (`void send(id)`, a row, the identity's `subject`), and anything in an action, where the `ctx` goes on. A call whose result has the type `any` is not known to give a Promise, and a `ctx` that is put in an object after it was made (`box.ctx = ctx`) is not followed: look for those yourself.
 
 Run the codemod again on the Convex source, not on what it wrote: a call that is synchronous already no longer shows that it was a Promise. On its own output it converts nothing that the first run refused (at most it drops an `await` that a call which became synchronous no longer needs). A function that was never `async` and has to stay as it was (`const p = check(ctx); if (p) return p;`) gets a line above it, `// TODO(ember-migrate): stays as it was, ...`, which the next run reads. Delete the line once the function is changed.
 

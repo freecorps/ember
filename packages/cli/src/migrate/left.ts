@@ -1,0 +1,148 @@
+// What a query or a mutation leaves under way (#685). `void note(ctx, "lend")`, of an async function that stays one, goes on in
+// Ember after the function that started it has ended: its `ctx` is refused there, and what it would have written is lost by an
+// error that nobody sees. In Convex it goes on too, as far as it gets. So a function does not become synchronous when it gives
+// the `ctx`, or something that holds it, to what gives a Promise.
+//
+// Nothing is asked of what waits for that Promise: a function that awaits it, returns it, or has it in a `Promise.all` or in a
+// name that it awaits on some way out, stays async for that already. In one that becomes synchronous nothing can wait.
+//
+// What holds the `ctx` is read from where the value comes (`holds`); a type only says what cannot: a text, a document.
+import ts from "typescript";
+import { type Analysis, type FnNode, isFnNode, norm, skipOuter } from "./analyze.ts";
+import { QUERY_TERMINALS } from "./apis.ts";
+import type { Database } from "./touches.ts";
+
+/** What Ember has on a ctx, and refuses when its function has ended. */
+const PARTS = new Set(["db", "innerDb", "auth", "storage", "scheduler", "runQuery", "runMutation", "runAction", "vectorSearch", "meta"]);
+const ANY = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+
+export class LeftUnderWay {
+  private readonly known = new Map<ts.Node, boolean>();
+  private readonly capturing = new Map<FnNode, boolean>();
+  private readonly a: Analysis;
+  private readonly db: Database;
+  constructor(a: Analysis, db: Database) {
+    this.a = a;
+    this.db = db;
+  }
+
+  /** What `n`, in a function that is synchronous now, starts with the ctx and leaves: the sentence after "calls". */
+  why(n: ts.CallExpression | ts.NewExpression): string | undefined {
+    const { a } = this;
+    const args = n.arguments ?? [];
+    // (`rows.forEach(async (row) => { ... })`: whoever runs it, nothing here waits for it.)
+    const each = args.find((x) => {
+      const f = a.callbackOf(x);
+      return !!f && !(f as ts.FunctionDeclaration).asteriskToken && a.candidates.has(f) && !a.sync.has(f) && this.isGiven(x);
+    });
+    if (!each && !(this.isPromise(n) && [...args, ...this.on(n)].some((x) => this.isGiven(x)))) return undefined;
+    return `\`${norm(n, 60)}\`, which ${each ? "runs a function that waits, and has" : "has"} the \`ctx\`, and does not wait for it: in Ember the \`ctx\` works only until this function ends, so what goes on after it is refused, and what it would write is lost. Await it, or start it with \`ctx.scheduler.runAfter(0, ...)\``;
+  }
+  private isPromise(n: ts.CallExpression | ts.NewExpression): boolean {
+    return this.a.classify(n).k === "promise";
+  }
+  /** What a call is of, besides its arguments: `log` of `log.add(x)`, the function that is written there or in the one around it. */
+  private *on(n: ts.CallExpression | ts.NewExpression): Generator<ts.Expression> {
+    const callee = skipOuter(n.expression);
+    if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) yield callee.expression;
+    else yield callee;
+  }
+  private isGiven(x: ts.Expression): boolean {
+    return this.holds(ts.isSpreadElement(x) ? x.expression : x);
+  }
+
+  /** Whether the value of `e` may hold the ctx, a part of it, or what was made with one. */
+  private holds(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    const hit = this.known.get(x);
+    if (hit !== undefined) return hit;
+    this.known.set(x, false); // (`a = a.next()`: what the rest of it is)
+    const out = this.isHolder(x);
+    this.known.set(x, out);
+    return out;
+  }
+  private isHolder(x: ts.Expression): boolean {
+    const { a } = this;
+    if (isFnNode(x)) return this.captures(x);
+    const path = a.ctxPath(x);
+    if (path) return path.length === 1 || PARTS.has(path[1]!) || (!this.isAny(x) && this.mayHold(x));
+    if (ts.isConditionalExpression(x)) return this.holds(x.whenTrue) || this.holds(x.whenFalse);
+    if (ts.isBinaryExpression(x)) return this.holds(x.left) || this.holds(x.right);
+    if (ts.isArrayLiteralExpression(x)) return x.elements.some((y) => this.isGiven(y));
+    if (ts.isObjectLiteralExpression(x))
+      return x.properties.some((p) => {
+        if (ts.isPropertyAssignment(p)) return this.holds(p.initializer);
+        if (ts.isShorthandPropertyAssignment(p)) return this.holds(p.name);
+        return ts.isSpreadAssignment(p) ? this.holds(p.expression) : ts.isMethodDeclaration(p) && this.captures(p);
+      });
+    if (x.kind === ts.SyntaxKind.ThisKeyword) return this.isInstance(x);
+    if (!this.mayHold(x)) return false;
+    if (ts.isAwaitExpression(x)) return this.holds(x.expression);
+    if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) return this.holds(x.expression);
+    if (ts.isNewExpression(x) || ts.isCallExpression(x)) {
+      // (`ctx.db.get(id)`, `.collect()`: rows, also of an app without types.)
+      if (ts.isCallExpression(x) && this.isRow(x)) return false;
+      return [...(x.arguments ?? []), ...this.on(x)].some((y) => this.isGiven(y));
+    }
+    return ts.isIdentifier(x) && this.isNamed(x);
+  }
+  private isNamed(x: ts.Identifier): boolean {
+    const { a } = this;
+    const d = a.declOf(x);
+    if (!d) return false;
+    if (isFnNode(d)) return this.captures(d);
+    let v: ts.Node = d;
+    while (ts.isBindingElement(v)) v = v.parent.parent;
+    // (Of a parameter only the type says something, and nothing when it is not known: `rows.map((row) => ...)`, `args.id`.)
+    if (ts.isParameter(v)) return this.db.mayHold(a.checker.getTypeAtLocation(x), x, 2, false);
+    if (!ts.isVariableDeclaration(v)) return false;
+    const of = ts.isVariableDeclarationList(v.parent) && ts.isForOfStatement(v.parent.parent) ? [v.parent.parent.expression] : (a.held.assigned(v) ?? (v.initializer ? [v.initializer] : []));
+    return of.some((y) => this.holds(y));
+  }
+  /** Whether a function uses, from outside of it, what holds the ctx. */
+  private captures(f: FnNode): boolean {
+    const hit = this.capturing.get(f);
+    if (hit !== undefined) return hit;
+    this.capturing.set(f, false);
+    let out = false;
+    const visit = (n: ts.Node): void => {
+      if (out || ts.isTypeNode(n)) return;
+      if (ts.isPropertyAccessExpression(n) && this.a.ctxPath(n)) return void (out = this.isOutside(n, f) && this.holds(n));
+      if (ts.isPropertyAccessExpression(n)) return visit(n.expression);
+      if (ts.isPropertyAssignment(n)) return visit(n.initializer);
+      if ((ts.isIdentifier(n) && !ts.isBindingElement(n.parent) && !ts.isVariableDeclaration(n.parent) && !ts.isParameter(n.parent)) || n.kind === ts.SyntaxKind.ThisKeyword) return void (out = this.isOutside(n, f) && this.holds(n as ts.Expression));
+      ts.forEachChild(n, visit);
+    };
+    ts.forEachChild(f, visit);
+    this.capturing.set(f, out);
+    return out;
+  }
+  /** Whether the name that `n` starts with is declared outside of `f`. */
+  private isOutside(n: ts.Node, f: FnNode): boolean {
+    let x = n;
+    while (ts.isPropertyAccessExpression(x)) x = skipOuter(x.expression);
+    if (!ts.isIdentifier(x)) return x.kind === ts.SyntaxKind.ThisKeyword && ts.isArrowFunction(f);
+    const d = this.a.declOf(x);
+    return !!d && !(d.getSourceFile() === f.getSourceFile() && d.pos >= f.pos && d.end <= f.end);
+  }
+
+  private isAny(x: ts.Expression): boolean {
+    return !!(this.a.checker.getTypeAtLocation(x).flags & ANY);
+  }
+  private mayHold(x: ts.Expression): boolean {
+    return this.db.mayHold(this.a.checker.getTypeAtLocation(x), x, 2);
+  }
+  /** What a call on the ctx gives is a row, or rows: not a query that goes on (`ctx.db.query("books").order("desc")`). */
+  private isRow(x: ts.CallExpression): boolean {
+    const segs = this.a.isSyncCtxCall(x) ? this.a.chain(x)! : undefined;
+    return this.a.isQueryTerminal(x) || (!!segs && (!segs.includes("query") || QUERY_TERMINALS.has(segs.at(-1)!)));
+  }
+  /** `this` of a class none of whose fields may hold one is no holder. */
+  private isInstance(x: ts.Expression): boolean {
+    let p: ts.Node = x;
+    while (!ts.isClassLike(p) && !ts.isObjectLiteralExpression(p) && !ts.isSourceFile(p)) p = p.parent;
+    if (!ts.isClassLike(p)) return !ts.isSourceFile(p);
+    const fields = p.members.flatMap((m): ts.Node[] => (ts.isPropertyDeclaration(m) ? [m] : ts.isConstructorDeclaration(m) ? m.parameters.filter((q) => ts.isParameterPropertyDeclaration(q, m)) : []));
+    return !!p.heritageClauses?.length || fields.some((m) => this.db.mayHold(this.a.checker.getTypeAtLocation(m), m, 2));
+  }
+}
