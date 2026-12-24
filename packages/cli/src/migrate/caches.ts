@@ -12,6 +12,7 @@ import { inType, isAsync, promiseText, isFnNode, keyOf, lazy, LOGICAL, norm, par
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
+import { OF_CONVEX } from "./touches.ts";
 
 type Holder = ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement;
 /** Where the cache is inside what a variable holds: `GET` for a map around it, and the name of each field. */
@@ -62,6 +63,7 @@ const picks = (t: ts.TypeReferenceNode, s: string | undefined): boolean | undefi
   const name = t.typeName.getText();
   const keys = t.typeArguments?.[1];
   if ((name !== "Pick" && name !== "Omit") || !keys || !isField(s)) return undefined;
+  if (s === ANY) return true;
   const all = ts.isUnionTypeNode(keys) ? keys.types : [keys];
   if (!all.every((k) => ts.isLiteralTypeNode(k) && ts.isStringLiteral(k.literal))) return undefined;
   return all.some((k) => ((k as ts.LiteralTypeNode).literal as ts.StringLiteral).text === s) === (name === "Pick");
@@ -77,8 +79,17 @@ const memberOf = (x: ts.ElementAccessExpression): string => {
   const key = skipOuter(x.argumentExpression);
   return ts.isStringLiteralLike(key) || ts.isNumericLiteral(key) ? key.text : ANY;
 };
+const isAccess = (n: ts.Node): n is ts.PropertyAccessExpression | ts.ElementAccessExpression => ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n);
 const accessOf = (n: ts.Node): ts.PropertyAccessExpression | undefined => (ts.isPropertyAccessExpression(n.parent) && n.parent.name === n ? n.parent : undefined);
 const exported = (v: ts.VariableDeclaration): boolean => ts.isVariableStatement(v.parent.parent) && !!ts.getModifiers(v.parent.parent)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+/** The first `this` of a function's own that `is` says yes to. */
+const thisIn = (f: ts.Node, is: (x: ts.Node) => boolean): ts.Node | undefined => {
+  const visit = (x: ts.Node): ts.Node | undefined => {
+    if (x.kind === ts.SyntaxKind.ThisKeyword && !inType(x) && is(x)) return x;
+    return x !== f && (ts.isFunctionDeclaration(x) || ts.isFunctionExpression(x) || ts.isClassLike(x)) ? undefined : ts.forEachChild(x, visit);
+  };
+  return visit(f);
+};
 const HARMLESS = new Set(["has", "delete", "clear", "keys"]);
 export const MODULE_WHY = "one isolate serves several shards, so one tenant's rows could answer another's call. Make it inside the function, or in a module-level `WeakMap` keyed by `ctx`";
 
@@ -194,13 +205,25 @@ export class Caches {
     const v = this.typeAt(t, [s], at);
     return v ? this.leads(v, rest, at) : "no";
   }
-  /** The paths that a type gives to one that starts by a name that was computed; undefined when it starts by one, or the type has none. */
-  private namedIn(t: ts.Type, [s, ...rest]: Path, at: ts.Node): Path[] | undefined {
-    if (s !== ANY || t.flags & ts.TypeFlags.Any || t.getStringIndexType()) return undefined;
-    const names = this.parts(t).flatMap((p) => this.a.checker.getPropertiesOfType(p)).filter((p) => this.leads(this.a.checker.getTypeOfSymbolAtLocation(p, at), rest, at) === "yes");
-    return names.length ? [...new Set(names.map((p) => p.name))].map((name) => [name, ...rest]) : undefined;
+  /** The names that a type has for what was written under one that was computed, but those of plain values; undefined when it says none. */
+  private namesIn(t: ts.Type, at: ts.Node): string[] | undefined {
+    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || t.getStringIndexType()) return undefined;
+    const names = this.parts(t).flatMap((p) => this.a.checker.getPropertiesOfType(p)).filter((p) => !this.isPlain(this.a.checker.getTypeOfSymbolAtLocation(p, at)));
+    return names.length ? [...new Set(names.map((p) => p.name))] : undefined;
   }
-  /** Whether `e` is a list, a map or a set, which has no field of the app's: `create: () => new Set<string>()` beside another. */
+  /**
+   * A text, a number, nothing: what no object can be. Any other type may be said of one that a computed name has put there
+   * (`Object.fromEntries(…) as Runs`): no member is left out for what its type says of it.
+   */
+  private isPlain(t: ts.Type): boolean {
+    const { Undefined, Null, Void, Never, StringLike, NumberLike, BigIntLike, BooleanLike, ESSymbolLike } = ts.TypeFlags;
+    return this.parts(t).every((p) => (p.isIntersection() ? p.types.some((q) => this.isPlain(q)) : !!(p.flags & (Undefined | Null | Void | Never | StringLike | NumberLike | BigIntLike | BooleanLike | ESSymbolLike))));
+  }
+  /** Whether a type says nothing of what it has: `any`, `object`, `{}`, a `T`, one with an index. */
+  private isOpen(t: ts.Type): boolean {
+    return this.parts(t).some((p) => !!(p.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.NonPrimitive | ts.TypeFlags.Instantiable)) || !!p.getStringIndexType() || (!!(p.flags & ts.TypeFlags.Object) && !p.getProperties().length && !p.getCallSignatures().length));
+  }
+  /** Whether `e` is a list, a map or a set by its type, which has no field of the app's: `create: () => new Set<string>()` beside another. */
   private isCollection(e: ts.Expression, [s]: Path): boolean {
     if (!isField(s) || s === ANY || /^\d+$/.test(s)) return false;
     const parts = this.parts(this.typeOf(e));
@@ -221,6 +244,8 @@ export class Caches {
     return pairs.every((r) => r && ts.isArrayLiteralExpression(r) && r.elements.length === 2 && !r.elements.some(ts.isSpreadElement)) ? pairs.map((r) => (r as ts.ArrayLiteralExpression).elements[1]!) : undefined;
   }
   private strays: { at: ts.Node | undefined } | undefined;
+  /** The reads of a member of a ctx, wherever it is by then, and whatever its type says there (`strayCtx`). */
+  private readonly ofCtx = new Set<ts.Node>();
   /**
    * The first place where the ctx of a handler or of a trigger goes where a member of it could be read without its name, so
    * that `onCtx` would not see it; undefined when there is none. What is accepted: `ctx.name` and `ctx["name"]`, another name
@@ -250,6 +275,7 @@ export class Caches {
       if (!ts.isObjectBindingPattern(name)) return stray(d);
       for (const el of name.elements) {
         const of = keyIn(el);
+        if (!key) this.ofCtx.add(el);
         if (el.dotDotDotToken) hold(el, key);
         else if (of === undefined) stray(el);
         else if (key && of === key) hold(el, "");
@@ -288,6 +314,12 @@ export class Caches {
       const x = outer(e);
       const p = x.parent;
       if (bad || inType(x)) return;
+      if (!key && isAccess(p) && p.expression === x) this.ofCtx.add(p);
+      // (A method has the object that it is called on: `ctx.log()`, `{ ctx, log() { return this.ctx[key]; } }`.)
+      if (!key && ts.isPropertyAccessExpression(p) && p.expression === x && !OF_CONVEX.has(p.name.text) && this.asksOther(p)) return stray(outer(p).parent);
+      const o = ts.isObjectLiteralElement(p) && ts.isObjectLiteralExpression(p.parent) ? p.parent : undefined;
+      const own = o?.properties.map((q) => this.asksItself(q, ANY)).find(Boolean);
+      if (own) return stray(own);
       if (ts.isPropertyAccessExpression(p) && p.expression === x) return key && p.name.text === key ? use(p, "") : undefined;
       if (ts.isElementAccessExpression(p) && p.expression === x) return memberOf(p) === ANY ? stray(p) : key && memberOf(p) === key ? use(p, "") : undefined;
       if (ts.isCallExpression(p) && p.expression !== x && a.isWrapDB(p)) return use(p, key);
@@ -351,6 +383,19 @@ export class Caches {
     this.a.eachFile(visit);
     return all;
   }
+  private said: Set<string> | undefined;
+  /** Every text of the app that may be worked out as a name: the literals, but those that only name a member there, and the members of its objects. */
+  private get texts(): Set<string> {
+    if (this.said) return this.said;
+    const all = (this.said = new Set<string>());
+    const visit = (n: ts.Node): void => {
+      if (ts.isStringLiteralLike(n) && !(ts.isElementAccessExpression(n.parent) && n.parent.argumentExpression === n) && !ts.isImportDeclaration(n.parent)) all.add(n.text);
+      if (ts.isObjectLiteralElementLike(n) && n.name && ts.isIdentifier(n.name)) all.add(n.name.text);
+      ts.forEachChild(n, visit);
+    };
+    this.a.eachFile(visit);
+    return all;
+  }
   private follow(root: ts.NewExpression | ts.PropertySignature, depth: number, seen: Set<ts.Node>): void {
     const c: Cache = { at: root, name: "", holders: new Map(), fields: new Map(), types: new Set(), touches: new Map(), starts: [], takes: [], asks: [], sees: [], value: undefined, lives: root.getSourceFile() };
     if (ts.isPropertySignature(root)) c.slot = root;
@@ -403,35 +448,51 @@ export class Caches {
       if (!isField(name) || name === ANY) return lost(root);
       const stray = this.strayCtx();
       if (stray) return lost(stray);
+      // (Of a ctx, whatever its type says there; of anything else, what has such a cache by its type.)
       const has = (e: ts.Node) => this.leads(a.checker.getTypeAtLocation(e), rest, e) !== "no";
+      const toCtx = (o: ts.Node) => ts.isObjectLiteralExpression(o) && this.isForCtx(o, path);
       for (const n of a.spelled(name)) {
         const p = n.parent;
         if (ts.isPropertyAccessExpression(p) && p.name === n) {
-          if (has(p)) use(p, path);
+          if (this.ofCtx.has(p) || has(p)) use(p, path);
         } else if (ts.isBindingElement(p) && (p.propertyName ?? p.name) === n && ts.isObjectBindingPattern(p.parent)) {
-          if (has(p.name)) bound(p, rest);
+          if (this.ofCtx.has(p) || has(p.name)) bound(p, rest);
         } else if ((ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && p.name === n && ts.isObjectLiteralExpression(p.parent)) {
-          if (has(ts.isPropertyAssignment(p) ? p.initializer : n)) literal(p.parent, path);
-        }
+          if (toCtx(p.parent) || has(ts.isPropertyAssignment(p) ? p.initializer : n)) literal(p.parent, path);
+        } else if ((ts.isMethodDeclaration(p) || ts.isAccessor(p)) && p.name === n && toCtx(p.parent)) lost(p);
       }
       for (const n of this.onObjects) {
         // (`{ ...ctx, ...runs }`, and what names no member that can be read here: `ctx["run"]`, `{ "run": x }`, `ctx[key]`.)
         if (ts.isSpreadAssignment(n)) {
-          if (!this.isCtx(n.expression) && this.leads(a.checker.getTypeAtLocation(n.expression), path, n) === "yes") from(n.expression, path);
+          if (this.isCtx(n.expression)) continue;
+          const t = a.checker.getTypeAtLocation(n.expression);
+          if (this.leads(t, path, n) === "yes") from(n.expression, path);
+          else if (this.isOpen(t) && toCtx(n.parent)) lost(n);
         } else if (ts.isElementAccessExpression(n)) {
           const at = skipOuter(n.argumentExpression);
-          if (ts.isStringLiteralLike(at) ? at.text === name && has(n) : this.isCtx(n.expression)) lost(n);
-        } else if (keyOf(n.name) === name && ts.isStringLiteralLike(n.name) && has(n.initializer)) literal(n.parent, path);
+          if (ts.isStringLiteralLike(at) ? at.text === name && (this.ofCtx.has(n) || has(n)) : this.isCtx(n.expression)) lost(n);
+        } else if (keyOf(n.name) === name && ts.isStringLiteralLike(n.name) && (toCtx(n.parent) || has(n.initializer))) literal(n.parent, path);
+      }
+      // (`Object.fromEntries(…) as Runs`: a name that `Runs` does not say may be on it too, if the app has it anywhere as a text.)
+      if (named) for (const n of this.ofCtx) {
+        const key = ts.isPropertyAccessExpression(n) ? n.name.text : ts.isElementAccessExpression(n) ? memberOf(n) : keyIn(n as ts.BindingElement);
+        const v = ts.isBindingElement(n) ? n.name : n;
+        if (key !== undefined && !named.has(key) && !OF_CONVEX.has(key) && this.texts.has(key) && !(ts.isBindingElement(n) && n.dotDotDotToken) && has(v)) lost(n);
       }
     };
+    /** The names that a type says of what is under computed ones, once it is on the ctx. */
+    let named: Set<string> | undefined;
+    const outs = new Map<ts.Node, Set<string>>();
     /** Where the value of `e` goes. */
     const out = (e: ts.Expression, path: Path): void => {
       const x = outer(e);
       const p = x.parent;
-      // (`out as Runs`: the type names what was written by a computed name.)
-      const named = this.namedIn(a.checker.getTypeAtLocation(x), path, x);
-      if (named) return named.forEach((q) => out(e, q));
+      const gone = outs.get(x) ?? new Set<string>();
+      if (gone.has(path.join("\n"))) return;
+      outs.set(x, gone.add(path.join("\n")));
       if (ts.isExpressionStatement(p) || testOf(x)) return;
+      // (`for (const n of run.names)`, of what is a list by its type: only a list has what that asks for.)
+      if (this.isCollection(x, path) && ((isAccess(p) && p.expression === x && (ts.isPropertyAccessExpression(p) ? p.name.text : memberOf(p)) !== path[0]) || (ts.isForOfStatement(p) && p.expression === x) || ts.isSpreadElement(p))) return;
       if (ts.isVariableDeclaration(p) || ts.isParameter(p)) return hold(p, path);
       if (ts.isPropertyDeclaration(p)) return inField(p);
       // (What an async function returns, awaited: neither a map nor an object is waited for.)
@@ -443,7 +504,12 @@ export class Caches {
         c.fields.set(p, path);
         return out(p.parent, [key, ...path]);
       }
-      if (ts.isSpreadAssignment(p)) return isField(path[0]) ? out(p.parent, path) : lost(p);
+      if (ts.isSpreadAssignment(p)) {
+        // (`{ ...ctx, ...runs }`: found by its names from there on, which the type says.)
+        const names = path[0] === ANY && this.isForCtx(p.parent, path) ? this.namesIn(a.checker.getTypeAtLocation(x), x) : undefined;
+        for (const m of names ?? []) (named ??= new Set()).add(m);
+        return names ? names.forEach((m) => out(p.parent, [m, ...path.slice(1)])) : isField(path[0]) ? out(p.parent, path) : lost(p);
+      }
       if (ts.isBinaryExpression(p)) {
         const op = p.operatorToken.kind;
         if (p.right === x && GIVES.has(op)) {
@@ -478,7 +544,7 @@ export class Caches {
     /** What gives `e` its value. */
     const from = (e: ts.Expression, path: Path): void => {
       const x = skipOuter(e);
-      if (isNull(x) || isUndefined(x) || this.isCollection(x, path)) return;
+      if (isNull(x) || isUndefined(x) || this.isCollection(x, path)) return; // (a list: what may be in its place is followed from there)
       if (ts.isNewExpression(x)) return ts.isIdentifier(x.expression) && MAPS.has(x.expression.text) && (path.some(isField) ? path[0] === GET : this.depth(x) === path.length) ? create(x, path) : lost(x);
       if (ts.isObjectLiteralExpression(x) && isField(path[0])) return literal(x, path);
       if (ts.isAwaitExpression(x)) return from(x.expression, path);
@@ -517,6 +583,8 @@ export class Caches {
       made.add(x);
       const [key, ...rest] = path;
       for (const p of x.properties) {
+        const of = this.asksItself(p, key);
+        if (of) lost(of);
         if (ts.isSpreadAssignment(p)) from(p.expression, path);
         else if (keyOf(p.name) === undefined) lost(p);
         else if (key !== ANY && keyOf(p.name) !== key) continue;
@@ -533,21 +601,23 @@ export class Caches {
     const element = (p: ts.ElementAccessExpression, path: Path): void => {
       const key = memberOf(p);
       const [name, ...rest] = path;
-      if (key !== ANY && name !== ANY && key !== name) return;
+      if (key !== ANY && name !== ANY && key !== name) return ts.isCallExpression(outer(p).parent) && (outer(p).parent as ts.CallExpression).expression === outer(p) ? lost(outer(p).parent) : undefined;
       if ((c.slot && !rest.length) || !first(p, path)) return c.slot && !rest.length ? lost(p) : undefined;
       const x = outer(p);
       const w = x.parent;
       if (ts.isDeleteExpression(w)) return void (c.resets = true);
       if (!ts.isBinaryExpression(w) || w.left !== x || writeOf(x) === undefined) return out(p, rest);
       if (!GIVES.has(w.operatorToken.kind)) return lost(w);
+      // (`run[key] = new Set()`, where it is by its name.)
+      const put = skipOuter(w.right);
+      if (key === ANY && name !== ANY && ts.isNewExpression(put) && !this.isMap(put)) return lost(w);
       from(w.right, rest);
       out(w, rest);
     };
     const hold = (v: ts.VariableDeclaration | ts.ParameterDeclaration, path: Path): void => {
       if (ts.isIdentifier(v.name)) {
-        if (this.isCollection(v.name, path)) return;
-        const named = this.namedIn(a.checker.getTypeAtLocation(v.name), path, v);
-        if (named) return named.forEach((q) => hold(v, q));
+        // (What else is given to a list has no such field. What is done with it is asked: its type may not be what it is.)
+        if (this.isCollection(v.name, path)) return first(v, path) ? parts(v, path) : undefined;
       }
       if (!first(v, path)) return;
       holds(v, path);
@@ -591,11 +661,16 @@ export class Caches {
       let named = false;
       for (const el of v.name.elements) {
         if (!ts.isBindingElement(el)) continue;
-        const name = el.dotDotDotToken ? key : keyIn(el);
-        if (el.dotDotDotToken ? named : name !== undefined && name !== key) continue;
+        // (Of what is under a computed name, each may be it.)
+        if (el.dotDotDotToken) {
+          if (!named) bound(el, path);
+          continue;
+        }
+        const name = keyIn(el);
         if (name === undefined) return lost(el);
-        named = true;
-        bound(el, el.dotDotDotToken ? path : rest);
+        if (key === ANY ? this.isPlain(a.checker.getTypeAtLocation(el.name)) : name !== key) continue;
+        named = key !== ANY;
+        bound(el, rest);
       }
     };
     const bound = (el: ts.BindingElement, inner: Path): void => {
@@ -607,21 +682,20 @@ export class Caches {
       parts(el, inner);
     };
     const returned = (f: FnNode, path: Path): void => {
-      const type = a.checker.getSignatureFromDeclaration(f)?.getReturnType();
-      const named = type && this.namedIn(type, path, f);
-      if (named) return named.forEach((q) => returned(f, q));
       if (!first(f, path)) return;
       holds(f, path);
       if (f.type) note(f.type, path);
-      for (const r of a.returnsOf(f)) if (r) from(r, path);
-      const all = this.entriesOf(f);
-      if (all && path[0] === "1") return out(all, [ANY, ...path.slice(1)]);
-      const by = a.runOf(f);
-      const isInput = !!by?.built && a.callers.isInput(f) && path[0] === "ctx" && path.length > 1;
-      if (isInput) onCtx(path.slice(1));
+      const all = path[0] === "1" ? this.entriesOf(f) : undefined;
+      const by = all ? null : a.runOf(f);
+      // (`customCtx((ctx) => ({ run }))` gives what is on the ctx; any other `input`, an object that has it.)
+      const isOnlyCtx = a.callers.givesOnlyCtx(f);
+      const isInput = !!by?.built && a.callers.isInput(f) && (isOnlyCtx ? isField(path[0]) : path[0] === "ctx" && path.length > 1);
       const calls = by && (isInput || !by.built) ? by.calls : null;
-      if (!calls) return fail(`\`${a.nameOf(f)}\` (${a.where(f)}) returns it, and not every call of it can be followed`);
-      for (const call of calls) out(call, path);
+      if (!calls && !all) fail(`\`${a.nameOf(f)}\` (${a.where(f)}) returns it, and not every call of it can be followed`);
+      for (const r of a.returnsOf(f)) if (r) from(r, path);
+      if (isInput) onCtx(isOnlyCtx ? path : path.slice(1));
+      if (all) return out(all, [ANY, ...path.slice(1)]);
+      for (const call of calls ?? []) out(call, path);
     };
     /** A type that says what it is: rewritten, and everything else of that type followed too. */
     const note = (t: ts.TypeNode, path: Path): void => {
@@ -643,7 +717,7 @@ export class Caches {
     };
     const members = (ms: ts.NodeArray<ts.TypeElement>, [s, ...rest]: Path): void => {
       for (const m of ms) {
-        if (!m.name || keyOf(m.name) !== s) continue;
+        if (!m.name || (s === ANY ? this.leads(a.checker.getTypeAtLocation(m), rest, m) !== "yes" : keyOf(m.name) !== s)) continue;
         if (!ts.isPropertySignature(m) || !m.type) return lost(m);
         if (!first(m, rest)) continue;
         c.fields.set(m, rest);
@@ -673,7 +747,7 @@ export class Caches {
       if (ts.isTypeReferenceNode(p) && WHOLE.has(p.typeName.getText())) return typed(p, path);
       const picked = ts.isTypeReferenceNode(p) && p.typeArguments?.[0] === t ? picks(p, path[0]) : undefined;
       if (picked !== undefined) return picked ? typed(p as ts.TypeNode, path) : undefined;
-      if (ts.isIndexedAccessTypeNode(p) && p.objectType === t && indexOf(p) !== undefined) return indexOf(p) === path[0] ? typed(p as ts.TypeNode, path.slice(1)) : undefined;
+      if (ts.isIndexedAccessTypeNode(p) && p.objectType === t && indexOf(p) !== undefined) return indexOf(p) === path[0] || path[0] === ANY ? typed(p as ts.TypeNode, path.slice(1)) : undefined;
       if (ts.isTypeReferenceNode(p) && MAPS.has(p.typeName.getText()) && p.typeArguments?.[1] === t) return typed(p, [GET, ...path]);
       if (ts.isNewExpression(p) && p.typeArguments?.[1] === t) return create(p, [GET, ...path]);
       if ((ts.isAsExpression(p) || ts.isSatisfiesExpression(p)) && p.type === t) {
@@ -723,7 +797,8 @@ export class Caches {
       const m = p.name.text;
       if (isField(path[0])) {
         const rest = path.slice(1);
-        if ((m !== path[0] && (path[0] !== ANY || this.leads(a.checker.getTypeAtLocation(p), rest, p) === "no")) || !first(p, path)) return;
+        if (path[0] === ANY ? this.isPlain(a.checker.getTypeAtLocation(p)) : m !== path[0]) return this.asksOther(p) ? lost(outer(p).parent) : undefined;
+        if (!first(p, path)) return;
         known.add(p.name);
         if (c.slot && !rest.length) return slotUse(p);
         const x = outer(p);
@@ -848,6 +923,7 @@ export class Caches {
   private isLeft(v: ts.ParameterDeclaration | ts.VariableDeclaration | ts.BindingElement, path: Path, seen = new Set<string>()): boolean {
     const a = this.a;
     if (!isField(path[0])) return true; // (What it leads to: no map, and nothing in one, is sent.)
+    if (path.includes(ANY)) return false;
     const key = `${a.where(v)} ${v.pos} ${path.join("\n")}`;
     if (seen.has(key)) return true;
     seen.add(key);
@@ -880,6 +956,46 @@ export class Caches {
       return !to || this.isLeft(to, [name, ...rest], seen);
     };
     return a.refsOf(v as ts.VariableDeclaration).every((r) => isKept(r, path));
+  }
+  /** Whether an object that is written out is a ctx, or is put on one: a copy, what an `input` gives, what is given where a type has `path` on it. */
+  private isForCtx(o: ts.ObjectLiteralExpression, path: Path): boolean {
+    const { a } = this;
+    if (o.properties.some((p) => ts.isSpreadAssignment(p) && this.isCtx(p.expression))) return true;
+    const at = outer(o).parent;
+    if (ts.isPropertyAssignment(at) && keyOf(at.name) === "ctx") return true;
+    const f = ts.isReturnStatement(at) ? fnOf(at) : isFnNode(at) ? at : undefined;
+    if (f && a.callers.isInput(f)) return true;
+    const t = path[0] === ANY ? undefined : a.checker.getContextualType(o);
+    return !!t && this.leads(t, path, o) !== "no";
+  }
+  /** Where the member `p` of an object asks for the whole object, or for `key` of it, by `this`. */
+  private asksItself(p: ts.ObjectLiteralElementLike, key: string | undefined): ts.Node | undefined {
+    const e = ts.isPropertyAssignment(p) ? skipOuter(p.initializer) : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
+    if (e ? !ts.isFunctionExpression(e) : ts.isSpreadAssignment(p)) return e && !ts.isArrowFunction(e) && this.mayUseThis(e) ? p : undefined;
+    const at = thisIn(e ?? p, (x) => !(ts.isPropertyAccessExpression(x.parent) && x.parent.name.text !== key && key !== ANY));
+    return at && ts.isPropertyAccessExpression(at.parent) ? at.parent : at;
+  }
+  /** Whether what `e` gives is a function that may ask for the object it is called on. (One of a package knows no name of the app's.) */
+  private mayUseThis(e: ts.Expression): boolean {
+    const { a } = this;
+    if (!a.checker.getTypeAtLocation(e).getCallSignatures().length) return false;
+    const fns = a.heldAt(e);
+    if (fns) return fns.some((f) => !!thisIn(f, () => true));
+    return a.checker.getTypeAtLocation(e).getCallSignatures().some((s) => !s.declaration || a.inProject(s.declaration));
+  }
+  /**
+   * Whether what is done with another member of the object may ask for the whole of it: a method that is called, which has it as
+   * `this`, or a function that is put there. A list gives what is in it to its methods too: `pair.map(count)`.
+   */
+  private asksOther(p: ts.PropertyAccessExpression): boolean {
+    const { a } = this;
+    const x = outer(p);
+    const w = x.parent;
+    if (ts.isBinaryExpression(w) && w.left === x && writeOf(x) !== undefined) return this.mayUseThis(w.right);
+    if (!ts.isCallExpression(w) || w.expression !== x || a.ctxPath(p)) return false;
+    const d = a.declOf(p.name);
+    if (d && a.program.isSourceFileDefaultLibrary(d.getSourceFile())) return p.name.text !== "hasOwnProperty";
+    return this.mayUseThis(p);
   }
   private isMap(e: ts.Expression): boolean {
     return this.parts(this.a.checker.getTypeAtLocation(e)).some((p) => MAPS.has(p.getSymbol()?.name ?? ""));
@@ -1000,7 +1116,7 @@ export class Caches {
     if (ts.isParenthesizedTypeNode(t)) return this.dig(t.type, path);
     if (ts.isUnionTypeNode(t) || ts.isIntersectionTypeNode(t)) return t.types.map((y) => this.dig(y, path)).find(Boolean);
     const [s, ...rest] = path;
-    const inside = (ms: ts.NodeArray<ts.TypeElement>) => this.dig(ms.map((m) => (ts.isPropertySignature(m) && keyOf(m.name) === s ? m.type : undefined)).find(Boolean), rest);
+    const inside = (ms: ts.NodeArray<ts.TypeElement>) => ms.map((m) => (ts.isPropertySignature(m) && (s === ANY || keyOf(m.name) === s) ? this.dig(m.type, rest) : undefined)).find(Boolean);
     if (ts.isTypeLiteralNode(t)) return isField(s) ? inside(t.members) : undefined;
     if (ts.isIndexedAccessTypeNode(t)) return indexOf(t) === undefined ? undefined : this.dig(t.objectType, [indexOf(t)!, ...path]);
     if (ts.isTupleTypeNode(t)) return isField(s) ? this.dig(t.elements[Number(s)], rest) : undefined;

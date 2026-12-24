@@ -645,11 +645,15 @@ export class StartedCalls {
   addsOnly(n: ts.Node): boolean {
     return this.db.addsOnly(n);
   }
+  /** The one function that `callee` calls, when nothing in the app puts another in its place. */
+  only(callee: ts.Expression): FnNode | undefined {
+    return this.db.only(callee);
+  }
   leavesCtx(n: ts.Node): boolean {
     return this.db.leavesCtx(n);
   }
-  keepsCtx(n: ts.Node, all = false): ts.Node | undefined {
-    return this.db.keepsCtx(n, all);
+  keepsCtx(n: ts.Node): ts.Node | undefined {
+    return this.db.keepsCtx(n);
   }
   /** Whether Convex does `n` whole where it is called too: a call on the ctx. Only its error comes later. */
   isAtOnce(n: ts.Expression): boolean {
@@ -820,6 +824,7 @@ export class StartedCalls {
   }
   private before(root: Candidate, n: ts.CallExpression, at: ts.Node): void {
     const [on, where] = this.placed(root, n, at);
+    if (norm(at, 60) === norm(n, 60)) return this.add(root, on, "starts", `\`${norm(n, 60)}\`${where}, and more runs before it is waited for: once synchronous, its error would come before that, and what it writes. Await it there, or call it where it is awaited`, n);
     this.add(root, on, "uses", `\`${norm(at, 60)}\`${where} between \`${norm(n, 60)}\` and what waits for it: once synchronous, its error would come before that, and what it writes. Await it there, or call it where it is awaited`, n);
   }
   private missed(root: Candidate, n: ts.CallExpression): void {

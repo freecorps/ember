@@ -30,6 +30,8 @@ export class Callers {
   private readonly registered = new Map<FnNode, Set<ts.Node>>();
   /** Those that are the function of a customization of convex-helpers. */
   private readonly inputs = new Set<FnNode>();
+  /** Those of a `customCtx`, which return what goes on the ctx itself. */
+  private readonly onlyCtx = new Set<FnNode>();
   /** The uses of each function, class or object of the app. */
   readonly references: References;
   /** Where each function is called. */
@@ -126,6 +128,10 @@ export class Callers {
   isInput(fn: FnNode): boolean {
     return this.inputs.has(fn);
   }
+  /** Whether it is an `input` by `customCtx`: what it returns is on the ctx of each handler, member by member. */
+  givesOnlyCtx(fn: FnNode): boolean {
+    return this.onlyCtx.has(fn);
+  }
   /** Whether queries or mutations use it: they lose something when it stays asynchronous. */
   isUsed(fn: FnNode): boolean {
     return !this.isNamed(fn) || this.registered.has(fn) || this.records.ends(fn).some((e) => e.call && this.isKnown(e.at));
@@ -189,6 +195,8 @@ export class Callers {
           const fn = input ?? (mw && (this.a.functionOf(mw) ?? this.a.handlerOf(n)));
           if (fn && (own !== "action" || guarded.has(fn))) add(fn, n);
           if (input) this.inputs.add(input);
+          const of = mw && skipOuter((ts.isIdentifier(skipOuter(mw)) && this.a.constInit(skipOuter(mw) as ts.Identifier)) || mw);
+          if (input && of && ts.isCallExpression(of) && this.a.importOf(of.expression)?.name === "customCtx") this.onlyCtx.add(input);
         } else {
           if (this.registersTrigger(n)) add(n.arguments[1] && this.a.functionOf(n.arguments[1]), n);
           // (Ember's own, in an app that was converted: `defineTriggers({ … })`.)

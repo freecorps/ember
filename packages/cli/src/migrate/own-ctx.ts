@@ -6,7 +6,7 @@
 // object is not seen (a package that is given `ctx`, `box.ctx["db"] = guarded`, a class that keeps it and writes to it later),
 // and the reads of that ctx get no check. docs/migrate-from-convex.md lists it with the other limits.
 import ts from "typescript";
-import { type Analysis, isFnNode, outerOf, skipOuter, writeOf, paramsOf } from "./analyze.ts";
+import { type Analysis, type FnNode, isFnNode, keyOf, outerOf, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
 
 /** The members of a ctx whose calls the codemod makes synchronous. */
@@ -55,6 +55,81 @@ export function ownCtx(a: Analysis): Set<ts.Symbol> {
   const own = new Set(a.roots.keys());
   for (let s = lost.pop(); s; s = lost.pop()) if (own.delete(s)) lost.push(...(given.get(s) ?? []));
   return own;
+}
+
+/**
+ * The functions that take a part of a ctx by its type (`{ runQuery: QueryCtx["runQuery"] }`, `Pick<QueryCtx, "db">`), which any
+ * object with such a member fits, and are given something else than the ctx of Ember: `labelsOf(new Counted(ctx), ids)`, whose own
+ * `runQuery` may wait. With the argument that is to blame. What each call may give: a ctx, whole or by a name that is typed
+ * as a whole one, or an object that is written there and has the ctx's own members under their names.
+ */
+export function givenOther(a: Analysis): Map<FnNode, ts.Node> {
+  const out = new Map<FnNode, ts.Node>();
+  const parts: Array<{ f: FnNode; at: number; calls: ts.CallExpression[] }> = [];
+  for (const [f, c] of a.candidates) paramsOf(f).forEach((p, at) => {
+    if (c.parent || a.ctxType(p.type)?.path.length !== 1 || !isPart(a, p.type)) return;
+    const calls = a.callers.records.ends(f).flatMap((e) => (e.call && ts.isCallExpression(e.at.parent) && e.at.parent.expression === e.at && (!c.mixed || a.callers.isKnown(e.at)) ? [e.at.parent] : []));
+    parts.push({ f, at, calls });
+  });
+  const isCtx = (e: ts.Expression, depth = 0): boolean => {
+    const x = skipOuter(e);
+    if (depth > 6) return false;
+    if (a.ctxPath(x)?.length === 1) {
+      const d = rootOf(a, x)?.valueDeclaration;
+      return !(d && ts.isParameter(d) && isFnNode(d.parent) && out.has(d.parent)); // (what it was given itself)
+    }
+    if (ts.isConditionalExpression(x)) return isCtx(x.whenTrue, depth + 1) && isCtx(x.whenFalse, depth + 1);
+    if (ts.isObjectLiteralExpression(x))
+      return x.properties.every((p) => {
+        if (ts.isSpreadAssignment(p)) return isCtx(p.expression, depth + 1);
+        const key = keyOf(p.name);
+        if (key === undefined || !MEMBERS.has(key)) return key !== undefined;
+        const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
+        const path = value && a.ctxPath(value);
+        return path?.length === 2 && path[1] === key;
+      });
+    const d = ts.isIdentifier(x) ? a.declOf(x) : ts.isPropertyAccessExpression(x) ? a.declOf(x.name) : undefined;
+    const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
+    if (d && ts.isVariableDeclaration(d)) return !!init && !a.references.of(d).some(isPropertyWrite) && isCtx(init, depth + 1);
+    const t = d && (ts.isParameter(d) || ts.isPropertySignature(d) || ts.isPropertyDeclaration(d)) ? d.type : d && ts.isBindingElement(d) ? typeIn(a, d) : undefined;
+    return !!t && a.ctxType(t)?.path.length === 1 && !isPart(a, t);
+  };
+  for (let size = -1; size !== out.size; ) {
+    size = out.size;
+    for (const { f, at, calls } of parts) if (!out.has(f)) for (const x of calls) {
+      const e = x.arguments[at];
+      if (x.arguments.slice(0, at + 1).some(ts.isSpreadElement) || (e && !isCtx(e))) {
+        out.set(f, e ?? x);
+        break;
+      }
+    }
+  }
+  return out;
+}
+/** `c.db = ...` */
+function isPropertyWrite(r: ts.Expression): boolean {
+  const p = outerOf(r).parent;
+  return (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && (writeOf(p) !== undefined || ts.isDeleteExpression(outerOf(p).parent));
+}
+/** The type of `ctx` in `({ ctx, id }: { ctx: QueryCtx; id: Id }) => …`. */
+function typeIn(a: Analysis, d: ts.BindingElement): ts.TypeNode | undefined {
+  if (d.dotDotDotToken || d.initializer || !ts.isObjectBindingPattern(d.parent) || !ts.isParameter(d.parent.parent)) return undefined;
+  const m = a.checker.getTypeAtLocation(d.parent.parent).getProperty(keyOf(d.propertyName ?? d.name) ?? "")?.valueDeclaration;
+  return m && ts.isPropertySignature(m) ? m.type : undefined;
+}
+/** Whether a type that `ctxType` takes for a ctx says only some of its members, or none for certain. */
+function isPart(a: Analysis, t: ts.TypeNode | undefined, depth = 0): boolean {
+  if (!t || depth > 10) return true;
+  if (ts.isParenthesizedTypeNode(t)) return isPart(a, t.type, depth + 1);
+  const of = (ts.isUnionTypeNode(t) || ts.isIntersectionTypeNode(t) ? t.types : []).filter((m) => a.ctxType(m));
+  if (ts.isUnionTypeNode(t)) return of.some((m) => isPart(a, m, depth + 1));
+  if (ts.isIntersectionTypeNode(t)) return of.every((m) => isPart(a, m, depth + 1));
+  if (ts.isTypeLiteralNode(t)) return true;
+  if (!ts.isTypeReferenceNode(t)) return false;
+  if (/^(Pick|Omit|Partial)$/.test(t.typeName.getText())) return true;
+  if (/^(Readonly|Required|NonNullable)$/.test(t.typeName.getText())) return isPart(a, t.typeArguments?.[0], depth + 1);
+  const d = a.declOf(ts.isQualifiedName(t.typeName) ? t.typeName.right : t.typeName);
+  return !!d && a.inProject(d) && ts.isTypeAliasDeclaration(d) && isPart(a, d.type, depth + 1);
 }
 
 /** The name a ctx path starts from: `ctx` of `ctx.db.query("t").collect()`. */

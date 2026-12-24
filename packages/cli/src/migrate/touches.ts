@@ -29,7 +29,7 @@ const isPure = (name: string): boolean => PURE.has(name) || (/^(get|to|is)[A-Z]/
 /** Of those, the ones that make a new list or object, of the same elements. */
 const NEW = new Set("map filter slice concat flat flatMap split keys values entries from of fromEntries toSorted toReversed Array".split(" "));
 /** What Convex has on a ctx. */
-const OF_CONVEX = new Map<string, ReadonlySet<string>>(
+export const OF_CONVEX = new Map<string, ReadonlySet<string>>(
   Object.entries({ auth: "getUserIdentity", db: "get query insert patch replace delete normalizeId system vectorSearch", innerDb: "get query insert patch replace delete normalizeId system vectorSearch", storage: "getUrl getMetadata get store delete generateUploadUrl", scheduler: "runAfter runAt cancel", runQuery: "", runMutation: "", runAction: "", vectorSearch: "", meta: "getFunctionMetadata" }).map(([k, v]) => [k, new Set(v.split(" "))]),
 );
 /** What a type has that is a ctx, or a part of one. */
@@ -955,6 +955,13 @@ export class Database {
     const has = new Set([own, ...made, ...(ts.isClassLike(o) && o.name ? [checker.getTypeOfSymbolAtLocation(checker.getSymbolAtLocation(o.name)!, o)] : [])].flatMap((x) => x.getProperties().map((p) => p.name)));
     return this.parts(t).some((p) => !isValue(p) && (isOpen(p) || p.getProperties().every((q) => q.flags & ts.SymbolFlags.Optional || has.has(q.name))));
   }
+  /** The one function that `callee` calls, when nothing in the app puts another in its place. */
+  only(callee: ts.Expression): FnNode | undefined {
+    const [f, ...others] = this.targets(callee) ?? [];
+    const x = skipOuter(callee);
+    const d = f && (ts.isFunctionDeclaration(f) ? f : ts.isIdentifier(x) ? this.a.declOf(x) : undefined);
+    return !f || others.length || (d && this.a.references.of(d).some((r) => writeOf(outerOf(r) as ts.Expression) !== undefined)) ? undefined : f;
+  }
   /**
    * What `R.isOpen(...)` may run: the function that its name says, and those of the same name that may be behind it, since
    * another class or object has one too, or it is set later. Undefined: one of them is not seen.
@@ -982,8 +989,9 @@ export class Database {
       // (`abstract note(): void`, `note?: () => void`: what gives it one is another of them.)
       if (!later && (ts.isMethodDeclaration(m) || ts.isPropertyDeclaration(m)) && !(m as ts.MethodDeclaration).body && !(m as ts.PropertyDeclaration).initializer) continue;
       const g = this.codeOf(m);
+      const put = this.a.checker.getTypeAtLocation(isWrittenTo(m) ? (writeOf(m) === "other" ? m : (writeOf(m) as ts.Node)) : m);
       if (g) out.push(g);
-      else if (this.a.checker.getTypeAtLocation(isWrittenTo(m) ? (writeOf(m) === "other" ? m : (writeOf(m) as ts.Node)) : m).getCallSignatures().length || ts.isAccessor(m) || writeOf(m as ts.Expression) === "other") ok = false;
+      else if (put.getCallSignatures().length || ((isOpen(put) || put.flags & ts.TypeFlags.Never) && !isSetByTrap(this.a, m)) || ts.isAccessor(m) || writeOf(m as ts.Expression) === "other") ok = false;
     }
     this.behind.set(x, ok ? out : null);
     return ok ? out : undefined;
@@ -1588,8 +1596,7 @@ export class Database {
     visit(e);
   }
   /** `ctx.org`, `(ctx.db as any).mode`: what the app put there. */
-  private isOnCtx(x: ts.Identifier): boolean {
-    const path = this.a.ctxPath(x);
+  private isOnCtx(x: ts.Identifier, path = this.a.ctxPath(x)): boolean {
     if (!path) return false;
     const names = path.slice(1);
     for (let e = outerOf(x), p = e.parent; (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === e; e = outerOf(p), p = e.parent)
@@ -1645,41 +1652,75 @@ export class Database {
     return all.every((d) => (typeof d === "string" ? adds && d !== "any" : false) || (typeof d !== "string" && !isFnNode(d) && !ts.isClassLike(d) && (!ts.isParameter(ownerOf(d)) || isSent(ownerOf(d)))));
   }
   /**
-   * The first place in `n` where what is on the ctx could get another name, or be kept, so that `leavesCtx` would not see it
-   * asked for; undefined when there is none. What is accepted of the ctx: a member of Convex's (`ctx.db`), what `addsOnly`
-   * asks of the app's, another name for it that is followed, and to be given to a function that gives back only data and is
-   * given nothing else that could keep it. `all`: in each function that `n` runs too, which has it under a name that is followed.
+   * The first place in `n`, or in a function that it runs, where what is on the ctx could get another name, or be kept, so that
+   * `leavesCtx` would not see it asked for; undefined when there is none. What is accepted of the ctx: a call of what Convex has
+   * there (`ctx.db.get(id)`), what `addsOnly` asks of the app's, another name for it that is followed, and to be given, whole or
+   * one member of it, to a function that gives back only data and is given nothing else that could keep it: one of the app,
+   * which has it under a name that is followed, or one of a package. The answer of each function is kept: many calls that
+   * are caught may run the same.
    */
-  keepsCtx(n: ts.Node, all: boolean): ts.Node | undefined {
+  keepsCtx(n: ts.Node): ts.Node | undefined {
+    const hit = this.keeping.get(n);
+    if (hit !== undefined) return hit ?? undefined;
     const seen = new Set<ts.Node>([n]);
-    let bad: ts.Node | undefined;
+    const by = new Map<ts.Node, ts.Node[]>();
+    const bad: ts.Node[] = [];
     for (const f of seen) {
-      const visit = (x: ts.Node): void => {
-        if (bad || ts.isTypeNode(x)) return;
-        if (ts.isIdentifier(x) && !this.isCtxLeft(x, all)) bad = x;
-        else ts.forEachChild(x, visit);
-      };
-      visit(f);
-      if (bad) return bad;
-      if (all) for (const g of this.ownOf(f).runs) seen.add(g);
+      let at = this.keeping.get(f);
+      if (at === undefined) {
+        const to = new Set<ts.Node>(this.ownOf(f).runs);
+        at = this.firstKept(f, to) ?? null;
+        for (const g of to) {
+          by.set(g, [...(by.get(g) ?? []), f]);
+          seen.add(g);
+        }
+      }
+      if (at) {
+        this.keeping.set(f, at);
+        bad.push(f);
+      }
     }
-    return undefined;
+    for (const g of bad) for (const f of by.get(g) ?? []) if (!this.keeping.get(f)) {
+      this.keeping.set(f, this.keeping.get(g)!);
+      bad.push(f);
+    }
+    for (const f of seen) if (!this.keeping.has(f)) this.keeping.set(f, null);
+    return this.keeping.get(n) ?? undefined;
   }
-  private isCtxLeft(x: ts.Identifier, all: boolean): boolean {
+  private readonly keeping = new Map<ts.Node, ts.Node | null>();
+  /** The first place in `n` itself; `to`: the functions that it gives the ctx to are added. */
+  private firstKept(n: ts.Node, to: Set<ts.Node>): ts.Node | undefined {
+    const visit = (x: ts.Node): ts.Node | undefined => (ts.isTypeNode(x) ? undefined : ts.isIdentifier(x) ? (this.isCtxLeft(x, to) ? undefined : x) : ts.forEachChild(x, visit));
+    return visit(n);
+  }
+  /** What `x` is of a ctx: also the `ctx` of `({ ctx, id }: { ctx: QueryCtx; id: Id }) => …`. */
+  private partOf(x: ts.Identifier): string[] | undefined {
     const path = this.a.ctxPath(x);
+    const d = path ? undefined : this.a.declOf(x);
+    if (!d || !ts.isBindingElement(d) || d.dotDotDotToken || d.initializer || !ts.isObjectBindingPattern(d.parent) || !ts.isParameter(d.parent.parent) || this.a.reassigned(d)) return path;
+    const m = this.a.checker.getTypeAtLocation(d.parent.parent).getProperty(keyOf(d.propertyName ?? d.name) ?? "")?.valueDeclaration;
+    return m && ts.isPropertySignature(m) ? this.a.ctxType(m.type)?.path : undefined;
+  }
+  private isCtxLeft(x: ts.Identifier, given: Set<ts.Node>): boolean {
+    const path = this.partOf(x);
     const at = x.parent;
     const isName = (ts.isPropertyAccessExpression(at) || ts.isPropertyAssignment(at) || ts.isParameter(at) || ts.isVariableDeclaration(at)) && at.name === x;
     if (!path || isName || ts.isBindingElement(at)) return !(ts.isBindingElement(at) && at.dotDotDotToken);
-    if (this.isOnCtx(x)) return this.isOnlyAsked(x);
-    if (path.length > 1) return true;
-    let e: ts.Expression = outerOf(x) as ts.Expression;
-    const p = e.parent;
-    if (ts.isPropertyAccessExpression(p) && p.expression === e) return true;
-    // (`const mine = ctx`, `const { db } = ctx`)
-    if (ts.isVariableDeclaration(p)) {
-      const followed = (name: ts.BindingName): boolean => (ts.isIdentifier(name) ? !!this.a.ctxPath(name) : name.elements.every((el) => ts.isBindingElement(el) && !el.dotDotDotToken && !el.initializer && followed(el.name)));
-      return p.initializer === e && followed(p.name) && (!ts.isIdentifier(p.name) || !this.a.reassigned(p));
+    if (this.isOnCtx(x, path)) return this.isOnlyAsked(x);
+    let e = outerOf(x) as ts.Expression;
+    // (`ctx.db.get(id)`, `ctx.runQuery(ref, args)`. What is given on is `e`: the ctx, or `ctx.db`.)
+    for (let isPart = path.length > 1; ; ) {
+      const up = e.parent;
+      if (ts.isPropertyAccessExpression(up) && up.expression === e) isPart = true;
+      else if (!ts.isCallExpression(up)) break;
+      else if (up.expression === e) return isPart;
+      else if (!this.a.isWrapDB(up) && !this.a.isStreamDb(up)) break;
+      e = outerOf(up) as ts.Expression;
     }
+    const p = e.parent;
+    const followed = (name: ts.BindingName): boolean => (ts.isIdentifier(name) ? !!this.partOf(name) : name.elements.every((el) => ts.isBindingElement(el) && !el.dotDotDotToken && !el.initializer && followed(el.name)));
+    // (`const mine = ctx`, `const { db } = ctx`)
+    if (ts.isVariableDeclaration(p)) return p.initializer === e && followed(p.name) && (!ts.isIdentifier(p.name) || !this.a.reassigned(p));
     let key: string | undefined;
     if ((ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && !p.parent.properties.some(ts.isSpreadAssignment)) {
       if (!p.parent.properties.every((q) => q === p || (ts.isPropertyAssignment(q) ? this.isPlainData(q.initializer) : ts.isShorthandPropertyAssignment(q) && this.isPlainData(q.name)))) return false;
@@ -1691,12 +1732,25 @@ export class Database {
     if (!ts.isCallExpression(call) || call.expression === e || !call.arguments.every((y) => y === e || this.isPlainData(y) || this.isStep(y))) return false;
     const out = outerOf(ts.isAwaitExpression(outerOf(call).parent) ? outerOf(call).parent : call).parent;
     if (!ts.isExpressionStatement(out) && !this.isPlainData(call)) return false;
-    if (!all) return true;
-    return !!this.targets(call.expression)?.every((f) => {
+    const fns = this.targets(call.expression);
+    if (!fns) return this.isPackaged(call);
+    for (const f of fns) if (f.body) given.add(f.body);
+    return fns.every((f) => {
       const to = paramsOf(f)[call.arguments.indexOf(e)]?.name;
       const el = to && key !== undefined && ts.isObjectBindingPattern(to) ? to.elements.find((y) => keyOf(y.propertyName ?? y.name) === key)?.name : key === undefined ? to : undefined;
-      return !usesArguments(f) && (!to || (!!el && ts.isIdentifier(el) && !!this.a.ctxPath(el)));
+      return !!f.body && !usesArguments(f) && (!to || (!!el && followed(el)));
     });
+  }
+  /** Whether a call is of a function of a package, by an import or by an object that one made: `limiter.limit(ctx, "send")`. */
+  private isPackaged(x: ts.CallExpression): boolean {
+    const d = this.a.checker.getResolvedSignature(x)?.declaration;
+    if (d) return !this.isSeen(d) && !this.isLibrary(d);
+    let e = skipOuter(x.expression);
+    while (ts.isPropertyAccessExpression(e)) e = skipOuter(e.expression);
+    const init = ts.isIdentifier(e) ? this.a.constInit(e) : undefined;
+    const by = init && skipOuter(init);
+    const of = by && (ts.isCallExpression(by) || ts.isNewExpression(by)) ? skipOuter(by.expression) : e;
+    return ts.isIdentifier(of) && !!this.a.importOf(of) && !this.a.declOf(of);
   }
   /** `(id) => …`, whose parameters are data or a ctx: what it does is looked at where it is written. */
   private isStep(e: ts.Expression): boolean {
@@ -1995,6 +2049,17 @@ function keysAt(a: Analysis, n: ts.Node): ReadonlySet<string> | "any" {
     if (keys !== "any") return keys;
   }
   return "any";
+}
+/** `target[key] = value` in the `set` trap of a `Proxy`: what was to be written anyway, by a write that is seen for itself. */
+function isSetByTrap(a: Analysis, m: ts.Node): boolean {
+  const by = writeOf(m as ts.Expression);
+  if (!ts.isElementAccessExpression(m) || !by || by === "other") return false;
+  const [target, key, value] = [m.expression, m.argumentExpression, by].map((x) => paramOf(a, x));
+  const f = value?.parent;
+  if (!f || !isFnNode(f) || paramsOf(f)[0] !== target || paramsOf(f)[1] !== key || paramsOf(f)[2] !== value || [target, key, value].some((d) => !d || a.reassigned(d))) return false;
+  const trap = ts.isPropertyAssignment(outerOf(f).parent) ? outerOf(f).parent : f;
+  const traps = ts.isObjectLiteralElement(trap) && nameOf(trap.name) === "set" ? outerOf(trap.parent) : undefined;
+  return !!traps && ts.isNewExpression(traps.parent) && traps.parent.arguments?.[1] === traps && ts.isIdentifier(traps.parent.expression) && traps.parent.expression.text === "Proxy";
 }
 /** Whether what is a `k` has every member that `t` asks for. */
 function fits(k: ts.Type, t: ts.Type): boolean {

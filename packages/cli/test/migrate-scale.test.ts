@@ -79,16 +79,57 @@ export const rename = mutation({ handler: async (ctx: MutationCtx, { id }: { id:
 `;
 };
 
+const SERVER = `type Reader = { get(id: string): Promise<unknown> };
+export type QueryCtx = { db: Reader };
+export type MutationCtx = { db: Reader & { insert(table: string, doc: object): Promise<string> } };
+export declare const mutation: (def: { args?: object; handler: (ctx: MutationCtx, args: any) => unknown }) => unknown;
+`;
+const HEAD = `import { mutation, type MutationCtx, type QueryCtx } from "./_generated/server";
+type Id = string & { __tableName: "items" };
+type Item = { _id: Id; _creationTime: number; name: string };
+async function sure(ctx: QueryCtx, id: Id): Promise<Item> { const d = await ctx.db.get(id); if (!d) throw new Error("no item"); return d as Item; }
+`;
+/** `n` helpers, each of which calls the next one. */
+const chain = (n: number) => Array.from({ length: n }, (_, i) => `async function h${i}(ctx: MutationCtx, id: Id): Promise<number> { const d = await sure(ctx, id); return d.name.length${i + 1 < n ? ` + (await h${i + 1}(ctx, id))` : ""}; }\n`).join("");
+const handlers = (n: number, builder: string, body: (i: number) => string) => Array.from({ length: n }, (_, i) => `export const f${i} = ${builder}({ args: {}, handler: async (ctx: MutationCtx, { ids, id }: { ids: Id[]; id: Id }) => { ${body(i)} return await h0(ctx, id); } });\n`).join("");
+/** `n` handlers that catch a `Promise.all` whose trigger adds to a set on the ctx, and then run the same `n` helpers. */
+const caught = (n: number) => `${HEAD}import { customMutation, customCtx } from "convex-helpers/server/customFunctions";
+import { Triggers } from "convex-helpers/server/triggers";
+type Run = { names: Set<string> };
+const triggers = new Triggers<any, MutationCtx>();
+triggers.register("logs", async (ctx, change: { newDoc: { name: string } | null }) => { const run = (ctx as { run?: Run }).run; if (run && change.newDoc) run.names.add(change.newDoc.name); });
+const own = customMutation(mutation, customCtx(triggers.wrapDB));
+async function tell(ctx: MutationCtx, id: Id) { const d = await sure(ctx, id); await ctx.db.insert("logs", { name: d.name }); }
+${chain(n)}${handlers(n, "own", () => "try { await Promise.all(ids.map((x) => tell(ctx, x))); } catch (e) { console.warn(e); }")}`;
+/** `n` handlers that catch a load of a memo that they all use, and then write and run the same `n` helpers. */
+const memos = (n: number) => `${HEAD}const memos = new WeakMap<object, Map<string, Promise<unknown>>>();
+function memoized<T>(ctx: QueryCtx, key: string, load: () => Promise<T>): Promise<T> {
+  let memo = memos.get(ctx.db);
+  if (!memo) { memo = new Map(); memos.set(ctx.db, memo); }
+  const hit = memo.get(key);
+  if (hit) return hit as Promise<T>;
+  const started = load();
+  memo.set(key, started);
+  return started;
+}
+${Array.from({ length: n }, (_, i) => `const known${i} = (ctx: QueryCtx, id: Id) => memoized(ctx, \`item${i}:\${id}\`, async () => (await sure(ctx, id)).name);\n`).join("")}${chain(n)}${handlers(n, "mutation", (i) => `const out: string[] = []; for (const k of ids) { try { out.push(await known${i}(ctx, k)); } catch (e) { out.push((e as Error).message); } } await ctx.db.insert("logs", { name: out.join() });`)}`;
+
 /** The nodes visited, the names resolved and the types asked for by a run on an app of `n` modules. */
-function work(n: number): { nodes: number; names: number; types: number; manual: string[] } {
+function work(n: number, source?: (n: number) => string): { nodes: number; names: number; types: number; manual: string[]; out: string } {
   const dir = join(TMP, `migrate-scale-${process.pid}-${n}`, "convex");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "helpers.ts"), HELPERS);
-  for (let i = 0; i < n; i++) writeFileSync(join(dir, `m${i}.ts`), file(i));
+  if (source) {
+    mkdirSync(join(dir, "_generated"));
+    writeFileSync(join(dir, "_generated/server.d.ts"), SERVER);
+    writeFileSync(join(dir, "a.ts"), source(n));
+  } else {
+    writeFileSync(join(dir, "helpers.ts"), HELPERS);
+    for (let i = 0; i < n; i++) writeFileSync(join(dir, `m${i}.ts`), file(i));
+  }
   count.nodes = count.names = count.types = 0;
   try {
     const r = migrateConvex({ src: dir, dryRun: true });
-    return { ...count, manual: r.findings.filter((f) => f.severity === "manual").map((f) => f.message) };
+    return { ...count, out: r.outputs["a.ts"] ?? "", manual: r.findings.filter((f) => f.severity === "manual").map((f) => f.message) };
   } finally {
     rmSync(join(dir, ".."), { recursive: true, force: true });
   }
@@ -104,6 +145,19 @@ describe("the codemod's work", () => {
     expect(small.nodes).toBeGreaterThan(1_000);
     expect(small.names).toBeGreaterThan(1_000);
     // Four times the modules: about four times the work.
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+    expect(large.types / small.types).toBeLessThan(5);
+  });
+  it.each<[string, (n: number) => string, RegExp]>([
+    ["caught calls, each before the same chain of helpers", caught, /runAll\(/g],
+    ["loads of one memo that are caught, each before the same chain of helpers", memos, /= mutation\(\{ args: \{\}, handler: \(ctx/g],
+  ])("grows with the %s", (_, source, done) => {
+    work(1, source);
+    const small = work(20, source);
+    const large = work(80, source);
+    expect(small.out.match(done)?.length).toBeGreaterThanOrEqual(20);
+    expect(large.out.match(done)?.length).toBeGreaterThanOrEqual(80);
     expect(large.nodes / small.nodes).toBeLessThan(5);
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
