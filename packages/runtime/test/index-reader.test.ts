@@ -1,6 +1,6 @@
 // `ctx.directory` in the runtime (docs/design/routing.md §3.5, #248): who may ask, one request to one bucket, and what the
 // caller gets when that bucket has no answer. The names, the keys and the cursors: packages/testing/test/directory.test.ts.
-import { env } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { action, componentBuilders, composeApp, defineApp, defineComponent, defineSchema, defineTable, gidxBucketOf, gidxDigests, gidxKeyOf, globalIndexesOf, httpActionGeneric, internalAction, mutation, unsafeRef, v, type ActionCtx, type GlobalIndexPage } from "@freecorps/ember-server";
 import { ActionRunner, type RunActionOptions, type ShardApi } from "../src/actions.ts";
@@ -151,6 +151,26 @@ describe("ctx.directory", () => {
     expect(await call("boxes:find", a)).toMatchObject({ code: "DirectorySecretMissing" });
     dirTest.layout = undefined;
     expect(await call("boxes:find", a)).toMatchObject({ code: "DirectoryLayoutMissing" });
+  });
+});
+
+describe("a bucket that lost its data", () => {
+  it("is not complete: neither empty, nor with the rows of the shards that wrote since", async () => {
+    const a = addr();
+    const [idle, busy] = [fresh(), fresh()];
+    const at = gidxStub(env as never, bucketOf(a));
+    const found = async () => ((p) => [p.claimants.map((x) => x.shard).sort(), p.complete])((await call("boxes:find", a)) as GlobalIndexPage);
+    await ready(a);
+    await put(idle, a);
+    await vi.waitFor(async () => expect(await found()).toEqual([[idle], true]), { timeout: 15_000, interval: 25 });
+    await runInDurableObject(at, (_i: Shard, s) => s.storage.deleteAll());
+    await evictDurableObject(at);
+    expect(await found()).toEqual([[], false]);
+    // `idle` does not know, and has the key.
+    await put(busy, a);
+    await vi.waitFor(async () => expect((await found())[0]).toEqual([busy]), { timeout: 15_000, interval: 25 });
+    await vi.waitFor(async () => expect(await runInDurableObject(at, (_i: Shard, s) => s.storage.sql.exec("SELECT more FROM _ember_gidx_sources").toArray())).toEqual([{ more: 0 }]), { timeout: 15_000, interval: 25 });
+    expect(await found()).toEqual([[busy], false]);
   });
 });
 

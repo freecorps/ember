@@ -522,6 +522,11 @@ job in progress starts over from the first row (2b).
 mark. If it has moved past the mark by then, an entry can be missing or stale. It takes a storage incident, since a batch
 leaves only after the state it describes is durable (Cloudflare's output gate). After one, run `ember index rebuild`.
 
+**A bucket that lost all it had** has no `ready`, so none of its lookups is complete until a rebuild, also once some shards
+have sent it their rows again. **One that lost only its last confirmed writes** keeps its `ready`, and an entry can be missing
+while `complete` is true (exception (c) of §4). That too takes a storage incident, since `ember restore` refuses a bucket, and
+nothing shows it, `ember index status` included: after an incident, rebuild.
+
 ### 3.7 Builds: a new index, a removed one, a lost bucket
 
 `ember deploy` gives each global index a build number when the index is new, or when it cannot be sure that every version
