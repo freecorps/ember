@@ -428,6 +428,23 @@ describe("leaves to a person", () => {
       expect(again()).toMatchObject({ files: [], findings: [] });
     });
 
+    test("a module taken whole is read by what is used of it, and may be either when that is not known", () => {
+      const has = (server: string, start?: string) => run({ "src/auth-server.ts": server, ...(start !== undefined && { "src/start.ts": start }) }).findings.some((f) => f.code === "start");
+      const theirs = 'import * as start from "@convex-dev/better-auth/react-start";\n';
+      expect(has(`${theirs}export const { getToken } = start.convexBetterAuthReactStart(urls);\n`)).toBe(true);
+      expect(has(`${theirs}export const made = make(start);\n`)).toBe(true);
+      expect(has('export * from "@convex-dev/better-auth/react-start";\n')).toBe(true);
+      expect(has(`import * as start from "${COMPAT}/better-auth/react-start";\nexport const made = make(start);\n`)).toBe(true);
+      const server = SERVER["src/auth-server.ts"];
+      const ours = 'import * as auth from "@freecorps/ember-auth/react-start";\n';
+      expect(has(server, `${ours}export const guard = createMiddleware().server(auth.keepTokenPrivate);\n`)).toBe(false);
+      expect(has(server, `${ours}export const guard = guardOf(auth);\n`)).toBe(false);
+      // What it uses is known, and is not the guard.
+      expect(has(server, `${ours}export const { handler } = auth.emberAuthReactStart(urls);\n`)).toBe(true);
+      // Ember's own entry is no use of Convex's: no item for it.
+      expect(has(`${ours}export const made = make(auth);\n`)).toBe(false);
+    });
+
     test("another app's middleware does not count", () => {
       const other = { "other/package.json": '{ "name": "other" }', "other/convex/a.ts": 'import { query } from "./_generated/server";', "other/convex/_generated/api.d.ts": "", "other/src/start.ts": START["src/start.ts"] };
       expect(run({ ...SERVER, ...other }).findings.map((f) => f.code).sort()).toEqual(["other-app", "start"]);

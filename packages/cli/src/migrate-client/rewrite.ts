@@ -4,7 +4,7 @@
 import ts from "typescript";
 import { compatModule, type Native, nativeOf } from "./native.ts";
 import { moduleOf, type Resolver, type Through } from "./find.ts";
-import { BACKEND, CLIENT_MODULES, GUARD, isConvex, isHarness, LEFT, MODULES, NAME_HINTS, packageOf, START } from "./names.ts";
+import { BACKEND, CLIENT_MODULES, GUARD, GUARD_MODULE, isConvex, isHarness, LEFT, MODULES, NAME_HINTS, packageOf, START } from "./names.ts";
 
 export type Severity = "manual" | "review";
 export interface Finding {
@@ -39,7 +39,7 @@ export interface FileResult {
   client: boolean;
   /** The line that imports `convexBetterAuthReactStart`, Convex's or the compat package's. */
   start?: number;
-  /** It imports `keepTokenPrivate`. */
+  /** It imports `keepTokenPrivate`. That is all that is looked at: not whether it is used, nor in which file. */
   guards: boolean;
   /** The first line that imports from Convex or from the functions. */
   line: number;
@@ -232,9 +232,11 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
   r.imports = known.flatMap((u) => (u.resolved !== undefined && u.module === undefined && !/[/\\]node_modules[/\\]/.test(u.resolved) ? [u.resolved] : []));
   r.harness = known.some((u) => isHarness(u.specifier) || (u.module !== undefined && cx.harnesses.has(moduleOf(u.resolved!))));
   r.client = known.some((u) => u.theirs && CLIENT_MODULES.has(u.specifier));
-  const start = known.find((u) => u.names.includes(START) && !u.mock && (u.theirs || u.specifier === MODULES["@convex-dev/better-auth/react-start"]!.to));
+  const reactStart = "@convex-dev/better-auth/react-start";
+  // (`open`: taken whole, as `make(start)` or `export *`. The name may be among what is used.)
+  const start = known.find((u) => !u.mock && (u.names.includes(START) ? u.theirs || u.specifier === MODULES[reactStart]!.to : !!u.open && ((u.theirs && u.specifier === reactStart) || u.specifier === MODULES[reactStart]!.to)));
   if (start) r.start = sf.getLineAndCharacterOfPosition(start.node.getStart(sf)).line + 1;
-  r.guards = known.some((u) => u.names.includes(GUARD) && !u.mock);
+  r.guards = known.some((u) => !u.mock && (u.names.includes(GUARD) || (!!u.open && u.specifier === GUARD_MODULE)));
   const first = known.find((u) => u.theirs || u.module !== undefined || isHarness(u.specifier));
   if (first) r.line = sf.getLineAndCharacterOfPosition(first.node.getStart(sf)).line + 1;
   /** Goes on using it: its types and its stylesheets hold no client. */

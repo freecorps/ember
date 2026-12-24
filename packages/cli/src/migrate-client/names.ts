@@ -141,6 +141,7 @@ export const CLIENT_MODULES: ReadonlySet<string> = new Set(["convex/react", "con
 /** The server's side of Better Auth in TanStack Start: without `GUARD` in the app, a page with a token may be cached. */
 export const START = "convexBetterAuthReactStart";
 export const GUARD = "keepTokenPrivate";
+export const GUARD_MODULE = "@freecorps/ember-auth/react-start";
 
 /** A module of Convex's or over it, by its name. */
 export const isConvex = (specifier: string): boolean => /^(convex|convex-helpers|@convex-dev\/[^/]+)(\/|$)/.test(specifier);
