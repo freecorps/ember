@@ -2098,9 +2098,9 @@ export class Analysis {
     if (ts.isIdentifier(x)) {
       const init = this.constInit(x);
       if (init) return sub(init);
-      // (`let p = cache.get(id); if (!p) cache.set(id, (p = load(ctx, id)));`)
+      // (`let p = cache.get(id); if (!p) cache.set(id, (p = load(ctx, id)));`. In a class, whose cache is not followed, who calls it says why.)
       const d = this.declOf(x);
-      const given = d && ts.isVariableDeclaration(d) && fnOf(d) === self ? this.held.assigned(d) : undefined;
+      const given = d && ts.isVariableDeclaration(d) && fnOf(d) === self && !ts.isClassLike(self.parent) ? this.held.assigned(d) : undefined;
       for (const y of given ?? []) {
         const c = sub(y);
         if (c) return c;

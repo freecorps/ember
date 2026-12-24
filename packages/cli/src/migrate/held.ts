@@ -1475,8 +1475,10 @@ export class Held {
         for (const c of this.catchers(e))
           for (const x of c.after()) {
             if (!x) return "what else runs with it is not known";
-            const by = started.isWrittenBy(reads, x) ? (isFnNode(x) ? x : fnOf(x)) : undefined;
-            if (by) return `it reads a table that ${this.a.nameOf(by)} (${this.a.where(x)}) writes`;
+            let by = started.isWrittenBy(reads, x) ? (isFnNode(x) ? x : fnOf(x)) : undefined;
+            // (A callback has no name: the function it is written in.)
+            while (by && fnOf(by) && this.a.nameOf(by) === "<anonymous>") by = fnOf(by);
+            if (by) return `it reads a table that ${this.a.nameOf(by)} (${this.a.where(by)}) writes`;
           }
       return undefined;
     };
