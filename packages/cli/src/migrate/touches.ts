@@ -138,8 +138,8 @@ const TO_JSON = ["toJSON"];
 const SAME = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.CommaToken, ts.SyntaxKind.InKeyword]);
 /** What is a view of the buffer that it is made of. */
 const VIEW = /^(DataView|(Big)?(Int|Uint|Float)\d+(Clamped)?Array)$/;
-/** Convex's types of a database, and of `ctx.db.table(…)`, and where they are declared. */
-const DATABASE = /^(Generic|Base)(Database|Table)(Reader|Writer)(WithTable)?$/;
+/** Convex's types of what is on a ctx (a database, `ctx.db.table(…)`, the scheduler, the storage, `ctx.auth`), and where they are declared. */
+const CAPABILITY = /^((Generic|Base)(Database|Table)(Reader|Writer)(WithTable)?|Scheduler|Storage(Reader|Writer|ActionWriter)|Auth)$/;
 const OF_SERVER = /\/node_modules\/convex\/|\/_generated\/server\.d\.ts$/;
 /** The packages of which it is known what they do with a ctx: ask it, and keep nothing. */
 const KEEPS_NONE = /^(convex|convex-helpers|@convex-dev\/.*|@freecorps\/ember.*)$/;
@@ -1035,8 +1035,8 @@ export class Database {
   /** Whether one value may be of both: one type is the wider of the two, or has every member that the other asks for. */
   private isOneOf(a: ts.Type, b: ts.Type): boolean {
     const { checker } = this.a;
-    if (this.isRowBeside(a, b) || this.isRowBeside(b, a)) return false;
     if (this.isEither(a, b)) return true;
+    const isBeside = this.isRowBeside(a, b) || this.isRowBeside(b, a);
     const has = (x: ts.Type, y: ts.Type): boolean => {
       const all = y.getProperties();
       const of = checker.getIndexInfosOfType(x);
@@ -1044,17 +1044,45 @@ export class Database {
       const is = (q: ts.Symbol): boolean => !!x.getProperty(q.name) || of.some((i) => (!(i.keyType.flags & ts.TypeFlags.Number) || /^\d+$/.test(q.name)) && this.isEither(checker.getTypeOfSymbol(q), i.type));
       return all.some(is) && all.every((q) => q.flags & ts.SymbolFlags.Optional || is(q));
     };
-    return has(a, b) || has(b, a) || this.modelsOf(b).some((m) => fits(m, a));
+    return (!isBeside && (has(a, b) || has(b, a))) || this.modelsOf(b).some((m) => fits(m, a));
   }
   /**
-   * Whether `row` is a row of a table, and `other` a database of Convex, which is none. Asked for since a row of a table that is
-   * a type parameter, `{ [x: string]: any; _id: Id<T> }`, has every member. (Nothing else is known to be no row by its type: a
-   * class with a method, of which the constructor traps `this`, may be extended by one that has an `_id`.)
+   * Whether `row` is what has an `_id`, a text, as a row does, and `other` one of the closed list of Convex's own that a ctx has,
+   * none of which has one. Asked for since what has any member by its type (`{ [x: string]: any; _id: Id<T> }`, the row of a
+   * table that is a type parameter) has those of a database too. Not of a row that names one of its members itself, nor where the
+   * app may give an `_id` to such an object (`takesId`). (Nothing else is known to be no row by its type: a class with a
+   * method, of which the constructor traps `this`, may be extended by one that has an `_id`.)
    */
   private isRowBeside(row: ts.Type, other: ts.Type): boolean {
+    const { checker } = this.a;
     const id = row.getProperty("_id");
-    if (!id || id.flags & ts.SymbolFlags.Optional || !this.a.checker.getTypeOfSymbol(id).getProperty("__tableName") || row.getCallSignatures().length) return false;
-    return DATABASE.test(other.symbol?.name ?? "") && !!other.symbol.declarations?.length && other.symbol.declarations.every((d) => OF_SERVER.test(d.getSourceFile().fileName));
+    if (!id || id.flags & ts.SymbolFlags.Optional || row.getCallSignatures().length || row.getConstructSignatures().length) return false;
+    const isText = (t: ts.Type): boolean => !!(t.flags & ts.TypeFlags.StringLike) || (t.isIntersection() && t.types.some(isText));
+    if (!partsOf(checker.getTypeOfSymbol(id)).every(isText)) return false;
+    if (!CAPABILITY.test(other.symbol?.name ?? "") || !other.symbol.declarations?.length || !other.symbol.declarations.every((d) => OF_SERVER.test(d.getSourceFile().fileName))) return false;
+    return !other.getProperties().some((q) => row.getProperty(q.name)) && !this.takesId(other);
+  }
+  private ids: readonly ts.Type[] | undefined;
+  /** Whether what is a `t` may be given an `_id`, by that name or by one that is not known: `x._id = id`, `Reflect.set(x, key, id)`. */
+  private takesId(t: ts.Type): boolean {
+    if (!this.ids) {
+      const all = new Set<ts.Type>();
+      const on = (e: ts.Expression): void => this.sources(e).forEach((x) => x.made || this.parts(x.t).forEach((p) => isValue(p) || all.add(p)));
+      const isId = (key: ts.Expression | undefined): boolean => !key || !partsOf(this.a.checker.getTypeAtLocation(key)).every((p) => p.isStringLiteral() && p.value !== "_id");
+      const visit = (n: ts.Node): void => {
+        if (ts.isPropertyAccessExpression(n) && n.name.text === "_id" && writeOf(n) !== undefined) on(n.expression);
+        else if (ts.isElementAccessExpression(n) && writeOf(n) !== undefined && !this.isByNumber(n) && isId(n.argumentExpression)) on(n.expression);
+        else if (ts.isCallExpression(n) && n.arguments[0]) {
+          const name = memberName(n.expression);
+          const isGiven = name === "assign" ? n.arguments.slice(1).some((y) => ts.isSpreadElement(y) || this.parts(this.a.checker.getTypeAtLocation(y)).some((p) => this.isAnything(p) || !!p.getProperty("_id") || this.a.checker.getIndexInfosOfType(p).length > 0)) : name === "defineProperties" || name === "setPrototypeOf" || ((name === "defineProperty" || (name === "set" && ofLibrary(n.expression)[0]?.text === "Reflect")) && isId(n.arguments[1]));
+          if (isGiven) ts.isSpreadElement(n.arguments[0]) ? all.add(this.a.checker.getAnyType()) : on(n.arguments[0]);
+        }
+        ts.forEachChild(n, visit);
+      };
+      for (const sf of this.a.program.getSourceFiles()) if (this.isSeen(sf)) visit(sf);
+      this.ids = [...all];
+    }
+    return this.ids.some((p) => this.isAnything(p) || this.a.checker.isTypeAssignableTo(t, p));
   }
   private readonly models = new Map<ts.Type, readonly ts.Type[]>();
   private kinds: ReadonlySet<ts.Type> | undefined;

@@ -758,3 +758,58 @@ export const card = lazy(() => ({ owner: "a", send: (to: string) => to }));
     expect(out).not.toContain("runAll(");
   });
 });
+
+describe("what has an `_id` and any member by its type, where the app has a `Proxy` of what a ctx has", () => {
+  const APIS = `${SERVER}export interface Scheduler { runAfter(ms: number, f: unknown): Promise<string>; cancel(id: string): Promise<void> }
+export interface StorageReader { getUrl(id: string): Promise<string | null> }
+export interface Auth { getUserIdentity(): Promise<{ subject: string } | null> }
+export interface Mailer { send(to: string): void }
+`;
+  const ANY_CARD = "type Card = { [x: string]: any; _id: string };";
+  /** Two at a time read a card; the app makes a `Proxy` of `mine.of`, which goes by Convex's type of it. */
+  const app = (of: string, { card = ANY_CARD, more = "" } = {}): Files => ({
+    "a.ts": `${HEAD}${card}
+const shelfOf = (card: Card): string => card.shelf;
+export const f = query({ args: {}, handler: async (ctx) => await Promise.all([1, 2].map(async () => { ${WAIT} const cards = (await ctx.db.query("docs").collect()) as unknown as Card[]; return cards.map((x) => shelfOf(x)); })) });
+`,
+    "p.ts": `import type { ${of} } from "./_generated/server";
+declare const mine: { of: ${of} };
+export const watched = new Proxy<${of}>(mine.of, { get: (t, k) => Reflect.get(t, k) });
+${more}`,
+    "_generated/dataModel.d.ts": MODEL,
+    "_generated/server.d.ts": APIS,
+  });
+  const isSync = (files: Files) => /export const f = query\(\{ args: \{\}, handler: \(ctx/.test(migrateFiles(files).outputs["a.ts"] ?? "");
+  const DB = "GenericDatabaseReader";
+  it.each<[string, Files]>([
+    ["the database", app(DB)],
+    ["the scheduler", app("Scheduler")],
+    ["the storage", app("StorageReader")],
+    ["the auth", app("Auth")],
+    ["the database, and an id of a table", app(DB, { card: 'type Card = { [x: string]: any; _id: string & { __tableName: "docs" } };' })],
+    ["the database, which is given another member", app(DB, { more: 'function mark(x: any, k: "seen" | "at") { x[k] = 1; x.n = 2; Reflect.set(x, "m", 3); }\nmark(mine.of, "at");\n' })],
+    ["the database, where an object written there is given an id", app(DB, { more: "export function made(k: string) { const out: Record<string, unknown> = {}; out[k] = 1; out._id = k; return out; }\nmade(\"a\");\n" })],
+  ])("%s: it is a row, which that is not", (_, files) => {
+    expect(isSync(files)).toBe(true);
+  });
+  const given = (body: string, x = "any") => app(DB, { more: `function mark(x: ${x}, k: string) { ${body} }\nmark(mine.of, "a");\n` });
+  it.each<[string, Files]>([
+    ["what is not in the list", app("Mailer")],
+    ["a type of the app that has such a name", { ...app(DB), "p.ts": app(DB)["p.ts"]!.replace(/import .*;/, `interface ${DB} { query(t: string): unknown }`) }],
+    ["a row that names a member of the database", app(DB, { card: ANY_CARD.replace("_id", "query: any; _id") })],
+    ["a row that may have no id", app(DB, { card: ANY_CARD.replace("_id", "_id?") })],
+    ["a row whose id may be null", app(DB, { card: ANY_CARD.replace("string }", "string | null }") })],
+    ["a row whose id is anything", app(DB, { card: ANY_CARD.replace("_id: string", "_id: any") })],
+    ["what may be called", app(DB, { card: ANY_CARD.replace("_id: string }", "_id: string; (): void }") })],
+    ["a database that is given an id", given("x._id = k;")],
+    ["a database that is given an id, by its type", given(`(x as ${DB} & { _id: string })._id = k;`, DB)],
+    ["a database that is given a member by a name that is not known", given("x[k] = 1;")],
+    ["a database that is given an id by `Reflect`", given('Reflect.set(x, "_id", k);', DB)],
+    ["a database that is given an id by a descriptor", given('Object.defineProperty(x, "_id", { value: k });', DB)],
+    ["a database that is given an id by `Object.assign`", given("Object.assign(x, { _id: k });", DB)],
+    ["a database that is given an id on its way", app(DB, { more: '(mine as any).of._id = "a";\n' })],
+    ["a class of the app that is a database and has an id", app(DB, { more: `export class Model implements ${DB} { _id = "a"; query(): any { return this; } system: any; }\n` })],
+  ])("%s: stays not known", (_, files) => {
+    expect(isSync(files)).toBe(false);
+  });
+});
