@@ -2039,7 +2039,7 @@ export class Analysis {
     return ts.isObjectLiteralExpression(e) ? this.memberFn(e, "input") : undefined;
   }
   /** The function an object literal has as `name`: a method, a value, or a shorthand. */
-  private memberFn(o: ts.ObjectLiteralExpression, name: string): FnNode | undefined {
+  memberFn(o: ts.ObjectLiteralExpression, name: string): FnNode | undefined {
     const p = o.properties.find((x) => keyOf(x.name) === name);
     if (!p || ts.isMethodDeclaration(p)) return p;
     if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
@@ -3206,6 +3206,7 @@ export class Analysis {
   syncEdits(sf: ts.SourceFile, main: Edits, count: (what: string, n?: number) => void, imp: (module: string, imported: string, local?: string, isType?: boolean) => string): void {
     const text = sf.text;
     this.thenEdits(sf, main, count);
+    const thunks: Array<readonly [RunAll, Edits]> = [];
     const own = this.candidatesOf(sf);
     const mixed = own.filter((c) => c.mixed);
     const target = (n: ts.Node): Edits | null => {
@@ -3325,7 +3326,7 @@ export class Analysis {
             const plan = this.held.runAllOf(n);
             if (plan) {
               e.replace(n.getStart(sf), n.arguments[0].getStart(sf), `${imp("@freecorps/ember-server", "runAll")}(`);
-              this.runAllEdits(plan, e);
+              thunks.push([plan, e]);
               if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)} and what the other elements write stays. In Convex the elements still running went on beside the code after the \`catch\`, in no order to rely on; \`runAll\` ends every one of them before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done`);
               count("Promise.all with a caught failure → runAll");
             } else {
@@ -3353,7 +3354,7 @@ export class Analysis {
             }
             if (plan) {
               if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)}: every element ends before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done`);
-              this.runAllEdits(plan, e);
+              thunks.push([plan, e]);
               e.insert(n.end, ")");
             }
             this.replaced.add(id);
@@ -3383,6 +3384,8 @@ export class Analysis {
         this.checks.set(top, [...(this.checks.get(top) ?? []), ...checked]);
       }
     }
+    // (Before a `syncValue(` that is put there: it is what the element gives that is checked.)
+    for (const [plan, e] of thunks) this.runAllEdits(plan, e);
     for (const [c, at] of this.checks) {
       if (c.node.getSourceFile() !== sf) continue;
       const lines = [...new Set(at.map((n) => this.line(n)))].sort((x, y) => x - y);
@@ -3403,10 +3406,10 @@ export class Analysis {
 
   /** `runAll([() => a(ctx), ...xs.map((x) => () => b(ctx, x))])`: each element waits for its turn. */
   private runAllEdits(plan: RunAll, e: Edits): void {
-    for (const x of plan.elements) e.insert(x.getStart(), ts.isObjectLiteralExpression(x) ? "() => (" : "() => ");
+    for (const x of plan.elements) e.prepend(x.getStart(), ts.isObjectLiteralExpression(x) ? "() => (" : "() => ");
     for (const x of plan.elements) if (ts.isObjectLiteralExpression(x)) e.insert(x.end, ")");
     for (const { fn, params } of plan.callbacks) {
-      if (ts.isArrowFunction(fn)) e.insert(fn.body.getStart(), "() => ");
+      if (ts.isArrowFunction(fn)) e.prepend(fn.body.getStart(), "() => ");
       else {
         const text = fn.getText();
         const names = ["x", "i"].slice(0, params).map((n) => fresh(n, [text]));

@@ -10,8 +10,8 @@
 //  - it is waited for next. Convex ends the function at a failure that nobody waits for by the time its microtasks have run,
 //    and no `catch` can have it: with something else in between, what happens there depends on how long that takes;
 //  - an entry is only asked for whether it is there, given another name, put in the cache, or waited for: `await`, `return`,
-//    an element of an awaited `Promise.all`. Of several in one list whose failure is caught, the ones past the first that
-//    fails would not be read, so that is not one of them;
+//    an element of an awaited `Promise.all`. Of several in one list whose failure is caught, all are loaded before the first
+//    failure is thrown, by `runAll`, where that is the same (`Held.keptAll`);
 //  - a load does not come back to its own cache. In Convex it would wait for itself, and the function ends with that; here it
 //    would call itself until the stack is full, which a `catch` may have.
 //
@@ -19,7 +19,7 @@
 import ts from "typescript";
 import { inType, isFnNode, isSettle, LOGICAL, norm, outerOf, paramsOf, skipOuter, type Analysis, type FnNode, writeOf } from "./analyze.ts";
 import type { Cache } from "./caches.ts";
-import { fnOf, isNull, isUndefined, testOf } from "./held.ts";
+import { fnOf, isNull, isUndefined, type RunAll, testOf } from "./held.ts";
 
 /** What is rewritten for a cache that holds `Kept`s. */
 export interface KeepPlan {
@@ -31,6 +31,8 @@ export interface KeepPlan {
   types: Set<ts.TypeReferenceNode>;
   /** The variables that hold an entry. */
   names: Set<ts.VariableDeclaration>;
+  /** Each `Promise.all` of several loads whose failure is caught: all of them are loaded, then the first failure is thrown. */
+  lists: Map<ts.CallExpression, RunAll>;
 }
 
 /** The `Promise`s of a type that are what an entry is: `Promise<T> | undefined`, `Map<K, Promise<T>>`. */
@@ -45,13 +47,15 @@ const ASSIGNS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuesti
 
 export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
   const { held, started } = a;
-  const plan: KeepPlan = { loads: new Set(), reads: new Map(), types: new Set(), names: new Set() };
+  const plan: KeepPlan = { loads: new Set(), reads: new Map(), types: new Set(), names: new Set(), lists: new Map() };
   const at = (n: ts.Node) => `\`${norm(n, 50)}\` (${a.where(n)})`;
   const { strict, strictNullChecks = strict } = a.program.getCompilerOptions();
   if (!strictNullChecks) return "without `strictNullChecks`, no type says where an entry may be missing";
 
   const ends = c.takes.flatMap((t) => held.ends(t));
   const starts = c.starts.flatMap((s) => held.begun(s.e));
+  /** The lists whose failure is caught, and the loads of this cache in each. */
+  const among = new Map<ts.Expression, ts.Expression[]>();
   for (const e of starts) {
     const x = skipOuter(e);
     if (!ts.isCallExpression(x) || isSettle(x) || a.promiseStatic(x) || a.classify(x).k !== "sync" || !held.always(x)) return `${at(x)} is not one call that always gives a Promise`;
@@ -60,14 +64,22 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     if (early) return `${at(early)} may fail before there is a Promise to keep`;
     const lists = held.listsOf(e);
     if (!lists) return `not all that waits for ${at(x)} is seen`;
-    const among = lists.find((l) => held.swallowed(l));
-    if (among) return `${at(among)} has several, and a failure is caught (${a.where(held.swallowed(among)!)}): the ones past it would not be loaded`;
     // (`ids.map(JOBS.one)`: what each element runs is not in the list.)
     const dark = lists.find((l) => ts.isCallExpression(l) && !(l.arguments[0] && a.callbackOf(l.arguments[0])));
     if (dark) return `${at(dark)} has several, and what each of them runs is not seen`;
     const beside = lists.find((l) => started.isWrittenBy(x, l) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(l.arguments[0]!)!)));
     if (beside) return `${at(beside)} has several, which in Convex go on by turns, and one may write what another one loads`;
+    lists.forEach((l) => held.swallowed(l) && among.set(l, [...(among.get(l) ?? []), x]));
     plan.loads.add(x);
+  }
+  for (const [l, loads] of among) {
+    const all = held.keptAll(l, loads);
+    const by = `${at(l)} has several, and a failure is caught (${a.where(held.swallowed(l)!)}): the ones past it would not be loaded`;
+    if (typeof all === "string") return `${by}, and \`runAll\` cannot load them, for ${all}`;
+    // (A load that starts later than the `catch` in Convex is there already.)
+    const other = c.sees.find((n) => !held.isAsk(n));
+    if (other) return `${by}, and ${at(other.parent)} asks whether one is there`;
+    plan.lists.set(all.call, all.plan);
   }
   if (!plan.loads.size) return "it is given no load";
   if (c.resets) return "an entry is taken out of it";

@@ -40,7 +40,7 @@ function run(source: string) {
   }
   const out = r.outputs["a.ts"] ?? HEAD + source;
   const said = (is: (x: MigrateResult["findings"][number]) => boolean) => r.findings.filter(is).map((x) => x.message).join("\n");
-  return { out, why: said((x) => x.severity === "manual"), kept: said((x) => x.code === "kept-load") };
+  return { out, why: said((x) => x.severity === "manual"), review: said((x) => x.severity === "review"), kept: said((x) => x.code === "kept-load") };
 }
 const builder = Object.assign((def: unknown): unknown => def, { use: (): unknown => builder });
 const HELPERS = { "./_generated/server": { query: builder, mutation: builder, internalMutation: builder }, "convex-helpers/server/customFunctions": { customMutation: () => builder, customCtx: builder } };
@@ -829,6 +829,8 @@ ${LOOP("firstOf(ctx, run, k)")}`, KEPT);
     ["waited for where it is asked for", `${RUN.replace("function itemOf", "async function itemOf").replace("if (hit) return hit;", "if (hit) return (await hit) as Item;").replace("return pending;", "return await pending;")}${LOOP()}`],
     ["of a cache that another one's load asks", MEMO + TWIN + LOOP("twinOf(ctx, run, k)")],
     ["of a cache whose load asks another one, through a function", `${MEMO}${TWIN}const twinName = async (ctx: QueryCtx, run: Run, id: ItemId) => ({ name: (await twinOf(ctx, run, id)).name + "?" });\n${LOOP("twinName(ctx, run, k)")}`],
+    ["one of two in a list whose failure is caught", RUN + LOOP("Promise.all([itemOf(ctx, run, k), itemOf(ctx, run, id)]))[0]!").replaceAll("(await Promise", "((await Promise")],
+    ["one of many, whose failure is caught by who calls", `${RUN}const namesOf = async (ctx: QueryCtx, run: Run, ids: ItemId[]) => ({ name: (await Promise.all(ids.map((k) => itemOf(ctx, run, k)))).map((d) => d.name).join() });\n${LOOP("namesOf(ctx, run, ids)")}`],
     ["whose load writes before it fails", `${RUN.replace("sure(ctx, id)", "noted(ctx as MutationCtx, id)")}async function noted(ctx: MutationCtx, id: ItemId) { await log(ctx, "load " + id); return await sure(ctx, id); }\n${LOOP()}`],
   ])("%s: keeps", async (_, source) => {
     await keeps(source, KEPT);
@@ -837,14 +839,79 @@ ${LOOP("firstOf(ctx, run, k)")}`, KEPT);
     ["that comes back to its own cache, through the load of another", MEMO.replace("() => sure(ctx, id));", "async () => { const d = await ctx.db.get(id); return d ? (d as Item) : await twinOf(ctx, run, id); });") + TWIN + LOOP("twinOf(ctx, run, k)"), /in a load, may ask for an entry of it: in Convex that would wait for itself/],
     ["that asks another field, which may have the same map", MEMO.replace("({ items: new Map(), twins: new Map() })", "{ const items = new Map<string, Promise<Item>>(); return { items, twins: items }; }") + TWIN + LOOP("twinOf(ctx, run, k)"), /may ask for an entry of it|keeps the failed load/],
     ["that asks another field, which is given the same map later", MEMO + TWIN + LOOP("twinOf(ctx, run, k)").replace("const out", "run.twins = run.items; const out"), /may ask for an entry of it|keeps the failed load/],
-    ["one of two in a list whose failure is caught", RUN + LOOP("Promise.all([itemOf(ctx, run, k), itemOf(ctx, run, id)]))[0]!").replaceAll("(await Promise", "((await Promise"), /has several, and a failure is caught/],
-    ["one of many, whose failure is caught by who calls", `${RUN}const namesOf = async (ctx: QueryCtx, run: Run, ids: ItemId[]) => ({ name: (await Promise.all(ids.map((k) => itemOf(ctx, run, k)))).map((d) => d.name).join() });\n${LOOP("namesOf(ctx, run, ids)")}`, /has several, and a failure is caught/],
     ["of a cache that is counted", `${RUN}${LOOP().replace("return out;", "return [out, run.items.size];")}`, /asks for more than one entry|finds, and once synchronous nothing is kept/],
     ["of a cache that is gone over", `${RUN}${LOOP().replace("return out;", "for (const p of run.items.values()) await p.catch(() => {}); return out;")}`, /run\.items|keeps the failed load/],
     ["of a cache that an entry is taken out of", `${RUN}${LOOP().replace("return out;", "run.items.delete(id); return out;")}`, /an entry is taken out of it/],
     ["whose start may fail before there is a Promise", `${RUN.replace("sure(ctx, id)", "early(ctx, id)")}function early(ctx: QueryCtx, id: ItemId): Promise<Item> { if (id === "items:x") throw new Error("early"); return sure(ctx, id); }\n${LOOP()}`, /early/],
     ["with another step before it is waited for", `${RUN.replace("function itemOf", "async function itemOf").replace("  return pending;", "  await ctx.db.get(id);\n  return await pending;")}${LOOP()}`, /it is waited for later/],
     ["of a cache that is handed an entry of no load", `${RUN.replace("  const hit", "  if (id === \"items:b\") run.items.set(\"b\", Promise.resolve({ name: \"b\" } as Item));\n  const hit")}${LOOP()}`, /is not one call that always gives a Promise/],
+  ])("%s: stays", (_, source, why) => {
+    stays(source, why);
+  });
+});
+
+describe("several loads that a cache keeps, in one list whose failure is caught", () => {
+  const RUN = `type Run = { items: Map<string, Promise<Item>>; first?: Promise<Item> };
+const newRun = (): Run => ({ items: new Map() });
+async function itemOf(ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> {
+  const hit = run.items.get(id);
+  if (hit) return await hit;
+  const pending = sure(ctx, id);
+  run.items.set(id, pending);
+  return await pending;
+}
+async function firstOf(ctx: QueryCtx, run: Run): Promise<Item> {
+  return (run.first ??= sure(ctx, "items:a" as ItemId));
+}
+`;
+  const EACH = "ids.map((k) => itemOf(ctx, run, k))";
+  // (What failed is there afterwards: loaded again, it would be another answer. And what is loaded later is another one too.)
+  const LATE = 'for (const k of [id, ...ids]) await ctx.db.patch(k, { name: "late" });';
+  const app = (list = EACH, { after = LATE, inCatch = 'out.push("failed");', last = "", more = "", kind = "mutation", load = "sure" } = {}) =>
+    `${RUN.replace("= sure(ctx, id)", `= ${load}(ctx, id)`)}${more}${f(`const run = newRun(); const out: string[] = []; try { const got = await Promise.all(${list}); out.push("all " + got.length); } catch (e) { ${inCatch} } ${after} for (const k of [...ids, id]) { try { out.push((await itemOf(ctx, run, k)).name); } catch { out.push("still"); } } ${last}return out;`).replace("= mutation(", `= ${kind}(`)}`;
+  const KEPT = /in Convex `\S+` keeps the failed load/;
+  it("each of them is loaded, and the first failure is thrown", async () => {
+    const out = await converts(app(), KEPT);
+    expect(out).toContain("runAll(ids.map((k) => () => itemOf(ctx, run, k)))");
+    expect(out).toContain("const pending = keep(() => sure(ctx, id));");
+  });
+  it.each<[string, string, string]>([
+    ["written there", app('[itemOf(ctx, run, id), itemOf(ctx, run, "items:a" as ItemId)]'), 'runAll([() => itemOf(ctx, run, id), () => itemOf(ctx, run, "items:a" as ItemId)])'],
+    ["one of which may be none", app("[firstOf(ctx, run), ids.length > 1 ? itemOf(ctx, run, id) : false]"), "runAll([() => firstOf(ctx, run), () => ids.length > 1 ? itemOf(ctx, run, id) : false])"],
+    ["of which a part is taken", app("ids.map(async (k) => (await itemOf(ctx, run, k)).name)"), "runAll(ids.map((k) => () => syncValue(itemOf(ctx, run, k).name)))"],
+    ["and a list of others", app(`[firstOf(ctx, run), ...${EACH}]`), "runAll([() => firstOf(ctx, run), ...ids.map((k) => () => itemOf(ctx, run, k))])"],
+    ["one of which is such a list", app(`[firstOf(ctx, run), Promise.all(${EACH})]`), "runAll([() => firstOf(ctx, run), () => runAll(ids.map((k) => () => itemOf(ctx, run, k)))])"],
+    ["with a plain read beside", app("[itemOf(ctx, run, id), ctx.db.get(ids[0] ?? id)]"), "runAll([() => itemOf(ctx, run, id), () => ctx.db.get(ids[0] ?? id)])"],
+    ["in a helper, whose caller catches it", app("[1]", { after: `await quiet(ctx, run, ids); ${LATE}`, more: `async function all(ctx: QueryCtx, run: Run, ids: ItemId[]) { await Promise.all(${EACH}); }\nasync function quiet(ctx: QueryCtx, run: Run, ids: ItemId[]) { try { await all(ctx, run, ids); } catch {} }\n` }), "runAll(ids.map((k) => () => itemOf(ctx, run, k)))"],
+    ["whose second step reads what nothing writes afterwards", app(EACH, { load: "two", more: 'async function two(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await sure(ctx, id); const all = await ctx.db.query("logs").collect(); return { ...d, name: d.name + all.length }; }\n' }), "runAll(ids.map((k) => () => itemOf(ctx, run, k)))"],
+    ["behind a builder whose `onSuccess` writes something else", app(EACH, { kind: "own", more: 'const own = customMutation(mutation, { args: {}, input: async (ctx: MutationCtx) => ({ ctx: {}, args: {}, onSuccess: async () => { await log(ctx, "done"); } }) });\n' }), "runAll(ids.map((k) => () => itemOf(ctx, run, k)))"],
+  ])("%s: keeps", async (_, source, all) => {
+    expect(await converts(source, KEPT)).toContain(all);
+  });
+  it("the `catch` looks at the error: it is to be read, since the first in time may be another one", async () => {
+    const source = app(EACH, { inCatch: "out.push((e as Error).message);" });
+    expect(run(source).review).toMatch(/became `runAll`/);
+    await converts(source, KEPT);
+    expect(run(app()).review).not.toMatch(/became `runAll`/);
+  });
+  const TWO = `async function two(ctx: QueryCtx, id: ItemId): Promise<Item> { await ctx.db.query("logs").collect(); return await sure(ctx, id); }
+`;
+  /** A load whose second step reads `logs`. */
+  const LOGS = 'async function two(ctx: QueryCtx, id: ItemId): Promise<Item> { const d = await sure(ctx, id); const all = await ctx.db.query("logs").collect(); return { ...d, name: d.name + all.length }; }\n';
+  it.each<[string, string, RegExp]>([
+    ["whose second step reads what is written afterwards", app(EACH, { load: "two", more: TWO }), /still running in Convex when the failure is caught .* may read `items`, which is written after that/],
+    ["one of which starts after another", app("ids.map(async (k) => { await firstOf(ctx, run); return await itemOf(ctx, run, k); })"), /may read `items`, which is written after that/],
+    ["and a caller further up writes what they read", app("[1]", { load: "two", after: `await quiet(ctx, run, ids); ${LATE}`, more: `${TWO}async function quiet(ctx: QueryCtx, run: Run, ids: ItemId[]) { try { await Promise.all(${EACH}); } catch {} }\n` }), /may read `items`, which is written after that/],
+    ["and a trigger of what is written writes what they read", app(EACH, { load: "two", kind: "own", more: `import { Triggers } from "convex-helpers/server/triggers";\n${LOGS}const triggers = new Triggers<any, MutationCtx>();\ntriggers.register("items", async (ctx) => { await log(ctx, "x"); });\nconst own = customMutation(mutation, customCtx(triggers.wrapDB));\n` }), /may read `logs`, which is written after that/],
+    ["and an `onSuccess` writes what they read", app(EACH, { load: "two", kind: "own", more: `${LOGS}const own = customMutation(mutation, { args: {}, input: async (ctx: MutationCtx) => ({ ctx: {}, args: {}, onSuccess: async () => { await log(ctx, "done"); } }) });\n` }), /may read `logs`, which is written after that/],
+    ["and a builder may have an `onSuccess` that is not seen", app(EACH, { kind: "own", more: 'import { counted } from "some-builders";\nconst own = customMutation(mutation, counted);\n' }), /runs after the handler is not seen/],
+    ["and what one is loaded by is changed afterwards", app(EACH, { load: "two", more: `let mark = "";\n${TWO.replace("return await sure(ctx, id);", "return { ...(await sure(ctx, id)), name: mark };").replace('"logs"', '"items"')}`, after: `mark = "x"; ${LATE}` }), /mark|is written after that/],
+    ["one of which writes", app("ids.map(async (k) => { const d = await itemOf(ctx, run, k); await log(ctx, d.name); return d; })"), /an element writes|one may write|an element changes/],
+    ["that are counted", app("ids.map(async (k) => { const d = await itemOf(ctx, run, k); out.push(d.name); return d; })"), /an element changes/],
+    ["and who asks later whether one is there", app(EACH, { last: 'if (run.items.has("items:c")) out.push("there"); ' }), /asks whether one is there|is not known|finds, and once/],
+    ["in a list that is made before", app("all", { more: "" }).replace("try { const got", `const all = ${EACH}; try { const got`), /has several, and a failure is caught|without waiting for/],
+    ["one of which may fail before there is a Promise", app("ids.map((k) => early(ctx, run, k))", { more: 'function early(ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> { if (id === "items:x") throw new Error("early"); return itemOf(ctx, run, id); }\n' }), /may throw before it is a Promise/],
+    ["that are given to a package", app(EACH).replace("Promise.all(", "allOf(").replace("type Run", 'import { allOf } from "some-lists";\ntype Run'), /not all that waits for|has several/],
   ])("%s: stays", (_, source, why) => {
     stays(source, why);
   });

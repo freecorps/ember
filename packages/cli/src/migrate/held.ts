@@ -441,7 +441,7 @@ export class Held {
    * Whether `n` asks for an entry to wait for it, or to load it when there is none: `if (hit) return hit`,
    * `if (!cache.has(id)) cache.set(id, load(id))`, `cache.get(id) ?? load(id)`, and what is only read to wait for it.
    */
-  private isAsk(n: ts.Node): boolean {
+  isAsk(n: ts.Node): boolean {
     if (!ts.isExpression(n)) return false;
     const x = skipOuter(n);
     if (ts.isPropertyAccessExpression(x) && ts.isCallExpression(x.parent) && x.parent.expression === x) return ["get", "has"].includes(x.name.text) && this.isAsk(x.parent);
@@ -1001,10 +1001,60 @@ export class Held {
   }
   /** The rewrite of a `Promise.all` (or an `asyncMap`) that needs one: its failure is caught and it can be done exactly. */
   runAllOf(n: ts.CallExpression): RunAll | undefined {
+    for (const c of this.a.caches.all) {
+      const kept = c.keep?.lists.get(n);
+      if (kept) return kept;
+    }
     const arg = this.a.promiseStatic(n) === "all" ? n.arguments[0] : this.a.asyncMapOf(n)?.fn;
     if (!arg || !this.writesPastFirst(arg) || !this.swallowed(n)) return undefined;
     const plan = this.runAll(n, arg);
     return typeof plan === "string" ? undefined : plan;
+  }
+  /**
+   * The same for loads that a cache keeps (kept.ts), of which the failure of one is caught: in Convex the others have started,
+   * and who asks for one of them later has its answer. So all of them are loaded, each by its `keep`, and then the first
+   * failure of the list is thrown. Only of elements that do nothing but read and load, and only when
+   *
+   *  - nothing that may run once the failure is caught writes a table that an element reads past its first step: that one may
+   *    still be running then. (The first step of each has been made by then, in the order of the list.) That is the code after
+   *    the `catch`, in its function and in those that call it, the triggers of what they write, and each `onSuccess`;
+   *  - nor changes what a load goes by.
+   */
+  keptAll(list: ts.Expression, loads: readonly ts.Expression[]): { call: ts.CallExpression; plan: RunAll } | string {
+    const { started, callers } = this.a;
+    let x: ts.Node = outer(list);
+    while (ts.isSpreadElement(x.parent) || ts.isArrayLiteralExpression(x.parent) || (ts.isConditionalExpression(x.parent) && x.parent.condition !== x)) x = outer(ts.isSpreadElement(x.parent) ? x.parent.parent : (x.parent as ts.Expression));
+    const n = x.parent;
+    if (!ts.isCallExpression(n) || this.a.promiseStatic(n) !== "all" || n.arguments.length !== 1 || n.arguments[0] !== x) return "the list is not made in the `Promise.all`";
+    const plan: RunAll = { elements: [], callbacks: [] };
+    const bad = this.thunks(n.arguments[0]!, plan);
+    if (bad) return bad;
+    const later = noEffects();
+    for (const y of [...plan.elements, ...plan.callbacks.map((c) => this.a.callbackOf(c.fn)!)]) {
+      const by = started.unknownIn(y);
+      if (by) return `what an element does is not known, by ${by}`;
+      const { writes, changes } = started.touches(isFnNode(y) ? y.body! : y);
+      const [d] = changes.keys();
+      if (writes.size) return `an element writes \`${[...writes][0]}\``;
+      if (d) return `an element changes ${typeof d === "string" ? "what is outside it" : `\`${norm(d, 40)}\` (${this.a.where(d)})`}`;
+      const at = this.early(y);
+      if (at) return `an element may throw before it is a Promise (\`${norm(at, 40)}\`, ${this.a.where(at)})`;
+      merge(later, this.later(y));
+    }
+    const hooks = callers.afterHandlers();
+    if (!Array.isArray(hooks)) return `what \`${norm(hooks, 40)}\` (${this.a.where(hooks)}) runs after the handler is not seen`;
+    for (const c of this.catchers(n)) {
+      if (c.handed || c.unseen) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) may catch the failure where the analysis does not look`;
+      for (const y of [...c.after(), ...hooks]) {
+        if (!y) return `what runs after the \`catch\` (${this.a.where(c.node)}) is not all seen`;
+        const does = started.touches(isFnNode(y) ? y.body! : y);
+        const table = shared(later.reads, does.writes);
+        if (table) return `one that is still running in Convex when the failure is caught (${this.a.where(c.node)}) may read \`${table}\`, which is written after that (${this.a.where(y)})`;
+        if (loads.some((e) => started.goesBy(e, y))) return `what is loaded goes by something that is changed after the \`catch\` (${this.a.where(y)})`;
+      }
+      if (c.looks) plan.review ??= c.node;
+    }
+    return { call: n, plan };
   }
   private planRunAll(n: ts.CallExpression, arg: ts.Expression): RunAll | string {
     const plan: RunAll = { elements: [], callbacks: [] };
@@ -1165,7 +1215,23 @@ export class Held {
       if (!ts.isBlock(n.body)) return to(n.body);
       const last = n.body.statements[n.body.statements.length - 1];
       if (!last || !ts.isReturnStatement(last) || !last.expression) return last ?? n;
-      return first(n.body.statements.slice(0, -1), (y) => (ts.isVariableStatement(y) && y.declarationList.declarations.every((d) => ts.isIdentifier(d.name) && d.initializer) ? first(y.declarationList.declarations.map((d) => d.initializer!), plain) : y)) ?? to(last.expression);
+      const caches = this.a.caches;
+      /** `cache.get(id)`, `cache.set(id, load(ctx, id))`, `run.first ??= load(ctx)`: only what they are given may fail. */
+      const quiet = (e: ts.Expression): ts.Node | undefined => {
+        const x = skipOuter(e);
+        if (ts.isBinaryExpression(x) && caches.storedBy(x, x.right)) return plain(x.left) ?? to(x.right);
+        if (ts.isCallExpression(x) && (caches.usedBy(x) || caches.readBy(x)) && ts.isPropertyAccessExpression(skipOuter(x.expression))) return plain((skipOuter(x.expression) as ts.PropertyAccessExpression).expression) ?? first(x.arguments, (y) => (caches.storedBy(x, y) ? to(y) : plain(y)));
+        return ts.isCallExpression(x) ? to(x) : plain(x);
+      };
+      const step = (y: ts.Statement): ts.Node | undefined => {
+        if (ts.isVariableStatement(y) && y.declarationList.declarations.every((d) => ts.isIdentifier(d.name) && d.initializer)) return first(y.declarationList.declarations.map((d) => d.initializer!), (z) => quiet(z as ts.Expression));
+        if (ts.isExpressionStatement(y) && caches.usedBy(skipOuter(y.expression))) return quiet(y.expression);
+        // (`if (hit) return hit;`)
+        const then = ts.isIfStatement(y) && !y.elseStatement ? y.thenStatement : undefined;
+        const back = then && ts.isBlock(then) ? (then.statements.length === 1 ? then.statements[0] : undefined) : then;
+        return back && ts.isReturnStatement(back) && back.expression ? (quiet((y as ts.IfStatement).expression) ?? to(back.expression)) : y;
+      };
+      return first(n.body.statements.slice(0, -1), (y) => step(y as ts.Statement)) ?? to(last.expression);
     }
     const x = skipOuter(n as ts.Expression);
     if (ts.isConditionalExpression(x)) return plain(x.condition) ?? to(x.whenTrue) ?? to(x.whenFalse);
@@ -2069,39 +2135,57 @@ export class Held {
     const hit = this.laters.get(f);
     if (hit) return hit;
     this.laters.set(f, this.total(f)); // (recursive: all of it)
-    let first: ts.Node | undefined;
-    let loop: ts.Node | undefined;
-    forEachDirect(f, (n) => {
-      if (first || !(ts.isAwaitExpression(n) || (ts.isForOfStatement(n) && n.awaitModifier))) return;
-      // The innermost await runs first: `await a(await b())`.
-      first = n;
-      const inner = (x: ts.Node): void => {
-        if (isFnNode(x)) return;
-        ts.forEachChild(x, inner);
-        if (ts.isAwaitExpression(x) && first === n) first = x;
-      };
-      if (ts.isAwaitExpression(n)) ts.forEachChild(n, inner);
-    });
     const out = noEffects();
-    if (!first) merge(out, f.body ? this.later(f.body) : noEffects());
-    else {
-      for (let p: ts.Node = first; p !== f; p = p.parent) if (isLoop(p)) loop = p;
+    /** `if (hit) return await hit;`, of the function's own statements: what comes after it does not come after that `await`. */
+    const exits = new Set<ts.Node>();
+    const exitOf = (n: ts.Node): ts.Node | undefined => {
+      let p = n;
+      while (p !== f && p.parent !== f && !(ts.isIfStatement(p.parent) && p.parent.parent === f.body)) p = p.parent;
+      return ts.isIfStatement(p.parent) && p.parent.thenStatement === p && (ts.isReturnStatement(p) || ts.isThrowStatement(p) || (ts.isBlock(p) && leaves(p))) ? p : undefined;
+    };
+    const go = (root: FnNode | ts.Node): void => {
+      let first: ts.Node | undefined;
+      let loop: ts.Node | undefined;
+      const look = (n: ts.Node): void => {
+        if (first || !(ts.isAwaitExpression(n) || (ts.isForOfStatement(n) && n.awaitModifier))) return;
+        const exit = root === f ? exitOf(n) : undefined;
+        if (exit) return void exits.add(exit);
+        // The innermost await runs first: `await a(await b())`.
+        first = n;
+        const inner = (x: ts.Node): void => {
+          if (isFnNode(x)) return;
+          ts.forEachChild(x, inner);
+          if (ts.isAwaitExpression(x) && first === n) first = x;
+        };
+        if (ts.isAwaitExpression(n)) ts.forEachChild(n, inner);
+      };
+      const all = (n: ts.Node): void => {
+        look(n);
+        if (!isFnNode(n) && !ts.isClassLike(n)) ts.forEachChild(n, all);
+      };
+      if (root === f) forEachDirect(f, look);
+      else all(root);
       const at = first;
+      if (at) for (let p: ts.Node = at; p !== f; p = p.parent) if (isLoop(p)) loop = p;
       const visit = (n: ts.Node): void => {
+        if (n !== root && exits.has(n)) return go(n);
         if (n === at) {
           merge(out, this.later(ts.isAwaitExpression(n) ? n.expression : n));
           return;
         }
-        if (n.end <= at.getStart() && !(loop && n.pos >= loop.pos)) {
+        if ((!at || n.end <= at.getStart()) && !(loop && n.pos >= loop.pos)) {
+          if ([...exits].some((x) => x !== root && n !== x && isIn(x, n))) return void ts.forEachChild(n, visit);
           merge(out, this.later(n)); // started before the first await, still running
           return;
         }
-        if ((ts.isCallExpression(n) || ts.isNewExpression(n)) && (n.end > at.end || loop)) merge(out, this.ofCall(n));
+        if ((ts.isCallExpression(n) || ts.isNewExpression(n)) && (n.end > at!.end || loop)) merge(out, this.ofCall(n));
         ts.forEachChild(n, visit);
       };
-      if (f.body) visit(f.body);
+      const code = root === f ? f.body : root;
+      if (code) visit(code);
       if (loop) merge(out, this.total(loop));
-    }
+    };
+    go(f);
     this.laters.set(f, out);
     return out;
   }

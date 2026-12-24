@@ -679,6 +679,11 @@ export class StartedCalls {
   onlyReads(n: ts.Node): boolean {
     return this.db.isRead(n) && !this.db.of(n).sees.size;
   }
+  /** Whether what `x` runs may change something that `n` reads, but a table. */
+  goesBy(n: ts.Node, x: ts.Node): boolean {
+    const none = { reads: new Set<string>(), writes: new Set<string>() };
+    return clash({ ...none, changes: new Map(), sees: this.db.of(n).sees }, { ...none, changes: this.db.of(isFnNode(x) ? (x.body ?? x) : x).changes, sees: new Set() });
+  }
   /** Whether what `x` runs may write a table that `n` reads. */
   isWrittenBy(n: ts.Node, x: ts.Node): boolean {
     return clash(this.db.of(n), { reads: new Set(), writes: this.db.of(isFnNode(x) ? (x.body ?? x) : x).writes, changes: new Map(), sees: new Set() });
