@@ -23,7 +23,7 @@
 // resync that keeps failing parks the target until an admin resync (`POST /api/_ember/replicas/resync`).
 
 import type { ReplicaApplyArgs, ReplicaApplyResult, ReplicaSnapshotRow } from "@freecorps/ember-server";
-import { guarded, GUARD_DDL } from "@freecorps/ember-server/turn-guard";
+import { guarded, GUARD_DDL, storageKey } from "@freecorps/ember-server/turn-guard";
 import { getEmberConfig, isValidShardName, type EmberEnv } from "./config.ts";
 import type { Shard } from "./shard.ts";
 import { keepOpen, settled, within, type Late } from "./slow-sends.ts";
@@ -162,11 +162,12 @@ export function enqueueReplica(sql: SqlStorage, changes: readonly ReplicaChange[
 
 /** What is being sent to a target now: over (`live` false) once a resync of it is asked for, which begins after it. */
 type Chain = { live: boolean };
-const chains = new WeakMap<SqlStorage, Map<string, Chain>>();
+/** Per storage (`storageKey`: `requestSnapshot` may be given either of its handles). */
+const chains = new WeakMap<object, Map<string, Chain>>();
 
 /** Asks for a full resync of `target` (bootstrap, gap, admin). Clears a parked target. */
 export function requestSnapshot(sql: SqlStorage, target: string, now = Date.now()): void {
-  const chain = chains.get(sql)?.get(target);
+  const chain = chains.get(storageKey(sql))?.get(target);
   if (chain) chain.live = false;
   sql.exec(
     `INSERT INTO ${REPLICATION_TARGETS} (target, snapshot, next_at) VALUES (?, 1, ?)
@@ -391,9 +392,8 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
     return true;
   };
 
-  const underWay = chains.get(sql) ?? new Map<string, Chain>();
-  // By both handles of the storage: the guarded one, and the object's own, which `requestSnapshot` may be given.
-  for (const handle of [sql, storage.sql]) chains.set(handle, underWay);
+  const underWay = chains.get(storageKey(sql)) ?? new Map<string, Chain>();
+  chains.set(storageKey(sql), underWay);
   /** `serve`, which the turn waits for, or, past `late.waitMs`, goes on without. */
   const turnOf = async (t: Target): Promise<void> => {
     const chain: Chain = { live: true };
