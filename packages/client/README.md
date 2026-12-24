@@ -203,6 +203,13 @@ Without a `StorageAdapter` the client keeps results in memory and queues mutatio
 identity that issued it: signed out it waits, another identity signing in drops it (`identity_changed`).
 `discardPending()` drops the whole queue and rolls back its optimistic effects.
 
+- Called right after `setAuth`, a mutation waits for the new token source and runs as the user it answers for. If another
+  `setAuth` comes before that answer, it is rejected.
+- Called signed out and not sent yet, it runs as whoever signs in. Once it went out it is never sent again as someone
+  else: `identity_changed` with `outcome: "unknown"` says that it may have run.
+- **Session tokens and API keys** do not say whose they are. When the token source gives another one, the client takes it
+  for the same user's, and a mutation that waits runs under it. Call `setAuth` when the user changes.
+
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):
 "WS Protocol v1", "Multi-tab", "Function contract", "Files", and "Offline". Examples:
 [`examples/chat`](https://github.com/freecorps/ember/tree/main/examples/chat) (optimistic send, pagination),
