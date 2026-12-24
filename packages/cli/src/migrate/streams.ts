@@ -4,7 +4,7 @@
 // is `stream(ctx.db, schema)` itself where it goes anywhere but `.query()` or a `const`: what is made of it there is not known as a stream.
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, writeOf, type Analysis } from "./analyze.ts";
+import { isFnNode, isForOver, outerOf, skipOuter, writeOf, type Analysis } from "./analyze.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 
 /** What reads one range, and what may be anything (`QueryStream`: a merge, `distinct()`), by the classes of convex-helpers. */
@@ -104,10 +104,11 @@ class Streams {
     return this.given.has(d) || this.has(this.a.checker.getTypeAtLocation(d.name)) || (ts.isVariableDeclaration(d) && !!this.a.assignedValues(d)?.some((v) => this.gives(v, (n) => this.isMade(n))));
   }
 
-  /** Where a use may run more than once for one value of `d`: in a function, or in a loop, that `d` is not in. */
+  /** Where a use may run more than once for one value of `d`: in a function, or in a loop, that `d` is not in, or in the turns of a `for` that begins with `d`. */
   private static repeats(use: ts.Node, d: ts.Node): boolean {
     if (use.getSourceFile() !== d.getSourceFile()) return true;
-    for (let n = use, p = n.parent; p && !(p.pos <= d.pos && d.end <= p.end); n = p, p = p.parent) {
+    for (let n = use, p = n.parent; p; n = p, p = p.parent) {
+      if (p.pos <= d.pos && d.end <= p.end) return isForOver(p, n, d);
       if (isFnNode(p) || ts.isClassLike(p)) return true;
       // (What a `for` begins with, or goes over, is read once.)
       if (ts.isForStatement(p) ? n !== p.initializer : ts.isForOfStatement(p) || ts.isForInStatement(p) ? n !== p.expression : ts.isWhileStatement(p) || ts.isDoStatement(p)) return true;

@@ -272,6 +272,8 @@ export function outerOf(n: ts.Node): ts.Node {
   while (ts.isParenthesizedExpression(n.parent) || ts.isAsExpression(n.parent) || ts.isNonNullExpression(n.parent) || ts.isSatisfiesExpression(n.parent) || ts.isTypeAssertionExpression(n.parent)) n = n.parent;
   return n;
 }
+/** Whether `p` is a `for` that begins with `d`, and its part `n` comes after that: one value of `d` for all the turns. (`for…of` and `for…in` make one for each.) */
+export const isForOver = (p: ts.Node, n: ts.Node, d: ts.Node): boolean => ts.isForStatement(p) && !!p.initializer && n !== p.initializer && p.initializer.pos <= d.pos && d.end <= p.initializer.end;
 /** The outermost parenthesized expression around `n` (`n` itself without parentheses). */
 function upParens(n: ts.Node): ts.Node {
   while (ts.isParenthesizedExpression(n.parent)) n = n.parent;
