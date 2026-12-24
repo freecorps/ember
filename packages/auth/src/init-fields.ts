@@ -6,18 +6,29 @@
 import type { BetterAuthOptions } from "better-auth";
 import { getAuthTables } from "better-auth/db";
 import { REPLICATED_MODELS } from "./ddl.ts";
-import { hiddenFieldsOf } from "./hidden.ts";
+import { hiddenFieldsOf, hiddenUserFieldsOf } from "./hidden.ts";
 
 export const AUTH_FIELD_HIDDEN = "AuthFieldHidden";
 
+/**
+ * The fields the config lets Ember send to the app, as `model.field`: null when no row leaves the Auth object or no plugin
+ * has an `init`. To be read before the first `init` of the isolate: one that writes in place writes the app's own config.
+ */
+export function shownFields(config: BetterAuthOptions, sync: boolean): readonly string[] | null {
+  const replicate = (config as { ember?: { replicate?: { organization?: unknown; subscription?: unknown } } }).ember?.replicate;
+  const models = sentModels({ sync, replicate });
+  if (!models.length || !config.plugins?.some((p) => typeof p.init === "function")) return null;
+  return visibleFields(config, models, hiddenUserFieldsOf(config));
+}
+
 /** Models whose rows leave the Auth object: `user` with the profile sync, the organization tier's with its replicas. */
-export function sentModels(o: { sync: boolean; replicate?: { organization?: unknown; subscription?: unknown } | undefined }): readonly string[] {
+function sentModels(o: { sync: boolean; replicate?: { organization?: unknown; subscription?: unknown } | undefined }): readonly string[] {
   if (o.replicate?.organization) return REPLICATED_MODELS.filter((m) => m !== "subscription" || !!o.replicate!.subscription);
   return o.sync ? ["user"] : [];
 }
 
 /** The fields of `models` that `options` lets out, as `model.field`. */
-export function visibleFields(options: BetterAuthOptions, models: readonly string[], hiddenUser: readonly string[]): string[] {
+function visibleFields(options: BetterAuthOptions, models: readonly string[], hiddenUser: readonly string[]): string[] {
   const tables = getAuthTables(options);
   return models.flatMap((m) => {
     const fields = tables[m]?.fields ?? {};

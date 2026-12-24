@@ -41,7 +41,7 @@ import { emptyRefreshStats, withoutInternalHeaders, type RefreshWorkerStats } fr
 import type { RefreshPath, ShardedRefresh, WaitUntil } from "./refresh/worker-path.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
-import { AUTH_FIELDS, AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
+import { AUTH_FIELDS, AUTH_HIDDEN_USER, AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
 import { SESSION_EVENTS, sessionEventsHook } from "./session-events.ts";
 import type { SessionSource } from "./session-journal.ts";
@@ -450,6 +450,9 @@ export function emberAuthLazy(
     /** The full class's (#507), for the outbox wrap; null before the full class is built: its boot lets no call in. */
     [AUTH_FIELDS](): Promise<void> | null {
       return (this.#inner as { [AUTH_FIELDS]?(): Promise<void> | null } | null)?.[AUTH_FIELDS]?.() ?? null;
+    }
+    [AUTH_HIDDEN_USER](): ReadonlySet<string> | undefined {
+      return (this.#inner as { [AUTH_HIDDEN_USER]?(): ReadonlySet<string> } | null)?.[AUTH_HIDDEN_USER]?.();
     }
     /**
      * The full class's consistent read (#217 c5c), for the outbox wrap's profile sync at N > 1; undefined at N = 1, and

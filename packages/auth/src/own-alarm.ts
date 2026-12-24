@@ -14,6 +14,14 @@ export const AUTH_STOPPED: unique symbol = Symbol.for("ember.auth.stopped");
 /**
  * What a call waits for before it serves anybody (#507, `init-fields.ts`): null once nothing is left to wait for, a
  * promise while Better Auth's context starts, one that rejects when a plugin's `init` hid a field that Ember sends to the
- * app. The runtime's `authOutbox` wrap waits for it too. The same registered symbol on both sides; not an RPC method.
+ * app (`AuthFieldHidden`) or failed, which leaves unknown what it hid. The runtime's `authOutbox` wrap waits for it too.
+ * The same registered symbol on both sides; not an RPC method.
  */
 export const AUTH_FIELDS: unique symbol = Symbol.for("ember.auth.fields");
+
+/**
+ * The `user` fields the config of now hides (#507): the runtime's `authOutbox` wrap takes them out of every profile row
+ * as it is sent, since the row may have been written under a config that showed them. The same registered symbol on both
+ * sides; not an RPC method.
+ */
+export const AUTH_HIDDEN_USER: unique symbol = Symbol.for("ember.auth.hiddenUser");
