@@ -128,6 +128,7 @@ describe("files: the headers a stored file is served with (proxy mode)", () => {
     ["SVG in the ticket", "image/svg+xml", "image/svg+xml", "image/svg+xml", "attachment"],
     ["none in the ticket, HTML in the upload's own header", undefined, "text/html; charset=utf-8", "text/html; charset=utf-8", "attachment"],
     ["none at all", undefined, undefined, "application/octet-stream", "attachment"],
+    ["a script in the ticket", "text/javascript", "text/javascript", "application/octet-stream", "attachment"],
     ["two types in one", "image/png, text/html", "image/png, text/html", "application/octet-stream", "attachment"],
   ])("%s: 200, 206, 304 and HEAD", async (name, declared, sent, type, disposition) => {
     const shard = "org:headers";
@@ -158,6 +159,8 @@ describe("files: the headers a stored file is served with (proxy mode)", () => {
     expect(await headersOf(await get({ contentType: "application/xhtml+xml" }))).toEqual({ status: 200, type: "application/xhtml+xml", disposition: "attachment", policy });
     expect((await headersOf(await get({ contentType: "text/plain" }))).disposition).toBeNull();
     expect((await headersOf(await get({ contentType: "image/png", download: "a.png" }))).disposition).toBe(`attachment; filename="a.png"; filename*=UTF-8''a.png`);
+    // A type with a line break that a row already has is an answer with the policy, not an error without it.
+    expect(await headersOf(await get({ contentType: "text/plain;\r\ncharset=utf-8" }))).toEqual({ status: 200, type: "application/octet-stream", disposition: "attachment", policy });
     const set = (k: string, v: string) => (u: URL) => (u.searchParams.set(k, v), u);
     const expired = proxySigner({ secret: (env as unknown as { EMBER_STORAGE_SECRET: string }).EMBER_STORAGE_SECRET }).getUrl(key, { now: 0, expiresIn: 1 });
     const missing = signer.getUrl(fileKey("org:headers", "d".repeat(64)), { now: Date.now(), expiresIn: 60 });

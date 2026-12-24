@@ -1,6 +1,8 @@
 // Files that users stored, opened by their URL in a real browser from the app's own origin (proxy mode, as `ember dev`
 // and a deployment without S3 credentials serve them): a page does not run there, and what a browser shows still shows.
+// Also the email component's preview page (an embed block's), opened by another site in a frame.
 import { existsSync } from "node:fs";
+import { createServer, request, type Server } from "node:http";
 import { chromium, type APIRequestContext, type Browser, type BrowserContext } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { front, startRuntime, type Runtime } from "./runtime.ts";
@@ -131,5 +133,64 @@ describe.skipIf(!hasBrowser)("stored files in Chromium, by their URL", () => {
     await own.goto(png);
     expect(await own.evaluate(() => document.images[0]?.naturalWidth)).toBe(64);
     await ctx.close();
+  });
+
+  it("a stored script runs in no page of the origin", async () => {
+    const store = await uploader();
+    const url = await store(Buffer.from(`document.documentElement.setAttribute("data-ran", "stored")`), "text/javascript");
+    const page = await browser.newPage();
+    await page.goto(`${runtime.url}/health`);
+    const ran = await page.evaluate(
+      (u) => new Promise((r) => { const e = document.createElement("script"); e.onload = () => r(document.documentElement.getAttribute("data-ran") ?? "loaded"); e.onerror = () => r("refused"); e.src = u; document.documentElement.append(e); }),
+      url,
+    );
+    expect(ran).toBe("refused");
+    await page.close();
+  });
+
+  it("an embed page framed by another site does not show, and without its policy it does not talk to that site", async () => {
+    const servers: Server[] = [];
+    const listen = async (s: Server) => {
+      servers.push(s);
+      await new Promise<void>((r) => s.listen(0, r));
+      return (s.address() as { port: number }).port;
+    };
+    const target = new URL(runtime.url);
+    // The app behind something that drops the policy.
+    const bare = await listen(createServer((rq, rs) => {
+      rq.pipe(request({ host: target.hostname, port: target.port, method: rq.method, path: rq.url, headers: { ...rq.headers, host: target.host } }, (r) => {
+        const { "content-security-policy": _, ...headers } = r.headers;
+        rs.writeHead(r.statusCode!, headers);
+        r.pipe(rs);
+      }));
+    }));
+    // The other site answers the page as the dashboard would, with an email whose HTML is a script.
+    const html = `<img src="data:," onerror="parent.postMessage({ ran: window.origin }, '*')">`;
+    const site = await listen(createServer((rq, rs) => void rs.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><iframe width="600" height="400" src="${decodeURIComponent(rq.url!.slice(2))}"></iframe><script>
+      window.got = [];
+      onmessage = (e) => {
+        const d = e.data, send = (m) => e.source.postMessage({ ember: "dashboard-embed", v: 1, ...m }, "*");
+        window.got.push(d.ran ? "ran on " + d.ran : d.type);
+        if (d.type === "hello") send({ type: "welcome", context: {} });
+        if (d.type === "request") send({ type: "response", id: d.id, ok: true, value: d.name === "dashboard:outbox" ? { page: [{ _id: "1", subject: "s", to: "t", status: "u" }] } : { subject: "s", from: "a", to: "b", status: "c", html: ${JSON.stringify(html)} } });
+      };</script>`)));
+    try {
+      const framed = async (url: string) => {
+        const page = await browser.newPage();
+        await page.goto(`http://localhost:${site}/?${encodeURIComponent(url)}`); // another site than 127.0.0.1
+        const row = page.frameLocator("iframe").locator("button.row");
+        const listed = await row.click({ timeout: 3_000 }).then(() => true, () => false);
+        await page.waitForTimeout(500);
+        const got = await page.evaluate(() => (window as unknown as { got: string[] }).got);
+        const shown = !page.frames()[1]!.url().startsWith("chrome-error:");
+        await page.close();
+        return { shown, listed, got };
+      };
+      const path = "/email/dashboard/preview";
+      expect(await framed(`${runtime.url}${path}`)).toEqual({ shown: false, listed: false, got: [] });
+      expect(await framed(`http://127.0.0.1:${bare}${path}`)).toEqual({ shown: true, listed: false, got: [] });
+    } finally {
+      for (const s of servers) (s.closeAllConnections(), s.close());
+    }
   });
 });

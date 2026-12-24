@@ -277,6 +277,12 @@ export function isDashboardEmbedRoute(route: unknown): route is string {
   return typeof route === "string" && route.length <= 200 && ROUTE.test(route) && !route.split("/").some((s) => s === "." || s === "..");
 }
 
+/**
+ * The policy of an embed block's page at its own public URL, on the app's origin (the dashboard serves its copy with a
+ * policy of its own): an opaque origin, in no other site's frame. The runtime sends it with every such route.
+ */
+export const EMBED_PAGE_POLICY = "sandbox allow-scripts; frame-ancestors 'none'";
+
 type Fns = ReadonlyMap<string, AnyRegisteredFunction | RegisteredHttpAction>;
 type Routes = readonly Pick<HttpRoute, "path" | "pathPrefix" | "method" | "pattern">[];
 

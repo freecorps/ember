@@ -53,6 +53,7 @@ describe("email preview (embed block)", () => {
     expect(route).toMatchObject({ method: "GET", scope: ["email"] });
     const res = (await route.handler.handler(null as never, new Request(`https://app.test/email${PREVIEW_ROUTE}`))) as Response;
     expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(res.headers.get("content-security-policy")).toBe("sandbox allow-scripts; frame-ancestors 'none'");
     const html = await res.text();
     expect(html).toBe(PREVIEW_PAGE);
     expect(html.startsWith("<!doctype html>")).toBe(true);
