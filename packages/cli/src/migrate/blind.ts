@@ -2,11 +2,11 @@
 //
 // What a package gives it is not known: a document, or the `ctx`. So it is followed as if each of its parameters were, or held at any
 // depth, a `ctx` with what a builder kept. It is `blind` when it cannot come to it: it names no state's key and no computed one (but of a constant with plain
-// values, `RANK[book.kind]`), asks for no list of members, uses no `this` nor `arguments`, puts nothing outside itself, and all it calls is of the language, by a name
+// values that nothing changes, `RANK[book.kind]`), asks for no list of members, uses no `this` nor `arguments`, puts nothing outside itself, and all it calls is of the language, by a name
 // that is known, or a function of the app that is blind too. What is not listed here is not blind.
 
 import ts from "typescript";
-import { isFnNode, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, keyOf, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 
 /** What of the language only makes a value of what it is given. */
 const MAKES = new Set(["String", "Number", "Boolean", "BigInt", "Date", "Set", "Map", "Array", "Error", "RangeError", "TypeError", "ConvexError", "parseInt", "parseFloat", "isNaN", "isFinite"]);
@@ -18,10 +18,13 @@ const PUTS = new Set(["push", "unshift", "splice", "fill", "set", "add", "copyWi
 export class Blind {
   private readonly a: Analysis;
   private readonly keys: ReadonlySet<string>;
+  /** Whether nothing puts more into what a name has than its literal says (`Packaged.isUntouched`). */
+  private readonly isUntouched: (d: ts.Declaration) => boolean;
   private readonly known = new Map<ts.Node, boolean>();
-  constructor(a: Analysis, keys: ReadonlySet<string>) {
+  constructor(a: Analysis, keys: ReadonlySet<string>, isUntouched: (d: ts.Declaration) => boolean) {
     this.a = a;
     this.keys = keys;
+    this.isUntouched = isUntouched;
   }
 
   is(fn: ts.SignatureDeclaration): boolean {
@@ -74,20 +77,17 @@ export class Blind {
       if (f) return this.is(f);
       return isPlain(a.checker.getTypeAtLocation(e));
     };
-    /** Whether an argument is no function, nor a name that may be of one. */
+    /** Whether an argument is no function, nor anything that may be one. */
     const isValue = (e: ts.Expression): boolean => {
       const x = skipOuter(e);
-      return !isFnNode(x) && !ts.isSpreadElement(x) && !(ts.isIdentifier(x) && a.functionOf(x)) && !a.checker.getTypeAtLocation(x).getCallSignatures().length;
+      return !isFnNode(x) && !ts.isSpreadElement(x) && !(ts.isIdentifier(x) && a.functionOf(x)) && typesOf(a, e).every(isNoFunction);
     };
-    /** A constant of the app with plain values only, written there: `RANK[book.kind]`. No key of it gives a `ctx`. */
+    /** A constant of the app with plain values only, written there, that nothing changes: `RANK[book.kind]`. No key of it gives a `ctx`. */
     const isTable = (e: ts.Expression): boolean => {
       const x = skipOuter(e);
       const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
       const o = init && skipOuter(init);
-      const isPlainValue = (v: ts.Expression) => !ts.isSpreadElement(v) && isPlain(a.checker.getTypeAtLocation(v));
-      if (!o || isInside(o)) return false;
-      if (ts.isArrayLiteralExpression(o)) return o.elements.every(isPlainValue);
-      return ts.isObjectLiteralExpression(o) && o.properties.every((p) => ts.isPropertyAssignment(p) && keyOf(p.name) !== undefined && isPlainValue(p.initializer));
+      return !!o && !isInside(o) && hasPlainOnly(a, o) && this.isUntouched(a.declOf(x)!);
     };
     const visit = (n: ts.Node): boolean => {
       if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return true;
@@ -106,7 +106,10 @@ export class Blind {
         if (!(ts.isCallExpression(n.parent) && n.parent.expression === n) && !mayHold(n)) return false;
       } else if (ts.isElementAccessExpression(n)) {
         const i = skipOuter(n.argumentExpression);
-        if (ts.isStringLiteralLike(i) || ts.isNumericLiteral(i) ? isKey(i.text) || !mayHold(n) : !isTable(n.expression)) return false;
+        const p = outerOf(n).parent;
+        // (By a key of type `any` it is of that type: the values that are written there say it, of what is not called nor asked for a member.)
+        const isRead = () => isPlain(a.checker.getTypeAtLocation(n)) || (!!(a.checker.getTypeAtLocation(n).flags & ts.TypeFlags.Any) && !((ts.isCallExpression(p) || ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === outerOf(n)));
+        if (ts.isStringLiteralLike(i) || ts.isNumericLiteral(i) ? isKey(i.text) || !mayHold(n) : !isTable(n.expression) || !isRead()) return false;
       } else if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent)) {
         if (!n.dotDotDotToken && isKey(keyOf(n.propertyName ?? n.name))) return false;
       } else if (ts.isBinaryExpression(n)) {
@@ -127,5 +130,16 @@ export class Blind {
   }
 }
 
+/** Whether a type says that its values are no functions. (`any` and `T` do not.) */
+const isNoFunction = (t: ts.Type): boolean =>
+  t.isUnionOrIntersection() ? t.types.every(isNoFunction) : !(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter | ts.TypeFlags.NonPrimitive)) && !t.getCallSignatures().length;
+/** The types of an expression, and of what a cast in it is of: `store as unknown as number` is no number. */
+const typesOf = (a: Analysis, e: ts.Expression): ts.Type[] => [e, skipOuter(e)].map((x) => a.checker.getTypeAtLocation(x));
+/** Whether each value that a literal has is plain: also what a key of type `any` finds there. */
+export const hasPlainOnly = (a: Analysis, o: ts.Expression): boolean => {
+  const isPlainValue = (v: ts.Expression) => !ts.isSpreadElement(v) && typesOf(a, v).every(isPlain);
+  if (ts.isArrayLiteralExpression(o)) return o.elements.every(isPlainValue);
+  return ts.isObjectLiteralExpression(o) && o.properties.every((p) => ts.isPropertyAssignment(p) && keyOf(p.name) !== undefined && isPlainValue(p.initializer));
+};
 /** Whether a value of the type has no members of its own. */
 const isPlain = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isPlain) : t.isIntersection() ? t.types.some(isPlain) : !!(t.flags & PLAIN));

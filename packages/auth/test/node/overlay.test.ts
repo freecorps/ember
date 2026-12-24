@@ -368,14 +368,14 @@ describe.each([1, 4])("resolveAuthOptions, N = %i", (N) => {
 
   it.runIf(N > 1)("a hook written in place runs after the registration of its user, on this Auth DO's options only", async () => {
     const log: string[] = [];
-    const given = Object.freeze({ organizationHooks: Object.freeze({ beforeAddMember: async () => void log.push("app") }) });
+    const given = Object.freeze({ organizationHooks: Object.freeze({ beforeAddTeamMember: async () => void log.push("app") }) });
     const o = resolveAuthOptions({ plugins: [organization(given)] }, { project: "p", shards: { ...shards, refAdd: async (u) => void log.push(`refAdd ${u}`) } });
-    const { options } = pluginOf<{ options: { organizationHooks: { beforeAddMember(d: unknown): Promise<unknown> } } }>(o, "organization");
-    const d = { member: { userId: "u" }, organization: { id: "o" } };
-    await options.organizationHooks.beforeAddMember(d);
-    options.organizationHooks.beforeAddMember = async () => void log.push("plugin");
-    await options.organizationHooks.beforeAddMember(d);
-    await given.organizationHooks.beforeAddMember();
+    const { options } = pluginOf<{ options: { organizationHooks: { beforeAddTeamMember(d: unknown): Promise<unknown> } } }>(o, "organization");
+    const d = { teamMember: { userId: "u" }, organization: { id: "o" } };
+    await options.organizationHooks.beforeAddTeamMember(d);
+    options.organizationHooks.beforeAddTeamMember = async () => void log.push("plugin");
+    await options.organizationHooks.beforeAddTeamMember(d);
+    await given.organizationHooks.beforeAddTeamMember();
     expect(log).toEqual(["refAdd u", "app", "refAdd u", "plugin", "app"]);
   });
 

@@ -15,6 +15,7 @@ import type { DBAdapter, DBTransactionAdapter, Where } from "@better-auth/core/d
 import type { BetterAuthOptions } from "better-auth";
 import { ALL_ROWS } from "./adapter.ts";
 import { Permanent } from "./command-authority.ts";
+import { ALREADY_A_MEMBER } from "./one-member.ts";
 
 type Db = DBAdapter<BetterAuthOptions> | DBTransactionAdapter<BetterAuthOptions>;
 type Row = Record<string, unknown>;
@@ -73,5 +74,5 @@ export async function onlyOne(db: Db, model: string, written: Row, now: number, 
   // Without case (SQLite's `LOWER`: A to Z).
   const where: Where[] = fields.map((f) => ({ field: f, value: next[f] as string, ...(f === "email" ? { mode: "insensitive" as const } : {}) }));
   const others = (await db.findMany<Row>({ model, where, limit: ALL_ROWS })).filter((r) => r.id !== before?.id && (!invitation || open(r, now)));
-  if (others.length) throw new Permanent("Conflict", invitation ? "the address already has an open invitation to the organization" : "the user is already a member of the organization");
+  if (others.length) throw new Permanent("Conflict", invitation ? "the address already has an open invitation to the organization" : ALREADY_A_MEMBER.message);
 }

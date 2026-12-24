@@ -82,6 +82,10 @@ const app = {
   /** The identity itself is in the value: encoded after the run. */
   whole: q((ctx) => ({ me: me(ctx), val: val(ctx) })),
   wholeNested: q((ctx) => ctx.runQuery("app:whole", {})),
+  /** The caller comes from a nested query, which hands over a copy of the identity: only the second reads the token of it. */
+  who: q((ctx) => me(ctx)),
+  whoMine: q((ctx) => `${(ctx.runQuery("app:who", {}) as Identity | null)?.subject ?? "nobody"} ${val(ctx)}`),
+  whoJti: q((ctx) => `${String((ctx.runQuery("app:who", {}) as Identity | null)?.claims?.jti)} ${val(ctx)}`),
   names: q((ctx) => Object.keys(me(ctx)?.claims ?? {}).sort()),
   /** Its claim check is all that looks at the caller; called by queries that do not either. */
   org: claimed("org", (ctx) => `org secret ${val(ctx)}`),
@@ -603,6 +607,25 @@ describe("the token's own fields (#570)", () => {
     await expectTruth(shard, [s]);
     expect(s.held.get("gatedJti")).toEqual({ error: "denied" });
     s.c.close();
+  });
+
+  it("the identity from a nested query: two tabs share a result that does not read the token, and a renewal does not run it", async () => {
+    const shard = "tokens:nested-who";
+    await put(shard, "val", "0");
+    const tabs = [await open(shard, issue("eve")), await open(shard, issue("eve"))];
+    for (const s of tabs) expect(await s.sub("whoMine")).toEqual({ value: "eve 0" });
+    const before = await inspect(shard);
+    expect(before).toMatchObject({ queries: 1 });
+    await tabs[0]!.auth(issue("eve"));
+    const after = await inspect(shard);
+    expect(after.queries).toBe(1);
+    expect(after.stats.identityRuns - before.stats.identityRuns).toBe(0);
+    // Where the token is read, each has its own.
+    for (const s of tabs) await s.sub("whoJti");
+    expect(await inspect(shard)).toMatchObject({ queries: 3 });
+    await put(shard, "val", "1");
+    await expectTruth(shard, tabs);
+    for (const s of tabs) s.c.close();
   });
 
   it("a renewal after a hibernation: a socket that read its token gets the new one's values, another stays dormant", async () => {

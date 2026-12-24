@@ -51,6 +51,7 @@
     "replicasLayout": 1,
     "authShards": 1,
     "sessionEvents": 1,
+    "subscriptionReplica": 1,
     "dueIndexes": 1
   },
   "scripts": {

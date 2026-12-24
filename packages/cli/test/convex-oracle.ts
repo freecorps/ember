@@ -3,7 +3,8 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { compareValues, type Value } from "convex/values";
+import { getFunctionName, type FunctionReference } from "convex/server";
+import { compareValues, convexToJson, jsonToConvex, type Value } from "convex/values";
 
 type Row = Record<string, unknown> & { _id: string };
 type Fn = { _handler: (ctx: unknown, args: unknown) => unknown; isQuery?: boolean; isMutation?: boolean };
@@ -101,7 +102,8 @@ export async function oracle(dir: string): Promise<Oracle> {
         withIndex(name: string, range?: (q: unknown) => unknown) {
           const own = schema.tables[table]![" indexes"]().find((x) => x.indexDescriptor === name)?.fields ?? BUILT_IN[name];
           if (!own) throw new Error(`no index ${table}.${name}`);
-          fields = own;
+          // (Every index ends with these two, and a page of a stream starts from them.)
+          fields = [...new Set([...own, "_creationTime", "_id"])];
           if (range) isIn = inRange(fields, range);
           return q;
         },
@@ -146,11 +148,30 @@ export async function oracle(dir: string): Promise<Oracle> {
       if (!fn) throw new Error(`no function ${name}`);
       const auth = { getUserIdentity: async () => (await later(), subject ? { subject, issuer: "https://test", tokenIdentifier: `https://test|${subject}`, ...CLAIMS, ...(subject === NAMELESS ? { name: undefined } : {}) } : null) };
       const before = structuredClone(tables);
+      // (A write that was issued is done, also when nothing waits for it: `Promise.all([guard(ctx), save(ctx)])` in a `try`.)
+      const flying: Promise<unknown>[] = [];
+      const issued = <A extends unknown[]>(op: (...args: A) => Promise<unknown>) => (...args: A) => {
+        const p = op(...args);
+        flying.push(p);
+        return p;
+      };
       // An action's `ctx` has no `db`.
-      const ctx = fn.isQuery || fn.isMutation ? { db: { ...db }, auth, storage: {}, scheduler: {} } : { auth, storage: {}, scheduler: {} };
+      // (`ctx.runQuery(internal.b.f, args)`: what it is given and what it gives cross as JSON, as in Convex's own client.)
+      const sent = (x: unknown): unknown => jsonToConvex(convexToJson((x ?? null) as Value));
+      const nested = async (ref: FunctionReference<"query" | "mutation", "public" | "internal">, a: unknown = {}): Promise<unknown> => {
+        const f = mod[getFunctionName(ref).replace(/^b:/, "")];
+        if (!f) throw new Error(`no function ${getFunctionName(ref)}`);
+        const given = sent(a);
+        await later();
+        return sent(await f._handler(ctx, given));
+      };
+      const ctx = fn.isQuery || fn.isMutation ? { db: { ...db, insert: issued(db.insert), patch: issued(db.patch), delete: issued(db.delete) }, auth, storage: {}, scheduler: {}, runQuery: nested, runMutation: nested } : { auth, storage: {}, scheduler: {} };
       try {
-        return await fn._handler(ctx, args);
+        const value = await fn._handler(ctx, args);
+        await Promise.allSettled(flying);
+        return value;
       } catch (e) {
+        await Promise.allSettled(flying);
         tables = before;
         throw e;
       }

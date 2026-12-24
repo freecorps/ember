@@ -1,11 +1,12 @@
 // Better Auth organizations in each org shard (PLAN §22 L3), on top of the replication primitive (replication.ts).
 //
 // The Auth DO's SQLite triggers (`@freecorps/ember-auth` `replicaJournalDDL`) journal every write to `organization`,
-// `member`, `invitation`, `team`, `teamMember` and `user` **in the same transaction** as the write, with its route (the
-// organization id) and, for members, the user. The Auth DO's alarm turns journal rows into replication rows
+// `member`, `invitation`, `team`, `teamMember` and `user`, and to an organization's `subscription` if the app asks, **in
+// the same transaction** as the write, with its route (the organization id) and, for members, the user. The Auth DO's alarm turns journal rows into replication rows
 // (`convertAuthJournal`, one transaction: journal rows out, outbox rows in), reading the rows' *current* state:
 //
 //   organization/member/invitation/team/teamMember  →  `<kind>:<organizationId>` (`auth:<model>`)
+//   subscription, if the app asks (#235)            →  `<kind>:<referenceId>`, an organization's only (the triggers decide)
 //   member insert/update                            →  also the member's `auth:user` to that org shard
 //   member delete                                   →  also removes `auth:user` there when the user has no other membership
 //   user update / delete                            →  every org shard the user is a member of
@@ -17,7 +18,7 @@
 
 import type { ReplicaFieldSpec, ReplicaSnapshotRow, ReplicaTableSpec } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
-import { enqueueReplica, requestSnapshot, snapshotWaits, type ReplicaChange, type SnapshotWait } from "./replication.ts";
+import { enqueueReplica, REPLICATION_TARGETS, requestSnapshot, snapshotWaits, type ReplicaChange, type SnapshotWait } from "./replication.ts";
 import type { AppSyncShard } from "./auth-sync-out.ts";
 
 const META = "_ember_replication_meta";
@@ -102,8 +103,17 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     }
     return { id: row.id as string | number, doc };
   };
-  /** A row as its org shard gets it; at N > 1 a user is `stale` while O's copy waits for the current spec's fields. */
-  const one = (sql: SqlStorage, model: string, id: unknown) => {
+  /** Whose a row is: the condition that takes an organization's id (none for the organization itself). */
+  const ownerIs = (t: AuthReplicaTable): string | null => {
+    if (t.model === "organization") return null;
+    if (t.model === "teamMember") return team ? `${col(t, "teamId")} IN (SELECT "id" FROM ${q(team.table)} WHERE ${col(team, "organizationId")} = ?)` : null;
+    return `${col(t, t.model === "subscription" ? "referenceId" : "organizationId")} = ?`;
+  };
+  /**
+   * A row as its org shard gets it, and only while it is `org`'s when that is given; at N > 1 a user is `stale` while
+   * O's copy waits for the current spec's fields.
+   */
+  const one = (sql: SqlStorage, model: string, id: unknown, org?: unknown) => {
     const t = byModel.get(model);
     if (!t) return null;
     const s = model === "user" ? sharded(sql) : undefined;
@@ -111,7 +121,8 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
       const r = s.replicaUser(String(id));
       return r === "stale" ? r : r ? docOf(t, { ...r, id }) : null;
     }
-    const row = sql.exec(`SELECT * FROM ${q(t.table)} WHERE "id" = ?`, id).toArray()[0];
+    const owner = org === undefined ? null : ownerIs(t);
+    const row = sql.exec(`SELECT * FROM ${q(t.table)} WHERE "id" = ?${owner ? ` AND ${owner}` : ""}`, id, ...(owner ? [org] : [])).toArray()[0];
     return row ? docOf(t, row) : null;
   };
   const where = (sql: SqlStorage, model: string, cond: string, ...params: unknown[]) => {
@@ -173,6 +184,9 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     } else if (user && member) push("user", where(sql, "user", `"id" IN (SELECT ${col(member, "userId")} FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?)`, org));
     const o = one(sql, "organization", org);
     if (o && o !== "stale") push("organization", [o]);
+    // An organization's alone: `org` may name a user, or an organization deleted since (its ended ones stay in Better Auth).
+    const sub = o && byModel.get("subscription");
+    if (sub) push("subscription", where(sql, "subscription", `${col(sub, "referenceId")} = ?`, org));
     for (const model of ["member", "invitation", "team"]) {
       const t = byModel.get(model);
       if (t) push(model, where(sql, model, `${col(t, "organizationId")} = ?`, org));
@@ -226,8 +240,9 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
         if (model === "member" && u && j.user_id !== null && !isMember(sql, j.org, j.user_id)) out.push({ target: to, table: u, id: j.user_id as string | number, op: "delete" });
         continue;
       }
-      const cur = one(sql, model, id);
-      if (!cur || cur === "stale") continue; // deleted since: its delete row follows
+      // The row as it is now, so only while it is still this organization's: deleted or moved since, its delete row follows.
+      const cur = one(sql, model, id, j.org);
+      if (!cur || cur === "stale") continue;
       out.push({ target: to, table: t.name, id, op: "upsert", doc: cur.doc });
       if (model === "member" && j.user_id !== null) {
         const u = one(sql, "user", j.user_id);
@@ -251,24 +266,24 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     sql.exec(`CREATE TABLE IF NOT EXISTS ${META} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
     const have = sql.exec(`SELECT value FROM ${META} WHERE key = 'auth'`).toArray()[0]?.value;
     if (have === spec.version) return 0;
-    const org = byModel.get("organization");
-    let n = 0;
-    if (org) {
-      for (const r of sql.exec(`SELECT "id" FROM ${q(org.table)}`).toArray()) {
-        const s = target(r.id);
-        if (!isValidShardName(s)) continue;
-        requestSnapshot(sql, s, now);
-        n++;
-      }
-    }
+    const targets = allTargets(sql);
+    for (const t of targets) requestSnapshot(sql, t, now);
     sql.exec(`INSERT INTO ${META} (key, value) VALUES ('auth', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, spec.version);
-    return n;
+    return targets.length;
   };
 
-  /** Every org shard (an admin resync of all of them). */
+  /**
+   * Every org shard this source has written to or should (any resync of all of them): the organizations', and the known
+   * targets with no organization now. One deleted while replication, or only its subscriptions', was off left its rows
+   * there; its snapshot is empty, which deletes them. At N > 1 only those homed here (D-95).
+   */
   const allTargets = (sql: SqlStorage): string[] => {
     const org = byModel.get("organization");
-    return org ? sql.exec(`SELECT "id" FROM ${q(org.table)}`).toArray().map((r) => target(r.id)).filter(isValidShardName) : [];
+    if (!org) return [];
+    const [prefix, s] = [`${spec.shardKind}:`, sharded(sql)];
+    const known = sql.exec(`SELECT target FROM ${REPLICATION_TARGETS}`).toArray().map((r) => String(r.target));
+    const mine = known.filter((t) => t.startsWith(prefix) && (!s || s.homeOf(t.slice(prefix.length)) === s.self));
+    return [...new Set([...sql.exec(`SELECT "id" FROM ${q(org.table)}`).toArray().map((r) => target(r.id)), ...mine])].filter(isValidShardName);
   };
 
   return { snapshot, convert, bootstrap, allTargets, journalPending, journalCount };

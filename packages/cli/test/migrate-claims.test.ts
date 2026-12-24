@@ -116,8 +116,12 @@ describe("ember migrate convex: the claims both have", () => {
     expect(Object.fromEntries(Object.entries(holes(out)).filter(([n]) => !(n in DIFFERS)).map(([n, x]) => [n, [line(n), x]]))).toEqual({});
     expect(Object.fromEntries(Object.keys(DIFFERS).map((n) => [n, out[n]!.converted[1]]))).toEqual(Object.fromEntries(Object.entries(DIFFERS).map(([n, value]) => [n, { value }])));
     // Each is said, in the function or in the helper it has for that.
-    const at = new Set(a.r.findings.filter((f) => f.code === "identity-field").map((f) => a.lines[f.line - 1]!));
-    const isSaid = (n: string) => [...at].some((l) => l.startsWith(`export const ${n} `) || READS[n]![1]?.split("\n").includes(l));
+    // (By the item that is about that read: another one of the same line does not count.)
+    const isSaid = (n: string) =>
+      a.r.findings.some((f) => {
+        const l = a.lines[f.line - 1]!;
+        return f.code === "identity-field" && (l.startsWith(`export const ${n} `) || !!READS[n]![1]?.split("\n").includes(l)) && !!READS[n]![2]?.test(/^`(.*?)`:/.exec(f.message)![1]!);
+      });
     expect(Object.keys(DIFFERS).filter((n) => !isSaid(n))).toEqual([]);
     const found = a.r.findings.filter((f) => f.code === "identity-field").map((f) => /^`(.*?)`:/.exec(f.message)![1]!);
     for (const [n, [, , said]] of Object.entries(READS)) if (said) expect(found.some((f) => said.test(f)), n).toBe(true);

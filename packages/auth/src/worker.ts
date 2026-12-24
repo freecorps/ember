@@ -19,6 +19,8 @@ import { getAuthTables } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
 import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
+import { doubledMembers } from "./import-members.ts";
+import { organizationGuardDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
@@ -128,6 +130,7 @@ import {
   apiShard,
   AUTH_BAD_ROUTE_KEY,
   AUTH_MISROUTED,
+  ORG_HOME_CALLS,
   AUTH_NOT_ROUTABLE,
   BODY_KEY_ROUTES,
   failureStatus,
@@ -173,7 +176,7 @@ import { writeFirstOf } from "./shards/write-first.ts";
 import { captureDatabaseHooks, type CapturedHooks } from "./plugin-hooks.ts";
 import { sendCommands } from "./command-classes.ts";
 import { createCommandApplier, type CommandApplierDeps, type AuthCommandIn, type AuthCommandOut, type AuthReadIn, type AuthReadOut, type CommandContext } from "./commands.ts";
-import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
+import { AUTH_PARTIAL_COMMIT, AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import { authBasePath, type Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
@@ -316,9 +319,10 @@ export interface AuthRpc {
   /**
    * Runs `auth.api[endpoint]` in the DO (a server-side call: no HTTP, no cookies set) and answers its result, or
    * `{ error }` with Better Auth's status and code when it throws. For the Worker's own code only: anything a plugin
-   * marks server-only is reachable here.
+   * marks server-only is reachable here. `home`, between Auth shards only (#589): the shard the caller's forwarded the
+   * call to, since its organization lives there (`ORG_HOME_CALLS`).
    */
-  api(endpoint: string, input?: AuthApiInput): Promise<AuthApiResult>;
+  api(endpoint: string, input?: AuthApiInput, home?: number): Promise<AuthApiResult>;
   /**
    * Inserts `user` and `account` rows as given (ids and password hashes kept), skipping ids already there, in one
    * transaction. Answers why it imported nothing instead of throwing. (`importAuthTables` for the other tables.)
@@ -327,7 +331,8 @@ export interface AuthRpc {
   /**
    * Inserts rows of any Better Auth table (`{ tables: { user, account, organization, member, ... } }`, by model key)
    * as given, parents before children, skipping ids already there, in one transaction. No hook runs; organization
-   * data reaches the org shards through replication like any write (the triggers journal the inserts).
+   * data reaches the org shards through replication like any write (the triggers journal the inserts). Rows that would
+   * make somebody a member of an organization twice are named in the refusal, and nothing is imported (#611).
    */
   importAuthTables(rows: AuthTablesImport): Promise<AuthTablesImportResult>;
   /** Dashboard: users (newest first; `q` matches email or name), without credentials. */
@@ -584,6 +589,9 @@ function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
 }
 
 let tokenHooksWarned = false;
+
+/** What a shard answers to a request named for another (`#misrouted`), whole: what `api` tells from an app's own error. */
+const misroutedMessage = (routed: number | null, reached: number | null | undefined) => `${AUTH_MISROUTED}: routed to Auth shard ${routed ?? "?"}, reached ${reached ?? "an object that is no Auth shard"}`;
 
 /** `request` naming the Auth shard it is routed to (§2.1): a client's routing headers are replaced or removed. */
 export { withRoutedShard };
@@ -1270,10 +1278,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Organization replication (PLAN §22 L3): the same atomic journal for the organization tables; off → no
       // triggers (nothing would consume their journal). On again: the journal asks for a resync of every organization.
       const { sql, transaction } = this.#db;
-      const replicate = (config as { ember?: { replicate?: { organization?: unknown } } }).ember?.replicate?.organization;
+      const replicate = (config as { ember?: { replicate?: { organization?: unknown; subscription?: unknown } } }).ember?.replicate;
       // Profile sync off: the user journal triggers of an earlier boot go (idempotent: nothing to do once they are gone).
       const user = settings.onUserChange ? userJournalDDL(this.options, this.hiddenUser) : userJournalDropDDL();
-      const replica = replicate ? replicaJournalDDL(this.options, this.#directory ? REF_TABLES.copy : null) : replicaJournalDropDDL();
+      const replica = replicate?.organization ? replicaJournalDDL(this.options, this.#directory ? REF_TABLES.copy : null, !!replicate.subscription) : replicaJournalDropDDL();
       // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
       if (this.#directory && typeof this.#shard === "number") {
         const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard), ...(this.#directory.sso?.ddl() ?? [])];
@@ -1284,14 +1292,19 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       // sso (#408): a provider's accounts go with its row and a providerId in use is not taken again; N = 1 only.
       const sso = layout ? ssoGuardDropDDL() : ssoGuardDDL(this.options);
+      // One `member` row per person and organization (#611), and no `team` moved to another one (#605), on every Auth shard:
+      // each holds its organizations' rows.
+      // `migrate()` made them with the tables; here for a database whose tables are older than they are.
+      const guards = organizationGuardDDL(this.options);
       // Session events (#235): the journal and its triggers only while the app subscribes (the runtime's outbox drops the
       // table of a subscription that ended).
       const session = this.#sessionSource && sessionSub ? sessionJournalDDL(this.options, sessionSub.kinds) : sessionJournalDropDDL();
-      if (triggersCurrent(sql, [...user, ...replica, ...sso, ...session])) return;
+      if (triggersCurrent(sql, [...user, ...replica, ...sso, ...guards, ...session])) return;
       transaction(() => { for (const stmt of session) sql.exec(stmt); });
       if (user.length) transaction(() => { for (const stmt of user) sql.exec(stmt); });
       transaction(() => { for (const stmt of replica) sql.exec(stmt); });
       transaction(() => { for (const stmt of sso) sql.exec(stmt); });
+      if (!triggersCurrent(sql, guards)) transaction(() => { for (const stmt of guards) sql.exec(stmt); });
     }
 
     /**
@@ -1682,6 +1695,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (row?.value === fp) return;
       this.#db.transaction(() => {
         this.applied = migrate(sql, this.options, opts);
+        // In the unit that makes (or rebuilds) `member` and `team`: no boot leaves those tables without them (#611).
+        for (const stmt of organizationGuardDDL(this.options)) sql.exec(stmt);
         sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('schema', ?)`, fp);
       });
     }
@@ -1700,7 +1715,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (this.#shard !== null && (routed === null || routed === this.#shard)) return null;
       const label = typeof what === "function" ? what() : what;
       console.error(`ember: auth ${AUTH_MISROUTED}: ${label} routed to shard ${routed ?? "?"} reached shard ${this.#shard ?? "none (not one of the Auth shards)"}`);
-      const e = new Error(`${AUTH_MISROUTED}: routed to Auth shard ${routed ?? "?"}, reached ${this.#shard ?? "an object that is no Auth shard"}`);
+      const e = new Error(misroutedMessage(routed, this.#shard));
       e.name = AUTH_MISROUTED;
       return e;
     }
@@ -1839,16 +1854,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const router = this.#adapterRouter!;
       let checked: number | null | undefined;
       if (check && layout) {
-        const token = await this.#ownToken(request);
-        if (token !== null) {
-          const ctx = (await this.auth.$context) as unknown as { secret: string; authCookies: { sessionData: { name: string } }; options: BetterAuthOptions; internalAdapter: { findSession(t: string): Promise<unknown> } };
-          // Where Better Auth will read it: the cookie cache when it holds this session (no call), else the row on H.
-          const cc = ctx.options.session?.cookieCache;
-          const full = ctx.authCookies.sessionData.name;
-          const [prefix = "", ...name] = full.replace(/^__Secure-/, "").split(".");
-          const cached = cc?.enabled ? ((await getCookieCache(request, { secret: ctx.secret, strategy: cc.strategy ?? "compact", cookiePrefix: prefix, cookieName: name.join("."), isSecure: full.startsWith("__Secure-"), ...(cc.version ? { version: cc.version } : {}) }).catch(() => null)) as { session?: { token?: unknown } } | null) : null;
-          const s = cached?.session?.token === token ? cached : ((await router.remember(() => ctx.internalAdapter.findSession(token))) as { session: { activeOrganizationId?: unknown } } | null);
-          const a = (s?.session as { activeOrganizationId?: unknown } | undefined)?.activeOrganizationId;
+        const own = await this.#ownSession(request);
+        if (own !== undefined) {
+          const a = own?.activeOrganizationId;
           checked = typeof a === "string" && a ? shardOf(a, layout.n) : null;
           if (checked !== null && checked !== this.#shard) return new Response(null, { status: 307, headers: { [ROUTE_REDIRECT_HEADER]: String(checked) } });
         }
@@ -1861,6 +1869,20 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const headers = new Headers(res.headers);
       headers.set(ORG_SHARD_HEADER, shard === null ? "" : String(shard));
       return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+    }
+
+    /** The session a request's credential names, read as Better Auth will (`fresh`: its `disableCookieCache`): null for none, undefined with no session token. */
+    async #ownSession(request: Request, fresh = false): Promise<{ activeOrganizationId?: unknown } | null | undefined> {
+      const token = await this.#ownToken(request);
+      if (token === null) return undefined;
+      const ctx = (await this.auth.$context) as unknown as { secret: string; authCookies: { sessionData: { name: string } }; options: BetterAuthOptions; internalAdapter: { findSession(t: string): Promise<unknown> } };
+      // Where Better Auth will read it: the cookie cache when it holds this session (no call), else the row on H.
+      const cc = ctx.options.session?.cookieCache;
+      const full = ctx.authCookies.sessionData.name;
+      const [prefix = "", ...name] = full.replace(/^__Secure-/, "").split(".");
+      const cached = cc?.enabled && !fresh ? ((await getCookieCache(request, { secret: ctx.secret, strategy: cc.strategy ?? "compact", cookiePrefix: prefix, cookieName: name.join("."), isSecure: full.startsWith("__Secure-"), ...(cc.version ? { version: cc.version } : {}) }).catch(() => null)) as { session?: { token?: unknown } } | null) : null;
+      const s = cached?.session?.token === token ? cached : await this.#adapterRouter!.remember(() => ctx.internalAdapter.findSession(token));
+      return (s as { session?: { activeOrganizationId?: unknown } } | null)?.session ?? null;
     }
 
     /** Better Auth's handler; the routed limiter's `AUTH_BUSY` (thrown in its `onRequest`, N > 1 only) answered. */
@@ -2588,10 +2610,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       });
     }
 
-    async api(endpoint: string, input: AuthApiInput = {}): Promise<AuthApiResult> {
+    async api(endpoint: string, input: AuthApiInput = {}, home?: number): Promise<AuthApiResult> {
+      const to = home === undefined ? await bounded(() => this.#orgHome(endpoint, input)) : null;
+      if (to !== null) {
+        // Once, and never served here after a call that got no answer: it may have been applied.
+        const a = await authStub<AuthRpc>(this.env, bindingName, instance, at(to)).api(endpoint, input, to);
+        // A version before #589 ignores `home` and refuses the call before anything runs: served here, as that version does.
+        // By its whole message: an app's hook may throw the same code, after the change was made.
+        if (a.ok || a.error.code !== AUTH_MISROUTED || a.error.message !== misroutedMessage(this.#shard!, to)) return a;
+      }
       return bounded(() =>
         this.#routed(
-          () => this.#api(endpoint, input),
+          () => this.#api(endpoint, input, home),
           (f, v) => (isAPIError(f) ? (v && !v.ok && v.error.status === 503 ? v : { ok: false, error: { status: f.statusCode, code: String((f.body as { code?: unknown } | undefined)?.code), message: f.message } }) : { ok: false, error: { status: failureStatus(f), code: f.name, message: f.message } }),
           // Built only on an Auth shard: `#routed` reads it only there (review A8 on #376).
           this.#adapterRouter ? { ...keyShardOf(new Headers(input.headers ?? []), input.body), flow: `api ${endpoint}` } : {},
@@ -2599,9 +2629,47 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       );
     }
 
-    async #api(endpoint: string, input: AuthApiInput): Promise<AuthApiResult> {
+    /**
+     * #589, #604: the Auth shard that holds the organization of a server-side call Better Auth cannot run anywhere else
+     * (`ORG_HOME_CALLS`), when it is not this one, the credential's; else null. With no session of its own the call stays
+     * here, but for an `addMember` whose body names the organization, which needs none. So does a call with an API key:
+     * its plugin looks the key up before any endpoint, and only the key's shard can answer.
+     */
+    async #orgHome(endpoint: string, input: AuthApiInput): Promise<number | null> {
+      if (!layout || this.#shard === undefined || this.#shard === null) return null;
+      const fn = Object.hasOwn(this.auth.api, endpoint) ? this.auth.api[endpoint] : undefined;
+      if (!fn) return null;
+      const path = (fn as { path?: unknown }).path;
+      const by = ORG_HOME_CALLS.get(typeof path === "string" ? path : endpoint);
+      if (!by || apiShardOf(input) !== this.#shard) return null;
+      const body = (input.body ?? {}) as { organizationId?: unknown; invitationId?: unknown };
+      const headers = new Headers(input.headers ?? []);
+      if (apiKeyHeader && headers.get(apiKeyHeader)) return null;
+      let named = by === "invitationId" ? body.invitationId : body.organizationId;
+      if (typeof path === "string" || !named) {
+        const session = await this.#ownSession(new Request("https://auth.invalid/", { headers }), !!input.query?.disableCookieCache);
+        if (!session) return null;
+        if (by === "organizationId or active") named ||= session.activeOrganizationId;
+      }
+      if (typeof named !== "string" || !named) return null;
+      const to = shardOf(named, layout.n);
+      return to === this.#shard ? null : to;
+    }
+
+    /**
+     * #604: an `addMember` into a team with an API key of another shard than the organization's, which runs on the key's
+     * (`#orgHome`): refused before anything is written. Better Auth would write the member on the organization's shard, fail
+     * to write the team's row, and fail again to take the member back.
+     */
+    #halfAdded(endpoint: string, input: AuthApiInput): Error | null {
+      const { teamId, organizationId } = (input.body ?? {}) as { teamId?: unknown; organizationId?: unknown };
+      if (endpoint !== "addMember" || !teamId || typeof organizationId !== "string" || !layout || shardOf(organizationId, layout.n) === this.#shard) return null;
+      return apiKeyHeader && new Headers(input.headers ?? []).get(apiKeyHeader) ? notRoutable("addMember with a teamId and an API key, whose shard is not the organization's: call it without the key") : null;
+    }
+
+    async #api(endpoint: string, input: AuthApiInput, home?: number): Promise<AuthApiResult> {
       if (this.#shard !== undefined) {
-        const refused = this.#misrouted(apiShardOf(input), `api ${endpoint}`);
+        const refused = this.#misrouted(home ?? apiShardOf(input), `api ${endpoint}`) ?? this.#halfAdded(endpoint, input);
         if (refused) return { ok: false, error: { status: 500, code: refused.name, message: refused.message } };
       }
       const fn = Object.hasOwn(this.auth.api, endpoint) ? this.auth.api[endpoint] : undefined;
@@ -2676,6 +2744,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const result = { ok: true as const, imported: {} as Record<string, number>, skipped: 0 };
       const journaled = this.#db.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, USER_JOURNAL_TABLE).toArray().length > 0;
       const importedUsers: string[] = [];
+      const subscriptionsCopied = !!(config as EmberAuthConfig).ember?.replicate?.subscription;
       // Auth shards: the keys of every row are reserved before the transaction, owned by the row's id (§5.2).
       const wanted: Array<{ kind: string; key: string; owner: string }> = [];
       for (const [model, list] of Object.entries(tables)) {
@@ -2690,20 +2759,40 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           }
         }
       }
+      // Auth shards: `exact`, since a member somebody else made meanwhile is not the row the import was given (#611).
+      const run = async (fn: () => Promise<void>): Promise<void> => {
+        if (!this.#directory) return fn();
+        const inKeys = () => this.#directory!.inRequest(wanted, fn);
+        if (!this.#adapterRouter) return inKeys();
+        const out = await this.#adapterRouter.inRequest(inKeys, { flow: "importAuthTables", exact: true });
+        if ("error" in out) throw out.failure ?? out.error;
+      };
       // One transaction: a failed row leaves nothing half imported.
       try {
-        const run = (fn: () => Promise<void>) => (this.#directory ? this.#directory.inRequest(wanted, fn) : fn());
+        const doubled = await doubledMembers(ctx.adapter, tables.member ?? []);
+        if (doubled) return { ok: false, error: doubled };
         await run(() => ctx.adapter.transaction(async (tx: typeof ctx.adapter) => {
+          // Auth shards run it again when a row needs another shard's answer: what an earlier run counted was rolled back.
+          Object.assign(result, { imported: {}, skipped: 0 });
+          importedUsers.length = 0;
+          const given = new Set<string>(); // of this model: a row sent to another shard is not there to be read yet
           for (const model of order) {
             const spec = byKey.get(model)!;
+            given.clear();
             for (const row of tables[model]!) {
-              if (await tx.findOne({ model, where: [{ field: "id", value: row.id as string }] })) {
+              const id = String(row.id);
+              if (given.has(id) || (await tx.findOne({ model, where: [{ field: "id", value: row.id as string }] }))) {
                 result.skipped++;
                 continue;
               }
+              given.add(id);
+              const twin = model === "user" ? "organization" : model === "organization" ? "user" : null;
+              if (twin && subscriptionsCopied && (await tx.findOne({ model: twin, where: [{ field: "id", value: row.id as string }] }))) {
+                throw new Error(`a user and an organization would both have the id ${JSON.stringify(row.id)}: with ember.replicate.subscription, a subscription's referenceId must say which one it is of. Give one of the two another id, in the rows that name it too, and import again`);
+              }
               await tx.create({ model, data: convert(spec, row), forceAllowId: true });
               result.imported[model] = (result.imported[model] ?? 0) + 1;
-              if (model === "user") importedUsers.push(String(row.id));
+              if (model === "user") importedUsers.push(id);
             }
           }
           // A copy, not a sign-up: the profile-sync trigger's journal rows go too, in the same transaction, so the
@@ -2714,7 +2803,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           }
         }));
       } catch (e) {
-        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+        const error = e instanceof Error ? e.message : String(e);
+        return { ok: false, error: e instanceof Error && e.name === AUTH_PARTIAL_COMMIT ? `${error}: the rows written before that stay; import again (rows that are there are skipped)` : error };
       }
       return result;
     }

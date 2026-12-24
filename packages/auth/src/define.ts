@@ -42,6 +42,13 @@ export interface EmberAuthReplicate {
   teamMember?: { indexes?: ReplicaIndexes };
   user?: { indexes?: ReplicaIndexes };
   /**
+   * The subscriptions of `@better-auth/stripe` whose `referenceId` is an organization, as `auth:subscription` in that
+   * organization's shard. Off by default, and needs `organization`. Their Stripe ids (`stripeCustomerId`,
+   * `stripeSubscriptionId`, `stripeScheduleId`) are copied too: do not return the whole row to a browser. An app acts on a
+   * change with `defineTriggers({ "auth:subscription": … })`.
+   */
+  subscription?: boolean | { indexes?: ReplicaIndexes };
+  /**
    * Events sent to the app's shards, in order per user (contracts.md "Session events"). `session`: each session of a user
    * created or deleted (and updated, with `kinds`), without its token:
    *

@@ -28,6 +28,7 @@ export {
   type GlobalIndexSpec,
 } from "./global-index.ts";
 export * from "./gidx.ts";
+export { directoryReader, type DirectoryReaderOptions } from "./global-lookup.ts";
 export { DUE_TABLE, DUE_PARKED_MAX, DUE_COUNT_MAX, DUE_DDL, DueStore, dueBindingsOf, dueKeys, dueAt, dueTimeOfKey, dueLeaseOf, sameDueFields, type DueBinding, type DueKeys, type DueEntry, type DuePolicy, type DueNext, type DueParkedRow, type DuePostCheck } from "./due-state.ts";
 export {
   BLIND_INDEX_PREFIX,
@@ -128,6 +129,7 @@ export * from "./dashboard.ts";
 export * from "./http.ts";
 export { MAX_HTTP_BODY_BYTES, readLimited, readLimitedText } from "./body.ts";
 export { createMatchIndex, IntervalSet, type MatchIndex, type MatchResult } from "./matchIndex.ts";
+export { mergeStreams, type MergedStream } from "./merge.ts";
 export * from "./query.ts";
 export {
   aggregateKind,
@@ -173,6 +175,8 @@ export { rebuildDerived, RECOUNT_MAX_ROWS, type RebuildOptions, type RebuildRepo
 export { defineImport, isImportConfig, type ImportConfig, type ImportDoc } from "./importConfig.ts";
 export { classicTables, CLASSIC_TABLES_META } from "./migrate.ts";
 export { preflightMigration, manifestProblem, unknownIndexKinds, type PreflightResult, type PreflightStep } from "./preflight.ts";
+export { deepFreeze } from "./deep-freeze.ts";
+export { runAll } from "./run-all.ts";
 export { sha256, sha256Hex } from "./sha256.ts";
 export { stableHash, partitionOf } from "./hash.ts";
 export {

@@ -51,16 +51,22 @@ const FORMS: Record<string, (callee: string) => string> = {
 };
 /** Those said once for the app, of the first place. */
 const ONCE = ["identity-claims", "trigger-builder"];
-/** The code as a tree, without what the forms write: parentheses, `!`, `as any` and `?.`. */
+/** The code as a tree, without what the forms write: parentheses, `!`, `as any` and `?.`. Then its comments. */
 const bare = (code: string): string => {
   const sf = ts.createSourceFile("a.ts", code, ts.ScriptTarget.Latest, true);
   const tree = (n: ts.Node): string => {
-    while (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n)) n = n.expression;
+    while (ts.isParenthesizedExpression(n) || (ts.isAsExpression(n) && n.type.kind === ts.SyntaxKind.AnyKeyword) || ts.isNonNullExpression(n)) n = n.expression;
     const parts: string[] = [];
     ts.forEachChild(n, (x) => void (x.kind === ts.SyntaxKind.QuestionDotToken || parts.push(tree(x))));
     return parts.length ? `${ts.SyntaxKind[n.kind]}(${parts.join(", ")})` : n.getText(sf);
   };
-  return tree(sf);
+  const comments = new Set<string>();
+  const visit = (n: ts.Node): void => {
+    for (const c of [...(ts.getLeadingCommentRanges(code, n.pos) ?? []), ...(ts.getTrailingCommentRanges(code, n.end) ?? [])]) comments.add(code.slice(c.pos, c.end));
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return [tree(sf), ...comments].join("\n");
 };
 
 it("a call converts the same in every form it can be written in", async () => {

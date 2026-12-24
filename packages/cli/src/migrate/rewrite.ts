@@ -192,7 +192,7 @@ export class FileRewriter {
       if (st.getSourceFile() !== this.sf) continue;
       this.separate(st, t.edits);
       const copy = this.e.renderWith(st.getStart(this.sf), st.end, t.edits.list);
-      const doc = `/** \`${t.c.mixed!.name.text}\` for queries and mutations (synchronous): added by \`ember migrate convex\`, actions keep the original. Keep the two in step. */`;
+      const doc = `/** \`${t.c.mixed!.name.text}\` for queries and mutations (synchronous): added by \`ember migrate convex\`, ${t.c.callbacks ? "for calls that hand it synchronous functions; the others" : "actions"} keep the original. Keep the two in step. */`;
       this.e.insert(st.end, `\n\n${doc}\n${copy}`);
       this.count("synchronous copies of mixed-ctx helpers");
     }
@@ -226,12 +226,14 @@ export class FileRewriter {
         if (kept) visit(kept);
         return;
       }
-      if (ts.isCallExpression(n)) this.call(n);
-      else if (ts.isNewExpression(n)) this.newExpr(n);
+      if (ts.isCallExpression(n)) {
+        this.call(n);
+        this.streams(n);
+      } else if (ts.isNewExpression(n)) this.newExpr(n);
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
       else if (ts.isTypeReferenceNode(n)) this.typeRef(n);
       else if (isFnNode(n)) this.hookType(n);
-      else if (ts.isIdentifier(n)) this.helperArgs(n);
+      else if (ts.isIdentifier(n) || ts.isPropertyAccessExpression(n)) this.helperArgs(n);
       this.identity(n);
       ts.forEachChild(n, visit);
     };
@@ -242,11 +244,30 @@ export class FileRewriter {
     this.triggerRegistrations();
     this.separate(this.sf);
     this.twins();
+    this.freeze();
     this.imports();
     // (The imports it removes are statements too.)
     this.separate(this.sf);
     if (!this.e.size) return null;
     return this.e.apply();
+  }
+
+  /** The constants of the module not every use of which is known to leave them as they are (module-state.ts): once they are made, a write throws. */
+  private freeze(): void {
+    const isGone = (n: ts.Node): boolean => !ts.isSourceFile(n) && (!!this.st.auth?.owns(n) || !!this.st.routes?.has(n) || this.dropped.has(n) || isGone(n.parent));
+    const all = this.a.caches.frozen.filter((s) => s.at.getSourceFile() === this.sf);
+    const here = all.filter((s) => !isGone(s.at) && !this.e.consumed(s.at.getStart(this.sf), s.at.end));
+    for (const s of all) if (!here.includes(s)) this.a.moduleState(s);
+    const [first] = here;
+    if (!first) return;
+    const local = this.freeName(EMBER_SERVER, "deepFreeze");
+    this.addImport(EMBER_SERVER, "deepFreeze", false, local);
+    const names = here.map((s) => s.freeze).join(", ");
+    this.e.insert(this.sf.text.length, `${this.sf.text.endsWith("\n") ? "" : "\n"}\n// Every shard of the isolate shares these: a write to one throws.\n${local}({ ${names} });\n`);
+    this.count("module-level constants that are frozen", here.length);
+    this.find(first.at, "review", "frozen-constant", `${here.map((s) => `\`${s.name}\``).join(", ")}: nothing is seen to write to ${here.length > 1 ? "them, and not every use of them" : "it, and not every use of it"} can be followed (\`${norm(first.use, 60)}\`, ${this.a.where(first.use)}). One isolate of Ember serves several shards, so ${here.length > 1 ? "they are" : "it is"} frozen as the module has loaded (\`deepFreeze\`): code that does write to an object or a list there throws, and has to make a copy of its own`);
+    for (const { at, name, caught } of here)
+      if (caught) this.find(at, "review", "frozen-constant-caught", `\`${name}\` is frozen, and \`${norm(caught, 60)}\` (${this.a.where(caught)}) is given it where a failure is caught: if something there writes to it, that throws, and this \`catch\` has it. Check that nothing there does, or give it a copy`);
   }
 
   // ------------------------------------------------------------------------------------------------- calls
@@ -781,6 +802,27 @@ export class FileRewriter {
     if (last < all.length - 1) this.e.delete(last < 0 ? all[0]!.getStart(this.sf) : all[last]!.end, all.at(-1)!.end);
   }
 
+  /** Names whose module may have had them imported for `stream(ctx.db, schema)` alone. */
+  private readonly schemas = new Set<ts.Symbol>();
+  /** The streams of convex-helpers: `stream(ctx.db, schema)` → `ctx.db`, `mergedStream(streams, order)` → `mergeStreams(…)`. */
+  private streams(n: ts.CallExpression): void {
+    if (this.a.isStreamDb(n)) {
+      const [db, schema] = n.arguments as unknown as [ts.Expression, ts.Expression];
+      const open = ts.isLeftHandSideExpression(db) ? "" : "(";
+      this.e.replace(n.getStart(this.sf), db.getStart(this.sf), open);
+      this.e.replace(db.end, n.end, open && ")");
+      const of = ts.isIdentifier(schema) ? this.a.symbolOf(schema) : undefined;
+      if (of) this.schemas.add(of);
+      this.count("stream(ctx.db, schema) → ctx.db");
+    } else if (this.a.isMerged(n)) {
+      this.e.replace(n.expression.getStart(this.sf), n.arguments.pos, `${this.serverName("mergeStreams")}(`);
+      this.count("mergedStream(…) → mergeStreams(…)");
+      this.find(n, "review", "merged-stream", "mergedStream(streams, order) became mergeStreams(streams, order) (contracts.md \"Merged streams\"): a document that two of the streams have comes once, not twice, and a cursor of convex-helpers that a client or a table still holds is refused. A last page that is exactly full has `isDone: true` (it was false, and an empty page came after it), a page has no `pageStatus` nor `splitCursor`, and `take(0)` gives `[]` (it gave every document)");
+    } else if (ts.isPropertyAccessExpression(n.expression) && STREAM_ONLY.has(n.expression.name.text) && this.a.isQueryValue(n.expression.expression)) {
+      this.find(n, "manual", "convex-helpers", `convex-helpers streams: \`.${n.expression.name.text}()\` is not one of Ember's queries or of mergeStreams. ${streamHint(n.expression.name.text)}`);
+    }
+  }
+
   /** `let build = customQuery(…); build = …; build({ … })`: what builds it is not followed, so its handler stays as it was. */
   private builtByAssigned(n: ts.CallExpression): void {
     const by = skipOuter(n.expression);
@@ -938,7 +980,7 @@ export class FileRewriter {
     return [builder, behind];
   }
   /** `args: SessionIdArg` of convex-helpers → `args: { sessionId: v.string() }`, and `{ ...SessionIdArg, id }` → `{ sessionId: v.string(), id }`. */
-  private helperArgs(n: ts.Identifier): void {
+  private helperArgs(n: ts.Identifier | ts.PropertyAccessExpression): void {
     const e = outerOf(n);
     const p = e.parent;
     const isSpread = ts.isSpreadAssignment(p);
@@ -955,8 +997,10 @@ export class FileRewriter {
     // (Nothing else may use it.)
     if (v && seen) this.addImport(EMBER_SERVER, "v", false, v);
     const text = helper.text(v && seen ? v : this.serverName("v"));
-    const at = isSpread ? p : e;
-    this.e.replace(at.getStart(this.sf), at.end, isSpread ? text : `{ ${text} }`);
+    // (Beside another of its name it stays a spread: which of the two counts is as it was.)
+    const isBeside = isSpread && p.parent.properties.some((x) => x !== p && helper.names.includes(keyOf(x.name) ?? ""));
+    const at = isSpread && !isBeside ? p : e;
+    this.e.replace(at.getStart(this.sf), at.end, at === p ? text : `{ ${text} }`);
   }
   /** The customizations of refused builders, now in a comment: nothing in them is rewritten but the arguments kept. */
   readonly dropped = new Map<ts.Node, ts.Node | undefined>();
@@ -1075,7 +1119,7 @@ export class FileRewriter {
     let hit = false;
     const visit = (n: ts.Node) => {
       if (hit) return;
-      if (ts.isIdentifier(n) && !ts.isImportSpecifier(n.parent) && n !== (s.declarations?.[0] as ts.NamedDeclaration | undefined)?.name && (this.a.symbolOf(n) === s || (ts.isShorthandPropertyAssignment(n.parent) && this.a.symbolOf(n.parent) === s))) {
+      if (ts.isIdentifier(n) && !ts.isImportSpecifier(n.parent) && n !== (s.declarations?.[0] as ts.NamedDeclaration | undefined)?.name && this.names(n, s)) {
         const inside = except && n.getStart(this.sf) >= except.getStart(this.sf) && n.end <= except.end;
         if (!inside && !this.e.consumed(n.getStart(this.sf), n.end)) hit = true;
       }
@@ -1085,6 +1129,29 @@ export class FileRewriter {
     return hit;
   }
 
+  /** Whether `n` is a use of `s`: `{ asyncMap }` and `export { asyncMap }` have a symbol of their own beside that of the name (`symbolOf` knows the first). */
+  private names(n: ts.Identifier, s: ts.Symbol | undefined): boolean {
+    const p = n.parent;
+    if (ts.isExportSpecifier(p)) return !p.parent.parent.moduleSpecifier && n === (p.propertyName ?? p.name) && this.a.checker.getExportSpecifierLocalTargetSymbol(p) === s;
+    return !!s && this.a.symbolOf(n) === s;
+  }
+
+  /** The uses of an imported namespace that no edit replaced, with the member each is of: `helpers.nullThrows`. */
+  private usesLeft(name: ts.Identifier): ts.Node[] {
+    const s = this.a.symbolOf(name);
+    const out: ts.Node[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n)) return;
+      if (ts.isIdentifier(n) && n.text === name.text && this.names(n, s) && !this.e.consumed(n.getStart(this.sf), n.end)) {
+        const p = n.parent;
+        out.push((ts.isPropertyAccessExpression(p) && p.expression === n) || (ts.isQualifiedName(p) && p.left === n) ? p : n);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(this.sf);
+    return out;
+  }
+
   /** Whether an imported name had uses and every one is in code an edit replaced. */
   private emptied(name: ts.Identifier): boolean {
     const s = this.a.symbolOf(name);
@@ -1092,11 +1159,24 @@ export class FileRewriter {
     let uses = 0;
     const visit = (n: ts.Node): void => {
       if (ts.isImportDeclaration(n)) return;
-      if (ts.isIdentifier(n) && n.text === name.text && (this.a.symbolOf(n) === s || (ts.isShorthandPropertyAssignment(n.parent) && this.a.symbolOf(n.parent) === s))) uses++;
+      if (ts.isIdentifier(n) && n.text === name.text && this.names(n, s)) uses++;
       ts.forEachChild(n, visit);
     };
     visit(this.sf);
     return uses > 0 && !this.refsOutside(s);
+  }
+
+  /** An import every use of which was replaced by something else (`asyncMap` → `Array.from`). */
+  private replaced(spec: ts.ImportSpecifier): boolean {
+    const s = this.a.symbolOf(spec.name);
+    const uses: ts.Identifier[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n)) return;
+      if (ts.isIdentifier(n) && n.text === spec.name.text && this.names(n, s)) uses.push(n);
+      ts.forEachChild(n, visit);
+    };
+    visit(this.sf);
+    return uses.length > 0 && uses.every((u) => this.a.replaced.has(u));
   }
 
   /** Deletes a statement with its line break. */
@@ -1190,7 +1270,14 @@ export class FileRewriter {
         continue;
       }
       if (m === "convex-helpers" || m.startsWith("convex-helpers/")) {
-        const rest = specs.filter((s) => used(s));
+        // (`import * as helpers`: what it is still used for.)
+        const whole = clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings) ? clause.namedBindings.name : clause?.name;
+        const left = whole ? this.usesLeft(whole) : [];
+        if (left.length) {
+          for (const x of new Map(left.map((y) => [this.text(y), y])).values()) this.find(x, "manual", "convex-helpers", `convex-helpers \`${this.text(x)}\` (${m}): no automatic port. ${helperHint(ts.isPropertyAccessExpression(x) || ts.isQualifiedName(x) ? (ts.isQualifiedName(x) ? x.right : x.name).text : "")}`);
+          continue;
+        }
+        const rest = specs.filter((s) => used(s) && !this.replaced(s.node));
         for (const s of rest) this.find(s.node, "manual", "convex-helpers", `convex-helpers \`${s.imported}\` (${m}): no automatic port. ${helperHint(s.imported)}`);
         if (rest.length === specs.length && specs.length) continue;
         if (rest.length) keep.set(d, rest);
@@ -1223,7 +1310,7 @@ export class FileRewriter {
     const emptied = new Set<ts.ImportSpecifier>();
     for (const t of this.a.twins.values()) {
       for (const r of t.refs) {
-        const spec = r.module && r.id.getSourceFile() === sf ? this.a.symbolOf(ts.isShorthandPropertyAssignment(r.id.parent) ? r.id.parent : r.id)?.declarations?.[0] : undefined;
+        const spec = r.module && r.id.getSourceFile() === sf ? this.a.symbolOf(r.id)?.declarations?.[0] : undefined;
         const sym = spec && ts.isImportSpecifier(spec) ? this.a.symbolOf(spec.name) : undefined;
         if (spec && ts.isImportSpecifier(spec) && sym && !this.refsOutside(sym)) emptied.add(spec);
       }
@@ -1234,7 +1321,13 @@ export class FileRewriter {
     for (const d of decls) for (const spec of d.importClause?.namedBindings && ts.isNamedImports(d.importClause.namedBindings) ? d.importClause.namedBindings.elements : []) {
       const sym = this.a.symbolOf(spec.name);
       const of = sym && this.a.declOf(spec.name);
-      if (of && (removed.has(of) || gone.has(of) || gone.has(of.parent?.parent)) && !this.refsOutside(sym)) emptied.add(spec);
+      if (of && (removed.has(of) || gone.has(of) || gone.has(of.parent?.parent) || this.schemas.has(sym)) && !this.refsOutside(sym)) emptied.add(spec);
+    }
+    // (`import schema from "./schema"`, for the streams alone.)
+    for (const d of decls) {
+      const name = d.importClause?.name;
+      const sym = name && !d.importClause!.namedBindings ? this.a.symbolOf(name) : undefined;
+      if (sym && this.schemas.has(sym) && !replaced.includes(d) && !this.refsOutside(sym, d)) replaced.push(d);
     }
     // The same for names only Better Auth's own code used (createClient, the options): it went to auth.config.ts.
     const auth = this.st.auth;
@@ -1334,11 +1427,23 @@ export function pascal(raw: string): string {
   return (/^[0-9]/.test(out) ? `E${out}` : out).slice(0, 64) || "AppError";
 }
 
+/** What a stream of convex-helpers has and a query has not. */
+const STREAM_ONLY = new Set(["filterWith", "map", "flatMap", "distinct", "narrow", "reflect", "iterWithKeys", "getOrder", "getIndexFields", "getEqualityIndexFilter"]);
+function streamHint(name: string): string {
+  if (name === "filterWith") return "Use .filter() on each query, or filter the page (it may come short).";
+  if (name === "map") return "Map the page or the documents after they are read.";
+  if (name === "flatMap") return "Read the page of the outer query, and the inner ones for each of its documents.";
+  if (name === "narrow") return "Give the narrower range to `.withIndex()`.";
+  if (name === "distinct") return "Read .first() of the range past the last value found, in a loop, or keep a table of the values.";
+  return "";
+}
+
 function helperHint(name: string): string {
   if (name === "Triggers") return "Ember has triggers natively: ember/triggers.ts with defineTriggers (contracts.md \"Triggers\").";
   if (/^custom(Query|Mutation|Action|Ctx)$/.test(name)) return "Use builder.use(...) middlewares (docs/design/dx.md §3.8).";
   if (/^get(All|OneFrom|ManyFrom|ManyVia)/.test(name)) return "Reads are synchronous: `ids.map((id) => ctx.db.get(id))` or `ctx.db.query(t).withIndex(...).collect()`.";
-  if (name === "paginator" || name === "stream" || name === "mergedStream") return "Use ctx.db.query(...).paginate(opts).";
+  if (name === "paginator" || name === "stream") return "Given `ctx.db`, it is `ctx.db`: `ctx.db.query(...).withIndex(...).paginate(opts)`.";
+  if (/^([Mm]erged|Concat|Query|Empty|Singleton)Stream/.test(name)) return "Use mergeStreams([q1, q2], orderBy) of @freecorps/ember-server over `ctx.db.query(...)` (contracts.md \"Merged streams\").";
   if (/rowLevelSecurity|wrapDatabase/i.test(name)) return "Check access in a .use() middleware or in `authorize` (queries).";
   if (/^z[A-Z]/.test(name) || name === "zid") return "Use v validators (Ember's v has refinements: .min/.max/.email..., docs/design/dx.md §3.10).";
   return "";
