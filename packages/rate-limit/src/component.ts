@@ -172,11 +172,14 @@ function currentExpiry(ctx: ReadCtx, r: RateLimitState & { name: string; expires
   return r.expiresAt === undefined || at > r.expiresAt ? at : null;
 }
 
-/** Writes `state` for `name`/`key` (its row: `cur`), with the time its bucket is full again and a GC job for it. */
-export function save(ctx: Ctx, config: RateLimitConfig, name: string, key: string, cur: Row | null, state: RateLimitState): void {
+/**
+ * Writes `state` for `name`/`key` (its row: `cur`), with the time its bucket is full again and a GC job for it.
+ * `keepMs`: the least time the row stays, for a caller whose next call may bring a slower config (`/convex`).
+ */
+export function save(ctx: Ctx, config: RateLimitConfig, name: string, key: string, cur: Row | null, state: RateLimitState, keepMs = 0): void {
   // An unchanged state (e.g. `count: 0` with nothing to refill) writes nothing.
   if (cur && cur.value === state.value && cur.ts === state.ts) return;
-  const expiresAt = fullAt(config, state);
+  const expiresAt = Math.max(fullAt(config, state), keepMs && ctx.now + keepMs);
   if (cur) ctx.db.patch(cur._id, { value: state.value, ts: state.ts, expiresAt });
   else ctx.db.insert("rateLimits", { name, key, value: state.value, ts: state.ts, expiresAt });
   // Every write makes sure this shard has a GC job (one row read when it does): rows written while the GC
@@ -363,7 +366,7 @@ export const dashboardFunctions = {
 export const dashboard: NonNullable<Parameters<typeof defineComponent>[0]["dashboard"]> = {
   label: "Rate limits",
   icon: "gauge",
-  description: "Buckets not full again yet in this shard (a missing one is a full bucket); reset one to give its key a full bucket now.",
+  description: "Buckets kept in this shard (a missing one is a full bucket); reset one to give its key a full bucket now.",
   tabs: [
     {
       id: "buckets",
@@ -379,7 +382,7 @@ export const dashboard: NonNullable<Parameters<typeof defineComponent>[0]["dashb
             { label: "Tokens now", path: "value", format: "number" },
             { label: "Stored", path: "stored", format: "number" },
             { label: "Updated", path: "updatedAt", format: "ago" },
-            { label: "Full again", path: "expiresAt", format: "date" },
+            { label: "Kept until", path: "expiresAt", format: "date" },
           ],
           rowActions: [{ id: "reset", label: "Reset", fn: functions.lib.reset, fromRow: { name: "name", key: "key" }, destructive: true, description: "Deletes the bucket: the key gets a full bucket now." }],
         },

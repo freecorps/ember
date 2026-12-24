@@ -184,13 +184,19 @@ function decide(ctx: ReadCtx, a: Bucket & { count?: number | undefined; reserve?
   return { ...b, state, status: result };
 }
 
+/**
+ * The least time a bucket stays after its last write. Each call brings its config, so the next one may be slower than the
+ * one that wrote the row, and still count what was taken; Convex never deletes the row.
+ */
+const KEEP_MS = DAY;
+
 const lib = {
   rateLimit: mutation({
     args: limitArgs,
     returns: limitReturns,
     handler: (ctx, a) => {
       const { config, cur, state, status } = decide(ctx, a);
-      if (state) save(ctx, config, a.name, a.key ?? "", cur, state);
+      if (state) save(ctx, config, a.name, a.key ?? "", cur, state, KEEP_MS);
       return status;
     },
   }),
@@ -204,7 +210,7 @@ const lib = {
       if (!cur) return null; // no row: a full bucket
       const s = refill(config, prev, ctx.now);
       const capacity = config.capacity ?? config.rate;
-      if (a.count > 0 && s.value < capacity) save(ctx, config, a.name, a.key ?? "", cur, { value: Math.min(capacity, s.value + a.count), ts: s.ts });
+      if (a.count > 0 && s.value < capacity) save(ctx, config, a.name, a.key ?? "", cur, { value: Math.min(capacity, s.value + a.count), ts: s.ts }, KEEP_MS);
       return null;
     },
   }),

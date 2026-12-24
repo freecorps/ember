@@ -24,6 +24,8 @@ const pool = (maxParallelism: number) => new Workpool(anyComponents.aiPool, { ma
 const convexPool = new ConvexWorkpool(anyComponents.aiPool as WorkpoolComponent, { retryActionsByDefault: true, defaultRetryBehavior: { maxAttempts: 2, initialBackoffMs: 10, base: 2 } });
 const fails = unsafeRef<"action">("work:fails");
 const convexDone = unsafeRef("work:convexDone") as FunctionReference<"mutation", "internal", ConvexOnCompleteArgs>;
+const big = unsafeRef<"action">("work:big");
+const convexEnd = unsafeRef("work:convexEnd") as FunctionReference<"mutation", "internal", ConvexOnCompleteArgs>;
 const globalPool = new Workpool(anyComponents.globalPool, { maxParallelism: 2, shard: "global:main" });
 
 export const functions = {
@@ -49,6 +51,8 @@ export const functions = {
         throw a.forGood ? new NonRetryableError("synthetic: no use") : new AppError("Synthetic", "synthetic: failed", { n: 7 });
       },
     }),
+    /** Returns more than a row holds. */
+    big: internalActionGeneric({ args: {}, handler: async () => (probes.started.push("big"), "x".repeat(3 * 1024 * 1024)) }),
     /** Two writes through `ctx.authAdmin`, then a failure, `probes.failures` times in all. */
     adminWrites: internalActionGeneric({
       args: {},
@@ -65,12 +69,24 @@ export const functions = {
       args: vOnCompleteArgs,
       handler: (ctx: any, a: any) => void ctx.db.insert("done", { workId: a.workId, label: a.context.label, result: a.result }),
     }),
+    convexEnd: internalMutationGeneric({
+      args: vConvexOnCompleteArgs(),
+      handler: (ctx: any, { workId, result: r }) => void ctx.db.insert("done", { workId, label: "end", result: r.kind === "success" ? { kind: r.kind, length: String(r.returnValue).length } : r }),
+    }),
     convexDone: internalMutationGeneric({
       args: vConvexOnCompleteArgs(v.object({ label: v.string() })),
       handler: (ctx: any, a) => void ctx.db.insert("done", { workId: a.workId, label: a.context.label, result: a.result }),
     }),
   },
   api: {
+    /** `/convex`, not retried: one that takes `ms`, or one whose result is 3 MiB. */
+    enqueueOnce: mutationGeneric({
+      args: { ms: v.optional(v.number()) },
+      handler: (ctx: MutationCtx, a) => {
+        const o = { retry: false, onComplete: convexEnd };
+        return a.ms === undefined ? convexPool.enqueueAction(ctx, big, {}, o) : convexPool.enqueueAction(ctx, call as never, { label: "slow", ms: a.ms }, o);
+      },
+    }),
     enqueue: mutationGeneric({
       args: { labels: v.array(v.string()), max: v.number() },
       handler: (ctx: any, a: { labels: string[]; max: number }) => a.labels.map((label) => pool(a.max).enqueueAction(ctx, call, { label }, { onComplete: done, context: { label } })),

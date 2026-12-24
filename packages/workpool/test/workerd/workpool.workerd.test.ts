@@ -81,6 +81,39 @@ describe("workpool in workerd", () => {
     });
   });
 
+  it("/convex: an action that is not retried runs once, also when its result is larger than a row or its lease runs out (#239)", async () => {
+    reset();
+    const shard = "wp:convex-once";
+    const results = async () => ((await call("query", "api:done", {}, shard)) as Array<{ result: unknown }>).map((d) => d.result);
+    const big = (await call("mutation", "api:enqueueOnce", {}, shard)) as string;
+    await pumpQueue([shard], async () => (await call("query", "api:convexStatus", { id: big }, shard)).state === "finished");
+    expect(probes.started).toEqual(["big"]);
+    expect(await results()).toEqual([{ kind: "success", length: 3 * 1024 * 1024 }]);
+
+    await call("mutation", "api:enqueueOnce", { ms: 1500 }, shard);
+    let first: Promise<void> | undefined;
+    for (let i = 0; i < 400 && !probes.started.includes("slow"); i++) {
+      const msg = probes.actions.find((m) => m.shard === shard);
+      if (msg) {
+        probes.actions = probes.actions.filter((m) => m !== msg);
+        first = deliver(msg);
+      }
+      await sleep(5);
+    }
+    expect(probes.started).toEqual(["big", "slow"]);
+    // Its 15-minute lease, fast-forwarded while it runs.
+    await runInDurableObject(stub(shard), (_i, state) => {
+      expect(state.storage.sql.exec("UPDATE _jobs SET run_at = ? WHERE fn = '@aiPool/lib:run' AND state = 'claimed' RETURNING id", Date.now() - 1).toArray()).toHaveLength(1);
+    });
+    await runDurableObjectAlarm(stub(shard));
+    for (let i = 0; i < 100 && (await results()).length < 2; i++) await sleep(10);
+    const lost = { kind: "failed", error: "workpool: attempt 1 was lost: it started, and did not report" };
+    expect((await results())[1]).toEqual(lost);
+    await first; // the first run ends after all: too late to say so
+    expect(probes.started).toEqual(["big", "slow"]);
+    expect(await results()).toHaveLength(2);
+  });
+
   it("a burst of 20 with maxParallelism 3: never more than 3 at once, FIFO, one onComplete each", async () => {
     reset();
     const shard = "wp:burst";

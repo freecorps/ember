@@ -141,12 +141,22 @@ What is not as in Convex:
 | A retry's delay | ±50% jitter | the same average, ±25% |
 | While a retry waits | another item may take its slot | the item keeps its slot |
 | `maxAttempts` or `base` below 1 | accepted | refused |
-| `onComplete` | in a mutation of its own, after the item finished | in the transaction that finishes it; one that throws is undone and stored as `onCompleteError` |
-| Canceling an action that runs | `onComplete` gets `canceled` when it ends | the same; the slot stays taken until then |
+| `onComplete` of an action or a query | in the transaction that completes the item; if it throws, it is undone and runs once more in one of its own | the same; if that one throws too, the error is stored as `onCompleteError` |
+| `onComplete` of a mutation | in a transaction after the mutation's | in the mutation's own; one that throws is undone, stored as `onCompleteError`, and leaves the mutation's writes |
+| `cancel` | an item that has not started, or that waits for a retry, is `canceled`; an action that runs ends as it ends (`success`, `failed`), and is `canceled` only if it would have been retried | the same (the main entry's `cancel` drops the result of an action that runs) |
+| An action whose worker died, or that ran out of time | that attempt has failed; it runs again only if it has a `retry` | the same: with `retry: false`, never twice. It is found when its lease ends, 15 minutes after it was handed out |
+| An action that returns what cannot be sent (a `Date`) | a failed attempt | the item is `failed`, not retried: the work was done |
+| `enqueue...Batch` from an action | one transaction, or several past 8 MB of arguments | several past 1,000 items: the first ones may be in when a later one fails. In a mutation, all or none in both |
+| `runAt` more than 4 years ahead | becomes a year from now | kept as it is |
 | `runAt` / `runAfter`, when due | joins the queue at its time | joins it at the place it was enqueued at: before what was enqueued later |
-| A finished item's status | `finished`, for good | the same (an id nobody knows is `finished` in both); its row goes after `retentionMs` |
+| A finished item's status | `finished`, for good | the same (an id nobody knows is `finished` in both); its row, which has no return value, goes after `retentionMs` |
 | `logLevel`, `name`, `cancelAll`'s `limit` | logs, a label, a page size | accepted, no effect: see the dashboard; `cancelAll` cancels every item |
 | `enqueueMutationBatch(ctx, fn, [])` | an empty list | the same, nothing is written |
+
+**Going back to a release without `/convex`:** a pool that only the main entry used opens as before. One that has items
+of `/convex`, finished ones too, is refused by the earlier release's schema check (`field convex was removed but documents
+still have it`), and with it every shard that has such items. So first deploy a version that enqueues nothing through
+`/convex`, let the pool finish (or `cancelAll`), and wait for `retentionMs` (1 day by default).
 
 ## Testing
 

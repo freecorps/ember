@@ -108,7 +108,8 @@ What is not as in Convex:
 | `retryAfter` | may be a fraction of a ms | rounded up to a whole ms |
 | The start of a fixed window with no `start` | random, another after each `reset` | derived from the name and the key, the same after a `reset` |
 | `key: ""` | a key of its own | the same as no key |
-| Full buckets | their rows stay | deleted by the GC (`config.gc`), with no effect on the limit |
+| Buckets nobody uses | their rows stay | deleted by the GC (`config.gc`) once they are full under the config of their last write, and not before a day after it (`gc: { ttlMs }` adds to that). A call that comes later finds a full bucket. That is another answer than Convex's only if its config is slower than the one of the last write, and would not have filled the bucket in that time (100 a minute, then, a day later, 100 a month) |
+| The clock goes back | takes tokens away, for the time it went back | takes none away; the bucket fills again once the clock is where it was |
 | `clearAll`, `enqueueUpdates` | in `lib` | not there |
 | `@convex-dev/rate-limiter/react` | `useRateLimit` | not there: use the hook API's query with `calculateRateLimit` |
 

@@ -5,7 +5,7 @@ import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import * as esbuild from "esbuild";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, test } from "vitest";
-import DefaultLimiter, { calculateRateLimit, isRateLimitError, MINUTE, rateLimiter, RateLimiter, SECOND, WEEK, type RateLimitConfig } from "../src/convex.ts";
+import DefaultLimiter, { calculateRateLimit, DAY, isRateLimitError, MINUTE, rateLimiter, RateLimiter, SECOND, WEEK, type RateLimitConfig } from "../src/convex.ts";
 
 const T0 = 1_700_000_000_000;
 const app = defineApp().use(rateLimiter).use(rateLimiter, { name: "eager", config: { gc: { intervalMs: 1000 } } });
@@ -177,14 +177,29 @@ describe("a fixed window's start", () => {
     const own = new RateLimiter(eager);
     let taken = 0;
     for (let i = 0; i < 600; i++) {
-      if (s.mutate((ctx) => own.limit(ctx, "w", { config: minute() })).ok) taken++;
-      s.advance(SECOND);
+      if (s.mutate((ctx) => own.limit(ctx, "w", { config: minute({ period: 2 * DAY }) })).ok) taken++;
+      s.advance((2 * DAY) / 60);
     }
     expect(taken).toBeGreaterThanOrEqual(10);
     expect(taken).toBeLessThanOrEqual(11);
-    s.advance(5 * MINUTE);
+    s.advance(2 * DAY);
     expect(s.rows("eager")).toEqual([]);
   });
+});
+
+test("a bucket whose config gets slower still counts what was taken under the faster one, for a day", () => {
+  const own = new RateLimiter(eager);
+  const per = (period: number): RateLimitConfig => ({ kind: "token bucket", rate: 100, period });
+  const limit = (key: string, period: number, count: number) => s.mutate((ctx) => own.limit(ctx, "plan", { key, count, config: per(period) }));
+  for (const key of ["soon", "credited", "late"]) expect(limit(key, MINUTE, 100)).toEqual({ ok: true });
+  s.mutate((ctx) => own.credit(ctx, "plan", { key: "credited", count: 1, config: per(MINUTE) }));
+  s.advance(65 * MINUTE); // full again under the config of the last write; 4.5 tokens under the next one, as in Convex
+  expect(limit("soon", DAY, 100).ok).toBe(false);
+  expect([limit("soon", DAY, 5).ok, limit("soon", DAY, 4).ok]).toEqual([false, true]);
+  expect([limit("credited", DAY, 6).ok, limit("credited", DAY, 5).ok]).toEqual([false, true]);
+  s.advance(DAY - 65 * MINUTE + SECOND);
+  expect(s.rows("eager").map((r) => r.key).sort()).toEqual(["credited", "soon"]);
+  expect(limit("late", 30 * DAY, 100)).toEqual({ ok: true }); // README.md, "Full buckets"
 });
 
 describe("credit, reset, getValue", () => {
