@@ -86,6 +86,7 @@ import {
 } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import {
+  encodeJson,
   FUNCTION_NAME,
   FUNCTION_SHARD,
   getFunctionShard,
@@ -633,6 +634,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
 
   /** Arguments as the function gets them: a copy, as over the wire. The test, or a job that is retried, uses its own again. */
   const sent = (args: unknown): unknown => handOver(args ?? {});
+  /** A mutation whose answer has no wire form fails and stores nothing, as in a shard (`ResultNotEncodable`). */
+  const encodable = (value: unknown): unknown => (encodeJson(value), value);
 
   const queue = (shard: string, scheduled: Job[], cancelled: string[]) => {
     for (const id of cancelled) {
@@ -776,7 +779,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const runMutation = (name: AnyFunctionReference | string, args: unknown, shard: string) => {
       let r;
       try {
-        r = outsideAction(() => engineOf(shard).runMutation(name as never, sent(args), auth));
+        r = outsideAction(() => engineOf(shard).runMutation(name as never, sent(args), auth, { answer: encodable }));
       } catch (e) {
         return asClientError(e);
       }

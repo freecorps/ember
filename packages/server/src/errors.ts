@@ -47,6 +47,8 @@ export type EmberErrorCode =
   | "Unauthenticated"
   /** A function declared for one shard kind called on another (`shard:` in its definition). */
   | "WrongShard"
+  /** A mutation answered with something that has no wire form (a function, a cycle, a getter that throws): rolled back (#520). */
+  | "ResultNotEncodable"
   /** An action read a declared env var (`defineApp({ env })`) that is not set or invalid. */
   | "EnvMissing"
   /**

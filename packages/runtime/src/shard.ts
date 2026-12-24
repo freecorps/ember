@@ -1010,6 +1010,28 @@ interface Pending {
 }
 
 const qidKey = (qid: Id) => JSON.stringify(qid);
+/**
+ * A copy of `value` (whose JSON is `text`) that no later read can make fail and that Durable Object RPC takes: it refuses
+ * an instance of a class, and would run a getter again (#520).
+ */
+function detached(value: unknown, text: string): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  try {
+    return structuredClone(value);
+  } catch {
+    return parse(text);
+  }
+}
+/** `e` as it can travel: its `data` read once, here, and left out when it cannot be encoded. */
+function sendable(e: WireError): WireError {
+  if (e.data === undefined) return e;
+  try {
+    return { ...e, data: detached(e.data, stringify(e.data)) as NonNullable<WireError["data"]> };
+  } catch {
+    const { data: _data, ...rest } = e;
+    return rest;
+  }
+}
 /** `{t:"mres", mid, ...outcome}` from the outcome's JSON (`{"ok":…}`), equal to encoding the object form. */
 const mresFrame = (mid: Id, outcome: string): string => `{"t":"mres","mid":${stringify(mid)},${outcome.slice(1)}`;
 /** Key of a mutation outcome: identity key, client id, qidKey(mid). */
@@ -5493,6 +5515,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const outcomes: (MutationOutcome | undefined)[] = new Array(batch.length);
     /** `stringify(outcomes[i])`, when the commit encoded it for the dedup/ring: the `mres` frame reuses it. */
     const encoded: (string | undefined)[] = new Array(batch.length);
+    /** Per item that ran, its answer's JSON: encoded once, in its own part of the transaction (`answer`). */
+    const texts: string[] = [];
     const toRun: number[] = [];
     const firstByKey = new Map<string, number>();
     let followers: Array<[number, number]> = [];
@@ -5550,7 +5574,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           // Group commit: the batch's rows are split evenly across its items (one transaction).
           const rr = share(this.driver.rowsRead - r0, results.length);
           const ww = share(this.driver.rowsWritten - w0, results.length);
-          perItem = results.map((r) => ({ rowsRead: rr, rowsWritten: ww, error: r.ok ? null : r.error, ...(r.ok ? { bytesOut: () => stringify(r.value ?? null).length, usage: r.usage } : {}) }));
+          perItem = results.map((r, j) => ({ rowsRead: rr, rowsWritten: ww, error: r.ok ? null : r.error, ...(r.ok ? { bytesOut: () => texts[j]!.length, usage: r.usage } : {}) }));
           const all: RowChange[] = [];
           const jobs: Job[] = [];
           const cancelled: string[] = [];
@@ -5573,11 +5597,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           const volatile: OutcomeEntry[] = [];
           results.forEach((r, j) => {
             const i = toRun[j]!;
-            const out: MutationOutcome = r.ok ? { ok: true, value: r.value, version: v } : { ok: false, error: r.error };
+            const out: MutationOutcome = r.ok ? { ok: true, value: r.value, version: v } : { ok: false, error: sendable(r.error) };
             outcomes[i] = out;
             const d = batch[i]!.dedup;
             if (!d || (!out.ok && d.okOnly)) return;
-            const e: OutcomeEntry = [d.identity, d.clientId, d.mid, (encoded[i] = stringify(out))];
+            const e: OutcomeEntry = [d.identity, d.clientId, d.mid, (encoded[i] = r.ok ? `{"ok":true,"value":${texts[j]!},"version":${v}}` : stringify(out))];
             if (!batch[i]!.origin) inTable.push(e);
             else if (batch[i]!.acks && (!r.ok || (!wroteRows && !r.changes.length && !r.scheduled.length && !r.cancelled?.length && r.files === false && !r.authCommands))) {
               // No effect (an error is undone by its savepoint), for a client that acknowledges: in the ring row if
@@ -5603,7 +5627,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           };
           if (this.recordCommit(all, jobs, cancelled, rest, inRing) !== v) throw new Error("commit version mismatch");
           return { v, all, volatile };
-        }, { maxBytes: GROUP_BYTES }));
+        }, {
+          maxBytes: GROUP_BYTES,
+          // Here, not at the commit: an answer that cannot be encoded fails its own mutation, and undoes no other (#520).
+          answer: (value, j) => {
+            const text = (texts[j] = stringify(value));
+            // A socket gets the text. The rest get the value over RPC, which must not refuse it once the row is stored.
+            return batch[toRun[j]!]!.origin ? value : detached(value, text);
+          },
+        }));
         this.insideEnded(true);
         putBack();
         this.version = res.v;

@@ -187,6 +187,23 @@ describe("emberTest", () => {
   });
 });
 
+describe("an answer that cannot be encoded (#520)", () => {
+  it("fails the mutation, which stores nothing, whoever called it", async () => {
+    const answers = {
+      bad: mutation({ args: { room: v.string() }, handler: (ctx, { room }) => {
+        ctx.db.insert("messages", { room, body: "x" });
+        return { get rows(): never { throw new Error("no rows"); } };
+      } }),
+      viaAction: action({ args: { room: v.string() }, handler: async (ctx, a) => void (await ctx.runMutation(unsafeRef<"mutation">("answers:bad"), a)) }),
+    };
+    using t = emberTest({ schema, modules: { messages, answers } });
+    for (const call of [() => t.mutation(anyApi.answers!.bad!, { room: "a" }), () => t.action(anyApi.answers!.viaAction!, { room: "a" })]) {
+      await expect(call()).rejects.toMatchObject({ code: "ResultNotEncodable", message: "The result of answers:bad cannot be encoded: no rows" });
+    }
+    expect(await t.query(api.messages.list, { room: "a" })).toEqual([]);
+  });
+});
+
 describe("emberTest with triggers", () => {
   const triggers = defineTriggers({
     messages: (ctx, change) => {
