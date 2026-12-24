@@ -162,6 +162,8 @@ it("a version without the index between two runs of the walk: its writes are nev
   await expect(indexForget(forget, A, true)).rejects.toThrow("answers and has rows of people.by_email");
   expect(await lookup("old@example.test")).toEqual([[A], true]);
   await run(A, "clear");
+  // (It refuses while the shard still has the change to send, which it does in the background.)
+  await expect.poll(async () => (await shardStub(A).inspect()).globalIndexes?.map((x) => x.waiting), { timeout: 5_000 }).toEqual([0]);
   expect(await indexForget(forget, A, true)).toBe(true);
   expect(lines.at(-1)).toContain("deleted from every index bucket");
   expect(await lookup("old@example.test")).toEqual([[], true]);
