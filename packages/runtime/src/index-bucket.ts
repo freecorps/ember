@@ -94,9 +94,13 @@ export class IndexBucket extends DirectoryObject {
 
   constructor(storage: DurableObjectStorage, role: { kind: "gidx"; b: number }, persisted: boolean) {
     super(storage, role, persisted);
-    this.firstTransaction(GIDX_BUCKET_DDL);
-    // Not in the first transaction alone: a bucket from before the projections has none of these.
-    for (const s of PROJECTION_BUCKET_DDL) this.db.sql.exec(s);
+    this.firstTransaction([...GIDX_BUCKET_DDL, ...PROJECTION_BUCKET_DDL]);
+    // A bucket from before the projections has none of these, and gets them together too. Only then: a transaction with a `CREATE` costs the guard's two rows.
+    if (persisted && this.db.sql.exec("SELECT 1 FROM sqlite_master WHERE name GLOB '_ember_proj*'").toArray().length < PROJECTION_BUCKET_DDL.length) {
+      this.db.transaction(() => {
+        for (const s of PROJECTION_BUCKET_DDL) this.db.sql.exec(s);
+      });
+    }
     const driver = driverOf(this.db);
     this.gidx = new GidxBucket(driver, undefined, () => this.armNext());
     this.projections = new ProjectionBucket(driver, this.gidx, () => this.armNext());
