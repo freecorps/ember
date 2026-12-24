@@ -40,6 +40,7 @@ const CODES: Record<EmberErrorCode, "nothing" | "may have written" | "not a muta
   PrivateSql: "nothing",
   Unauthenticated: "nothing",
   WrongShard: "nothing",
+  ResultNotEncodable: "nothing",
   EnvMissing: "not a mutation's",
   EnvNotPublic: "nothing",
   InvalidTrigger: "not a mutation's",
