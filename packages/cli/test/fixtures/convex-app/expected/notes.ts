@@ -68,8 +68,8 @@ export const create = mutation({
 export const countView = internalMutation({
   args: { id: v.id("notes") },
   handler: (ctx, { id }) => {
-    const note = ctx.db.get(id);
-    if (note) ctx.db.patch(id, { views: note.views + 1n });
+    const note = ctx.db.get("notes", id);
+    if (note) ctx.db.patch("notes", id, { views: note.views + 1n });
   },
 });
 

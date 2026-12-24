@@ -97,6 +97,8 @@ export interface AggregateReader<D, A extends AggInfo> {
 }
 
 export interface DatabaseReader<DM extends GenericDataModel> {
+  /** The document of an id of `table`; an id of another table is refused (`ValidationError`). */
+  get<T extends TableNamesIn<DM>>(table: T, id: GenericId<NoInfer<T>>): DM[T]["document"] | null;
   get<T extends TableNamesIn<DM>>(id: GenericId<T>): DM[T]["document"] | null;
   query<T extends TableNamesIn<DM>>(table: T): QueryInitializer<DM[T]>;
   /** The id if it is a well-formed id of `table`, else null. */
@@ -132,8 +134,11 @@ export interface DatabaseWriter<DM extends GenericDataModel> extends DatabaseRea
     options?: InsertOptions<NoInfer<T>>,
   ): GenericId<T>;
   /** Shallow merge; a field set to `undefined` is removed. */
+  patch<T extends TableNamesIn<DM>>(table: T, id: GenericId<NoInfer<T>>, value: PatchValue<WithoutSystemFields<DM[T]["document"]>>): void;
   patch<T extends TableNamesIn<DM>>(id: GenericId<T>, value: PatchValue<WithoutSystemFields<DM[T]["document"]>>): void;
+  replace<T extends TableNamesIn<DM>>(table: T, id: GenericId<NoInfer<T>>, value: WithoutSystemFields<DM[T]["document"]>): void;
   replace<T extends TableNamesIn<DM>>(id: GenericId<T>, value: WithoutSystemFields<DM[T]["document"]>): void;
+  delete<T extends TableNamesIn<DM>>(table: T, id: GenericId<NoInfer<T>>): void;
   delete(id: GenericId<string>): void;
   /** Adds `delta` to a number / int64 field without reading the document in user code; returns the new value. */
   increment<T extends TableNamesIn<DM>, F extends NumericFieldsOf<DM[T]["document"]>>(

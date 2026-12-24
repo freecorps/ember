@@ -11,6 +11,7 @@
 import { CronJobs, DUE_BATCH_DEFAULT, DUE_BATCH_MAX, DUE_COALESCE_MAX_MS, nextCronMatch, parseCron, unsafeRef } from "@freecorps/ember-server";
 import ts from "typescript";
 import { isFnNode, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { dbArgs, dbTable } from "./db-call.ts";
 import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 
 /** `sweep`: `.due()` on its index. `scan`: the same after adding an index. `schedule`: a due row per tenant. */
@@ -404,10 +405,9 @@ class HandlerReader {
       return;
     }
     if (m && WRITES.has(m.name) && isDb(m.on)) {
-      const first = n.arguments[0] && skipOuter(n.arguments[0]);
-      const named = first && ts.isStringLiteralLike(first) && (m.name === "insert" || n.arguments.length > (m.name === "delete" ? 1 : 2));
-      const target = m.name === "insert" ? undefined : n.arguments[named ? 1 : 0];
-      this.writes.push({ op: m.name, loop, f, ...(named ? { table: first.text } : {}), ...(target ? { target: { e: target, f } } : {}), ...(m.name === "insert" && n.arguments[1] ? { doc: { e: n.arguments[1], f } } : {}) });
+      const { table: first, id: target } = dbArgs(m.name, n.arguments);
+      const table = first && dbTable(this.a.checker, m.name, n.arguments);
+      this.writes.push({ op: m.name, loop, f, ...(table !== undefined ? { table } : {}), ...(target ? { target: { e: target, f } } : {}), ...(m.name === "insert" && n.arguments[1] ? { doc: { e: n.arguments[1], f } } : {}) });
       return;
     }
     const scheduled = !!m && SCHEDULES.has(m.name) && ((ts.isPropertyAccessExpression(m.on) && m.on.name.text === "scheduler") || (ts.isIdentifier(m.on) && m.on.text === "scheduler"));

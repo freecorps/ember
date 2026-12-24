@@ -32,6 +32,7 @@ import {
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { answerOf, handOver } from "./hand-over.ts";
+import { idOfTable } from "./table-first.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { Importer } from "./importer.ts";
@@ -1224,11 +1225,13 @@ class EngineImpl implements Engine {
     };
     const scoped = this.scoped(scope);
     const { usage } = tx;
+    const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.tableOfId(id) === this.phys(scope, t));
     const db = {
       // `databaseQueries`: each `get`, each `query(...)` and each `sql` statement the function asks for.
-      get: (id: string): Doc | null => {
+      // `get(id)` or `get(table, id)`, by how many it is given: `get(table, undefined)` is no `get(id)`.
+      get(id: string): Doc | null {
         usage.databaseQueries++;
-        return getById(id);
+        return getById(arguments.length > 1 ? idIn("get", arguments, 2) : id);
       },
       query: (logical: string) => {
         alive(tx);
@@ -1674,6 +1677,26 @@ class EngineImpl implements Engine {
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, cur.doc, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
+    const idIn = (op: string, args: IArguments, most: 2 | 3) => idOfTable(op, args, most, (t) => this.phys(scope, t), (id, t) => this.tableOfId(id) === this.phys(scope, t));
+    const patchOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
+      const cur = getRaw(id);
+      if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
+      if (cur.t.hasFiles) atomic(() => patchRaw(cur, id, value));
+      else patchRaw(cur, id, value);
+    });
+    const replaceOne = (id: string, value: unknown): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
+      const cur = getRaw(id);
+      if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
+      if (cur.t.hasFiles) atomic(() => replaceRaw(cur, id, value));
+      else replaceRaw(cur, id, value);
+    });
+    const deleteOne = (id: string): void => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
+      const cur = getRaw(id);
+      if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
+      wroteDocument(tx.usage, 0);
+      tx.exec(`DELETE FROM ${q(cur.t.name)} WHERE "_rowid" = ?`, Number(cur.row._rowid));
+      record(cur.t.name, id, cur.doc, null, Number(cur.row._rowid));
+    });
     const write = {
       ...db,
       // `insert(table, (id) => doc)`: the document is built from its id (fields that need it, such as a job
@@ -1747,25 +1770,18 @@ class EngineImpl implements Engine {
         return typeof value === "function" || this.tables.get(table)?.hasFiles ? atomic(op) : op();
       },
       // Tables with file fields: the row and its refcounts in one savepoint (see insert).
-      patch: (id: string, value: unknown) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
-        const cur = getRaw(id);
-        if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-        if (cur.t.hasFiles) atomic(() => patchRaw(cur, id, value));
-        else patchRaw(cur, id, value);
-      }),
-      replace: (id: string, value: unknown) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
-        const cur = getRaw(id);
-        if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-        if (cur.t.hasFiles) atomic(() => replaceRaw(cur, id, value));
-        else replaceRaw(cur, id, value);
-      }),
-      delete: (id: string) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
-        const cur = getRaw(id);
-        if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-        wroteDocument(tx.usage, 0);
-        tx.exec(`DELETE FROM ${q(cur.t.name)} WHERE "_rowid" = ?`, Number(cur.row._rowid));
-        record(cur.t.name, id, cur.doc, null, Number(cur.row._rowid));
-      }),
+      // Each takes the table first too, as in Convex: `patch(table, id, value)`.
+      patch(id: string, value: unknown): void {
+        if (arguments.length > 2) patchOne(idIn("patch", arguments, 3), arguments[2]);
+        else patchOne(id, value);
+      },
+      replace(id: string, value: unknown): void {
+        if (arguments.length > 2) replaceOne(idIn("replace", arguments, 3), arguments[2]);
+        else replaceOne(id, value);
+      },
+      delete(id: string): void {
+        deleteOne(arguments.length > 1 ? idIn("delete", arguments, 2) : id);
+      },
       // The replication applier only (replica.ts): a `.replicated()` row arriving with the source's `_id`/`_creationTime`.
       ...(replica
         ? {

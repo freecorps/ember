@@ -80,11 +80,17 @@ export async function oracle(dir: string): Promise<Oracle> {
   let tables: Record<string, Row[]> = {};
   let next = 0;
   const find = (id: string) => tables[id.split("|")[0]!]?.find((r) => r._id === id);
+  /** `get(table, id)`: Convex's client tells the longer form by what is there, and its server refuses an id of another table. */
+  const idOf = (a: string, b?: string): string => {
+    if (b === undefined && !a.includes("|")) throw new Error(`Unable to decode ID: "${a}"`);
+    if (b !== undefined && !b.startsWith(`${a}|`)) throw new Error(`expected to be an Id<"${a}">, got Id<"${b.split("|")[0]}"> instead`);
+    return b ?? a;
+  };
   const db = {
     normalizeId: (table: string, id: string) => (id.startsWith(`${table}|`) ? id : null),
     async get(a: string, b?: string) {
       await later();
-      const row = find(b ?? a);
+      const row = find(idOf(a, b));
       return row ? { ...row } : null;
     },
     query(table: string) {
@@ -133,13 +139,13 @@ export async function oracle(dir: string): Promise<Oracle> {
     },
     async patch(a: string, b: string | object, c?: object) {
       await later();
-      const row = find(c ? (b as string) : a);
+      const row = find(c ? idOf(a, b as string) : a);
       if (!row) throw new Error("missing");
       Object.assign(row, c ?? b);
     },
     async delete(a: string, b?: string) {
       await later();
-      const id = b ?? a;
+      const id = idOf(a, b);
       const t = id.split("|")[0]!;
       tables[t] = (tables[t] ?? []).filter((r) => r._id !== id);
     },
