@@ -121,7 +121,10 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     if (kind === "async-function" && hint.decl) return a.callers.unseen(hint.decl) && !a.isActionOnly(hint.decl) ? callerRoot(hint.decl) : fnRoot(kind, hint.decl);
     const e = ts.isExpression(at) ? skipOuter(at) : at;
     let label: string;
-    if (kind === "promise-all" || kind === "started-promise") return located(kind, norm(e), e);
+    if (kind === "promise-all" || kind === "held-promise") return located(kind, norm(ts.isVariableDeclaration(e) ? e.name : e), e);
+    if (kind === "started-promise") return located(kind, norm(e), e);
+    // One root per cache, not one per `await` of what it holds.
+    if (kind === "promise-cache") return located(kind, norm((e as { name?: ts.Node }).name ?? e), e);
     if (kind === "fetch") label = "fetch";
     else if (kind === "new-promise") label = "new Promise";
     else if (kind === "run-action" && ts.isCallExpression(e)) label = `ctx.runAction(${e.arguments[0] ? norm(e.arguments[0]) : ""})`;

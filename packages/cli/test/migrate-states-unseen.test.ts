@@ -66,16 +66,17 @@ describe("what a flush writes, with two `Triggers`", () => {
 
 // In code without semicolons, the `;` that begins a line ends the statement before it, and goes with that one.
 describe("`input` in code without semicolons, whose value is taken out of it", () => {
-  const bare = (first: string, next: string) => `${TRIGGER}\n${INDEX}\nconst seen: unknown[] = []\nconst same = (x: unknown): unknown => x\nexport const lend = customMutation(mutation, {
+  const bare = (first: string, next: string) => `${TRIGGER}\n${INDEX}\nconst same = (x: unknown): unknown => x\nexport const lend = customMutation(mutation, {
   args: {},
   input: async (ctx) => {
+    const seen: unknown[] = []
     const n = ${first}
     const touched = new Set<string>()
     ${next}
-    return { ctx: triggers.wrapDB({ ...ctx, touched }), args: {}, onSuccess: async () => { await reindex(ctx, touched) } }
+    return { ctx: triggers.wrapDB({ ...ctx, touched, seen }), args: {}, onSuccess: async () => { await reindex(ctx, touched) } }
   },
 })
-export const lendFn = lend({ args: { id: v.id("docs") }, handler: async (ctx: any, { id }: any) => { const book = await ctx.db.get(id); await ctx.db.insert("docs", { body: book.body + seen.length }); return seen.length } } as any)\n`;
+export const lendFn = lend({ args: { id: v.id("docs") }, handler: async (ctx: any, { id }: any) => { const book = await ctx.db.get(id); await ctx.db.insert("docs", { body: book.body + ctx.seen.length }); return ctx.seen.length } } as any)\n`;
   it.each([
     ["a function called there", `;(() => { seen.push(n) })()`],
     ["a list", `;[n].forEach((x) => { seen.push(x) })`],

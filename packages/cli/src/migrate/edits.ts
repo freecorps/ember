@@ -81,7 +81,7 @@ export class Edits {
   /** `[start, end)` with the edits of `pool` inside it (a rearrange owns the edits inside its range). */
   private render(start: number, end: number, pool: readonly Edit[]): string {
     const inside = pool.filter((e) => e.start >= start && e.end <= end);
-    const owner = (e: Edit) => inside.some((r) => r !== e && r.parts && r.start <= e.start && e.end <= r.end && (r.start < e.start || e.end < r.end || r.seq < e.seq));
+    const owner = (e: Edit) => inside.some((r) => r !== e && r.parts && r.start <= e.start && e.end <= r.end && (r.start < e.start || e.end < r.end || r.seq < e.seq || !e.parts));
     const top = inside.filter((e) => !owner(e)).sort((a, b) => a.start - b.start || a.end - b.end || a.seq - b.seq);
     for (let i = 1; i < top.length; i++) {
       const p = top[i - 1]!;

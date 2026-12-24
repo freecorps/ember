@@ -173,6 +173,8 @@ export { rebuildDerived, RECOUNT_MAX_ROWS, type RebuildOptions, type RebuildRepo
 export { defineImport, isImportConfig, type ImportConfig, type ImportDoc } from "./importConfig.ts";
 export { classicTables, CLASSIC_TABLES_META } from "./migrate.ts";
 export { preflightMigration, manifestProblem, unknownIndexKinds, type PreflightResult, type PreflightStep } from "./preflight.ts";
+export { deepFreeze } from "./deep-freeze.ts";
+export { runAll } from "./run-all.ts";
 export { sha256, sha256Hex } from "./sha256.ts";
 export { stableHash, partitionOf } from "./hash.ts";
 export {
