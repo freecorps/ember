@@ -13,7 +13,7 @@ import * as streaming from "./convex-example/chat/streaming.ts";
 import * as withoutAgent from "./convex-example/chat/withoutAgent.ts";
 import { agent } from "./convex-example/agents/simple.ts";
 import app from "./convex-example/ember.config.ts";
-import { script } from "./convex-example/modelsForDemo.ts";
+import { ending, script } from "./convex-example/modelsForDemo.ts";
 import * as objects from "./convex-example/objects/generateObject.ts";
 import schema from "./convex-example/schema.ts";
 import * as threads from "./convex-example/threads.ts";
@@ -123,30 +123,35 @@ test("chat/withoutAgent: the AI SDK's own call, with a tool", async () => {
   expect(page[2]!.message!.content).toMatchObject([{ toolName: "getWeather", output: { type: "json", value: { temperature: "70°F", description: "Clear" } } }]);
 });
 
+const SOON = { timeout: 4000 };
 const story = "Once upon a time there was a lighthouse, and nobody in it had ever seen the sea.";
 const live = (threadId: string) => t.query(api.chat.streaming.listThreadMessages, { threadId, paginationOpts, streamArgs: { kind: "list" } });
 
 test("chat/streaming: a mutation schedules the reply, which a query has while it is written", async () => {
   const threadId = await t.mutation(api.threads.createNewThread, {});
   script.push([{ type: "tool-call", toolCallId: "n1", toolName: "getCharacterNames", input: '{"count":2}' }], text(story));
+  let end!: () => void;
+  ending.until = new Promise((r) => (end = r));
   await t.mutation(api.chat.streaming.initiateAsyncStreaming, { threadId, prompt: "a story" });
   const during = await vi.waitFor(async () => {
     const { streams } = await live(threadId);
     expect(streams).toMatchObject({ kind: "list", messages: [{ status: "streaming", order: 0, stepOrder: 1, agentName: "Story Agent", format: "UIMessageChunk" }] });
     return streams?.kind === "list" ? streams.messages[0]!.streamId : "";
-  });
+  }, SOON);
   const { streams } = await vi.waitFor(async () => {
     const r = await t.query(api.chat.streaming.listStreamingMessages, { threadId, streamArgs: { kind: "deltas", cursors: [{ streamId: during, cursor: 0 }] } });
     expect(JSON.stringify(r.streams)).toContain("lighthouse");
     return r;
-  });
+  }, SOON);
+  end();
+  ending.until = undefined;
   const chunks = streams?.kind === "deltas" ? streams.deltas : [];
   expect((await deriveUIMessagesFromDeltas(threadId, [{ streamId: during, status: "streaming", order: 0, stepOrder: 1 }], chunks))[0]!.text).toMatch(/^Once upon a time/);
   const after = await vi.waitFor(async () => {
     const r = await live(threadId);
     expect(r.streams).toEqual({ kind: "list", messages: [] });
     return r;
-  });
+  }, SOON);
   expect(after.page.map((m) => [m.role, m.status, m.text])).toEqual([["user", "success", "a story"], ["assistant", "success", story]]);
   expect(after.page[1]!.parts.map((p) => p.type)).toEqual(["step-start", "tool-getCharacterNames", "text"]);
 });
@@ -187,7 +192,7 @@ test("chat/streamAbort: by its order and by its id; what it had said is kept as 
   await vi.waitFor(async () => {
     const { deltas } = (await t.query(components.agent.streams.listDeltas, { threadId, cursors: (await t.query(api.chat.streamAbort.list, { threadId })).map((x) => ({ streamId: x.streamId, cursor: 0 })) })) as { deltas: unknown[] };
     expect(JSON.stringify(deltas)).toContain("line 0");
-  });
+  }, SOON);
   await t.mutation(internal.chat.streamAbort.abortStreamByStreamId, { threadId });
   await answer;
   await stopped(threadId);
