@@ -38,6 +38,8 @@ const DB_READS = new Set(["get", "query"]);
 const DB_WRITES = new Set(["insert", "patch", "replace", "delete"]);
 /** Methods that call their callback and let its error through (arrays, `Promise`). */
 const PASSES_ERRORS = /^(map|forEach|flatMap|filter|reduce|reduceRight|find|findIndex|findLast|findLastIndex|some|every|from|then|finally)$/;
+/** Methods that run the function they are given: of an array, of a Promise. */
+const RUNS_IT = /^(map|forEach|flatMap|filter|reduce|reduceRight|find|findIndex|findLast|findLastIndex|some|every|sort|toSorted|from|then|catch|finally)$/;
 
 /** The rewrite of a slot tested for presence: its `null`s start as `undefined`, its tests compare with `undefined`. */
 export interface SlotPlan {
@@ -487,10 +489,8 @@ export class Held {
     if (!ts.isCallExpression(x)) return false;
     if (isSettle(x)) return to((skipOuter(x.expression) as ts.PropertyAccessExpression).expression);
     if (this.a.promiseStatic(x)) return true;
-    const f = this.a.functionOf(x.expression);
-    const given = f ? [f] : this.a.handedTo(x.expression);
     // (`RULES[kind](ctx, id)`: each that the record has)
-    const fns = given?.length ? given : this.a.runsAt(x.expression);
+    const fns = this.callees(x.expression);
     if (!fns?.length) return this.a.started.isStarted(x);
     return fns.every((g) => (isAsync(g) && !(g as ts.FunctionDeclaration).asteriskToken) || (!isAsync(g) && !!g.body && (!ts.isBlock(g.body) || leaves(g.body)) && this.a.returnsOf(g).every((r) => !!r && to(r))));
   }
@@ -592,6 +592,8 @@ export class Held {
       const f = ts.isCallExpression(call) ? this.a.functionOf(call.expression) : undefined;
       const set = this.a.caches.all.flatMap((c) => c.starts).find((s) => this.begun(s.e).includes(e));
       if (!f || !ts.isCallExpression(call)) return undefined;
+      // (`east.load(id)` and `west.load(id)`: the same function of two objects.)
+      if (ts.isPropertyAccessExpression(skipOuter(call.expression)) && (fnOf(f) || ts.isClassLike(f.parent) || ts.isClassLike(f.parent.parent))) return undefined;
       const key = set?.key && skipOuter(set.key).getText();
       const args = call.arguments.map((a) => {
         const z = skipOuter(a);
@@ -606,15 +608,20 @@ export class Held {
     const mine = said(x);
     return mine !== undefined && mine === said(y);
   }
-  /** Whether running `n` can call `f`. */
+  /** Every function that a call runs: the one lookup of this file. Undefined: one of them is not known, so whoever asks refuses. */
+  private callees(callee: ts.Expression): FnNode[] | undefined {
+    return this.a.runsAt(callee) ?? this.a.handedTo(callee);
+  }
+  /** Whether running `n` can call `f`: also when it runs what is not known. */
   private reaches(n: ts.Node, f: FnNode | undefined): boolean {
     if (!f) return true;
     const seen = new Set<ts.Node>();
     let hit = false;
     const visit = (x: ts.Node): void => {
       if (hit) return;
+      if ((ts.isCallExpression(x) || ts.isNewExpression(x)) && this.isUnseen(x)) hit = true;
       if (ts.isCallExpression(x))
-        for (const g of [this.a.functionOf(x.expression), ...(this.a.handedTo(x.expression) ?? []), ...x.arguments.flatMap((y) => this.a.eachFns(y))]) {
+        for (const g of [...(this.callees(x.expression) ?? []), ...x.arguments.flatMap((y) => this.a.eachFns(y))]) {
           if (!g || seen.has(g)) continue;
           if (g === f) hit = true;
           seen.add(g);
@@ -742,7 +749,7 @@ export class Held {
     const x = outer(r);
     const p = x.parent;
     if (this.a.caches.storedBy(p, x)) return true;
-    return ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression) && (p.expression.name.text === "push" || p.expression.name.text === "unshift") && !this.a.functionOf(p.expression) && ts.isExpressionStatement(p.parent);
+    return ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression) && (p.expression.name.text === "push" || p.expression.name.text === "unshift") && !this.a.mayBeOwn(p.expression) && ts.isExpressionStatement(p.parent);
   }
   /** `p ?? x`, `p || x`, `p ??= x`, `p ||= x`. */
   private orOf(r: ts.Expression): ts.BinaryExpression | undefined {
@@ -774,9 +781,8 @@ export class Held {
     if (!starts.length) return false;
     if (isAsync(fn) || refs.some((r) => ts.isAwaitExpression(outer(r).parent) || this.inAll(r))) return true;
     return starts.some((c) => {
-      const f = ts.isCallExpression(c) ? this.a.functionOf(c.expression) : undefined;
       // (`load()`, of a function that is given it.)
-      return (f ? [f] : ts.isCallExpression(c) ? (this.a.handedTo(c.expression) ?? []) : []).some((g) => isAsync(g) || promiseReturn(g)) || this.always(c); // (`once(() => load(ctx))`: what it gives is one)
+      return ((ts.isCallExpression(c) && this.callees(c.expression)) || []).some((g) => isAsync(g) || promiseReturn(g)) || this.always(c); // (`once(() => load(ctx))`: what it gives is one)
     });
   }
   /** A ctx call whose result is a value in Convex too: `ctx.db.normalizeId(...)`, a query not run yet. */
@@ -915,9 +921,8 @@ export class Held {
     if (!ts.isCallExpression(x)) return undefined;
     const segs = this.a.isSyncCtxCall(x) ? this.a.chain(x) : undefined;
     if (segs) return READS.get(segs[segs.length - 1]!);
-    const f = this.a.functionOf(x.expression);
     // (`load()`, of a function that is given it by all that call it: what theirs answer.)
-    const fns = f ? [f] : this.a.handedTo(x.expression);
+    const fns = this.callees(x.expression);
     return fns?.length ? either(fns.map((g) => (g.type && this.answerOf(g.type)) ?? this.returned(g))) : undefined;
   }
   private readonly returning = new Map<FnNode, Answer | null>();
@@ -1409,8 +1414,7 @@ export class Held {
       }
       return undefined;
     }
-    const f = this.a.functionOf(callee);
-    const fns = f ? [f] : this.a.handedTo(callee);
+    const fns = this.callees(callee);
     return fns?.length ? (first(x.arguments, plain) ?? first(fns, to)) : x;
   }
   /**
@@ -1784,7 +1788,7 @@ export class Held {
         if (call.expression !== u) {
           out.push(f); // (run for the next element too)
           const g = this.a.functionOf(call.expression); // (`quiet(run)`: what it does after `run()`)
-          if (g) out.push(g);
+          if (g || this.a.mayBeOwn(call.expression)) out.push(g);
         }
         go(call);
       }
@@ -2119,7 +2123,7 @@ export class Held {
   private passes(call: ts.CallExpression): boolean {
     if (this.a.promiseStatic(call) === "all" || this.a.promiseStatic(call) === "resolve" || this.a.asyncMapOf(call)) return true;
     const c = skipOuter(call.expression);
-    return ts.isPropertyAccessExpression(c) && PASSES_ERRORS.test(c.name.text) && !this.a.functionOf(c);
+    return ts.isPropertyAccessExpression(c) && PASSES_ERRORS.test(c.name.text) && !this.a.mayBeOwn(c);
   }
 
   // --------------------------------------------------------------------------------------------- effects
@@ -2247,14 +2251,19 @@ export class Held {
         out.reads.add("*");
         return out;
       }
-      const f = this.a.functionOf(n.expression);
       // (`fn(x)` in `asyncMap(list, fn)`: what its callers hand it. `RULES[key](ctx, id)`: each that may be there.)
-      const given = f ? [f] : (this.a.handedTo(n.expression) ?? this.a.runsAt(n.expression));
+      const given = this.callees(n.expression);
       if (given) {
         for (const g of given) follow(g);
         return out;
       }
+      // (One that is known, of several.)
+      const f = this.a.functionOf(n.expression);
+      if (f) follow(f);
+      if (f) return everything();
     }
+    // (`ids.map(run)`, of a function that is not found.)
+    if (args.some((x, i) => this.isLostCallback(n, x, i))) return everything();
     // Not followed: harmless only when it cannot reach the database, which takes a ctx, or a function that has one.
     const callee = skipOuter(n.expression);
     if (ts.isPropertyAccessExpression(callee) && ["get", "set", "has", "delete"].includes(callee.name.text) && isMap(this.a.checker.getTypeAtLocation(callee.expression))) return out; // (`caches.set(ctx, …)`)
@@ -2271,6 +2280,14 @@ export class Held {
     if (ts.isCallExpression(n) && !ts.isIdentifier(callee) && callee.kind !== ts.SyntaxKind.SuperKeyword && callee.kind !== ts.SyntaxKind.ImportKeyword && this.a.mayBeOwn(callee)) return everything();
     return out;
   }
+  /** Whether a call hands on a function that may be the app's, and which is not known: what it does is not known either. */
+  private isLostCallback(n: ts.CallExpression | ts.NewExpression, x: ts.Expression, i: number): boolean {
+    const y = skipOuter(x);
+    if (isFnNode(y) || ts.isSpreadElement(y) || ts.isLiteralExpression(y) || this.a.ctxPath(y) || !this.a.mayBeOwn(y) || this.a.eachFns(y)) return false;
+    const t = this.a.checker.getTypeAtLocation(y);
+    const callee = skipOuter(n.expression);
+    return t.getCallSignatures().length > 0 || (!!(t.flags & ts.TypeFlags.Any) && i < 2 && ts.isPropertyAccessExpression(callee) && RUNS_IT.test(callee.name.text));
+  }
   /**
    * Whether a call runs what is not known, and may be code of the app that has the ctx: none that is followed, no call on the
    * ctx, of a component or of a package that is given no function.
@@ -2280,7 +2297,8 @@ export class Held {
     const callee = skipOuter(n.expression);
     const args = (n.arguments ?? []).map((e) => (ts.isSpreadElement(e) ? e.expression : e));
     if (ts.isCallExpression(n) && (a.ctxPath(callee)?.[0] === "ctx" || a.components.touches(n) || a.auth?.classify(n)?.k === "sync")) return false;
-    if (a.runsAt(callee) ?? a.handedTo(callee)) return false;
+    if (this.callees(callee)) return false;
+    if ((n.arguments ?? []).some((x, i) => this.isLostCallback(n, x, i))) return true;
     const takes = args.some((e) => this.holdsCtx(e));
     const d = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? a.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee) : undefined;
     if (d && ts.isClassLike(d) && a.inProject(d)) return takes || !!fnOf(d);
@@ -2309,10 +2327,11 @@ export class Held {
         return;
       }
       if (ts.isCallExpression(n)) {
-        if (isSettle(n)) for (const a of n.arguments) merge(out, this.total(this.a.callbackOf(a) ?? a));
-        else {
-          const f = this.a.functionOf(n.expression);
-          const given = f ? [f] : this.a.handedTo(n.expression);
+        if (isSettle(n)) {
+          for (const a of n.arguments) merge(out, this.total(this.a.callbackOf(a) ?? a));
+          merge(out, this.direct(n, () => {}));
+        } else {
+          const given = this.callees(n.expression);
           if (given) for (const g of given) merge(out, this.laterFn(g));
           else if (!this.a.ctxPath(n.expression)) merge(out, this.direct(n, () => {}));
           else {

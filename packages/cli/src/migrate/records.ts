@@ -590,6 +590,12 @@ class Walk {
       // (Not of the function that is followed: it is where it was already.)
       if (!ts.isSpreadAssignment(p) && path[0] === keyOf(p.name)) continue;
       const held = ts.isSpreadAssignment(p) ? t.getProperties().filter((s) => s.name !== path[0]).map((s) => this.a.checker.getTypeOfSymbolAtLocation(s, e)) : [t];
+      // (`{ check: tools.check }` of an `any`, `...tools`: which function it is, if it is one, no type says.)
+      if (held.some((h) => h.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || t.flags & ts.TypeFlags.Any) {
+        const fns = ts.isSpreadAssignment(p) ? undefined : this.r.valuesSoFar(e);
+        if (fns) fns.forEach(of);
+        else if (this.a.caches.anyThis(typeof path[0] === "string" ? path[0] : undefined)) this.lost(p);
+      }
       for (const h of held) for (const u of h.isUnion() ? h.types : [h]) for (const s of u.getCallSignatures()) {
         const d = s.declaration;
         // (What a library gives knows nothing of the app's objects.)

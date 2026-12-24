@@ -377,7 +377,7 @@ function comesBack(a: Analysis, c: Cache, loads: ReadonlySet<ts.CallExpression>)
             else bad = y;
           }
         }
-        if (!bad && f === undefined && (ts.isCallExpression(y) || ts.isNewExpression(y)) && !a.caches.usedBy(y) && held.isUnseen(y)) unseen ??= y;
+        if (!bad && i === undefined && (ts.isCallExpression(y) || ts.isNewExpression(y)) && !a.caches.usedBy(y) && held.isUnseen(y)) unseen ??= y;
         ts.forEachChild(y, visit);
       };
       visit(n);

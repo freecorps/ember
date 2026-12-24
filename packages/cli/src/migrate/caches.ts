@@ -259,7 +259,7 @@ export class Caches {
     const goes = (x: ts.Expression): boolean => {
       const at = outer(x);
       const p = at.parent;
-      if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== at) return !a.functionOf(p.expression)?.body && !ts.isNewExpression(p) ? !a.checker.getResolvedSignature(p)?.declaration : true;
+      if ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression !== at) return !a.functionOf(p.expression)?.body && !a.mayBeOwn(p.expression) && !ts.isNewExpression(p) ? !a.checker.getResolvedSignature(p)?.declaration : true;
       return ts.isVariableDeclaration(p) && p.initializer === at && !this.isUsedPlain(p.name, depth + 1);
     };
     if (ts.isBindingElement(e.parent) || ts.isVariableDeclaration(e.parent)) return depth > 8 || !ts.isIdentifier(e) || !a.references.of(e.parent).some((r) => ts.isExpression(r) && goes(r));
@@ -392,9 +392,11 @@ export class Caches {
     const inputs: FnNode[] = [];
     const visit = (n: ts.Node): void => {
       // (`onSuccess: async ({ ctx }) => …`, of a builder.)
-      if (ts.isPropertyAssignment(n) || ts.isMethodDeclaration(n)) {
-        const f = keyOf(n.name) !== "onSuccess" ? undefined : ts.isMethodDeclaration(n) ? n : a.callbackOf(n.initializer);
-        if (f) inputs.push(f);
+      if ((ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n) || ts.isMethodDeclaration(n)) && keyOf(n.name) === "onSuccess") {
+        const e = ts.isMethodDeclaration(n) ? undefined : ts.isPropertyAssignment(n) ? n.initializer : n.name;
+        const fns = ts.isMethodDeclaration(n) ? [n] : a.eachFns(e!);
+        if (fns) inputs.push(...fns);
+        else if (e && a.checker.getTypeAtLocation(e).getCallSignatures().some((s) => s.parameters.length > 0)) stray(n);
       }
       if (ts.isParameter(n) && isFnNode(n.parent) && a.ctxType(n.type)?.path.length === 1) hold(n, "");
       ts.forEachChild(n, visit);

@@ -467,7 +467,7 @@ export class Database {
     if (d === (f as ts.Node)) return ts.isNewExpression(x) ? [] : callee.kind === ts.SyntaxKind.SuperKeyword || on[0]?.kind === ts.SyntaxKind.SuperKeyword ? [undefined] : on;
     if (callee !== f && !ts.isNewExpression(x) && !this.targets(callee)?.includes(f as FnNode)) {
       // (A callback: what the array, or the function of a package, has.)
-      return this.functionOf(callee) ? [undefined] : [...on, ...args.filter((e) => !isFnNode(skipOuter(e)) && !this.callbacks(e)?.includes(f as FnNode))];
+      return this.functionOf(callee) || this.a.mayBeOwn(callee) ? [undefined] : [...on, ...args.filter((e) => !isFnNode(skipOuter(e)) && !this.callbacks(e)?.includes(f as FnNode))];
     }
     const i = paramsOf(f).indexOf(d as ts.ParameterDeclaration);
     const spread = args.findIndex((e) => ts.isSpreadElement(e));
@@ -577,12 +577,19 @@ export class Database {
     return each && ts.isArrowFunction(each) && !ts.isBlock(each.body) ? this.lockedWrite(ts.isAwaitExpression(each.body) ? each.body.expression : each.body) : undefined;
   }
 
+  /** What `ownOf` and `fills` are at. */
+  private readonly reading = new Set<ts.Node>();
+  private readonly filling = new Set<ts.Node>();
   private ownOf(n: ts.Node): Own {
     const hit = this.own.get(n);
     if (hit) return hit;
+    // (Asked again while it is read, it has not all of it yet: it may do anything.)
+    if (this.reading.has(n)) return { reads: new Set([ALL]), writes: new Set([ALL]), changes: new Map([["any", ""]]), sees: new Set(["any"]), runs: [], calls: [], unknown: n };
     const own: Own = { reads: new Set(), writes: new Set(), changes: new Map(), sees: new Set(), runs: [], calls: [] };
-    this.own.set(n, own);
-    if (this.knots.isCut(() => this.read(n, own))) this.own.delete(n);
+    this.reading.add(n);
+    const isCut = this.knots.isCut(() => this.read(n, own));
+    this.reading.delete(n);
+    if (!isCut) this.own.set(n, own);
     return own;
   }
   private read(n: ts.Node, own: Own): void {
@@ -1850,9 +1857,13 @@ export class Database {
   private fills(d: ts.Node): Fills {
     const hit = this.filled.get(d);
     if (hit) return hit;
-    const all: Fills = { put: [], given: [], open: false, kept: [], flat: [], back: [] };
-    this.filled.set(d, all);
-    if (this.knots.isCut(() => this.fill(d, all))) this.filled.delete(d);
+    // (The same: anything may be put in it.)
+    const all: Fills = { put: [], given: [], open: this.filling.has(d), kept: [], flat: [], back: [] };
+    if (all.open) return all;
+    this.filling.add(d);
+    const isCut = this.knots.isCut(() => this.fill(d, all));
+    this.filling.delete(d);
+    if (!isCut) this.filled.set(d, all);
     return all;
   }
   private fill(d: ts.Node, all: Fills): void {
@@ -1873,6 +1884,7 @@ export class Database {
         // `xs.push(box)`, `xs.map((x) => ...)`: what it is given goes in it, and what is in it goes to the callback.
         const name = ts.isPropertyAccessExpression(e) ? e.name.text : "";
         if (this.functionOf(e as ts.Expression)) return void (this.isStill(p) || (all.open = true));
+        if (this.a.mayBeOwn(e as ts.Expression)) return void (all.open = true);
         for (const y of p.arguments) {
           const fns = this.callbacks(y);
           if (fns) for (const f of fns) f.parameters.forEach((q) => under(q.name));
@@ -2216,7 +2228,7 @@ export class Database {
         }
         // (What a package keeps, and gives.)
         const d = a.checker.getResolvedSignature(x)?.declaration;
-        if (d && !this.isLibrary(d)) to.add(d);
+        if (d ? !this.isLibrary(d) : a.mayBeOwn(x.expression)) to.add(d ?? "any");
         // (`ids.map((id) => CACHE[id])`: what the callback gives.)
         for (const e of x.arguments) {
           for (const cb of this.callbacks(e) ?? []) {
@@ -2242,7 +2254,7 @@ export class Database {
         else {
           // (A name in `n` of what may come from outside.)
           const from = ts.isParameter(d) ? outerOf(d.parent).parent : undefined;
-          if (from && ts.isCallExpression(from) && !this.functionOf(from.expression)) [from.expression, ...from.arguments].forEach(visit);
+          if (from && ts.isCallExpression(from) && !this.functionOf(from.expression) && !this.a.mayBeOwn(from.expression)) [from.expression, ...from.arguments].forEach(visit);
           else if (from) to.add("any");
           this.valuesOf(at, to, visit, isPart || x !== skipOuter(e));
         }

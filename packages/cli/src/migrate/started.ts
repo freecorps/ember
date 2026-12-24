@@ -265,9 +265,9 @@ export class StartedCalls {
     }
     if (a.isQueryTerminal(x) || a.auth?.classify(x)?.k === "sync" || a.components.turnCtx(x)) return true;
     if (a.promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
+    // (`fn(x)`, of a function that is given it by all that call it. `RULES[kind](x)`: one of those that it has.)
     const own = a.functionOf(skipOuter(x.expression));
-    // (`fn(x)`, of a function that is given it by all that call it.)
-    return (own ? [own] : (a.handedTo(x.expression) ?? [])).some((f) => a.sync.has(f) && !(f as ts.FunctionDeclaration).asteriskToken && (isAsync(f) || promiseReturn(f) || (depth < 8 && a.returnsOf(f).some((r) => !!r && this.gives(r, depth + 1)))));
+    return (a.runsAt(x.expression) ?? a.handedTo(x.expression) ?? (own ? [own] : [])).some((f) => a.sync.has(f) && !(f as ts.FunctionDeclaration).asteriskToken && (isAsync(f) || promiseReturn(f) || (depth < 8 && a.returnsOf(f).some((r) => !!r && this.gives(r, depth + 1)))));
   }
   /** The same of what a function returns: a call, a branch of a conditional, a const. */
   private gives(e: ts.Expression, depth: number): boolean {
@@ -288,8 +288,7 @@ export class StartedCalls {
   /** What runs for each item of a list. (Of a callback parameter: one that stays async is given to the original of the helper, and this is about its synchronous copy.) */
   private eachFns(e: ts.Expression): FnNode[] | undefined {
     const { a } = this;
-    const f = a.callbackOf(e);
-    return f ? [f] : a.handedTo(e)?.filter((g) => a.sync.has(g) || !(isAsync(g) || promiseReturn(g)));
+    return a.callbacksOf(e) ?? a.handedTo(e)?.filter((g) => a.sync.has(g) || !(isAsync(g) || promiseReturn(g)));
   }
 
   private readonly judged = new Set<ts.CallExpression>();
@@ -380,8 +379,7 @@ export class StartedCalls {
    */
   private notFree(n: ts.CallExpression, isList: boolean): string | null | undefined {
     const { a } = this;
-    const own = isList ? undefined : a.functionOf(skipOuter(n.expression));
-    const fns = isList ? this.eachIn(n) : own && [own];
+    const fns = isList ? this.eachIn(n) : a.runsAt(n.expression);
     if (!fns?.length || !fns.every((f) => a.total.hashes(f))) return null;
     const f = fns.find((y) => a.total.why(y) || a.total.unsteady(y));
     if (!f) return undefined;

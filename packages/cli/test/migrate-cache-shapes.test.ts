@@ -904,6 +904,8 @@ ${LOOP("firstOf(ctx, run, k)")}`, KEPT);
     ["one that a function gives", by("pick(id)(ctx, id, run)", "const pick = (id: ItemId) => (id.length > 90 ? sure : again) as typeof again;\n"), /what `pick\(id\)\(ctx, id, run\)` .* does is not known/],
     ["one of any type", by("(FROM as any).a(ctx, id, run)", "const FROM = { a: again };\n"), /uses it where the analysis does not look/],
     ["one that has the ctx itself", by("asked(ctx, run)[id.length % 2]!(id)", "const asked = (ctx: QueryCtx, run: Run) => [(id: ItemId) => again(ctx, id, run), (id: ItemId) => again(ctx, id, run)];\n")],
+    ["what an array is given, of a member that is set elsewhere", MEMO.replace("() => sure(ctx, id));", "async () => { [id].forEach((run as Stepped).step!); return await sure(ctx, id); });") + "type Stepped = Run & { step?: (id: ItemId) => void };\n" + LOOP(undefined, "((r: Stepped) => { r.step = (k) => { void itemOf(ctx, r, k).catch(() => {}); }; return r; })(newRun())"), /cannot change, since not only queries and mutations may call it \(`load\(\)`/],
+    ["what an array is given, of any type", MEMO.replace("() => sure(ctx, id));", "async () => { [id].forEach((run as any).step); return await sure(ctx, id); });") + LOOP(undefined, "((r: any) => { r.step = (k: ItemId) => { void itemOf(ctx, r, k).catch(() => {}); }; return r as Run; })(newRun())"), /cannot change, since not only queries and mutations may call it \(`load\(\)`/],
   ])("whose load runs %s, which comes back: stays", (_, source, why = /in a load, may ask for an entry of it: in Convex that would wait for itself/) => {
     stays(source, why);
   });
