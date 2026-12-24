@@ -7,6 +7,7 @@ import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, keyOf, norm, outerOf, paramsOf, type RegisterLoop, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
+import { errorClassOf, isConvexError, isLostUse } from "./error-classes.ts";
 import { entryOf, nameIn, type ComponentEntry, type EntryModule } from "./component-calls.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
@@ -32,6 +33,8 @@ export interface MigrationState {
   /** Module of the generated `defineErrors` (path without extension, relative to the root: "errors"). */
   errorsModule: string;
   errors: Map<string, ErrorSite>;
+  /** A class of the app extends the `ErrorBase` of that file (error-classes.ts). */
+  errorBase?: boolean;
   /** `<module>:<export>` of each extracted trigger, by table. */
   triggers: Array<{ module: string; name: string; table: string }>;
   /** The app's Better Auth component, when it uses one. */
@@ -265,8 +268,10 @@ export class FileRewriter {
         const from = n.parent.parent;
         if (ts.isVariableDeclaration(from) && from.initializer && this.a.ctxPath(skipOuter(from.initializer))?.join(".") === "ctx.db") this.dbTable(n, "table");
       }
+      else if (ts.isClassLike(n)) this.errorClass(n);
       else if (isFnNode(n)) this.hookType(n);
       else if (ts.isIdentifier(n) || ts.isPropertyAccessExpression(n)) this.helperArgs(n);
+      if (isLostUse(this.a, n)) this.lostError(n);
       this.identity(n);
       ts.forEachChild(n, visit);
     };
@@ -479,10 +484,16 @@ export class FileRewriter {
   // --------------------------------------------------------------------------------------------- errors
 
   private newExpr(n: ts.NewExpression): void {
-    const imp = this.a.importOf(n.expression);
-    if (!imp || imp.name !== "ConvexError" || !imp.module.startsWith("convex/")) return;
-    const sf = this.sf;
+    if (!isConvexError(this.a, n.expression)) return;
+    const { sf } = this;
     const arg = n.arguments?.[0];
+    const make = this.errorFor(n, arg);
+    if (arg) this.e.replace(n.getStart(sf), arg.getStart(sf), `${make}(`);
+    else this.e.replace(n.getStart(sf), n.end, `${make}()`);
+    this.count("ConvexError → errors.X");
+  }
+  /** What makes the error of the payload `arg`: `errors.NotFound`. */
+  private errorFor(n: ts.Node, arg: ts.Expression | undefined, payload = arg ? `\`${this.text(arg).replace(/\s+/g, " ").slice(0, 60)}\`` : "no data"): string {
     const code = arg ? codeOf(arg) : undefined;
     const final = code?.code ?? "AppError";
     const site = this.st.errors.get(final) ?? { code: final, raw: new Set<string>(), sites: [] };
@@ -490,15 +501,44 @@ export class FileRewriter {
     site.sites.push(`${this.a.name(this.sf.fileName)}:${this.a.line(n)}`);
     this.st.errors.set(final, site);
     this.addImport(`${this.prefix}${this.st.errorsModule}`, "errors", false, this.errorsLocal);
-    if (arg) this.e.replace(n.getStart(sf), arg.getStart(sf), `${this.errorsLocal}.${final}(`);
-    else this.e.replace(n.getStart(sf), n.end, `${this.errorsLocal}.${final}()`);
-    this.count("ConvexError → errors.X");
-    if (!code) this.find(n, "review", "error-without-code", `ConvexError without a code (${arg ? `\`${this.text(arg).replace(/\s+/g, " ").slice(0, 60)}\`` : "no data"}): it became ${this.errorsLocal}.AppError(data) with the same payload; give it a code of its own in ${this.st.errorsModule}.ts`);
+    if (!code) this.find(n, "review", "error-without-code", `ConvexError without a code (${payload}): it became ${this.errorsLocal}.AppError(data) with the same payload; give it a code of its own in ${this.st.errorsModule}.ts`);
+    return `${this.errorsLocal}.${final}`;
+  }
+  /** `class Missing extends ConvexError<string>`: made from the error that `new ConvexError(...)` becomes (error-classes.ts). */
+  private errorClass(c: ts.ClassLikeDeclaration): void {
+    const of = errorClassOf(this.a, c);
+    if (!of) return;
+    const { sf } = this;
+    const { base, supers, refused } = of;
+    const name = c.name ? `\`${c.name.text}\`` : "this class";
+    if (refused) {
+      if (!base) this.find(c.name ?? c, "manual", "error-class", `${name} comes from \`ConvexError\`, which is now Ember's \`AppError\`, and ${refused.why} (line ${this.a.line(refused.at)}): what it has there goes to the caller in place of what the error was made with. Give it another name`);
+      else this.find(c.name ?? c, "manual", "error-class", `${name} extends \`ConvexError\`, whose constructor takes \`(data)\`, and Ember's \`AppError\` takes \`(code, message, data)\`. It was not rewritten, since ${refused.why} (line ${this.a.line(refused.at)}): as it is, the caller does not get the payload in \`error.data\` that it got from Convex. Call \`super(code, message, data)\`, with a \`code\` in PascalCase`);
+      return;
+    }
+    if (!base) return;
+    const module = `${this.prefix}${this.st.errorsModule}`;
+    const local = this.freeName(module, "ErrorBase");
+    this.addImport(module, "ErrorBase", false, local);
+    this.st.errorBase = true;
+    this.e.replace(base.expression.getStart(sf), base.expression.end, local);
+    for (const s of supers) {
+      this.e.insert(s.arguments[0]!.getStart(sf), `${this.errorFor(s, s.arguments[0])}(`);
+      this.e.insert(s.end, ")");
+    }
+    if (!c.members.some(ts.isConstructorDeclaration)) {
+      const isTs = /\.[cm]?tsx?$/.test(sf.fileName);
+      const type = base.typeArguments?.[0] ? this.text(base.typeArguments[0]) : "any";
+      this.e.insert(c.members.pos, `\n  constructor(data${isTs ? `: ${type}` : ""}) {\n    super(${this.errorFor(c, undefined, "what each call of the class gives")}(data));\n  }${c.members.length ? "" : "\n"}`);
+    }
+    this.count("class … extends ConvexError → ErrorBase");
+  }
+  private lostError(n: ts.Node): void {
+    this.find(n, "manual", "error-value", `\`${this.text(n).replace(/\s+/g, " ").slice(0, 80)}\`: ${ts.isCallExpression(n) || ts.isExportDeclaration(n) ? "it gives `ConvexError` too" : "`ConvexError` is used as a value here"}, so code that is not rewritten may make one with \`(data)\`. Ember's \`AppError\`, which it is now, takes \`(code, message, data)\`: the payload would be the code, and \`error.data\` undefined. Make the errors with \`errors.X(data)\` of ${this.st.errorsModule}.ts, or \`new AppError(code, message, data)\`, and tell them apart with \`isAppError(e)\``);
   }
 
   private instanceOf(n: ts.BinaryExpression): void {
-    const imp = this.a.importOf(n.right);
-    if (!imp || imp.name !== "ConvexError" || !imp.module.startsWith("convex/")) return;
+    if (!isConvexError(this.a, n.right)) return;
     const sf = this.sf;
     this.e.replace(n.getStart(sf), n.left.getStart(sf), "isAppError(");
     this.e.replace(n.left.end, n.end, ")");
@@ -1352,7 +1392,7 @@ export class FileRewriter {
           if (s.imported === "ConvexError") {
             if (used(s)) {
               this.addImport(EMBER_SERVER, "AppError", s.type, s.local);
-              this.find(s.node, "review", "convex-error-type", "ConvexError is still used (as a type or a value): it now names Ember's AppError (`code`, `data`)");
+              this.find(s.node, "review", "convex-error-type", "ConvexError is still used: it now names Ember's AppError (`code`, `data`)");
             }
             continue;
           }
