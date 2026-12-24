@@ -17,6 +17,7 @@ import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, skipOu
 import { dbArgs, dbTable } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { Knots } from "./knots.ts";
+import { ChangedParts } from "./parts.ts";
 
 const ALL = "*";
 const READS = new Set(["get", "query", "normalizeId"]);
@@ -174,6 +175,7 @@ export class Database {
   private readonly asking = new Set<ts.Node>();
   constructor(a: Analysis) {
     this.a = a;
+    this.changedParts = new ChangedParts(a, (n, p) => [...this.outline(n).changes.keys()].some((d) => ownerOf(d) === p), (e) => this.targets(e), (e) => isValue(a.checker.getTypeAtLocation(e)));
   }
 
   /** What `n` does as it runs, with the functions it calls, and the triggers of what it writes. */
@@ -229,7 +231,7 @@ export class Database {
       for (const [d, how] of below.changes) {
         if ((ts.isParameter(d) ? d.parent : d) !== f) {
           if (!this.isOf(d, f)) change(changes, d, how);
-        } else for (const c of own.calls) if (c.f === f) for (const e of this.argsOf(c, d)) if (e) ts.isExpression(e) ? this.changed(e, how, changes, n, true) : change(changes, e, "");
+        } else for (const c of own.calls) if (c.f === f) for (const e of this.argsOf(c, d)) for (const x of e && ts.isExpression(e) ? this.partsOf(e, d) : [e]) if (x) ts.isExpression(x) ? this.changed(x, how, changes, n, true) : change(changes, x, "");
       }
     }
     this.above.delete(n);
@@ -248,6 +250,11 @@ export class Database {
   private readonly above = new Map<ts.Node, number>();
   private depth = 0;
   private low = Infinity;
+  /** What of `e`, that a call gives for the parameter `d`, the function may change (parts.ts). */
+  partsOf(e: ts.Expression, d: ts.Node): ts.Expression[] {
+    return ts.isParameter(d) && ts.isObjectLiteralExpression(skipOuter(e)) ? this.changedParts.given(e, this.changedParts.of(d)) : [e];
+  }
+  private readonly changedParts: ChangedParts;
   /** Whether `d` is a variable of `f`: each run of it has its own. */
   isOf(d: ts.Node, f: ts.Node): boolean {
     return this.isIn(d, f) && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d));

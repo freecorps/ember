@@ -9,6 +9,32 @@ const T = `const titles = ["x", "y", "z"]; let n = 0;`;
 /** Runs that come to the hash one by one, each with a row that `load` gives it; each puts what it did in one list. */
 const KEPT = `${T} const kept = new Map<string, { at: string; parts: string[] }>(); const log: string[] = []; const mark = (x: { row: { at: string } }) => { x.row.at += "!"; };`;
 const ROWS = (load: string) => `return await Promise.all(titles.map(async (t, i) => { for (let k = 0; k < i * 3; k++) await turn(); const row = await ${load}(t); const parts = row.parts.map((p) => p + row.at.length); mark({ row }); const key = await hash(t); log.push(t); return key + row.at + parts.length + (log.length > 0); }));`;
+/** A helper that is given parts of what the runs only read, in one object, and changes a part that this call does not give. */
+const ORG = `type Org = { who: string; may: ReadonlySet<string> }; type Input = { row: string; actor: { kind: "member"; who: string; may: ReadonlySet<string> }; note?: string; cache?: Map<string, string> };
+const org: Org = { who: "ana", may: new Set(["lend"]) }; const orgOf = async (_: string): Promise<Org> => { await turn(); return { who: "ana", may: new Set(["lend"]) }; }; const log: string[] = [];
+const kept = (input: Input) => { input.cache?.set(input.row, input.actor.who); return input.actor.may.has("lend"); };
+const check = async (input: Input) => { await turn(); const ok = kept(input); return ok ? input.actor.who : "no"; };
+const begin = async (org: Org, t: string) => { const gate = t === "none" ? undefined : await check({ row: t, actor: { kind: "member", who: org.who, may: org.may }, note: t }); const key = await hash(t); log.push(t); return [key, org.who, gate, log.length > 0]; };`;
+/** How a function changes one part, `box`, of the object that it is given. `isAll`: by a use that may change any of it. */
+const PARTS: ReadonlyArray<readonly [what: string, put: string, isAll?: true]> = [
+  ["by its name", `const put = (i: In) => { i.box.at = "b"; };`],
+  ["in brackets", `const put = (i: In) => { i["box"].at = "b"; };`],
+  ["taken out of it", `const put = (i: In) => { const { box } = i; box.at = "b"; };`],
+  ["taken out where it is given", `const put = ({ box }: In) => { box.at = "b"; };`],
+  ["by another name", `const put = (i: In) => { const b = i.box; b.at = "b"; };`],
+  ["of another name of it", `const put = (i: In) => { const j = i; j.box.at = "b"; };`],
+  ["by a function of the language", `const put = (i: In) => { Object.assign(i.box, { at: "b" }); };`],
+  ["in a function that it calls", `const inner = (i: In) => { i.box.at = "b"; }; const put = (i: In) => { inner(i); };`],
+  ["in one that is given a copy", `const inner = (i: In) => { i.box.at = "b"; }; const put = (i: In) => { inner({ ...i, n: 2 }); };`],
+  ["in one that is given the part", `const inner = (i: { box: { at: string } }) => { i.box.at = "b"; }; const put = (i: In) => { inner({ box: i.box }); };`],
+  ["of a copy", `const put = (i: In) => { const next = { ...i, n: 2 }; next.box.at = "b"; };`],
+  ["in a loop", `const put = (i: In) => { for (const b of [i.box]) b.at = "b"; };`],
+  ["that a function gives back", `const boxOf = (i: In) => i.box; const put = (i: In) => { boxOf(i).at = "b"; };`, true],
+  ["in a list", `const put = (i: In) => { const all = [i]; all[0]!.box.at = "b"; };`, true],
+  ["by a key", `const put = (i: In) => { for (const k of ["box"] as const) i[k].at = "b"; };`, true],
+  ["in a callback", `const put = (i: In) => { [i].forEach((x) => { x.box.at = "b"; }); };`, true],
+];
+const beside = (put: string, given: string) => `type In = { box: { at: string }; other: { at: string }; n?: number }; ${S} const mine = { at: "c" }; ${put} const moves = async () => { await turn(); put({ ${given} }); return ""; }; ${L} return await Promise.all([looks(), moves()]);`;
 /** `[what, body of the action, what comes after the hash, what is beside it]` */
 const RACES: Array<[what: string, body: string, late: string, by: string]> = [
   ["in a list", `${S} ${M} ${L} return await Promise.all([looks(), moves()]);`, "shelf.at", "moves()"],
@@ -43,6 +69,7 @@ const RACES: Array<[what: string, body: string, late: string, by: string]> = [
   ["runs that have one row, out of a cache that both have", `${KEPT} const load = async (t: string) => { const hit = kept.get("row"); if (hit) return hit; await turn(); const row = { at: t, parts: [t] }; kept.set("row", row); return row; }; ${ROWS("load")}`, "return key + row.at", "another run of that function changes before its own hash, `kept.set("],
   ["runs that are given one row", `${KEPT} const one = { at: "a", parts: ["a"] }; const load = async (_: string) => one; ${ROWS("load")}`, "return key + row.at", "another run of that function changes before its own hash, `mark({ row });`"],
   ["changed by a function in one that is given it in parts", `${S} ${L} const moves = async ({ s }: { s: { at: string } }) => { await turn(); const put = () => { s.at = "b"; }; put(); return ""; }; return await Promise.all([looks(), moves({ s: shelf })]);`, "shelf.at", "moves({ s: shelf })"],
+  ...PARTS.map(([what, put]) => [`the part that it changes, ${what}`, beside(put, "box: shelf, other: mine"), "shelf.at", "moves()"] as [string, string, string, string]),
   ["the other way round", `${S} const puts = async () => { shelf.at = await hash("x"); return ""; }; const reads = async () => { await turn(); return shelf.at; }; return await Promise.all([puts(), reads()]);`, "shelf.at = await hash", "reads()"],
 ];
 /** The hash is synchronous, and the action answers as it did. */
@@ -62,6 +89,9 @@ const SAME: Array<[what: string, body: string]> = [
   ["runs that each read their own row", `${KEPT} const load = async (t: string) => { await turn(); return { at: t, parts: [t] }; }; ${ROWS("load")}`],
   ["runs that each count in a function of their own", `${KEPT} return await Promise.all(titles.map(async (t, i) => { let own = 0; for (let k = 0; k < i * 3; k++) { await turn(); [t].forEach(() => { own++; }); } const key = await hash(t); log.push(t); return key + own + (log.length > 0); }));`],
   ["runs beside a function that calls the same one", `${T} const one = async (t: string) => { let own = 0; const more = () => { own++; }; await turn(); more(); const key = await hash(t); return key + own; }; const again = async (t: string) => { await turn(); return await one(t); }; return await Promise.all([one("x"), again("y")]);`],
+  ...PARTS.filter(([, , isAll]) => !isAll).map(([what, put]) => [`a part that it does not change, ${what}`, beside(put, "box: mine, other: shelf")] as [string, string]),
+  ["runs that give parts of what they have to a helper that fills another part", `${T} ${ORG} return await Promise.all(titles.map(async (t, i) => { for (let k = 0; k < i * 3; k++) await turn(); return await begin(org, t); }));`],
+  ["the same, of a row that each run reads", `${T} ${ORG} return await Promise.all(titles.map(async (t, i) => { for (let k = 0; k < i * 3; k++) await turn(); const own = await orgOf(t); return await begin(own, t); }));`],
   ["each puts its own", `const out: Record<string, string> = {}; await Promise.all([(async () => { out.a = await hash("x"); })(), (async () => { await turn(); out.b = "b"; })()]); return [out.a, out.b];`],
   ["what the other does not change", `${S} ${M} const looks = async (x: string) => { const key = await hash(x); return key + x.length; }; const all = await Promise.all([looks("x"), moves()]); return [...all, shelf.at];`],
 ];

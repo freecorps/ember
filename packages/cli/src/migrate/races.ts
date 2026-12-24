@@ -206,7 +206,7 @@ export class Races {
       if (hit === null) continue;
       if (hit) return at(f).set(d, hit), hit;
       for (const x of this.around(g)) {
-        const ys = this.givenAs(e, g, x);
+        const ys = this.givenAs(e, g, x, isRead);
         const found = ys.size ? look(x, g, e, ys) : undefined;
         if (found) return at(f).set(d, found), found;
         for (const y of ys) go(x.home, y);
@@ -315,12 +315,13 @@ export class Races {
     return new Map(paramsOf(f).flatMap((p, i) => of(p, i)));
   });
   /** What `d` of `f` is for who has the call `c`: of a parameter, also what the call gives for it. (What is its own is nothing to another run, nor to who calls it.) */
-  private givenAs(d: ts.Node, f: FnNode, { c, isCallee }: Around): ReadonlySet<ts.Node> {
+  private givenAs(d: ts.Node, f: FnNode, { c, isCallee }: Around, isRead: boolean): ReadonlySet<ts.Node> {
     const out = new Set<ts.Node>();
     const i = this.names(f).get(d);
     const callee = skipOuter(c.expression);
     const given = i === undefined ? [] : isCallee ? c.arguments.slice(i, i + 1) : [...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : []), ...c.arguments.filter((x) => this.a.functionOf(x) !== f)];
-    for (const e of given) for (const y of this.db.outline(e).sees) out.add(y);
+    // (What it changes of `{ row, cache }` is the parts that it changes.)
+    for (const e of given) for (const x of isRead || !isCallee ? [e] : this.db.partsOf(e, paramsOf(f)[i!]!)) for (const y of this.db.outline(x).sees) out.add(y);
     if (!this.db.isLeftIn(d, f)) out.add(d);
     return out;
   }
@@ -331,7 +332,7 @@ export class Races {
   private givenBy(run: Run, f: FnNode, x: Around): Run {
     const all = (parts: Parts): Parts => {
       const up = does();
-      for (const p of parts) for (const what of ["sees", "changes"] as const) for (const [d, uses] of p[what]) for (const y of this.givenAs(d, f, x)) if (!this.db.isOf(y, f)) add(up[what], y, uses);
+      for (const p of parts) for (const what of ["sees", "changes"] as const) for (const [d, uses] of p[what]) for (const y of this.givenAs(d, f, x, what === "sees")) if (!this.db.isOf(y, f)) add(up[what], y, uses);
       return up.sees.size || up.changes.size ? [up] : [];
     };
     return { late: once(() => all(run.late())), early: once(() => ({ mid: all(run.early().mid), start: all(run.early().start) })) };
