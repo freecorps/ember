@@ -393,7 +393,7 @@ async function begunCall() {
   const bot = new convex.Agent(c, { name: "bot", languageModel: says, tools: { pay }, maxSteps: 3 });
   const go = (h: ReturnType<typeof open>, args: object) => ((act = (ctx) => bot.generateText(ctx, { threadId }, args)), h.runAction("api:act", {}) as Promise<{ text: string }>);
   let cut = false;
-  const h = open(convex.agent, undefined, (name) => (cut && name.endsWith("answerApprovals") ? Promise.reject(new Error("cut")) : undefined));
+  const h = open(convex.agent, undefined, (name) => (cut && name.endsWith("answerApproval") ? Promise.reject(new Error("cut")) : undefined));
   const threadId = h.run((ctx) => convex.createThread(ctx, c));
   await go(h, { prompt: "go" });
   const [request] = h.list(threadId);

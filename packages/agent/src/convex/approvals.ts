@@ -54,15 +54,15 @@ export const isWaiting = ({ approvals, outputs }: Waits): boolean => approvals.s
 
 export type ToolCallApprovalDecision = { approvalId: string; approved: boolean; reason?: string | undefined };
 export type ToolCallOutput = { toolCallId: string; toolName: string; output: ToolResultOutput };
-/** An answer is for one of the last messages of its thread: the most that are read to find it. */
+/** An answer is for one of the last messages of its thread: the most that are read to find it, or what one call can read. */
 export const LOOKUP = 100;
 type Read = Holds & { id: string; order: number; role: string; status: "pending" | "success" | "failed" };
 
 /**
  * The step that `decisions` and `outputs` are for, and the tool message that says them. `rows`: the thread's, the newest
- * first. Throws when one of them is for nothing that waits, or they are not all for one step.
+ * first; it returns false when it could not read on. Throws when one of them is for nothing that waits, or they are not all for one step.
  */
-export function planAnswers(rows: Iterable<Read>, { decisions, outputs }: { decisions: ToolCallApprovalDecision[]; outputs: ToolCallOutput[] }, threadId: string): { requestId: string; content: Part[] } {
+export function planAnswers(rows: Iterable<Read, boolean | void>, { decisions, outputs }: { decisions: ToolCallApprovalDecision[]; outputs: ToolCallOutput[] }, threadId: string): { requestId: string; content: Part[] } {
   if (!decisions.length && !outputs.length) throw bad("A batch must contain at least one decision or output");
   const asked = new Set(decisions.map((d) => d.approvalId));
   const called = new Set(outputs.map((o) => o.toolCallId));
@@ -77,7 +77,14 @@ export function planAnswers(rows: Iterable<Read>, { decisions, outputs }: { deci
   const dynamic = new Set<string>();
   const wentOn = new Set<number>();
   const read: Read[] = [];
-  for (const m of rows) {
+  let all = true;
+  const newest = rows[Symbol.iterator]();
+  for (let next = newest.next(); ; next = newest.next()) {
+    if (next.done) {
+      all = next.value !== false;
+      break;
+    }
+    const m = next.value;
     read.push(m);
     if (m.role === "tool") continue;
     const parts = partsOf(m);
@@ -111,7 +118,7 @@ export function planAnswers(rows: Iterable<Read>, { decisions, outputs }: { deci
     if (!asked.size && !called.size) break;
   }
   const [missing] = [...[...asked].map((id) => `Approval request ${id}`), ...[...called].map((id) => `Tool call ${id}`)];
-  if (missing !== undefined) throw bad(`${missing} was not found in the last ${LOOKUP} messages of thread ${threadId}`);
+  if (missing !== undefined) throw bad(`${missing} was not found in the last ${all ? LOOKUP : read.length} messages of thread ${threadId}${all ? "" : ", which is as much as one call can read"}`);
   return {
     requestId: requestId!,
     content: [
@@ -225,6 +232,8 @@ export function continuationContext(messages: ModelMessage[], approvalIds: Reado
     if (!first) asked.set(p.approvalId!, p);
   }
   const requests = new Set(asked.keys());
+  const called = new Set(stored.flatMap(partsOf).flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : [])));
+  for (const id of approvalIds) if (!called.has(asked.get(id)?.toolCallId)) throw bad(`Stored approval ${id} is for the tool call ${asked.get(id)?.toolCallId}, which the thread does not have`);
   const storedOwners = owners(stored);
   const kept = new Map<string, { part: Part; role: string }>();
   const isProviders = (id: string) => !!kept.get(`tool-call:${id}`)?.part.providerExecuted;
@@ -270,8 +279,14 @@ export function continuationContext(messages: ModelMessage[], approvalIds: Reado
 
   const runs = new Set<string>();
   const waits = new Set<string>();
+  // A step that used one id for two calls has one answer for both.
+  const answered = new Set(stored.flatMap((m) => {
+    const asks = partsOf(m).filter((p) => p.type === "tool-approval-request");
+    const done = new Set(asks.flatMap((p) => (kept.has(`tool-result:${p.approvalId}`) ? [p.toolCallId] : [])));
+    return asks.flatMap((p) => (done.has(p.toolCallId) ? [p.approvalId!] : []));
+  }));
   for (const id of requests) {
-    if (kept.has(`tool-result:${id}`) || used.has(id)) continue;
+    if (answered.has(id) || used.has(id)) continue;
     (approvalIds.has(id) && kept.has(`tool-approval-response:${id}`) ? runs : waits).add(id);
   }
   // A result goes right after its call, whatever the handler put between them: some providers refuse it anywhere else.
@@ -319,42 +334,71 @@ const AUTO_DENIED = "auto-denied: new generation started";
 /**
  * `messages` with an answer for every approval that the AI SDK will not act on: it does so for the decisions of the last
  * message only, and refuses a call of ours without a result that anything follows. So a call of ours gets a denied
- * result, and a provider's a denial. Only for the model: what is saved still waits. `unclaimed`: approvals the AI SDK
- * may not act on wherever they are, as nothing claims their calls.
+ * result, and a provider's a denial. Only for the model: what is saved still waits. `counts`: the only decisions the AI
+ * SDK may act on, of a call of ours the ones that are `claimed`, and of a provider's the ones that are `stored`.
  */
-export function denyUnresolved(messages: ModelMessage[], unclaimed: ReadonlySet<string> = new Set()): ModelMessage[] {
+export function denyUnresolved(given: ModelMessage[], counts?: { stored: readonly ModelMessage[]; claimed: ReadonlySet<string> }): ModelMessage[] {
   const calls = new Map<string, Part>();
-  const requests: Array<{ p: Part; at: number }> = [];
-  const decisions = new Map<string, Part>();
+  const requests: Array<{ p: Part; at: number; call: Part | undefined }> = [];
   const results = new Set<string>();
-  for (const [at, m] of messages.entries()) {
+  for (const [at, m] of given.entries()) {
     for (const p of partsOf(m)) {
       if (p.type === "tool-call") calls.set(p.toolCallId!, p);
-      else if (p.type === "tool-approval-request") requests.push({ p, at });
-      else if (p.type === "tool-approval-response" && !decisions.has(p.approvalId!)) decisions.set(p.approvalId!, p);
+      else if (p.type === "tool-approval-request") requests.push({ p, at, call: calls.get(p.toolCallId!) });
       else if (p.type === "tool-result") results.add(p.toolCallId!);
     }
   }
-  const last = messages.at(-1);
-  const acted = new Set(last?.role === "tool" ? partsOf(last).flatMap((p) => (p.type === "tool-approval-response" && !unclaimed.has(p.approvalId!) ? [p.approvalId] : [])) : []);
+  // A request may come before its call in what a caller gives.
+  for (const r of requests) r.call ??= calls.get(r.p.toolCallId!);
+  const callOf = new Map(requests.map((r) => [r.p.approvalId!, r.call]));
+  const yes = new Set((counts?.stored ?? []).flatMap(partsOf).flatMap((p) => (p.type === "tool-approval-response" && p.approved ? [p.approvalId!] : [])));
+  const acts = given.at(-1);
+  const isNone = (p: Part, m: ModelMessage) => {
+    const call = callOf.get(p.approvalId!);
+    if (!counts || p.type !== "tool-approval-response" || !call) return false;
+    return call.providerExecuted ? !!p.approved && !yes.has(p.approvalId!) : m === acts && !counts.claimed.has(p.approvalId!);
+  };
+  const messages = given.flatMap((m, at) => {
+    const parts = partsOf(m);
+    const left = parts.filter((p) => !isNone(p, m));
+    return [{ m: left.length === parts.length ? m : ({ ...m, content: left } as ModelMessage), at, empty: left.length === 0 && parts.length > 0 }];
+  });
+  // A no that does not count is still a no.
+  const decisions = new Map<string, Part>();
+  for (const m of given) for (const p of partsOf(m)) if (p.type === "tool-approval-response" && !decisions.has(p.approvalId!) && !(p.approved && isNone(p, m))) decisions.set(p.approvalId!, p);
+  const last = messages.at(-1)?.m;
+  const acted = new Set(last?.role === "tool" ? partsOf(last).flatMap((p) => (p.type === "tool-approval-response" ? [p.approvalId] : [])) : []);
   const denials = new Map<number, Part[]>();
-  for (const { p, at } of requests) {
+  const denied = new Set<Part>();
+  for (const { p, at, call } of requests) {
     const { approvalId, toolCallId } = p as { approvalId: string; toolCallId: string };
-    const call = calls.get(toolCallId);
     const decision = decisions.get(approvalId);
     if (!call || results.has(toolCallId) || acted.has(approvalId) || (call.providerExecuted && decision)) continue;
-    const denied = decision?.approved === false;
-    if (!denied) console.warn(`agent: Auto-denying unresolved tool approval ${approvalId} (toolCallId: ${toolCallId}): new generation started`);
-    const reason = denied ? decision.reason : AUTO_DENIED;
+    // Two requests for one call, one of them a client's own.
+    if (!call.providerExecuted && (denied.has(call) || requests.some((r) => r.call === call && acted.has(r.p.approvalId)))) continue;
+    denied.add(call);
+    const no = decision?.approved === false;
+    if (!no) console.warn(`agent: Auto-denying unresolved tool approval ${approvalId} (toolCallId: ${toolCallId}): new generation started`);
+    const reason = no ? decision.reason : AUTO_DENIED;
     const because = reason !== undefined ? { reason } : {};
     const denial = call.providerExecuted ? { type: "tool-approval-response", approvalId, approved: false, ...because, providerExecuted: true } : { type: "tool-result", toolCallId, toolName: call.toolName, output: { type: "execution-denied", ...because } };
     denials.set(at, [...(denials.get(at) ?? []), denial]);
   }
-  const isUnclaimed = (p: Part) => p.type === "tool-approval-response" && unclaimed.has(p.approvalId!) && !calls.get(requests.find((r) => r.p.approvalId === p.approvalId)?.p.toolCallId ?? "")?.providerExecuted;
-  return messages.flatMap((m, at): ModelMessage[] => {
-    const mine = m === last && partsOf(m).some(isUnclaimed) ? { ...m, content: partsOf(m).filter((p) => !isUnclaimed(p)) } : m;
+  return messages.flatMap(({ m, at, empty }): ModelMessage[] => {
     const more = denials.get(at);
-    return [...(mine === m || mine.content.length ? [mine as ModelMessage] : []), ...(more ? [{ role: "tool", content: more } as unknown as ModelMessage] : [])];
+    return [...(empty ? [] : [m]), ...(more ? [{ role: "tool", content: more } as unknown as ModelMessage] : [])];
+  });
+}
+
+/**
+ * What a caller gives a generation, without its requests and decisions, as it is saved: once in the thread they would
+ * count as the thread's own. An approval begins with the step of a generation, or with a message the app saves.
+ */
+export function withoutApprovals<M extends Holds>(messages: readonly M[]): M[] {
+  return messages.flatMap((m) => {
+    const parts = partsOf(m);
+    const left = parts.filter((p) => !p.type.startsWith("tool-approval-"));
+    return left.length === parts.length ? [m] : left.length ? [{ ...m, content: left }] : [];
   });
 }
 

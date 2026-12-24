@@ -3,14 +3,14 @@
 import { EmberError, type ActionCtx as AnyActionCtx } from "@freecorps/ember-server";
 import { asSchema, isStepCount, jsonSchema, NoObjectGeneratedError, tool, type GenerateObjectResult, type Instructions, type LanguageModel, type LanguageModelCallOptions, type LanguageModelRequestMetadata, type LanguageModelResponseMetadata, type LanguageModelUsage, type ModelMessage, type PrepareStepFunction, type RequestOptions, type StepResult, type StopCondition, type ToolSet } from "ai";
 import { resolveLanguageModel } from "ai/internal";
-import { isWaiting, partsOf, stepWaits, type Part } from "./approvals.ts";
+import { isWaiting, partsOf, stepWaits, withoutApprovals, type Part } from "./approvals.ts";
 import { approvedCalls } from "./claims.ts";
 import type { AgentComponent } from "./component.ts";
 import { defined, type WritesCtx } from "./client.ts";
 import { storedMessage, type AnyMessage } from "./content.ts";
 import { fetchContextWithPrompt, promptArray, type ContextHandlerArgs, type ContextOptions } from "./context.ts";
 import { streamParts, type Model } from "./mock.ts";
-import { answerOf, clean, modelName, objectMessage, providerName, stepMessages, type ModelInputs, type ModelOrMetadata } from "./steps.ts";
+import { answerOf, clean, errorToString, modelName, objectMessage, providerName, stepMessages, type ModelInputs, type ModelOrMetadata } from "./steps.ts";
 import { approvalPolicy, withCtx, type Context, type ToolCtx } from "./tools.ts";
 import type { StreamingOptions } from "./writer.ts";
 import type { Agent } from "./agent.ts";
@@ -99,30 +99,6 @@ export type CallArgs = AgentPrompt & {
   onStepFinish?: unknown;
 };
 export type CallOptions = Config & { userId?: string | null | undefined; threadId?: string | undefined; agentName: string; agent?: Agent | undefined; agentPrepareStep?: ((ctx: ToolCtx, step: StepArgs) => ReturnType<PrepareStep>) | undefined; saveStreamDeltas?: boolean | StreamingOptions | undefined };
-
-/** An error as a message keeps it: its message and a provider's code, 1024 characters at most. */
-export function errorToString(error: unknown): string {
-  const of = (e: unknown, depth = 0): { message?: string; code?: string } => {
-    if (typeof e === "string") return { message: e };
-    if (typeof e !== "object" || e === null || depth > 2) return {};
-    const { message, code, error: inner, data } = e as { message?: unknown; code?: unknown; error?: unknown; data?: unknown };
-    const more = of(inner ?? data, depth + 1);
-    // A provider's own words are inside what the AI SDK throws.
-    const text = e instanceof Error ? (more.message ?? (message ? String(message) : e.name)) : typeof message === "string" && message ? message : more.message;
-    const c = typeof code === "string" || typeof code === "number" ? String(code) : more.code;
-    return { ...(text ? { message: text } : {}), ...(c ? { code: c } : {}) };
-  };
-  const { message, code } = of(error);
-  let text = message && code && !message.startsWith(`${code}:`) ? `${code}: ${message}` : (message ?? code);
-  if (text === undefined) {
-    try {
-      text = typeof error === "object" ? JSON.stringify(error) : String(error);
-    } catch {
-      text = "Unknown error";
-    }
-  }
-  return text.length > 1024 ? `${text.slice(0, 1023).replace(/[\ud800-\udbff]$/, "")}…` : text;
-}
 
 /** What a call asks for besides a text, for its key. */
 async function formatOf({ output, schema, enum: values }: CallArgs): Promise<unknown> {
@@ -239,7 +215,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
   // At a prompt it is read once this generation has it: the reply it replaces is gone then.
   let read = args.promptMessageId === undefined ? await context() : undefined;
   const input = promptArray(args.prompt);
-  const given = args.promptMessageId !== undefined ? [] : store === "all" ? [...(args.messages ?? []), ...input] : input.length ? input : (args.messages ?? []).slice(-1);
+  const given = args.promptMessageId !== undefined ? [] : withoutApprovals(store === "all" ? [...(args.messages ?? []), ...input] : input.length ? input : (args.messages ?? []).slice(-1));
   const whichReply = saves && args.promptMessageId !== undefined ? await replyKeyOf(args, agentName, kind) : undefined;
   const call = <R>(ref: unknown, a: object) => (ctx as unknown as WritesCtx).runMutation(ref as never, defined(a)) as Promise<R>;
   let begun: Begun | undefined;
@@ -342,7 +318,8 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
         // A step that ended keeps its messages, and the one after it fails.
         if (unsaved && !broken) await persist(unsaved.step, rowsOf(unsaved, unsaved.error), unsaved.error === undefined);
       } finally {
-        await failOpen(state.error);
+        // First, for a tool that ended with the abort to have begun the save of what it gave.
+        await failOpen(state.error).finally(() => approved?.settled().catch(() => {}));
       }
       if (broken) throw broken.error;
     };
@@ -362,7 +339,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
   const toolCtx: ToolCtx = { ...ctx, ...(defined({ userId, threadId, promptMessageId, agent: opts.agent }) as object) } as ToolCtx;
   const forText = kind !== "generateObject" && kind !== "streamObject";
   const own = withCtx(args.tools, toolCtx);
-  const approved = open && threadId !== undefined && read.decided && forText ? approvedCalls(ctx as unknown as WritesCtx, component, { threadId, runId: open.runId, pendingId: open.pending._id }, read.decided, read.messages) : undefined;
+  const approved = open && threadId !== undefined && read.decided && forText ? approvedCalls(ctx as unknown as WritesCtx, component, { threadId, runId: open.runId, pendingId: open.pending._id }, read.decided) : undefined;
   const tools = approved ? approved.tools(own) : own;
   const requests = new Map(partsOf(reply?.message).flatMap((p) => (p.type === "tool-approval-request" ? [[p.toolCallId!, p] as const] : [])));
   const wrapped = new WeakSet<object>();
@@ -421,7 +398,8 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
     beforeStep: async (step: { stepNumber: number; responseMessages: readonly ModelMessage[] }) => {
       if (reply) return;
       if (step.stepNumber === 0) {
-        initial = approved ? await approved.answer(step) : [...step.responseMessages];
+        // Without decisions to go on from, all it answered is what was denied for the model alone (`denyUnresolved`).
+        initial = approved ? await approved.answer(step) : [];
         return;
       }
       if (ended || broken) return over();
@@ -464,7 +442,7 @@ export async function begin(ctx: ActionCtx, component: AgentComponent, args: Cal
       let stopped: Stopped | undefined;
       if (approved && "step" in o) {
         try {
-          await approved.answerRan();
+          await approved.settled();
         } catch (error) {
           await settle({ error }).catch(() => {});
           throw error;

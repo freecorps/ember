@@ -145,3 +145,7 @@ it.each([
   expect(await call("action", "convex:carefulAgain", { threadId, promptMessageId })).toBe("All right.");
   expect(await call("query", "convex:cancelled", { threadId })).toBe(cancelled);
 });
+
+it("results of approved calls that do not fit together, or not at all, are not lost with the others", async () => {
+  expect(await call("action", "convex:large", {})).toEqual({ text: "Read.", results: [1_200_000, 1_200_000, "This approved call ran, and its result was too large to be saved. It is not run again."] });
+});

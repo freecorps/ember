@@ -71,6 +71,23 @@ export const convex = {
     args: { threadId: v.string(), promptMessageId: v.string() },
     handler: async (ctx, { threadId, promptMessageId }) => (await careful.streamText(ctx, { threadId }, { promptMessageId })).text,
   }),
+  /** Three calls approved together, whose results do not fit in one message, and one of them in none: what the thread has of each. */
+  large: actionGeneric({
+    args: {},
+    handler: async (ctx) => {
+      const sizes = [1_200_000, 1_200_000, 2_300_000];
+      const fetch = createTool({ inputSchema: jsonSchema<{ n: number }>({ type: "object", properties: { n: { type: "number" } }, required: ["n"] }), needsApproval: true, execute: async (_ctx, { n }) => "x".repeat(sizes[n]!) });
+      const reader = new Agent(component, { name: "reader", languageModel: mockModel({ contentSteps: [sizes.map((_, n) => ({ type: "tool-call" as const, toolCallId: `f${n}`, toolName: "fetch", input: JSON.stringify({ n }) })), [{ type: "text", text: "Read." }]] }), tools: { fetch }, maxSteps: 3 });
+      const threadId = await createThread(ctx, component, {});
+      const asked = await reader.generateText(ctx, { threadId }, { prompt: "read them" });
+      const decisions = asked.savedMessages!.flatMap((m) => m.message!.content as Array<{ type: string; approvalId?: string }>).flatMap((p) => (p.type === "tool-approval-request" ? [{ approvalId: p.approvalId!, approved: true }] : []));
+      const { messageId } = await reader.respondToToolCallApprovals(ctx, { threadId, decisions });
+      const { text } = await reader.generateText(ctx, { threadId }, { promptMessageId: messageId });
+      const { page } = await reader.listMessages(ctx, { threadId, paginationOpts: { numItems: 20, cursor: null } });
+      const results = page.reverse().flatMap((m) => (m.message!.role === "tool" ? (m.message!.content as Array<{ type: string; output?: { value: string } }>) : [])).flatMap((p) => (p.type === "tool-result" ? [p.output!.value] : []));
+      return { text, results: results.map((x) => (x.length > 1000 ? x.length : x)).sort() };
+    },
+  }),
   cancelled: queryGeneric({ args: { threadId: v.string() }, handler: (ctx, { threadId }) => ctx.runQuery(component.threads.getThread, { threadId })!.summary ?? "" }),
   tell: mutationGeneric({
     args: {},

@@ -9,7 +9,7 @@ import type { Message, MessageDoc, StreamDelta, StreamMessage } from "./validato
 
 type Placed = { order: number; stepOrder: number };
 /** What is read of a saved message, a doc or a UI message. */
-export type LiveRow = Placed & { status: string; stream?: MessageDoc["stream"] };
+export type LiveRow = Placed & { status: string; text?: string | undefined; stream?: MessageDoc["stream"] };
 export type LiveStream = {
   info: StreamMessage;
   /** The end of what was received, and the one asked from: it follows behind, since a new one is a new subscription. */
@@ -26,6 +26,8 @@ export type LiveStream = {
   open: boolean;
   /** The listing does not have it any more. */
   gone: boolean;
+  /** Listed still, but a finished message, of those that name no stream, has all it says: the listing is behind. */
+  over: boolean;
   createdAt: number;
 };
 export type LiveState = { key: string | undefined; listed: StreamMessage[] | undefined; streams: { readonly [id: string]: LiveStream } };
@@ -67,7 +69,7 @@ export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefine
     const info = infos.get(id) ?? before!.info;
     if (isOver(info, marks)) continue;
     const marked = marks.some((m) => m.streamId === id);
-    const next: LiveStream = { ...(before ?? { cursor: 0, asked: 0, since: 0, said: NOTHING, ready: false, seen: false, open: false, createdAt: now.at }), info: before?.info ?? info, gone: !infos.has(id) };
+    const next: LiveStream = { ...(before ?? { cursor: 0, asked: 0, since: 0, said: NOTHING, ready: false, seen: false, open: false, over: false, createdAt: now.at }), info: before?.info ?? info, gone: !infos.has(id) };
     next.seen ||= marked;
     const mine = rows.filter((r) => r.order === info.order);
     // Of one that went on after another, a UI message begins where that one did: then all of the order says it.
@@ -89,6 +91,8 @@ export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefine
       if (parts.length && !now.answer.more) next.ready = true;
       if (next.cursor > next.asked && (now.answer.more || next.since >= ASK_AGAIN)) Object.assign(next, { asked: next.cursor, since: 0 });
     }
+    const text = next.open && !placed.length && !mine.some((r) => r.stream || isOpen(r)) ? joinText(next.said.parts) : "";
+    next.over = text !== "" && mine.some((r) => r.text?.includes(text));
     streams[id] = before && (Object.keys(next) as Array<keyof LiveStream>).every((k) => next[k] === before[k]) ? before : next;
   }
   const ids = Object.keys(streams);
@@ -167,7 +171,7 @@ export function liveDocs(threadId: string, m: UIMessage, info: StreamMessage): S
 /** The streams to show, in order, once they are ready. */
 export const shownOf = (s: LiveState, o: { startOrder?: number | undefined; skipStreamIds?: readonly string[] | undefined } = {}): LiveStream[] =>
   Object.values(s.streams)
-    .filter(({ info, ready }) => ready && info.order >= (o.startOrder ?? 0) && !o.skipStreamIds?.includes(info.streamId))
+    .filter(({ info, ready, over }) => ready && !over && info.order >= (o.startOrder ?? 0) && !o.skipStreamIds?.includes(info.streamId))
     .sort((a, b) => a.info.order - b.info.order || a.info.stepOrder - b.info.stepOrder);
 /** The saved messages that no shown stream says: one says its order from its start on, but for what another ended with. */
 export function withoutStreamed<R extends Placed & { stream?: MessageDoc["stream"] }>(rows: readonly R[], streams: readonly StreamMessage[]): R[] {

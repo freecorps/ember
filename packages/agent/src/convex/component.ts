@@ -7,7 +7,7 @@ import * as main from "../component.ts";
 import { DELETE_BATCH, deleteSome, fitting, internalMutation, message, mustThread, mutation, query, thread, type Ctx, type ReadCtx } from "../component.ts";
 import { LOOKUP, planAnswers, stepWaits } from "./approvals.ts";
 import { extractText, isTool, joinContent, sortedByThread, splitContent, storedMessage, type Overlay } from "./content.ts";
-import { append, deleteChunks, endStream, heartbeat, listDeltas, openStream, rearm, sibling, stepSaved, streamMessage, streamTables, theStream, timedOut } from "./streams.ts";
+import { append, deleteChunks, endStream, heartbeat, listDeltas, moveStream, openStream, rearm, sibling, stepSaved, streamMessage, streamTables, theStream, timedOut } from "./streams.ts";
 import { vMessage, vMessagePatch, vMessageStatus, vMessageWithMetadata, vProviderOptions, vThreadStatus, vToolResultOutput, vToolResultPart, type Message, type MessageDoc, type MessageStatus, type MessageWithMetadata, type StreamDelta, type StreamMessage, type ThreadDoc, type Usage } from "./validators.ts";
 
 type Row = main.MessageDoc;
@@ -18,8 +18,8 @@ type Kept = Pick<MessageDoc, "providerMetadata" | "sources" | "warnings" | "reas
 type Details = { content?: Overlay; fields?: Kept };
 /** `of`: the content they belong to (`contentKey`). */
 type StoredDetails = Details & { of: string };
-/** An approved call that a generation began to run. */
-type Claim = { approvalId: string; run: string };
+/** An approved call that a generation began to run. `at`: the message with its result, once that is saved. */
+type Claim = { approvalId: string; run: string; at?: string | undefined };
 
 const schema = defineSchema({
   tables: {
@@ -36,7 +36,7 @@ const schema = defineSchema({
      * Its `_id` is the message's too. Written with the message, so that its absence says that nobody can tell what ran,
      * and nothing runs (`claimApproval`). A release that does not know the table leaves it as it is.
      */
-    approvalClaims: defineTable({ claims: v.array(v.object({ approvalId: v.string(), run: v.string() })) }),
+    approvalClaims: defineTable({ claims: v.array(v.object({ approvalId: v.string(), run: v.string(), at: v.optional(v.string()) })) }),
     ...streamTables,
   },
 });
@@ -125,7 +125,8 @@ function writeDetails(ctx: Ctx, m: Row, { content, fields }: Details, known = tr
   if (!Object.keys(more).length) return void (there && db.delete(at));
   const doc = { of: contentKey(m), ...more };
   try {
-    if (asks({ content }) && !(known && claimsDb(ctx).get(claimsId(m._id)))) claimsDb(ctx).insert("approvalClaims", { claims: [] }, { id: claimsId(m._id) });
+    // Not again for one that asked before: if its claims are gone, nobody can tell what was begun, and nothing is.
+    if (asks({ content }) && !(there && asks(there)) && !claimsDb(ctx).get(claimsId(m._id))) claimsDb(ctx).insert("approvalClaims", { claims: [] }, { id: claimsId(m._id) });
     if (there) return db.replace(at, doc);
     db.insert("messageDetails", doc, { id: at });
   } catch (e) {
@@ -253,6 +254,26 @@ const contentOf = (ctx: ReadCtx, m: Row) => joinContent(m.role, m.parts, details
 type Decision = { type: string; approvalId: string; approved: boolean };
 /** The decisions a tool message has: Ember's parts say nothing of them. */
 const decisionsOf = (ctx: ReadCtx, m: Row): Decision[] => (m.role === "tool" ? (contentOf(ctx, m) as unknown as Decision[]).filter((p) => p.type === "tool-approval-response") : []);
+type ResultPart = { type: string; toolCallId?: string };
+const resultIn = (ctx: ReadCtx, m: Row | null, toolCallId: string) => (m ? (contentOf(ctx, m) as unknown as ResultPart[]).find((p) => p.type === "tool-result" && p.toolCallId === toolCallId) : undefined);
+/**
+ * Where a result goes that does not fit in the message with its decision: before what its generation is about to say, or
+ * after all when it has ended. Not after what another one said since: a provider wants a result before that.
+ */
+function placeOfResult(ctx: Ctx, decision: Row, a: { pendingId: string; runId: string }): number {
+  const last = lastOf(ctx, decision.thread, decision.order)!.stepOrder;
+  const open = message(ctx, a.pendingId);
+  if (open && open.order === decision.order && main.owned(ctx, open._id, a.runId)) {
+    ctx.db.patch(open._id, { stepOrder: last + 1 });
+    moveStream(ctx, streamOf(open), last + 1);
+    return open.stepOrder;
+  }
+  const since = rowsWithin(ctx, () => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", decision.thread).eq("order", decision.order).gt("stepOrder", decision.stepOrder)));
+  for (let next = since.next(); ; next = since.next()) {
+    if (next.done ? !next.value : next.value.role !== "tool" && next.value.status !== "failed") throw new EmberError("DocumentTooLarge", "agent: the result does not fit in the message with the decision, and the thread went on after it");
+    if (next.done) return last + 1;
+  }
+}
 const approval = (id: string) => `approval ${id}`;
 /** What a step waits for the app to send, by what answers it: a result of a call, a decision. */
 function waitingFor(ctx: ReadCtx, m: Row): Set<string> {
@@ -426,7 +447,7 @@ function deleteDetails(ctx: Ctx, m: Row) {
   const at = detailsId(m._id);
   if (detailsDb(ctx).get(at)) detailsDb(ctx).delete(at);
   const claims = claimsId(m._id);
-  if (m.role === "assistant" && claimsDb(ctx).get(claims)) claimsDb(ctx).delete(claims);
+  if (claimsDb(ctx).get(claims)) claimsDb(ctx).delete(claims);
 }
 /** A message and all it has. Its generation, if any, stops: its job is cancelled, its next write finds no message. */
 function deleteMessage(ctx: Ctx, m: Row) {
@@ -936,11 +957,12 @@ const functions = {
         const t = mustThread(ctx, a.threadId);
         const rows = rowsWithin(ctx, () => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", t._id)).order("desc"));
         function* read() {
-          let n = 0;
-          for (const m of rows) {
+          for (let n = 0; n < LOOKUP; n++) {
+            const { value: m, done } = rows.next();
+            if (done) return m;
             yield { id: m._id as string, order: m.order, role: m.role, status: STATUS[m.status], content: contentOf(ctx, m) };
-            if (++n === LOOKUP) return;
           }
+          return true;
         }
         const { requestId, content } = planAnswers(read(), { decisions: a.decisions, outputs: a.outputs ?? [] }, a.threadId);
         const { messages } = save(ctx, defined({ threadId: a.threadId, agentName: a.agentName, promptMessageId: requestId, messages: [{ message: { role: "tool", content } as unknown as Message }] }) as SaveArgs);
@@ -961,36 +983,58 @@ const functions = {
         const decision = message(ctx, a.messageId);
         const said = request?.thread === mine.thread ? (contentOf(ctx, request) as unknown as Array<Decision & { toolCallId?: string }>) : [];
         if (!decision || decision.thread !== mine.thread || !said.some((p) => p.type === "tool-approval-request" && p.approvalId === a.approvalId && p.toolCallId === a.toolCallId) || !decisionsOf(ctx, decision).some((p) => p.approvalId === a.approvalId && p.approved)) throw bad(`no approval ${a.approvalId} of call ${a.toolCallId} was found`);
-        const part = (contentOf(ctx, decision) as unknown as Array<{ type: string; toolCallId?: string }>).find((p) => p.type === "tool-result" && p.toolCallId === a.toolCallId);
-        if (part) return { kind: "result", part };
         const row = claimsDb(ctx).get(claimsId(a.requestId));
-        if (!row || row.claims.some((x) => x.approvalId === a.approvalId)) return { kind: "refused" };
+        const claim = row?.claims.find((x) => x.approvalId === a.approvalId);
+        const part = resultIn(ctx, message(ctx, claim?.at ?? ""), a.toolCallId) ?? resultIn(ctx, decision, a.toolCallId);
+        if (part) return { kind: "result", part };
+        if (!row || claim) return { kind: "refused" };
         claimsDb(ctx).patch(row._id, { claims: [...row.claims, { approvalId: a.approvalId, run: linkOf(a).run }] });
         return { kind: "run" };
       },
     }),
     /**
-     * Puts the results of approved and denied calls in the messages that hold their decisions, before the model is given
-     * them. The first result of a call stays, but for that of the generation that ran it, which takes another's place.
-     * Also what a generation that has ended ran is kept; it is told (`stopped`), and calls no model.
+     * Saves the result of an approved or denied call, before the model is given it: in the message with its decision, or
+     * in one of its own when they do not fit together. The first one stays, but that of the generation that ran the call
+     * takes the place of what another put there, once. Also what a generation that has ended ran is saved; it is told
+     * (`stopped`), and calls no model. Throws, and nothing is saved, when the result fits nowhere.
      */
-    answerApprovals: mutation({
-      args: { threadId, runId: v.string(), pendingId: v.string(), requestId: v.string(), results: v.array(v.object({ approvalId: v.string(), messageId: v.string(), part: vToolResultPart })) },
+    answerApproval: mutation({
+      args: { threadId, runId: v.string(), pendingId: v.string(), requestId: v.string(), approvalId: v.string(), messageId: v.string(), part: vToolResultPart },
       handler: (ctx, a): { stopped?: string } => {
-        const t = thread(ctx, a.threadId);
-        const claims = claimsDb(ctx).get(claimsId(a.requestId))?.claims ?? [];
-        for (const { approvalId, messageId, part } of a.results) {
-          const m = message(ctx, messageId);
-          if (!t || m?.thread !== t._id || !decisionsOf(ctx, m).some((p) => p.approvalId === approvalId)) continue; // deleted
-          const content = contentOf(ctx, m) as unknown as Array<{ type: string; toolCallId?: string }>;
-          const at = content.findIndex((p) => p.type === "tool-result" && p.toolCallId === part.toolCallId);
-          if (at >= 0 && !claims.some((x) => x.approvalId === approvalId && x.run === linkOf(a).run)) continue;
-          const { parts, overlay } = splitContent(storedMessage({ role: "tool", content: at < 0 ? [...content, part] : content.with(at, part) } as unknown as Message));
-          const { fields } = detailsOf(ctx, m) ?? {};
-          ctx.db.patch(m._id, { parts, text: main.textOf(parts) });
-          writeDetails(ctx, ctx.db.get(m._id)!, { ...(overlay ? { content: overlay } : {}), ...(fields ? { fields } : {}) });
+        const m = message(ctx, a.messageId);
+        const row = claimsDb(ctx).get(claimsId(a.requestId));
+        const claim = row?.claims.find((x) => x.approvalId === a.approvalId);
+        const { run } = linkOf(a);
+        const has = !!resultIn(ctx, m, a.part.toolCallId);
+        const saved = claim?.at !== undefined && !!resultIn(ctx, message(ctx, claim.at), a.part.toolCallId);
+        // Deleted, or answered.
+        if (m?.thread !== a.threadId || !decisionsOf(ctx, m).some((p) => p.approvalId === a.approvalId) || saved || (has && claim?.run !== run)) return stoppedOf(ctx, a);
+        const put = (own: boolean) => ctx.runMutation(unsafeRef<"mutation">("messages:_putResult"), { ...a, own }) as string;
+        let at: string;
+        try {
+          at = put(false);
+        } catch (error) {
+          if (has) throw error;
+          at = put(true);
         }
+        if (row && (claim?.run === run || at !== m._id)) claimsDb(ctx).patch(row._id, { claims: [...row.claims.filter((x) => x !== claim), { approvalId: a.approvalId, run: claim?.run ?? run, at }] });
         return stoppedOf(ctx, a);
+      },
+    }),
+    /** `answerApproval`, one of its two ways; the message it is in. In a transaction of its own: the other one follows it. */
+    _putResult: internalMutation({
+      args: { threadId, runId: v.string(), pendingId: v.string(), requestId: v.string(), approvalId: v.string(), messageId: v.string(), part: vToolResultPart, own: v.boolean() },
+      handler: (ctx, a): string => {
+        const m = message(ctx, a.messageId)!;
+        const saying = (content: unknown[]) => storedMessage({ role: "tool", content } as unknown as Message);
+        if (a.own) return insertRow(ctx, m.thread, { order: m.order, stepOrder: placeOfResult(ctx, m, a) }, rowOf({ message: saying([a.part]) } as MessageWithMetadata, m), { to: linkOf(m).to || a.requestId })._id;
+        const content = contentOf(ctx, m) as unknown as ResultPart[];
+        const at = content.findIndex((p) => p.type === "tool-result" && p.toolCallId === a.part.toolCallId);
+        const { parts, overlay } = splitContent(saying(at < 0 ? [...content, a.part] : content.with(at, a.part as ResultPart)));
+        const { fields } = detailsOf(ctx, m) ?? {};
+        ctx.db.patch(m._id, { parts, text: main.textOf(parts) });
+        writeDetails(ctx, ctx.db.get(m._id)!, { ...(overlay ? { content: overlay } : {}), ...(fields ? { fields } : {}) });
+        return m._id;
       },
     }),
 

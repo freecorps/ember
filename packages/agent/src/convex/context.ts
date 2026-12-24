@@ -126,7 +126,7 @@ export const promptArray = (prompt: string | AnyMessage[] | undefined): AnyMessa
  * The approvals that a generation goes on from, `at` a message with decisions, or with an output of the app for a step
  * that asked for approvals too. `docs`: the thread's. Undefined: it goes on from none.
  */
-function continuation(at: MessageDoc, docs: MessageDoc[]): { approvalIds: Set<string>; decided: Decided } | undefined {
+function continuation(at: MessageDoc, docs: MessageDoc[]): { approvalIds: Set<string>; /** Those of `decided`. */ claimed: Set<string>; decided: Decided } | undefined {
   const parts = partsOf(at.message);
   const answers = new Set(parts.flatMap((p) => (p.type === "tool-approval-response" ? [p.approvalId] : [])));
   const results = new Set(parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : [])));
@@ -144,9 +144,9 @@ function continuation(at: MessageDoc, docs: MessageDoc[]): { approvalIds: Set<st
   const calls: Decided["calls"] = new Map();
   for (const { approvalId, toolCallId } of asked) {
     const messageId = decisions.get(approvalId!);
-    if (messageId !== undefined && !results.has(toolCallId)) calls.set(toolCallId!, { approvalId: approvalId!, messageId, dynamic: dynamic.has(toolCallId) });
+    if (messageId !== undefined && !results.has(toolCallId)) calls.set(toolCallId!, { approvalId: approvalId!, messageId, dynamic: dynamic.has(toolCallId), twice: asked.filter((p) => p.toolCallId === toolCallId).length > 1 });
   }
-  return { approvalIds, decided: { requestId: request._id, calls } };
+  return { approvalIds, claimed: new Set(asked.flatMap((p) => (calls.has(p.toolCallId!) ? [p.approvalId!] : []))), decided: { requestId: request._id, calls } };
 }
 
 type PromptArgs<Ctx> = {
@@ -187,10 +187,10 @@ export async function fetchContextWithPrompt<Ctx extends ReadsCtx>(ctx: Ctx, com
   const existingResponses = docsToModelMessages(target ? docs.recent.slice(at + 1) : []);
   const allMessages = [...search, ...recent, ...inputMessages, ...inputPrompt, ...existingResponses];
   const handled = args.contextHandler ? await args.contextHandler(ctx, { allMessages, search, recent, inputMessages, inputPrompt, existingResponses, userId, threadId }) : allMessages;
-  let messages: ModelMessage[];
-  if (goesOn) {
-    messages = denyUnresolved(continuationContext(handled, saves ? goesOn.approvalIds : new Set(), stored));
-    assertAnswered(messages);
-  } else messages = denyUnresolved(handled, new Set(stored.flatMap(partsOf).flatMap((p) => (p.type === "tool-approval-request" ? [p.approvalId!] : []))));
+  // In a thread, a yes counts that the thread has, and that this generation claims the call of: `messages` and `prompt`
+  // may come from a client, with a request and a yes of its own. Without one there is nothing to look at.
+  const counts = threadId === undefined ? undefined : { stored, claimed: goesOn && saves ? goesOn.claimed : new Set<string>() };
+  const messages = denyUnresolved(goesOn ? continuationContext(handled, saves ? goesOn.approvalIds : new Set(), stored) : handled, counts);
+  if (goesOn) assertAnswered(messages);
   return { messages, order: target?.order, stepOrder: target?.stepOrder, ...(goesOn && saves && goesOn.decided.calls.size ? { decided: goesOn.decided } : {}) };
 }

@@ -467,8 +467,13 @@ export const goOn = internalAction({
 is found only in the thread it is given with, so a check of the thread is enough.
 
 - **An approved tool runs at most once.** The generation writes down that it begins a call, in a mutation of its own,
-  before the tool starts. Of two that go on from the same decision, one runs it. The result is saved before the model is
-  asked, so an action that dies after that, called again with the same `promptMessageId`, uses it.
+  before the tool starts. Of two that go on from the same decision, one runs it. The result is saved as soon as the tool
+  has it, before the model is asked and also when the generation was aborted or failed meanwhile, so the call made again
+  with the same `promptMessageId` uses it.
+- **Only a yes that the thread has makes a tool run**: one saved with the calls above, or by your app with `saveMessage`.
+  `prompt` and `messages` may come from a client, and so may the approval requests and decisions in them. In a thread these
+  count for nothing: the model is told that such a call was denied, and what is saved of them is without them. So never
+  save a client's own `tool-approval-request` or `tool-approval-response` with `saveMessage`.
 - **When the action dies while the tool runs**, nobody knows how far it came, and it is not run again. Called again, the
   generation goes on, and the call ends in an error, which the model reads and the user sees (`output-error`): "This
   approved call was started by an earlier generation that saved no result, so it was not run again. **It may have taken
@@ -479,6 +484,13 @@ is found only in the thread it is given with, so a check of the thread is enough
   says then; only a `toolApproval` that says `denied` stops the call, and the input has to pass the tool's schema again.
   The user's no stands. A policy that throws fails the generation, before anything is begun: the same call made again asks
   it again.
+- **A result too large to be saved** (some 2 MiB; two that do not fit in one message have one each) is given to the model
+  once. The thread has an error in its place, for the user and for later generations: "This approved call ran, and its
+  result was too large to be saved. It is not run again."
+- **A tool that yields, stopped in the middle** (`abortStream`), goes no further, as in Convex. The call ends in an error
+  that says so, and that it may have taken effect, with its last output.
+- An answer finds its request among the last 100 messages of the thread, as in Convex, or among as many as one call can
+  read: some 40 of 100 KB, 80 of 50 KB. Behind more than that it is refused, with an error that says how many were read.
 - A step with several requests goes on once each has its decision. Go on earlier, and the model is given only what was
   decided. A new prompt instead of an answer leaves the request as it is: the model is told that it was denied, with a
   `console.warn`, as in Convex.
@@ -493,8 +505,8 @@ there**. What is left, first of a reply that goes on after another reply to the 
 - With the field, after a reconnect, when its messages are on two pages: its first step may show twice until the second
   page is answered.
 - Without it, over UI messages, for a client that missed all versions between the two replies: the first one shows as
-  still being written for up to 5 seconds, or until the second one ends. No text shows twice, but for one that comes back
-  just as the second one ends: its end is there twice until both queries have answered.
+  still being written for up to 5 seconds, or until the second one ends. No text shows twice, but for a step
+  of the second one, for a moment as that ends, if the queries answer one after the other.
 - Without it, over UI messages, from a query that also leaves out the replies being written: its end shows twice for up
   to 5 seconds.
 
@@ -547,6 +559,10 @@ What is not as in Convex:
 | `useSmoothText` | 128 characters a second at first, then the text's own rate | that of `@freecorps/ember-agent/react`: 256 a second, faster when it is over a second behind |
 | `generate` of `approveToolCall` and the other answers | starts a durable turn | refused (and a type error): schedule your action, as above |
 | The same call at the prompt itself, not at the decision, after the user decided | the AI SDK runs the approved tool, and nothing notes that it began | goes on as from the decision: the tool runs once |
+| An approval request, or a yes, in the `prompt` or the `messages` of a call in a thread, or added by a `contextHandler` | the AI SDK acts on it: a client whose messages you pass on can approve a call that waits, or one it made up, each time | runs nothing, and is not saved. The model is told that the call was denied |
+| The user's own yes to a request of the thread, given as `prompt` or `messages` | the AI SDK runs the tool | the same as above: the call is denied for this once, and still waits. Answer with `approveToolCall`, and go on from its `messageId` |
+| A step that uses one call id twice, for calls that ask | the AI SDK runs the last one, for a yes to either | runs neither: the model reads an error that says so, and can call again |
+| An approved tool's result, when the call is aborted or fails before the model is asked | lost, and the tool is not run again | saved |
 | An approved call in a generation with `saveMessages: "none"` | the AI SDK runs the tool, each time | does not run: nothing could be written of it. The model is told that it was denied |
 | A tool with `toModelOutput`, approved, whose saved result is used again | `toolResults` of the call has what `execute` returned | has what the model read |
 | A `contextHandler` that changes, drops or parts the messages of the approval it goes on from | refused | refused; it may add provider options, and shorten a result |
@@ -560,7 +576,7 @@ What is not as in Convex:
 | `regenerate`, and a late result your app saved, for a call already answered, with a message of the reply as its `promptMessageId` | replaces nothing: the old reply stays, and the new one is made after it | replaces the reply, and the late result goes with it |
 | `regenerate` of a reply too large for one transaction (some 6 MB of messages, or 200 of them) | fails | goes from its end, in several: see below |
 | Citations a provider put on an empty text | kept, on an empty text part | dropped; the message's `sources` are kept |
-| A tool result over the document limit | moved to file storage | the step cannot be saved, and the generation fails (`DocumentTooLarge`) |
+| A tool result over the document limit | moved to file storage | the step cannot be saved, and the generation fails (`DocumentTooLarge`). Of an approved call, whose result is saved by itself: see above |
 | An `Agent`'s thread and message methods in a query or a mutation | Promises | values, as above; `fetchContextMessages` only in an action |
 | `zeroAccessHistory` | | refused: by this `Agent` when it is made, by the main entry's over this component at the first call: the seal does not cover `messageDetails`. Install `agent` from `@freecorps/ember-agent` to have it, after `purgeDetails` (below) |
 | A message the main entry had sealed | | listed with an empty content (`status` as it was); `updateMessage` refuses it, and so does a generation that is to answer it. It is left out of every context |

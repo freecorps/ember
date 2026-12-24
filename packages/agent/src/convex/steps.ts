@@ -152,3 +152,27 @@ export function answerOf(doc: MessageDoc, object?: { output?: unknown }): Genera
 }
 /** The AI SDK asks a model for an array or an enum in an object of its own. */
 const enveloped = (json: string, output: unknown) => (output === "array" ? `{"elements":${json}}` : output === "enum" ? `{"result":${json}}` : json);
+
+/** An error as a message keeps it: its message and a provider's code, 1024 characters at most. */
+export function errorToString(error: unknown): string {
+  const of = (e: unknown, depth = 0): { message?: string; code?: string } => {
+    if (typeof e === "string") return { message: e };
+    if (typeof e !== "object" || e === null || depth > 2) return {};
+    const { message, code, error: inner, data } = e as { message?: unknown; code?: unknown; error?: unknown; data?: unknown };
+    const more = of(inner ?? data, depth + 1);
+    // A provider's own words are inside what the AI SDK throws.
+    const text = e instanceof Error ? (more.message ?? (message ? String(message) : e.name)) : typeof message === "string" && message ? message : more.message;
+    const c = typeof code === "string" || typeof code === "number" ? String(code) : more.code;
+    return { ...(text ? { message: text } : {}), ...(c ? { code: c } : {}) };
+  };
+  const { message, code } = of(error);
+  let text = message && code && !message.startsWith(`${code}:`) ? `${code}: ${message}` : (message ?? code);
+  if (text === undefined) {
+    try {
+      text = typeof error === "object" ? JSON.stringify(error) : String(error);
+    } catch {
+      text = "Unknown error";
+    }
+  }
+  return text.length > 1024 ? `${text.slice(0, 1023).replace(/[\ud800-\udbff]$/, "")}…` : text;
+}
