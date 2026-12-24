@@ -357,8 +357,8 @@ export class GidxSource {
 
   /**
    * The lanes with something to send and no call in flight, in four groups. First up to `limit` of those that a bucket
-   * refused, the soonest first: it says `complete: false` only until their next call is due (§3.5). Then up to `limit` of `cut`, the
-   * soonest first. Then up to `limit` that did not
+   * refused, the soonest first: it says `complete: false` only until their next call is due (§3.5). Then up to `limit + hung` of `cut`, the
+   * soonest first, since they may take a slot of either kind. Then up to `limit` that did not
    * fail, and of them first the ones to be opened: no resend's page matters before a bucket knows of it. Then up to `hung` of the others
    * that got no answer, the soonest first: counted apart, so that they hide no lane of a bucket that answers (§3.3).
    */
@@ -397,7 +397,7 @@ export class GidxSource {
       );
       return rows.filter((r) => free(id, Number(r.b))).map((r): GidxWork => ({ index: id, b: Number(r.b), nextAt: Number(r.next_at), ...(hung ? { hung } : {}), ...(isCut ? { cut: true } : {}) }));
     }).sort((x, y) => x.nextAt - y.nextAt).slice(0, limit);
-    return [...failed(false, limit), ...(cut.size ? failed(true, limit, true) : []), ...lanes.values(), ...failed(true, hung)];
+    return [...failed(false, limit), ...(cut.size ? failed(true, limit + hung, true) : []), ...lanes.values(), ...failed(true, hung)];
   }
 
   /**
@@ -521,6 +521,15 @@ export class GidxSource {
        ON CONFLICT (index_id, b) DO UPDATE SET attempts = attempts + 1, next_at = excluded.next_at, hung = excluded.hung, last_error = excluded.last_error`,
       call.index, call.b, at, flag(!refused), error,
     );
+  }
+
+  /**
+   * The bucket refused `call`, and said so after the lane had been told that it `failed` without an answer: it is no lane that hangs, and
+   * waits until `from` at least. Whether that was so: not when another call of the lane is under way.
+   */
+  refusedLate(call: GidxCall, error: string, from: number): boolean {
+    if (this.inFlight.has(gidxLane(call.index, call.b))) return false;
+    return this.exec("UPDATE _ember_gidx_lanes SET hung = 0, next_at = max(next_at, ?), last_error = ? WHERE index_id = ? AND b = ? AND next_at > 0 AND hung = 1 RETURNING 1 AS x", from, error, call.index, call.b).length > 0;
   }
 
   // ---- the resend (§3.6)

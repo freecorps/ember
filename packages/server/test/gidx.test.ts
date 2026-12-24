@@ -218,15 +218,37 @@ describe("from a commit to the bucket", () => {
     s.source.failed(w.send(s, five[3]!.call.index, five[3]!.call.b)!.call, "DirectoryBusy", () => 9000, true);
     expect(s.source.work(2, 1).map((x) => [x.nextAt, x.hung])).toEqual([[9000, undefined], [0, undefined], [0, undefined], [5000, true]]);
     expect(s.source.work(0, 1).map((x) => x.nextAt)).toEqual([5000]);
-    // Those of the caller's list come after the refused ones and before all others, up to the limit, and are not among the hung ones.
+    // Those of the caller's list come after the refused ones and before all others, as many as there are slots of both kinds, and are not among the hung ones.
     const [cut, soonest] = [new Set([0, 1].map((i) => gidxLane(five[i]!.call.index, five[i]!.call.b))), gidxLane(five[4]!.call.index, five[4]!.call.b)];
     expect(s.source.work(2, 1, cut).map((x) => [x.nextAt, x.hung, x.cut])).toEqual([[9000, undefined, undefined], [60_000, true, true], [60_000, true, true], [0, undefined, undefined], [0, undefined, undefined], [5000, true, undefined]]);
-    expect(s.source.work(1, 2, cut).map((x) => x.nextAt)).toEqual([9000, 60_000, 0, 5000, 60_000]);
+    expect(s.source.work(1, 2, cut).map((x) => x.nextAt)).toEqual([9000, 60_000, 60_000, 0, 5000, 60_000]);
+    expect(s.source.work(1, 0, cut).map((x) => x.nextAt)).toEqual([9000, 60_000, 0]);
     expect(s.source.work(1, 0, new Set([soonest, ...cut])).map((x) => x.nextAt)).toEqual([9000, 5000, 0]);
-    expect(s.source.work(0, 9, cut)).toHaveLength(2);
+    expect(s.source.work(0, 9, cut).map((x) => x.cut)).toEqual([true, true, undefined, undefined]);
     // One without a failure, or that a bucket refused, is what it was.
     const ok = s.source.work(100, 0).filter((x) => !x.nextAt).map((x) => gidxLane(x.index, x.b));
     expect(s.source.work(100, 0, new Set([...ok, gidxLane(five[3]!.call.index, five[3]!.call.b)]))).toEqual(s.source.work(100, 0));
+  });
+
+  test("a refusal that comes late makes its lane a refused one, unless the lane went on", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert({ k: "a", n: 1 });
+    const { index, b } = s.source.work()[0]!;
+    const lane = () => s.driver.exec("SELECT attempts, next_at, hung, last_error FROM _ember_gidx_lanes WHERE index_id = ? AND b = ?", index, b).rows;
+    const { call } = w.send(s, index, b)!;
+    s.source.failed(call, "no answer", () => 5000);
+    expect(s.source.refusedLate(call, "busy", 3000)).toBe(true);
+    expect(lane()).toEqual([{ attempts: 1, next_at: 5000, hung: 0, last_error: "busy" }]);
+    // It is no hung one any more: nothing to say twice.
+    expect(s.source.refusedLate(call, "busy", 9000)).toBe(false);
+    s.source.failed(w.send(s, index, b)!.call, "no answer", () => 6000);
+    expect([s.source.refusedLate(call, "busy", 9000), lane()]).toEqual([true, [{ attempts: 2, next_at: 9000, hung: 0, last_error: "busy" }]]);
+    s.source.failed(w.send(s, index, b)!.call, "no answer", () => 7000);
+    const next = w.send(s, index, b)!;
+    expect(s.source.refusedLate(call, "busy", 9000)).toBe(false);
+    w.answer(next, w.receive(next));
+    expect(s.source.refusedLate(call, "busy", 9000)).toBe(false);
   });
 
   test("a lane that failed and has nothing left to say is no work: its page went with a restart, and the row is gone", () => {

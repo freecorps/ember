@@ -349,20 +349,28 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
    one of the *hung* lanes, which share 2 slots of their own: a bucket that hangs holds a slot for the time of its time-out,
    and must not keep it from a bucket that answers. A bucket that refused a call has answered, so its lane is not one of
    them, and goes before all others once its wait is over (§3.5 says why); but such lanes hold at most 6 of the 8 slots, so that many
-   of them, each answered slowly, do not keep out a lane that is well. So hung buckets delay the others once, by up to 2 s for every 8 of them, until each
-   has failed for the first time. A run takes nothing new at its end and waits for the calls under way, so it starts no
+   of them, each answered slowly, do not keep out a lane that is well. So hung buckets delay the others once, by up to 10 s for every 8 of them, until each
+   has failed for the first time (80 at once: 100 s, simulated). A run takes nothing new at its end and waits for the calls under way, so it starts no
    hung lane in its last 10 s: the next run begins with them. Only a run that ends by its number of requests can still
    wait for one, up to 10 s: that takes 400 requests in less than 20 s, which is a long resend, not commits. Nothing is
    ever parked: a batch cannot fail because of its data. A batch also ends once the rows it reads are 1 MiB: a short key may be of a row that has a long one now.
 
    **The time for an answer** is 2 s at a lane's first attempt and 10 s from the second one on (#706). Before, a call that did not come back
    held its lane for 10 s, where one takes 0.1 s when all is well (R29: p99 under 0.4 s in the quiet seconds). Now its rows are sent again 2 s and
-   one backoff later, 3 s at most. Sending again is safe, as always: the call that was given up may still arrive, and is a late copy (§4). A bucket
-   may also be slow and well, and three rules are for that:
+   one backoff later, 3 s at most. The price is an outage of 3 to 10 s: the second attempt is lost in it, too, and holds the lane for its 10 s. Such a
+   lane goes on after some 15 s, where it took 11 s before. Sending again is safe, as always: the call that was given up may still arrive, and is a late copy (§4). A bucket
+   may also be slow and well, and an object has only 6 connections, so five rules are for that:
    - **A lane that was cut off after 2 s is not hung yet.** Its second attempt, with 10 s, takes one of the 8 slots, after the refused lanes and in the same 6 as they,
-     so it does not queue behind buckets that hang. Only if that one fails is it a hung lane. In the last 10 s of a run it starts as little as a hung one. A run that goes on for
+     or one of the 2 for hung lanes when there is none, so it does not queue behind buckets that hang or that refuse slowly. Only if that one fails is it a hung lane. In the last 10 s of a run it starts as little as a hung one. A run that goes on for
      others tries it, and a refused one, when its wait ends, and not only when one of the calls under way is over.
-   - **A bucket whose last answer took over 2 s gets 10 s at once,** until it answers faster. So a slow bucket gets one call twice, not every one, which matters most when it is slow because it has too much to do.
+   - **A bucket whose last answer took over 2 s gets 10 s at once,** until it answers within 1 s. So a slow bucket gets one call twice, not every one, which matters most when it is slow because it has too much to do.
+   - **The shard listens to a call that it gave up, for 30 s at most.** If the bucket refused it, the lane is a refused one after all, and goes first (§3.5).
+   - **A call that was given up counts as an open one until it settles.** Calls between objects share the 6 connections, and one more waits for its turn while its time
+     runs (R18); in R29 calls that were given up ended after 12 to 21 s; and nobody has shown that Cloudflare frees a connection sooner. So the 2 s are for a call that
+     finds a connection free. When calls to buckets that hang hold 5 of them, a lane that was cut off is tried again no sooner than if it had had its 10 s, and only 2
+     lanes without an answer are tried at once; when all 6 are taken, a call that was given up after 2 s still counts among the 8 for the rest of its 10 s. All this is the pace from before #706.
+     In a simulation of the sender in which such a call holds its connection for 12 to 20 s (`test:model:gidx-sender`), the median, the p90, the slowest and the mean of commits
+     to buckets that are well were no worse than before it, with 3 to 12 buckets that hang. The one exception found: 12 buckets for 20 s each, where the median was 31 s before and is now, and the p90 went from 55 to 65 s.
    - Which lanes were cut off, and which buckets are slow, is **in memory**. After a restart a lane that was cut off is a hung one, as for an older runtime.
 
    The alarm starts such a run and does not wait for it, since the platform runs no other alarm meanwhile and jobs would
@@ -455,7 +463,8 @@ source left from earlier epochs are void. A new tenant's first contact says so a
   within seconds, so a bucket that forgot it would say `complete: true` while the refused pair still waits in its shard. That is the
   ordinary case, not a rare restart. It is written up to 30 s later than needed, and again only once that margin is used up, so a
   bucket that sheds all the time writes it once in 30 s; an index is therefore not complete for 120 to 150 s. What is left is
-  exception (a) of §4: the second call gets no answer, though the bucket answers lookups; other lanes that were refused go before
+  exception (a) of §4: the second call gets no answer, though the bucket answers lookups; the bucket refused a first call only after the shard had given it up (2 s),
+  and the shard restarted in between, so that nobody heard of it and the lane is a hung one (22 buckets that hang before it: 90 s until the next call, 30: 130 s, simulated); other lanes that were refused go before
   it and then hang, 10 s for every 6 of them; or the shard cannot run.
 - **The cursor** names the bucket's `inc`, the last source of the page, and 6 bytes of the key's digest. With another key, or made up,
   it is `InvalidCursor`: the page would pass over the claimants below that source and still say `complete: true`. A bucket that lost its data numbers its sources

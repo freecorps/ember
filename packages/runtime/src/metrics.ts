@@ -50,7 +50,7 @@
 //   double1..12 = 0   double13 = weight (1 / sample rate; double5, the execution weight, is 0)
 //
 // Failed deliveries to the index buckets (#706, `recordDeliveryEvent`): a point with `blob5 = "delivery"` per lane (an index in a
-// bucket) whose call got no answer, was refused or threw, sampled as executions are (a bucket in trouble fails every shard's):
+// bucket) whose call got no answer, was refused or threw, sampled as executions are (a bucket in trouble fails every shard's), 100 a run at most:
 //   blob1..9 = project, env, shard kind, index, "delivery", why ("time-out" | "refused" | "threw"), error code, shard name, ""
 //   double1..12 = 0   double13 = weight (1 / sample rate; double5, the execution weight, is 0)   double14 = the bucket
 //   double15 = the lane's failures in a row, this one included (1: a delivery that needs more than one attempt)

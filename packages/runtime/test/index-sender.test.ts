@@ -242,13 +242,13 @@ describe("a bucket that does not answer", () => {
       network(org, (a, pass) => (down.has(a.b) ? new Promise(() => {}) : pass()));
       // Counted where a slot is taken and given back: the bucket does not see when the sender gives a call up.
       let [hung, most] = [0, 0];
-      type Sender = { host: { sendsAs(): string | null }; deliver(b: number, group: unknown): Promise<void> };
+      type Sender = { host: { sendsAs(): string | null }; deliver(b: number, ...more: unknown[]): Promise<void> };
       const real = (IndexSender.prototype as unknown as Sender).deliver;
-      vi.spyOn(IndexSender.prototype as unknown as Sender, "deliver").mockImplementation(async function (this: Sender, b, group) {
+      vi.spyOn(IndexSender.prototype as unknown as Sender, "deliver").mockImplementation(async function (this: Sender, b, ...more) {
         const counts = this.host.sendsAs() === org && down.has(b);
         if (counts) most = Math.max(most, ++hung);
         try {
-          await real.call(this, b, group);
+          await real.call(this, b, ...more);
         } finally {
           if (counts) hung--;
         }
@@ -337,8 +337,8 @@ describe("a bucket that does not answer", () => {
 
   it.each([["hung", 2000], ["cut off", 200]])("a run starts no failing lane that could outlast it (%s): the commits to a bucket that answers do not wait for one", async (_what, first) => {
     const [org, { some, other }] = [fresh(), spread(3)];
-    const { timeoutMs, runMs, firstMs } = INDEX_SENDER;
-    Object.assign(INDEX_SENDER, { timeoutMs: 1500, runMs: 2000, firstMs: first });
+    const { timeoutMs, openMs, runMs, firstMs } = INDEX_SENDER;
+    Object.assign(INDEX_SENDER, { timeoutMs: 1500, openMs: 2000, runMs: 2000, firstMs: first });
     try {
       const down = some.map(bucketOf);
       let hung = 0;
@@ -361,7 +361,7 @@ describe("a bucket that does not answer", () => {
       // They are tried all the same.
       expect(hung - before).toBeGreaterThanOrEqual(3);
     } finally {
-      Object.assign(INDEX_SENDER, { timeoutMs, runMs, firstMs });
+      Object.assign(INDEX_SENDER, { timeoutMs, openMs, runMs, firstMs });
     }
   });
 
@@ -412,9 +412,9 @@ describe("a bucket that does not answer", () => {
 });
 
 describe("a call that does not come back (#706)", () => {
-  const { firstMs, timeoutMs } = INDEX_SENDER;
+  const { firstMs, wellMs, timeoutMs, openMs, runPoints } = INDEX_SENDER;
   afterEach(() => {
-    Object.assign(INDEX_SENDER, { firstMs, timeoutMs });
+    Object.assign(INDEX_SENDER, { firstMs, wellMs, timeoutMs, openMs, runPoints });
     setMetricsSink(null);
   });
   const said = async (org: string) => (await shardStub(org).inspect()).globalIndexes[0]!;
@@ -469,11 +469,11 @@ describe("a call that does not come back (#706)", () => {
       await sleep(600);
       return pass();
     });
-    // The 16 had the whole time, so they hang.
-    Object.assign(INDEX_SENDER, { firstMs: 300, timeoutMs: 300 });
+    // The 16 had the whole time, so they hang. They hold no connection any more after it.
+    Object.assign(INDEX_SENDER, { firstMs: 300, timeoutMs: 300, openMs: 300 });
     await run(org, "put", { addresses: some });
     await until(async () => expect((await said(org)).failing).toBe(16));
-    Object.assign(INDEX_SENDER, { firstMs: 200, timeoutMs: 5000 });
+    Object.assign(INDEX_SENDER, { firstMs: 200, wellMs: 100, timeoutMs: 5000, openMs });
     await sql(org, "UPDATE _ember_gidx_lanes SET next_at = 1 WHERE attempts > 0");
     await again(org);
     const t = Date.now();
@@ -489,11 +489,12 @@ describe("a call that does not come back (#706)", () => {
     expect([calls, (await said(org)).retried]).toEqual([3, 1]);
   });
 
-  it("many that were cut off leave two slots to the others, and go after one that a bucket refused", async () => {
+  it("many that were cut off leave a connection to the others, and go after one that a bucket refused", async () => {
     const [org, { some, other }] = [fresh(), spread(17)];
     const [shed, ...cut] = some as [string, ...string[]];
     const down = new Set(cut.map(bucketOf));
-    Object.assign(INDEX_SENDER, { firstMs: 150, timeoutMs: 1500 });
+    // The first calls hold no connection any more by the time of the second ones.
+    Object.assign(INDEX_SENDER, { firstMs: 150, timeoutMs: 1500, openMs: 150 });
     let [under, most, first] = [0, 0, true];
     const order: number[] = [];
     network(org, async (a, pass) => {
@@ -514,6 +515,7 @@ describe("a call that does not come back (#706)", () => {
       expect((await said(org)).failing).toBe(17);
     });
     await sleep(200);
+    INDEX_SENDER.openMs = openMs;
     first = false;
     await sql(org, `UPDATE _ember_gidx_lanes SET next_at = CASE b WHEN ${bucketOf(shed)} THEN 2 ELSE 1 END WHERE attempts > 0`);
     await again(org);
@@ -523,7 +525,40 @@ describe("a call that does not come back (#706)", () => {
     await until(async () => expect(await claims(other)).toEqual([org]));
     expect(Date.now() - t).toBeLessThan(1000);
     expect(order[0]).toBe(bucketOf(shed));
-    expect(most).toBe(INDEX_SENDER.lanes - INDEX_SENDER.fresh);
+    expect(most).toBe(INDEX_SENDER.connections - 1);
+  });
+
+  it("a refusal that comes after the shard gave the call up still puts its lane first, and only that", async () => {
+    const [org, { some, other }] = [fresh(), spread(16)];
+    const down = new Set(some.map(bucketOf));
+    Object.assign(INDEX_SENDER, { firstMs: 200, timeoutMs: 1500 });
+    const at: number[] = [];
+    network(org, async (a, pass) => {
+      if (down.has(a.b)) return new Promise(() => {});
+      if (at.push(Date.now()) > 1) return pass();
+      await sleep(500);
+      at.push(Date.now());
+      return { ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 700 } as unknown as Awaited<ReturnType<Receive>>;
+    });
+    await run(org, "put", { addresses: [other] });
+    const lane = () => sql(org, `SELECT hung, last_error FROM _ember_gidx_lanes WHERE b = ${bucketOf(other)}`);
+    await until(async () => expect(await lane()).toEqual([{ hung: 1, last_error: "Unavailable: no answer in 0.2 s" }]));
+    await run(org, "put", { addresses: some });
+    await until(async () => expect(await lane()).toEqual([{ hung: 0, last_error: "DirectoryBusy: busy" }]));
+    await until(async () => expect(await claims(other)).toEqual([org]));
+    // What the bucket asked for, and no wait for one of the 16.
+    const waited = at[2]! - at[1]!;
+    expect([waited >= 690, waited < 700 + 600]).toEqual([true, true]);
+  });
+
+  it("a run writes so many points at most", async () => {
+    const [org, { some }] = [fresh(), spread(5)];
+    const seen = points(org);
+    INDEX_SENDER.runPoints = 2;
+    network(org, async () => ({ ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 60_000 }) as unknown as Awaited<ReturnType<Receive>>);
+    await run(org, "put", { addresses: some });
+    await until(async () => expect((await said(org)).failing).toBe(5));
+    expect(seen).toHaveLength(2);
   });
 
   it("the points go under the sample rate", () => {
@@ -606,7 +641,7 @@ describe("an alarm turn that takes long", () => {
     await inside(org, (_i, s) => s.storage.setAlarm(Date.now()));
     await until(async () => expect(await turn.running()).toBe(true));
     await sleep(INDEX_SENDER.paceMs + 100);
-    expect(await inside(org, (i) => (i as unknown as { gidx: { turn: object } }).gidx.turn)).toEqual({ calls: 0, timer: undefined });
+    expect(await inside(org, (i) => (i as unknown as { gidx: { turn: object } }).gidx.turn)).toEqual({ calls: 0, points: 0, timer: undefined });
     await turn.end();
   });
 });
