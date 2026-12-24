@@ -103,6 +103,11 @@ interface Written {
   /** The language's own objects that the app gives a member: `Date.now = ...`. */
   patched: Set<string>;
 }
+/** The variables that some code reads, and those that it changes. */
+export interface Outline {
+  sees: ReadonlySet<ts.Node>;
+  changes: ReadonlyMap<ts.Node, string>;
+}
 /** What is put in an object, and where it goes. */
 interface Fills {
   put: ts.Expression[];
@@ -194,6 +199,61 @@ export class Database {
     this.known.set(n, all);
     return all;
   }
+  /**
+   * The variables that `n` reads and those that it changes, as `of` has them, without those that only a run of a function below has.
+   * Made of what each function that `n` calls says of itself, once for each: for who asks it of many calls (races.ts), where `of`
+   * would go through all that is below each of them.
+   */
+  outline(n: ts.Node): Outline {
+    const hit = this.outlines.get(n);
+    if (hit) return hit;
+    const { depth } = this;
+    this.above.set(n, this.depth++);
+    let low = depth;
+    const own = this.ownOf(n);
+    const sees = new Set<ts.Node>();
+    const changes = new Map<Held, string>(own.changes);
+    for (const d of own.sees) if (typeof d !== "string") sees.add(d);
+    for (const b of own.runs) {
+      const at = this.above.get(b);
+      if (at !== undefined) {
+        low = Math.min(low, at); // (it is among what it calls)
+        continue;
+      }
+      const below = this.outline(b);
+      low = Math.min(low, this.low);
+      const f = b.parent;
+      for (const d of below.sees) if (!this.isLeftIn(d, f)) sees.add(d);
+      for (const [d, how] of below.changes) {
+        if ((ts.isParameter(d) ? d.parent : d) !== f) {
+          if (!this.isLeftIn(d, f)) change(changes, d, how);
+        } else for (const c of own.calls) if (c.f === f) for (const e of this.argsOf(c, d)) if (e) ts.isExpression(e) ? this.changed(e, how, changes, n, true) : change(changes, e, "");
+      }
+    }
+    this.above.delete(n);
+    this.depth = depth;
+    this.low = low < depth ? low : Infinity;
+    const all = new Map<ts.Node, string>();
+    const isWhole = low < depth || this.leftBy(n, new Set([n])).size > 0;
+    if (isWhole) for (const d of this.of(n).sees) if (typeof d !== "string") sees.add(d);
+    for (const [d, how] of isWhole ? this.of(n).changes : changes) if (typeof d !== "string") all.set(d, how);
+    const out: Outline = { sees, changes: all };
+    this.outlines.set(n, out);
+    return out;
+  }
+  private readonly outlines = new Map<ts.Node, Outline>();
+  /** What is being outlined, by how far down it is, and the least of these that the last one came to again. */
+  private readonly above = new Map<ts.Node, number>();
+  private depth = 0;
+  private low = Infinity;
+  /** Whether `d` is a variable of `f` that no function in it names: it is gone with the run. */
+  isLeftIn(d: ts.Node, f: ts.Node): boolean {
+    if (!this.isIn(d, f) || !(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) || !ts.isIdentifier(d.name)) return false;
+    let is = this.alone.get(d);
+    if (is === undefined) this.alone.set(d, (is = this.fnAround(d) === f && this.a.refsOf(d).every((r) => this.fnAround(r) === f)));
+    return is;
+  }
+  private readonly alone = new Map<ts.Node, boolean>();
   /**
    * The functions that one of `seen` was made in, and is called from outside of: `hit` of `const { hit } = makeHits(LOG)`,
    * `h.hit`, `all.get(id).hit`. What such a function names of the parameters of the one that made it (`at`), or of its
