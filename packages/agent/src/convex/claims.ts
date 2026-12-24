@@ -137,7 +137,8 @@ export function approvedCalls(ctx: WritesCtx, component: AgentComponent, run: Ru
         const part = (storedMessage({ role: "tool", content: [p] }).content as MessageContentPart[])[0]!;
         return { approvalId, messageId, part: dynamic ? marked(part, { dynamic: true }) : part };
       });
-      await ctx.runMutation(component.messages.answerApprovals as never, clean({ threadId: run.threadId, runId: run.runId, requestId, results: args }) as never);
+      const { stopped } = (await ctx.runMutation(component.messages.answerApprovals as never, clean({ ...run, requestId, results: args }) as never)) as { stopped?: string };
+      if (stopped !== undefined) throw new Error(stopped);
     }
     if (failed.size) throw [...failed.values()][0];
     return left;

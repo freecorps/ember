@@ -49,6 +49,11 @@ function contentKey(m: Row): string {
   const s = encodeJsonStable([m.role, m.parts, m.status, m.error ?? null, m.model ?? null, m.provider ?? null, m.finishReason ?? null, m.usage ?? null, m.sealedAt ?? null]);
   return `${stableHash(s).toString(36)}-${s.length.toString(36)}`;
 }
+/** Why a generation has ended, if it has: its open row (`pendingId`) is not its own any more. */
+function stoppedOf(ctx: Ctx, { pendingId, runId }: { pendingId: string; runId: string }): { stopped?: string } {
+  const m = message(ctx, pendingId);
+  return m && main.owned(ctx, m._id, runId) ? {} : { stopped: m?.error ?? "The generation has ended" };
+}
 function detailsOf(ctx: ReadCtx, m: Row): Details | null {
   const d = detailsDb(ctx).get(detailsId(m._id));
   return d && d.of === contentKey(m) ? d : null;
@@ -941,8 +946,9 @@ const functions = {
     claimApproval: mutation({
       args: { threadId, runId: v.string(), pendingId: v.string(), requestId: v.string(), messageId: v.string(), approvalId: v.string(), toolCallId: v.string() },
       handler: (ctx, a): { kind: "run" } | { kind: "refused" } | { kind: "result"; part: unknown } | { stopped: string } => {
-        const mine = message(ctx, a.pendingId);
-        if (!mine || !main.owned(ctx, mine._id, a.runId)) return { stopped: mine?.error ?? "The generation has ended" };
+        const { stopped } = stoppedOf(ctx, a);
+        if (stopped !== undefined) return { stopped };
+        const mine = message(ctx, a.pendingId)!;
         const request = message(ctx, a.requestId);
         const decision = message(ctx, a.messageId);
         const said = request?.thread === mine.thread ? (contentOf(ctx, request) as unknown as Array<Decision & { toolCallId?: string }>) : [];
@@ -959,10 +965,11 @@ const functions = {
     /**
      * Puts the results of approved and denied calls in the messages that hold their decisions, before the model is given
      * them. The first result of a call stays, but for that of the generation that ran it, which takes another's place.
+     * Also what a generation that has ended ran is kept; it is told (`stopped`), and calls no model.
      */
     answerApprovals: mutation({
-      args: { threadId, runId: v.string(), requestId: v.string(), results: v.array(v.object({ approvalId: v.string(), messageId: v.string(), part: vToolResultPart })) },
-      handler: (ctx, a) => {
+      args: { threadId, runId: v.string(), pendingId: v.string(), requestId: v.string(), results: v.array(v.object({ approvalId: v.string(), messageId: v.string(), part: vToolResultPart })) },
+      handler: (ctx, a): { stopped?: string } => {
         const t = thread(ctx, a.threadId);
         const claims = detailsDb(ctx).get(detailsId(a.requestId))?.approvals ?? [];
         for (const { approvalId, messageId, part } of a.results) {
@@ -976,6 +983,7 @@ const functions = {
           ctx.db.patch(m._id, { parts, text: main.textOf(parts) });
           writeDetails(ctx, ctx.db.get(m._id)!, { ...(overlay ? { content: overlay } : {}), ...(fields ? { fields } : {}) });
         }
+        return stoppedOf(ctx, a);
       },
     }),
 

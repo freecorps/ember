@@ -372,6 +372,8 @@ function setup(...outputs: (Content | Error)[]) {
   };
   return s;
 }
+/** The claims of each message that asked, as its row has them. */
+const stored = () => h.sql('SELECT "_json" FROM "agent$messageDetails"').flatMap((r) => { const { approvals } = JSON.parse(r._json as string); return approvals ? [approvals as object[]] : []; });
 const STARTED = { type: "error-text", value: "This approved call was started by an earlier generation that saved no result, so it was not run again. It may have taken effect." };
 
 describe("retryReply.test.ts", () => {
@@ -477,7 +479,7 @@ describe("approvalClaims.test.ts", () => {
       const r = mutation((ctx) => ctx.runMutation(c.generations.begin, { threadId, promptMessageId: messageId, replyKey: key, messages: [] })) as { runId: string; pending: MessageDoc };
       const run = { threadId, runId: r.runId };
       const part = (toolCallId: string, value: string) => ({ type: "tool-result" as const, toolCallId, toolName: "place", output: { type: "text" as const, value } });
-      const answers = (...results: Array<[approvalId: string, toolCallId: string, value: string]>) => mutation((ctx) => ctx.runMutation(c.messages.answerApprovals, { ...run, requestId, results: results.map(([approvalId, toolCallId, value]) => ({ approvalId, messageId, part: part(toolCallId, value) })) }));
+      const answers = (...results: Array<[approvalId: string, toolCallId: string, value: string]>) => mutation((ctx) => ctx.runMutation(c.messages.answerApprovals, { ...run, pendingId: r.pending._id, requestId, results: results.map(([approvalId, toolCallId, value]) => ({ approvalId, messageId, part: part(toolCallId, value) })) }));
       return { claim: () => mutation((ctx) => ctx.runMutation(c.messages.claimApproval, { ...run, pendingId: r.pending._id, requestId, messageId, approvalId: "a0", toolCallId: "c0" })), answers, answer: (value: string) => answers(["a0", "c0", value]) };
     };
     return { threadId, begin, results: () => resultsIn(docs(threadId)).map((p) => p.output!.value) };
@@ -517,5 +519,358 @@ describe("approvalClaims.test.ts", () => {
     mutation((ctx) => ctx.runMutation(c.threads.deleteAllForThreadIdAsync, { threadId }));
     await h.tick();
     for (const t of ["messages", "messageDetails"]) expect(h.sql(`SELECT * FROM "agent$${t}"`)).toEqual([]);
+  });
+});
+
+// ------------------------------------------------------------------------------------------- this entry's own
+
+describe("an approved tool runs once, whatever dies", () => {
+  /** What becomes of one write of an action: the action dies at it, or it fails, or it is made and its answer is lost. */
+  type Mode = "dies" | "throws" | "lost";
+  /** Runs `f`, and cuts its `nth` write called `at`. Resolves when the action ended, or died there. */
+  function cutAt(at: string, nth: number, mode: Mode, f: (ctx: ActionCtx) => Promise<unknown>): Promise<unknown> {
+    let n = 0;
+    let lost = false;
+    return new Promise((done) => {
+      before = (name) => {
+        if (name !== at || ++n !== nth) return undefined;
+        if (mode === "lost") return void (lost = true);
+        if (mode === "throws") return Promise.reject(new Error("cut"));
+        done("died");
+        return new Promise(() => {});
+      };
+      const lossy = (ctx: ActionCtx): ActionCtx => ({
+        ...ctx,
+        runMutation: (async (ref: never, args: object) => {
+          const r = await ctx.runMutation(ref, ...([args] as never));
+          if (!lost) return r;
+          lost = false;
+          throw new Error("cut");
+        }) as never,
+      });
+      action((ctx) => f(lossy(ctx))).then(() => done("ended"), (e) => done(e instanceof Error ? e.message : e));
+    }).finally(() => void (before = () => undefined));
+  }
+  type S = ReturnType<typeof setup>;
+  const generates = (s: S, args: object) => (ctx: ActionCtx): Promise<unknown> => s.agent.generateText(ctx, { threadId: s.threadId }, args);
+  const streams = (s: S, args: object) => async (ctx: ActionCtx): Promise<unknown> => {
+    const r = await s.agent.streamText(ctx, { threadId: s.threadId }, { ...args, onError: () => {} }, NOW);
+    await r.consumeStream();
+    return r.text;
+  };
+  const RESULT = { type: "text", value: "guarded" };
+  /** How many calls were begun, of each message that asked. */
+  const claims = () => stored().map((x) => x.length);
+
+  // `runs`: how often the tool ran in all, and `told`: what the model of the generation after the cut is told of it.
+  const cuts: Array<[at: string, nth: number, mode: Mode, runs: number, told: object]> = [
+    ["generations:begin", 1, "dies", 1, RESULT],
+    ["generations:begin", 1, "throws", 1, RESULT],
+    ["generations:begin", 1, "lost", 1, RESULT],
+    ["messages:claimApproval", 1, "dies", 1, RESULT],
+    ["messages:claimApproval", 1, "throws", 1, RESULT],
+    ["messages:claimApproval", 1, "lost", 0, STARTED],
+    ["messages:answerApprovals", 1, "dies", 1, STARTED],
+    ["messages:answerApprovals", 1, "throws", 1, STARTED],
+    ["messages:answerApprovals", 1, "lost", 1, RESULT],
+    ["generations:saveStep", 1, "dies", 1, RESULT],
+    ["generations:saveStep", 1, "throws", 1, RESULT],
+    ["generations:saveStep", 1, "lost", 1, RESULT],
+  ];
+  describe.each([["generateText", generates], ["streamText", streams]] as const)("%s", (_, run) => {
+    test.each(cuts)("%s, number %i, %s", async (at, nth, mode, runs, told) => {
+      const s = setup(call("guarded"), text("Done"), text("Done"));
+      await s.generate();
+      const decided = s.decide();
+      const end = await cutAt(at, nth, mode, run(s, decided));
+      expect(end).toEqual(mode === "dies" ? "died" : expect.anything());
+      // The decision, and then the prompt it answers: neither runs it again.
+      expect(await s.generate(decided)).toBe("Done");
+      expect(s.counts.guarded).toBe(runs);
+      expect(s.told()).toEqual([told]);
+      expect(s.results()).toEqual([told]);
+      const { model } = s.counts;
+      expect(await s.generate(decided)).toBe("Done");
+      expect(s.counts).toEqual({ model, guarded: runs });
+      expect(claims()).toEqual([1]);
+    });
+
+    test("the action dies in the tool", async () => {
+      const s = setup(call("guarded"), text("Done"));
+      await s.generate();
+      const decided = s.decide();
+      let ran = 0;
+      const dies = new Promise<void>((died) => {
+        const guarded = createTool({ inputSchema: z.object({}), needsApproval: true, execute: () => (ran++, died(), new Promise<string>(() => {})) });
+        void action(run(s, { ...decided, tools: { guarded } })).catch(() => {});
+      });
+      await dies;
+      expect(claims()).toEqual([1]);
+      expect(await s.generate(decided)).toBe("Done");
+      expect([ran, s.counts.guarded, s.told()]).toEqual([1, 0, [STARTED]]);
+    });
+  });
+
+  test("two continuations at once: the claim tells one to run the tool and the other not to", async () => {
+    const s = setup(call("guarded"), text("Second"), text("Third"));
+    await s.generate();
+    const decided = s.decide();
+    let finish!: (x: string) => void;
+    let begun!: () => void;
+    const running = new Promise<void>((r) => (begun = r));
+    const slow = { guarded: createTool({ inputSchema: z.object({}), needsApproval: true, execute: () => (begun(), new Promise<string>((r) => (finish = r))) }) };
+    const first = s.call({ ...decided, tools: slow }).then(() => "ended", (e: Error) => e.message);
+    await running;
+    expect(await s.generate(decided)).toBe("Second");
+    expect([s.counts.guarded, s.told()]).toEqual([0, [STARTED]]);
+    // The first was ended by the second, and what its tool did is kept: it is what a later model is told.
+    finish("late");
+    expect(await first).toMatch(/Restarting/);
+    expect(s.counts.model).toBe(2);
+    expect(s.results()).toEqual([{ type: "text", value: "late" }]);
+    await s.generate({ ...decided, regenerate: true });
+    expect([s.counts.guarded, s.told()]).toEqual([0, [{ type: "text", value: "late" }]]);
+  });
+
+  test("two continuations that come to the claim together", async () => {
+    const s = setup(call("guarded"), text("Done"), text("Done"));
+    await s.generate();
+    const decided = s.decide();
+    let go!: () => void;
+    const both = new Promise<void>((r) => (go = r));
+    let arrived = 0;
+    before = (name) => {
+      if (name !== "messages:claimApproval") return undefined;
+      if (++arrived === 2) go();
+      return both;
+    };
+    const ends = await Promise.allSettled([s.generate(decided), s.generate(decided, s.make("b"))]);
+    expect([arrived, s.counts.guarded]).toEqual([2, 1]);
+    expect(ends.map((e) => e.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(s.results()).toEqual([RESULT]);
+  });
+
+  test("two calls of one step, one of which was begun: only the other runs", async () => {
+    const s = setup([...call("guarded", "g1"), ...call("guarded", "g2")], text("Done"));
+    await s.generate();
+    const [a, b] = s.ids() as [string, string];
+    s.decide(true, a);
+    const decided = s.decide(true, b);
+    await cutAt("messages:claimApproval", 2, "dies", generates(s, decided));
+    await s.generate(decided);
+    expect(s.results()).toEqual(expect.arrayContaining([STARTED, RESULT]));
+    expect(s.counts.guarded).toBe(2);
+  });
+
+  test("the call made again at the first prompt goes on from the decision, and runs the tool once", async () => {
+    const s = setup(call("guarded"), text("Done"), text("Done"));
+    await s.generate();
+    const decided = s.decide();
+    expect(await s.generate()).toBe("Done");
+    expect([s.counts, s.told()]).toEqual([{ model: 2, guarded: 1 }, [RESULT]]);
+    await s.generate(decided);
+    await s.generate();
+    expect(s.counts.guarded).toBe(1);
+    expect(claims()).toEqual([1]);
+  });
+
+  test("a decision deleted and given again doesn't run the tool again", async () => {
+    const s = setup(call("guarded"), text("Done"), text("Again"));
+    await s.generate();
+    const first = s.decide();
+    await s.generate(first);
+    mutation((ctx) => s.agent.deleteMessages(ctx, { messageIds: docs(s.threadId).filter((m) => m.stepOrder > 1).map((m) => m._id) }));
+    const second = s.decide();
+    expect(second).not.toEqual(first);
+    expect(await s.generate(second)).toBe("Again");
+    expect([s.counts.guarded, s.told()]).toEqual([1, [STARTED]]);
+  });
+
+  test("an app's change of the message that asked keeps what was begun", async () => {
+    const s = setup(call("guarded"), text("Done"));
+    await s.generate();
+    const decided = s.decide();
+    await cutAt("messages:answerApprovals", 1, "dies", generates(s, decided));
+    const request = docs(s.threadId).find((m) => requestsIn([m]).length)!;
+    mutation((ctx) => ctx.runMutation(c.messages.updateMessage, { messageId: request._id, patch: { message: request.message!, status: "success" } }));
+    expect(claims()).toEqual([1]);
+    await s.generate(decided);
+    expect([s.counts.guarded, s.told()]).toEqual([1, [STARTED]]);
+  });
+
+  test("a tool that failed is not run again: the model is told why", async () => {
+    const s = setup(call("guarded"), text("Sorry"), text("Sorry"));
+    await s.generate();
+    const decided = s.decide();
+    let ran = 0;
+    const tools = { guarded: createTool({ inputSchema: z.object({}), needsApproval: true, execute: async (): Promise<string> => { ran++; throw new Error("no such file"); } }) };
+    await s.generate({ ...decided, tools });
+    await s.generate({ ...decided, tools, regenerate: true });
+    expect([ran, s.told()]).toEqual([1, [{ type: "error-text", value: "Error: no such file" }]]);
+  });
+
+  describe("agent.start", () => {
+    test("runs the tool of the first call of the AI SDK, and refuses a second one on its args", async () => {
+      const s = setup(call("guarded"), text("Done"), text("Twice"));
+      await s.generate();
+      const decided = s.decide();
+      await action(async (ctx) => {
+        const g = await s.agent.start(ctx, decided, { threadId: s.threadId });
+        const r = await generateText(g.args as never);
+        await g.save({ step: r.steps.at(-1)! as never });
+        await expect(generateText(g.args as never)).rejects.toThrow(/run one AI SDK call/);
+      });
+      expect(s.counts).toEqual({ model: 2, guarded: 1 });
+      expect(s.results()).toEqual([RESULT]);
+    });
+
+    test("with a prepareStep of the caller's own, the result is saved with the step", async () => {
+      const s = setup(call("guarded"), text("Done"));
+      await s.generate();
+      const decided = s.decide();
+      await action(async (ctx) => {
+        const g = await s.agent.start(ctx, decided, { threadId: s.threadId });
+        const r = await generateText({ ...g.args, prepareStep: () => ({}) } as never);
+        await g.save({ step: r.steps.at(-1)! as never });
+      });
+      expect([s.counts.guarded, s.results(), s.rows().at(-1)]).toEqual([1, [RESULT], ["assistant", "success", "Done"]]);
+      expect(resultsIn(docs(s.threadId))).toHaveLength(1);
+    });
+  });
+});
+
+describe("what is asked, and said since", () => {
+  test("needsApproval is asked with the input and the ctx, once per request, and says whether the call waits", async () => {
+    const asked: unknown[] = [];
+    const s = setup([...call("pay", "p1", '{"amount":5}'), ...call("pay", "p2", '{"amount":500}')], text("Done"));
+    const pay = createTool({ inputSchema: z.object({ amount: z.number() }), needsApproval: async (ctx, { amount }, o) => (asked.push([ctx.threadId === s.threadId, amount, o.toolCallId]), amount > 100), execute: async (_ctx, { amount }) => `paid ${amount}` });
+    await s.generate({ tools: { pay } });
+    expect(asked).toEqual([[true, 5, "p1"], [true, 500, "p2"]]);
+    expect(s.ids()).toHaveLength(1);
+    expect(s.results()).toEqual([{ type: "text", value: "paid 5" }]);
+    await s.generate({ ...s.decide(), tools: { pay } });
+    expect(s.results()).toEqual([{ type: "text", value: "paid 5" }, { type: "text", value: "paid 500" }]);
+  });
+
+  test("needsApproval that throws at the request fails the generation, and the tool does not run", async () => {
+    const s = setup(call("guarded"), call("guarded"), text("Done"));
+    const tools = { guarded: s.guard({ needsApproval: () => { throw new Error("policy down"); } }) };
+    await expect(s.generate({ tools })).rejects.toThrow("policy down");
+    expect([s.counts.guarded, s.ids(), s.rows().at(-1)![1]]).toEqual([0, [], "failed"]);
+    await s.generate();
+    await s.generate(s.decide());
+    expect(s.counts.guarded).toBe(1);
+  });
+
+  test("needsApproval that throws at the continuation fails it before the tool is begun: the same call again runs it", async () => {
+    const s = setup(call("guarded"), text("Done"));
+    await s.generate();
+    const decided = s.decide();
+    const names: string[] = [];
+    before = (name) => void names.push(name);
+    await expect(s.generate({ ...decided, tools: { guarded: s.guard({ needsApproval: () => { throw new Error("policy down"); } }) } })).rejects.toThrow("policy down");
+    expect(names).not.toContain("messages:claimApproval");
+    expect(s.counts).toEqual({ model: 1, guarded: 0 });
+    expect(await s.generate(decided)).toBe("Done");
+    expect([s.counts.guarded, s.results()]).toEqual([1, [{ type: "text", value: "guarded" }]]);
+  });
+
+  test.each<[string, (s: ReturnType<typeof setup>) => object]>([
+    ["needsApproval now says that none is needed", (s) => ({ tools: { guarded: s.guard({ needsApproval: async () => false }) } })],
+    ["the tool has no needsApproval any more", (s) => ({ tools: { guarded: s.guard({ needsApproval: undefined }) } })],
+    ["toolApproval still asks the user", () => ({ toolApproval: { guarded: "user-approval" } })],
+    ["toolApproval now approves", () => ({ toolApproval: () => "approved" })],
+  ])("the user's yes stands when %s", async (_, now) => {
+    const s = setup(call("guarded"), text("Done"));
+    await s.generate();
+    await s.generate({ ...s.decide(), ...now(s) });
+    expect([s.counts.guarded, s.results()]).toEqual([1, [{ type: "text", value: "guarded" }]]);
+  });
+
+  test("a toolApproval that now denies stands over the user's yes, and nothing is begun", async () => {
+    const s = setup(call("guarded"), text("Not allowed"));
+    await s.generate();
+    await s.generate({ ...s.decide(), toolApproval: () => ({ type: "denied", reason: "closed" }) });
+    expect([s.counts.guarded, s.told()]).toEqual([0, [{ type: "execution-denied", reason: "closed" }]]);
+  });
+
+  test("the user's no is not asked about again, and no policy runs the tool", async () => {
+    const s = setup(call("guarded"), text("OK"));
+    await s.generate();
+    await s.generate({ ...s.decide(false), toolApproval: () => "approved", tools: { guarded: s.guard({ needsApproval: false }) } });
+    expect([s.counts.guarded, s.told()]).toEqual([0, [expect.objectContaining({ type: "execution-denied" })]]);
+  });
+
+  test("toolApproval denies or approves at once: nothing waits for the user", async () => {
+    const s = setup([...call("guarded", "g1"), ...call("lookup", "l1")], text("Done"));
+    await s.generate({ toolApproval: { guarded: "approved", lookup: "denied" } });
+    expect(s.counts).toEqual({ model: 2, guarded: 1 });
+    expect(s.told()).toEqual(expect.arrayContaining([{ type: "text", value: "guarded" }, expect.objectContaining({ type: "execution-denied" })]));
+  });
+
+  test('with saveMessages "none" a stored yes runs nothing, as nothing could claim it: the model is told it was denied', async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const s = setup(call("guarded"), text("Hm"), text("Done"));
+    await s.generate();
+    const decided = s.decide();
+    const n = docs(s.threadId).length;
+    await s.generate(decided, s.agent, { storageOptions: { saveMessages: "none" } });
+    expect([s.counts.guarded, docs(s.threadId).length]).toEqual([0, n]);
+    await s.generate(decided);
+    expect(s.counts.guarded).toBe(1);
+    warn.mockRestore();
+  });
+
+  test("generate, which starts a durable turn in Convex, is refused before anything is saved", async () => {
+    const s = setup(call("guarded"));
+    await s.generate();
+    const [approvalId] = s.ids() as [string];
+    const n = docs(s.threadId).length;
+    for (const k of ["approveToolCall", "denyToolCall"] as const) expect(() => mutation((ctx) => s.agent[k](ctx, { threadId: s.threadId, approvalId, generate: {} } as never))).toThrow(/generate is not supported/);
+    expect(docs(s.threadId)).toHaveLength(n);
+  });
+
+  test("an answer is for its own thread only", async () => {
+    const s = setup(call("guarded"));
+    await s.generate();
+    const other = mutation((ctx) => createThread(ctx, c, { userId: "u" }));
+    expect(() => mutation((ctx) => s.agent.approveToolCall(ctx, { threadId: other, approvalId: s.ids()[0]! }))).toThrow(/was not found in the last 100 messages/);
+  });
+});
+
+describe("nothing of an approval stays behind", () => {
+  /** A thread whose approved call ran, with a secret in the input, the reason and the result. */
+  async function filled() {
+    const s = setup(call("pay", "p1", '{"to":"SECRET"}'), text("Done"), text("Denied"));
+    const pay = createTool({ inputSchema: z.object({ to: z.string() }), needsApproval: true, execute: async (_ctx, { to }) => `paid ${to}` });
+    await s.generate({ tools: { pay } });
+    const { messageId } = mutation((ctx) => s.agent.approveToolCall(ctx, { threadId: s.threadId, approvalId: s.ids()[0]!, reason: "SECRET reason" }));
+    await s.generate({ promptMessageId: messageId, tools: { pay } });
+    return s;
+  }
+  const rows = () => ["messages", "messageDetails"].flatMap((t) => h.sql(`SELECT * FROM "agent$${t}"`));
+  test("a claim says none of what was asked", async () => {
+    await filled();
+    expect(stored()).toEqual([[{ approvalId: expect.any(String), run: expect.any(String) }]]);
+  });
+  test.each<[string, (s: Awaited<ReturnType<typeof filled>>) => unknown]>([
+    ["its messages", (s) => mutation((ctx) => s.agent.deleteMessages(ctx, { messageIds: docs(s.threadId).map((m) => m._id) }))],
+    ["a range", (s) => mutation((ctx) => s.agent.deleteMessageRange(ctx, { threadId: s.threadId, startOrder: 0, endOrder: 5 }))],
+    ["its thread", (s) => mutation((ctx) => ctx.runMutation(c.threads.deleteAllForThreadIdAsync, { threadId: s.threadId }))],
+    ["its user", () => mutation((ctx) => ctx.runMutation(c.users.deleteAllForUserIdAsync, { userId: "u" }))],
+  ])("deleted with %s", async (_, remove) => {
+    const s = await filled();
+    expect(JSON.stringify(rows())).toContain("SECRET");
+    remove(s);
+    await h.tick();
+    expect(rows()).toEqual([]);
+  });
+  test("a decision whose request is gone runs nothing", async () => {
+    const s = setup(call("guarded"), text("Hm"));
+    await s.generate();
+    const decided = s.decide();
+    mutation((ctx) => s.agent.deleteMessage(ctx, { messageId: docs(s.threadId).find((m) => requestsIn([m]).length)!._id }));
+    await expect(s.generate(decided)).rejects.toThrow(/requires one complete request message/);
+    expect(s.counts).toEqual({ model: 1, guarded: 0 });
   });
 });
