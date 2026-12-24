@@ -122,10 +122,20 @@ export class FileRewriter {
     else if (!type) for (const s of list) if (s.local === local) s.type = false;
     this.adds.set(module, list);
   }
+  /** Whether a word is in the file, for whatever it is there. */
+  private hasWord(word: string): boolean {
+    return new RegExp(`(^|[^\\w$])${word.replace(/\$/g, "\\$")}($|[^\\w$])`).test(this.sf.text);
+  }
+  /** `base`, `base2`, …: the first that neither the file nor `used` has. */
+  private unusedName(base: string, used: ReadonlySet<string>): string {
+    let name = base;
+    for (let n = 2; used.has(name) || this.hasWord(name); n++) name = `${base}${n}`;
+    return name;
+  }
   /** The local name for an added import: `imported`, or `ember<Imported>` when the file already uses the word. */
   private freeName(module: string, imported: string): string {
     if (this.adds.get(module)?.some((s) => s.imported === imported)) return this.adds.get(module)!.find((s) => s.imported === imported)!.local;
-    return new RegExp(`(^|[^\\w$])${imported}($|[^\\w$])`).test(this.sf.text) ? `ember${imported[0]!.toUpperCase()}${imported.slice(1)}` : imported;
+    return this.hasWord(imported) ? `ember${imported[0]!.toUpperCase()}${imported.slice(1)}` : imported;
   }
   /**
    * Makes `imported` of the output's module `module` (from the functions directory, `_generated/server`) usable in this
@@ -1016,13 +1026,22 @@ export class FileRewriter {
     return this.sf.statements.some((s) => ts.isImportDeclaration(s) && !!s.importClause?.namedBindings && ts.isNamedImports(s.importClause.namedBindings) && s.importClause.namedBindings.elements.some((x) => x.name.text === name));
   }
 
+  /** Whether the `change` of a trigger is `any`, or its documents are (`new Triggers<any>()`). */
+  private isAnyChange(p: ts.ParameterDeclaration | undefined): boolean {
+    const isAny = (t: ts.Type | undefined): boolean => !!t && !!(t.flags & ts.TypeFlags.Any);
+    const { checker } = this.a;
+    const t = p && checker.getTypeAtLocation(p);
+    const doc = t && !isAny(t) ? checker.getPropertyOfType(t, "newDoc") : undefined;
+    return isAny(t) || (!!doc && isAny(checker.getTypeOfSymbolAtLocation(doc, p!)));
+  }
+
   /** `triggers.register("table", fn)` → `export const tableTrigger = fn` (listed in the generated ember/triggers.ts). */
   private triggerRegistrations(): void {
     const sf = this.sf;
     // (In the order they are registered: a loop registers where it is, not where its function is written.)
     const at = (r: { call: ts.Node; loop?: RegisterLoop }) => (r.loop?.loop ?? r.call).pos;
     const regs = this.a.triggerRegistrations.filter((r) => r.call.getSourceFile() === sf).sort((x, y) => at(x) - at(y));
-    const used = new Map<string, number>();
+    const used = new Set<string>();
     const registries = new Set<ts.Symbol>();
     const looped: string[] = [];
     for (const r of regs) {
@@ -1033,10 +1052,8 @@ export class FileRewriter {
         this.find(r.call, "manual", "trigger", `triggers.register("${r.table}", …): not a top-level registration with an inline function; move it to ember/triggers.ts (defineTriggers) by hand`);
         continue;
       }
-      const base = `${r.table.replace(/[^A-Za-z0-9_$]/g, "_")}Trigger`;
-      const k = (used.get(base) ?? 0) + 1;
-      used.set(base, k);
-      const name = k === 1 ? base : `${base}${k}`;
+      const name = this.unusedName(`${r.table.replace(/[^A-Za-z0-9_$]/g, "_")}Trigger`, used);
+      used.add(name);
       const nested = !nesting(this.a).not.has(r.table);
       const wrap = nested ? "" : `${this.generatedName("trigger")}(`;
       this.st.triggers.push({ module: this.rel.replace(/\.(ts|tsx|js|mjs)$/, ""), name, table: r.table });
@@ -1089,7 +1106,9 @@ export class FileRewriter {
         if (who) this.find(fn, "manual", "trigger", `the trigger on ${on} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
         if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${on} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
       }
-      const types = ["TriggerCtx", `Change<${tables.map((t) => JSON.stringify(t)).join(" | ")}>`];
+      // (Of several tables, a field that only one has is an error in Ember's type: what had none by `any` keeps it.)
+      const isLoose = tables.length > 1 && this.isAnyChange(paramsOf(fn)[1]);
+      const types = ["TriggerCtx", isLoose ? "any" : `Change<${tables.map((t) => JSON.stringify(t)).join(" | ")}>`];
       paramsOf(fn).slice(0, 2).forEach((p, i) => {
         const t = types[i]!;
         if (p.type) this.e.replace(p.type.getStart(sf), p.type.end, t);
@@ -1100,7 +1119,7 @@ export class FileRewriter {
         }
       });
       this.addImport(`${this.prefix}_generated/server`, "TriggerCtx", true);
-      if (paramsOf(fn).length > 1) this.addImport(`${this.prefix}_generated/server`, "Change", true);
+      if (paramsOf(fn).length > 1 && !isLoose) this.addImport(`${this.prefix}_generated/server`, "Change", true);
     }
     // The registry itself goes once nothing else uses it.
     for (const s of registries) {

@@ -118,7 +118,7 @@ const HOW = {
   base: "what it is built on is not one of Convex's builders, or a constant made from one",
   zod: "it validates with zod: use `v` validators and their refinements",
   named: "its customization is not `customCtx(fn)` or `{ args, input }`, written there or in a constant that is used for nothing else",
-  triggers: "not every trigger of its `Triggers` was converted: each must be a top-level `register(\"table\", (ctx, change) => ...)`, which hands its `innerDb` to nothing, and the builder one of mutations",
+  triggers: "not every trigger of its `Triggers` was converted: each must be a `register(\"table\", (ctx, change) => ...)` at the top level, or in a function that one loop calls for each of a list of tables, which hands its `innerDb` on in no other way than `note({ db: ctx.innerDb })`, and the builder one of mutations (docs/design/txn-state.md)",
   triggersTwice: "what it is built on wraps `ctx.db` with triggers already (in Convex a write through both never ends): wrap it once",
   triggersSome: "in Convex only some of what it returns has the `ctx.db` that fires triggers (another `return`, or a `...ctx` after it), and in Ember every write does: return `triggers.wrapDB(ctx)` each time, last",
   cycle: "it is made from itself",
@@ -731,6 +731,8 @@ export function wrapsOther(a: Analysis, registry: ts.Symbol): string | undefined
 }
 
 const DB_READS = new Set(["get", "query", "normalizeId", "system"]);
+/** The same of an object that is handed on: `c.db.system.get(id)` becomes a call of `c.storage` or `c.scheduler`, which it may not have. */
+const HANDED_READS = new Set(["get", "query", "normalizeId"]);
 export interface InnerUses {
   /** Where the trigger names it. */
   at: (ts.Identifier | ts.StringLiteral)[];
@@ -753,17 +755,17 @@ export function innerUses(a: Analysis, fn: FnNode): InnerUses | undefined {
   const isCtx = (e: ts.Expression | undefined): boolean => !!e && !!param && ts.isIdentifier(skipOuter(e)) && a.symbolOf(skipOuter(e)) === param;
   const tables = new Set<string | undefined>();
   const handed: ts.PropertyAssignment[] = [];
-  const isRead = (e: ts.Expression): boolean => {
+  const isRead = (e: ts.Expression, reads: ReadonlySet<string> = DB_READS): boolean => {
     const x = outer(e);
     if (!ts.isPropertyAccessExpression(x.parent) || x.parent.expression !== x) return false;
     const name = `db.${x.parent.name.text}`;
     const call = outer(x.parent).parent;
-    if (!WRITES.has(name) || !ts.isCallExpression(call) || skipOuter(call.expression) !== x.parent) return DB_READS.has(x.parent.name.text);
+    if (!WRITES.has(name) || !ts.isCallExpression(call) || skipOuter(call.expression) !== x.parent) return reads.has(x.parent.name.text);
     tables.add(tableOf(call, name) ?? tableByType(a, call));
     return true;
   };
   /** A name that holds it. */
-  const held = (name: ts.BindingName, d: ts.Node): boolean => ts.isIdentifier(name) && !a.references.exposed(d) && a.references.of(d).every((r) => ts.isIdentifier(r) && isRead(r));
+  const held = (name: ts.BindingName, d: ts.Node, reads?: ReadonlySet<string>): boolean => ts.isIdentifier(name) && !a.references.exposed(d) && a.references.of(d).every((r) => ts.isIdentifier(r) && isRead(r, reads));
   /** `note({ db: ctx.innerDb, scheduler: ctx.scheduler }, id)`: all that `note` does with it is known. */
   const isHanded = (e: ts.Expression): boolean => {
     const p = outer(e).parent;
@@ -788,12 +790,12 @@ export function innerUses(a: Analysis, fn: FnNode): InnerUses | undefined {
     taken.add(own);
     const param = paramsOf(f)[at];
     if (!param || param.dotDotDotToken || param.initializer || usesArguments(f)) return false;
-    const pattern = (name: ts.ObjectBindingPattern): boolean => name.elements.every((x) => !x.dotDotDotToken && keyOf(x.propertyName ?? x.name) !== undefined && (keyOf(x.propertyName ?? x.name) !== key || (!x.initializer && held(x.name, x))));
+    const pattern = (name: ts.ObjectBindingPattern): boolean => name.elements.every((x) => !x.dotDotDotToken && keyOf(x.propertyName ?? x.name) !== undefined && (keyOf(x.propertyName ?? x.name) !== key || (!x.initializer && held(x.name, x, HANDED_READS))));
     if (ts.isObjectBindingPattern(param.name)) return pattern(param.name);
     return a.references.of(param).every((r) => {
       const x = outer(r);
       const up = x.parent;
-      if (ts.isPropertyAccessExpression(up) && up.expression === x) return !up.questionDotToken && (up.name.text === key ? isRead(up) || (isConst(outer(up).parent) && held((outer(up).parent as ts.VariableDeclaration).name, outer(up).parent)) : !isAssigned(up));
+      if (ts.isPropertyAccessExpression(up) && up.expression === x) return !up.questionDotToken && (up.name.text === key ? isRead(up, HANDED_READS) || (isConst(outer(up).parent) && held((outer(up).parent as ts.VariableDeclaration).name, outer(up).parent, HANDED_READS)) : !isAssigned(up));
       if (isConst(up) && up.initializer === x && ts.isObjectBindingPattern(up.name)) return pattern(up.name);
       const i = ts.isCallExpression(up) ? up.arguments.indexOf(x as ts.Expression) : -1;
       const g = i < 0 || (up as ts.CallExpression).arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : readFn(a, (up as ts.CallExpression).expression);

@@ -209,7 +209,7 @@ The codemod decides per table, over the writes the app's triggers make, those in
 | All through the wrapped `ctx.db`, or `t` has no trigger | `ctx.db`, no flag |
 | Some of each | Manual: the trigger that writes through `innerDb` refuses every write to its table, and its item names `t` |
 | Table not known (no name, and an id whose type is not `Id<"t">`), or what a builder added to `ctx` that is more than data (`ctx.put(...)`) | Counts as a write to every table with triggers |
-| In a function that is handed `{ db: ctx.innerDb, scheduler: ctx.scheduler }` | `{ db: ctx.db, … }`, and its writes count as the trigger's own through `innerDb`: the rows above decide. In this form only: the object is written in the call, with nothing but members of the trigger's `ctx`, and the function, and each that it gives the object to, only uses its members |
+| In a function that is handed `{ db: ctx.innerDb, scheduler: ctx.scheduler }` | `{ db: ctx.db, … }`, and its writes count as the trigger's own through `innerDb`: the rows above decide. In this form only: the object is written in the call, with nothing but members of the trigger's `ctx`, and the function, and each that it gives the object to, only uses its members, and no `db.system`: that becomes a call of `storage` or `scheduler`, which the object may not have |
 | `ctx.innerDb` handed on in any other way (by itself, in a constant, with `...ctx`), or to a function that keeps the object | Manual: the trigger refuses every write to its table |
 | `innerDb` in a flush | The builder is a stub |
 | `innerDb` in a handler | The function stays async and has a manual item naming the call |
@@ -365,6 +365,9 @@ const watch = (table: (typeof TABLES)[number]) => (ctx: TriggerCtx, change: Chan
 export const loansTrigger = watch("loans");
 export const holdsTrigger = trigger(watch("holds"), { nested: false });   // when the table asks for it
 ```
+
+A `change` that is `any` there, or has documents that are, stays `any`: a field of one table is an error in `Change<"loans" | "holds">`. An export is
+named `loansTrigger2`, `loansTrigger3`, … when the file has that word already.
 
 The list is texts under `as const`, and only loops go through it. The function only registers, and only the loop calls it. Any other loop, `forEach`, a list made of
 others or a function that does more keeps the whole `Triggers` manual: which tables have a trigger would be a guess.

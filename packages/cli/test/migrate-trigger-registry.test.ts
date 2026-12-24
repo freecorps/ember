@@ -12,20 +12,37 @@ let n = 0;
 const DEFS = `\nexport const guarded = customMutation(mutation, customCtx(triggers.wrapDB as any));
 export const add2 = guarded({ args: { id: v.id("docs") }, handler: async (ctx: any, { id }: any) => { await ctx.db.insert("docs", { body: "new" }); await ctx.db.insert("audit", { by: "new" }); await ctx.db.patch(id, { body: "changed" }); return 1; } } as any);\n`;
 const NEW = "const triggers = new Triggers<any>();\n";
-const run = async (source: string, files: Record<string, string> = {}) => {
+const run = async (source: string, files: Record<string, string> = {}, fns = ["add2"]) => {
   const a = await app(`registry-${++n}`, `${HEAD}${source}${DEFS}`, files);
-  const out = await compare(a, [{ fn: "add2", kind: "mutation" }]);
+  const out = await compare(a, fns.map((fn) => ({ fn, kind: "mutation" })));
   expect(holes(out)).toEqual({});
   const manual = a.r.findings.filter((f) => f.severity === "manual").map((f) => f.message);
-  return { a, out: out.add2!, manual, text: a.text };
+  return { a, out, manual, text: a.text };
 };
-/** It converts, and does in Ember what it does in Convex (`holes`: the rows too). */
-const converts = async (source: string, files?: Record<string, string>) => {
-  const r = await run(source, files);
+const host = ts.createCompilerHost({});
+const read = host.getSourceFile;
+const parsed = new Map<string, ts.SourceFile | undefined>();
+// (Each app has the same libraries.)
+host.getSourceFile = (f, ...x) => {
+  if (f.includes("/migrate-app-")) return read(f, ...x);
+  if (!parsed.has(f)) parsed.set(f, read(f, ...x));
+  return parsed.get(f);
+};
+/** The errors of Ember's types in the converted files that have triggers. */
+const typeErrors = (dir: string, files: readonly string[]): string[] => {
+  const program = ts.createProgram(files.map((f) => join(dir, "ember", f)), { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] }, host);
+  return files.flatMap((f) => ts.getPreEmitDiagnostics(program, program.getSourceFile(join(dir, "ember", f))).map((d) => `${f}: TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`));
+};
+/** It converts, has Ember's types, and does in Ember what it does in Convex (`holes`: the rows too). */
+const converts = async (source: string, files?: Record<string, string>, fns?: string[]) => {
+  const r = await run(source, files, fns);
   expect(r.manual).toEqual([]);
-  expect(r.out.converted).toEqual(r.out.original);
-  expect(r.out.original[1]).toHaveProperty("value");
+  for (const x of Object.values(r.out)) {
+    expect(x.converted).toEqual(x.original);
+    expect(x.original[1]).toHaveProperty("value");
+  }
   expect(r.text).not.toMatch(/triggers\.register|innerDb|new Triggers/);
+  expect(typeErrors(r.a.dir, ["b.ts", "triggers.ts"])).toEqual([]);
   return r;
 };
 
@@ -38,6 +55,8 @@ const refused = async (source: string) => {
 const TABLES = `const TABLES = ["docs", "audit"] as const;\n`;
 /** Notes each insert, once: what it writes itself starts with "s". */
 const FN = `async (ctx: any, change: any) => { const by = change.newDoc?.by ?? change.newDoc?.body; if (change.operation === "insert" && !by.startsWith("s")) await ctx.db.insert("audit", { by: "s " + table + " " + by }); }`;
+/** The same for `docs` alone. */
+const OF_DOCS = `async (ctx: any, change: any) => { if (change.operation === "insert") await ctx.db.insert("audit", { by: "s " + change.newDoc.body }); }`;
 const WATCH = `const watch = (table: (typeof TABLES)[number]) => triggers.register(table, ${FN});\n`;
 const LOOP = "for (const table of TABLES) watch(table);\n";
 
@@ -53,7 +72,7 @@ describe("triggers that a loop registers", () => {
   ])("%s", async (_, source) => {
     const { text, a } = await converts(`${NEW}${source}`);
     expect(text).toMatch(/export const docsTrigger = watch\("docs"\);\nexport const auditTrigger = watch\("audit"\);/);
-    expect(text).toContain(`change: Change<"docs" | "audit">`);
+    expect(text).toContain(`change: any)`);
     expect(a.r.outputs["triggers.ts"]).toMatch(/docs: \[docsTrigger\],\n {2}audit: \[auditTrigger\]/);
   }, 60_000);
   it("a list exported from another file", async () => {
@@ -72,12 +91,26 @@ describe("triggers that a loop registers", () => {
   it("that fill what a builder keeps for them", async () => {
     await check("registry-loop", { source: lend(input(), `const watch = (table: "docs") => triggers.register(table, async (ctx: any, change: any) => { if (isNew(change)) ctx.touched.add(change.newDoc!.body); });\nfor (const table of ["docs"] as const) watch(table);\n${INDEX}`), has: [`export const docsTrigger = watch("docs");`, "ctx.txn.get(touchedState).add("] });
   }, 60_000);
-  it("what it writes has the types of Ember", async () => {
-    const { a } = await converts(`${NEW}${TABLES}const note = async (c: Pick<MutationCtx, "db" | "scheduler">, by: string) => { await c.db.insert("audit", { by: "s " + by }); };\nconst watch = (table: (typeof TABLES)[number]): void => { triggers.register(table, async (ctx, change) => { if (change.operation === "insert") await note({ db: ctx.innerDb, scheduler: ctx.scheduler }, table); }); };\n${LOOP}`);
-    const files = ["b.ts", "triggers.ts"].map((f) => join(a.dir, "ember", f));
-    const program = ts.createProgram(files, { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, customConditions: ["@freecorps/ember-source"], types: [] });
-    const errors = files.flatMap((f) => ts.getPreEmitDiagnostics(program, program.getSourceFile(f)).map((d) => `TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`));
-    expect(errors).toEqual([]);
+  it("whose `change` has the types of its tables", async () => {
+    const { text } = await converts(`const triggers = new Triggers<DataModel>();\n${TABLES}const note = async (c: Pick<MutationCtx, "db" | "scheduler">, by: string) => { await c.db.insert("audit", { by: "s " + by }); };\nconst watch = (table: (typeof TABLES)[number]): void => { triggers.register(table, async (ctx, change) => { if (change.operation === "insert") await note({ db: ctx.innerDb, scheduler: ctx.scheduler }, table); }); };\n${LOOP}`.replace(/^/, 'import type { DataModel } from "./_generated/dataModel";\n'));
+    expect(text).toContain(`change: Change<"docs" | "audit">`);
+  }, 60_000);
+  // (Each reads a field that one of the tables does not have.)
+  it.each([
+    ["is `any`", "change: any"],
+    ["is of documents that are", "change"],
+    ["is of documents that are, by its type", "change: Change<any, any, any>"],
+  ])("whose `change` %s: it stays `any`", async (_, change) => {
+    const { text } = await converts(`import type { Change } from "convex-helpers/server/triggers";\n${NEW}${TABLES}const watch = (table: (typeof TABLES)[number]) => triggers.register(table, async (ctx, ${change}) => { const text = change.newDoc?.body ?? change.newDoc?.by; if (text === "new" && change.operation === "insert") await ctx.db.insert("audit", { by: "s " + table }); });\n${LOOP}`);
+    expect(text).toContain("change: any)");
+  }, 60_000);
+  it.each<[what: string, source: string, has: RegExp]>([
+    ["the function of the loop", `${TABLES}${WATCH}${LOOP}`.replace(/\bwatch\b/g, "auditTrigger"), /export const docsTrigger = auditTrigger\("docs"\);\nexport const auditTrigger2 = auditTrigger\("audit"\);/],
+    ["something else", `export const docsTrigger = 1;\n${TABLES}${WATCH}${LOOP}`, /export const docsTrigger2 = watch\("docs"\);/],
+    ["what a second one would have", `const docsTrigger2 = "x";\nexport const both = [docsTrigger2];\nconst watch = (table: "docs") => triggers.register(table, ${OF_DOCS});\nfor (const table of ["docs", "docs"] as const) watch(table);\n`, /export const docsTrigger = watch\("docs"\);\nexport const docsTrigger3 = watch\("docs"\);/],
+    ["something else, of one that no loop registers", `export const docsTrigger = 1;\ntriggers.register("docs", ${OF_DOCS});\n`, /export const docsTrigger2 = \(ctx/],
+  ])("the name of a trigger is not the one of %s", async (_, source, has) => {
+    expect((await converts(`${NEW}${source}`)).text).toMatch(has);
   }, 60_000);
   it("and that cannot be converted: it refuses once, for all of its tables", async () => {
     const r = await refused(`${NEW}${TABLES}const watch = (table: (typeof TABLES)[number]) => triggers.register(table, async (ctx: any, change: any) => { if (change.operation === "insert" && ctx.role !== "x" && change.newDoc.body === "new") await ctx.db.insert("audit", { by: "s " + table }); });\n${LOOP}`);
@@ -136,7 +169,7 @@ describe("`innerDb` handed on in an object", () => {
     await converts(`${NEW}${TABLES}const note = async (c: ${PICK}, by: string) => { await c.db.insert("audit", { by: "s " + by }); };\nconst watch = (table: (typeof TABLES)[number]) => triggers.register(table, async (ctx: any, change: any) => { if (change.operation === "insert") await note(${OBJ}, table); });\n${LOOP}`);
   }, 60_000);
   it("a function that mutations call too: there the triggers run", async () => {
-    await converts(noting(`const note = async (c: ${PICK}, by: string) => { await c.db.insert("audit", { by: "s " + by }); };`, OBJ).replace(`if (change.operation === "insert") await note(`, `if (change.operation === "insert" && change.newDoc.body !== "by hand") await note(`) + `export const byHand = customMutation(mutation, customCtx(triggers.wrapDB as any))({ args: {}, handler: async (ctx: any) => { await note(ctx, "x"); return 1; } } as any);\n`);
+    await converts(noting(`const note = async (c: ${PICK}, by: string) => { await c.db.insert("audit", { by: "s " + by }); };`, OBJ).replace(`if (change.operation === "insert") await note(`, `if (change.operation === "insert" && change.newDoc.body !== "by hand") await note(`) + `export const byHand = customMutation(mutation, customCtx(triggers.wrapDB as any))({ args: { id: v.id("docs") }, handler: async (ctx: any) => { await note(ctx, "x"); return 1; } } as any);\n`, undefined, ["add2", "byHand"]);
   }, 60_000);
 
   const NOTE = `const note = async (c: any, by: string) => { await c.db.insert("audit", { by: "s " + by }); };`;
@@ -145,6 +178,8 @@ describe("`innerDb` handed on in an object", () => {
     ["with another object in it", NOTE, `{ ...ctx, db: ctx.innerDb }`],
     ["with a member that is not of the `ctx`", NOTE, `{ db: ctx.innerDb, change }`],
     ["held in a constant first", `${NOTE}\nconst keep = <T,>(x: T): T => x;`, `keep(${OBJ})`],
+    ["the function asks for a file", `const note = async (c: ${PICK}, by: string) => { const meta = await c.db.system.get("_storage", by as never); await c.db.insert("audit", { by: "s " + (meta ? "file" : "none") }); };`],
+    ["the function asks for a job, by a name of it", `const note = async (c: ${PICK}, by: string) => { const { db } = c; await db.insert("audit", { by: "s " + ((await db.system.get("_scheduled_functions", by as never)) ? "job" : "none") }); };`],
     ["the function keeps it", `const kept: any[] = [];\nconst note = async (c: any, by: string) => { kept.push(c); await c.db.insert("audit", { by: "s " + by }); };`],
     ["the function gives the database on", `const put = async (db: any, by: string) => { await db.insert("audit", { by }); };\nconst note = async (c: ${PICK}, by: string) => { await put(c.db, "s " + by); };`],
     ["the function reads it by a name that is not written there", `const K = "db" as string;\nconst note = async (c: any, by: string) => { await c[K].insert("audit", { by: "s " + by }); };`],
