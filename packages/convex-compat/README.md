@@ -95,7 +95,10 @@ What is not the same as in Convex, and is not refused either:
 - **`ConvexError`.** `e instanceof ConvexError` and `e.data` hold for the errors that a function throws with
   `defineErrors`, which `ember migrate convex` makes of `throw new ConvexError(data)`. `e.name` is `"EmberError"`, and
   `e.code` is there too. Other error messages are Ember's, not Convex's.
-- **Bytes** come back as `Uint8Array`, not as `ArrayBuffer`. An argument may be either.
+- **Bytes** come back as `Uint8Array`, not as `ArrayBuffer`. An argument may be either; to Ember's own `useQuery`, only
+  a `Uint8Array`. For the rest, Ember's own hooks below `ConvexProvider` are held to what these are: an argument that
+  Convex refuses (a `Date`, a `Map`, `undefined` in a list) is refused, and `useConvexConnectionState` and the question
+  before leaving the page know of their calls.
 - **Mutations to two shards** may run in another order than they were called. In one shard they run in call order.
   `await` the first when the second, in another shard, needs it.
 - **Actions** go over HTTP. One that is called without a connection waits for it, as on Convex, and one that was sent and
