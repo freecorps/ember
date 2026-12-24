@@ -43,7 +43,7 @@ export type ProjectionSourceOptions = {
 /** The longest that a mark waits after a start, beside its window: a clock that was ahead at a commit must not leave a row waiting for days. */
 export const PROJECTION_WAIT_MS = 60_000;
 
-/** A run that `begin` allowed. `counted`: its failure is on disk already. `again`: a call of it was answered `held`. */
+/** A run that `begin` allowed. `counted`: its failure is on disk already. `again`: a call of it, or the last one of the run before, was answered `held`. */
 type Run = { counted: boolean; touched: boolean; sent: ProjectionCall | null; again: boolean };
 
 /** The source shard's side. What it holds in memory can be lost at each moment: the mark is on disk until the answer. */
@@ -54,6 +54,8 @@ export class ProjectionSource {
   private readonly tried = new Set<string>();
   /** The projections known to have a mark on disk, so that the commits of an open window read nothing. */
   private readonly marked = new Set<string>();
+  /** The projections whose last run ended with a value that was `held` after a commit. */
+  private readonly refused = new Set<string>();
   private there: boolean | undefined;
   private readonly nonce: () => string;
 
@@ -141,14 +143,14 @@ export class ProjectionSource {
 
   /**
    * The tables changed without a commit of their own (a migration that rewrites rows; null: any may have): the same version
-   * is another value now. A shard with nothing to send that the bucket has no row of still has nothing. Before `open` made
+   * is another value now. A shard without rows that the bucket has no row of still has nothing to send. Before `open` made
    * the state, there is nothing to change: it sends every row then.
    */
   rewritten(tables: ReadonlySet<string> | null, at: number): boolean {
     let wrote = false;
     for (const [id, p] of this.byId) {
       const s = !tables || p.from.some((t) => tables.has(t)) ? this.load(id) : undefined;
-      if (!s || (s.held === null && s.due === null)) continue;
+      if (!s || (s.held === null && s.due === null && this.isEmpty(p))) continue;
       this.runs.delete(id);
       this.save(id, broken(s, this.now(p), this.nonce, at), s.epoch);
       wrote = true;
@@ -164,6 +166,7 @@ export class ProjectionSource {
   /** Every run under way is over for this side: its answer finds none. After a restore or an aborted transaction. */
   forgetRuns(): void {
     this.runs.clear();
+    this.refused.clear();
     this.marked.clear();
   }
 
@@ -223,7 +226,7 @@ export class ProjectionSource {
     const counted = !this.tried.has(p.id) && suspect(s, at);
     if (counted) this.save(p.id, failed(s, s.error ?? "the shard restarted while the projection was due", s.attempts + 1, at + this.o.backoffMs(s.attempts + 1)), s.epoch);
     this.tried.add(p.id);
-    this.runs.set(p.id, { counted, touched: false, sent: null, again: false });
+    this.runs.set(p.id, { counted, touched: false, sent: null, again: this.refused.delete(p.id) });
     return { id: p.id, name: p.name, sync: counted };
   }
 
@@ -271,13 +274,16 @@ export class ProjectionSource {
     const s = this.load(proj)!;
     const next = answered(s, run.sent!, call.says, r, run.touched ? at + this.byId.get(proj)!.debounceMs : null, this.nonce, at);
     this.save(proj, next, s.epoch);
-    if (!r.ok && r.why === "held" && !run.again && stands(call.says, run.touched)) {
+    const held = !r.ok && r.why === "held";
+    if (held && !run.again && stands(call.says, run.touched)) {
       run.again = true;
       return (run.sent = { ...call, nonce: next.nonce, was: next.held });
     }
     // Twice in a row: somebody else is at this row, or the bucket does not keep what it says.
-    if (!r.ok && r.why === "held" && run.again) return this.failed(run.sent!, "the bucket had another row at each call", at), null;
+    if (held && run.again) return this.failed(run.sent!, "the bucket had another row at each call", at), null;
     this.runs.delete(proj);
+    // `map` runs again at once, but not each time: with a commit during every call that would never wait.
+    if (held) this.refused.add(proj);
     return null;
   }
 

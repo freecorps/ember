@@ -39,7 +39,7 @@ export const orgSummary = defineProjection("orgSummary", {
 1. The first commit that touches a table of `from` writes a **dirty mark** in its own transaction and arms the alarm. Later ones in the window write nothing.
 2. When the window ends, the shard runs `map` on committed state and sends the value with `(nonce, was, v, build, version)`. If every table of `from` is empty it does not run `map`, and says "no row".
 3. The bucket takes it or says why not. The answer clears the mark, unless a commit came meanwhile: then another window opens.
-4. If `map` throws, the mark stays, with the error and a backoff. The shard says "failing" at the first failure when the bucket has no answer of it for this build, or no row: a reader would take that for an empty tenant. When there is a value, it says so from the 7th failure in a row on, at about two minutes, since most failures are over by then. From there on it says it again at each try, once a minute.
+4. If `map` throws, the mark stays, with the error and a backoff. The shard says "failing" at the first failure when the bucket has no answer of it for this build, or no row: a reader would take that for an empty tenant. When there is a value, it says so from the 7th failure in a row on, at about two minutes, since most failures are over by then. From there on it says it again at each try, once a minute. A bucket that knows writes that only if the shard had a commit since: the higher version is what refuses a value from before it.
 
 A burst of 1,000 writes is one upsert per window (the issue's second criterion).
 
@@ -53,7 +53,7 @@ restore, a migration that rewrites a table of `from`, and an answer `held` each 
 | the call's nonce and `v`, "failing", and the call has a value or "no row" | takes it: `map` works again |
 | the call's nonce, a higher `v`, or another value at the same `v` | `behind`: the shard lost writes and nobody noticed. It goes on under a new nonce |
 | `was` | takes the value |
-| anything else | `held`, and which: the shard calls again under a new nonce and names it. A value from before a commit is not sent again: `map` runs once more. A second `held` in a row waits like a failure |
+| anything else | `held`, and which: the shard calls again under a new nonce and names it. A value from before a commit is not sent again: `map` runs once more. A second `held` in a row waits like a failure, also when it is the one of that new run |
 
 "No row" deletes the value and its places in the order, and leaves a mark under the shard's nonce, so that a late call of it is `behind`.
 
@@ -120,7 +120,7 @@ The publisher stays the right tool for a projection **to every shard**; that is 
 | commit in a window that is open | 0 rows |
 | a window with a change | 3 rows in the shard (mark, alarm, clear), 1 in the bucket, 2 more for each ordered field that changed; 2 requests. The bucket's rows, the mark and the clear are measured in workerd (`packages/runtime/test/projection-rows.test.ts`) |
 | the first value of a shard, or one of another build | 3 rows in the bucket, 1 more for each ordered field |
-| a shard whose `map` fails | a run a minute with its row of state, and from the 7th on 2 requests with it; no row in a bucket that knows |
+| a shard whose `map` fails | a run a minute with its row of state, and from the 7th on 2 requests with it. In a bucket that knows: 3 rows if the shard had a commit since the last one, else none |
 | an idle shard | 0; one row of state in all, at its first start with the projection, and one per build |
 | a commit in an open window reads | nothing |
 | a start that finds a mark over 1 s late, or one that failed | 1 row more |

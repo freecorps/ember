@@ -115,8 +115,9 @@ export const PROJECTION_SLOW = 7;
 /**
  * After a failed `map`: whether the bucket is told. At the first failure when it has no answer for this build, or no row,
  * since a reader would take that for a shard without rows; else once the tries are slow, since most failures are over by
- * then. It is said again at each slow try, which writes nothing in a bucket that knows. One that was told to forget the shard
- * does not, nor one that took a value whose answer was lost.
+ * then. It is said again at each slow try: a bucket that was told to forget the shard does not know it, nor one that took a value
+ * whose answer was lost. In one that knows, that writes nothing, or, when the shard had a commit since, its new version (3 rows
+ * billed, at most once a minute): with that the bucket refuses a value from before the commit.
  */
 export const tells = (s: ProjectionState): boolean => s.attempts >= PROJECTION_SLOW || (!s.failing && (s.held === null || s.done === 0));
 

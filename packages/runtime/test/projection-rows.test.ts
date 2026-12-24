@@ -32,9 +32,10 @@ it("a new value is one row, and two more for each ordered field that changed; a 
     expect(written({ n: 1, plan: "a" })).toBe(1);
     expect(written({ n: 2, plan: "a" })).toBe(3);
     expect(written({ n: 2, plan: "a" }, 1, true)).toBe(0);
-    // Said at each slow try, and new only the first time.
+    // Said at each slow try: written the first time, and after a commit, whose version is a higher one.
     expect(written("failing")).toBeLessThanOrEqual(5);
     expect(written("failing", 1, true)).toBe(0);
+    expect(written("failing")).toBe(3);
     expect(written({ n: 2, plan: "a" })).toBeLessThanOrEqual(5);
     expect(written({ n: 3, plan: "b" })).toBe(5);
   }));

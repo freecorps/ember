@@ -208,6 +208,7 @@ export class ProjectionModel implements Model<State> {
       return;
     }
     x.fly = null;
+    // A `held` in the run after one that ended here waits too (`refused` in projection-state.ts). Not modelled: it only sets when, as a lost call does.
     if (!r.ok && r.why === "held" && again && sent.says !== "failing") this.save(x, this.failure(x.st));
     if (r.ok) x.done = Math.max(x.done, sent.build);
     if (r.ok && sent.says !== "failing" && !n.late.some((m) => m.s === s)) x.lost = 0;

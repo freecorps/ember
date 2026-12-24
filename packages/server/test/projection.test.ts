@@ -493,6 +493,13 @@ describe("the source shard", () => {
     expect(s.source.rewritten(new Set(["orders"]), w.now)).toBe(true);
     w.drain();
     expect(w.get().rows[0]!.value).toEqual(value(7));
+    // A shard without rows has nothing to send, but one that got them this way has, also when the bucket has none of it.
+    const fresh = new Shard("org:fresh", w);
+    expect(fresh.source.rewritten(null, w.now)).toBe(false);
+    for (const r of s.driver.exec("SELECT * FROM orders").rows) fresh.driver.exec(`INSERT INTO orders (${Object.keys(r).join(", ")}) VALUES (${Object.keys(r).map(() => "?").join(", ")})`, ...Object.values(r));
+    expect(fresh.source.rewritten(null, w.now)).toBe(true);
+    fresh.send(fresh.run());
+    expect(w.get(["org:fresh"]).rows).toMatchObject([{ value: value(7) }]);
     s.source.carry(s.epoch, "e-import");
     s.epoch = "e-import";
     s.boot();
@@ -614,6 +621,21 @@ describe("the source shard, when it goes wrong", () => {
     expect(s.source.lag(ID)).toMatchObject({ attempts: 1, due: w.now + 2_000, error: expect.stringMatching(/another row at each call/) });
     w.drain();
     expect(rowOf(w)).toEqual(value(2));
+    w.close();
+  });
+
+  it("a commit during each `held` call does not make it run without a pause", () => {
+    const [w, s] = settled();
+    s.put(1);
+    const from = w.now;
+    for (let i = 0; i < 20; i++) {
+      w.now = Math.max(w.now, s.source.nextAt()!);
+      for (let call = s.run(); call; call = s.answer(call, { ok: false, why: "held", nonce: `x${i}` })) s.put(1);
+    }
+    expect(s.source.lag(ID)).toMatchObject({ attempts: 10, error: expect.stringMatching(/another row at each call/) });
+    expect(w.now - from).toBeGreaterThan(60_000);
+    w.drain();
+    expect([rowOf(w), s.source.lag(ID).attempts]).toEqual([s.truth(), 0]);
     w.close();
   });
 
@@ -836,6 +858,16 @@ describe("a tenant whose `map` fails is not left out in silence (P11)", () => {
     const before = writes();
     expect(turn(w, s)).toMatchObject([{ says: "failing" }]);
     expect(writes()).toBe(before);
+    // After a commit it is of a higher version, and the bucket keeps that: a value from before the commit, still on its way, is refused.
+    w.now = s.source.nextAt()!;
+    const call = s.run()!;
+    s.fail(call);
+    s.put(1);
+    const [told] = turn(w, s);
+    expect(told).toMatchObject({ says: "failing", v: call.v + 1 });
+    expect(writes()).toBeGreaterThan(before);
+    expect(w.receive(s, { ...call, says: "value", value: value(1), order: {} })).toMatchObject({ ok: false, why: "behind" });
+    expect(w.get()).toMatchObject({ rows: [], complete: false, failing: 1 });
     w.close();
   });
 
