@@ -1414,13 +1414,22 @@ export class Database {
       return x.properties.some((p) => (ts.isPropertyAssignment(p) ? this.holds(p.initializer) : ts.isSpreadAssignment(p) ? this.holds(p.expression) : ts.isShorthandPropertyAssignment(p) ? this.holds(p.name) : false));
     return !this.callback(x) && this.mayHold(this.a.checker.getTypeAtLocation(x), x, 2);
   }
+  /** The types that are being looked at. */
+  private readonly openTypes = new Set<ts.Type>();
   /** Whether a value of the type may hold a ctx, up to `depth` levels in: a ctx, a function (made with one), or no type (`unknown`). */
   mayHold(t: ts.Type, at: ts.Node, depth: number, unknown = true): boolean {
     const { checker } = this.a;
     if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) return unknown && !(t.flags & ts.TypeFlags.StringLike);
     if (t.isUnion()) return t.types.some((x) => this.mayHold(x, at, depth, unknown));
     if (t.isIntersection()) return !t.types.some((x) => x.flags & VALUE) && t.types.some((x) => this.mayHold(x, at, depth, unknown));
-    if (!(t.flags & ts.TypeFlags.Object)) return false;
+    if (!(t.flags & ts.TypeFlags.Object) || this.openTypes.has(t)) return false; // (`type Json = string | Json[]`)
+    this.openTypes.add(t);
+    const out = this.isHolder(t, at, depth, unknown);
+    this.openTypes.delete(t);
+    return out;
+  }
+  private isHolder(t: ts.Type, at: ts.Node, depth: number, unknown: boolean): boolean {
+    const { checker } = this.a;
     const args = (t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference) : [];
     // (After those it declares comes its own `this`.)
     if (args.slice(0, checker.isTupleType(t) ? undefined : ((t as ts.TypeReference).target?.typeParameters?.length ?? 0)).some((x) => this.mayHold(x, at, depth, unknown))) return true;
