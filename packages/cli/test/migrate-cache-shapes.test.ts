@@ -959,3 +959,31 @@ ${f('const run: Run = {}; let n = 0; try { await firstOf(ctx, run, id); } catch 
     expect(r.kept).toMatch(/in Convex `\S+` keeps the failed load/);
   }
 });
+
+describe("a ctx put in a field of an object that is written there", () => {
+  const WATCH = `type Box = { ctx: MutationCtx; seen: string[] };
+function watch(db: MutationCtx["db"], seen: string[]): MutationCtx["db"] {
+  return { ...db, patch: async (id: ItemId, value: Partial<Item>) => { seen.push("patch " + id); await db.patch(id, value); seen.push("done"); } } as MutationCtx["db"];
+}
+async function name(ctx: MutationCtx, id: ItemId) { await ctx.db.patch(id, { name: "named" }); return (await sure(ctx, id)).name; }
+`;
+  const app = (body: string, more = "") => `${WATCH}${more}function boxed(ctx: MutationCtx): Box {\n  ${body}\n}\n${f('const box = boxed(ctx); try { box.seen.push(await name(box.ctx, id)); } catch { box.seen.push("failed"); } return box.seen;')}`;
+  it.each<[string, string]>([
+    ["in the literal", app("const seen: string[] = []; return { ctx: { ...ctx, db: watch(ctx.db, seen) }, seen };")],
+    ["after it", app("const box: Box = { ctx, seen: [] }; box.ctx = { ...ctx, db: watch(ctx.db, box.seen) }; return box;")],
+    ["after it, in a branch", app("const box: Box = { ctx, seen: [] }; if (box.seen.length === 0) box.ctx = { ...ctx, db: watch(ctx.db, box.seen) }; return box;")],
+  ])("%s: converts", async (_, source) => {
+    expect(await converts(source)).toContain("patch: (id: ItemId, value: Partial<Item>) => {");
+  });
+  const PUT = "box.ctx = { ...ctx, db: watch(ctx.db, box.seen) };";
+  it.each<[string, string, RegExp]>([
+    ["of an object that it is given", app("const box: Box = { ctx, seen: [] }; fill(box, ctx); return box;", `function fill(box: Box, ctx: MutationCtx) { ${PUT} }\n`), /to code that is not followed/],
+    ["of one that a name may hold another in place of", app(`let box: Box = { ctx, seen: [] }; ${PUT} return box;`), /to code that is not followed/],
+    ["of one that a function gives", app(`const box = empty(ctx); ${PUT} return box;`, "const empty = (ctx: MutationCtx): Box => ({ ctx, seen: [] });\n"), /to code that is not followed/],
+    ["by a computed name", app(`const box: Box = { ctx, seen: [] }; const at = "ctx" as const; box[at] = { ...ctx, db: watch(ctx.db, box.seen) }; return box;`), /to code that is not followed/],
+    ["that has a setter of its own", app(`const box: Box = { get ctx() { return ctx; }, set ctx(v) { kept.push(v); }, seen: [] }; ${PUT} return box;`, "const kept: MutationCtx[] = [];\n"), /to code that is not followed/],
+    ["and the object goes to a package", app(`const box: Box = { ctx, seen: [] }; ${PUT} keepAll(box); return box;`, 'import { keepAll } from "some-lists";\n'), /to code that is not followed/],
+  ])("%s: stays", (_, source, why) => {
+    stays(source, why);
+  });
+});

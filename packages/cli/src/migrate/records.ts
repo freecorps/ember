@@ -479,6 +479,11 @@ class Walk {
       if (p.left === x) return undefined;
       const to = skipOuter(p.left);
       const d = ts.isIdentifier(to) ? this.a.declOf(to) : undefined;
+      const own = d ? undefined : this.ownMember(to);
+      if (own) {
+        this.within(this.frame && isIn(own, this.frame.fn) ? this.frame : undefined, () => this.member(own, path));
+        return this.follow(p, path);
+      }
       if (!d || !(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d))) return this.lost(x);
       this.uses(d, path);
       return this.follow(p, path);
@@ -488,6 +493,17 @@ class Walk {
     return passes ? this.follow(p, path) : this.lost(x);
   }
 
+  /** `box.ctx` of `const box = { ctx, … }`, an object written in the same function: what is put there goes where the member of the literal does. */
+  private ownMember(to: ts.Expression): ts.PropertyAssignment | ts.ShorthandPropertyAssignment | undefined {
+    if (!ts.isPropertyAccessExpression(to)) return undefined;
+    const on = skipOuter(to.expression);
+    const init = ts.isIdentifier(on) ? this.a.constInit(on) : undefined;
+    const o = init && skipOuter(init);
+    if (!o || !ts.isObjectLiteralExpression(o) || !enclosing(o) || enclosing(o) !== enclosing(to)) return undefined;
+    const same = o.properties.filter((m) => !ts.isSpreadAssignment(m) && keyOf(m.name) === to.name.text);
+    const [p] = same;
+    return p && same.length === 1 && (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) ? p : undefined;
+  }
   /** `x.k`, `x[k]`. */
   private access(p: ts.PropertyAccessExpression | ts.ElementAccessExpression, path: Path): void {
     const [k, ...rest] = path;
