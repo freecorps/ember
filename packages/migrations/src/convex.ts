@@ -41,7 +41,7 @@ import {
   type RegisteredMutation,
 } from "@freecorps/ember-server";
 import { runBatch, type MigrateOne } from "./batch.ts";
-import { batch, begin, byName, checkBatchSize, checkHandle, codeOf, dashboard, DEFAULT_BATCH_SIZE, DRY_RUN, functions, isLive, jobOf, mutation, ofAnother, query, runStep, schema, type BatchResult, type Ctx, type DryRunReport, type ReadCtx, type Row } from "./component.ts";
+import { batch, begin, byName, checkBatchSize, checkHandle, checkOwner, codeOf, dashboard, DEFAULT_BATCH_SIZE, DRY_RUN, functions, isLive, jobOf, mutation, query, runStep, schema, takesOver, type BatchResult, type Ctx, type DryRunReport, type ReadCtx, type Row } from "./component.ts";
 
 export { DEFAULT_BATCH_SIZE } from "./component.ts";
 
@@ -151,7 +151,8 @@ const convexFunctions = {
         const cursor = a.reset ? null : a.cursor && a.cursor === before?.cursor ? undefined : a.cursor;
         const batchSize = a.batchSize ?? null;
         if (a.dryRun) {
-          const row = before && !ofAnother(ctx, before, a.fnHandle) ? before : null;
+          checkOwner(ctx, before, a.fnHandle, cursor !== undefined);
+          const row = before && !takesOver(before, a.fnHandle) ? before : null;
           if (row?.status === "done" && cursor === undefined) throw new EmberError("ValidationError", `migrations: ${a.name} is done, so there is nothing to try: a dry run of it needs \`reset: true\` or a cursor`);
           const status = statusOf(ctx, a.name, row);
           if (!row || cursor !== undefined) Object.assign(status, { processed: 0, latestStart: ctx.now, cursor: cursor ?? null });

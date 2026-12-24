@@ -16,6 +16,7 @@ const lib = (who: string) => ({
       await step.runQuery("lib:read");
       await step.runAction("lib:act");
       await step.runAction("&lib:act", {}, { name: "the app's" });
+      await step.runMutation(unsafeRef<"mutation">("&lib:mut"), {}, { name: "the app's, by reference" });
     },
   }),
   mut: internalMutationGeneric({ args: {}, handler: () => void seen.push(`${who} mutation`) }),
@@ -34,9 +35,9 @@ test("in a component: the workflow, its steps and onComplete are the component's
     await t.finishScheduled();
     return [...new Set(seen)]; // the flow is replayed
   };
-  expect(await ran("@outer/lib:start")).toEqual(["component flow", "component mutation", "component query", "component action", "app action", "component done: success"]);
+  expect(await ran("@outer/lib:start")).toEqual(["component flow", "component mutation", "component query", "component action", "app action", "app mutation", "component done: success"]);
   // The journal's names have no install path: a workflow under way since before #636 finds its steps.
-  expect(await t.run((ctx) => ctx.runQuery(unsafeRef<"query">("@outer/lib:names"), { id }))).toEqual(["lib:mut", "lib:read", "lib:act", "the app's"]);
+  expect(await t.run((ctx) => ctx.runQuery(unsafeRef<"query">("@outer/lib:names"), { id }))).toEqual(["lib:mut", "lib:read", "lib:act", "the app's", "the app's, by reference"]);
   expect(await ran("lib:start")).toEqual(["app flow", "app mutation", "app query", "app action", "app done: success"]);
 });
 

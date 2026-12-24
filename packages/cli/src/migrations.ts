@@ -143,7 +143,8 @@ async function shardsOf(o: MigrationsOptions): Promise<string[]> {
 
 const line = (shard: string, s: MigrationStatus | null, width: number) => {
   if (!s) return `  ${shard.padEnd(width)}  never ran here`;
-  const err = s.lastError ? `  ${s.status === "running" ? "note" : "error"}: ${s.lastError}` : "";
+  // Done or running with one: its chain ended after it, or its batches got smaller. Not a failure.
+  const err = s.lastError ? `  ${s.status === "running" || s.status === "done" ? "note" : "error"}: ${s.lastError}` : "";
   const next = s.next.length ? `  then ${s.next.join(", ")}` : "";
   return `  ${shard.padEnd(width)}  ${s.status.padEnd(8)}  processed ${s.processed}, changed ${s.changed}, failed batches ${s.failed}, batches ${s.batches}${next}${err}`;
 };

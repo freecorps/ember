@@ -57,10 +57,16 @@ ember migrations cancel migrations:addPlan --all
 - Starting a running migration changes nothing, unless its job is over without it (canceled from outside, or failed for
   good): then it goes on from its cursor. A `done` one is a no-op unless `reset`. `runSerially` starts each
   migration when the previous one is `done`; a failure or cancel stops the chain.
-- What is recorded belongs to the function that ran. Another function under the same name (inside a component, up to
-  0.11.0 the app's function of that name ran) starts from the beginning once that run is over, a `done` one included.
+- Inside a component, up to 0.11.0 the app's function of a migration's name ran, not the component's. What such a run left
+  is not the component's: its function starts from the beginning once that run is over, a `done` one included, with
+  nothing of the old cursor, batch size or chain. While it runs, it is left alone, and `runSerially` queues nothing after
+  it: call it again when it is over. The other way around, the app's function never changes the component's record: it is
+  an error (`MigrationOfComponent`) to go on with it or to start it over. Any other change of a name's function, such as
+  one with a `name` of its own that moved to another module, is the same migration: it goes on, or stays `done`.
 - `MigrationStatus`: `status` (`running`, `done`, `failed`, `canceled`), `processed`, `changed`, `failed`, `batches`,
-  `batchSize`, `cursor`, `lastError?`, timestamps, `next`.
+  `batchSize`, `cursor`, `lastError?`, timestamps, `next`. `lastError` is a failure only when the status is `failed`. On a
+  `done` one it says why the chain ended after it, and what to start then (the case above: a chain from before the upgrade
+  that meets a migration of the component).
 
 ## Coming from Convex
 

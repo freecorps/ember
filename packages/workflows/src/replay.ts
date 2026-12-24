@@ -120,7 +120,7 @@ const quiet = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 export async function replay(
   handler: (step: WorkflowStep, args: any) => Promise<unknown>,
   /** `handle`: a step's function as the driver's caller names it (in a component, its own); without it, the app's. */
-  input: { workflowId: string; args: unknown; journal: JournalEntry[]; defaultRetry?: RetryPolicy; handle?: (name: string) => string },
+  input: { workflowId: string; args: unknown; journal: JournalEntry[]; defaultRetry?: RetryPolicy; handle?: (fn: FnRef) => string },
 ): Promise<Outcome> {
   const journal = [...input.journal].sort((a, b) => a.index - b.index);
   let index = 0;
@@ -190,7 +190,7 @@ export async function replay(
   const fnStep = (kind: "query" | "mutation" | "action") => (fn: FnRef, args?: unknown, opts: StepOptions = {}) => {
     const h = handleOf(fn);
     // The journal's name has no install path, as before #636: a workflow under way finds its steps.
-    const req: StepRequest = { kind, name: opts.name ?? h.slice(1), fn: typeof fn === "string" && fn.startsWith("&") ? h : (input.handle?.(h.slice(1)) ?? h), args: args ?? {} };
+    const req: StepRequest = { kind, name: opts.name ?? h.slice(1), fn: input.handle?.(fn) ?? h, args: args ?? {} };
     if (kind === "action") {
       const retry = opts.retry === false ? { maxAttempts: 1 } : (opts.retry ?? input.defaultRetry);
       if (retry) req.retry = retry;

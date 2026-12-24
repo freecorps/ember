@@ -120,3 +120,12 @@ it("refuses what is not a migration, and a missing token", async () => {
   const [bad] = await migrationStatus({ ...o, adminToken: "wrong" }, "setEdited");
   expect(bad!.error).toMatch(/refused the token/);
 });
+
+it("a done migration that says why its chain ended is done, with a note; a failed one has an error", async () => {
+  const row = (status: string) => ({ name: "backfill:setEdited", status, processed: 1, changed: 1, failed: 0, batches: 1, batchSize: null, cursor: null, startedAt: 1, updatedAt: 1, next: [], lastError: "why" });
+  const answers = (status: string) => ({ ...o, fetch: (async () => Response.json({ ok: true, value: row(status) })) as unknown as typeof fetch });
+  expect(exitCode(await migrationStatus(answers("done"), "setEdited"), "status")).toBe(0);
+  expect(lines.at(-1)).toMatch(/ done .* note: why$/);
+  expect(exitCode(await migrationStatus(answers("failed"), "setEdited"), "status")).toBe(1);
+  expect(lines.at(-1)).toMatch(/ failed .* error: why$/);
+});

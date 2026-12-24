@@ -100,7 +100,7 @@ export class WorkflowManager {
     return internalActionGeneric({
       args: { workflowId: v.string(), args: argsValidator, journal: v.array(v.unsafeAny()) },
       handler: async (ctx, input: { workflowId: string; args: any; journal: JournalEntry[] }) =>
-        replay(def.handler as any, { workflowId: input.workflowId, args: input.args, journal: input.journal, handle: (name) => functionHandleFrom(ctx, name), ...(this.options.defaultRetry ? { defaultRetry: this.options.defaultRetry } : {}) }),
+        replay(def.handler as any, { workflowId: input.workflowId, args: input.args, journal: input.journal, handle: (fn) => functionHandleFrom(ctx, fn as never), ...(this.options.defaultRetry ? { defaultRetry: this.options.defaultRetry } : {}) }),
     }) as unknown as WorkflowDefinition<ArgsType<A>, R>;
   }
 

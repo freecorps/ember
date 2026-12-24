@@ -50,6 +50,7 @@ export const schema = defineSchema({
       /** Batches that threw (each one stopped the migration). */
       failed: v.number(),
       batches: v.number(),
+      /** Of a failed one, why. Of any other a note: work lowered, or (done) why the chain ended after it. */
       lastError: v.optional(v.string()),
       /** Incremented by every (re)start: jobs of an earlier run are no-ops. */
       run: v.number(),
@@ -103,6 +104,7 @@ export type MigrationStatus = {
   batchSize: number | null;
   /** Where the next batch starts (a pagination cursor); null at the start. */
   cursor: string | null;
+  /** Of a failed one, why. Of any other a note, not a failure: work lowered, or (done) why its chain ended after it. */
   lastError?: string;
   startedAt: number;
   updatedAt: number;
@@ -195,12 +197,27 @@ export function isLive(ctx: ReadCtx, r: Row | null): r is Row {
   return job === "pending" || job === "inProgress";
 }
 
-/**
- * Whether a row is what another function left under this name, and is not running. Nothing of it is this function's: not
- * its cursor (another table's, maybe), nor its `done`, nor the chain after it. Before #636 a component's migration was
- * recorded with the app's function of the same name.
- */
-export const ofAnother = (ctx: ReadCtx, r: Row, fn: string) => r.fn !== fn && !isLive(ctx, r);
+// Before #636 a component's migration was recorded with the app's function of its name: `&lib:one`, where its own is
+// `&@outer/lib:one`. The two write other tables, so neither goes on from what the other left: not from its cursor, nor
+// its `done`, nor its chain. The component's takes the record over, once and one way. Any other change of a name's
+// function (it moved to another module) is still the same migration.
+const isBare = (name: string, fn: string) => fn === `&${name}`;
+const isInstalled = (name: string, fn: string) => fn.endsWith(name) && /^&(@[^/]+\/)+$/.test(fn.slice(0, fn.length - name.length));
+/** Whether `fn` is the component's function, and the row the app's of the same name: it starts from the beginning. */
+export const takesOver = (r: Row, fn: string) => isBare(r.name, r.fn) && isInstalled(r.name, fn);
+/** Whether the row is the component's, and `fn` the app's function of the same name: it has no say over it. */
+const isComponents = (r: Row, fn: string) => isInstalled(r.name, r.fn) && isBare(r.name, fn);
+const isOther = (r: Row, fn: string) => takesOver(r, fn) || isComponents(r, fn);
+
+const REFUSED = "MigrationOfComponent";
+const componentOf = (name: string, fn: string) => fn.slice(1, fn.length - name.length - 1);
+const names = (next: NextItem[]) => next.map((n) => n.name).join(", ");
+/** Refuses the app's function what would change the component's record: to go on with it, or to start it over. */
+export function checkOwner(ctx: ReadCtx, r: Row | null, fn: string, startOver: boolean, next: NextItem[] = []) {
+  if (!r || !isComponents(r, fn) || (!startOver && (r.status === "done" || isLive(ctx, r)))) return;
+  const from = componentOf(r.name, r.fn);
+  throw new EmberError(REFUSED, `migrations: ${r.name} (${r.status}) belongs to ${r.fn}, and ${fn} is another function, which cannot go on with it or start it over. Start it from the component ${from}${next.length ? `, and then the rest of its chain, which did not run: ${names(next)}` : ""}`);
+}
 
 const LIMIT_ERRORS = new Set(["TooManyReads", "TooManyWrites", "TooManyDocumentsRead", "TooManyBytesRead", "TooManyBytesWritten"]);
 
@@ -212,12 +229,14 @@ const schedule = (ctx: Ctx, id: Row["_id"], run: number) => ctx.scheduler.runAft
 /**
  * Starts (or resumes) a migration; returns its row. Starting a running one changes nothing (one whose job is over is not:
  * `isLive`). `next` omitted (a resume from the dashboard, a plain `start`): a migration that ran before keeps the chain
- * it had. `cursor`: start over from there (`reset`: from the beginning, and so does a function other than the row's:
- * `ofAnother`). `job: false`: the caller runs the first batch itself (`runStep`).
+ * it had. `cursor`: start over from there (`reset`: from the beginning, and so does a component's function on what the
+ * app's left: `takesOver`). `job: false`: the caller runs the first batch itself (`runStep`).
  */
 export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: number | null; reset?: boolean; cursor?: string | null; next?: NextItem[]; chain?: Chain | undefined }, job = true): Row {
   const row = byName(ctx, a.name);
-  const from = a.reset ? null : row && ofAnother(ctx, row, a.fn) ? (a.cursor ?? null) : a.cursor;
+  checkOwner(ctx, row, a.fn, a.reset === true || a.cursor !== undefined, a.next);
+  const over = row !== null && takesOver(row, a.fn);
+  const from = a.reset ? null : over && !isLive(ctx, row) ? (a.cursor ?? null) : a.cursor;
   if (!row) {
     const doc = {
       name: a.name,
@@ -240,7 +259,8 @@ export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: numbe
     return ctx.db.get(id)!;
   }
   if (from === undefined && isLive(ctx, row)) {
-    if (a.next?.length) ctx.db.patch(row._id, { next: [...row.next, ...a.next], updatedAt: ctx.now });
+    // Not after the other one's (`isOther`): they would run without this one. The next start has the whole series.
+    if (a.next?.length && !isOther(row, a.fn)) ctx.db.patch(row._id, { next: [...row.next, ...a.next], updatedAt: ctx.now });
     return ctx.db.get(row._id)!;
   }
   if (row.status === "done" && from === undefined) {
@@ -250,12 +270,12 @@ export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: numbe
   }
   if (row.pendingJob) ctx.scheduler.cancel(row.pendingJob);
   const run = row.run + 1;
-  const another = row.fn !== a.fn;
   // Resumed (or started over) without a chain of its own: the successors it was queued with still follow it.
-  const patch: Patch = { fn: a.fn, status: "running", run, next: a.next ?? (another ? [] : row.next), updatedAt: ctx.now, lastError: undefined, finishedAt: undefined };
+  const patch: Patch = { fn: a.fn, status: "running", run, next: a.next ?? (over ? [] : row.next), updatedAt: ctx.now, lastError: undefined, finishedAt: undefined };
   if (row.paused) patch.paused = undefined;
-  if ((a.next !== undefined || another) && (a.chain || row.chain)) patch.chain = a.chain;
-  if (a.batchSize !== undefined) patch.batchSize = a.batchSize;
+  if ((a.next !== undefined || over) && (a.chain || row.chain)) patch.chain = a.chain;
+  if (over) Object.assign(patch, { batchSize: a.batchSize ?? null, lastBatchSize: undefined });
+  else if (a.batchSize !== undefined) patch.batchSize = a.batchSize;
   // A new batch size, or a new start: the per-job budget starts over too.
   if ((a.batchSize !== undefined || from !== undefined) && row.stepBatches !== undefined) patch.stepBatches = undefined;
   if (from !== undefined) Object.assign(patch, { cursor: from, processed: 0, changed: 0, failed: 0, batches: 0, startedAt: ctx.now });
@@ -264,11 +284,33 @@ export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: numbe
   return ctx.db.get(row._id)!;
 }
 
-export function startNext(ctx: Ctx, next: NextItem[], chain?: Chain) {
-  const [head, ...rest] = next;
-  if (!head) return;
-  if (!chain) return void begin(ctx, { ...head, next: rest });
-  if (!isLive(ctx, byName(ctx, head.name))) begin(ctx, { ...head, batchSize: chain.batchSize, ...(chain.reset ? { reset: true } : {}), next: rest, chain });
+/** Starts the first of `next` that is not done, with the others after it. Answers why the chain ends here, if it was not to. */
+function startNext(ctx: Ctx, next: NextItem[], chain?: Chain): string | undefined {
+  for (const [i, head] of next.entries()) {
+    const rest = next.slice(i + 1);
+    const r = byName(ctx, head.name);
+    if (isLive(ctx, r)) {
+      if (takesOver(r, head.fn)) return `migrations: ${r.name} runs with ${r.fn}, which is not ${head.fn}. Once it is over, start the rest of this chain from the component ${componentOf(r.name, head.fn)}: ${names(next.slice(i))}`;
+      if (isComponents(r, head.fn)) return `migrations: ${r.name} belongs to ${r.fn}, which runs, and not to ${head.fn}.${rest.length ? ` Once it is done, start the rest of this chain, which did not run, from the component ${componentOf(r.name, r.fn)}: ${names(rest)}` : " Nothing is left of this chain"}`;
+      if (chain) return;
+    }
+    if (r?.status === "done" && !chain?.reset && !takesOver(r, head.fn)) continue;
+    begin(ctx, { ...head, next: rest, ...(chain ? { batchSize: chain.batchSize, ...(chain.reset ? { reset: true } : {}), chain } : {}) });
+    return;
+  }
+}
+/** The next one of `r`'s chain, now that `r` is done. If it cannot start, `r` stays done and says why. */
+function goOn(ctx: Ctx, r: Row) {
+  let why: string | undefined;
+  try {
+    why = startNext(ctx, r.next, r.chain);
+  } catch (e) {
+    if (codeOf(e) !== REFUSED) throw e;
+    why = message(e);
+  }
+  if (!why) return;
+  ctx.db.patch(r._id, { lastError: why });
+  console.error(`${why} (the chain ended after ${r.name}, which is done)`);
 }
 
 /**
@@ -328,7 +370,7 @@ export function runStep(ctx: Ctx, id: Row["_id"], run: number, inline?: "first" 
     acc.lastBatchSize = out.batchSize;
     if (out.isDone) {
       ctx.db.patch(id, { ...progress(), status: "done", finishedAt: ctx.now, pendingJob: undefined, next: [], chain: undefined, lastError: undefined });
-      startNext(ctx, r.next, r.chain);
+      goOn(ctx, r);
       return;
     }
     // Another batch within the job's budget? (A batch that saw nothing without being done: leave it to a new job.)
@@ -341,10 +383,10 @@ export const functions = {
   lib: {
     /**
      * Starts a migration in this shard (in the caller's transaction), or resumes a failed/canceled one from its
-     * cursor. Done: a no-op unless `reset` (back to the start, counters cleared). Another `fn` than the one that ran under
-     * this name: from the start, once that one is not running. `dryRun`: runs one batch (from the
-     * cursor of an unfinished run, else from the start) in a savepoint that is rolled back, and returns what it would
-     * change; nothing is recorded.
+     * cursor. Done: a no-op unless `reset` (back to the start, counters cleared). A component's function starts from
+     * the beginning on what the app's of its name left (`takesOver`), once that one is not running. `dryRun`: runs one
+     * batch (from the cursor of an unfinished run, else from the start) in a savepoint that is rolled back, and returns
+     * what it would change; nothing is recorded.
      */
     start: mutation({
       args: {
@@ -361,9 +403,11 @@ export const functions = {
         for (const n of a.next ?? []) checkHandle(`next ${n.name}`, n.fn);
         if (a.dryRun) {
           const row = byName(ctx, a.name);
-          const cursor = row && row.fn === a.fn && row.status !== "done" && !a.reset ? row.cursor : null;
+          checkOwner(ctx, row, a.fn, a.reset === true);
+          const own = row && !isOther(row, a.fn) ? row : null;
+          const cursor = own && own.status !== "done" && !a.reset ? own.cursor : null;
           try {
-            batch(ctx, a.fn, cursor, a.batchSize ?? row?.batchSize ?? null, true);
+            batch(ctx, a.fn, cursor, a.batchSize ?? own?.batchSize ?? null, true);
           } catch (e) {
             if (codeOf(e) === DRY_RUN) {
               return { status: row ? view(row) : null, dryRun: (e as EmberError<string>).data as DryRunReport };
@@ -471,7 +515,7 @@ export const dashboard = (lib: Pick<typeof functions.lib, "runs" | "status" | "s
                   { label: "Finished", path: "finishedAt", format: "date" },
                 ],
               },
-              { kind: "stacktrace", label: "Last error", path: "lastError" },
+              { kind: "stacktrace", label: "Last error or note", path: "lastError" },
               { kind: "json", label: "Next in the chain", path: "next" },
             ],
           },
