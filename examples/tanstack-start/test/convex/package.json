@@ -1,0 +1,17 @@
+{
+  "name": "convex-better-auth-tanstack",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@convex-dev/better-auth": "^0.13.1",
+    "@convex-dev/react-query": "^0.1.0",
+    "@tanstack/react-query": "5",
+    "@tanstack/react-router": "1.172.1",
+    "@tanstack/react-router-ssr-query": "1.167.4",
+    "@tanstack/react-start": "1.170.3",
+    "better-auth": "~1.7.28",
+    "convex": "^1.52.0",
+    "react": "19",
+    "react-dom": "19"
+  }
+}

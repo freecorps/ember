@@ -1,21 +1,10 @@
 // The app's server against Ember's real Worker: a page is rendered as its visitor, and nobody else ever gets it.
-import { existsSync } from "node:fs";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { EmberClient, mutateOverHttp } from "@freecorps/ember-client";
 import { api } from "../ember/_generated/api";
 import { startApp, type App } from "./app.ts";
-
-const executable = (() => {
-  try {
-    return chromium.executablePath();
-  } catch {
-    return "";
-  }
-})();
-const hasBrowser = !!executable && existsSync(executable);
-if (!hasBrowser && process.env.EMBER_REQUIRE_BROWSER === "1") throw new Error("EMBER_REQUIRE_BROWSER is set but playwright-core finds no Chromium; run `npx playwright-core install chromium`");
-
+import { hasBrowser, watch } from "./chromium.ts";
 
 let app: App;
 beforeAll(async () => void (app = await startApp()));
@@ -103,25 +92,6 @@ describe.skipIf(!hasBrowser)("the app in Chromium", () => {
   let browser: Browser;
   beforeAll(async () => void (browser = await chromium.launch({ headless: true })));
   afterAll(() => browser?.close());
-
-  /** What the page asked for, and what came over its sockets. */
-  function watch(page: Page) {
-    const seen = { http: [] as string[], frames: [] as string[], sent: [] as string[], errors: [] as string[], private: [] as [string, string | null][] };
-    page.on("request", (r) => {
-      const { pathname } = new URL(r.url());
-      if (!pathname.startsWith("/assets/")) seen.http.push(`${r.method()} ${pathname.replace(/^\/_serverFn\/.*/, "/_serverFn")}`);
-    });
-    page.on("response", (r) => {
-      if (r.url().includes("/_serverFn/")) seen.private.push([r.status() === 200 ? "ok" : String(r.status()), r.headers()["cache-control"] ?? null]);
-    });
-    page.on("websocket", (ws) => {
-      ws.on("framereceived", ({ payload }) => void seen.frames.push(String(payload)));
-      ws.on("framesent", ({ payload }) => void seen.sent.push(String(payload)));
-    });
-    page.on("pageerror", (e) => void seen.errors.push(String(e)));
-    page.on("console", (m) => void (m.type() === "error" && seen.errors.push(m.text())));
-    return seen;
-  }
 
   it("a page rendered as its visitor hydrates without a second download, stays live, and signs out", async () => {
     const page = await (await browser.newContext()).newPage();
