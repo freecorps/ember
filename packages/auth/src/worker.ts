@@ -23,7 +23,7 @@ import { doubledMembers } from "./import-members.ts";
 import { organizationGuardDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type AuthSession, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
-import { appClaimsOf } from "./app-claims.ts";
+import { appClaimsOf, type AppClaims } from "./app-claims.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
@@ -703,8 +703,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
    * cost). A claims function that throws (or runs out of time, `app-claims.ts`) throws here too: could not check (#424),
    * never an identity without its claims, which a deny check would let through.
    */
-  const mintClaims = (config as EmberAuthConfig).ember?.claims ? sessionClaims(config) : null;
-  const claimed = async (info: SessionInfo | null, session: unknown): Promise<SessionInfo | null> => {
+  const claimed = async (info: SessionInfo | null, session: unknown, mintClaims: ReturnType<typeof sessionClaims> | null): Promise<SessionInfo | null> => {
     if (!info || !mintClaims) return info;
     try {
       return { ...info, claims: await mintClaims(session as AuthSession) };
@@ -719,6 +718,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   class Auth extends DurableObject<AuthEnv> implements AuthRpc {
     readonly auth: AuthInstance;
     readonly options: BetterAuthOptions;
+    /** The app's `ember.claims`, and what a JWT of now would carry (`claimed`); neither without it. */
+    readonly #appClaims: AppClaims | undefined = appClaimsOf(config);
+    readonly #mintClaims = this.#appClaims ? sessionClaims(config, undefined, this.#appClaims) : null;
     /** `user` fields that never leave the DO (`hidden.ts`). */
     private hiddenUser: ReadonlySet<string> = new Set();
     /** Better Auth's database hooks (`plugin-hooks.ts`): what the Auth commands write through (#235). */
@@ -921,6 +923,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       this.options = resolveAuthOptions(config, {
         project: settings.project,
         secret: baseSecretOf(settings, env),
+        ...(this.#appClaims ? { appClaims: this.#appClaims } : {}),
         ...(rotatedOf(env).length ? { secrets: [...rotatedOf(env), { version: 0, value: baseSecretOf(settings, env) }] } : {}),
         ...(baseURL ? { baseURL } : {}),
         // Every `jwks` key Ember inserts moves the front (first) or the mark (serial: appended) when it may (#298).
@@ -2495,7 +2498,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (refused) throw refused;
         // §9's status: a lookup by session id is a `sensitive` check (an Auth shard's rate, in memory).
         if (typeof this.#shard === "number") this.#sensitive.note(Date.now());
-        const n = mintClaims ? null : this.names();
+        const n = this.#mintClaims ? null : this.names();
         if (n) {
           // The session row and its user in one statement (`adapter.findOne` + `findUserById`).
           const { session: s, user: u } = n;
@@ -2537,7 +2540,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               const user = await ctx.internalAdapter.findUserById(session.userId);
               if (!user) return null;
               // As `/token` hands them to `ember.claims`: without the fields that the schema never returns.
-              return claimed(toSessionInfo({ session, user }), mintClaims && { session: parseSessionOutput(ctx.options, session), user: parseUserOutput(ctx.options, user) });
+              return claimed(toSessionInfo({ session, user }), this.#mintClaims && { session: parseSessionOutput(ctx.options, session), user: parseUserOutput(ctx.options, user) }, this.#mintClaims);
             },
             (f) => {
               throw f;
@@ -2591,7 +2594,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (isAPIError(e) && e.statusCode < 500) return null;
         throw e;
       });
-      return claimed(toSessionInfo(s), s);
+      return claimed(toSessionInfo(s), s, this.#mintClaims);
     }
 
     /**
@@ -2622,7 +2625,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // request it came with are not known here.
       const now = new Date();
       const lasts = key.expiresAt ? new Date(exp) : new Date(now.getTime() + (ctx.options.session?.expiresIn || 604_800));
-      return claimed(info, { user, session: { id: key.id, token: "", userId: key.referenceId, userAgent: null, ipAddress: null, createdAt: now, updatedAt: now, expiresAt: lasts } });
+      return claimed(info, { user, session: { id: key.id, token: "", userId: key.referenceId, userAgent: null, ipAddress: null, createdAt: now, updatedAt: now, expiresAt: lasts } }, this.#mintClaims);
     }
 
     /**
@@ -2861,7 +2864,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Read before the delete (catalog §7.2, W22): the values the user's tokens may carry, for the runtime's derived
       // revoke targets. `org` only on one Auth DO: at N > 1 a user's memberships live on their organizations' shards.
       // `ember.claims` runs over the same session rows, as the token mint runs it (an override is derived as minted).
-      const appClaims = appClaimsOf(config);
+      const appClaims = this.#appClaims;
       const known = await revokeClaims(adapter, o.userId, { orgs: !layout && (this.options.plugins ?? []).some((p) => p.id === "organization"), ...(appClaims ? { appClaims } : {}) });
       return { ...(await revokeSessions(adapter, o)), ...(known ? { claims: known.claims, ...(known.partial.length ? { partial: known.partial } : {}) } : {}) };
     }

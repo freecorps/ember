@@ -1,6 +1,6 @@
 // #651 on a socket: a `sensitive` mutation runs with the identity that the check of now gave, so all that is held against
 // an identity is held against that one; and a token that cannot be checked says nothing about who sent it.
-import { SELF } from "cloudflare:test";
+import { runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { defineSchema, defineTable, mutation, query, v } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
@@ -156,3 +156,25 @@ for (const frame of ["hello", "auth"] as const) {
     expect(logged.mock.calls.flat().join()).not.toContain(token);
   });
 }
+
+it("a signed-in call from outside a socket waits for the pull check too, and a revocation meanwhile is held against it", async () => {
+  const shard = `org:${crypto.randomUUID()}`;
+  const who = (subject: string): Identity => ({ subject, claims: { tier: "gold" } });
+  let open!: () => void;
+  const closed = new Promise<void>((r) => (open = r));
+  await runInDurableObject(shardStub(shard), async (i) => {
+    type Inside = { pullGate(): Promise<void> | null; mutation(shard: string, fn: string, args: unknown, id: Identity): Promise<unknown>; revokeSockets(shard: string, m: object, o: object): Promise<unknown> };
+    const s = i as unknown as Inside;
+    s.pullGate = () => closed;
+    const said: string[] = [];
+    const calls = ["ann", "bob"].map((name) => s.mutation(shard, "app:write", {}, who(name)).finally(() => said.push(name)));
+    await sleep(20);
+    expect(said).toEqual([]);
+    await s.revokeSockets(shard, { claim: "sub", value: "nobody" }, { forMs: 0 });
+    await s.revokeSockets(shard, { subject: "ann" }, { forMs: 0 });
+    open();
+    expect(await Promise.all(calls)).toMatchObject([{ ok: false, error: { code: "unauthenticated", revoked: true } }, { ok: true, value: "bob:gold" }]);
+    s.pullGate = () => null;
+  });
+  expect((await wrote(shard)).value).toEqual(["bob:gold"]);
+});
