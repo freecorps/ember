@@ -11,6 +11,7 @@ import { ORIGIN, rnd } from "./helpers.ts";
 import { claimsAuth, claimsShardsAuth, claimsSwitch, plainAuth, PlainAuth } from "./worker.ts";
 
 const password = "correct horse battery staple";
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const claimsOf = (jwt: string): Record<string, unknown> => {
   const { iss: _i, aud: _a, sub: _s, exp: _e, iat: _t, ...claims } = JSON.parse(atob(jwt.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as Record<string, unknown>;
   return claims;
@@ -106,7 +107,7 @@ describe.each([
     const [one, two] = [await signedUp(a), await signedUp(a)];
     const part = (u: typeof one, name: string) => u.cookies().split("; ").filter((c) => c.startsWith(name)).join("; ");
     const mixed = request(`${part(one, "acme.session_data")}; ${part(two, "acme.session_token")}`);
-    expect((await a.verifyRequest(mixed))?.claims?.who).toBe(two.id);
+    for (const sensitive of [false, true]) expect((await a.verifyRequest(mixed, { sensitive }))?.claims?.who).toBe(two.id);
   });
 
   it("a claim that changed counts at the next check of the session, and a live check ends with its JWT", async () => {
@@ -134,6 +135,8 @@ describe.each([
       // Better Auth's own word for a refused credential, from the app: still no answer.
       ["an APIError", async () => { throw new APIError("UNAUTHORIZED", { message: "injected" }); }],
       ["a value JSON cannot carry", async () => ({ n: 1n })],
+      ["a value no JWT can carry", async () => ({ f: () => 1 })],
+      ["never settles", () => new Promise(() => undefined)],
       ["hangs", async () => ({ status: (await fetch("https://claims.test/")).status })],
     ];
     try {
@@ -143,8 +146,10 @@ describe.each([
           await expect(a.verify(credential, { sensitive }), name).rejects.toThrow(/ember\.claims failed/);
         }
         await expect(a.verifyRequest(request(u.cookies())), name).rejects.toThrow(/ember\.claims failed/);
-        // Nothing to ask: the JWT has its claims.
+        // Nothing to ask: the JWT has its claims. And none is minted without them.
         expect((await a.verify(jwt))?.subject, name).toBe(u.id);
+        // (There an `APIError` of the app is the answer, as anywhere in Better Auth.)
+        expect(await u.req("/token"), name).toMatchObject({ status: name === "an APIError" ? 401 : 500 });
       }
     } finally {
       globalThis.fetch = real;
@@ -156,6 +161,63 @@ describe.each([
     await sql(`DELETE FROM "session" WHERE "userId" = ?`, u.id);
     expect(await a.verify(u.token)).toBeNull();
     expect(await a.verify(jwt, { sensitive: true })).toBeNull();
+  });
+
+  it("a value that JSON changes is changed for every credential", async () => {
+    claimsSwitch.claims = () => ({ at: new Date(0), money: new (class { cents = 5; toJSON() { return "5 cents"; } })(), none: Number.NaN });
+    const u = await signedUp(a);
+    const claims = claimsOf(await u.jwt());
+    expect(claims).toMatchObject({ at: "1970-01-01T00:00:00.000Z", money: { cents: 5 }, none: null });
+    expect((await a.verify(u.token))?.claims).toEqual(claims);
+  });
+
+  it("a claims function that calls the app with its own session: it ends, for the lookups and for the mint, and nothing goes on", async () => {
+    const u = await signedUp(a);
+    let runs = 0;
+    claimsSwitch.claims = async ({ session }) => {
+      runs++;
+      return { mine: (await a.verify(session.token as string))?.subject };
+    };
+    const line = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(a.verify(u.token)).rejects.toThrow(/ember\.claims failed: .*must not call this app with the session it is given/);
+      expect((await u.req("/token")).status).toBeGreaterThanOrEqual(500);
+      await sleep(300);
+      const before = runs;
+      expect(before).toBeLessThan(100);
+      await sleep(300);
+      expect(runs).toBe(before);
+    } finally {
+      line.mockRestore();
+    }
+    claimsSwitch.claims = () => ({ ok: true });
+    expect((await a.verify(u.token))?.claims?.ok).toBe(true);
+  });
+
+  it("many checks of one session at once: each has its own run, some after others, and all are answered", async () => {
+    const u = await signedUp(a);
+    let [runs, now, most] = [0, 0, 0];
+    claimsSwitch.claims = async () => {
+      most = Math.max(most, ++now);
+      const run = ++runs;
+      await sleep(5);
+      now--;
+      return { run };
+    };
+    const got = await Promise.all(Array.from({ length: 60 }, () => a.verify(u.token)));
+    expect(new Set(got.map((i) => i?.claims?.run)).size).toBe(60);
+    expect(most).toBeLessThanOrEqual(16);
+  });
+
+  it("a check by cookies does not extend the session, whose cookie it cannot renew; a session token's does", async () => {
+    const u = await signedUp(a);
+    // Two days old, of seven: `updateAge` is one.
+    const due = new Date(Date.now() + 5 * 86_400_000).toISOString();
+    await sql(`UPDATE "session" SET "expiresAt" = ? WHERE "userId" = ?`, due, u.id);
+    for (const cookie of [u.cookies(), u.cookies("acme.session_token")]) {
+      for (const sensitive of [false, true]) expect((await a.verifyRequest(request(cookie), { sensitive }))?.exp).toBe(Math.floor(Date.parse(due) / 1000));
+    }
+    expect((await a.verify(u.token))?.exp).toBeGreaterThan(Date.parse(due) / 1000 + 86_400);
   });
 });
 

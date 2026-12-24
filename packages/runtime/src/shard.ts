@@ -7939,6 +7939,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         let verified: Identity | null = null;
         if (msg.token !== undefined) {
           const v = await this.verifyToken(msg.token);
+          if (v.unavailable) return this.closeUnavailable(ws);
           verified = v.identity;
           if (!verified) this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
         }
@@ -8051,6 +8052,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         let identity: Identity | null = null;
         if (msg.token !== null) {
           const v = await this.verifyToken(msg.token);
+          if (v.unavailable) return this.closeUnavailable(ws);
           identity = v.identity;
           if (!identity) {
             this.send(ws, { t: "err", code: "unauthenticated", message: "invalid token", ...(v.revoked ? { revoked: true as const } : {}) });
@@ -8107,12 +8109,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.send(ws, { t: "err", ...IDENTITY_TOO_LARGE });
   }
 
-  /** Closes a socket whose identity may not be used any more. Nothing that it still sent runs. */
+  /**
+   * The token of a `hello` or an `auth` could not be checked: the client is told so, and closed with 1013, which every
+   * release of it answers by coming back later with the same session. Going on would be as nobody, or as the one before.
+   */
+  private closeUnavailable(ws: WebSocket): void {
+    this.send(ws, { t: "err", code: "auth_unavailable", message: "the token could not be checked: retry" });
+    this.closeForGood(ws, this.attachmentOf(ws), 1013, "ember: the token could not be checked");
+  }
+
+  /** Closes a socket whose identity may not be used any more. */
   private closeSignedOut(ws: WebSocket, att: Attachment): void {
+    this.closeForGood(ws, att, 4401, "ember: sign in again");
+  }
+
+  /** Nothing that `ws` still sent runs. */
+  private closeForGood(ws: WebSocket, att: Attachment, code: number, why: string): void {
     this.cut.add(ws);
     // Stored, not only in `cut`: the object may be evicted before the close is done. No `hello`: no frame runs at all.
     this.putAttachment(ws, { sid: att.sid, identity: null, clientId: att.clientId, hello: false });
-    this.closeNow(ws, 4401, "ember: sign in again");
+    this.closeNow(ws, code, why);
     this.dropSocket(att.sid);
   }
 
@@ -8155,7 +8171,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * cannot be made (the hook threw: the session store out of reach) refuses the mutation as `auth_unavailable`, not as
    * an ended session (#424): nothing runs, and the client may send it again.
    * What the mutation runs with: for a `sensitive` one the identity just checked, as over HTTP, so a role that is gone
-   * counts at once (#651). The socket keeps its own, and its subscriptions theirs, until its next token.
+   * counts at once (#651), and so does a revocation that reaches it by a claim that the socket's own does not have. The
+   * socket keeps its own, and its subscriptions theirs, until its next token.
    */
   private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | AuthCtx> {
     if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return { identity: att.identity };
@@ -8164,7 +8181,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let fresh: Identity | null = null;
     try {
       const verified = (async () => hook.verify(att.token!, { sensitive: true, waitUntil: this.waitUntil }))();
-      const revoked = await this.revokedWhile(att.identity, verified);
+      const revoked = await this.revokedWhile(att.identity, verified, (now) => now ?? null);
       if (revoked) return revoked;
       fresh = (await verified) ?? null;
     } catch (e) {
@@ -8182,9 +8199,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * A verified, unexpired, unrevoked identity, or null; `revoked` when a remembered revocation (`revokeSockets`) refused
-   * it (#217 b4: the refusal says so, and the client asks for a fresh token).
+   * it (#217 b4: the refusal says so, and the client asks for a fresh token); `unavailable` when it could not be checked
+   * (the hook threw), which says nothing about the token (#424).
    */
-  private async verifyToken(token: string): Promise<{ identity: Identity | null; revoked: boolean }> {
+  private async verifyToken(token: string): Promise<{ identity: Identity | null; revoked: boolean; unavailable?: true }> {
     const hook = this.cfg.auth;
     if (!hook) return { identity: null, revoked: false };
     try {
@@ -8192,8 +8210,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (isExpired(identity)) return { identity: null, revoked: false };
       if (this.isRevoked(identity)) return { identity: null, revoked: true };
       return { identity: identity && kept(identity), revoked: false };
-    } catch {
-      return { identity: null, revoked: false };
+    } catch (e) {
+      console.error(`ember: a socket of ${this.shardName ?? "?"}: auth_unavailable: ${messageOf(e)}`);
+      return { identity: null, revoked: false, unavailable: true };
     }
   }
 
@@ -8647,20 +8666,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return { sockets: reached };
   }
 
-  /** Calls whose identity is good and that wait for something before they are queued: `refuseWaiting` marks those it reaches. */
-  private readonly arriving = new Set<{ identity: Identity; revoked?: true }>();
+  /** Calls whose identity is good and that wait for something before they are queued: the revocations that came meanwhile. */
+  private readonly arriving = new Set<RevokeMatch[]>();
 
-  /** Waits for `p`: the refusal when `identity` was revoked meanwhile, whether or not the revocation is remembered. */
-  private async revokedWhile(identity: Identity | null, p: Promise<unknown>): Promise<ReturnType<typeof revokedError> | null> {
+  /**
+   * Waits for `p`: the refusal when `identity` was revoked meanwhile, whether or not the revocation is remembered. `next`:
+   * the identity that the call goes on with, when `p` says it: refused for the same, and for a revocation from before.
+   */
+  private async revokedWhile<T>(identity: Identity | null, p: Promise<T>, next?: (value: T) => Identity | null): Promise<ReturnType<typeof revokedError> | null> {
     if (!identity) return p.then(() => null);
-    const call: { identity: Identity; revoked?: true } = { identity };
-    this.arriving.add(call);
+    const meanwhile: RevokeMatch[] = [];
+    this.arriving.add(meanwhile);
+    let then: Identity | null;
     try {
-      await p;
+      then = next?.(await p) ?? null;
     } finally {
-      this.arriving.delete(call);
+      this.arriving.delete(meanwhile);
     }
-    return call.revoked ? revokedError() : null;
+    return this.isRevoked(then) || meanwhile.some((m) => revokeMatches(m, identity) || (then !== null && revokeMatches(m, then))) ? revokedError() : null;
   }
 
   /** A revoked identity's answer to a mutation: the outcome of one that had run already (sent again, its answer lost), else the refusal. */
@@ -8675,7 +8698,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * they were queued. The same mutation sent under another identity keeps its place.
    */
   private refuseWaiting(match: RevokeMatch, close: boolean): void {
-    for (const call of this.arriving) if (revokeMatches(match, call.identity)) call.revoked = true;
+    for (const meanwhile of this.arriving) meanwhile.push(match);
     const refused = (p: Pending) => p.ctx.identity !== null && revokeMatches(match, p.ctx.identity);
     const waiting = this.pending.filter(refused);
     if (!waiting.length) return;

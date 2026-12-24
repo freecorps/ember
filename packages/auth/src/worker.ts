@@ -23,6 +23,7 @@ import { doubledMembers } from "./import-members.ts";
 import { organizationGuardDDL } from "./one-member.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type AuthSession, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
+import { appClaimsOf } from "./app-claims.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, ownDeleteUser, RATE_LIMIT_PROBE_PLUGIN, resolveAuthOptions, sessionClaims, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
@@ -698,18 +699,20 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const fetchTimeoutMs = fetchTimeoutOf(config);
   const bounded = <T>(fn: () => T): T => withFetchTimeout(fetchTimeoutMs, fn);
   /**
-   * What a JWT minted from this session would carry, as the JWT has it (through JSON), or null without `ember.claims`
-   * (the caller's own answer then, at no cost). A claims function that throws (or whose `fetch` runs out of time) throws
-   * here too: could not check (#424), never an identity without its claims, which a deny check would let through.
+   * What a JWT minted from this session would carry, or null without `ember.claims` (the caller's own answer then, at no
+   * cost). A claims function that throws (or runs out of time, `app-claims.ts`) throws here too: could not check (#424),
+   * never an identity without its claims, which a deny check would let through.
    */
   const mintClaims = (config as EmberAuthConfig).ember?.claims ? sessionClaims(config) : null;
   const claimed = async (info: SessionInfo | null, session: unknown): Promise<SessionInfo | null> => {
     if (!info || !mintClaims) return info;
     try {
-      return { ...info, claims: JSON.parse(JSON.stringify(await mintClaims(session as AuthSession))) as Record<string, unknown> };
+      return { ...info, claims: await mintClaims(session as AuthSession) };
     } catch (e) {
       // Never as thrown: an `APIError` of the app's would read as Better Auth refusing the credential.
-      throw new Error(`auth: ember.claims failed: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+      const why = e instanceof Error ? e.message : String(e);
+      // A function that checks a session of its own fails with that check: said once.
+      throw new Error(why.startsWith("auth: ember.claims failed: ") ? why : `auth: ember.claims failed: ${why}`, { cause: e });
     }
   };
 
@@ -2582,7 +2585,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Better Auth's refusal of the credential (an `APIError` below 500: an invalid or rate-limited API key) is no
       // session; anything else (storage, a 5xx) could not check it (#424): thrown, so the caller fails closed with a
       // 503, never a 401.
-      const s = await this.session(headers).catch((e: unknown) => {
+      // A lookup by cookies gives nobody the renewed cookie, so it does not extend the session either: the browser would
+      // lose a cookie that is older than its session, and `/get-session` would see nothing to renew.
+      const s = await this.session(headers, "headers" in q).catch((e: unknown) => {
         if (isAPIError(e) && e.statusCode < 500) return null;
         throw e;
       });
@@ -2594,9 +2599,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * has it: never `auth.api.getSession`, which `customSession` reshapes to what the app answers clients. The query
      * flag is for the request hooks: an app `hooks.before` that calls `getSessionFromCtx(ctx)` resolves the session
      * first (with the cookie cache, unless the query says no) and the endpoint's own read returns what it found.
+     * `asIs`: the read does not extend the session.
      */
-    private async session(headers: Headers): Promise<{ user?: { id?: string } } | null> {
-      return (await this.auth.api[EMBER_SESSION_ENDPOINT]!({ headers, query: { disableCookieCache: true } })) as { user?: { id?: string } } | null;
+    private async session(headers: Headers, asIs = false): Promise<{ user?: { id?: string } } | null> {
+      return (await this.auth.api[EMBER_SESSION_ENDPOINT]!({ headers, query: { disableCookieCache: true, ...(asIs ? { disableRefresh: true } : {}) } })) as { user?: { id?: string } } | null;
     }
 
     /** A JWT minted from an API key carries the key id as `sid`: live while the key exists, is enabled and unexpired. */
@@ -2855,7 +2861,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Read before the delete (catalog §7.2, W22): the values the user's tokens may carry, for the runtime's derived
       // revoke targets. `org` only on one Auth DO: at N > 1 a user's memberships live on their organizations' shards.
       // `ember.claims` runs over the same session rows, as the token mint runs it (an override is derived as minted).
-      const appClaims = (config as EmberAuthConfig).ember?.claims;
+      const appClaims = appClaimsOf(config);
       const known = await revokeClaims(adapter, o.userId, { orgs: !layout && (this.options.plugins ?? []).some((p) => p.id === "organization"), ...(appClaims ? { appClaims } : {}) });
       return { ...(await revokeSessions(adapter, o)), ...(known ? { claims: known.claims, ...(known.partial.length ? { partial: known.partial } : {}) } : {}) };
     }

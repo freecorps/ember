@@ -59,11 +59,20 @@ export default defineAuth({
 `ember.claims` runs in the `Auth` object: when a JWT is minted, and in every check of a session (a call with a session
 token, a cookie or an API key, and each `sensitive` one). A JWT keeps what it was minted with until it expires (5 minutes
 by default); a check of the session gives the claims of now. When the function throws, no JWT is minted and a check
-answers 503 `auth_unavailable`: a caller never runs without the claims. In an app with `ember.claims` a request with
+answers 503 `auth_unavailable`: a caller never runs without the claims. An `APIError` of your own is no exception (only
+`/token` answers with it): to keep a user out, end the session or ban the user, or return a claim that your functions
+refuse. The function has `ember.fetchTimeoutMs` as a whole (10 s by default), then it counts as a throw. What it returns
+is JSON, as in a JWT: a `Date` becomes a string, a function or a `bigint` is a throw. In an app with `ember.claims` a request with
 only cookies costs one `Auth` call, since Better Auth's cookie cache does not have them; send the JWT to save it. A
 WebSocket keeps the claims it was opened with until its next token, which for one opened with a session token itself may
 be the session's whole life (`sensitive` mutations on it do go by the claims of now): give the client JWTs. With
 `remoteAuth`, only the origin's JWTs have its claims.
+
+**`ember.claims` must not call this app with the session it is given** (`session.token`, its cookie). That call needs the
+very claims the function is making, so each waits for the other, until the time above is over: nobody gets a token. Read
+what you need from the user or the session (`user.additionalFields`, which a function writes through
+`ctx.authCommands` or `ctx.authAdmin`), or call an HTTP route of the app that takes a secret of its own instead of the
+session.
 
 A custom claim that reuses a built-in name (`email`) replaces it (`ember.claims` is spread last), so that
 name is typed as either value (`string | number` for `email: 123`).

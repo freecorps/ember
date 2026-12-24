@@ -70,8 +70,19 @@ export interface EmberAuthExtras {
   /**
    * Extra claims of the identity (keep them small: they ride along with every request / socket). It runs in the Auth DO,
    * for each JWT minted and each check of a session (a session token, a cookie, an API key, `sensitive`): the same user and
-   * session give the same claims whichever credential came (#651). A throw mints nothing and answers 503. Registered JWT
-   * names (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) and `sid` are dropped: Ember sets them itself.
+   * session give the same claims whichever credential came (#651). They are plain JSON: a value that JSON changes (a
+   * `Date`) is changed, one that no JWT can carry (a function, a `bigint`) is a throw. Registered JWT names (`iss`, `sub`,
+   * `aud`, `exp`, `nbf`, `iat`, `jti`) and `sid` are dropped: Ember sets them itself.
+   *
+   * On a throw nothing is minted, and a check of the session answers 503: the caller tries again, and nobody runs without
+   * the claims. An `APIError` of your own is no exception (only `/token` answers with it): to keep a user out, end the
+   * session or ban the user, or return a claim that your functions refuse. The function has `fetchTimeoutMs` as a whole,
+   * 10 s by default, and then counts as a throw.
+   *
+   * **Do not call this app with the session it is given** (`session.token`, its cookie): that call needs these very claims,
+   * so it waits for the function that waits for it, and nobody can sign in. Use the session's and the user's own fields
+   * (`user.additionalFields`, which a function writes through `ctx.authCommands` or `ctx.authAdmin`), or an HTTP route of
+   * the app that takes a secret of its own and not the session.
    */
   claims?: (session: AuthSession) => Record<string, unknown> | Promise<Record<string, unknown>>;
   /** JWT lifetime. Default "5m" (PLAN §9). */
