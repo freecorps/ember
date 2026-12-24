@@ -887,7 +887,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     if (answer?.ok) return run();
     if (!answer) console.error(`ember: auth outbox sends nothing: a plugin's init has not ended after ${sendTimeout} ms; tried again in ${INIT_RETRY_MS / 60_000} minutes`);
     const hidden = answer?.error instanceof Error && answer.error.name === "AuthFieldHidden";
-    await storage.setAlarm(Date.now() + (hidden ? FIELDS_RETRY_MS : INIT_RETRY_MS));
+    await storage.setAlarm(alarmTime(Date.now() + (hidden ? FIELDS_RETRY_MS : INIT_RETRY_MS)));
   };
   /** The storage, with `setAlarm` reporting each call (the rest untouched). */
   const noticingSetAlarm = (storage: DurableObjectStorage, noticed: () => void): DurableObjectStorage =>
