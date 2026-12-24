@@ -1,0 +1,67 @@
+[2026-12-24T16:34:47.917Z]   deploy:   registry: created D1 database ember-bench-proj-3bcc1d-registry
+[2026-12-24T16:34:56.982Z]   deploy: deploy ember-bench-proj-3bcc1d-run: create (new DO classes: Shard, System)
+[2026-12-24T16:34:56.983Z]   deploy:   bundle 1009.1 KiB (main module 37.6 KiB + 15 chunks) sha256 1c4b6dfca500
+[2026-12-24T16:34:57.673Z]   deploy:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-24T16:34:58.121Z]   deploy:   directory: a new environment, born bucketed (N = 32, incarnation id10647a45911f874f2fd)
+[2026-12-24T16:34:58.360Z]   deploy:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:id10647a45911f874f2fd:born), EMBER_INSTANCE_ID from the registry
+[2026-12-24T16:34:59.512Z]   deploy:   projections: stats is built: it is new
+[2026-12-24T16:34:59.512Z]   deploy:   projections: this deploy goes live twice, with the same code: first without the build, since every index bucket has to hear of a build before a version names it, then with it. The Durable Objects restart both times. Until the build ends, every answer says complete: false
+[2026-12-24T16:35:04.487Z]   deploy:   uploaded ember-bench-proj-3bcc1d-run (created Shard, System)
+[2026-12-24T16:35:05.399Z]   deploy:   deployed d04e868b@100%
+[2026-12-24T16:35:06.776Z]   deploy:   cron triggers: none
+[2026-12-24T16:35:08.634Z]   deploy:   registry: recorded bench-proj-3bcc1d/run
+[2026-12-24T16:35:13.631Z]   deploy: 
+ember-bench-proj-3bcc1d-run → <url>
+[2026-12-24T16:35:14.773Z]   deploy: waiting for shards to migrate (schema 581349a76dd6)...
+[2026-12-24T16:35:15.661Z]   deploy:   shards ready: global:main
+[2026-12-24T16:35:26.661Z]   deploy:   deployed 5a4c9634@100% (the second of this deploy, with the builds it began)
+[2026-12-24T16:35:32.586Z]   deploy: waiting for shards to migrate (schema 581349a76dd6)...
+[2026-12-24T16:35:33.018Z]   deploy:   shards ready: global:main
+[2026-12-24T16:36:06.584Z]   deploy:   projections: stats: complete (1 shard asked)
+[2026-12-24T16:36:10.759Z] inventory after the first deploy, before any load: {"workers":["ember-bench-proj-3bcc1d-run"],"queues":[],"buckets":[],"d1":["ember-bench-proj-3bcc1d-registry"],"namespaces":["ember-bench-proj-3bcc1d-run/Shard","ember-bench-proj-3bcc1d-run/System"]}
+[2026-12-24T16:36:46.190Z] q1: {"probes":20,"lagMs":{"min":5808,"p50":6628,"p95":6827,"max":6861}}
+[2026-12-24T16:36:46.190Z] PASS 1: each tenant's row reaches a subscriber of the table within 10 s of the request that made it {"min":5808,"p50":6628,"p95":6827,"max":6861}
+[2026-12-24T16:39:25.442Z] q2: {"orgs":500,"changesPerSecond":250,"seconds":77.861,"idle":{"n":120,"failed":0,"colos":["VCP"],"p50":153,"p95":163,"max":200},"busy":{"n":191,"failed":0,"colos":["VCP"],"p50":154,"p95":167,"max":238},"main":{"commitsPerSecond":12.792026817020073,"rowsWrittenPerSecond":207.17689215396666,"restarted":false},"noticesInTail":2,"tailEvents":1906}
+[2026-12-24T16:39:25.443Z] PASS 2: global:main applies at most one page a second for each of the 32 buckets, whatever the number of tenants {"commitsPerSecond":12.792026817020073}
+[2026-12-24T16:39:25.443Z] PASS 2: its other work goes on: no ping fails, and their p95 is at most twice the idle one plus 50 ms {"idle":{"n":120,"failed":0,"colos":["VCP"],"p50":153,"p95":163,"max":200},"busy":{"n":191,"failed":0,"colos":["VCP"],"p50":154,"p95":167,"max":238}}
+[2026-12-24T16:40:03.106Z] PASS 2: within 30 s the table and the list have exactly the tenants' own numbers, of version 1, and the list and the table's status say complete {"tenants":520,"left":0,"table":520,"list":520,"complete":true,"failing":0,"target":{"proj":"f700aac15f36c6af","rows":520,"maxRows":1000,"short":false,"waiting":0,"invalid":{"n":0,"shards":[]},"failing":[],"complete":true},"afterMs":37663}
+[2026-12-24T16:40:20.368Z]   forget: org:t0: no index bucket knew it
+[2026-12-24T16:40:20.511Z] PASS 3: `ember index forget` says that the tenant is gone, and then the table does not have it {"done":true,"rows":519}
+[2026-12-24T16:41:22.469Z] q3: {"returnedAfterMs":1813,"errors":0,"answersBefore":16,"answersAfter":1407,"withTheTenantBefore":{"n":4,"firstMs":1691,"lastMs":1693},"fullAfterMs":2427,"pushed":24}
+[2026-12-24T16:41:22.470Z] PASS 3: from the return of `ember restore`, for 60 s, no answer and no push has the erased tenant {"answers":1407,"pushed":23}
+[2026-12-24T16:41:41.662Z] PASS 3: within 30 s the table and the list have exactly the tenants' own numbers, of version 1, and the list and the table's status say complete {"tenants":519,"left":0,"table":519,"list":519,"complete":true,"failing":0,"target":{"proj":"f700aac15f36c6af","rows":519,"maxRows":1000,"short":false,"waiting":0,"invalid":{"n":0,"shards":[]},"failing":[],"complete":true},"afterMs":19192}
+[2026-12-24T16:42:06.714Z]   deploy: deploy ember-bench-proj-3bcc1d-run: code-only
+[2026-12-24T16:42:06.715Z]   deploy:   bundle 1009.1 KiB (main module 37.6 KiB + 15 chunks) sha256 1f2225b89517
+[2026-12-24T16:42:08.163Z]   deploy:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:id10647a45911f874f2fd:born), EMBER_INSTANCE_ID from the registry
+[2026-12-24T16:42:10.448Z]   deploy:   projections: stats is built: its version is 2, and its last build is of version 1
+[2026-12-24T16:42:10.448Z]   deploy:   projections: this deploy goes live twice, with the same code: first without the build, since every index bucket has to hear of a build before a version names it, then with it. The Durable Objects restart both times. Until the build ends, every answer says complete: false
+[2026-12-24T16:42:12.546Z]   deploy:   uploaded version <uuid> (#3)
+[2026-12-24T16:42:16.346Z]   deploy:   deployed 72cf4104@100%
+[2026-12-24T16:42:16.821Z]   deploy:   cron triggers: none
+[2026-12-24T16:42:17.481Z]   deploy:   registry: recorded bench-proj-3bcc1d/run
+[2026-12-24T16:42:19.493Z]   deploy: 
+ember-bench-proj-3bcc1d-run → <url>
+[2026-12-24T16:42:20.020Z]   deploy: waiting for shards to migrate (schema 1ae3efc1c01f)...
+[2026-12-24T16:42:20.346Z]   deploy:   shards ready: global:main
+[2026-12-24T16:42:28.476Z]   deploy:   deployed a35c428d@100% (the second of this deploy, with the builds it began)
+[2026-12-24T16:42:32.710Z]   deploy: waiting for shards to migrate (schema 1ae3efc1c01f)...
+[2026-12-24T16:42:33.068Z]   deploy:   shards ready: global:main
+[2026-12-24T16:42:41.079Z]   deploy:   projections: asking 520 shards, about 11 s at 50/s
+[2026-12-24T16:42:50.460Z]   deploy:   projections: 500 of 520 shards asked, 420 not done
+[2026-12-24T16:43:14.760Z]   deploy:   projections: stats: complete (521 shards asked)
+[2026-12-24T16:44:13.470Z] q4: {"deployMs":73788,"lists":33,"errors":0,"incomplete":20,"codes":[1,2],"pushed":787,"pushedCodes":[1,2],"fewestRowsPushed":3}
+[2026-12-24T16:44:13.546Z] PASS 4: no answer and no push has a row of another version than the code that gave it {"deployMs":73788,"lists":33,"errors":0,"incomplete":20,"codes":[1,2],"pushed":787,"pushedCodes":[1,2],"fewestRowsPushed":3}
+[2026-12-24T16:44:13.547Z] PASS 4: no list that says complete lacks a tenant []
+[2026-12-24T16:44:31.097Z] PASS 4: within 30 s the table and the list have exactly the tenants' own numbers, of version 2, and the list and the table's status say complete {"tenants":519,"left":0,"table":519,"list":519,"complete":true,"failing":0,"target":{"proj":"f700aac15f36c6af","rows":519,"maxRows":1000,"short":false,"waiting":0,"invalid":{"n":0,"shards":[]},"failing":[],"complete":true},"afterMs":17548}
+[2026-12-24T16:50:49.715Z] q5: {"seconds":300.396,"commits":0,"projectionCallsInTail":5,"tailAliveAfter":37}
+[2026-12-24T16:50:49.717Z] FAIL 5: in 300.396 s without a change global:main commits nothing, and no call of a projection is made {"seconds":300.396,"commits":0,"projectionCallsInTail":5,"tailAliveAfter":37}
+[2026-12-24T16:53:50.603Z] INVALID: Error: GET /queues: 401
+    at listed (<path>
+    at async billedRows (<path>
+    at async settledCount (<path>
+    at processTicksAndRejections (native:7:39)
+[2026-12-24T16:54:00.918Z] teardown: before {"workers":["ember-bench-proj-3bcc1d-run"],"queues":[],"buckets":[],"d1":["ember-bench-proj-3bcc1d-registry"],"namespaces":["ember-bench-proj-3bcc1d-run/Shard","ember-bench-proj-3bcc1d-run/System"]}
+[2026-12-24T16:54:16.617Z]   destroy:   deleted worker ember-bench-proj-3bcc1d-run
+[2026-12-24T16:54:16.618Z]   destroy:   deleted registry catalog of bench-proj-3bcc1d/run (1 shard row)
+[2026-12-24T16:54:30.227Z] teardown verified by listing: no ember-bench-proj-3bcc1d-* resource is left {"workers":[],"queues":[],"buckets":[],"d1":[],"namespaces":[]}
+[2026-12-24T16:54:30.324Z] remote: NOT every check passed (or the run is invalid)
