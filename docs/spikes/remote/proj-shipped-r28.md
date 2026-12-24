@@ -58,8 +58,8 @@ takes. The buckets' and the alarms' rows are estimates.
 | Alarms, which Cloudflare counts and the engine does not: one or two a change | 26,000 to 52,000 |
 | **Expected** | **about 600,000** |
 
-The load is fixed, so it cannot run on: the ceiling is 900,000. The count that Cloudflare gives is read before the teardown
-and written to the evidence.
+The load is fixed, so it cannot run on: the ceiling is 900,000. Cloudflare's own count is read before the teardown, each minute until three
+reads in a row are equal (at most 15), and every read is written to the evidence.
 
 **Resources and cleanup inventory.** A fresh random `<r>` per run; the driver refuses to start if any
 `ember-bench-proj-*` resource exists, and it only ever deletes names that start with this run's own prefix.
@@ -75,7 +75,7 @@ No dashboard, no custom domain, no analytics dataset, no new paid resource type.
 after the first deploy, before any load, and written to the evidence. The teardown runs after a failure, an error or a
 signal too, and it is verified by listing Workers, queues, buckets, databases and namespaces.
 
-**Duration and cost.** About 20 minutes, two deploys. At list price, as if nothing of the plan's allowance were left:
+**Duration and cost.** About 25 minutes, two deploys. At list price, as if nothing of the plan's allowance were left:
 600,000 rows written are $0.60, and the requests, rows read and duration a few cents more. Under $1.
 
 **Local check.** `proj-shipped.ts local` runs the same app and rules against `ember dev` with 40 tenants

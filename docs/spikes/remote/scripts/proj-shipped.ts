@@ -24,6 +24,7 @@ import { init } from "../../../../packages/cli/src/init.ts";
 import { streamLogs, type TailEvent } from "../../../../packages/cli/src/logs.ts";
 import { recordBookmark, restoreShard } from "../../../../packages/cli/src/restore.ts";
 import { partitionOf } from "../../../../packages/server/src/hash.ts";
+import { settledCount } from "./settled-count.ts";
 
 const MODE = process.argv[2] ?? "";
 if (!["local", "plan", "remote", "destroy"].includes(MODE)) throw new Error("usage: proj-shipped.ts local|plan|remote|destroy");
@@ -606,9 +607,10 @@ try {
   flush();
   await startTail();
   await questions();
-  // Cloudflare's own count lags some minutes.
-  await sleep(300_000);
-  ev.billed = await billedRows();
+  // Cloudflare's own count lags some minutes: it is read each minute until it stops moving.
+  await sleep(180_000);
+  const count = await settledCount(billedRows, (r) => r.rowsWritten, () => sleep(60_000));
+  ev.billed = { ...count.last, settled: count.settled, highest: count.highest, reads: count.reads, ceiling: 900_000 };
   say("rows as Cloudflare counted them:", ev.billed);
 } catch (e) {
   invalid(`${(e as Error).stack ?? e}`);
