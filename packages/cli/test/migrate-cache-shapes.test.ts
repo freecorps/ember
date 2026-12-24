@@ -376,6 +376,39 @@ describe("a `Promise.all` of writes in a helper that is not only called by its n
   });
 });
 
+describe("a cache in an object that has functions beside it, which are not all seen", () => {
+  // (What `pick` gives is not followed: only what the app has of functions with a `this` tells what `desk.count()` may be.)
+  const DESK = (count: string, more = "") => `type Desk = { count: () => number; items: Map<ItemId, Promise<Item>> };
+const pick = <T>(x: T): T => [x].pop()!;
+${more}const newDesk = (n: number): Desk => ({ count: pick<any>(${count}), items: new Map() });
+async function itemOf(ctx: MutationCtx, desk: Desk, id: ItemId) {
+  let p = desk.items.get(id);
+  if (!p) desk.items.set(id, (p = sure(ctx, id)));
+  return (await p).name + desk.count();
+}
+${f("const desk = newDesk(ids.length);\n  const out: unknown[] = [];\n  for (const k of ids) out.push(await itemOf(ctx, desk, k), desk.count());\n  return out;")}`;
+  const COUNT = "[...this.items.values()].filter((p: any) => p instanceof Promise).length";
+  it.each<[string, string]>([
+    ["where the app has no `this`", DESK("() => n")],
+    ["where only a class of its own says `this`, whose methods are called on it", DESK("() => n + room.seats()", "class Room { n = 1; seats() { return this.n; } }\nconst room = new Room();\n")],
+    ["where an arrow function in a method of a class says it", DESK("() => n + room.seats()", "class Room { n = [1]; seats() { return this.n.map((x) => x + this.n.length)[0]!; } }\nconst room = new Room();\n")],
+  ])("%s: converts", async (_, source) => void expect(await converts(source)).toContain("items: Map<ItemId, Item>"));
+  it.each<[string, string]>([
+    ["where a function says `this`", DESK("count", `function count(this: any) { return ${COUNT}; }\n`)],
+    ["where a function expression does", DESK(`function (this: any) { return ${COUNT}; }`)],
+    ["where a method of an object does, which is taken off it", DESK("ROOM.count", `const ROOM: any = { count() { return ${COUNT}; } };\n`)],
+    ["where a method of a class is taken off its object", DESK("new Room().count", `class Room { items = new Map(); count() { return ${COUNT}; } }\n`)],
+    ["the same, by a quoted name", DESK('new Room()["count"]', `class Room { items = new Map(); count() { return ${COUNT}; } }\n`)],
+    ["the same, by a pattern", DESK("count", `class Room { items = new Map(); count() { return ${COUNT}; } }\nconst { count } = new Room();\n`)],
+    ["the same, by a name that is worked out", DESK("(new Room() as any)[KEY]", `class Room { items = new Map(); count() { return ${COUNT}; } }\nconst KEY = ["count"].join("");\n`)],
+    ["the same, by a pattern with such a name", DESK("count", `class Room { items = new Map(); count() { return ${COUNT}; } }\nconst KEY = ["count"].join("") as "count";\nconst { [KEY]: count } = new Room();\n`)],
+    ["where a method of a class is taken off its prototype", DESK("Object.values(Object.getOwnPropertyDescriptors(Room.prototype))[1]!.value", `class Room { items = new Map(); count() { return ${COUNT}; } }\n`)],
+    ["where a function in a method of a class says it", DESK("new Room().of()", `class Room { of() { return function (this: any) { return ${COUNT}; }; } }\n`)],
+    ["where a field of a class is a function that says it", DESK("new Room().of", `class Room { of = function (this: any) { return ${COUNT}; }; }\n`)],
+    ["where a getter of a class gives one that is bound to nothing", DESK("new Room().count", `class Room { get of() { return this.count; } items = new Map(); count() { return ${COUNT}; } }\n`)],
+  ])("%s: stays", (_, source) => stays(source, /`desk\.count\(\)` \(a\.ts:\d+\) uses it where the analysis does not look/));
+});
+
 describe("a closure of a function that stays, with a cache", () => {
   const KEPT = `const timed = <A extends unknown[], R>(g: (...a: A) => R) => (...a: A) => g(...a);
 export const named = timed(async (ctx: QueryCtx, id: ItemId) => {

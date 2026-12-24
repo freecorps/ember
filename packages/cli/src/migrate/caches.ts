@@ -440,7 +440,7 @@ export class Caches {
     };
     const holds = (h: Holder | FnNode, path: Path): void => void c.holders.set(h, [...(c.holders.get(h) ?? []), path]);
     const fail = (why: string) => void (c.problem ??= why);
-    const lost = (n: ts.Node) => fail(`\`${norm(n, 50)}\` (${a.where(n)}) uses it where the analysis does not look. ${c.fields.size ? "Give its object only to functions of the project, and use each field by its name" : "Keep it in a `const` of the function that uses it and call only `get`, `set`, `has` and `delete` on it"}`);
+    const lost = (n: ts.Node, by?: ts.Node) => fail(`\`${norm(n, 50)}\` (${a.where(n)}) uses it where the analysis does not look${by ? `: what it calls is not seen, and may ask for its object as \`${norm(by, 50)}\` (${a.where(by)}) does` : ""}. ${c.fields.size ? "Give its object only to functions of the project, and use each field by its name" : "Keep it in a `const` of the function that uses it and call only `get`, `set`, `has` and `delete` on it"}`);
     const inField = (n: ts.Node) => fail(`it is kept in an object or a class (${a.where(n)}), where the analysis does not follow it. Keep it in a \`const\` of the function that uses it, or in a closure (\`const load = loader(ctx)\`)`);
 
     const create = (n: ts.NewExpression, path: Path): void => {
@@ -819,7 +819,7 @@ export class Caches {
       const m = p.name.text;
       if (isField(path[0])) {
         const rest = path.slice(1);
-        if (path[0] === ANY ? this.isUsedPlain(p) : m !== path[0]) return this.asksOther(p) ? lost(outer(p).parent) : undefined;
+        if (path[0] === ANY ? this.isUsedPlain(p) : m !== path[0]) return this.asksOther(p) ? lost(outer(p).parent, a.heldAt(p) ? undefined : this.usesThis?.at) : undefined;
         if (!first(p, path)) return;
         known.add(p.name);
         if (c.slot && !rest.length) return slotUse(p);
@@ -1003,7 +1003,48 @@ export class Caches {
     if (!a.checker.getTypeAtLocation(e).getCallSignatures().length) return false;
     const fns = a.heldAt(e);
     if (fns) return fns.some((f) => !!thisIn(f, () => true));
-    return a.checker.getTypeAtLocation(e).getCallSignatures().some((s) => !s.declaration || a.inProject(s.declaration));
+    return a.checker.getTypeAtLocation(e).getCallSignatures().some((s) => !s.declaration || a.inProject(s.declaration)) && !!this.anyThis;
+  }
+  private usesThis: { readonly at: ts.Node | undefined } | undefined;
+  /**
+   * Where a function of the app may ask for the object it is called on, whichever that is: one outside of a class that says
+   * `this`, or a method of a class that does and is taken off its object (`{ seats: room.seats }`). Where there is none, a
+   * member whose functions are not seen (`{ seats: once(() => loadSeats(ctx)), cache }`) knows no more than it was made with.
+   */
+  private get anyThis(): ts.Node | undefined {
+    if (this.usesThis) return this.usesThis.at;
+    const { checker } = this.a;
+    let at: ts.Node | undefined;
+    const methods = new Set<string>();
+    const taken = new Map<string, ts.Node>();
+    let byAnyName: ts.Node | undefined;
+    const isFn = (n: ts.Node): boolean => {
+      const t = checker.getTypeAtLocation(n);
+      return !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable)) || this.parts(t).some((p) => p.getCallSignatures().length > 0);
+    };
+    const take = (name: string | undefined, n: ts.Node): void => {
+      if (name !== undefined) taken.set(name, n);
+      else if (!byAnyName && isFn(n)) byAnyName = n;
+    };
+    const visit = (n: ts.Node, inside: ts.ClassElement | "function" | undefined): void => {
+      if (at || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
+      if ((n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword) && inside) {
+        const name = inside !== "function" && ts.isMethodDeclaration(inside) ? keyOf(inside.name) : undefined;
+        if (name !== undefined) methods.add(name);
+        else if (inside === "function" || ts.isMethodDeclaration(inside)) at = n.parent;
+      }
+      if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+        const x = outer(n);
+        const name = ts.isPropertyAccessExpression(n) ? n.name.text : memberOf(n);
+        if (!(ts.isCallExpression(x.parent) && x.parent.expression === x)) take(name === ANY ? undefined : name, n);
+      } else if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent) && !n.dotDotDotToken) take(keyIn(n), n);
+      const to = ts.isClassElement(n) && ts.isClassLike(n.parent) ? n : ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n) || ts.isAccessor(n) ? "function" : ts.isClassLike(n) ? undefined : inside;
+      ts.forEachChild(n, (x) => visit(x, to));
+    };
+    this.a.eachFile((n) => visit(n, undefined));
+    for (const name of ["prototype", "__proto__", "valueOf", ...methods]) at ??= taken.get(name);
+    if (methods.size) at ??= byAnyName;
+    return (this.usesThis = { at }).at;
   }
   /**
    * Whether what is done with another member of the object may ask for the whole of it: a method that is called, which has it as
