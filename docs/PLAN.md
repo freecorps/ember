@@ -41,6 +41,7 @@ ember/                     (monorepo, MIT)
     client        SyncClient (WS, optimistic rebase, queue), StorageAdapter interface
     react         EmberProvider, useQuery, useMutation, usePaginatedQuery, useAction
     react-query   emberQuery(), EmberQueryClient, mutation helpers
+    convex-compat Convex's client names (convex/react, /browser, /server, /values, @convex-dev/react-query) over the three above
     react-native  reconnection adapter (AppState/NetInfo), Expo helpers, push registration (Expo or native token)
     expo-push     device side of E2E push: Expo plugin (iOS NSE), device key, Android task (✅)
     expo-updates  self-hosted EAS Update (component): signed Expo Updates Protocol v1, channels/branches, rollout, rollback, kill switch, edge cache, `ember expo publish` (✅ 0.10)
@@ -58,7 +59,7 @@ ember/                     (monorepo, MIT)
     examples/     chat, todo, files-auth-jobs, email-lite   (✅ all exist; workerd tests, covered by `bun run check`)
 ```
 
-**Distribution (npm):** `@freecorps` scope, names `@freecorps/ember-<package>` (`ember-values`, `ember-server`, `ember-runtime`, `ember-client`, `ember-react`, `ember-react-query`, `ember-react-native`, `ember-offline`, `ember-push`, `ember-expo-push`, `ember-auth`, `ember-rate-limit`, `ember-workflows`, `ember-migrations`, `ember-workpool`, `ember-email`, `ember-agent`, `ember-presence`, `ember-flags`, `ember-webhooks`, `ember-expo-updates`, `ember-sentry`, `ember-cli`), all on the same version. Each package publishes `dist/` (ESM + `.d.ts`; `tsc`, and the CLI as an esbuild bundle). In the repo, the `@freecorps/ember-source` export condition points to `src/*.ts`, so tests, typecheck, and `ember dev` run without a build. The release process (`docs/RELEASING.md`) stages copies in `.release/`: pins `workspace:*` to the release version, strips the condition, and publishes with `npm publish --provenance` from a `v*` tag. `apps/*` are private.
+**Distribution (npm):** `@freecorps` scope, names `@freecorps/ember-<package>` (`ember-values`, `ember-server`, `ember-runtime`, `ember-client`, `ember-react`, `ember-react-query`, `ember-convex-compat`, `ember-react-native`, `ember-offline`, `ember-push`, `ember-expo-push`, `ember-auth`, `ember-rate-limit`, `ember-workflows`, `ember-migrations`, `ember-workpool`, `ember-email`, `ember-agent`, `ember-presence`, `ember-flags`, `ember-webhooks`, `ember-expo-updates`, `ember-sentry`, `ember-cli`), all on the same version. Each package publishes `dist/` (ESM + `.d.ts`; `tsc`, and the CLI as an esbuild bundle). In the repo, the `@freecorps/ember-source` export condition points to `src/*.ts`, so tests, typecheck, and `ember dev` run without a build. The release process (`docs/RELEASING.md`) stages copies in `.release/`: pins `workspace:*` to the release version, strips the condition, and publishes with `npm publish --provenance` from a `v*` tag. `apps/*` are private.
 
 ---
 

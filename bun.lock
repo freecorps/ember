@@ -369,6 +369,37 @@
         "wrangler": "^4.157.0",
       },
     },
+    "packages/convex-compat": {
+      "name": "@freecorps/ember-convex-compat",
+      "version": "0.11.0",
+      "dependencies": {
+        "@freecorps/ember-client": "workspace:*",
+        "@freecorps/ember-react": "workspace:*",
+        "@freecorps/ember-values": "workspace:*",
+      },
+      "devDependencies": {
+        "@freecorps/ember-react-query": "workspace:*",
+        "@tanstack/react-query": "5",
+        "@testing-library/react": "^16.3.3",
+        "@types/react": "19",
+        "@types/react-dom": "19",
+        "convex": "1.52.0",
+        "esbuild": "0.28.2",
+        "happy-dom": "^21.0.4",
+        "react": "19",
+        "react-dom": "19",
+        "typescript": "^5.9.3",
+      },
+      "peerDependencies": {
+        "@freecorps/ember-react-query": "workspace:^",
+        "@tanstack/react-query": ">=5.89.0",
+        "react": ">=18",
+      },
+      "optionalPeers": [
+        "@freecorps/ember-react-query",
+        "@tanstack/react-query",
+      ],
+    },
     "packages/dashboard-sdk": {
       "name": "@freecorps/ember-dashboard-sdk",
       "version": "0.11.0",
@@ -1174,6 +1205,8 @@
     "@freecorps/ember-cli": ["@freecorps/ember-cli@workspace:packages/cli"],
 
     "@freecorps/ember-client": ["@freecorps/ember-client@workspace:packages/client"],
+
+    "@freecorps/ember-convex-compat": ["@freecorps/ember-convex-compat@workspace:packages/convex-compat"],
 
     "@freecorps/ember-dashboard": ["@freecorps/ember-dashboard@workspace:apps/dashboard"],
 

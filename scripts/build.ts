@@ -127,12 +127,21 @@ export function foldDistConstants(p: Pkg) {
   }
 }
 
+/** The files of dist/ that the package's `exports` name (`types` and `default` of each entry), and are not there. */
+export function missingOutputs(p: Pkg): string[] {
+  const named = (target: unknown): string[] => (typeof target === "string" ? [target] : target && typeof target === "object" ? Object.values(target).flatMap(named) : []);
+  const wanted = new Set(named(p.json.exports).filter((f) => f.startsWith("./dist/")).map((f) => f.slice(2)));
+  if (!wanted.size) throw new Error(`${p.name}: its "exports" name no file of dist/`);
+  return [...wanted].filter((f) => !existsSync(join(p.dir, f)));
+}
+
 async function buildOne(p: Pkg) {
   const t = performance.now();
   rmSync(join(p.dir, "dist"), { recursive: true, force: true });
   if (p.name === "@freecorps/ember-cli") await buildCli(p);
   else await tsc(p.dir);
-  if (!existsSync(join(p.dir, "dist/index.js"))) throw new Error(`${p.name}: dist/index.js missing after build`);
+  const missing = missingOutputs(p);
+  if (missing.length) throw new Error(`${p.name}: missing after build: ${missing.join(", ")}`);
   foldDistConstants(p);
   console.log(`built ${p.name} (${Math.round(performance.now() - t)} ms)`);
 }
