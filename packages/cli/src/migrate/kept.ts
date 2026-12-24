@@ -199,24 +199,52 @@ function comesBack(a: Analysis, c: Cache, loads: ReadonlySet<ts.CallExpression>)
     const i = paramsOf(f).findIndex((p) => c.holders.get(p)?.every((path) => !path.length));
     if (i >= 0) helpers.set(f, i);
   }
-  // (Each map is made where it is put in its field, and no field is given what another one has.)
-  const isFresh = (e: ts.Expression): boolean => isNull(skipOuter(e)) || isUndefined(skipOuter(e)) || (ts.isNewExpression(skipOuter(e)) && !(skipOuter(e) as ts.NewExpression).arguments?.length);
-  const areApart = [...c.fields.keys()].every((d) =>
-    ts.isPropertyAssignment(d) ? isFresh(d.initializer) : ts.isPropertySignature(d) && a.named(d).every((n) => {
+  // Each map is made for its field, and no field is given what another one has. (Not asked of a field that has the object of
+  // them, `{ caches: c }`: the maps are in the fields of that.)
+  const made = new Map<ts.Node, string>();
+  const named = (d: ts.Declaration): string | undefined => {
+    const { name } = d as ts.NamedDeclaration;
+    return name && ts.isIdentifier(name) ? name.text : undefined;
+  };
+  /** Whether `e` is a map of the field `name` alone: made there, or in a `const` that is put in no field of another name. */
+  const isFresh = (e: ts.Expression, name: string): boolean => {
+    const x = skipOuter(e);
+    if (isNull(x) || isUndefined(x)) return true;
+    if (ts.isNewExpression(x)) return !x.arguments?.length;
+    const d = ts.isIdentifier(x) ? a.constDecl(x) : undefined;
+    if (!d || !ts.isNewExpression(skipOuter(d.initializer!)) || !isFresh(d.initializer!, name) || (made.get(d) ?? name) !== name) return false;
+    made.set(d, name);
+    return true;
+  };
+  const areApart = c.puts.every((x) => isFresh(x.e, x.name)) && [...c.fields].every(([d, path]) => {
+    if (path.length) return true;
+    const name = named(d);
+    if (name === undefined) return false;
+    if (ts.isPropertyAssignment(d)) return isFresh(d.initializer, name);
+    if (ts.isShorthandPropertyAssignment(d)) return isFresh(d.name, name);
+    return ts.isPropertySignature(d) && a.named(d).every((n) => {
       const x = outerOf(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n ? n.parent : n) as ts.Expression;
       const by = writeOf(x);
-      return by === undefined || (by !== "other" && isFresh(by));
-    }),
-  );
+      return by === undefined || (by !== "other" && isFresh(by, name));
+    });
+  });
   /** The name of the field that a map is in; undefined: not known. */
   const fieldOf = (e: ts.Expression | undefined): string | undefined => {
     const x = e && skipOuter(e);
     if (!x || !areApart) return undefined;
-    if (ts.isIdentifier(x)) return fieldOf(a.constInit(x));
     if (ts.isBinaryExpression(x) && ASSIGNS.has(x.operatorToken.kind)) return fieldOf(x.left); // (what is put there is made there)
-    const d = ts.isPropertyAccessExpression(x) ? a.declOf(x.name) : undefined;
-    return d && c.fields.get(d)?.length === 0 ? (x as ts.PropertyAccessExpression).name.text : undefined;
+    if (ts.isIdentifier(x)) {
+      const init = a.constInit(x);
+      if (init) return fieldOf(init);
+      // (`const { shelves } = caches`, `({ shelves }: Caches) => …`)
+      const el = a.declOf(x);
+      if (!el || !ts.isBindingElement(el) || !ts.isObjectBindingPattern(el.parent) || el.initializer || el.dotDotDotToken || a.reassigned(el)) return undefined;
+      const key = el.propertyName ?? el.name;
+      return ts.isIdentifier(key) ? nameIn(a.checker.getTypeAtLocation(el.parent).getProperty(key.text)?.valueDeclaration) : undefined;
+    }
+    return ts.isPropertyAccessExpression(x) ? nameIn(a.declOf(x.name)) : undefined;
   };
+  const nameIn = (d: ts.Declaration | undefined): string | undefined => (d && c.fields.get(d)?.length === 0 ? named(d) : undefined);
   /** The same, of what asks for an entry or puts one there: `run.books.get(id)`, `run.books`. */
   const askedBy = (n: ts.Node): string | undefined => {
     const x = ts.isCallExpression(n) ? skipOuter(n.expression) : ts.isBinaryExpression(n) ? skipOuter(n.left) : n;

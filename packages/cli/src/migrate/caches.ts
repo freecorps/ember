@@ -44,6 +44,8 @@ export interface Cache {
   holders: Map<Holder | FnNode, Path[]>;
   /** The fields it is kept in, as declared (`a: Map<…>`) or written (`{ a: new Map() }`), and where it is inside. */
   fields: Map<ts.Declaration, Path>;
+  /** What is put in a field that is not named there as one: `run["books"] = x`, `Object.fromEntries([["books", x]])`. */
+  puts: Array<{ name: string; e: ts.Expression }>;
   /** A field that holds one Promise (`pending?: Promise<C>`), not a map of them. */
   slot?: ts.PropertySignature;
   /** The module-level variable that holds it. */
@@ -445,7 +447,7 @@ export class Caches {
     return all;
   }
   private follow(root: ts.NewExpression | ts.PropertySignature, depth: number, seen: Set<ts.Node>): void {
-    const c: Cache = { at: root, name: "", holders: new Map(), fields: new Map(), types: new Set(), touches: new Map(), starts: [], takes: [], asks: [], sees: [], value: undefined, lives: root.getSourceFile() };
+    const c: Cache = { at: root, name: "", holders: new Map(), fields: new Map(), puts: [], types: new Set(), touches: new Map(), starts: [], takes: [], asks: [], sees: [], value: undefined, lives: root.getSourceFile() };
     if (ts.isPropertySignature(root)) c.slot = root;
     this.all.push(c);
     const a = this.a;
@@ -615,7 +617,10 @@ export class Caches {
         if (this.a.promiseStatic(x) === "all" && x.arguments[0] && isField(path[0])) return from(x.arguments[0], path);
         if (a.isWrapDB(x)) return from(x.arguments[0]!, path);
         const pairs = isField(path[0]) ? this.pairsOf(x) : undefined;
-        if (pairs) return pairs.forEach((y) => from(y, path.slice(1)));
+        if (pairs) {
+          if (path.length === 1) c.puts.push(...pairs.map((e) => ({ name: path[0]!, e })));
+          return pairs.forEach((y) => from(y, path.slice(1)));
+        }
         if (ts.isPropertyAccessExpression(callee) && callee.name.text === "get" && this.isMap(callee.expression)) return from(callee.expression, [GET, ...path]);
         const fns = a.runsAt(callee);
         if (fns) return fns.forEach((f) => returned(f, path));
@@ -660,6 +665,7 @@ export class Caches {
       // (`run[key] = new Set()`, where it is by its name.)
       const put = skipOuter(w.right);
       if (key === ANY && name !== ANY && ts.isNewExpression(put) && !this.isMap(put)) return lost(w);
+      if (!rest.length) c.puts.push({ name: key, e: w.right });
       from(w.right, rest);
       out(w, rest);
     };

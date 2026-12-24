@@ -849,7 +849,18 @@ ${LOOP("firstOf(ctx, run, k)")}`, KEPT);
   return run.first.read();`);
   });
   const TWIN = "const twinOf = (ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> => memo(run.twins, id, async () => { const d = await itemOf(ctx, run, id); return { ...d, name: d.name + d.name }; });\n";
+  const FRESH = "({ items: new Map(), twins: new Map() })";
+  const NAMED = "{ const items = new Map<string, Promise<Item>>(); const twins = new Map<string, Promise<Item>>(); return { items, twins }; }";
+  /** The same two caches, taken out of their object by name. */
+  const TAKEN = MEMO.replace("memo(run.items, id, ", "{ const { items } = run; return memo(items, id, ").replace("sure(ctx, id));\n", "sure(ctx, id)); };\n");
+  const TAKES = "const twinOf = (ctx: QueryCtx, { items, twins: two }: Run, id: ItemId): Promise<Item> => memo(two, id, async () => { const d = await memo(items, id, () => sure(ctx, id)); return { ...d, name: d.name + d.name }; });\n";
+  /** And handed on in another object. */
+  const WITHIN = "type Trip = { run: Run };\nconst twinIn = (ctx: QueryCtx, trip: Trip, id: ItemId): Promise<Item> => memo(trip.run.twins, id, async () => { const d = await memo(trip.run.items, id, () => sure(ctx, id)); return { ...d, name: d.name + d.name }; });\n";
   it.each<[string, string]>([
+    ["of a cache that another one's load asks, both put in their fields by name", MEMO.replace(FRESH, NAMED) + TWIN + LOOP("twinOf(ctx, run, k)")],
+    ["of a cache that another one's load asks, both taken out of their object", TAKEN + TAKES + LOOP("twinOf(ctx, run, k)")],
+    ["of a cache that another one's load asks, both in an object of an object", MEMO + WITHIN + LOOP("twinIn(ctx, { run }, k)")],
+    ["of a cache that another one's load asks, one of them put there by a key", MEMO + TWIN + LOOP("twinOf(ctx, run, k)").replace("const out", 'run["twins"] = new Map(); const out')],
     ["asked for with `has`, and read by its key", `${RUN.replace(/  const hit = [\s\S]*?return pending;/, "  if (!run.items.has(id)) run.items.set(id, sure(ctx, id));\n  return run.items.get(id)!;")}${LOOP()}`],
     ["waited for where it is asked for", `${RUN.replace("function itemOf", "async function itemOf").replace("if (hit) return hit;", "if (hit) return (await hit) as Item;").replace("return pending;", "return await pending;")}${LOOP()}`],
     ["of a cache that another one's load asks", MEMO + TWIN + LOOP("twinOf(ctx, run, k)")],
@@ -863,6 +874,11 @@ ${LOOP("firstOf(ctx, run, k)")}`, KEPT);
   it.each<[string, string, RegExp]>([
     ["that comes back to its own cache, through the load of another", MEMO.replace("() => sure(ctx, id));", "async () => { const d = await ctx.db.get(id); return d ? (d as Item) : await twinOf(ctx, run, id); });") + TWIN + LOOP("twinOf(ctx, run, k)"), /in a load, may ask for an entry of it: in Convex that would wait for itself/],
     ["that asks another field, which may have the same map", MEMO.replace("({ items: new Map(), twins: new Map() })", "{ const items = new Map<string, Promise<Item>>(); return { items, twins: items }; }") + TWIN + LOOP("twinOf(ctx, run, k)"), /may ask for an entry of it|keeps the failed load/],
+    ["that comes back to its own cache through two other fields", MEMO.replace("twins: Map<string, Promise<Item>> }", "twins: Map<string, Promise<Item>>; more: Map<string, Promise<Item>> }").replace("twins: new Map() }", "twins: new Map(), more: new Map() }").replace("() => sure(ctx, id));", "async () => { const d = await ctx.db.get(id); return d ? (d as Item) : await twinOf(ctx, run, id); });") + TWIN.replace("await itemOf(ctx, run, id)", "await moreOf(ctx, run, id)") + "const moreOf = (ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> => memo(run.more, id, async () => await itemOf(ctx, run, id));\n" + LOOP("twinOf(ctx, run, k)"), /in a load, may ask for an entry of it: in Convex that would wait for itself/],
+    ["that asks another field, which one `const` gives both their map", MEMO.replace(FRESH, "{ const items = new Map<string, Promise<Item>>(); const twins = items; return { items, twins }; }") + TWIN + LOOP("twinOf(ctx, run, k)"), /may ask for an entry of it/],
+    ["that asks another field, which is given the same map by its key", MEMO + TWIN + LOOP("twinOf(ctx, run, k)").replace("const out", 'run["twins"] = run.items; const out'), /may ask for an entry of it/],
+    ["that asks its own field, taken out under the name of another", TAKEN + TAKES.replace("{ items, twins: two }", "{ twins: items, twins: two }") + LOOP("twinOf(ctx, run, k)"), /may ask for an entry of it/],
+    ["that asks another field, in an object that has one map twice", MEMO + WITHIN + LOOP("twinIn(ctx, { run: { items: run.items, twins: run.items } }, k)"), /may ask for an entry of it/],
     ["that asks another field, which is given the same map later", MEMO + TWIN + LOOP("twinOf(ctx, run, k)").replace("const out", "run.twins = run.items; const out"), /may ask for an entry of it|keeps the failed load/],
     ["of a cache that is counted", `${RUN}${LOOP().replace("return out;", "return [out, run.items.size];")}`, /asks for more than one entry|finds, and once synchronous nothing is kept/],
     ["of a cache that is gone over", `${RUN}${LOOP().replace("return out;", "for (const p of run.items.values()) await p.catch(() => {}); return out;")}`, /run\.items|keeps the failed load/],
