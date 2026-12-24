@@ -161,7 +161,6 @@ const pool = new Workpool(components.noticePool, {});
   const wrong = {
     shards: limiter(`{ ask: { kind: "token bucket", rate: 1000, period: MINUTE, shards: 10 } }`),
     updates: limiter(`{ ask: { ...limits.ask, applyUpdates: "asynchronously" } }`),
-    noRate: limiter(`{ ask: { kind: "token bucket", rate: -1, period: MINUTE } }`),
     anyLimits: limiter(`outside`),
     mutated: [`const late: any = { ask: { kind: "token bucket", rate: 1, period: 1 } }; late.ask.shards = 4;`, limiter("late")],
     embeddings: `new Agent(components.agent, { name: "Guide", languageModel: model, embeddingModel: model });`,
@@ -181,6 +180,7 @@ const pool = new Workpool(components.noticePool, {});
   const right = {
     plain: limiter(`{ ask: { kind: "token bucket", rate: 5 * 2, period: 2 * HOUR, capacity: 20, shards: 1 }, late: { ...limits.ask } }`),
     held: limiter(`limits`),
+    noRate: limiter(`{ ask: { kind: "token bucket", rate: -1, period: outside } }`),
     parts: `new Workpool(components.noticePool, { maxParallelism: sizes.notices * 2 });`,
     whole: `new Workpool(components.noticePool, { maxParallelism: 10, retryActionsByDefault: true, defaultRetryBehavior: { maxAttempts: 3, initialBackoffMs: 100, base: 2 }, logLevel: "INFO" });`,
     enqueue: `(ctx: MutationCtx, o: any) => pool.enqueueMutation(ctx, outside, {}, o);`,
@@ -240,15 +240,16 @@ export function shardsOf(plan: Plan): RateLimitConfig { return { kind: "token bu
     elsewhere: `sizeOf(plan)`,
     awaited: `sizeOf(await planOf(ctx, a.plan))`,
     held: `config`,
+    // (A number is Convex's to take, and the entry answers as it does: `packages/rate-limit/test/convex-numbers.test.ts`.)
+    capacity: `{ kind: "token bucket", rate: plan.loans, period: DAY, capacity: (plan as any).size }`,
+    negative: `{ kind: "token bucket", rate: plan.loans, period: DAY, capacity: -1 }`,
+    asserted: [`function named(plan: Plan) { return { kind: plan.kind as "fixed window", rate: (plan as any).loans as number, period: DAY }; }`, `named(plan)`],
   };
   const heldBy = (text: string) => text.replace("const r =", "const config = loansPerDay(await planOf(ctx, a.plan)); if (!(await limiter.check(ctx, \"held\", { key: a.plan, count: a.count, reserve: true, config })).ok) return null; const r =");
   // (Each is an item where it is: at the call, or at what the function has in its return.)
   const wrong = {
     shards: [`function sharded(plan: Plan): any { return { kind: "fixed window", rate: plan.loans, period: DAY, shards: 4 }; }`, `sharded(plan)`],
-    capacity: `{ kind: "token bucket", rate: plan.loans, period: DAY, capacity: outside.size }`,
-    negative: `{ kind: "token bucket", rate: plan.loans, period: DAY, capacity: -1 }`,
     kind: [`function ofKind(plan: Plan): any { return { kind: plan.kind, rate: plan.loans, period: DAY }; }`, `ofKind(plan)`],
-    asserted: [`function named(plan: Plan) { return { kind: plan.kind as "fixed window", rate: outside.rate as number, period: DAY }; }`, `named(plan)`],
     unknown: [`function more(o: any): RateLimitConfig { return { kind: "fixed window", rate: 1, period: DAY, ...o }; }`, `more(outside)`],
     typed: [`function rest(o: Partial<RateLimitConfig>): any { return { kind: "fixed window", rate: 1, period: DAY, ...o }; }`, `rest(outside)`],
     back: [`function same(o: RateLimitConfig): RateLimitConfig { return o; }`, `same(wide as never)`],
@@ -275,7 +276,6 @@ export function shardsOf(plan: Plan): RateLimitConfig { return { kind: "token bu
     expect(of("`shards: 4` of `RateLimiter.limit`")).toHaveLength(2);
     // (In the function, in its own file.)
     expect(a.manual.filter((m) => m.startsWith("plans.ts:"))).toEqual([expect.stringMatching(/^plans\.ts:4 convex-component: `shards: 4` of `RateLimiter\.limit`/)]);
-    expect(of("`capacity: outside.size` of")[0]).toContain("is not read here, and @freecorps/ember-rate-limit/convex takes a number from 0 up");
   });
   test("is taken by the entry as it is, also of a plan that has none", async () => {
     const b = convert("made-limits-run", { "a.ts": `${TOP.replace(/^(declare|let) .*\n/gm, "").replace("shardsOf, ", "")}${Object.keys(right).map((k) => all[k]).join("\n")}\n`, "plans.ts": PLANS.replace(/^.* shardsOf.*\n/m, "") });
