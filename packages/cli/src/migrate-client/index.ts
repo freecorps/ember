@@ -8,7 +8,7 @@ import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import { CLI_ROOT } from "../source.ts";
 import { type ClientOptions, findLayout, inside, type Layout, moduleOf, posix, readJson, Resolver, type Through } from "./find.ts";
-import { MODULES } from "./names.ts";
+import { GUARD, MODULES } from "./names.ts";
 import { type Counted, type Holds, planNative } from "./native.ts";
 import { renderReport } from "./report.ts";
 import { applyEdits, type Context, type Edit, type FileResult, type Finding, rewriteFile } from "./rewrite.ts";
@@ -81,6 +81,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   const otherApp = (path: string) => others.has(resolver.packageJson(path));
 
   const tests = testsOfFunctions(read);
+  const guarded = read.some(({ path, r }) => r.guards && !otherApp(path));
   const native = options.native ? planNative(read.filter(({ path, r }) => r.native && !otherApp(path) && !tests.has(path)), name) : undefined;
   /** What imports go through on their way to the Convex folder, with how many do. */
   const through = new Map<string, Through & { imports: number; files: Set<string> }>();
@@ -93,6 +94,8 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       else if (r.edits.length || r.findings.length || r.through.length) findings.push({ file: name(path), line: r.line, severity: "review", code: "functions-test", message: "only the tests of the functions use it: left whole, to move with them" });
       continue;
     }
+    if (r.start !== undefined && !guarded)
+      r.findings.push({ line: r.start, severity: "manual", code: "start", message: `add \`${GUARD}\` of \`@freecorps/ember-auth/react-start\` to the request middleware of \`src/start.ts\`: without it a call for a signed-in visitor fails in development, and a page with a token may be cached in production. README of the compat package, "Better Auth"` });
     const p = packageOf(path);
     for (const { types, ...t } of r.through) {
       const key = `${t.file}\0${t.name}`;

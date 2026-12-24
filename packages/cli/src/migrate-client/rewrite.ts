@@ -4,7 +4,7 @@
 import ts from "typescript";
 import { compatModule, type Native, nativeOf } from "./native.ts";
 import { moduleOf, type Resolver, type Through } from "./find.ts";
-import { BACKEND, CLIENT_MODULES, isConvex, isHarness, LEFT, MODULES, NAME_HINTS, packageOf } from "./names.ts";
+import { BACKEND, CLIENT_MODULES, GUARD, isConvex, isHarness, LEFT, MODULES, NAME_HINTS, packageOf, START } from "./names.ts";
 
 export type Severity = "manual" | "review";
 export interface Finding {
@@ -37,6 +37,10 @@ export interface FileResult {
   harness: boolean;
   /** It imports a client of Convex's. */
   client: boolean;
+  /** The line that imports `convexBetterAuthReactStart`, Convex's or the compat package's. */
+  start?: number;
+  /** It imports `keepTokenPrivate`. */
+  guards: boolean;
   /** The first line that imports from Convex or from the functions. */
   line: number;
   /** Packages that work with Convex's own client, with the line that imports each. */
@@ -209,7 +213,7 @@ const CLIENTS = new Set(["ConvexReactClient", "ConvexHttpClient", "ConvexClient"
 
 export function rewriteFile(file: string, source: string, cx: Context): FileResult {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, /\.[cm]?tsx?$/.test(file) ? (file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS) : ts.ScriptKind.JSX);
-  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), ours: false, needs: new Set(), through: [], imports: [], harness: false, client: false, line: 1, wrappers: new Map() };
+  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), ours: false, needs: new Set(), through: [], imports: [], harness: false, client: false, guards: false, line: 1, wrappers: new Map() };
   const find = (n: ts.Node, severity: Severity, code: string, message: string) => {
     const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
     if (!r.findings.some((f) => f.line === line && f.code === code && f.message === message)) r.findings.push({ line, severity, code, message });
@@ -228,6 +232,9 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
   r.imports = known.flatMap((u) => (u.resolved !== undefined && u.module === undefined && !/[/\\]node_modules[/\\]/.test(u.resolved) ? [u.resolved] : []));
   r.harness = known.some((u) => isHarness(u.specifier) || (u.module !== undefined && cx.harnesses.has(moduleOf(u.resolved!))));
   r.client = known.some((u) => u.theirs && CLIENT_MODULES.has(u.specifier));
+  const start = known.find((u) => u.names.includes(START) && !u.mock && (u.theirs || u.specifier === MODULES["@convex-dev/better-auth/react-start"]!.to));
+  if (start) r.start = sf.getLineAndCharacterOfPosition(start.node.getStart(sf)).line + 1;
+  r.guards = known.some((u) => u.names.includes(GUARD) && !u.mock);
   const first = known.find((u) => u.theirs || u.module !== undefined || isHarness(u.specifier));
   if (first) r.line = sf.getLineAndCharacterOfPosition(first.node.getStart(sf)).line + 1;
   /** Goes on using it: its types and its stylesheets hold no client. */

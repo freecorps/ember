@@ -3,6 +3,7 @@
 // exports, Convex's (every name is here or an item) and Ember's (every name here is there).
 
 export const COMPAT = "@freecorps/ember-convex-compat";
+const AUTH = "@freecorps/ember-auth";
 
 export interface Moved {
   /** The module the import names from now on. */
@@ -59,6 +60,9 @@ export const MODULES: Readonly<Record<string, Moved>> = {
       useConvexAuth useConvexMutation useConvexPaginatedQuery useConvexQueries useConvexQuery
       ConvexQueryClientOptions`),
   },
+  "@convex-dev/better-auth/react": { to: `${COMPAT}/better-auth/react`, needs: [COMPAT, AUTH], names: list("AuthBoundary ConvexBetterAuthProvider AuthClient") },
+  "@convex-dev/better-auth/react-start": { to: `${COMPAT}/better-auth/react-start`, needs: [COMPAT, AUTH], names: list("convexBetterAuthReactStart") },
+  "@convex-dev/better-auth/client/plugins": { to: `${COMPAT}/better-auth/client/plugins`, needs: [COMPAT, AUTH], names: list("convexClient") },
   "@convex-dev/agent/react": {
     to: "@freecorps/ember-agent/convex/react",
     needs: ["@freecorps/ember-agent"],
@@ -88,7 +92,7 @@ export const NATIVE: Readonly<Record<string, { to: string; names: ReadonlySet<st
 
 /** Why the other names of the compat package stay on it. */
 export const HOLDS: ReadonlyArray<readonly [names: ReadonlySet<string>, reason: string]> = [
-  [list("AuthLoading AuthRefreshing Authenticated ConvexProvider ConvexProviderWithAuth ConvexReactClient Unauthenticated useConvex useConvexAuth useConvexConnectionState AuthTokenFetcher ConvexAuthState ConvexReactClientOptions ConnectionState MutationOptions QueryOptions Watch"), "the client, its provider and the session: the last step, for the whole app at once"],
+  [list("AuthLoading AuthRefreshing Authenticated ConvexProvider ConvexProviderWithAuth ConvexReactClient Unauthenticated useConvex useConvexAuth useConvexConnectionState AuthBoundary AuthClient ConvexBetterAuthProvider convexBetterAuthReactStart convexClient AuthTokenFetcher ConvexAuthState ConvexReactClientOptions ConnectionState MutationOptions QueryOptions Watch"), "the client, its provider and the session: the last step, for the whole app at once"],
   [list("useAction ReactAction"), "waits for a connection; Ember's `useAction` rejects without one"],
   [list("usePaginatedQuery PaginatedQueryArgs PaginatedQueryItem PaginatedQueryReference PaginationStatus UsePaginatedQueryResult UsePaginatedQueryReturnType"), "gives a new `loadMore` with each page, and an effect that lists it runs again; Ember's stays the same function"],
   [list("useQueries RequestForQueries"), "gives answers of type `any`; Ember's are typed, with the error and `undefined`"],
@@ -107,6 +111,7 @@ export const NAME_HINTS: Readonly<Record<string, string>> = {
   BaseConvexClient: "use `EmberClient` of `@freecorps/ember-client`",
   usePaginatedQuery_experimental: "use `usePaginatedQuery`",
   WithoutSystemFields: "write `Omit<Doc<\"table\">, \"_id\" | \"_creationTime\">`",
+  crossDomainClient: "serve `/api/auth/*` from the web app itself: README of the compat package, \"Better Auth\"",
   components: "Ember has it in `_generated/server`",
   DataModel: "Ember has it in `_generated/server`",
   convexToJson: "use `encodeJson` of `@freecorps/ember-client`",
@@ -119,7 +124,7 @@ export const LEFT: ReadonlyArray<readonly [RegExp, string]> = [
   [/^convex\/react-clerk$/, WITH_AUTH],
   [/^convex\/react-auth0$/, WITH_AUTH],
   [/^convex\/nextjs$/, "read on the server with `ConvexHttpClient` of the compat package, or with `preloadQuery` of `@freecorps/ember-react`"],
-  [/^@convex-dev\/better-auth(\/|$)/, "sign in with `@freecorps/ember-auth` and give its token to `ConvexProviderWithAuth` of the compat package"],
+  [/^@convex-dev\/better-auth(\/|$)/, "the compat package has its `/react`, `/react-start` and `/client/plugins`; what a backend uses is the work of `ember migrate convex`"],
   [/^@convex-dev\/auth(\/|$)/, "sign in with `@freecorps/ember-auth` and give its token to `ConvexProviderWithAuth` of the compat package"],
   [/^convex-helpers\/react\/cache/, "drop the cache: Ember's client keeps a query for `unsubscribeGraceMs` after its last component, and `useQuery` of the compat package takes its place"],
   [/^convex-helpers\//, "it is written over Convex's own packages: take what the app needs of it into the app"],
@@ -131,7 +136,11 @@ export const BACKEND = list(`
   httpActionGeneric httpRouter internalActionGeneric internalMutationGeneric internalQueryGeneric mutationGeneric
   queryGeneric`);
 /** The modules that make a file a client whatever else it imports. */
-export const CLIENT_MODULES: ReadonlySet<string> = new Set(["convex/react", "convex/browser", "@convex-dev/react-query", "@convex-dev/agent/react"]);
+export const CLIENT_MODULES: ReadonlySet<string> = new Set(["convex/react", "convex/browser", "@convex-dev/react-query", "@convex-dev/agent/react", "@convex-dev/better-auth/react", "@convex-dev/better-auth/react-start", "@convex-dev/better-auth/client/plugins"]);
+
+/** The server's side of Better Auth in TanStack Start: without `GUARD` in the app, a page with a token may be cached. */
+export const START = "convexBetterAuthReactStart";
+export const GUARD = "keepTokenPrivate";
 
 /** A module of Convex's or over it, by its name. */
 export const isConvex = (specifier: string): boolean => /^(convex|convex-helpers|@convex-dev\/[^/]+)(\/|$)/.test(specifier);

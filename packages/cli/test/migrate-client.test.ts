@@ -262,8 +262,9 @@ describe("leaves to a person", () => {
     ["convex/react-clerk", `import { ConvexProviderWithClerk } from "convex/react-clerk";`, "1 manual module", false],
     ["convex/react-auth0", `import { ConvexProviderWithAuth0 } from "convex/react-auth0";`, "1 manual module", false],
     ["convex-helpers", `import { useQuery } from "convex-helpers/react/cache";`, "1 manual module", false],
-    ["Better Auth's component", `import { ConvexBetterAuthProvider } from "@convex-dev/better-auth/react";`, "1 manual module", false],
-    ["its TanStack Start part", `import { convexBetterAuthReactStart } from "@convex-dev/better-auth/react-start";`, "1 manual module", false],
+    ["Better Auth's part for Next.js", `import { convexBetterAuthNextJs } from "@convex-dev/better-auth/nextjs";`, "1 manual module", false],
+    ["its plugin for another domain", `import { crossDomainClient } from "@convex-dev/better-auth/client/plugins";`, "1 manual name", true],
+    ["its TanStack Start part, in an app that keeps no token out of the caches", `import { convexBetterAuthReactStart } from "@convex-dev/better-auth/react-start";`, "1 manual start", true],
     ["another component", `import { useThing } from "@convex-dev/thing/react";`, "1 manual module", false],
     ["a name put together at run time", "const m = await import(`convex/${name}`);", "1 manual computed", false],
     ["an address", `const url = "https://happy-animal-123.convex.cloud";`, "1 manual address", false],
@@ -397,6 +398,39 @@ describe("leaves to a person", () => {
     test("they do not count for an alias", () => {
       const r = run({ "web/package.json": '{ "name": "web" }', "web/tsconfig.json": '{ "compilerOptions": { "paths": { "@s/*": ["../convex/*"] } } }', "web/a.test.ts": 'import "convex-test";\nimport { api } from "@s/_generated/api";\n' });
       expect(r.items).toEqual(["web/a.test.ts:1 review functions-test", "web/tsconfig.json:1 review alias"]);
+    });
+  });
+
+  describe("Better Auth in TanStack Start", () => {
+    const SERVER = { "src/auth-server.ts": 'import { convexBetterAuthReactStart } from "@convex-dev/better-auth/react-start";\nexport const { getToken } = convexBetterAuthReactStart(urls);\n' };
+    const START = { "src/start.ts": 'import { keepTokenPrivate } from "@freecorps/ember-auth/react-start";\n' };
+
+    test("the three entries move, with the packages they need", () => {
+      const r = run({
+        ...SERVER,
+        ...START,
+        "src/auth-client.ts": 'import { convexClient } from "@convex-dev/better-auth/client/plugins";\n',
+        "src/root.tsx": 'import { AuthBoundary, ConvexBetterAuthProvider, type AuthClient } from "@convex-dev/better-auth/react";\n',
+      });
+      expect(["src/auth-server.ts", "src/auth-client.ts", "src/root.tsx"].map((f) => /from "(.*)"/.exec(r.text(f))![1])).toEqual(["react-start", "client/plugins", "react"].map((e) => `${COMPAT}/better-auth/${e}`));
+      expect([r.items, r.mixed]).toEqual([[], []]);
+      expect(r.packages).toEqual([{ file: "package.json", added: ["@freecorps/ember-auth", COMPAT] }]);
+    });
+
+    test("the missing middleware is said until it is there, after the move too", () => {
+      const r = run(SERVER);
+      expect(r.items).toEqual(["src/auth-server.ts:1 manual start"]);
+      const again = () => migrateClient({ cwd: r.cwd, force: true });
+      expect(again()).toMatchObject({ files: [], findings: [{ code: "start", line: 1 }] });
+      put(r.cwd, { "src/start.test.ts": 'vi.mock("@freecorps/ember-auth/react-start", () => ({ keepTokenPrivate: 1 }));' });
+      expect(again().findings).toHaveLength(1);
+      put(r.cwd, START);
+      expect(again()).toMatchObject({ files: [], findings: [] });
+    });
+
+    test("another app's middleware does not count", () => {
+      const other = { "other/package.json": '{ "name": "other" }', "other/convex/a.ts": 'import { query } from "./_generated/server";', "other/convex/_generated/api.d.ts": "", "other/src/start.ts": START["src/start.ts"] };
+      expect(run({ ...SERVER, ...other }).findings.map((f) => f.code).sort()).toEqual(["other-app", "start"]);
     });
   });
 
