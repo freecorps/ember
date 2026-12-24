@@ -18,6 +18,7 @@ import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 import { addersOf, appStates, chainFns, isMadeWith, keepsOf, otherUses, runsWith, TRIGGER_CTX, triggerReads, writtenBy } from "./builders.ts";
 import { componentRuns } from "./callers.ts";
 import { classesOf } from "./classes.ts";
+import { falls, isNull, isUndefined, rethrows } from "./held.ts";
 import { Loads } from "./loads.ts";
 import { ctxPathOf, Packaged } from "./packaged.ts";
 import { readsOfState, type BuilderStates } from "./states.ts";
@@ -107,6 +108,8 @@ interface Watch {
   other?(name: string, kind: BuilderKind, fires: boolean): void;
   /** A write inside a `try` with a `catch`, or a promise with one. */
   caught?(name: string, call: ts.CallExpression, method: string): void;
+  /** What writes through a `db` that fires triggers (no `method`: or may), where its error is caught and the mutation goes on. */
+  survived?(name: string, call: ts.CallExpression, method?: string): void;
   /** The keys that `lost` is told of every use for that is not followed for sure, as for `of`. */
   every?: ReadonlySet<string>;
   /** Only of the `ctx` that `states` are kept in, before any plan is made; `use`: one that is none of `reads`, nor followed. `made`: every call of a builder made with it. */
@@ -177,6 +180,10 @@ function follow(a: Analysis, watch: Watch): void {
   const asks = (h: Held | undefined, key: string): boolean => each(h).some((x) => x.is === "ctx" && !!x.keeps?.has(key));
   /** How many `try` with a `catch` are around what is read. */
   let tries = 0;
+  /** How many places are around it that catch an error for good. */
+  let ends = 0;
+  /** Whether a write through it fires triggers. */
+  const isFiring = (h: Held | undefined): boolean => each(h).some((x) => ("fires" in x && x.fires) || (x.is !== "fn" && "has" in x && !!x.has && [...x.has.values()].some(isFiring)));
   /** What is being read: where a `ctx` that is lost is. */
   let reading: ts.Node | undefined;
   const lost = (...hs: ReadonlyArray<Held | undefined>): void => {
@@ -316,6 +323,7 @@ function follow(a: Analysis, watch: Watch): void {
     if (on?.is === "db") {
       // (By a name that is computed, it may be any.)
       if (tries && method !== undefined && Object.hasOwn(WRITES, method)) watch.caught?.(name, n, method);
+      if (ends && on.fires && (method === undefined || Object.hasOwn(WRITES, method))) watch.survived?.(name, n, method);
       if (!on.fires && method === undefined && matters(on)) lost(on);
       else if (!on.fires && method !== undefined && Object.hasOwn(WRITES, method)) watch.write?.(name, n, method);
       return undefined;
@@ -340,9 +348,11 @@ function follow(a: Analysis, watch: Watch): void {
     const to = own ? [own] : a.callers.records.calledAt(callee);
     const open = given.some(matters);
     if (to?.every((fn) => runs(fn))) return worst(to.map((fn) => walk(runs(fn)!, given, exact, names)));
+    const mayWrite = of !== undefined || (d ? a.inProject(d) : !isOutside(callee)) || ["call", "apply", "bind"].includes(method ?? "") || given.some((h) => h?.is === "fn");
+    if (ends && mayWrite && given.some(isFiring)) watch.survived?.(name, n);
     // One of the app that is not told may write, and so may a function given to one that is not the app's. (A library knows
     // none of the app's tables.)
-    if (open && (of !== undefined || (d ? a.inProject(d) : !isOutside(callee)) || ["call", "apply", "bind"].includes(method ?? "") || given.some((h) => h?.is === "fn"))) lost(...given);
+    if (open && mayWrite) lost(...given);
     return undefined;
   };
 
@@ -576,7 +586,7 @@ function follow(a: Analysis, watch: Watch): void {
 
   const walk = (fn: FnNode, args: ReadonlyArray<Held | undefined>, exact: boolean, around: Names): Held | undefined => {
     // (One written in another function also reads the names of that one.)
-    const key = `${fn.getSourceFile().fileName}:${fn.pos}|${exact}|${tries > 0}|${args.map(keyText).join()}|${runnerOf(fn) ? [...around.values()].map(keyText).join() : ""}`;
+    const key = `${fn.getSourceFile().fileName}:${fn.pos}|${exact}|${tries > 0}|${ends > 0}|${args.map(keyText).join()}|${runnerOf(fn) ? [...around.values()].map(keyText).join() : ""}`;
     // (One that is being followed: it answers what it was seen to, until that is all.)
     if (use && active.has(key) && args.some(matters)) return again.add(key), assumed.has(key) ? assumed.get(key) : NOTHING;
     if (seen.has(key) || !fn.body) return seen.get(key);
@@ -642,11 +652,14 @@ function follow(a: Analysis, watch: Watch): void {
         if (h && matters(h) && (isLost(n, h, fn) || (use && !isNamed(n, h, fn)))) lostAt(n, h);
       }
       const guarded = guardedBy(n);
-      if (!guarded.length) return void ts.forEachChild(n, visit);
+      const final = watch.survived ? endedBy(a, n) : [];
+      if (!guarded.length && !final.length) return void ts.forEachChild(n, visit);
       ts.forEachChild(n, (x) => {
         tries += guarded.includes(x) ? 1 : 0;
+        ends += final.includes(x) ? 1 : 0;
         visit(x);
         tries -= guarded.includes(x) ? 1 : 0;
+        ends -= final.includes(x) ? 1 : 0;
       });
     };
     if (usesArguments(fn) && args.some(matters)) lost(...args);
@@ -677,6 +690,7 @@ function follow(a: Analysis, watch: Watch): void {
     name = by ?? nameAt(at);
     seen = new Map();
     tries = 0;
+    ends = 0;
     reading = fn;
     kept = keeps;
     // (What a package is given, the app may call too.)
@@ -891,7 +905,8 @@ function follow(a: Analysis, watch: Watch): void {
   if (watch.from.has("host") && !watch.of) {
     const { states, flushes } = appStates(a);
     const every = new Set(states.map((s) => s.key));
-    a.each(a.triggerRegistrations, (r) => r.call, (r) => void (r.fn && start(r.fn, r.call, true, every)));
+    // (The write of a trigger only puts what it runs in line: an error of that comes out of the write of the mutation.)
+    if (!watch.survived) a.each(a.triggerRegistrations, (r) => r.call, (r) => void (r.fn && start(r.fn, r.call, true, every)));
     a.each(flushes, (f) => f.fn, (f) => start(f.fn, f.fn, true, every, f.at));
   }
   a.followed = before;
@@ -907,6 +922,24 @@ function guardedBy(n: ts.Node): readonly ts.Node[] {
   return callee.name.text === "allSettled" ? n.arguments : [];
 }
 
+/** The same where the mutation goes on after it: not by a `catch` that always throws; also by a `finally` that returns. */
+function endedBy(a: Analysis, n: ts.Node): readonly ts.Node[] {
+  if (ts.isTryStatement(n)) {
+    const { tryBlock, catchClause, finallyBlock } = n;
+    if (finallyBlock && !falls(finallyBlock)) return catchClause ? [tryBlock, catchClause] : [tryBlock];
+    return catchClause && !rethrows(catchClause.block) ? [tryBlock] : [];
+  }
+  const guarded = guardedBy(n);
+  if (!guarded.length || !ts.isCallExpression(n)) return guarded;
+  const callee = skipOuter(n.expression);
+  const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
+  if (name === "allSettled") return guarded;
+  const h = n.arguments[name === "catch" ? 0 : 1];
+  if (!h || isNull(h) || isUndefined(h)) return [];
+  const f = a.callbackOf(h);
+  return f?.body && ts.isBlock(f.body) && rethrows(f.body) ? [] : guarded;
+}
+
 /**
  * The first use of a `ctx` with what `input` keeps that is neither one of `reads`, nor another member's name, nor an argument of
  * functions that are followed: `k in ctx`, `Object.keys(ctx)`, `ctx[k]`, `const { touched } = ctx`, `TOOLS.get("note")(ctx)`, a definition
@@ -918,9 +951,15 @@ export function strayUse(a: Analysis, input: FnNode, states: BuilderStates, read
   return at;
 }
 
-const caughtIn = new WeakMap<Analysis, { by: string[]; at: ts.Node | undefined }>();
+/** `calls`: the writes themselves. */
+interface Caught {
+  by: readonly string[];
+  at: ts.Node | undefined;
+  calls: ReadonlySet<ts.Node>;
+}
+const caughtIn = new WeakMap<Analysis, Caught>();
 /** The functions with a write inside a `try` with a `catch` that may run a trigger that fills a state. */
-export function caughtWrites(a: Analysis): { by: readonly string[]; at: ts.Node | undefined } {
+export function caughtWrites(a: Analysis): Caught {
   const hit = caughtIn.get(a);
   if (hit) return hit;
   const keys = new Set(appStates(a).states.map((s) => s.key));
@@ -932,11 +971,35 @@ export function caughtWrites(a: Analysis): { by: readonly string[]; at: ts.Node 
     for (const r of all) if (triggerReads(a, r.fn!).some((k) => keys.has(k)) || [...writtenBy(a, r.fn!, 0)].some((t) => (t === undefined ? before > 0 : tables.has(t)))) tables.add(r.table);
   }
   const by = new Set<string>();
-  let at: ts.Node | undefined;
-  if (tables.size) follow(a, { from: new Set(["mutation", "host"]), caught: (name, call, method) => void (mayBeOf(a, call, method, tables) && (by.add(name), (at ??= call))) });
-  const out = { by: [...by], at };
+  const calls = new Set<ts.Node>();
+  if (tables.size) follow(a, { from: new Set(["mutation", "host"]), caught: (name, call, method) => void (mayBeOf(a, call, method, tables) && (by.add(name), calls.add(call))) });
+  const out = { by: [...by], at: [...calls][0], calls };
   caughtIn.set(a, out);
   return out;
+}
+
+/**
+ * The items about a write whose error is caught, to a table with a trigger: when a trigger throws there, Convex keeps the row and what
+ * the triggers wrote, and Ember undoes all of it (contracts.md, "Triggers"). A trigger can throw by any call, so each one counts.
+ */
+export function survivedTriggersItems(a: Analysis): void {
+  const tables = new Set(a.triggerRegistrations.map((r) => r.table));
+  if (!tables.size) return;
+  const { calls } = caughtWrites(a);
+  const found = new Map<ts.CallExpression, { by: Set<string>; isWrite: boolean }>();
+  follow(a, {
+    from: new Set(["mutation", "host"]),
+    survived: (name, call, method) => {
+      // (What may have filled a state has an item that says it.)
+      if (calls.has(call) || (method !== undefined && !mayBeOf(a, call, method, tables))) return;
+      const f = found.get(call) ?? { by: new Set(), isWrite: method !== undefined };
+      found.set(call, f);
+      f.by.add(name);
+    },
+  });
+  const of = [...tables].map((t) => `\`${t}\``).join(", ");
+  for (const [call, { by, isWrite }] of found)
+    a.find(call, "manual", "trigger-builder", `\`${norm(call, 60)}\` ${isWrite ? "writes" : "may write"} to a table with a trigger (${of}) where its error is caught and the mutation goes on: ${list([...by])}. When a trigger throws there, Convex keeps the row and what the triggers wrote, and Ember undoes that write with all that its triggers did. Let the error end the mutation, or, if the row is to stay, catch it inside the trigger`);
 }
 
 const reached = new WeakMap<Analysis, Map<ts.Node, string>>();

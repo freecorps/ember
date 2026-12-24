@@ -141,7 +141,7 @@ function leaves(b: ts.Block): boolean {
   return ends(b);
 }
 /** Whether a `catch` never lets the code after it run: it ends in a `throw` and leaves in no other way. */
-function rethrows(block: ts.Block): boolean {
+export function rethrows(block: ts.Block): boolean {
   const ends = (s: ts.Statement | undefined): boolean =>
     !!s && (ts.isThrowStatement(s) || (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) || (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)));
   let leaves = false;
@@ -152,6 +152,18 @@ function rethrows(block: ts.Block): boolean {
   };
   visit(block);
   return !leaves && ends(block);
+}
+
+/** A `finally` that lets the error go on. */
+export function falls(block: ts.Block): boolean {
+  let leaves = false;
+  const visit = (n: ts.Node): void => {
+    if (isFnNode(n)) return;
+    if (ts.isReturnStatement(n) || ts.isBreakStatement(n) || ts.isContinueStatement(n)) leaves = true;
+    ts.forEachChild(n, visit);
+  };
+  visit(block);
+  return !leaves;
 }
 
 /** Whether an expression awaits something itself. */
@@ -1146,7 +1158,7 @@ export class Held {
           yield caught(q, q.tryBlock, this.looksAt(c.variableDeclaration?.name, c.block));
           if (!mayThrow(c.block)) return;
         } else if (c) ran.push(c.block);
-        if (q.finallyBlock && !this.falls(q.finallyBlock)) return yield caught(q, q.tryBlock, false);
+        if (q.finallyBlock && !falls(q.finallyBlock)) return yield caught(q, q.tryBlock, false);
         if (q.finallyBlock) ran.push(q.finallyBlock);
       }
       if (!promise) continue;
@@ -1248,17 +1260,6 @@ export class Held {
     };
     go(at);
     return out;
-  }
-  /** A `finally` that lets the error go on. */
-  private falls(block: ts.Block): boolean {
-    let leaves = false;
-    const visit = (n: ts.Node): void => {
-      if (isFnNode(n)) return;
-      if (ts.isReturnStatement(n) || ts.isBreakStatement(n) || ts.isContinueStatement(n)) leaves = true;
-      ts.forEachChild(n, visit);
-    };
-    visit(block);
-    return !leaves;
   }
   /** A call that hands on the error of what it is given: an array's methods, `Promise.all`. */
   private passes(call: ts.CallExpression): boolean {

@@ -29,7 +29,7 @@ import { reportReservedTables } from "./reserved-tables.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
 import { streamItems } from "./streams.ts";
-import { heldBuildersItems, stateReadsItems, triggersItem, unloadedTriggersItems } from "./trigger-writes.ts";
+import { heldBuildersItems, stateReadsItems, survivedTriggersItems, triggersItem, unloadedTriggersItems } from "./trigger-writes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
@@ -424,6 +424,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     heldBuildersItems(a);
     triggersItem(a);
     unloadedTriggersItems(a);
+    survivedTriggersItems(a);
     stateReadsItems(a);
     dbUsesItem(a);
     claimsItem(a);
