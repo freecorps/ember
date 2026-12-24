@@ -46,9 +46,13 @@ const server = () => import("@tanstack/react-start/server");
 const PRIVATE = {
   // `s-maxage` or `public` of a route would store one visitor's page, token included, for the others.
   "cache-control": "private, no-store",
-  // What a CDN reads before `cache-control` (RFC 9213, and Cloudflare's own).
+  // What CDNs read before `cache-control`: RFC 9213's, then those of Cloudflare, Netlify, Vercel, Fastly and nginx.
   "cdn-cache-control": "no-store",
   "cloudflare-cdn-cache-control": "no-store",
+  "netlify-cdn-cache-control": "no-store",
+  "vercel-cdn-cache-control": "no-store",
+  "surrogate-control": "no-store",
+  "x-accel-expires": "0",
 } as const;
 async function makePrivate(): Promise<void> {
   const { setResponseHeader } = await server();
@@ -59,8 +63,10 @@ async function makePrivate(): Promise<void> {
  * A request middleware of the app's `src/start.ts`, the first of its list. A page that a token was given to leaves with
  * `Cache-Control: private, no-store`, whatever a route, a server function or another middleware set.
  */
-export async function keepTokenPrivate<R>({ request, next }: { request: Request; next: () => R }): Promise<Awaited<R>> {
-  const state = of(request);
+export async function keepTokenPrivate<R>({ next }: { request: Request; next: () => R }): Promise<Awaited<R>> {
+  // (As `getToken` finds it: a middleware before this one may have handed on another `Request`.)
+  const { getRequest } = await server();
+  const state = of(getRequest());
   state.guarded = true;
   try {
     return await next();
@@ -102,6 +108,9 @@ function visitor(request: Request, own: boolean): string | undefined {
   return own && (request as { cf?: unknown }).cf ? (request.headers.get("cf-connecting-ip") ?? undefined) : undefined;
 }
 
+/** How long a page waits for its token. */
+const TOKEN_LIMIT_MS = 10_000;
+
 /** Three parts of base64url: nothing in it can end a `<script>`. */
 const JWT = /^[\w-]+\.[\w-]+\.[\w-]+$/;
 
@@ -113,6 +122,10 @@ export function emberAuthReactStart(options: EmberAuthReactStartOptions): EmberA
   }
   const { origin } = ember;
   const basePath = `/${authBasePath(options.basePath).replace(/^\/+|\/+$/g, "")}`;
+  // (As the URL parser reads it, or `handler` would compare with a path that never comes.)
+  if (basePath === "/" || new URL(`${origin}${basePath}`).href !== `${origin}${basePath}` || /[?#]|\/\/|%2f|%5c/i.test(basePath)) {
+    throw new Error("emberAuthReactStart: `basePath` is a path as in auth.config.ts, such as /api/auth");
+  }
   const own = options.fetch;
   const send = (request: Request) => (own ? own(request) : fetch(request));
 
@@ -127,15 +140,22 @@ export function emberAuthReactStart(options: EmberAuthReactStartOptions): EmberA
     if (ip) headers.set("cf-connecting-ip", ip);
     let status = 0;
     let token: unknown;
-    try {
+    const limit = AbortSignal.timeout(TOKEN_LIMIT_MS);
+    const signal = AbortSignal.any([request.signal, limit]);
+    const ask = async () => {
       // `disableRefresh`: an extended session comes with a new cookie, which this answer cannot take to the browser.
-      const answer = await send(new Request(`${origin}${basePath}/token?disableRefresh=true`, { headers, redirect: "manual" }));
+      const answer = await send(new Request(`${origin}${basePath}/token?disableRefresh=true`, { headers, redirect: "manual", signal }));
       ({ status } = answer);
       if (status === 200) ({ token } = (await answer.json()) as { token?: unknown });
       else await answer.body?.cancel();
+    };
+    try {
+      // (Raced: the app's `fetch` may not look at the signal.)
+      await Promise.race([ask(), new Promise((_, stop) => (signal.aborted ? stop() : signal.addEventListener("abort", stop, { once: true })))]);
     } catch {
+      if (limit.aborted) throw new Error(`emberAuthReactStart: ${basePath}/token did not answer within ${TOKEN_LIMIT_MS / 1000} s`);
       // (No `cause`: another library's message may hold what was sent.)
-      if (status !== 200) throw new Error(`emberAuthReactStart: no answer from ${basePath}/token`);
+      if (signal.aborted || status !== 200) throw new Error(`emberAuthReactStart: no answer from ${basePath}/token`);
     }
     if (status === 401) return undefined;
     if (status !== 200) throw new Error(`emberAuthReactStart: ${basePath}/token answered ${status}`);
@@ -155,7 +175,7 @@ export function emberAuthReactStart(options: EmberAuthReactStartOptions): EmberA
       const token = await call;
       if (token === undefined) return undefined;
       if (state.sent) mistake("emberAuthReactStart: getToken() was called after the page's headers were sent, too late to keep the page out of caches. Call it in `beforeLoad` or a loader");
-      else if (!state.guarded) mistake("emberAuthReactStart: `keepTokenPrivate` is not among the app's request middleware, and without it a page with a visitor's token may be cached. Add it to src/start.ts: createStart(() => ({ requestMiddleware: [createMiddleware().server(keepTokenPrivate)] }))");
+      else if (!state.guarded) mistake("emberAuthReactStart: `keepTokenPrivate` is not among the app's request middleware, and without it a page with a visitor's token may be cached. In src/start.ts, put createMiddleware().server(keepTokenPrivate) first in the list you have. Without such a file yet: createStart(() => ({ requestMiddleware: [createMiddleware().server(keepTokenPrivate), createCsrfMiddleware({ filter: (c) => c.handlerType === \"serverFn\" })] })), since Start's own CSRF check is only there while the app has no src/start.ts");
       if (!state.sent) {
         state.token = true;
         await makePrivate();
@@ -178,6 +198,8 @@ export function emberAuthReactStart(options: EmberAuthReactStartOptions): EmberA
         method: request.method,
         headers,
         redirect: "manual",
+        // The visitor who leaves ends the call.
+        signal: request.signal,
         body: request.body,
         // (Of a body that is sent as it comes; not in the types.)
         ...(request.body && { duplex: "half" }),

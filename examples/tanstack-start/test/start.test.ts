@@ -50,8 +50,8 @@ async function signedUp(name = "Ana") {
   await mutateOverHttp(new EmberClient({ url: app.ember, WebSocket: null, auth: () => token }), api.notes.add, { text: note });
   return { send, jar, id: user.id, note };
 }
-const cacheOf = (r: Response) => [r.headers.get("cache-control"), r.headers.get("cdn-cache-control"), r.headers.get("cloudflare-cdn-cache-control")];
-const NOBODYS = ["private, no-store", "no-store", "no-store"];
+const cacheOf = (r: Response) => [r.headers.get("cache-control"), r.headers.get("cdn-cache-control"), r.headers.get("cloudflare-cdn-cache-control"), r.headers.get("netlify-cdn-cache-control")];
+const NOBODYS = ["private, no-store", "no-store", "no-store", "no-store"];
 
 describe("a page rendered on the server", () => {
   it("has its visitor's data and token, and no other's, with many at once", async () => {
@@ -78,6 +78,19 @@ describe("a page rendered on the server", () => {
   });
 });
 
+it("a server function runs for the app's own pages, and not for another site with the visitor's cookie", async () => {
+  const v = await signedUp();
+  const url = /id="url">([^<]+)</.exec(await (await v.send("/act")).text())![1]!;
+  const acted = () => (globalThis as { acted?: number }).acted ?? 0;
+  const post = async (origin: string, site: string | null) => {
+    const headers = { origin, "content-type": "application/x-www-form-urlencoded", cookie: [...v.jar].map(([k, x]) => `${k}=${x}`).join("; "), ...(site && { "sec-fetch-site": site }) };
+    return (await app.fetch(new Request(new URL(url, app.web), { method: "POST", headers, body: "" }))).status;
+  };
+  expect([await post("https://evil.example", "cross-site"), await post("https://evil.example", null), acted()]).toEqual([403, 403, 0]);
+  await post(app.web, "same-origin");
+  expect(acted()).toBe(1);
+});
+
 describe("a route that wants its pages cached", () => {
   it.each(["/cached", "/cached?late=true"])("%s: not with a visitor's token in it, by any header; as it says without", async (path) => {
     const v = await signedUp();
@@ -85,7 +98,7 @@ describe("a route that wants its pages cached", () => {
     const html = await mine.text();
     expect([html.includes("Everybody"), tokensOf(html).length, cacheOf(mine)]).toEqual([true, 1, NOBODYS]);
     const theirs = await visitor().send(path);
-    expect([tokensOf(await theirs.text()), cacheOf(theirs)]).toEqual([[], ["public, max-age=60, s-maxage=3600", "max-age=3600", null]]);
+    expect([tokensOf(await theirs.text()), cacheOf(theirs)]).toEqual([[], ["public, max-age=60, s-maxage=3600", "max-age=3600", null, "max-age=3600"]]);
   });
 
   it("a token asked for once the page is on its way is one warning in production", async () => {
@@ -174,6 +187,15 @@ describe.skipIf(!hasBrowser)("the app in Chromium", () => {
     await page.getByRole("link", { name: "Your notes" }).click();
     await page.getByText("second note").waitFor();
     expect(seen.private).toEqual([["ok", "private, no-store"]]);
+
+    // A sign-out without a reload: nothing of the visitor stays on the page, nor in TanStack's cache.
+    await page.goto(`${app.web}/stays`);
+    await page.getByText("second note").waitFor();
+    await page.waitForLoadState("networkidle");
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect.poll(() => page.locator("li").count()).toBe(0);
+    await page.getByRole("button", { name: "Look" }).click();
+    expect(await page.locator("output").textContent()).toBe("[null]");
     expect(seen.errors).toEqual([]);
   });
 });

@@ -7,8 +7,10 @@ import { createElement, Fragment, useCallback, useEffect, useRef, useState, type
 
 /** What is used of a Better Auth client (`createAuthClient` of `better-auth/react`). */
 export interface BetterAuthReactClient {
-  useSession(): { data: { session?: object | null; user?: object | null } | null | undefined; isPending: boolean };
+  useSession(): { data: { session?: object | null; user?: object | null } | null | undefined; isPending: boolean; error?: unknown };
   $fetch(path: string, options?: { method?: "GET"; query?: Record<string, unknown>; throw?: false }): Promise<{ data?: unknown; error?: unknown }>;
+  /** Better Auth's own: `$sessionSignal` changes when a call of this client (a sign-out, a sign-in) touched the session. */
+  $store?: { notify(signal: string): void; atoms: Record<string, unknown> };
 }
 
 export interface BetterAuthToken {
@@ -32,6 +34,7 @@ function claimsOf(token: string): { sid?: unknown; exp?: unknown } {
     return {};
   }
 }
+const statusOf = (error: unknown) => (error as { status?: unknown } | null | undefined)?.status;
 const lasts = (token: string) => Number(claimsOf(token).exp) * 1000 - MARGIN_MS > Date.now();
 
 /** What a token is made of, without the times that every use of the session moves. */
@@ -43,16 +46,21 @@ const started = new WeakSet<object>();
 
 /** `initialToken`: what `getToken()` gave the page on the server. Read once, by the first component that uses it. */
 export function useBetterAuthToken(authClient: BetterAuthReactClient, initialToken?: string | null): BetterAuthToken {
-  const { data, isPending } = authClient.useSession();
+  const { data, isPending, error } = authClient.useSession();
   const [first, setFirst] = useState(() => (initialToken && !started.has(authClient) ? { token: initialToken, sid: claimsOf(initialToken).sid } : undefined));
   useEffect(() => void started.add(authClient), [authClient]);
 
   const session = data?.session as { id?: unknown } | null | undefined;
-  const waits = isPending && !session;
-  // The page's token stands for the session until the first answer about it, and never again: after a sign-out, Better
-  // Auth is as pending as at the start whenever it asks (the window has the focus again).
-  if (first && !waits) setFirst(undefined);
-  const isAuthenticated = session ? true : waits && first !== undefined;
+  // The page's token stands for the session until it is known who is signed in, and never again: after a sign-out, Better
+  // Auth is as pending as at the start whenever it asks (the window has the focus again). A 5xx or no network says nothing.
+  const known = !!session || (!isPending && (!error || statusOf(error) === 401));
+  if (first && known) setFirst(undefined);
+  // Nor after a sign-out of this page, whose next answer may never come.
+  useEffect(() => {
+    const signal = authClient.$store?.atoms.$sessionSignal as { listen(listener: () => void): () => void } | undefined;
+    return signal?.listen(() => setFirst(undefined));
+  }, [authClient]);
+  const isAuthenticated = !!session || (first !== undefined && !known);
   const sid = session ? session.id : isAuthenticated ? first!.sid : undefined;
   const made = session ? madeOf(data!) : undefined;
   const [now, setNow] = useState({ sid, made, turn: 0 });
@@ -68,18 +76,27 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   const fetchToken = useCallback(
     async ({ fresh = false }: { fresh?: boolean } = {}): Promise<string | null> => {
       const mine = now.turn;
-      if (!fresh && held.current?.turn === mine && lasts(held.current.token)) return held.current.token;
+      const ours = (token: string) => {
+        const { sid } = claimsOf(token);
+        return sid === undefined || now.sid === undefined || sid === now.sid;
+      };
+      if (!fresh && held.current?.turn === mine && ours(held.current.token) && lasts(held.current.token)) return held.current.token;
       if (asked.current?.turn === mine && (asked.current.fresh || !fresh)) return asked.current.token;
       const call = ++calls.current;
       // (`disableCookieCache`: made now, from the session as it is; Ember's Worker answers no such call by itself.)
       const token = authClient.$fetch("/token", { method: "GET", throw: false, ...(fresh && { query: { disableCookieCache: true } }) }).then(({ data, error }) => {
         const got = (data as { token?: unknown } | null | undefined)?.token;
         if (typeof got === "string") {
+          if (!ours(got)) {
+            // Another session is in the cookie by now (a sign-in in another tab): Better Auth asks which.
+            authClient.$store?.notify("$sessionSignal");
+            throw new Error("auth: /token answered for another session");
+          }
           // (Not over the answer of a later call.)
           if (!held.current || held.current.call < call) held.current = { turn: mine, call, token: got };
           return got;
         }
-        const status = (error as { status?: unknown } | null | undefined)?.status;
+        const status = statusOf(error);
         if (status === 401) return null;
         throw new Error(`auth: /token ${status ? `answered ${String(status)}` : "gave no token"}`);
       });
@@ -91,9 +108,9 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
         if (asked.current === ask) asked.current = undefined;
       }
     },
-    [authClient, now.turn],
+    [authClient, now.turn, now.sid],
   );
-  return { isLoading: waits && !isAuthenticated, isAuthenticated, fetchToken };
+  return { isLoading: isPending && !isAuthenticated, isAuthenticated, fetchToken };
 }
 
 /** What is used of an `EmberClient`. */
@@ -121,7 +138,8 @@ export function EmberAuthProvider({ client, authClient, initialToken, children }
 
 function Token({ client, source }: { client: TokenClient; source: BetterAuthToken["fetchToken"] | null | undefined }) {
   useEffect(() => {
-    if (source === undefined || (given.get(client) ?? null) === source) return;
+    // (Not known, after somebody was: nobody, until it is.)
+    if ((given.get(client) ?? null) === (source ?? null)) return;
     given.set(client, source);
     if (source) client.setAuth(source);
     else client.clearAuth();

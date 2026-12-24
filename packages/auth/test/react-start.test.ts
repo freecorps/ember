@@ -65,6 +65,31 @@ describe("getToken", () => {
     expect([value, headers.get("cache-control")]).toEqual([undefined, null]);
   });
 
+  it("a redirect is not followed, with the visitor's cookie", async () => {
+    const app = start({ answer: () => Response.json({ token: "a.b.c" }) });
+    await inPage(new Request(APP, { headers: { cookie: "x=1" } }), app.getToken);
+    expect(app.sent.map((r) => r.redirect)).toEqual(["manual"]);
+  });
+
+  it("an Ember that does not answer ends the wait, by a limit of time or because the visitor left", async () => {
+    let limit!: AbortController;
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => (limit = new AbortController()).signal);
+    const seen: AbortSignal[] = [];
+    // (One that hangs whatever the signal says; and one whose body does.)
+    const hangs = [() => new Promise<Response>(() => {}), () => new Response(new ReadableStream())];
+    for (const [i, answer] of [...hangs, ...hangs].entries()) {
+      const visitor = new AbortController();
+      const app = start({ fetch: async (r) => (seen.push(r.signal), answer()) });
+      const wait = failure(inPage(new Request(APP, { headers: { cookie: "x=1" }, signal: visitor.signal }), app.getToken));
+      await new Promise((r) => setTimeout(r, 5));
+      if (i < 2) visitor.abort();
+      else limit.abort();
+      expect((await wait).message).toContain(i < 2 ? "no answer from /api/auth/token" : "/api/auth/token did not answer within 10 s");
+      expect(seen.at(-1)!.aborted).toBe(true);
+    }
+    expect(timeout.mock.calls[0]).toEqual([10_000]);
+  });
+
   it("an answer that says nothing of the session is an error, with no secret in it", async () => {
     const cookie = "acme.session_token=s3cret";
     const answers: [string, () => Response | Promise<Response>][] = [
@@ -85,6 +110,9 @@ describe("getToken", () => {
   });
 });
 
+/** What a page with a token leaves with. */
+const NOBODYS = { "cache-control": "private, no-store", "cdn-cache-control": "no-store", "cloudflare-cdn-cache-control": "no-store", "netlify-cdn-cache-control": "no-store", "surrogate-control": "no-store", "vercel-cdn-cache-control": "no-store", "x-accel-expires": "0" };
+
 describe("the page that a token was given to is nobody else's", () => {
   const app = () => start({ answer: () => Response.json({ token: "a.b.c" }) });
   const page = () => new Request(APP, { headers: { cookie: "x=1" } });
@@ -96,7 +124,23 @@ describe("the page that a token was given to is nobody else's", () => {
       await app().getToken();
       await set("public, s-maxage=3600");
     });
-    expect(Object.fromEntries(headers)).toEqual({ "cache-control": "private, no-store", "cdn-cache-control": "no-store", "cloudflare-cdn-cache-control": "no-store" });
+    expect(Object.fromEntries(headers)).toEqual(NOBODYS);
+  });
+
+  it("nor by a header that one CDN reads before the others", async () => {
+    const { setResponseHeader } = await import("@tanstack/react-start/server");
+    const { headers } = await inPage(page(), async () => {
+      await app().getToken();
+      for (const name of ["Netlify-CDN-Cache-Control", "Vercel-CDN-Cache-Control", "Surrogate-Control", "CDN-Cache-Control", "Cloudflare-CDN-Cache-Control"]) setResponseHeader(name as "cache-control", "public, max-age=3600");
+      setResponseHeader("X-Accel-Expires" as "cache-control", "3600");
+    });
+    expect(Object.fromEntries(headers)).toEqual(NOBODYS);
+  });
+
+  it("also when a middleware before it handed on another request", async () => {
+    const at = page();
+    const { headers } = await inPage(at, async () => void (await app().getToken(), await set("public")), true, new Request(at));
+    expect(headers.get("cache-control")).toBe("private, no-store");
   });
 
   it("also when the page fails after it", async () => {
@@ -134,7 +178,7 @@ describe("the page that a token was given to is nobody else's", () => {
   it("without `keepTokenPrivate`: an error in development, one warning in production and the headers all the same", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const bare = () => inPage(page(), app().getToken, false);
-    expect((await failure(bare())).message).toContain("requestMiddleware: [createMiddleware().server(keepTokenPrivate)]");
+    expect((await failure(bare())).message).toMatch(/put createMiddleware\(\)\.server\(keepTokenPrivate\) first in the list you have\. .*createCsrfMiddleware\(\{ filter: \(c\) => c\.handlerType === "serverFn" \}\)/);
     vi.stubEnv("NODE_ENV", "production");
     expect((await bare()).headers.get("cache-control")).toBe("private, no-store");
     await bare();
@@ -145,10 +189,10 @@ describe("the page that a token was given to is nobody else's", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.stubEnv("NODE_ENV", "production");
     const before = await inPage(page(), async () => { await set("public, s-maxage=60"); await app().getToken(); }, false);
-    expect(Object.fromEntries(before.headers)).toEqual({ "cache-control": "private, no-store", "cdn-cache-control": "no-store", "cloudflare-cdn-cache-control": "no-store" });
-    // What the warning is about. (The CDNs' own two headers still say `no-store`.)
+    expect(Object.fromEntries(before.headers)).toEqual(NOBODYS);
+    // What the warning is about. (The CDNs' own headers still say `no-store`.)
     const after = await inPage(page(), async () => { await app().getToken(); await set("public, s-maxage=60"); }, false);
-    expect(Object.fromEntries(after.headers)).toEqual({ "cache-control": "public, s-maxage=60", "cdn-cache-control": "no-store", "cloudflare-cdn-cache-control": "no-store" });
+    expect(Object.fromEntries(after.headers)).toEqual({ ...NOBODYS, "cache-control": "public, s-maxage=60" });
     warn.mockRestore();
   });
 });
