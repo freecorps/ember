@@ -64,9 +64,12 @@ answers 503 `auth_unavailable`: a caller never runs without the claims. An `APIE
 refuse. The function has `ember.fetchTimeoutMs` as a whole (10 s by default), then it counts as a throw. What it returns
 is JSON, as in a JWT: a `Date` becomes a string, a function or a `bigint` is a throw. In an app with `ember.claims` a request with
 only cookies costs one `Auth` call, since Better Auth's cookie cache does not have them; send the JWT to save it. A
-WebSocket keeps the claims it was opened with until its next token, which for one opened with a session token itself may
-be the session's whole life (`sensitive` mutations on it do go by the claims of now): give the client JWTs. With
-`remoteAuth`, only the origin's JWTs have its claims.
+WebSocket has the claims of its token until that token's next one, and one opened with a session token or an API key
+has its shard ask for them again before `ember.jwtTtl` is over: either way a changed claim counts within `jwtTtl`
+(`sensitive` mutations go by the claims of now). That costs an `Auth` call per token and shard each `jwtTtl` while the
+socket has traffic, and for an API key a use of the key. While the `Auth` object cannot answer, such a socket goes on
+until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, only the origin's
+JWTs have its claims.
 
 **`ember.claims` must not call this app with the session it is given** (`session.token`, its cookie). That call needs the
 very claims the function is making, so each waits for the other, until the time above is over: nobody gets a token. Read

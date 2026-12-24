@@ -8310,7 +8310,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * an ended session (#424): nothing runs, and the client may send it again.
    * What the mutation runs with: for a `sensitive` one the identity just checked, as over HTTP, so a role that is gone
    * counts at once (#651), and so does a revocation that reaches it by a claim that the socket's own does not have. The
-   * socket keeps its own, and its subscriptions theirs, until its next token.
+   * socket keeps its own, and its subscriptions theirs, until its next token or renewal.
    */
   private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | AuthCtx> {
     if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return { identity: att.identity };
