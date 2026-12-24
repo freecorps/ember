@@ -1132,7 +1132,7 @@ export class Held {
       return each ? (plain((list as ts.CallExpression & { expression: ts.PropertyAccessExpression }).expression.expression) ?? to(each)) : list;
     }
     if (["resolve", "reject"].includes(this.a.promiseStatic(x) ?? "")) return first(x.arguments, plain);
-    if (this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x)) {
+    if (this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x) || this.a.components.turnCtx(x)) {
       for (let y: ts.Expression | undefined = x; y && ts.isCallExpression(y); ) {
         const at = first(y.arguments, (z) => (isFnNode(z) ? this.asksOf(z) : plain(z)));
         if (at) return at;
@@ -1849,6 +1849,13 @@ export class Held {
         else if (x === "scheduler") (y === "get" || y === "list" ? out.reads : out.writes).add("_scheduled_functions");
         else if (x === "runQuery") out.reads.add("*");
         else if (x !== "auth" && x !== "meta") return everything();
+        return out;
+      }
+      const component = this.a.components.touches(n);
+      if (component) {
+        if (component.what === "*") return everything();
+        out.reads.add(component.what);
+        if (component.writes) out.writes.add(component.what);
         return out;
       }
       if (this.a.auth?.classify(n)?.k === "sync") {

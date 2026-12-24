@@ -352,7 +352,7 @@ export class Database {
     };
     visit(body);
     if (!call || waits !== (ts.isAwaitExpression(x) ? 1 : 0)) return false;
-    if (this.isAtOnce(call)) return true;
+    if (this.isAtOnce(call) || this.a.components.isSame(call, call)) return true;
     // (A write that may have a trigger to run: each waits for the triggers of the one before it, `lockedWrite`.)
     const w = skipOuter(call);
     const segs = ts.isCallExpression(w) ? this.a.ctxPath(w.expression) : undefined;
@@ -374,6 +374,7 @@ export class Database {
   }
   /** Two writes that wait for each other's triggers, and are given nothing that these change. */
   takeTurns(x: ts.Expression, y: ts.Expression): boolean {
+    if (this.a.components.isSame(x, y)) return true;
     const [a, b] = [this.lockedWrite(x), this.lockedWrite(y)];
     return !!a && !!b && !a.some((e) => clash(this.of(e), this.of(y))) && !b.some((e) => clash(this.of(e), this.of(x)));
   }
@@ -882,7 +883,7 @@ export class Database {
   private isPromise(e: ts.Expression): boolean {
     const x = skipOuter(e);
     if (!ts.isCallExpression(x)) return false;
-    return this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x) || !!this.targets(x.expression)?.every((f) => isAsync(f) && !(f as ts.FunctionDeclaration).asteriskToken);
+    return this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x) || !!this.a.components.turnCtx(x) || !!this.targets(x.expression)?.every((f) => isAsync(f) && !(f as ts.FunctionDeclaration).asteriskToken);
   }
   /** `e` is made a text or a number, or waited for: a method of its own says how. */
   private turned(e: ts.Expression | undefined, by: readonly string[], own: Own, all: () => void): void {
@@ -1124,6 +1125,13 @@ export class Database {
       else if ((member === "scheduler" || member === "storage") && op) (ASKS.has(op) ? own.reads : own.writes).add(`_${member}`);
       else if (member === "runQuery") own.reads.add(ALL);
       else all();
+      return;
+    }
+    const component = ts.isCallExpression(x) ? a.components.touches(x) : undefined;
+    if (component) {
+      if (component.what === "*") return all();
+      own.reads.add(component.what);
+      if (component.writes) own.writes.add(component.what);
       return;
     }
     // (`authComponent.getAuthUser(ctx)`: of the component's own tables.)
@@ -1722,7 +1730,8 @@ export class Database {
    * What `each`, that runs for every element of a list, does with a row that another element may write: a query of a table
    * that it also writes, or a `get` or a write by an id that is not the element, nor its own `_id` (`line.product`: two
    * lines may have one). The elements read before any of them wrote, and now each sees the ones before it. One of each
-   * function that `each` is given to call (`(x) => fn(x)`). `isItem`: its first parameter is the element.
+   * function that `each` is given to call (`(x) => fn(x)`). `isItem`: its first parameter is the element. A component that it
+   * writes is as a table (`componentTurns`).
    */
   sharedRead(each: FnNode, isItem = true, asked = new Set<FnNode>()): SharedRow[] {
     const { writes } = this.of(each.body!);
@@ -1769,9 +1778,131 @@ export class Database {
     const row = paramsOf(each)[0];
     if (row && isItem) rowIn(row, items);
     run(each, items);
-    return hit ? [...hits, hit] : hits;
+    if (hit) hits.push(hit);
+    // (Of the functions that `each` is given, once: this follows them too.)
+    if (asked.size === 1) for (const t of writes) if (t.startsWith("_component:") || t === ALL) hits.push(...this.componentTurns(each, t));
+    return hits;
+  }
+  /**
+   * How the elements of a list take turns at a component: `check` and then `limit`, or one `limit` that an element reaches later than
+   * the ones after it. None where each has one call of it, after as many waits as the others, all for what is done at once.
+   */
+  private componentTurns(each: FnNode, what: string): SharedRow[] {
+    const { components } = this.a;
+    const [first, second] = this.turnsOf(each, what);
+    // (What it writes by a way that is not followed here.)
+    if (!first) return what === ALL ? [] : [{ read: each, table: what, isWrite: true }];
+    const writes = (x: ts.CallExpression): boolean => components.touches(x)!.writes;
+    const at = second ? (writes(second) || !writes(first) ? second : first) : writes(first) && !this.isEvenTo(each, what) ? first : undefined;
+    return at ? [{ read: at, table: what === ALL ? components.touches(at)!.what : what, isWrite: writes(at) }] : [];
+  }
+  /** What a function calls, in the order it is written: a component, or a function of the app (`isGiven`: that another one runs). */
+  private stepsOf(f: FnNode): readonly Step[] {
+    let out = this.steps.get(f);
+    if (out) return out;
+    this.steps.set(f, (out = []));
+    const all = out;
+    const visit = (n: ts.Node): void => {
+      ts.forEachChild(n, visit); // (its arguments come first)
+      if (!ts.isCallExpression(n)) return;
+      const own = this.a.components.touches(n);
+      if (own) return void all.push({ at: n, what: own.what });
+      if (this.a.ctxPath(n.expression)) return;
+      for (const to of this.targets(n.expression) ?? []) all.push({ at: n, to, isGiven: false });
+      for (const e of n.arguments) if (!isFnNode(skipOuter(e)) && this.callback(e)) for (const to of this.targets(e) ?? []) all.push({ at: n, to, isGiven: true });
+    };
+    if (f.body) visit(f.body);
+    return all;
+  }
+  private readonly steps = new Map<FnNode, Step[]>();
+  /**
+   * The first two calls of a component that a run of `f` comes to, through what it calls: a function that it calls twice is two. Asked
+   * of each function once, however many ways there are to it; one that calls itself comes to its calls again.
+   */
+  private turnsOf(f: FnNode, what: string): readonly ts.CallExpression[] {
+    let known = this.turns.get(what);
+    if (!known) this.turns.set(what, (known = new Map()));
+    const done = known.get(f);
+    if (done) return done;
+    // All that it reaches and that is not known, each after what it calls (but for those that call each other).
+    const all: FnNode[] = [];
+    const reach = (g: FnNode): void => {
+      if (known.has(g)) return;
+      known.set(g, []);
+      if (!g.body || !isShared(new Set([what]), this.of(g.body).reads)) return;
+      for (const s of this.stepsOf(g)) if (s.to) reach(s.to);
+      all.push(g);
+    };
+    reach(f);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const g of all) {
+        const was = known.get(g)!;
+        if (was.length > 1) continue;
+        const now: ts.CallExpression[] = [];
+        for (const s of this.stepsOf(g)) {
+          if (s.to) now.push(...known.get(s.to)!);
+          else if (s.what === what || s.what === ALL) now.push(s.at);
+          if (now.length > 1) break;
+        }
+        if (now.length <= was.length) continue;
+        known.set(g, now.slice(0, 2));
+        changed = true;
+      }
+    }
+    return known.get(f)!;
+  }
+  private readonly turns = new Map<string, Map<FnNode, readonly ts.CallExpression[]>>();
+  /** Whether all elements come as late to the one call that `turnsOf` has of `f`: along the one way there. */
+  private isEvenTo(f: FnNode, what: string): boolean {
+    const step = this.stepsOf(f).find((s) => (s.to ? this.turnsOf(s.to, what).length : s.what === what || s.what === ALL));
+    if (!step || step.isGiven || this.a.ctxPath(step.at.expression) || !this.isEven(step.at, f)) return false;
+    return step.to ? this.isEvenTo(step.to, what) : this.a.components.isSame(step.at, step.at);
+  }
+  /**
+   * Whether all that come to the call `n` in `f` have waited as often when it is made: each wait before it, its arguments' too, is one
+   * that all of them do, for what is done at once.
+   */
+  private isEven(n: ts.Node, f: FnNode): boolean {
+    for (let x = n; x !== f.body; x = x.parent) if (isFnNode(x) || ts.isIterationStatement(x, false)) return false;
+    const isAlways = (x: ts.Node): boolean => {
+      for (let c = x; c !== f.body; c = c.parent) {
+        const p = c.parent;
+        // (What `n` is in too: of an `if`, its condition is before either branch.)
+        if (p === f.body || (n.pos >= p.pos && n.end <= p.end) ? ts.isTryStatement(p) && c === p.tryBlock : !runs(p, c)) return false;
+      }
+      return true;
+    };
+    let ok = true;
+    const visit = (x: ts.Node): void => {
+      if (!ok || x.pos >= n.end) return;
+      if (ts.isForOfStatement(x) && x.awaitModifier) return void (ok = false);
+      // (`break find;`: over what is between.)
+      if (ts.isBreakOrContinueStatement(x) && x.label) return void (ok = false);
+      if (ts.isAwaitExpression(x) && !(n.pos >= x.pos && n.end <= x.end)) ok = isAlways(x) && (this.isAtOnce(x.expression) || this.a.components.isSame(x.expression, x.expression));
+      if (!isFnNode(x) || (n.pos >= x.pos && n.end <= x.end)) ts.forEachChild(x, visit);
+    };
+    visit(f.body!);
+    return ok;
   }
 }
+/** A call in a function: of a component's (`what` it touches), or of one of the app's (`to`). */
+type Step = { at: ts.CallExpression; what: string; to?: undefined; isGiven?: undefined } | { at: ts.CallExpression; to: FnNode; isGiven: boolean; what?: undefined };
+/** Whether `p` always does its part `c`, where it is done: these forms alone. */
+function runs(p: ts.Node, c: ts.Node): boolean {
+  if (ts.isBlock(p) || ts.isVariableStatement(p) || ts.isVariableDeclarationList(p) || ts.isExpressionStatement(p) || ts.isReturnStatement(p) || ts.isThrowStatement(p)) return true;
+  if (ts.isVariableDeclaration(p)) return c === p.initializer;
+  if (ts.isIfStatement(p) || ts.isSwitchStatement(p)) return c === p.expression;
+  if (ts.isConditionalExpression(p)) return c === p.condition;
+  // (`[first = await next()] = all`: only where there is none.)
+  if (ts.isBinaryExpression(p)) return c === p.left || (!SKIPS.has(p.operatorToken.kind) && (p.operatorToken.kind !== ts.SyntaxKind.EqualsToken || ts.isExpressionStatement(outerOf(p).parent)));
+  if (ts.isCallExpression(p) || ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) return c === p.expression || !(p.flags & ts.NodeFlags.OptionalChain);
+  return (
+    ts.isParenthesizedExpression(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p) || ts.isNonNullExpression(p) || ts.isAwaitExpression(p) || ts.isNewExpression(p) || ts.isPrefixUnaryExpression(p) ||
+    ts.isTypeOfExpression(p) || ts.isVoidExpression(p) || ts.isTemplateExpression(p) || ts.isTemplateSpan(p) || ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p) || ts.isPropertyAssignment(p) || ts.isSpreadAssignment(p) || ts.isSpreadElement(p)
+  );
+}
+const SKIPS: ReadonlySet<ts.SyntaxKind> = new Set([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken]);
 /** `row`, or `_id` of `{ _id, ...rest }`. */
 function rowIn(d: ts.VariableDeclaration | ts.ParameterDeclaration, to: Set<ts.Node>): void {
   if (ts.isIdentifier(d.name)) return void to.add(d);
