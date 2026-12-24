@@ -1,7 +1,7 @@
 // The audit component over the real engine (@freecorps/ember-testing): triggers write in the mutation's transaction,
 // the diff and the actor, app-level log entries, filtered listing, and the archive: rows go to R2 and are deleted
 // after, a crash between the two re-runs idempotently, nothing lost or duplicated, continuation through the scheduler.
-import { anyComponents, componentsOf, composeApp, defineApp, defineSchema, defineTable, defineTriggers, internalMutationGeneric, mutationGeneric, queryGeneric, unsafeRef, v, type DataModelFromSchema } from "@freecorps/ember-server";
+import { anyComponents, componentsOf, composeApp, defineApp, defineSchema, defineTable, defineTriggers, fromAuth, internalMutationGeneric, mutationGeneric, queryGeneric, unsafeRef, v, type DataModelFromSchema } from "@freecorps/ember-server";
 import type { ActionCtx, MutationCtx, TriggersInput } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
 import { describe, expect, test } from "vitest";
@@ -100,6 +100,21 @@ describe("triggers", () => {
     expect(rows[1]!.diff).toEqual({ email: { from: "a@x.test", to: "ana@x.test" }, passwordHash: { from: REDACTED, to: REDACTED } });
     expect(rows[0]!.diff).toEqual({ name: { from: "Ana" }, email: { from: "ana@x.test" }, passwordHash: { from: REDACTED } });
     expect(rows.every((r) => r.at === rows[0]!.at || typeof r.at === "number")).toBe(true);
+  });
+
+  test("an operator's write says so, beside who they are; nobody else's does", async () => {
+    const shard = { org: fromAuth("org", { operator: { claim: "platformRole", in: ["support"] } }) } as const;
+    const staff = {
+      rename: mutationGeneric({ shard, args: { id: v.optional(v.string()), name: v.string() }, handler: (ctx: any, a: { id?: string; name: string }) => (a.id ? ctx.db.patch(a.id, { name: a.name }) : ctx.db.insert("users", { name: a.name, email: "e", passwordHash: "h" })) }),
+      note: mutationGeneric({ shard, handler: (ctx: any) => log.log(ctx, { action: "looked" }) }),
+    };
+    const t = emberTest({ schema, modules: { ...modules, staff }, app: appWith(), triggers, env: { EMBER_FILES: memoryBucket() } });
+    const id = await t.withIdentity({ subject: "ana", claims: { org: "a" } }).mutation(unsafeRef<"mutation">("staff:rename"), { name: "Ana" });
+    const oz = t.withIdentity({ subject: "oz", claims: { org: "home", platformRole: "support" } });
+    await oz.mutation(unsafeRef<"mutation">("staff:rename"), { id, name: "Ann" }, { shard: "org:a" });
+    await oz.mutation(unsafeRef<"mutation">("staff:note"), {}, { shard: "org:a" });
+    const { page } = (await t.query(unsafeRef<"query">("read:list"), { o: {} }, { shard: "org:a" })) as { page: AuditEntry[] };
+    expect(page.map((r) => [r.op, r.actor, r.operator])).toEqual([["log", "oz", "platformRole=support"], ["update", "oz", "platformRole=support"], ["insert", "ana", undefined]]);
   });
 
   test("a failed mutation leaves no audit row (and no document)", async () => {
