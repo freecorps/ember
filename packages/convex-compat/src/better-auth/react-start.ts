@@ -6,7 +6,15 @@ import type { CallableHere, FunctionReference, FunctionReturnType, OptionalRestA
 /** An address of Ember's: a token never goes to the Convex deployment that a setting still names. */
 function emberUrl(name: "convexUrl" | "convexSiteUrl", url: string): string {
   if (!url) throw new Error(`convexBetterAuthReactStart: \`${name}\` is not set. On Ember it is the address of the app's Worker, the same for both`);
-  if (/\.convex\.(cloud|site)\/?$/.test(url)) throw new Error(`convexBetterAuthReactStart: \`${name}\` is ${url}, an address of Convex: set it to the address of the Ember app`);
+  // By the host, as a request goes: a path, a port, capitals or the root's dot make no other address of it.
+  let at: URL | undefined;
+  try {
+    at = new URL(url);
+  } catch {
+    // Refused below.
+  }
+  if (!at || !/^https?:$/.test(at.protocol)) throw new Error(`convexBetterAuthReactStart: \`${name}\` is ${url}, which is not an \`https://\` address: set it to the address of the Ember app`);
+  if (/(^|\.)convex\.(cloud|site)\.?$/.test(at.hostname)) throw new Error(`convexBetterAuthReactStart: \`${name}\` is ${url}, an address of Convex: set it to the address of the Ember app`);
   return url;
 }
 

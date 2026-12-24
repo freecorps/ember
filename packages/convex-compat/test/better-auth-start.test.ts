@@ -69,6 +69,21 @@ test("an address that is missing or still Convex's is refused", () => {
   const fetch = vi.fn();
   for (const [name, other] of [["convexUrl", "convexSiteUrl"], ["convexSiteUrl", "convexUrl"]] as const) {
     for (const url of ["", undefined as never]) expect(() => convexBetterAuthReactStart({ [other]: URL_, [name]: url, fetch } as never)).toThrow(`\`${name}\` is not set`);
-    for (const url of ["https://happy-otter-1.convex.cloud", "https://happy-otter-1.convex.site/"]) expect(() => convexBetterAuthReactStart({ [other]: URL_, [name]: url, fetch } as never)).toThrow("an address of Convex");
+    for (const url of [
+      "https://happy-otter-1.convex.cloud",
+      "https://happy-otter-1.convex.site/",
+      "https://happy-otter-1.convex.site/api",
+      "https://happy-otter-1.convex.cloud:443",
+      "https://happy-otter-1.convex.cloud:8443",
+      "HTTPS://HAPPY-OTTER-1.CONVEX.SITE",
+      "https://happy-otter-1.convex.site.",
+      "https://happy-otter-1.convex.site?a=1#b",
+      "https://user@happy-otter-1.convex.site",
+      " https://happy-otter-1.convex.site ",
+      "https://happy-otter-1.eu-west-1.convex.cloud",
+    ]) expect(() => convexBetterAuthReactStart({ [other]: URL_, [name]: url, fetch } as never)).toThrow("an address of Convex");
+    for (const url of ["happy-otter-1.convex.site", "happy-otter-1.convex.site:443", "localhost:8787", "/api", "wss://app.test"]) expect(() => convexBetterAuthReactStart({ [other]: URL_, [name]: url, fetch } as never), url).toThrow(`\`${name}\` is ${url}, which is not an`);
+    // Only the host counts.
+    for (const url of ["https://x.convex.site.app.test", "https://myconvex.site", "http://localhost:8787"]) expect(() => convexBetterAuthReactStart({ [other]: URL_, [name]: url, fetch } as never), url).not.toThrow();
   }
 });
