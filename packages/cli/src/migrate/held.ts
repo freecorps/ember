@@ -164,10 +164,16 @@ function leaves(b: ts.Block): boolean {
 function jumps(n: ts.Node): boolean {
   return !isFnNode(n) && (ts.isBreakStatement(n) || ts.isContinueStatement(n) || !!ts.forEachChild(n, (x) => jumps(x) || undefined));
 }
-/** Whether a `catch` never lets the code after it run: it ends in a `throw` and leaves in no other way. */
-function rethrows(block: ts.Block): boolean {
+/** Whether a `catch` never lets the code after it run: it ends in a `throw` and leaves in no other way. `throws`: a call that always does. */
+export function rethrows(block: ts.Block, throws?: (e: ts.CallExpression) => boolean): boolean {
   const ends = (s: ts.Statement | undefined): boolean =>
-    !!s && (ts.isThrowStatement(s) || (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) || (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)));
+    !!s &&
+    (ts.isThrowStatement(s) ||
+      (!!throws && ts.isExpressionStatement(s) && ts.isCallExpression(s.expression) && throws(s.expression)) ||
+      // (Without a `break`, each clause comes to the last one, or throws.)
+      (ts.isSwitchStatement(s) && s.caseBlock.clauses.some(ts.isDefaultClause) && ends(s.caseBlock.clauses.at(-1)!.statements.at(-1))) ||
+      (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) ||
+      (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)));
   let leaves = false;
   const visit = (n: ts.Node): void => {
     if (isFnNode(n)) return;
@@ -176,6 +182,18 @@ function rethrows(block: ts.Block): boolean {
   };
   visit(block);
   return !leaves && ends(block);
+}
+
+/** A `finally` that lets the error go on. */
+export function falls(block: ts.Block): boolean {
+  let leaves = false;
+  const visit = (n: ts.Node): void => {
+    if (isFnNode(n)) return;
+    if (ts.isReturnStatement(n) || ts.isBreakStatement(n) || ts.isContinueStatement(n)) leaves = true;
+    ts.forEachChild(n, visit);
+  };
+  visit(block);
+  return !leaves;
 }
 
 /** Whether an expression awaits something itself. */
@@ -1302,7 +1320,7 @@ export class Held {
           yield caught(q, q.tryBlock, this.looksAt(c.variableDeclaration?.name, c.block), c);
           if (!mayThrow(c.block)) return;
         } else if (c) ran.push(c.block);
-        if (q.finallyBlock && !this.falls(q.finallyBlock)) return yield caught(q, q.tryBlock, false);
+        if (q.finallyBlock && !falls(q.finallyBlock)) return yield caught(q, q.tryBlock, false);
         if (q.finallyBlock) ran.push(q.finallyBlock);
       }
       if (!promise) continue;
@@ -1717,17 +1735,6 @@ export class Held {
       return parts.length ? parts.join(" ") : x.getText();
     };
     return say(n);
-  }
-  /** A `finally` that lets the error go on. */
-  private falls(block: ts.Block): boolean {
-    let leaves = false;
-    const visit = (n: ts.Node): void => {
-      if (isFnNode(n)) return;
-      if (ts.isReturnStatement(n) || ts.isBreakStatement(n) || ts.isContinueStatement(n)) leaves = true;
-      ts.forEachChild(n, visit);
-    };
-    visit(block);
-    return !leaves;
   }
   /** A call that hands on the error of what it is given: an array's methods, `Promise.all`. */
   private passes(call: ts.CallExpression): boolean {

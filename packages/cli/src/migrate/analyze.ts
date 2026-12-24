@@ -1929,7 +1929,9 @@ export class Analysis {
     if (registry && ts.isIdentifier(registry)) {
       const made = this.constInit(registry);
       const init = made && skipOuter(made);
-      const reg = this.symbolOf(registry);
+      // (By its declaration: a file that imports it has a name of its own for it.)
+      const of = this.declOf(registry);
+      const reg = of && ts.isVariableDeclaration(of) ? this.symbolOf(of.name) : undefined;
       if (!init || !reg || !ts.isNewExpression(init) || this.importOf(init.expression)?.name !== "Triggers") return;
       const [t, f] = n.arguments;
       const fn = f ? this.functionOf(f) : undefined;
