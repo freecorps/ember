@@ -1,0 +1,24 @@
+{
+  "name": "@freecorps/ember-example-webhooks",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "A provider's webhook that names no tenant: a global index leads it to the organization's shard, which checks it.",
+  "scripts": {
+    "dev": "ember dev",
+    "codegen": "ember codegen",
+    "typecheck": "ember codegen && tsgo -b tsconfig.json",
+    "test": "ember codegen && tsgo -b tsconfig.json && vitest run",
+    "deploy": "ember deploy --wait"
+  },
+  "dependencies": {
+    "@freecorps/ember-server": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261104.1",
+    "@freecorps/ember-cli": "workspace:*",
+    "@freecorps/ember-runtime": "workspace:*",
+    "@freecorps/ember-testing": "workspace:*"
+  }
+}
