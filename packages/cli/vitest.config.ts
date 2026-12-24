@@ -52,7 +52,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/codegen-dx.test.ts": 17.7,
   "test/migrate-definitions.test.ts": 95,
   "test/migrate-streams.test.ts": 20,
-  "test/migrate-loads.test.ts": 45,
+  "test/migrate-loads.test.ts": 55,
   "test/migrate-caught-triggers.test.ts": 60,
   "test/migrate-convex.test.ts": 17.4,
   "test/deploy-ai.test.ts": 15.7,

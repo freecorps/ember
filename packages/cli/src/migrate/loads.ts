@@ -4,7 +4,7 @@
 
 import { dirname, posix } from "node:path";
 import ts from "typescript";
-import { isTypeOnly, type Analysis } from "./analyze.ts";
+import type { Analysis } from "./analyze.ts";
 
 export class Loads {
   private readonly next = new Map<ts.SourceFile, readonly ts.SourceFile[]>();
@@ -44,7 +44,7 @@ export class Loads {
     const hit = this.next.get(sf);
     if (hit) return hit;
     const { verbatimModuleSyntax, preserveValueImports } = this.a.program.getCompilerOptions();
-    const isKept = !!verbatimModuleSyntax || !!preserveValueImports || /\.[cm]?jsx?$/.test(sf.fileName);
+    const keepsAll = !!verbatimModuleSyntax || !!preserveValueImports || /\.[cm]?jsx?$/.test(sf.fileName);
     const out: ts.SourceFile[] = [];
     for (const st of sf.statements) {
       const spec = ts.isImportDeclaration(st) || ts.isExportDeclaration(st) ? st.moduleSpecifier : ts.isImportEqualsDeclaration(st) && ts.isExternalModuleReference(st.moduleReference) ? st.moduleReference.expression : undefined;
@@ -52,9 +52,9 @@ export class Loads {
       if (!to || !ts.isSourceFile(to) || to.isDeclarationFile) continue;
       const names = ts.isImportDeclaration(st) ? namesOf(st) : ts.isImportEqualsDeclaration(st) ? [st.name] : undefined;
       const isType = ts.isImportDeclaration(st) ? !!st.importClause?.isTypeOnly : (st as ts.ExportDeclaration | ts.ImportEqualsDeclaration).isTypeOnly;
-      if (isType || (names && !isKept && !names.some((n) => this.isUsed(n, sf)))) continue;
-      // (`"sideEffects": false`: what no value is taken from is left out.)
-      if (names?.some((n) => this.isUsed(n, sf)) || this.hasEffects(to)) out.push(to);
+      if (isType || (names && !keepsAll && !names.some((n) => this.isUsed(n, sf)))) continue;
+      // (`"sideEffects": false`: it is left out when nothing that is kept takes a value from it.)
+      if (this.hasEffects(to)) out.push(to);
     }
     this.next.set(sf, out);
     return out;
@@ -67,10 +67,8 @@ export class Loads {
     if (!of) return false;
     const symbolOf = (n: ts.Identifier) => (ts.isShorthandPropertyAssignment(n.parent) ? checker.getShorthandAssignmentValueSymbol(n.parent) : ts.isExportSpecifier(n.parent) ? checker.getExportSpecifierLocalTargetSymbol(n.parent) : checker.getSymbolAtLocation(n));
     const visit = (n: ts.Node): boolean => {
-      if (isErased(n)) return false;
-      // (`export { What }` may be a value for all that esbuild sees, so the import stays.)
       if (ts.isIdentifier(n) && n.text === name.text && symbolOf(n) === of) return true;
-      return !!ts.forEachChild(n, visit);
+      return !!ts.forEachChild(n, (x) => isKept(n, x) && visit(x));
     };
     return visit(sf);
   }
@@ -94,15 +92,36 @@ function namesOf(st: ts.ImportDeclaration): ts.Identifier[] | undefined {
   const by = c.namedBindings;
   return [...(c.name ? [c.name] : []), ...(!by ? [] : ts.isNamespaceImport(by) ? [by.name] : by.elements.filter((x) => !x.isTypeOnly).map((x) => x.name))];
 }
-/** Whether nothing of a node is left once the types are out: imports apart, a type, what is declared or abstract, a signature without a body. */
-function isErased(n: ts.Node): boolean {
-  if (ts.isImportDeclaration(n) || ts.isImportEqualsDeclaration(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || isTypeOnly(n)) return true;
-  if (ts.isExportDeclaration(n)) return n.isTypeOnly || !!n.moduleSpecifier;
-  if (ts.isExportSpecifier(n)) return n.isTypeOnly;
-  if (ts.isHeritageClause(n)) return n.token === ts.SyntaxKind.ImplementsKeyword;
-  if (ts.canHaveModifiers(n) && ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword || m.kind === ts.SyntaxKind.AbstractKeyword)) return !ts.isClassLike(n) || !!ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword);
-  return ts.isIndexSignatureDeclaration(n) || ((ts.isFunctionLike(n) && !ts.isTypeNode(n)) && !(n as ts.FunctionLikeDeclaration).body);
+/**
+ * Whether `n` is a part of `of` that is still there, as a value, once esbuild took the types out. The parts are listed: a name in any
+ * other place may be gone, and its import with it.
+ */
+function isKept(of: ts.Node, n: ts.Node): boolean {
+  const has = (kind: ts.SyntaxKind): boolean => !!ts.canHaveModifiers(of) && !!ts.getModifiers(of)?.some((m) => m.kind === kind);
+  if (has(ts.SyntaxKind.DeclareKeyword)) return false;
+  if (ts.isHeritageClause(of)) return of.token === ts.SyntaxKind.ExtendsKeyword && ts.isClassLike(of.parent);
+  if (ts.isExpressionWithTypeArguments(of)) return n === of.expression;
+  if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return false;
+  if (ts.isExportDeclaration(of)) return !of.isTypeOnly && !of.moduleSpecifier;
+  // (`export { What }` may be a value for all that esbuild sees.)
+  if (ts.isExportSpecifier(of)) return !of.isTypeOnly;
+  if (ts.isPropertyDeclaration(of)) return !has(ts.SyntaxKind.AbstractKeyword) && (n === of.initializer || (n === of.name && !!of.initializer));
+  if (ts.isFunctionLike(of)) return !!(of as ts.FunctionLikeDeclaration).body;
+  return KEPT.has(of.kind);
 }
+const { SyntaxKind: K } = ts;
+/** What keeps each part that is not a type. */
+const KEPT = new Set([
+  // Statements.
+  K.SourceFile, K.Block, K.VariableStatement, K.VariableDeclarationList, K.VariableDeclaration, K.ExpressionStatement, K.ReturnStatement, K.ThrowStatement, K.IfStatement,
+  K.ForStatement, K.ForOfStatement, K.ForInStatement, K.WhileStatement, K.DoStatement, K.SwitchStatement, K.CaseBlock, K.CaseClause, K.DefaultClause, K.TryStatement, K.CatchClause, K.LabeledStatement,
+  K.ClassDeclaration, K.ClassStaticBlockDeclaration, K.ExportAssignment, K.NamedExports,
+  // Expressions, and the parts they are made of.
+  K.ParenthesizedExpression, K.AsExpression, K.SatisfiesExpression, K.NonNullExpression, K.TypeAssertionExpression, K.PropertyAccessExpression, K.ElementAccessExpression, K.CallExpression, K.NewExpression,
+  K.TaggedTemplateExpression, K.TemplateExpression, K.TemplateSpan, K.AwaitExpression, K.YieldExpression, K.VoidExpression, K.TypeOfExpression, K.DeleteExpression, K.PrefixUnaryExpression, K.PostfixUnaryExpression,
+  K.BinaryExpression, K.ConditionalExpression, K.SpreadElement, K.ArrayLiteralExpression, K.ObjectLiteralExpression, K.PropertyAssignment, K.ShorthandPropertyAssignment, K.SpreadAssignment, K.ComputedPropertyName,
+  K.ClassExpression, K.Parameter, K.ObjectBindingPattern, K.ArrayBindingPattern, K.BindingElement,
+]);
 
 /** The modules that one of the output loads, by their paths without the extension. (An import that is only used as a type counts too.) */
 export function loadedBy(module: string, isModule: (m: string) => boolean, textOf: (m: string) => string): ReadonlySet<string> {

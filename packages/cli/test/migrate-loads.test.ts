@@ -163,8 +163,21 @@ describe("triggers registered in more files than the one of the `Triggers`", () 
 
 describe("what a bundle leaves out", () => {
   const FNS = `import { v } from "convex/values";\n${IMPORT}`;
-  // What esbuild keeps, as the CLI of Convex runs it, is what the codemod says is loaded.
-  it.each<[how: string, b: string, kept: boolean, config?: { pkg?: object; ts?: object }]>([
+  // Places where a name is a value; `true`: not one of those that are listed, so the item is there though esbuild keeps the import.
+  const KEPT: Array<[how: string, text: string, item?: true]> = [
+    ["in a function", "export function max() { for (const x of [1]) { if (x > LIMIT) return `${LIMIT}`; } }"],
+    ["as a default", "export const max = ({ x = LIMIT } = {}) => x;"],
+    ["as a key", "export const max = { [LIMIT]: 1, LIMIT };"],
+    ["in a class", "export class Max { static n = LIMIT; [LIMIT] = 1; get x() { return LIMIT as number; } }"],
+    ["as an argument with its type", "export const max = Math.max(LIMIT satisfies number, 1);"],
+    ["as the default export", "export default LIMIT;"],
+    ["in a `switch` in a `try`", "export const max = (x: number) => { try { switch (x) { case LIMIT: return 1; } } catch { return 2; } };"],
+    ["in code that never runs", "export const max = () => { if (false) return LIMIT; };"],
+    ["in an enum", "export enum Max { A = LIMIT }", true],
+    ["in a namespace", "export namespace Max { export const n = LIMIT; }", true],
+  ];
+  // What esbuild keeps, as the CLI of Convex runs it, is what the codemod says is loaded. What it is not sure of has the item.
+  it.each<[how: string, b: string, kept: boolean, config?: { pkg?: object; ts?: object; item?: true }]>([
     ["an import", `${FNS}import "./far";\n${add("add")}`, true],
     ["a type", `${FNS}import { What } from "./far";\nexport const none: What[] = [];\n${add("add")}`, false],
     ["a value that only a type names", `${FNS}import { LIMIT } from "./far";\nexport type Max = typeof LIMIT;\n${add("add")}`, false],
@@ -176,10 +189,13 @@ describe("what a bundle leaves out", () => {
     ["the name of a member of an interface", `${FNS}import { LIMIT } from "./far";\nexport interface Kept { [LIMIT]: 1 }\n${add("add")}`, false],
     ["that of an abstract member", `${FNS}import { LIMIT } from "./far";\nexport abstract class Kept { abstract [LIMIT]: number }\n${add("add")}`, false],
     ["that of a declared one", `${FNS}import { LIMIT } from "./far";\nexport class Kept { declare [LIMIT]: number }\n${add("add")}`, false],
+    ["that of one without a value", `${FNS}import { LIMIT } from "./far";\nexport class Kept { [LIMIT]?: number }\n${add("add")}`, true, { item: true }],
     ["that of a signature", `${FNS}import { LIMIT } from "./far";\nexport class Kept { [LIMIT](x: string): void; [3](_x: any): void {} }\n${add("add")}`, false],
     ["that of a method", `${FNS}import { LIMIT } from "./far";\nexport class Kept { [LIMIT](): void {} }\n${add("add")}`, true],
     ["a type that is exported again as if it were a value", `${FNS}import { What } from "./far";\nexport { What };\n${add("add")}`, true],
-    ["a value, in a package with no side effects", `${FNS}import { LIMIT } from "./far";\nexport const max = LIMIT;\n${add("add")}`, true, { pkg: { sideEffects: false } }],
+    ["a value, in a package with no side effects", `${FNS}import { LIMIT } from "./far";\nexport const max = LIMIT;\n${add("add")}`, true, { pkg: { sideEffects: false }, item: true }],
+    ["one that nothing takes from there", `${FNS}import { LIMIT } from "./far";\nconst max = LIMIT;\n${add("add")}`, false, { pkg: { sideEffects: false } }],
+    ...KEPT.map(([how, text, item]): [string, string, boolean, { item?: true }] => [how, `${FNS}import { LIMIT } from "./far";\n${text}\n${add("add")}`, true, item ? { item } : {}]),
   ])("%s", async (how, b, kept, config = {}) => {
     const dir = join(root, how.replace(/\W+/g, "-"));
     const files = { "package.json": JSON.stringify({ name: "library", ...config.pkg }), "convex/tsconfig.json": JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler", strict: true, skipLibCheck: true, ...config.ts } }), "convex/schema.ts": `import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ docs: defineTable({ body: v.string() }), audit: defineTable({ by: v.string() }) });\n`, "convex/registry.ts": REGISTRY, "convex/far.ts": FAR, "convex/b.ts": b };
@@ -187,6 +203,6 @@ describe("what a bundle leaves out", () => {
     const { outputFiles } = await build({ entryPoints: [join(dir, "convex/b.ts")], bundle: true, write: false, format: "esm", platform: "browser", external: ["convex", "convex-helpers"], logLevel: "silent" });
     expect(outputFiles[0]!.text.includes("seen in docs")).toBe(kept);
     const { findings } = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
-    expect(findings.filter((f) => ITEM.test(f.message))).toHaveLength(kept ? 0 : 1);
+    expect(findings.filter((f) => ITEM.test(f.message))).toHaveLength(kept && !config.item ? 0 : 1);
   }, 60_000);
 });
