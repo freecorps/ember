@@ -236,7 +236,7 @@ export { runLocalMutation, overlayReader, assertLocalMutation, type OverlayReade
 export { createEngine as default } from "./engine.ts";
 export { v, paginationOptsValidator, paginationResultValidator, unsafeRef } from "@freecorps/ember-values";
 export type { GenericValidator, ObjectValidator, PaginationOptions as PaginationOpts, PropertyValidators, Validator } from "@freecorps/ember-values";
-export type { Infer, GenericId, FileId } from "@freecorps/ember-values";
+export type { BlobContent, BlobRef, Infer, GenericId, FileId } from "@freecorps/ember-values";
 export * from "./files.ts";
 export type * from "./actionFiles.ts";
 export type * from "./actionBrowser.ts";

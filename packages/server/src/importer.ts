@@ -7,6 +7,7 @@
 
 import { encodeJsonStable, validate, valueSize, type ObjectShape } from "@freecorps/ember-values";
 import { aggregatesOf, AGGREGATE_KIND } from "./aggregate.ts";
+import { shapeHasBlobs } from "./blobs.ts";
 import { writeShapeOf } from "./variants.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { indexFields, indexKey, ownedObjects, dbIndexesOf } from "./ddl.ts";
@@ -122,6 +123,8 @@ export function checkImportDoc(
       ? `_id ${id} is an id of ${owner ?? "another table"}, not ${table}`
       : `_id ${id} is not an Ember id nor a foreign id of an imported table (missing from the table-number map?)`;
   }
+  // Until the import brings the bodies too (docs/design/blob-fields.md §7): a document alone would name a body that is not there.
+  if (shapeHasBlobs(shape)) return `the table has a v.blob() field, whose bodies cannot be imported yet`;
   if (typeof ct !== "number" || !Number.isFinite(ct) || ct < 0) return "_creationTime must be a finite number of ms";
   let fields = shape.fields;
   if (e2ee) {

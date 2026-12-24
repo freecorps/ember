@@ -17,6 +17,13 @@ import { ulid } from "./ids.ts";
 import { base64, encodeKeyPath, hexToBytes, hmacSha256, hex, presignUrl, type SigV4Credentials } from "./sigv4.ts";
 
 export const FILES_TABLE = "_files";
+/**
+ * The states of a blob's row (a body of a `v.blob()` field, blobs.ts): its bytes are in the shard, or in R2. Never a `FileState`, so
+ * what works on files by naming their states leaves blobs alone.
+ */
+const BLOB_STATES: readonly string[] = ["local", "stored"];
+/** @internal */
+export const IS_BLOB = `"state" IN (${BLOB_STATES.map((s) => `'${s}'`).join(", ")})`;
 export const STORAGE_ID_PREFIX = "_storage";
 export const DEFAULT_GC_GRACE_MS = 24 * 3_600_000;
 /** Below this a single presigned PUT is used; S3 caps a single PUT at ~5 GiB. */
@@ -234,6 +241,8 @@ function unb64url(s: string): string {
 }
 
 export const fileKey = (shard: string, sha256: string): string => `f/${b64url(shard)}/${sha256}`;
+/** A blob's object (blobs.ts): its own, whatever its content, so no other write ever shares it. */
+export const blobKey = (shard: string, id: string): string => `b/${b64url(shard)}/${id}`;
 export const tmpKey = (shard: string, storageId: string): string => `t/${b64url(shard)}/${storageId}`;
 
 /** `{ shard, kind, rest }` of an Ember object key, or null for foreign keys. */
@@ -264,13 +273,15 @@ export function emberObjectKey(key: string): { shard: string; kind: "f" | "t" } 
 /** An Ember storage id, or a Convex one an import kept (its `_files` row has the original id). */
 export const isStorageId = (x: unknown): x is string => typeof x === "string" && (STORAGE_ID_RE.test(x) || isConvexId(x));
 
-function randomToken(): string {
+/** @internal */
+export function randomToken(): string {
   const b = new Uint8Array(24);
   crypto.getRandomValues(b);
   return hex(b);
 }
 
-function newStorageId(now: number): string {
+/** @internal */
+export function newStorageId(now: number): string {
   const b = new Uint8Array(16);
   crypto.getRandomValues(b);
   let i = 0;
@@ -453,6 +464,8 @@ export interface FileStoreOptions {
   /** Grace before an unreferenced file is collected (default 24 h). */
   gcGraceMs?: number;
   urlTtlSeconds?: number;
+  /** The most bytes of `v.blob()` bodies that may wait for their copy (default `BLOB_BACKLOG_BYTES`). Tests lower it. */
+  blobBacklogBytes?: number;
   /**
    * Called before every statement that may write `_files` (the shard drops its cached next GC time: `armAlarm`). A
    * write that is later rolled back still calls it (a spurious re-read, never a missed one).
@@ -549,10 +562,11 @@ export class FileStore {
     return this.options.signer;
   }
 
+  /** The file `id`; null too for the id of a blob (blobs.ts), which is no file for anything here. */
   get(id: string): FileRow | null {
     if (typeof id !== "string") return null;
     const r = this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "id" = ?`, id)[0];
-    return r ? toRow(r) : null;
+    return r && !BLOB_STATES.includes(r.state as string) ? toRow(r) : null;
   }
 
   byKey(key: string): FileRow[] {
@@ -876,7 +890,7 @@ export class FileStore {
 
   stats(): { total: number; ready: number; pending: number; deleting: number; unreferenced: number } {
     const r = this.exec(
-      `SELECT count(*) AS total, sum("state" = 'ready') AS ready, sum("state" = 'pending') AS pending, sum("state" = 'deleting') AS deleting, sum("refcount" = 0) AS unreferenced FROM ${q(FILES_TABLE)}`,
+      `SELECT count(*) AS total, sum("state" = 'ready') AS ready, sum("state" = 'pending') AS pending, sum("state" = 'deleting') AS deleting, sum("refcount" = 0) AS unreferenced FROM ${q(FILES_TABLE)} WHERE NOT (${IS_BLOB})`,
     )[0]!;
     return { total: Number(r.total ?? 0), ready: Number(r.ready ?? 0), pending: Number(r.pending ?? 0), deleting: Number(r.deleting ?? 0), unreferenced: Number(r.unreferenced ?? 0) };
   }

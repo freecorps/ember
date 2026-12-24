@@ -191,13 +191,16 @@ export function resolveE2ee(table: string, config: unknown, document: ObjectShap
 }
 
 /** The top-level fields an index reads (every kind: the db key, FTS text and filters, aggregate groups and values…). */
-export function indexReadFields(spec: { kind: string; fields: string[]; config?: unknown }): string[] {
+export const indexReadFields = (spec: { kind: string; fields: string[]; config?: unknown }): string[] => indexReadPaths(spec).map((f) => f.split(".")[0]!);
+
+/** `indexReadFields`, each with its whole path. */
+export function indexReadPaths(spec: { kind: string; fields: string[]; config?: unknown }): string[] {
   const out = [...spec.fields];
   if (spec.kind === "aggregate" && isPlainObject(spec.config)) {
     const c = spec.config as { sum?: unknown; min?: unknown; max?: unknown };
     for (const xs of [c.sum, c.min, c.max]) if (Array.isArray(xs)) for (const f of xs) if (typeof f === "string") out.push(f);
   }
-  return out.map((f) => f.split(".")[0]!);
+  return out;
 }
 
 /**

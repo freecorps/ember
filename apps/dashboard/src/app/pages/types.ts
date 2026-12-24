@@ -83,7 +83,7 @@ export interface AuditEntry {
 
 /** A field's shape (`GET /api/schema`, @freecorps/ember-values `Shape`). */
 export type Shape =
-  | { kind: "string" | "number" | "int64" | "boolean" | "null" | "bytes" | "file" | "any" }
+  | { kind: "string" | "number" | "int64" | "boolean" | "null" | "bytes" | "file" | "blob" | "any" }
   | { kind: "id"; table: string }
   | { kind: "literal"; value: unknown }
   | { kind: "array"; item: Shape }

@@ -359,8 +359,8 @@ function patternWithFlags(pattern: string, flags: string | undefined): string {
   return mods ? `(?${mods}:${pattern})` : pattern;
 }
 
-/** JSON Schema (2020-12) of the wire form of `shape`. */
-export function toJsonSchema(shape: Shape): JsonSchema {
+/** JSON Schema (2020-12) of the wire form of `shape`. `blobs`: what a `v.blob()` is there, as in `ValidateOptions`. */
+export function toJsonSchema(shape: Shape, blobs?: "reference"): JsonSchema {
   switch (shape.kind) {
     case "string": {
       const c = shape.checks;
@@ -375,6 +375,10 @@ export function toJsonSchema(shape: Shape): JsonSchema {
     }
     case "file":
       return { type: "string", "x-ember-file": true };
+    case "blob":
+      return blobs === "reference"
+        ? { type: "object", properties: { id: { type: "string" }, size: { type: "integer", minimum: 0 } }, required: ["id", "size"], additionalProperties: false, "x-ember-blob": true }
+        : { anyOf: [{ type: "string" }, toJsonSchema({ kind: "bytes" })], "x-ember-blob": true };
     case "id":
       return { type: "string", "x-ember-id": shape.table };
     case "number": {
@@ -410,17 +414,17 @@ export function toJsonSchema(shape: Shape): JsonSchema {
     case "array":
       return {
         type: "array",
-        items: toJsonSchema(shape.item),
+        items: toJsonSchema(shape.item, blobs),
         ...(shape.checks?.minItems !== undefined ? { minItems: shape.checks.minItems } : {}),
         ...(shape.checks?.maxItems !== undefined ? { maxItems: shape.checks.maxItems } : {}),
       };
     case "record":
-      return { type: "object", additionalProperties: toJsonSchema(shape.value), propertyNames: { pattern: "^[^$]" } };
+      return { type: "object", additionalProperties: toJsonSchema(shape.value, blobs), propertyNames: { pattern: "^[^$]" } };
     case "object": {
       const properties: Record<string, JsonSchema> = {};
       const required: string[] = [];
       for (const [k, f] of Object.entries(shape.fields)) {
-        const p = toJsonSchema(f.shape);
+        const p = toJsonSchema(f.shape, blobs);
         if (f.description !== undefined) p.description = f.description;
         if (f.default !== undefined) p.default = f.default;
         properties[k] = p;
@@ -429,7 +433,7 @@ export function toJsonSchema(shape: Shape): JsonSchema {
       return { type: "object", properties, required, additionalProperties: false };
     }
     case "union":
-      return { anyOf: shape.members.map(toJsonSchema) };
+      return { anyOf: shape.members.map((m) => toJsonSchema(m, blobs)) };
   }
 }
 

@@ -505,7 +505,7 @@ export function makeSqlReader(run: (c: CompiledSql) => Record<string, unknown>[]
     return (strings: TemplateStringsArray, ...values: unknown[]) =>
       runTemplate(run, cache, strings, values).map((row, i) => {
         const value = coerceRow(validator.shape, row);
-        const r = validate(validator.shape, value, tableOfId ? { tableOfId } : {});
+        const r = validate(validator.shape, value, { blobs: "reference", ...(tableOfId && { tableOfId }) });
         if (!r.ok) throw new EmberError("ValidationError", `ctx.db.sql: row ${i} does not match the validator: ${r.path}: ${r.message}`, { path: r.path });
         return value;
       });

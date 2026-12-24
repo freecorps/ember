@@ -737,7 +737,7 @@ const MAX_DEPTH = 16;
  * file has no conflicting declaration.
  */
 const GENERATED_NAMES: readonly string[] = [
-  "Doc", "FileId", "Id", "E", "E2ee", "E2eeArgs", "ErrorSpec", "ShardSpec", "FunctionReference", "PaginationResult", "OnShard", "OnClaimShard",
+  "BlobRef", "Doc", "FileId", "Id", "E", "E2ee", "E2eeArgs", "ErrorSpec", "ShardSpec", "FunctionReference", "PaginationResult", "OnShard", "OnClaimShard",
   "Query", "Mutation", "Action", "InternalQuery", "InternalMutation", "InternalAction", "_Types", "_Doc", "_FileId", "_Id", "_PaginationResult",
 ];
 
@@ -969,6 +969,7 @@ class TypePrinter {
         const generic = this.inline ? this.libGeneric(t, indent) : null;
         return generic ?? this.compilerText(t);
       }
+      if (!this.inline && t.getProperty("__blob")) return "BlobRef";
       const doc = !this.inline && this.documentOf(t);
       if (doc) return `Doc<${JSON.stringify(doc)}>`;
       if (t.getCallSignatures().length || t.getConstructSignatures().length) return "unknown";

@@ -12,6 +12,15 @@ export type Optionality = "required" | "optional";
 export type GenericId<TableName extends string> = string & { readonly __tableName: TableName };
 /** A file reference (metadata row id; bytes live in R2). */
 export type FileId = string & { readonly __file: true };
+/**
+ * What a document holds in a `v.blob()` field: the id of a body of this shard and its size in bytes. Only the database
+ * makes one; `__blob` exists in the type alone.
+ */
+export type BlobRef = { readonly id: string; readonly size: number; readonly __blob: true };
+/** The content of a `v.blob()` in function arguments: text, or bytes. */
+export type BlobContent = string | Uint8Array;
+/** What a write takes for a `v.blob()` field: new content, or a reference this transaction has read. */
+export type BlobInput = BlobContent | ArrayBuffer | BlobRef;
 
 /** The Standard Schema v1 interface (https://standardschema.dev): `v.*` validators plug into form libraries as is. */
 export interface StandardSchemaV1<T, I = T> {
@@ -123,6 +132,15 @@ export interface VFile<T = FileId, Opt extends Optionality = "required", D exten
   optional(): VFile<T, "optional", D>;
   default(value: T): VFile<T, "optional", true>;
 }
+/**
+ * `v.blob()`: a large body (HTML, a transcript, a JSON export) that is written as a string or bytes and read as a
+ * reference `{ id, size }`. In `args` it is the content, in `returns` and in a document the reference.
+ */
+export interface VBlob<T = BlobRef, Opt extends Optionality = "required", D extends boolean = false> extends ValidatorBase<T, Opt, never, D> {
+  readonly kind: "blob";
+  optional(): VBlob<T, "optional", D>;
+  default(value: BlobContent): VBlob<T, "optional", true>;
+}
 type TableNameOf<T> = T extends GenericId<infer TableName> ? TableName : string;
 /** `v.id("table")`. */
 export interface VId<T, Opt extends Optionality = "required", D extends boolean = false> extends ValidatorBase<T, Opt, never, D> {
@@ -196,6 +214,7 @@ export type Validator<T, Opt extends Optionality = "required", FieldPaths extend
   | VBytes<T, Opt, D>
   | VAny<T, Opt, D>
   | VFile<T, Opt, D>
+  | VBlob<T, Opt, D>
   | VId<T, Opt, D>
   | VLiteral<T, Opt, D>
   | VArray<T, Validator<any, Optionality, string, boolean>, Opt, D>
@@ -213,6 +232,48 @@ export type Infer<V extends GenericValidator> = V extends { readonly __type?: in
 /** What callers pass for `V`: like `Infer`, but fields of (nested) `v.object`s with a `.default()` are optional. */
 export type InferInput<V extends GenericValidator> = V extends { readonly kind: "object"; readonly fields: infer F extends PropertyValidators } ? ObjectInputType<F> : Infer<V>;
 export type PropertyValidators = Record<string, GenericValidator>;
+
+/** Whether a validator, or an object of them, has a `v.blob()` anywhere. (An untyped one is not looked into: it has no end.) */
+export type HasBlob<V> = [GenericValidator] extends [V]
+  ? false
+  : V extends { readonly kind: infer K }
+    ? K extends "blob"
+      ? true
+      : K extends "object"
+        ? V extends { readonly fields: infer F }
+          ? HasBlob<F>
+          : false
+        : K extends "array"
+          ? V extends { readonly element: infer E }
+            ? HasBlob<E>
+            : false
+          : K extends "record"
+            ? V extends { readonly value: infer E }
+              ? HasBlob<E>
+              : false
+            : K extends "union"
+              ? V extends { readonly members: ReadonlyArray<infer M> }
+                ? AnyBlob<M>
+                : false
+              : false
+    : string extends keyof V
+      ? false
+      : true extends { [K in keyof V]: HasBlob<V[K]> }[keyof V]
+        ? true
+        : false;
+type AnyBlob<M> = [GenericValidator] extends [M] ? false : true extends (M extends unknown ? HasBlob<M> : never) ? true : false;
+/** `T` with `To` in the place of each reference of a `v.blob()`. */
+export type MapBlobRefs<T, To> = 0 extends 1 & T
+  ? T
+  : T extends BlobRef
+    ? To
+    : T extends string | number | bigint | boolean | null | undefined | Uint8Array
+      ? T
+      : T extends object
+        ? { [K in keyof T]: MapBlobRefs<T[K], To> }
+        : T;
+/** `T`, the value of the validators `V`, as function arguments have it: with content where a document has a reference. */
+export type WithBlobContent<V, T> = HasBlob<V> extends true ? MapBlobRefs<T, BlobContent> : T;
 
 export type Expand<T> = T extends object ? (T extends infer O ? { [K in keyof O]: O[K] } : never) : T;
 
@@ -328,6 +389,9 @@ function make<V = GenericValidator>(shape: Shape, parts?: Parts, isOptional: Opt
 
 const object = <V = GenericValidator>(fields: PropertyValidators, isOptional?: Optionality): V => make(objectShape(fields), { fields: Object.freeze({ ...fields }) }, isOptional);
 
+/** The members of a union, and those of the unions in it; any other shape alone. */
+const membersOf = (shape: Shape): Shape[] => (shape.kind === "union" ? shape.members.flatMap(membersOf) : [shape]);
+
 const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function objectShape(fields: PropertyValidators): Shape {
@@ -354,6 +418,8 @@ export const v = {
   null: (): VNull => make({ kind: "null" }),
   bytes: (): VBytes => make({ kind: "bytes" }),
   file: (): VFile => make({ kind: "file" }),
+  /** A body too large for its row: written as a string or bytes, read as a reference (docs/design/blob-fields.md). */
+  blob: (): VBlob => make({ kind: "blob" }),
   /** Any value (`unknown` in TypeScript: narrow it before use). `v.unsafeAny()` types it as `any`. */
   any: (): VAny => make({ kind: "any" }),
   /** Any value, typed `any` (no checking at all downstream). Prefer `v.any()`. */
@@ -369,6 +435,10 @@ export const v = {
   object: <F extends PropertyValidators>(fields: F): ObjectValidator<F> => object(fields),
   union: <const Vs extends GenericValidator[]>(...members: Vs): VUnion<Infer<Vs[number]>, Vs> => {
     if (!members.length) throw new Error("v.union() needs at least one member");
+    const kinds = members.flatMap((m) => membersOf(m.shape)).map((m) => m.kind);
+    if (kinds.includes("blob") && kinds.some((k) => k !== "blob" && k !== "null")) {
+      throw new Error("v.union(): a v.blob() goes with v.null() only (beside another type, nothing says whether a string or an object is a body)");
+    }
     return make({ kind: "union", members: members.map((m) => m.shape) }, { members: Object.freeze([...members]) });
   },
   /** Optional field (keeps the inner validator's description and `.default()`). */
