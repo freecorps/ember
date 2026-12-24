@@ -25,8 +25,8 @@
     "codegen": "failed"
   },
   "convex-helpers": {
-    "manual": 51,
-    "roots": 51,
+    "manual": 50,
+    "roots": 50,
     "tsc": null,
     "codegen": "failed"
   },

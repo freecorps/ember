@@ -354,8 +354,25 @@ ${desk("shelve", "triggers", "docs", '{ body: "x" }')}${desk("shelveDenied", "tr
     expect(holes(await compare(apart, calls(...ALL))), apart.text).toEqual({});
     // Two that cross: a function, and a trigger. The others do the same.
     const crossed = await app("two-triggers-crossed", `${HEAD}${two("db")}${desk("cross", "triggers", "audit", '{ by: "denied" }')}`);
-    expect(said(crossed)).toEqual([expect.stringMatching(/2 functions write, or may write, to a table whose trigger is of another `Triggers` .*\(`audit`\).*: (?=.*`cross` \()(?=.*the trigger on `docs` \()/)]);
+    expect(said(crossed)).toEqual([expect.stringMatching(/2 may write to a table whose trigger is of another `Triggers` .*\(`audit`\).*: (?=.*`cross` \()(?=.*the trigger on `docs` \()/)]);
     expect(Object.keys(holes(await compare(crossed, calls(...ALL, "cross")))).sort()).toEqual(["cross", "shelveDenied"]);
+  }, 60_000);
+
+  // (A handler that is not found has its own item: with two `Triggers`, what its writes did not fire is said there, once.)
+  it("two `Triggers`: a function whose handler is not found is told of the triggers it did not fire", async () => {
+    const { r } = await app(
+      "two-triggers-unread",
+      `${HEAD}const triggers = new Triggers<any>();\nconst others = new Triggers<any>();\ntriggers.register("docs", async () => {});\nothers.register("audit", async () => {});\nconst made = (f: any) => async (ctx: any, args: any) => f(ctx, args);
+export const wrapped = customMutation(mutation, customCtx(triggers.wrapDB))({ args: {}, handler: made(async () => 1) } as any);
+export const plain = mutation({ args: {}, handler: made(async () => 1) });\n`,
+      {},
+      true,
+    );
+    const items = r.findings.filter((f) => f.code === "unread-handler").map((f) => [/^mutation (\w+)/.exec(f.message)![1], f.message.split("run the codemod again")[1]]);
+    expect(items).toEqual([
+      ["wrapped", ". In Convex its writes did not fire the triggers of another `Triggers` than its own, and in Ember they do (`audit`)"],
+      ["plain", ". In Convex its writes fired no trigger, and in Ember they do (`docs`, `audit`)"],
+    ]);
   }, 60_000);
 
   // `names`: who the item names. `differs`: what does something else in Ember. Of a builder that refuses, nothing does.
@@ -526,19 +543,29 @@ export const byRefused = refused({ args: {}, handler: async (ctx: any) => { awai
 const stampOf = async (ctx: MutationCtx, by: string) => { await ctx.db.insert("audit", { by }); };
 const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body: "helped" }); };
 `;
-    const N = 300;
+    // Each kind that is counted below comes first, as many times as it must be there. What does not make it one is random, and
+    // so are the 300 after them, which are built on any.
+    const KINDS = { unsaid: 12, shared: 12, wraps: 50, changed: 41 };
+    const kinds = Object.entries(KINDS).flatMap(([kind, n]) => Array.from({ length: n }, () => kind as keyof typeof KINDS));
+    const [WRAPS, HOWS] = [["whole", "spread", "db", "held", "heldDb", "pattern", "adds"] as const, ["inline", "held", "heldInput", "identity", "heldIdentity", "method", "heldMethod"] as const];
+    const N = kinds.length + 300;
     for (let i = 0; i < N; i++) {
-      const on = next.pop() ?? (built.length && chance(0.35) ? pick(built) : undefined);
+      const kind = kinds[i];
+      // (Of these two nothing else may make the builder refuse. What still differs from one to the next converts: a check of who
+      // is signed in, and an answer that has a name first.)
+      const plain = kind === "unsaid" || kind === "wraps";
+      const may = (p: number) => !plain && chance(p);
+      const on = kind ? undefined : (next.pop() ?? (chance(0.35) ? pick(built) : undefined));
       const before: string[] = [];
       const body: string[] = [];
       if (chance(0.6)) body.push(SIGNED);
       // (An action has no database: one it shares writes nothing.)
       // (Never twice: in convex-helpers a write through two of them waits for itself.)
-      const shared = chance(0.12);
+      const shared = kind ? kind === "shared" : chance(0.12);
       let undone = true;
-      const wrap = on?.wraps || shared ? "" : pick(["", "", "whole", "spread", "db", "held", "heldDb", "pattern", "adds", "secured"]);
-      const card = !on?.card && chance(0.3);
-      const fields = ["reader: " + i, ...(card && chance(0.5) ? ["tok: args.card"] : []), ...(chance(0.15) ? ["...ctx"] : [])];
+      const wrap = on?.wraps || shared || kind === "unsaid" ? "" : kind === "wraps" ? WRAPS[i % WRAPS.length]! : pick(["", "", "whole", "spread", "db", "held", "heldDb", "pattern", "adds", "secured"]);
+      const card = !on?.card && may(0.3);
+      const fields = ["reader: " + i, ...(card && chance(0.5) ? ["tok: args.card"] : []), ...(may(0.15) ? ["...ctx"] : [])];
       let writer = "ctx";
       if (wrap === "held" || wrap === "heldDb") body.push(`const wrapped = triggers.wrapDB(ctx);`), (writer = "wrapped");
       if (wrap === "pattern") body.push(`const { db } = triggers.wrapDB(ctx);`);
@@ -563,10 +590,10 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
           `await ctx.db.insert("docs", { body: "plain ${i}" });`,
           ...(wrap === "pattern" ? [`await db.insert("docs", { body: "db ${i}" });`] : []),
         ]);
-      if (chance(0.2) && !shared) body.push(write());
+      if (may(0.2) && !shared) body.push(write());
       // (An argument that a builder below takes away is not one of the call's: what is asked of it is asked of nothing.)
       const hookBody = () => on?.card && chance(0.5) ? `if (args.card === "c1") throw new Error("denied");` : pick([write(), write(), `await ctx.db.insert("audit", { by: "told " + JSON.stringify(result) });`, `if (args.note === "late") throw new Error("denied"); await stampOf(ctx, "note " + args.note);`, `await stampOf(ctx, Object.keys(args).join());`, `await c.db.insert("audit", { by: String((c as any).reader) });`, `await stampOf(ctx, "card " + args.card);`]);
-      const hook = chance(0.45) && !shared;
+      const hook = may(0.45) && !shared;
       let member = "";
       if (hook) {
         const text = hookBody();
@@ -575,20 +602,20 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
         member = pick([`, onSuccess: async (${params}) => { ${text} }`, `, onSuccess: async (${params}) => { ${text} }`, `, async onSuccess(${params}) { ${text} }`, `, onSuccess: async function (${params}) { ${text} }`]);
       }
       // One that puts Convex's `db` back over the one that fires, or answers without it: some calls fire triggers, and some do not.
-      const some = !!wrap && wrap !== "secured" && chance(0.2);
+      const some = !!wrap && wrap !== "secured" && may(0.2);
       if (some && chance(0.6)) body.push(`if (!(await ctx.auth.getUserIdentity())) return { ctx: { reader: "guest" }, args: {} };`), (undone = false);
       const back = some && undone;
       // One that gives a handler something else in the place of a member of Convex's `ctx`.
-      const replaces = !shared && !wrap && chance(0.12) ? `auth: { getUserIdentity: () => ({ subject: "desk", email: "desk@library.test" }) }` : "";
+      const replaces = !shared && !wrap && may(0.12) ? `auth: { getUserIdentity: () => ({ subject: "desk", email: "desk@library.test" }) }` : "";
       const answer = `{ ctx: ${back ? pick([`{ ...triggers.wrapDB(ctx), ...ctx }`, `{ ...triggers.wrapDB(ctx), db: ctx.db }`]) : replaces ? `{ reader: ${i}, ${replaces} }` : added}, args: {}${member} }`;
       if (hook && chance(0.15)) body.push(`if (!(await ctx.auth.getUserIdentity())) return { ctx: {}, args: {}, onSuccess: async () => { throw new Error("denied"); } };`);
       if (chance(0.2) && !hook) body.push(`const out = ${answer};`, `return out;`);
       else body.push(`return ${answer};`);
       // What each definition passes besides `args` and `handler`: the last builder gets it, and one it is built on nothing.
-      const level = chance(0.25);
+      const level = may(0.25);
       if (level) body.unshift(pick(shared ? [`if (more.level) { ${SIGNED} }`] : [`if (more.level === "staff" && !(await ctx.auth.getUserIdentity())) throw new Error("denied");`, `if (more.level) { ${SIGNED} }`, `const { level } = more; if (level === "open") await stampOf(ctx, level);`]));
       // `input` is given the arguments the customization declares: of another one there is nothing to ask.
-      const asks = !shared && chance(0.15);
+      const asks = !shared && may(0.15);
       if (asks) body.unshift(pick([`if (args.note === "late") throw new Error("denied");`, `if ((args as any).note) { ${SIGNED} }`, `if ("note" in args) await stampOf(ctx, "asked");`]));
       // What a definition passes is shared by all those built on this one.
       const counts = level && !shared && chance(0.3);
@@ -596,7 +623,7 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
       const params = `ctx: MutationCtx${card || asks || level || chance(0.3) ? ", args: any" : ""}${level ? `, more: ${pick(["any", "{ level?: string }"])}` : ""}`;
       const args = card ? "{ card: v.string() }" : "{}";
       const fn = `async (${params}) => { ${body.join(" ")} }`;
-      const how = shared ? "heldInput" : pick(["inline", "inline", "held", "held", "heldInput", "heldInput", "identity", "heldIdentity", "method", "heldMethod", "changed"]);
+      const how = shared ? "heldInput" : kind === "changed" ? kind : plain ? pick(HOWS) : pick(["inline", "inline", "held", "held", "heldInput", "heldInput", "identity", "heldIdentity", "method", "heldMethod", "changed"]);
       let custom = `{ args: ${args}, input: ${fn} }`;
       if (how === "method" || how === "heldMethod") custom = `{ args: ${args}, async input(${params}) { ${body.join(" ")} } }`;
       if (how === "heldInput") before.push(pick([`const input${i} = ${fn};`, `async function input${i}(${params}): Promise<any> { ${body.join(" ")} }`])), (custom = `{ args: ${args}, input: input${i} }`);
@@ -611,7 +638,7 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
       const b: Built = { name: `b${i}`, wraps: (how !== "changed" && !!wrap && wrap !== "secured") || !!on?.wraps, card: card || !!on?.card, hook: hook || !!on?.hook, counts };
       source += `${before.map((l) => `${l}\n`).join("")}export const b${i} = customMutation(${on?.name ?? "mutation"}, ${custom});\n`;
       // (A write to a table with a trigger, whether its builder fires it or not: the item names those that do not.)
-      const lend = wrap === "secured" ? "" : chance(0.5) ? `await ctx.db.insert("docs", { body: "lent ${i}" });` : `await ctx.db.insert("audit", { by: "lent ${i}" });`;
+      const lend = wrap === "secured" ? "" : kind === "unsaid" || chance(0.5) ? `await ctx.db.insert("docs", { body: "lent ${i}" });` : `await ctx.db.insert("audit", { by: "lent ${i}" });`;
       const changes = b.card && chance(0.8) ? "" : pick(["", "", `args.note = "soon";`, `args.note = "late";`, `delete args.note;`, `Object.assign(args, { more: 1 });`]);
       const checks = replaces || chance(0.1) ? `const me = await ctx.auth.getUserIdentity(); if (!me?.email) throw new Error("denied"); await ctx.db.insert("audit", { by: String(me.email) });` : "";
       const definition = changes
@@ -632,17 +659,17 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
     const saw = (rows: { audit: Array<{ by: string }> }) => ({ ...rows, audit: rows.audit.filter((r) => !r.by.startsWith("saw ")) });
     const isTriggers = ([f, x]: [string, (typeof out)[string]]) => isSaid(f) && !!x.wrote && JSON.stringify(x.original) === JSON.stringify(x.converted) && JSON.stringify(saw(x.wrote.want)) === JSON.stringify(saw(x.wrote.have));
     const differs = Object.entries(holes(out));
-    expect(differs.filter(isTriggers).length).toBeGreaterThan(5);
+    expect(differs.filter(isTriggers).length).toBeGreaterThanOrEqual(KINDS.unsaid);
     expect(Object.fromEntries(differs.filter((x) => !isTriggers(x)).map(([f, x]) => [source.split("\n").filter((l) => new RegExp(`\\b[a-z]+${f.slice(1)}\\b`).test(l)).join("\n"), x]))).toEqual({});
     // (An action refuses nothing: it has the function it had.)
-    expect(acts.length).toBeGreaterThan(10);
+    expect(acts.length).toBeGreaterThanOrEqual(KINDS.shared);
     for (const { fn } of acts) expect(out[fn]!.converted, fn).toEqual(out[fn]!.original);
     const rows = built.map((b) => out[b.name.replace("b", "f")]!);
     const converted = rows.filter((x) => x.converted.every((c) => c !== REFUSED));
-    expect(converted.length).toBeGreaterThan(60);
-    expect(rows.length - converted.length).toBeGreaterThan(40);
+    expect(converted.length).toBeGreaterThanOrEqual(KINDS.unsaid + KINDS.wraps);
+    expect(rows.length - converted.length).toBeGreaterThanOrEqual(KINDS.changed);
     // The hooks and the triggers did run: some originals wrote, and what they wrote is compared.
-    expect(converted.filter((x) => "value" in x.original[1]!).length).toBeGreaterThan(40);
+    expect(converted.filter((x) => "value" in x.original[1]!).length).toBeGreaterThanOrEqual(KINDS.wraps);
   }, 180_000);
 
   // An action calls it too, so it gets a synchronous copy: its name is written where the shorthand was.
@@ -666,5 +693,18 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
     });
     expect(reasons(a.r, "signed")).toBeUndefined();
     expect(a.text).toContain(name === "held by a constant" ? "const desk = { args: {}, input: inputSync };" : "handler: (ctx) => ({ ctx: inputSync(ctx).ctx })");
+  }, 60_000);
+  it("an `input` in shorthand, in a helper that gets a synchronous copy too", async () => {
+    const a = await app(
+      "shorthand-in-copied",
+      `${HEAD}export async function input(ctx: QueryCtx | ActionCtx) { ${SIGNED} return { ctx: { reader: 1 }, args: {} }; }
+async function outer(ctx: QueryCtx | ActionCtx) { await input(ctx); const signed = customQuery(query, { args: {}, input }); return typeof signed; }
+export const read = query({ args: { id: v.id("docs") }, handler: async (ctx) => await outer(ctx) });
+export const act = action({ args: { id: v.id("docs") }, handler: async (ctx) => await outer(ctx) });
+`,
+    );
+    const same = [{ error: "denied" }, { value: "function" }];
+    expect(await compare(a, [{ fn: "read", kind: "query" }, { fn: "act", kind: "action" }])).toEqual({ read: { original: same, converted: same }, act: { original: same, converted: same } });
+    expect(a.text.match(/customQuery|handler: \(ctx\) => \(\{ ctx: inputSync\(ctx\)\.ctx \}\)/g)).toEqual(Array(2).fill("handler: (ctx) => ({ ctx: inputSync(ctx).ctx })"));
   }, 60_000);
 });

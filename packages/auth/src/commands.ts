@@ -58,6 +58,7 @@ import { countSeats, createTeamMember, teamsOf } from "./command-teams.ts";
 import { usesNumericIds } from "./ddl.ts";
 import { hiddenFieldsOf } from "./hidden.ts";
 import type { CapturedHooks, DatabaseHooksEntry } from "./plugin-hooks.ts";
+import { TEAM_STAYS } from "./one-member.ts";
 import { AUTH_NOT_ROUTABLE, shardOf } from "./routing.ts";
 import { dirEntry, holds } from "./shards/directory.ts";
 import { unknownUserOf } from "./shards/refs.ts";
@@ -429,6 +430,9 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     if (c.model === "teamMember" && c.op === "update" && (c.data.teamId !== undefined || c.data.userId !== undefined)) {
       return new Permanent("CommandRefused", "a teamMember row is never moved to another team or user: delete it and create the new one");
     }
+    if (c.model === "team" && c.op === "update" && c.data.organizationId !== undefined) {
+      return new Permanent("CommandRefused", TEAM_STAYS.message);
+    }
     const tables = getAuthTables(options);
     const no = refusal(a, source, c, tables, hiddenFieldsOf(c.model, tables[c.model]?.fields ?? {}, deps.hiddenUserFields));
     if (no) return no;
@@ -628,6 +632,8 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     // An endpoint-style error a database hook threw: its 4xx is the app's answer, a 5xx is a failure to retry.
     if (isAPIError(e) && !((e as { statusCode?: number }).statusCode! >= 500)) {
       const body = (e as { body?: { code?: unknown; message?: unknown } }).body;
+      // Its table's own refusal, of what a hook of the app wrote (#605): the code of the same thing asked by the command.
+      if (body?.code === TEAM_STAYS.code) return { permanent: true, code: "CommandRefused", message: TEAM_STAYS.message };
       return { permanent: true, code: typeof body?.code === "string" ? body.code : "CommandRefused", message: typeof body?.message === "string" ? body.message : message };
     }
     // What a hook threw, a constraint its own write broke or its own fetch's timeout included, or the deadline it ran
