@@ -93,7 +93,9 @@ The role is in the token, so **who loses it keeps it until the token ends**: 5 m
   Auth object's feed shows no change of that user or session. The feed sees the columns of those two rows, less `ignoreColumns`. **A role from a list in the code of `ember.claims`, from another table, or from an ignored column can go into
   new tokens for up to `reconfirmAfter`, 24 hours by default, after it was taken away.** Codegen refuses an ignored column that it sees decide the claim, and warns when it sees no column decide it. If the role has to come from elsewhere,
   raise `ember.refresh.claimsVersion` in the deploy that changes it (`claimsRollout` says over how long it spreads), or lower `reconfirmAfter`.
-- **An API key** of the user, with `enableSessionForAPIKeys`, gets tokens with the same claims for as long as the key exists, and `auth/revoke` ends sessions, not keys. Changing the role ends it for keys too.
+- **An API key** of the user, with `enableSessionForAPIKeys`, opens the same shards and gets tokens with the same claims for as long as the key exists, and `auth/revoke` ends sessions, not keys. Sent as it is, the key is asked about at
+  each call, so a role that is gone counts at once; a token that it got ends at its `exp`.
+- **Impersonation** (the admin plugin): the session is the other user's, with their claims. Staff who act as a customer are no operator. Whoever acts as a member of staff is one, and `act` stays on the identity if `ember.claims` issues it.
 - **A socket** ends at the `exp` of its token unless the client renews it. A renewed token with other claims makes every subscription ask again.
 - **`POST auth/revoke` does not cut an operator's sockets at once.** It finds the shards of a user by their claims, and an operator's shards are in none. The
   session ends, so no new token is issued, and the sockets end **at the latest at the token's `exp`**. With `ember.refresh` in mode `"worker"` a token can still be renewed for `feedMaxAge` + 1 s
