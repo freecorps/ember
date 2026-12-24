@@ -2,7 +2,7 @@
 // from the AI SDK over a scripted model, as `chat/streaming` of Convex's example does.
 import { actionGeneric, componentsOf, defineApp, internalActionGeneric, mutationGeneric, paginationOptsValidator, queryGeneric, unsafeRef, v } from "@freecorps/ember-server";
 import { jsonSchema } from "ai";
-import { Agent, agent, createThread, createTool, listUIMessages, mockModel, saveMessage, type AgentComponent } from "../../src/convex.ts";
+import { abortStream, Agent, agent, createThread, createTool, listUIMessages, mockModel, saveMessage, syncStreams, vStreamArgs, type AgentComponent } from "../../src/convex.ts";
 import { app as base } from "../app.ts";
 
 export const app = base.use(agent, { name: "convexAgent" });
@@ -21,7 +21,24 @@ const bot = new Agent(component, {
   maxSteps: 3,
 });
 
+export const STORY = "The keeper of the lighthouse had never seen the sea; she had only heard of it, from the ships. ".repeat(6).trim();
+const teller = new Agent(component, { name: "teller", languageModel: mockModel({ contentSteps: [[{ type: "tool-call", toolCallId: "c1", toolName: "lookup", input: '{"id":"A-1"}' }], [{ type: "text", text: STORY }]], chunkDelayInMs: 5 }), tools: { lookup }, maxSteps: 3 });
+
 export const convex = {
+  tell: mutationGeneric({
+    args: {},
+    handler: (ctx) => {
+      const threadId = createThread(ctx, component, { title: "shipped" });
+      const { messageId } = saveMessage(ctx, component, { threadId, prompt: "a story" });
+      ctx.scheduler.runAfter(0, unsafeRef<"action">("convex:telling"), { threadId, promptMessageId: messageId });
+      return threadId;
+    },
+  }),
+  telling: internalActionGeneric({
+    args: { threadId: v.string(), promptMessageId: v.string() },
+    handler: async (ctx, { threadId, promptMessageId }) => void (await teller.streamText(ctx, { threadId }, { promptMessageId }, { saveStreamDeltas: { throttleMs: 30 } })),
+  }),
+  stop: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx, { threadId }) => abortStream(ctx, component, { threadId, order: 0, reason: "stopped" }) }),
   send: mutationGeneric({
     args: { prompt: v.string() },
     handler: (ctx, { prompt }) => {
@@ -43,5 +60,5 @@ export const convex = {
     args: { threadId: v.string(), promptMessageId: v.string() },
     handler: async (ctx, { threadId, promptMessageId }) => (await bot.generateText(ctx, { threadId }, { promptMessageId })).text,
   }),
-  list: queryGeneric({ args: { threadId: v.string(), paginationOpts: paginationOptsValidator }, handler: (ctx, args) => listUIMessages(ctx, component, args) }),
+  list: queryGeneric({ args: { threadId: v.string(), paginationOpts: paginationOptsValidator, streamArgs: vStreamArgs }, handler: (ctx, args) => ({ ...listUIMessages(ctx, component, args), streams: syncStreams(ctx, component, args) }) }),
 };

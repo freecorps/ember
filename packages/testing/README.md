@@ -129,10 +129,15 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
 - `modules`: `import.meta.glob(...)` loaders or loaded modules by path. Paths lose their extension and the folder
   holding `_generated/`; `schema`, `crons`, `*.test` and `_generated/*` are skipped, and `http`'s default export
   serves `t.fetch`.
+- `t.run(async (ctx) => ...)` is one transaction, as in convex-test: every write, scheduled job and file of the callback
+  is kept when its Promise resolves and undone when it rejects, whatever it awaits. The harness's other calls (`t.query`,
+  `t.mutation`, `t.action`, `t.fetch`, another `t.run`, a job whose timer fires) wait for it; inside the callback use its
+  `ctx` (`ctx.runQuery`, `ctx.runMutation`), as `t.*` there is an error. `ctx.storage` has `store` and `get` as well as
+  what a mutation has. (`emberTest`'s own `t.run` commits at the callback's first `await`.)
 - Differences: the db API is synchronous (`await ctx.db.get(id)` still works, handlers must be synchronous);
-  `t.run(async (ctx) => ...)` runs up to its first real `await` inside the mutation and the rest after the commit
-  (not atomic); `withIdentity({ name, email, ...claims })` becomes `{ subject, issuer, claims: { tokenIdentifier,
+  `withIdentity({ name, email, ...claims })` becomes `{ subject, issuer, claims: { tokenIdentifier,
   name, email, ...claims } }` (issuer `https://convex.test`, a subject derived from the fields, as convex-test);
+  a stored file's id is its content's, so the same bytes stored twice are one file;
   `ctx.db.system` is `ctx.scheduler.get/list` and `ctx.storage.getMetadata`; Convex components
   (`t.registerComponent`) are not emulated: Ember components come in through `convexTest(schema, modules, { app })`.
 - Options: `defaultShard`, `env`, and as `emberTest`: `app` (the `ember.config.ts` default export; its
