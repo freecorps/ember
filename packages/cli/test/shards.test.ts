@@ -84,17 +84,17 @@ describe("ember shards", () => {
     const report = await inspectShard({ url: "http://127.0.0.1:8787", adminToken: "adm", fetch: fakeWorker().fetchImpl }, "org:acme");
     const p = { projection: "summary", version: 1, rows: true, build: 2, target: 2, due: null, attempts: 0, lastError: null, failing: false };
     const at = 1_800_000_000_000;
-    const line = (over: Partial<typeof p> | { due: number }) =>
+    const line = (over: Partial<Omit<typeof p, "due" | "lastError">> & { due?: number; lastError?: string; importUntil?: number }) =>
       formatShardReport({ ...report, live: { ...report.live!, projections: [{ ...p, ...over }] } })
         .split("\n")
         .filter((l) => l.startsWith("  projection"));
     expect(line({})).toEqual(["  projection  summary: done; its row is sent"]);
     expect(line({ rows: false })).toEqual(["  projection  summary: done; no row"]);
     expect(line({ build: 1, due: at })).toEqual([expect.stringMatching(/summary: not done with the build 2; its row is due at .+/)]);
-    expect(line({ due: at, importUntil: at } as never)).toEqual([expect.stringMatching(/its row is due at .+; an import holds it until its end, or until .+/)]);
+    expect(line({ due: at, importUntil: at })).toEqual([expect.stringMatching(/its row is due at .+; an import holds it until its end, or until .+/)]);
     expect(line({ build: 0, target: 0 })).toEqual(["  projection  summary: this version names no build of it; its row is sent"]);
-    expect(line({ due: at, attempts: 1, lastError: "boom" } as never)).toEqual([expect.stringMatching(/done; failed 1 time, next at .+: boom$/)]);
-    expect(line({ due: at, attempts: 5, lastError: "boom", failing: true } as never)).toEqual([expect.stringMatching(/failed 5 times \(counted as failing\), next at .+: boom$/)]);
+    expect(line({ due: at, attempts: 1, lastError: "boom" })).toEqual([expect.stringMatching(/done; failed 1 time, next at .+: boom$/)]);
+    expect(line({ due: at, attempts: 5, lastError: "boom", failing: true })).toEqual([expect.stringMatching(/failed 5 times \(counted as failing\), next at .+: boom$/)]);
   });
 
   it("inspect: tables and live counters are best effort; the status is required; credentials only to safe URLs", async () => {

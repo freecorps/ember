@@ -134,6 +134,15 @@ names. Raise `version` when you change what `map` returns: every shard then send
 `value`, `from`, `shard` or `orderBy` under a `version` that this environment has had, and cannot see a change of `map` alone. `status` names shards whose `map`
 fails, and `ember shards inspect <shard>` says why.
 
+Between the deploy and the end of a projection's build:
+
+- The deploy says that it goes live twice, and at its end asks every shard of that kind for its row. An idle one is woken for it.
+- `list` shows the rows that have arrived so far, and every answer says `complete: false`. After a raised `version` a list
+  starts empty: the rows of the old one are not shown to the new code.
+- `ember index status` says `building`, and exits 1. If the walk stopped or a shard is not done, the deploy names it as a
+  warning and does not fail, and `ember index ready <name>` goes on.
+- The deploy ends with `projections: <name>: complete`. From then on `complete` is true, but for an answer that misses a shard whose `map` never worked.
+
 ## MCP server
 
 `ember mcp` serves the project to coding agents (Claude Code, Cursor, any MCP client) over stdio:
