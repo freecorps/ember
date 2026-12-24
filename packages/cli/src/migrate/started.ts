@@ -489,7 +489,7 @@ export class StartedCalls {
     const stays = (x: ts.Node): boolean => !this.db.isRead(x) && (!!tried || !this.db.isGoneWith(x, fn));
     const writes = each?.some((f) => f.body && stays(f.body)) ? n : others.find(stays);
     // (`Promise.all([...]).catch(f)`: caught there.)
-    if (writes && (isSettled(wait.at) || this.catcher(wait.at, "any")) && !this.runsAll(wait, n)) return this.before(root, n, writes);
+    if (writes && (isSettled(wait.at) || this.catcher(wait.at, "given")) && !this.runsAll(wait, n)) return this.before(root, n, writes);
     // (`[load(ctx, a), load(ctx, (await next(ctx))._id)]`: the first may fail while the second is not called yet, and in Convex no
     // `catch` gets that.)
     const next = ts.isArrayLiteralExpression(list) && !this.isSafe(n) ? list.elements.slice(list.elements.findIndex((x) => isIn(at, x)) + 1).find((x) => awaits(x)) : undefined;
@@ -531,7 +531,7 @@ export class StartedCalls {
     if (!wait || !after || !isIn(uses[0]!, after) || (!ts.isReturnStatement(after) && !ts.isVariableStatement(after) && !ts.isExpressionStatement(after)) || !fns?.length || around(wait.at).tried) return false;
     if (wait.by && !isAsync(wait.by) && !gives.has(wait.by)) gives.set(wait.by, root);
     const writes = fns.some((f) => f.body && !this.db.isRead(f.body));
-    if (writes && this.catcher(wait.at, "any") && !this.runsAll(wait, n)) this.before(root, n, wait.at);
+    if (writes && this.catcher(wait.at, "given") && !this.runsAll(wait, n)) this.before(root, n, wait.at);
     else for (const f of fns) if (this.amongItems(root, n, f, (by as ts.ForOfStatement).expression)) break;
     return true;
   }
@@ -653,7 +653,7 @@ export class StartedCalls {
     if (this.isSafe(n)) return;
     // (In a `try` whose `catch` throws all of it again, and gets it there and here.)
     const { tried } = around(n);
-    const throws = uses.some((r) => this.waitsBetween(n, r, block)) ? "same" : "any";
+    const throws = uses.some((r) => this.waitsBetween(n, r, block)) ? "same" : "given";
     if (tried && (this.catcher(n, throws) || uses.some((r) => around(r).tried !== tried))) return this.before(root, n, d);
     const catcher = this.catcher(d, throws);
     if (catcher) this.add(root, n, "calls", `\`${norm(n, 60)}\` and waits for it later: once synchronous its error comes sooner, and it may be caught (${this.a.where(catcher)}). Call it where it is awaited`, n);
@@ -867,16 +867,16 @@ export class StartedCalls {
     return !!y && this.a.held.keeps(x, y) && isName(y) && (!ts.isCallExpression(x) || isName(x.arguments[0]!));
   }
 
-  private readonly caught = { same: new Map<ts.Node, ts.Node | undefined>(), any: new Map<ts.Node, ts.Node | undefined>() };
+  private readonly caught = { same: new Map<ts.Node, ts.Node | undefined>(), given: new Map<ts.Node, ts.Node | undefined>() };
   /**
    * Where an error of the code at `n` may be caught, or is not known not to be: a `try`, or a call that does not just wait.
    * One whose `catch` throws again is none: `any` error, where in Convex the same `catch` gets it; only the `same` one that it is
    * given where something else is waited for while the call goes on (its error then skips every `catch`, and is seen as it is).
    */
-  private catcher(n: ts.Node, throws: "any" | "same" = "same"): ts.Node | undefined {
+  private catcher(n: ts.Node, throws: "given" | "same" = "same"): ts.Node | undefined {
     const caught = this.caught[throws];
     let { fn, tried } = around(n);
-    for (let x = n; tried; x = tried, { fn, tried } = around(tried)) if (!isIn(x, tried.tryBlock) || !(this.throwsIt(tried) || (throws === "any" && this.passesOn(tried)))) return tried;
+    for (let x = n; tried; x = tried, { fn, tried } = around(tried)) if (!isIn(x, tried.tryBlock) || !(this.throwsIt(tried) || (throws === "given" && this.passesOn(tried)))) return tried;
     if (!caught.has(fn)) {
       caught.set(fn, undefined); // (one that calls itself: as the other calls)
       caught.set(fn, this.catcherOf(fn, throws));
@@ -958,7 +958,7 @@ export class StartedCalls {
       return !!callee && ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "console" && !this.a.inProjectDecl(callee.expression) && (x as ts.CallExpression).arguments.every(isText);
     });
   }
-  private catcherOf(fn: ts.Node, throws: "any" | "same"): ts.Node | undefined {
+  private catcherOf(fn: ts.Node, throws: "given" | "same"): ts.Node | undefined {
     if (!isFnNode(fn)) return fn;
     const isHandler = this.a.candidates.get(fn)?.role === "handler";
     if (isHandler && !this.a.declName(fn)) return undefined; // (the end of the query or the mutation)
