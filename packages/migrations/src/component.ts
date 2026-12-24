@@ -93,6 +93,8 @@ export const STEP_BATCHES = 16;
 
 export type MigrationStatus = {
   name: string;
+  /** Handle of the function that ran, or runs, under this name: in a component its own has the install path. */
+  fn: string;
   status: "running" | "done" | "failed" | "canceled";
   /** Documents looked at so far. */
   processed: number;
@@ -136,6 +138,7 @@ export function byName(ctx: ReadCtx, name: string) {
 function view(r: Row): MigrationStatus {
   const out: MigrationStatus = {
     name: r.name,
+    fn: r.fn,
     status: r.status,
     processed: r.processed,
     changed: r.changed,
@@ -231,8 +234,9 @@ const schedule = (ctx: Ctx, id: Row["_id"], run: number) => ctx.scheduler.runAft
  * `isLive`). `next` omitted (a resume from the dashboard, a plain `start`): a migration that ran before keeps the chain
  * it had. `cursor`: start over from there (`reset`: from the beginning, and so does a component's function on what the
  * app's left: `takesOver`). `job: false`: the caller runs the first batch itself (`runStep`).
+ * `told`: called with why nothing started, where the other function of a name runs (`isOther`).
  */
-export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: number | null; reset?: boolean; cursor?: string | null; next?: NextItem[]; chain?: Chain | undefined }, job = true): Row {
+export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: number | null; reset?: boolean; cursor?: string | null; next?: NextItem[]; chain?: Chain | undefined; told?: (why: string) => void }, job = true): Row {
   const row = byName(ctx, a.name);
   checkOwner(ctx, row, a.fn, a.reset === true || a.cursor !== undefined, a.next);
   const over = row !== null && takesOver(row, a.fn);
@@ -258,14 +262,20 @@ export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: numbe
     const id = ctx.db.insert("migrations", (id) => (job ? { ...doc, pendingJob: schedule(ctx, id, 1) } : doc));
     return ctx.db.get(id)!;
   }
+  const said = (why: string | undefined) => {
+    if (!why) return;
+    a.told?.(why);
+    console.error(`${why} (${a.name} was asked for)`);
+  };
   if (from === undefined && isLive(ctx, row)) {
     // Not after the other one's (`isOther`): they would run without this one. The next start has the whole series.
-    if (a.next?.length && !isOther(row, a.fn)) ctx.db.patch(row._id, { next: [...row.next, ...a.next], updatedAt: ctx.now });
+    if (isOther(row, a.fn)) said(blockedBy(row, [{ name: a.name, fn: a.fn }, ...(a.next ?? [])]));
+    else if (a.next?.length) ctx.db.patch(row._id, { next: [...row.next, ...a.next], updatedAt: ctx.now });
     return ctx.db.get(row._id)!;
   }
   if (row.status === "done" && from === undefined) {
     // Already done: a no-op, but a chain moves on to its next migration.
-    if (a.next?.length) startNext(ctx, a.next, a.chain);
+    if (a.next?.length) said(startNext(ctx, a.next, a.chain));
     return row;
   }
   if (row.pendingJob) ctx.scheduler.cancel(row.pendingJob);
@@ -284,14 +294,19 @@ export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: numbe
   return ctx.db.get(row._id)!;
 }
 
-/** Starts the first of `next` that is not done, with the others after it. Answers why the chain ends here, if it was not to. */
+/** Why `head` does not start while the other function's run of its name is live, and what to start when that is over. */
+function blockedBy(r: Row, [head, ...rest]: [NextItem, ...NextItem[]]): string {
+  const [installed, series] = takesOver(r, head.fn) ? [head.fn, [head, ...rest]] : [r.fn, rest];
+  return `migrations: ${r.name} runs with ${r.fn}, which is not ${head.fn}${series.length ? `. Once it is over, start from the component ${componentOf(r.name, installed)}: ${names(series)}` : ""}`;
+}
+
+/** Starts the first of `next` that is not done, with the others after it. Answers why none did, if one was to. */
 function startNext(ctx: Ctx, next: NextItem[], chain?: Chain): string | undefined {
   for (const [i, head] of next.entries()) {
     const rest = next.slice(i + 1);
     const r = byName(ctx, head.name);
     if (isLive(ctx, r)) {
-      if (takesOver(r, head.fn)) return `migrations: ${r.name} runs with ${r.fn}, which is not ${head.fn}. Once it is over, start the rest of this chain from the component ${componentOf(r.name, head.fn)}: ${names(next.slice(i))}`;
-      if (isComponents(r, head.fn)) return `migrations: ${r.name} belongs to ${r.fn}, which runs, and not to ${head.fn}.${rest.length ? ` Once it is done, start the rest of this chain, which did not run, from the component ${componentOf(r.name, r.fn)}: ${names(rest)}` : " Nothing is left of this chain"}`;
+      if (isOther(r, head.fn)) return blockedBy(r, [head, ...rest]);
       if (chain) return;
     }
     if (r?.status === "done" && !chain?.reset && !takesOver(r, head.fn)) continue;
@@ -397,7 +412,7 @@ export const functions = {
         dryRun: v.optional(v.boolean()),
         next: v.optional(v.array(nextItem)),
       },
-      handler: (ctx, a): { status: MigrationStatus | null; dryRun?: DryRunReport } => {
+      handler: (ctx, a): { status: MigrationStatus | null; dryRun?: DryRunReport; note?: string } => {
         checkHandle("fn", a.fn);
         checkBatchSize(a.batchSize);
         for (const n of a.next ?? []) checkHandle(`next ${n.name}`, n.fn);
@@ -416,7 +431,9 @@ export const functions = {
           }
           throw new EmberError("ValidationError", `migrations: ${a.name} did not roll its dry run back (is fn a function made by Migrations.define?)`);
         }
-        return { status: view(begin(ctx, { name: a.name, fn: a.fn, ...(a.batchSize !== undefined ? { batchSize: a.batchSize } : {}), ...(a.reset ? { reset: true } : {}), ...(a.next !== undefined ? { next: a.next } : {}) })) };
+        let note: string | undefined;
+        const row = begin(ctx, { name: a.name, fn: a.fn, told: (why) => void (note = why), ...(a.batchSize !== undefined ? { batchSize: a.batchSize } : {}), ...(a.reset ? { reset: true } : {}), ...(a.next !== undefined ? { next: a.next } : {}) });
+        return { status: view(row), ...(note !== undefined ? { note } : {}) };
       },
     }),
 
@@ -458,7 +475,7 @@ export const functions = {
       handler: (ctx, { status: s, paginationOpts }) => {
         const q = s !== undefined ? ctx.db.query("migrations").withIndex("by_status", (r) => r.eq("status", s)) : ctx.db.query("migrations").withIndex("by_name");
         const page = q.paginate(paginationOpts);
-        return { ...page, page: page.page.map((r) => ({ ...view(r), fn: r.fn, function: r.fn.startsWith("&") ? r.fn.slice(1) : r.fn, pendingJob: r.pendingJob ?? null })) };
+        return { ...page, page: page.page.map((r) => ({ ...view(r), function: r.fn.startsWith("&") ? r.fn.slice(1) : r.fn, pendingJob: r.pendingJob ?? null })) };
       },
     }),
 

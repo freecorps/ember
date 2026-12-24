@@ -20,7 +20,8 @@ const lib = (who: string) => {
     run: mutationGeneric({ args: {}, handler: (ctx) => void m.run(ctx, "lib:one") }),
     serial: mutationGeneric({ args: {}, handler: (ctx) => void m.runSerially(ctx, ["lib:two", "lib:three"]) }),
     texts: queryGeneric({ args: {}, handler: (ctx) => ctx.db.query("log").collect().map((d) => d.text) }),
-    all: mutationGeneric({ args: {}, handler: (ctx) => void m.runSerially(ctx, ["lib:one", "lib:two"]) }),
+    all: mutationGeneric({ args: {}, handler: (ctx) => m.runSerially(ctx, ["lib:one", "lib:two"]) }),
+    series: mutationGeneric({ args: {}, handler: (ctx) => m.runSerially(ctx, ["lib:one", "lib:two", "lib:three"]) }),
     states: queryGeneric({ args: {}, handler: (ctx) => ["lib:one", "lib:two", "lib:three"].map((n) => m.status(ctx, n)?.status) }),
     one: add("one"),
     two: add("two"),
@@ -47,7 +48,7 @@ test("in a component: run and runSerially take the component's migrations, not t
   expect(await read("lib:texts")).toEqual(["row: app-one app-two app-three"]);
 });
 
-type Status = { status: string; processed: number; cursor: string; next: string[]; batchSize: number | null; lastError?: string };
+type Status = { fn: string; status: string; processed: number; cursor: string; next: string[]; batchSize: number | null; lastError?: string };
 const inner = "&@outer/@migrations/lib:";
 
 /** A component and an app with migrations of the same names, three rows each. `/convex`'s component has both entries' functions. */
@@ -134,7 +135,10 @@ describe("recorded before the upgrade, in a component", () => {
 
   test("runSerially while the old one runs: nothing is queued after it, and the next call runs the whole series", async () => {
     const w = await open([]);
-    await w.mutate("@outer/lib:all");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { note } = (await w.mutate("@outer/lib:all")) as { note?: string };
+    expect(note).toBe("migrations: lib:one runs with &lib:one, which is not &@outer/lib:one. Once it is over, start from the component @outer: lib:one, lib:two");
+    expect(error.mock.calls).toEqual([[`${note} (lib:one was asked for)`]]);
     expect((await w.status()).next).toEqual([]);
     await w.finish();
     expect(await w.texts()).toEqual({ component: three("row:"), app: three("row: app-one") });
@@ -151,10 +155,30 @@ describe("recorded before the upgrade, in a component", () => {
     await w.finish();
     expect(error).toHaveBeenCalledOnce();
     expect(await w.texts()).toEqual({ component: three("row: component-one"), app: three("row: app-two") });
-    expect((await w.status()).lastError).toBe("migrations: lib:two runs with &lib:two, which is not &@outer/lib:two. Once it is over, start the rest of this chain from the component @outer: lib:two");
+    expect((await w.status()).lastError).toBe("migrations: lib:two runs with &lib:two, which is not &@outer/lib:two. Once it is over, start from the component @outer: lib:two");
     await w.mutate("@outer/lib:all");
     await w.finish();
     expect((await w.texts()).component).toEqual(three("row: component-one component-two"));
+  });
+
+  test("a series whose first is done and whose next is an old one that runs: the caller is told that nothing started", async () => {
+    const w = await world();
+    await w.migrate({});
+    await w.start({ name: "lib:two", fn: "&lib:two" });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const r = (await w.mutate("@outer/lib:series")) as { status: Status; note?: string };
+    expect(r).toMatchObject({ status: { name: "lib:one", status: "done", next: [] } });
+    expect(r.note).toBe("migrations: lib:two runs with &lib:two, which is not &@outer/lib:two. Once it is over, start from the component @outer: lib:two, lib:three");
+    expect(error.mock.calls).toEqual([[`${r.note} (lib:one was asked for)`]]);
+    await w.finish();
+    // `done`, and `fn` says of which function.
+    expect(await w.status("lib:two")).toMatchObject({ status: "done", fn: "&lib:two" });
+    expect((await w.texts()).component).toEqual(three("row: component-one"));
+    expect(await w.mutate("@outer/lib:series")).not.toHaveProperty("note");
+    await w.finish();
+    expect(await w.status("lib:two")).toMatchObject({ status: "done", fn: "&@outer/lib:two" });
+    expect((await w.texts()).component).toEqual(three("row: component-one component-two component-three"));
+    expect(await w.mutate("@outer/lib:series")).not.toHaveProperty("note"); // all done
   });
 
   test("an old chain passes over what the component has done, and the component's stays done", async () => {
@@ -192,7 +216,7 @@ describe("recorded before the upgrade, in a component", () => {
       expect(await w.status("lib:three")).toBeNull();
       expect(one.lastError).toBe(
         state === "running"
-          ? "migrations: lib:two belongs to &@outer/lib:two, which runs, and not to &lib:two. Once it is done, start the rest of this chain, which did not run, from the component @outer: lib:three"
+          ? "migrations: lib:two runs with &@outer/lib:two, which is not &lib:two. Once it is over, start from the component @outer: lib:three"
           : `migrations: lib:two (${before.status}) belongs to &@outer/lib:two, and &lib:two is another function, which cannot go on with it or start it over. Start it from the component @outer, and then the rest of its chain, which did not run: lib:three`,
       );
       expect(said).toEqual([`${one.lastError} (the chain ended after lib:one, which is done)`]);

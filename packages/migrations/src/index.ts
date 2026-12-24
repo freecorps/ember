@@ -43,7 +43,12 @@ export { migrations, functions as migrationsFunctions, DRY_RUN, MAX_BATCH_SIZE, 
 type Ref<T extends "query" | "mutation", A, R> = FunctionReference<T, "public", A, R>;
 type NextItem = { name: string; fn: string };
 type StartArgs = { name: string; fn: string; batchSize?: number; reset?: boolean; dryRun?: boolean; next?: NextItem[] };
-type StartResult = { status: MigrationStatus | null; dryRun?: DryRunReport };
+type StartResult = {
+  status: MigrationStatus | null;
+  dryRun?: DryRunReport;
+  /** Why nothing started, and what to start later: in a component, where a run started by 0.11.0 or before is under way (README, "How it runs"). */
+  note?: string;
+};
 
 /** What `components.<name>` of the migrations component looks like (structural: any install name works). */
 export interface MigrationsComponentApi {
