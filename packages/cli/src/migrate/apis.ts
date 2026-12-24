@@ -111,6 +111,8 @@ export const BUILDERS: Record<string, BuilderKind> = {
 export type BuilderKind = "query" | "mutation" | "action";
 
 /** convex-helpers builders wrapping another builder (first argument). */
+/** A module that has them. (Also by its file: `./_generated/server.ts`.) */
+export const isServerModule = (module: string): boolean => /^convex\/server$|(^|\/)_generated\/server(\.[cm]?[jt]s)?$/.test(module);
 export const CUSTOM_BUILDERS = new Set(["customQuery", "customMutation", "customAction", "zCustomQuery", "zCustomMutation", "zCustomAction"]);
 
 /** Ctx types: parameters typed with these (or a type built from them) are database helpers. */

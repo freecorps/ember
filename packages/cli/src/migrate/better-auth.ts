@@ -811,7 +811,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       if (![...names].some((n) => sf.text.includes(n))) continue;
       const visit = (n: ts.Node): void => {
         if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) return;
-        if (ts.isIdentifier(n) && names.has(n.text) && n !== (d as ts.NamedDeclaration).name && this.a.declOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === d) out.push(n);
+        if (ts.isIdentifier(n) && names.has(n.text) && n !== (d as ts.NamedDeclaration).name && this.a.declOf(n) === d) out.push(n);
         ts.forEachChild(n, visit);
       };
       visit(sf);
@@ -1283,7 +1283,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
 
   /** The placeholder a name stands for in the output, through imports and exports: its name (undefined: it is not one). */
   private placeholderOf(id: ts.Identifier): string | undefined {
-    let s = this.a.symbolOf(ts.isShorthandPropertyAssignment(id.parent) ? id.parent : id);
+    let s = this.a.symbolOf(id);
     const checker = this.a.checker;
     for (let i = 0; i < 10 && s; i++) {
       const d: ts.Declaration | undefined = s.declarations?.[0];

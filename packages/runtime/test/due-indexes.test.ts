@@ -56,6 +56,8 @@ type Call = { fn: string; ids: string[]; now: number };
 const calls: Call[] = [];
 /** The handlers' behaviour (same isolate as the shards); without one, a handler takes its rows out of the binding. */
 const on: Record<string, Handler | undefined> = {};
+/** Takes the ids out of the list the shard gave, for the handler of a test that does. */
+let empties = false;
 
 /** Out of the binding: the due field (or the table's `where` field) no longer matches. */
 const take: Record<string, Handler> = {
@@ -69,8 +71,8 @@ const dueHandler = (table: string, fn = table) =>
   internalMutation({
     args: dueArgs(table),
     handler: (ctx, a) => {
-      const ids = [...a.ids] as string[];
-      calls.push({ fn, ids, now: a.now });
+      const ids = empties ? (a.ids as string[]).splice(0) : ([...a.ids] as string[]);
+      calls.push({ fn, ids: [...ids], now: a.now });
       return (on[fn] ?? take[table]!)(app(ctx), ids, a.now) as null;
     },
   });
@@ -285,6 +287,7 @@ afterAll(() => {
 beforeEach(() => {
   deploy(dueConfig);
   calls.length = alarms.length = fallbacks.length = wakes.length = 0;
+  empties = false;
   for (const k of Object.keys(on)) delete on[k];
   delete dueTest.skipSync;
   delete dueTest.duringSync;
@@ -512,6 +515,26 @@ const clockAt = (t: number): void => {
 };
 
 describe("left due", () => {
+  it.each(["left", "thrown"])("a handler that empties `args.ids` parks its row after maxAttempts too: %s", async (how) => {
+    const shard = `due:empties-${how}`;
+    empties = true;
+    on.sessions = () => { if (how === "thrown") throw new Error("poisoned"); return null; };
+    const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1 }]);
+    await until("parked, or more runs than its attempts", async () => count(id!) > 3 || (await entries(shard))[0]?.state === "parked");
+    expect(count(id!)).toBe(3);
+    expect(await entries(shard)).toMatchObject([{ id, state: "parked", attempts: 3, last_error: how === "left" ? "left due" : expect.stringContaining("poisoned") }]);
+  });
+
+  it("a handler that empties `args.ids` and leases its row holds it", async () => {
+    const shard = "due:empties-leased";
+    empties = true;
+    on.sessions = (ctx, ids) => ({ leaseJob: ctx.scheduler.runAfter(600_000, ref("t:work"), { id: ids[0]!, fields: {} }) });
+    const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1 }]);
+    await until("the lease, or a second run", async () => count(id!) > 1 || (await entries(shard)).length > 0);
+    expect(count(id!)).toBe(1);
+    expect(await entries(shard)).toMatchObject([{ id, state: "leased" }]);
+  });
+
   it("parks after maxAttempts at the backoff's times; only a write of its due field gives it back", async () => {
     const shard = "due:park";
     on.sessions = () => null;
