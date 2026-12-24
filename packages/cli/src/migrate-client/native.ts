@@ -20,7 +20,7 @@ export interface Name {
 }
 export interface Native {
   /** `import { … } from`: what it takes, in order. */
-  imports: { node: ts.ImportDeclaration; names: Name[]; fromConvex: boolean }[];
+  imports: { node: ts.ImportDeclaration; from: string; names: Name[]; fromConvex: boolean }[];
   /** What the file takes of the compat package in another form. */
   others: Name[];
   /** Mocks: the module's names that are not its own any more (undefined: all of them). */
@@ -51,6 +51,7 @@ export function nativeOf(sf: ts.SourceFile, uses: readonly { node: ts.Node; from
     }
     r.imports.push({
       node: s as ts.ImportDeclaration,
+      from,
       fromConvex,
       names: bindings.elements.map((e) => {
         const name = (e.propertyName ?? e.name).text;
@@ -100,9 +101,9 @@ const isLabel = (n: ts.Identifier): boolean => {
 };
 
 /** What `moves` of the names of an import make of it. `edits`: beside the module's own name, which `renamed` replaces. */
-export function splitImport({ node, names }: Native["imports"][number], moves: ReadonlySet<Name>): { edits: Edit[]; renamed?: string } {
+export function splitImport({ node, from, names }: Native["imports"][number], moves: ReadonlySet<Name>): { edits: Edit[]; renamed?: string } {
   const sf = node.getSourceFile();
-  const to = NATIVE[names[0]?.from ?? ""]?.to;
+  const to = NATIVE[from]?.to;
   if (!moves.size || !to) return { edits: [] };
   if (moves.size === names.length) return { edits: [], renamed: to };
   const { elements } = node.importClause!.namedBindings as ts.NamedImports;
@@ -183,8 +184,8 @@ export function planNative(files: readonly { path: string; r: FileResult }[], na
       }
       plan.edits.push(...edits);
       if (!i.fromConvex && (renamed || edits.length)) plan.imports++;
-      if (i.fromConvex && !renamed) for (const n of MODULES[i.names[0]!.from]!.needs) plan.needs.add(n);
-      if (renamed || edits.length) plan.needs.add(NATIVE[i.names[0]!.from]!.to);
+      if (i.fromConvex && !renamed) for (const n of MODULES[i.from]!.needs) plan.needs.add(n);
+      if (renamed || edits.length) plan.needs.add(NATIVE[i.from]!.to);
     }
     for (const n of others) hold(path, n, n.reason!);
     plans.set(path, plan);

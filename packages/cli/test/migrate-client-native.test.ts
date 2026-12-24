@@ -179,6 +179,12 @@ describe("in one step from Convex", () => {
     expect(r.go()).toMatchObject({ files: [], packages: [] });
   });
 
+  test("an import that takes no name, and one for its effect: the compat package, as before", () => {
+    const r = run({ "src/a.ts": 'import {} from "convex/react";\nimport "convex/values";\nimport { convexQuery } from "@convex-dev/react-query";\n' });
+    expect(r.text("src/a.ts")).toBe(`import {} from "${COMPAT}/react";\nimport "${COMPAT}/values";\nimport { convexQuery } from "${COMPAT}/react-query";\n`);
+    expect(r.packages).toEqual([{ file: "package.json", added: [COMPAT, "@freecorps/ember-react-query"] }]);
+  });
+
   test("a client on Convex, and the same one moved to the compat package first, end the same", () => {
     const files = { "src/a.tsx": 'import { api } from "../convex/_generated/api";\nimport { useAction, useQuery, useMutation } from "convex/react";\nimport { v, ConvexError } from "convex/values";\nimport { convexQuery } from "@convex-dev/react-query";\nuseQuery(api.a.b);\nconst send = useMutation(api.a.c); wrap(send);\n' };
     const once = run(files);
