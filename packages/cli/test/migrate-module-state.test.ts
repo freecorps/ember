@@ -86,6 +86,10 @@ const REFUSED: Record<string, string> = {
   "a flag, tested for more than the log: a name that is declared after the call": `let told = false;\n${q('const d = await item(ctx, id); once(); const late = "a"; function once() { if (!told) { told = true; console.warn("first", late); } } return late;')}`,
   "a flag, tested for more than the log: a name that the test itself may change": `let told = false;\n${q('let d = await item(ctx, id); const o = { get off() { d = null; return true; } }; if (d && o.off && !told) { told = true; console.warn("first", d.name); } return "yes";')}`,
   "a flag, tested for more than the log: a parameter written into a text": `let told = false;\nfunction once(s: string) { if (told) return; told = true; console.warn(\`first \${s}\`); }\n${q('const d = await item(ctx, id); once(d as any); return "yes";')}`,
+  "a flag, tested for more than the log: a variable of the environment that a call names": `import { env } from "./_generated/server";\nlet told = false;\n${q('const d = await item(ctx, id); const out: string[] = []; const put = () => (out.push("no"), "WHO"); if (!told) { told = true; console.warn(\`first \${(env as any)[put()]}\`); } return d ? out.length : 0;')}`,
+  "a flag, tested for more than the log: an `env` of the app": `let told = false;\n${q('const d = await item(ctx, id); const out: string[] = []; const env = { get WHO() { out.push("no"); return "a"; } }; if (!told) { told = true; console.warn(\`first \${env.WHO}\`); } return d ? out.length : 0;')}`,
+  "a flag, tested for more than the log: what the flag is compared with": `let told = false;\n${q('const d = await item(ctx, id); if (d && told === (d.n === 0)) { told = true; console.info("once"); return "yes"; } return "no";')}`,
+  "a flag, tested for more than the log: another statement beside it": `import { env } from "./_generated/server";\nlet told = false;\n${q('const d = await item(ctx, id); let out = "yes"; if (!told) { told = true; console.warn(\`first \${env.WHO}\`); out = "no"; } return d ? out : null;')}`,
   "a flag, that is read into a name": `let told = false;\n${q('const d = await item(ctx, id); const was = told; if (d && !told) { told = true; console.info("once"); } return was ? "yes" : "no";')}`,
   "let flag": `let ok = false;\n${q('if (ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { ok = true; return "yes"; } return "no";')}`,
   record: `const ok: Record<string, boolean> = {};\n${q('if (ok[id]) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { ok[id] = true; return "yes"; } return "no";')}`,
@@ -323,6 +327,10 @@ const LEFT: Record<string, string> = {
   "the same, of a row that is there by the test": `let told = false;\n${q('const d = await ctx.db.get(id as never); if (d !== null && !told) { told = true; console.info("first", (d as any).name); } return d;')}`,
   "the same, where the test asks for the flag first": `let told = false;\n${q('const d = await item(ctx, id); if (!told && !!d && d.n !== 7) { told = true; console.info("first", d.name); } return d!.n;')}`,
   "the same, of names, texts and what is written out of them": `let told = false;\n${q('const d = await item(ctx, id); const what = "x"; if (!told) { told = true; console.info(`first ${what} ${1}`, { id, on, all: [what, -1, null, undefined] }); } return d!.n;')}`,
+  "the same, of a variable of the environment, in a function that says something else": `import { env } from "./_generated/server";\nlet told = false;\nfunction isClosed() { if (env.CLOSED !== "1") return false; if (!told) { told = true; console.warn(\`closed by \${env.WHO ?? "nobody"}\`); } return true; }\n${q('const d = await item(ctx, id); return isClosed() ? d!.n : null;')}`,
+  "the same, of one that has no other text": `import { env as vars } from "./_generated/server";\nlet told = false;\n${q('const d = await item(ctx, id); if (!told) { told = true; console.warn(\`closed by \${vars.WHO}\`); } return d!.n;')}`,
+  "the same, of one of `process.env`": `let told = false;\n${q('const d = await item(ctx, id); if (!told) { told = true; console.warn(\`closed by \${process.env.WHO ?? "nobody"}\`); } return d!.n;')}`,
+  "the same, where the flag is compared": `let told = false;\n${q('const d = await item(ctx, id); if (told === false) { told = true; console.warn("once"); } return d!.n;')}`,
   "the same, set after the test, by a number": `let told = 0;\n${q('const d = await item(ctx, id); if (!told) console.info("once"); told = 1; return d!.n;')}`,
   "one that goes on, where the language starts it again": `const WORD = /a/g;\n${q('const d = await item(ctx, id); return [d!.name.replace(WORD, "b"), "aXa".split(WORD).length, [..."aa".matchAll(WORD)].length];')}`,
   "a class with methods that only read": `class Money { constructor(readonly n: number) {} plus(x: Money) { return new Money(this.n + x.n); } }\nconst ONE = new Money(1);\n${q('const d = await item(ctx, id); return ONE.plus(new Money(d!.n)).n;')}`,
@@ -470,6 +478,7 @@ const about = (file: string) => r.findings.filter((x) => x.severity === "manual"
 const ofState = (all: MigrateResult) => all.findings.filter((x) => x.code === "module-state");
 /** What the cases import: a schema that keeps nothing, and an index that keeps what it is given, by its own key. */
 const PACKAGES = () => ({
+  "./_generated/server": { ...Object.fromEntries(["query", "action", "internalMutation"].map((k) => [k, (def: unknown) => def])), env: { CLOSED: "1", WHO: "ana" } },
   "./_generated/api": { internal: { left0: { lend: "left0:lend" } } },
   "convex-helpers": { asyncMap: async (all: Iterable<unknown>, f: (x: unknown) => unknown) => Promise.all(Array.from(all, f)) },
   zod: { z: { object: () => ({ parse: (x: unknown) => x }), string: () => 0 } },

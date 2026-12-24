@@ -1215,7 +1215,7 @@ export class Held {
     return this.isText(x, at) || more(x);
   }
   /** A text, a number or a boolean that is written out: a literal, a template or a sum of these, or a constant that is made as one, with no type said. */
-  private isText(e: ts.Expression, at: ts.Node, depth = 0): boolean {
+  isText(e: ts.Expression, at: ts.Node, depth = 0): boolean {
     const x = ts.isParenthesizedExpression(e) ? e.expression : e;
     const to = (y: ts.Expression): boolean => depth < 8 && this.isText(y, at, depth + 1);
     if (x !== e) return to(x);
