@@ -805,6 +805,8 @@ export interface ShardInspection {
     alarmDueReads: number;
     /** Subscriptions restored by a wake (dormant) that have since run. */
     warmed: number;
+    /** Pre-warms that reached this instance (`warm()`, #243). */
+    prewarms: number;
     /** `_files` rows removed by GC (since boot). */
     filesCollected: number;
     /** External-index outbox messages delivered (sent to the queue, or indexed in-process). */
@@ -1274,7 +1276,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private armedInside: { stored: number | null } | null = null;
   /** Last commit with changes (shard catalog `lastWrite`; persisted at report time). */
   private lastWrite: number | null = null;
-  private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, filesCollected: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
+  private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, filesCollected: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, prewarms: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
   /** The schema has external indexes (Vectorize / AI Search): commits feed the outbox. */
   private readonly hasExternal: boolean;
   /** Tables with an external index (Vectorize, AI Search): only a commit touching one may have written the outbox. */
@@ -8831,6 +8833,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Pre-warm: construct, migrate and load the registry while the Worker verifies auth. */
   async warm(shard: string): Promise<{ version: number; epoch: string }> {
     this.setShardName(shard);
+    this.stats.prewarms++;
     return { version: this.version, epoch: this.epoch };
   }
 

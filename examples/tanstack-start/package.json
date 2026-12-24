@@ -1,0 +1,42 @@
+{
+  "name": "@freecorps/ember-example-tanstack-start",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "TanStack Start with Better Auth on Ember: a page rendered on the server as the visitor, live in the browser without a second download.",
+  "scripts": {
+    "dev": "ember dev",
+    "web": "vite dev",
+    "build:web": "vite build",
+    "codegen": "ember codegen",
+    "typecheck": "ember codegen && tsgo -b tsconfig.json",
+    "test": "ember codegen && tsgo -b tsconfig.json && vitest run",
+    "deploy": "ember deploy --wait"
+  },
+  "dependencies": {
+    "@freecorps/ember-auth": "workspace:*",
+    "@freecorps/ember-client": "workspace:*",
+    "@freecorps/ember-react": "workspace:*",
+    "@freecorps/ember-react-query": "workspace:*",
+    "@freecorps/ember-server": "workspace:*",
+    "@tanstack/react-query": "5",
+    "@tanstack/react-router": "1.172.1",
+    "@tanstack/react-router-ssr-query": "1.167.4",
+    "@tanstack/react-start": "1.170.3",
+    "better-auth": "~1.7.28",
+    "react": "19",
+    "react-dom": "19"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261104.1",
+    "@freecorps/ember-cli": "workspace:*",
+    "@freecorps/ember-runtime": "workspace:*",
+    "@types/node": "^24.0.0",
+    "@types/react": "19",
+    "@types/react-dom": "19",
+    "@vitejs/plugin-react": "^6.4.0",
+    "playwright-core": "1.64.1",
+    "vite": "^8.4.6"
+  }
+}

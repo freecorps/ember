@@ -104,7 +104,8 @@ export default defineConfig({
         extends: true,
         plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.test.jsonc" }, miniflare: { bindings: authTestBindings } })],
         // samlify for the sso plugin of `AUTH_RERUN` (#217 c3b's SAML sign-in across shards, test/rerun.test.ts).
-        resolve: { alias: { samlify } },
+        // Start's request helpers without its server, which loads only in an app's own build (examples/tanstack-start does).
+        resolve: { alias: { samlify, "@tanstack/react-start/server": "@tanstack/start-server-core/request-response" } },
         test: {
           name: "auth",
           include: ["test/*.test.ts", "test/cut/*.test.ts"],

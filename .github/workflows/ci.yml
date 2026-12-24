@@ -31,7 +31,7 @@ permissions:
 
 env:
   # The real-Chromium tests (packages/offline/test/browser, packages/e2ee/test/browser, apps/dashboard/test/browser,
-  # examples/e2ee/test/browser) skip without a browser locally; here a missing browser fails.
+  # examples/e2ee/test/browser, examples/tanstack-start) skip without a browser locally; here a missing browser fails.
   EMBER_REQUIRE_BROWSER: "1"
 
 jobs:
@@ -378,6 +378,9 @@ jobs:
           fi
           if has "@freecorps/ember-e2ee"; then
             bun run --cwd packages/e2ee test:browser
+          fi
+          if has "@freecorps/ember-example-tanstack-start"; then
+            bun run --cwd examples/tanstack-start test
           fi
 
   # Every other workspace with a `test` script, discovered automatically and balanced across 2 shards.

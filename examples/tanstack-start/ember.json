@@ -1,0 +1,5 @@
+{
+  "project": "ember-example-tanstack-start",
+  "compatibilityDate": "2026-10-01",
+  "environments": { "dev": {}, "prod": {} }
+}

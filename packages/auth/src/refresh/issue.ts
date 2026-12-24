@@ -4,6 +4,7 @@
  * token for `x-ember-grant-reset`, and the claims drift comparison. The SQL checks and the headers are `worker.ts`'s.
  */
 import { symmetricDecodeJWT } from "better-auth/crypto";
+import { answerToken, fromB64url, jwtPayload } from "../minted.ts";
 import type { CapturedSession } from "../options.ts";
 import { bodyOf, sealBody, sessionAnswerOf, type GrantBody } from "./body.ts";
 import { withoutRegisteredClaims } from "./claims.ts";
@@ -27,23 +28,6 @@ export function slideOf(c: CapturedSession, at0: number): number {
   return Math.max(c.session.expiresAt - c.expiresIn * 1000 + c.updateAge * 1000, at0);
 }
 
-function fromB64url(s: string): Uint8Array {
-  return Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), (ch) => ch.charCodeAt(0));
-}
-
-/** A JWT's payload (not verified: the DO signed it in this answer), or null. */
-export function jwtPayload(jwt: unknown): Record<string, unknown> | null {
-  if (typeof jwt !== "string") return null;
-  const part = jwt.split(".")[1];
-  if (!part) return null;
-  try {
-    const v = JSON.parse(new TextDecoder().decode(fromB64url(part))) as unknown;
-    return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * `p` (the payload minus registered claims, §2.6) and `iat` of the JWT the answer carries: `/token`'s body
  * (`{ token }`), `/get-session`'s `set-auth-jwt`. Null when the answer carries none.
@@ -52,13 +36,6 @@ export async function answerJwt(path: string, response: Response): Promise<{ p: 
   const payload = jwtPayload(await answerToken(path, response));
   if (!payload || typeof payload.iat !== "number") return null;
   return { p: withoutRegisteredClaims(payload).claims, iat: payload.iat };
-}
-
-/** The JWT a minting answer carries: `/get-session`'s `set-auth-jwt`, else the JSON body's `token`. */
-async function answerToken(path: string, response: Response): Promise<unknown> {
-  if (path === "/get-session") return response.headers.get("set-auth-jwt");
-  if ((response.headers.get("content-type") ?? "").includes("application/json")) return ((await response.clone().json().catch(() => null)) as { token?: unknown } | null)?.token;
-  return null;
 }
 
 /**
