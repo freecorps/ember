@@ -2542,27 +2542,45 @@ export class Analysis {
   /** What a call of `f` is by what is known of `f`; undefined for a function that never waited (its type says). */
   private callOf(f: FnNode, e: ts.CallExpression, depth: number): Klass | undefined {
     const c = this.candidateOf(f);
-    if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.ofLoader(c, depth) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
+    if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.ofLoader(c) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
     return isAsync(f) || promiseReturn(f) || this.candidates.get(f)?.callbacks || this.hashStays(f) ? { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } : undefined;
   }
   /**
    * What keeps from being synchronous what a function gives that runs what it is given: `io()` of `const io = once(() => fetch(url))`.
    * Which of its calls made this one is not followed, so each of them counts.
    */
-  private ofLoader(c: Candidate, depth: number): Klass | undefined {
+  private ofLoader(c: Candidate): Klass | undefined {
     // (By where it is written: one that is given a `ctx` too, `(load) => (ctx) => load(ctx)`, is a helper in its own right.)
     for (let f = homeOf(c.node); f; f = homeOf(f)) {
       const by = this.candidates.get(f);
-      if (!by?.isLoader) continue;
-      const calls = depth > 6 ? undefined : this.callsOf(by.node);
-      const what = `what \`${by.name}\` (${this.where(by.node)}) gives`;
-      if (!calls) return { k: "promise", why: `${what}, and not every call of it can be followed`, root: { kind: "async-function", at: by.node, decl: by.node } };
-      for (const call of calls) {
-        const b = this.callbacksBlock(call, by, depth + 1);
-        if (b) return { ...b, why: `${what}, made at ${this.where(call)} by ${b.why}` };
-      }
+      const b = by?.isLoader ? this.loadsOf(by) : undefined;
+      if (b) return b;
     }
     return undefined;
+  }
+  /** What the loads that a loader is given are, by round of `settle`: asked for at each call of each function that it gave. */
+  private readonly loads = new Map<Candidate, Klass | null>();
+  private readonly loading = new Set<Candidate>();
+  private isLoadCut = false;
+  private loadsOf(by: Candidate): Klass | undefined {
+    const hit = this.loads.get(by);
+    if (hit !== undefined) return hit ?? undefined;
+    // (A load that calls what the same loader gave: any other load that stays a Promise is found where it is given.)
+    if (this.loading.has(by)) return void (this.isLoadCut = true);
+    this.loading.add(by);
+    const what = `what \`${by.name}\` (${this.where(by.node)}) gives`;
+    const calls = this.callsOf(by.node);
+    let out: Klass | undefined = calls ? undefined : { k: "promise", why: `${what}, and not every call of it can be followed`, root: { kind: "async-function", at: by.node, decl: by.node } };
+    for (const call of calls ?? []) {
+      const b = this.callbacksBlock(call, by, 1);
+      if (b) out = { ...b, why: `${what}, made at ${this.where(call)} by ${b.why}` };
+      if (out) break;
+    }
+    this.loading.delete(by);
+    if (!this.loading.size) this.isLoadCut = false;
+    // (What was found while another was still asked for may lack what that one finds.)
+    if (out || !this.isLoadCut) this.loads.set(by, out ?? null);
+    return out;
   }
   /** The same of what a function gives that runs what it is given, and that has to stay as it is: `once(() => loadSeats(ctx))`. */
   private inLoader(f: FnNode): Klass | undefined {
@@ -3366,6 +3384,7 @@ export class Analysis {
   private settle(): void {
     for (const n of this.candidates.keys()) this.sync.add(n);
     for (let changed = true; changed; ) {
+      this.loads.clear(); // (the last round changes nothing, so what it finds is so)
       changed = this.caches.settle();
       for (const c of this.candidates.values()) {
         if (!this.sync.has(c.node)) continue;

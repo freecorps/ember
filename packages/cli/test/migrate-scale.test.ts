@@ -8,13 +8,18 @@ import { describe, expect, it, vi } from "vitest";
 import { migrateConvex } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
 
-const count = vi.hoisted(() => ({ nodes: 0, names: 0, types: 0, most: Infinity }));
+const count = vi.hoisted(() => ({ nodes: 0, names: 0, types: 0, looks: 0, most: Infinity }));
 // What the codemod asks of TypeScript, counted (what TypeScript does by itself is not).
 vi.mock("typescript", async (original) => {
   const { default: ts } = await original<{ default: typeof tsTypes }>();
   const forEachChild: typeof ts.forEachChild = (node, one, many) => {
     if (++count.nodes > count.most) throw new Error(`more than ${count.most} nodes visited`);
     return ts.forEachChild(node, one, many);
+  };
+  // (What is walked again and again of what is known already asks nothing else.)
+  const isIdentifier: typeof ts.isIdentifier = (node): node is tsTypes.Identifier => {
+    count.looks++;
+    return ts.isIdentifier(node);
   };
   const createProgram = (...args: unknown[]) => {
     const program = (ts.createProgram as (...a: unknown[]) => tsTypes.Program)(...args);
@@ -31,7 +36,7 @@ vi.mock("typescript", async (original) => {
     };
     return program;
   };
-  return { default: { ...ts, forEachChild, createProgram } };
+  return { default: { ...ts, forEachChild, isIdentifier, createProgram } };
 });
 
 /** Helpers that every module gives its constants to, and gets them back from. */
@@ -114,10 +119,15 @@ triggers.register("logs", async (ctx, change: { newDoc: { name: string } | null 
 const own = customMutation(mutation, customCtx(triggers.wrapDB));
 async function tell(ctx: MutationCtx, id: Id) { const d = await sure(ctx, id); await ctx.db.insert("logs", { name: d.name }); }
 ${inTurn(n)}${handlers(n, "own", () => "try { await Promise.all(ids.map((x) => tell(ctx, x))); } catch (e) { console.warn(e); }")}`;
+/** `n` functions that one function gives, which runs what it is given, each called by ten handlers. */
+const loaders = (n: number) => `${ITEMS}const guard = (load: (ctx: QueryCtx, id: Id) => Promise<Item>) => async (ctx: QueryCtx, id: Id) => { const d = await load(ctx, id); return d.name.length; };
+${Array.from({ length: n }, (_, i) => `const g${i} = guard(async (ctx, id) => await sure(ctx, id));\n`).join("")}${inTurn(1)}${handlers(n, "mutation", (i) => Array.from({ length: 10 }, (_, j) => `await g${(i + j) % n}(ctx, id);`).join(" "))}`;
 interface Work {
   nodes: number;
   names: number;
   types: number;
+  /** How often a node is asked whether it is a name. */
+  looks: number;
   out: string;
   manual: string[];
   review: string[];
@@ -132,7 +142,7 @@ function workOf(files: Record<string, string>, most = Infinity): Work {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
     writeFileSync(join(dir, name), text);
   }
-  Object.assign(count, { nodes: 0, names: 0, types: 0, most });
+  Object.assign(count, { nodes: 0, names: 0, types: 0, looks: 0, most });
   try {
     const r = migrateConvex({ src: dir, dryRun: true });
     const of = (severity: string) => r.findings.filter((f) => f.severity === severity).map((f) => `${f.code}: ${f.message}`);
@@ -196,11 +206,13 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
   it.each<[string, (n: number) => string, RegExp]>([
     ["caught calls, each before the same chain of helpers", caught, /runAll\(/g],
     ["loads of one memo that are kept, for what follows writes what they read", (n) => memos(n).replaceAll('insert("logs"', 'insert("items"'), /= mutation\(\{ args: \{\}, handler: \(ctx/g],
+    ["functions that one function gives, each called by several others", loaders, /= mutation\(\{ args: \{\}, handler: \(ctx/g],
   ])("grows with the %s", (_, source, done) => {
     const [small, large] = [20, 80].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": source(n) })) as [Work, Work];
     expect([small, large].map((w) => w.out.match(done)?.length)).toEqual([20, 80]);
     expect(large.nodes / small.nodes).toBeLessThan(5);
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
+    expect(large.looks / small.looks).toBeLessThan(5);
   });
 });

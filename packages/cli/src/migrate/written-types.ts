@@ -81,7 +81,7 @@ export class WrittenTypes {
           const all = from.get(d);
           if (all) all.add(own);
           else from.set(d, new Set([own]));
-        } else gives(d, fn ? a.becomesSync(fn) : !ts.isMethodDeclaration(at) && this.areSync(at));
+        } else gives(d, fn ? a.becomesSync(fn) : ts.isCallExpression(at) && this.areSync(at));
       } else if (this.isOfQuery(d.type)) rows.set(d, rows.get(d) !== false && !!fn && this.givesQueries(fn, d.type!));
     };
     const visit = (n: ts.Node): void => {
@@ -140,8 +140,8 @@ export class WrittenTypes {
     return parts(now).some((y) => checker.isTypeAssignableTo(y, written)) || parts(written).some((y) => checker.isTypeAssignableTo(y, now));
   }
   /** Whether what a call gives is a function of the app that is synchronous now, whichever: `once(() => itemsOf(ctx))`. */
-  private areSync(e: ts.Expression | ts.ShorthandPropertyAssignment): boolean {
-    const fns = ts.isShorthandPropertyAssignment(e) ? undefined : this.a.callers.records.calledAt(e);
+  private areSync(e: ts.CallExpression): boolean {
+    const fns = this.a.callers.records.calledAt(e);
     return !!fns?.length && fns.every((f) => this.a.becomesSync(f));
   }
   /** The declaration of the function that a value is, by its type. */
