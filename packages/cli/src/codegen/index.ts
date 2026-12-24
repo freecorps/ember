@@ -653,7 +653,6 @@ export {
   internalActionGeneric as internalAction,
   httpActionGeneric as httpAction,
   anyComponents as components,
-  defineProjection,
   defineTriggers,
   defineTxnState,
   dueArgs,
@@ -679,7 +678,6 @@ import type {
   ComponentsApi,
   ActionCtx as GenericActionCtx,
   DataModelFromSchema,
-  DefineProjection,
   DefineTriggers,
   DefineTxnState,
   DueArgsBuilder,
@@ -732,8 +730,6 @@ export declare const httpAction: HttpActionBuilder<DataModel, EnvCtx, Claims>;
  * mutation's transaction after every write of a row of its table (contracts.md "Triggers").
  */
 export declare const defineTriggers: DefineTriggers<DataModel>;
-/** One small computed row per shard, where an action can list them (contracts.md "Projections"): \`defineApp({ projections: [...] })\`. */
-export declare const defineProjection: DefineProjection<DataModel>;
 /** \`trigger(fn, { nested: false })\` in ember/triggers.ts: this trigger does not run for what triggers write. */
 export { trigger } from "@freecorps/ember-server";
 /**

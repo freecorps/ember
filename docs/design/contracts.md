@@ -744,11 +744,11 @@ Used by `ember deploy` (CLI `src/deploy/global-indexes.ts`) and by `ember dev` (
 
 ## Projections (`@freecorps/ember-server` ⇄ `@freecorps/ember-runtime`, `@freecorps/ember-testing`) — PLAN §5, `docs/design/projections.md` (#249)
 
-**No deploy announces a projection yet (slice B3).** Until then the shards of a deployed environment keep their marks and send nothing, and every answer says `complete: false`. `emberTest` has all of it.
+**No deploy announces a projection yet (slice B3).** Until then the shards of a deployed environment keep their marks and send nothing, and every answer says `complete: false`; so `_generated/server` does not export `defineProjection` before that slice either. `emberTest` has all of it.
 
 ```ts
 // ember/projections.ts
-export const orgSummary = defineProjection("orgSummary", {      // from ./_generated/server
+export const orgSummary = defineProjection("orgSummary", {      // from ./_generated/server (B3)
   from: ["orders"], shard: "org", version: 1,
   value: v.object({ open: v.number() }), orderBy: ["open"],
   map: ({ db }) => ({ open: db.query("orders").withIndex("by_status", (q) => q.eq("status", "open")).collect().length }),
