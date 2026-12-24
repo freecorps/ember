@@ -67,6 +67,8 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
   const waits: Array<[ts.CallExpression, ts.Expression[]]> = [];
   // (`ids.map(JOBS.one)`: what each element runs is not in the list.)
   const each = (l: ts.Expression) => (ts.isCallExpression(l) ? (a.asyncMapOf(l)?.fn ?? l.arguments[0]) : undefined);
+  /** The functions that may run there: by its name, or what the callers hand over under it. */
+  const eachOf = (l: ts.Expression) => (each(l) ? a.eachFns(each(l)!) : undefined);
   /** Whether nothing of what goes on at `n` has to be the same: its function stays async, which Ember refuses to run. */
   const isOff = (n: ts.Node): boolean => held.isRefused(n) || [...plan.stays.keys()].some((k) => isIn(n, held.decided(k)!));
   /** Leaves the function that has `n` async; false when it is in none that Ember refuses to run for that. */
@@ -84,11 +86,12 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     const { lists, unseen } = held.listsOf(e);
     for (const n of unseen) {
       const by = ts.isCallExpression(n.parent) && n.parent.expression !== n ? n.parent : n;
-      const why = `not all that waits for ${at(x)} is seen: ${isFnNode(n) ? `not every call of \`${a.nameOf(n)}\` (${a.where(n)}) is followed` : `what ${at(by)} does with it is not followed`}`;
+      const lost = isFnNode(n) ? a.callers.records.ends(n).find((y) => !y.call && y.at !== n)?.at : undefined;
+      const why = `not all that waits for ${at(x)} is seen: ${isFnNode(n) ? `not every call of \`${a.nameOf(n)}\` (${a.where(n)}) is followed${lost ? `, which goes out of sight at ${at(lost)}` : ""}` : `what ${at(by)} does with it is not followed`}`;
       if (!stay(n, why)) return why;
     }
     for (const l of lists) {
-      if (!ts.isCallExpression(l) || (each(l) && a.callbackOf(each(l)!))) continue;
+      if (!ts.isCallExpression(l) || eachOf(l)) continue;
       const why = `${at(l)} has several, and what each of them runs is not seen`;
       if (!stay(l, why)) return why;
     }
@@ -199,7 +202,7 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
   for (const [x, lists] of waits)
     for (const l of lists) {
       if (isOff(l)) continue;
-      const isBeside = (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(each(l)!)!));
+      const isBeside = (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && eachOf(l)!.some((f) => started.isWrittenBy(x, f)));
       const why = isBeside ? `${at(l)} has several, which in Convex go on by turns, and one may write what another one loads` : undefined;
       if (why && !stay(l, why)) return why;
       if (!why && held.swallowed(l)) among.set(l, [...(among.get(l) ?? []), x]);

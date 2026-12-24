@@ -33,6 +33,7 @@ import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
 import { awaits, testOf } from "./held.ts";
 import { LeftUnderWay } from "./left.ts";
+import type { Other } from "./one-load.ts";
 import { ownCtx } from "./own-ctx.ts";
 import { Races } from "./races.ts";
 import { clash, Database, isCounting, type SharedRow, type Touches } from "./touches.ts";
@@ -99,6 +100,8 @@ const isMarked = (f: FnNode): boolean => {
   const at = markedAt(f);
   return at.getSourceFile().text.slice(at.pos, at.getStart()).includes(STAYS);
 };
+/** Of calls that go on by turns and ask one cache (one-load.ts). */
+const whoFirst = ({ why, so }: Other): string => `what each gets from one cache goes by who asks first: ${why}. In Convex that is the one that waits least before, and once synchronous the one that is written first. ${so}`;
 
 export class StartedCalls {
   private readonly a: Analysis;
@@ -557,6 +560,11 @@ export class StartedCalls {
         this.add(root, n, "calls", `\`${norm(n, 60)}\`, of which an item reads or changes what another one changes: in Convex they go on by turns, one step at each \`await\`, and once synchronous each ends before the next begins, which may read something else. Do them in turn, \`for (const x of ...) await ...\`, or keep what each needs in a variable of its own`, n);
         return true;
       }
+      const other = this.db.otherLoad(each);
+      if (other) {
+        this.add(root, n, "calls", `\`${norm(n, 60)}\`, and ${whoFirst(other)}`, n);
+        return true;
+      }
       if (does.adds || does.given) this.items.set(n, { root, ...does });
     }
     const shared = this.db.sharedRead(each, on);
@@ -617,6 +625,8 @@ export class StartedCalls {
       const both = this.db.bothAdd(n, other);
       if (both) this.adds.set(both, { root, n, x });
       if (clash(mine, this.db.of(other))) return this.add(root, n, "calls", `\`${norm(n, 60)}\` beside \`${norm(x, 60)}\`, and one reads or changes what the other writes: in Convex they go on by turns, one step at each \`await\`, and once synchronous the first ends before the second begins, which may read something else. Await each in turn, in the order that is meant`, n);
+      const load = this.db.otherLoad(n, other);
+      if (load) return this.add(root, n, "calls", `\`${norm(n, 60)}\` beside \`${norm(x, 60)}\`, and ${whoFirst(load)}`, n);
     }
   }
   private dropped(root: Candidate, n: ts.CallExpression, at: ts.Node): void {
@@ -645,6 +655,8 @@ export class StartedCalls {
       for (let x: ts.Node = r.parent; x !== block; x = x.parent) if (!isStep(x)) return this.uses(root, n, at, false);
       if (!isDone) {
         const other = this.between(n, r, block);
+        const load = other && this.db.otherLoad(n, other);
+        if (load) return this.add(root, n, "uses", `\`${norm(other, 60)}\` between \`${norm(n, 60)}\` and what waits for it, and ${whoFirst(load)}`, n);
         if (other) return this.before(root, n, other);
         isDone = isCertain(r, block);
       }
@@ -830,7 +842,7 @@ export class StartedCalls {
     const to = end.getStart();
     const visit = (x: ts.Node): ts.Node | undefined => {
       if (x.end <= n.end || x.getStart() >= to) return undefined;
-      if (x.getStart() >= n.end && x.end <= to) return this.isStill(x, n) && (this.db.isAtOnce(n) || !clash(this.db.of(n), this.db.of(x))) ? undefined : x;
+      if (x.getStart() >= n.end && x.end <= to) return this.isStill(x, n) && (this.db.isAtOnce(n) || (!clash(this.db.of(n), this.db.of(x)) && !this.db.otherLoad(n, x))) ? undefined : x;
       // (`const [a, b] = await ...`: the names come after what they are given.)
       return ts.isVariableDeclaration(x) ? visit(x.initializer!) : ts.forEachChild(x, visit);
     };

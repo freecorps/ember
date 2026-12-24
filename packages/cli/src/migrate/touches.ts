@@ -18,6 +18,8 @@ import { dbArgs, dbTable } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { Knots } from "./knots.ts";
 import { ChangedParts } from "./parts.ts";
+import type { Cache } from "./caches.ts";
+import type { Actor, Other } from "./one-load.ts";
 
 const ALL = "*";
 const USED = "used";
@@ -45,12 +47,15 @@ const OF_CTX = ["auth", "db", "runQuery", "runMutation", "runAction"];
  * anything is, but by `addsOnly`; how much was read and written so far (`USED`); anything.
  */
 type Held = ts.Node | "ctx" | "added" | "any" | "used";
+type Memo = Cache | ts.VariableDeclaration;
 export interface Touches {
   reads: Set<string>;
   writes: Set<string>;
   /** What is changed, and how: `add` (to a `Set`) and `=true` come out the same in any order, `push` in another order, "" does not. */
   changes: Map<Held, string>;
   sees: Set<Held>;
+  /** The caches that it asks and may fill, and that one load alone fills (`memoOf`). */
+  memos?: Set<Memo>;
   /** The first place of which it is not known what it does. */
   unknown?: ts.Node | undefined;
 }
@@ -249,6 +254,7 @@ export class Database {
       for (const [d, how] of own.changes) change(all.changes, d, how);
       for (const d of own.sees) all.sees.add(d);
       all.unknown ??= own.unknown;
+      for (const m of own.memos ?? []) (all.memos ??= new Set()).add(m);
       for (const y of own.runs) seen.add(y); // (a `Set` goes on to what is added)
     }
     const left = this.leftBy(n, seen);
@@ -261,8 +267,26 @@ export class Database {
       if ([...all.sees].some(isLost)) all.sees.add("any");
     }
     this.given(n, all, seen);
+    if (all.memos) this.ran.set(n, seen);
     this.known.set(n, all);
     return all;
+  }
+  /** What each runs that asks a cache. */
+  private readonly ran = new Map<ts.Node, ReadonlySet<ts.Node>>();
+  /** Why `x` and `y`, that go on by turns, get something from one cache that goes by who asks first (one-load.ts). `y` undefined: `x` is the function that is run for each of a list. */
+  otherLoad(x: ts.Node, y?: ts.Node): Other | undefined {
+    const parts = (n: ts.Node): ts.Node[] => (y || !isFnNode(n) ? [n] : [n.body!, ...n.parameters]);
+    const memos = (n: ts.Node): Memo[] => parts(n).flatMap((e) => [...(this.of(e).memos ?? [])]);
+    const both = memos(x).filter((m) => !y || memos(y).includes(m));
+    if (!both.length) return undefined;
+    const actor = (n: ts.Node): Actor => ({ at: n, runs: new Set(parts(n).flatMap((e) => [e, ...(this.ran.get(e) ?? [])])) });
+    const mine = actor(x);
+    const other = y ? actor(y) : mine;
+    for (const m of new Set(both)) {
+      const why = this.a.held.notOneLoad(m, mine, other);
+      if (why) return why;
+    }
+    return undefined;
   }
   /**
    * The variables that `n` reads and those that it changes, as `of` has them, without those that only a run of a function below has.
@@ -698,7 +722,10 @@ export class Database {
       if (ts.isTypeNode(x) || ts.isInterfaceDeclaration(x) || ts.isTypeAliasDeclaration(x) || ts.isTypeParameterDeclaration(x) || (ts.isToken(x) && !STILL.has(x.kind) && x.parent && !ts.isExpression(x))) return; // (`async`, `?.`, `=>`: no code)
       if (this.quiet.has(x) || by?.made.has(x)) return;
       const memo = this.memoOf(x);
-      if (memo) return memo.forEach(visit);
+      if (memo) {
+        (own.memos ??= new Set()).add(memo.of);
+        return memo.runs.forEach(visit);
+      }
       if (ts.isCallExpression(x) || ts.isNewExpression(x)) this.call(x, own, n, all);
       else if (ts.isDeleteExpression(x)) this.write(x.expression, "", own, n, all);
       else if (ts.isPrefixUnaryExpression(x) || ts.isPostfixUnaryExpression(x)) {
@@ -754,18 +781,18 @@ export class Database {
    * held.ts follow, and that one load alone fills. Whoever asks first starts that load, and all get what it gives, so it does
    * not show who did: what is done there is what the key and the load do.
    */
-  private memoOf(x: ts.Node): ts.Expression[] | undefined {
+  private memoOf(x: ts.Node): { of: Memo; runs: ts.Expression[] } | undefined {
     const { caches, held } = this.a;
     const c = caches.usedBy(x);
-    if (c && !held.isMemo(c)) return undefined;
-    if (ts.isCallExpression(x)) return c && [...x.arguments];
-    if (ts.isPropertyAccessExpression(x)) return c && [x.expression];
-    if (ts.isBinaryExpression(x)) {
-      const to = skipOuter(x.left);
-      if (c) return [(to as ts.PropertyAccessExpression).expression, x.right];
-      return writeOf(to) !== undefined && ts.isIdentifier(to) && held.isMemo(this.a.declOf(to)) ? [x.right] : undefined;
+    if (c) {
+      if (!held.isMemo(c)) return undefined;
+      if (ts.isCallExpression(x)) return { of: c, runs: [...x.arguments] };
+      if (ts.isPropertyAccessExpression(x)) return { of: c, runs: [x.expression] };
+      return ts.isBinaryExpression(x) ? { of: c, runs: [(skipOuter(x.left) as ts.PropertyAccessExpression).expression, x.right] } : undefined;
     }
-    return ts.isIdentifier(x) && held.isMemo(this.a.declOf(x)) ? [] : undefined;
+    const to = ts.isBinaryExpression(x) && writeOf(skipOuter(x.left)) !== undefined ? skipOuter(x.left) : x;
+    const d = ts.isIdentifier(to) ? this.a.declOf(to) : undefined;
+    return d && held.isMemo(d) ? { of: d as ts.VariableDeclaration, runs: ts.isBinaryExpression(x) ? [x.right] : [] } : undefined;
   }
 
   // ------------------------------------------------------------------------------- what runs where no call names it
@@ -2303,10 +2330,10 @@ export class Database {
     const x = skipOuter(e);
     return isFnNode(x) ? x : ts.isIdentifier(x) || (ts.isPropertyAccessExpression(x) && this.a.declaredAs(x.name).length <= 1) ? this.functionOf(x) : undefined;
   }
-  /** The function that `ids.map(e)` runs, or those that all who call the function around it hand over as `e`, a parameter of it. */
+  /** The function that `ids.map(e)` runs, or those that all who call the function around it hand over as `e`, a parameter of it or a member of one. */
   private callbacks(e: ts.Expression): readonly FnNode[] | undefined {
     const f = this.callback(e);
-    return f ? [f] : this.a.handedTo(e);
+    return f ? [f] : (this.a.handedTo(e) ?? this.a.callbacksOf(e));
   }
   /** Of the language, or of what runs it: `console` and `Buffer` are declared by `@types/node` and the like. */
   private isLibrary(d: ts.Node | undefined): boolean {

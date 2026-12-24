@@ -15,6 +15,7 @@ import ts from "typescript";
 import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { dbTable } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
+import { notOneLoad, type Actor, type Keys, type Other, type Start } from "./one-load.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
 export interface Effects {
@@ -99,7 +100,7 @@ interface Catcher {
   after: () => ReadonlyArray<ts.Node | undefined>;
 }
 /** What a key is made of: text, and names of the function that asks (`id`, `args.id`). */
-type Part = string | { d: ts.Declaration; path: string; e: ts.Expression };
+export type Part = string | { d: ts.Declaration; path: string; e: ts.Expression };
 /** A load as one of its callers asks for it: under which key, and what it runs, its names said by their place in the key. */
 interface Load {
   at: ts.Node;
@@ -232,6 +233,9 @@ function mayThrow(b: ts.Node): boolean {
   return hit;
 }
 
+/** Whether `n` may end the function, or the round of a loop, that it is in. */
+const hasLeave = (n: ts.Node): boolean => !isFnNode(n) && (ts.isReturnStatement(n) || ts.isThrowStatement(n) || ts.isBreakStatement(n) || ts.isContinueStatement(n) || !!ts.forEachChild(n, (x) => hasLeave(x) || undefined));
+
 /** What a reference tests, when it asks whether the slot is empty: the expression to replace and its replacement. */
 export function testOf(r: ts.Expression): { node: ts.Expression; to: "empty" | "full"; strict?: "null" | "undefined" } | undefined {
   const x = outer(r);
@@ -291,6 +295,11 @@ function isClear(parts: readonly Part[], a: Analysis): boolean {
     return kinds[0] !== "text" || !open++;
   });
 }
+/** The same for two names in a key that `isAlike` takes for the same kind. */
+const shapeOf = (p: Exclude<Part, string>, a: Analysis): string => {
+  const kinds = kindsOf(p, a);
+  return kinds.includes("") ? a.checker.typeToString(a.checker.getTypeAtLocation(p.e)) : kinds.sort().join("|");
+};
 /** Whether two keys are made the same way: the same texts, and names of the same kinds between them. */
 function isAlike(x: readonly Part[], y: readonly Part[], a: Analysis): boolean {
   const isSame = (p: Part, q: Part): boolean => {
@@ -524,6 +533,7 @@ export class Held {
     if (!ts.isExpression(n)) return false;
     const x = skipOuter(n);
     if (ts.isPropertyAccessExpression(x) && ts.isCallExpression(x.parent) && x.parent.expression === x) return ["get", "has"].includes(x.name.text) && this.isAsk(x.parent);
+    if (ts.isPropertyAccessExpression(x) && x.name.text === "size" && !this.a.caches.usedBy(x)) return false; // (how many there are)
     const up = outer(x).parent;
     const d = ts.isVariableDeclaration(up) ? up : ts.isBinaryExpression(up) && up.right === outer(x) && GIVES.has(up.operatorToken.kind) ? this.a.declOf(skipOuter(up.left)) : undefined;
     if (d && ts.isVariableDeclaration(d)) return this.refs(d).every((r) => this.isWritten(r) || this.isAlias(r) || this.isStored(r) || this.isAsk(r));
@@ -720,6 +730,78 @@ export class Held {
     if (of.fail || of.problem || of.resets || !of.starts.length) return false;
     const [first, ...others] = of.starts.flatMap((x) => this.begun(x.e));
     return !!first && others.every((x) => this.isTwin(x, first)) && of.sees.every((x) => this.isAsk(x));
+  }
+  /** Why what calls that go on by turns get from such a cache or variable goes by who asks first (one-load.ts); undefined: it does not. */
+  notOneLoad(of: Cache | ts.VariableDeclaration, x: Actor, y: Actor): Other | undefined {
+    const starts: Start[] =
+      "kind" in of
+        ? this.leavesOf(of)!.filter((e) => !isNull(e) && !isUndefined(e)).map((e) => ({ e, on: of }))
+        : of.starts.flatMap((s) => {
+            // (`memo.names` of `memo.names.set(id, p)`, `memo` of `memo.one ??= p` and of `memo[id] = p`.)
+            const to = ts.isCallExpression(s.set) ? skipOuter(s.set.expression) : ts.isBinaryExpression(s.set) ? skipOuter(s.set.left) : undefined;
+            const on = to && (ts.isPropertyAccessExpression(to) || ts.isElementAccessExpression(to)) ? to.expression : undefined;
+            return this.begun(s.e).map((e) => ({ e, ...(s.key ? { key: s.key } : {}), ...(on ? { on } : {}) }));
+          });
+    const partsOf = (e: ts.Expression): Part[] | undefined => {
+      const parts = this.partsOf(e, new Map());
+      return parts && joined(parts);
+    };
+    const keys: Keys = { partsOf, isClear: (parts) => isClear(parts, this.a), shapeOf: (parts) => parts.map((p) => (typeof p === "string" ? JSON.stringify(p) : shapeOf(p, this.a))).join("+"), isApart, namesIn: (n) => this.namesIn(n, true), randomIn: (n) => this.randomIn(n, true) };
+    return notOneLoad(this.a, keys, starts, this.peeksAt(of), x, y);
+  }
+  /** Where such a cache or variable is asked for an entry, and that is not loaded there when there is none: `cache.has(id) ? "asked" : "not yet"`. */
+  private peeksAt(of: Cache | ts.VariableDeclaration): ts.Node[] {
+    const starts = "kind" in of ? [] : of.starts;
+    const sees = ("kind" in of ? this.a.refsOf(of).filter((r) => !this.isWritten(r)) : of.sees).filter(ts.isExpression).map((n) => {
+      const call = ts.isPropertyAccessExpression(n) && ts.isCallExpression(n.parent) && n.parent.expression === n ? n.parent : undefined;
+      return { n, x: call ?? n, by: call ? `${skipOuter((n as ts.PropertyAccessExpression).expression).getText()} ${call.arguments[0]?.getText()}` : n.getText() };
+    });
+    const isSet = (n: ts.Expression): boolean => starts.some((s) => s.set === n) || ("kind" in of && ts.isBinaryExpression(n) && this.a.declOf(skipOuter(n.left)) === of);
+    /** Whether \`n\` loads it whenever it runs, itself or by a function that it calls. */
+    const loads = (n: ts.Node | undefined): boolean => {
+      if (!n) return false;
+      if (ts.isBlock(n)) return n.statements.some((s, i) => loads(s) && n.statements.slice(0, i).every((y) => !hasLeave(y)));
+      if (ts.isVariableStatement(n)) return n.declarationList.declarations.some((d) => loads(d.initializer));
+      if (ts.isExpressionStatement(n) || ts.isReturnStatement(n)) return loads(n.expression);
+      if (!ts.isExpression(n)) return false;
+      const e = skipOuter(n);
+      if (ts.isAwaitExpression(e)) return loads(e.expression);
+      if (ts.isBinaryExpression(e)) return isSet(e) || (e.operatorToken.kind === ts.SyntaxKind.EqualsToken && loads(e.right));
+      return ts.isCallExpression(e) && (isSet(e) || !!this.a.started.touches(e).memos?.has(of));
+    };
+    /** Whether \`x\` is asked for so, and where there is none that is loaded. */
+    const fills = (e: ts.Expression): boolean => {
+      const x = skipOuter(e);
+      const up = outer(x).parent;
+      if (ts.isVariableDeclaration(up)) {
+        const [first] = this.a.refsOf(up).filter((r) => !this.isWritten(r)).sort((p, q) => p.pos - q.pos);
+        return !!first && fnOf(first) === fnOf(x) && fills(first);
+      }
+      const or = this.orOf(x);
+      if (or) return loads(or) || loads(or.right) || starts.some((s) => this.begun(s.e).some((b) => skipOuter(b) === skipOuter(or.right))); // (`const p = cache.get(id) ?? load(id); cache.set(id, p);`)
+      const t = testOf(x);
+      const p = t?.node.parent;
+      if (!t || !p || !(ts.isIfStatement(p) ? p.expression === t.node : ts.isConditionalExpression(p) && p.condition === t.node)) return false;
+      const [then, other] = ts.isIfStatement(p) ? [p.thenStatement, p.elseStatement] : [(p as ts.ConditionalExpression).whenTrue, (p as ts.ConditionalExpression).whenFalse];
+      const [found, none] = t.to === "full" ? [then, other] : [other, then];
+      if (none) return loads(none);
+      if (!found || !ts.isIfStatement(p) || !ts.isBlock(p.parent) || !(ts.isBlock(found) ? leaves(found) : ts.isReturnStatement(found))) return false;
+      const { statements } = p.parent;
+      const rest = statements.slice(statements.indexOf(p) + 1);
+      return rest.some((s, i) => loads(s) && rest.slice(0, i).every((y) => !hasLeave(y)));
+    };
+    // (`pending ??= load(id); return await pending;` too.)
+    const orLoads = ("kind" in of ? this.a.refsOf(of).map((r) => r.parent) : starts.map((s) => s.set)).filter((n): n is ts.BinaryExpression => ts.isBinaryExpression(n) && [ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken].includes(n.operatorToken.kind) && isSet(n)).map((n) => ({ n: n.left as ts.Expression, by: n.left.getText() }));
+    const asks = [...sees.filter(({ x }) => fills(x)), ...orLoads];
+    // (`if (!cache.has(id)) cache.set(id, load(id)); return cache.get(id)!;`: it is there by then.)
+    const blockOf = (n: ts.Node): ts.Node => {
+      const p = n.parent;
+      if (ts.isBlock(p) || isFnNode(p) || ts.isCaseOrDefaultClause(p) || ts.isSourceFile(p)) return p;
+      // (What may not run, or not every time: `if (isOpen) pending ??= load(id);`.)
+      const isMaybe = ts.isIfStatement(p) ? p.expression !== n : ts.isConditionalExpression(p) ? p.condition !== n : ts.isIterationStatement(p, false) || (ts.isBinaryExpression(p) && p.right === n && LOGICAL.has(p.operatorToken.kind));
+      return isMaybe ? n : blockOf(p);
+    };
+    return sees.filter((s) => !asks.some((a) => a.by === s.by && a.n.pos <= s.n.pos && isIn(s.n, blockOf(a.n)))).map((s) => s.n);
   }
   /**
    * Whether a variable is one of those that are followed: it is given what a cache holds, or functions inside the one that
@@ -1876,17 +1958,19 @@ export class Held {
         if (x !== one && !(x.says === one.says && isAlike(x.parts, one.parts, this.a)) && !isApart(x.parts, one.parts)) return `another load may have its key (${this.a.where(x.at)})`;
     return undefined;
   }
-  /** What `n` runs that gives another value each time. */
-  private randomIn(n: ts.Node): ts.Node | undefined {
+  /** What `n` runs that gives another value each time; `clock`: also what time it is. */
+  private randomIn(n: ts.Node, clock = false): ts.Node | undefined {
+    const isOne = (name: string): boolean => RANDOM.test(name) || (clock && name === "now");
     const seen = new Set<ts.Node>([n]);
     for (const f of seen) {
       let hit: ts.Node | undefined;
       const visit = (x: ts.Node): void => {
-        if (ts.isPropertyAccessExpression(x) && RANDOM.test(x.name.text) && !this.a.functionOf(x)) hit = x;
-        if (ts.isElementAccessExpression(x) && ts.isStringLiteralLike(x.argumentExpression) && RANDOM.test(x.argumentExpression.text)) hit = x;
+        if (ts.isPropertyAccessExpression(x) && isOne(x.name.text) && !this.a.functionOf(x)) hit = x;
+        if (clock && ts.isNewExpression(x) && x.expression.getText() === "Date" && !x.arguments?.length) hit = x;
+        if (ts.isElementAccessExpression(x) && ts.isStringLiteralLike(x.argumentExpression) && isOne(x.argumentExpression.text)) hit = x;
         // (`const { random } = Math`, there or in the module.)
         const d = ts.isIdentifier(x) && !hit ? this.a.declOf(x) : undefined;
-        if (d && ts.isBindingElement(d) && RANDOM.test((d.propertyName ?? d.name).getText())) hit = d.propertyName ?? d.name;
+        if (d && ts.isBindingElement(d) && isOne((d.propertyName ?? d.name).getText())) hit = d.propertyName ?? d.name;
         const of = d && ts.isVariableDeclaration(d) && d.initializer ? skipOuter(d.initializer) : undefined;
         if (of && (ts.isPropertyAccessExpression(of) || ts.isIdentifier(of))) seen.add(of); // (`const roll = Math.random`)
         if (!hit) ts.forEachChild(x, visit);
@@ -2093,7 +2177,7 @@ export class Held {
    * The names that `n` has from the functions around it, but the ctx: those of the functions there that it runs too.
    * Undefined when it has a \`this\`.
    */
-  private namesIn(n: ts.Node): Array<{ x: ts.Identifier; d: ts.Declaration }> | undefined {
+  private namesIn(n: ts.Node, withCtx = false): Array<{ x: ts.Identifier; d: ts.Declaration }> | undefined {
     const out: Array<{ x: ts.Identifier; d: ts.Declaration }> = [];
     const seen = new Set<ts.Node>([n]);
     let ok = true;
@@ -2102,7 +2186,7 @@ export class Held {
         if (ts.isTypeNode(x)) return;
         if (x.kind === ts.SyntaxKind.ThisKeyword) ok = false;
         const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
-        if (d && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d) || ts.isFunctionDeclaration(d)) && (ts.isParameter(d) || fnOf(d)) && ![...seen].some((s) => isIn(d, s)) && !this.a.ctxPath(x as ts.Identifier)) {
+        if (d && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d) || ts.isFunctionDeclaration(d)) && (ts.isParameter(d) || fnOf(d)) && ![...seen].some((s) => isIn(d, s)) && (withCtx || !this.a.ctxPath(x as ts.Identifier))) {
           const f = this.a.reassigned(d) ? undefined : ts.isFunctionDeclaration(d) ? d : ts.isVariableDeclaration(d) && d.initializer && isFnNode(skipOuter(d.initializer)) ? skipOuter(d.initializer) : undefined;
           if (f) seen.add(f);
           else out.push({ x: x as ts.Identifier, d });

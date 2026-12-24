@@ -693,7 +693,10 @@ export class Analysis {
     if (isFnNode(d) && !this.fnOfDecl(d)) return { k: "promise", why: `\`${this.nameOf(d)}\` (${this.where(d)}), whose declaration has no body: what runs is not seen`, root: { kind: "async-function", at: e, decl: d } };
     const again = this.reassigned(d) ? { at: d } : this.memberWrites.of(d);
     const what = again?.isAnother ? "whose function may be another: an object that goes by the same type has its own" : "whose function is assigned again";
-    return again ? { ...k, why: `\`${norm(e, 60)}\`, ${what} (${this.where(again.at)})`, io: false } : k;
+    if (again) return { ...k, why: `\`${norm(e, 60)}\`, ${what} (${this.where(again.at)})`, io: false };
+    // `for (const one of fleet) one.berth = still;`, and `one.berth.crane.lift(id)` later.
+    const stop = this.callers.records.stopOf(x);
+    return stop ? { ...k, why: `${k.why}, whose function may be another: what it is a member of is changed, or goes out of sight, at \`${norm(stop, 40)}\` (${this.where(stop)})` } : k;
   }
   private readonly others = new Map<ts.PropertyAccessExpression, readonly FnNode[]>();
   /**
@@ -3190,20 +3193,23 @@ export class Analysis {
         const klass = own.c.mixed ? undefined : this.siteBlock(own.c, own.p, depth);
         return klass ? [{ label: over, klass }] : [];
       }
-      const f = this.callbackOf(fn);
-      if (!f) return opaque(`its callback \`${norm(fn, 40)}\` is not a function the analysis can see`);
-      const c = this.candidateOf(f);
-      if (c && !this.sync.has(f)) return [{ label: over, klass: { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c } }];
-      if (!c && (isAsync(f) || promiseReturn(f))) return [{ label: over, klass: { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } }];
-      const bad = c ? this.handsOn(f) : this.badReturn(f, depth);
-      if (bad) return [{ label: `${over}, whose callback returns`, klass: bad }];
-      if (ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "flatMap") {
-        for (const r of this.returnsOf(f)) {
-          const x = r && skipOuter(r);
-          const flat = !!x && (ts.isArrayLiteralExpression(x) || (ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression) && ["map", "flatMap"].includes(x.expression.name.text)));
-          if (!flat) return opaque(`its callback returns \`${r ? norm(r, 40) : "nothing"}\`, not an array literal or \`.map\` (flattened once synchronous)`);
-          const inner = this.allBlocks(x!, depth + 1);
-          if (inner.length) return inner;
+      // (`list.map(input.visible)`: each of those that the callers put there.)
+      const fns = this.callbacksOf(fn);
+      if (!fns) return opaque(`its callback \`${norm(fn, 40)}\` is not a function the analysis can see`);
+      for (const f of fns) {
+        const c = this.candidateOf(f);
+        if (c && !this.sync.has(f)) return [{ label: over, klass: { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c } }];
+        if (!c && (isAsync(f) || promiseReturn(f))) return [{ label: over, klass: { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } }];
+        const bad = c ? this.handsOn(f) : this.badReturn(f, depth);
+        if (bad) return [{ label: `${over}, whose callback returns`, klass: bad }];
+        if (ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "flatMap") {
+          for (const r of this.returnsOf(f)) {
+            const x = r && skipOuter(r);
+            const flat = !!x && (ts.isArrayLiteralExpression(x) || (ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression) && ["map", "flatMap"].includes(x.expression.name.text)));
+            if (!flat) return opaque(`its callback returns \`${r ? norm(r, 40) : "nothing"}\`, not an array literal or \`.map\` (flattened once synchronous)`);
+            const inner = this.allBlocks(x!, depth + 1);
+            if (inner.length) return inner;
+          }
         }
       }
       return [];
@@ -4269,4 +4275,4 @@ export class Analysis {
   }
 }
 /** An argument that is there: not `undefined`, by its name. */
-const isGiven = (e: ts.Expression | undefined): boolean => !!e && !(ts.isIdentifier(skipOuter(e)) && (skipOuter(e) as ts.Identifier).text === "undefined");
+export const isGiven = (e: ts.Expression | undefined): boolean => !!e && !(ts.isIdentifier(skipOuter(e)) && (skipOuter(e) as ts.Identifier).text === "undefined");

@@ -43,6 +43,10 @@ const ONE_OF_LIST = new Set(["at", "pop", "shift"]);
 const WRITES = new Set(["push", "unshift", "splice", "set", "add", "assign", "defineProperty", "fill", "reverse", "sort", "copyWithin", "delete", "clear"]);
 /** What every object has and gives nothing of it. (`valueOf` gives it whole.) */
 const TELLS = new Set(["hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toString", "toLocaleString"]);
+/** Members that the language calls itself, on the object that has them (with those of every object). */
+const BY_LANGUAGE = new Set(["then", "toJSON", "next", "return", "throw"]);
+/** `f.call(on)`: the `this` is said there. */
+const OF_FUNCTIONS = new Set(["call", "apply", "bind"]);
 const DEPTH = 10;
 /** How many are asked for on the way to one: past it the language itself may run out of room. */
 export const MOST_DEEP = 500;
@@ -181,6 +185,35 @@ export class Records {
     return out;
   }
 
+  private called: { names: Set<string>; open: boolean } | undefined;
+  /**
+   * Whether what an object has under `name` may be called on that object, which is its `this` then: the app calls a member of
+   * that name, on whatever it is, or one of a name that is not known; or the language does (`then`, `toString`). An object that
+   * other code is given is not followed at all, and neither is one that is given as a `this`.
+   */
+  isCalledOn(name: Key): boolean {
+    if (!isName(name) || name in Object.prototype || BY_LANGUAGE.has(name)) return true;
+    if (!this.called) {
+      const called: { names: Set<string>; open: boolean } = (this.called = { names: new Set(), open: false });
+      const visit = (n: ts.Node): void => {
+        if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+          const x = outerOf(n);
+          const p = x.parent;
+          if (((ts.isCallExpression(p) || ts.isPropertyAccessExpression(p)) && p.expression === x && (ts.isCallExpression(p) || OF_FUNCTIONS.has(p.name.text))) || (ts.isTaggedTemplateExpression(p) && p.tag === x)) {
+            if (ts.isPropertyAccessExpression(n)) called.names.add(n.name.text);
+            else {
+              const t = this.a.checker.getTypeAtLocation(n.argumentExpression);
+              for (const u of t.isUnion() ? t.types : [t]) u.isStringLiteral() ? called.names.add(u.value) : (called.open ||= !(u.flags & ts.TypeFlags.NumberLike));
+            }
+          }
+        }
+        ts.forEachChild(n, visit);
+      };
+      this.a.eachFile(visit);
+    }
+    return this.called.open || this.called.names.has(name);
+  }
+
   /** Every place the function at `path` in what a parameter gets ends. */
   endsOf(param: ts.ParameterDeclaration, path: Path): readonly End[] {
     const walk = new Walk(this, this.a, this.runs);
@@ -286,11 +319,29 @@ export class Records {
   }
   /** `calledAt` for what is followed while another is asked for: none, where all that is known so far is that it goes round. */
   valuesSoFar(callee: ts.Expression, path: Path = []): readonly FnNode[] | undefined {
+    const before = this.stop;
+    this.stop = undefined;
     let out: readonly FnNode[] | undefined;
     const isCut = this.knots.isCut(() => void (out = this.values(callee, path)));
+    this.stop = before ?? (out ? undefined : this.stop);
     return out?.length || isCut ? out : undefined;
   }
+  /** Where what has the member is changed, or goes out of sight: of what is asked for now, and of each callee that has no answer by it. */
+  private stop: ts.Node | undefined;
+  private readonly stops = new Map<ts.Expression, ts.Node>();
+  private readonly changedAt = new Map<ts.Node, ts.Node>();
+  /** Where `calledAt` stopped, for a callee that it had no answer for. */
+  stopOf(callee: ts.Expression): ts.Node | undefined {
+    return this.stops.get(skipOuter(callee));
+  }
   private values(e: ts.Expression, path: Path): readonly FnNode[] | undefined {
+    const out = this.valuesAt(e, path);
+    if (out) return out;
+    const x = skipOuter(e);
+    if (!path.length && this.stop) this.stops.set(x, this.stop);
+    return undefined;
+  }
+  private valuesAt(e: ts.Expression, path: Path): readonly FnNode[] | undefined {
     const x = skipOuter(e);
     if (isFnNode(x)) return path.length ? undefined : [x];
     if (path.length > DEPTH) return undefined;
@@ -304,7 +355,11 @@ export class Records {
       if (this.a.followed >= WORK) this.a.tooFar ??= x;
       const fns = this.a.followed >= WORK ? undefined : this.valuesOf(x, path);
       if (fns) for (const f of fns) found.add(f);
-      else found.add(OTHER);
+      else {
+        found.add(OTHER);
+        // (`{ ...row, desk: theirs(ctx) }`: what it is a member of is not seen.)
+        if (path.length && ts.isCallExpression(x)) this.stop ??= x;
+      }
     });
     this.depth--;
     return all.has(OTHER) ? undefined : ([...all] as FnNode[]);
@@ -320,9 +375,11 @@ export class Records {
     if (ts.isObjectLiteralExpression(x)) {
       const [k, ...rest] = path;
       if (k === undefined || k === ITEM || !this.keepsOwn(x, k)) return undefined;
+      if (x.properties.some((p) => p.name && keyOf(p.name) === "__proto__")) return undefined;
+      // (`{ ...row, slip }`: whatever `row` has under that name, this is what is there. Not `{ slip, ...row }`.)
+      const own = x.properties.findLastIndex((p) => !ts.isSpreadAssignment(p) && !ts.isAccessor(p) && keyOf(p.name) === k);
       return all(
-        x.properties.map((p) => {
-          if (p.name && keyOf(p.name) === "__proto__") return undefined;
+        x.properties.slice(Math.max(own, 0)).map((p) => {
           if (ts.isSpreadAssignment(p)) return to(p.expression, path);
           const key = keyOf(p.name);
           if (!fits(k, key)) return [];
@@ -338,7 +395,16 @@ export class Records {
       const spread = x.elements.findIndex(ts.isSpreadElement);
       return k === undefined ? undefined : all(x.elements.map((y, i) => (ts.isSpreadElement(y) ? to(y.expression, [ITEM, ...rest]) : typeof k === "string" && k !== String(i) && (spread < 0 || i < spread) ? [] : to(y, rest))));
     }
+    // `await Promise.all(rows.map(async (row) => ({ … })))`
+    if (ts.isAwaitExpression(x)) {
+      const all = skipOuter(x.expression);
+      const list = ts.isCallExpression(all) && this.isAll(all) ? skipOuter(all.arguments[0]!) : undefined;
+      return list && ts.isCallExpression(list) && this.eachOf(list, 0) === "map" ? this.elements(list, path, true) : undefined;
+    }
     if (ts.isCallExpression(x)) {
+      const method = this.eachOf(x, 0);
+      if (method === "map") return this.elements(x, path, false);
+      if (method === "filter" && isElement(path[0])) return to(this.listOf(x), [ITEM, ...path.slice(1)]);
       const of = objectStatic(x);
       const arg = x.arguments[0];
       if (!of) {
@@ -383,11 +449,35 @@ export class Records {
       v = v.parent.parent;
     }
     if (ts.isParameter(v)) return this.given(v, d, [...keys, ...path]);
-    if (!ts.isVariableDeclaration(v) || !ts.isVariableDeclarationList(v.parent) || this.references.isWritten(d)) return undefined;
+    if (!ts.isVariableDeclaration(v) || !ts.isVariableDeclarationList(v.parent) || this.references.isWritten(d)) return void (this.stop ??= path.length ? v : undefined);
     const from = ts.isForOfStatement(v.parent.parent) ? v.parent.parent.expression : v.initializer;
     if (!from) return undefined;
     const p: Key[] = [...(ts.isForOfStatement(v.parent.parent) ? [ITEM as Key] : []), ...keys, ...path];
     return p.length && !this.intact(d, path) ? undefined : to(from, p);
+  }
+  /** The method that gives each element of an array to its argument `i`: none for what is no array by its type. */
+  eachOf(call: ts.CallExpression, i: number): string | undefined {
+    const callee = skipOuter(call.expression);
+    return i === 0 && ts.isPropertyAccessExpression(callee) && EACH.has(callee.name.text) && this.callsBack(call, 0) && this.isArray(callee.expression) ? callee.name.text : undefined;
+  }
+  private listOf(call: ts.CallExpression): ts.Expression {
+    return (skipOuter(call.expression) as ts.PropertyAccessExpression).expression;
+  }
+  private isArray(e: ts.Expression): boolean {
+    const t = this.a.checker.getApparentType(this.a.checker.getTypeAtLocation(e));
+    return (t.isUnion() ? t.types : [t]).every((u) => this.a.checker.isArrayType(u) || this.a.checker.isTupleType(u));
+  }
+  /** `Promise.all(list)`, whose result has what the elements give. */
+  isAll(call: ts.CallExpression): boolean {
+    return call.arguments.length === 1 && !ts.isSpreadElement(call.arguments[0]!) && this.a.promiseStatic(call) === "all";
+  }
+  /** Those in the elements that `list.map(fn)` makes, by what `fn` returns. (`isAwaited`: what an async one gives is waited for.) */
+  private elements(call: ts.CallExpression, path: Path, isAwaited: boolean): readonly FnNode[] | undefined {
+    const [k, ...rest] = path;
+    const fns = isElement(k) && rest.length ? this.valuesSoFar(call.arguments[0]!) : undefined;
+    if (!fns || fns.some((f) => f.asteriskToken || (isAsyncFn(f) && !isAwaited))) return undefined;
+    const found = fns.flatMap((f) => this.a.returnsOf(f)).map((r) => (r ? this.values(r, rest) : []));
+    return found.every((x) => x) ? found.flatMap((x) => x!) : undefined;
   }
   /** Those at `path` in what every call gives the parameter `v`: `desk.seats()`, of `(ctx: QueryCtx, desk: Desk) => …`. (`d`: the name that has it.) */
   private given(v: ts.ParameterDeclaration, d: ts.Declaration, path: Path): readonly FnNode[] | undefined {
@@ -401,7 +491,14 @@ export class Records {
     const ends = this.ends(f);
     const all = !!own && !this.ran.has(f) && ends.every((e) => {
       const call = e.at.parent;
-      if (!e.call || !ts.isCallExpression(call) || call.expression !== e.at || call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
+      if (!e.call || !ts.isCallExpression(call)) return false;
+      // `rows.map((row) => serve(ctx, row.slip))`
+      if (call.expression !== e.at) {
+        const each = i === 0 && this.eachOf(call, call.arguments.indexOf(e.at as ts.Expression)) ? this.values(this.listOf(call), [ITEM, ...path]) : undefined;
+        out.push(...(each ?? []));
+        return !!each;
+      }
+      if (call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
       const fns = call.arguments[i] ? this.values(call.arguments[i]!, path) : [];
       out.push(...(fns ?? []));
       return !!fns;
@@ -418,8 +515,10 @@ export class Records {
    * change: `desk.cache.rows.set(id, …)`, of `{ seats: () => …, cache }`.)
    */
   private intact(d: ts.Declaration, path: Path): boolean {
-    const open = path.findIndex((k) => typeof k !== "string");
-    return !this.changes(d, [...(open < 0 ? path : path.slice(0, open)), DEEP]).size;
+    const open = path.findIndex((k) => k === ANY || k === DEEP);
+    if (!this.changes(d, [...(open < 0 ? path : path.slice(0, open)), DEEP]).size) return true;
+    this.stop ??= this.changedAt.get(d);
+    return false;
   }
   /** What changes there (`OTHER`), and whether what `d` has goes back to those who call the function it is in (`BACK`). */
   changes(d: ts.Declaration, path: Path): ReadonlySet<FnNode | Change> {
@@ -439,7 +538,8 @@ export class Records {
       const walk = new Walk(this, this.a, () => false, true);
       follow(walk);
       if (walk.isBack) found.add(BACK);
-      if (walk.ends.some((e) => !e.call)) found.add(OTHER);
+      const lost = walk.ends.find((e) => !e.call);
+      if (lost) found.add(OTHER), this.changedAt.set(n, lost.at);
     });
     this.depth--;
     return all.has(OTHER) ? all : NONE;
@@ -589,24 +689,24 @@ class Walk {
       const t = this.a.checker.getTypeAtLocation(e);
       // (Not of the function that is followed: it is where it was already.)
       if (!ts.isSpreadAssignment(p) && path[0] === keyOf(p.name)) continue;
-      const held = ts.isSpreadAssignment(p) ? t.getProperties().filter((s) => s.name !== path[0]).map((s) => this.a.checker.getTypeOfSymbolAtLocation(s, e)) : [t];
-      // (`{ check: tools.check }` of an `any`, `...tools`: which function it is, if it is one, no type says.)
-      if (held.some((h) => h.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || t.flags & ts.TypeFlags.Any) {
-        const fns = ts.isSpreadAssignment(p) ? undefined : this.r.valuesSoFar(e);
+      const isAny = (h: ts.Type): boolean => !!(h.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown));
+      const partsOf = (h: ts.Type): readonly ts.Type[] => (h.isUnion() ? h.types : [h]);
+      /** What may be a function there: under `name`, or under any, in a spread of which no type says what it has. */
+      const held: Array<{ name: Key; t: ts.Type }> = !ts.isSpreadAssignment(p)
+        ? [{ name: keyOf(p.name), t }]
+        : isAny(t) ? [{ name: ANY, t }] : partsOf(t).flatMap((u) => u.getProperties()).filter((s) => s.name !== path[0]).map((s) => ({ name: s.name, t: this.a.checker.getTypeOfSymbolAtLocation(s, e) }));
+      for (const { name, t: h } of held) {
+        // (What nothing calls on the object that has it has another `this`, or none.)
+        if (!this.r.isCalledOn(name)) continue;
+        // (What a library gives knows nothing of the app's objects.)
+        const own = partsOf(h).flatMap((u) => u.getCallSignatures()).flatMap((s) => (s.declaration && this.a.inProject(s.declaration) ? [s.declaration] : []));
+        const written = own.filter((d): d is FnNode => isFnNode(d) && !!d.body);
+        written.forEach(of);
+        if (!isAny(h) && written.length === own.length) continue;
+        // (`{ check: tools.check }` of an `any`, `{ check: step }` where only its type is known, `...tools`.)
+        const fns = !ts.isSpreadAssignment(p) ? this.r.valuesSoFar(e) : typeof name === "string" ? this.r.valuesSoFar(e, [name]) : undefined;
         if (fns) fns.forEach(of);
         else if (this.a.caches.anyThis(typeof path[0] === "string" ? path[0] : undefined)) this.lost(p);
-      }
-      for (const h of held) for (const u of h.isUnion() ? h.types : [h]) for (const s of u.getCallSignatures()) {
-        const d = s.declaration;
-        // (What a library gives knows nothing of the app's objects.)
-        if (!d || !this.a.inProject(d)) continue;
-        if (isFnNode(d) && d.body) of(d);
-        else {
-          // `{ check: step }` where only its type is known.
-          const fns = ts.isSpreadAssignment(p) ? undefined : this.r.valuesSoFar(e);
-          if (fns) fns.forEach(of);
-          else if (this.a.caches.anyThis(typeof path[0] === "string" ? path[0] : undefined)) this.lost(p);
-        }
       }
     }
   }
@@ -652,7 +752,7 @@ class Walk {
     if (ts.isSpreadElement(p) && ts.isArrayLiteralExpression(p.parent)) return on(p.parent, isIndex(path[0]) ? [ITEM, ...path.slice(1)] : path);
     if (ts.isReturnStatement(p) || (isFnNode(p) && p.body === x)) return this.returned(isFnNode(p) ? p : enclosing(p), x, path);
     if (ts.isForOfStatement(p) && p.expression === x) {
-      const one = path[0] === ITEM ? path.slice(1) : deep ? path : undefined;
+      const one = path[0] === ITEM || isIndex(path[0]) ? path.slice(1) : deep ? path : undefined;
       return one && ts.isVariableDeclarationList(p.initializer) ? this.named(p.initializer.declarations[0]!.name, one) : this.lost(x);
     }
     if (ts.isExportAssignment(p)) return this.uses(p, path);
@@ -751,6 +851,8 @@ class Walk {
     const helper = i === 0 ? this.a.exportOf(callee) : undefined;
     if (helper?.module === "convex-helpers/server/customFunctions" && helper.name === "customCtxAndArgs") return this.follow(call, path);
     if (helper?.module === "convex-helpers/server/customFunctions" && helper.name === "customCtx" && !path.length) return this.follow(call, ["input"]);
+    // (One object in each element: `Promise.all(rows.map(async (row) => ({ ...row, slip })))`.)
+    if (i === 0 && path[0] === ITEM && isName(path[1]) && this.r.isAll(call)) return this.follow(call, path);
     const of = objectStatic(call);
     if (of && i === 0) {
       if (of === "keys") return undefined;
@@ -825,6 +927,8 @@ class Walk {
       for (const e of this.r.endsWith(fn, path[0])) {
         const p = e.at.parent;
         if (e.call && ts.isCallExpression(p) && p.expression === e.at) this.follow(p, path);
+        // `rows.map((row) => ({ ...row, slip }))`: in each element of what it gives.
+        else if (e.call && ts.isCallExpression(p) && isName(path[0]) && this.r.eachOf(p, p.arguments.indexOf(e.at as ts.Expression)) === "map") this.follow(p, [ITEM, ...path]);
         else if (e.call || !this.r.isHook(fn, e.at, path)) this.lost(x);
       }
     });
@@ -869,6 +973,8 @@ class Walk {
 
 const isIn = (n: ts.Node, outer: ts.Node): boolean => n.getSourceFile() === outer.getSourceFile() && n.pos >= outer.pos && n.end <= outer.end;
 const isIndex = (k: Key | undefined): boolean => typeof k === "string" && /^\d+$/.test(k);
+/** An element of a list, whichever or by its index. */
+const isElement = (k: Key | undefined): boolean => k === ITEM || k === ANY || isIndex(k);
 /** A member of an object, and none that a list, a Promise or a function of the language may have. */
 const isName = (k: Key | undefined): k is string => typeof k === "string" && !isIndex(k) && !(k in Promise.prototype) && !(k in Function.prototype);
 /** What is asked for by what it declares: a constant, a parameter. */
