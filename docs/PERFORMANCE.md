@@ -374,9 +374,33 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 
 - **The schema check is not what a wake pays.** With an unchanged schema it takes 0 to 2 ms at every size. At 271 tables the engine (tables, codecs, functions) is 5 to 10 ms of the wake, and what comes before the constructor 6 to 7.
 - **Evaluating the Worker is the largest part of a start with 271 tables**, and it is paid once per isolate, by whichever request comes first.
-- **A deploy that changes the schema is paid by each shard's first request.** Creating or altering tables is 98 of the 123 ms, and 362 of the 452 ms of a new shard. The new indexes were not built by that wake: the first query on one answered `IndexNotReady` in 24 of 24 shards at every size (#503).
+- **A deploy that changes the schema is paid by each shard's first request.** Creating or altering tables is 98 of the 123 ms, and 362 of the 452 ms of a new shard. The new indexes were not built by that wake: the first query on one answered `IndexNotReady` in 24 of 24 shards at every size. Since #503 it answers ("Small indexes in the migration" below).
 - **The two slow rows are the least certain.** In an earlier run of the same bench on the same laptop, with the largest app, a new shard took 303 ms and the wake after the deploy 357.
 - **What the pre-warm does about it** (#243): the Worker wakes the tenant's shard when it hands out a JWT, in `waitUntil`. The wake is as long as before, but it runs while the token travels to the client and the first query comes back. A laptop has no network for the wake to hide behind, so what a user gains was measured on Cloudflare ([R30](spikes/remote/prewarm-shipped-r30.md), a small app, one place in South America, shards in eastern North America). A new client that learns its shard from the token gets its first value 14 ms sooner (95 % interval 4 to 25): the cold penalty goes from 65 to 51 ms. It is **not halved**. A client that knows its shard gains nothing: its penalty is 6 to 7 ms either way.
+
+## Small indexes in the migration (#503, local)
+
+> The engine in a Durable Object (workerd through Miniflare, SQLite on disk), one run under the heavy lock (load average 5 at the start). A shard with rows, then `migrate()` to a schema with new indexes, with the runtime's budget (2,000 rows, 2 MiB over all the indexes) and without it. Milliseconds, median (range) of 7. "Durable" is until the storage confirmed the commit, with the mark that is stored before a build. Command: `bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/index-build.ts`; evidence: `docs/spikes/local-bench/evidence/index-build.json`.
+
+| New index over | every index staged | built by the migration | durable |
+|---|---|---|---|
+| 1 row | 1 (1–1) | 1 (1–2) | 1 → 1 |
+| 100 small rows | 1 (0–1) | 2 (2–2) | 1 → 2 |
+| 1,995 small rows (the budget in rows) | 2 (1–2) | 19 (18–22) | 2 → 21 |
+| 1,995 rows of 1 KB (the budget in rows and in bytes) | 4 (3–4) | 42 (39–47) | 4 → 61 |
+| 400 rows of 4 KB | 1 (1–2) | 14 (12–18) | 2 → 24 |
+| 2 rows of 1 MB | 1 (1–2) | 7 (6–19) | 2 → 22 |
+| 1,995 small rows, aggregate with a group each | 1 (0–1) | 38 (34–39) | 1 → 40 |
+| 1,995 small rows, search | 1 (0–2) | 11 (9–12) | 1 → 12 |
+| 90 rows of 4 KB, search | 1 (1–1) | 19 (19–20) | 1 → 22 |
+| 9 rows of 4 KB, trigram search | 1 (1–1) | 10 (10–12) | 1 → 12 |
+| 100 tables of 1 row | 76 (71–97) | 100 (96–115) | 77 → 102 |
+
+- **The most a full budget adds is some 40 ms** to the request that wakes the shard, once per deploy that adds an index (57 ms until it is durable). The target was 100 ms.
+- **No kind costs far more than a plain index**: a byte counts 5 times for search and 50 times for trigrams, so fewer of them fit.
+- **The first query after the deploy answers.** The bench of "A cold shard" on this version (an index more on 5 tables of 200 rows; `evidence/cold-shard-503.json`, `STARTS=2`): the first query on a new index answered in 24 of 24 shards at each of the three app sizes, where all of them gave `IndexNotReady` before. The wake that migrates took 20 (17–24), 29 (23–41) and 79 ms (63–108) with 5, 27 and 271 tables. The earlier run had 19, 26 and 123 under a higher load, so the two do not show what the build costs; the table above does.
+- **Past the budget nothing changes**: three times the rows takes 3 ms with and without it, and 30 rows of 1 MB take 9.
+- **Not measured:** the same on Cloudflare. An earlier try on a busy laptop (load average 22; its evidence was not kept) had plain indexes at 1.5 to 2 times these numbers, and search far noisier, above the target (158 to 272 ms).
 
 ## Reproducing
 
