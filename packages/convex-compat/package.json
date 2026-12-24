@@ -1,7 +1,7 @@
 {
   "name": "@freecorps/ember-convex-compat",
   "version": "0.11.0",
-  "description": "Convex's client names (convex/react, convex/browser, convex/server, convex/values, @convex-dev/react-query) over Ember, for apps on their way from Convex.",
+  "description": "Convex's client names (convex/react, convex/browser, convex/server, convex/values, @convex-dev/react-query, @convex-dev/better-auth) over Ember, for apps on their way from Convex.",
   "keywords": [
     "ember",
     "convex",
@@ -47,6 +47,21 @@
       "@freecorps/ember-source": "./src/values.ts",
       "types": "./dist/values.d.ts",
       "default": "./dist/values.js"
+    },
+    "./better-auth/react-start": {
+      "@freecorps/ember-source": "./src/better-auth/react-start.ts",
+      "types": "./dist/better-auth/react-start.d.ts",
+      "default": "./dist/better-auth/react-start.js"
+    },
+    "./better-auth/react": {
+      "@freecorps/ember-source": "./src/better-auth/react.ts",
+      "types": "./dist/better-auth/react.d.ts",
+      "default": "./dist/better-auth/react.js"
+    },
+    "./better-auth/client/plugins": {
+      "@freecorps/ember-source": "./src/better-auth/client/plugins.ts",
+      "types": "./dist/better-auth/client/plugins.d.ts",
+      "default": "./dist/better-auth/client/plugins.js"
     }
   },
   "files": [
@@ -67,11 +82,16 @@
     "@freecorps/ember-values": "workspace:*"
   },
   "devDependencies": {
+    "@convex-dev/better-auth": "0.13.1",
+    "@freecorps/ember-auth": "workspace:*",
     "@freecorps/ember-react-query": "workspace:*",
     "@tanstack/react-query": "5",
+    "@tanstack/react-start": "1.170.3",
+    "@tanstack/start-server-core": "1.170.1",
     "@testing-library/react": "^16.3.3",
     "@types/react": "19",
     "@types/react-dom": "19",
+    "better-auth": "~1.7.28",
     "convex": "1.52.0",
     "esbuild": "0.28.2",
     "happy-dom": "^21.0.4",
@@ -80,11 +100,15 @@
     "typescript": "^5.9.3"
   },
   "peerDependencies": {
+    "@freecorps/ember-auth": "workspace:^",
     "@freecorps/ember-react-query": "workspace:^",
     "@tanstack/react-query": ">=5.89.0",
     "react": ">=18"
   },
   "peerDependenciesMeta": {
+    "@freecorps/ember-auth": {
+      "optional": true
+    },
     "@freecorps/ember-react-query": {
       "optional": true
     },
