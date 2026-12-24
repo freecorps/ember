@@ -18,7 +18,6 @@ const lazy = <T>(load: () => Promise<T>) => { const get = () => load(); function
 const eager = <T>(load: () => Promise<T>) => { const p = load(); return () => p; };
 const early = <T>(load: () => Promise<T>) => { const get = () => load(); void get(); return get; };
 const desk = (ctx: any) => ({ seats: once(async () => { await wait(); await ctx.db.insert("audit", { by: "seats" }); }) });
-const watched = <R extends object>(reader: R): R => new Proxy(reader, { get: (of, key) => Reflect.get(of, key) });
 const titles = async (ctx: QueryCtx) => (await ctx.db.query("docs").collect()).map((d) => d.body);
 `;
 const ROW = `await ctx.db.insert("audit", { by: "row" });`;
@@ -81,7 +80,6 @@ const FINE: Array<[what: string, body: string]> = [
   ["what a helper answers", "const all = await titles(ctx); void send(all); void send(all.length);"],
   ["a function that has no ctx", `const twice = async (x: string) => { await wait(); return x + x; }; void twice(id); void wait().then(() => id);`],
   ["a function that is kept for later", `const seats = once(async () => { await wait(); ${ROW} }); const l = lazy(async () => { await wait(); ${ROW} }); void typeof seats; void typeof l.get; void typeof desk(ctx).seats;`],
-  ["what wraps the ctx's db", `const db = watched(ctx.db); const of = { db: watched(ctx.db), spent: () => 1 }; void of.spent(); void typeof db;`],
   ["what gives no Promise", "void ctx; void ctx.db; void plain(ctx); plain(ctx.db);"],
 ];
 describe("what is not", () => {
@@ -95,6 +93,13 @@ describe("what is not", () => {
     expect(items(a.r, `fine${i}`)).toEqual([]);
     expect(a.r.outputs["b.ts"]).toMatch(new RegExp(`export const fine${i} = mutation\\(\\{ args: [^\\n]* handler: \\(ctx`));
     expect(holes({ fine: out[`fine${i}`]! })).toEqual({});
+  });
+  it("what stays as it was, and gives by its type no Promise", async () => {
+    const watched = `const watched = <R extends object>(reader: R, seen: { n: number }): R => new Proxy(reader, { get(of, key) { const f = (of as any)[key]; return typeof f !== "function" ? f : (...a: any[]) => { const r = f.apply(of, a); return r instanceof Promise ? r.then((x) => { seen.n += 1; return x; }) : watched(r, seen); }; } });`;
+    const desk = "const desk = (ctx: QueryCtx) => { const seen = { n: 0 }; return { db: watched(ctx.db, seen), spent: () => seen.n }; };";
+    const a = await app("left-watched", `${HEAD}${watched}\n${desk}\nexport const spent = query({ args: { id: v.id("docs") }, handler: async (ctx) => { const { db, spent } = desk(ctx); return [typeof db, spent()]; } });\n`);
+    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    expect(holes(await compare(a, [{ fn: "spent", kind: "query" }]))).toEqual({});
   });
   it("`runAfter` and `getUrl` that are not awaited", async () => {
     const { r } = await app("left-scheduler", `${HEAD}import { internal } from "./_generated/api";\n${handler("mutation", "later", `void ctx.scheduler.runAfter(0, internal.b.go, {}); ctx.storage.getUrl("k" as any);`)}export const go = internalQuery({ args: {}, handler: async () => null });\n`, {}, true);
