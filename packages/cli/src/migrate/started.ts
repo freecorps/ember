@@ -811,6 +811,11 @@ export class StartedCalls {
       if (this.a.sync.has(root.node)) this.a.find(n, "review", "parallel-writes", `${root.name}: \`${norm(n, 60)}\` and \`${norm(x, 60)}\` add to one \`Set\` (${this.a.where(set)}): in Convex they go on by turns, and now all that the first adds comes before what the second adds. It holds the same; check that nothing depends on its order`);
     const say = (root: Candidate, at: ts.Node, code: string, what: string): void => void (this.a.sync.has(root.node) && this.a.find(at, "review", code, `${root.name}: ${what}`));
     for (const [list, { root, shared }] of this.shared) for (const { read, table, isWrite } of shared) {
+      const component = table.startsWith("_component:") ? table.slice("_component:".length) : undefined;
+      if (component) {
+        say(root, read, "parallel-writes", `each item of \`${norm(list, 40)}\` calls ${component} more than once, or after a wait that not all of them have${read === list ? "" : ` (\`${norm(read, 60)}\`)`}: in Convex they go on by turns, one step at each \`await\`, and now each ends before the next begins, so another item may be the one that gets what is left of a limit, or comes first. Check that this is what is meant`);
+        continue;
+      }
       const t = table === "*" ? "a table that is not known here" : `\`${table}\``;
       say(root, read, "parallel-writes", isWrite
         ? `\`${norm(read, 60)}\` changes a row of ${t} for each item of \`${norm(list, 40)}\`, by an id that two of them may have: in Convex they go on by turns, and now each ends before the next begins, so the last of the list has the last word. Check that this is what is meant`

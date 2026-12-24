@@ -3,9 +3,10 @@
 // `db`, a Promise in an action). All of it by component-entries.ts, which is read from the entries.
 
 import ts from "typescript";
-import { keyOf, norm, skipOuter, type Analysis, type Finding, type FnNode, type Klass } from "./analyze.ts";
+import { keyOf, lastOf, norm, outerOf, skipOuter, type Analysis, type Finding, type FnNode, type Klass } from "./analyze.ts";
 import { COMPONENT_CALLBACKS } from "./apis.ts";
 import { COMPONENT_ENTRIES } from "./component-entries.ts";
+import { ComponentOptions, readme } from "./component-options.ts";
 import type { ConvexAppConfig, EmberInstall, InstalledComponent } from "./env.ts";
 
 /**
@@ -15,10 +16,18 @@ import type { ConvexAppConfig, EmberInstall, InstalledComponent } from "./env.ts
 export type EntryCall = "promise" | "value" | { ctx: number; writes: boolean };
 /** A name that an entry exports: a type alone, a class by its members, or a value. */
 export type EntryName = "type" | EntryCall | { class: Readonly<Record<string, EntryCall>> };
+/**
+ * What an option may be: `1`: anything its type allows; a list: one of these values; an object: its options, by their names, or
+ * under `"*"` those of each element of a list, or of each value of a record.
+ */
+export type OptionShape = 1 | ReadonlyArray<string | number | boolean> | { readonly [name: string]: OptionShape };
 export interface ComponentEntry {
   /** The Ember package. */
   to: string;
-  component: { export: string; name: string; functions: Readonly<Record<string, readonly string[]>> };
+  /** What a function, a method (`Workpool.enqueueAction`) or a constructor (`Workpool`) takes, by argument; undefined: no options. */
+  options: Readonly<Record<string, ReadonlyArray<OptionShape | undefined>>>;
+  /** Its functions that have Convex's arguments and result, by module: the fields each takes. */
+  component: { export: string; name: string; functions: Readonly<Record<string, Readonly<Record<string, OptionShape>>>> };
   /** By the entry's path in the package (`/convex`). */
   paths: Readonly<Record<string, Readonly<Record<string, EntryName>>>>;
 }
@@ -80,40 +89,113 @@ export function entryFindings(used: ReadonlyMap<string, { file: string; line: nu
     return { ...at, severity: "review", code: "component-entry", message: `${from} is ${to}/convex now: add ${to} to package.json, and read "Coming from Convex" in its README, which says what is not as in Convex (${readmeUrl(to)})` };
   });
 }
-/** What is said of the uses of a component's classes: a method that the entry has not. */
+/** What is said of the uses of a component's classes and functions, wherever they are: queries, mutations and actions. */
 export function entryItems(a: Analysis): void {
+  const options = new ComponentOptions(a);
+  const callbacks = COMPONENT_CALLBACKS.filter((c) => c.ctx && a.components.used(c.module));
+  /** A method that takes a function of a query or a mutation, on what is not followed: that function stays as it is. */
+  const unfollowed = (n: ts.PropertyAccessExpression | ts.ElementAccessExpression): void => {
+    const name = memberName(n);
+    if (name === undefined && a.components.madeOf(n.expression)) return a.find(n, "manual", "unread-handler", `\`${norm(n, 60)}\`: which method of the component it is is not read here. Write its name out`);
+    const spec = callbacks.find((c) => c.call === name);
+    if (!spec) return;
+    const call = outerOf(n).parent;
+    if (!ts.isCallExpression(call) || skipOuter(call.expression) !== n) return a.find(n, "manual", "unread-handler", unseen(n, spec.ctx!));
+    if (a.components.called(call)) return;
+    const given = call.arguments[spec.argument];
+    const o = given && skipOuter(given);
+    // (Another `define`: of a text, or of an object that has no such member.)
+    if (!o || ts.isLiteralExpression(o)) return;
+    if (ts.isObjectLiteralExpression(o) && o.properties.every((p) => ![spec.ctx![0], undefined].includes(keyOf(p.name)))) return;
+    a.find(given, "manual", "unread-handler", unseen(call, spec.ctx!));
+  };
+  const unseen = (n: ts.Node, [member, kind]: readonly [string, "query" | "mutation"]) => `\`${norm(n, 60)}\`: what it is a method of was not followed to a \`const\` with a \`new\` of the component's class, so its \`${member}\` stays as it is. Ember's component runs it in a ${kind}, which is synchronous (PLAN D6): call the method on that \`const\`, or take \`async\` and \`await\` out of it by hand`;
   const visit = (n: ts.Node): void => {
     ts.forEachChild(n, visit);
-    if (ts.isPropertyAccessExpression(n)) {
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
       const own = a.components.memberOf(n);
-      if (own && !own.is) a.find(n.name, "manual", "convex-component", `\`${own.name}\` of ${own.of.from}: ${own.of.module} does not have it. What is not there, and what differs: "Coming from Convex" in the README of ${own.of.entry.to}`);
+      if (own && !own.is) a.find(ts.isPropertyAccessExpression(n) ? n.name : n, "manual", "convex-component", `\`${own.name}\` of ${own.of.from}: ${own.of.module} does not have it. ${readme(own.of)}`);
+      else unfollowed(n);
+    }
+    // (`const { define } = migrations`)
+    if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent)) {
+      const name = keyOf(n.propertyName ?? (ts.isIdentifier(n.name) ? n.name : undefined));
+      const spec = callbacks.find((c) => c.call === name);
+      if (spec) a.find(n, "manual", "unread-handler", unseen(n, spec.ctx!));
+    }
+    if (ts.isNewExpression(n) || ts.isCallExpression(n)) options.look(n);
+    const module = loadedAt(n);
+    if (module?.startsWith("@convex-dev/") && !/^@convex-dev\/(better-auth|auth)(\/|$)/.test(module)) {
+      const of = entryOf(module);
+      a.find(n, "manual", "convex-component", `\`${norm(n, 60)}\` still loads Convex's: ${of ? `import what it needs of it at the top of the file, from ${of.module}. ${readme(of)}` : "no automatic port"}`);
     }
   };
   a.eachFile(visit);
 }
-
-/** `components.workpool.lib.pause`, of a function that Ember's component has not. */
-export function componentCalls(a: Analysis, installs: readonly EmberInstall[]): Finding[] {
-  const entries = Object.values(COMPONENT_ENTRIES);
-  const byName = new Map(installs.map((i) => [i.name || i.export, entries.find((e) => i.module === `${e.to}/convex`)!]));
-  const out: Finding[] = [];
-  const visit = (n: ts.Node): void => {
-    if (ts.isPropertyAccessExpression(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.expression === n)) {
-      const segs: string[] = [];
-      let e: ts.Expression = n;
-      for (; ts.isPropertyAccessExpression(e); e = e.expression) segs.unshift(e.name.text);
-      const from = ts.isIdentifier(e) ? a.importOf(e) : undefined;
-      const entry = from?.name === "components" && /(^|\/)_generated\/(api|server)(\.js)?$/.test(from.module) ? byName.get(segs[0]!) : undefined;
-      const [, module, fn] = segs;
-      const all = module !== undefined ? entry?.component.functions[module] : [];
-      if (entry && (!all || (fn !== undefined && !all.includes(fn))))
-        out.push({ file: a.name(n.getSourceFile().fileName), line: a.line(n), severity: "manual", code: "convex-component", message: `\`${n.getText()}\`: the component of ${entry.to}/convex has no such function. What is not there, and what differs: "Coming from Convex" in its README` });
-    }
-    ts.forEachChild(n, visit);
-  };
-  if (byName.size) a.eachFile((sf) => void (sf.text.includes("components") && visit(sf)));
-  return out;
+/** The module of `import("…")`, of a value or of a type, or of `require("…")`. */
+function loadedAt(n: ts.Node): string | undefined {
+  if (ts.isImportTypeNode(n)) return ts.isLiteralTypeNode(n.argument) && ts.isStringLiteral(n.argument.literal) ? n.argument.literal.text : undefined;
+  if (!ts.isCallExpression(n) || !(n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require"))) return undefined;
+  const [module] = n.arguments;
+  return module && ts.isStringLiteralLike(module) ? module.text : undefined;
 }
+
+/**
+ * What is said of the uses of `components.<name>`: a function that has Convex's arguments and result, given to `ctx.runQuery` and the like
+ * by its whole path, and the component itself given to the entry's own classes and functions. Anything else is an item.
+ */
+export function componentCalls(a: Analysis, installs: readonly EmberInstall[]): void {
+  const entries = Object.entries(COMPONENT_ENTRIES);
+  const byName = new Map(installs.map((i) => [i.name || i.export, entries.find(([, e]) => i.module === `${e.to}/convex`)!]));
+  if (!byName.size) return;
+  const options = new ComponentOptions(a);
+  const lost = (at: ts.Node, what = "what is read of it is not followed"): void => a.find(at, "manual", "convex-component", `\`${norm(at, 60)}\`: ${what}, and Ember's components do not have all the functions of Convex's. Write the whole path of the function where it is called, \`ctx.runQuery(components.<name>.<module>.<function>, args)\``);
+  const use = (id: ts.Identifier): void => {
+    const segs: string[] = [];
+    let e: ts.Expression = id;
+    for (; ts.isPropertyAccessExpression(e.parent) && e.parent.expression === e; e = e.parent) segs.push(e.parent.name.text);
+    const [name, module, fn, ...more] = segs;
+    if (name === undefined) {
+      const on = outerOf(id).parent;
+      if (ts.isVariableDeclaration(on) && ts.isObjectBindingPattern(on.name)) {
+        for (const x of on.name.elements) {
+          const key = keyOf(x.propertyName ?? x.name);
+          if (x.dotDotDotToken || key === undefined || byName.has(key)) lost(x);
+        }
+        return;
+      }
+      if (ts.isElementAccessExpression(on) && ts.isStringLiteralLike(on.argumentExpression) && !byName.has(on.argumentExpression.text)) return;
+      return lost(ts.isExpression(on) && !ts.isCallExpression(on) ? on : id);
+    }
+    const of = byName.get(name);
+    if (!of) return;
+    const [from, entry] = of;
+    const at = outerOf(e);
+    if (module === undefined) {
+      const p = at.parent;
+      // (To a name that the entry has not: that has its own item.)
+      const isTaken = (ts.isNewExpression(p) || ts.isCallExpression(p)) && !!p.arguments?.includes(at as ts.Expression) && (!!a.components.imported(p.expression) || (ts.isNewExpression(p) ? !!a.components.classOf(p.expression) : p.expression.kind === ts.SyntaxKind.SuperKeyword || !!a.components.called(p)));
+      return isTaken ? undefined : lost(ts.isExpression(p) && !ts.isCallExpression(p) && !ts.isNewExpression(p) ? p : e, "what it is given to is not of Ember's entry");
+    }
+    const shape = fn !== undefined && !more.length ? entry.component.functions[module]?.[fn] : undefined;
+    const main = entryOf(from)!;
+    if (shape === undefined) return a.find(e, "manual", "convex-component", `\`${e.getText()}\`: the component of ${main.module} has no such function, or one with other arguments or another result. ${readme(main)}`);
+    if (!options.ofFunction(at as ts.Expression, main, `components.${segs.join(".")}`, shape)) lost(e, "what calls it is not followed");
+  };
+  a.eachFile((sf) => {
+    if (!sf.text.includes("components")) return;
+    const visit = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n) || ts.isTypeNode(n)) return;
+      const isName = ts.isIdentifier(n) && n.text === "components" && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n);
+      const from = isName ? a.importOf(n) : undefined;
+      if (from?.name === "components" && /(^|\/)_generated\/(api|server)(\.js)?$/.test(from.module)) use(n as ts.Identifier);
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+  });
+}
+/** `x` of `on.x` and `on["x"]`; undefined for one that is worked out. */
+const memberName = (n: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | undefined => (ts.isPropertyAccessExpression(n) ? n.name.text : ts.isStringLiteralLike(n.argumentExpression) ? n.argumentExpression.text : undefined);
 const readmeUrl = (to: string): string => `https://github.com/freecorps/ember/tree/main/packages/${to.replace("@freecorps/ember-", "")}#coming-from-convex`;
 
 /** Those whose calls touch their own tables alone. (A migration runs in the call that starts it: a function of the app.) */
@@ -130,8 +212,22 @@ interface Called {
 export class ComponentCalls {
   private readonly a: Analysis;
   private readonly known = new Map<ts.CallExpression, Called | null>();
+  private modules: Map<string, EntryModule> | undefined;
   constructor(a: Analysis) {
     this.a = a;
+  }
+  /** The entry of a Convex package that the app imports. */
+  used(from: string): EntryModule | undefined {
+    if (!this.modules) {
+      const all = (this.modules = new Map<string, EntryModule>());
+      this.a.eachFile((sf) => {
+        for (const d of sf.statements) {
+          const of = (ts.isImportDeclaration(d) || ts.isExportDeclaration(d)) && d.moduleSpecifier && ts.isStringLiteral(d.moduleSpecifier) ? entryOf(d.moduleSpecifier.text) : undefined;
+          if (of) all.set(of.from, entryOf(of.from)!);
+        }
+      });
+    }
+    return this.modules.get(from);
   }
   /** What a call calls of a component: a function it exports, or a method of a `const` that holds a `new` of a class of its. */
   called(e: ts.Expression): Called | undefined {
@@ -147,24 +243,39 @@ export class ComponentCalls {
       const is = nameIn(own.of, own.name);
       return { of: own.of, name: own.name, is: is === "type" || (typeof is === "object" && "class" in is) ? undefined : is };
     }
-    return ts.isPropertyAccessExpression(callee) ? this.memberOf(callee) : undefined;
+    return ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? this.memberOf(callee) : undefined;
   }
-  /** `pool.enqueueAction`, of a `const` that holds a `new` of a class of a component. */
-  memberOf(callee: ts.PropertyAccessExpression): Called | undefined {
+  /** `pool.enqueueAction` or `pool["enqueueAction"]`, of a `const` that holds a `new` of a class of a component. */
+  memberOf(callee: ts.PropertyAccessExpression | ts.ElementAccessExpression): Called | undefined {
+    const name = memberName(callee);
+    if (name === undefined) return undefined;
     const made = this.madeOf(callee.expression);
     if (!made) return undefined;
     const c = nameIn(made.of, made.name);
     // (Of a class that is not there, its import says so.)
     if (typeof c !== "object" || !("class" in c)) return undefined;
-    const name = callee.name.text;
     return { of: made.of, name: `${made.name}.${name}`, is: Object.hasOwn(c.class, name) ? c.class[name] : undefined };
   }
-  /** The class of a component that a `const` is a `new` of, also one imported from another file of the app. */
-  private madeOf(e: ts.Expression): { of: EntryModule; name: string } | undefined {
+  /** The class of a component that a `const` is a `new` of, also one imported from another file of the app, or that has a second name. */
+  madeOf(e: ts.Expression): { of: EntryModule; name: string } | undefined {
+    let x = skipOuter(e);
+    for (let i = 0; i < 8 && ts.isIdentifier(x); i++) {
+      const init = this.a.constInit(x);
+      if (!init) return undefined;
+      x = skipOuter(init);
+    }
+    return ts.isNewExpression(x) ? this.imported(x.expression) : undefined;
+  }
+  /** The class of a component that an expression names, or that a class of the app extends without a constructor of its own. */
+  classOf(e: ts.Expression | undefined, depth = 0): { of: EntryModule; name: string } | undefined {
+    if (!e || depth > 8) return undefined;
+    const own = this.imported(e);
+    const c = own && nameIn(own.of, own.name);
+    if (own) return typeof c === "object" && "class" in c ? own : undefined;
     const x = skipOuter(e);
-    const init = ts.isIdentifier(x) ? this.a.constInit(x) : x;
-    const y = init && skipOuter(init);
-    return y && ts.isNewExpression(y) ? this.imported(y.expression) : undefined;
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    if (d && ts.isClassDeclaration(d)) return d.members.some(ts.isConstructorDeclaration) ? undefined : this.classOf(d.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression, depth + 1);
+    return ts.isIdentifier(x) ? this.classOf(this.a.constInit(x), depth + 1) : undefined;
   }
   /** A name of a component's package, imported, also through a module of the app that exports it again. */
   imported(e: ts.Expression): { of: EntryModule; name: string } | undefined {
@@ -183,10 +294,36 @@ export class ComponentCalls {
     // (A part of a ctx, `{ runMutation }`, has no `db`: a Promise, by the entry's types.)
     return at && !x.arguments.some(ts.isSpreadElement) && this.a.ctxPath(at)?.length === 1 ? at : undefined;
   }
-  /** Whether two calls are of one function: in Convex each waits as often as the other before its one call on the ctx. */
+  /** Whether two calls are of one function, and each waits as often in Convex as the other before its one call on the ctx. */
   isSame(x: ts.Expression, y: ts.Expression): boolean {
     const [a, b] = [this.called(x), this.called(y)];
-    return !!a && !!b && !!this.turnCtx(x) && !!this.turnCtx(y) && a.of.from === b.of.from && a.name === b.name;
+    if (!a || !b || !this.turnCtx(x) || !this.turnCtx(y) || a.of.from !== b.of.from || a.name !== b.name) return false;
+    if (a.of.from !== "@convex-dev/workpool" || !/(^|\.)enqueue/.test(a.name)) return true;
+    const waits = this.waitsOf(skipOuter(x) as ts.CallExpression, a.name);
+    return waits !== undefined && waits === this.waitsOf(skipOuter(y) as ts.CallExpression, a.name);
+  }
+  /**
+   * How often an `enqueue…` waits before it enqueues: once for the handle of a function (none for a text that is one already), and once
+   * more for that of its `onComplete`. Undefined: that is not read here.
+   */
+  private waitsOf(x: ts.CallExpression, name: string): number | undefined {
+    const [fn, o] = name.includes(".") ? [x.arguments[1], x.arguments[3]] : [x.arguments[3], x.arguments[5]];
+    if (!fn || !this.isReference(fn)) return undefined;
+    const init = o && ts.isIdentifier(skipOuter(o)) ? this.a.constInit(skipOuter(o) as ts.Identifier) : undefined;
+    const options = o && skipOuter(init ?? o);
+    if (!options) return 1;
+    if (!ts.isObjectLiteralExpression(options) || options.properties.some((p) => keyOf(p.name) === undefined)) return undefined;
+    const p = lastOf(options, "onComplete");
+    const value = p && ts.isPropertyAssignment(p) ? skipOuter(p.initializer) : undefined;
+    if (!p || (value && (value.kind === ts.SyntaxKind.NullKeyword || value.getText() === "undefined"))) return 1;
+    return value && this.isReference(value) ? 2 : undefined;
+  }
+  /** `internal.loans.remind` */
+  private isReference(e: ts.Expression): boolean {
+    let x = skipOuter(e);
+    while (ts.isPropertyAccessExpression(x)) x = skipOuter(x.expression);
+    const from = ts.isIdentifier(x) && x !== skipOuter(e) ? this.a.importOf(x) : undefined;
+    return !!from && ["api", "internal"].includes(from.name) && /(^|\/)_generated\/(api|server)(\.js)?$/.test(from.module);
   }
   /** What a call of a component reads or writes: its tables, by a name of theirs; `"*"`: anything. */
   touches(e: ts.Expression): { what: string; writes: boolean } | undefined {
@@ -206,11 +343,10 @@ export class ComponentCalls {
     if (!given) return undefined;
     const o = skipOuter(given);
     if (!ts.isObjectLiteralExpression(o)) return { name: member, kind, at: given, fn: undefined };
-    const p = o.properties.find((y) => keyOf(y.name) === member);
-    if (!p) {
-      const spread = o.properties.find(ts.isSpreadAssignment);
-      return spread && { name: member, kind, at: spread.expression, fn: undefined };
-    }
+    // (The last one that may have it: a spread, or a key that is worked out, may be it too.)
+    const p = [...o.properties].reverse().find((y) => [member, undefined].includes(keyOf(y.name)));
+    if (!p) return undefined;
+    if (keyOf(p.name) === undefined || ts.isAccessor(p)) return { name: member, kind, at: ts.isSpreadAssignment(p) ? p.expression : given, fn: undefined };
     if (ts.isMethodDeclaration(p)) return { name: member, kind, at: given, fn: p };
     const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
     // (`key: "all"`: a text.)

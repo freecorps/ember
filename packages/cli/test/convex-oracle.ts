@@ -126,13 +126,25 @@ export async function oracle(dir: string): Promise<Oracle> {
     // (No file and no job is ever there.)
     system: { get: async () => (await later(), null) },
   };
-  /** The writes of one mutation, which `undo` takes back, the last one first: only its own, not those that run beside it. */
-  const writesTo = (undo: Array<() => void>) => ({
+  /** What was written, in its order, by which run: one that fails takes back its own and those of what it ran, not those that run beside it. */
+  interface Run {
+    by?: Run;
+    failed?: boolean;
+  }
+  let wrote: Array<{ run: Run; back: () => void }> = [];
+  const isOf = (run: Run | undefined, by: Run): boolean => !!run && (run === by || isOf(run.by, by));
+  const hasFailed = (run: Run | undefined): boolean => !!run && (!!run.failed || hasFailed(run.by));
+  const undo = (by: Run): void => {
+    by.failed = true;
+    for (const w of wrote.filter((x) => isOf(x.run, by)).reverse()) w.back();
+    wrote = wrote.filter((x) => !isOf(x.run, by));
+  };
+  const writesTo = (run: Run, did = (back: () => void): unknown => (hasFailed(run) ? back() : wrote.push({ run, back }))) => ({
     async insert(table: string, doc: object) {
       await later();
       const _id = `${table}|${++next}`;
       (tables[table] ??= []).push({ ...doc, _id, _creationTime: next });
-      undo.push(() => void (tables[table] = tables[table]!.filter((r) => r._id !== _id)));
+      did(() => void (tables[table] = tables[table]!.filter((r) => r._id !== _id)));
       return _id;
     },
     async patch(a: string, b: string | object, c?: object) {
@@ -140,7 +152,7 @@ export async function oracle(dir: string): Promise<Oracle> {
       const row = find(c ? (b as string) : a);
       if (!row) throw new Error("missing");
       const was = Object.entries(c ?? b).map(([k, to]) => [k, to, k in row, row[k]] as const);
-      undo.push(() => was.forEach(([k, to, had, value]) => row[k] === to && (had ? (row[k] = value) : delete row[k])));
+      did(() => was.forEach(([k, to, had, value]) => row[k] === to && (had ? (row[k] = value) : delete row[k])));
       Object.assign(row, c ?? b);
     },
     async delete(a: string, b?: string) {
@@ -150,7 +162,7 @@ export async function oracle(dir: string): Promise<Oracle> {
       const at = (tables[t] ?? []).findIndex((r) => r._id === id);
       if (at < 0) return;
       const [row] = tables[t]!.splice(at, 1);
-      undo.push(() => void tables[t]!.splice(at, 0, row!));
+      did(() => void tables[t]!.splice(at, 0, row!));
     },
   });
   return {
@@ -162,8 +174,15 @@ export async function oracle(dir: string): Promise<Oracle> {
       const flying: Promise<unknown>[] = [];
       // (`ctx.runQuery(internal.b.f, args)`: what it is given and what it gives cross as JSON, as in Convex's own client.)
       const sent = (x: unknown): unknown => jsonToConvex(convexToJson((x ?? null) as Value));
-      const ctxOf = (undo: Array<() => void>) => {
-        const own = writesTo(undo);
+      /** Also of what those that were waited for have issued meanwhile. */
+      const landed = async (): Promise<void> => {
+        for (let n = -1; n !== flying.length; ) {
+          n = flying.length;
+          await Promise.allSettled(flying);
+        }
+      };
+      const ctxOf = (run: Run) => {
+        const own = writesTo(run);
         // (A write that was issued is done, also when nothing waits for it: `Promise.all([guard(ctx), save(ctx)])` in a `try`.)
         const issued = <A extends unknown[]>(op: (...args: A) => Promise<unknown>) => (...args: A) => {
           const p = op(...args);
@@ -175,28 +194,26 @@ export async function oracle(dir: string): Promise<Oracle> {
           if (!f) throw new Error(`no function ${getFunctionName(ref)}`);
           const given = sent(a);
           await later();
-          // (A mutation that fails undoes what it wrote, also where the one that ran it goes on.)
-          const wrote: Array<() => void> = [];
+          // (A mutation that fails undoes what it wrote, and what one that it ran left under way, also where the one that ran it goes on.)
+          const own: Run = { by: run };
           try {
-            const value = sent(await f._handler(ctxOf(wrote), given));
-            undo.push(...wrote);
-            return value;
+            return sent(await f._handler(ctxOf(own), given));
           } catch (e) {
-            await Promise.allSettled(flying);
-            if (f.isMutation) for (const back of wrote.reverse()) back();
+            await landed();
+            if (f.isMutation) undo(own);
             throw e;
           }
         };
         return { db: { ...db, insert: issued(own.insert), patch: issued(own.patch), delete: issued(own.delete) }, auth, storage: {}, scheduler: {}, runQuery: nested, runMutation: nested };
       };
       // An action's `ctx` has no `db`.
-      const ctx = fn.isQuery || fn.isMutation ? ctxOf([]) : { auth, storage: {}, scheduler: {} };
+      const ctx = fn.isQuery || fn.isMutation ? ctxOf({}) : { auth, storage: {}, scheduler: {} };
       try {
         const value = await fn._handler(ctx, args);
-        await Promise.allSettled(flying);
+        await landed();
         return value;
       } catch (e) {
-        await Promise.allSettled(flying);
+        await landed();
         tables = before;
         throw e;
       }

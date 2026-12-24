@@ -37,6 +37,18 @@ pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofNone, context: 
 pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofNone });
 // @ts-expect-error the onComplete takes another context
 pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: ofContext, context: { docId: 1 } });
+// Those whose validator would refuse what the pool gives them.
+type Finished = Generated<unknown>["result"];
+declare const noContext: FunctionReference<"mutation", "internal", { workId: string; result: Finished }, null>;
+declare const noReturnValue: FunctionReference<"mutation", "internal", { workId: string; context?: Any; result: { kind: "success" } | { kind: "failed"; error: string } | { kind: "canceled" } }, null>;
+declare const untyped: FunctionReference<"mutation", "internal", Any, null>;
+// @ts-expect-error the onComplete takes no context
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: noContext, context: { docId: "d" } });
+// @ts-expect-error nor when it is given none, as in Convex's types
+pool.enqueueMutationBatch(m, write, [{ n: 1 }], { onComplete: noContext });
+// @ts-expect-error the onComplete's success has no returnValue
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: noReturnValue });
+pool.enqueueAction(m, summarize, { docId: "d" }, { onComplete: untyped, context: 1 });
 
 // @ts-expect-error the arguments are the function's
 pool.enqueueAction(m, summarize, { docId: 1 });

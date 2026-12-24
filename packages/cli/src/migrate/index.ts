@@ -475,7 +475,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     outputs.set("ember.config.ts", emberConfigFile(config, publicEnv, file, installs));
     files.push({ file: "ember.config.ts", status: "generated", changes: { ...(config.env !== null ? { "env vars": config.names.length } : {}), ...(publicEnv.length ? { publicEnv: publicEnv.length } : {}), ...(installs.length ? { components: installs.length } : {}) } });
     if (config.env !== null) a.findings.push(...envFindings(config, file, reads));
-    a.findings.push(...componentCalls(a, installs));
+    componentCalls(a, installs);
   }
   for (const { from, ...at } of installed) if (!st.entries.has(from)) st.entries.set(from, at);
   a.findings.push(...entryFindings(st.entries));

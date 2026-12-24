@@ -4,7 +4,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import type { ComponentEntry, EntryCall, EntryName } from "../src/migrate/component-calls.ts";
+import type { ComponentEntry, EntryCall, EntryName, OptionShape } from "../src/migrate/component-calls.ts";
 
 const PACKAGES = fileURLToPath(new URL("../../", import.meta.url));
 const OUT = fileURLToPath(new URL("../src/migrate/component-entries.ts", import.meta.url));
@@ -15,6 +15,22 @@ export const PAIRS: Readonly<Record<string, string>> = {
   "@convex-dev/migrations": "migrations",
   "@convex-dev/rate-limiter": "rate-limit",
   "@convex-dev/workpool": "workpool",
+};
+
+/**
+ * The functions of each component that have Convex's arguments, less some fields, and its result. (By hand: compared with the types and
+ * the code of agent 0.7.14, migrations 0.3.9, rate-limiter 0.5.0 and workpool 0.5.1. `lib.status` of a workpool, say, answers otherwise.)
+ */
+const SAME: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+  "@convex-dev/agent": {
+    messages: ["addMessages", "deleteByIds", "deleteByOrder", "finalizeMessage", "getMessagesByIds", "listMessagesByThreadId", "updateMessage"],
+    streams: ["abort", "abortByOrder", "list"],
+    threads: ["createThread", "deleteAllForThreadIdAsync", "getThread", "listThreadsByUserId", "updateThread"],
+    users: ["deleteAllForUserIdAsync", "listUsersWithThreads"],
+  },
+  "@convex-dev/migrations": { lib: ["cancel", "cancelAll", "getStatus", "migrate"] },
+  "@convex-dev/rate-limiter": { lib: ["checkRateLimit", "creditRateLimit", "getValue", "rateLimit", "resetRateLimit"] },
+  "@convex-dev/workpool": { lib: ["cancel", "cancelAll"] },
 };
 
 /** What a function of an entry returns, by its declared type. Throws on a shape that nobody has looked at. */
@@ -56,6 +72,86 @@ export function callOf(checker: ts.TypeChecker, signatures: readonly ts.Signatur
   return turn(all.find((_, i) => kinds[i]!.db)!.sig, at);
 }
 
+/** What one of several may be. */
+function merge(all: OptionShape[]): OptionShape {
+  if (all.includes(1)) return 1;
+  if (all.every(Array.isArray)) {
+    const values = [...new Set(all.flat() as Array<string | number | boolean>)].sort(byText);
+    return values.includes(true) && values.includes(false) ? 1 : values;
+  }
+  // (`boolean | { chunking }`: a value that is no object is one of the type's.)
+  const objects = all.filter((x) => !Array.isArray(x)) as Array<Record<string, OptionShape>>;
+  const keys = [...new Set(objects.flatMap(Object.keys))].sort(byText);
+  return Object.fromEntries(keys.map((k) => [k, merge(objects.flatMap((o) => (Object.hasOwn(o, k) ? [o[k]!] : [])))]));
+}
+/** What a value of a type may be. `isOwn`: a declaration of the entry's package. An object of another one (the AI SDK's messages) is taken whole. */
+function shapeOf(checker: ts.TypeChecker, type: ts.Type, isOwn: (d: ts.Declaration) => boolean): OptionShape | undefined {
+  const { Any, Unknown, Never, Undefined, Null, Void, TypeParameter, Conditional, Object: Obj } = ts.TypeFlags;
+  const shape = (t: ts.Type, depth: number, seen: readonly ts.Type[]): OptionShape | undefined => {
+    if (t.flags & (Never | Undefined | Null | Void)) return undefined;
+    if (t.flags & (Any | Unknown) || seen.includes(t)) return 1;
+    const on = [...seen, t];
+    if (t.flags & TypeParameter) {
+      const of = checker.getBaseConstraintOfType(t);
+      return of && of !== t ? shape(of, depth, on) : 1;
+    }
+    if (t.flags & Conditional) {
+      const of = checker.getBaseConstraintOfType(t);
+      return of && of !== t ? shape(of, depth, on) : 1;
+    }
+    if (t.isUnion()) return ((all) => (all.length ? merge(all) : undefined))(t.types.map((x) => shape(x, depth, on)).filter((x) => x !== undefined));
+    if (t.isLiteral()) return typeof t.value === "object" ? 1 : [t.value];
+    if (t.flags & ts.TypeFlags.BooleanLiteral) return [checker.typeToString(t) === "true"];
+    // (`T & { tools }`: whatever else the call is given.)
+    if (t.isIntersection() && t.types.some((x) => x.flags & TypeParameter)) return 1;
+    // (`string & { __isWorkId: true }`)
+    if (t.isIntersection() ? t.types.some((x) => x.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike)) : !(t.flags & Obj)) return 1;
+    if (t.getCallSignatures().length || t.getConstructSignatures().length) return 1;
+    const each = checker.getIndexTypeOfType(t, checker.isArrayLikeType(t) ? ts.IndexKind.Number : ts.IndexKind.String);
+    if (each) {
+      const of = shape(each, depth + 1, on);
+      return of === undefined || of === 1 || Array.isArray(of) ? 1 : { "*": of };
+    }
+    const all = checker.getPropertiesOfType(t);
+    // (The reference of a function, a validator.)
+    if (all.some((p) => p.name === "_type" || p.name === "isOptional")) return 1;
+    if (!all.length || (depth && !all.every((p) => (p.declarations ?? []).every(isOwn)))) return 1;
+    const own = Object.fromEntries(all.flatMap((p) => {
+      const of = shape(checker.getTypeOfSymbol(p), depth + 1, on);
+      return of === undefined ? [] : [[p.name, of] as const];
+    }).sort(byName));
+    // (`O & (Name extends keyof Limits ? unknown : { config: C })`: what one of the two has.)
+    const parts = (t.isIntersection() ? t.types : []).filter((x) => x.flags & Conditional) as ts.ConditionalType[];
+    const either = parts.flatMap(({ root }) => [root.node.trueType, root.node.falseType]).filter((n) => n.kind !== ts.SyntaxKind.UnknownKeyword);
+    return merge([own, ...either.map((n) => shape(checker.getTypeFromTypeNode(n), depth, on)).filter((x) => x !== undefined)]);
+  };
+  return shape(type, 0, []);
+}
+/** What the objects that a function is given may have, by argument: undefined for one that takes none (a ctx, a component, a text). */
+export function optionsOf(checker: ts.TypeChecker, signatures: readonly ts.Signature[], isOwn: (d: ts.Declaration) => boolean): Array<OptionShape | undefined> {
+  const isTaken = (p: ts.Symbol) => {
+    const t = checker.getTypeOfSymbol(p);
+    return p.name !== "component" && !checker.getPropertyOfType(checker.getBaseConstraintOfType(t) ?? t, "runQuery");
+  };
+  const out: OptionShape[][] = [];
+  for (const sig of signatures) {
+    sig.parameters.forEach((p, i) => {
+      const t = checker.getTypeOfSymbol(p);
+      const d = p.valueDeclaration;
+      const of = isTaken(p) ? shapeOf(checker, d && ts.isParameter(d) && d.dotDotDotToken ? restOf(checker, t) : t, isOwn) : undefined;
+      if (of !== undefined && of !== 1 && !Array.isArray(of) && Object.keys(of).length) (out[i] ??= []).push(of);
+    });
+  }
+  return Array.from(out, (all) => all && merge(all));
+}
+/** The one element of a rest parameter: `...options: Name extends keyof Limits ? [options?: O] : [options: O]`. */
+function restOf(checker: ts.TypeChecker, t: ts.Type): ts.Type {
+  const of = checker.getBaseConstraintOfType(t) ?? t;
+  const one = of.isUnion() ? of.types[0]! : of;
+  return checker.isTupleType(one) ? checker.getTypeArguments(one as ts.TypeReference)[0]! : checker.getIndexTypeOfType(one, ts.IndexKind.Number) ?? one;
+}
+const byText = (a: unknown, b: unknown): number => (String(a) < String(b) ? -1 : 1);
+
 /** What an exported name is. */
 function nameOf(checker: ts.TypeChecker, s: ts.Symbol, where: string): EntryName {
   const at = s.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s;
@@ -66,14 +162,14 @@ function nameOf(checker: ts.TypeChecker, s: ts.Symbol, where: string): EntryName
   }
   return member(checker, at, where);
 }
-const byName = (a: unknown[], b: unknown[]): number => (String(a[0]) < String(b[0]) ? -1 : 1);
+const byName = (a: readonly unknown[], b: readonly unknown[]): number => (String(a[0]) < String(b[0]) ? -1 : 1);
 function member(checker: ts.TypeChecker, p: ts.Symbol, where: string): EntryCall {
   const signatures = checker.getNonNullableType(checker.getTypeOfSymbol(p)).getCallSignatures();
   return signatures.length ? callOf(checker, signatures, where) : "value";
 }
 
-/** The component that an entry exports to install: its name, and its public functions by their module. */
-function componentOf(checker: ts.TypeChecker, names: readonly ts.Symbol[], where: string): ComponentEntry["component"] {
+/** The component that an entry exports to install: its name, and what those of its functions take that are as in Convex. */
+function componentOf(checker: ts.TypeChecker, names: readonly ts.Symbol[], where: string, same: Readonly<Record<string, readonly string[]>>, isOwn: (d: ts.Declaration) => boolean): ComponentEntry["component"] {
   const found = names.flatMap((s) => {
     const at = s.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s;
     const t = at.flags & ts.SymbolFlags.Variable ? checker.getTypeOfSymbol(at) : undefined;
@@ -84,11 +180,41 @@ function componentOf(checker: ts.TypeChecker, names: readonly ts.Symbol[], where
   const of = (from: ts.Type, name: string) => checker.getTypeOfSymbol(checker.getPropertyOfType(from, name)!);
   const name = of(t, "name");
   if (!name.isStringLiteral()) throw new Error(`${where}: the name of its component is no literal`);
-  const functions = of(t, "functions").getProperties().map((m) => {
-    const isPublic = (f: ts.Symbol) => checker.typeToString(checker.getTypeOfSymbol(f), undefined, ts.TypeFormatFlags.NoTruncation).includes('"public"');
-    return [m.name, checker.getTypeOfSymbol(m).getProperties().filter(isPublic).map((f) => f.name).sort()] as const;
+  const all = of(t, "functions");
+  const functions = Object.entries(same).map(([m, fns]) => {
+    const module = checker.getPropertyOfType(all, m);
+    return [m, Object.fromEntries(fns.map((f) => {
+      const fn = module && checker.getPropertyOfType(checker.getTypeOfSymbol(module), f);
+      const type = fn && checker.getTypeOfSymbol(fn);
+      if (!type || !checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation).includes('"public"')) throw new Error(`${where}: its component has no public ${m}.${f}`);
+      const args = checker.getNonNullableType(of(type, "__args"));
+      return [f, checker.getPropertiesOfType(args).length ? shapeOf(checker, args, isOwn)! : {}] as const;
+    }))] as const;
   });
-  return { export: s.name, name: name.value, functions: Object.fromEntries(functions.filter(([, fns]) => fns.length)) };
+  return { export: s.name, name: name.value, functions: Object.fromEntries(functions) };
+}
+
+/** The options of what an entry exports, by its name (`Workpool`: of its constructor) or its method's (`Workpool.enqueueAction`). */
+export function optionsIn(checker: ts.TypeChecker, names: readonly ts.Symbol[], isOwn: (d: ts.Declaration) => boolean): ComponentEntry["options"] {
+  const out: Record<string, Array<OptionShape | undefined>> = {};
+  const put = (name: string, signatures: readonly ts.Signature[]) => {
+    const all = optionsOf(checker, signatures, isOwn);
+    if (all.some((x) => x !== undefined)) out[name] = all;
+  };
+  for (const s of names) {
+    const at = s.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s;
+    if (!(at.flags & ts.SymbolFlags.Value)) continue;
+    const t = checker.getTypeOfSymbol(at);
+    if (!(at.flags & ts.SymbolFlags.Class)) {
+      put(s.name, t.getCallSignatures());
+      continue;
+    }
+    put(s.name, t.getConstructSignatures());
+    for (const p of checker.getDeclaredTypeOfSymbol(at).getProperties()) {
+      if (!p.declarations?.some((d) => ts.getCombinedModifierFlags(d) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))) put(`${s.name}.${p.name}`, checker.getTypeOfSymbol(p).getCallSignatures());
+    }
+  }
+  return Object.fromEntries(Object.entries(out).sort(byName));
 }
 
 /** The entries, as they are in the repository now. */
@@ -124,7 +250,8 @@ export function readEntries(packages: string = PACKAGES, pairs: Readonly<Record<
       });
       const main = paths.find((p) => p.path === "/convex");
       if (!main) throw new Error(`${to} has no ./convex`);
-      return [from, { to, component: componentOf(checker, main.all, `${to}/convex`), paths: Object.fromEntries(paths.map((p) => [p.path, p.names])) }];
+      const isOwn = (d: ts.Declaration) => d.getSourceFile().fileName.startsWith(`${packages}${pairs[from]!}/src/`);
+      return [from, { to, component: componentOf(checker, main.all, `${to}/convex`, SAME[from] ?? {}, isOwn), options: optionsIn(checker, main.all, isOwn), paths: Object.fromEntries(paths.map((p) => [p.path, p.names])) }];
     }),
   );
 }
@@ -133,7 +260,7 @@ export function entriesModule(entries: Record<string, ComponentEntry>): string {
   const key = (k: string) => (/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k));
   const flat = (x: unknown): string => {
     if (Array.isArray(x)) return `[${x.map(flat).join(", ")}]`;
-    if (typeof x !== "object" || x === null) return JSON.stringify(x);
+    if (typeof x !== "object" || x === null) return JSON.stringify(x) ?? "undefined";
     return `{ ${Object.entries(x).map(([k, y]) => `${key(k)}: ${flat(y)}`).join(", ")} }`;
   };
   const print = (x: unknown, pad: string): string => {
