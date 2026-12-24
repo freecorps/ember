@@ -232,8 +232,8 @@ export class ModuleState {
       return ts.isBinaryExpression(p) && p.left === outer(r) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && isConstantValue(p.right) && ts.isExpressionStatement(p.parent);
     };
     // (A test, or an argument of `console`, that cannot fail or leave anything: names, texts, and members of what is there by
-    // its type, or that the test before has read already.)
-    const isIdle = (e: ts.Expression, read: ReadonlySet<string>): boolean => !this.a.held.unsafe(e, (n) => read.has(n.getText()));
+    // what it is made of, or that the test before has read already. A spread runs the getters of what it is given.)
+    const isIdle = (e: ts.Expression, read: ReadonlySet<string>): boolean => !this.a.held.unsafe(e, (n) => read.has(n.getText()) || ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) && read.has(`${skipOuter(n.expression).getText()}?`)), true);
     const isQuiet = (s: ts.Statement, read: ReadonlySet<string> = new Set()): boolean => {
       if (ts.isBlock(s)) return s.statements.every((x) => isQuiet(x, read));
       if (!ts.isExpressionStatement(s)) return false;
@@ -242,8 +242,11 @@ export class ModuleState {
       return ts.isCallExpression(e) && /^console\.(debug|error|info|log|warn)$/.test(e.expression.getText()) && this.isGlobal(e.expression) && e.arguments.every((x) => isIdle(x, read));
     };
     /** The members that `e` reads whatever it answers: `d!.name` and `d!.name.length` of `d!.name.length > 1`. */
-    const reads = (e: ts.Expression, to: Set<string>): void => {
+    const reads = (e: ts.Expression, to: Set<string>, isTrue = false): void => {
       const x = skipOuter(e);
+      // (`d && !told`: something, whose members may be read. Said as `d?`.)
+      if (isTrue && ts.isIdentifier(x)) to.add(`${x.text}?`);
+      if (isTrue && ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return reads(x.left, to, true), reads(x.right, to, true);
       if (ts.isBinaryExpression(x)) {
         reads(x.left, to);
         if (!LOGICAL.has(x.operatorToken.kind)) reads(x.right, to);
@@ -257,11 +260,13 @@ export class ModuleState {
       let x: ts.Expression = outer(r);
       const read = new Set<string>();
       for (let p = x.parent; ; x = outer(p as ts.Expression), p = x.parent) {
+        // (`!(d && !told)`, `(d && !told) || on`: it no longer says that `d` is something.)
+        if (!ts.isIfStatement(p) && !(ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)) for (const y of read) if (y.endsWith("?")) read.delete(y);
         if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) continue;
         // (What comes after it in the test runs or not by what it says.)
         if (ts.isBinaryExpression(p) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(p.operatorToken.kind) && (p.right === x || isIdle(p.right, read))) {
           // (`d!.name.length > 1 && !told`: that is read whoever asks.)
-          if (p.right === x && !mentions(p.left, (n) => ts.isCallExpression(n))) reads(p.left, read);
+          if (p.right === x && !mentions(p.left, (n) => ts.isCallExpression(n))) reads(p.left, read, p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken);
           continue;
         }
         break;

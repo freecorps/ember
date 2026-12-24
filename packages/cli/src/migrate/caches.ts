@@ -574,7 +574,7 @@ export class Caches {
    */
   private isSentTo(v: ts.ParameterDeclaration, f: FnNode, [key]: Path): boolean {
     const a = this.a;
-    if (paramsOf(f)[1] !== v || v.dotDotDotToken || v.initializer || !isField(key)) return false;
+    if (paramsOf(f)[1] !== v || v.dotDotDotToken || v.initializer || !isField(key) || !this.isLeft(v)) return false;
     const own = outer(f as ts.Expression).parent;
     const o = ts.isPropertyAssignment(own) && keyOf(own.name) === "handler" ? own.parent : ts.isMethodDeclaration(f) && keyOf(f.name) === "handler" ? f.parent : undefined;
     const call = o ? (ts.isObjectLiteralExpression(o) ? outer(o).parent : undefined) : own;
@@ -582,6 +582,29 @@ export class Caches {
     const d = outer(call).parent;
     // (Its name is given to nothing that could call it: a reference to it is by `api`.)
     return ts.isExportAssignment(d) ? false : ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && !a.references.of(d).length && !a.references.exposed(d);
+  }
+  /** Whether a function leaves what it is given as it is: it reads members of it, spreads it, or hands it to one that does the same. */
+  private isLeft(v: ts.ParameterDeclaration, seen = new Set<ts.Node>()): boolean {
+    const a = this.a;
+    if (seen.has(v)) return true;
+    seen.add(v);
+    if (v.dotDotDotToken) return false;
+    const names = (n: ts.BindingName): ts.Declaration[] => (ts.isIdentifier(n) ? [n.parent as ts.Declaration] : n.elements.flatMap((y) => (ts.isBindingElement(y) ? names(y.name) : [])));
+    if (!ts.isIdentifier(v.name)) return names(v.name).every((d) => !a.reassigned(d));
+    if (a.reassigned(v)) return false;
+    return a.refsOf(v).every((r) => {
+      let x = outer(r);
+      const p = x.parent;
+      if (ts.isPropertyAccessExpression(p) && p.expression === x) {
+        while (ts.isPropertyAccessExpression(x.parent) && x.parent.expression === x) x = outer(x.parent);
+        return writeOf(x) === undefined && !ts.isDeleteExpression(x.parent);
+      }
+      if (ts.isSpreadAssignment(p)) return true;
+      if (ts.isVariableDeclaration(p)) return !ts.isIdentifier(p.name) && names(p.name).every((d) => !a.reassigned(d));
+      const f = ts.isCallExpression(p) && p.expression !== x && !p.arguments.some(ts.isSpreadElement) ? a.functionOf(p.expression) : undefined;
+      const to = f && paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)];
+      return !!to && this.isLeft(to, seen);
+    });
   }
   private isMap(e: ts.Expression): boolean {
     return this.parts(this.a.checker.getTypeAtLocation(e)).some((p) => MAPS.has(p.getSymbol()?.name ?? ""));

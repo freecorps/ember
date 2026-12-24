@@ -29,7 +29,9 @@ const isPure = (name: string): boolean => PURE.has(name) || (/^(get|to|is)[A-Z]/
 /** Of those, the ones that make a new list or object, of the same elements. */
 const NEW = new Set("map filter slice concat flat flatMap split keys values entries from of fromEntries toSorted toReversed Array".split(" "));
 /** What Convex has on a ctx. */
-const OF_CONVEX = new Set("auth db innerDb storage scheduler runQuery runMutation runAction vectorSearch meta".split(" "));
+const OF_CONVEX = new Map<string, ReadonlySet<string>>(
+  Object.entries({ auth: "getUserIdentity", db: "get query insert patch replace delete normalizeId system vectorSearch", innerDb: "get query insert patch replace delete normalizeId system vectorSearch", storage: "getUrl getMetadata get store delete generateUploadUrl", scheduler: "runAfter runAt cancel", runQuery: "", runMutation: "", runAction: "", vectorSearch: "", meta: "getFunctionMetadata" }).map(([k, v]) => [k, new Set(v.split(" "))]),
+);
 /** What a type has that is a ctx, or a part of one. */
 const OF_CTX = ["auth", "db", "runQuery", "runMutation", "runAction"];
 
@@ -1562,14 +1564,15 @@ export class Database {
     };
     visit(e);
   }
-  /** `ctx.org`: what the app put there. */
+  /** `ctx.org`, `(ctx.db as any).mode`: what the app put there. */
   private isOnCtx(x: ts.Identifier): boolean {
     const path = this.a.ctxPath(x);
     if (!path) return false;
-    const p = outerOf(x).parent;
-    const isOf = (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === outerOf(x);
-    const member = path[1] ?? (isOf ? (ts.isPropertyAccessExpression(p) ? p.name.text : ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : "") : undefined);
-    return member !== undefined && !OF_CONVEX.has(member);
+    const names = path.slice(1);
+    for (let e = outerOf(x), p = e.parent; (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === e; e = outerOf(p), p = e.parent)
+      names.push(ts.isPropertyAccessExpression(p) ? p.name.text : ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : "");
+    const [member, of] = names;
+    return member !== undefined && (!OF_CONVEX.has(member) || (of !== undefined && !OF_CONVEX.get(member)!.has(of)));
   }
   /** `seen.add(id);` and `cut = true;`: nothing is read of what they change. */
   private isFilled(x: ts.Identifier): boolean {
