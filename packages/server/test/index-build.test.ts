@@ -109,8 +109,8 @@ describe("indexes that a migration builds itself (#503)", () => {
 
   test("so are the bytes: few large rows are staged, whatever field the index reads, and their values are not loaded to know it", () => {
     const two = { t: defineTable(fields).index("by_shop", ["shop"]).index("by_amount", ["amount"]) };
-    // 700 KB: one index fits a megabyte, two do not.
-    const s = open(defineSchema({ tables: two }), filled({ t: defineTable(fields) }, { t: docs(7, 100_000) }), BUDGET);
+    // 400 KB, twice for the key in the row and in the index: one index fits a megabyte, two do not.
+    const s = open(defineSchema({ tables: two }), filled({ t: defineTable(fields) }, { t: docs(4, 100_000) }), BUDGET);
     expect(staged(s.driver)).toHaveLength(1);
     const driver = filled({ t: defineTable(fields) }, { t: docs(3, 600_000) });
     const large: number[] = [];
@@ -126,8 +126,8 @@ describe("indexes that a migration builds itself (#503)", () => {
 
   test("an index key already in the row counts too: writing another one writes it again", () => {
     const one = defineTable(fields).index("by_body", ["body"]);
-    const driver = filled({ t: one }, { t: docs(6, 100_000) });
-    // 600 KB of documents, and as much of keys.
+    const driver = filled({ t: one }, { t: docs(3, 100_000) });
+    // 300 KB of documents, and as much of keys.
     expect(staged(open(defineSchema({ tables: { t: one.index("by_shop", ["shop"]) } }), driver, BUDGET).driver)).toEqual([["t.by_shop", -1]]);
   });
 
@@ -246,7 +246,7 @@ describe("indexes that a migration builds itself (#503)", () => {
     expect(sql.filter((s) => /^SELECT value FROM "_ember_meta" WHERE key = 'manifest'/.test(s))).toHaveLength(1);
   });
 
-  test("an aggregate counts by what it writes: a row for its group and one for each min/max field", () => {
+  test("an aggregate counts by what it writes: a row for its group with every sum in it, and one for each min/max field", () => {
     const f = Array.from({ length: 20 }, (_, i) => `n${i}`);
     const table = () => defineTable({ shop: v.string(), ...Object.fromEntries(f.map((k) => [k, v.number()])) } as Record<string, any>) as any;
     const left = (rows: number, config: object) => {
@@ -255,9 +255,21 @@ describe("indexes that a migration builds itself (#503)", () => {
     };
     const one = { by: ["shop"], sum: ["n0"], min: ["n0"], max: ["n0"] };
     const nine = { by: ["shop"], sum: ["n0"], min: f.slice(0, 5), max: f.slice(4, 9) };
-    // 95 rows, as for a plain index; nine fields write ten rows for each document, five times as many: 19.
-    expect([left(95, one), left(96, one)]).toEqual([0, 1]);
-    expect([left(19, nine), left(20, nine)]).toEqual([0, 1]);
+    // 95 rows for a plain index. Two rows for each document count as one, and eight sums as a row; nine fields write ten rows.
+    expect([left(89, one), left(90, one)]).toEqual([0, 1]);
+    expect([left(18, nine), left(19, nine)]).toEqual([0, 1]);
+    expect([left(54, { by: ["shop"], sum: f }), left(55, { by: ["shop"], sum: f })]).toEqual([0, 1]);
+  });
+
+  test("an aggregate's bytes count for each row it writes: any of them may hold most of the document", () => {
+    const left = (rows: number, config: object) =>
+      staged(open(defineSchema({ tables: { t: (defineTable(fields) as any).aggregate("g", config) } }), filled({ t: defineTable(fields) }, { t: docs(rows, 10_000) }), BUDGET).driver).length;
+    // 10 KB each: 100 documents are a megabyte.
+    expect([left(60, { by: ["body"] }), left(70, { by: ["body"] })]).toEqual([0, 1]);
+    expect([left(30, { by: ["body"], min: ["amount"] }), left(35, { by: ["body"], min: ["amount"] })]).toEqual([0, 1]);
+    expect([left(30, { by: [], min: ["body"] }), left(35, { by: [], min: ["body"] })]).toEqual([0, 1]);
+    // Only a count of them all: they are read, and nothing of them is written.
+    expect([left(95, { by: [] }), left(105, { by: [] })]).toEqual([0, 1]);
   });
 
   test("a look that fails stages every index and the migration goes on; a kind's weight that is no number fits nothing", () => {

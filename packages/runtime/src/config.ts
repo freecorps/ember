@@ -337,8 +337,9 @@ export interface EmberConfig {
   backfillChunk?: number;
   /**
    * New indexes over existing rows that a shard's migration may build itself, so that the request that wakes the shard finds
-   * them ready: at most this many rows and stored bytes, over all of them together (default 2,000 rows and 2 MiB; `false`:
-   * none). The others are staged: built in the background, `IndexNotReady` until then.
+   * them ready: at most this many rows and bytes, over all of them together (default 2,000 rows and 2 MiB; `false`: none). What
+   * a kind of index writes for a row counts: a plain index, twice the row's stored bytes. The others are staged: built in the
+   * background, `IndexNotReady` until then.
    */
   indexBuildBudget?: { rows: number; bytes: number } | false;
   /** The `crons.ts` default export: `cronJobs()` or `CronDef[]` (fn by reference or name). */

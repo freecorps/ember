@@ -380,26 +380,33 @@ Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with y
 
 ## Small indexes in the migration (#503, local)
 
-> The engine in a Durable Object (workerd through Miniflare, SQLite on disk), one run under the heavy lock (load average 5 at the start). A shard with rows, then `migrate()` to a schema with new indexes, with the runtime's budget (2,000 rows, 2 MiB over all the indexes) and without it. Milliseconds, median (range) of 7. "Durable" is until the storage confirmed the commit, with the mark that is stored before a build. Command: `bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/index-build.ts`; evidence: `docs/spikes/local-bench/evidence/index-build.json`.
+> The engine in a Durable Object (workerd through Miniflare, SQLite on disk), one run under the heavy lock (load average 17 at the start, so a busy laptop). A shard with rows, then `migrate()` to a schema with new indexes, with the runtime's budget (2,000 rows, 2 MiB over all the indexes) and without it. Milliseconds, median (range) of 7. "Durable" is until the storage confirmed the commit, with the mark that is stored before a build. Command: `bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/index-build.ts`; evidence: `docs/spikes/local-bench/evidence/index-build.json`.
 
 | New index over | every index staged | built by the migration | durable |
 |---|---|---|---|
-| 1 row | 1 (1–1) | 1 (1–2) | 1 → 1 |
-| 100 small rows | 1 (0–1) | 2 (2–2) | 1 → 2 |
-| 1,995 small rows (the budget in rows) | 2 (1–2) | 19 (18–22) | 2 → 21 |
-| 1,995 rows of 1 KB (the budget in rows and in bytes) | 4 (3–4) | 42 (39–47) | 4 → 61 |
-| 400 rows of 4 KB | 1 (1–2) | 14 (12–18) | 2 → 24 |
-| 2 rows of 1 MB | 1 (1–2) | 7 (6–19) | 2 → 22 |
-| 1,995 small rows, aggregate with a group each | 1 (0–1) | 38 (34–39) | 1 → 40 |
-| 1,995 small rows, search | 1 (0–2) | 11 (9–12) | 1 → 12 |
-| 90 rows of 4 KB, search | 1 (1–1) | 19 (19–20) | 1 → 22 |
-| 9 rows of 4 KB, trigram search | 1 (1–1) | 10 (10–12) | 1 → 12 |
-| 100 tables of 1 row | 76 (71–97) | 100 (96–115) | 77 → 102 |
+| 1 row | 1 (1–2) | 2 (1–2) | 1 → 2 |
+| 100 small rows | 1 (0–1) | 3 (2–3) | 1 → 3 |
+| 1,995 small rows (the budget in rows) | 2 (1–2) | 26 (23–45) | 3 → 31 |
+| 950 rows of 1 KB (the budget in bytes) | 1 (1–2) | 14 (13–16) | 2 → 18 |
+| 250 rows of 4 KB | 1 (1–2) | 9 (8–13) | 1 → 15 |
+| 1 row of 1 MB | 1 (1–2) | 3 (3–3) | 2 → 7 |
+| 1,995 small rows, a key of 16 numbers | 2 (2–3) | 51 (50–68) | 3 → 59 |
+| 950 rows, a key of 1 KB | 2 (1–2) | 58 (54–90) | 2 → 103 |
+| 59 rows, 16 indexes with a key of 1 KB each | 5 (5–6) | 76 (66–93) | 6 → 106 |
+| 1,875 small rows, aggregate with a group each, 1 `min`/`max` field | 1 (1–8) | 54 (48–86) | 1 → 64 |
+| 397 small rows, aggregate of 8 fields (`sum`, `min` and `max`) | 1 (1–7) | 42 (34–77) | 2 → 46 |
+| 114 small rows, aggregate of 30 fields | 1 (1–2) | 44 (40–66) | 2 → 45 |
+| 838 small rows, aggregate of 30 sums | 1 (1–1) | 49 (41–76) | 1 → 54 |
+| 135 rows, aggregate of 8 fields, groups of 1 KB | 1 (1–9) | 68 (63–79) | 1 → 78 |
+| 1,995 small rows, search | 1 (1–2) | 12 (12–14) | 2 → 14 |
+| 90 rows of 4 KB, search | 1 (1–2) | 24 (22–29) | 1 → 27 |
+| 9 rows of 4 KB, trigram search | 1 (1–2) | 14 (12–15) | 1 → 14 |
+| 100 tables of 1 row | 81 (77–96) | 110 (106–126) | 82 → 113 |
 
-- **The most a full budget adds is some 40 ms** to the request that wakes the shard, once per deploy that adds an index (57 ms until it is durable). The target was 100 ms.
-- **No kind costs far more than a plain index**: a byte counts 5 times for search and 50 times for trigrams, so fewer of them fit.
+- **The most a full budget adds is some 70 ms** to the request that wakes the shard, once per deploy that adds an index: the median of 16 indexes with a key of 1 KB each. An ordinary index adds up to some 25. The target was 100 ms. Until the build is durable it is 106 ms at most. (100 tables take longer, but 82 of those 113 ms are the migration without any build.)
+- **A full budget costs a kind up to some three times a plain index of short keys** (76 ms at most, 26 for that one), because the kinds count differently (`IndexKind.buildWeight`): fewer rows of the dear ones fit. A byte counts 2 times for a plain index, whose key may be most of the row, 5 for search and 50 for trigrams. An aggregate counts by the rows it writes, one for each `min`/`max` field and one for the group. Before those two weights were raised, 443 rows in groups of 1 KB took 275 ms and 1,995 keys of 1 KB took 142 (`RUNS=3`, load average 16, not kept as evidence).
 - **The first query after the deploy answers.** The bench of "A cold shard" on this version (an index more on 5 tables of 200 rows; `evidence/cold-shard-503.json`, `STARTS=2`): the first query on a new index answered in 24 of 24 shards at each of the three app sizes, where all of them gave `IndexNotReady` before. The wake that migrates took 20 (17–24), 29 (23–41) and 79 ms (63–108) with 5, 27 and 271 tables. The earlier run had 19, 26 and 123 under a higher load, so the two do not show what the build costs; the table above does.
-- **Past the budget nothing changes**: three times the rows takes 3 ms with and without it, and 30 rows of 1 MB take 9.
+- **Past the budget nothing changes**: three times the rows takes 4 ms with and without it, and 30 rows of 1 MB take 11 against 9.
 - **Not measured:** the same on Cloudflare. An earlier try on a busy laptop (load average 22; its evidence was not kept) had plain indexes at 1.5 to 2 times these numbers, and search far noisier, above the target (158 to 272 ms).
 
 ## Reproducing

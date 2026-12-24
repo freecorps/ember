@@ -1096,6 +1096,11 @@ export type IndexBuildBudget = { rows: number; bytes: number };
 
 /** What an index costs whatever its rows (its statements), in rows of the budget. */
 const INDEX_COST = 5;
+/**
+ * A plain index's `IndexKind.buildWeight`. Its key is stored in the row and in the index, and its fields may be most of the row:
+ * how long they are is not known without reading them, so each byte counts twice.
+ */
+const DB_BUILD_WEIGHT = { rows: 1, bytes: 2 };
 /** Rows whose sizes are read to see what fits, in budgets: a table past it is taken as large. */
 const LOOK = 10;
 
@@ -1133,7 +1138,7 @@ export function smallIndexes(driver: SqlDriver, plan: MigrationPlan, next: Schem
     const { table, index } = step;
     const spec = next.tables[table]?.indexes.find((i) => i.name === index);
     const kind = spec && kinds.get(spec.kind);
-    const weight = spec && (spec.kind === "db" ? { rows: 1, bytes: 1 } : spec.kind === AGGREGATE_KIND ? aggregateBuildWeight(spec as AggregateSpec) : kind?.buildWeight?.(spec));
+    const weight = spec && (spec.kind === "db" ? DB_BUILD_WEIGHT : spec.kind === AGGREGATE_KIND ? aggregateBuildWeight(spec as AggregateSpec) : kind?.buildWeight?.(spec));
     const size = weight ? sizeOf(table) : null;
     return size ? [{ table, index, rows: size.rows * weight!.rows + INDEX_COST, bytes: size.bytes * weight!.bytes }] : [];
   });
