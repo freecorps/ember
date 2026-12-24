@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { refuseAuthTodos } from "../auth-todo.ts";
 import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
-import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
+import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen } from "../codegen/index.ts";
 import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
@@ -30,7 +30,7 @@ import { GIDX_VAR } from "../global-indexes.ts";
 import { directoryStatus } from "../directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
 import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
-import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, replicatedDeployNotes, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
+import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, type ProjectionManifest, replicatedDeployNotes, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
 
 /** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
 export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
@@ -96,9 +96,9 @@ export interface DeployOptions {
   log?: (line: string) => void;
   /**
    * Skip codegen + bundling (tests). `schema`: the manifest (external indexes); default none. `env`: the manifest's
-   * declared env vars (`defineApp({ env })`); default none.
+   * declared env vars (`defineApp({ env })`), `projections`: the app's; default none.
    */
-  prebuilt?: { build: WorkerBuild; hasCrons: boolean; crons?: ReadonlyArray<{ schedule: string; tz?: string }>; schemaVersion: string; schema?: SchemaManifestLike; env?: ReadonlyArray<DeclaredEnv> };
+  prebuilt?: { build: WorkerBuild; hasCrons: boolean; crons?: ReadonlyArray<{ schedule: string; tz?: string }>; schemaVersion: string; schema?: SchemaManifestLike; env?: ReadonlyArray<DeclaredEnv>; projections?: readonly ProjectionManifest[] };
   sleep?: (ms: number) => Promise<void>;
   /**
    * Admin token: uploaded as the `EMBER_ADMIN_TOKEN` secret (enables `GET /api/_ember/status`) and used by
@@ -126,7 +126,7 @@ export interface DeployOptions {
    */
   allowStaleLookups?: boolean;
   /**
-   * `--rebuild-index`: a new build of these global indexes (`table.index`) with this deploy, whatever is known of the last one.
+   * `--rebuild-index`: a new build of these global indexes (`table.index`) and projections (by name) with this deploy, whatever is known of the last one.
    * `deployExitCode` takes the names too: with the flag, a build that is not complete at the end is a failure.
    */
   rebuildIndexes?: readonly string[];
@@ -381,14 +381,14 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     for (const w of gen.warnings) log(`warning: ${w}`);
     refuseAuthTodos(gen.loaded.authTodos);
     const build = await buildWorker(project, { outDir: join(project.stateDir, "build", env.name), env: env.name, loaded: gen.loaded, minify: true });
-    prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.manifest.schema.version, schema: gen.manifest.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [] };
+    prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.manifest.schema.version, schema: gen.manifest.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [], projections: projectionsOf(gen.loaded) };
   }
   const { build, hasCrons, schemaVersion } = prepared;
   // `todo()` left in ember/auth.config.ts (#238), one codegen did not reach too, before anything is written to the account.
   refuseAuthTodos(build.authTodos, build.authTodosLeft);
-  // `.due()` (#247) or `{ global: true }` (#248) on a runtime without support for it: refused before anything is uploaded.
+  // `.due()` (#247), `{ global: true }` (#248) or projections (#249) on a runtime without support for it: refused before anything is uploaded.
   const tables = prepared.schema as { tables?: Record<string, unknown> } | undefined;
-  const unsupported = dueRuntimeProblem(tables, build.dueIndexes) ?? globalRuntimeProblem(tables, build.globalIndexes) ?? rebuildProblem((tables as SchemaManifest | undefined) ?? null, opts.rebuildIndexes ?? []);
+  const unsupported = dueRuntimeProblem(tables, build.dueIndexes) ?? globalRuntimeProblem(tables, build.globalIndexes) ?? projectionRuntimeProblem(prepared.projections ?? [], build.projections) ?? rebuildProblem((tables as SchemaManifest | undefined) ?? null, opts.rebuildIndexes ?? [], prepared.projections);
   if (unsupported) throw new Error(unsupported);
   // A `--prebuilt` deploy runs no codegen: the build's own copy of its auth refresh warnings (#358).
   if (opts.prebuilt) for (const w of build.authRefreshNotes ?? []) log(`warning: ${w}`);
@@ -996,7 +996,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       if (build.sha256 !== locked.bundleHash) throw new Error(`the bundle built here (${build.sha256.slice(0, 12)}) is not the deployed version's (${locked.bundleHash.slice(0, 12)}); nothing was uploaded`);
     }
     idx = await planIndexDeploy({
-      client, project: c.project, env: env.name, worker, exec: dueExec, schema: (prepared.schema as unknown as SchemaManifest | undefined) ?? null,
+      client, project: c.project, env: env.name, worker, exec: dueExec, schema: (prepared.schema as unknown as SchemaManifest | undefined) ?? null, projections: prepared.projections ?? [],
       exists: current.exists, secrets: current.secrets ?? [], bucketed: dir?.secrets.EMBER_DIR_LAYOUT !== undefined,
       admin: async () => {
         const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
@@ -1267,7 +1267,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
         const v = await client.call<{ id: string }>("POST", `/workers/scripts/${worker}/versions`, workerForm({ ...m, bindings, annotations: note }, build.code, build.map, build.modules));
         await goLive("POST", `/workers/scripts/${worker}/deployments`, { strategy: "percentage", versions: [{ version_id: v.id, percentage: 100 }], annotations: note });
         versionId = v.id;
-        log(`  deployed ${v.id.slice(0, 8)}@100% (the second of this deploy, with the builds of its global indexes)`);
+        log(`  deployed ${v.id.slice(0, 8)}@100% (the second of this deploy, with the builds it began)`);
         await record(versionId);
         await dir?.recorded(versionId, { split: false });
         saveDeployment(project, env.name, { worker, url, versionId, at: new Date().toISOString() });

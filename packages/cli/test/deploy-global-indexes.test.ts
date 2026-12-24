@@ -4,8 +4,9 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { defineSchema, defineTable, globalIndexesOf, v } from "@freecorps/ember-server";
+import { defineProjection, defineSchema, defineTable, globalIndexesOf, type ProjectionManifest, v } from "@freecorps/ember-server";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { projectionRuntimeProblem } from "../src/build.ts";
 import { projectFrom, validateConfig } from "../src/config.ts";
 import { DeployLease, LEASE_MS } from "../src/deploy-lease.ts";
 import { deploy, deployExitCode, type DeployOptions } from "../src/deploy/index.ts";
@@ -38,7 +39,8 @@ async function world() {
   /** What happens, in order: versions put in service and operations in the buckets. */
   const events: string[] = [];
   const live = {
-    indexes: [] as Array<{ id: string; name: string }>, arm: (): object | Response => ({}), migrated: true, check: "check",
+    indexes: [] as Array<{ id: string; name: string }>, projections: [] as readonly ProjectionManifest[],
+    arm: (): object | Response => ({}), migrated: true, check: "check",
     /** Whether the shards have this version's schema, as `--wait` asks. */
     ready: () => true,
     /** `.due()` bindings that every version has, and the shards asked to arm for them. */
@@ -54,9 +56,10 @@ async function world() {
   };
   const buildsOf = (id: string): Record<string, number> => JSON.parse((cf.versionsOf.get(WORKER)?.get(id) as Array<{ name: string; text?: string }> | undefined)?.find((b) => b.name === "EMBER_GIDX")?.text ?? "{}");
   const serving = () => (cf.history.get(WORKER)?.[0]?.versions ?? []).map((x) => x.version_id);
-  const named = (o: Record<string, number>) => Object.entries(o).map(([id, build]) => `${id === A ? "orders" : "users"}=${build}`).join(" ") || "none";
+  const nameOf = (id: string) => (id === A ? "orders" : id === B ? "users" : id === SUMMARY ? "summary" : id);
+  const named = (o: Record<string, number>) => Object.entries(o).map(([id, build]) => `${nameOf(id)}=${build}`).join(" ") || "none";
   let shown: string | undefined;
-  buckets.before = (b) => { for (const o of b.ops) if (b.from === 0) events.push(`${o.op} ${o.index === A ? "orders" : "users"}`); };
+  buckets.before = (b) => { for (const o of b.ops) if (b.from === 0) events.push(`${o.op} ${nameOf(o.index)}`); };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.origin === "https://api.cloudflare.com") {
@@ -77,12 +80,12 @@ async function world() {
     if (live.jwks && url.pathname === "/api/auth/jwks") return Response.json({ keys: [{ kid: "k1", kty: "OKP", crv: "Ed25519", x: "AAAA" }] });
     const path = url.pathname.slice("/api/_ember/".length);
     const body = init?.body ? JSON.parse(String(init.body)) : {};
-    if (path === "directory/buckets") return buckets.answer(body, { indexes: live.indexes, check: live.check });
+    if (path === "directory/buckets") return buckets.answer(body, { indexes: live.indexes, check: live.check, projections: [...live.projections] });
     if (path === "directory/arm") {
       const builds = buildsOf(serving()[0]!);
       const own = live.arm();
       if (own instanceof Response) return own;
-      return Response.json({ ok: true, shard: body.shard, refused: null, done: Object.fromEntries(live.indexes.map((i) => [i.id, builds[i.id] ?? 0])), ...own });
+      return Response.json({ ok: true, shard: body.shard, refused: null, done: Object.fromEntries([...live.indexes, ...live.projections].map((i) => [i.id, builds[i.id] ?? 0])), ...own });
     }
     if (path === "due/arm") return live.armed.push(body.shard), Response.json({ ok: true, shard: body.shard, bindings: live.due, armed: null, refused: null });
     if (path === "status") {
@@ -99,22 +102,26 @@ async function world() {
   const outside = (id: string) => cf.deployNow(WORKER, [{ version_id: id, percentage: 100 }]);
   const copyOf = (id: string) => cf.addVersion(WORKER, cf.versionsOf.get(WORKER)!.get(id) as unknown[]);
   const lines: string[] = [];
-  const run = async (names: string[], o: Partial<DeployOptions> = {}) => {
+  const run = async (names: string[], o: Partial<DeployOptions> = {}, projections: readonly ProjectionManifest[] = []) => {
     const plain = schemaOf(...names);
     const schema = live.due.length ? { ...plain, tables: { ...plain.tables, tasks: { indexes: [], due: live.due.map((binding) => ({ index: "by_at", field: "at", batch: 100, fn: "t:due", binding })) } } } as unknown as typeof plain : plain;
     events.length = lines.length = buckets.calls.length = live.armed.length = 0;
+    live.projections = projections;
     live.indexes = globalIndexesOf(schema).map(({ id, name }) => ({ id, name }));
     clock.now += 1_000;
     return deploy(projectFrom(dir, config), {
       env: "prod", token: "t", accountId: "acc", fetch: fetchImpl, sleep: async (ms) => void (clock.now += ms), adminToken: "admin", log: (l) => lines.push(l),
-      prebuilt: { build: { code: live.code, entry: "entry.mjs", outFile: "index.js", bytes: live.code.length, sha256: createHash("sha256").update(live.code).digest("hex"), auth: live.jwks ? { kind: "local", project: "chat", syncShard: "global:main" } : null, directoryProtocol: 1, globalIndexes: 1, dueIndexes: 1 }, hasCrons: false, schemaVersion: "f".repeat(64), schema: schema as never },
+      prebuilt: { build: { code: live.code, entry: "entry.mjs", outFile: "index.js", bytes: live.code.length, sha256: createHash("sha256").update(live.code).digest("hex"), auth: live.jwks ? { kind: "local", project: "chat", syncShard: "global:main" } : null, directoryProtocol: 1, globalIndexes: 1, dueIndexes: 1, projections: 1 }, hasCrons: false, schemaVersion: "f".repeat(64), schema: schema as never, projections },
       ...o,
     });
   };
   const record = async (id = A) => (await readBuilds(exec, "chat", "prod")).get(id);
-  const said = () => lines.filter((l) => /global indexes/.test(l)).join("\n");
+  const said = () => lines.filter((l) => /global indexes|projections/.test(l)).join("\n");
   return { cf, clock, buckets, events, live, lines, said, run, record, exec, sql, outside, copyOf, serving, buildsOf };
 }
+const summary = (o: { version?: number; value?: object; shard?: string } = {}): ProjectionManifest =>
+  defineProjection("summary", { from: ["orders"] as never, shard: o.shard ?? "org", version: o.version ?? 1, value: v.object((o.value ?? { n: v.number() }) as { n: ReturnType<typeof v.number> }), map: () => ({ n: 1 }) }).manifest;
+const SUMMARY = summary().id;
 const deployed = (events: string[]) => events.filter((e) => e.startsWith("live"));
 
 describe("a deploy that adds a global index", () => {
@@ -190,6 +197,85 @@ describe("a deploy that ends between its two versions", () => {
     w.buckets.dead.clear();
     w.live.onLive = null;
     expect((await w.run([ORDERS])).indexes?.outcome).toMatchObject({ state: "ready" });
+  });
+});
+
+describe("projections", () => {
+  it("one is built as an index is, without a secret; the next deploy keeps the build", async () => {
+    const w = await world();
+    const r = await w.run([], {}, [summary()]);
+    const { build, projection } = (await w.record(SUMMARY))!;
+    expect(w.events).toEqual(["live none", "announce summary", `live summary=${build}`, "announce summary", "ready summary"]);
+    expect(projection).toEqual({ version: 1, shard: "org", shapes: { 1: summary().digest } });
+    expect(w.cf.secretsOf(WORKER).has("EMBER_DIRECTORY_SECRET")).toBe(false);
+    expect(w.buckets.bucket(0).inspect(SUMMARY)).toMatchObject({ build, ready: build, check: "" });
+    expect(r.indexes).toMatchObject({ built: [{ id: SUMMARY, name: "summary", build }], outcome: { state: "ready" } });
+    expect(w.said()).toContain("  projections: summary: complete");
+    expect(w.said()).toContain("Until the build ends, every answer says complete: false");
+    expect(w.said()).not.toContain("global index");
+    await w.run([], {}, [summary()]);
+    expect([w.events, w.said()]).toEqual([[`live summary=${build}`], ""]);
+  });
+
+  it("beside a global index, which alone needs the secret; taken out, it is told before the version without it, and its rows go", async () => {
+    const w = await world();
+    await w.run([ORDERS], {}, [summary()]);
+    const [orders, was] = [(await w.record())!, (await w.record(SUMMARY))!];
+    expect(w.said()).toContain("  global indexes and projections: orders.by_ref, summary: complete");
+    expect([orders.check, was.check, w.buckets.bucket(0).inspect(A)!.check, w.buckets.bucket(0).inspect(SUMMARY)!.check]).toEqual(["check", null, "check", ""]);
+    w.live.check = "another secret";
+    await w.run([ORDERS], {}, [summary()]);
+    // The index's entries cannot be read any more. The projection's rows can.
+    expect(w.said()).toContain("orders.by_ref is built: EMBER_DIRECTORY_SECRET changed");
+    expect(w.said()).not.toContain("summary is built");
+    const r = await w.run([ORDERS]);
+    expect(w.events).toEqual(["withdraw summary", `live orders=${(await w.record())!.build}`, "remove summary"]);
+    expect(r.indexes).toMatchObject({ removed: ["summary"], built: [] });
+    expect(w.said()).toContain("summary is not in the app any more");
+  });
+
+  it("another `version` is another build, a lower one too", async () => {
+    const w = await world();
+    await w.run([], {}, [summary()]);
+    for (const version of [2, 1]) {
+      const { build } = (await w.record(SUMMARY))!;
+      await w.run([], {}, [summary({ version })]);
+      expect(w.said()).toContain(`summary is built: its version is ${version}, and its last build is of version ${3 - version}`);
+      expect(w.events.slice(0, 2)).toEqual(["withdraw summary", "live none"]);
+      expect((await w.record(SUMMARY))!).toMatchObject({ projection: { version } });
+      expect((await w.record(SUMMARY))!.build).toBeGreaterThan(build);
+    }
+  });
+
+  it("another shape under a version that was built here is refused, whatever came between, and nothing is uploaded", async () => {
+    const w = await world();
+    const other = { value: { n: v.number(), plan: v.string() } };
+    await w.run([], {}, [summary()]);
+    const live = w.serving();
+    const refused = /projection summary: its value, from, shard or orderBy is not what version 1 had when it was built here\. Raise version to 2, .*nothing was uploaded/;
+    for (const shape of [other, { shard: "team" }]) await expect(w.run([], {}, [summary(shape)])).rejects.toThrow(refused);
+    await expect(w.run([], { rebuildIndexes: ["summary"] }, [summary(other)])).rejects.toThrow(/Raise version to 2/);
+    expect([w.events, w.serving()]).toEqual([[], live]);
+    await w.run([], {}, [summary({ ...other, version: 2 })]);
+    expect((await w.record(SUMMARY))!.projection).toMatchObject({ version: 2, shapes: { 1: summary().digest, 2: summary(other).digest } });
+    await expect(w.run([], {}, [summary({ version: 2 })])).rejects.toThrow(/version 2 had.*Raise version to 3/);
+    // The code of before goes back.
+    await w.run([]);
+    await w.run([], {}, [summary()]);
+    expect((await w.record(SUMMARY))!.projection!.version).toBe(1);
+  });
+
+  it("what a deploy does not allow is said for it: --gradual, the global layout, a runtime without them, and a name to rebuild that is not there", async () => {
+    const w = await world();
+    await expect(w.run([], { rebuildIndexes: ["other"] }, [summary()])).rejects.toThrow("the app has no global index or projection other (it has summary)");
+    await w.run([]);
+    await expect(w.run([], { gradual: 10 } as never, [summary()])).rejects.toThrow(/builds summary, and while two versions share the traffic a projection is complete in neither/);
+    expect(projectionRuntimeProblem([summary()], null)).toContain("does not keep them");
+    expect([projectionRuntimeProblem([summary()], 1), projectionRuntimeProblem([], null)]).toEqual([null, null]);
+    await w.run([], {}, [summary()]);
+    const { build } = (await w.record(SUMMARY))!;
+    await w.run([], { rebuildIndexes: ["summary"] }, [summary()]);
+    expect((await w.record(SUMMARY))!.build).toBeGreaterThan(build);
   });
 });
 

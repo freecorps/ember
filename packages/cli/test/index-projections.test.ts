@@ -1,0 +1,109 @@
+// The walk and `ember index` for projections (#249, docs/design/projections.md), whose builds go by the rules of the global
+// indexes'. What a deploy does with them is in deploy-global-indexes.test.ts.
+import { describe, expect, it } from "vitest";
+import type { IndexBuild, IndexRef } from "../src/global-indexes.ts";
+import { indexForget, indexReady, indexStatus, statusLines } from "../src/index-commands.ts";
+import { A, map, N, world } from "./index-world.ts";
+
+const P: IndexRef = { id: "c".repeat(16), name: "summary", projection: { version: 1, shard: "org", digest: "d1" } };
+type World = Awaited<ReturnType<typeof world>>;
+const shards = (w: World, ...names: string[]) => Promise.all(names.map((s) => w.exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES ('chat', 'prod', ?, ?, ?, 0)", s, ...s.split(":"))));
+/** A build of each of `refs` whose version is live. */
+const building = async (refs: IndexRef[] = [P], ...names: string[]) => {
+  const w = await world();
+  await shards(w, ...names);
+  const builds = await w.start(...refs);
+  await w.deployed(builds);
+  w.live.indexes = refs.filter((r) => !r.projection);
+  w.live.projections = refs.flatMap((r) => (r.projection ? [{ id: r.id, name: r.name, shard: r.projection.shard, version: r.projection.version }] : []));
+  return { ...w, builds };
+};
+const o = (w: World) => ({ exec: w.exec, project: "chat", env: "prod", target: w.target, served: w.listed(100), sleep: w.sleep, now: w.now, log: (l: string) => void w.lines.push(l) });
+const status = async (w: World) => statusLines(await indexStatus(o(w)), "prod").join("\n");
+/** `shard`'s row in a bucket, or that its `map` fails. */
+const says = (w: World, { build }: IndexBuild, shard: string, n: number | null) => {
+  const at = w.buckets.projections(3);
+  const call = { proj: P.id, shard, build, version: 1, v: 1, ...(n === null ? { says: "failing" as const } : { says: "value" as const, value: { n }, order: {} }) };
+  // A shard's first call learns the bucket's own nonce.
+  const r = at.receive({ ...call, nonce: "a", was: null }, w.now());
+  if (!r.ok && r.why === "held") expect(at.receive({ ...call, nonce: "b", was: r.nonce }, w.now())).toEqual({ ok: true });
+};
+
+describe("the walk", () => {
+  it("asks the shards of the projection's kind, and every shard when an index is built with it", async () => {
+    const names = ["org:a", "org:b", "user:x"];
+    const alone = await building([P], ...names);
+    expect(await alone.finish(alone.builds)).toMatchObject({ state: "ready" });
+    expect(alone.live.asked.sort()).toEqual(["global:main", "org:a", "org:b"]);
+    expect(await alone.record(P as never)).toMatchObject({ check: null, ready: alone.builds[0]!.build });
+    const both = await building([A, P], ...names);
+    expect(await both.finish(both.builds)).toMatchObject({ state: "ready" });
+    expect(both.live.asked.sort()).toEqual(["global:main", ...names]);
+  });
+
+  it("a build that did not end is gone on with by `ready`, which says it of the projection", async () => {
+    const w = await building([P], "org:a");
+    w.live.done["org:a"] = () => ({ done: { [P.id]: 0 } });
+    expect(await indexReady({ ...o(w), index: "summary", workingMs: 0 })).toBe(false);
+    expect(w.lines.join("\n")).toContain("summary: not complete: 1 shard is not done. Until then every answer says complete: false");
+    expect(await status(w)).toContain("1 not done: org:a\n    next: ember index ready summary --env prod");
+    w.live.done = {};
+    expect(await indexReady({ ...o(w), index: "summary" })).toBe(true);
+    expect(await status(w)).toBe(`summary: complete (build ${w.builds[0]!.build})`);
+  });
+});
+
+describe("ember index status", () => {
+  it("names the shards whose `map` fails: one without a row keeps it from being complete", async () => {
+    const w = await building([P], "org:a", "org:b");
+    await w.finish(w.builds);
+    const [build] = w.builds as [IndexBuild];
+    says(w, build, "org:a", 5);
+    says(w, build, "org:b", null);
+    expect(await status(w)).toBe(`summary: not complete (build ${build.build}): map fails in shards that have no row: org:b\n    next: ember shards inspect org:b --env prod`);
+    says(w, build, "org:b", 1);
+    expect(await status(w)).toBe(`summary: complete (build ${build.build})`);
+  });
+
+  it("the version in service has another `version` than the last build: a deploy builds it", async () => {
+    const w = await building([P]);
+    await w.finish(w.builds);
+    w.live.projections[0]!.version = 2;
+    expect(await status(w)).toContain("its version is 2, and its last build is of version 1\n");
+    // The secret of the indexes changes nothing.
+    w.live.projections[0]!.version = 1;
+    w.live.check = "another";
+    expect(await status(w)).toContain("summary: complete");
+  });
+});
+
+describe("ember index forget", () => {
+  const known = { known: async () => ["org:a", "user:x"] };
+  it("sees a projection's row in an app without a global index, and deletes it; a shard with rows, or one that has something to send, is refused", async () => {
+    const w = await building([P], "org:a");
+    says(w, w.builds[0]!, "org:a", 5);
+    const run = () => indexForget({ ...o(w), ...known }, "org:a", true);
+    let owed = { projection: "summary", rows: true, due: null as number | null };
+    w.live.owed = () => [owed];
+    await expect(run()).rejects.toThrow("org:a answers and has rows of summary: if the index buckets forgot it, the projection would have no row of it. Delete its rows, which deletes that row, and");
+    owed = { ...owed, rows: false, due: 5 };
+    await expect(run()).rejects.toThrow("1 change that it has not sent");
+    owed = { ...owed, due: null };
+    expect(await run()).toBe(true);
+    expect(w.lines.join("\n")).toMatch(/1 index bucket knew it.*keeps the name for an hour/s);
+    expect(w.buckets.projections(3).knows("org:a")).toBe(false);
+    // One of another kind says nothing of it, and need not.
+    w.live.owed = () => [];
+    expect(await indexForget({ ...o(w), ...known }, "user:x", true)).toBe(true);
+    expect(w.lines.join("\n")).not.toContain("does not say");
+  });
+});
+
+it("an empty registry record of the version is no version: the next deploy builds it", async () => {
+  const w = await building([P]);
+  await w.finish(w.builds);
+  await w.exec("DELETE FROM proj_versions");
+  expect(await status(w)).toContain("its version is 1, and its last build is of none that is known");
+  expect(map(w.builds)).toEqual({ [P.id]: w.builds[0]!.build });
+  expect(w.buckets.ready(P.id, w.builds[0]!.build)).toBe(N);
+});

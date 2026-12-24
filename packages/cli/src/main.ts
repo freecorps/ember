@@ -100,7 +100,7 @@ Commands:
          [--wait [--shard kind:key ...] [--wait-timeout s] [--url URL]] [--admin-token T]
          [--dashboard | --no-dashboard] [--allow-schema-rollback] [--allow-missing-env]
          [--allow-e2ee-migration] [--allow-e2ee-downgrade] [--place-key-out file]
-         [--no-due-arm | --due-arm-rate N] [--allow-stale-lookups] [--rebuild-index table.index ...]
+         [--no-due-arm | --due-arm-rate N] [--allow-stale-lookups] [--rebuild-index name ...]
                                           Deploy ember-<project>-<env> through the Cloudflare API. --wait polls
                                           global:main (+ --shard) until migrated; fails on a refused migration.
                                           Stops before uploading when the app schema is one this env already left
@@ -129,7 +129,8 @@ Commands:
                                           delivered; never fails the deploy (the next one, or ember due arm
                                           --resume, goes on with the shards left).
                                           --no-due-arm leaves each shard to its next wake
-                                          A deploy that adds or rebuilds a { global: true } index goes live twice
+                                          A deploy that adds or rebuilds a { global: true } index, or a projection
+                                          (also one whose version changed), goes live twice
                                           with the same code (the Durable Objects restart both times), then asks
                                           every shard for its rows: until that ends a lookup that finds nobody says
                                           complete: false, and the next deploy goes on where it stopped. It needs
@@ -239,13 +240,13 @@ Commands:
   due retry --shard kind:key --index table.index (--all | --id ID [--id ID ...])
                                           Deliver parked rows again, with a new set of attempts: after a deploy that
                                           fixes the handler, which does not give them back by itself
-  index status --env name [--json]        Global indexes: which are complete, why one is not, and the command that
-                                          goes on. Exits 1 when one is not complete
+  index status --env name [--json]        Global indexes and projections: which are complete, why one is not, and the
+                                          command that goes on. Exits 1 when one is not complete
   index lookup <table.index> ('[key, ...]' | --stdin) [--env name | --url URL] [--cursor C] [--json]
                                           The shards with a row that has the key (a JSON array, a value per field).
                                           --stdin reads the key from there, so that no shell history or process
                                           list has it. Exits 1 when the answer is not complete
-  index ready [table.index] --env name    Ask the shards that are not done yet, without a deploy, and mark the index
+  index ready [name] --env name           Ask the shards that are not done yet, without a deploy, and mark the index
        [--accept-missing [--yes]]         complete. --accept-missing lists the shards that are not done; run again
                                           with --yes, it completes the index without those it listed: a lookup may
                                           then say nobody has a key that one of them has
@@ -1207,7 +1208,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         allowPositionals: true,
         options: { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" }, json: { type: "boolean" }, cursor: { type: "string" }, stdin: { type: "boolean" }, "accept-missing": { type: "boolean" }, yes: { type: "boolean" } },
       });
-      const usage = "usage: ember index status --env name [--json]\n       ember index lookup <table.index> ('[key, ...]' | --stdin) [--env name | --url URL] [--cursor C] [--json]\n       ember index ready [table.index] --env name [--accept-missing [--yes]]\n       ember index forget <kind:key> [--env name | --url URL] --yes";
+      const usage = "usage: ember index status --env name [--json]\n       ember index lookup <table.index> ('[key, ...]' | --stdin) [--env name | --url URL] [--cursor C] [--json]\n       ember index ready [name] --env name [--accept-missing [--yes]]\n       ember index forget <kind:key> [--env name | --url URL] --yes";
       const [op, arg, key] = positionals;
       const args = { status: [0, 0], lookup: values.stdin ? [1, 1] : [2, 2], ready: [0, 1], forget: [1, 1] } as Record<string, [number, number]>;
       const span = args[op ?? ""];

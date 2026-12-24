@@ -223,12 +223,15 @@ export interface ShardReport {
     outbox: Record<string, number>;
     /** Its global indexes (docs/design/routing.md §3.9): the build it is done with, the version's, and what waits. */
     globalIndexes: ShardIndex[];
+    projections: ShardProjection[];
   } | null;
   liveError?: string;
   /** Pending restores of this shard (System DO journal). */
   restores: unknown[];
 }
 
+/** A projection (runtime `ProjectionInspection`). `due`: when its row is sent next; `failing`: the readers are told that `map` fails. */
+type ShardProjection = { projection: string; version: number; rows: boolean; build: number; target: number; due: number | null; attempts: number; lastError: string | null; failing: boolean };
 type ShardIndex = { index: string; rows?: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null };
 
 type RawInspection = {
@@ -244,6 +247,7 @@ type RawInspection = {
   files: Record<string, number>;
   outbox: Record<string, number>;
   globalIndexes?: ShardIndex[];
+  projections?: ShardProjection[];
 };
 
 /** One shard, live: three admin GETs at once; the status is required, tables and counters are best effort. */
@@ -282,6 +286,7 @@ export async function inspectShard(t: AdminTarget, shard: string): Promise<Shard
           files: i.files,
           outbox: i.outbox,
           globalIndexes: i.globalIndexes ?? [],
+          projections: i.projections ?? [],
         }
       : null,
     ...(err(live) ? { liveError: err(live)! } : {}),
@@ -311,6 +316,8 @@ export function formatShardReport(r: ShardReport): string {
     if ((o.pending ?? 0) + (o.inFlight ?? 0) + (o.parked ?? 0)) out.push(`  outbox      ${o.pending ?? 0} pending, ${o.inFlight ?? 0} in flight, ${o.parked ?? 0} parked`);
     for (const g of l.globalIndexes)
       out.push(`  index       ${g.index}: ${g.build === g.target && g.target ? "done" : g.target ? `not done with the build ${g.target}` : "this version names no build of it"}; ${g.waiting} waiting${g.since ? ` since ${when(g.since)}` : ""}${g.failing ? `; ${g.failing} index buckets fail: ${g.lastError ?? ""}` : g.lastError ? `; ${g.lastError}` : ""}`);
+    for (const p of l.projections)
+      out.push(`  projection  ${p.projection}: ${p.build === p.target && p.target ? "done" : p.target ? `not done with the build ${p.target}` : "this version names no build of it"}; ${p.due === null ? (p.rows ? "its row is sent" : "no row") : p.attempts ? `failed ${p.attempts} time${p.attempts === 1 ? "" : "s"}${p.failing ? " (counted as failing)" : ""}, next at ${when(p.due)}: ${p.lastError ?? ""}` : `its row is due at ${when(p.due)}`}`);
     out.push(`  bookmarks   ${l.bookmarks}${l.backfilling ? "; backfilling" : ""}`);
   } else if (r.liveError) out.push(`  live        unavailable (${r.liveError})`);
   if (r.restores.length) out.push(`  restores    ${r.restores.length} pending (ember restore --list)`);

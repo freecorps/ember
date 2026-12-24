@@ -18,7 +18,7 @@ import type { AuthTableDescriptor } from "@freecorps/ember-auth";
 import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
 import { notMigratedWarning } from "../not-migrated.ts";
-import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, runtimeDueIndexes, runtimeGlobalIndexes, type LoadedProject } from "../build.ts";
+import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, projectionRuntimeProblem, projectionsOf, runtimeDueIndexes, runtimeGlobalIndexes, runtimeProjections, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
 import { aiGuidelines } from "./ai.ts";
@@ -325,8 +325,8 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // An `.e2ee()` table (scope other than `user`) whose triggers lack the epoch guard (`E2ee.epochTriggers`, marked with
   // Symbol.for("ember.e2ee.epochGuard")): the server then ACCEPTS a write sealed under a superseded epoch (contracts.md).
   for (const w of epochGuardWarnings(manifest.schema.tables, loaded.triggers)) warnings.push(w);
-  // `.due()` (#247) or `{ global: true }` (#248) on a runtime without support for it: `ember deploy` and `ember dev` refuse it.
-  for (const problem of [dueRuntimeProblem(manifest.schema, runtimeDueIndexes(project.dir)), globalRuntimeProblem(manifest.schema, runtimeGlobalIndexes(project.dir))]) {
+  // `.due()` (#247), `{ global: true }` (#248) or projections (#249) on a runtime without support for it: `ember deploy` and `ember dev` refuse it.
+  for (const problem of [dueRuntimeProblem(manifest.schema, runtimeDueIndexes(project.dir)), globalRuntimeProblem(manifest.schema, runtimeGlobalIndexes(project.dir)), projectionRuntimeProblem(projectionsOf(loaded), runtimeProjections(project.dir))]) {
     if (problem) warnings.push(problem);
   }
   for (const o of overlaps.values()) {
@@ -653,6 +653,7 @@ export {
   internalActionGeneric as internalAction,
   httpActionGeneric as httpAction,
   anyComponents as components,
+  defineProjection,
   defineTriggers,
   defineTxnState,
   dueArgs,
@@ -678,6 +679,7 @@ import type {
   ComponentsApi,
   ActionCtx as GenericActionCtx,
   DataModelFromSchema,
+  DefineProjection,
   DefineTriggers,
   DefineTxnState,
   DueArgsBuilder,
@@ -730,6 +732,8 @@ export declare const httpAction: HttpActionBuilder<DataModel, EnvCtx, Claims>;
  * mutation's transaction after every write of a row of its table (contracts.md "Triggers").
  */
 export declare const defineTriggers: DefineTriggers<DataModel>;
+/** One small computed row per shard, where an action can list them (contracts.md "Projections"): \`defineApp({ projections: [...] })\`. */
+export declare const defineProjection: DefineProjection<DataModel>;
 /** \`trigger(fn, { nested: false })\` in ember/triggers.ts: this trigger does not run for what triggers write. */
 export { trigger } from "@freecorps/ember-server";
 /**
