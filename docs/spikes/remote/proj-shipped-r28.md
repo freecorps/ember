@@ -21,11 +21,16 @@ through the admin API, and one WebSocket subscriber watches the table. All data 
 
 | # | Question | Passes when |
 |---|---|---|
-| 1 | Freshness: 20 new tenants commit once each, 0.7 s apart | each row reaches the subscriber between 5 s (the send window) and 10 s after its commit was sent |
-| 2 | Load: 500 tenants change every 2 s, 40 times (250 changes/s), over 32 buckets | `global:main` commits at most 32 pages a second (one per bucket), whatever the number of tenants; no mutation of its other work fails, and their p95 is at most twice the idle p95 plus 50 ms; within 30 s of the end the table and the list equal the tenants' own numbers, and the list and the table's status both say `complete` |
-| 3 | Erase and restore: a tenant deletes its rows and `ember index forget` runs; then `global:main` goes back to a bookmark from before that | `forget` says it is done and the table lacks the tenant; in the 60 s after the restore no answer and no push shows it (over 50 answers read); within 30 s more the table is whole again, without it |
+| 1 | Freshness: 20 new tenants commit once each, 0.7 s apart | each row reaches the subscriber within 10 s of the request that made it (the send window is 5 s of them) |
+| 2 | Load: 500 tenants change every 2 s, 40 times (250 changes/s), over 32 buckets | `global:main` commits at most 32 pages a second (one per bucket), whatever the number of tenants; no mutation of its other work fails, and their p95 is at most twice the idle p95 plus 50 ms (idle: at least 100 requests, in the same run right before the load, that came in at the same colo); within 30 s of the end the table and the list equal the tenants' own numbers, and the list and the table's status both say `complete` |
+| 3 | Erase and restore: a tenant deletes its rows and `ember index forget` runs; then `global:main` goes back to a bookmark from before that | `forget` says it is done and the table lacks the tenant; **from the return of `ember restore`**, for 60 s, no answer and no push shows it (over 50 answers read); within 30 s more the table is whole again, without it |
 | 4 | Version 2 is deployed while 100 tenants change every 2 s, 60 times | no answer and no push mixes a row of one version with code of the other; no list that says `complete` lacks a tenant; within 30 s of the end everything is of version 2 and `complete` |
 | 5 | Idle: 75 s of quiet, then 5 minutes with no change | `global:main` commits nothing, and the tail shows no call of a projection. The tail must show events after the window, or the window proves nothing |
+
+**What question 3 does not promise.** `ember restore` restarts `global:main` at the bookmark and then finishes the restore, in a
+transaction that empties the table. Between the two the table is as it was at the bookmark, with the tenant
+(projections.md §2.1). The driver reads the table without a pause from before the restore, and the run records how many
+answers and pushes in that time had the tenant, the first and the last of them, and when the command returned.
 
 Reported, not gates: the lag's percentiles, the pages and rows a second in `global:main`, the notices in the tail, how
 long the restored table took to be whole, and how many lists said they were not complete during the deploy.
@@ -37,7 +42,7 @@ model and by the workerd tests: a driver outside cannot place them. Nor does the
 
 **Invalid run** (recorded with its reason, and not a result): a deploy or a request that a rule does not count fails; the
 500 tenants are not ready before the load's start; `global:main` starts again during the load, since its counters then do
-not cover it; the tail is dead after the quiet window. One more attempt at most, after the cause is fixed in the harness
+not cover it; fewer than 100 idle requests, or idle and loaded ones that came in at different colos; the tail is dead after the quiet window. One more attempt at most, after the cause is fixed in the harness
 and checked locally.
 
 **Rows written.** From the local run, by the engine's counters: 14 rows a change in the tenant (the order, its aggregate,

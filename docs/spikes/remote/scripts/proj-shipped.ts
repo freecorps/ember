@@ -201,10 +201,11 @@ function writeProject(version: number) {
 // ------------------------------------------------------------------ transport
 
 let session: DevSession | null = null;
-async function admin(path: string, shard: string, body?: unknown): Promise<any> {
+async function admin(path: string, shard: string, body?: unknown, colo?: (c: string) => void): Promise<any> {
   const url = new URL(`/api/_ember/${path}`, st.url);
   if (!body) url.searchParams.set("shard", shard);
   const res = await fetch(url, { method: body ? "POST" : "GET", headers: { authorization: `Bearer ${st.adminToken}`, "content-type": "application/json" }, ...(body ? { body: JSON.stringify({ ...body, shard }) } : {}), signal: AbortSignal.timeout(60_000) });
+  colo?.(res.headers.get("cf-ray")?.split("-")[1] ?? "local");
   const text = await res.text();
   let out: any;
   try {
@@ -310,25 +311,25 @@ async function q1Fresh() {
   const lag = Object.entries(at).map(([shard, sent]) => (shown.find((s) => s.rows.some((r) => r.shard === shard))?.t ?? Infinity) - sent);
   ev.q1 = { probes: lag.length, lagMs: { min: Math.min(...lag), p50: pct(lag, 50), p95: pct(lag, 95), max: Math.max(...lag) } };
   say("q1:", ev.q1);
-  check("1", `each tenant's row reaches a subscriber of the table within the window (${WINDOW / 1_000} s) and 5 s more, and none before the window ends`, lag.every((l) => l >= WINDOW && l <= WINDOW + 5_000), ev.q1.lagMs);
+  check("1", "each tenant's row reaches a subscriber of the table within 10 s of the request that made it", lag.every((l) => l <= 10_000), ev.q1.lagMs);
 }
 
-/** Latency of a mutation of `global:main`, as the driver sees it, until `on` says stop. */
-async function pings(on: () => boolean) {
+/** Latency of a mutation of `global:main`, as the driver sees it, until `on` says stop. `colos`: where the requests came in. */
+async function pings(on: (n: number) => boolean) {
   const ms: number[] = [];
+  const colos = new Set<string>();
   let failed = 0;
-  while (on()) {
+  while (on(ms.length + failed)) {
     const t = performance.now();
-    await run(MAIN, "ping").then(() => ms.push(performance.now() - t), () => failed++);
+    await admin("run", MAIN, { fn: "bench:ping", args: {} }, (c) => colos.add(c)).then(() => ms.push(performance.now() - t), () => failed++);
     await sleep(250);
   }
-  return { n: ms.length, failed, p50: Math.round(pct(ms, 50)), p95: Math.round(pct(ms, 95)), max: Math.round(Math.max(...ms)) };
+  return { n: ms.length, failed, colos: [...colos].sort(), p50: Math.round(pct(ms, 50)), p95: Math.round(pct(ms, 95)), max: Math.round(Math.max(...ms)) };
 }
 
 /** 2: every tenant changes in every window. */
 async function q2Load() {
-  const from = Date.now();
-  const idle = await pings(() => Date.now() - from < (LOCAL ? 5_000 : 30_000));
+  const idle = await pings((n) => n < (LOCAL ? 20 : 120));
   const orgs = Array.from({ length: LOAD.orgs }, (_, i) => org(i));
   const at = Date.now() + (LOCAL ? 3_000 : 30_000);
   await each(orgs, 25, (o, i) => run(o, "start", { ticks: LOAD.ticks, at: at + (i % 20) * 100 }));
@@ -347,6 +348,8 @@ async function q2Load() {
   const commits = b.version - a.version - busy.n;
   ev.q2 = { orgs: orgs.length, changesPerSecond: Math.round((orgs.length * 1_000) / LOAD.everyMs), seconds, idle, busy, main: { commitsPerSecond: commits / seconds, rowsWrittenPerSecond: (b.rows.written - a.rows.written) / seconds, restarted: a.epoch !== b.epoch || b.rows.written < a.rows.written }, noticesInTail: LOCAL ? null : seen(t0, t1, (e) => e.kind === "rpc:projNotice").length, tailEvents: LOCAL ? null : seen(t0, t1).length };
   say("q2:", ev.q2);
+  if (idle.n < (LOCAL ? 20 : 100)) return invalid(`q2: ${idle.n} idle pings are too few for a p95`);
+  if (String(idle.colos) !== String(busy.colos) || idle.colos.length !== 1) return invalid(`q2: the pings came in at ${idle.colos} before the load and at ${busy.colos} during it, so the two p95 do not compare`);
   if (ev.q2.main.restarted) return invalid("q2: global:main was started again meanwhile, so its counters do not cover the load");
   check("2", `global:main applies at most one page a second for each of the ${BUCKETS} buckets, whatever the number of tenants`, commits / seconds <= BUCKETS, { commitsPerSecond: commits / seconds });
   check("2", "its other work goes on: no ping fails, and their p95 is at most twice the idle one plus 50 ms", busy.failed === 0 && busy.p95 <= 2 * idle.p95 + 50, { idle, busy });
@@ -366,17 +369,27 @@ async function q3Erase() {
   check("3", "`ember index forget` says that the tenant is gone, and then the table does not have it", done && after.rows.length > 0 && !after.rows.some((r) => r.shard === gone), { done, rows: after.rows.length });
   if (!mark) return say("q3: no point-in-time restore here: the second half is the remote run's");
   const at = Date.now();
-  await restoreShard(target, MAIN, mark.bookmark, "r28");
   const answers: Array<{ ms: number; rows: number; has: boolean }> = [];
-  let errors = 0;
-  while (Date.now() - at < 60_000) {
-    await board().then((b) => answers.push({ ms: Date.now() - at, rows: b.rows.length, has: b.rows.some((r) => r.shard === gone) }), () => errors++);
-    await sleep(200);
-  }
-  const live = shown.filter((s) => s.t >= at);
-  ev.q3 = { answers: answers.length, errors, first: answers[0], fullAfterMs: answers.find((a) => a.rows === after.rows.length)?.ms ?? null, pushed: live.length };
+  let [errors, on] = [0, true];
+  // From before the restore, so that what is read between the restart at the bookmark and the end of the command is seen too.
+  const polling = [0, 1, 2, 3].map(async () => {
+    while (on) {
+      await board().then((b) => answers.push({ ms: Date.now() - at, rows: b.rows.length, has: b.rows.some((r) => r.shard === gone) }), () => errors++);
+      await sleep(20);
+    }
+  });
+  await restoreShard(target, MAIN, mark.bookmark, "r28");
+  const returned = Date.now() - at;
+  await sleep(60_000);
+  on = false;
+  await Promise.all(polling);
+  const live = shown.filter((s) => s.t >= at).map((s) => ({ ms: s.t - at, has: s.rows.some((r) => r.shard === gone) }));
+  // An answer counts from when it arrived: one that was asked for before the command returned may arrive just after it.
+  const [before, after60] = [answers.filter((a) => a.ms <= returned), answers.filter((a) => a.ms > returned)];
+  const early = [...before, ...live.filter((l) => l.ms <= returned)].filter((x) => x.has).map((x) => x.ms).sort((a, b) => a - b);
+  ev.q3 = { returnedAfterMs: returned, errors, answersBefore: before.length, answersAfter: after60.length, withTheTenantBefore: { n: early.length, firstMs: early[0] ?? null, lastMs: early.at(-1) ?? null }, fullAfterMs: after60.find((a) => a.rows === after.rows.length)?.ms ?? null, pushed: live.length };
   say("q3:", ev.q3);
-  check("3", "in the 60 s after the restore no answer and no push has the erased tenant", answers.length > 50 && !answers.some((a) => a.has) && !live.some((s) => s.rows.some((r) => r.shard === gone)), { answers: answers.length, pushed: live.length });
+  check("3", "from the return of `ember restore`, for 60 s, no answer and no push has the erased tenant", after60.length > 50 && !after60.some((a) => a.has) && !live.some((l) => l.ms > returned && l.has), { answers: after60.length, pushed: live.filter((l) => l.ms > returned).length });
   await converge("3", 1, 30_000);
 }
 

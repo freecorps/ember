@@ -1,17 +1,17 @@
 {
  "mode": "local",
- "startedAt": "2026-12-24T15:30:05.438Z",
- "worker": "ember-bench-proj-2d101c-run",
+ "startedAt": "2026-12-24T15:33:52.044Z",
+ "worker": "ember-bench-proj-983016-run",
  "checks": [
   {
    "q": "1",
-   "rule": "each tenant's row reaches a subscriber of the table within the window (5 s) and 5 s more, and none before the window ends",
+   "rule": "each tenant's row reaches a subscriber of the table within 10 s of the request that made it",
    "ok": true,
    "got": {
-    "min": 6032,
-    "p50": 6050,
-    "p95": 6077,
-    "max": 6077
+    "min": 6025,
+    "p50": 6030,
+    "p95": 6070,
+    "max": 6070
    }
   },
   {
@@ -19,7 +19,7 @@
    "rule": "global:main applies at most one page a second for each of the 32 buckets, whatever the number of tenants",
    "ok": true,
    "got": {
-    "commitsPerSecond": 3.8732394366197185
+    "commitsPerSecond": 4.318889832908524
    }
   },
   {
@@ -30,16 +30,22 @@
     "idle": {
      "n": 20,
      "failed": 0,
+     "colos": [
+      "local"
+     ],
      "p50": 4,
-     "p95": 5,
-     "max": 5
+     "p95": 7,
+     "max": 7
     },
     "busy": {
      "n": 55,
      "failed": 0,
+     "colos": [
+      "local"
+     ],
      "p50": 4,
-     "p95": 13,
-     "max": 51
+     "p95": 10,
+     "max": 25
     }
    }
   },
@@ -67,7 +73,7 @@
      "failing": [],
      "complete": true
     },
-    "afterMs": 6301
+    "afterMs": 6275
    }
   },
   {
@@ -84,20 +90,19 @@
    "rule": "no answer and no push has a row of another version than the code that gave it",
    "ok": true,
    "got": {
-    "deployMs": 2558,
+    "deployMs": 1801,
     "lists": 26,
     "errors": 0,
-    "incomplete": 2,
+    "incomplete": 1,
     "codes": [
      1,
      2
     ],
-    "pushed": 34,
+    "pushed": 33,
     "pushedCodes": [
-     1,
      2
     ],
-    "fewestRowsPushed": 4
+    "fewestRowsPushed": 5
    }
   },
   {
@@ -130,15 +135,15 @@
      "failing": [],
      "complete": true
     },
-    "afterMs": 160
+    "afterMs": 179
    }
   },
   {
    "q": "5",
-   "rule": "in 10.009 s without a change global:main commits nothing, and no call of a projection is made",
+   "rule": "in 10.015 s without a change global:main commits nothing, and no call of a projection is made",
    "ok": true,
    "got": {
-    "seconds": 10.009,
+    "seconds": 10.015,
     "commits": 0,
     "projectionCallsInTail": null,
     "tailAliveAfter": null
@@ -149,10 +154,10 @@
  "q1": {
   "probes": 6,
   "lagMs": {
-   "min": 6032,
-   "p50": 6050,
-   "p95": 6077,
-   "max": 6077
+   "min": 6025,
+   "p50": 6030,
+   "p95": 6070,
+   "max": 6070
   }
  },
  "tenants": [
@@ -178,47 +183,52 @@
  "q2": {
   "orgs": 40,
   "changesPerSecond": 20,
-  "seconds": 14.2,
+  "seconds": 14.124,
   "idle": {
    "n": 20,
    "failed": 0,
+   "colos": [
+    "local"
+   ],
    "p50": 4,
-   "p95": 5,
-   "max": 5
+   "p95": 7,
+   "max": 7
   },
   "busy": {
    "n": 55,
    "failed": 0,
+   "colos": [
+    "local"
+   ],
    "p50": 4,
-   "p95": 13,
-   "max": 51
+   "p95": 10,
+   "max": 25
   },
   "main": {
-   "commitsPerSecond": 3.8732394366197185,
-   "rowsWrittenPerSecond": 43.87323943661972,
+   "commitsPerSecond": 4.318889832908524,
+   "rowsWrittenPerSecond": 44.95893514585103,
    "restarted": false
   },
   "noticesInTail": null,
   "tailEvents": null
  },
  "q4": {
-  "deployMs": 2558,
+  "deployMs": 1801,
   "lists": 26,
   "errors": 0,
-  "incomplete": 2,
+  "incomplete": 1,
   "codes": [
    1,
    2
   ],
-  "pushed": 34,
+  "pushed": 33,
   "pushedCodes": [
-   1,
    2
   ],
-  "fewestRowsPushed": 4
+  "fewestRowsPushed": 5
  },
  "q5": {
-  "seconds": 10.009,
+  "seconds": 10.015,
   "commits": 0,
   "projectionCallsInTail": null,
   "tailAliveAfter": null
