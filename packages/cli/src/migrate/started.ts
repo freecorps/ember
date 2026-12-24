@@ -355,6 +355,10 @@ export class StartedCalls {
     if (ts.isPropertyAccessExpression(p) && isSettle(outerOf(p).parent)) return; // (what comes after it is asked of the `.then()`)
     if (ts.isExpressionStatement(p) || ts.isVoidExpression(p)) return this.dropped(root, n, p);
     if (this.a.keptInClass(y as ts.Expression)) return void this.alone.add(n);
+    // (`reads.push(load(ctx))`: an element of a list that is filled by steps.)
+    const filled = isList ? undefined : this.a.held.filledBy(y);
+    const waits = filled && this.waitOf(filled.all.arguments[0]!, true);
+    if (waits) return this.waited(root, n, n, waits, gives);
     if (!isList && this.pushed(root, n, gives)) return;
     const inList = !isList && ts.isArrayLiteralExpression(p);
     const d = inList ? outerOf(p).parent : p;
@@ -421,7 +425,7 @@ export class StartedCalls {
     // (`asyncMap(ids, load)` of convex-helpers: a `Promise.all` in itself, and maybe in another.)
     if (!wait.list && !(each && this.a.asyncMapOf(n))) return;
     const list = skipOuter(wait.list ?? n);
-    const others = ts.isArrayLiteralExpression(list) ? list.elements.filter((x) => !isIn(at, x)) : [];
+    const others = (this.a.held.filledOf(list)?.items ?? (ts.isArrayLiteralExpression(list) ? list.elements : [])).filter((x) => !isIn(at, x));
     // (What a function declares itself is gone when it throws.)
     const { fn, tried } = around(wait.at);
     const stays = (x: ts.Node): boolean => !this.db.isRead(x) && (!!tried || !this.db.isGoneWith(x, fn));
@@ -509,6 +513,8 @@ export class StartedCalls {
     const fail: ts.Node[] = [];
     const look = (e: ts.Expression, as?: ts.Node): void => {
       const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
+      const filled = this.a.held.filledOf(x);
+      if (filled) return filled.items.forEach((y) => look(y));
       const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
       if (init) return look(init, x);
       if (ts.isArrayLiteralExpression(x)) return x.elements.forEach((y) => look(y));

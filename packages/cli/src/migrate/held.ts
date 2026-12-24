@@ -69,8 +69,17 @@ const READS = new Map<string, Answer>([...["get", "first", "unique", "getUserIde
 export interface RunAll {
   elements: ts.Expression[];
   callbacks: Array<{ fn: ts.Expression; params: number }>;
+  /** The lists that were filled by steps, of which each element is given to a `push`: their type is one of functions then. */
+  filled: Set<ts.VariableDeclaration>;
   /** The `catch` that may tell the order apart (what still ran in Convex, and which error came first): for a person to read. */
   review?: ts.Node;
+}
+/** `const reads: Promise<Row>[] = []; if (a) reads.push(one(ctx)); reads.push(two(ctx)); await Promise.all(reads);` */
+export interface Filled {
+  d: ts.VariableDeclaration;
+  /** The `Promise.all` that waits for it, and what is given to each `push`, in the order they are written. */
+  all: ts.CallExpression;
+  items: readonly ts.Expression[];
 }
 /** A place where a failure is caught and the mutation goes on. */
 interface Catcher {
@@ -1040,7 +1049,7 @@ export class Held {
     const each = ts.isCallExpression(x) ? this.a.asyncMapOf(x)?.fn : undefined; // (a `Promise.all` in itself)
     const n = each ? x : x.parent;
     if (!ts.isCallExpression(n) || (!each && (this.a.promiseStatic(n) !== "all" || n.arguments.length !== 1 || n.arguments[0] !== x))) return "the list is not made in the `Promise.all`";
-    const plan: RunAll = { elements: [], callbacks: [] };
+    const plan: RunAll = { elements: [], callbacks: [], filled: new Set() };
     const bad = each ? this.thunk(each, plan) : this.thunks(n.arguments[0]!, plan);
     if (bad) return bad;
     const later = noEffects();
@@ -1071,7 +1080,7 @@ export class Held {
     return { call: n, plan };
   }
   private planRunAll(n: ts.CallExpression, arg: ts.Expression): RunAll | string {
-    const plan: RunAll = { elements: [], callbacks: [] };
+    const plan: RunAll = { elements: [], callbacks: [], filled: new Set() };
     const bad = this.a.promiseStatic(n) === "all" ? this.thunks(arg, plan) : this.thunk(arg, plan);
     if (bad) return bad;
     const rest = noEffects();
@@ -1132,33 +1141,105 @@ export class Held {
     }
     return undefined;
   }
+  private readonly fillings = new Map<ts.VariableDeclaration, Filled | null>();
+  /**
+   * A list that is filled by steps, which is the same as one that is written in its `Promise.all`: a `const` of a function
+   * that starts empty, of which the only uses are a `push` of one value each, and one `await Promise.all(list)` after them.
+   * Between the first `push` and that there is nothing else than `if`s, on what is there and is not changed by an element: in
+   * Convex the elements before it have made their first step by then, and here all of it, or none. `x`: the list, in the
+   * `Promise.all` or in a `push`.
+   */
+  filledOf(x: ts.Node): Filled | undefined {
+    const d = ts.isIdentifier(x) ? this.a.constDecl(x) : undefined;
+    if (!d) return undefined;
+    let hit = this.fillings.get(d);
+    if (hit === undefined) {
+      this.fillings.set(d, null);
+      this.fillings.set(d, (hit = this.readFilled(d) ?? null));
+    }
+    return hit ?? undefined;
+  }
+  /** The list that `x` is pushed to, one that is `filledOf`. */
+  filledBy(x: ts.Node): Filled | undefined {
+    const call = x.parent;
+    const callee = call && ts.isCallExpression(call) && call.arguments[0] === x ? call.expression : undefined;
+    return callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "push" ? this.filledOf(callee.expression) : undefined;
+  }
+  private readFilled(d: ts.VariableDeclaration): Filled | undefined {
+    const init = d.initializer!;
+    const own = d.parent.parent;
+    const block = own.parent;
+    if (!fnOf(d) || !ts.isVariableStatement(own) || !ts.isBlock(block) || !ts.isArrayLiteralExpression(init) || init.elements.length) return undefined;
+    const pushes = new Set<ts.Node>();
+    const items: ts.Expression[] = [];
+    let all: ts.CallExpression | undefined;
+    for (const r of [...this.a.refsOf(d)].sort((x, y) => x.pos - y.pos)) {
+      const p = r.parent;
+      const call = p.parent;
+      if (ts.isPropertyAccessExpression(p) && p.expression === r && p.name.text === "push" && ts.isCallExpression(call) && call.expression === p && ts.isExpressionStatement(call.parent)) {
+        if (all || call.arguments.length !== 1 || ts.isSpreadElement(call.arguments[0]!)) return undefined;
+        pushes.add(call.parent);
+        items.push(call.arguments[0]!);
+      } else if (!all && ts.isCallExpression(p) && this.a.promiseStatic(p) === "all" && p.arguments.length === 1 && p.arguments[0] === r) all = p;
+      else return undefined;
+    }
+    if (!all || !items.length || !ts.isAwaitExpression(all.parent)) return undefined;
+    // `await` comes first in its statement: `return (await Promise.all(list)).map(f);`.
+    let x: ts.Node = all.parent;
+    for (let p = x.parent; !ts.isStatement(x); x = p, p = p.parent) {
+      const isFirst = ts.isParenthesizedExpression(p) || ts.isAsExpression(p) || ts.isNonNullExpression(p) || ts.isSatisfiesExpression(p) || ((ts.isPropertyAccessExpression(p) || ts.isCallExpression(p)) && p.expression === x) || (ts.isVariableDeclaration(p) && p.initializer === x);
+      if (!isFirst && !(ts.isVariableDeclarationList(p) && p.declarations[0] === x) && !ts.isVariableStatement(p) && !ts.isReturnStatement(p) && !ts.isExpressionStatement(p)) return undefined;
+    }
+    const last = block.statements.indexOf(x as ts.Statement);
+    const first = block.statements.findIndex((s) => isIn([...pushes][0]!, s));
+    if (first <= block.statements.indexOf(own) || last <= first) return undefined;
+    const isStep = (s: ts.Statement): boolean => {
+      if (ts.isBlock(s)) return s.statements.every(isStep);
+      if (ts.isIfStatement(s)) return this.isStill(s.expression, items) && isStep(s.thenStatement) && (!s.elseStatement || isStep(s.elseStatement));
+      return pushes.has(s);
+    };
+    return block.statements.slice(first, last).every(isStep) ? { d, all, items } : undefined;
+  }
+  /** Whether `e` is there, runs nothing and cannot fail, and is the same whichever of `items` has run. */
+  private isStill(e: ts.Expression, items: readonly ts.Expression[]): boolean {
+    const { started } = this.a;
+    return !this.unsafe(e) && !started.unknownIn(e) && !items.some((x) => started.goesBy(e, x));
+  }
   /** The elements of an array of Promises made where it is awaited; why they cannot be made to wait for their turn. */
   private thunks(arr: ts.Expression, plan: RunAll): string | undefined {
     const x = skipOuter(arr);
     const elsewhere = `\`${norm(x, 40)}\` is not made there. Make the list inside the \`Promise.all\``;
     if (x !== arr) return elsewhere;
-    if (ts.isConditionalExpression(x)) return this.thunks(x.whenTrue, plan) ?? this.thunks(x.whenFalse, plan);
-    if (ts.isArrayLiteralExpression(x)) {
-      for (const e of x.elements) {
-        if (ts.isSpreadElement(e)) {
-          const bad = this.thunks(e.expression, plan);
-          if (bad) return bad;
-          continue;
-        }
-        const y = skipOuter(e);
-        if (ts.isOmittedExpression(y)) return elsewhere;
-        if (awaits(y)) return `\`${norm(y, 40)}\` awaits something before it starts. Await it before the \`Promise.all\``;
-        // (A name: what it holds has started already.)
-        const held = this.leaves(y).find((l) => ts.isIdentifier(l) && !isUndefined(l) && this.a.classify(l).k !== "value");
-        if (held) return `\`${norm(held, 40)}\` started before it. Start it inside the \`Promise.all\``;
-        plan.elements.push(e);
-      }
-      return undefined;
+    const filled = this.filledOf(x);
+    if (filled) {
+      const { type } = filled.d;
+      if (type && !ts.isArrayTypeNode(type) && !(ts.isTypeReferenceNode(type) && type.typeName.getText() === "Array" && type.typeArguments?.length === 1)) return `the type \`${norm(type, 40)}\` of \`${norm(x, 40)}\` is not one of a list, written there`;
+      plan.filled.add(filled.d);
+      return this.startsIn(filled.items, plan, elsewhere);
     }
+    if (ts.isConditionalExpression(x)) return this.thunks(x.whenTrue, plan) ?? this.thunks(x.whenFalse, plan);
+    if (ts.isArrayLiteralExpression(x)) return this.startsIn(x.elements, plan, elsewhere);
     if (!ts.isCallExpression(x) || !ts.isPropertyAccessExpression(x.expression)) return elsewhere;
     const m = x.expression.name.text;
     const fn = m === "map" ? x.arguments[0] : m === "from" && x.expression.expression.getText() === "Array" ? x.arguments[1] : undefined;
     return fn && x.arguments.length === (m === "map" ? 1 : 2) ? this.thunk(fn, plan) : elsewhere;
+  }
+  private startsIn(elements: readonly ts.Expression[], plan: RunAll, elsewhere: string): string | undefined {
+    for (const e of elements) {
+      if (ts.isSpreadElement(e)) {
+        const bad = this.thunks(e.expression, plan);
+        if (bad) return bad;
+        continue;
+      }
+      const y = skipOuter(e);
+      if (ts.isOmittedExpression(y)) return elsewhere;
+      if (awaits(y)) return `\`${norm(y, 40)}\` awaits something before it starts. Await it before the \`Promise.all\``;
+      // (A name: what it holds has started already.)
+      const held = this.leaves(y).find((l) => ts.isIdentifier(l) && !isUndefined(l) && this.a.classify(l).k !== "value");
+      if (held) return `\`${norm(held, 40)}\` started before it. Start it inside the \`Promise.all\``;
+      plan.elements.push(e);
+    }
+    return undefined;
   }
   private thunk(fn: ts.Expression, plan: RunAll): string | undefined {
     const x = skipOuter(fn);
@@ -1306,7 +1387,14 @@ export class Held {
     if (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.ExclamationToken) return to(x.operand);
     if (ts.isBinaryExpression(x) && (LOGICAL.has(x.operatorToken.kind) || SAME.has(x.operatorToken.kind) || (CALCULATES.has(x.operatorToken.kind) && this.isPrimitive(x.left) && this.isPrimitive(x.right)))) return parts([x.left, x.right]);
     if (ts.isCallExpression(x) && !x.arguments.length && x.expression.getText() === "Date.now") return undefined;
+    // (`kinds.has("loan")` of a `Set` or a `Map`, in an app where nothing else has a `has`.)
+    const callee = ts.isCallExpression(x) && !x.questionDotToken ? x.expression : undefined;
+    if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "has" && !callee.questionDotToken && this.isThere(callee.expression) && this.isOfSets(callee.expression) && !this.a.callers.records.membersOf("has").length) return parts([callee.expression, ...(x as ts.CallExpression).arguments]);
     return x;
+  }
+  private isOfSets(e: ts.Expression): boolean {
+    const t = this.a.checker.getTypeAtLocation(e);
+    return (t.isUnion() ? t.types : [t]).every((p) => /^(Readonly)?(Set|Map)$/.test(p.symbol?.name ?? "") && !!p.symbol.declarations?.some((d) => this.a.program.isSourceFileDefaultLibrary(d.getSourceFile())));
   }
   /** Whether `e` is there to have a member read, by its type, and none that it only claims (`x!`, `x as T`, `xs[i]`). */
   private isThere(e: ts.Expression): boolean {
@@ -1388,7 +1476,8 @@ export class Held {
   /** A write in an element that is not the first (it is what would not run). */
   private writesPastFirst(arg: ts.Expression): ts.Node | undefined {
     const x = skipOuter(arg);
-    const parts = ts.isArrayLiteralExpression(x) ? (x.elements.length > 1 && !ts.isSpreadElement(x.elements[0]!) ? x.elements.slice(1) : x.elements.filter(ts.isSpreadElement)) : [x];
+    const filled = this.filledOf(x)?.items.slice(1);
+    const parts = filled ?? (ts.isArrayLiteralExpression(x) ? (x.elements.length > 1 && !ts.isSpreadElement(x.elements[0]!) ? x.elements.slice(1) : x.elements.filter(ts.isSpreadElement)) : [x]);
     for (const p of parts) {
       const e = ts.isSpreadElement(p) ? skipOuter(p.expression) : skipOuter(p);
       let d = ts.isIdentifier(e) ? this.a.constDecl(e) : undefined;
@@ -1480,6 +1569,11 @@ export class Held {
           yield caught(q.parent, p, !f || (!!paramsOf(f)[0] && (!f.body || this.looksAt(paramsOf(f)[0]!.name, f.body))), f, !!f);
           if (f?.body && !mayThrow(f.body) && !lists) return;
         } else if (f?.body) ran.push(f.body);
+      } else if (ts.isCallExpression(q) && this.filledBy(p)) {
+        // (`reads.push(known(ctx, id))`: an element of that list, which is waited for further down, under the same `try`.)
+        const { all, items } = this.filledBy(p)!;
+        if (items.length > 1) lists?.add(all.arguments[0]!);
+        return yield* this.catchers(all, seen, ran, lists, by);
       } else if (ts.isCallExpression(q) && q.expression !== p && !this.passes(q) && !this.a.caches.storedBy(q, p)) return yield unseen(p);
       else if (ts.isCallExpression(q) && q.expression !== p && this.passes(q) && !this.a.promiseStatic(q)) lists?.add(q); // (`list.concat(known(ctx, id))`)
     }

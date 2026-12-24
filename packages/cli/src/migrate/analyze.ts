@@ -3460,7 +3460,15 @@ export class Analysis {
     } else if (this.classifyLet(d.name, 0)?.k !== "sync" || !this.held.isPromise(d)) return;
     const plan = array ? null : this.held.slot(d);
     if (plan && typeof plan !== "string" && plan.has) return this.hasEdits(d, plan.has, e, count);
+    const filled = array ? this.held.filledOf(d.name) : undefined;
+    const thunks = filled && this.held.runAllOf(filled.all)?.filled.has(d) && d.type ? (ts.isArrayTypeNode(d.type) ? d.type.elementType : (d.type as ts.TypeReferenceNode).typeArguments![0]!) : undefined;
     if (d.type) this.unpromise(d.type, e, !!plan && typeof plan !== "string" && plan.nulls.length > 0);
+    // (`reads: Promise<Row>[]` → `(() => Row)[]`: each waits for its turn in `runAll`.)
+    if (thunks) {
+      const bare = ts.isArrayTypeNode(d.type!) && !ts.isParenthesizedTypeNode(thunks);
+      e.prepend(thunks.getStart(), `${bare ? "(" : ""}() => `);
+      if (bare) e.insert(thunks.end, ")");
+    }
     if (!plan || typeof plan === "string") return;
     const at = (n: ts.Node) => n.getStart();
     for (const n of plan.nulls) e.replace(at(n), n.end, "undefined");

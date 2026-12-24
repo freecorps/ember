@@ -895,6 +895,46 @@ async function firstOf(ctx: QueryCtx, run: Run): Promise<Item> {
     await converts(source, KEPT);
     expect(run(app()).review).not.toMatch(/became `runAll`/);
   });
+  /** The same list, filled by steps: `const all = []; if (…) all.push(…); await Promise.all(all);`. */
+  const steps = (body: string, { type = ": Promise<Item>[]", got = "const got = await Promise.all(all);", ...more }: { type?: string; got?: string } & Parameters<typeof app>[1] = {}) =>
+    app("all", { more: "const isOdd = (n: number): boolean => { if (n > 9) throw new Error(\"many\"); return n % 2 === 1; };\n", ...more }).replace("const got = await Promise.all(all);", `const kinds = new Set<string>(ids); const all${type} = []; ${body} ${got}`);
+  const FIRST = "if (kinds.has(id)) all.push(itemOf(ctx, run, id));";
+  const SECOND = 'all.push(itemOf(ctx, run, "items:a" as ItemId));';
+  const THUNKS = [`const all: (() => Item)[] = [];`, "if (kinds.has(id)) all.push(() => itemOf(ctx, run, id));", 'all.push(() => itemOf(ctx, run, "items:a" as ItemId));', "runAll(all)"];
+  it.each<[string, string, string[]]>([
+    ["", steps(`${FIRST} ${SECOND}`), THUNKS],
+    ["each on a condition", steps(`${FIRST} if (ids.length > 1) { ${SECOND} } else if (!ids.length) all.push(firstOf(ctx, run));`), ["else if (!ids.length) all.push(() => firstOf(ctx, run));", "runAll(all)"]],
+    ["of an `Array<…>`", steps(`${FIRST} ${SECOND}`, { type: ": Array<Promise<Item>>" }), ["const all: Array<() => Item> = [];"]],
+    ["of what may be none", steps(`${FIRST} ${SECOND} all.push(ctx.db.get(id));`, { type: ": Promise<Item | null>[]" }), ["const all: (() => (Item | null))[] = [];", "all.push(() => ctx.db.get(id));"]],
+    ["whose elements are functions called there", steps(`all.push((async () => { const d = await itemOf(ctx, run, id); return d.name; })()); all.push((async () => (await itemOf(ctx, run, "items:a" as ItemId)).name)());`, { type: ": Promise<string>[]" }), ["const all: (() => string)[] = [];", "all.push(() => (() => {", "runAll(all)"]],
+    ["of which a part is taken", steps(`${FIRST} ${SECOND}`, { got: "const got = (await Promise.all(all)).map((d) => d.name);" }), ["(runAll(all)).map("]],
+    ["in a helper, whose caller catches it", app("[1]", { after: `await quiet(ctx, run, ids); ${LATE}`, more: `async function some(ctx: QueryCtx, run: Run, ids: ItemId[]) { const all: Promise<Item>[] = []; if (ids[0]) all.push(itemOf(ctx, run, ids[0])); if (ids[1]) all.push(itemOf(ctx, run, ids[1])); await Promise.all(all); }\nasync function quiet(ctx: QueryCtx, run: Run, ids: ItemId[]) { try { await some(ctx, run, ids); } catch {} }\n` }), ["if (ids[1]) all.push(() => itemOf(ctx, run, ids[1]));", "runAll(all)"]],
+  ])("in a list that is filled by steps %s: keeps", async (_, source, has) => {
+    const out = await converts(source, KEPT);
+    for (const x of has) expect(out).toContain(x);
+  });
+  it.each<[string, string]>([
+    ["on a condition that a function gives", steps(`${FIRST} if (isOdd(ids.length)) ${SECOND}`)],
+    ["on a condition that reads", steps(`${FIRST} if (await ctx.db.get(id)) ${SECOND}`)],
+    ["on what an element changes", steps(`let n = 0; all.push((async () => { n = 1; return await itemOf(ctx, run, id); })()); if (!n) ${SECOND}`)],
+    ["with something else between", steps(`${FIRST} out.push("one"); ${SECOND}`)],
+    ["with a write between", steps(`${FIRST} await log(ctx as MutationCtx, "x"); ${SECOND}`)],
+    ["with a call after them", steps(`${FIRST} ${SECOND} isOdd(ids.length);`)],
+    ["in a loop", steps(`for (const k of ids) all.push(itemOf(ctx, run, k));`)],
+    ["two at a time", steps(`all.push(itemOf(ctx, run, id), itemOf(ctx, run, "items:a" as ItemId));`)],
+    ["by a spread", steps(`${FIRST} all.push(...ids.map((k) => itemOf(ctx, run, k)));`)],
+    ["by a closure", steps(`const put = () => { ${SECOND} }; ${FIRST} put();`)],
+    ["by a helper", steps(`put(all, itemOf(ctx, run, id)); ${SECOND}`, { more: "const put = (to: Promise<Item>[], x: Promise<Item>) => { to.push(x); };\n" })],
+    ["and is read by its length", steps(`${FIRST} ${SECOND}`, { got: "const got = await Promise.all(all); out.push(String(all.length));" })],
+    ["and is waited for twice", steps(`${FIRST} ${SECOND}`, { got: "const got = await Promise.all(all); await Promise.all(all);" })],
+    ["and is waited for after something else", steps(`${FIRST} ${SECOND}`, { got: "const got = [await log(ctx as MutationCtx, 'x'), ...(await Promise.all(all))];" })],
+    ["and is waited for in another `try`", steps(`${FIRST} ${SECOND}`, { got: "let got: Item[] = []; try { got = await Promise.all(all); } finally { out.push('end'); }" })],
+    ["and starts with one", steps(`${FIRST}`).replace("Promise<Item>[] = [];", 'Promise<Item>[] = [itemOf(ctx, run, "items:a" as ItemId)];')],
+    ["and is declared outside of the function", `const all: Promise<Item>[] = [];\n${steps(`${FIRST} ${SECOND}`).replace("const all: Promise<Item>[] = []; if", "if")}`],
+    ["and waits for a `race`", steps(`${FIRST} ${SECOND}`, { got: "const got = [await Promise.race(all)];" })],
+  ])("in a list that is filled by steps %s: stays", (_, source) => {
+    stays(source, /./);
+  });
   const TWO = `async function two(ctx: QueryCtx, id: ItemId): Promise<Item> { await ctx.db.query("logs").collect(); return await sure(ctx, id); }
 `;
   /** A load whose second step reads `logs`. */

@@ -71,7 +71,7 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     const each = (l: ts.Expression) => (ts.isCallExpression(l) ? (a.asyncMapOf(l)?.fn ?? l.arguments[0]) : undefined);
     const dark = lists.find((l) => ts.isCallExpression(l) && !(each(l) && a.callbackOf(each(l)!)));
     if (dark) return `${at(dark)} has several, and what each of them runs is not seen`;
-    const beside = lists.find((l) => started.isWrittenBy(x, l) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(each(l)!)!)));
+    const beside = lists.find((l) => (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(each(l)!)!)));
     if (beside) return `${at(beside)} has several, which in Convex go on by turns, and one may write what another one loads`;
     lists.forEach((l) => held.swallowed(l) && among.set(l, [...(among.get(l) ?? []), x]));
     plan.loads.add(x);
