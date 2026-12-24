@@ -79,6 +79,16 @@ const SHAPES: Record<string, Shape> = {
   "a member given twice": { pre: "const R = { open: Y, ...{ open: F } };", ask: "R.open(ctx, id)" },
   "a member after a spread": { pre: "const R = { ...{ open: Y }, open: F };", ask: "R.open(ctx, id)" },
   "a computed name after it": { pre: 'const k = "open";\nconst R: { open: Rule } = { open: Y, [k]: F };', ask: "R.open(ctx, id)" },
+  "a record in a record, written later": { pre: "const R = { a: { open: Y as Rule } };\nR.a.open = F;", ask: "R.a.open(ctx, id)" },
+  "the same, the inner one": { pre: "const R = { a: { open: Y as Rule } };\nR.a = { open: F };", ask: "R.a.open(ctx, id)" },
+  "a spread of a record written later": { pre: "const R0: { open: Rule } = { open: Y };\nR0.open = F;\nconst R = { ...R0 };", ask: "R.open(ctx, id)" },
+  "a frozen record, written before": { pre: "const R0: { open: Rule } = { open: Y };\nR0.open = F;\nconst R = Object.freeze(R0);", ask: "R.open(ctx, id)" },
+  "an array written by its index": { pre: "const L: Rule[] = [Y];\nL[0] = F;", ask: "L[0]!(ctx, id)" },
+  "an array that is given another": { pre: "const L: Rule[] = [Y];\nL.unshift(F);", ask: "L[0]!(ctx, id)" },
+  "an array that is given another, by another name": { pre: "const L: Rule[] = [Y];\nconst M = L;\nM.unshift(F);", ask: "L[0]!(ctx, id)" },
+  "each of an array that is given another": { pre: "const L: Rule[] = [Y];\nfunction put(l: Rule[]) {\n  l.push(F);\n}\nput(L);", before: 'for (const f of L) if (!(await f(ctx, id))) return "denied";', ask: "Y(ctx, id)" },
+  "an array, destructured after it is given another": { pre: "const L: Rule[] = [Y];\nL[0] = F;\nconst [is] = L;", ask: "is!(ctx, id)" },
+  "an alias of a record's, written later": { pre: "const R: { open: Rule } = { open: Y };\nR.open = F;\nconst is = R.open;", ask: "is(ctx, id)" },
   "a record of a function, written later": { pre: "const R: { open: Rule } = { open: Y };\nconst make = () => R;\nmake().open = F;", ask: "make().open(ctx, id)" },
   "a local record written later": { before: "const R: { open: Rule } = { open: Y };\n  R.open = F;", ask: "R.open(ctx, id)" },
   "a class field written later": { pre: "class S {\n  open: Rule = Y;\n}\nconst s = new S();\ns.open = F;", ask: "s.open(ctx, id)" },
@@ -94,7 +104,7 @@ const files = (kind: keyof typeof FUNCTIONS, s: Shape): Files => ({
 
 /** Where every step from the function to the call is seen, and nothing can put another one there. */
 const CONVERTS: Record<string, readonly string[]> = {
-  own: ["its own name", "a record", "a record of a type", "a record with its shorthand", "a destructured record", "the same, renamed", "a re-export", "a re-export of all", "a namespace", "a namespace under another name", "a record of another module", "a callback by its name", "a method that calls it", "a function that gives it", "a function that gives a record", "the same, held", "a function that is given ctx and gives a record"],
+  own: ["its own name", "a record", "a record of a type", "a record with its shorthand", "a destructured record", "the same, renamed", "a re-export", "a re-export of all", "a namespace", "a namespace under another name", "a record of another module", "a callback by its name", "a method that calls it", "a function that gives it", "a function that gives a record", "the same, held", "a function that is given ctx and gives a record", "a record by a name in quotes", "a record in a record", "an alias", "an alias of an alias", "an alias with a cast", "a conditional callee", "an array", "an array, destructured", "each of an array", "a frozen record", "a spread of a record", "a member given twice", "a member after a spread", "a computed name after it"],
   shared: ["its own name", "a re-export of all", "a namespace", "a namespace under another name", "a callback by its name"],
   remote: [],
 };

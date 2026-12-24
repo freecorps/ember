@@ -640,11 +640,11 @@ export class StartedCalls {
     return this.db.isAtOnce(n);
   }
   /** Whether `n` only reads, and what it reads besides tables cannot be changed. */
-  onlyReads(n: ts.Expression): boolean {
+  onlyReads(n: ts.Node): boolean {
     return this.db.isRead(n) && !this.db.of(n).sees.size;
   }
   /** Whether what `x` runs may write a table that `n` reads. */
-  isWrittenBy(n: ts.Expression, x: ts.Node): boolean {
+  isWrittenBy(n: ts.Node, x: ts.Node): boolean {
     return clash(this.db.of(n), { reads: new Set(), writes: this.db.of(isFnNode(x) ? (x.body ?? x) : x).writes, changes: new Map(), sees: new Set() });
   }
   /** Why it matters when `n` runs; undefined: it only reads, and nothing changes what it reads. */

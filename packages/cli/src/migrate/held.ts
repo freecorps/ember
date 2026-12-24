@@ -12,7 +12,7 @@
 // function as it was, with a manual item that says what to do. A variable of the function itself (`const p = load(ctx)`)
 // is judged by started.ts alone.
 import ts from "typescript";
-import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { dbTable } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
 
@@ -94,6 +94,8 @@ interface Load {
   at: ts.Node;
   parts: readonly Part[];
   says: string;
+  /** The calls through which it is given what it runs, the one that starts it first; none: it is written where it starts. */
+  by: readonly ts.CallExpression[];
 }
 /** What is kept by a cache or by a variable: each start with its key, and the function of which each run has one of its own. */
 interface Kept {
@@ -367,7 +369,7 @@ export class Held {
    *  - and, when some `try` may get its error (Convex keeps the failed load, and here there is no entry): both of the first
    *    two, so that it is the same error at the same place, and again when it is loaded again; and whoever looks for the
    *    entry loads it the same way when there is none, and waits for it when there is one (`isAsk`). What the load reads
-   *    may be written in that mutation, only not where it may still run once the failure is caught (`isWrittenAfter`); and
+   *    may be written in that mutation, only not where it may still run once the failure is caught (`writtenAfter`); and
    *    it is the same load, of its key and of nothing else, whose error is only read (`isOther`).
    *
    * `takes`: where what it holds is read; `sees`: where it can be seen that it holds something.
@@ -391,7 +393,8 @@ export class Held {
       const keep = "Let the error end the call, or keep the failure yourself";
       if (caught && !isNext) return `${it}, ${caught}, starts what \`${name}\` holds, and is waited for elsewhere${first ? ` (${this.a.where(first)})` : ""}. Once synchronous the error is thrown where it starts: start it and await it in the same \`try\``;
       const differs = (why: string): string => `${it}, ${caught}: in Convex \`${name}\` keeps the failed load and answers the next one that asks with the same error, and once synchronous it is loaded again, which may answer something else (${why}). ${keep}`;
-      if (caught && loud && this.isWrittenAfter(start, ends)) return differs(loud);
+      const written = caught && loud ? this.writtenAfter(start, ends, kept, loud) : undefined;
+      if (written) return differs(written);
       const twins = [start, ...starts.filter((x) => x !== start && this.isTwin(x, start))];
       const other = sees.find((n) => !this.isAsk(n) || !twins.some((t) => this.isBeside(n, t)));
       if (caught && other) return `${it}, ${caught}: in Convex \`${name}\` keeps the failed load, which line ${this.a.line(other)} finds, and once synchronous nothing is kept. ${keep}`;
@@ -1469,12 +1472,40 @@ export class Held {
   }
   /**
    * Whether what a load reads may be other once its failure is caught: something but a table that may change, or a table
-   * that is written by what may still run then, in that call or after it. (What was written before the load, both have read.)
+   * that is written by what may still run then, in that call or after it: why. (What was written before the load, both have
+   * read.) `loud`: what may write it anywhere.
+   *
+   * A function that keeps what it is given to run (`memoized(ctx, key, () => …)`) has as many loads as callers, each with a
+   * key of its own (`isOther`): each is asked for by itself, what it reads and what comes after the calls that ask for it.
    */
-  private isWrittenAfter(start: ts.Expression, ends: readonly ts.Expression[]): boolean {
+  private writtenAfter(start: ts.Expression, ends: readonly ts.Expression[], kept: Kept | undefined, loud: string): string | undefined {
     const { started } = this.a;
-    if (!started.onlyReads(start)) return true;
-    return [start, ...ends].some((e) => [...this.catchers(e)].some((c) => c.after().some((x) => !x || started.isWrittenBy(start, x))));
+    const ask = (reads: ts.Node, calls: readonly ts.Expression[]): string | undefined => {
+      if (!started.onlyReads(reads)) return loud;
+      for (const e of calls)
+        for (const c of this.catchers(e))
+          for (const x of c.after()) {
+            if (!x) return "what else runs with it is not known";
+            let by = started.isWrittenBy(reads, x) ? (isFnNode(x) ? x : fnOf(x)) : undefined;
+            // (A callback has no name: the function it is written in.)
+            while (by && fnOf(by) && this.a.nameOf(by) === "<anonymous>") by = fnOf(by);
+            if (by) return `it reads a table that ${this.a.nameOf(by)} (${this.a.where(by)}) writes`;
+          }
+      return undefined;
+    };
+    const x = skipOuter(start);
+    const f = fnOf(start);
+    const run = kept?.starts.length === 1 && ts.isCallExpression(x) && x.arguments.every((y) => !!this.a.ctxPath(y)) ? this.a.declOf(x.expression as ts.Identifier) : undefined;
+    const loads = run && ts.isParameter(run) && run.parent === f ? this.loadsOf(start, kept!.starts[0]!.key, kept!.home) : [];
+    // (All that may catch it is in who calls the function that keeps it.)
+    const isApart = !!f && Array.isArray(loads) && loads.length > 0 && loads.every((l) => l.by.length === 1 && this.a.callbackOf(l.at as ts.Expression)?.body) && [start, ...ends].every((e) => fnOf(e) === f && !triesAround(e, f).length);
+    if (!isApart) return ask(start, [start, ...ends]);
+    for (const l of loads as Load[]) {
+      const same = (loads as Load[]).filter((y) => y.says === l.says && isAlike(y.parts, l.parts, this.a));
+      const why = ask(this.a.callbackOf(l.at as ts.Expression)!.body!, same.map((y) => y.by[0]!));
+      if (why) return why;
+    }
+    return undefined;
   }
 
   // ----------------------------------------------------------------------- a failed load, that is loaded again
@@ -1520,14 +1551,17 @@ export class Held {
   }
   /**
    * What a `catch` or a handler does with its error but to log it, to throw it again, to ask what it is (`instanceof`) and
-   * to read its `message`, its `name` or its `code` as a text or a number: kept, compared, handed on or written to, it shows
-   * that it is another object. `start`: the load that failed.
+   * to read its `message`, its `name` or its `code` as a text or a number, under another name (`const err = e as Error`) or in
+   * a function of the app that is given it too: kept, compared, handed on or written to, it shows that it is another object.
+   * `start`: the load that failed.
    */
   private keepsError(by: ts.CatchClause | FnNode, start: ts.Expression): ts.Node | undefined {
     const name = ts.isCatchClause(by) ? by.variableDeclaration?.name : paramsOf(by)[0]?.name;
     if (!name) return undefined;
     if (!ts.isIdentifier(name)) return name;
     const body = ts.isCatchClause(by) ? by.block : by.body!;
+    // (What stands in for another parameter reads it too: `(e, last = e) => …`.)
+    const names = new Map<ts.Declaration, ts.Node>([[name.parent as ts.Declaration, ts.isCatchClause(by) ? body : by]]);
     /** `e.message`, a text or a number by what is thrown: the type of `e` is what a cast says. */
     const isValue = (m: ts.Expression): boolean =>
       ts.isPropertyAccessExpression(m) && /^(message|name|code)$/.test(m.name.text) && !this.a.references.isGetter(m) && this.throwsErrors(start, m.name.text);
@@ -1546,25 +1580,37 @@ export class Held {
     const isRead = (e: ts.Identifier): boolean => {
       const x = outer(e);
       const p = x.parent;
+      // (`const err = e as Error;`)
+      if (ts.isVariableDeclaration(p) && p.initializer === x && ts.isIdentifier(p.name) && ts.isVariableStatement(p.parent.parent) && !this.a.reassigned(p)) return !!names.set(p, fnOf(p)?.body ?? body);
+      // (`tell(e)`: what it does with its parameter.)
+      const f = ts.isCallExpression(p) && p.expression !== x && !p.arguments.some(ts.isSpreadElement) ? this.a.functionOf(p.expression) : undefined;
+      const to = f?.body && !f.asteriskToken && !usesArguments(f) && !this.a.references.hasKin(f) ? paramsOf(f)[(p as ts.CallExpression).arguments.indexOf(x)] : undefined;
+      if (to && ts.isIdentifier(to.name) && !to.initializer && !to.dotDotDotToken && !this.a.reassigned(to)) return !!names.set(to, f!);
+      if (ts.isTypeOfExpression(p) || testOf(x)) return true; // (`if (!e)`, `e !== null`)
+      if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InKeyword) return p.right === x && ts.isStringLiteralLike(p.left);
       // (To the \`catch\` around this one, which is asked for by itself: with none in it that may have it first.)
-      if (ts.isThrowStatement(p)) return fnOf(p) === (ts.isCatchClause(by) ? fnOf(by) : by) && !triesAround(p, body).length;
+      if (ts.isThrowStatement(p)) return this.a.declOf(e) === name.parent && fnOf(p) === (ts.isCatchClause(by) ? fnOf(by) : by) && !triesAround(p, body).length;
       if (isLogged(x, true)) return true;
       if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) return p.left === x;
       if ((ts.isCallExpression(p) && isWritten(x, p)) || ts.isTemplateSpan(p)) return !this.writesText;
       if (!ts.isPropertyAccessExpression(p) || p.expression !== x) return false;
       const m = outer(p);
       const q = m.parent;
+      if (p.name.text === "toString" && ts.isCallExpression(q) && q.expression === m) return !this.writesText;
       if (p.name.text === "stack" || p.name.text === "data") return !this.a.references.isGetter(p) && isLogged(m, true);
       if (!isValue(p) || writeOf(m) !== undefined || ts.isDeleteExpression(q)) return false;
       // (`e.message.includes("no item")`, `e.message.length`: of a text.)
       return true;
     };
     let hit: ts.Node | undefined;
-    const visit = (n: ts.Node): void => {
-      if (ts.isIdentifier(n) && n !== name && n.text === name.text && this.a.declOf(n) === name.parent && !isRead(n)) hit = n;
-      if (!hit) ts.forEachChild(n, visit);
-    };
-    visit(body);
+    for (const [d, where] of names) {
+      const visit = (n: ts.Node): void => {
+        if (ts.isIdentifier(n) && n !== (d as ts.VariableDeclaration).name && n.text === (d as ts.VariableDeclaration).name.getText() && this.a.declOf(n) === d && !isRead(n)) hit = n;
+        if (!hit) ts.forEachChild(n, visit);
+      };
+      visit(where);
+      if (hit) break;
+    }
     return hit;
   }
   /** Whether all that `start` throws of its own is `new` of a class of errors, whose `member` is a text or a number, or is not there. */
@@ -1618,7 +1664,7 @@ export class Held {
       const list = ts.isVariableDeclaration(d) ? d.parent.parent : undefined;
       return !!list && ts.isVariableStatement(list) && list.parent === home.body;
     };
-    const go = (nodes: readonly ts.Node[], parts: readonly Part[], named: ReadonlyMap<ts.Declaration, readonly Part[]>, f: FnNode | undefined, said: string, depth: number): Load[] | string => {
+    const go = (nodes: readonly ts.Node[], parts: readonly Part[], named: ReadonlyMap<ts.Declaration, readonly Part[]>, f: FnNode | undefined, said: string, by: readonly ts.CallExpression[]): Load[] | string => {
       if (!isClear(parts, this.a)) return lost;
       const given = new Set<ts.ParameterDeclaration>();
       const says = [said];
@@ -1639,10 +1685,10 @@ export class Held {
         }
         says.push(this.saying(n, at));
       }
-      if (!given.size) return [{ at: nodes[0]!, parts, says: says.join("|") }];
+      if (!given.size) return [{ at: nodes[0]!, parts, says: says.join("|"), by }];
       const uses = this.a.usesOf(f!);
       const calls = uses?.every((u) => ts.isCallExpression(u.parent) && u.parent.expression === u) ? uses.map((u) => u.parent as ts.CallExpression) : this.callsTo(f!);
-      if (!calls || depth > 4) return "not all that call it are seen";
+      if (!calls || by.length > 4) return "not all that call it are seen";
       const out: Load[] = [];
       for (const c of calls) {
         const arg = (d: ts.ParameterDeclaration): ts.Expression | undefined => {
@@ -1662,7 +1708,7 @@ export class Held {
         }
         const runs = [...given].map(arg);
         if (!runs.every((x) => !!x)) return lost;
-        const more = go(runs as ts.Expression[], joined(to), names, fnOf(c), says.join("|"), depth + 1);
+        const more = go(runs as ts.Expression[], joined(to), names, fnOf(c), says.join("|"), [...by, c]);
         if (!Array.isArray(more)) return more;
         out.push(...more);
       }
@@ -1670,7 +1716,7 @@ export class Held {
     };
     const names = new Map<ts.Declaration, readonly Part[]>();
     const parts = key ? this.partsOf(key, names) : [];
-    return parts ? go([skipOuter(start)], joined(parts), names, fnOf(start), "", 0) : lost;
+    return parts ? go([skipOuter(start)], joined(parts), names, fnOf(start), "", []) : lost;
   }
   /** What a key is made of, through the constants that hold it or a part of it, which go to `names` with what each has; undefined when it is something else. */
   private partsOf(e: ts.Expression, names: Map<ts.Declaration, readonly Part[]>, depth = 0): Part[] | undefined {
@@ -1748,7 +1794,9 @@ export class Held {
 
   private readonly totals = new Map<ts.Node, Effects>();
   /** What a node's own calls do, and the functions they run. */
-  private own(n: ts.Node): { effects: Effects; runs: Set<ts.Node> } {
+  private own(n: ts.Node): { effects: Effects; runs: ReadonlySet<ts.Node> } {
+    const hit = this.owned.get(n);
+    if (hit) return hit;
     const effects = noEffects();
     const runs = new Set<ts.Node>();
     const visit = (y: ts.Node): void => {
@@ -1756,8 +1804,11 @@ export class Held {
       ts.forEachChild(y, visit);
     };
     visit(n);
-    return { effects, runs };
+    const all = { effects, runs };
+    this.owned.set(n, all);
+    return all;
   }
+  private readonly owned = new Map<ts.Node, { effects: Effects; runs: ReadonlySet<ts.Node> }>();
   /**
    * Everything `n` may read and write, through the functions it calls. Each function is looked at once: the ones that
    * call each other in a circle share one answer (Tarjan's components, on a stack of its own: a call chain can be long).
