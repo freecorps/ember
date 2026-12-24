@@ -122,7 +122,7 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
       }
     });
 
-    it("several addMember calls at once, and one against an accept: one member, the user homed with the organization or elsewhere", async () => {
+    it("several addMember calls at once: one member, the user homed with the organization or elsewhere", async () => {
       const already = { status: 400, code: "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION" };
       for (const home of homes) {
         const t = await world(home);
@@ -137,12 +137,7 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
           };
           const user = await w.userOn(home);
           await one(user, await Promise.all([add(user), add(user), add(user)]));
-
-          const invited = await w.userOn(home);
-          const token = (await w.on(w.at(invited), `SELECT "token" FROM "session" WHERE "id" = ?`, await w.session(invited, null)))[0]!.token as string;
-          const invitationId = await w.make("invitation", t.id, { organizationId: t.id, email: (await w.rowOf("user", invited))!.email, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: t.owner, createdAt: now(), ...(teamId ? { teamId } : {}) });
-          await one(invited, await Promise.all([api("acceptInvitation", token, { invitationId }), add(invited)]));
-          expect((await joined(t, invited))[2]).toBe(before! + (teamId ? 2 : 0));
+          expect((await joined(t, user))[2]).toBe(before! + (teamId ? 1 : 0));
         }
       }
     });

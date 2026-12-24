@@ -6,7 +6,8 @@
  * The check runs as the start of `beforeAcceptInvitation`: after Better Auth's own checks, before the app's hook (which
  * is not asked about an accept that is refused) and before the invitation is marked accepted, so it stays pending.
  *
- * Not closed: a member row written between this read and Better Auth's insert, which are not one transaction.
+ * Not closed (#611): a member row written between this read and Better Auth's insert, which are not one transaction (an
+ * `addMember` during an accept; two `addMember` calls when the app's own hook waits for something).
  */
 import { getCurrentAuthEndpointContext } from "@better-auth/core/context";
 import type { BetterAuthPlugin } from "better-auth";
