@@ -373,6 +373,8 @@ describe("the component under another name", () => {
     "onNamed.ts": ask(`import { parts as p } from "./on";`, "p"),
     "star.ts": `export * from "./_generated/api";\n`,
     "onStar.ts": ask(`import { components } from "./star";`, "components"),
+    "asDefault.ts": `export { components as default } from "./_generated/api";\n`,
+    "onDefault.ts": ask(`import parts from "./asDefault";`, "parts"),
     // Handed on in a way that is not followed: an item there.
     "plain.ts": `import { components } from "./_generated/api";\nexport { components };\n`,
     "again.ts": `import { components } from "./_generated/api";\nexport { components as parts };\n`,
@@ -387,9 +389,9 @@ describe("the component under another name", () => {
 
   test("is followed, and where it is handed on it is an item", () => {
     const files = (what: string) => [...new Set(manual.filter((m) => m.includes(what)).map((m) => m.slice(0, m.indexOf(":"))))].sort();
-    expect(files("has no such function")).toEqual(["onNamed.ts", "onOwn.ts", "onStar.ts", "own.ts", "whole.ts"]);
+    expect(files("has no such function")).toEqual(["onDefault.ts", "onNamed.ts", "onOwn.ts", "onStar.ts", "own.ts", "whole.ts"]);
     expect(files("what is read of it is not followed")).toEqual(["again.ts", "default.ts", "loaded.ts", "object.ts", "plain.ts", "space.ts", "taken.ts"]);
-    expect(files("")).toHaveLength(12);
+    expect(files("")).toHaveLength(13);
   });
 });
 

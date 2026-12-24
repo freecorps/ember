@@ -14,6 +14,7 @@
 // the name it has in the app (`Written`): an accessor, a `toJSON`, an iterator, a method that another class or object has too.
 import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, skipOuter, writeOf, paramsOf } from "./analyze.ts";
+import { dbArgs, dbTable } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 
 const ALL = "*";
@@ -1718,27 +1719,11 @@ export class Database {
     for (const t of made.reads) own.reads.add(t);
     own.runs.push(...made.runs);
   }
-  /** The id that `ctx.db.<op>(...)` is given: `get(id)`, or `get("docs", id)`. */
-  private idOf(x: ts.CallExpression, op: string): ts.Expression | undefined {
-    return x.arguments[x.arguments.length > (op === "get" || op === "delete" ? 1 : 2) ? 1 : 0];
-  }
   /** The table of `ctx.db.<op>(...)`: named by its first argument, or by the type of the id. */
   tableOf(x: ts.CallExpression): string {
     const segs = this.a.ctxPath(x.expression);
-    const e = x.arguments[0] && skipOuter(x.arguments[0]);
-    if ((segs?.[1] !== "db" && segs?.[1] !== "innerDb") || !e) return ALL;
-    // (`patch("items", id, …)`; of `patch(id, …)` a literal is the id.)
-    if (ts.isStringLiteralLike(e) && (["insert", "query", "normalizeId"].includes(segs[2]!) || x.arguments.length > (segs[2] === "get" || segs[2] === "delete" ? 1 : 2))) return e.text;
-    if (segs[2] === "insert" || segs[2] === "query") return ALL;
-    const t = this.a.checker.getTypeAtLocation(e);
-    const names = new Set<string>();
-    for (const p of t.isUnion() ? t.types : [t]) {
-      const s = p.getProperty("__tableName");
-      const n = s && this.a.checker.getTypeOfSymbolAtLocation(s, e);
-      if (!n?.isStringLiteral()) return ALL;
-      names.add(n.value);
-    }
-    return names.size === 1 ? [...names][0]! : ALL;
+    if (segs?.[1] !== "db" && segs?.[1] !== "innerDb") return ALL;
+    return dbTable(this.a.checker, segs[2]!, x.arguments) ?? ALL;
   }
 
   /**
@@ -1767,7 +1752,7 @@ export class Database {
         if (ts.isIdentifier(x)) return mine.has(this.a.declOf(x) as ts.Node);
         if (ts.isPropertyAccessExpression(x)) return x.name.text === "_id" && isMine(x.expression);
         const segs = ts.isCallExpression(x) ? this.a.ctxPath(x.expression) : undefined;
-        return segs?.[1] === "db" && (segs[2] === "insert" || (segs[2] === "get" && isMine(this.idOf(x as ts.CallExpression, "get"))) || (segs[2] === "normalizeId" && isMine((x as ts.CallExpression).arguments[1])));
+        return segs?.[1] === "db" && (segs[2] === "insert" || (segs[2] === "get" && isMine(dbArgs(this.a.checker, "get", (x as ts.CallExpression).arguments).id)) || (segs[2] === "normalizeId" && isMine((x as ts.CallExpression).arguments[1])));
       };
       const visit = (n: ts.Node): void => {
         if (hit) return;
@@ -1776,7 +1761,7 @@ export class Database {
           const segs = this.a.ctxPath(n.expression);
           const g = segs ? undefined : this.functionOf(n.expression);
           const op = segs?.[1] === "db" && segs.length === 3 ? segs[2]! : undefined;
-          if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !isMine(this.idOf(n, op)))) {
+          if (op === "query" || (op && op !== "insert" && op !== "normalizeId" && !isMine(dbArgs(this.a.checker, op, n.arguments).id))) {
             const table = this.tableOf(n);
             if (isShared(new Set([table]), writes)) hit = { read: n, table: table === ALL ? [...writes][0]! : table, isWrite: !READS.has(op) };
           } else if (g) {

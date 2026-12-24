@@ -52,7 +52,7 @@ describe("emberAuthLazy", () => {
   let sessionToken = "";
 
   it("static settings come from the config (value form) and not from the function form", () => {
-    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: true, worker: { hasher: "default" } });
+    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: 300, worker: { hasher: "default" } });
     expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, worker: { hasher: "default" } });
     expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, worker: { hasher: "default" } });
     expect(authStaticSettings(defineAuth({ basePath: "/auth", baseURL: "https://x.test", session: { cookieCache: { enabled: true, strategy: "jwe" } } }))).toEqual({
@@ -426,7 +426,7 @@ describe("emberAuthLazy", () => {
       const cookie = () => new Request(`${ORIGIN}/x`, { headers: { cookie: alice.cookieHeader() } });
       for (const [now, app] of [[known, config], [plainStatic, plainConfig]] as const) {
         const { appClaims, ...older } = now;
-        expect(appClaims).toBe(app === config);
+        expect(appClaims).toBe(app === config ? 300 : false);
         const { a, loads } = fresh(older, {}, app);
         // A Worker that only verifies never loads the config, so nothing tells it.
         expect((await a.verifyRequestDetailed(cookie()))?.via).toBe("session");

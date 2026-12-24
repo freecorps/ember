@@ -25,6 +25,7 @@ import { answerOf, handOver } from "./hand-over.ts";
 import { authApi, failApi, flattenFunctions, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import { foreignTableOf, isForeignId, type ForeignIds } from "./foreignIds.ts";
 import { idPrefix } from "./ids.ts";
+import { idOfTable, isTableFirst } from "./table-first.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, fieldOf, keyColumn, tableLayout } from "./layout.ts";
 import { applyMigration, backfillStep, planMigration, storedVersion } from "./migrate.ts";
@@ -204,7 +205,10 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
     getById,
   };
   const db = {
-    get: getById,
+    // `get(id)` or `get(table, id)`, as the engine's (an id of the shard's that no table here holds yet reads as `get(id)`).
+    get(id: string): Doc | null {
+      return getById(isTableFirst(arguments, 2, (t) => tables.has(t)) ? idOfTable("get", arguments, 2, table, (x, t) => (tableOfId(x) ?? (acceptId(x) ? t : undefined)) === t) : id);
+    },
     query: (name: string) => QueryImpl.of(env, table(name)),
     normalizeId: (name: string, id: string) => (tableOfId(id) === name ? id : null),
     aggregate: () => {

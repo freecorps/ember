@@ -20,6 +20,11 @@ export default defineSchema({
   tables: { boxes: defineTable({ address: v.string() }).index("by_address", ["address"]${global}) },
 });
 `);
+/** One reload for what was just written, and the watcher's own for the same write: it would cut the next request (#673). */
+const reload = async () => {
+  await session!.reload("code");
+  await session!.idle();
+};
 const start = async () => {
   lines = [];
   session = await dev(loadProject(dir), { port: 0, log: (l) => void lines.push(l) });
@@ -68,7 +73,7 @@ it("a reload that adds an index collects the rows of idle shards, a restart keep
   expect(said()).toEqual([]);
 
   schema(", { global: true }");
-  await session!.reload("code");
+  await reload();
   expect(said()).toEqual(["global indexes: boxes.by_address: complete (2 shards asked)"]);
   await built("x@example.com", ["room:a"]);
   await settled("nobody@example.com", []);
@@ -84,13 +89,13 @@ it("a reload that adds an index collects the rows of idle shards, a restart keep
 
   // Away: what is written meanwhile reaches no bucket.
   schema("");
-  await session!.reload("code");
+  await reload();
   expect(kept().indexes[id]).toMatchObject({ build: first.build, ready: 0 });
   expect(kept().indexes[id]!.removed).toBeGreaterThan(first.build);
   expect(kept().indexes[id]!.erased).toBe(kept().indexes[id]!.removed);
   await add("room:b", "x@example.com");
   schema(", { global: true }");
-  await session!.reload("code");
+  await reload();
   await built("x@example.com", ["room:a", "room:b"]);
   expect(kept().indexes[id]!.build).toBeGreaterThan(kept().indexes[id]!.removed);
 }, 240_000);
@@ -112,7 +117,7 @@ it("buckets that are not those the build was announced to: a new build, by the n
   writeFileSync(file, JSON.stringify({ ...s, indexes: { [id]: { ...r, ready: 0, incs: "other" } } }));
   await start();
   expect(said()).toEqual([expect.stringContaining(`the index buckets are not those of the build ${r.build}`)]);
-  await session!.reload("code");
+  await reload();
   expect(kept().indexes[id]!.build).toBeGreaterThan(r.build);
   expect(kept().indexes[id]!.ready).toBe(kept().indexes[id]!.build);
   await built("x@example.com", ["room:a", "room:b"]);

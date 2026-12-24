@@ -72,7 +72,8 @@ export interface EmberAuthExtras {
    * for each JWT minted and each check of a session (a session token, a cookie, an API key, `sensitive`): the same user and
    * session give the same claims whichever credential came (#651). They are plain JSON: a value that JSON changes (a
    * `Date`) is changed, one that no JWT can carry (a function, a `bigint`) is a throw. Registered JWT names (`iss`, `sub`,
-   * `aud`, `exp`, `nbf`, `iat`, `jti`) and `sid` are dropped: Ember sets them itself.
+   * `aud`, `exp`, `nbf`, `iat`, `jti`) and `sid` are dropped: Ember sets them itself. A WebSocket on a session token asks
+   * again before `jwtTtl` has passed, so a changed claim counts there within `jwtTtl` too.
    *
    * On a throw nothing is minted, and a check of the session answers 503: the caller tries again, and nobody runs without
    * the claims. An `APIError` of your own is no exception (only `/token` answers with it): to keep a user out, end the
@@ -85,7 +86,7 @@ export interface EmberAuthExtras {
    * the app that takes a secret of its own and not the session.
    */
   claims?: (session: AuthSession) => Record<string, unknown> | Promise<Record<string, unknown>>;
-  /** JWT lifetime. Default "5m" (PLAN §9). */
+  /** JWT lifetime, and how long the claims of `claims` are used for any other credential. Default "5m" (PLAN §9). */
   jwtTtl?: string | number;
   /** Cookie-cache lifetime in seconds. Default 300. */
   cookieCacheMaxAge?: number;
