@@ -10,7 +10,7 @@ import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMes
 import { readLimited, readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
-import { metricsEnabled, recordCall } from "./metrics.ts";
+import { metricsEnabled, recordCall, recordPrewarmEvent } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
 import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
@@ -223,6 +223,8 @@ const QUEUE_CONCURRENCY = 8;
 /** A shard reached from this isolate this recently is taken as awake: no pre-warm (`prewarm` in the Worker). */
 export const WARM_TTL_MS = 30_000;
 const WARM_CACHE_MAX = 1024;
+/** How long a pre-warm may hold the Worker's request open. */
+const WAKE_MS = 10_000;
 /** Bearer tokens look like this (JWT, session token, cookie cache value): anything else is not worth waking a shard for. */
 const TOKEN_SHAPE = /^[A-Za-z0-9._~+/=-]{8,8192}$/;
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
@@ -553,7 +555,45 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (at !== undefined && now - at < WARM_TTL_MS) return;
     if (contacted.size >= WARM_CACHE_MAX) contacted.clear();
     contacted.set(shard, now);
+    // Whoever sent the token chose the shard's name: a wake that fails leaves it nowhere.
     ctx.waitUntil(stub(env, shard).warm(shard).catch(() => undefined));
+  };
+  /** Wakes the shard of a JWT handed out. Never throws and never waits past `WAKE_MS`: a wake that failed or hangs is counted (`recordPrewarmEvent`). */
+  const wake = async (env: EmberEnv, shard: string): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const late = new Promise<"timeout">((ok) => (timer = setTimeout(() => ok("timeout"), WAKE_MS)));
+      if ((await Promise.race([stub(env, shard).warm(shard), late])) === "timeout") recordPrewarmEvent(env, shard, "timeout");
+    } catch {
+      recordPrewarmEvent(env, shard, "failed");
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+  /** The kinds a shard of this app can have: the schema's or, when it declares none, those its functions name. */
+  let ownKinds: ReadonlySet<string> | null = null;
+  const unknownKinds = new Set<string>();
+  /**
+   * #243: an auth answer hands out a JWT with these claims, so the tenant's shard is woken before the client asks for it:
+   * `kinds` (`ember.prewarm`) says which. The claims are those of the token in the answer, read and not verified. `global` is not among them (D16).
+   */
+  const mintedFor = (env: EmberEnv, ctx: ExecutionContext) => (claims: Record<string, unknown>, wanted: Readonly<Record<string, string>>): void => {
+    ownKinds ??= kinds ?? new Set([...(fns ??= flattenFunctions(config.functions)).values()].flatMap((f) => ("shard" in f && f.shard ? [f.shard.kind] : [])));
+    for (const [kind, claim] of Object.entries(wanted)) {
+      if (kind === "global") continue;
+      if (!ownKinds.has(kind)) {
+        // The default (`org`) in an app without organizations' shards is no mistake; a kind of its own is.
+        if (kind !== "org" && !unknownKinds.has(kind)) console.error(`ember: ember.prewarm names the shard kind ${labelOf(kind)}, which this app does not have`);
+        unknownKinds.add(kind);
+        continue;
+      }
+      const shard = checkShard(claimShardOf({ kind, fromClaim: claim }, { subject: "", claims }));
+      if (!shard) continue;
+      const at = contacted.get(shard);
+      if (at !== undefined && Date.now() - at < WARM_TTL_MS) continue;
+      reached(shard);
+      ctx.waitUntil(wake(env, shard));
+    }
   };
   /** The shard was just reached (a call, a socket): no pre-warm for a while. */
   const reached = (shard: string) => {
@@ -774,7 +814,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         url = unmount(url, basePath);
         // Auth goes to its hook untouched: rewriting the request would move its body (a sign-in POST) into the copy.
         if (url.pathname === "/api/auth" || url.pathname.startsWith("/api/auth/")) {
-          const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx) : null;
+          const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx, mintedFor(env, ctx)) : null;
           return authResponse ?? error(404, "not_found", "not found");
         }
         // A WebSocket upgrade is left as it came (the `/ws` branch builds its own request for the shard): workerd
@@ -1097,7 +1137,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
 
       // Auth routes (`/api/auth/*` with @freecorps/ember-auth): the hook returns null for paths it does not own.
-      const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx) : null;
+      const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx, mintedFor(env, ctx)) : null;
       if (authResponse) return authResponse;
 
       return error(404, "not_found", "not found");

@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 /** `@freecorps/ember-auth/react`: the token that a page came with, then the session's own. */
 import { act, cleanup, render } from "@testing-library/react";
+import { createAuthClient } from "better-auth/react";
 import { createElement, StrictMode, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -290,5 +291,71 @@ describe("EmberAuthProvider", () => {
     render(createElement(EmberAuthProvider, { client: target(), authClient: auth.client }, createElement(Child)));
     auth.set(NONE);
     expect(log).toEqual(["child"]);
+  });
+
+  describe("a signal whose question ends in a 5xx, with Better Auth's own client", () => {
+    /** Signed in, with the client's calls answered by `on`. */
+    async function signedIn(on: Record<string, () => Response>) {
+      const asked: string[] = [];
+      const me = { session: { id: "s1", userId: "u" }, user: { id: "u", name: "A" } };
+      const answers: Record<string, () => Response> = { "/get-session": () => Response.json(me), "/token": () => Response.json({ token: jwt("s1") }) };
+      const customFetchImpl = async (input: RequestInfo | URL) => {
+        const path = new URL(input instanceof Request ? input.url : String(input)).pathname.replace("/api/auth", "");
+        asked.push(path);
+        return answers[path]!();
+      };
+      const authClient = createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
+      const client = target();
+      render(createElement(EmberAuthProvider, { client, authClient }, createElement(Probe, { auth: authClient })));
+      await vi.waitFor(() => expect(last().isAuthenticated).toBe(true));
+      expect(client.setAuth).toHaveBeenCalledTimes(1);
+      Object.assign(answers, on);
+      asked.length = 0;
+      /** What the client asks now, of the source it has. */
+      const token = () => (client.setAuth.mock.calls.at(-1)![0] as BetterAuthToken["fetchToken"])();
+      await token();
+      return { asked, authClient, client, token, answers };
+    }
+    const down = () => new Response(null, { status: 503 });
+
+    it("a sign-out: the client's token ends", async () => {
+      const { authClient, client, token, asked, answers } = await signedIn({ "/sign-out": () => Response.json({ success: true }), "/get-session": down });
+      answers["/token"] = () => new Response(null, { status: 401 });
+      await act(() => authClient.signOut());
+      await vi.waitFor(() => expect(client.setAuth).toHaveBeenCalledTimes(2));
+      expect(await token()).toBeNull();
+      // Better Auth keeps the session, and is believed.
+      expect([last().isAuthenticated, client.clearAuth.mock.calls.length]).toEqual([true, 0]);
+      expect(asked).toEqual(["/token", "/sign-out", "/get-session", "/token"]);
+    });
+
+    it("another change: the visitor stays signed in, with one source more, and a later 5xx is none", async () => {
+      const { authClient, client, token, answers, asked } = await signedIn({ "/update-user": () => Response.json({ status: true }), "/get-session": down });
+      await act(() => authClient.updateUser({ name: "B" }));
+      await vi.waitFor(() => expect(client.setAuth).toHaveBeenCalledTimes(2));
+      expect([await token(), last().isAuthenticated, client.clearAuth.mock.calls.length]).toEqual([expect.stringMatching(/^h\./), true, 0]);
+      // The window has the focus again: no signal, so nothing is in doubt.
+      const again = () => act(() => (authClient.$store.atoms.session!.get() as { refetch(): Promise<void> }).refetch());
+      await again();
+      // And a signal whose question was answered leaves no doubt for the next one.
+      answers["/get-session"] = () => Response.json({ session: { id: "s1", userId: "u" }, user: { id: "u", name: "A" } });
+      await act(() => authClient.updateUser({ name: "A" }));
+      await vi.waitFor(() => expect(asked.filter((p) => p === "/get-session")).toHaveLength(3));
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      answers["/get-session"] = down;
+      await again();
+      expect([asked.filter((p) => p === "/get-session").length, client.setAuth.mock.calls.length, last().isAuthenticated]).toEqual([4, 2, true]);
+    });
+
+    it("a token of another session, while the session cannot be asked: not in a circle", async () => {
+      const { client, answers, asked, authClient } = await signedIn({ "/get-session": down });
+      answers["/token"] = () => Response.json({ token: jwt("s2") });
+      const fresh = (client.setAuth.mock.calls.at(-1)![0] as BetterAuthToken["fetchToken"])({ fresh: true });
+      await expect(fresh).rejects.toThrow("another session");
+      await vi.waitFor(() => expect(asked).toContain("/get-session"));
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(authClient.$store.atoms.session!.get()).toMatchObject({ error: { status: 503 } });
+      expect(client.setAuth).toHaveBeenCalledTimes(1);
+    });
   });
 });

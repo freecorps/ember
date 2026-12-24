@@ -7,7 +7,7 @@ import { createElement, Fragment, useCallback, useEffect, useRef, useState, type
 
 /** What is used of a Better Auth client (`createAuthClient` of `better-auth/react`). */
 export interface BetterAuthReactClient {
-  useSession(): { data: { session?: object | null; user?: object | null } | null | undefined; isPending: boolean; error?: unknown };
+  useSession(): { data: { session?: object | null; user?: object | null } | null | undefined; isPending: boolean; isRefetching?: boolean; error?: unknown };
   $fetch(path: string, options?: { method?: "GET"; query?: Record<string, unknown>; throw?: false }): Promise<{ data?: unknown; error?: unknown }>;
   /** Better Auth's own: `$sessionSignal` changes when a call of this client (a sign-out, a sign-in) touched the session. */
   $store?: { notify(signal: string): void; atoms: Record<string, unknown> };
@@ -46,7 +46,7 @@ const started = new WeakSet<object>();
 
 /** `initialToken`: what `getToken()` gave the page on the server. Read once, by the first component that uses it. */
 export function useBetterAuthToken(authClient: BetterAuthReactClient, initialToken?: string | null): BetterAuthToken {
-  const { data, isPending, error } = authClient.useSession();
+  const { data, isPending, isRefetching, error } = authClient.useSession();
   const [first, setFirst] = useState(() => (initialToken && !started.has(authClient) ? { token: initialToken, sid: claimsOf(initialToken).sid } : undefined));
   useEffect(() => void started.add(authClient), [authClient]);
 
@@ -55,10 +55,15 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
   // Auth is as pending as at the start whenever it asks (the window has the focus again). A 5xx or no network says nothing.
   const known = !!session || (!isPending && (!error || statusOf(error) === 401));
   if (first && known) setFirst(undefined);
-  // Nor after a sign-out of this page, whose next answer may never come.
+  // Nor after a sign-out of this page, whose next answer may never come. (A signal before the first answer that is no
+  // sign-out clears the client too, and sets it again for the same user when the answer comes.)
+  const doubt = useRef(false);
   useEffect(() => {
     const signal = authClient.$store?.atoms.$sessionSignal as { listen(listener: () => void): () => void } | undefined;
-    return signal?.listen(() => setFirst(undefined));
+    return signal?.listen(() => {
+      doubt.current = true;
+      setFirst(undefined);
+    });
   }, [authClient]);
   const isAuthenticated = !!session || (first !== undefined && !known);
   const sid = session ? session.id : isAuthenticated ? first!.sid : undefined;
@@ -69,6 +74,14 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     const same = now.sid === sid && now.made === undefined;
     setNow({ sid, made, turn: same ? now.turn : now.turn + 1 });
   }
+
+  // The question after a signal ended without an answer, and Better Auth keeps the session it had: `/token` says whether
+  // there still is one.
+  useEffect(() => {
+    if (!doubt.current || isRefetching) return;
+    doubt.current = false;
+    if (session && error && statusOf(error) !== 401) setNow((n) => ({ ...n, turn: n.turn + 1 }));
+  }, [data, error, isRefetching]);
 
   const held = useRef(first && { turn: 0, call: 0, token: first.token });
   const calls = useRef(0);
@@ -89,7 +102,10 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
         if (typeof got === "string") {
           if (!ours(got)) {
             // Another session is in the cookie by now (a sign-in in another tab): Better Auth asks which.
+            // (No doubt of ours: `/token` has just answered, and would be asked in a circle.)
+            const before = doubt.current;
             authClient.$store?.notify("$sessionSignal");
+            doubt.current = before;
             throw new Error("auth: /token answered for another session");
           }
           // (Not over the answer of a later call.)

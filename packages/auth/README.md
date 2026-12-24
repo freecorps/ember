@@ -166,6 +166,10 @@ given. Do not cache pages by a rule of the CDN that ignores these headers. A pag
 out in another tab still has a token that works until it ends, as every token of that session does; `sensitive` functions
 refuse it at once.
 
+A sign-out in the page itself ends at once what the page uses. If Better Auth cannot say afterwards who is signed in (a
+5xx), its `useSession()` keeps the session it had, and so does `isAuthenticated`; the page asks `/token` again, whose 401
+ends the client's token. Only when `/token` does not answer either is this not known, and the client then has no token.
+
 **The session's life.** Better Auth extends a session when it is used and a day has passed since the last time
 (`session.updateAge`), with a new cookie. `getToken()` never does, since that cookie would not reach the browser. The
 browser's own `/get-session` does (`authClient.useSession()`, which `EmberAuthProvider` uses), on the first page of the day.
@@ -182,8 +186,9 @@ browser's own `/get-session` does (`authClient.useSession()`, which `EmberAuthPr
   visitor who keeps trying locks the others out. `session.ipAddress` and Turnstile's `remoteip` are not the visitor's
   either. See "Server-to-server callers" in [Better Auth plugins](#better-auth-plugins) for the ways out, and
   [#723](https://github.com/freecorps/ember/issues/723).
-- A rate-limit rule of your own for every path (`"/**"` in `rateLimit.customRules`) counts `/token` too. In the shared bucket
-  one visitor could then make `getToken()` throw for all: leave `/token` out, with `"/token": false` before that rule.
+- A rate-limit rule of your own for every path (`"/**"` in `rateLimit.customRules`) counts `/token` and
+  `/get-session` too. In the shared bucket one visitor could then make `getToken()` throw for all: leave both out, with
+  `"/token": false, "/get-session": false` before that rule.
 - If your `fetch` goes over the internet instead of a binding, the header is Cloudflare's to write ([its
   rules](https://developers.cloudflare.com/fundamentals/reference/http-headers/)): expect the shared bucket too.
 - The handler drops `x-real-ip`, `x-forwarded-*`, `forwarded` and every other `cf-*` header always. Inside one zone
@@ -496,6 +501,12 @@ migrated, and that secret fields are hidden.
   - **Redirects**: one is followed, to the same scheme, host and port (a slash at the end). To another address none is,
     but for `/jwks`: `auth.from` is the address that answers, not one that leads there.
   - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).
+- **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
+  wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
+  awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.
+  A tab that stays open renews its JWT every `jwtTtl` (5 minutes by default), and each time is one such request.
+  Set `ember: { prewarm: { tenant: "tenantId" } }` (shard kind: claim) when your tenant is not the `org` claim in the
+  `org` shard, or `ember: { prewarm: false }` to turn it off.
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with

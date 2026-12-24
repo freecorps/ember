@@ -90,6 +90,13 @@ describe("getToken", () => {
     expect(timeout.mock.calls[0]).toEqual([10_000]);
   });
 
+  it("a visitor who had left before the call waits for nothing", async () => {
+    const app = start({ fetch: () => new Promise<Response>(() => {}) });
+    const wait = failure(inPage(new Request(APP, { headers: { cookie: "x=1" }, signal: AbortSignal.abort() }), app.getToken));
+    const late = new Promise<Error>((r) => setTimeout(r, 1_000, new Error("still waiting")));
+    expect((await Promise.race([wait, late])).message).toContain("no answer from /api/auth/token");
+  });
+
   it("an answer that says nothing of the session is an error, with no secret in it", async () => {
     const cookie = "acme.session_token=s3cret";
     const answers: [string, () => Response | Promise<Response>][] = [

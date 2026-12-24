@@ -129,6 +129,32 @@ ${Array.from({ length: 30 }, (_, k) => `  const s${k} = await l0_${(i + k) % n}(
   return [both, seen, all];
 } });
 `).join("")}`;
+/**
+ * `n` helpers, each of which calls the next two, gives functions of its own to two others that run them, and calls the one it is given;
+ * `n` actions that run the helpers out of a table, for each item of a list. `isShared`: what one of those functions changes, the other reads after a hash.
+ */
+const given = (n: number, isShared: boolean) => `import { action, mutation } from "./_generated/server";
+const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+type Say = (x: string) => void;
+const once = async (f: () => Promise<string>, done: Say) => { const x = await f(); done(x); return x; };
+const both = async (f: () => Promise<string>, g: () => Promise<string>) => await Promise.all([f(), g()]);
+${Array.from({ length: n }, (_, i) => `async function a${i}(title: string, say: Say): Promise<string> {
+  let own = 0;
+  const mine: string[] = [];
+  const key = ${i + 1 < n ? `await a${i + 1}(title, (x) => { x.trim(); })` : "await hash(title)"};
+  const two = await both(async () => { const k = await hash(key + own); return k + ${isShared ? "mine.length" : "title"}; }, async () => { await Promise.resolve(); return ${i + 2 < n ? `await a${i + 2}(title, say)` : "title"}; });
+  await once(async () => await hash(title), (x) => { ${isShared ? "mine.push(x); own++;" : "x.trim();"} });
+  say(key);
+  return two.join() + own + mine.length;
+}
+`).join("")}const RUNS: Record<string, (title: string) => Promise<string>> = { ${Array.from({ length: n }, (_, i) => `r${i}: async (title) => await a${i}(title, (x) => { x.trim(); })`).join(", ")} };
+${Array.from({ length: n }, (_, i) => `export const f${i} = action({ args: {}, handler: async (_ctx, { names, title }: { names: string[]; title: string }) => {
+  const one = await a${i}(title, (x) => { x.trim(); });
+  return [one, await Promise.all(names.map(async (k) => await RUNS[k]!(title)))];
+} });
+`).join("")}`;
 /** A mutation with `n` shelves that hold each other, through what fills them and what is picked of them, and `n` pairs of writes that are started together over some of them. */
 const linked = (n: number) => `${ITEMS}type Shelf = { at: string; next?: Shelf; all: Shelf[] };
 function fill(of: Shelf, by: Shelf, last: Shelf) { of.next = by; of.all.push(last, pick(by)); }
@@ -216,6 +242,27 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     expect(large.nodes / small.nodes).toBeLessThan(5);
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
+  });
+  // (What is kept of who changes what is no node visited: it is counted by what is put in a map. It was 13 and 145 times as much.)
+  it.each([["", false], [", which share a variable", true]] as const)("grows with the helpers that are given functions%s, however many calls are above a hash", (_, isShared) => {
+    const put = Map.prototype.set;
+    const sets = (n: number): number => {
+      let all = 0;
+      Map.prototype.set = function (this: Map<unknown, unknown>, k: unknown, v: unknown) {
+        if (++all > 20_000_000) throw new Error("more than 20,000,000 entries put in maps");
+        return put.call(this, k, v) as Map<unknown, unknown>;
+      };
+      try {
+        expect(workOf({ "a.ts": given(n, isShared) }).manual).toEqual([]);
+      } finally {
+        Map.prototype.set = put;
+      }
+      return all;
+    };
+    sets(1); // (what is loaded once)
+    const [small, large] = [sets(20), sets(80)];
+    expect(small).toBeGreaterThan(20_000);
+    expect(large / small).toBeLessThan(8);
   });
   it("grows with the objects that hold each other, however many ways lead from one to another", () => {
     const [small, large] = [6, 24].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": linked(n) }, 2_000_000)) as [Work, Work];

@@ -114,7 +114,9 @@ if (MODE === "local") {
   const before = await ours();
   if (before.length) throw new Error(`refusing: ${before.join(", ")} already exist(s)`);
   const { subdomain } = await cf.call<{ subdomain: string }>("GET", "/workers/subdomain");
+  let ended: Promise<void> | undefined;
   const put = async (name: string, bindings: object[]) => {
+    if (ended) throw new Error("stopped: nothing more is uploaded");
     const metadata = { main_module: "index.js", compatibility_date: DATE, compatibility_flags: FLAGS, bindings, observability: { enabled: false }, keep_bindings: [] };
     const r = await cf.request("PUT", `/workers/scripts/${name}`, workerForm(metadata as never, CODE));
     if (!r.success) throw new Error(`upload of ${name} failed: ${JSON.stringify(r.errors)}`);
@@ -122,11 +124,20 @@ if (MODE === "local") {
   };
   const text = (name: string, value: string) => ({ type: "plain_text", name, text: value });
   // One end, whatever comes first: the run's, an error, or a signal (Miniflare's own listener would exit at once).
-  let ended: Promise<void> | undefined;
   const end = () =>
     (ended ??= (async () => {
-      for (const name of [WEB, ECHO]) await cf.request("DELETE", `/workers/scripts/${name}?force=true`).catch((e: unknown) => console.error(String(e)));
-      for (let i = 0; i < 5 && (left = await ours()).length; i++) await new Promise((r) => setTimeout(r, 2_000));
+      const remove = async (names: readonly string[]) => {
+        for (const name of names) await cf.request("DELETE", `/workers/scripts/${name}?force=true`).catch((e: unknown) => console.error(String(e)));
+      };
+      await remove([WEB, ECHO]);
+      // Twice in a row with nothing: an upload that was on its way when a signal came may land after the first look.
+      for (let i = 0, none = 0; i < 6 && none < 2; i++) {
+        if (i) await new Promise((r) => setTimeout(r, 2_000));
+        left = (await ours()).filter((n) => n === WEB || n === ECHO);
+        none = left.length ? 0 : none + 1;
+        await remove(left);
+      }
+      left = await ours();
       console.log("left on the account:", left);
     })());
   const stopped = (signal: string) => {
