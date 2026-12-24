@@ -48,6 +48,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/auth-todo-worker.test.ts": 38.1,
   "test/migrate-outside.test.ts": 35.1,
   "test/mcp.test.ts": 33.8,
+  "test/migrate-left-under-way.test.ts": 30,
   "test/codegen-claims.test.ts": 28.9,
   "test/migrate-patterns.test.ts": 25.3,
   "test/migrate-several.test.ts": 25.2,
