@@ -193,7 +193,7 @@ export class Callers {
     visit(sf);
   }
   /** A reference that is what registers `fn`: in the call that does, not in a function there. */
-  private registers(r: ts.Node, fn: FnNode): boolean {
+  registers(r: ts.Node, fn: FnNode): boolean {
     const calls = this.registered.get(fn);
     for (let p = r.parent; calls && p && !isFnNode(p); p = p.parent) if (calls.has(p)) return true;
     return false;

@@ -81,8 +81,8 @@ interface Catcher {
   unseen: boolean;
   /** It is handed the Promise, or the function that makes it: once synchronous the error may be thrown before its `try`. */
   handed: boolean;
-  /** What the mutation may do from there on. */
-  after: () => Effects;
+  /** What the mutation may run from there on; an `undefined` in it: something that is not seen. */
+  after: () => ReadonlyArray<ts.Node | undefined>;
 }
 export interface Hazard {
   node: ts.Node;
@@ -263,7 +263,8 @@ export class Held {
    *  - does not come back to where an entry is asked for and then not waited for: a mark of what was visited;
    *  - and, when some `try` may get its error (Convex keeps the failed load, and here there is no entry): both of the first
    *    two, so that it is the same error at the same place, and again when it is loaded again; and whoever looks for the
-   *    entry loads it the same way when there is none, and waits for it when there is one (`isAsk`).
+   *    entry loads it the same way when there is none, and waits for it when there is one (`isAsk`). What the load reads
+   *    may be written in that mutation, only not once the failure is caught (`failsAgain`).
    *
    * `takes`: where what it holds is read; `sees`: where it can be seen that it holds something.
    */
@@ -285,7 +286,7 @@ export class Held {
       const caught = by && `whose failure ${ts.isTryStatement(by) || ts.isCallExpression(by) ? "is" : "may be"} caught at ${this.a.where(by)}`;
       const keep = "Let the error end the call, or keep the failure yourself";
       if (caught && !isNext) return `${it}, ${caught}, starts what \`${name}\` holds, and is waited for elsewhere${first ? ` (${this.a.where(first)})` : ""}. Once synchronous the error is thrown where it starts: start it and await it in the same \`try\``;
-      if (caught && loud) return `${it}, ${caught}: in Convex \`${name}\` keeps the failed load and answers the next one that asks with the same error, and once synchronous it is loaded again, which may answer something else (${loud}). ${keep}`;
+      if (caught && loud && !this.failsAgain(start, ends)) return `${it}, ${caught}: in Convex \`${name}\` keeps the failed load and answers the next one that asks with the same error, and once synchronous it is loaded again, which may answer something else (${loud}). ${keep}`;
       const twins = [start, ...starts.filter((x) => x !== start && this.isTwin(x, start))];
       const other = sees.find((n) => !this.isAsk(n) || !twins.some((t) => this.isBeside(n, t)));
       if (caught && other) return `${it}, ${caught}: in Convex \`${name}\` keeps the failed load, which line ${this.a.line(other)} finds, and once synchronous nothing is kept. ${keep}`;
@@ -906,7 +907,7 @@ export class Held {
     const steps = rest.reads.size > 0 || rest.writes.size > 0;
     for (const c of [...this.catchers(n)]) {
       if (c.handed) return `\`${norm(c.node, 40)}\` (${this.a.where(c.node)}) is handed it, and may catch the failure where the analysis does not look`;
-      const next = steps && !plan.review ? c.after() : undefined;
+      const next = steps && !plan.review ? c.after().reduce((e, x) => merge(e, x ? this.total(x) : { reads: new Set(["*"]), writes: new Set(["*"]) }), noEffects()) : undefined;
       if (next && (shared(rest.writes, new Set([...next.reads, ...next.writes])) ?? shared(rest.reads, next.writes)) !== undefined) plan.review ??= c.node;
       if (c.looks && (steps || parts.some((x) => this.throws(x)))) plan.review ??= c.node;
     }
@@ -1135,8 +1136,8 @@ export class Held {
     // Until it is awaited (or thrown, once in a caller), the error is in a Promise: a handler or a function may take it.
     let promise = true;
     // `ran`: what runs on the way out, a `catch` that throws again and a `finally` (whichever way was taken).
-    const caught = (node: ts.Node, from: ts.Node, looks: boolean): Catcher => ({ node, looks, unseen: false, handed: false, after: () => ran.reduce((e, b) => merge(e, this.total(b)), this.afterwards(from)) });
-    const unseen = (node: ts.Node, handed = true): Catcher => ({ node, looks: true, unseen: true, handed, after: () => ({ reads: new Set(["*"]), writes: new Set(["*"]) }) });
+    const caught = (node: ts.Node, from: ts.Node, looks: boolean): Catcher => ({ node, looks, unseen: false, handed: false, after: () => [...ran, ...this.afterwards(from)] });
+    const unseen = (node: ts.Node, handed = true): Catcher => ({ node, looks: true, unseen: true, handed, after: () => [undefined] });
     for (; p.parent && !isFnNode(p); p = p.parent) {
       const q = p.parent;
       if (ts.isAwaitExpression(q)) promise = false;
@@ -1167,7 +1168,7 @@ export class Held {
     if (ts.isCallExpression(holder) && holder.expression !== outer(fn as ts.Expression)) {
       if (this.a.builderKind(holder.expression) || this.a.candidates.get(p)?.role === "trigger") return;
       if (this.passes(holder)) return yield* this.catchers(holder, seen, ran);
-      const runs = this.runsOf(holder, outer(fn as ts.Expression));
+      const runs = this.runsOf(holder, outer(fn as ts.Expression)) ?? this.callsTo(fn);
       if (!runs) return yield unseen(holder.expression);
       for (const r of runs) yield* this.catchers(r, seen, ran);
       return;
@@ -1179,6 +1180,16 @@ export class Held {
     // (A function another one makes and returns, `const load = loader(ctx)`: where it is called from there.)
     const uses = this.a.usesOf(fn);
     const refs = uses ?? this.a.refsTo(fn);
+    // (Not only called by its name: `JOBS.bumpAll(ctx)`, `for (const step of STEPS) step(ctx)`.)
+    const isPlain = (u: ts.Expression): boolean => {
+      const x = outer(ts.isPropertyAccessExpression(u.parent) && u.parent.name === u ? u.parent : u);
+      return ts.isCallExpression(x.parent) && x.parent.expression === x;
+    };
+    const calls = refs?.every(isPlain) ? undefined : this.callsTo(fn);
+    if (calls) {
+      for (const c of calls) yield* this.catchers(c, seen, ran);
+      return;
+    }
     if (!refs) return yield unseen(fn, false); // its callers cannot all be seen
     for (const u of refs) {
       const x = uses ? (u as ts.Expression) : outer(ts.isPropertyAccessExpression(u.parent) && u.parent.name === u ? u.parent : u);
@@ -1190,6 +1201,28 @@ export class Held {
         else for (const r of runs) yield* this.catchers(r, seen, ran);
       } else if (!(ts.isPropertyAssignment(q) && ts.isCallExpression(q.parent.parent) && this.a.builderKind(q.parent.parent.expression))) yield unseen(x);
     }
+  }
+  /**
+   * Every call of a function that goes through a record, a list, a constant or an option of the app (records.ts), and what
+   * runs it in place (`ids.map(f)`); undefined when one is out of sight. Where a query or a mutation is registered with it
+   * is no call: a failure undoes the whole of that. Not of a trigger, which runs in the write that wakes it, under what
+   * catches that. (A method of a class is asked for by its name alone: `refsTo`.)
+   */
+  callsTo(fn: FnNode): ts.CallExpression[] | undefined {
+    const { callers } = this.a;
+    const at = ts.isMethodDeclaration(fn) ? fn : outer(fn as ts.Expression).parent;
+    if ((at.parent && ts.isClassLike(at.parent)) || this.a.candidates.get(fn)?.role === "trigger") return undefined;
+    const out: ts.CallExpression[] = [];
+    for (const e of callers.records.ends(fn)) {
+      const p = outer(e.at as ts.Expression).parent;
+      if (!e.call) {
+        if (callers.registers(e.at, fn)) continue;
+        return undefined;
+      }
+      if (!ts.isCallExpression(p)) return undefined;
+      out.push(p);
+    }
+    return out;
   }
   /** Where a project function runs the callback it is given (`quiet(() => wipe(ctx))`); undefined when it does more with it. */
   private runsOf(call: ts.CallExpression, given: ts.Expression): ts.CallExpression[] | undefined {
@@ -1212,9 +1245,9 @@ export class Held {
     visit(body);
     return hit;
   }
-  /** What a mutation may still read and write once `at` has failed: after it in its function, then in its callers. */
-  private afterwards(at: ts.Node): Effects {
-    const out = noEffects();
+  /** What a mutation may still run once `at` has failed: after it in its function, then in its callers. */
+  private afterwards(at: ts.Node): Array<ts.Node | undefined> {
+    const out: Array<ts.Node | undefined> = [];
     const seen = new Set<ts.Node>();
     const go = (from: ts.Node): void => {
       const f = fnOf(from);
@@ -1222,32 +1255,53 @@ export class Held {
       seen.add(from);
       let loop: ts.Node | undefined;
       for (let p = from; p !== f && p.parent; p = p.parent) if (isLoop(p)) loop = p;
+      if (loop) out.push(loop);
       const visit = (n: ts.Node): void => {
-        const again = !!loop && n.pos >= loop.pos && n.end <= loop.end;
-        if (n.end <= from.end && !again && !(loop && n.pos <= loop.pos && n.end >= loop.end)) return;
-        if ((ts.isCallExpression(n) || ts.isNewExpression(n)) && (n.getStart() >= from.end || again)) merge(out, this.ofCall(n));
+        if (n.end <= from.end || n === loop) return;
+        if (n.getStart() >= from.end) return void out.push(n);
         ts.forEachChild(n, visit);
       };
       visit(f.body);
-      if (this.a.candidates.get(f)?.role === "handler") return;
       const uses = this.a.usesOf(f);
+      if (this.a.candidates.get(f)?.role === "handler") {
+        // (`mutation({ handler: go })`: and where the app calls `go` by its name.)
+        const calls = this.callsTo(f);
+        if (!calls) out.push(undefined);
+        for (const c of calls ?? []) go(c);
+        return;
+      }
       if (!uses) {
-        out.reads.add("*");
-        out.writes.add("*");
+        const calls = this.callsTo(f);
+        // (By a record or a list: `rows.map(JOBS.move)` runs it for the next one too.)
+        if (calls?.length) out.push(f, ...calls);
+        else if (!calls) out.push(undefined);
+        for (const c of calls ?? []) go(c);
         return;
       }
       for (const u of uses) {
         const call = u.parent as ts.CallExpression;
         if (call.expression !== u) {
-          merge(out, this.total(f)); // (run for the next element too)
+          out.push(f); // (run for the next element too)
           const g = this.a.functionOf(call.expression); // (`quiet(run)`: what it does after `run()`)
-          if (g) merge(out, this.total(g));
+          if (g) out.push(g);
         }
         go(call);
       }
     };
     go(at);
     return out;
+  }
+  /**
+   * Whether a load that failed fails the same way when it is asked for again, wherever that is: it only reads, and nothing
+   * that runs once the failure is caught, in that call or after it, writes a table that it reads. (Then the kept failure
+   * of Convex and a second load say the same; what was written before the load, both have read.)
+   */
+  private failsAgain(start: ts.Expression, ends: readonly ts.Expression[]): boolean {
+    const { started } = this.a;
+    if (!started.onlyReads(start)) return false;
+    for (const e of [start, ...ends])
+      for (const c of this.catchers(e)) if (c.unseen || c.after().some((x) => !x || started.isWrittenBy(start, x))) return false;
+    return true;
   }
   /** A `finally` that lets the error go on. */
   private falls(block: ts.Block): boolean {
