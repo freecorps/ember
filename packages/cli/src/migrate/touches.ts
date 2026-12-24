@@ -568,15 +568,19 @@ export class Database {
     seen.add(d);
     const out: ts.Type[] = [];
     let nested: ReadonlySet<string> | "any" | undefined;
+    let ofMethods = false;
     for (const { call, x } of calls)
-      if (ts.isNewExpression(n) && x && this.isMemberOf(call, x, n, d)) nested = joined(nested, keysAt(a, call));
-      else out.push(...this.goesBy(call, x, seen));
+      if (ts.isNewExpression(n) && x && this.isMemberOf(call, x, n, d)) {
+        nested = joined(nested, keysAt(a, call));
+        ofMethods ||= !isNoFunctionAt(a, call, x);
+      } else out.push(...this.goesBy(call, x, seen));
     if (!nested) return out;
-    // (Whoever has a member of it has it by the type of that member: of `db`, `db.system`, and what is in that.)
+    // (Whoever has a member of it has it by the type of that member: of `db`, `db.system`, and what is in that. A method is not
+    // one, where the trap gives it bound or as it is: `if (typeof value === "function") return value.bind(target);`.)
     const all = new Set(out);
     for (const t of all) {
       if (all.size > 200) return undefined;
-      for (const m of [...t.getProperties().filter((q) => nested === "any" || nested!.has(q.name)).map((q) => a.checker.getTypeOfSymbol(q)), ...a.checker.getIndexInfosOfType(t).map((q) => q.type)]) for (const y of partsOf(this.withThis(m))) if (!isValue(y)) all.add(y);
+      for (const m of [...t.getProperties().filter((q) => nested === "any" || nested!.has(q.name)).map((q) => a.checker.getTypeOfSymbol(q)), ...a.checker.getIndexInfosOfType(t).map((q) => q.type)]) for (const y of partsOf(this.withThis(m))) if (!isValue(y) && (ofMethods || !y.getCallSignatures().length)) all.add(y);
     }
     return [...all];
   }
@@ -793,6 +797,7 @@ export class Database {
   /** Whether one value may be of both: one type is the wider of the two, or has every member that the other asks for. */
   private isOneOf(a: ts.Type, b: ts.Type): boolean {
     const { checker } = this.a;
+    if (this.isRowBeside(a, b) || this.isRowBeside(b, a)) return false;
     if (this.isEither(a, b)) return true;
     const has = (x: ts.Type, y: ts.Type): boolean => {
       const all = y.getProperties();
@@ -802,6 +807,17 @@ export class Database {
       return all.some(is) && all.every((q) => q.flags & ts.SymbolFlags.Optional || is(q));
     };
     return has(a, b) || has(b, a) || this.modelsOf(b).some((m) => fits(m, a));
+  }
+  /**
+   * Whether `row` is a row of a table, and `other` cannot be one: a function, or what has to have a method (a database), which is
+   * no data. Asked for since a row of a table that is a type parameter, `{ [x: string]: any; _id: Id<T> }`, has every member.
+   */
+  private isRowBeside(row: ts.Type, other: ts.Type): boolean {
+    const id = row.getProperty("_id");
+    if (!id || id.flags & ts.SymbolFlags.Optional || !this.a.checker.getTypeOfSymbol(id).getProperty("__tableName") || row.getCallSignatures().length) return false;
+    if (other.getProperty("_id")) return false;
+    const isMethod = (q: ts.Symbol): boolean => !(q.flags & ts.SymbolFlags.Optional) && !row.getProperty(q.name) && this.a.checker.getTypeOfSymbol(q).getCallSignatures().length > 0;
+    return other.getCallSignatures().length > 0 || other.getProperties().some(isMethod);
   }
   private readonly models = new Map<ts.Type, readonly ts.Type[]>();
   private kinds: ReadonlySet<ts.Type> | undefined;
@@ -2032,23 +2048,63 @@ function symbolIn(e: ts.Expression): string | undefined {
   return ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Symbol" ? `@@${e.name.text}` : undefined;
 }
 const joined = (x: ReadonlySet<string> | "any" | undefined, y: ReadonlySet<string> | "any"): ReadonlySet<string> | "any" => (x === "any" || y === "any" ? "any" : new Set([...(x ?? []), ...y]));
+/** What is known to hold where the function around `n` comes to `n`: each condition on the way, and whether it was met. */
+function factsAt(n: ts.Node): Array<[ts.Expression, boolean]> {
+  const out: Array<[ts.Expression, boolean]> = [];
+  const add = (e: ts.Expression, is: boolean): void => {
+    const y = skipOuter(e);
+    if (ts.isPrefixUnaryExpression(y) && y.operator === ts.SyntaxKind.ExclamationToken) return add(y.operand, !is);
+    if (ts.isBinaryExpression(y) && y.operatorToken.kind === (is ? ts.SyntaxKind.AmpersandAmpersandToken : ts.SyntaxKind.BarBarToken)) {
+      add(y.left, is);
+      return add(y.right, is);
+    }
+    out.push([y, is]);
+  };
+  const ends = (s: ts.Statement | undefined): boolean => !!s && (ts.isReturnStatement(s) || ts.isThrowStatement(s) || (ts.isBlock(s) && ends(s.statements.at(-1))));
+  for (let x = n; !isFnNode(x) && x.parent; x = x.parent) {
+    const p = x.parent;
+    if (ts.isIfStatement(p) && p.expression !== x) add(p.expression, p.thenStatement === x);
+    if (ts.isConditionalExpression(p) && p.condition !== x) add(p.condition, p.whenTrue === x);
+    if (ts.isBinaryExpression(p) && p.right === x && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) add(p.left, true);
+    if (ts.isBinaryExpression(p) && p.right === x && p.operatorToken.kind === ts.SyntaxKind.BarBarToken) add(p.left, false);
+    // (`if (key !== "system") return value;`, above it.)
+    if (ts.isBlock(p)) for (const s of p.statements) {
+      if (s === x) break;
+      if (ts.isIfStatement(s) && !s.elseStatement && ends(s.thenStatement)) add(s.expression, false);
+    }
+  }
+  return out;
+}
 /** The names that the trap `get(target, k)` around `n` is asked for where it comes to `n`: `if (k === "system") { ... }`. */
 function keysAt(a: Analysis, n: ts.Node): ReadonlySet<string> | "any" {
-  for (let x = n; !isFnNode(x); x = x.parent) {
-    const of = ts.isIfStatement(x.parent) && x.parent.thenStatement === x ? x.parent.expression : undefined;
-    let trap: ts.Node = x;
-    while (!isFnNode(trap)) trap = trap.parent;
-    const each = (e: ts.Expression): ReadonlySet<string> | "any" => {
-      const y = skipOuter(e);
-      if (!ts.isBinaryExpression(y)) return "any";
-      if (y.operatorToken.kind === ts.SyntaxKind.BarBarToken) return joined(each(y.left), each(y.right));
-      const k = paramOf(a, y.left);
-      return y.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken && k && k === paramsOf(trap)[1] && !a.reassigned(k) && ts.isStringLiteralLike(y.right) ? new Set([y.right.text]) : "any";
-    };
-    const keys = of ? each(of) : "any";
-    if (keys !== "any") return keys;
-  }
-  return "any";
+  let trap = n;
+  while (!isFnNode(trap)) trap = trap.parent;
+  const each = (e: ts.Expression, is: boolean): ReadonlySet<string> | "any" => {
+    const y = skipOuter(e);
+    if (!ts.isBinaryExpression(y)) return "any";
+    if (y.operatorToken.kind === (is ? ts.SyntaxKind.BarBarToken : ts.SyntaxKind.AmpersandAmpersandToken)) return joined(each(y.left, is), each(y.right, is));
+    const k = paramOf(a, y.left);
+    return y.operatorToken.kind === (is ? ts.SyntaxKind.EqualsEqualsEqualsToken : ts.SyntaxKind.ExclamationEqualsEqualsToken) && k && k === paramsOf(trap)[1] && !a.reassigned(k) && ts.isStringLiteralLike(y.right) ? new Set([y.right.text]) : "any";
+  };
+  return factsAt(n).map(([e, is]) => each(e, is)).find((keys) => keys !== "any") ?? "any";
+}
+/** Whether `x`, a name that is given its value once, is known not to be a function where `n` is: by its `typeof`. */
+function isNoFunctionAt(a: Analysis, n: ts.Node, x: ts.Expression): boolean {
+  const y = skipOuter(x);
+  const d = ts.isIdentifier(y) ? a.declOf(y) : undefined;
+  if (!d || !(ts.isVariableDeclaration(d) || ts.isParameter(d)) || a.reassigned(d)) return false;
+  return factsAt(n).some(([e, is]) => {
+    if (!ts.isBinaryExpression(e)) return false;
+    const of = skipOuter(e.left);
+    const said = skipOuter(e.right);
+    if (!ts.isTypeOfExpression(of) || !ts.isStringLiteralLike(said)) return false;
+    const on = skipOuter(of.expression);
+    if (!ts.isIdentifier(on) || a.declOf(on) !== d) return false;
+    const op = e.operatorToken.kind;
+    const isIt = (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) === is;
+    const isAsked = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+    return isAsked && (said.text === "function" ? !isIt : isIt);
+  });
 }
 /** `target[key] = value` in the `set` trap of a `Proxy`: what was to be written anyway, by a write that is seen for itself. */
 function isSetByTrap(a: Analysis, m: ts.Node): boolean {
