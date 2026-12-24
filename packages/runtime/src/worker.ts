@@ -507,18 +507,6 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   };
 
   /**
-   * Whom a call of `spec`'s function on `shard` runs as, `identity` being what `verify` answered. A sensitive check answers with
-   * the live session, which has no claim of the app's (`ember.claims` is only in the JWT), so no operator either: the session is
-   * alive, and the JWT it came with goes on, as on a socket. Never to make a member of one whose session is elsewhere by now.
-   */
-  const callerOf = async (identity: Identity | undefined, spec: ShardSpec | undefined, shard: string, token: string | null, sensitive: boolean, ctx: ExecutionContext, call: PlatformCall): Promise<Identity | undefined> => {
-    if (!sensitive || !identity || !spec?.operator || claimShardOf(spec, identity) === shard) return identity;
-    const own = await verify(token, false, ctx, call);
-    if (!own || own.subject !== identity.subject || own.claims?.sid !== identity.claims?.sid || claimShardOf(spec, own) === shard) return identity;
-    return own;
-  };
-
-  /**
    * What `fetch` answers for an exception that reached it. A `PlatformFailure` (#424): 503 with `Retry-After`,
    * `auth_unavailable` or `unavailable`, or 500 `internal` for a stub's permanent failure (`stubFailure`), told to
    * `onError` with the platform's message and stack (the caller gets a fixed message). Anything else escaped by
@@ -1049,9 +1037,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
 
         if (kindPath === "/api/action") {
           // Actions run here, in the Worker; they reach shards through ctx.runQuery/runMutation (RPC).
-          const caller = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
-          if (caller === null) return error(401, "unauthenticated", "invalid token");
-          const identity = await callerOf(caller, spec, shard, tok, sensitive, ctx, call);
+          const identity = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
+          if (identity === null) return error(401, "unauthenticated", "invalid token");
           const runner = actions(env);
           // An unknown or invalid call fails here, before the shard is asked about the identity: it wakes no DO.
           const ready = runner.prepare(fnName, args);
@@ -1073,9 +1060,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         const s = stub(env, shard);
         // Pre-warm while the token is verified (not awaited: the call below queues behind the boot).
         if (!verified) prewarm(env, ctx, shard, tok, sensitive);
-        const caller = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
-        if (caller === null) return error(401, "unauthenticated", "invalid token");
-        const identity = await callerOf(caller, spec, shard, tok, sensitive, ctx, call);
+        const identity = verified ? verified.identity : await verify(tok, sensitive, ctx, call);
+        if (identity === null) return error(401, "unauthenticated", "invalid token");
         reached(shard);
         // Wall time around the RPC (the DO's own clock does not advance during synchronous SQLite work): metrics.ts.
         const kind = kindPath === "/api/query" ? "query" : "mutation";

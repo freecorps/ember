@@ -14,7 +14,7 @@ const seen = (ctx: QueryCtx | MutationCtx) => ({ operator: ctx.auth.operator, cl
 const functions = {
   "m:who": query({ shard: open, handler: seen }),
   "m:count": query({ shard: open, handler: (ctx: QueryCtx) => ctx.db.query("users").collect().length }),
-  "m:isAdmin": query({ shard: open, authorize: (ctx) => void ctx.auth.require(), handler: (ctx: QueryCtx) => ctx.auth.getUserIdentity()?.claims?.orgRole === "admin" }),
+  "m:isAdmin": query({ shard: open, handler: (ctx: QueryCtx) => ctx.auth.getUserIdentity()?.claims?.orgRole === "admin" }),
   "m:members": query({ shard: byOrg, handler: (ctx: QueryCtx) => ctx.db.query("users").collect().length }),
   "m:viaMembers": query({ shard: open, handler: (ctx: QueryCtx) => ctx.runQuery(makeFunctionReference<"query">("m:members")) }),
   "m:viaCount": query({ shard: open, handler: (ctx: QueryCtx) => ctx.runQuery(makeFunctionReference<"query">("m:count")) }),
@@ -59,7 +59,7 @@ describe("the option", () => {
   test("its short form is a claim that is exactly true", () => {
     expect(query({ shard: { org: fromAuth("org", { operator: "platformOperator" }) }, handler: () => 1 }).shard).toEqual({ kind: "org", fromClaim: "org", operator: { claim: "platformOperator", in: [true], keepClaims: [] } });
   });
-  test.each([
+  test.each<[unknown, RegExp]>([
     [{ operator: "org" }, /cannot make an operator/],
     [{ operator: "email" }, /cannot make an operator/],
     [{ operator: { claim: "platformRole", in: [] } }, /in must list/],
@@ -70,7 +70,7 @@ describe("the option", () => {
     [{ operator: {} }, /claim name or/],
     [{}, /second argument/],
     [null, /second argument/],
-    ...["org", "orgRole", "role", "organizationRole", "activeOrganizationId", "memberRole", "teamId", "permissions"].map((c) => [{ operator: { claim: "platformRole", in: ["admin"], keepClaims: [c] } }, /keepClaims cannot have/] as const),
+    ...["org", "orgRole", "role", "organizationRole", "activeOrganizationId", "memberRole", "teamId", "permissions"].map((c) => [{ operator: { claim: "platformRole", in: ["admin"], keepClaims: [c] } }, /keepClaims cannot have/] as [unknown, RegExp]),
   ])("%j is refused", (options, why) => {
     expect(() => fromAuth("org", options as never)).toThrow(why);
   });

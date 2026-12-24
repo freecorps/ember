@@ -81,11 +81,14 @@ async function works(t: Turn, shard: string, as: string): Promise<void> {
     const doc = await mutate(i, as, "t:put", { table: "docs", doc: { body: "text", room: "new", n: 1 } });
     const job = await i.enqueueJob(as, { fn: "t:job", args: { n: 77 }, runAt: Date.now() + 3_600_000 } as never);
     s.storage.sql.exec("UPDATE _jobs SET run_at = 1 WHERE id = (SELECT max(id) FROM _jobs)");
+    const ran = () => s.storage.sql.exec("SELECT count(*) AS n FROM docs WHERE body = 'job 77'").one().n;
+    // A turn may belong to one suspect of a kill, and the turn after it does not (`jobTurn`, shard.ts): two at most.
     await i.alarm();
+    if (!ran()) await i.alarm();
     const command = await mutate(i, as, "t:command");
     const inbox = await i.authInbox(as, 1, [{ pseq: 9, fn: "t:nothing", args: { event: "create", user: { id: "u9" }, key: "create:u9:1", uver: 1, at: 1 } }] as never);
     const file = await i.fileGenerateUpload(as, {} as never);
-    return { doc, job: job.id, command, inbox, file, ran: s.storage.sql.exec("SELECT count(*) AS n FROM docs WHERE body = 'job 77'").one().n };
+    return { doc, job: job.id, command, inbox, file, ran: ran() };
   });
   expect(done).toMatchObject({ doc: { ok: true }, command: { ok: true }, file: { ok: true }, ran: 1 });
   expect(done.job).toBeTruthy();

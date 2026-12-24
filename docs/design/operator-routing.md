@@ -83,16 +83,16 @@ An action runs in the Worker, so it asks the shard first: one more call per acti
 The role is in the token, so **who loses it keeps it until the token ends**: 5 minutes by default (`ember.jwtTtl`), one hour at most.
 
 - **A token without `exp`, or with more than one hour left, opens nothing.** The caller gets `WrongShard`; the shard's log says why, once. Codegen refuses a longer `ember.jwtTtl` when an
-  operator function exists. A session token carries no claim of `ember.claims`, so it never makes an operator.
+  operator function exists.
 - **A socket** ends at the `exp` of its token unless the client renews it. A renewed token with other claims makes every subscription ask again.
 - **`POST auth/revoke` does not cut an operator's sockets at once.** It finds the shards of a user by their claims, and an operator's shards are in none. The
-  session ends, so no new token is issued, and the sockets end **at the latest at the token's `exp`**. An operator that must go now: also call `auth/revoke-sockets` with the shards you know of.
-- **`sensitive: true`** on a mutation or an action asks for the live session at each call. It checks that **the session** is alive, and **not that the user still has the role**.
-  Over HTTP the live session has no claim of `ember.claims` (#651), so the operator claim is taken from the JWT that came with the call. It never makes a member: a caller whose JWT names this
-  shard and whose live session does not is refused.
+  session ends, so no new token is issued, and the sockets end **at the latest at the token's `exp`**. With `ember.refresh` in mode `"worker"` a token can still be renewed for `feedMaxAge` + 1 s
+  (11 s by default) after the revocation, so add that. An operator that must go now: also call `auth/revoke-sockets` with the shards you know of.
+- **`sensitive: true`** on a mutation or an action asks for the live session at each call, and over HTTP decides by **its** claims, not by the token's (#651): a role or a session that is gone counts at once.
+  On a socket it checks that the session is alive, and the role is the token's.
 
 **To take the role away from somebody: change the role first, then call `auth/revoke`.** After that a `sensitive` call is refused at once, and
-the rest at the latest at `exp`. In the other order they can sign in again, or renew, in between and get another token with the role.
+the rest at the latest at `exp`. In the other order they can sign in again in between and get another token with the role.
 
 ## 5. Where the claim comes from
 

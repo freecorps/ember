@@ -582,6 +582,56 @@ export async function cloudflareHistory(client: CfClient, worker: string): Promi
 
 /** The versions serving traffic now (the newest deployment's). */
 export async function activeVersionIds(client: CfClient, worker: string): Promise<string[]> {
-  const d = await client.call<{ deployments?: Array<{ versions?: Array<{ version_id?: string }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
-  return (d?.deployments?.[0]?.versions ?? []).map((x) => String(x.version_id));
+  return (await deployments(client, worker))[0]?.versions ?? [];
 }
+
+/** The Worker's most recently uploaded version, deployed or not; null: unreadable. An upload that keeps secrets takes them from it. */
+export async function latestVersion(client: CfClient, worker: string): Promise<string | null> {
+  const r = await client.request<{ items?: Array<{ id: string }> }>("GET", `/workers/scripts/${worker}/versions?per_page=1`);
+  return r.success ? (r.result?.items?.[0]?.id ?? null) : null;
+}
+
+/** A deployment as Cloudflare lists it. Going back to an earlier version makes another one, with an id of its own. `split`: the shares of its versions. */
+export type Deployment = { id: string | null; versions: string[]; split?: string };
+type RawDeployment = { id?: string; versions?: Array<{ version_id?: string; percentage?: number }> };
+async function deploymentsPage(client: CfClient, worker: string, query = ""): Promise<Deployment[]> {
+  const d = await client.call<{ deployments?: RawDeployment[] }>("GET", `/workers/scripts/${worker}/deployments${query}`);
+  return (d?.deployments ?? []).map((x) => ({ id: x.id ?? null, versions: (x.versions ?? []).map((v) => v.version_id ?? ""), split: (x.versions ?? []).map((v) => `${v.version_id}:${v.percentage}`).sort().join() }));
+}
+/** The Worker's newest deployments, the one in service first: one page, which is 10 unless Cloudflare changes it. */
+export const deployments = (client: CfClient, worker: string): Promise<Deployment[]> => deploymentsPage(client, worker);
+/** What Cloudflare gives in one page at most, and the pages that are worth reading. */
+const DEPLOYMENTS_PAGE = 100;
+const DEPLOYMENTS_PAGES = 10;
+/** The newest deployments, back to the oldest of `ids`. One of them that is not in the answer is not in Cloudflare's list: too old, or deleted. */
+export async function deploymentsBackTo(client: CfClient, worker: string, ids: readonly string[]): Promise<Deployment[]> {
+  const has = (all: readonly Deployment[]) => ids.every((id) => all.some((d) => d.id === id));
+  let all = await deployments(client, worker);
+  if (has(all)) return all;
+  all = [];
+  for (let page = 1; page <= DEPLOYMENTS_PAGES; page++) {
+    const rows = await deploymentsPage(client, worker, `?per_page=${DEPLOYMENTS_PAGE}&page=${page}`);
+    // One that was made meanwhile moves the others down by a place.
+    const more = rows.filter((d) => d.id === null || !all.some((x) => x.id === d.id));
+    all.push(...more);
+    if (rows.length < DEPLOYMENTS_PAGE || !more.length || has(all)) break;
+  }
+  return all;
+}
+/** The waits for that list to have a deployment that was just made. */
+const LISTED_MS = [1_000, 4_000, 10_000];
+/** The list once `has` is true of it, or as it is after the last wait. */
+export async function deploymentsWith(client: CfClient, worker: string, has: (all: readonly Deployment[]) => boolean, sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<Deployment[]> {
+  for (let i = 0; ; i++) {
+    const all = await deployments(client, worker);
+    if (i === LISTED_MS.length || has(all)) return all;
+    await sleep(LISTED_MS[i]!);
+  }
+}
+/** Where the list has the deployment that put a new version in service: the oldest that has it. -1: nowhere. */
+export const putLive = (all: readonly Deployment[], versionId: string | null): number => all.findLastIndex((d) => versionId !== null && d.versions.includes(versionId));
+/** Cloudflare's ids of the deployments that a deploy made after its version's own, the oldest first; null: which one it was is not known. */
+export type OwnDeployments = ReadonlyArray<string | null>;
+/** Whether the list begins with the deployment of `versionId`, and `own` on top of it: nobody else put anything in service since. */
+export const onlyOwn = (all: readonly Deployment[], versionId: string | null, own: OwnDeployments): boolean =>
+  putLive(all, versionId) === own.length && own.every((id, i) => id !== null && all[own.length - 1 - i]!.id === id);

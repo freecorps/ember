@@ -7,7 +7,7 @@ const withField = (field: object, extra: object = {}) =>
   defineAuth({
     emailAndPassword: { enabled: true },
     user: { additionalFields: { platformRole: { type: "string", ...field } } },
-    ember: { claims: ({ user }) => ({ platformRole: (user as { platformRole?: string }).platformRole }), ...extra },
+    ember: { claims: ({ user }: { user: { platformRole?: string } }) => ({ platformRole: user.platformRole }), ...extra },
   } as never) as EmberAuthConfig;
 const claims = (f: (s: { user: Record<string, unknown>; session: Record<string, unknown> }) => Record<string, unknown>) => defineAuth({ emailAndPassword: { enabled: true }, ember: { claims: f } } as never) as EmberAuthConfig;
 const problem = async (c: EmberAuthConfig, o: { claim: string; in: (string | true)[] } = op) => {

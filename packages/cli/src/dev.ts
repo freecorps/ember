@@ -10,7 +10,9 @@ import { authTodosLeftWarning } from "./auth-todo.ts";
 import { TypeOracle } from "./codegen/returnTypes.ts";
 import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
 import { devDirectory, devDirectoryMismatch, type DevDirectory } from "./dev-directory.ts";
+import { DevIndexes } from "./dev-indexes.ts";
 import { armLocal, dueBindingKeys } from "./due.ts";
+import type { SchemaManifest } from "@freecorps/ember-server";
 import { DEV_VARS_FILE, loadDevVars } from "./env.ts";
 import { planRemote, remoteEnv, remoteFingerprint, startRemote, type RemoteSession } from "./remote.ts";
 import type { SchemaManifestLike } from "./deploy/ai.ts";
@@ -134,8 +136,11 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   // The shard catalog's layout of the local state (W16, Z2, AA4, D-86), decided before Miniflare creates the state
   // directory. A session token reads the layout back from the runtime after start (the dashboard's, else one of its own).
   let dirLayout: DevDirectory;
+  let indexes: DevIndexes;
   try {
     dirLayout = devDirectory(project, { persist: opts.persist ?? true, protocol: first.directoryProtocol ?? null });
+    indexes = new DevIndexes(project, { persist: opts.persist ?? true, layout: dirLayout.layout });
+    indexes.plan(schema as unknown as SchemaManifest);
   } catch (e) {
     await remote?.dispose();
     await buildContext.dispose();
@@ -144,7 +149,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   const sessionToken = dashToken ?? devDashboardToken();
   const directory = dirLayout.layout === "buckets" ? { directory: dirLayout.binding } : {};
   // The session's own values win over `.dev.vars`.
-  const sessionVars = (vars: Record<string, string>) => ({ ...vars, EMBER_DEV_PERF: "1", EMBER_ADMIN_TOKEN_DASHBOARD: sessionToken });
+  const sessionVars = (vars: Record<string, string>) => ({ ...vars, ...indexes.vars(), EMBER_DEV_PERF: "1", EMBER_ADMIN_TOKEN_DASHBOARD: sessionToken });
   let local: Awaited<ReturnType<typeof startLocal>>;
   try {
     local = await startLocal(project, first, { ...(opts.port !== undefined ? { port: opts.port } : { port: 8787 }), persist: opts.persist ?? true, vars: sessionVars(dv.vars), ...(remote ? { remote: remote.bindings } : {}), ...(components ? { components } : {}), ...(dashToken ? { registry: true } : {}), ...directory });
@@ -207,6 +212,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
         const dv = devVars();
         await apply(project, current, dv.vars, components);
         log(`${DEV_VARS_FILE}: reloaded (${Object.keys(dv.vars).length} value(s))`);
+        await settleIndexes();
         return;
       }
       if (kind === "config") {
@@ -218,11 +224,13 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       }
       const target = pending ?? project;
       const b = await rebuild(target);
+      indexes.plan(b.schema as unknown as SchemaManifest);
       await apply(target, b.build, devVars(target).vars, b.components);
       adopt(b);
       project = target;
       pending = null;
       await armDue();
+      await settleIndexes();
       // The local dashboard compares each shard's reported schema with the running build's.
       if (dashboard) await dashboard.sync({ schemaVersion }).catch((e: unknown) => log(`warning: the local dashboard's registry still has the previous schema (${(e as Error).message}): its "behind" states may be wrong until the next reload`));
       if (remote && remoteKeys() !== boundKeys) log("warning: the schema's external indexes changed (added, removed or now a different index): restart `ember dev --remote` to bind (and create) them remotely");
@@ -240,7 +248,9 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     dueArmed = keys;
     if (added) await armLocal({ url: url.origin, adminToken: sessionToken }, keys, log);
   };
-  let running: Promise<void> = armDue();
+  // Global indexes: the builds this version needs, as a deploy's last step. A new one restarts the runtime once more.
+  const settleIndexes = () => indexes.settle({ url: url.origin, adminToken: sessionToken }, () => apply(project, current, devVars().vars, components), log);
+  let running: Promise<void> = armDue().then(settleIndexes);
   const reload = (kind: "code" | "config" | "vars") => (running = running.then(() => reloadNow(kind)));
 
   // Debounced per kind (a save often fires several events); a code change wins over a vars one in the same burst.

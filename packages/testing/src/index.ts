@@ -37,6 +37,7 @@ import {
   errorInfo,
   flattenFunctions,
   getFunctionName,
+  answerOf,
   handOver,
   isAppError,
   matchRoute,
@@ -755,9 +756,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const make = (identity: Identity | null, system = false): EmberTest => {
     const auth = identity ? { identity } : system ? SYSTEM_AUTH : undefined;
 
-    const runQuery = (name: AnyFunctionReference | string, args: unknown, shard: string) => {
+    const runQuery = (name: AnyFunctionReference | string, args: unknown, shard: string, asGiven = false) => {
       try {
-        const r = outsideAction(() => engineOf(shard).runQuery(name as never, args ?? {}, auth));
+        const r = outsideAction(() => engineOf(shard).runQuery(name as never, args ?? {}, auth, asGiven ? { asGiven: true } : undefined));
         record(r.usage);
         return r.value;
       } catch (e) {
@@ -787,7 +788,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         const as = checkShard(name, f.shard, shard, a, auth, { anyToken: true, occupied: () => engineOf(shard).occupied() });
         // An operator: the action and all that it calls run in operator mode.
         if (as && as !== auth) return await actionsOf.get(make(as.identity))!(name, args, shard, internal, http);
-        return await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null)), fail: failApi(f) }, a));
+        return answerOf(await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http, f.visibility === "public" ? name : null)), fail: failApi(f) }, a)));
       } catch (e) {
         return asClientError(e);
       }
@@ -810,7 +811,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const actionCtx = (shard: string, scope: readonly string[] = [], http = false, publicFn: string | null = null): Record<string, unknown> => {
       const handle = (s: string) => ({
         shard: s,
-        runQuery: async (ref: AnyFunctionReference, args?: unknown) => runQuery(resolve(scope, ref), args, s),
+        runQuery: async (ref: AnyFunctionReference, args?: unknown, o?: { /** `runQueryAsGiven`, from a component. */ asGiven?: true }) => runQuery(resolve(scope, ref), args, s, scope.length > 0 && o?.asGiven === true),
         runMutation: async (ref: AnyFunctionReference, args?: unknown) => gated(s, "rpc", () => runMutation(resolve(scope, ref), args, s)),
         scheduler: {
           runAfter: async (ms: number, ref: unknown, args?: unknown) => schedule(s, scope, now() + Math.max(0, ms), ref, args),

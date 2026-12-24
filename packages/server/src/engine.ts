@@ -32,7 +32,7 @@ import {
   type Visibility,
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
-import { handOver } from "./hand-over.ts";
+import { answerOf, handOver } from "./hand-over.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { Importer } from "./importer.ts";
@@ -183,8 +183,10 @@ export type MutationResult = { value: unknown; changes: RowChange[]; scheduled: 
  * `nested`: results of queries that did not read the identity, reused by every run handed the same memo while the
  * data cannot have changed (the runtime keeps one per shard version): a nested `ctx.runQuery` of such a query costs a
  * copy of its value instead of a run (see `NestedQueryMemo`).
+ * `asGiven` (`runQueryAsGiven`): an answer of `null` is `undefined` when the handler, or that of any query nested in the run,
+ * returned nothing. The nested callers get `null`, as always.
  */
-export type RunQueryOptions = { touched?: Set<string>; identity?: IdentityTrack; phase?: "authorize" | "handler"; readSet?: ReadSet; profile?: QueryProfile; nested?: NestedQueryMemo };
+export type RunQueryOptions = { touched?: Set<string>; identity?: IdentityTrack; phase?: "authorize" | "handler"; readSet?: ReadSet; profile?: QueryProfile; nested?: NestedQueryMemo; asGiven?: true };
 
 /** Default byte budget of a `NestedQueryMemo` (estimated: `copyValue`'s meter): a bounded share of a 128 MB isolate. */
 export const NESTED_MEMO_MAX_BYTES = 12 * 1024 * 1024;
@@ -1968,11 +1970,11 @@ class EngineImpl implements Engine {
     const tx = this.tx(readSet, this.limitsOf(fn));
     const phase = opts?.phase;
     if (phase && !gated(fn)) throw new EmberError("InvalidFunction", `${fnName} has no authorize`);
-    const memo = opts?.nested;
+    const memo = opts?.asGiven ? undefined : opts?.nested; // (what it holds no longer says that nothing was returned)
     let value: unknown;
     try {
       // (A copy: the caller runs a subscription again with these, and they are the memo's key below.)
-      value = this.query(fnName, fn, handOver(args), { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo }, phase);
+      value = this.query(fnName, fn, handOver(args), { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo, asGiven: opts?.asGiven ? { isNothing: false } : undefined }, phase);
     } finally {
       tx.ended = fnName;
     }
@@ -2002,6 +2004,8 @@ class EngineImpl implements Engine {
       vouched?: readonly string[] | undefined;
       /** Filled with the claims of `vouched` whose check a nested call skipped (`NestedQueryMemo`'s `relied`). */
       relied?: Set<string> | undefined;
+      /** `RunQueryOptions.asGiven`: whether a handler of the run returned nothing. Shared by the nested calls. */
+      asGiven?: { isNothing: boolean } | undefined;
     },
     phase?: "authorize" | "handler",
   ): unknown {
@@ -2057,13 +2061,15 @@ class EngineImpl implements Engine {
       }
       if (phase === "authorize") return undefined;
     }
-    const value = deterministicSection("query", fnName, () => fn.handler(c, args ?? {}));
+    const given = deterministicSection("query", fnName, () => fn.handler(c, args ?? {}));
+    if (st.asGiven && given === undefined) st.asGiven.isNothing = true;
+    const value = answerOf(given);
     if (isThenable(value)) {
       Promise.resolve(value).catch(() => {});
       throw new EmberError("AsyncHandler", `Query ${fnName} returned a Promise: query handlers must be synchronous`);
     }
     this.checkReturns(fnName, fn.returns, value);
-    return value;
+    return st.asGiven?.isNothing && st.depth === 0 && value === null ? undefined : value;
   }
 
   /**
@@ -2251,7 +2257,7 @@ class EngineImpl implements Engine {
     const c = this.mutationCtx(scope, st, applier);
     c.fail = failApi(fn);
     try {
-      const value = fn.handler(c, args ?? {});
+      const value = answerOf(fn.handler(c, args ?? {}));
       if (isThenable(value)) {
         Promise.resolve(value).catch(() => {});
         throw new EmberError("AsyncHandler", `Mutation ${fnName} returned a Promise: mutation handlers must be synchronous`);

@@ -44,16 +44,16 @@ const functionsFor = (list: readonly string[]) => {
   };
 };
 
-/** Tokens as an app's JWTs carry them; `sessions` stands in for the Auth object: it knows no claim of `ember.claims`. */
+/** Tokens as an app's JWTs carry them; `sessions` stands in for the Auth object: the claims that a token minted now would have (#651). */
 const jwts = new Map<string, Identity>();
-const sessions = new Map<string, { org?: string }>();
+const sessions = new Map<string, Record<string, unknown>>();
 let n = 0;
 const issue = (subject: string, claims: Record<string, unknown>, opts: { ttl?: number; sid?: string } = {}) => {
   const sid = opts.sid ?? `s${++n}`;
   const token = `op-${++n}`;
   const now = Date.now() / 1000;
   jwts.set(token, { subject, iat: now, exp: now + (opts.ttl ?? 300), claims: { sid, ...claims } });
-  if (!sessions.has(sid)) sessions.set(sid, typeof claims.org === "string" ? { org: claims.org } : {});
+  if (!sessions.has(sid)) sessions.set(sid, claims);
   return token;
 };
 const configFor = (list: readonly string[]) => {
@@ -69,7 +69,7 @@ const configFor = (list: readonly string[]) => {
         if (!jwt || jwt.exp! <= Date.now() / 1000) return null;
         if (!opts?.sensitive) return jwt;
         const live = sessions.get(jwt.claims!.sid as string);
-        return live ? { subject: jwt.subject, claims: { sid: jwt.claims!.sid, ...live } } : null;
+        return live ? { subject: jwt.subject, exp: Date.now() / 1000 + 300, claims: { sid: jwt.claims!.sid, ...live } } : null;
       },
     },
   } as unknown as typeof config;
@@ -221,6 +221,22 @@ describe("on a socket", () => {
     o.close();
   });
 
+  it("a subscription resumed with a token that lost the claim is told nothing, not even that nothing changed", async () => {
+    const c = await connect(shard);
+    const ready = await hello(c, crypto.randomUUID(), operator);
+    c.send({ t: "sub", qid: 1, fn: "t:list", args: {} });
+    const { version, ik } = (await c.waitFor(is("snap"))) as { version: number; ik?: string };
+    c.close();
+    for (const [token, code] of [[operator, undefined], [issue("oz", { org: "home" }), "WrongShard"]] as const) {
+      const again = await connect(shard);
+      await hello(again, crypto.randomUUID(), token);
+      again.send({ t: "sub", qid: 1, fn: "t:list", args: {}, resume: { version, epoch: ready.epoch, ...(ik ? { ik } : {}) } });
+      const m = await again.waitFor((f) => f.t === "snap" || f.t === "err");
+      expect([m.t, (m as { code?: string }).code]).toEqual(code ? ["err", code] : ["snap", undefined]);
+      again.close();
+    }
+  });
+
   it("a deploy that takes the value out of the list: no later change reaches the operator", async () => {
     const [m, o] = [await socket(member), await socket(operator)];
     await m.sub("list");
@@ -242,26 +258,25 @@ describe("on a socket", () => {
 });
 
 describe("sensitive functions", () => {
-  it("the live session has no claim of the app's: the JWT it came with says who the operator is", async () => {
-    expect((await call("mutation", shard, "close", { body: "closed" }, operator)).status).toBe(200);
-    expect((await call("action", shard, "closeAction", {}, operator)).value).toEqual({ claim: "platformRole", value: "support" });
-    expect((await call("mutation", shard, "close", { body: "x" }, issue("eve", { org: "home" }))).code).toBe("WrongShard");
-  });
-
-  it("never a member by a JWT whose session has left the organization", async () => {
+  it("decide by the live session: a role or an organization that is gone counts at once", async () => {
+    const token = issue("oz", { org: "home", orgRole: "admin", platformRole: "support" }, { sid: "live" });
+    expect((await call("mutation", shard, "close", { body: "closed" }, token)).status).toBe(200);
+    expect((await call("action", shard, "closeAction", {}, token)).value).toEqual({ claim: "platformRole", value: "support" });
+    sessions.set("live", { org: "home", orgRole: "admin" });
+    for (const [path, fn, args] of [["mutation", "close", { body: "x" }], ["action", "closeAction", {}]] as const) expect((await call(path, shard, fn, args, token)).code, fn).toBe("WrongShard");
+    // Any other function goes by the JWT.
+    expect((await call("query", shard, "list", {}, token)).value).toEqual(["first", "closed"]);
     const left = issue("ana", { org: id, orgRole: "admin" }, { sid: "left" });
     sessions.set("left", { org: "home" });
     expect((await call("mutation", shard, "close", { body: "x" }, left)).code).toBe("WrongShard");
-    const alsoOperator = issue("ana", { org: id, orgRole: "admin", platformRole: "admin" }, { sid: "left" });
-    expect((await call("mutation", shard, "close", { body: "x" }, alsoOperator)).code).toBe("WrongShard");
   });
 
   it("change the role, then auth/revoke: refused at once, and a socket at the latest at the token's exp", async () => {
     const token = issue("oz", { org: "home", platformRole: "admin" }, { ttl: 2, sid: "gone" });
     const o = await socket(token);
     expect((await o.sub("list")).value).toEqual(["first"]);
-    // The role alone: the JWT still says it.
-    expect((await call("mutation", shard, "close", { body: "still" }, token)).status).toBe(200);
+    sessions.set("gone", { org: "home" });
+    expect((await call("mutation", shard, "close", { body: "x" }, token)).code).toBe("WrongShard");
     sessions.delete("gone");
     expect((await call("mutation", shard, "close", { body: "x" }, token)).status).toBe(401);
     expect((await call("action", shard, "closeAction", {}, token)).status).toBe(401);

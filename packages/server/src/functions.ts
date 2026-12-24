@@ -1264,7 +1264,9 @@ export function getFunctionName(ref: AnyFunctionReference | string): string {
   return getName(ref);
 }
 
-type RefFromExport<E> = E extends RegisteredFunction<infer T, infer V, infer A, infer R, infer Er> ? FunctionReference<T, V, A, R, Er, null> : never;
+/** What callers of a handler that returns `R` get: `null` for nothing (`answerOf`), as `_generated/api.d.ts` says. */
+type AnswerOf<R> = R extends void ? null : R;
+type RefFromExport<E> = E extends RegisteredFunction<infer T, infer V, infer A, infer R, infer Er> ? FunctionReference<T, V, A, AnswerOf<R>, Er, null> : never;
 type RefsInModule<M> = {
   -readonly [K in keyof M as M[K] extends { type: FunctionType; visibility: Visibility } ? K : never]: RefFromExport<M[K]>;
 };
