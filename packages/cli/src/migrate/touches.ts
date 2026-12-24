@@ -2829,8 +2829,12 @@ export class Database {
     if (ts.isBinaryExpression(x)) return x.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && isEmpty(x.right) ? to(x.left) : undefined;
     // (`(await query.paginate(opts)).page`)
     if (ts.isPropertyAccessExpression(x)) return x.name.text === "page" ? to(x.expression) : undefined;
-    // (`[...ids]`)
-    if (ts.isArrayLiteralExpression(x)) return x.elements.length === 1 && ts.isSpreadElement(x.elements[0]!) ? to(x.elements[0].expression) : undefined;
+    // (`[...ids]`; `[id]`, of which there is no other one.)
+    if (ts.isArrayLiteralExpression(x)) {
+      const [y] = x.elements;
+      if (!y || x.elements.length > 1 || ts.isOmittedExpression(y)) return undefined;
+      return ts.isSpreadElement(y) ? to(y.expression) : partsOf(a.checker.getTypeAtLocation(y)).every(isValue) ? "id" : "row";
+    }
     if (ts.isNewExpression(x)) return ts.isIdentifier(x.expression) && x.expression.text === "Set" && this.isLibrary(a.declOf(x.expression)) && x.arguments?.length === 1 ? to(x.arguments[0]!) : undefined;
     if (ts.isCallExpression(x)) {
       const callee = skipOuter(x.expression);

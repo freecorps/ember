@@ -75,6 +75,7 @@ const SHARED: Array<[what: string, list: string, more?: string]> = [
   ["a copy whose first is another", "const them = [...ids]; them[0] = id; return await Promise.all(them.map(async (x) => await bump(ctx, x)));"],
   ["a copy that a helper puts one more in", "const them = [...ids]; more(them, id); return await Promise.all(them.map(async (x) => await bump(ctx, x)));", "function more(to: ItemId[], x: ItemId) { to.push(x); }\n"],
   ["rows that are given another `_id`", "const rows = (await ctx.db.query(\"items\").collect()) as Item[]; const them = rows.map((row) => ({ ...row, _id: id })); return await Promise.all(them.map(async (row) => await bump(ctx, row._id)));"],
+  ["a list of one that gets one more", "const them = [{ _id: id, i: 0 }]; them.push({ _id: id, i: 1 }); return await Promise.all(them.map(async (one) => await bump(ctx, one._id)));"],
   ["one row for all", "const row = (await ctx.db.get(id)) as Item; return await Promise.all(ids.map(() => row).map(async (one) => await bump(ctx, one._id)));"],
   ["a list that a helper is given", "return await all(ctx, ids.map(() => id));", "async function all(ctx: MutationCtx, them: ItemId[]) { return await Promise.all(them.map(async (x) => await bump(ctx, x))); }\n"],
 ];
@@ -87,6 +88,8 @@ const OWN: Array<[what: string, list: string, more?: string]> = [
   ["the `_id` of its row", "const rows = (await ctx.db.query(\"items\").collect()) as Item[]; return await Promise.all(rows.map(async ({ _id }) => await bump(ctx, _id)));"],
   ["a copy of the list", "[...new Set(ids)].map(async (x) => await bump(ctx, x))"],
   ["a copy that a helper reads", "const them = [...ids]; if (count(them) > 9) return []; return await Promise.all(them.map(async (x) => await bump(ctx, x)));", "function count(of: ItemId[]) { return of.length; }\n"],
+  ["a list of one", "[id].map(async (x) => await bump(ctx, x))"],
+  ["a list of one object that is made there", "const them = [{ _id: id, i: 0 }]; return await Promise.all(them.map(async (one) => await bump(ctx, one._id)));"],
   ["some of the rows", "const rows = (await ctx.db.query(\"items\").collect()) as Item[]; return await Promise.all(rows.filter((row) => row.n > 0).map(async ({ _id }) => await bump(ctx, _id)));"],
   ["the ids of the rows", "const rows = (await ctx.db.query(\"items\").collect()) as Item[]; return await Promise.all(rows.map((row) => row._id).map(async (x) => await bump(ctx, x)));"],
   ["the rows of the ids", "const rows = (await Promise.all(ids.map((x) => ctx.db.get(x)))) as Item[]; return await Promise.all(rows.map(async (row) => await bump(ctx, row._id)));"],
