@@ -2324,8 +2324,16 @@ export class Held {
     const takes = args.some((e) => this.holdsCtx(e));
     const d = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? a.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee) : undefined;
     if (d && ts.isClassLike(d) && a.inProject(d)) return takes || !!fnOf(d);
-    if (d && !a.inProject(d)) return takes && args.some((e) => !!a.eachFns(e) || a.checker.getTypeAtLocation(e).getCallSignatures().length > 0);
+    if (d && (!a.inProject(d) || this.isOfGlobal(d))) return takes && args.some((e) => !!a.eachFns(e) || a.checker.getTypeAtLocation(e).getCallSignatures().length > 0);
     return takes || a.mayBeOwn(callee);
+  }
+  /** `const { random } = Math;`: the same function as `Math.random`, under a name of the app's. */
+  private isOfGlobal(d: ts.Declaration): boolean {
+    if (!ts.isBindingElement(d) || d.initializer || d.dotDotDotToken || !ts.isObjectBindingPattern(d.parent) || !ts.isVariableDeclaration(d.parent.parent) || this.a.reassigned(d)) return false;
+    const from = d.parent.parent.initializer;
+    const of = from && ts.isIdentifier(from) ? this.a.checker.getSymbolAtLocation(from)?.declarations : undefined;
+    const has = of?.length && keyOf(d.propertyName ?? d.name) !== undefined ? this.a.checker.getPropertyOfType(this.a.checker.getTypeAtLocation(from!), keyOf(d.propertyName ?? d.name)!)?.declarations : undefined;
+    return !!has?.length && [...of!, ...has].every((x) => this.a.program.isSourceFileDefaultLibrary(x.getSourceFile()));
   }
   private holdsCtx(e: ts.Expression): boolean {
     const x = skipOuter(e);

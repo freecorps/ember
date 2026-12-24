@@ -209,6 +209,14 @@ export function ownMembers(a: Analysis, wrappers: ReadonlyMap<FnNode, CtxWrapper
     return undefined;
   };
 
+  /** Whether an object has a member that `literal` looks at. (The type of the others is not asked for: that of a builder made from a thousand is deep.) */
+  const names = new Set([...OPS.values()].flatMap((ops) => [...ops]));
+  const mayPut = (o: ts.ObjectLiteralExpression): boolean =>
+    o.properties.some((p) => {
+      const key = p.name && keyOf(p.name);
+      return key === undefined || names.has(key);
+    });
+
   /** The path of an object that is written there: by what is spread in it, by what it is asked for, by where it is put. */
   const literalPath = (o: ts.ObjectLiteralExpression): string | undefined => {
     const spread = madeOf(o, 0);
@@ -253,7 +261,7 @@ export function ownMembers(a: Analysis, wrappers: ReadonlyMap<FnNode, CtxWrapper
     if (ts.isTypeNode(n)) return;
     // (What an action does with its ctx stays async. What a builder's function puts there, the builder has an item of.)
     if (isFnNode(n) && (a.isActions(n) || isBuilders(n))) return;
-    if (ts.isObjectLiteralExpression(n)) {
+    if (ts.isObjectLiteralExpression(n) && mayPut(n)) {
       const path = literalPath(n);
       if (path !== undefined && OPS.has(path)) literal(n, path);
     }

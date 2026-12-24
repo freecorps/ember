@@ -506,8 +506,9 @@ describe("a helper of a whole ctx that is given an object of the app", () => {
     const { out } = run(`class Counted { n = 0; db: any; constructor(readonly inner: QueryCtx) { this.db = inner.db; } ${method} }\nasync function of(ctx: QueryCtx, ids: ItemId[]) { ${body} }\n${f("return await of(new Counted(ctx), ids);", "query")}`);
     expect(out).toContain("\nfunction of(ctx");
     const syncValue = (x: unknown) => {
-      if (typeof (x as { then?: unknown } | null)?.then === "function") throw new Error("AsyncHandler");
-      return x;
+      if (typeof (x as { then?: unknown } | null)?.then !== "function") return x;
+      void Promise.resolve(x).catch(() => undefined); // (The query of that name is not there: its failure would be one of the row after this.)
+      throw new Error("AsyncHandler");
     };
     expect(runEmber(load(out, "f", { ...HELPERS, "@freecorps/ember-server": { syncValue } }), { ids: [], id: "items:a" }, { items: [], logs: [] })).toMatchObject({ error: "AsyncHandler" });
   });

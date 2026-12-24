@@ -712,6 +712,13 @@ ${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}`;
     await keeps(source, why);
   });
   it.each<[string, string]>([
+    ["that is not known", "const TOOLS: any = (globalThis as any).tools;\n"],
+    ["of a global that the app declares a member of", "declare global { interface Math { roll(): number } }\nconst TOOLS = Math;\n"],
+  ])("a failed load, and a function that is taken out by its name of an object %s: stays", (_, more) => {
+    const name = more.includes("roll") ? "roll" : "random";
+    stays(`${more}async function odd(ctx: QueryCtx, id: ItemId): Promise<Item> { const { ${name} } = TOOLS; const d = await ctx.db.get(id); if (!d) throw new Error("no " + ${name}()); return d as Item; }\n${ONE.replace("sure(ctx, id)", "odd(ctx, id)")}${caught("out.push((e as Error).message);")}`, new RegExp(`\`${name}\\(\\)\` \\(a\\.ts:\\d+\\)(, in a load, runs what| does) is not known`));
+  });
+  it.each<[string, string]>([
     ["written twice with the same part of its key", `${BY}${MEMO}const one = (ctx: QueryCtx, id: ItemId, n: number) => { const s = \`x:\${id}\`; return memoized(ctx, \`\${s}:\${n}\`, () => by(ctx, s)); };\nconst two = (ctx: QueryCtx, of: ItemId, n: number) => { const s = \`x:\${of}\`; return memoized(ctx, \`\${s}:\${n}\`, () => by(ctx, s)); };\n${f('const out: string[] = []; try { out.push((await one(ctx, id, 1)).name); } catch { out.push("?"); } try { out.push((await two(ctx, id, 1)).name); } catch (e) { out.push((e as Error).message); } return out;', "query")}`],
     ["written twice with the same key", pair('"s:" + s', "const two = (ctx: QueryCtx, one: string, n: number) => memoized(ctx, `s:${one}`, () => by(ctx, one));")],
     ["under keys that begin otherwise", pair('"one:" + s', 'const two = (ctx: QueryCtx, s: string, n: number) => memoized(ctx, "two:" + s, () => by(ctx, s));')],

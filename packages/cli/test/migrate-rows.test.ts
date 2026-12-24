@@ -212,11 +212,9 @@ async function enter(note: Note, waiting: { later?: Map<string, Note> }) { const
     "a list of it in such a note, by another caller": { body: 'const wide = { of: "loans" as const, id: change.id, row: change.newDoc }; await plan(ctx, { of: "loans", id: change.id }); @ print(change.newDoc);', more: NOTE, put: "await plan(ctx, wide);" },
     "by another trigger": { body: "print(change.newDoc);", more: 'triggers.register("books", async (_ctx: any, change: any) => { @ });', put: "change.newDoc.client = late();" },
   };
-  it("but what the app puts something else in", () => {
-    for (const [k, c] of Object.entries(PUT)) {
-      const at = (by: string) => known({ "a.ts": inTrigger({ body: c.body.replace("@", () => by), more: c.more?.replace("@", () => by) }) })["a.ts"];
-      expect({ [k]: [at(""), at(c.put!)] }).toEqual({ [k]: [true, false] });
-    }
+  it.each(Object.entries(PUT))("but %s, once the app puts something else in it", (_, c) => {
+    const at = (by: string) => known({ "a.ts": inTrigger({ body: c.body.replace("@", () => by), more: c.more?.replace("@", () => by) }) })["a.ts"];
+    expect([at(""), at(c.put!)]).toEqual([true, false]);
   });
 });
 
