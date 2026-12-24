@@ -14,19 +14,39 @@ function sameFrame(raw: string[], type: "snap" | "patch", old: ServerMessage) {
 }
 
 describe("pre-encoded subscription frames", () => {
-  it("preserves omitted undefined values in patches and cached snapshots", async () => {
+  it("a query that returns nothing is `null` in patches and in cached snapshots, never left out (#616)", async () => {
     const a = await connect("socket:encoded-undefined");
     await hello(a, "a", undefined, ["ident"]);
     a.send({ t: "sub", qid: 1, fn: "messages:optional", args: { channel: "x" } });
     expect(await a.waitFor(is("snap"))).toMatchObject({ value: 0 });
     a.send({ t: "mut", mid: 1, fn: "messages:send", args: { channel: "x", body: "row" } });
     await a.waitFor(is("patch"));
-    sameFrame(a.raw, "patch", { t: "patch", version: 1, changes: [{ qid: 1, value: undefined }], mids: [1] });
+    sameFrame(a.raw, "patch", { t: "patch", version: 1, changes: [{ qid: 1, value: null }], mids: [1] });
     await a.waitFor(is("mres"));
     a.send({ t: "sub", qid: 2, fn: "messages:optional", args: { channel: "x" } });
     const snap = await a.waitFor<Snap>(is("snap"));
-    sameFrame(a.raw, "snap", { ...snap, value: undefined });
-    expect("value" in snap).toBe(false);
+    sameFrame(a.raw, "snap", { ...snap, value: null });
+    expect(snap.value).toBeNull();
+    a.close();
+  });
+
+  it("a member that is `undefined` is left out of patches and of cached snapshots, at any depth", async () => {
+    const a = await connect("socket:encoded-holes");
+    await hello(a, "a", undefined, ["ident"]);
+    const holes = (n: number) => ({ n, gone: undefined, deep: [{ n, gone: undefined }] });
+    a.send({ t: "sub", qid: 1, fn: "messages:holes", args: { channel: "x" } });
+    const first = await a.waitFor<Snap>(is("snap"));
+    sameFrame(a.raw, "snap", { ...first, value: holes(0) });
+    a.send({ t: "mut", mid: 1, fn: "messages:send", args: { channel: "x", body: "row" } });
+    await a.waitFor(is("patch"));
+    sameFrame(a.raw, "patch", { t: "patch", version: 1, changes: [{ qid: 1, value: holes(1) }], mids: [1] });
+    await a.waitFor(is("mres"));
+    a.send({ t: "sub", qid: 2, fn: "messages:holes", args: { channel: "x" } });
+    const snap = await a.waitFor<Snap>(is("snap"));
+    sameFrame(a.raw, "snap", { ...snap, value: holes(1) });
+    // (`toEqual` takes a missing member for an `undefined` one.)
+    expect(snap.value).toStrictEqual({ n: 1, deep: [{ n: 1 }] });
+    expect(a.raw.join("")).not.toContain("gone");
     a.close();
   });
 
