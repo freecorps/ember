@@ -51,10 +51,17 @@ export type ProjectionSenderHost = {
   keepAlive(p: Promise<unknown>): void;
 };
 
+/**
+ * A projection in `inspect()`. `rows`: a table of `from` is not empty here. `due`: when the row is sent next (null: nothing changed since).
+ * `attempts`, `lastError`: `map`, or its call, failed so often in a row. `failing`: the bucket knows that `map` fails.
+ */
+export type ProjectionInspection = { projection: string; version: number; rows: boolean; build: number; target: number; due: number | null; attempts: number; lastError: string | null; failing: boolean };
+
 export class ProjectionSender {
   /** Those of this shard's kind, by id. */
   private readonly own: ReadonlyMap<string, ProjectionDefinition>;
   private readonly source: ProjectionSource;
+  private readonly builds: ReadonlyMap<string, number>;
   private layoutMemo: DirLayoutRecord | null = null;
   private running: Promise<void> | null = null;
   private fallback = 0;
@@ -70,7 +77,7 @@ export class ProjectionSender {
   constructor(private readonly host: ProjectionSenderHost) {
     const name = host.name();
     this.own = new Map(host.projections.filter((p) => name !== null && p.manifest.shard === shardKindOf(name)).map((p) => [p.manifest.id, p]));
-    const builds = buildsOf(host.env);
+    const builds = (this.builds = buildsOf(host.env));
     this.source = new ProjectionSource(host.driver, {
       projections: [...this.own.values()].map((p) => p.manifest),
       buildOf: (id) => builds.get(id) ?? 0,
@@ -186,6 +193,25 @@ export class ProjectionSender {
   get mustOpen(): boolean {
     return this.active && !this.layout && this.source.nextAt() !== null;
   }
+
+  // ---- what the operator and the walk see
+
+  /** Per projection's id: the build this shard is done with (0: its row is still to be sent). One of another kind of shard has none here. The walk of a build asks this. */
+  done(): Record<string, number> {
+    const own = this.concerned ? this.source.builds() : new Map<string, number>();
+    return Object.fromEntries(this.host.projections.map(({ manifest: { id } }) => [id, (this.own.has(id) ? own.get(id) : this.builds.get(id)) ?? 0]));
+  }
+
+  inspect(): ProjectionInspection[] {
+    if (!this.active) return [];
+    const done = this.source.builds();
+    return [...this.own.values()].map(({ name, manifest: p }) => {
+      const { due, attempts, error, failing } = this.source.lag(p.id);
+      return { projection: name, version: p.version, rows: !this.source.isEmpty(p), build: done.get(p.id) ?? 0, target: this.builds.get(p.id) ?? 0, due, attempts, lastError: error, failing };
+    });
+  }
+
+  // ---- when it runs
 
   /** `armAlarm`'s candidate. None while the shard may not send: whoever ends that arms. */
   nextAt(now: number): number | null {

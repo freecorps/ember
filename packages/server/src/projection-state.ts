@@ -176,7 +176,8 @@ export class ProjectionSource {
     this.there = undefined;
   }
 
-  private isEmpty(p: ProjectionManifest): boolean {
+  /** The shard has no row in any table of `from`. */
+  isEmpty(p: ProjectionManifest): boolean {
     return p.from.every((t) => this.o.empty(t));
   }
 
@@ -462,9 +463,10 @@ export class ProjectionBucket {
   /**
    * The shard's tenant was deleted: its rows go at once, since they are in clear. A mark stays in the place of each, and for
    * every other projection that the bucket knows, so that a call that was on its way does not bring a row back. A shard that
-   * goes on after this sends its row again with its next change, and one whose tables are empty has none.
+   * goes on after this sends its row again with its next change, and one whose tables are empty has none. Whether the bucket had it (`knows`).
    */
-  forget(shard: string, at: number): void {
+  forget(shard: string, at: number): boolean {
+    const knew = this.knows(shard);
     // A projection's builds are announced without a secret (`check`): that is how the bucket tells them from the indexes.
     const known = new Set([...this.numbers(), ...this.exec("SELECT ix FROM _ember_gidx_indexes WHERE index_id IS NOT NULL AND secret = ''").map((r) => Number(r.ix))]);
     for (const ix of known) {
@@ -478,6 +480,12 @@ export class ProjectionBucket {
       this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone, failing) VALUES (?, ?, ?, 0, 0, 0, 'null', '[]', ?, ?, 0)", ix, shard, FORGOTTEN + this.nonce(), at, at);
     }
     this.owed();
+    return knew;
+  }
+
+  /** Whether a projection has something of `shard`: a value, or that its `map` fails. The mark of an empty shard, or of one that was forgotten, goes by itself. */
+  knows(shard: string): boolean {
+    return this.numbers().some((ix) => this.exec("SELECT 1 AS x FROM _ember_proj WHERE ix = ? AND shard = ? AND gone IS NULL", ix, shard).length > 0);
   }
 
   /** The projections that have a row here, removed ones too. */

@@ -8,6 +8,7 @@ import { ActionRunner, type ShardApi } from "../src/actions.ts";
 import { setEmberConfig } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
 import type { EmberConfig } from "../src/index.ts";
+import { handleIndexAdmin } from "../src/index-admin.ts";
 import { GIDX_LIMITS, type GidxOp, type ProjectionReadArgs } from "../src/index-bucket.ts";
 import { shedUntil } from "../src/index-reader.ts";
 import { DUE_IMPORT_HOLD_MS } from "../src/due.ts";
@@ -422,6 +423,69 @@ describe("what goes wrong", () => {
     await inside(org, (_i, s) => void s.storage.sql.exec("UPDATE _ember_proj_state SET due = 1, done = 0"));
     await run(org, "note", {});
     await until(async () => expect((await state(org))!.due).toBeNull());
+  });
+});
+
+describe("what the CLI asks (admin API)", () => {
+  type Answer = { done?: Record<string, number>; blocked?: string; check: null; indexes: unknown[]; projections: unknown[]; buckets: Array<{ b: number; busy: boolean; answers: Array<{ inc: string } & Record<string, unknown>> }>; error?: { code: string } };
+  const post = async (path: string, body: unknown): Promise<Answer> => {
+    const url = new URL(`http://ember/api/_ember/directory/${path}`);
+    const json = (b: unknown, status = 200) => Response.json(b, { status });
+    const r = await handleIndexAdmin(new Request(url, { method: "POST", body: JSON.stringify(body) }), url, {
+      env: env as never, manifest: schema.manifest, projections: app.app!.projections, json, validShard: () => true,
+      arm: (s) => shardStub(s).gidxArm(s), error: (status, code, message) => json({ ok: false, error: { code, message } }, status),
+    });
+    return (await r!.json()) as Answer;
+  };
+  const arm = async (shard: string) => (await post("arm", { shard })).done![current.manifest.id];
+  const inspect = async (shard: string) => (await shardStub(shard).inspect()).projections;
+
+  it("a build from its announcement to `ready`: idle shards send their row, those of another kind have none, and no secret is needed", async () => {
+    const [org, empty, user, late] = [fresh(), fresh(), `user:${crypto.randomUUID()}`, fresh()];
+    deploy(null);
+    await run(org, "put", { amount: 4 });
+    // It had rows, and has none.
+    await run(empty), await run(empty, "clear", {});
+    deploy(current, 7);
+    const index = current.manifest.id;
+    const { name } = current;
+    const said = await post("buckets", { ops: [{ op: "announce", index, build: 7, since: 1, projection: true }] });
+    expect(said).toMatchObject({ check: null, indexes: [], projections: [{ id: index, name, shard: "org", version: 1 }] });
+    expect((await post("buckets", { ops: [{ op: "announce", index, build: 7, since: 1 }] })).error).toMatchObject({ code: "no_directory_secret" });
+    for (const s of [org, empty]) await evictDurableObject(shardStub(s));
+    expect(await arm(user)).toBe(7);
+    for (const s of [org, empty]) await until(async () => expect(await arm(s)).toBe(7));
+    expect((await read("list", {})).complete).toBe(false);
+    const given = await post("buckets", { ops: [{ op: "ready", index, build: 7, incs: said.buckets.map((b) => b.answers[0]!.inc), projection: true }] });
+    expect(given.buckets.map((b) => b.answers)).toEqual(Array(N).fill([true]));
+    expect(await read("list", {})).toMatchObject({ rows: [{ shard: org, value: { sum: 4 } }], complete: true });
+    expect([await inspect(org), await inspect(user)]).toEqual([[{ projection: name, version: 1, rows: true, build: 7, target: 7, due: null, attempts: 0, lastError: null, failing: false }], []]);
+    // Done with the build, and with a row that waits for its window.
+    await run(late);
+    expect(await inspect(late)).toMatchObject([{ rows: true, build: 7, target: 7, due: expect.any(Number) }]);
+  });
+
+  it("names the shards whose `map` fails, and says when nothing knows a shard any more", async () => {
+    quiet();
+    await ready();
+    const org = fresh();
+    broken = () => true;
+    await run(org);
+    const b = partitionOf(org, N);
+    const ask = async (op: object) => (await post("buckets", { from: b, limit: 1, ops: [op] })).buckets[0]!.answers[0];
+    const [known, look] = [{ op: "known", shard: org }, { op: "inspect", index: current.manifest.id }];
+    await until(async () => expect(await ask(look)).toMatchObject({ build: 1, ready: 1, check: "", failing: [{ shard: org, value: false }] }));
+    expect(await inspect(org)).toMatchObject([{ failing: true, attempts: expect.any(Number), lastError: "no sum of 1", rows: true }]);
+    // Done with the build all the same: one tenant cannot keep it from its end.
+    expect(await arm(org)).toBe(1);
+    expect(await ask(known)).toBe(true);
+    broken = () => false;
+    await run(org, "clear", {});
+    await until(async () => expect(await ask(known)).toBe(false));
+    await run(org);
+    await sent(org, 1);
+    expect([await ask({ op: "forget", shard: org }), await ask(known), await ask({ op: "forget", shard: org })]).toEqual([true, false, false]);
+    expect(await ask(look)).not.toHaveProperty("failing");
   });
 });
 
