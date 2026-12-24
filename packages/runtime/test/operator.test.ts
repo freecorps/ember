@@ -15,6 +15,7 @@ const byOrg = { org: fromAuth("org") } as const;
 const roles: string[] = ["admin", "support"];
 const openFor = (list: readonly string[]) => ({ org: fromAuth("org", { operator: { claim: "platformRole", in: list } }) }) as const;
 const who = (ctx: any) => ({ operator: ctx.auth.operator, me: ctx.auth.getUserIdentity() });
+const claimsOf = (ctx: any) => ({ operator: ctx.auth.operator, claims: ctx.auth.getUserIdentity().claims });
 const bodies = (ctx: any) => ctx.db.query("rows").collect().map((r: { body: string }) => r.body) as string[];
 const add = { args: { body: v.string() }, handler: (ctx: any, { body }: { body: string }) => void ctx.db.insert("rows", { body, by: JSON.stringify(ctx.auth.operator) }) };
 
@@ -26,6 +27,9 @@ const functionsFor = (list: readonly string[]) => {
       seed: mutation({ shard: byOrg, ...add }),
       list: query({ shard: open, handler: bodies }),
       who: query({ shard: open, handler: who }),
+      /** Without a field of the token; the second has a check of its own, so its handler runs in a phase that checks nothing. */
+      claims: query({ shard: open, handler: claimsOf }),
+      gatedClaims: query({ shard: open, authorize: () => {}, handler: claimsOf as never }),
       /** The check of an app that reads the organization's role: an operator must not pass by the role of their own. */
       adminOnly: query({ shard: open, authorize: (ctx: any) => { if (ctx.auth.getUserIdentity()?.claims?.orgRole !== "admin") throw new Error("not an admin"); }, handler: bodies }),
       add: mutation({ shard: open, ...add }),
@@ -274,6 +278,73 @@ describe("on a socket", () => {
       await evictDurableObject(shardStub(shard));
     }
     m.close();
+    o.close();
+  });
+});
+
+describe("two tokens of one session with the same claims, one short and one that lives too long to open anything", () => {
+  const WEEK = 7 * 86_400;
+  const watched = ["list", "claims", "gatedClaims"] as const;
+  const pair = () => {
+    const claims = { org: "home", orgRole: "admin", platformRole: "support" };
+    const sid = `pair${++n}`;
+    return { short: issue("oz", claims, { sid }), long: issue("oz", claims, { sid, ttl: WEEK }) };
+  };
+  const nothing = (s: { frames: unknown[] }, what: string) => expect(JSON.stringify(s.frames)).not.toContain(what);
+
+  it.each(watched)("%s: the long one is refused on its socket, whichever came first, and a change reaches the short one only", async (fn) => {
+    for (const longFirst of [false, true]) {
+      const { short, long } = pair();
+      const [a, b] = longFirst ? [await socket(long), await socket(short)] : [await socket(short), await socket(long)];
+      const [ok, no] = longFirst ? [b, a] : [a, b];
+      const first = await a.sub(fn);
+      const second = await b.sub(fn);
+      const [good, bad] = longFirst ? [second, first] : [first, second];
+      expect(bad, `long first: ${longFirst}`).toEqual({ code: "WrongShard" });
+      expect(good, `long first: ${longFirst}`).toHaveProperty("value");
+      // Again on both: nothing that was kept for one answers the other.
+      expect(await no.sub(fn)).toEqual({ code: "WrongShard" });
+      expect(await ok.sub(fn)).toEqual(good);
+      const body = `later ${fn} ${longFirst}`;
+      expect((await call("mutation", shard, "add", { body }, member)).status).toBe(200);
+      if (fn === "list") await ok.waitFor((f) => (f.t === "patch" || f.t === "snap") && JSON.stringify(f).includes(body));
+      expect((await ok.sub("list")).value).toContain(body);
+      expect(await ok.sub(fn)).toHaveProperty("value");
+      nothing(no, body);
+      nothing(no, "platformRole");
+      ok.close();
+      no.close();
+    }
+  });
+
+  it.each(watched)("%s: HTTP with the long one after a socket with the short one, and the other way round", async (fn) => {
+    const { short, long } = pair();
+    const s = await socket(short);
+    const { value } = await s.sub(fn);
+    expect((await call("query", shard, fn, {}, long)).code).toBe("WrongShard");
+    expect((await call("query", shard, fn, {}, short)).value).toEqual(value);
+    expect((await call("query", shard, fn, {}, long)).code).toBe("WrongShard");
+    const l = await socket(long);
+    expect(await l.sub(fn)).toEqual({ code: "WrongShard" });
+    s.close();
+    l.close();
+  });
+
+  it.each(watched)("%s: renewing the socket with the long one ends the subscription; with another short one it goes on", async (fn) => {
+    const { short, long } = pair();
+    const o = await socket(short);
+    expect(await o.sub(fn)).toHaveProperty("value");
+    const claims = { org: "home", orgRole: "admin", platformRole: "support" };
+    o.send({ t: "auth", token: issue("oz", claims, { sid: jwts.get(short)!.claims!.sid as string, ttl: 200 }) });
+    expect(await o.sub(fn)).toHaveProperty("value");
+    expect(o.frames.some((f) => f.t === "err")).toBe(false);
+    o.send({ t: "auth", token: long });
+    const refused = (await o.waitFor((f) => f.t === "err")) as { code?: string };
+    expect(refused.code).toBe("WrongShard");
+    expect(await o.sub(fn)).toEqual({ code: "WrongShard" });
+    expect((await call("mutation", shard, "add", { body: "after the renewal" }, member)).status).toBe(200);
+    await call("query", shard, "list", {}, member);
+    nothing(o, "after the renewal");
     o.close();
   });
 });

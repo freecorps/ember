@@ -23,6 +23,9 @@ const functions = {
   "m:viaSupport": query({ shard: open, handler: (ctx: QueryCtx) => ctx.runQuery(makeFunctionReference<"query">("m:support")) }),
   "m:plain": query({ handler: seen }),
   "m:viaPlain": query({ shard: open, handler: (ctx: QueryCtx) => ctx.runQuery(makeFunctionReference<"query">("m:plain")) }),
+  "m:gatedWho": query({ shard: open, authorize: () => {}, handler: seen as never }),
+  "m:gatedCount": query({ shard: open, authorize: () => {}, handler: (ctx) => ctx.db.query("users").collect().length }),
+  "m:gatedMembers": query({ shard: byOrg, authorize: () => {}, handler: (ctx) => ctx.db.query("users").collect().length }),
   "m:rename": mutation({
     shard: open,
     args: { name: v.string() },
@@ -106,6 +109,9 @@ describe("who gets in", () => {
     const { exp: _, ...forEver } = op;
     expect(e.run("m:who", forEver).code).toBe("WrongShard");
     expect(e.run("m:who", { ...member, exp: now + 10 * OPERATOR_TOKEN_S }).value).toBeDefined();
+    // An iat in the future takes nothing off its life, nor does it add any.
+    expect(e.run("m:who", { ...op, iat: now + 86_400, exp: now + 86_400 + 300 }).code).toBe("WrongShard");
+    expect(e.run("m:who", { ...op, iat: now + 60, exp: now + 360 }).value).toBeDefined();
     // Without iat, what is left of it counts.
     const { iat: _i, ...noIat } = op;
     const at = (left: number) => checkShard("m:who", functions["m:who"].shard, "org:acme", {}, { identity: { ...noIat, exp: now + left } }, { now: now * 1000 });
@@ -141,6 +147,37 @@ describe("who gets in", () => {
 });
 
 describe("what a result says to whom", () => {
+  test("the check, its refusal for a long life, and what a function sees of an operator belong to the token; a member's do not", () => {
+    const e = env();
+    const token = (fn: string, identity: Identity | null, phase?: "authorize" | "handler") => {
+      const track: IdentityTrack = { read: false };
+      let code: string | undefined;
+      try {
+        e.engine.runQuery(fn, {}, { identity }, { identity: track, ...(phase ? { phase } : {}) });
+      } catch (x) {
+        code = (x as { code: string }).code;
+      }
+      return [track.token === true, code];
+    };
+    const long = { ...op, exp: now + 7 * 86_400 };
+    for (const fn of ["m:who", "m:count", "m:viaCount"]) {
+      expect(token(fn, op), fn).toEqual([true, undefined]);
+      expect(token(fn, long), fn).toEqual([true, "WrongShard"]);
+      expect(token(fn, member), fn).toEqual([false, undefined]);
+      expect(token(fn, eve), fn).toEqual([false, "WrongShard"]);
+    }
+    // The handler's own phase checks nothing: a result that did not look at the caller stays everyone's.
+    expect(token("m:gatedCount", op, "handler")).toEqual([false, undefined]);
+    expect(token("m:gatedWho", op, "handler")).toEqual([true, undefined]);
+    expect(token("m:gatedWho", op, "authorize")).toEqual([true, undefined]);
+  });
+  test("no phase hands a function the identity of somebody who is neither a member nor an operator", () => {
+    const e = env();
+    const long = { ...op, exp: now + 7 * 86_400 };
+    for (const who of [long, eve, { ...op, exp: undefined } as never as Identity]) for (const phase of ["authorize", "handler"] as const) expect(e.run("m:gatedWho", who, { phase }), phase).toMatchObject({ code: "WrongShard", read: true });
+    expect(e.run("m:gatedMembers", op, { phase: "handler" }).code).toBe("WrongShard");
+    expect(e.run("m:gatedCount", null, { phase: "handler" }).value).toBe(1);
+  });
   test("reading operator reads the identity", () => {
     const e = env();
     const only = query({ shard: open, handler: (ctx: QueryCtx) => ctx.auth.operator !== null });

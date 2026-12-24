@@ -2025,7 +2025,7 @@ class EngineImpl implements Engine {
       }
     }
     // An operator goes on in operator mode, here and in every call from here: also in the handler phase, which checks nothing.
-    const auth = checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { ...this.operatorCheck, now: st.now, claims: phase !== "handler" && !vouched });
+    const auth = checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { ...this.operatorCheck, now: st.now, claims: phase !== "handler" && !vouched, track: st.track });
     if (auth !== st.auth) st = { ...st, auth };
     if (phase === "authorize" && !fn.authorize) return undefined;
     const scope = this.scopeOf(fnName);

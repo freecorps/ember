@@ -830,24 +830,30 @@ function watchedIdentity(identity: Identity, track: IdentityTrack): Identity {
  */
 export function authApi(identity: Identity | null, track: IdentityTrack | undefined, userOf: (identity: Identity) => Doc | null): Auth {
   let seen: Identity | undefined;
+  /** (An operator is one for as long as their token says: what a function learns of them is of that token.) */
+  const read = () => {
+    if (!track) return;
+    track.read = true;
+    if (identity?.operator) markTokenRead(track);
+  };
   /** The same object for the whole run. */
   const see = (who: Identity) => (seen ??= track ? watchedIdentity(ownIdentity(who), track) : ownIdentity(who));
   return {
     get operator() {
-      if (track) track.read = true;
+      read();
       return identity?.operator ?? null;
     },
     getUserIdentity: () => {
-      if (track) track.read = true;
+      read();
       return identity && see(identity);
     },
     require: () => {
-      if (track) track.read = true;
+      read();
       if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
       return see(identity);
     },
     user: () => {
-      if (track) track.read = true;
+      read();
       return identity && userOf(identity);
     },
   };
@@ -931,9 +937,11 @@ export function shardSpecOf(def: ShardDef<any> | undefined, args: ObjectShape, w
  * hooks) nor when `claims: false` (the handler phase of a query whose per-caller check already ran). Throws.
  *
  * Answers whom the function runs for: `auth`, or for an operator (`ShardSpec.operator`) their identity in operator mode.
- * `claims: false` gives the same answer without the refusals: a handler never sees more than the check saw.
+ * No other identity than a member's gets through as it came, with `claims: false` too: there, only the callers without an
+ * identity (a result shared by everyone runs as nobody) and what `occupied` says are left to the check that ran before.
  * `occupied`: whether the shard holds anything (`Engine.occupied`): asked for an operator only. `now`: the time in ms, to
- * see how long a token without `iat` lives. `anyToken`: do not look at that (`OPERATOR_TOKEN_S`): the test harness.
+ * see how long a token lives. `anyToken`: do not look at that (`OPERATOR_TOKEN_S`): the test harness. `track`: marked
+ * when the answer is the token's (`IdentityTrack.token`), or refuses this caller.
  */
 export function checkShard(
   name: string,
@@ -952,38 +960,45 @@ export function checkShard(
     const v = (args as Record<string, unknown> | null | undefined)?.[spec.fromArg];
     if (String(v) !== key) throw new EmberError("WrongShard", `${name} runs in the shard of its ${spec.fromArg} (${spec.kind}:${String(v)}), not in ${shard}`, { expected: `${spec.kind}:${String(v)}`, shard });
   }
-  if (spec.fromClaim !== undefined && !auth?.system) {
-    const identity = auth?.identity;
-    const operator = identity && claimKey(identity.claims, spec.fromClaim) !== key ? operatorIdentity(name, spec, identity, opts) : null;
-    const run = operator && operator !== identity ? { identity: operator } : auth;
-    if (opts?.claims === false) return run;
+  if (spec.fromClaim === undefined || auth?.system) return auth;
+  const identity = auth?.identity;
+  const v = identity ? claimKey(identity.claims, spec.fromClaim) : undefined;
+  if (identity ? v === key : opts?.claims === false) return auth;
+  if (identity) {
+    // From here on nobody runs with the identity they came with: they get in as an operator, or not at all.
+    const operator = operatorIdentity(name, spec, identity, opts);
     // (An empty shard answers an operator what it answers anyone else.)
-    if (operator && opts?.occupied?.() !== false) return run;
-    if (!identity) throw new EmberError("Unauthenticated", `${name} runs in the "${spec.kind}" shard of the caller's ${spec.fromClaim} claim: not signed in`);
-    const v = claimKey(identity.claims, spec.fromClaim);
-    if (v === undefined) throw new EmberError("WrongShard", `${name} runs in the "${spec.kind}" shard of the caller's ${spec.fromClaim} claim, and the identity has none`, { expected: spec.kind, shard });
-    if (v !== key) throw new EmberError("WrongShard", `${name} runs in the shard of the caller's ${spec.fromClaim} claim (${spec.kind}:${v}), not in ${shard}`, { expected: `${spec.kind}:${v}`, shard });
+    if (operator && (opts?.claims === false || opts?.occupied?.() !== false)) return operator === identity ? auth : { identity: operator };
+    if (opts?.track) opts.track.read = true;
   }
-  return auth;
+  const where = `${name} runs in the "${spec.kind}" shard of the caller's ${spec.fromClaim} claim`;
+  if (!identity) throw new EmberError("Unauthenticated", `${where}: not signed in`);
+  if (v === undefined) throw new EmberError("WrongShard", `${where}, and the identity has none`, { expected: spec.kind, shard });
+  throw new EmberError("WrongShard", `${name} runs in the shard of the caller's ${spec.fromClaim} claim (${spec.kind}:${v}), not in ${shard}`, { expected: `${spec.kind}:${v}`, shard });
 }
 
 /** The longest life of a token that makes an operator, in seconds: how long one that lost the role, or its session, may keep it. */
 export const OPERATOR_TOKEN_S = 3_600;
 let warnedLongToken = false;
 /** What {@link checkShard} knows of the shard and the clock, for an operator. */
-export type OperatorCheck = { occupied?: () => boolean; now?: number; anyToken?: boolean };
+export type OperatorCheck = { occupied?: () => boolean; now?: number; anyToken?: boolean; track?: IdentityTrack | undefined };
 
 /**
  * `identity` in operator mode for `spec` (itself when it is already), or null: it is no operator there. What it keeps is a list of what is known to be
  * about the person: a claim of their own organization (`orgRole: "admin"`) would pass for a role in this one.
  */
-function operatorIdentity(name: string, spec: ShardSpec, identity: Identity, o: OperatorCheck | undefined): Identity | null {
+function operatorIdentity(name: string, spec: ShardSpec, identity: Identity, o: ({ claims?: boolean } & OperatorCheck) | undefined): Identity | null {
   const op = spec.operator;
   const claims = identity.claims;
   if (!op || !claims || typeof claims !== "object" || !Object.prototype.hasOwnProperty.call(claims, op.claim)) return null;
   const value = claims[op.claim] as string | true;
   if (!op.in.includes(value)) return null;
-  if (!o?.anyToken && !(identity.exp !== undefined && identity.exp - (identity.iat ?? (o?.now ?? Date.now()) / 1000) <= OPERATOR_TOKEN_S)) {
+  const now = (o?.now ?? Date.now()) / 1000;
+  const short = o?.anyToken || (identity.exp !== undefined && identity.exp - Math.min(identity.iat ?? now, now) <= OPERATOR_TOKEN_S);
+  // The answer is this token's, not the caller's: another one with the same claims may live longer. (The run that checked
+  // nothing and lets them in has not told anything yet: `authApi` marks it when the function looks at who it is.)
+  if (o?.track && (o.claims !== false || !short)) markTokenRead(o.track);
+  if (!short) {
     // The caller gets the `WrongShard` of anyone else.
     if (!warnedLongToken) console.warn(`ember: ${name} refuses an operator whose token ${identity.exp === undefined ? "has no expiry (exp)" : "is valid for longer than one hour"}: nothing would end their access in time (docs/design/operator-routing.md). Issue tokens of at most one hour (ember.jwtTtl)`);
     warnedLongToken = true;
