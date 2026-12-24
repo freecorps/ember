@@ -266,6 +266,20 @@ export interface EmberQueryClientOptions {
    * negative value is 0, NaN the default).
    */
   unsubscribeGraceMs?: number;
+  /**
+   * Which queries are live. `"observed"` (default): the ones a component observes, and `unsubscribeGraceMs` after.
+   * `"cached"`: every one in the cache, from the moment it is there (`prefetchQuery` and `ensureQueryData` included)
+   * until TanStack garbage-collects it (`gcTime`), as `@convex-dev/react-query` does: a route's loader starts the
+   * subscription that its component goes on with. `unsubscribeGraceMs` has no effect then.
+   */
+  subscribeTo?: "observed" | "cached";
+  /**
+   * For an app whose keys are not `emberQuery`'s: the Ember key that `key` stands for (`emberQuery(ref, args).queryKey`,
+   * which also says how it is routed), or undefined when it is none of Ember's. Those queries are then live as
+   * `emberQuery`'s are, under their own key; their `queryFn` is `(ctx) => emberQueryClient.fetch(ctx.queryKey)`.
+   * Asked once for each key array.
+   */
+  readKey?: (key: QueryKey) => EmberQueryKey | undefined;
 }
 
 const DEFAULT_UNSUBSCRIBE_GRACE_MS = 5_000;
@@ -316,14 +330,32 @@ export class EmberQueryClient {
   private readonly idle = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly ssr: boolean;
   private readonly graceMs: number;
+  private readonly cached: boolean;
+  private readonly readKey: EmberQueryClientOptions["readKey"];
+  /** What `readKey` said of each key array. */
+  private readonly foreign = new WeakMap<QueryKey, { key: EmberQueryKey | undefined }>();
 
   constructor(client: EmberClient, options: EmberQueryClientOptions = {}) {
     this.client = client;
     this.ssr = options.ssr ?? typeof (globalThis as { window?: unknown }).window === "undefined";
     // Only `Infinity` means "until gcTime": NaN (a bad env value) falls back to the default, below 0 to 0.
     const grace = options.unsubscribeGraceMs ?? DEFAULT_UNSUBSCRIBE_GRACE_MS;
-    this.graceMs = grace === Infinity ? grace : Number.isNaN(grace) ? DEFAULT_UNSUBSCRIBE_GRACE_MS : Math.max(0, grace);
+    this.cached = options.subscribeTo === "cached";
+    this.graceMs = grace === Infinity || this.cached ? Infinity : Number.isNaN(grace) ? DEFAULT_UNSUBSCRIBE_GRACE_MS : Math.max(0, grace);
+    this.readKey = options.readKey;
   }
+
+  /** The Ember key of a query: its own, or what `readKey` says of it. */
+  private keyOf(key: QueryKey): EmberQueryKey | undefined {
+    if (isEmberQueryKey(key)) return key;
+    if (!this.readKey) return undefined;
+    let known = this.foreign.get(key);
+    if (!known) this.foreign.set(key, (known = { key: this.readKey(key) }));
+    return known.key;
+  }
+
+  /** The hash `connect` gives the QueryClient's queries: `emberQueryKeyHashFn`, for the keys that `readKey` knows too. */
+  readonly hashKey = (key: QueryKey): string => (!isEmberQueryKey(key) && this.keyOf(key) ? `ember:${stableStringify(key)}` : emberQueryKeyHashFn(key));
 
   /** Attach to a QueryClient: sets the ember-aware key hash and starts following its cache. */
   connect(queryClient: QueryClient): this {
@@ -331,10 +363,10 @@ export class EmberQueryClient {
     this.queryClient = queryClient;
     registry.set(queryClient, this);
     const defaults = queryClient.getDefaultOptions();
-    queryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, queryKeyHashFn: emberQueryKeyHashFn } });
+    queryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, queryKeyHashFn: this.hashKey } });
     this.stopCache = queryClient.getQueryCache().subscribe((e) => this.onCacheEvent(e));
     this.stopIdentity = this.client.onIdentityChange(() => this.identityChanged());
-    for (const q of queryClient.getQueryCache().getAll()) if (q.getObserversCount() > 0) this.watch(q);
+    for (const q of queryClient.getQueryCache().getAll()) if (this.cached || q.getObserversCount() > 0) this.watch(q);
     return this;
   }
 
@@ -370,14 +402,14 @@ export class EmberQueryClient {
     if (!qc) return;
     const ours = (q: Query) => {
       const k = q.queryKey[0];
-      return k === "ember" || k === "ember:paginated" || k === "ember:hydration";
+      return k === "ember" || k === "ember:paginated" || k === "ember:hydration" || this.keyOf(q.queryKey) !== undefined;
     };
     qc.removeQueries({ predicate: (q) => ours(q) && q.getObserversCount() === 0 });
     for (const l of this.live.values()) {
       const held = l.last;
       if (held && held.status !== "loading") l.stale = held;
     }
-    qc.resetQueries({ predicate: (q) => q.queryKey[0] === "ember:paginated" || (isEmberQueryKey(q.queryKey) && this.live.has(q.queryHash)) }).catch(() => {});
+    qc.resetQueries({ predicate: (q) => q.queryKey[0] === "ember:paginated" || (this.keyOf(q.queryKey) !== undefined && this.live.has(q.queryHash)) }).catch(() => {});
   }
 
   /**
@@ -435,12 +467,13 @@ export class EmberQueryClient {
   }
 
   /** queryFn for ember keys: the live value if there is one, else the first snapshot (or HTTP in SSR). */
-  fetch(key: QueryKey): Promise<unknown> {
-    if (!isEmberQueryKey(key) || key[3] === "skip") return Promise.reject(new Error("Ember: not an ember query key"));
+  fetch(queryKey: QueryKey): Promise<unknown> {
+    const key = this.keyOf(queryKey);
+    if (!key || key[3] === "skip") return Promise.reject(new Error("Ember: not an ember query key"));
     const { args, opts } = this.target(key);
-    const byKey = this.liveByKey.get(key);
+    const byKey = this.liveByKey.get(queryKey);
     let hash: string | undefined;
-    const hashOf = () => (hash ??= emberQueryKeyHashFn(key));
+    const hashOf = () => (hash ??= this.hashKey(queryKey));
     // A key nobody's `emberQuery` built (restored from a persisted cache) and not live (always so in SSR): its query,
     // whose observers' own keys route it, comes from the cache.
     const query = byKey?.query ?? (keyRefs.has(key) ? undefined : this.queryClient?.getQueryCache().get(hashOf()));
@@ -511,8 +544,13 @@ export class EmberQueryClient {
   }
 
   private onCacheEvent(e: QueryCacheNotifyEvent): void {
-    if (!isEmberQueryKey(e.query.queryKey)) return;
-    if (e.type === "observerAdded") {
+    if (!this.keyOf(e.query.queryKey)) return;
+    if (e.type === "added") {
+      if (!this.cached) return;
+      if (e.query.state.data === undefined) return this.watch(e.query);
+      // Hydrated: what it resumes from (`emberHydrationKey`) may come after it, in the same `hydrate`.
+      queueMicrotask(() => this.queryClient?.getQueryCache().get(e.query.queryHash) === e.query && this.watch(e.query));
+    } else if (e.type === "observerAdded") {
       this.cancelIdle(e.query.queryHash);
       this.watch(e.query);
     } else if (e.type === "observerRemoved") {
@@ -542,8 +580,8 @@ export class EmberQueryClient {
 
   private watch(query: Query<any, any, any, any>): void {
     if (this.ssr || this.live.has(query.queryHash)) return;
-    const key = query.queryKey as EmberQueryKey;
-    if (key[3] === "skip") return;
+    const key = this.keyOf(query.queryKey);
+    if (!key || key[3] === "skip") return;
     const { fn, args, opts } = this.target(key);
     const hash = query.queryHash;
     // A value rendered on the server: the subscription starts from it (resume) instead of downloading it again.
@@ -573,7 +611,8 @@ export class EmberQueryClient {
     const cache = qc.getQueryCache();
     const hash = query.queryHash;
     if (hash.startsWith(HASH_PREFIX)) return cache.get(HYDRATION_HASH_PREFIX + hash.slice(HASH_PREFIX.length));
-    return cache.find({ queryKey: emberHydrationKey(query.queryKey as EmberQueryKey), exact: true });
+    const key = this.keyOf(query.queryKey);
+    return key && cache.get(emberQueryKeyHashFn(emberHydrationKey(key)));
   }
 
   private unwatch(hash: string): void {
