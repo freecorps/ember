@@ -45,9 +45,13 @@ const WRITES = new Set(["push", "unshift", "splice", "set", "add", "assign", "de
 const TELLS = new Set(["hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toString", "toLocaleString"]);
 const DEPTH = 10;
 /** How many are asked for on the way to one: past it the language itself may run out of room. */
-const MOST_DEEP = 200;
-/** A function that is not seen. */
+export const MOST_DEEP = 500;
+/** A function that is not seen, or a change of what is asked for. */
 const OTHER: unique symbol = Symbol("other");
+/** It goes back to every call of a function, of which one may be what is asked for and others not. */
+const BACK: unique symbol = Symbol("back");
+type Change = typeof OTHER | typeof BACK;
+const NONE: ReadonlySet<never> = new Set();
 /** How far one function is followed: no app of the corpus comes near. */
 export const STEPS = 50_000;
 /**
@@ -63,12 +67,12 @@ export class Records {
   readonly references: References;
   private readonly ended = new Map<FnNode, End[]>();
   private readonly ran = new Set<FnNode>();
-  private readonly intactly = new Map<ts.Declaration, Map<string, boolean>>();
-  private readonly kept = new Map<ts.Node, Map<string, boolean>>();
+  /** What is not known to stay under a path of what a name has; none: it is, wherever that goes. */
+  private readonly changed = new Map<string, Map<ts.Node, ReadonlySet<FnNode | Change>>>();
   /** The functions at a path in what an expression is; `OTHER`: one that is not seen. */
-  private readonly told = new Map<string, Map<ts.Expression, ReadonlySet<FnNode | typeof OTHER>>>();
+  private readonly told = new Map<string, Map<ts.Expression, ReadonlySet<FnNode | Change>>>();
   /** `walk(desk)` in `walk` itself: what `desk` is there is made of itself. */
-  private readonly knots = new Knots<FnNode | typeof OTHER>();
+  private readonly knots = new Knots<FnNode | Change>();
   private depth = 0;
   private readonly ids = new Map<ts.Node, number>();
   private written: ReadonlyMap<string, ts.Node[]> | undefined;
@@ -227,7 +231,7 @@ export class Records {
   /** The members that are named of what `n` declares, or of the value it is; `ANY`: a use that is none of those here. */
   private namesOf(n: ts.Node): ReadonlySet<Name> {
     return this.circles.ask(this.names, n, (found) => {
-      if (this.depth > MOST_DEEP) return void found.add(ANY);
+      if (this.isDeep) return void found.add(ANY);
       this.depth++;
       if (!isNamedOnly(n)) this.named(n, found);
       else if (isInNamespace(n) || this.references.exposed(n)) found.add(ANY);
@@ -289,10 +293,10 @@ export class Records {
   private values(e: ts.Expression, path: Path): readonly FnNode[] | undefined {
     const x = skipOuter(e);
     if (isFnNode(x)) return path.length ? undefined : [x];
-    // (Asked for on the way to itself, it is deeper than any app's helpers.)
-    if (this.depth > MOST_DEEP || path.length > DEPTH) return undefined;
+    if (path.length > DEPTH) return undefined;
+    if (this.isDeep) return void (this.a.tooFar ??= x);
     const key = path.map(keyText).join("");
-    const known = this.told.get(key) ?? new Map<ts.Expression, ReadonlySet<FnNode | typeof OTHER>>();
+    const known = this.told.get(key) ?? new Map<ts.Expression, ReadonlySet<FnNode | Change>>();
     this.told.set(key, known);
     this.depth++;
     const all = this.knots.ask(known, x, (found) => {
@@ -406,11 +410,8 @@ export class Records {
   }
   /** Whether no method that is written in an object puts something else under `k` of it: `{ seats, close() { this.seats = none; } }`. */
   private keepsOwn(o: ts.ObjectLiteralExpression, k: Key): boolean {
-    const known = this.kept.get(o) ?? new Map<string, boolean>();
-    this.kept.set(o, known);
-    const hit = known.get(keyText(k));
-    if (hit !== undefined) return hit;
-    return this.isKept(known, keyText(k), (walk) => walk.self(o, k === DEEP ? [DEEP] : [k, DEEP]));
+    const path: Path = k === DEEP ? [DEEP] : [k, DEEP];
+    return !this.changesAt(o, path, (walk) => walk.self(o, path)).size;
   }
   /**
    * Whether every use of what a constant holds is seen, and none changes what is under `path` there. (Its other members may
@@ -418,26 +419,34 @@ export class Records {
    */
   private intact(d: ts.Declaration, path: Path): boolean {
     const open = path.findIndex((k) => typeof k !== "string");
-    const at: Path = [...(open < 0 ? path : path.slice(0, open)), DEEP];
-    const known = this.intactly.get(d) ?? new Map<string, boolean>();
-    this.intactly.set(d, known);
-    const key = at.map(keyText).join("");
-    const hit = known.get(key);
-    if (hit !== undefined) return hit;
-    return this.isKept(known, key, (walk) => {
-      walk.uses(d, at);
+    return !this.changes(d, [...(open < 0 ? path : path.slice(0, open)), DEEP]).size;
+  }
+  /** What changes there (`OTHER`), and whether what `d` has goes back to those who call the function it is in (`BACK`). */
+  changes(d: ts.Declaration, path: Path): ReadonlySet<FnNode | Change> {
+    return this.changesAt(d, path, (walk) => {
+      walk.uses(d, path);
       if (ts.isVariableDeclaration(d) && d.initializer) walk.selves(d.initializer);
     });
   }
-  /** Whether what `follow` goes to is all seen, and changes nothing there. */
-  private isKept(known: Map<string, boolean>, key: string, follow: (walk: Walk) => void): boolean {
-    known.set(key, true);
-    const walk = new Walk(this, this.a, () => false, true);
-    const isCut = this.knots.isCut(() => follow(walk));
-    const ok = walk.ends.every((e) => e.call);
-    if (isCut) known.delete(key);
-    else known.set(key, ok);
-    return ok;
+  private changesAt(n: ts.Node, path: Path, follow: (walk: Walk) => void): ReadonlySet<FnNode | Change> {
+    const key = path.map(keyText).join("");
+    const known = this.changed.get(key) ?? new Map<ts.Node, ReadonlySet<FnNode | Change>>();
+    this.changed.set(key, known);
+    this.depth++;
+    // (A helper that hands it to one that hands it back: both are asked until neither has more.)
+    const all = this.knots.ask(known, n, (found) => {
+      if (found.has(OTHER)) return;
+      const walk = new Walk(this, this.a, () => false, true);
+      follow(walk);
+      if (walk.isBack) found.add(BACK);
+      if (walk.ends.some((e) => !e.call)) found.add(OTHER);
+    });
+    this.depth--;
+    return all.has(OTHER) ? all : NONE;
+  }
+  /** Whether it is time to ask no further on the way to another answer. */
+  get isDeep(): boolean {
+    return this.depth > MOST_DEEP;
   }
 }
 
@@ -472,6 +481,8 @@ class Walk {
   private steps = 0;
   /** Whether a query or a mutation runs it: what it is given there comes from no call. */
   isRun = false;
+  /** Whether it went back to all calls of the function that the value was in to begin with. */
+  isBack = false;
   private isLost = false;
   /** What a helper is given goes back to the call that gave it (`defineRule({ … })`), not to every call of it. */
   private frame: Frame | undefined;
@@ -596,7 +607,7 @@ class Walk {
 
   /** What is done with the value of `e`. What is not listed is lost. */
   follow(e: ts.Node, path: Path): void {
-    if (this.asksWrites && this.isLost) return; // (one is enough: `Records.isKept`)
+    if (this.asksWrites && this.isLost) return; // (one is enough: `Records.changes`)
     const x = outerOf(e);
     const key = `${this.frame?.id ?? ""}|${path.map(keyText).join("")}`;
     const before = this.seen.get(x);
@@ -758,6 +769,12 @@ class Walk {
   private enter(fn: FnNode, p: ts.ParameterDeclaration, path: Path, call: ts.CallExpression, given: ts.Node): void {
     const key = `${this.r.idOf(p)}|${path.map(keyText).join("")}`;
     const known = this.frames.get(key);
+    // (What a helper does with it is the same for whoever calls: asked once for all. Where it goes back, only to this call.)
+    if (this.asksWrites && !known && ts.isIdentifier(p.name) && !this.r.isDeep) {
+      const all = this.r.changes(p, path);
+      if (!all.has(OTHER)) return;
+      if (!all.has(BACK)) return this.lost(given);
+    }
     const up = this.frame;
     if (known?.from.some((g) => g.call === call && g.given === given && g.up === up)) return;
     const frame = known ?? { fn, id: this.frames.size + 1, from: [], back: [] };
@@ -794,6 +811,7 @@ class Walk {
       for (const { call, up } of [...frame.from]) this.within(up, () => this.follow(call, path));
       return;
     }
+    this.isBack = true;
     // (A method of a class may be called through an interface, or what it extends: callers.ts asks for each use of the class.)
     const at = ts.isMethodDeclaration(fn) ? fn : outerOf(fn).parent;
     if (ts.isClassLike(at.parent)) return this.lost(x);
