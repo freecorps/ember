@@ -8,5 +8,7 @@ dist/
 *.log
 coverage/
 _generated/
+# Hand-written: what the ported examples of #239 import.
+!packages/*/test/convex-example/_generated/
 .tmp/
 packages/*/bench/.*-before.ts

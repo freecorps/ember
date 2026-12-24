@@ -64,6 +64,55 @@ await limiter.limit(ctx, "signUp");
   `defineApp().use(rateLimit, { config: { binding: { name, limit, period: 10 | 60 } } })`, or several with
   `bindings: { RL_LOGIN: { limit: 5, period: 60 }, RL_API: { limit: 100, period: 10 } }`, from actions or HTTP.
 
+## Coming from Convex
+
+`@freecorps/ember-rate-limit/convex` has the names, option shapes and types of `@convex-dev/rate-limiter` **0.5.0** over
+the same algorithms and tables: change the imports, and install its `rateLimiter` in `ember/ember.config.ts`.
+
+```ts
+// ember/ember.config.ts                                  // was: convex/convex.config.ts
+import { rateLimiter } from "@freecorps/ember-rate-limit/convex";
+export default defineApp().use(rateLimiter);
+
+// ember/limits.ts
+import { MINUTE, RateLimiter } from "@freecorps/ember-rate-limit/convex";
+const limiter = new RateLimiter(components.rateLimiter, { sendMessage: { kind: "token bucket", rate: 10, period: MINUTE, capacity: 3 } });
+
+limiter.limit(ctx, "sendMessage", { key: userId, throws: true });
+// a name of its own, with its config in the call
+limiter.limit(ctx, `ai:${model}`, { key: userId, config: { kind: "fixed window", rate: 5, period: MINUTE } });
+```
+
+`limit`, `check`, `credit`, `reset`, `getValue`, `hookAPI`, `isRateLimitError`, `calculateRateLimit`, and the component's
+own `lib.rateLimit`, `checkRateLimit`, `creditRateLimit`, `resetRateLimit` and `getValue`. It is another component than
+the main entry's `rateLimit` (another table, `rateLimiter$rateLimits`): the two do not share buckets.
+
+These are as in Convex, and **not** as in the main entry:
+
+- **`throws: true`** throws whenever there is a `retryAfter`, so also for a `reserve` that succeeded but has to wait, and
+  then takes nothing. The error's `data` is `{ kind: "RateLimited", name, retryAfter }` (`isRateLimitError(e)`, on a
+  client too).
+- **A fixed window with no `start`** begins at another moment for each name and key. Once a bucket is in use, its windows
+  follow the one stored: a new `start` counts from the next `reset`.
+- **`reserve` takes more than the capacity** at once, up to `capacity + maxReserved` (no `maxReserved`: any count).
+- **`getValue`** answers the state as last stored (`{ value, ts, shard, config }`), not brought up to now.
+
+What is not as in Convex:
+
+| | Convex 0.5.0 | Here |
+|---|---|---|
+| In a query or a mutation | every call returns a Promise | every call returns its value (Ember's are synchronous); in an action, a Promise. A hook's `key` function is synchronous too |
+| A limit | for the whole deployment | exact **per shard** (see "Limits" below) |
+| `shards`, `applyUpdates: "asynchronously"` | spread a busy limit's writes | refused, by type and with an error: a limit has one row per name and key, always exact. `shards: 1` and `"transactionally"` are accepted; `sampleShards` has no effect |
+| `rate: 0` | never allows | refused: `rate`, `period` and `capacity` are positive |
+| `retryAfter` | may be a fraction of a ms | rounded up to a whole ms |
+| The start of a fixed window with no `start` | random, another after each `reset` | derived from the name and the key, the same after a `reset` |
+| `key: ""` | a key of its own | the same as no key |
+| Buckets nobody uses | their rows stay | deleted by the GC (`config.gc`) once they are full under the config of their last write, and not before a day after it (`gc: { ttlMs }` adds to that). A call that comes later finds a full bucket. That is another answer than Convex's only if its config is slower than the one of the last write, and would not have filled the bucket in that time (100 a minute, then, a day later, 100 a month) |
+| The clock goes back | takes tokens away, for the time it went back | takes none away; the bucket fills again once the clock is where it was |
+| `clearAll`, `enqueueUpdates` | in `lib` | not there |
+| `@convex-dev/rate-limiter/react` | `useRateLimit` | not there: use the hook API's query with `calculateRateLimit` |
+
 ## Limits
 
 - A limit is exact **per shard** (the state lives in the caller's shard). For one limit across shards, call it on a
