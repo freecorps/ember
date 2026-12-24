@@ -32,10 +32,15 @@ export const HOP_BUGS = {
   "forgotten-by-any-answer": "a shard is reported as forgotten at the next answer, also one from before",
   "nobody-asks-again": "a `global:main` that starts does not ask for what a bucket cannot know that it owes",
   "overflow-in-silence": "a feed that grew too long is emptied under the same token",
+  "bad-row-fails-the-answer": "an answer with a row that the table cannot take is not applied",
+  "bad-row-in-silence": "nothing is kept of a row that the table cannot take",
+  "earlier-version-leaves-no-entry": "the bucket's code writes the entries, so an earlier version of it writes none",
+  "late-no-drops-the-feed": "a feed is dropped by \"not followed\", whoever asked since",
+  "empty-table-keeps-tokens": "a table that is made anew keeps the tokens when it was empty",
 } as const;
 export type HopBug = keyof typeof HOP_BUGS;
 
-const FAULTS = ["write", "remove", "forget", "crash", "fail", "late", "markMain", "restoreMain", "markBucket", "restoreBucket", "wipe", "overflow", "version"] as const;
+const FAULTS = ["write", "remove", "forget", "crash", "fail", "late", "markMain", "restoreMain", "markBucket", "restoreBucket", "wipe", "overflow", "version", "bad", "earlier"] as const;
 export type HopFault = (typeof FAULTS)[number];
 export type HopJob = {
   name: string;
@@ -49,12 +54,13 @@ export type HopJob = {
   budget: Partial<Record<HopFault, number>>;
 };
 
-/** `dead`: from before its shard was forgotten. */
-type Row = { c: number; v: number; dead: number };
+/** `dead`: from before its shard was forgotten. `bad`: the table cannot take it. */
+type Row = { c: number; v: number; dead: number; bad: number };
 type Rows = Array<Row | null>;
 /** `entry`: 1: to be answered; 2: out with the last answer. */
 type Bucket = { feed: HopFeed | null; entry: number[]; rows: Rows };
-type Main = { rows: Rows; lanes: HopLane[] };
+/** `code`: the version that the table was made by. `bad`: shards noted because the table cannot take their row; 2: from before the shard was forgotten. */
+type Main = { code: number; rows: Rows; lanes: HopLane[]; bad: number[] };
 /** `erase`: the shard whose row an operator had deleted (-1: none). `kept`: of a wait that ended, or whose `global:main` is gone. */
 type Msg = { b: number; ask: HopAsk; v: number; erase: number; waited: number; answer: HopAnswer<Named> | null };
 type Named = Row & { s: number };
@@ -71,6 +77,12 @@ export type HopState = {
   poke: number[];
   /** For "told-once". */
   told: number[];
+  /** Per bucket: an answer "not followed" is on its way to it. 2: somebody asked since its notice. */
+  no: number[];
+  /** Per bucket: it runs the version before the feed, which gives no notice and answers nobody. */
+  earlier: number[];
+  /** `global:main` was set back, and the restore's last transaction is still to come: it asks nobody, and its table is what it was at the bookmark. */
+  restoring: number;
   /** A bucket lost what it owed: only a start of `global:main` finds it. `round`: this one asks the bucket for that, in memory; it is over once the bucket has answered. */
   behind: number[];
   round: number[];
@@ -100,19 +112,22 @@ export class HopModel implements Model<HopState> {
   initial(): HopState[] {
     const { shards, start } = this.j;
     const of = <T>(x: () => T): T[] => Array.from({ length: this.buckets }, x);
-    const rows: Rows = shards.map((_, s) => (start === "empty" ? null : { c: s + 1, v: 1, dead: 0 }));
+    const rows: Rows = shards.map((_, s) => (start === "empty" ? null : { c: s + 1, v: 1, dead: 0, bad: 0 }));
     const rest = start !== "new";
     let fresh = shards.length + 1;
     const n: HopState = {
       bucket: of(() => ({ feed: rest ? { token: this.has("token-is-a-counter") ? `${COUNTER}` : `${fresh++}`, before: null, seen: true } : null, entry: shards.map(() => 0), rows: shards.map(() => null) })),
       bucketMark: [],
-      main: { rows: rest ? rows.map((r) => r && { ...r }) : shards.map(() => null), lanes: of(() => ({ ...hop.NO_LANE })) },
-      mainMark: { rows: [], lanes: [] },
+      main: { code: 1, rows: rest ? rows.map((r) => r && { ...r }) : shards.map(() => null), lanes: of(() => ({ ...hop.NO_LANE })), bad: shards.map(() => 0) },
+      mainMark: { code: 1, rows: [], lanes: [], bad: [] },
       code: 1,
       target: 1,
       msgs: [],
       poke: of(() => 0),
       told: of(() => 0),
+      no: of(() => 0),
+      earlier: of(() => 0),
+      restoring: 0,
       behind: of(() => 0),
       round: of(() => 0),
       forgotten: shards.map(() => 0),
@@ -134,8 +149,9 @@ export class HopModel implements Model<HopState> {
     const b = this.j.shards[s]!;
     const at = n.bucket[b]!;
     at.rows[s] = row;
+    if (n.earlier[b] && this.has("earlier-version-leaves-no-entry")) return;
     // The shard's call says that the projection has a target.
-    if (!at.feed && row && n.target) at.feed = { token: this.token(n, b)(), before: null, seen: false };
+    if (!at.feed && row && n.target && !n.earlier[b]) at.feed = { token: this.token(n, b)(), before: null, seen: false };
     if (at.feed) at.entry[s] = 1;
     n.told[b] = 0;
   }
@@ -144,6 +160,7 @@ export class HopModel implements Model<HopState> {
   private answer(n: HopState, m: Msg) {
     const at = n.bucket[m.b]!;
     const { ask, v } = m;
+    if (n.no[m.b]) n.no[m.b] = 2;
     const page = (names: readonly number[]) => {
       const found = names.map((s) => ({ s, row: this.readable(at.rows[s]!, v) }));
       return { rows: found.flatMap(({ s, row }) => (row ? [{ ...row, s }] : [])), gone: found.flatMap(({ s, row }) => (row ? [] : [`${s}`])) };
@@ -186,18 +203,22 @@ export class HopModel implements Model<HopState> {
    */
   private go(n: HopState, b: number) {
     n.poke[b] = 1;
-    if (n.code && !n.msgs.some((m) => m.b === b && m.waited) && !n.forgotten.some((f, s) => f === 1 && this.j.shards[s] === b)) this.ask(n, b);
+    if (n.code && !n.restoring && !n.msgs.some((m) => m.b === b && m.waited) && !n.forgotten.some((f, s) => f === 1 && this.j.shards[s] === b)) this.ask(n, b);
   }
   private apply(n: HopState, { b, ask, erase, answer: a }: Msg) {
     const { main } = n;
     let refused = 0;
     if (!("over" in a!)) {
-      for (const s of a!.gone) main.rows[Number(s)] = null;
+      for (const s of a!.gone) main.rows[Number(s)] = null, (main.bad[Number(s)] = 0);
       const count = this.has("limit-per-bucket") ? this.own(n, b).length : main.rows.filter(Boolean).length;
-      const { take, refused: no } = hop.admit(a!.rows, (r) => !!main.rows[r.s] && !(this.has("full-refuses-changes") && count >= this.j.maxRows), this.j.maxRows - count);
-      for (const { s, ...row } of take) main.rows[s] = row;
-      refused = no.length;
-    }
+      const put = ({ s, ...row }: Named) => {
+        main.rows[s] = row.bad ? null : row;
+        main.bad[s] = row.bad && !this.has("bad-row-in-silence") ? 1 + row.dead : 0;
+        return !row.bad;
+      };
+      for (const { s } of a!.rows) main.bad[s] = 0;
+      refused = hop.admit(a!.rows, (r) => !!main.rows[r.s] && !(this.has("full-refuses-changes") && count >= this.j.maxRows), this.j.maxRows - count, put).length;
+    } else this.j.shards.forEach((of, s) => of === b && (main.bad[s] = 0));
     // Under a new token the question is asked again.
     if (erase >= 0 && !("over" in a!) && n.forgotten[erase]) n.forgotten[erase] = 2;
     if (n.round[b]) n.round[b] = n.behind[b] = 0;
@@ -216,9 +237,20 @@ export class HopModel implements Model<HopState> {
     for (const m of n.msgs) m.waited = 0;
   }
   private blank(n: HopState, o: { rows?: boolean; lanes?: boolean } = {}) {
+    n.main.bad.fill(0);
     if (!o.rows) n.main.rows.fill(null);
     if (!o.lanes) n.main.lanes = n.main.lanes.map((_, b) => ({ ...hop.NO_LANE, rows: this.own(n, b).length }));
     else n.main.lanes.forEach((l, b) => (l.rows = this.own(n, b).length));
+  }
+
+  /** `global:main` starts: its migration makes a table of another version anew, or drops it, with all that is known of the buckets. */
+  private migrate(n: HopState) {
+    if (n.main.code === n.code) return;
+    const was = n.main.lanes;
+    const empty = n.main.rows.every((r) => !r);
+    this.blank(n, { rows: this.has("version-keeps-rows") });
+    if (empty && this.has("empty-table-keeps-tokens")) n.main.lanes = was;
+    n.main.code = n.code;
   }
 
   // ---- steps
@@ -246,15 +278,22 @@ export class HopModel implements Model<HopState> {
 
     st.bucket.forEach((at, b) => {
       // One that comes while `global:main` waits for this bucket is remembered there. Here it comes again afterwards.
-      if (this.owes(st, b) && !st.poke[b] && !waits(b))
-        step("progress", `bucket ${b} gives notice`, (n) => {
+      if (this.owes(st, b) && !st.poke[b] && !waits(b) && !st.no[b] && !st.earlier[b] && !st.restoring)
+        step("progress", `bucket ${b} gives notice${st.code ? "" : ', and the answer will be "not followed"'}`, (n) => {
           n.told[b] = 1;
           if (n.code) this.go(n, b);
-          // "Not followed".
-          else (n.bucket[b]!.feed = null), n.bucket[b]!.entry.fill(0);
+          else n.no[b] = 1;
         });
+      if (st.no[b])
+        step("progress", `"not followed" arrives at bucket ${b}`, (n) => {
+          if (n.no[b] === 1 || this.has("late-no-drops-the-feed")) (n.bucket[b]!.feed = null), n.bucket[b]!.entry.fill(0);
+          n.no[b] = 0;
+        });
+      if (st.earlier[b]) step("progress", `bucket ${b} runs this version again`, (n) => (n.earlier[b] = 0));
+      // Whoever waited for an answer there is gone.
+      else fault("earlier", `bucket ${b} runs the version before the feed`, (n) => ((n.earlier[b] = 1), (n.no[b] = 0)));
       const lane = st.main.lanes[b]!;
-      if (st.code && !waits(b)) {
+      if (st.code && !st.restoring && !waits(b)) {
         if (st.poke[b] || lane.step !== "follow") step("progress", `main asks bucket ${b}`, (n) => this.ask(n, b));
         else if (lane.short && !full) step("progress", `main has room again for bucket ${b}`, (n) => (n.main.lanes[b] = hop.refill(n.main.lanes[b]!)));
         // A wait that ends in an error is asked again by the same means.
@@ -262,10 +301,11 @@ export class HopModel implements Model<HopState> {
           if (f === 1 && this.j.shards[s] === b) step("progress", `main asks bucket ${b} about s${s}, which was forgotten`, (n) => this.ask(n, b, s));
         });
       }
-      if (st.behind[b] && !st.round[b] && st.code && !this.has("nobody-asks-again")) step("progress", `main starts after a while, and asks bucket ${b}`, (n) => (this.restart(n), (n.round[b] = 1), this.go(n, b)));
+      if (st.behind[b] && !st.round[b] && st.code && !st.restoring && !this.has("nobody-asks-again")) step("progress", `main starts after a while, and asks bucket ${b}`, (n) => (this.restart(n), (n.round[b] = 1), this.go(n, b)));
       fault("markBucket", `a bookmark of bucket ${b}`, (n) => (n.bucketMark[b] = bucketOf(n.bucket[b]!)));
       const lost = (n: HopState) => {
         n.behind[b] = 1;
+        n.no[b] = 0;
         n.round[b] = 0;
         n.told[b] = 0;
         // Who sets a bucket back to where it has the shard has the shard.
@@ -282,7 +322,9 @@ export class HopModel implements Model<HopState> {
     });
     st.msgs.forEach((m, i) => {
       const who = `${"names" in m.ask ? "names" : "fill" in m.ask ? "fill" : "follow"} to bucket ${m.b}${m.waited ? "" : ", which nobody waits for,"}`;
-      if (!m.answer)
+      // An earlier version answers with an error, and then the question comes again. Here it waits.
+      if (!m.answer && st.earlier[m.b]) void 0;
+      else if (!m.answer)
         step("progress", `${who} arrives`, (n) => {
           const x = n.msgs[i]!;
           this.answer(n, x);
@@ -291,7 +333,10 @@ export class HopModel implements Model<HopState> {
       else
         step("progress", `the answer of ${who} arrives`, (n) => {
           const [x] = n.msgs.splice(i, 1);
-          if (n.code) this.apply(n, x!);
+          if (!n.code) return;
+          // It is asked again, by the lane's step or by the bucket's next notice.
+          if (this.has("bad-row-fails-the-answer") && !("over" in x!.answer!) && x!.answer!.rows.some((r) => r.bad)) return;
+          this.apply(n, x!);
         });
       if (!m.waited) return;
       fault("fail", `${who} is lost`, (n) => void n.msgs.splice(i, 1));
@@ -305,20 +350,29 @@ export class HopModel implements Model<HopState> {
     fault("restoreMain", "main is restored", (n) => {
       n.main = mainOf(n.mainMark);
       this.restart(n);
-      if (n.code) this.blank(n, { rows: this.has("restore-keeps-rows"), lanes: this.has("restore-keeps-tokens") });
+      this.migrate(n);
+      n.restoring = 1;
     });
+    if (st.restoring)
+      step("progress", "the restore of main ends", (n) => {
+        n.restoring = 0;
+        if (n.code) this.blank(n, { rows: this.has("restore-keeps-rows"), lanes: this.has("restore-keeps-tokens") });
+      });
     st.bucket.forEach((at, b) =>
       this.j.shards.forEach((of, s) => {
         if (of !== b) return;
-        if (st.target) fault("write", `s${s} has another value`, (n) => this.changed(n, s, { c: n.fresh++, v: n.target, dead: 0 }));
+        if (st.target) fault("write", `s${s} has another value`, (n) => this.changed(n, s, { c: n.fresh++, v: n.target, dead: 0, bad: 0 }));
+        if (st.target) fault("bad", `s${s} has a value that the table cannot take`, (n) => this.changed(n, s, { c: n.fresh++, v: n.target, dead: 0, bad: 1 }));
         if (at.rows[s]) fault("remove", `s${s} has no rows any more`, (n) => this.changed(n, s, null));
         if (at.rows[s])
           fault("forget", `bucket ${b} forgets s${s}`, (n) => {
             this.changed(n, s, null);
             const dead = (r: Row | null | undefined) => r && (r.dead = 1);
             for (const x of [n.main, n.mainMark, ...n.bucketMark]) dead(x.rows[s]);
+            for (const x of [n.main, n.mainMark]) if (x.bad[s]) x.bad[s] = 2;
             for (const m of n.msgs) if (m.answer && !("over" in m.answer)) for (const r of m.answer.rows) if (r.s === s) r.dead = 1;
-            n.forgotten[s] = this.has("forgotten-in-the-bucket") ? 2 : 1;
+            // Without the projection there is no table to ask about.
+            n.forgotten[s] = !n.code || this.has("forgotten-in-the-bucket") ? 2 : 1;
           });
         const row = at.rows[s]!;
         if (row && st.target && row.v !== st.target) step("progress", `s${s} sends its row again, of version ${st.target}`, (n) => this.changed(n, s, { ...row, v: n.target }));
@@ -326,11 +380,11 @@ export class HopModel implements Model<HopState> {
     );
     const next = (this.j.versions ?? [])[(this.j.budget.version ?? 0) - st.left[FAULTS.indexOf("version")]!];
     if (next !== undefined) fault("version", `version ${next} is deployed`, (n) => (n.target = next));
-    if (st.code !== st.target)
+    if (st.code !== st.target && !st.restoring)
       step("progress", `main starts with version ${st.target}`, (n) => {
         n.code = n.target;
         this.restart(n);
-        this.blank(n, { rows: this.has("version-keeps-rows") });
+        this.migrate(n);
         // The table is not there: nothing is left to ask about.
         if (!n.code) n.forgotten = n.forgotten.map((f) => (f === 1 ? 2 : f));
       });
@@ -344,7 +398,10 @@ export class HopModel implements Model<HopState> {
     const count = rows.filter(Boolean).length;
     for (const [s, r] of rows.entries()) {
       if (r && r.v !== n.code) return `1: the table of version ${n.code} has a row of version ${r.v} for s${s}`;
-      if (r?.dead && n.forgotten[s] === 2) return `2: s${s} was reported as forgotten, and the table has it`;
+      // Until its last transaction a restore shows what was, as in every other table.
+      if (!n.restoring && r?.dead && n.forgotten[s] === 2) return `2: s${s} was reported as forgotten, and the table has it`;
+      if (!n.restoring && n.main.bad[s] === 2 && n.forgotten[s] === 2) return `2: s${s} was reported as forgotten, and its name is noted`;
+      if (r?.bad) return `5: the table took the row of s${s}`;
     }
     if (count > this.j.maxRows) return `3: the table has ${count} rows, of ${this.j.maxRows}`;
     if (lanes.some((l, b) => l.rows !== this.own(n, b).length)) return "3: the lanes do not count their rows";
@@ -352,8 +409,9 @@ export class HopModel implements Model<HopState> {
     if (n.forgotten.includes(1)) return "2: at rest, and an operator waits for a shard to be forgotten";
     if (!n.code) return count ? "4: at rest, and the table is there without its projection" : null;
     const wanted = this.j.shards.map((b, s) => this.readable(n.bucket[b]!.rows[s]!, n.code));
-    for (const [s, r] of rows.entries()) if (r && r.c !== wanted[s]?.c) return `4: at rest, and the row of s${s} is ${wanted[s] ? "old" : "left over"}`;
-    const all = wanted.filter(Boolean).length;
+    for (const [s, r] of rows.entries()) if (r && (r.c !== wanted[s]?.c || wanted[s]?.bad)) return `4: at rest, and the row of s${s} is ${wanted[s] ? "old" : "left over"}`;
+    for (const [s, r] of wanted.entries()) if (!!r?.bad !== !!n.main.bad[s] && !(r?.bad && lanes[this.j.shards[s]!]!.short)) return `5: at rest, and nobody ${r?.bad ? "is told" : "takes back"} that the table cannot take the row of s${s}`;
+    const all = wanted.filter((r) => r && !r.bad).length;
     return count === Math.min(all, this.j.maxRows) ? null : `4: at rest, and the table has ${count} of ${all} rows, though ${this.j.maxRows} fit`;
   }
   goal(n: HopState): boolean {
@@ -372,7 +430,7 @@ export class HopModel implements Model<HopState> {
       return y;
     };
     const token = (t: string | null | undefined) => void out.push(t ? name(Number(t)) : 0);
-    const row = (x: Row | null) => (x ? out.push(name(x.c), x.v, x.dead) : out.push(0));
+    const row = (x: Row | null) => (x ? out.push(name(x.c), x.v, x.dead + 2 * x.bad) : out.push(0));
     const bucket = (x: Bucket) => {
       out.push(x.feed ? 1 + Number(x.feed.seen) : 0);
       if (x.feed) token(x.feed.token), token(x.feed.before);
@@ -380,6 +438,7 @@ export class HopModel implements Model<HopState> {
       x.rows.forEach(row);
     };
     const main = (x: Main) => {
+      out.push(x.code, ...x.bad);
       x.rows.forEach(row);
       for (const l of x.lanes) token(l.token), out.push(STEPS.indexOf(l.step), place(l.at), l.rows, Number(l.short));
     };
@@ -387,7 +446,7 @@ export class HopModel implements Model<HopState> {
     n.bucketMark.forEach(bucket);
     main(n.main);
     main(n.mainMark);
-    out.push(n.code, n.target, ...n.poke, ...n.told, ...n.behind, ...n.round, ...n.forgotten, ...n.left, n.msgs.length);
+    out.push(n.code, n.target, ...n.poke, ...n.told, ...n.no, ...n.earlier, n.restoring, ...n.behind, ...n.round, ...n.forgotten, ...n.left, n.msgs.length);
     for (const { b, ask, v, erase, waited, answer: a } of n.msgs) {
       out.push(b, v, erase + 1, waited);
       if ("names" in ask) out.push(0, place(ask.names[0] ?? ""));
@@ -428,17 +487,19 @@ export class HopModel implements Model<HopState> {
     };
     const row = (): Row | null => {
       const c = name();
-      return c ? { c, v: get(), dead: get() } : null;
+      if (!c) return null;
+      const [v, flags] = [get(), get()];
+      return { c, v, dead: flags & 1, bad: flags >> 1 };
     };
     const k = this.j.shards.length;
     const bucket = (): Bucket => {
       const f = get();
       return { feed: f ? { token: token()!, before: token(), seen: f === 2 } : null, entry: list(k, get), rows: list(k, row) };
     };
-    const main = (): Main => ({ rows: list(k, row), lanes: list(this.buckets, () => ({ token: token(), step: STEPS[get()]!, at: place(), rows: get(), short: get() === 1 })) });
+    const main = (): Main => ({ code: get(), bad: list(k, get), rows: list(k, row), lanes: list(this.buckets, () => ({ token: token(), step: STEPS[get()]!, at: place(), rows: get(), short: get() === 1 })) });
     const each = <T>(of: () => T) => list(this.buckets, of);
     const n = {
-      bucket: each(bucket), bucketMark: each(bucket), main: main(), mainMark: main(), code: get(), target: get(), poke: each(get), told: each(get), behind: each(get), round: each(get),
+      bucket: each(bucket), bucketMark: each(bucket), main: main(), mainMark: main(), code: get(), target: get(), poke: each(get), told: each(get), no: each(get), earlier: each(get), restoring: get(), behind: each(get), round: each(get),
       forgotten: list(k, get), left: list(FAULTS.length, get),
       msgs: list(get(), (): Msg => {
         const [b, v, erase, waited, kind] = [get(), get(), get() - 1, get(), get()];
@@ -463,11 +524,11 @@ const STEPS = ["start", "check", "fill", "follow"] as const;
 const place = (s: string) => (s === "" ? 0 : Number(s) + 1);
 const ended = (gone: string, next: string) => ({ gone: gone ? [gone] : [], next: next || null });
 const bucketOf = (x: Bucket): Bucket => ({ feed: x.feed && { ...x.feed }, entry: [...x.entry], rows: x.rows.map((r) => r && { ...r }) });
-const mainOf = (x: Main): Main => ({ rows: x.rows.map((r) => r && { ...r }), lanes: x.lanes.map((l) => ({ ...l })) });
+const mainOf = (x: Main): Main => ({ code: x.code, bad: [...x.bad], rows: x.rows.map((r) => r && { ...r }), lanes: x.lanes.map((l) => ({ ...l })) });
 const clone = (n: HopState): HopState => ({
   ...n,
   bucket: n.bucket.map(bucketOf), bucketMark: n.bucketMark.map(bucketOf), main: mainOf(n.main), mainMark: mainOf(n.mainMark),
-  poke: [...n.poke], told: [...n.told], behind: [...n.behind], round: [...n.round], forgotten: [...n.forgotten], left: [...n.left],
+  poke: [...n.poke], told: [...n.told], no: [...n.no], earlier: [...n.earlier], behind: [...n.behind], round: [...n.round], forgotten: [...n.forgotten], left: [...n.left],
   msgs: n.msgs.map((m) => ({ ...m, answer: m.answer && ("over" in m.answer ? m.answer : { ...m.answer, rows: m.answer.rows.map((r) => ({ ...r })) }) })),
 });
 
