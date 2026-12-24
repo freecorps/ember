@@ -429,11 +429,17 @@ const { results, status, loadMore } = useUIMessages(api.chat.listThreadMessages,
 The save that ends a reply deletes its stream, in the same transaction. The hooks read messages and streams by two
 queries, and show a reply once and never shorter than it was, whichever of the two answers first, also after a reconnect.
 They tell from the field `stream` of a message (`{ streamId, live }`): **a query that maps the messages has to leave it
-there**. Two cases are left, both of a reply that had gone on after another reply to the same prompt, after a reconnect.
-With the field, when its messages are on two pages, its first step may show twice until the second page is answered. Without
-it, over UI messages, its end may show twice for up to 5 seconds. And a reply that your query leaves out (a failed one, in
-a list of those that ended well) looks like one that is late: the hooks show what its stream had said for up to 5 seconds
-more.
+there**. What is left, first of a reply that goes on after another reply to the same prompt (from a tool's result, say):
+
+- With the field, after a reconnect, when its messages are on two pages: its first step may show twice until the second
+  page is answered.
+- Without it, over UI messages, for a client that missed all versions between the two replies: the first one shows as
+  still being written for up to 5 seconds, or until the second one ends. No text shows twice.
+- Without it, over UI messages, from a query that also leaves out the replies being written: its end shows twice for up
+  to 5 seconds.
+
+And a reply that your query leaves out (a failed one, in a list of those that ended well) looks like one that is late:
+the hooks show what its stream had said for up to 5 seconds more.
 
 `useStreamingUIMessages` and `useStreamingThreadMessages` show only what is being written, for an app with a list of its
 own: a reply is not theirs any more as soon as it ends.
@@ -476,7 +482,7 @@ What is not as in Convex:
 | `DeltaStreamer`, `useStreamingText` | a stream of your own, beside any message | not here (a type error): a stream is of a reply that is saved. `saveStreamDeltas` with `saveMessages: "none"` is refused; without a thread it does nothing, as in Convex |
 | `saveStreamDeltas` of a `streamObject` | a type error | the same, and refused when it is given anyway |
 | A part of a stream over 256 KB, or over what one document of your project holds (`documentSize`) | in the stream; files and large tool results in file storage | not in the stream: its message has it when the step is saved. If the reply is stopped before that, it is lost. The same for one that is no JSON (a circle, a function) |
-| A reply that is stopped, or whose action died: what it had said since its last saved step | saved, as failed | the same, up to 512 KB a message; of more, nothing. A tool call whose input had not all come is not kept, nor what a message cannot hold (a field that starts with `$`), with all after it |
+| A reply that is stopped, or whose action died: what it had said since its last saved step | saved, as failed | the same, up to 512 KB a message; of more, nothing. A tool call whose input had not all come is not kept, nor what a message cannot hold (a field that starts with `$`). Of a message with such a call its text is kept, and its reasoning and its other calls are lost, with all after it |
 | `abortStream` by its order | stops the streams | the same: a generation there without `saveStreamDeltas` goes on. End that one with `finalizeMessage` |
 | `useSmoothText` | 128 characters a second at first, then the text's own rate | that of `@freecorps/ember-agent/react`: 256 a second, faster when it is over a second behind |
 | A tool with `needsApproval`, `toolApproval` | asks the user | refused, until approvals are here |

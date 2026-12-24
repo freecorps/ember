@@ -164,22 +164,33 @@ export function deleteChunks(ctx: Ctx, ids: string[]) {
   }
   if (left.length) ctx.scheduler.runAfter(0, "streams:_deleteChunks", { ids: left });
 }
-/** Ends a stream and deletes it. With `keep`, the messages of the steps that no save has: what they had said, if it can be read. */
-export function endStream(ctx: Ctx, streamId: string, keep: boolean): ReturnType<typeof messagesOf> {
+/**
+ * Ends a stream and deletes it. With `keep`, the messages of the steps that no save has: what they had said. `all`: it
+ * could be read, to its end.
+ */
+export function endStream(ctx: Ctx, streamId: string, keep: boolean): { said: ReturnType<typeof messagesOf>; all: boolean } {
+  const nothing = { said: [], all: true };
   const s = streamAt(ctx, streamId);
-  if (!s) return [];
+  if (!s) return nothing;
   const c = tailOf(ctx, streamId);
   db(ctx).delete(s._id);
-  if (!c) return [];
+  if (!c) return nothing;
   if (c.tail.job) ctx.scheduler.cancel(c.tail.job);
   const from = c.tail.steps[c.tail.saved];
   // Each step begins a delta.
-  const deltas = keep && from !== undefined ? [...deltasFrom(ctx, c, from, (read) => read || fitting(ctx) >= 5)] : [];
+  const deltas: Delta[] = [];
+  let all = true;
+  if (keep && from !== undefined) {
+    const read = deltasFrom(ctx, c, from, (read) => read || fitting(ctx) >= 5);
+    let next = read.next();
+    for (; !next.done; next = read.next()) deltas.push(next.value);
+    all = next.value;
+  }
   deleteChunks(ctx, [c._id, ...c.tail.full.map(([id]) => sibling(c._id, "streamChunks", id))]);
   try {
-    return messagesOf(reduceChunks(NOTHING, deltas.flatMap(partsOf)).parts);
+    return { said: messagesOf(reduceChunks(NOTHING, deltas.flatMap(partsOf)).parts), all };
   } catch {
-    return [];
+    return { said: [], all: false };
   }
 }
 export const chunkJson = (parts: unknown): string => encodeJson(parts as never);

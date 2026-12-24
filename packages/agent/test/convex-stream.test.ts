@@ -317,6 +317,20 @@ describe("a stream that says what cannot be stored", () => {
     expect(rowsOf(id)).toEqual([["assistant", "failed", "", ""]]);
     expect(left()).toEqual(NONE);
   });
+  it("one that cannot be read has failed, also when it is ended by hand as one that ended well", () => {
+    const { id, streamId } = stuck();
+    run((ctx) => ctx.runMutation(c.streams.append, { streamId, start: 7, end: 8, parts: "[{", steps: [] }));
+    run((ctx) => ctx.runMutation(c.messages.finalizeMessage, { messageId: docs(id).at(-1)!._id, result: { status: "success" } }));
+    expect(rowsOf(id)).toEqual([["assistant", "failed", "", ""]]);
+    expect(docs(id)[1]!.error).toBe("agent: not all of what the reply had said could be stored");
+    expect(left()).toEqual(NONE);
+  });
+  it("one of more than a transaction reads has failed as well, with what it began with", () => {
+    const { id, streamId } = stuck({ q: "x" }, "found");
+    for (let i = 7; i < 47; i++) run((ctx) => ctx.runMutation(c.streams.append, { streamId, start: i, end: i + 1, parts: JSON.stringify([{ type: "data-x", transient: true, data: "x".repeat(250 * 1024) }]), steps: [] }));
+    run((ctx) => ctx.runMutation(c.messages.finalizeMessage, { messageId: docs(id).at(-1)!._id, result: { status: "success" } }));
+    expect(rowsOf(id)).toEqual([["assistant", "failed", TEXT, "text,tool-call"], ["tool", "failed", "", "tool-result"]]);
+  });
   it("one that ended well by hand is a success when all of it is kept", () => {
     const { id } = stuck({ q: "x" }, "found");
     run((ctx) => ctx.runMutation(c.messages.finalizeMessage, { messageId: docs(id).at(-1)!._id, result: { status: "success" } }));

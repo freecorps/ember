@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { sorted, toUIMessages, type MessageDoc, type StreamMessage, type UIMessage } from "../src/convex.ts";
 import { advance, combineUIMessages, cursorsOf, forget, heldOf, liveDocs, liveMessage, mergeUIMessages, nothingLive, shownOf, withoutStreamed, type LiveRow, type LiveState } from "../src/convex/live.ts";
-import { answerOf, botOf, call, fresh, left, on, record, replies, said, thread, TWO_STEPS, type Version } from "./convex-versions.ts";
+import { answerOf, botOf, call, fresh, left, on, prompt, record, replies, said, thread, TWO_STEPS, type Version } from "./convex-versions.ts";
 
 beforeEach(fresh);
 const NOW = { saveStreamDeltas: { throttleMs: 0 } };
@@ -62,6 +62,22 @@ function inOrder(all: string, part: string) {
   return i === part.length;
 }
 
+/** Two replies to one prompt: the second is asked for while the first is written. */
+const askedAgain = (threadId: string, text: string) =>
+  record(threadId, async (ctx) => {
+    const ask = (said: any, args: object) => botOf([[said]]).streamText(ctx, { threadId }, args as never, NOW).catch(() => undefined);
+    const promptMessageId = prompt(threadId, "go");
+    let n = 0;
+    let second: Promise<unknown> | undefined;
+    const { write } = on;
+    on.write = (name) => {
+      if (name.endsWith("streams:append") && ++n === 6) second = ask(said("Another answer, here."), { promptMessageId });
+      return write(name);
+    };
+    await ask(said(`${text}Done and done.`), { promptMessageId });
+    await second;
+  });
+
 describe.each<[string, Query]>([
   ["UI messages", { docs: false, mapped: false }],
   ["message docs", { docs: true, mapped: false }],
@@ -72,9 +88,11 @@ describe.each<[string, Query]>([
    * Walks through `versions` with a random subset of the subscriptions answered each time: nothing shown is ever less.
    * From nothing, or from `all` at one version. `apart`: each of the two pages of messages too, from when the older one
    * ended where it does. (Not where a stream goes on after another reply of its order: a page that is behind the other
-   * can then show its first step beside it, until it is not.)
+   * can then show its first step beside it, until it is not.) `steady`: from nothing, and each version answered to all.
+   * `most`: the replies of an order.
    */
-  function walk(threadId: string, versions: Version[], seed: number, from: "nothing" | "all" | "apart" = "nothing") {
+  function walk(threadId: string, versions: Version[], seed: number, from: "nothing" | "all" | "apart" | "steady" = "nothing", most = 1) {
+    const steady = from === "steady";
     const apart = from === "apart";
     // Of a stream before the one that goes on, what is missing comes with its messages: between what is shown.
     const starts = (all: string, part: string) => (from === "all" ? inOrder(all, part) : all.startsWith(part));
@@ -85,14 +103,15 @@ describe.each<[string, Query]>([
     const end = replies(toUIMessages(last));
     let shown: ReturnType<typeof replies> = {};
     let v = Math.floor(rnd() * versions.length * 0.7);
-    if (from !== "nothing") {
+    if (steady) v = 0;
+    else if (from !== "nothing") {
       if (apart) v = Math.max(v, versions.findIndex((x) => x.docs.some((m) => m._id === at._id)));
       client.see(v, ALL);
       client.render();
       client.see(v, ALL);
       shown = replies(client.render());
     }
-    const together = seed % 5 === 0;
+    const together = steady || seed % 5 === 0;
     for (;;) {
       const which = { page: together || rnd() < 0.4, older: rnd() < 0.4, list: together || rnd() < 0.4, deltas: together || rnd() < 0.4 };
       const over = v === versions.length - 1;
@@ -113,12 +132,13 @@ describe.each<[string, Query]>([
         }
         for (const [o, r] of Object.entries(now)) {
           expect(starts(end[Number(o)]!.text, r.text), `${where}: ${JSON.stringify(r.text)}`).toBe(true);
-          expect(r.messages, where).toBe(1);
+          expect(r.messages, where).toBeGreaterThan(0);
+          expect(r.messages, where).toBeLessThanOrEqual(most);
         }
         shown = now;
       }
       if (over) break;
-      v = Math.min(versions.length - 1, v + 1 + Math.floor(rnd() * (seed % 3 === 0 ? 8 : 2)));
+      v = Math.min(versions.length - 1, v + 1 + (steady ? 0 : Math.floor(rnd() * (seed % 3 === 0 ? 8 : 2))));
     }
     client.see(versions.length - 1, ALL);
     expect(replies(client.render())).toEqual(end);
@@ -154,8 +174,7 @@ describe.each<[string, Query]>([
     for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed);
   });
 
-  // A UI message of both does not say where the second one begins without `stream`: that one shows twice, README.
-  it.skipIf(query.mapped && !query.docs)("nor of one that goes on after another in its order", async () => {
+  it("nor of one that goes on after another in its order", async () => {
     const threadId = thread();
     const one = botOf(TWO_STEPS, { maxSteps: 1 });
     const two = botOf([[said("Once more, then."), call("b")], [said("It is here.")]]);
@@ -167,7 +186,18 @@ describe.each<[string, Query]>([
       ["user", 0, "go"],
       ["assistant", 0, "Let me look, now. Once more, then. It is here."],
     ]);
+    walk(threadId, versions, 0, "steady");
+    // A UI message of both does not say where the second one begins without `stream`: a client that has to have seen it, README.
+    if (query.mapped && !query.docs) return;
     for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed, "all");
+  });
+
+  it("nor of one that is asked again while it is written", async () => {
+    const threadId = thread();
+    const versions = await askedAgain(threadId, "It is here, and there. ");
+    expect(toUIMessages(versions.at(-1)!.docs).map((m) => [m.status, m.text])).toEqual([["success", "go"], ["failed", expect.stringMatching(/^It is here/)], ["success", "Another answer, here."]]);
+    walk(threadId, versions, 0, "steady", 2);
+    for (let seed = 0; seed < 300; seed++) walk(threadId, versions, seed, "all", 2);
   });
 
   it("nor of one that is stopped", async () => {
@@ -203,7 +233,7 @@ describe("a reader whose app says its messages in its own way", () => {
     ["only those, without stream", (docs) => each(() => ({}))(success(docs))],
   ];
   const DONE = "It is here, and there. ";
-  const again: Array<[string, (threadId: string) => Promise<Version[]>]> = [
+  const again: Array<[string, (threadId: string) => Promise<Version[]>, replies?: number]> = [
     ["a reply with a tool", (threadId) => record(threadId, (ctx) => botOf([[{ type: "reasoning", text: "hm. " }, said("Let me look, now. "), call("a")], [said(DONE)]]).streamText(ctx, { threadId }, { prompt: "go" }, NOW))],
     ["one whose start is in its prompt", (threadId) => record(threadId, (ctx) => botOf([[said(`${DONE}Done and done.`)]]).streamText(ctx, { threadId }, { prompt: `say: ${DONE}` }, NOW))],
     [
@@ -228,8 +258,17 @@ describe("a reader whose app says its messages in its own way", () => {
           await botOf([[said(DONE)]]).streamText(ctx, { threadId }, { promptMessageId: r.promptMessageId, regenerate: true }, NOW);
         }),
     ],
+    [
+      "one that goes on after another",
+      (threadId) =>
+        record(threadId, async (ctx) => {
+          const r = await botOf([[said("Let me look, now. "), call("a")]], { maxSteps: 1 }).streamText(ctx, { threadId }, { prompt: "go" }, NOW);
+          await botOf([[said("Once more, then. ")]]).streamText(ctx, { threadId }, { promptMessageId: r.savedMessages!.at(-1)!._id }, NOW);
+        }),
+    ],
+    ["one that is asked again while it is written", (threadId) => askedAgain(threadId, DONE), 2],
   ];
-  describe.each(again)("%s", (_, make) => {
+  describe.each(again)("%s", (what, make, replies = 1) => {
     it.each(maps)("%s: one reply at a time, and at its end the app's version, at once", async (name, map) => {
       const threadId = thread();
       const versions = await make(threadId);
@@ -239,11 +278,16 @@ describe("a reader whose app says its messages in its own way", () => {
         const rows = map(v.docs);
         for (let j = 0; j < 4; j++) s = advance(s, { listed: v.list, answer: answerOf(v, cursorsOf(s)), rows, at: 0 });
         const shown = mergeUIMessages("t", rows, shownOf(s));
-        expect(shown.filter((m) => m.role === "assistant").length, `version ${i}`).toBeLessThanOrEqual(1);
+        expect(shown.filter((m) => m.role === "assistant").length, `version ${i}`).toBeLessThanOrEqual(replies);
         if (shownOf(s).length) streamed++;
+        // The one before it is what its messages say, as soon as they do.
+        const ended = combineUIMessages(sorted(rows)).filter((m) => m.role === "assistant" && m.status === "failed");
+        expect(shown.filter((m) => m.status === "failed"), `version ${i}`).toEqual(ended);
         if (v.list.length) continue;
         // One that ended badly is in no list of those that ended well: held, as its messages may only be late.
         if (name.startsWith("only") && !rows.some((m) => m.role === "assistant")) continue;
+        // Nor does one say that a reply went on after another, when it names no stream either: README.
+        if (name === "only those, without stream" && what === "one that goes on after another") continue;
         expect(shown, `version ${i}`).toEqual(combineUIMessages(sorted(rows)));
       }
       expect(streamed).toBeGreaterThan(3);
@@ -273,6 +317,16 @@ describe("a stream beside its messages", () => {
     // A step that is saved, and the next one's row: it goes on.
     expect(shownOf(advance(s, { listed: [], rows: [row(0, 1, "success"), row(0, 3, "pending")], at: 0 }))).toHaveLength(1);
     expect(shownOf(advance(s, { listed: [], rows: [row(0, 1, "success")], at: 0 }))).toEqual([]);
+  });
+  it("that went on after another, in an app whose query does not say so: the row of both has it, once it was seen open", () => {
+    const s = having([info("s2", 0, 3)], [row(0, 1, "pending")]);
+    expect(shownOf(advance(s, { listed: [], rows: [row(0, 1, "pending")], at: 0 }))).toHaveLength(1);
+    expect(shownOf(advance(s, { listed: [], rows: [row(0, 1, "success")], at: 0 }))).toEqual([]);
+    // Not seen open while it was listed: the row may be of the first one only.
+    const behind = advance(having([info("s2", 0, 3)]), { listed: [], rows: [row(0, 1, "pending")], at: 0 });
+    expect(shownOf(advance(behind, { listed: [], rows: [row(0, 1, "success")], at: 0 }))).toHaveLength(1);
+    const late = advance(having([info("s2", 0, 3)], [row(0, 1, "success")]), { listed: [], rows: [row(0, 1, "success")], at: 0 });
+    expect([shownOf(late).length, heldOf(late)]).toEqual([1, ["s2"]]);
   });
   it("whose messages the app's query leaves out is held, then forgotten", () => {
     const s = advance(having([info("s1", 0, 1)]), { listed: [], rows: [], at: 0 });

@@ -2,7 +2,7 @@
 // tests of what a reader makes of them.
 import { actionGeneric, componentsOf, defineApp, defineSchema, mutationGeneric, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
 import { jsonSchema } from "ai";
-import { Agent, agent, createThread, createTool, listMessages, listStreams, mockModel, syncStreams, type AgentComponent, type MessageDoc, type StreamDelta, type StreamMessage, type UIMessage } from "../src/convex.ts";
+import { Agent, agent, createThread, createTool, listMessages, listStreams, mockModel, saveMessage, syncStreams, type AgentComponent, type MessageDoc, type StreamDelta, type StreamMessage, type UIMessage } from "../src/convex.ts";
 import { harness } from "./harness.ts";
 
 const app = defineApp().use(agent);
@@ -20,6 +20,8 @@ export function fresh() {
 }
 const run = <R>(f: (ctx: MutationCtx) => R): R => ((op = f), h.mutate("api:mutate", {}) as R);
 export const thread = () => run((ctx) => createThread(ctx, c));
+/** Saves a prompt; its id. */
+export const prompt = (threadId: string, prompt: string) => run((ctx) => saveMessage(ctx, c, { threadId, prompt })).messageId;
 /** The rows of the two tables of streams. */
 export const left = () => ["streams", "streamChunks"].map((t) => h.sql(`SELECT "_id" FROM "agent$${t}"`).length);
 
