@@ -102,6 +102,8 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/directory-instance.test.ts": 2.5,
   "test/codegen-http.test.ts": 2.5,
   "test/preflight.test.ts": 2.4,
+  "test/migrate-client-app.test.ts": 35,
+  "test/migrate-client.test.ts": 12,
   "test/worker.test.ts": 2.2,
   "test/codegen-union.test.ts": 2.1,
   "test/sso.test.ts": 2.1,

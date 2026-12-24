@@ -1,0 +1,10 @@
+{
+  "name": "@notes/web",
+  "dependencies": {
+    "@convex-dev/react-query": "0.1.0",
+    "@notes/backend": "workspace:*",
+    "@tanstack/react-query": "^5.90.0",
+    "convex": "1.52.0",
+    "react": "19"
+  }
+}

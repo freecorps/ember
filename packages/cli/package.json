@@ -58,15 +58,25 @@
     "typescript": "^5.9.3"
   },
   "devDependencies": {
+    "@convex-dev/react-query": "0.1.0",
     "@freecorps/ember-agent": "workspace:*",
+    "@freecorps/ember-convex-compat": "workspace:*",
+    "@freecorps/ember-react": "workspace:*",
     "@freecorps/ember-dashboard": "workspace:*",
     "@freecorps/ember-expo-updates": "workspace:*",
     "@freecorps/ember-migrations": "workspace:*",
     "@freecorps/ember-rate-limit": "workspace:*",
+    "@freecorps/ember-react-query": "workspace:*",
     "@freecorps/ember-testing": "workspace:*",
     "@freecorps/ember-workpool": "workspace:*",
+    "@tanstack/react-query": "5",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "19",
     "convex": "1.52.0",
     "convex-helpers": "0.1.140",
+    "happy-dom": "^21.0.4",
+    "react": "19",
+    "react-dom": "19",
     "wrangler": "^4.157.0"
   },
   "peerDependencies": {
