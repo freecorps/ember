@@ -2,6 +2,7 @@
 // a module's name is ever replaced.
 
 import ts from "typescript";
+import { compatModule, type Native, nativeOf } from "./native.ts";
 import { moduleOf, type Resolver, type Through } from "./find.ts";
 import { BACKEND, CLIENT_MODULES, isConvex, isHarness, LEFT, MODULES, NAME_HINTS, packageOf } from "./names.ts";
 
@@ -40,6 +41,8 @@ export interface FileResult {
   line: number;
   /** Packages that work with Convex's own client, with the line that imports each. */
   wrappers: Map<string, number>;
+  /** `--native`: what the file takes of the compat package, before and after. Its needs are not in `needs`. */
+  native?: Native;
 }
 
 /** What the modules of `_generated` give a client on Ember. */
@@ -195,6 +198,7 @@ export interface Context {
   uploads: ReadonlySet<string>;
   /** Modules of the functions folder that work over `convex-test`. */
   harnesses: ReadonlySet<string>;
+  native?: boolean;
 }
 
 const TEXTS: ReadonlyArray<readonly [RegExp, string, string]> = [
@@ -248,7 +252,10 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
     }
   };
   const whole = (u: (typeof known)[number], to: string) => find(u.node, "review", "whole-module", `takes \`${u.specifier}\` as a whole: a name that \`${to}\` does not have is missing without a word if nothing type-checks it`);
+  const compat: Parameters<typeof nativeOf>[1][number][] = [];
   for (const u of known) {
+    const from = cx.native && u.module === undefined && !u.stays && (u.theirs || !isConvex(u.specifier)) ? compatModule(u.specifier) : undefined;
+    if (from) compat.push({ node: u.node, from, names: u.open ? undefined : u.names, mock: !!u.mock, fromConvex: u.theirs });
     if (u.module !== undefined || u.theirs) {
       const lib = u.theirs ? MODULES[u.specifier] : undefined;
       const names = lib?.names ?? (u.module === undefined ? undefined : GENERATED[u.module]);
@@ -291,7 +298,7 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
       if (u.open && names) whole(u, to);
       if (lib) {
         r.moved.add(u.specifier);
-        for (const n of lib.needs) r.needs.add(n);
+        if (!from) for (const n of lib.needs) r.needs.add(n);
       }
     } else if (u.resolved === undefined && /(^|\/)_generated\/(api|dataModel|server)(\.js)?$/.test(u.specifier)) find(u.node, "manual", "unresolved", `\`${u.specifier}\` stays: it resolves to no file. Install the dependencies first, and give \`tsconfig.json\` the aliases that the bundler has`);
     else if (u.resolved !== undefined && /[/\\]_generated[/\\](api|dataModel|server)\.[a-z.]+$/.test(u.resolved) && !cx.resolver.ofEmber(u.resolved)) {
@@ -302,6 +309,7 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
       if (!r.wrappers.has(name) && cx.resolver.dependsOnConvex(name, file)) r.wrappers.set(name, sf.getLineAndCharacterOfPosition(u.node.getStart(sf)).line + 1);
     }
   }
+  if (cx.native) r.native = nativeOf(sf, compat);
   for (const n of computed) find(n, "manual", "computed", "the name of a module of Convex's is put together at run time: it stays");
   for (const d of sf.typeReferenceDirectives) if (isConvex(d.fileName)) r.findings.push({ line: sf.getLineAndCharacterOfPosition(d.pos).line + 1, severity: "manual", code: "module", message: `\`/// <reference types="${d.fileName}" />\` stays` });
 

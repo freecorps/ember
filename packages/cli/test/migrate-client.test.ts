@@ -378,6 +378,17 @@ describe("leaves to a person", () => {
       expect(r.files.map((f) => f.file)).toEqual(["lib/away.ts", "src/Board.tsx", "src/deep.ts", "src/shared.ts"]);
     });
 
+    test("also when the test comes to it before the file that makes it the app's", () => {
+      const values = 'import { ConvexError } from "convex/values";\n';
+      const r = run({
+        "src/a.test.ts": 'import { convexTest } from "convex-test";\nimport "./deep";\nimport "./shared";\n',
+        "src/deep.ts": values,
+        "src/shared.ts": `import "./deep";\n${values}`,
+        "src/main.ts": 'import "./shared";\n',
+      });
+      expect(r.files.map((f) => f.file)).toEqual(["src/deep.ts", "src/shared.ts"]);
+    });
+
     test("one that runs on Ember's `convex-test` already is a file like any other", () => {
       const r = run({ "tests/a.test.ts": 'import { convexTest } from "@freecorps/ember-testing/convex-test";\nimport { api } from "../convex/_generated/api";\n' });
       expect([r.items, r.files]).toEqual([[], [{ file: "tests/a.test.ts", imports: 1 }]]);
@@ -533,7 +544,9 @@ describe("the run", () => {
       expect(JSON.parse(readFileSync(join(cwd, "r.json"), "utf8"))).toMatchObject({ files: [{ file: "src/a.tsx", imports: 2 }], findings: [] });
       expect(readFileSync(report, "utf8")).toContain("`package.json` got `@freecorps/ember-convex-compat`");
       expect(migrateClientCommand([...args, "--check"])).toBe(0);
-      expect(() => migrateClientCommand(["convex-client", "--native"])).toThrow("not there yet");
+      commit(cwd);
+      expect(migrateClientCommand([...args, "--native", "--json", join(cwd, "r.json")])).toBe(0);
+      expect(JSON.parse(readFileSync(join(cwd, "r.json"), "utf8"))).toHaveProperty("holds");
       expect(() => migrateClientCommand(["convex-client", "src"])).toThrow("usage");
     } finally {
       for (const m of [log, error, at]) m.mockRestore();

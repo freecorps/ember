@@ -52,6 +52,7 @@
         "@freecorps/ember-workpool",
         "convex-helpers",
         "@freecorps/ember-convex-compat",
+        "@freecorps/ember-react",
         "@freecorps/ember-react-query",
         "@convex-dev/react-query",
         "@tanstack/react-query"

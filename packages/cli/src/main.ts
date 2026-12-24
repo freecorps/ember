@@ -76,11 +76,13 @@ Commands:
                                           First checks the libraries the functions import (and package.json) against
                                           what runs in an Ember action (workerd + nodejs_compat) and warns; --strict
                                           fails, converting nothing, when a function imports one that does not run
-  migrate convex-client [--src dir]... [--convex convex] [--ember ember] [--dry-run] [--check] [--force] [--report file.md] [--json file.json]
+  migrate convex-client [--src dir]... [--convex convex] [--ember ember] [--native] [--dry-run] [--check] [--force] [--report file.md] [--json file.json]
                                           After migrate convex and codegen: moves the clients' imports to
                                           @freecorps/ember-convex-compat and to the Ember functions folder, in
                                           place, and lists what it does not know. Without --src: everything here
-                                          but the functions folders. Refuses files with uncommitted changes
+                                          but the functions folders. --native goes on, now or later: names that
+                                          Ember's own packages have the same come from there, and the report says
+                                          what holds the others. Refuses files with uncommitted changes
                                           (--force). --check writes nothing and fails while anything is left
   mcp [--allow-env name ...] [--allow-run name ...]
                                           MCP server on stdio for coding agents: tools schema, functions, types,

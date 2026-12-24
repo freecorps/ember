@@ -5,7 +5,8 @@ changes its imports and keeps its components.
 
 It is a step, not a destination: the package adds bytes and hides what Ember's own names give you (a shard per call,
 typed errors, offline). When the app runs on Ember, move to [`@freecorps/ember-react`](../react) and
-[`@freecorps/ember-react-query`](../react-query) at your own pace: both work side by side, under one provider.
+[`@freecorps/ember-react-query`](../react-query) at your own pace: both work side by side, under one provider
+("Leaving this package", below).
 
 ```sh
 npm install @freecorps/ember-convex-compat
@@ -157,6 +158,35 @@ Minified and gzip, over the same app written with Ember's names. `test/bundle.te
 | `/react-query`, over `@freecorps/ember-react-query` | 0.8 KiB, and 1.0 KiB for the HTTP client of a server render |
 
 An app pays only for what it imports.
+
+## Leaving this package
+
+1. **Let the codemod take what is the same.** `ember migrate convex-client --native`, at the move from Convex or any time
+   after it, imports these from Ember's own packages and splits an import where only some of its names move:
+
+   | From | To | Names |
+   |---|---|---|
+   | `/react` | `@freecorps/ember-react` | `useQuery` where it is called with a function of an imported `api`; `useMutation` where its result is just called |
+   | `/values` | `@freecorps/ember-values` | `v`, `compareValues`, `Infer`, `GenericId` and the types of validators |
+   | `/server` | `@freecorps/ember-client` | `getFunctionName`, `FunctionArgs`, `FunctionReturnType`, `FunctionType`, `PaginationOptions`, `PaginationResult` |
+
+   It makes the use of this package smaller, and does not remove it: the client and its provider stay. The report says
+   how much moved, and lists by reason what holds the app here. A name that a test mocks stays in the files that the test
+   imports: the report names the tests that hold the most. A second run changes nothing.
+2. **Take the other names one by one**, still below `ConvexProvider`:
+   - `useAction`: Ember's rejects without a connection, and does not wait for one.
+   - `usePaginatedQuery`: Ember's `loadMore` stays the same function. An effect that lists it to load the next page has to
+     list `status` or `results` too.
+   - `useMutation(ref).withOptimisticUpdate(...)`: the update writes to Ember's store, which has more methods and other
+     types. `FunctionReference` and `useQueries` have other types too.
+   - `e instanceof ConvexError`: `isAppError(e)` of `@freecorps/ember-client`.
+3. **Change the client last, all at once:** `ConvexReactClient` to `EmberClient({ url, auth })`, `ConvexProvider` and
+   `ConvexProviderWithAuth` to `EmberProvider`, `useConvexAuth` to `watchAuth(client)`, and React Query to
+   `EmberQueryClient` and `emberQuery` (its cache starts empty: the keys are others). Two things end with this client:
+   - A result is the app's own copy. Ember's is shared by all who show it: copy it before you change it in place
+     (`rows.toReversed()`, not `rows.reverse()`).
+   - An argument that Convex refuses is refused. Ember's client sends a `Date` or a `Map` as `{}`
+     ([#691](https://github.com/freecorps/ember/issues/691)).
 
 ## License
 

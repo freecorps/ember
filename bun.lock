@@ -357,6 +357,7 @@
         "@freecorps/ember-expo-updates": "workspace:*",
         "@freecorps/ember-migrations": "workspace:*",
         "@freecorps/ember-rate-limit": "workspace:*",
+        "@freecorps/ember-react": "workspace:*",
         "@freecorps/ember-react-query": "workspace:*",
         "@freecorps/ember-testing": "workspace:*",
         "@freecorps/ember-workpool": "workspace:*",

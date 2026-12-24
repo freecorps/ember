@@ -69,6 +69,38 @@ export const MODULES: Readonly<Record<string, Moved>> = {
   },
 };
 
+/**
+ * `--native`: the names that are the same in Ember's own packages. The compat package's tests hold them to it
+ * (packages/convex-compat/test/native.test.tsx: the same component over both; native.typecheck.ts: the types).
+ */
+export const NATIVE: Readonly<Record<string, { to: string; names: ReadonlySet<string> }>> = {
+  // (And only in the forms that ./native.ts knows.)
+  "convex/react": { to: "@freecorps/ember-react", names: list("useMutation useQuery") },
+  "convex/server": { to: "@freecorps/ember-client", names: list("getFunctionName FunctionArgs FunctionReturnType FunctionType PaginationOptions PaginationResult") },
+  "convex/values": {
+    to: "@freecorps/ember-values",
+    names: list(`
+      compareValues v
+      GenericId GenericValidator Infer ObjectType PropertyValidators VAny VArray VBoolean VBytes VFloat64 VId VInt64
+      VLiteral VNull VObject VOptional VRecord VString VUnion Validator`),
+  },
+};
+
+/** Why the other names of the compat package stay on it. */
+export const HOLDS: ReadonlyArray<readonly [names: ReadonlySet<string>, reason: string]> = [
+  [list("AuthLoading AuthRefreshing Authenticated ConvexProvider ConvexProviderWithAuth ConvexReactClient Unauthenticated useConvex useConvexAuth useConvexConnectionState AuthTokenFetcher ConvexAuthState ConvexReactClientOptions ConnectionState MutationOptions QueryOptions Watch"), "the client, its provider and the session: the last step, for the whole app at once"],
+  [list("useAction ReactAction"), "waits for a connection; Ember's `useAction` rejects without one"],
+  [list("usePaginatedQuery PaginatedQueryArgs PaginatedQueryItem PaginatedQueryReference PaginationStatus UsePaginatedQueryResult UsePaginatedQueryReturnType"), "gives a new `loadMore` with each page, and an effect that lists it runs again; Ember's stays the same function"],
+  [list("useQueries RequestForQueries"), "gives answers of type `any`; Ember's are typed, with the error and `undefined`"],
+  [list("useQuery_experimental UseQueryResult"), "has other states than Ember's `useQueryState`"],
+  [list("usePreloadedQuery Preloaded"), "keeps the server's value on the screen for the first user who signs in"],
+  [list("insertAtBottomIfLoaded insertAtPosition insertAtTop optimisticallyUpdateValueInPaginatedQuery OptimisticLocalStore OptimisticUpdate ReactMutation"), "optimistic updates write to Convex's store; Ember's has other types"],
+  [list("ConvexHttpClient HttpMutationOptions"), "Ember has no client of this shape: `mutateOverHttp`, or an `EmberClient`"],
+  [list("ConvexError"), "`instanceof ConvexError` tells the app's own errors; Ember's way is `isAppError`"],
+  [list("FunctionReference AnyApi ArgsAndOptions FunctionVisibility OptionalRestArgs OptionalRestArgsOrSkip anyApi makeFunctionReference JSONValue NumericValue OptionalProperty Value"), "its type is another one than Ember's"],
+  [list("ConvexQueryClient convexAction convexQuery useConvexAction useConvexMutation useConvexPaginatedQuery useConvexQueries useConvexQuery ConvexQueryClientOptions"), "React Query: the keys of its cache change, so all of it moves at once"],
+];
+
 /** What to do with a name that is not on its module's list. */
 export const NAME_HINTS: Readonly<Record<string, string>> = {
   ConvexClient: "use `EmberClient` of `@freecorps/ember-client`",

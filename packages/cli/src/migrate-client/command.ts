@@ -20,13 +20,13 @@ export function migrateClientCommand(argv: string[]): number {
       native: { type: "boolean" },
     },
   });
-  if (positionals.length !== 1) throw new Error("usage: ember migrate convex-client [--src dir]... [--convex convex] [--ember ember] [--dry-run] [--check] [--force] [--report file.md] [--json file.json]");
-  if (values.native) throw new Error("--native is not there yet: the imports move to the compat package, and Ember's own names work beside it");
+  if (positionals.length !== 1) throw new Error("usage: ember migrate convex-client [--src dir]... [--convex convex] [--ember ember] [--native] [--dry-run] [--check] [--force] [--report file.md] [--json file.json]");
   const r = migrateClient({
     ...(values.src ? { src: values.src } : {}),
     ...(values.convex !== undefined ? { convex: values.convex } : {}),
     ...(values.ember !== undefined ? { ember: values.ember } : {}),
     ...(values.force ? { force: true } : {}),
+    ...(values.native ? { native: true } : {}),
     // `--check` says whether there is anything left to do. It does none of it.
     dryRun: !!(values["dry-run"] || values.check),
   });
