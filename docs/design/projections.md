@@ -1,6 +1,6 @@
 # Projections: `defineProjection`
 
-Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **B2**, the runtime and `emberTest`, **and B3**, `ember deploy`, `ember dev` and `ember index` (contracts.md "Projections"). Costs are *expected* until measured.
+Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **B2**, the runtime and `emberTest`, **B3**, `ember deploy`, `ember dev` and `ember index` (contracts.md "Projections"), **and B4a**, the named target of §2.1 without its generated types and its status in the CLI (`packages/server/src/projection-{hop,feed,target}.ts`, `packages/runtime/src/projection-puller.ts`). Costs are *expected* until measured.
 
 A projection keeps one small computed row per tenant where a console can list and sort them, without reading every tenant.
 
@@ -21,7 +21,7 @@ export const orgSummary = defineProjection("orgSummary", {
 | # | Decision |
 |---|---|
 | P1 | **One row per source shard goes to buckets**, not to `global:main`. Upserts of every active tenant into one object is the load that #218 removed from the catalog. Read from actions with `ctx.directory.projection(orgSummary).get / getMany / list`; every answer says `complete`, as `ctx.directory.lookup`. |
-| P2 | **A named target is the second form, and part of #249** (B4): `to: "global:main"` first. Its rows are an ordinary read-only table, read reactively. This is what the issue's first criterion and its DX contract ask for, for a **bounded** number of rows: `maxRows` is enforced at the target, and a source that is refused shows the error in `inspect`. |
+| P2 | **A named target is the second form, and part of #249** (B4, §2.1): `to: "global:main"` first. Its rows are an ordinary read-only table, read reactively. This is what the issue's first criterion and its DX contract ask for, for a **bounded** number of rows: `maxRows` is enforced at the target. **A row that is refused shows in `ember index status` and in a log line of `global:main`**, not in the source's `inspect`: the source sends to its bucket, which has the row. |
 | P3 | `map` reads the shard's state, not a change: one run covers many changes. It is synchronous and read-only, with a query's limits and **no clock**. "Overdue" has to come from a row that changes (`.due()`, #247), or it goes stale with no write to show it. |
 | P4 | A read of a table that `from` does not name throws: it would go stale silently. So does a read of `env`, a public var too, and the ESLint rule for clocks and randomness covers `map`, and `fetch()` too, whose request would go out at every run. A `.replicated()` table is refused in `from`: one change to it would make every shard send its row. |
 | P5 | What is sent is the whole value with the commit's version, never an increment. A repeated or late call changes nothing. |
@@ -91,11 +91,106 @@ loses the mark, and holds another nonce of its own by then: the call is `held` a
 | projection removed | old rows | withdrawn, then swept |
 | tenant deleted: its rows | its row, **in clear**, for a window and a call | the shard says "no row"; `forget` deletes it at once |
 | tenant deleted: its shard's storage | its row, **in clear** | `forget` deletes it; else the next build finds no shard for it |
-| named target restored | rows of idle sources missing | B4 needs a walk or a rebuild of its own |
+| named target restored, or one of the calls to it lost | see §2.1 | it asks the buckets again |
 
 **Checked by** an exhaustive model of the protocol (`packages/runtime/test/projection-model`, `test:model:projections`: 52 jobs, each explored to the end, and 28 seeded bugs, each found), which calls the functions
 of `projection-rules.ts` themselves; and by random histories of the real code on SQLite (`packages/server/test/projection.test.ts`). Not promised, so not in the model: writes that were lost without
 anybody noticing, together with a copy of a call from the lost stretch that arrives after the shard sent again. The shard's next change mends the row.
+
+### 2.1 The named target
+
+```ts
+export const orgSummary = defineProjection("orgSummary", { /* as above */ to: "global:main", maxRows: 5_000 });
+
+export const board = query({
+  shard: "global:main",
+  handler: (ctx) => ctx.db.query("projection:orgSummary").withIndex("by_overdue").order("desc").take(50),
+});
+```
+
+The buckets have the rows as without `to`, and `ctx.directory.projection` reads them as before. In addition `global:main` keeps a table `projection:<name>` with a row per source shard: `shard`, the fields of `value`, an index `by_shard`, and one `by_<field>` per field of `orderBy`.
+A query there is reactive like any other. A write throws `ReadOnlyTable`, and **a read in any other shard throws `WrongShard`**: it would find an empty table, which looks like "no tenant". The dashboard's data browser lists the table in `global:main` alone, and cannot edit it.
+
+| # | Decision |
+|---|---|
+| T1 | **`global:main` gets its rows from the buckets**, not from each shard. 10,000 shards with a change in one window are at most 32 calls a second to it, one per bucket. |
+| T2 | **It pulls.** A bucket only says "I have news"; `global:main` then asks for the rows. An answer counts for the one request that a live `global:main` waits for. So a batch from before a restore, an erase or another `version` has nowhere to arrive. |
+| T3 | **The table does not say `complete`.** While a build runs it lacks rows, and a page over it cannot tell. `ctx.directory.projection` and `ember index status` can. The JSDoc of `to` and the generated type of the table say so. |
+| T4 | `maxRows` is required with `to`, and at most 10,000. **A row over it is refused, and no row that is there gives way.** |
+| T5 | `to` and `maxRows` need no higher `version`, and no build: the buckets have the rows already. |
+
+**The feed.** The bucket writes an entry (projection, shard) in the transaction of whatever changes what a reader would see of that shard: a value taken, "no row", `map` failing without a value, `forget`, and the sweep of a build. A repeat writes none. An entry has no value: the answer reads the row as
+it is then. So what `global:main` gets is always the bucket's state at the time of the answer, and one that is asked twice does no harm.
+
+**The token.** Each answer that shows anything has a random one: a row, or that a shard has none. `global:main` stores it in the transaction that applies the answer, and names it in its next request. That request is the receipt:
+
+| The token named is | The bucket |
+|---|---|
+| that of its last answer | deletes the entries of that answer, and goes on after them |
+| that of the answer before | the last answer did not arrive, or was not applied: it answers again from there |
+| any other, or none | **starts over**: a new token, an empty feed, and `global:main` compares everything (below) |
+
+A counter would not do. A bucket that was set back, or lost its data, can reach the same number again with other changes; a token that it does not know shows it at once.
+The model found that the pages of steps 1 and 2, and the question about one shard (below), need a token of their own too: under the token of before, a bucket that was set back between two of them would go on as if nothing had happened, and what the page showed would stay in the table.
+
+**Starting over.** Under the new token, `global:main`
+
+1. **checks**: it names the shards that its own table has from this bucket, 100 at a time, and gets their rows as they are. What the bucket does not have is deleted;
+2. **fills**: it reads the bucket's rows by name, 100 at a time, and adds those it lacks, as long as there is room;
+3. follows the feed, which has every change since the token.
+
+It is at step 1 with a table of its own to check only after a bucket lost its data or its feed grew too long (10,000 entries). In every other case the table is empty, and the first step is nothing.
+
+**Each answer is one page**: at most 100 rows, so about 200 KB, and it is applied in one commit of its own. Between two of them `global:main` does its other work.
+
+**Who asks, and when.**
+
+- A bucket sends its notice 1 s after the first change, so **at most one call a second per bucket, and none when nothing changed**. It is owed on disk, by the feed itself: until `global:main` has named the token of the last entry the bucket repeats it, after 1, 2, 4 … 60 s. A crash on either side only delays.
+- `global:main` asks by itself where it has no token, or has not finished steps 1 and 2: at its first start with the projection, and after a restore. An alarm stands behind it.
+- When it starts and its last round is over 5 minutes old, it also asks every bucket whether there is more. The round counts once every bucket has answered, so one that was cut short is made again. An eviction loses nothing without that, since token and notice are both on disk. It is for a bucket that lost its data and gets no call.
+- A bucket that is empty learns from a shard's next call that the projection has a target (the call says so), and gives notice.
+- A `global:main` whose code has no such projection (a rollback, a deploy that is still going on) answers the notice with "not followed", and the bucket drops its feed. The next `global:main` with the code has no token, and asks.
+
+**Which `version` a row is of (condition: the table never shows another's).** Three things hold it:
+
+- **The table is emptied by the migration.** The table's manifest has the projection's `version` and its digest. A start with another one, higher or lower, drops the rows in the migration's transaction, before anything reads. So does a table that an earlier code left behind. A code without the projection drops the table.
+- **The token is bound to the code.** `global:main` stores it together with a key of what it follows: each projection's id, `version` and digest, the bucket layout, and its own epoch. A token under another key is none, and the transaction that applies an answer checks that the key is still the one it was asked under.
+- **The bucket gives only rows of the `version` asked for**, of builds that count, as for `ctx.directory`.
+
+An older runtime that knows no named target (before this slice) keeps the table without reading it, and the migration of the next one empties it.
+
+**Erased tenants (condition: no way brings a name back).** `ember index forget` deletes in the bucket first. If a projection has a target, it then has `global:main` ask that bucket, in a request that starts after the deletion, for the row of that one shard; and only then reports the shard as forgotten. This also covers a bucket that
+lost its data and does not know that it is followed. After that:
+
+| What could bring the name back | Why it does not |
+|---|---|
+| an answer from before the deletion | requests to one bucket go one after another, so it was applied before the one that deleted the row, or never |
+| a late call of the shard | the bucket's mark refuses it (`forget`, §2) |
+| `global:main` restored to before | **the restore's last transaction empties the table and drops every token.** The rows come from the buckets, where there is none |
+| a bucket that lost its data, or was set back | another token: step 1 deletes what the bucket does not have. For a bucket that was set back to before the deletion, and so has the name itself, §2 says what to do |
+| an export of `global:main` | `ember export` leaves the table out, and says so. An import refuses it, whatever the zip has |
+
+**The limit.** The count is taken in the transaction that applies an answer, over the whole table, whichever bucket it is from: first deletions, then the rows that are there already, then new ones while there is room. The others are left out, the rest of the page is applied, and `global:main` notes for that bucket and projection that it is short. It keeps no name:
+that would be one more place to erase. It logs up to 5 of them. Once there is room it fills again from the buckets that are short, at most once a minute. A lower `maxRows` deletes nothing.
+
+**The number of buckets** never changes in an environment (`catalog.md`, "N is sticky"), so no bucket loses a shard to another. The layout is in the key above all the same: under another one every token is void, step 1 asks each bucket only for its own, and a row of a shard belongs to the bucket that its name gives.
+
+**The singleton guard (PLAN D16).** The notice is the one call to `global:main`, an entry of its own in the guard's list: none in steady state; N tenants of one bucket that change within a second are one. What `global:main` asks goes to the buckets.
+
+| Crash or event | What is left | Result |
+|---|---|---|
+| the bucket stops after a change, before the notice | the entry and the alarm, from one transaction | the alarm gives it |
+| the notice, or its answer, is lost | the entry | the notice again, after 1 s, then more slowly |
+| `global:main` stops before it asks, or before it applied the answer | its old token | the notice comes again; the bucket answers from that token |
+| `global:main` stops after it applied an answer | the new token, with the rows | the next request is the receipt |
+| `global:main` stops during steps 1 and 2 | the step and its place, with the rows | its alarm goes on there |
+| `global:main` restored | an empty table, no token | it asks every bucket by itself |
+| the bucket lost its data | an unknown token | step 1 leaves what the bucket has. The rest comes with the next build, as for `ctx.directory` |
+| the bucket was set back | a token it does not know | as above |
+| the feed grew too long: `global:main` was away | a new token | starts over |
+
+**The model** has this hop as a part of its own (`packages/runtime/test/projection-model/hop.ts`, over the functions of `packages/server/src/projection-hop.ts`): a bucket with its feed, `global:main` with its rows and its token, a request and its answer on their way, with a crash of either side at each point, a restore, a bucket set back or emptied, `forget`, another `version` in both directions, and a full table. At rest the table has what the bucket gives a reader,
+up to `maxRows`; no state has a row of another `version`; and no name comes back after its `forget` was reported.
 
 ## 3. Why #248's delivery, and not #220's R2 publisher
 
@@ -131,6 +226,15 @@ The publisher stays the right tool for a projection **to every shard**; that is 
 | `list`, a page | up to 32 calls. In each bucket the rows shown, and as many places in the order: 28 rows read for a page of 10 by a field and 17 by name, whatever the projection has (measured with 30,000 rows in the bucket, `projection-rows.test.ts`) |
 | `list` for a `version` that is still being built | it passes the rows of the old one to find its own: at worst, while none was sent, 60,008 rows read by a field in a bucket with 30,000, and half of that by name. The bucket admits 200 units of reads a second, and a read takes 1 and one more per 1,000 rows read: 4 such calls a second, 7 by name, and then `DirectoryBusy` |
 
+A named target adds (the bucket's rows are measured, `projection-rows.test.ts`; the rest is *expected*):
+
+| Operation | Expected |
+|---|---|
+| a changed row | 2 rows in the bucket (the entry and its deletion), and in `global:main` the row with its indexes and the change log |
+| a second with changes in a bucket | 3 requests, whatever the number of rows up to 100: the notice, the question, the receipt. In the bucket 4 rows (the time of the notice, the notice, the token, the receipt) and its alarm; in `global:main` one for the token. A question that finds nothing writes none |
+| nothing changed | none. A start of `global:main` reads a row per bucket, and asks each of them if the last round is over 5 minutes old |
+| the first fill, or one after a restore | a request per 100 rows, at least two per bucket |
+
 A shard that changes in every window all month: about $2.20 with 5 s, $0.19 with 60 s. 10,000 of them make 2,000 upserts a second: 63 per bucket with 32 buckets, and
 in one object about twice the ≈ 1,000 a second that `catalog.md` takes as its ceiling, which is why P1 is what it is.
 
@@ -141,7 +245,7 @@ in one object about twice the ≈ 1,000 a second that `catalog.md` takes as its 
 | **B1** | the core in pure TypeScript: definition, the source's state, the bucket's table, a small exhaustive model | 1,200 |
 | **B2** | runtime: alarm, sender, bucket and its admission, reads, singleton guard, `emberTest` | 1,300 |
 | **B3** | deploy: build numbers, walk, `forget`, the refusals of P7, lag per source in `inspect` and `ember dev` | 1,000 |
-| **B4** | the named target, `to: "global:main"` first, with `maxRows` | 800 |
+| **B4** | the named target (§2.1): B4a the hop in the server core, the runtime and `emberTest`, with its model; B4b codegen, the CLI's status and docs | 900, then 400 |
 | **B5** | the counters cron of the issue as a public fixture, docs, a run on Cloudflare whose plan and cost are approved first | 500 |
 
 **For B2 and B3, found in B1's review:**
@@ -151,7 +255,7 @@ in one object about twice the ≈ 1,000 a second that `catalog.md` takes as its 
 - `ProjectionSource.rolledBack` goes on the driver's rollback, of a savepoint too (B2, done).
 - **Any change of `version` needs a build of its own, a lower one too** (B3, done). Without one no answer is wrong, but it is not complete until each shard has started with the new version by itself.
 - `ember index forget` looks at `known` and `busy`, which have to see projections: an app with projections and without a global index has tenants to forget too (B3, done).
-- `inspect` and the operator's side show the names of the failing shards (`failingShards`) and each one's last error (`lag`), and the app's answers show neither (B3, done).
+- `inspect` and the operator's side show the names of the failing shards (`standing`) and each one's last error (`lag`), and the app's answers show neither (B3, done).
 
 **The refusal of P7**, as built (B3): a `version` number that got a build in an environment stands there for one shape (`manifest.digest`: `value`, `from`, `shard`, `orderBy`), for good. So going back to a lower `version` with its old shape is a new build, and with another one it is refused. The number counts from when the build got its
 number, not from when a version went live: after a deploy that failed in between, a changed shape needs a higher `version` although no row was sent.
