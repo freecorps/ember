@@ -825,6 +825,23 @@ const itemOf = (ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> => memo(run.
   run.items.set(id, pending);
   return pending.read();`);
   });
+  // (Convex waits for `undefined` where there is no Promise, whatever a `!` or a cast says.)
+  const LACK = (ask: string, more = "") => `${RUN}${more}${LOOP().replace("return out;", `const none = "items:q"; void none; ${ask} return out;`)}`;
+  const THERE = "function there(_ctx: QueryCtx, run: Run, k: string): Promise<Item> { return run.items.get(k)!; }\n";
+  it.each<[string, string]>([
+    ["with a `!`", LACK("out.push(String(await run.items.get(none)!));")],
+    ["by a cast", LACK("out.push(String(await (run.items.get(none) as Promise<Item>)));")],
+    ["with a `!`, under a name", LACK("const p = run.items.get(none)!; out.push(String(await p));")],
+    ["in a list", LACK("out.push(String((await Promise.all([run.items.get(none)!]))[0]));")],
+    ["by a helper that is waited for", LACK("out.push(String(await there(ctx, run, none)));", THERE)],
+    ["by a helper that is async", LACK("out.push(String(await there(ctx, run, none).catch(() => 1)));", `async ${THERE}`)],
+    ["where another one was put there", LACK('run.items.set("items:r", itemOf(ctx, run, id)); out.push(String(await run.items.get(none)!));').replace('itemOf(ctx, run, id)); out', 'sure(ctx, id)); out')],
+  ])("an entry that is not there, asked for %s: keeps, and gives nothing", async (_, source) => {
+    await keeps(source, KEPT);
+  });
+  it("an entry that is not there, given by a function that is not async to who does more than to wait for it: stays", () => {
+    stays(LACK("out.push(String(await there(ctx, run, none).catch(() => 1)));", THERE), /may give no entry to who asks for it/);
+  });
   it("a helper that is given the cache and the load", async () => {
     const out = await converts(MEMO + LOOP(), KEPT);
     expect(out).toContain(`function memo<T>(entries: Map<string, Kept<T>>, key: string, load: () => T): T {

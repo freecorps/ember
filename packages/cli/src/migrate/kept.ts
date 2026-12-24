@@ -19,7 +19,7 @@
 //
 // Anything else keeps its item, which says which of these it is.
 import ts from "typescript";
-import { inType, isFnNode, isSettle, LOGICAL, norm, outerOf, paramsOf, skipOuter, type Analysis, type FnNode, writeOf } from "./analyze.ts";
+import { inType, isAsync, isFnNode, isSettle, LOGICAL, norm, outerOf, paramsOf, skipOuter, type Analysis, type FnNode, writeOf } from "./analyze.ts";
 import type { Cache } from "./caches.ts";
 import { fnOf, isIn, isNull, isUndefined, type RunAll, testOf } from "./held.ts";
 
@@ -117,6 +117,18 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
     return !!d && ts.isVariableDeclaration(d) && plan.names.has(d);
   };
+  const mayBe = (t: ts.Type, flags: ts.TypeFlags): boolean => (t.isUnion() ? t.types : [t]).some((p) => !!(p.flags & flags));
+  /** The variables that a `!` or a cast gives an entry which may not be there: `const hit = run.items.get(id)!`. */
+  const unsure = new Set<ts.Declaration>();
+  /** Whether there may be no entry in `e`, which only a `!` or a cast denies: Convex waits for `undefined` there. */
+  const mayLack = (e: ts.Expression): boolean => {
+    const x = skipOuter(e);
+    const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
+    if (d && unsure.has(d)) return true;
+    if (ts.isConditionalExpression(x)) return mayLack(x.whenTrue) || mayLack(x.whenFalse);
+    if (ts.isBinaryExpression(x) && !ASSIGNS.has(x.operatorToken.kind)) return mayLack(x.right);
+    return mayBe(a.checker.getTypeAtLocation(x), ts.TypeFlags.Undefined) && !isPut(a, x);
+  };
   const variable = (d: ts.Node | undefined, by: ts.Node): string | undefined => {
     if (!d || !ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || !fnOf(d)) return `${at(by)} hands an entry on`;
     if (plan.names.has(d)) return undefined;
@@ -126,6 +138,7 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     if (other) return `\`${d.name.text}\` (${a.where(d)}) is not always an entry of it`;
     const bad = d.type && typed(d.type);
     if (bad) return bad;
+    if (!mayBe(a.checker.getTypeAtLocation(d.name), ts.TypeFlags.Undefined) && values!.some(mayLack)) unsure.add(d);
     for (const r of a.refsOf(d)) {
       const why = held.isWritten(r) || inType(r) ? undefined : follow(r);
       if (why) return why;
@@ -134,10 +147,12 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
   };
   const read = (x: ts.Expression, mayMiss: boolean): string | undefined => {
     const t = a.checker.getTypeAtLocation(x);
-    const has = (flags: ts.TypeFlags) => (t.isUnion() ? t.types : [t]).some((p) => p.flags & flags);
-    const empty = has(ts.TypeFlags.Undefined);
-    if (has(ts.TypeFlags.Null) || (empty && !mayMiss)) return `${at(x)} may give no entry to who asks for it`;
-    plan.reads.set(x, empty);
+    const f = fnOf(x);
+    const isDenied = !mayBe(t, ts.TypeFlags.Undefined) && mayLack(x);
+    // (`return run.p!`: who calls it waits for `undefined`, or fails at once at a `.catch` of it.)
+    const none = mayBe(t, ts.TypeFlags.Null) || (!mayMiss && (isDenied ? !f || !isWaitedFor(a, f) : mayBe(t, ts.TypeFlags.Undefined)));
+    if (none) return `${at(x)} may give no entry to who asks for it`;
+    plan.reads.set(x, isDenied || mayBe(t, ts.TypeFlags.Undefined));
     return undefined;
   };
   /** Where an entry goes, from the expression that gives it; why it is not one of the forms. */
@@ -204,6 +219,47 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     plan.lists.set(all.call, all.plan);
   }
   return plan;
+}
+
+/** Whether a function gives a Promise whatever it returns, or all that call it wait for that at once. */
+function isWaitedFor(a: Analysis, f: FnNode): boolean {
+  if (isAsync(f)) return true;
+  return a.callers.records.ends(f).every((e) => {
+    const call = e.at.parent;
+    if (!e.call || !ts.isCallExpression(call)) return false;
+    const x = outerOf(call);
+    const by = fnOf(call);
+    return ts.isAwaitExpression(x.parent) || (!!by && isAsync(by) && (ts.isReturnStatement(x.parent) || (by as ts.ArrowFunction).body === x));
+  });
+}
+/**
+ * Whether the entry that `x` asks for (`cache.get(id)`) was put there just before it, in the same block: `cache.set(id, …);`, or
+ * `if (!cache.has(id)) cache.set(id, …);`. By the same names, which are given nothing else. (Nothing takes an entry out of such a cache.)
+ */
+function isPut(a: Analysis, x: ts.Expression): boolean {
+  if (!ts.isCallExpression(x) || !ts.isPropertyAccessExpression(x.expression) || x.expression.name.text !== "get" || !x.arguments[0]) return false;
+  const isFixed = (e: ts.Expression): boolean => {
+    const y = skipOuter(e);
+    if (ts.isPropertyAccessExpression(y)) return isFixed(y.expression);
+    const d = ts.isIdentifier(y) ? a.declOf(y) : undefined;
+    return ts.isStringLiteralLike(y) || (!!d && !a.reassigned(d));
+  };
+  const [on, key] = [x.expression.expression, x.arguments[0]];
+  if (!isFixed(on) || !isFixed(key)) return false;
+  const isOf = (e: ts.Expression, how: string): boolean => {
+    const y = skipOuter(e);
+    return ts.isCallExpression(y) && ts.isPropertyAccessExpression(y.expression) && y.expression.name.text === how && norm(y.expression.expression, Infinity) === norm(on, Infinity) && !!y.arguments[0] && norm(y.arguments[0], Infinity) === norm(key, Infinity);
+  };
+  const sets = (s: ts.Statement): boolean => (ts.isBlock(s) ? s.statements.some(sets) : ts.isExpressionStatement(s) && isOf(s.expression, "set"));
+  let s: ts.Node = x;
+  while (s.parent && !ts.isStatement(s)) s = s.parent;
+  const block = s.parent;
+  if (!ts.isBlock(block)) return false;
+  const last = block.statements[block.statements.indexOf(s as ts.Statement) - 1];
+  if (!last) return false;
+  if (!ts.isIfStatement(last)) return sets(last);
+  const test = skipOuter(last.expression);
+  return !last.elseStatement && ts.isPrefixUnaryExpression(test) && test.operator === ts.SyntaxKind.ExclamationToken && (isOf(test.operand, "has") || isOf(test.operand, "get")) && sets(last.thenStatement);
 }
 
 /**
