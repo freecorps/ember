@@ -424,7 +424,7 @@ export class Database {
     if (d === (f as ts.Node)) return ts.isNewExpression(x) ? [] : callee.kind === ts.SyntaxKind.SuperKeyword || on[0]?.kind === ts.SyntaxKind.SuperKeyword ? [undefined] : on;
     if (callee !== f && !ts.isNewExpression(x) && !this.targets(callee)?.includes(f as FnNode)) {
       // (A callback: what the array, or the function of a package, has.)
-      return this.functionOf(callee) ? [undefined] : [...on, ...args.filter((e) => !isFnNode(skipOuter(e)) && this.callback(e) !== f)];
+      return this.functionOf(callee) ? [undefined] : [...on, ...args.filter((e) => !isFnNode(skipOuter(e)) && !this.callbacks(e)?.includes(f as FnNode))];
     }
     const i = paramsOf(f).indexOf(d as ts.ParameterDeclaration);
     const spread = args.findIndex((e) => ts.isSpreadElement(e));
@@ -1279,7 +1279,7 @@ export class Database {
     // (`authComponent.getAuthUser(ctx)`: of the component's own tables.)
     if (ts.isCallExpression(x) && a.auth?.classify(x)?.k === "sync" && !(ts.isPropertyAccessExpression(callee) && callee.name.text === "setUserId")) return void own.reads.add("_auth");
     for (const e of x.arguments ?? []) {
-      const f = isFnNode(skipOuter(e)) ? undefined : this.callback(e);
+      const f = isFnNode(skipOuter(e)) ? undefined : this.callbacks(e);
       const all_ = f && this.targets(e);
       if (all_) for (const g of all_) run(g, x); // (`ids.map(load)`, `rows.filter(R.isOpen)`)
       else if (f) all();
@@ -1399,8 +1399,8 @@ export class Database {
         const name = ts.isPropertyAccessExpression(e) ? e.name.text : "";
         if (this.functionOf(e as ts.Expression)) return void (all.open = all.open || !this.isStill(p));
         for (const y of p.arguments) {
-          const f = this.callback(y);
-          if (f) f.parameters.forEach((q) => under(q.name));
+          const fns = this.callbacks(y);
+          if (fns) for (const f of fns) f.parameters.forEach((q) => under(q.name));
           else if (!isPure(name)) all.put.push(y);
         }
         return isValue(this.a.checker.getTypeAtLocation(p)) ? undefined : flow(p);
@@ -1517,6 +1517,11 @@ export class Database {
     const x = skipOuter(e);
     return isFnNode(x) ? x : ts.isIdentifier(x) || (ts.isPropertyAccessExpression(x) && this.a.declaredAs(x.name).length <= 1) ? this.functionOf(x) : undefined;
   }
+  /** The function that `ids.map(e)` runs, or those that all who call the function around it hand over as `e`, a parameter of it. */
+  private callbacks(e: ts.Expression): readonly FnNode[] | undefined {
+    const f = this.callback(e);
+    return f ? [f] : this.a.handedTo(e);
+  }
   /** Of the language, or of what runs it: `console` and `Buffer` are declared by `@types/node` and the like. */
   private isLibrary(d: ts.Node | undefined): boolean {
     const sf = d?.getSourceFile();
@@ -1529,7 +1534,7 @@ export class Database {
   /** A function that is given to be called, and is not seen: `ids.map(load)`, of a `load` that came by a parameter. */
   private isUnseen(e: ts.Expression): boolean {
     const x = skipOuter(e);
-    if (isFnNode(x) || this.callback(x) || !this.a.checker.getContextualType(e)?.getCallSignatures().length) return false;
+    if (isFnNode(x) || this.callbacks(x) || !this.a.checker.getContextualType(e)?.getCallSignatures().length) return false;
     return !(ts.isIdentifier(x) && this.isLibrary(this.a.declOf(x))); // (`filter(Boolean)`)
   }
   /** Whether a call that is not followed may come to a ctx: what it is given, or what it is a member of, may hold one. */
@@ -1552,7 +1557,7 @@ export class Database {
     if (ts.isArrayLiteralExpression(x)) return x.elements.some((y) => this.holds(y));
     if (ts.isObjectLiteralExpression(x))
       return x.properties.some((p) => (ts.isPropertyAssignment(p) ? this.holds(p.initializer) : ts.isSpreadAssignment(p) ? this.holds(p.expression) : ts.isShorthandPropertyAssignment(p) ? this.holds(p.name) : false));
-    return !this.callback(x) && this.mayHold(this.a.checker.getTypeAtLocation(x), x, 2);
+    return !this.callbacks(x) && this.mayHold(this.a.checker.getTypeAtLocation(x), x, 2);
   }
   /** The types that are being looked at. */
   private readonly openTypes = new Set<ts.Type>();
@@ -1668,10 +1673,11 @@ export class Database {
         if (d && !this.isLibrary(d)) to.add(d);
         // (`ids.map((id) => CACHE[id])`: what the callback gives.)
         for (const e of x.arguments) {
-          const cb = this.callback(e);
-          const gives = (y: (r: ts.Expression) => void): void => (cb ? a.returnsOf(cb).forEach((r) => r && y(r)) : undefined);
-          if (cb && cb === skipOuter(e)) gives(visit);
-          else if (cb?.body) this.through(x, cb, cb, to, visit, gives);
+          for (const cb of this.callbacks(e) ?? []) {
+            const gives = (y: (r: ts.Expression) => void): void => a.returnsOf(cb).forEach((r) => r && y(r));
+            if (cb === skipOuter(e)) gives(visit);
+            else if (cb.body) this.through(x, cb, cb, to, visit, gives);
+          }
         }
       }
       const ofModule = ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) ? this.variableOf(x) : undefined;
@@ -1946,7 +1952,7 @@ export class Database {
       if (own) return void all.push({ at: n, what: own.what });
       if (this.a.ctxPath(n.expression)) return;
       for (const to of this.targets(n.expression) ?? []) all.push({ at: n, to, isGiven: false });
-      for (const e of n.arguments) if (!isFnNode(skipOuter(e)) && this.callback(e)) for (const to of this.targets(e) ?? []) all.push({ at: n, to, isGiven: true });
+      for (const e of n.arguments) if (!isFnNode(skipOuter(e)) && this.callbacks(e)) for (const to of this.targets(e) ?? []) all.push({ at: n, to, isGiven: true });
     };
     if (f.body) visit(f.body);
     return all;

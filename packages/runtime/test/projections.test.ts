@@ -153,6 +153,30 @@ describe("from a commit to the list", () => {
     expect((await shardStub(a).inspect()).stats).toMatchObject({ guardReopened: 0 });
   });
 
+  it("1,000 commits in one shard: at most one run and one request for each window (#249)", async () => {
+    // Long against the pace of the calls, so that a run for each call would show.
+    const window = 3_000;
+    deploy(projection(own(), { debounceMs: window, aggregate: true }));
+    await ready();
+    const org = fresh();
+    await run(org);
+    await sent(org, 1);
+    const calls = vi.fn();
+    network((x, pass) => (x.shard === org && calls(), pass()));
+    runs = [];
+    const [commits, ms] = await inside(org, async (i) => {
+      const shard = i as unknown as Pick<Shard, "mutation"> & { version: number };
+      const [from, version] = [Date.now(), shard.version];
+      for (let n = 0; n < 1_000; n++) expect(await shard.mutation(org, "t:put", { amount: 1 }, null)).toMatchObject({ ok: true });
+      return [shard.version - version, Date.now() - from];
+    });
+    await sent(org, 1_001);
+    expect(commits).toBe(1_000);
+    // The commits take a few windows, more on a slow machine.
+    const windows = 1 + Math.floor(ms / window);
+    expect([runs.length <= windows, calls.mock.calls.length <= windows, runs.at(-1)]).toEqual([true, true, 1_001]);
+  });
+
   it("a page goes on where the last one ended", async () => {
     const shards = Array.from({ length: 7 }, fresh);
     await Promise.all(shards.map((s, i) => run(s, "put", { amount: i })));

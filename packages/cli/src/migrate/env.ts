@@ -5,7 +5,8 @@
 // review finding for each: a secret read by a query reaches clients, and belongs in an action.
 
 import ts from "typescript";
-import { keyOf, outerOf, skipOuter, type Analysis, type Finding } from "./analyze.ts";
+import { type Analysis, type Finding, type FnNode, isFnNode, keyOf, outerOf, skipOuter } from "./analyze.ts";
+import type { BuilderKind } from "./apis.ts";
 import { reindent } from "./edits.ts";
 
 export interface InstalledComponent {
@@ -237,34 +238,45 @@ ${list}})${chain};
 `;
 }
 
-/** One read of the module-level `env`: inside a query or mutation definition (`kind`), or elsewhere (null). */
+/** One read of the module-level `env`: by a query or a mutation (`kind`), or by neither (null). `by`: the helper that a query or a mutation calls for it. */
 export interface EnvRead {
   name: string;
   file: string;
   line: number;
   kind: "query" | "mutation" | null;
+  by?: string;
 }
 
 /**
  * Reads of the module-level `env` (`import { env } from "<...>/_generated/server"`, `env.NAME` or `env["NAME"]`), with
- * the query or mutation definition they are made in (`query({ handler })`, `internalMutation(...)`, custom builders
- * over them). Reads in helpers called from one are not followed.
+ * the query or mutation they are made in: its definition (`query({ handler })`, `internalMutation(...)`, custom builders
+ * over them, and what makes these), or a function that such a definition names, through any number of others.
  */
 export function envReads(a: Analysis, files: Iterable<ts.SourceFile>): EnvRead[] {
   const out: EnvRead[] = [];
+  const kindOf = (n: ts.Node): Pick<EnvRead, "kind" | "by"> => {
+    // (A function that a query names is asked where it is named, and so on: `at` grows as they are found.)
+    const at: Array<{ n: ts.Node; by?: string }> = [{ n }];
+    const seen = new Set<FnNode>();
+    for (const { n, by } of at) {
+      const around: FnNode[] = [];
+      let k: BuilderKind | undefined;
+      for (let p: ts.Node | undefined = n.parent; p && !k; p = p.parent) {
+        if (isFnNode(p)) around.push(p);
+        if (ts.isCallExpression(p)) k = a.builderKind(p.expression) ?? a.builderKind(p);
+      }
+      if (k === "query" || k === "mutation") return { kind: k, ...(by && { by }) };
+      if (!k) for (const f of around) if (!seen.has(f)) seen.add(f), at.push(...(a.refsTo(f) ?? []).map((r) => ({ n: r, by: by ?? a.nameOf(f) })));
+    }
+    return { kind: null };
+  };
   for (const sf of files) {
     const visit = (n: ts.Node): void => {
       const access = ts.isPropertyAccessExpression(n) ? { target: n.expression, name: n.name.text } : ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression) ? { target: n.expression, name: n.argumentExpression.text } : null;
       if (access && ts.isIdentifier(access.target)) {
         const imp = a.importOf(access.target);
         if (imp?.name === "env" && /(^|\/)_generated\/server(\.js)?$/.test(imp.module)) {
-          let kind: EnvRead["kind"] = null;
-          for (let p: ts.Node | undefined = n.parent; p && !kind; p = p.parent) {
-            if (!ts.isCallExpression(p)) continue;
-            const k = a.builderKind(p.expression);
-            if (k === "query" || k === "mutation") kind = k;
-          }
-          out.push({ name: access.name, file: a.name(sf.fileName), line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, kind });
+          out.push({ name: access.name, file: a.name(sf.fileName), line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, ...kindOf(n) });
         }
       }
       ts.forEachChild(n, visit);
@@ -301,14 +313,15 @@ export function envFindings(config: ConvexAppConfig, from: string, reads: readon
   const declared = new Set(config.names);
   for (const r of reads) {
     if (!r.kind || CONVEX_PLATFORM_ENV.test(r.name)) continue;
+    const what = `a ${r.kind} reads env.${r.name}${r.by ? ` through \`${r.by}\`` : ""}`;
     out.push({
       file: r.file,
       line: r.line,
       severity: "review",
       code: "env-in-query",
       message: declared.has(r.name)
-        ? `a ${r.kind} reads env.${r.name}: listed in ember.config.ts's publicEnv (Ember refuses other reads there: EnvNotPublic); if it is a secret, read it in an action instead`
-        : `a ${r.kind} reads env.${r.name}, which defineApp({ env }) does not declare: Ember refuses that read (EnvNotPublic); declare it and list it in publicEnv, or read it in an action`,
+        ? `${what}: listed in ember.config.ts's publicEnv (Ember refuses other reads there: EnvNotPublic); if it is a secret, read it in an action instead`
+        : `${what}, which defineApp({ env }) does not declare: Ember refuses that read (EnvNotPublic); declare it and list it in publicEnv, or read it in an action`,
     });
   }
   return out;

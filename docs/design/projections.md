@@ -1,6 +1,6 @@
 # Projections: `defineProjection`
 
-Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **B2**, the runtime and `emberTest`, **B3**, `ember deploy`, `ember dev` and `ember index` (contracts.md "Projections"), **and B4**, the named target of §2.1 (`packages/server/src/projection-{hop,feed,target}.ts`, `packages/runtime/src/projection-puller.ts`; its types in `packages/cli/src/codegen/index.ts`, its status in `ember index status`). Costs are *expected* until measured.
+Issue #249, second half. The first is [operator routing](operator-routing.md). **Built: slice B1**, the core (`packages/server/src/projection{,-rules,-state}.ts`), **B2**, the runtime and `emberTest`, **B3**, `ember deploy`, `ember dev` and `ember index` (contracts.md "Projections"), **and B4**, the named target of §2.1 (`packages/server/src/projection-{hop,feed,target}.ts`, `packages/runtime/src/projection-puller.ts`; its types in `packages/cli/src/codegen/index.ts`, its status in `ember index status`). Of **B5**, the counters cron as a fixture (`packages/testing/test/counters-cron.test.ts`) the migration guide and the run on Cloudflare ([R28](../spikes/remote/proj-shipped-r28.md)). §6 has the issue's criteria one by one. Costs are *expected* until measured.
 
 A projection keeps one small computed row per tenant where a console can list and sort them, without reading every tenant.
 
@@ -244,7 +244,7 @@ A named target adds (the bucket's rows are measured, `projection-rows.test.ts`; 
 |---|---|
 | a changed row | 2 rows in the bucket (the entry and its deletion), and in `global:main` the row with its indexes and the change log |
 | a second with changes in a bucket | 3 requests, whatever the number of rows up to 100: the notice, the question, the receipt. In the bucket 4 rows (the time of the notice, the notice, the token, the receipt) and its alarm; in `global:main` one for the token. A question that finds nothing writes none |
-| nothing changed | none. A start of `global:main` reads a row per bucket, and asks each of them if the last round is over 5 minutes old |
+| nothing changed | none. A start of `global:main` reads a row per bucket, and asks each of them if the last round is over 5 minutes old: 32 calls, also when only a reader woke it (seen in R28; #711) |
 | the first fill, or one after a restore | a request per 100 rows, at least two per bucket |
 
 A shard that changes in every window all month: about $2.20 with 5 s, $0.19 with 60 s. 10,000 of them make 2,000 upserts a second: 63 per bucket with 32 buckets, and
@@ -273,3 +273,16 @@ in one object about twice the ≈ 1,000 a second that `catalog.md` takes as its 
 number, not from when a version went live: after a deploy that failed in between, a changed shape needs a higher `version` although no row was sent.
 
 The dashboard's screen goes to #333. A thread list (`to: "org:…"`) comes after B4: when `to` changes, the row in the old target has to go.
+
+## 6. Acceptance criteria of the issue
+
+| Criterion | Shown by |
+|---|---|
+| A row in `global:main` reflects a source change within the debounce window plus delivery | R28, question 1: 20 of 20 within 6.9 s of the request, 5 s of it the window. `packages/runtime/test/projection-target.test.ts`; in the index bucket `projections.test.ts`, "a row is there one window later…" |
+| …and converges after a source crash or a resync | `packages/runtime/test/projections.test.ts`: "the turn after a killed one runs no `map` and leaves an alarm…", "a restore sends the row again", "a request without an answer, and one that is shed, are tried again", "a build from its announcement to `ready`…". The model in `packages/runtime/test/projection-model/` puts crashes, late and repeated calls and restores in every order it reaches. R28, question 3: `global:main` restored on Cloudflare, whole again 0.6 s after the command |
+| A burst of 1,000 writes in one source shard makes at most one upsert per window | `packages/runtime/test/projections.test.ts`, in workerd: "1,000 commits in one shard: at most one run and one request for each window". `packages/server/test/projection.test.ts`, "a burst of writes is one mark, one run and one call…": a commit in an open window reads and writes nothing for the projection |
+| A non-operator who passes an explicit `org:<key>` gets `WrongShard`; an operator succeeds, and `ctx.auth.operator` is set | `packages/runtime/test/operator.test.ts`: "anyone else is refused the same way whether or not there is a tenant…", "an operator queries, writes and runs actions; the function sees who they are…" |
+| The counters cron can be written as one projection, checked with a public fixture of the same shape | `packages/testing/test/counters-cron.test.ts`: the cron and one `defineProjection` side by side, with the same rows after random histories |
+
+**What R28 did not pass.** Neither is one of the criteria. Its rule for an idle app fails: the driver's own look woke `global:main`, which then asked every bucket (§4, "nothing changed").
+And it does not show that a table is whole within 30 s of a load's end; it was by 34 s (#712).

@@ -539,7 +539,7 @@ export class Held {
     const visit = (x: ts.Node): void => {
       if (hit) return;
       if (ts.isCallExpression(x))
-        for (const g of [this.a.functionOf(x.expression), ...x.arguments.map((y) => this.a.callbackOf(y))]) {
+        for (const g of [this.a.functionOf(x.expression), ...(this.a.handedTo(x.expression) ?? []), ...x.arguments.flatMap((y) => this.a.eachFns(y))]) {
           if (!g || seen.has(g)) continue;
           if (g === f) hit = true;
           seen.add(g);
@@ -1054,6 +1054,7 @@ export class Held {
   private thunk(fn: ts.Expression, plan: RunAll): string | undefined {
     const x = skipOuter(fn);
     const f = this.a.callbackOf(x);
+    if (!f && this.a.handedTo(x)) return `its callback \`${norm(fn, 40)}\` is what its callers hand over. Write it as \`(x) => ${norm(fn, 40)}(x)\``;
     if (!f || x !== fn) return `its callback \`${norm(fn, 40)}\` is not a function the analysis can see`;
     if (isFnNode(x)) {
       if (!ts.isArrowFunction(x) || x.type) return "its callback is a `function`, or says what it returns. Write it as `(x) => { ... }`";
@@ -1131,8 +1132,8 @@ export class Held {
     if (this.a.promiseStatic(x) === "all" && x.arguments.length === 1) {
       const list = skipOuter(x.arguments[0]!);
       if (ts.isArrayLiteralExpression(list)) return first(list.elements, (y) => (ts.isSpreadElement(y) ? y : to(y)));
-      const each = ts.isCallExpression(list) && ts.isPropertyAccessExpression(list.expression) && list.expression.name.text === "map" ? this.a.callbackOf(list.arguments[0]!) : undefined;
-      return each ? (plain((list as ts.CallExpression & { expression: ts.PropertyAccessExpression }).expression.expression) ?? to(each)) : list;
+      const each = ts.isCallExpression(list) && ts.isPropertyAccessExpression(list.expression) && list.expression.name.text === "map" ? this.a.eachFns(list.arguments[0]!) : undefined;
+      return each ? (plain((list as ts.CallExpression & { expression: ts.PropertyAccessExpression }).expression.expression) ?? first(each, to)) : list;
     }
     if (["resolve", "reject"].includes(this.a.promiseStatic(x) ?? "")) return first(x.arguments, plain);
     if (this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x) || this.a.components.turnCtx(x)) {
@@ -1215,7 +1216,7 @@ export class Held {
     return this.isText(x, at) || more(x);
   }
   /** A text, a number or a boolean that is written out: a literal, a template or a sum of these, or a constant that is made as one, with no type said. */
-  private isText(e: ts.Expression, at: ts.Node, depth = 0): boolean {
+  isText(e: ts.Expression, at: ts.Node, depth = 0): boolean {
     const x = ts.isParenthesizedExpression(e) ? e.expression : e;
     const to = (y: ts.Expression): boolean => depth < 8 && this.isText(y, at, depth + 1);
     if (x !== e) return to(x);
@@ -1406,8 +1407,10 @@ export class Held {
     const g = this.a.functionOf(call.expression);
     const p = !g || call.arguments.some(ts.isSpreadElement) ? undefined : paramsOf(g)[call.arguments.indexOf(given)];
     if (!p || !ts.isIdentifier(p.name) || p.dotDotDotToken) return undefined;
-    const uses = this.a.refsOf(p).map((r) => r.parent);
-    return uses.every((u, i): u is ts.CallExpression => ts.isCallExpression(u) && u.expression === this.a.refsOf(p)[i]) ? uses : undefined;
+    // (`fn ? ids.map(fn) : []`: to ask whether it is there runs nothing.)
+    const refs = this.a.refsOf(p).filter((r) => !((ts.isConditionalExpression(r.parent) && r.parent.condition === r) || (ts.isIfStatement(r.parent) && r.parent.expression === r)));
+    const uses = refs.map((r) => r.parent);
+    return uses.every((u, i): u is ts.CallExpression => ts.isCallExpression(u) && (u.expression === refs[i] || (ts.isPropertyAccessExpression(u.expression) && u.expression.name.text === "map" && u.arguments[0] === refs[i]) || this.a.arrayFrom(u)?.fn === refs[i])) ? uses : undefined;
   }
   /** Whether a `catch` reads its error for more than the logs. */
   private looksAt(name: ts.BindingName | undefined, body: ts.Node): boolean {
@@ -1885,8 +1888,7 @@ export class Held {
     };
     const args = n.arguments ?? [];
     for (const a of args) {
-      const f = isFnNode(skipOuter(a)) ? undefined : this.a.callbackOf(a);
-      if (f) follow(f);
+      if (!isFnNode(skipOuter(a))) this.a.eachFns(a)?.forEach(follow);
     }
     if (ts.isCallExpression(n)) {
       const segs = this.a.ctxPath(n.expression);
@@ -1968,8 +1970,7 @@ export class Held {
             if (segs[1] === "db" && segs.length === 3 && DB_WRITES.has(segs[2]!) && this.a.triggersOf(this.tableOf(segs[2]!, n.arguments)).length) merge(out, this.ofCall(n));
           }
           for (const a of n.arguments) {
-            const g = isFnNode(skipOuter(a)) ? undefined : this.a.callbackOf(a);
-            if (g) merge(out, this.laterFn(g));
+            if (!isFnNode(skipOuter(a))) for (const g of this.a.eachFns(a) ?? []) merge(out, this.laterFn(g));
           }
         }
       }

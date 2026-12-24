@@ -171,7 +171,7 @@ export const isSettle = (n: ts.Node): boolean => {
 /** A `yield` of the function that `n` is in. */
 const hasYield = (n: ts.Node): boolean => ts.isYieldExpression(n) || (!ts.isFunctionLike(n) && !!ts.forEachChild(n, (x) => hasYield(x) || undefined));
 /** The function type of a callback that returns a Promise: `(x: A) => Promise<B>`, optional or in parentheses too. */
-const promiseFn = (t: ts.TypeNode | undefined): ts.FunctionTypeNode | undefined => {
+export const promiseFn = (t: ts.TypeNode | undefined): ts.FunctionTypeNode | undefined => {
   if (!t) return undefined;
   if (ts.isParenthesizedTypeNode(t)) return promiseFn(t.type);
   if (ts.isUnionTypeNode(t)) {
@@ -1697,7 +1697,7 @@ export class Analysis {
     return at === top ? say(at) : `${say(at)}; in the end, because of ${isFnNode(top) ? `${this.nameOf(top)}: ` : ""}${say(top)}`;
   }
   private addCallbacks(fn: FnNode): void {
-    const params = fn.parameters.filter((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && !!promiseFn(p.type));
+    const params = fn.parameters.filter((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && !!promiseFn(p.type) && !this.reassigned(p));
     if (!params.length) return;
     const c = this.candidates.get(fn);
     if (c) {
@@ -1727,7 +1727,7 @@ export class Analysis {
   }
   /** What keeps a function handed over as a callback from being synchronous (undefined: nothing). */
   callbackBlock(arg: ts.Expression | undefined, depth = 0): Klass | undefined {
-    if (!arg || (ts.isIdentifier(skipOuter(arg)) && (skipOuter(arg) as ts.Identifier).text === "undefined")) return undefined;
+    if (!arg || !isGiven(arg)) return undefined;
     const own = this.callbackParam(arg);
     if (own) return own.c.mixed ? (this.sync.has(own.c.node) ? undefined : { k: "promise", why: this.asyncFnWhat(own.c.node), root: { kind: "async-function", at: arg, decl: own.c.node } }) : this.siteBlock(own.c, own.p, depth + 1);
     const f = this.callbackOf(arg);
@@ -1747,14 +1747,21 @@ export class Analysis {
     for (const r of refs) {
       if (inType(r)) continue;
       const callee = upParens(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
-      const arg = ts.isCallExpression(callee.parent) && callee.parent.expression === callee && !callee.parent.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? callee.parent.arguments[i] : null;
-      if (arg === undefined) continue;
-      const f = arg && this.callbackOf(arg);
-      const more = f ? [f] : arg ? this.handedTo(arg, depth + 1) : undefined;
+      const call = ts.isCallExpression(callee.parent) && callee.parent.expression === callee && !callee.parent.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? callee.parent : undefined;
+      if (!call) return undefined;
+      const arg = isGiven(call.arguments[i]) ? call.arguments[i] : own.p.initializer; // (`fn = load`: of a call that gives none)
+      if (!arg) continue;
+      const f = this.callbackOf(arg);
+      const more = f ? [f] : this.handedTo(arg, depth + 1);
       if (!more) return undefined;
       out.push(...more);
     }
     return out;
+  }
+  /** What runs for each item of `list.map(e)`: that function, or what every call of the project hands over as `e`, a callback parameter. */
+  eachFns(e: ts.Expression): FnNode[] | undefined {
+    const f = this.callbackOf(e);
+    return f ? [f] : this.handedTo(e);
   }
   /** What some call hands to a callback parameter that is not synchronous (undefined: every call hands a synchronous function). */
   private siteBlock(c: Candidate, p: ts.ParameterDeclaration, depth: number): Klass | undefined {
@@ -1769,14 +1776,15 @@ export class Analysis {
       const b = this.callbackBlock(call.arguments[i], depth);
       if (b) return { ...b, why: `\`${name}\`, which the call at ${this.where(call)} hands over: ${b.why}` };
     }
-    return undefined;
+    const b = p.initializer && this.callbackBlock(p.initializer, depth);
+    return b ? { ...b, why: `\`${name}\`, of a call that hands over none: ${b.why}` } : undefined;
   }
   /** What keeps a call of a helper that takes callbacks from being synchronous at this place. */
   private callbacksBlock(call: ts.CallExpression, c: Candidate, depth: number): Klass | undefined {
     for (const p of c.callbacks ?? []) {
       const i = paramsOf(c.node).indexOf(p);
       if (call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return { k: "promise", why: `\`${c.name}\`, whose callback is in a spread`, root: { kind: "async-function", at: call, decl: c.node } };
-      const b = this.callbackBlock(call.arguments[i], depth);
+      const b = this.callbackBlock(isGiven(call.arguments[i]) ? call.arguments[i] : p.initializer, depth);
       if (b) return { ...b, why: `\`${c.name}\`, ${b.why}` };
     }
     return undefined;
@@ -2961,6 +2969,11 @@ export class Analysis {
     if (from && !from.fn) return this.allBlocks(from.list, depth + 1);
     const fn = from?.fn ?? (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && (e.expression.name.text === "map" || e.expression.name.text === "flatMap") ? e.arguments[0] : undefined);
     if (ts.isCallExpression(e) && fn) {
+      const own = from || (e.expression as ts.PropertyAccessExpression).name.text === "map" ? this.callbackParam(fn) : undefined;
+      if (own && this.handedTo(fn)) {
+        const klass = own.c.mixed ? undefined : this.siteBlock(own.c, own.p, depth);
+        return klass ? [{ label: over, klass }] : [];
+      }
       const f = this.callbackOf(fn);
       if (!f) return opaque(`its callback \`${norm(fn, 40)}\` is not a function the analysis can see`);
       const c = this.candidateOf(f);
@@ -3979,3 +3992,5 @@ export class Analysis {
     return hit;
   }
 }
+/** An argument that is there: not `undefined`, by its name. */
+const isGiven = (e: ts.Expression | undefined): boolean => !!e && !(ts.isIdentifier(skipOuter(e)) && (skipOuter(e) as ts.Identifier).text === "undefined");

@@ -21,5 +21,5 @@
   },
   // What `ember dev` sets for the Auth DO: the secret and the public URL that pins the JWT issuer.
   // `MAIL_DNS_URL`: the DNS-over-HTTPS resolver `mail.verifyDomain` asks (the fake of test/dns.ts).
-  "vars": { "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787", "EMBER_PUBLIC_URL": "http://localhost:8787", "MAIL_DNS_URL": "https://dns.test/dns-query" }
+  "vars": { "EMBER_STORAGE_SECRET": "test-storage-secret-test-storage-secret-0123", "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787", "EMBER_PUBLIC_URL": "http://localhost:8787", "MAIL_DNS_URL": "https://dns.test/dns-query" }
 }
