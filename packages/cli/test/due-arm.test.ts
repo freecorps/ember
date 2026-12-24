@@ -8,8 +8,9 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { projectFrom, validateConfig, type Project } from "../src/config.ts";
 import { deploy, type DeployOptions } from "../src/deploy/index.ts";
 import { destroy } from "../src/destroy.ts";
-import { dueArmCommand, dueArmOne, keptProgress, walkDueArm, type DueArmAnswer } from "../src/due.ts";
+import { dueArmCommand, dueArmOne, walkDueArm, type DueArmAnswer } from "../src/due.ts";
 import { deployWithDashboard } from "../src/dashboard-link.ts";
+import { keptProgress } from "../src/shard-walk.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { TMP } from "./helpers.ts";
 

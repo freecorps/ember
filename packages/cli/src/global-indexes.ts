@@ -1,0 +1,374 @@
+// The builds of global indexes (docs/design/routing.md §3.7, #248 slice 2c): the numbers the registry gives, what the CLI
+// tells the index buckets, and the walk that ends with `ready`. `ember deploy` and `ember index` are its callers.
+//
+// The order is what keeps an answer from being wrongly complete: a number is taken, announced to every bucket, and only
+// then named by a version; and before a version without the index takes traffic, its removal is recorded and `ready` taken
+// back. The registry keeps, for each index, the last number of a build and of a removal, and what the buckets answered.
+
+import { createHash } from "node:crypto";
+import type { CfClient } from "./deploy/cf.ts";
+import { DeployLease, leaseArgs, LEASED } from "./deploy-lease.ts";
+import { activeVersionIds } from "./directory-losses.ts";
+import type { RegistryExec } from "./directory-registry.ts";
+import { environmentShards } from "./due.ts";
+import { type NotDone, type ShardWalkReport, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
+import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
+
+type Sleep = (ms: number) => Promise<void>;
+const realSleep: Sleep = (ms) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** An index as `globalIndexesOf` names it: `id` is its identity in the buckets and the registry. */
+export type IndexRef = { id: string; name: string };
+export type IndexBuild = IndexRef & { build: number };
+
+// ------------------------------------------------------------------ the registry
+
+export type BuildRecord = IndexRef & {
+  /** The last number given to a build, and to a removal; 0: none. */
+  build: number;
+  removed: number;
+  /** The build every bucket took as `ready`; 0: none. */
+  ready: number;
+  /** What the buckets answered to the announcement of `build` (`incsDigest`); null: it did not end. */
+  incs: string | null;
+  /** The check value of the directory secret `ready` was given with. */
+  check: string | null;
+  /** The walk of `build` that did not end. */
+  walk: WalkProgress | null;
+};
+
+export async function readBuilds(exec: RegistryExec, project: string, env: string): Promise<Map<string, BuildRecord>> {
+  const rows = await exec("SELECT * FROM gidx_builds WHERE project = ? AND env = ? ORDER BY index_id", project, env);
+  return new Map(rows.map((r) => {
+    const id = String(r.index_id);
+    const w = r.walk === null ? null : (JSON.parse(String(r.walk)) as WalkProgress);
+    return [id, { id, name: String(r.name), build: Number(r.build), removed: Number(r.removed), ready: Number(r.ready), incs: r.incs as string | null, check: r.secret_check as string | null, walk: w }];
+  }));
+}
+
+/**
+ * The next number of `index` for a build or a removal, in one statement: above every number it had and `above`, and not
+ * below D1's clock in seconds, so a registry restored from a backup gives none twice. Only the lock's holder gets one.
+ */
+async function takeNumber(exec: RegistryExec, lease: DeployLease, index: IndexRef, kind: "build" | "removed", above: number): Promise<number> {
+  const [r] = await exec(
+    `INSERT INTO gidx_builds (project, env, index_id, name, ${kind}) SELECT ?, ?, ?, ?, MAX(? + 1, unixepoch()) WHERE ${LEASED}
+     ON CONFLICT (project, env, index_id) DO UPDATE SET name = excluded.name, ${kind} = MAX(gidx_builds.build + 1, gidx_builds.removed + 1, excluded.${kind}), ready = 0, incs = NULL, walk = NULL
+     RETURNING ${kind} AS n, removed`,
+    lease.project, lease.env, index.id, index.name, above, ...leaseArgs(lease),
+  );
+  // The lock is over: `renew` says so.
+  if (!r) await lease.renew();
+  if (!r) throw new Error(`internal: the registry gave no number to ${index.name}`);
+  return Number(r.n);
+}
+
+/**
+ * Records that a version without `index` is about to take traffic (a removal, a rollback), before anything else is done for
+ * it: whatever adds the index later has a higher number, also if this deploy fails. The answer is what `removeIndexes` takes.
+ */
+export const recordRemoval = (exec: RegistryExec, lease: DeployLease, index: IndexRef): Promise<number> => takeNumber(exec, lease, index, "removed", 0);
+
+// ------------------------------------------------------------------ the buckets
+
+type BucketAnswer = { b: number; answers: Array<boolean | { inc: string; least: number }>; busy: boolean };
+type BucketsPage = { n: number; incarnation: string; check: string | null; buckets: Array<BucketAnswer | { b: number; error: string }>; next: number | null };
+/** The operations of `POST directory/buckets` for the buckets `from` to `to - 1` (runtime index-admin.ts). */
+type PageOps = (from: number, to: number) => Array<Record<string, unknown>>;
+
+/** Buckets per call (the runtime's `GIDX_BUCKETS_PAGE`), and calls at once. */
+const PAGE = 64;
+const PAGES_AT_ONCE = 4;
+/** The waits before the buckets that did not answer are asked again. */
+const BUCKET_RETRY_MS = [1_000, 4_000, 10_000];
+/** Longer than the runtime gives one bucket (10 s). */
+const BUCKETS_TIMEOUT_MS = 30_000;
+
+export interface BucketCaller {
+  target: AdminTarget;
+  sleep?: Sleep;
+}
+
+/** What every bucket answered, and those that did not, after `BUCKET_RETRY_MS`; `error` is the first one's. */
+type AllBuckets = { n: number; check: string | null; answers: Map<number, BucketAnswer>; missed: number[]; error: string | null };
+
+/** The buckets are not the same ones any more: nothing of what was asked can be put together. */
+class LayoutChanged extends Error {}
+
+/** An answer of the endpoint's own (no layout, not open, no secret, a wrong token) is the same for every bucket. */
+const final = (e: unknown) => e instanceof LayoutChanged || (e instanceof AdminApiError && e.status >= 400 && e.status < 500 && e.status !== 429);
+
+/** The same operations in every index bucket. Each can be sent again, so a bucket that did not answer is asked again. */
+async function everyBucket(o: BucketCaller, ops: PageOps): Promise<AllBuckets> {
+  const sleep = o.sleep ?? realSleep;
+  const answers = new Map<number, BucketAnswer>();
+  const errors = new Map<number, string>();
+  let layout: Pick<BucketsPage, "n" | "incarnation" | "check"> | null = null;
+  const page = async (from: number, limit: number) => {
+    const r = await adminRequest<BucketsPage>({ timeoutMs: BUCKETS_TIMEOUT_MS, ...o.target }, "POST", "/api/_ember/directory/buckets", { from, limit, ops: ops(from, from + limit) });
+    layout ??= r;
+    if (r.n !== layout.n || r.incarnation !== layout.incarnation || r.check !== layout.check) throw new LayoutChanged("the index buckets' layout or secret changed while they were asked: another deploy went live; run the command again");
+    for (const a of r.buckets) {
+      if ("error" in a) errors.set(a.b, a.error);
+      else {
+        answers.set(a.b, a);
+        errors.delete(a.b);
+      }
+    }
+  };
+  /** The page as a whole did not answer: each of its buckets may have done it all the same. */
+  const tried = (from: number, limit: number) => page(from, limit).catch((e: unknown) => {
+    if (final(e)) throw e;
+    for (let b = from; b < from + limit; b++) if (!answers.has(b)) errors.set(b, (e as Error).message);
+  });
+  // The number of buckets is the Worker's to say.
+  const count = async (attempt = 0): Promise<number> => {
+    try {
+      return (await adminRequest<BucketsPage>(o.target, "POST", "/api/_ember/directory/buckets", { from: 0, limit: 1, ops: [] })).n;
+    } catch (e) {
+      if (final(e) || attempt === BUCKET_RETRY_MS.length) throw e;
+      await sleep(BUCKET_RETRY_MS[attempt]!);
+      return count(attempt + 1);
+    }
+  };
+  const n = await count();
+  const each = async (spans: Array<[from: number, limit: number]>) => {
+    let next = 0;
+    await Promise.all(Array.from({ length: PAGES_AT_ONCE }, async () => {
+      while (next < spans.length) await tried(...spans[next++]!);
+    }));
+  };
+  await each(Array.from({ length: Math.ceil(n / PAGE) }, (_, i) => [i * PAGE, Math.min(PAGE, n - i * PAGE)]));
+  for (const ms of BUCKET_RETRY_MS) {
+    if (!errors.size) break;
+    await sleep(ms);
+    // Of each page, from the first bucket that did not answer to the last.
+    const spans = new Map<number, [number, number]>();
+    for (const b of [...errors.keys()].sort((x, y) => x - y)) {
+      const s = spans.get(Math.floor(b / PAGE));
+      spans.set(Math.floor(b / PAGE), s ? [s[0], b - s[0] + 1] : [b, 1]);
+    }
+    await each([...spans.values()]);
+  }
+  const missed = [...errors.keys()].sort((x, y) => x - y);
+  return { n, check: (layout as BucketsPage | null)?.check ?? null, answers, missed, error: missed.length ? errors.get(missed[0]!)! : null };
+}
+
+const shown = (missed: readonly number[]) => `${missed.slice(0, 8).join(", ")}${missed.length > 8 ? ` and ${missed.length - 8} more` : ""}`;
+const missing = (r: AllBuckets) => new Error(`${r.missed.length} of ${r.n} index buckets did not answer (${shown(r.missed)}): ${r.error}`);
+
+/** One value for every bucket's `inc` of an index: a walk that another machine goes on with compares it. */
+const incsDigest = (incs: readonly string[]) => createHash("sha256").update(incs.join("\n")).digest("hex");
+
+/** Tells every bucket the builds. An index's `incs` are in the order of the buckets. */
+async function announce(o: BucketCaller, builds: ReadonlyArray<IndexBuild & { since: number }>): Promise<Array<{ incs: string[]; least: number }>> {
+  const r = await everyBucket(o, () => builds.map(({ id, build, since }) => ({ op: "announce", index: id, build, since })));
+  if (r.missed.length) throw missing(r);
+  return builds.map((_, i) => {
+    const all = Array.from({ length: r.n }, (_, b) => r.answers.get(b)!.answers[i] as { inc: string; least: number });
+    return { incs: all.map((a) => a.inc), least: all.reduce((m, a) => Math.max(m, a.least), 0) };
+  });
+}
+
+/**
+ * A new build of each index: its number, announced to every bucket, before a version names it. A bucket or a shard that
+ * knows a higher number (`above`; the registry went back) makes it a higher one.
+ */
+export async function startBuilds(o: BucketCaller & { exec: RegistryExec; lease: DeployLease; indexes: ReadonlyArray<IndexRef & { above?: number }> }): Promise<IndexBuild[]> {
+  const out: IndexBuild[] = [];
+  let left = o.indexes.map(({ id, name, above }) => ({ id, name, above: above ?? 0 }));
+  for (let attempt = 0; left.length; attempt++) {
+    if (attempt === 3) throw new Error(`the index buckets keep naming a later build of ${left.map((i) => i.name).join(", ")}: another deploy is under way; run the command again`);
+    const builds = [];
+    for (const i of left) builds.push({ id: i.id, name: i.name, build: await takeNumber(o.exec, o.lease, i, "build", i.above), since: 0 });
+    const records = await readBuilds(o.exec, o.lease.project, o.lease.env);
+    for (const b of builds) b.since = records.get(b.id)!.removed + 1;
+    const said = await announce(o, builds);
+    const again: typeof left = [];
+    for (const [i, { id, name, build }] of builds.entries()) {
+      if (said[i]!.least > build) again.push({ id, name, above: said[i]!.least });
+      else {
+        const [kept] = await o.exec(`UPDATE gidx_builds SET incs = ? WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build AND ${LEASED} RETURNING 1 AS ok`, incsDigest(said[i]!.incs), o.lease.project, o.lease.env, id, build, ...leaseArgs(o.lease));
+        if (!kept) await o.lease.renew();
+        out.push({ id, name, build });
+      }
+    }
+    left = again;
+  }
+  return out;
+}
+
+/** Takes `ready` back in every bucket. The buckets that did not answer may still call the index complete. */
+export async function withdrawReady(o: BucketCaller, indexes: readonly IndexRef[]): Promise<{ missed: number[]; error: string | null }> {
+  if (!indexes.length) return { missed: [], error: null };
+  const { missed, error } = await everyBucket(o, () => indexes.map(({ id }) => ({ op: "withdraw", index: id })));
+  return { missed, error };
+}
+
+/** Deletes the indexes up to the numbers of their removals, once no version with them is in service. */
+export async function removeIndexes(o: BucketCaller, removals: ReadonlyArray<{ id: string; upTo: number }>): Promise<{ missed: number[]; error: string | null; busy: boolean }> {
+  if (!removals.length) return { missed: [], error: null, busy: false };
+  const r = await everyBucket(o, () => removals.map(({ id, upTo }) => ({ op: "remove", index: id, upTo })));
+  return { missed: r.missed, error: r.error, busy: [...r.answers.values()].some((a) => a.busy) };
+}
+
+// ------------------------------------------------------------------ what is live
+
+/** A version that serves traffic, and the builds its `EMBER_GIDX` names. */
+export type LiveVersion = { id: string; builds: Record<string, number> };
+
+/** Every version with traffic, each read from Cloudflare: the registry knows only what this CLI deployed. */
+export async function liveVersions(client: CfClient, worker: string): Promise<LiveVersion[]> {
+  const ids = await activeVersionIds(client, worker);
+  if (!ids.length) throw new Error(`${worker}: the active deployment lists no version`);
+  return Promise.all(ids.map(async (id) => {
+    const v = await client.call<{ resources?: { bindings?: Array<{ name?: string; text?: string }> } }>("GET", `/workers/scripts/${worker}/versions/${id}`);
+    const bindings = v?.resources?.bindings;
+    if (!Array.isArray(bindings)) throw new Error(`version ${id} of ${worker}: no bindings in the answer`);
+    const text = bindings.find((b) => b.name === "EMBER_GIDX")?.text;
+    return { id, builds: text ? (JSON.parse(text) as Record<string, number>) : {} };
+  }));
+}
+
+// ------------------------------------------------------------------ the walk
+
+/** `POST /api/_ember/directory/arm`'s answer (runtime `GidxArmAnswer`, redeclared). */
+export type GidxArmAnswer = { shard: string; done: Record<string, number>; refused: { code: string; message: string } | null; blocked?: "layout_secret" | "directory_secret" | "not_open" };
+
+export interface BuildRun extends BucketCaller {
+  exec: RegistryExec;
+  project: string;
+  env: string;
+  /** The builds the live version names. */
+  builds: readonly IndexBuild[];
+  live(): Promise<LiveVersion[]>;
+  /** Shards per second. */
+  rate?: number;
+  /** How long to wait, after every shard was asked, for those that are still sending their rows. */
+  workingMs?: number;
+  now?: () => number;
+  log(line: string): void;
+}
+
+export type BuildOutcome =
+  | { state: "ready"; shards: number }
+  /** The build goes on where it stopped when it is run again. */
+  | { state: "incomplete"; why: string; shards: number; report?: ShardWalkReport }
+  /** This build can never be `ready`: the next one has to be above `above`. */
+  | { state: "restart"; why: string; above: number }
+  /** Another deploy changed the index since. */
+  | { state: "overtaken"; why: string };
+
+const WALK_RATE = 50;
+const WORKING_WAIT_MS = 10 * 60_000;
+const BLOCKED = {
+  layout_secret: "global:main runs without the layout secret (EMBER_DIR_LAYOUT), although its catalog has moved to the buckets: it records nothing and its rows reach no global index",
+  directory_secret: "the Worker has no EMBER_DIRECTORY_SECRET, so no shard can send its rows",
+  not_open: "the shard's catalog is not open yet",
+} as const;
+
+/** Stops the walk from inside a shard's call: what it found is not that shard's alone. */
+class Stop extends Error {
+  readonly outcome: BuildOutcome;
+  constructor(outcome: BuildOutcome) {
+    super("the walk stopped");
+    this.outcome = outcome;
+  }
+}
+
+/**
+ * Asks every shard for `builds` until each is done, then marks them `ready`. It goes on from what an earlier run recorded,
+ * from any machine. `ready` is given under the deploy lock, and only while every version with traffic names these builds: a
+ * deploy that was killed may still land after its lock was over, and nothing but Cloudflare's own answer shows it.
+ */
+export async function finishBuilds(o: BuildRun): Promise<BuildOutcome> {
+  /** Why these builds are not the registry's any more; null: they are. */
+  const overtaken = async (): Promise<string | null> => {
+    const now = await readBuilds(o.exec, o.project, o.env);
+    for (const b of o.builds) {
+      const r = now.get(b.id);
+      if (!r || r.build !== b.build) return `${b.name}: its build is ${r?.build ?? "not in the registry"} now, not ${b.build}`;
+      if (r.removed > b.build) return `${b.name}: a deploy without it took the number ${r.removed} since the build ${b.build} began`;
+    }
+    return null;
+  };
+  const why = await overtaken();
+  if (why) return { state: "overtaken", why };
+  const records = await readBuilds(o.exec, o.project, o.env);
+  const had = o.builds.map((b) => records.get(b.id)!);
+
+  // The same build once more, for the `inc`s: `ready` names each bucket's own. One that lost its data since, or whose
+  // `ready` was taken back, answers another, and the shards that are done with this build would not send it their rows again.
+  const said = await announce(o, o.builds.map((b, i) => ({ ...b, since: had[i]!.removed + 1 })));
+  for (const [i, b] of o.builds.entries()) {
+    if (said[i]!.least > b.build) return { state: "restart", why: `${b.name}: an index bucket knows a later build than ${b.build}`, above: said[i]!.least };
+    if (incsDigest(said[i]!.incs) !== had[i]!.incs) return { state: "restart", why: `${b.name}: an index bucket is not the one that build ${b.build} was announced to, or the directory secret changed since`, above: b.build };
+  }
+
+  const done = new Set<string>();
+  const ask = async (shard: string): Promise<NotDone | null> => {
+    let a: GidxArmAnswer;
+    try {
+      a = await adminRequest<GidxArmAnswer>(o.target, "POST", "/api/_ember/directory/arm", { shard });
+    } catch (e) {
+      if (e instanceof AdminApiError && (e.status === 401 || e.status === 403)) throw e;
+      return { error: (e as Error).message, ...(e instanceof AdminApiError && e.status === 404 ? { old: true as const } : {}) };
+    }
+    if (a.refused) return { error: `${a.refused.code}: ${a.refused.message.split("\n")[0]}`, refused: true };
+    for (const b of o.builds) {
+      const has = a.done[b.id];
+      if (has !== undefined && has > b.build) throw new Stop({ state: "restart", why: `${b.name}: ${shard} is done with the build ${has}, later than ${b.build}`, above: has });
+    }
+    if (a.blocked === "layout_secret" || a.blocked === "directory_secret") throw new Stop({ state: "incomplete", why: BLOCKED[a.blocked], shards: done.size });
+    if (a.blocked) return { error: BLOCKED[a.blocked], working: true };
+    const without = o.builds.filter((b) => a.done[b.id] === undefined);
+    if (without.length) return { error: `still on a version without ${without.map((b) => b.name).join(", ")}`, old: true };
+    const working = o.builds.filter((b) => a.done[b.id]! < b.build);
+    if (working.length) return { error: `still sending its rows of ${working.map((b) => b.name).join(", ")}`, working: true };
+    done.add(shard);
+    return null;
+  };
+
+  const record = (walk: WalkProgress | null, ready?: string | null) =>
+    Promise.all(o.builds.map((b) => o.exec(`UPDATE gidx_builds SET walk = ?${ready === undefined ? "" : ", ready = build, secret_check = ?"} WHERE project = ? AND env = ? AND index_id = ? AND build = ? AND removed < build`, walk && JSON.stringify(walk), ...(ready === undefined ? [] : [ready]), o.project, o.env, b.id, b.build)));
+  // One walk covers all the builds, so its progress counts only when each of them has the same.
+  const from = had.every((r) => JSON.stringify(r.walk) === JSON.stringify(had[0]!.walk)) ? had[0]!.walk : null;
+  let report: ShardWalkReport;
+  try {
+    const main = await untilLive(ask, o.sleep);
+    report = await walkShards({
+      ...environmentShards(o), label: "global indexes", doing: "asking", done: "done", main, ask, from, overtaken,
+      rate: o.rate ?? WALK_RATE, workingMs: o.workingMs ?? WORKING_WAIT_MS, save: async (p) => void (await record(p)), log: o.log,
+      ...(o.sleep ? { sleep: o.sleep } : {}), ...(o.now ? { now: o.now } : {}),
+    });
+  } catch (e) {
+    if (e instanceof Stop) return e.outcome;
+    throw e;
+  }
+  const after = await overtaken();
+  if (after) return { state: "overtaken", why: after };
+  const incomplete = (reason: string): BuildOutcome => ({ state: "incomplete", why: reason, shards: done.size, report });
+  if (report.stopped !== undefined) return incomplete(report.stopped);
+  if (report.incomplete) return incomplete(`the shard catalog may miss shards: ${report.incomplete.join("; ")}`);
+  if (report.failed.length) return incomplete(`${report.failed.length} shard${report.failed.length === 1 ? " is" : "s are"} not done`);
+
+  const lease = await DeployLease.acquire(o.exec, o.project, o.env, "index-ready", o.now);
+  try {
+    // Under the lock nobody records a removal or goes live, and what a killed deploy sent has landed or is seen by the next.
+    const late = await overtaken();
+    if (late) return { state: "overtaken", why: late };
+    for (const v of await o.live()) {
+      const b = o.builds.find((x) => v.builds[x.id] !== x.build);
+      if (b) return incomplete(`the version ${v.id.slice(0, 8)} serves traffic ${v.builds[b.id] === undefined ? `without ${b.name}` : `with the build ${v.builds[b.id]} of ${b.name}, not ${b.build}`}: deploy again`);
+    }
+    await lease.renew();
+    const r = await everyBucket(o, (a, z) => o.builds.map((b, i) => ({ op: "ready", index: b.id, build: b.build, incs: said[i]!.incs.slice(a, z) })));
+    const lost = o.builds.find((_, i) => [...r.answers.values()].some((x) => x.answers[i] !== true));
+    if (lost) return { state: "restart", why: `${lost.name}: an index bucket lost its data or had its \`ready\` taken back during the walk, or the directory secret changed`, above: lost.build };
+    if (r.missed.length) return incomplete(missing(r).message);
+    await record(null, r.check);
+    return { state: "ready", shards: done.size };
+  } finally {
+    await lease.release();
+  }
+}

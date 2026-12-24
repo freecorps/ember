@@ -449,6 +449,7 @@ An unread directory, a failed page, a lossy directory, a pending restore, a fail
 | `dir_gen_map` | `TEXT` | no bump: `EMBER_DIR_GEN` absent, generation 0 for every bucket (§4.3) |
 | `dir_migrate` | `TEXT` (JSON) | no migration started; `migrate` writes the bookmark first (§9.1) |
 | `dir_op`, `dir_op_at` | `TEXT` / `INTEGER` | the registry lock is free (§4.1) |
+| `deploy_op`, `deploy_op_at`, `deploy_op_until` | `TEXT` / `INTEGER` | the lock of a deploy's last step is free (#248, routing.md §3.7). It ends by itself, unlike `dir_op`, which is not taken while it is valid |
 | `instance_id` | `TEXT` | no instance reserved (the CAS targets `IS NULL`) |
 | `instance_at` | `INTEGER NOT NULL DEFAULT 0` | never NULL: 0 = no recreation confirmed (readers keep every D1 row) |
 | `root_do_id`, `shard_ns_id` | `TEXT` | not recorded yet: unknown, never "different" (§4.5, §7.3) |

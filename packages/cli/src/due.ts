@@ -10,23 +10,11 @@ import { compareCodePoints } from "@freecorps/ember-server";
 import { runtimeCatalog, wholeCatalog } from "./catalog.ts";
 import { catalogProblems } from "./deploy/preflight.ts";
 import { directoryLosses } from "./directory-losses.ts";
+import { type NotDone, untilLive, walkShards } from "./shard-walk.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
 /** Shards per second (`--due-arm-rate`, `ember due arm --rate`). */
 export const DUE_ARM_RATE = 50;
-/** Calls in flight at once: a shard that hangs holds one of them, not the walk. */
-const IN_FLIGHT = 100;
-/** A walk whose first shards all fail stops after this many: what fails them is not theirs alone. */
-const ALL_FAILED = 100;
-/** The names of shards still to ask that the registry keeps. */
-export const DUE_FAILED_KEPT = 500;
-/** The progress is printed and recorded once per this many seconds' worth of shards. */
-const REPORT_S = 10;
-/** The waits before the walk asks again the shards that could not be reached or ran an older version. */
-const RETRY_MS = [2_000, 5_000, 15_000];
-/** How long the walk waits for the deployed version to answer (route propagation). */
-const LIVE_MS = 60_000;
-
 type Exec = (sql: string, ...params: unknown[]) => Promise<Array<Record<string, unknown>>>;
 
 /** `POST /api/_ember/due/arm`'s answer (runtime `DueArmAnswer`, redeclared). */
@@ -178,8 +166,7 @@ export type DueParkedCount = { binding: string; rows: number; shards: number; fi
 
 export const dueArmShard = (t: AdminTarget, shard: string) => adminRequest<DueArmAnswer>(t, "POST", "/api/_ember/due/arm", { shard });
 
-/** `old`: the version that answered is not the deployed one. `refused`: the shard serves nothing until its data or schema is fixed. */
-type Outcome = { armed: number | null; parked?: Record<string, number> | undefined } | { error: string; old?: true; refused?: true };
+type Outcome = { armed: number | null; parked?: Record<string, number> | undefined } | NotDone;
 
 /** One shard armed for `bindings`, or why not. */
 async function armOne(t: AdminTarget, shard: string, bindings: readonly string[]): Promise<Outcome> {
@@ -197,156 +184,30 @@ async function armOne(t: AdminTarget, shard: string, bindings: readonly string[]
   }
 }
 
-/**
- * `global:main`'s own answer, once the deployed version gives it, so no other shard is woken for nothing. The token is
- * uploaded with the version, so a refused one is waited for too.
- */
-async function untilLive(o: DueArmWalk, sleep: (ms: number) => Promise<void>): Promise<Outcome> {
-  for (let waited = 0, wait = 500; ; waited += wait, wait = Math.min(wait * 2, 10_000)) {
-    let why: Error | null = null;
-    try {
-      const r = await armOne(o.target, "global:main", o.bindings);
-      if (!("error" in r) || !r.old) return r;
-      why = new Error(`global:main: ${r.error}`);
-    } catch (e) {
-      why = e as Error;
-    }
-    if (waited >= LIVE_MS) throw why;
-    await sleep(wait);
-  }
-}
-
-/** The first `rate` items at once, the next ones a second later...: at most `IN_FLIGHT` running. `run` answers false to stop. */
-async function paced(items: readonly string[], rate: number, run: (item: string, i: number) => Promise<boolean>, t: { sleep: (ms: number) => Promise<void>; now: () => number }): Promise<void> {
-  let next = 0;
-  let stop = false;
-  let failure: { e: unknown } | null = null;
-  let since = t.now();
-  let second: Promise<void> = Promise.resolve();
-  const worker = async () => {
-    while (!stop && next < items.length) {
-      const i = next++;
-      if (i > 0 && i % rate === 0) {
-        second = second.then(async () => {
-          await t.sleep(Math.max(0, 1_000 - (t.now() - since)));
-          since = t.now();
-        });
-      }
-      await second;
-      if (stop) return;
-      try {
-        if (!(await run(items[i]!, i))) stop = true;
-      } catch (e) {
-        failure ??= { e };
-        stop = true;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(rate, IN_FLIGHT, items.length) }, worker));
-  if (failure) throw (failure as { e: unknown }).e;
-}
-
-/**
- * The progress worth keeping: at most `cap` names. With more shards to ask again, the walk goes on from the last one
- * whose name fits. `global:main` is left out: every walk asks it first.
- */
-export function keptProgress(after: string | null, failed: Iterable<string>, cap = DUE_FAILED_KEPT): Pick<DueWalk, "after" | "failed"> {
-  const left = [...failed].filter((s) => s !== "global:main" && after !== null && compareCodePoints(s, after) <= 0).sort(compareCodePoints);
-  return left.length <= cap ? { after, failed: left } : { after: left[cap - 1]!, failed: left.slice(0, cap) };
-}
-
 /** Asks every shard, `rate` a second, then again those that could not answer. Throws when it cannot start or go on. */
 export async function walkDueArm(o: DueArmWalk): Promise<DueArmReport> {
-  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const now = o.now ?? Date.now;
-  const rate = Math.max(1, Math.floor(o.rate ?? DUE_ARM_RATE));
-  const main = await untilLive(o, sleep);
   const parked = new Map<string, DueParkedCount>();
   const counted = new Set<string>();
+  const out: DueArmReport = { shards: 0, armed: 0, failed: [] };
   /** The rest of `countParked`, each shard once, then the total. */
   const withParked = async (r: DueArmReport): Promise<DueArmReport> => {
     await countParked(parked, o.target, (o.countParked ?? []).filter((s) => !counted.has(s)));
     return parked.size ? { ...r, parked: sortedParked(parked) } : r;
   };
-  if ("error" in main && main.refused) return withParked({ shards: 0, armed: 0, failed: [{ shard: "global:main", error: main.error }], stopped: "global:main refuses to serve this version, so no other shard was asked" });
-
-  const problems = o.problems ?? (async () => []);
-  const [listed, incomplete] = await Promise.all([o.catalog(), problems()]);
-  const all = listed.filter((s) => s !== "global:main").sort(compareCodePoints);
-  const known = new Set(all);
-  const out: DueArmReport = { shards: 0, armed: 0, failed: [] };
-  const failed = new Map<string, { error: string; refused?: true; old?: true }>();
-  const settle = (shard: string, r: Outcome) => {
-    if ("error" in r) return void failed.set(shard, r);
-    failed.delete(shard);
+  const ask = async (shard: string): Promise<NotDone | null> => {
+    const r = await armOne(o.target, shard, o.bindings);
+    if ("error" in r) return r;
+    // Once per shard: `global:main` alone is asked before the walk, and never by it.
     out.shards++;
     if (r.armed !== null) out.armed++;
     counted.add(shard);
     addParked(parked, shard, r.parked);
+    return null;
   };
-  settle("global:main", main);
-
-  let after = o.from?.after ?? null;
-  const left = after === null ? all : all.filter((s) => compareCodePoints(s, after!) > 0);
-  // A shard deleted since is not asked again.
-  const before = after === null ? [] : (o.from?.failed ?? []).filter((s) => known.has(s) && compareCodePoints(s, after!) <= 0);
-  for (const s of before) failed.set(s, { error: "not asked again yet" });
-
-  let saving: Promise<void> = Promise.resolve();
-  let unsaved: Error | null = null;
-  const save = () => {
-    if (!o.save || incomplete.length) return;
-    const p = keptProgress(after, failed.keys());
-    saving = saving.then(() => o.save!(p)).then(() => void (unsaved = null), (e: unknown) => void (unsaved = e as Error));
-  };
-  const ask = async (shard: string) => settle(shard, await armOne(o.target, shard, o.bindings));
-  try {
-    const queue = [...left, ...before];
-    if (queue.length > rate) o.log?.(`  due indexes: arming ${queue.length} shards, about ${Math.ceil(queue.length / rate)} s at ${rate}/s`);
-    // `after` moves over the shards answered so far without a gap: those after one still in flight are asked again.
-    const answered = new Set<number>();
-    let gapless = 0;
-    let n = 0;
-    /** The failures that count for the stop: a shard still on the older version is waited for, so it says nothing. */
-    let down = 0;
-    const armedAtStart = out.shards;
-    await paced(queue, rate, async (shard, i) => {
-      await ask(shard);
-      n++;
-      const f = failed.get(shard);
-      if (f && !f.old) down++;
-      answered.add(i);
-      while (answered.delete(gapless)) if (gapless++ < left.length) after = left[gapless - 1]!;
-      if (n % (rate * REPORT_S) === 0 && n < queue.length) {
-        o.log?.(`  due indexes: ${n} of ${queue.length} shards asked${failed.size ? `, ${failed.size} not armed` : ""}`);
-        save();
-      }
-      if (down < ALL_FAILED || out.shards > armedAtStart) return true;
-      out.stopped ??= `none of the first ${n} shards asked was armed`;
-      return false;
-    }, { sleep, now });
-    if (!out.stopped) {
-      // Shards created meanwhile: some may still have booted the version before.
-      const later = (await o.catalog()).filter((s) => s !== "global:main" && !known.has(s));
-      for (const s of later) failed.set(s, { error: "not asked yet" });
-      await paced(later, rate, async (s) => (await ask(s), true), { sleep, now });
-      for (const ms of RETRY_MS) {
-        // A refusal is the shard's answer: asking again changes nothing until a deploy or its data does.
-        const again = [...failed].flatMap(([s, f]) => (f.refused ? [] : [s]));
-        if (!again.length) break;
-        await sleep(ms);
-        await paced(again, rate, async (s) => (await ask(s), true), { sleep, now });
-      }
-      if (!incomplete.length) incomplete.push(...(await problems()));
-    }
-  } finally {
-    save();
-    await saving;
-    if (unsaved) o.log?.(`  warning: due indexes: the walk's progress could not be recorded (${(unsaved as Error).message})`);
-  }
-  if (incomplete.length) out.incomplete = incomplete;
-  out.failed = [...failed].map(([shard, f]) => ({ shard, error: f.error })).sort((a, b) => compareCodePoints(a.shard, b.shard));
-  return withParked(out);
+  const main = await untilLive(ask, o.sleep);
+  if (main?.refused) return withParked({ ...out, failed: [{ shard: "global:main", error: main.error }], stopped: "global:main refuses to serve this version, so no other shard was asked" });
+  const r = await walkShards({ ...o, rate: o.rate ?? DUE_ARM_RATE, label: "due indexes", doing: "arming", done: "armed", main, ask });
+  return withParked({ ...out, ...r });
 }
 
 // ------------------------------------------------------------------ deploy and `ember due arm`
@@ -361,7 +222,7 @@ export interface DueArmRun extends Pick<DueArmWalk, "target" | "rate" | "sleep" 
 }
 
 /** The environment's shards, and why the list may miss some (the e2ee deploy guard's conditions, catalog §6.3). */
-function environmentShards(o: Pick<DueArmRun, "exec" | "project" | "env" | "target" | "sleep">): Pick<DueArmWalk, "catalog" | "problems"> {
+export function environmentShards(o: Pick<DueArmRun, "exec" | "project" | "env" | "target" | "sleep">): Pick<DueArmWalk, "catalog" | "problems"> {
   let lossy = false;
   return {
     catalog: () => wholeCatalog({ exec: o.exec, project: o.project, env: o.env, target: o.target, onLossy: () => (lossy = true) }),

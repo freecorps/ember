@@ -15,6 +15,7 @@ import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { STUCK_LISTED, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import type { SessionSkipAnswer } from "./auth-session-inbox.ts";
+import { handleIndexAdmin, INDEX_ADMIN_FEATURES } from "./index-admin.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogPage, type CatalogRange } from "./directory-reader.ts";
@@ -27,7 +28,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 42;
+export const ADMIN_API_LEVEL = 43;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -229,6 +230,10 @@ export const ADMIN_FEATURES = [
   // session events: the event a user reported in an app shard's `status().authSessions.stuckSessionEvents` fails on
   // (auth-commands.md §9.3); a stuck `delete` or `userGone` answers `needsForce` unless `force` is set
   "auth/events/skip-session",
+  // level 43 (#248 slice 2c1): global indexes (docs/design/routing.md §3.7, index-admin.ts). `POST directory/arm { shard }`
+  // wakes a shard and says which builds it is done with, `POST directory/buckets { from?, limit?, ops }` runs the CLI's
+  // operations in a page of index buckets, and `POST directory/lookup { index, key, cursor? }` is `ctx.directory.lookup`
+  ...INDEX_ADMIN_FEATURES,
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -341,6 +346,7 @@ export interface AdminShardRpc {
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
   dueArm(shard: string): Promise<DueArmAnswer>;
+  gidxArm(shard: string): Promise<GidxArmAnswer>;
   dueList(shard: string): Promise<FileResult<DueListed[]>>;
   dueParked(shard: string, o: { table: string; index: string; cursor: string | null; limit: number }): Promise<FileResult<DueParkedPage>>;
   dueRetry(shard: string, o: { table: string; index: string; ids: string[] | null }): Promise<FileResult<{ retried: number }>>;
@@ -355,8 +361,12 @@ export interface AdminShardRpc {
  */
 export type DueArmAnswer = { bindings: string[]; armed: number | null; refused: { code: string; message: string } | null; parked: Record<string, number> };
 
-/** A shard's answer to the walk of a global index's build: per index id, the build it is done with (0: not yet). */
-export type GidxArmAnswer = { done: Record<string, number>; refused: { code: string; message: string } | null };
+/**
+ * A shard's answer to the walk of a global index's build: per index id, the build it is done with (0: not yet). `blocked`: why
+ * it sends nothing until an operator or a registration changes that. `layout_secret`: `global:main` was opened under a
+ * bucket layout, and its version has no EMBER_DIR_LAYOUT, so it records nothing either.
+ */
+export type GidxArmAnswer = { done: Record<string, number>; refused: { code: string; message: string } | null; blocked?: "layout_secret" | "directory_secret" | "not_open" };
 
 /** `POST /api/_ember/preflight`: one shard's answer (the plan runs in the shard, against its data, and is rolled back). */
 export type ShardPreflight = {
@@ -613,6 +623,8 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   }
   if (url.pathname === "/api/_ember/dashboards" || url.pathname === "/api/_ember/dashboards/query" || url.pathname === "/api/_ember/dashboards/run") return handleDashboards(request, url, deps);
   if (url.pathname === "/api/_ember/dashboards/embed") return handleEmbed(request, url, deps);
+  const indexes = await handleIndexAdmin(request, url, { env: deps.env, manifest: deps.config.schema.manifest, validShard: deps.validShard, arm: (s) => deps.stub(s).gidxArm(s), error: deps.error, json: deps.json });
+  if (indexes) return indexes;
   const ops = await handleOps(request, url, deps, reply);
   if (ops) return ops;
   if (url.pathname.startsWith("/api/_ember/import/")) return handleImport(request, url, deps);

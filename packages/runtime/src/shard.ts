@@ -8765,7 +8765,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * RPC, the walk of a global index's build (docs/design/routing.md §3.7): wakes the shard, which goes on with what it owes, and says per index
-   * id which build it is done with (0: not with this one yet). A refused shard is done with none.
+   * id which build it is done with (0: not with this one yet), and what keeps it from sending. A refused shard is done with none.
    */
   async gidxArm(shard: string): Promise<GidxArmAnswer> {
     this.setShardName(shard);
@@ -8773,7 +8773,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     await this.openIndexes(GATE_ATTEMPT_MS);
     this.gidx.kick();
     if (this.lastArmed === undefined) this.armEarlier(false);
-    return { done: this.gidx.done(), refused: null };
+    const blocked = this.gidx.closed ? (this.isReplicatedSource && this.catalogMoved && !this.bucketLayout() ? "layout_secret" : "not_open") : this.gidx.unkeyed ? "directory_secret" : null;
+    return { done: this.gidx.done(), refused: null, ...(blocked ? { blocked } : {}) };
   }
 
   /** RPC (admin `GET /api/_ember/due`, due-indexes.md §10): the due bindings, what is due now and what is held back. */
