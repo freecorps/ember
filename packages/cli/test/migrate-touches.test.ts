@@ -251,6 +251,9 @@ const EFFECTS: Record<string, Effect> = {
   "a `Proxy`, in a text": log("void `${client}`;", CLIENT),
   "a `Proxy` in what `JSON.stringify` is given": log("JSON.stringify(all);", `${CLIENT}const all = { inner: { client } };\n`),
   "a `Proxy` that is waited for": log("await client;", CLIENT),
+  "a method of what makes a `Proxy` of all that it has": log("void named.title;", "interface Listing { (): void; title: string }\ninterface Lists { list: Listing }\ndeclare const plain: Lists;\nconst wrap = <T extends object>(x: T): T => new Proxy(x, { get(target, k) { LOG.n++; return wrap(Reflect.get(target, k, target) as object); } });\nconst named: { title: string } = wrap(plain).list;\n"),
+  "a method of what makes a `Proxy` of all that is a function": log("void named.title;", "interface Listing { (): void; title: string }\ninterface Lists { list: Listing }\ndeclare const plain: Lists;\nconst wrap = <T extends object>(x: T): T => new Proxy(x, { get(target, k) { LOG.n++; const value = Reflect.get(target, k, target) as unknown; if (typeof value !== \"function\") return value; return wrap(value); } });\nconst named: { title: string } = wrap(plain).list;\n"),
+  "a `Proxy` of what a row has, behind the type of a row": log("void row.title;", `interface Titled { title: string }\ninterface Row extends Titled { _id: string & { __tableName: "docs" } }\nconst titled: Titled = new Proxy<Titled>({ title: "a" }, ${TRAPS});\nconst row = titled as Row;\n`),
   "a `Proxy` of a list, by a number": log("void names[0];", `const names = new Proxy(["a"], ${TRAPS});\n`),
   "a `Proxy` of a list, gone over": log("for (const x of names) void x;", `const names = new Proxy(["a"], ${TRAPS});\n`),
   "a `Proxy`, in a field of a class": log("new Uses().ask();", `${CLIENT}class Uses { inner = client; ask() { return this.inner.name; } }\n`),
@@ -429,10 +432,12 @@ const STILL: Record<string, string> = {
   "a member of what a function makes, that reads what it is given": 'await ctx.db.query("docs").first(); return isNamed("a") || names.has("b");',
   "what a callback is given to put somewhere, by a function that is given where": 'const out: string[] = []; await fill(ctx, out, await ctx.db.query("docs").collect()); return out;',
   "the entries of a record": 'await ctx.db.query("docs").first(); const out: string[] = []; for (const [k, names] of Object.entries(ROLES)) for (const name of names) out.push(k + name); for (const k in ROLES) out.push(k); return JSON.stringify({ out, roles: ROLES });',
+  "a row of a table that is a type parameter": 'const row = (await ctx.db.query("docs").first()) as AnyRow<"docs"> | null; return row ? ownerOf(row) : null;',
+  "a name that may be there": 'const user = (await ctx.db.query("docs").first()) as { name?: string | null } | null; return user?.name ?? "a";',
   "a row by its id": 'const doc = await ctx.db.query("docs").first(); const same = doc && (await ctx.db.get(doc._id)); return same?.body ?? null;',
 };
 const STILL_PRE = `import { v } from "convex/values";
-import type { Doc } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import * as limits from "./limits";
 import { MAX } from "./limits";
 const LIMIT = 3;
@@ -460,6 +465,8 @@ const { isNamed } = makeNames(ORDER);
 const names = makeNames(ORDER);
 async function each<T>(xs: readonly T[], fn: (x: T) => Promise<void>) { for (const x of xs) await fn(x); }
 async function fill(ctx: QueryCtx, out: string[], docs: readonly { body: string }[]) { await each(docs, async (d) => { await ctx.db.query("docs").first(); out.push(d.body); }); }
+type AnyRow<T extends string> = { [x: string]: any; _id: Id<T> };
+function ownerOf<T extends string>(row: AnyRow<T>) { return row.ownerId === "a" ? row.title : null; }
 type Nested = number | Nested[];
 function sum(x: Nested): number { return typeof x === "number" ? x : x.reduce<number>((n, y) => n + sum(y), 0); }
 void v; void (null as unknown as Doc<"docs">);
@@ -505,6 +512,9 @@ export function narrow(db: Db): { db: Db } {
   });
   return { db: wrap(db) };
 }
+export const deep = <R extends object>(reader: R): R => new Proxy(reader, { get(target, key) { n++; const value = Reflect.get(target, key, target) as unknown; if (typeof value === "function") return value.bind(target); return typeof value === "object" && value !== null ? deep(value) : value; } });
+export const other = <R extends object>(reader: R): R => new Proxy(reader, { get(target, key) { const value = Reflect.get(target, key, target) as unknown; if (key !== "system") return typeof value === "function" ? value.bind(target) : value; return other(value as object); } });
+export const both = (db: Db) => [deep(db), other(db)];
 export const lazy = new Proxy({} as Store, { get: () => ++n }) as Store;
 Object.defineProperty(store, "size", { get: () => ++n });
 Object.setPrototypeOf(store, { drop() { n++; } });

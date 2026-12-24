@@ -23,7 +23,7 @@ import type { State } from "./module-state.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
-import { ownCtx } from "./own-ctx.ts";
+import { givenOther, ownCtx } from "./own-ctx.ts";
 import { StartedCalls, STAYS } from "./started.ts";
 import { References } from "./references.ts";
 import { Wrapped } from "./wrapped.ts";
@@ -233,7 +233,7 @@ export function queryBase(e: ts.Expression): { base: ts.Expression; segs: string
 /** How a reference (`x`, `x[i]`) is written: the value of `x = value`, "other" for any other write, undefined for a read. */
 export function writeOf(ref: ts.Expression): ts.Expression | "other" | undefined {
   let n: ts.Node = ref;
-  while (ts.isParenthesizedExpression(n.parent) || ts.isNonNullExpression(n.parent)) n = n.parent;
+  while (ts.isParenthesizedExpression(n.parent) || ts.isNonNullExpression(n.parent) || ts.isAsExpression(n.parent) || ts.isSatisfiesExpression(n.parent) || ts.isTypeAssertionExpression(n.parent)) n = n.parent;
   const p = n.parent;
   if (ts.isBinaryExpression(p) && p.left === n && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return p.operatorToken.kind === ts.SyntaxKind.EqualsToken ? p.right : "other";
   if ((ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)) return "other";
@@ -1631,6 +1631,7 @@ export class Analysis {
       this.at = c.node;
       if (!c.parent) this.bindLocals(c.node);
     }
+    this.others = givenOther(this);
     this.caches.find(sources);
     this.at = undefined;
     this.settle();
@@ -1638,6 +1639,8 @@ export class Analysis {
     this.planTwins();
   }
 
+  /** The functions that are given something else than a ctx for one (own-ctx.ts). */
+  private others: ReadonlyMap<FnNode, ts.Node> = new Map();
   /** Whether an expression is a whole `ctx` of Ember's own, on which nothing of the app's is put (own-ctx.ts). */
   isOwnCtx(e: ts.Expression): boolean {
     return this.ctxPath(e)?.length === 1 && this.awaits.isOwn(e);
@@ -1958,7 +1961,9 @@ export class Analysis {
     if (registry && ts.isIdentifier(registry)) {
       const made = this.constInit(registry);
       const init = made && skipOuter(made);
-      const reg = this.symbolOf(registry);
+      // (By its declaration: a file that imports it has a name of its own for it.)
+      const of = this.declOf(registry);
+      const reg = of && ts.isVariableDeclaration(of) ? this.symbolOf(of.name) : undefined;
       if (!init || !reg || !ts.isNewExpression(init) || this.importOf(init.expression)?.name !== "Triggers") return;
       const [t, f] = n.arguments;
       const fn = f ? this.functionOf(f) : undefined;
@@ -2389,14 +2394,31 @@ export class Analysis {
     return k.k === "promise" && !this.typeless ? (this.inClass(e, f) ?? this.inFactory(e, f) ?? k) : k;
   }
 
-  /** What a function that never was async gives, one of several that a call typed as a Promise (`k`) may run. */
+  /**
+   * What a function that never was async gives, one of several that a call typed as a Promise (`k`) may run. (By what it returns:
+   * its own type may say `boolean` of an `any`.)
+   */
   private neverWaits(f: FnNode, k: Klass): Klass {
-    const of = this.checker.getSignatureFromDeclaration(f);
-    const t = of && this.checker.getReturnTypeOfSignature(of);
     // (Not `T`, `object` or `{}`, which a Promise may be too.)
     const isPlain = (p: ts.Type): boolean =>
       !(p.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) && (!(p.flags & ts.TypeFlags.Object) || p.getProperties().length > 0 || !!p.getStringIndexType()) && !this.checker.getPropertyOfType(p, "then");
-    return t && (t.isUnion() ? t.types : [t]).every(isPlain) ? { k: "sync" } : k;
+    const gives = (e: ts.Expression | null, depth: number): boolean => {
+      const x = e && skipOuter(e);
+      if (!x) return true;
+      const t = this.checker.getTypeAtLocation(x);
+      if (depth > 6 || !(t.isUnion() ? t.types : [t]).every(isPlain)) return false;
+      if (ts.isConditionalExpression(x)) return gives(x.whenTrue, depth + 1) && gives(x.whenFalse, depth + 1);
+      if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return gives(x.left, depth + 1) && gives(x.right, depth + 1);
+      const d = ts.isIdentifier(x) ? this.declOf(x) : undefined;
+      const init = ts.isIdentifier(x) ? this.constInit(x) : undefined;
+      if (d && ts.isVariableDeclaration(d)) return !!init && gives(init, depth + 1);
+      if (!ts.isCallExpression(x)) return true;
+      const g = this.functionOf(x.expression);
+      if (g) return !isAsync(g) && this.returnsOf(g).every((r) => gives(r, depth + 1));
+      const by = this.checker.getResolvedSignature(x)?.declaration;
+      return !!by && !this.inProject(by);
+    };
+    return !isAsync(f) && this.returnsOf(f).every((r) => gives(r, 0)) ? { k: "sync" } : k;
   }
 
   private readonly handing = new Set<FnNode>();
@@ -3012,6 +3034,8 @@ export class Analysis {
     while (root.parent) root = root.parent;
     const caller = c.role === "helper" || c.role === "transitive" || root.pure ? undefined : this.callers.unseen(c.node);
     if (caller) return [{ node: caller, why: `cannot change, since ${OTHERS} (${this.useWhat(c.node)}): in an action ${ALWAYS_TRUE}`, io: false, unseen: true }];
+    const other = this.others.get(c.node);
+    if (other) return [{ node: other, why: `is given \`${norm(other, 50)}\` (${this.where(other)}) for its \`ctx\`, which is not known to be the one that Ember makes: what it has under the same names may still be asynchronous. Give it the \`ctx\` itself, or an object that has its own members (\`{ runQuery: ctx.runQuery }\`)`, io: false }];
     return this.ownBlocks(c.node).map(({ node, klass: r, verb }) => ({ node, why: `${verb} ${r.why ?? "a Promise"}`, io: !!r.io || r.k === "unknown", ...(r.via ? { via: r.via } : {}) }));
   }
 

@@ -514,15 +514,18 @@ test("zeroAccessHistory is refused at the first call, with nothing written", () 
   expect(h.jobs()).toEqual([]);
 });
 
-test("the main entry bundles nothing of /convex; an app that uses only its data, nothing of the AI SDK", async () => {
+test("the other entries bundle nothing of /convex; an app that uses only its data, or the hooks, nothing of the AI SDK", async () => {
   /** The files that have code in the bundle. */
   const inputs = async (contents: string) => {
-    const r = await esbuild.build({ stdin: { contents, resolveDir: fileURLToPath(new URL("..", import.meta.url)), loader: "ts" }, bundle: true, write: false, format: "esm", conditions: ["@freecorps/ember-source"], metafile: true, logLevel: "silent" });
+    const r = await esbuild.build({ stdin: { contents, resolveDir: fileURLToPath(new URL("..", import.meta.url)), loader: "ts" }, bundle: true, write: false, format: "esm", conditions: ["@freecorps/ember-source"], external: ["react"], metafile: true, logLevel: "silent" });
     return Object.values(r.metafile.outputs).flatMap((o) => Object.entries(o.inputs).flatMap(([f, i]) => (i.bytesInOutput ? [f] : [])));
   };
-  expect((await inputs('export * from "./src/index.ts"')).filter((f) => /src\/convex/.test(f))).toEqual([]);
+  for (const entry of ["index", "react"]) expect((await inputs(`export * from "./src/${entry}.ts"`)).filter((f) => /src\/convex/.test(f))).toEqual([]);
   const data = await inputs('export { agent, createThread, docsToModelMessages, getThreadMetadata, listMessages, listUIMessages, saveMessage, saveMessages, toUIMessages, updateThreadMetadata, vMessageDoc } from "./src/convex.ts"');
   expect(data.filter((f) => /src\/convex/.test(f)).length).toBeGreaterThan(1);
   expect(data.filter((f) => /node_modules|convex\/(agent|generate|steps|tools|mock)\.ts/.test(f))).toEqual([]);
+  const hooks = await inputs('export * from "./src/convex/react.ts"');
+  expect(hooks.filter((f) => /src\/convex/.test(f)).length).toBeGreaterThan(1);
+  expect(hooks.filter((f) => /node_modules\/(\.bun\/)?(ai|@ai-sdk)|convex\/(agent|generate|component|streams|writer)\.ts|src\/component\.ts/.test(f))).toEqual([]);
   expect((await inputs('export { Agent } from "./src/convex.ts"')).some((f) => /node_modules/.test(f))).toBe(true);
 });

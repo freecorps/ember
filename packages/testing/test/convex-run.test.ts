@@ -1,0 +1,301 @@
+// `t.run` of `@freecorps/ember-testing/convex-test` (#242): one transaction whatever its callback awaits, as convex-test's,
+// with `ctx.storage.store` and `get` in it. The app is a gym: classes, bookings, posters.
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  actionGeneric as action,
+  anyApi,
+  defineSchema,
+  defineShard,
+  defineTable,
+  defineTriggers,
+  defineTxnState,
+  internalMutationGeneric as internalMutation,
+  mutationGeneric as mutation,
+  queryGeneric as query,
+  unsafeRef,
+  v,
+  type ApiFromModules,
+} from "@freecorps/ember-server";
+import { convexTest } from "../src/convex-test.ts";
+import { emberTest } from "../src/index.ts";
+
+const schema = defineSchema({
+  shards: { gym: defineShard({ key: v.string() }) },
+  tables: {
+    classes: defineTable({ name: v.string(), poster: v.optional(v.file()) }),
+    log: defineTable({ what: v.string() }),
+    prices: defineTable({ plan: v.string() }).replicated(),
+  },
+});
+
+const names = defineTxnState("names", {
+  create: () => [] as string[],
+  flush: (ctx, list) => void ctx.db.insert("log", { what: `flushed ${list.join(",")}` }),
+});
+const triggers = defineTriggers({
+  classes: (ctx, change) => {
+    const doc = change.newDoc as { name: string } | null;
+    if (doc?.name === "refused") throw new Error("the trigger refuses it");
+    ctx.db.insert("log", { what: `${change.operation} ${doc?.name}` });
+  },
+});
+
+const gym = {
+  classes: query({ handler: (ctx) => ctx.db.query("classes").collect().map((c) => c.name) }),
+  log: query({ handler: (ctx) => ctx.db.query("log").collect().map((l) => l.what) }),
+  prices: query({ handler: (ctx) => ctx.db.query("prices").collect().map((p) => p.plan) }),
+  add: mutation({ args: { name: v.string() }, handler: (ctx, a) => ctx.db.insert("classes", a) }),
+  fail: internalMutation({ handler: (ctx) => {
+    ctx.db.insert("classes", { name: "of a mutation that fails" });
+    throw new Error("nested");
+  } }),
+  addFromAction: action({ args: { name: v.string() }, handler: async (ctx, a) => ctx.runMutation(unsafeRef<"mutation">("gym:add"), a) }),
+  posterInQuery: query({ args: { id: v.string() }, handler: (ctx, { id }) => ({ url: ctx.storage.getUrl(id), meta: ctx.storage.getMetadata(id) }) }),
+  posterInMutation: mutation({ args: { id: v.string() }, handler: (ctx, { id }) => ({ url: ctx.storage.getUrl(id), size: ctx.storage.getMetadata(id)?.size }) }),
+  posterInAction: action({ args: { id: v.string() }, handler: async (ctx, { id }) => new TextDecoder().decode(await (await ctx.storage.get(id))?.arrayBuffer()) }),
+};
+const api = anyApi as unknown as ApiFromModules<{ gym: typeof gym }>;
+
+const open: Array<{ close(): void }> = [];
+const start = () => {
+  const t = convexTest(schema, { gym }, { triggers });
+  open.push(t);
+  return t;
+};
+afterEach(() => {
+  vi.useRealTimers();
+  for (const t of open.splice(0)) t.close();
+});
+const later = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
+
+it("an error after an await undoes everything the run did, its triggers' writes included", async () => {
+  const t = start();
+  const run = t.run(async (ctx) => {
+    await ctx.db.insert("classes", { name: "yoga" });
+    await later();
+    await ctx.db.insert("classes", { name: "boxing" });
+    throw new Error("the callback failed");
+  });
+  await expect(run).rejects.toThrow("the callback failed");
+  expect(await t.query(api.gym.classes, {})).toEqual([]);
+  expect(await t.query(api.gym.log, {})).toEqual([]);
+});
+
+it("a write that fails after an await undoes the ones before it", async () => {
+  const t = start();
+  await expect(t.run(async (ctx) => {
+    await ctx.db.insert("classes", { name: "yoga" });
+    await ctx.db.insert("classes", { name: 3 } as never);
+  })).rejects.toThrow(/Expected string/);
+  expect(await t.query(api.gym.classes, {})).toEqual([]);
+});
+
+it("an error the callback catches undoes only its part", async () => {
+  const t = start();
+  await t.run(async (ctx) => {
+    await ctx.db.insert("classes", { name: "yoga" });
+    await later();
+    try {
+      await ctx.runMutation(unsafeRef<"mutation">("gym:fail"), {});
+    } catch {
+      await ctx.db.insert("classes", { name: "boxing" });
+    }
+    try {
+      await ctx.db.insert("classes", { name: "refused" });
+    } catch {
+      // the trigger's
+    }
+  });
+  expect(await t.query(api.gym.classes, {})).toEqual(["yoga", "boxing"]);
+  expect(await t.query(api.gym.log, {})).toEqual(["insert yoga", "insert boxing"]);
+});
+
+it("reads its own writes across awaits, and a mutation it runs is in the same transaction", async () => {
+  const t = start();
+  const seen = await t.run(async (ctx) => {
+    await ctx.db.insert("classes", { name: "yoga" });
+    await later();
+    await ctx.runMutation(api.gym.add, { name: "boxing" });
+    return { rows: await ctx.runQuery(api.gym.classes, {}), own: (await ctx.db.query("classes").collect()).length };
+  });
+  expect(seen).toEqual({ rows: ["yoga", "boxing"], own: 2 });
+});
+
+it("runs, queries, mutations and the calls of an action wait for the open one", async () => {
+  const t = start();
+  const run = (n: string) => t.run(async (ctx) => {
+    await ctx.db.insert("classes", { name: `${n}1` });
+    await later();
+    await ctx.db.insert("classes", { name: `${n}2` });
+  });
+  const failed = t.run(async (ctx) => {
+    await ctx.db.insert("classes", { name: "undone" });
+    await later();
+    throw new Error("undo");
+  });
+  const others = [run("a"), run("b"), t.mutation(api.gym.add, { name: "m" }), t.action(api.gym.addFromAction, { name: "from an action" })];
+  const read = t.query(api.gym.classes, {});
+  await expect(failed).rejects.toThrow("undo");
+  expect(await read).not.toContain("undone");
+  await Promise.all(others);
+  const rows = await t.query(api.gym.classes, {});
+  // Each run whole, and what was not a run kept though the first one was undone.
+  expect([...rows].sort()).toEqual(["a1", "a2", "b1", "b2", "from an action", "m"]);
+  expect(rows.indexOf("a2")).toBe(rows.indexOf("a1") + 1);
+  expect(rows.indexOf("b2")).toBe(rows.indexOf("b1") + 1);
+});
+
+it("`t` inside the callback is an error that says what to use, and the run is undone", async () => {
+  const t = start();
+  for (const call of [() => t.mutation(api.gym.add, { name: "x" }), () => t.query(api.gym.classes, {}), () => t.run(() => null)]) {
+    await expect(t.run(async (ctx) => {
+      await ctx.db.insert("classes", { name: "yoga" });
+      await call();
+    })).rejects.toThrow(/inside t\.run's callback.*Use its ctx/);
+  }
+  expect(await t.query(api.gym.classes, {})).toEqual([]);
+});
+
+it("its ctx ends with it", async () => {
+  const t = start();
+  let kept: { db: { insert(table: "classes", doc: { name: string }): unknown }; storage: { store(b: Blob): Promise<unknown> } } | undefined;
+  await t.run(async (ctx) => {
+    kept = ctx;
+    await later();
+  });
+  expect(() => kept!.db.insert("classes", { name: "late" })).toThrow(/ctx was used after its function/);
+  await expect(kept!.storage.store(new Blob(["late"]))).rejects.toThrow(/t\.run has ended/);
+  expect(await t.query(api.gym.classes, {})).toEqual([]);
+});
+
+it("transaction state is flushed once, at the end", async () => {
+  const t = start();
+  await t.run(async (ctx) => {
+    ctx.txn.get(names).push("yoga");
+    await later();
+    ctx.txn.get(names).push("boxing");
+  });
+  expect(await t.query(api.gym.log, {})).toEqual(["flushed yoga,boxing"]);
+});
+
+it("a `.replicated()` row written after an await reaches the other shards", async () => {
+  const t = start();
+  const at = { shard: "gym:north" };
+  expect(await t.query(api.gym.prices, {}, at)).toEqual([]);
+  const ember = await t.ember();
+  await ember.syncReplicas();
+  await t.run(async (ctx) => {
+    await ctx.db.insert("prices", { plan: "monthly" });
+    await later();
+    await ctx.db.insert("prices", { plan: "yearly" });
+  });
+  await ember.syncReplicas();
+  expect(await t.query(api.gym.prices, {}, at)).toEqual(["monthly", "yearly"]);
+});
+
+it("jobs scheduled after an await run, and those of a run that fails never do", async () => {
+  vi.useFakeTimers();
+  const t = start();
+  await t.run(async (ctx) => {
+    await Promise.resolve();
+    ctx.scheduler.runAfter(0, api.gym.add, { name: "kept" });
+  });
+  await expect(t.run(async (ctx) => {
+    ctx.scheduler.runAfter(0, api.gym.add, { name: "undone" });
+    await Promise.resolve();
+    throw new Error("undo");
+  })).rejects.toThrow("undo");
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  expect(await t.query(api.gym.classes, {})).toEqual(["kept"]);
+});
+
+it("a job whose timer fires while a run is open runs after it", async () => {
+  const t = start();
+  await t.mutation(api.gym.add, { name: "first" });
+  await t.run((ctx) => void ctx.scheduler.runAfter(0, api.gym.add, { name: "job" }));
+  await expect(t.run(async (ctx) => {
+    await ctx.db.insert("classes", { name: "undone" });
+    await later();
+    await later();
+    throw new Error("undo");
+  })).rejects.toThrow("undo");
+  await t.finishInProgressScheduledFunctions();
+  expect(await t.query(api.gym.classes, {})).toEqual(["first", "job"]);
+});
+
+it("the callback may be synchronous, and one that returns nothing answers null", async () => {
+  const t = start();
+  expect(await t.run((ctx) => void ctx.db.insert("classes", { name: "yoga" }))).toBeNull();
+  expect(await t.run(async () => {})).toBeNull();
+  await expect(t.run((ctx) => {
+    ctx.db.insert("classes", { name: "undone" });
+    throw new Error("sync");
+  })).rejects.toThrow("sync");
+  expect(await t.query(api.gym.classes, {})).toEqual(["yoga"]);
+});
+
+it("a harness closed while a run is open keeps nothing and says so", async () => {
+  const t = start();
+  await expect(t.run(async (ctx) => {
+    await ctx.db.insert("classes", { name: "yoga" });
+    t.close();
+  })).rejects.toThrow(/closed/);
+});
+
+it("ctx.storage.store: the file is there for queries, mutations, actions and its URL", async () => {
+  const t = start();
+  const id = await t.run(async (ctx) => {
+    const poster = await ctx.storage.store(new Blob(["a poster"], { type: "text/plain" }));
+    await ctx.db.insert("classes", { name: "yoga", poster });
+    expect(new TextDecoder().decode(await (await ctx.storage.get(poster))!.arrayBuffer())).toBe("a poster");
+    return poster;
+  });
+  const { url, meta } = await t.query(api.gym.posterInQuery, { id });
+  expect(meta).toMatchObject({ size: 8, contentType: "text/plain" });
+  expect(await t.mutation(api.gym.posterInMutation, { id })).toMatchObject({ url: expect.any(String), size: 8 });
+  expect(await t.action(api.gym.posterInAction, { id })).toBe("a poster");
+  expect(await (await t.fetch(url!)).text()).toBe("a poster");
+  // A row refers to it.
+  await expect(t.run(async (ctx) => ctx.storage.delete(id))).rejects.toThrow(/referenced|in use/i);
+  expect(await t.action(api.gym.posterInAction, { id })).toBe("a poster");
+});
+
+it("a file of a run that fails is gone, and one the run deletes is back when it fails", async () => {
+  const t = start();
+  let id = "";
+  let url = "";
+  await expect(t.run(async (ctx) => {
+    id = await ctx.storage.store(new Blob(["undone"]));
+    url = ctx.storage.getUrl(id)!;
+    throw new Error("undo");
+  })).rejects.toThrow("undo");
+  expect((await t.query(api.gym.posterInQuery, { id })).meta).toBeNull();
+  expect((await t.fetch(url)).status).toBe(404);
+
+  const kept = await t.run(async (ctx) => ctx.storage.store(new Blob(["kept"])));
+  await expect(t.run(async (ctx) => {
+    await ctx.storage.delete(kept);
+    throw new Error("undo");
+  })).rejects.toThrow("undo");
+  expect(await t.action(api.gym.posterInAction, { id: kept })).toBe("kept");
+  const link = (await t.query(api.gym.posterInQuery, { id: kept })).url!;
+  await t.run(async (ctx) => ctx.storage.delete(kept));
+  expect((await t.query(api.gym.posterInQuery, { id: kept })).meta).toBeNull();
+  expect((await t.fetch(link)).status).toBe(404);
+});
+
+it("the same bytes stored twice are one file, as in production", async () => {
+  const t = start();
+  const [a, b] = await t.run(async (ctx) => [await ctx.storage.store(new Blob(["x"])), await ctx.storage.store(new Blob(["x"]))]);
+  expect(a).toBe(b);
+});
+
+it("emberTest's own t.run is as before: what follows the first await is after the commit", async () => {
+  using t = emberTest({ schema, modules: { gym }, triggers });
+  await expect(t.run(async (ctx) => {
+    ctx.db.insert("classes", { name: "yoga" });
+    await Promise.resolve();
+    throw new Error("late");
+  })).rejects.toThrow("late");
+  expect(await t.query(api.gym.classes, {})).toEqual(["yoga"]);
+});

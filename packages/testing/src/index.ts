@@ -102,6 +102,7 @@ import { collectFiles, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
+import { type HeldRunCtx, type HeldRunner, HeldRuns, RUN_HELD } from "./held-run.ts";
 import { HarnessDue, type DueRow } from "./due.ts";
 
 export type { DueRow } from "./due.ts";
@@ -350,6 +351,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const registered = new Set<string>();
   let failRegs = 0;
   const failing = new Map<string, { backoff: number; until: number }>();
+  /** `convexTest`'s `t.run`, one transaction across its awaits: what reads or writes a shard waits for the open one. */
+  const runs = new HeldRuns();
   /** Held client mutations per shard, in call order, each with the usage collector of the call that sent it. */
   const held = new Map<string, Array<{ run: () => unknown; resolve: (v: unknown) => void; reject: (e: unknown) => void; usage: Collector | undefined }>>();
   /** One registration run (the in-shard attempts, or a period's attempt): true once registered. */
@@ -670,7 +673,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     used: record,
   });
   /** One due turn of `shard`: a call of its own for `lastStats`, as a job. Batches run. */
-  const dueTurn = (shard: string): Promise<number> => tracked(async () => due.turn(shard), true);
+  const dueTurn = (shard: string): Promise<number> =>
+    tracked(async () => {
+      for (let w; (w = runs.wait("a due turn")); ) await w;
+      return due.turn(shard);
+    }, true);
   /** The due turns at the current clock, until no row is due (at most `max` batches). */
   const runDue = async (max: number): Promise<number> => {
     let n = 0;
@@ -806,8 +813,14 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const actionCtx = (shard: string, scope: readonly string[] = [], http = false, publicFn: string | null = null): Record<string, unknown> => {
       const handle = (s: string) => ({
         shard: s,
-        runQuery: async (ref: AnyFunctionReference, args?: unknown, o?: { /** `runQueryAsGiven`, from a component. */ asGiven?: true }) => runQuery(resolve(scope, ref), args, s, scope.length > 0 && o?.asGiven === true),
-        runMutation: async (ref: AnyFunctionReference, args?: unknown) => gated(s, "rpc", () => runMutation(resolve(scope, ref), args, s)),
+        runQuery: async (ref: AnyFunctionReference, args?: unknown, o?: { /** `runQueryAsGiven`, from a component. */ asGiven?: true }) => {
+          for (let w; (w = runs.wait("ctx.runQuery of an action")); ) await w;
+          return runQuery(resolve(scope, ref), args, s, scope.length > 0 && o?.asGiven === true);
+        },
+        runMutation: async (ref: AnyFunctionReference, args?: unknown) => {
+          for (let w; (w = runs.wait("ctx.runMutation of an action")); ) await w;
+          return gated(s, "rpc", () => runMutation(resolve(scope, ref), args, s));
+        },
         scheduler: {
           runAfter: async (ms: number, ref: unknown, args?: unknown) => schedule(s, scope, now() + Math.max(0, ms), ref, args),
           runAt: async (ts: number | Date, ref: unknown, args?: unknown) => schedule(s, scope, ts instanceof Date ? ts.getTime() : ts, ref, args),
@@ -852,6 +865,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         if (o.limit !== undefined) targets = targets.slice(0, o.limit);
         const out = [];
         for (const s of targets) {
+          for (let w; (w = runs.wait("ctx.shards.fanOut")); ) await w;
           try {
             out.push({ shard: s, ok: true as const, value: f.type === "query" ? runQuery(ref, args, s) : gated(s, "rpc", () => runMutation(ref, args, s)) });
           } catch (e) {
@@ -887,6 +901,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           },
           bucket,
           now,
+          wait: (what) => runs.wait(what),
         }),
         tokens: tokensOf(scope.join("/"), http ? null : shard),
         directory: directoryReader({
@@ -895,6 +910,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           forbidden: publicFn,
           digest: (index, key) => globalIndexes.digest(index, key),
           ask: async (index, key, dk, cursor) => {
+            for (let w; (w = runs.wait("ctx.directory.lookup")); ) await w;
             failRead("the index bucket did not answer");
             return globalIndexes.ask(index, key, dk, cursor);
           },
@@ -942,6 +958,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     };
 
     const runInline = async <R>(fn: (ctx: MutationCtx) => R, opts?: Options): Promise<R> => {
+      for (let w; (w = runs.wait("t.run")); ) await w;
       const shard = opts?.shard ?? defaultShard;
       // A callback that returns a Promise (`async (ctx) => { await ctx.db.insert(...) }`, as Convex tests write it):
       // what runs before its first real await is the mutation; the rest runs after the commit, each statement on
@@ -996,7 +1013,58 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       }
     };
 
+    /** `convexTest`'s `t.run`: `fn` and what it awaits are one mutation (held-run.ts). */
+    const runHeld = (fn: (ctx: HeldRunCtx) => unknown, opts?: Options): Promise<unknown> =>
+      runs.alone("t.run", async () => {
+        const shard = opts?.shard ?? defaultShard;
+        const engine = engineOf(shard);
+        const db = drivers.get(shard)!.db;
+        let open = true;
+        /** Objects this run put in the bucket: they go with it when it rolls back. */
+        const added: string[] = [];
+        const files = memoryStorage({
+          shard,
+          driver: () => {
+            if (!open) throw new Error("t.run has ended: await ctx.storage.store(...) inside its callback");
+            return drivers.get(shard)!;
+          },
+          bucket,
+          now,
+          added: (key) => void added.push(key),
+        });
+        const inline = {
+          [Symbol.for("ember.function")]: true,
+          type: "mutation",
+          visibility: "internal",
+          args: { kind: "object", fields: {} },
+          handler: (ctx: MutationCtx) => fn({ ...ctx, storage: { ...ctx.storage, store: files.store, get: files.get } }),
+        };
+        db.exec("SAVEPOINT ember_run");
+        try {
+          const r = await engine.runMutationHeld(inline as never, {}, auth);
+          open = false;
+          if (closed) throw new Error("emberTest: this harness was closed (t.close()) before t.run ended: nothing of the run was kept");
+          db.exec("RELEASE ember_run");
+          record(r.usage);
+          logChanges(shard, r.changes);
+          queue(shard, r.scheduled, r.cancelled);
+          // As after an action's `ctx.storage.delete`: the shard's GC turn takes the object of a file the run deleted.
+          if (r.files) collectFiles(drivers.get(shard)!, shard, bucket, now());
+          return r.value;
+        } catch (e) {
+          if (open && !closed) {
+            db.exec("ROLLBACK TO ember_run");
+            db.exec("RELEASE ember_run");
+            for (const key of added) bucket.objects.delete(key);
+          }
+          throw e;
+        } finally {
+          open = false;
+        }
+      });
+
     const fetchRoute = async (path: string, init?: RequestInit): Promise<Response> => {
+      for (let w; (w = runs.wait("t.fetch")); ) await w;
       const url = new URL(path, STORAGE_ORIGIN);
       const request = new Request(url, init);
       // The URLs `ctx.storage` hands out (downloads, proxy uploads) are the test deployment's: served here.
@@ -1015,30 +1083,35 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       return res;
     };
 
-    const t: EmberTest & { _action(name: string, args: unknown, shard: string): Promise<unknown> } = {
+    const t: EmberTest & HeldRunner & { _action(name: string, args: unknown, shard: string): Promise<unknown> } = {
       query: (ref, ...rest) =>
         tracked(async () => {
           const { args, opts } = split(rest);
+          for (let w; (w = runs.wait("t.query")); ) await w;
           return runQuery(ref, args, shardOf(ref, args, opts?.shard, identity));
         }),
       mutation: (ref, ...rest) =>
         tracked(async () => {
           const { args, opts } = split(rest);
+          for (let w; (w = runs.wait("t.mutation")); ) await w;
           const shard = shardOf(ref, args, opts?.shard, identity);
           return gated(shard, system ? "job" : "client", () => runMutation(ref, args, shard));
         }),
       action: (ref, ...rest) =>
         tracked(async () => {
           const { args, opts } = split(rest);
+          for (let w; (w = runs.wait("t.action")); ) await w;
           return runAction(getFunctionName(ref), args, shardOf(ref, args, opts?.shard, identity), false);
         }),
       _action: (name, args, shard) => runAction(name, args, shard, true),
       withIdentity: (id) => make({ ...id } as Identity),
       run: (fn, opts) => tracked(() => runInline(fn, opts)),
+      [RUN_HELD]: (fn, opts) => tracked(() => runHeld(fn, opts)),
       scheduled: () => [...jobs],
       async advance(ms) {
         if (external) throw new Error("advance(): this harness reads an outside clock (options.clock): move it, then runScheduled(id)");
         const until = own + ms;
+        for (let w; (w = runs.wait("t.advance")); ) await w;
         syncReplicated();
         let n = 0;
         // Jobs, due turns and the ends of the gate's periods, in time order (at a tie a period's end first, then the
@@ -1076,6 +1149,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       async finishScheduled(maxJobs = 1000) {
         let n = 0;
         let turns = 0;
+        for (let w; (w = runs.wait("t.finishScheduled")); ) await w;
         syncReplicated();
         for (;;) {
           // As `advance`: what is due before the next job runs before it, each at its own time; at a tie the job first.
@@ -1095,9 +1169,13 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           turns = 0;
         }
       },
-      syncReplicas: async () => syncReplicated(),
+      syncReplicas: async () => {
+        for (let w; (w = runs.wait("t.syncReplicas")); ) await w;
+        return syncReplicated();
+      },
       due: { run: () => runDue(10_000), rows: (shard) => due.rows(shard) },
       async runScheduled(id) {
+        for (let w; (w = runs.wait("t.runScheduled")); ) await w;
         // An outside clock (convexTest) moves time without `advance`: a period it carried past releases here.
         gateTick();
         const j = jobs.find((x) => x.id === id);
@@ -1114,6 +1192,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         if (!t?.replica) throw new Error(`seedReplica: ${table} is not a replica table (pass emberTest({ replicas }))`);
         const source = t.replica.source;
         const key = `${shard}\u0000${source}`;
+        for (let w; (w = runs.wait("t.seedReplica")); ) await w;
         let s = seeded.get(key) ?? 0;
         const prev = s;
         const batch = rows.map((r) => {

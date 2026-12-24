@@ -26,7 +26,7 @@ const GEN = `type Reader = { get(id: string): Promise<unknown>; query(table: str
 type Writer = Reader & { insert(table: string, doc: object): Promise<string>; patch(id: string, doc: object): Promise<null>; delete(id: string): Promise<null> };
 type Runs = { runQuery(ref: unknown, args: object): Promise<any> };
 export type QueryCtx = Runs & { db: Reader };
-export type MutationCtx = Runs & { db: Writer };
+export type MutationCtx = Runs & { runMutation(ref: unknown, args: object): Promise<any>; db: Writer };
 export type ActionCtx = Runs;
 export declare const query: (def: { args?: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;
 export declare const mutation: (def: { args?: object; handler: (ctx: MutationCtx, args: any) => unknown }) => unknown;
@@ -83,7 +83,7 @@ export async function itemOf(ctx: MutationCtx, id: ItemId) {
 `;
   const LOOP = `function createRuns(): Runs { const out = {} as Record<string, unknown>; for (const [k, a] of Object.entries(KINDS)) out[k] = a.create(); return out as Runs; }`;
   const WRAP = `function wrap<C extends MutationCtx>(ctx: C) { const runs = createRuns(); const wrapped = { ...ctx, ...runs }; return { ctx: wrapped, args: {}, onSuccess: async () => { await flushAll(wrapped, runs); } }; }`;
-  const app = (tail = "", { create = LOOP, wrap = WRAP, helper = HELPER } = {}) => `type Tour = { items: Map<string, Promise<Item | null>>; names: string[] };
+  const app = (tail = "", { create = LOOP, wrap = WRAP, helper = HELPER, input = "{ args: {}, input: wrap }" } = {}) => `type Tour = { items: Map<string, Promise<Item | null>>; names: string[] };
 ${helper}const TOURS = { create: (): Tour => ({ items: new Map(), names: [] }), flush: async (ctx: MutationCtx, run: Tour) => { for (const n of run.names) await ctx.db.insert("logs", { name: n }); } };
 const SEEN = { create: () => new Set<string>(), flush: async (ctx: MutationCtx, run: Set<string>) => { for (const n of run) await ctx.db.insert("logs", { name: n }); } };
 const KINDS = { tour: TOURS, seen: SEEN };
@@ -91,7 +91,7 @@ type Runs = { [K in keyof typeof KINDS]: ReturnType<(typeof KINDS)[K]["create"]>
 ${create}
 async function flushAll(ctx: MutationCtx, runs: Runs) { for (const [k, a] of Object.entries(KINDS)) await a.flush(ctx, (runs as any)[k]); }
 ${wrap}
-const own = customMutation(mutation, { args: {}, input: wrap });
+const own = customMutation(mutation, ${input});
 export const book = own({ args: {}, handler: async (ctx: MutationCtx, { ids }: { ids: ItemId[] }) => { const out = []; for (const id of ids) out.push((await itemOf(ctx, id))?.name); return out; } });
 ${tail}`;
   const g = (body: string, before = "") => app(`${before}export const g = mutation({ args: {}, handler: async (ctx, { key }: any) => { ${body} } });\n`);
@@ -99,6 +99,8 @@ ${tail}`;
   it.each<[string, string]>([
     ["under the name of each entry of a record", app()],
     ["by an object that is written out", app("", { create: "function createRuns(): Runs { return { tour: TOURS.create(), seen: SEEN.create() }; }" })],
+    ["by `customCtx`", app("", { wrap: "", input: "customCtx(async (ctx) => ({ ...createRuns() }))" })],
+    ["by `customCtx`, by its name", app("", { wrap: "", input: "customCtx(async () => ({ tour: TOURS.create() }))" })],
     ["with triggers around", app("", { wrap: `const triggers = new Triggers<any, MutationCtx>();\n${WRAP.replace("{ ...ctx, ...runs }", "triggers.wrapDB({ ...ctx, ...runs })")}` })],
     ["where another handler reads a member by its name", g('const { db } = ctx; return await db.get((ctx as any)["key"] ?? key);')],
     ["where another handler gives the ctx to a package", g("await notes.add(ctx, key); return 1;", 'import { notes } from "some-notes";\n')],
@@ -119,6 +121,9 @@ ${tail}`;
     ["read by a computed name, of the rest of its names", g("const { db, ...rest } = ctx; return (rest as any)[key];"), /`\(rest as any\)\[key\]`/],
     ["read by a computed name, as it is taken apart", g("const { [key as string]: x } = ctx as any; return x;"), /`\[key as string\]: x`/],
     ["read by a computed name, in a closure", g("const get = (k: string) => (ctx as any)[k]; return get(key);"), /`\(ctx as any\)\[k\]`/],
+    ["read by a method that is given it", g("return { ctx, all() { return Object.values(this); } }.all();"), /`this`/],
+    ["put on it by `customCtx`, and read by its names", app("export const g = own({ args: {}, handler: async (ctx) => Object.values(ctx) });\n", { wrap: "", input: "customCtx(async () => ({ tour: TOURS.create() }))" }), /`Object\.values\(ctx\)`/],
+    ["put on it by `customCtx`, with a method that reads all of it", app("export const g = own({ args: {}, handler: async (ctx) => (ctx as any).all() });\n", { wrap: "", input: "customCtx(async () => ({ tour: TOURS.create(), all() { return Object.values(this); } }))" }), /`this`/],
     ["read by its names", g("for (const k in ctx) await (ctx as any)[k]?.items?.get(key); return 1;"), /for \(const k in ctx\)/],
     ["read by the language", g("return Reflect.get(ctx, key);"), /`Reflect\.get\(ctx, key\)`/],
     ["taken as a list", g("return Object.values(ctx);"), /`Object\.values\(ctx\)`/],
@@ -139,6 +144,39 @@ ${tail}`;
   });
 });
 
+describe("runs under names that are computed", () => {
+  const app = ({ make = "Object.fromEntries(NAMES.map((k) => [k, newTour()]))", type = "", of = "runs[NAMES[i % 2]!]!", more = "", end = "return out.length;" } = {}) => `type Tour = { items: Map<string, Promise<Item | null>> };
+${type}const NAMES = ["tour", "trip"];
+const newTour = (): Tour => ({ items: new Map() });
+const createRuns = () => ${make};
+function failed(r: object): number { let n = 0; for (const m of Object.values(r)) if (m instanceof Map) for (const v of m.values()) if (!v) n++; return n; }
+${more}async function load(ctx: QueryCtx, run: Tour, id: ItemId): Promise<Item | null> { let p = run.items.get(id); if (!p) { p = ctx.db.get(id) as Promise<Item | null>; run.items.set(id, p); } return await p; }
+${f(`const runs = createRuns(); const out: unknown[] = []; for (let i = 0; i < ids.length; i++) out.push((await load(ctx, ${of}, ids[i]!))?.name); ${end}`, "query")}`;
+  const TYPED = { make: "Object.fromEntries(NAMES.map((k) => [k, newTour()])) as Runs", of: "runs.tour" };
+  it.each<[string, string]>([
+    ["read by the names", app()],
+    ["one of which is taken out by its name", app({ end: "const { tour } = runs; return (await load(ctx, tour!, id))?.name;" })],
+    ["of a type that says which there are", app({ ...TYPED, type: "type Runs = { tour: Tour; trip: Tour; count: number };\n", end: "const { count, ...rest } = runs; return [count, (await load(ctx, rest.trip, id))?.name];" })],
+    ["whose lists are lists", app({ make: '({ ...Object.fromEntries(["tour"].map((k) => [k, newTour()])), names: ids() }) as Runs', of: "runs.tour", type: "type Runs = { tour: Tour; names: string[] };\n", more: "const ids = (): string[] => [\"x\"];\n", end: "for (const n of runs.names) out.push(n); return runs.names.length;" })],
+  ])("%s: hold values", async (_, source) => {
+    expect(await converts(source)).toContain("items: Map<string, Item | null>");
+  });
+  it.each<[string, string]>([
+    ["one of which, taken out by its name, is looked into", app({ end: "const { tour } = runs; return failed(tour!);" })],
+    ["one of which a parameter takes out", app({ end: "return ofTour(runs);", more: "const ofTour = ({ tour }: ReturnType<typeof createRuns>) => failed(tour!);\n" })],
+    ["the others of which are looked into", app({ end: "const { tour, ...rest } = runs; for (const r of Object.values(rest)) out.push(failed(r!)); return out;" })],
+    ["one of which is said to be an object", app({ ...TYPED, type: "type Runs = { tour: Tour; trip: object };\n", end: "return failed(runs.trip);" })],
+    ["one of which is said to be of something else", app({ ...TYPED, type: "type Runs = { tour: Tour; trip: { names: string[] } };\n", end: "return failed(runs.trip);" })],
+    ["one of which is said to be a list", app({ ...TYPED, type: "type Runs = { tour: Tour; trip: string[] };\n", end: "return failed(runs.trip);" })],
+    ["one of which is said to be a list, by a helper too", app({ ...TYPED, type: "type Runs = { tour: Tour; trip: string[] };\n", more: "const ofNames = (names: string[]) => failed(names);\n", end: "return ofNames(runs.trip);" })],
+    ["the rest of which has one that is said to be an object", app({ ...TYPED, type: "type Runs = { tour: Tour; trip: object };\n", end: "const { tour, ...rest } = runs; return failed(rest.trip);" })],
+    ["one of which has a method that looks into it", app({ make: "Object.fromEntries(NAMES.map((k) => [k, { items: new Map(), failed() { return failed(this); } }])) as Runs", type: "type Runs = { tour: Tour & { failed(): number }; trip: Tour };\n", of: "runs.tour", end: "return runs.tour.failed();" })],
+    ["one of which has a function of the app for a method", app({ make: "Object.fromEntries(NAMES.map((k) => [k, { items: new Map(), failed: ofThis }])) as Runs", type: "type Runs = { tour: Tour & { failed(): number }; trip: Tour };\n", of: "runs.tour", more: "function ofThis(this: object): number { return failed(this); }\n", end: "return runs.tour.failed();" })],
+  ])("%s: hold Promises", (_, source) => {
+    stays(source, /holds Promises|keeps? .*Promise|where the analysis does not look|a cache of Promises/);
+  });
+});
+
 describe("a helper that takes one member of the ctx", () => {
   const LABELS = (type: string) => `const refs = { byIds: {} as unknown };\nexport async function labelsOf(ctx: ${type}, ids: ItemId[]) { const rows: any[] = await ctx.runQuery(refs.byIds, { ids }); return rows.map((r) => r.name); }\n`;
   it.each<[string, string]>([
@@ -155,6 +193,40 @@ describe("a helper that takes one member of the ctx", () => {
     ["under another name", LABELS('{ ask: QueryCtx["runQuery"] }').replace("ctx.runQuery(", "ctx.ask(")],
   ])("%s: stays", (_, source) => {
     const { out, why } = run(source + f("return await labelsOf(ctx as any, ids);", "query"));
+    expect(why).toMatch(/labelsOf/);
+    expect(out).toContain("export async function labelsOf(");
+  });
+});
+
+describe("a helper of one member of the ctx, which is given something else", () => {
+  const LABELS = (type: string, call = "await ctx.runQuery(refs.byIds, { ids })") => `const refs = { byIds: {} as unknown };\nexport async function labelsOf(ctx: ${type}, ids: ItemId[]) { const rows: any[] = ${call}; return rows.map((r) => r.name); }\n`;
+  const RUNS = LABELS('{ runQuery: QueryCtx["runQuery"] }');
+  const Q = `class Q { constructor(readonly inner: QueryCtx) {} async runQuery(ref: unknown, args: object): Promise<any> { return await this.inner.runQuery(ref, args); } }\n`;
+  const DB = `class Q { db: QueryCtx["db"]; constructor(inner: QueryCtx) { this.db = { get: async (id) => await inner.db.get(id), query: (t) => inner.db.query(t) }; } }\n`;
+  it.each<[string, string]>([
+    ["an object that has the ctx's own", RUNS + f("return await labelsOf({ runQuery: ctx.runQuery }, ids);", "query")],
+    ["a copy of the ctx", RUNS + f('return await labelsOf({ ...ctx, runQuery: ctx.runQuery }, ids);', "query")],
+    ["the ctx of a helper", `${RUNS}async function named(ctx: Pick<QueryCtx, "runQuery">, ids: ItemId[]) { return await labelsOf(ctx, ids); }\n${f("return await named(ctx, ids);", "query")}`],
+    ["the ctx that an object has", `${RUNS}async function named(i: { ctx: QueryCtx; ids: ItemId[] }) { return await labelsOf(i.ctx, i.ids); }\n${f("return await named({ ctx, ids });", "query")}`],
+  ])("%s: converts", (_, source) => {
+    const { out, why } = run(source);
+    expect(why).toBe("");
+    expect(out).toContain("export function labelsOf(");
+  });
+  it.each<[string, string]>([
+    ["an object of a class", RUNS + Q + f("return await labelsOf(new Q(ctx), ids);", "query")],
+    ["an object of a class, under a name", RUNS + Q + f("const q = new Q(ctx); return await labelsOf(q, ids);", "query")],
+    ["an object of a class, by `Pick`", LABELS('Pick<QueryCtx, "runQuery">') + Q + f("return await labelsOf(new Q(ctx), ids);", "query")],
+    ["an object of a class, under a name of the type", `${LABELS("Asks")}type Asks = { runQuery: QueryCtx["runQuery"] };\n${Q}${f("return await labelsOf(new Q(ctx), ids);", "query")}`],
+    ["an object of a class, that writes", LABELS('{ runMutation: MutationCtx["runMutation"] }', "await ctx.runMutation(refs.byIds, { ids })").replace(/^/, "") + Q.replace("runQuery(ref", "runMutation(ref").replace(/QueryCtx/g, "MutationCtx").replace("inner.runQuery", "inner.runMutation") + f("return await labelsOf(new Q(ctx), ids);")],
+    ["an object of a class, that has a database", LABELS('{ db: QueryCtx["db"] }', '[await ctx.db.get(ids[0]!)]') + DB + f("return await labelsOf(new Q(ctx), ids);", "query")],
+    ["a function of the app's in an object", RUNS + f("return await labelsOf({ runQuery: async (ref, args) => await ctx.runQuery(ref, args) }, ids);", "query")],
+    ["one that writes over it in a copy", RUNS + f("return await labelsOf({ ...ctx, runQuery: async (ref, args) => await ctx.runQuery(ref, args) }, ids);", "query")],
+    ["an object of a class, through another helper", `${RUNS}${Q}async function named(ctx: Pick<QueryCtx, "runQuery">, ids: ItemId[]) { return await labelsOf(ctx, ids); }\n${f("return await named(new Q(ctx), ids);", "query")}`],
+    ["what a helper gives", `${RUNS}${Q}const asks = (ctx: QueryCtx) => new Q(ctx);\n${f("return await labelsOf(asks(ctx), ids);", "query")}`],
+    ["an object of a class, in some calls", RUNS + Q + f("return ids.length ? await labelsOf(ctx, ids) : await labelsOf(new Q(ctx), ids);", "query")],
+  ])("%s: stays", (_, source) => {
+    const { out, why } = run(source);
     expect(why).toMatch(/labelsOf/);
     expect(out).toContain("export async function labelsOf(");
   });
@@ -180,6 +252,8 @@ ${f("const cache: Cache = { items: new Map() }; const out: unknown[] = []; for (
   });
   it.each<[string, string, RegExp]>([
     ["one of which gives what it is not known not to wait for", app(`{ a: { open: ${open} }, b: { open: ({ id }) => same(later(id)) } }`, undefined, "const same = <T,>(x: T): T => x;\nconst later = (id: ItemId): any => Promise.resolve(id.length > 7);\n"), /mayOpen|RULES/],
+    ["one of which says that it never waits, of what may be a Promise", app(`{ a: { open: ${open} }, b: { open: ({ id }): boolean => later(id) } }`, undefined, "const later = (id: ItemId): any => Promise.resolve(id.length > 7);\n"), /mayOpen|RULES/],
+    ["one of which says so by a cast", app(`{ a: { open: ${open} }, b: { open: ({ id }) => later(id) as boolean } }`, undefined, "const later = (id: ItemId): any => Promise.resolve(id.length > 7);\n"), /mayOpen|RULES/],
     ["one of which is put there later", `${app(`{ a: { open: ${open} }, b: null }`)}export function add(rule: Rule) { RULES.b = rule; }\n`, /mayOpen|RULES|items/],
     ["one of which a package makes", app(`{ a: { open: ${open} }, b: made }`, undefined, 'import { made } from "some-rules";\n'), /mayOpen|RULES|items/],
     ["one of which an action calls too", `${app("{ a: { open }, b: null }", undefined, `async function open({ ctx, id }: Input): Promise<boolean> { return await isOpen(ctx, id); }\n`)}export const g = action({ args: {}, handler: async (ctx, ${ARGS}) => await open({ ctx: ctx as any, cache: { items: new Map() }, id }) });\n`, /mayOpen|RULES|items/],
@@ -234,6 +308,12 @@ export const f = own({ args: {}, handler: async (ctx: MutationCtx, ${ARGS}) => {
     ["read of a list that a helper is given the ctx in", app({ before: "const all = [ctx] as unknown as RunCtx[];", after: "return all[0]!.run.names.size;" })],
     ["read by a helper that makes a copy of the ctx", app({ after: "return sizeOf(ctx);", more: "function sizeOf(ctx: MutationCtx) { const mine = { ...ctx } as unknown as RunCtx; return mine.run.names.size; }\n" })],
     ["read by a helper through a name that is not a ctx's", app({ after: "return sizeOf({ ctx });", more: "const sizeOf = (i: { ctx: any }): number => i.ctx.run.names.size;\n" })],
+    ["read of what a helper kept before", app({ before: "keeper().remember(ctx); const k = keeper();", after: "return k.size();", more: "let kept: Run | undefined;\nconst keeper = () => ({ remember(ctx: MutationCtx) { kept = (ctx as unknown as RunCtx).run; }, size: () => kept?.names.size ?? 0 });\n" })],
+    ["read of what a helper kept by the ctx before", app({ before: "keep(ctx); const db = ctx.db;", after: "return RUNS.get(db)!.names.size;", more: "const RUNS = new WeakMap<object, Run>();\nfunction keep(ctx: MutationCtx) { RUNS.set(ctx.db, (ctx as unknown as RunCtx).run); }\n" })],
+    ["read of what a helper kept by the ctx before, of another name", app({ before: "keep(ctx); const k = sizes();", after: "return k.of(ctx.db);", more: "const RUNS = new WeakMap<object, Run>();\nconst sizes = () => ({ of: (db: object) => RUNS.get(db)!.names.size });\nfunction keep(ctx: MutationCtx) { RUNS.set(ctx.db, (ctx as unknown as RunCtx).run); }\n" })],
+    ["read of an object that a helper filled before", app({ before: "const a = {}; tell(ctx, a); const k = { size: () => (a as { run: Run }).run.names.size };", after: "return k.size();", more: "function tell(ctx: MutationCtx, a: object) { (a as any).run = (ctx as unknown as RunCtx).run; }\n" })],
+    ["read of what a helper of a helper kept before", app({ before: "outer(ctx); const k = keeper;", after: "return k.size();", more: "const keeper: { run?: Run; size(): number } = { size: () => keeper.run?.names.size ?? 0 };\nfunction inner(ctx: MutationCtx) { keeper.run = (ctx as unknown as RunCtx).run; }\nfunction outer(ctx: MutationCtx) { inner(ctx); }\n" })],
+    ["read by the database, that a list has", app({ before: "const all: object[] = []; all.push(ctx.db); const k = keeper;", after: "return k.size(all[0]!);", more: "const RUNS = new WeakMap<object, Run>();\nconst keeper = { size: (db: object) => RUNS.get(db)?.names.size ?? 0 };\n" })],
     ["that a package may read afterwards", app({ after: "done(ctx); return 1;", more: 'import { done } from "some-runs";\n' })],
     ["that decides what the trigger does", app({ trigger: 'const run = (ctx as { run?: Run }).run; if (run && change.newDoc && !run.names.has(change.newDoc.name)) { run.names.add(change.newDoc.name); await ctx.db.patch("items:a", { name: "touched" }); }' })],
     ["whose size the trigger reads", app({ trigger: "const run = (ctx as { run?: Run }).run; if (run && change.newDoc) { const all = run.names.add(change.newDoc.name); if (all.size > 1) throw new Error(\"two\"); }" })],
@@ -270,6 +350,11 @@ async function touch(ctx: MutationCtx, id: ItemId) { await sure(ctx, id); await 
     ["whose failure is caught in it", wipe('try { refuse("no"); } catch {}')],
     ["that a class which extends its own does in another way", wipe("const by: By = ids.length ? new Calm() : new By(); by.refuse();", 'class By { refuse(): void { throw new Error("no"); } }\nclass Calm extends By { refuse(): void {} }\n')],
     ["that is given what it throws, and only calls it", wipe("told(() => { throw error; });", "function told(go: () => void): void { go(); }\n")],
+    ["that is written over", wipe('refuse("no");', "(refuse as any) = () => {};\n")],
+    ["of a class whose prototype is written to", wipe('const by = new By(); by.refuse();', 'class By { refuse(): never { throw new Error("no"); } }\nBy.prototype.refuse = (() => {}) as never;\n')],
+    ["of an object that is written to", wipe('by.refuse();', 'const by = { refuse(): void { throw new Error("no"); } };\nby.refuse = () => {};\n')],
+    ["of an object that is written to by a computed name", wipe('by.refuse();', 'const by = { refuse(): void { throw new Error("no"); } };\nfor (const k of ["refuse"]) (by as any)[k] = () => {};\n')],
+    ["of an object that the language writes to", wipe('by.refuse();', 'const by = { refuse(): void { throw new Error("no"); } };\nObject.assign(by, { refuse: () => {} });\n')],
     ["that is not awaited", wipe('later("no");', "async function later(text: string): Promise<never> { throw new Error(text); }\n")],
   ])("%s: does not count as one", (_, source) => {
     expect(run(source).out).toMatch(/runAll\(/);

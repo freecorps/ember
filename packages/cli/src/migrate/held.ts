@@ -166,10 +166,16 @@ function leaves(b: ts.Block): boolean {
 function jumps(n: ts.Node): boolean {
   return !isFnNode(n) && (ts.isBreakStatement(n) || ts.isContinueStatement(n) || !!ts.forEachChild(n, (x) => jumps(x) || undefined));
 }
-/** Whether a `catch` never lets the code after it run: it ends in a `throw`, or in a call that only throws, and leaves in no other way. */
-function rethrows(block: ts.Block, onlyThrows: (e: ts.Expression) => boolean): boolean {
+/** Whether a `catch` never lets the code after it run: it ends in a `throw` and leaves in no other way. `throws`: a call that always does. */
+export function rethrows(block: ts.Block, throws?: (e: ts.CallExpression) => boolean): boolean {
   const ends = (s: ts.Statement | undefined): boolean =>
-    !!s && (ts.isThrowStatement(s) || (ts.isExpressionStatement(s) && onlyThrows(s.expression)) || (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) || (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)));
+    !!s &&
+    (ts.isThrowStatement(s) ||
+      (!!throws && ts.isExpressionStatement(s) && ts.isCallExpression(s.expression) && throws(s.expression)) ||
+      // (Without a `break`, each clause comes to the last one, or throws.)
+      (ts.isSwitchStatement(s) && s.caseBlock.clauses.some(ts.isDefaultClause) && ends(s.caseBlock.clauses.at(-1)!.statements.at(-1))) ||
+      (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) ||
+      (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)));
   let leaves = false;
   const visit = (n: ts.Node): void => {
     if (isFnNode(n)) return;
@@ -178,6 +184,18 @@ function rethrows(block: ts.Block, onlyThrows: (e: ts.Expression) => boolean): b
   };
   visit(block);
   return !leaves && ends(block);
+}
+
+/** A `finally` that lets the error go on. */
+export function falls(block: ts.Block): boolean {
+  let leaves = false;
+  const visit = (n: ts.Node): void => {
+    if (isFnNode(n)) return;
+    if (ts.isReturnStatement(n) || ts.isBreakStatement(n) || ts.isContinueStatement(n)) leaves = true;
+    ts.forEachChild(n, visit);
+  };
+  visit(block);
+  return !leaves;
 }
 
 /** Whether an expression awaits something itself. */
@@ -1026,7 +1044,7 @@ export class Held {
       if (!x) return c.node;
       const code = isFnNode(x) ? x.body! : x;
       if (x !== c.node) {
-        const at = started.leavesCtx(code) ? started.keepsCtx(code, true) : code;
+        const at = started.leavesCtx(code) ? started.keepsCtx(code) : code;
         if (at) return at;
       }
       let home: FnNode | undefined;
@@ -1341,7 +1359,7 @@ export class Held {
           yield caught(q, q.tryBlock, this.looksAt(c.variableDeclaration?.name, c.block), c);
           if (!mayThrow(c.block)) return;
         } else if (c) ran.push(c.block);
-        if (q.finallyBlock && !this.falls(q.finallyBlock)) return yield caught(q, q.tryBlock, false);
+        if (q.finallyBlock && !falls(q.finallyBlock)) return yield caught(q, q.tryBlock, false);
         if (q.finallyBlock) ran.push(q.finallyBlock);
       }
       if (!promise) continue;
@@ -1807,19 +1825,8 @@ export class Held {
   /** `refuse(code, message)`, of a function of the app that throws whatever it is given (`never`): told by what it does, not by its type. */
   private onlyThrows(e: ts.Expression, depth = 0): boolean {
     const x = skipOuter(e);
-    const f = ts.isCallExpression(x) && !x.questionDotToken ? this.a.functionOf(x.expression) : undefined;
+    const f = ts.isCallExpression(x) && !x.questionDotToken ? this.a.started.only((x as ts.CallExpression).expression) : undefined;
     return depth < 4 && !!f?.body && ts.isBlock(f.body) && !this.a.references.hasKin(f) && !isAsync(f) && !(f as ts.FunctionDeclaration).asteriskToken && rethrows(f.body, (y) => this.onlyThrows(y, depth + 1));
-  }
-  /** A `finally` that lets the error go on. */
-  private falls(block: ts.Block): boolean {
-    let leaves = false;
-    const visit = (n: ts.Node): void => {
-      if (isFnNode(n)) return;
-      if (ts.isReturnStatement(n) || ts.isBreakStatement(n) || ts.isContinueStatement(n)) leaves = true;
-      ts.forEachChild(n, visit);
-    };
-    visit(block);
-    return !leaves;
   }
   /** A call that hands on the error of what it is given: an array's methods, `Promise.all`. */
   private passes(call: ts.CallExpression): boolean {
@@ -1832,7 +1839,9 @@ export class Held {
 
   private readonly totals = new Map<ts.Node, Effects>();
   /** What a node's own calls do, and the functions they run. */
-  private own(n: ts.Node): { effects: Effects; runs: Set<ts.Node> } {
+  private own(n: ts.Node): { effects: Effects; runs: ReadonlySet<ts.Node> } {
+    const hit = this.owned.get(n);
+    if (hit) return hit;
     const effects = noEffects();
     const runs = new Set<ts.Node>();
     const visit = (y: ts.Node): void => {
@@ -1840,8 +1849,11 @@ export class Held {
       ts.forEachChild(y, visit);
     };
     visit(n);
-    return { effects, runs };
+    const all = { effects, runs };
+    this.owned.set(n, all);
+    return all;
   }
+  private readonly owned = new Map<ts.Node, { effects: Effects; runs: ReadonlySet<ts.Node> }>();
   /**
    * Everything `n` may read and write, through the functions it calls. Each function is looked at once: the ones that
    * call each other in a circle share one answer (Tarjan's components, on a stack of its own: a call chain can be long).
