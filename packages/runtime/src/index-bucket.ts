@@ -13,9 +13,12 @@ import { INDEX_SENDER } from "./index-sender.ts";
 
 /**
  * What a bucket admits per second (§3.5): lookups and deliveries apart, so that strangers who drive lookups cannot keep the
- * shards from delivering. A request counts once, whatever it carries.
+ * shards from delivering. In units of work, since a bucket has one thread and a request can cost 100 times another.
  */
 export const GIDX_LIMITS = { lookups: 400, deliveries: 500 } as const;
+/** A lookup beyond its first unit, known once it ran: a shard with many void entries of the key costs rows, not sources. */
+const lookupUnits = (w: { sources: number; rowsRead: number }): number => Math.floor(w.sources / 10 + w.rowsRead / 1000);
+const deliveryUnits = (calls: ReadonlyArray<{ pairs: readonly unknown[] }>): number => Math.max(1, Math.ceil(calls.reduce((n, c) => n + c.pairs.length, 0) / 50 + calls.length / 8));
 /**
  * After a delivery that was shed, or refused as `old`, the indexes it named are not complete for this long: that delivery may
  * have been the first news of a backlog, and by then the shard has tried again (§3.5): it waits at most `retryMs`, then at most
@@ -98,16 +101,16 @@ export class IndexBucket extends DirectoryObject {
     });
   }
 
-  private busy(what: keyof typeof GIDX_LIMITS): DirRefusal | null {
-    const wait = this[what].admit(GIDX_LIMITS[what], dirNow(), dirRandom());
-    return wait === null ? null : { ...refuse("DirectoryBusy", what, `${dirRoleText(this.role)} is above its ${GIDX_LIMITS[what]} ${what} per second; retry in ${wait} ms`), retryAfterMs: wait };
+  private busy(what: keyof typeof GIDX_LIMITS, units: number): DirRefusal | null {
+    const wait = this[what].admit(GIDX_LIMITS[what], dirNow(), dirRandom(), units);
+    return wait === null ? null : { ...refuse("DirectoryBusy", what, `${dirRoleText(this.role)} is above its ${GIDX_LIMITS[what]} units of ${what} per second; retry in ${wait} ms`), retryAfterMs: wait };
   }
 
   /** A shard's calls to this bucket, of all its indexes: applied and answered one by one, saved together (§3.3). */
   receive(a: GidxReceiveArgs): DirAnswer<{ replies: GidxReply[] }> {
     const bad = this.check(a);
     if (bad) return bad;
-    const busy = this.busy("deliveries");
+    const busy = this.busy("deliveries", deliveryUnits(a.calls));
     const missed = (index: string) => void this.shed.set(index, dirNow() + GIDX_SHED_MS);
     if (busy) {
       for (const c of a.calls) missed(c.index);
@@ -119,10 +122,11 @@ export class IndexBucket extends DirectoryObject {
     return { ok: true, replies };
   }
 
-  lookup(a: GidxLookupArgs): DirAnswer<ReturnType<GidxBucket["lookup"]>> {
-    const bad = this.check(a) ?? this.busy("lookups");
+  lookup(a: GidxLookupArgs): DirAnswer<Omit<ReturnType<GidxBucket["lookup"]>, "work">> {
+    const bad = this.check(a) ?? this.busy("lookups", 1);
     if (bad) return bad;
-    const r = this.gidx.lookup(a);
+    const { work, ...r } = this.gidx.lookup(a);
+    this.lookups.charge(lookupUnits(work));
     return { ok: true, ...r, complete: r.complete && !((this.shed.get(a.index) ?? 0) > dirNow()) };
   }
 

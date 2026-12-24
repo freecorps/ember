@@ -187,6 +187,54 @@ describe("the limits", () => {
     expect(await manage(b)).toMatchObject({ ok: true });
   });
 
+  it("a request is charged by its work: pairs, calls, the claimants of a page, void ones too, and the rows it reads", async () => {
+    dirTest.now = () => at;
+    const [b, many, few] = [28, 500, ["a", "b", "c"]];
+    const ids = (n: number) => Array.from({ length: n }, (_, i) => `x${String(i).padStart(5, "0")}`);
+    const taken = async (units: number, call: () => Promise<{ ok: boolean }>, limit: number, from: number) => {
+      dirTest.now = () => at + from;
+      const n = Math.ceil(limit / units);
+      expect((await Promise.all(Array.from({ length: n + 5 }, call))).filter((r) => r.ok), `${units} units each`).toHaveLength(n);
+    };
+    // 100 shards with the key 1, then the same void: a page goes through 100 and one more is looked for.
+    await inOneTurn(b, (bucket) => {
+      for (let i = 0; i < 100; i++) bucket.receive({ ...L, b, calls: [opening(`org:${i}`, 1, few)] });
+      bucket.receive({ ...L, b, calls: [opening("org:void", 2, ids(5000))] });
+    });
+    await taken(1, () => lookup(b, 9), GIDX_LIMITS.lookups, 10_000);
+    await taken(11, () => lookup(b, 1), GIDX_LIMITS.lookups, 20_000);
+    await inOneTurn(b, (bucket) => {
+      for (let i = 0; i < 100; i++) bucket.receive({ ...L, b, calls: [opening(`org:${i}`, 9, [], { was: `n-org:${i}`, nonce: "2" })] });
+      bucket.receive({ ...L, b, calls: [opening("org:void", 9, [], { was: "n-org:void", nonce: "2" })] });
+    });
+    dirTest.now = () => at + 25_000;
+    expect([await lookup(b, 1), await lookup(b, 2)]).toMatchObject([{ claimants: [] }, { claimants: [] }]);
+    await taken(11, () => lookup(b, 1), GIDX_LIMITS.lookups, 30_000);
+    await taken(6, () => lookup(b, 2), GIDX_LIMITS.lookups, 40_000);
+    await taken(Math.ceil(many / 50 + 1 / 8), () => receive(b, opening("org:a", 3, ids(many))), GIDX_LIMITS.deliveries, 50_000);
+    await taken(4, () => receive(b, ...Array.from({ length: 32 }, () => opening("org:a", 3, []))), GIDX_LIMITS.deliveries, 60_000);
+  });
+
+  it.each([2, 10])("with lookups at %i times their limit, each of 100 claimants, every delivery up to its own limit is admitted", async (times) => {
+    const b = times === 2 ? 29 : 30;
+    dirTest.now = () => at;
+    await inOneTurn(b, (bucket) => {
+      for (let i = 0; i < 100; i++) bucket.receive({ ...L, b, calls: [opening(`org:${i}`, 1, ["a"])] });
+    });
+    dirTest.now = () => at + 10_000;
+    // One delivery for every so many lookups, all in one second.
+    const each = (GIDX_LIMITS.lookups * times) / GIDX_LIMITS.deliveries;
+    const got = await inOneTurn(b, (bucket) => {
+      let [looked, delivered] = [0, 0];
+      for (let i = 0, n = 0; i < GIDX_LIMITS.deliveries; i++) {
+        for (; n < (i + 1) * each; n++) looked += bucket.lookup({ ...L, b, index: IX, dk: dk(1), build: 1, check: "s" }).ok ? 1 : 0;
+        delivered += bucket.receive({ ...L, b, calls: [opening("org:new", 2, ["n"])] }).ok ? 1 : 0;
+      }
+      return [looked, delivered];
+    });
+    expect(got).toEqual([Math.ceil(GIDX_LIMITS.lookups / 11), GIDX_LIMITS.deliveries]);
+  });
+
   it("a shed delivery changes nothing, and its index is not complete for 90 s after the last one", async () => {
     dirTest.now = () => at;
     const b = 15;

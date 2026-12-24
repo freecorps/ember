@@ -128,7 +128,11 @@ export type GlobalIndexPage<Table extends string = string> = {
   claimants: GlobalIndexClaimant<Table>[];
   /** Where the next page starts; null when this one is the last. A page can be empty and still have one. */
   cursor: string | null;
-  /** False: a claimant may be missing (a build or a resend is running). It has to be true on every page read. */
+  /**
+   * False: a claimant may be missing (a build or a resend is running). It has to be true on every page read. True covers what the
+   * index has heard of: not a commit of the last seconds, nor a shard that was restored just now or cannot
+   * send (contracts.md "`ctx.directory`" has the list). So no claimant means "not now", never "no such tenant".
+   */
   complete: boolean;
 };
 

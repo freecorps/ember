@@ -16,7 +16,8 @@ afterEach(() => {
 const keyOf = (index: string, ...values: unknown[]) => ({ key: gidxKeyOf(values), dk: digest(index, gidxKeyOf(values)) });
 const look = (w: World, index: string, values: unknown[], o: { build?: number; check?: string; cursor?: string | null } = {}) => {
   const { key, dk } = keyOf(index, ...values);
-  return w.bucket(gidxBucketOf(index, key, w.n)).lookup({ index, dk, build: w.builds.get(index)!, check: "secret", ...o });
+  const { work: _work, ...r } = w.bucket(gidxBucketOf(index, key, w.n)).lookup({ index, dk, build: w.builds.get(index)!, check: "secret", ...o });
+  return r;
 };
 const shape = (calls: GidxCall[]) => calls.map((c) => [c.kind, c.pairs.length, c.more]);
 
@@ -835,6 +836,23 @@ describe("builds, removal and erasure", () => {
     expect(pages[0]!.claimants[0]).toMatchObject({ shard: s.name, more: true });
     expect(pages[0]!.claimants[0]!.ids).toHaveLength(5);
     expect(() => look(w, BY_K, ["a"], { cursor: "x" })).toThrow(/not a cursor/);
+  });
+
+  test("a cursor from before the bucket lost its data starts again, and its page is not complete", () => {
+    const w = open(1, 1);
+    const claim = () => {
+      for (let i = 0; i < 120; i++) w.bucket(0).receive({ kind: "open", shard: `o:${i}`, index: BY_K, build: 1, was: null, nonce: `x${i}`, v: 1, more: false, pairs: [{ dk: keyOf(BY_K, "a").dk, id: `rows_${i}`, present: true }] });
+      w.bucket(0).ready(BY_K, 1, w.bucket(0).announce(BY_K, 1).inc, "secret");
+    };
+    claim();
+    const first = look(w, BY_K, ["a"]);
+    expect(first).toMatchObject({ complete: true, cursor: expect.any(String) });
+    w.empty(0);
+    claim();
+    // The sources have other numbers now: from the old one on, a claimant could be missing.
+    const again = look(w, BY_K, ["a"], { cursor: first.cursor });
+    expect([again.claimants.length, again.complete]).toEqual([100, false]);
+    expect(look(w, BY_K, ["a"], { cursor: again.cursor })).toMatchObject({ complete: true, cursor: null });
   });
 });
 

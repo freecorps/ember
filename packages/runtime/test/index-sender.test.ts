@@ -630,6 +630,126 @@ describe("a table that a backfill's last step converts to another storage format
   });
 });
 
+describe("killed at a step (§5)", () => {
+  const kill = (stub: DurableObjectStub<Shard>) => runInDurableObject(stub, (_i: Shard, s) => s.abort("test: a crash")).catch(() => undefined);
+  const wake = (name: string) => shardStub(name).inspect();
+
+  it("the shard, after the bucket applied a batch and before it heard so: it sends it again, and nothing is there twice or missing", async () => {
+    const [org, a, b] = [fresh(), addr("a"), addr("b")];
+    let applied = 0;
+    network(async (_a, pass) => {
+      const r = await pass();
+      return ++applied === 1 ? new Promise(() => {}) : r;
+    });
+    const [id] = (await run(org, "put", { addresses: [a] })) as [string];
+    await until(() => expect(applied).toBe(1));
+    expect(await waiting(org)).toBe(1);
+    await kill(shardStub(org));
+    await wake(org);
+    await delivered(org);
+    expect((await lookup(a)).claimants).toEqual([{ shard: org, ids: [id], more: false }]);
+    await run(org, "patch", { id, f: { address: b } });
+    await until(async () => expect([await claims(a), await claims(b)]).toEqual([[], [org]]));
+  });
+
+  it("the shard, after the ack: it sends nothing again", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    await run(org, "put", { addresses: [a] });
+    await delivered(org);
+    const calls = network((_a, pass) => pass());
+    await kill(shardStub(org));
+    await wake(org);
+    await sleep(300);
+    expect([calls.mock.calls.length, await claims(a)]).toEqual([0, [org]]);
+  });
+
+  it("the bucket, in the middle of a batch: it keeps nothing of it, and gets it again", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    const bucket = gidxStub(env as never, bucketOf(a));
+    await lookup(a);
+    let died = 0;
+    await runInDurableObject(bucket, (i: Shard, s) => {
+      const { gidx } = (i as unknown as { dir: { gidx: { receive(m: unknown): unknown } } }).dir;
+      const real = gidx.receive.bind(gidx);
+      gidx.receive = (m) => {
+        const r = real(m);
+        died++;
+        s.abort("test: a crash");
+        return r;
+      };
+    });
+    const has = () => runInDurableObject(bucket, (_i: Shard, s) => s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_gidx_sources WHERE shard = ?", org).one().n);
+    network(async (_a, pass) => {
+      try {
+        return await pass();
+      } catch (e) {
+        expect(await has()).toBe(0);
+        throw e;
+      }
+    });
+    await run(org, "put", { addresses: [a] });
+    await until(async () => expect(await claims(a)).toEqual([org]));
+    expect(died).toBe(1);
+  });
+
+  it("the shard, again and again during a resend of several pages: it ends, with every row in its bucket", async () => {
+    const org = fresh();
+    const some = Array.from({ length: 1200 }, (_, i) => `${org}-${i}@example.test`);
+    deploy({ global: false });
+    await run(org, "put", { addresses: some });
+    deploy({ build: 7 });
+    let kills = 0;
+    let answers = 0;
+    // A page is a call to each of up to 32 buckets, and one cut off starts over: the kills are further and further apart.
+    network(async (_a, pass) => {
+      const r = await pass();
+      if (kills < 6 && ++answers >= 11 * (kills + 1)) {
+        [kills, answers] = [kills + 1, 0];
+        await kill(shardStub(org));
+        return new Promise(() => {});
+      }
+      return r;
+    });
+    await evictDurableObject(shardStub(org));
+    await until(async () => expect((await shardStub(org).gidxArm(org).catch(() => null))?.done).toEqual({ [IX]: 7 }), 60_000);
+    expect(kills).toBe(6);
+    await delivered(org);
+    const found = await Promise.all(some.map((a) => lookup(a, 7)));
+    expect(found.filter((r) => r.claimants.length !== 1 || r.claimants[0]!.shard !== org)).toEqual([]);
+  }, 90_000);
+
+  it("requests that arrive a second time, after newer ones and after a new epoch, change nothing", async () => {
+    const [org, a, b] = [fresh(), addr("a"), addr("b")];
+    const sent: Array<Parameters<Receive>[0]> = [];
+    const spy = network((x, pass) => (sent.push(structuredClone(x)), pass()));
+    const [id] = (await run(org, "put", { addresses: [a] })) as [string];
+    await delivered(org);
+    await run(org, "patch", { id, f: { address: b } });
+    await delivered(org);
+    await inside(org, (_i, s) => void s.storage.sql.exec("UPDATE _ember_rt_meta SET v = 'another' WHERE k = 'epoch'"));
+    await evictDurableObject(shardStub(org));
+    await walked(org, 1);
+    await delivered(org);
+    spy.mockRestore();
+    for (const x of sent) await gidxStub(env as never, x.b).gidxReceive(x);
+    expect([await claims(a), await claims(b)]).toEqual([[], [org]]);
+    await run(org, "del", { id });
+    await until(async () => expect(await claims(b)).toEqual([]));
+  });
+
+  it("an import that is never finished: what it wrote is found, and the shard owes nothing", async () => {
+    const [org, before, a] = [fresh(), addr("before"), addr("a")];
+    await run(org, "put", { addresses: [before] });
+    await delivered(org);
+    expect(await shardStub(org).importBegin(org, { tables: ["boxes"] })).toMatchObject({ ok: true });
+    expect(await shardStub(org).importBatch(org, { table: "boxes", docs: [{ _id: makeId("boxes", 5, Math.random), _creationTime: 5, address: a }] })).toMatchObject({ ok: true });
+    await kill(shardStub(org));
+    await wake(org);
+    await until(async () => expect([await claims(before), await claims(a)]).toEqual([[org], [org]]));
+    expect([(await shardStub(org).gidxArm(org)).done, await waiting(org)]).toEqual([{ [IX]: 1 }, 0]);
+  });
+});
+
 describe("the cost", () => {
   it("rows written in the shard and in the bucket for one row with one global index (§3.10)", async () => {
     const cost = async (global: boolean) => {

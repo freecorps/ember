@@ -421,24 +421,43 @@ source left from earlier epochs are void. A new tenant's first contact says so a
 - **`[]` with `complete: true` means "not now", not "no such tenant":** a commit of the last seconds may still be on its
   way. How late, per index, is in `ember index status`; a failing drain also shows in that shard's `inspect`. A handler
   for which a lost event matters lets the provider retry, or runs the provider's own resync when the mailbox is added.
+- **What `complete: true` does not cover** (exceptions (a) to (c) of §4; contracts.md "`ctx.directory`" says it to the app).
+  A claimant is a candidate: its shard may have lost the key since, until a delivery says so. And these rows can be missing:
+  - a commit whose delivery has not reached the bucket, for as long as the bucket does not answer the shard (a);
+  - what a restore changed, until each bucket has the shard's new opening (b). `global:main`, restored to before the migration,
+    first needs the root's answer that the layout is open, and sends nothing until then;
+  - what was written by a version that does not know of the index, deployed outside the CLI, or in `global:main` by one
+    without its layout secret, until a version with it runs again (c);
+  - what an operator told the buckets to forget, and confirmed writes that the platform lost, until a rebuild (c).
 - **A bucket that shed a delivery, or answered `old` to one, says `complete: false`** for that index until 90 s after
   the last one, since the refused batch may be the first news of a backlog. By then the shard has tried again: its wait
   is at most 60 s; then its lane takes the next free slot (§3.3), at most 10 s later, as no call holds one longer; and
   that call is over after another 10 s. The last 10 s are for a late alarm. Another refusal starts the 90 s again. What is
-  left is exception (a) of §4: the second call gets no answer, though the bucket answers lookups; 8 more calls that hang for the
-  first time stand before it, which adds 10 s each time; or the shard cannot run. It is kept in memory; after a restart,
-  the next shed or the next batch tells it again.
+  left is exception (a) of §4: the second call gets no answer, though the bucket answers lookups; other lanes that were
+  refused go before it and then hang, 10 s for every 8 of them; or the shard cannot run. It is kept in memory; after a
+  restart, the next shed or the next batch tells it again.
+- **The cursor** names the bucket's `inc` and the last source of the page. A bucket that lost its data numbers its sources
+  anew, so once the index is rebuilt a page after an old number could pass over a claimant and still say `complete: true`.
+  With another `inc` the lookup starts again at the first page, with `complete: false` (2b3).
 - **Authority.** The answer crosses tenants, so `ctx.directory` works in HTTP actions and internal actions. A public
   `action()` gets `DirectoryForbidden`, also when a cron or the scheduler runs it, and has to call an internal action on
   purpose. In a component the same rule holds, and it sees only its own tables' indexes.
 - **What a rule cannot check,** the docs say: verify the webhook's signature first where the provider signs; never
   return the list; and give the same answer for no claimant, a false claimant and a failed proof.
-- **Load.** An index bucket counts lookups and deliveries apart: up to 400 lookups/s and 500 deliveries/s, openings
-  included, so neither takes the other's share. **A shed lookup is not retried**: it is `Unavailable`, and the isolate
+- **Load.** An index bucket counts lookups and deliveries apart, so neither takes the other's share, and **in units of work**,
+  since it has one thread and one request can cost 100 times another: up to 400 units of lookups and 500 of deliveries per
+  second, openings included. A lookup is 1 unit, and 1 more per 10 sources that its page goes through, void ones too, and
+  per 1,000 rows it reads; that is known, and counted, once it ran. A request of deliveries is 1 unit per 50 pairs and per 8
+  calls, at least 1. **A shed lookup is not retried**: it is `Unavailable`, and the isolate
   answers the same for that bucket without a call until the bucket's `retry-after` has passed. A call that fails for
-  another reason is tried twice. Never an empty list. Someone who repeats one address can still exhaust the lookups of
-  1/N of the keys, not deliveries and not sign-ups. That holds for the counts, and not yet for the CPU: the limits have to
-  count work before 2b3 lets anything outside cause a lookup (§6). The numbers are starting values.
+  another reason is tried **twice, for up to 5 s each**: a provider waits some 10 s for its webhook's answer, and a bucket
+  that moves or restarts is back within one attempt. When the platform says that the bucket is **overloaded, there is no
+  second try**, which would add to it. Never an empty list. Someone who repeats one address can still exhaust the lookups of
+  1/N of the keys, not deliveries and not sign-ups. *Measured* in workerd on a laptop, CPU per request: a lookup that finds
+  nothing or one shard 0.05 ms, 10 shards 0.16 ms, a page of 100 0.8 ms, one shard behind 100,000 void entries 12 ms; a
+  delivery of one pair 0.15 ms, of 50 pairs 0.4 ms, of 500 pairs 5 ms, 16 calls of one pair 1 ms, 64 calls 4 ms. So at its limit
+  a bucket spends up to about 50 ms of each second on lookups, whatever is asked, and 250 ms on deliveries. The numbers are
+  starting values.
 
 ### 3.6 One rule for a broken history
 
@@ -761,13 +780,13 @@ In workerd, with an object killed at the step, each ending in invariant 2:
 | **2c** | CLI: builds, walk, `ember index status, lookup, rebuild, ready, forget`; admin endpoints; dashboard | ≈ 900 + 700 |
 | **2d** | Docs, a webhook example, the Cloudflare run, the criteria one by one | ≈ 200 + 300 |
 
-**The limits have to count work before anything outside can cause a lookup** (the first part of 2b3). 2b1 counts requests,
-and their work differs by a factor of 80. In workerd, a delivery of 500 pairs takes 8 to 12 ms of CPU, so 4 to 6 s of CPU
-per second at the limit of 500; a lookup of a key with 100 claimants or more takes 8 to 10 ms, so 3 to 4 s at the limit of
-400; a lookup that finds nothing takes 0.12 ms. A bucket has one thread. So whoever gets one key claimed in 100 tenants
-and repeats its lookup takes the deliveries' time too, which counting them apart is meant to prevent. Then: a request is
-charged by its work (about 1 per 50 pairs and 1 per 10 claimants; to be measured), and a page of claimants is read with
-one statement instead of about 300.
+**The limits had to count work before anything outside could cause a lookup** (the first part of 2b3, from the review of
+2b1): counted by requests, a page of 100 claimants took 8 to 10 ms and 300 statements, so whoever got one key claimed in 100
+tenants and repeated its lookup took the deliveries' time too. Now it is one statement and 11 units (§3.5).
+
+**For 2c, from the review of 2b2:** when `global:main` has the marker of `open` and the layout secret is missing,
+`ember deploy` and `ember index status` say so, and what to do. Until the secret is back `global:main` records and sends
+nothing, while lookups may still say `complete: true`: exception (c) of §4.
 
 1a and 1b do not depend on 2. The codemod's part (recognizing the nine patterns) belongs to #238 and comes after.
 

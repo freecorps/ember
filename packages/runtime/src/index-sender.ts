@@ -47,7 +47,7 @@ type Env = { EMBER_GIDX?: unknown; EMBER_DIRECTORY_SECRET?: unknown };
 type Digests = Awaited<ReturnType<typeof gidxDigests>>;
 
 /** `EMBER_GIDX`, set by the deploy: `{ "<index id>": build }`. An index it does not name is held back (§3.7). */
-function buildsOf(env: object): ReadonlyMap<string, number> {
+export function buildsOf(env: object): ReadonlyMap<string, number> {
   const raw = (env as Env).EMBER_GIDX;
   if (typeof raw !== "string" || !raw) return new Map();
   try {

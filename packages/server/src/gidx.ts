@@ -704,6 +704,15 @@ type Source = { src: number; ep: number; nonce: string; ver: number; more: boole
 type IndexRow = { ix: number; inc: string; build: number; ready: number; secret: string | null; since: number };
 
 /** What a lookup asks a bucket. `build` and `check`: what the asking version and its secret expect. */
+/**
+ * A lookup's cursor: the last source of its page, and the bucket's `inc` at the time. A bucket that lost its data gives its sources
+ * other numbers, so a page after one of the old ones could pass over a claimant. Null: not a cursor.
+ */
+export function gidxCursor(cursor: unknown): { inc: string; src: number } | null {
+  const m = typeof cursor === "string" ? /^(\w{1,64}):(\d{1,15})$/.exec(cursor) : null;
+  return m && { inc: m[1]!, src: Number(m[2]) };
+}
+
 export type GidxLookup = { index: string; dk: Uint8Array; build: number; check: string; cursor?: string | null };
 
 /**
@@ -772,31 +781,37 @@ export class GidxBucket {
     return { ok: true, ep: s.ep };
   }
 
-  /** One page of the claimants of a key (§3.4, §3.5). `complete` is about the index, not about this page. */
-  lookup(l: GidxLookup): { claimants: GlobalIndexClaimant[]; cursor: string | null; complete: boolean } {
+  /**
+   * One page of the claimants of a key (§3.4, §3.5). `complete` is about the index, not about this page.
+   * `work`: the sources it went through, void ones too, and the rows it read.
+   */
+  lookup(l: GidxLookup): { claimants: GlobalIndexClaimant[]; cursor: string | null; complete: boolean; work: { sources: number; rowsRead: number } } {
     const ix = this.index(l.index);
-    if (!ix) return { claimants: [], cursor: null, complete: false };
-    const claimants: GlobalIndexClaimant[] = [];
-    let after = l.cursor ? Number(l.cursor) : 0;
-    if (!Number.isSafeInteger(after) || after < 0) throw new RangeError("lookup: not a cursor of this index");
-    let left = GIDX_PAGE;
-    let next: number | null = null;
-    for (;;) {
-      const r = this.exec("SELECT src FROM _ember_gidx WHERE ix = ? AND dk = ? AND src > ? ORDER BY src LIMIT 1", ix.ix, l.dk, after)[0];
-      if (!r) break;
-      if (!left--) {
-        next = after;
-        break;
-      }
-      after = Number(r.src);
-      const s = this.exec(`SELECT shard, floor FROM _ember_gidx_sources WHERE src = ? AND build >= ? AND NOT (${IS_FORGOTTEN})`, after, ix.ready)[0];
-      if (!s) continue;
-      const ids = this.exec("SELECT id FROM _ember_gidx WHERE ix = ? AND dk = ? AND src = ? AND ep >= ? ORDER BY id LIMIT ?", ix.ix, l.dk, after, s.floor!, GIDX_IDS + 1).map((x) => x.id as string);
-      if (ids.length) claimants.push({ shard: s.shard as string, ids: ids.slice(0, GIDX_IDS) as GlobalIndexClaimant["ids"], more: ids.length > GIDX_IDS });
-    }
+    if (!ix) return { claimants: [], cursor: null, complete: false, work: { sources: 0, rowsRead: 0 } };
+    const from = l.cursor ? gidxCursor(l.cursor) : { inc: ix.inc, src: 0 };
+    if (!from) throw new RangeError("lookup: not a cursor");
+    // From before a loss: this page is the first one again, and says that the pages read do not add up.
+    const same = from.inc === ix.inc;
+    const after = same ? from.src : 0;
+    // From source to source, not over their entries: one shard may have the key in a million rows.
+    const { rows, rowsRead } = this.driver.exec(
+      `WITH RECURSIVE k (src, n) AS (
+          SELECT (SELECT MIN(src) FROM _ember_gidx WHERE ix = ?1 AND dk = ?2 AND src > ?3), 1
+          UNION ALL SELECT (SELECT MIN(src) FROM _ember_gidx WHERE ix = ?1 AND dk = ?2 AND src > k.src), n + 1 FROM k WHERE src IS NOT NULL AND n <= ${GIDX_PAGE})
+        SELECT k.src, s.shard, (SELECT json_group_array(id) FROM (SELECT id FROM _ember_gidx WHERE ix = ?1 AND dk = ?2 AND src = k.src AND ep >= s.floor ORDER BY id LIMIT ${GIDX_IDS + 1})) AS ids
+        FROM k LEFT JOIN _ember_gidx_sources s ON s.src = k.src AND s.build >= ?4 AND NOT (${IS_FORGOTTEN})
+        WHERE k.src IS NOT NULL ORDER BY k.n`,
+      ix.ix, l.dk, after, ix.ready,
+    );
+    // The one above the page only says that there is another.
+    const cursor = rows.length > GIDX_PAGE ? `${ix.inc}:${rows[GIDX_PAGE - 1]!.src}` : null;
+    const claimants = rows.slice(0, GIDX_PAGE).flatMap((r): GlobalIndexClaimant[] => {
+      const ids = r.shard === null ? [] : (JSON.parse(r.ids as string) as GlobalIndexClaimant["ids"]);
+      return ids.length ? [{ shard: r.shard as string, ids: ids.slice(0, GIDX_IDS), more: ids.length > GIDX_IDS }] : [];
+    });
     // A version from before a removal, put back: the shards that run it are refused, so what they write is not here.
-    const complete = l.build > 0 && l.build >= ix.since && ix.ready >= l.build && ix.secret === l.check && this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND more = 1 AND build >= ? LIMIT 1", ix.ix, ix.ready).length === 0;
-    return { claimants, cursor: next === null ? null : String(next), complete };
+    const complete = same && l.build > 0 && l.build >= ix.since && ix.ready >= l.build && ix.secret === l.check && this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND more = 1 AND build >= ? LIMIT 1", ix.ix, ix.ready).length === 0;
+    return { claimants, cursor, complete, work: { sources: rows.length, rowsRead } };
   }
 
   // ---- builds (§3.7)
