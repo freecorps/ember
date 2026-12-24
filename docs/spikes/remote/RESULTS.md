@@ -29,6 +29,7 @@ Run on 2026-11-04, between 16:35 and 17:20 UTC, against account `<ACCOUNT_ID>`, 
 | R24 | (2026-12-22, #493) Ember's transaction guard, deployed with the CLI. **176 memory kills inside a guarded transaction left no half-written state; without the guard 52 of 60 did.** By the plan's rule four of eight cases are not passed: the driver flagged 9 repeats, of which 8 are whole states when read and one CPU kill is unexplained. The alarm is rolled back with the transaction (24 of 24). An always killed job in Ember and an import with documents were not measured. | `turn-guard-r24.md`, `evidence/turn-guard-r24*` | The guard holds where it was measured. The admin routes answer a refused commit with 500 instead of 503. |
 | R25 | (2026-12-22, #493) What R24 did not measure, with a judge that reads the stored rows. **5 of 5 rules passed.** An import with documents: 24 of 24 memory kills left nothing (9 of 9 half-written without the guard), and its caller gets a 503. A due batch: 60 of 60 CPU kills left nothing. A job killed on all 7 tries runs once within 0.3 s of the next request (6 of 6). | `turn-guard-r25.md`, `evidence/turn-guard-r25*` | An isolate can outlive a CPU kill (8 of 60), so a shard could boot "cached" without an alarm and not look for its work (fixed since, #522). R24's unexplained CPU state did not show again. |
 | R26 | (2026-12-23, #505) Jobs that are always killed, on Ember with the fix. **6 rules passed, none failed, 3 not shown.** Every killer failed with `JobKilled` after its counted attempts, no neighbour was charged or run twice, and 42 kills in one shard did not lose its alarm. Not shown: that the memory limit is what ended the memory shards' turns (28 of 28 ended as `exception`), and 50 jobs over the limit only together. **Found: an alarm set again to the moment that just fired comes 26 to 60 s late** (19 of 19; 0 of 8 a millisecond later). | `killed-jobs-r26.md`, `evidence/killed-jobs-r26-238ba1*` | The design of partial-writes.md §11 stands. The late alarm is fixed since (#561, its §2), not run on Cloudflare |
+| R27 | (2026-12-23, #597) A call that an alarm starts and does not await. **Answered after 5 and 30 s with both compatibility dates; after 120 and 240 s only from 2026-10-01** (on 2026-09-30, 6 of 6 answers lost). The next alarm comes on time while the call is out. Half of the run was lost: of 72 objects 20 were never armed and 17 calls failed at once, awaited ones too, so there are 0 to 3 samples per case. | `pending-call-r27.md`, `evidence/pending-call-r27.json` | An Auth object's alarm can go on without an app shard that does not answer, and still take its answer for 10 s. It stays open for it when nothing else is due (auth-sharding.md §5.2). |
 
 ---
 
@@ -307,6 +308,15 @@ Full plan and results: [`killed-jobs-r26.md`](killed-jobs-r26.md). An Ember app 
 - **`sync()` in an alarm:** p50 23 ms, p95 24.
 - **Not shown:** the memory limit by name, and 50 jobs over the limit only together.
 - **Found:** an alarm turn that sets the alarm to the time that woke it, in that same millisecond, is woken 26 to 60 s later (19 of 19).
+
+## R27: a call an alarm does not await (#597)
+
+Full plan and results: [`pending-call-r27.md`](pending-call-r27.md). Plain Workers, compatibility dates 2026-09-30 and
+2026-10-01, called objects that answer after 5, 30, 120 and 240 s:
+
+- **The next alarm is not held** by a call that is still out, and is held by one that is awaited.
+- **The answer arrives** up to 30 s with both dates, and up to 240 s with the new one only.
+- **37 of 72 objects gave nothing** (20 never armed, 17 calls failed at once), so each case has 0 to 3 samples.
 
 ## Implications to fold into PLAN.md
 

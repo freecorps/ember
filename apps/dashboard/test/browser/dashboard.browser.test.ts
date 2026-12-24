@@ -1267,6 +1267,8 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     // Lag: the target's acked seq against the source's, what waits and since when; the error as text.
     // A resync that failed and waits to retry says so (it keeps `snapshot = 1`), with its attempts.
     await auth.locator("tr", { hasText: "org:rebuild" }).getByText("resync retrying 3/10").waitFor();
+    // One that does not answer uses up no attempt, and does not read as delivering.
+    await auth.locator("tr", { hasText: "org:silent" }).getByText("no answer", { exact: true }).waitFor();
     await expect.poll(() => down.textContent()).toContain("120 / 152");
     expect(await down.textContent()).toContain("3 pending · oldest 25m");
     await down.getByText(`org:down is unreachable ${XSS}`).waitFor();
