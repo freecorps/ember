@@ -28,7 +28,7 @@ import { authCommandRoute, placedBy, type AuthAdminReadModelName, type AuthComma
 import ts from "typescript";
 import { isFnNode, isTypeOnly, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity, paramsOf } from "./analyze.ts";
 import type { CompatPart } from "./auth-compat.ts";
-import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, OWNED, plainModule, resolveModule, returned, type AuthConfigResult } from "./auth-config.ts";
+import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, OTHER_ORIGIN, OWNED, plainModule, resolveModule, returned, type AuthConfigResult } from "./auth-config.ts";
 import { OptionsPath, quiet, type Problem } from "./auth-path.ts";
 import { authFields, declaredFields, TENANT_MODELS, type AuthFields } from "./auth-fields.ts";
 import { PROVIDER_TOKEN_TARGET, VERIFICATION_TARGET, type AuthComponent, type LocalComponent } from "./components.ts";
@@ -919,7 +919,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
           rw.deleteLine(stmt);
           rw.count("authComponent.registerRoutes removed (Ember serves /api/auth)");
         });
-        this.find(call, "info", "auth-routes", "`registerRoutes` removed: Ember's Worker serves Better Auth's routes itself (`/api/auth/*`, or the `basePath` of ember/auth.config.ts). Requests from another origin need it in `trustedOrigins`");
+        this.find(call, "info", "auth-routes", `\`registerRoutes\` removed: Ember's Worker serves Better Auth's routes itself (\`/api/auth/*\`, or the \`basePath\` of ember/auth.config.ts). ${OTHER_ORIGIN}`);
         continue;
       }
       if (call && stmt && ts.isVariableStatement(stmt) && (method === "clientApi" || method === "triggersApi")) {

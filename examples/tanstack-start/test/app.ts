@@ -15,7 +15,7 @@ import { startLocal } from "../../../packages/cli/src/local.ts";
 
 const APP = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-const freePort = () =>
+export const freePort = () =>
   new Promise<number>((resolve, reject) => {
     const s = netServer();
     s.once("error", reject);
@@ -33,24 +33,42 @@ export interface App {
   stop(): Promise<void>;
 }
 
-export async function startApp(): Promise<App> {
-  const state = mkdtempSync(join(tmpdir(), "ember-start-"));
-  const [emberPort, webPort] = [await freePort(), await freePort()];
-  const web = `http://127.0.0.1:${webPort}`;
-  const ember = `http://127.0.0.1:${emberPort}`;
+/** What is started: this example with the routes of test/routes, or what a test makes. */
+export interface Source {
+  /** The web app's folder; removed at the end. */
+  root: string;
+  /** The folder of `ember.json`. */
+  project: string;
+  /** What the web app's build and server read. */
+  env(ember: string): Record<string, string>;
+  /** Before the build, with Ember's `_generated` made. */
+  prepare?(): void;
+}
 
-  const project = loadProject(APP);
-  (project as { stateDir: string }).stateDir = state;
-  const gen = await codegen(project);
-  const runtime = buildWorker(project, { outDir: join(state, "build"), loaded: gen.loaded }).then((build) => startLocal(project, build, { port: emberPort, persist: false, vars: { EMBER_ADMIN_TOKEN: "admin-secret", WEB_URL: web } }));
-
+function example(): Source {
   const root = join(APP, ".test");
   rmSync(root, { recursive: true, force: true });
   cpSync(join(APP, "src"), join(root, "src"), { recursive: true });
   cpSync(join(APP, "test/routes"), join(root, "src/routes"), { recursive: true });
   cpSync(join(APP, "vite.config.ts"), join(root, "vite.config.ts"));
   symlinkSync("../ember", join(root, "ember"));
-  process.env.VITE_EMBER_URL = ember;
+  return { root, project: APP, env: (ember) => ({ VITE_EMBER_URL: ember }) };
+}
+
+export async function startApp(source: Source = example()): Promise<App> {
+  const state = mkdtempSync(join(tmpdir(), "ember-start-"));
+  const [emberPort, webPort] = [await freePort(), await freePort()];
+  const web = `http://127.0.0.1:${webPort}`;
+  const ember = `http://127.0.0.1:${emberPort}`;
+
+  const { root } = source;
+  const project = loadProject(source.project);
+  (project as { stateDir: string }).stateDir = state;
+  const gen = await codegen(project);
+  const runtime = buildWorker(project, { outDir: join(state, "build"), loaded: gen.loaded }).then((build) => startLocal(project, build, { port: emberPort, persist: false, vars: { EMBER_ADMIN_TOKEN: "admin-secret", WEB_URL: web } }));
+
+  source.prepare?.();
+  Object.assign(process.env, source.env(ember));
   process.env.NODE_ENV = "production";
   const builder = await createBuilder({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", mode: "production" });
   await builder.buildApp();

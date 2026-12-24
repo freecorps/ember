@@ -262,8 +262,9 @@ describe("leaves to a person", () => {
     ["convex/react-clerk", `import { ConvexProviderWithClerk } from "convex/react-clerk";`, "1 manual module", false],
     ["convex/react-auth0", `import { ConvexProviderWithAuth0 } from "convex/react-auth0";`, "1 manual module", false],
     ["convex-helpers", `import { useQuery } from "convex-helpers/react/cache";`, "1 manual module", false],
-    ["Better Auth's component", `import { ConvexBetterAuthProvider } from "@convex-dev/better-auth/react";`, "1 manual module", false],
-    ["its TanStack Start part", `import { convexBetterAuthReactStart } from "@convex-dev/better-auth/react-start";`, "1 manual module", false],
+    ["Better Auth's part for Next.js", `import { convexBetterAuthNextJs } from "@convex-dev/better-auth/nextjs";`, "1 manual module", false],
+    ["its plugin for another domain", `import { crossDomainClient } from "@convex-dev/better-auth/client/plugins";`, "1 manual name", true],
+    ["its TanStack Start part, in an app that keeps no token out of the caches", `import { convexBetterAuthReactStart } from "@convex-dev/better-auth/react-start";`, "1 manual start", true],
     ["another component", `import { useThing } from "@convex-dev/thing/react";`, "1 manual module", false],
     ["a name put together at run time", "const m = await import(`convex/${name}`);", "1 manual computed", false],
     ["an address", `const url = "https://happy-animal-123.convex.cloud";`, "1 manual address", false],
@@ -397,6 +398,107 @@ describe("leaves to a person", () => {
     test("they do not count for an alias", () => {
       const r = run({ "web/package.json": '{ "name": "web" }', "web/tsconfig.json": '{ "compilerOptions": { "paths": { "@s/*": ["../convex/*"] } } }', "web/a.test.ts": 'import "convex-test";\nimport { api } from "@s/_generated/api";\n' });
       expect(r.items).toEqual(["web/a.test.ts:1 review functions-test", "web/tsconfig.json:1 review alias"]);
+    });
+  });
+
+  describe("Better Auth in TanStack Start", () => {
+    const SERVER = { "src/auth-server.ts": 'import { convexBetterAuthReactStart } from "@convex-dev/better-auth/react-start";\nexport const { getToken } = convexBetterAuthReactStart(urls);\n' };
+    const GUARD = 'import { keepTokenPrivate } from "@freecorps/ember-auth/react-start";\n';
+    const USE = "createStart(() => ({ requestMiddleware: [createMiddleware().server(keepTokenPrivate)] }));\n";
+    const START = { "src/start.ts": GUARD + USE };
+
+    test("the three entries move, with the packages they need", () => {
+      const r = run({
+        ...SERVER,
+        ...START,
+        "src/auth-client.ts": 'import { convexClient } from "@convex-dev/better-auth/client/plugins";\n',
+        "src/root.tsx": 'import { AuthBoundary, ConvexBetterAuthProvider, type AuthClient } from "@convex-dev/better-auth/react";\n',
+      });
+      expect(["src/auth-server.ts", "src/auth-client.ts", "src/root.tsx"].map((f) => /from "(.*)"/.exec(r.text(f))![1])).toEqual(["react-start", "client/plugins", "react"].map((e) => `${COMPAT}/better-auth/${e}`));
+      expect([r.items, r.mixed]).toEqual([[], []]);
+      expect(r.packages).toEqual([{ file: "package.json", added: ["@freecorps/ember-auth", COMPAT] }]);
+    });
+
+    test("the missing middleware is said until it is there, after the move too", () => {
+      const r = run(SERVER);
+      expect(r.items).toEqual(["src/auth-server.ts:1 manual start"]);
+      const again = () => migrateClient({ cwd: r.cwd, force: true });
+      expect(again()).toMatchObject({ files: [], findings: [{ code: "start", line: 1 }] });
+      put(r.cwd, { "src/start.test.ts": 'vi.mock("@freecorps/ember-auth/react-start", () => ({ keepTokenPrivate: 1 }));' });
+      expect(again().findings).toHaveLength(1);
+      put(r.cwd, START);
+      expect(again()).toMatchObject({ files: [], findings: [] });
+    });
+
+    test("a module taken whole is read by what is used of it, and may be either when that is not known", () => {
+      const has = (server: string, start?: string) => run({ "src/auth-server.ts": server, ...(start !== undefined && { "src/start.ts": start }) }).findings.some((f) => f.code === "start");
+      const theirs = 'import * as start from "@convex-dev/better-auth/react-start";\n';
+      expect(has(`${theirs}export const { getToken } = start.convexBetterAuthReactStart(urls);\n`)).toBe(true);
+      expect(has(`${theirs}export const made = make(start);\n`)).toBe(true);
+      expect(has('export * from "@convex-dev/better-auth/react-start";\n')).toBe(true);
+      expect(has(`import * as start from "${COMPAT}/better-auth/react-start";\nexport const made = make(start);\n`)).toBe(true);
+      const server = SERVER["src/auth-server.ts"];
+      const ours = 'import * as auth from "@freecorps/ember-auth/react-start";\n';
+      expect(has(server, `${ours}export const guard = createMiddleware().server(auth.keepTokenPrivate);\n`)).toBe(false);
+      expect(has(server, `${ours}export const guard = guardOf(auth);\n`)).toBe(false);
+      // What it uses is known, and is not the guard.
+      expect(has(server, `${ours}export const { handler } = auth.emberAuthReactStart(urls);\n`)).toBe(true);
+      // Ember's own entry is no use of Convex's: no item for it.
+      expect(has(`${ours}export const made = make(auth);\n`)).toBe(false);
+    });
+
+    test("only a use of the middleware counts, in the app's own code", () => {
+      const said = (files: Files) => run({ ...SERVER, ...files }).findings.some((f) => f.code === "start");
+      const from = '"@freecorps/ember-auth/react-start"';
+      for (const [path, code] of [
+        ["src/start.ts", GUARD],
+        ["src/start.ts", `export * from ${from};\n`],
+        ["src/start.ts", `export { keepTokenPrivate } from ${from};\n`],
+        ["src/start.ts", `${GUARD}export { keepTokenPrivate };\n`],
+        ["src/start.ts", `import type { keepTokenPrivate } from ${from};\nlet x: typeof keepTokenPrivate;\n`],
+        ["src/start.ts", `import { type keepTokenPrivate } from ${from};\nlet x: typeof keepTokenPrivate;\n`],
+        ["src/start.ts", `${GUARD}let x: typeof keepTokenPrivate;\nx.keepTokenPrivate = { keepTokenPrivate: 1 };\n`],
+        ["src/start.test.ts", GUARD + USE],
+        ["src/__tests__/start.ts", GUARD + USE],
+      ] as const)
+        expect(said({ [path]: code }), `${path}: ${code}`).toBe(true);
+      expect(said(START)).toBe(false);
+      expect(said({ "src/start.ts": `import { keepTokenPrivate as guard } from ${from};\ncreateMiddleware().server(guard);\n` })).toBe(false);
+      // Handed on by a module of the app's.
+      expect(said({ "src/guard.ts": `export { keepTokenPrivate } from ${from};\n`, "src/start.ts": `import { keepTokenPrivate } from "./guard";\n${USE}` })).toBe(false);
+    });
+
+    test("each package of a workspace has its own: one that is guarded says nothing of the other", () => {
+      const web = (name: string, start: Files) => Object.fromEntries(Object.entries({ "package.json": `{ "name": "${name}" }`, ...SERVER, ...start }).map(([f, text]) => [`apps/${name}/${f}`, text]));
+      const said = (a: Files, b: Files) => run({ ...web("a", a), ...web("b", b) }).findings.flatMap((f) => (f.code === "start" ? [f.file] : []));
+      expect(said(START, {})).toEqual(["apps/b/src/auth-server.ts"]);
+      expect(said(START, START)).toEqual([]);
+    });
+
+    test("a shared package is guarded when every Start app that depends on it is", () => {
+      const pkg = (dir: string, needs: string[], files: Files = {}, kind = "dependencies") => Object.fromEntries(Object.entries({ "package.json": JSON.stringify({ name: `@a/${dir}`, [kind]: Object.fromEntries(needs.map((n) => [n, "*"])) }), "src/x.ts": "export {};", ...files }).map(([f, text]) => [`${dir}/${f}`, text]));
+      const said = (...apps: Files[]) => run(Object.assign(pkg("shared", ["@tanstack/react-start"], SERVER, "peerDependencies"), ...apps) as Files).findings.flatMap((f) => (f.code === "start" ? [f.file] : []));
+      const item = ["shared/src/auth-server.ts"];
+      const web = pkg("web", ["@tanstack/react-start", "@a/shared"], START);
+      expect(said(web)).toEqual([]);
+      expect(said()).toEqual(item);
+      expect(said(web, pkg("admin", ["@tanstack/react-start", "@a/shared"]))).toEqual(item);
+      expect(said(web, pkg("admin", ["@tanstack/react-start", "@a/shared"], START))).toEqual([]);
+      // It does not depend on it.
+      expect(said(pkg("web", ["@tanstack/react-start"], START))).toEqual(item);
+      // An app without Start has nothing to guard, and guards nothing.
+      expect(said(web, pkg("mobile", ["@a/shared"]))).toEqual([]);
+      expect(said(pkg("mobile", ["@a/shared"]))).toEqual(item);
+      // Through another package, which is no app; and two that depend on each other.
+      const between = pkg("ui", ["@a/shared", "@tanstack/react-start"], {}, "peerDependencies");
+      expect(said(between, pkg("web", ["@tanstack/react-start", "@a/ui"], START))).toEqual([]);
+      expect(said(between, pkg("web", ["@tanstack/react-start", "@a/ui"]))).toEqual(item);
+      expect(said(pkg("ui", ["@a/shared", "@a/web"]), pkg("web", ["@tanstack/react-start", "@a/ui"], START))).toEqual(item);
+    });
+
+    test("another app's middleware does not count", () => {
+      const other = { "other/package.json": '{ "name": "other" }', "other/convex/a.ts": 'import { query } from "./_generated/server";', "other/convex/_generated/api.d.ts": "", "other/src/start.ts": START["src/start.ts"] };
+      expect(run({ ...SERVER, ...other }).findings.map((f) => f.code).sort()).toEqual(["other-app", "start"]);
     });
   });
 

@@ -687,6 +687,23 @@ describe("the options, the routes and the triggers", () => {
     expect(message(r, "auth-config")).toContain("write it by hand");
   });
 
+  it("says what a page on another origin cannot do, and that `trustedOrigins` does not change it (#729)", () => {
+    const r = snippet({
+      "convex.config.ts": CONFIG,
+      "auth.ts": setup({ plugins: 'crossDomain({ siteUrl: "https://a.test" }), ', options: 'trustedOrigins: ["https://a.test"],' }).replace("import { convex }", "import { convex, crossDomain }"),
+    });
+    expect(r.outputs["auth.config.ts"]).toContain('trustedOrigins: ["https://a.test"]');
+    expect(r.outputs["auth.config.ts"]).not.toContain("crossDomain");
+    // For a person to decide on, not a note: the app's sign-in fails until one of the two ways out is taken.
+    const of = (severity: string, code: string) => r.findings.filter((f) => f.severity === severity && f.code === code).map((f) => f.message);
+    const says = /browser refuses .*`\/api\/auth\/\*`, actions, and calls of an HTTP client\. `trustedOrigins` does not change that.*`defineApp\(\{ origins: \[\.\.\.\] \}\)`.* opens actions and the calls of an HTTP client, and not `\/api\/auth\/\*`.*page's own origin.*`@freecorps\/ember-auth\/react-start`/;
+    expect(of("review", "auth-config")).toEqual([expect.stringMatching(new RegExp(/^the `crossDomain\(\)` plugin left out.*/.source + says.source))]);
+    expect(of("info", "auth-routes")).toEqual([expect.stringMatching(says)]);
+    // `convex()` alone is still only a note.
+    const plain = snippet({ "convex.config.ts": CONFIG, "auth.ts": setup() });
+    expect(plain.findings.filter((f) => f.severity === "review" && f.code === "auth-config")).toEqual([]);
+  });
+
   it("registerRoutes goes; triggers are kept as synchronous handlers, each with where it goes", () => {
     const r = snippet({
       "convex.config.ts": CONFIG,

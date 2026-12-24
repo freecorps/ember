@@ -140,7 +140,7 @@ const ERROR_FACTORY = Symbol.for("ember.errorFactory");
 
 /** An application error (`errors.X(data)`): `kind: "app"`, a code of the app, and a payload checked by its validator. */
 export class AppError<Code extends string = string, Data = unknown> extends EmberError<Code> {
-  override readonly name = "AppError";
+  override readonly name: string = "AppError";
   override readonly kind = "app" as const;
   declare readonly data: Data;
   /** HTTP status for typed routes (`defineErrors({ X: { status } })`). */

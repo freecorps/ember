@@ -64,6 +64,11 @@ describe("an import", () => {
     expect(one(`import { /* live */ useQuery } from "${COMPAT}/react"; ${Q}`).out).toBe(`import { /* live */ useQuery } from "@freecorps/ember-react"; ${Q}`);
   });
 
+  test("on the compat package already: one import changed, and only the new package is added", () => {
+    const { r } = one(`import { useAction, useQuery } from "${COMPAT}/react"; ${Q}`);
+    expect([r.files, r.packages]).toEqual([[{ file: "src/a.tsx", imports: 1 }], [{ file: "package.json", added: ["@freecorps/ember-react"] }]]);
+  });
+
   test.each([
     ["export … from", `export { v, useQuery } from "${COMPAT}/values";`],
     ["export *", `export * from "${COMPAT}/values";`],
@@ -117,6 +122,7 @@ describe("`useQuery` and `useMutation`, by how they are used", () => {
     ["handed to a function", "const send = useMutation(api.a.b); wrap(send);"],
     ["in a list that is no hook's", "const send = useMutation(api.a.b); wrap(1, [send]);"],
     ["in the first argument of a hook", "const send = useMutation(api.a.b); useSends([send]);"],
+    ["in a list before a hook's last argument", "const send = useMutation(api.a.b); useSends([send], x);"],
     ["in an object", "const send = useMutation(api.a.b); return { send };"],
     ["returned", "const useSend = () => useMutation(api.a.b);"],
     ["called at once", "useMutation(api.a.b)({});"],
@@ -197,6 +203,25 @@ describe("in one step from Convex", () => {
     expect(twice.text("src/a.tsx")).not.toBe(once.text("src/a.tsx"));
     migrateClient({ cwd: twice.cwd, force: true, native: true });
     expect(twice.text("src/a.tsx")).toBe(once.text("src/a.tsx"));
+  });
+});
+
+describe("what is not a client's import of the compat package", () => {
+  const Q = 'import { useQuery } from "convex/react";\nuseQuery(api.a.b);\n';
+
+  test("a module of the app's under a name of Convex's stays", () => {
+    const r = run({ "tsconfig.json": '{ "compilerOptions": { "paths": { "convex/react": ["./src/shim.ts"] } } }', "src/shim.ts": "export const useQuery = 1;", "src/a.tsx": API + Q });
+    expect([r.files, r.moved, r.holds]).toEqual([[], [], {}]);
+  });
+
+  test("a test of the functions, and another app, are not counted", () => {
+    const r = run({
+      "tests/a.test.ts": `import { convexTest } from "convex-test";\nimport { v } from "convex/values";\nimport { useAction } from "${COMPAT}/react";\n`,
+      "other/package.json": "{}",
+      "other/convex/_generated/server.d.ts": "",
+      "other/src/a.ts": `import { v } from "convex/values";\nimport { useAction } from "${COMPAT}/react";\n`,
+    });
+    expect([r.foreign, r.files, r.moved, r.holds]).toEqual([["other/convex"], [], [], {}]);
   });
 });
 

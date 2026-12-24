@@ -1,0 +1,31 @@
+[2026-12-24T20:35:58.735Z]   deploy:   registry: created D1 database ember-bench-prewarm-204e80-registry
+[2026-12-24T20:36:08.475Z]   deploy: deploy ember-bench-prewarm-204e80-run: create (new DO classes: Shard, System, Auth)
+[2026-12-24T20:36:08.475Z]   deploy:   bundle 2420.8 KiB (main module 88.1 KiB + 51 chunks) sha256 8b0cfb51952c
+[2026-12-24T20:36:08.475Z]   deploy:   auth: <url> (EMBER_AUTH_SECRET generated now)
+[2026-12-24T20:36:09.194Z]   deploy:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-24T20:36:09.645Z]   deploy:   directory: a new environment, born bucketed (N = 32, incarnation i1e6b9378530f7daf6745)
+[2026-12-24T20:36:09.879Z]   deploy:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i1e6b9378530f7daf6745:born), EMBER_INSTANCE_ID from the registry
+[2026-12-24T20:36:14.554Z]   deploy:   uploaded ember-bench-prewarm-204e80-run (created Shard, System, Auth)
+[2026-12-24T20:36:15.482Z]   deploy:   cron triggers: none
+[2026-12-24T20:36:18.857Z]   deploy:   auth: embedded the JWKS (1 key) as EMBER_AUTH_JWKS
+[2026-12-24T20:36:19.606Z]   deploy:   registry: recorded bench-prewarm-204e80/run
+[2026-12-24T20:36:22.661Z]   deploy: 
+ember-bench-prewarm-204e80-run → <url>
+[2026-12-24T20:36:22.662Z]   deploy: waiting for shards to migrate (schema cde3f5ee965f)...
+[2026-12-24T20:36:23.336Z]   deploy:   shards ready: global:main
+[2026-12-24T20:36:26.741Z] inventory after the first deploy, before any trial: {"workers":["ember-bench-prewarm-204e80-run"],"queues":[],"buckets":[],"d1":["ember-bench-prewarm-204e80-registry"],"namespaces":["ember-bench-prewarm-204e80-run/System","ember-bench-prewarm-204e80-run/Auth","ember-bench-prewarm-204e80-run/Shard"]}
+[2026-12-24T20:36:28.170Z] INVALID: Error: seed: 404 <!DOCTYPE html>
+<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->
+<!--[if IE 7]>    <html class="no-js ie7 oldie" lang="en-US"> <![endif]-->
+<!--[if IE 8]>    <html class="no-
+    at makeTenant (<path>
+    at async <anonymous> (<path>
+    at async <anonymous> (<path>
+    at async each (<path>
+    at async questions (<path>
+    at processTicksAndRejections (native:7:39)
+[2026-12-24T20:36:35.574Z] teardown: before {"workers":["ember-bench-prewarm-204e80-run"],"queues":[],"buckets":[],"d1":["ember-bench-prewarm-204e80-registry"],"namespaces":["ember-bench-prewarm-204e80-run/System","ember-bench-prewarm-204e80-run/Auth","ember-bench-prewarm-204e80-run/Shard"]}
+[2026-12-24T20:36:49.122Z]   destroy:   deleted worker ember-bench-prewarm-204e80-run
+[2026-12-24T20:36:49.122Z]   destroy:   deleted registry catalog of bench-prewarm-204e80/run (1 shard row)
+[2026-12-24T20:37:06.037Z] teardown verified by listing: no ember-bench-prewarm-204e80-* resource is left {"workers":[],"queues":[],"buckets":[],"d1":[],"namespaces":[]}
+[2026-12-24T20:37:06.050Z] remote: NOT every check passed (or the run is invalid)

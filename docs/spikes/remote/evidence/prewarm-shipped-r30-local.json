@@ -1,0 +1,608 @@
+{
+ "mode": "local",
+ "startedAt": "2026-12-24T20:54:07.068Z",
+ "worker": "ember-bench-prewarm-c02803-run",
+ "checks": [
+  {
+   "q": "1a",
+   "rule": "a client that learns its shard from the token: the first value of a sleeping shard comes sooner with the pre-warm (the whole 95 % interval above 0)",
+   "ok": false,
+   "got": {
+    "savedMs": {
+     "median": -0.9,
+     "low": -7.3,
+     "high": 11.2
+    },
+    "penaltyOffMs": {
+     "median": 1.1,
+     "low": -2.4,
+     "high": 13.2
+    },
+    "penaltyOnMs": {
+     "median": 2,
+     "low": -1.6,
+     "high": 8.4
+    },
+    "overHalfMs": {
+     "median": 1.4,
+     "low": -5,
+     "high": 7.9
+    }
+   }
+  },
+  {
+   "q": "1b",
+   "rule": "its cold penalty is at most half of the one without it (the whole 95 % interval at or under 0): undecided",
+   "ok": false,
+   "got": {
+    "median": 1.4,
+    "low": -5,
+    "high": 7.9
+   }
+  },
+  {
+   "q": "2",
+   "rule": "a client that knows its shard: not slower with it (the 95 % interval is not all below 0)",
+   "ok": true,
+   "got": {
+    "savedMs": {
+     "median": -0.8,
+     "low": -5.1,
+     "high": 0.9
+    },
+    "penaltyOffMs": {
+     "median": 1.1,
+     "low": 0,
+     "high": 2.9
+    },
+    "penaltyOnMs": {
+     "median": 1.9,
+     "low": 0.7,
+     "high": 6.1
+    },
+    "overHalfMs": {
+     "median": 1.3,
+     "low": 0.3,
+     "high": 5.6
+    }
+   }
+  },
+  {
+   "q": "3",
+   "rule": "the token request takes no longer with it: the median's difference is under 10 ms, or its 95 % interval has 0 in it",
+   "ok": true,
+   "got": {
+    "median": 0.5,
+    "low": -0.1,
+    "high": 1.6
+   }
+  }
+ ],
+ "invalid": [],
+ "commit": "6296247b44ad4e7c28ff64c329b9ea567f62d756",
+ "runtimeCommit": "f14552e334444b1668c2893f17e4a04ba457af8d",
+ "load": {
+  "start": [
+   11.0537109375,
+   17.78759765625,
+   23.8427734375
+  ],
+  "end": [
+   7.96533203125,
+   16.05224609375,
+   22.89208984375
+  ]
+ },
+ "served": {
+  "lateAddress": {
+   "probes": 72,
+   "refused": 16,
+   "afterMs": 2534,
+   "quietMs": 2000
+  },
+  "dev": {
+   "probes": 16,
+   "refused": 0,
+   "afterMs": 0,
+   "quietMs": 1000
+  }
+ },
+ "setup": {
+  "organizations": 20,
+  "rowsWrittenInTheirShards": 2480
+ },
+ "trials": [
+  {
+   "client": "unknown",
+   "prewarm": false,
+   "idleMs": 32049,
+   "cold": {
+    "ms": 18.99383400000079,
+    "token": 6.259583000006387,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 10.376582999997481,
+    "token": 5.750916999997571,
+    "colo": "local"
+   },
+   "signInMs": 44.49279199999728,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "unknown",
+   "prewarm": true,
+   "idleMs": 32121,
+   "cold": {
+    "ms": 5.551542000001064,
+    "token": 2.4112499999973807,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 6.583416000001307,
+    "token": 3.4117089999999735,
+    "colo": "local"
+   },
+   "signInMs": 41.04025000000547,
+   "prewarms": 1,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": true,
+   "idleMs": 32181,
+   "cold": {
+    "ms": 4.806791999995767,
+    "token": 3.2667920000021695,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 3.272333000000799,
+    "token": 2.4697499999965657,
+    "colo": "local"
+   },
+   "signInMs": 42.5824999999968,
+   "prewarms": 1,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": false,
+   "idleMs": 32232,
+   "cold": {
+    "ms": 3.8620000000009895,
+    "token": 2.7848749999975553,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 2.420917000003101,
+    "token": 1.6953749999956926,
+    "colo": "local"
+   },
+   "signInMs": 40.872458999998344,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": true,
+   "idleMs": 32049,
+   "cold": {
+    "ms": 4.445583999993687,
+    "token": 3.0584170000001905,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 2.741707999994105,
+    "token": 1.9420830000017304,
+    "colo": "local"
+   },
+   "signInMs": 45.78412500000559,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": false,
+   "idleMs": 32106,
+   "cold": {
+    "ms": 4.333833000004233,
+    "token": 3.1778750000012224,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 2.4069170000002487,
+    "token": 1.7486669999998412,
+    "colo": "local"
+   },
+   "signInMs": 44.16187500000524,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "unknown",
+   "prewarm": true,
+   "idleMs": 32162,
+   "cold": {
+    "ms": 7.745833000000857,
+    "token": 3.566499999993539,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 5.474999999998545,
+    "token": 2.3700000000026193,
+    "colo": "local"
+   },
+   "signInMs": 45.37908299999981,
+   "prewarms": 1,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "unknown",
+   "prewarm": false,
+   "idleMs": 32230,
+   "cold": {
+    "ms": 6.81066699999792,
+    "token": 2.1513749999940046,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 5.5399169999946025,
+    "token": 2.7585419999959413,
+    "colo": "local"
+   },
+   "signInMs": 45.517667000000074,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "unknown",
+   "prewarm": false,
+   "idleMs": 32054,
+   "cold": {
+    "ms": 9.402333000005456,
+    "token": 2.597165999999561,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 9.261333000002196,
+    "token": 4.274125000003551,
+    "colo": "local"
+   },
+   "signInMs": 49.73354200000176,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": true,
+   "idleMs": 32131,
+   "cold": {
+    "ms": 5.369458000001032,
+    "token": 3.8273340000014286,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 3.152750000001106,
+    "token": 2.243625000002794,
+    "colo": "local"
+   },
+   "signInMs": 53.511708000005456,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "unknown",
+   "prewarm": true,
+   "idleMs": 32196,
+   "cold": {
+    "ms": 8.67383300000074,
+    "token": 3.8846669999984442,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 7.169165999999677,
+    "token": 3.112374999996973,
+    "colo": "local"
+   },
+   "signInMs": 51.35258299999987,
+   "prewarms": 1,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": false,
+   "idleMs": 32270,
+   "cold": {
+    "ms": 6.051249999996799,
+    "token": 4.62316699999792,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 3.7541669999991427,
+    "token": 2.7887919999993755,
+    "colo": "local"
+   },
+   "signInMs": 51.134500000000116,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "unknown",
+   "prewarm": true,
+   "idleMs": 32052,
+   "cold": {
+    "ms": 6.200707999996666,
+    "token": 2.81541599999764,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 5.7916669999976875,
+    "token": 3.059792000000016,
+    "colo": "local"
+   },
+   "signInMs": 47.54804200000217,
+   "prewarms": 1,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": false,
+   "idleMs": 32117,
+   "cold": {
+    "ms": 4.343958000004932,
+    "token": 3.2020419999971637,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 3.9546249999984866,
+    "token": 3.1292500000054133,
+    "colo": "local"
+   },
+   "signInMs": 46.211959000000206,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "unknown",
+   "prewarm": false,
+   "idleMs": 32175,
+   "cold": {
+    "ms": 6.3946670000004815,
+    "token": 1.5959589999984019,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 4.1857920000038575,
+    "token": 1.489916999998968,
+    "colo": "local"
+   },
+   "signInMs": 44.9990420000031,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": true,
+   "idleMs": 32236,
+   "cold": {
+    "ms": 5.14970799999719,
+    "token": 3.264999999999418,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 4.372167000001355,
+    "token": 3.435165999995661,
+    "colo": "local"
+   },
+   "signInMs": 46.557791000006546,
+   "prewarms": 1,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "unknown",
+   "prewarm": false,
+   "idleMs": 32049,
+   "cold": {
+    "ms": 6.861582999998063,
+    "token": 2.178082999998878,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 3.9972500000003492,
+    "token": 1.4974999999976717,
+    "colo": "local"
+   },
+   "signInMs": 44.42820799999754,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": false,
+   "idleMs": 32109,
+   "cold": {
+    "ms": 4.215208000001439,
+    "token": 2.928208999997878,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 4.249499999998079,
+    "token": 3.2666670000035083,
+    "colo": "local"
+   },
+   "signInMs": 44.71537500000704,
+   "prewarms": 0,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "unknown",
+   "prewarm": true,
+   "idleMs": 32173,
+   "cold": {
+    "ms": 14.180167000005895,
+    "token": 6.1724580000009155,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 10.854583000000275,
+    "token": 5.472166000006837,
+    "colo": "local"
+   },
+   "signInMs": 49.11450000000332,
+   "prewarms": 1,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  },
+  {
+   "client": "known",
+   "prewarm": true,
+   "idleMs": 32263,
+   "cold": {
+    "ms": 9.39754200000607,
+    "token": 6.910499999998137,
+    "colo": "local"
+   },
+   "warm": {
+    "ms": 6.060791000003519,
+    "token": 4.9689999999973224,
+    "colo": "local"
+   },
+   "signInMs": 57.422082999997656,
+   "prewarms": 1,
+   "writtenSinceStart": 0,
+   "seeded": 124
+  }
+ ],
+ "cells": {
+  "unknown, on": {
+   "cold": {
+    "n": 5,
+    "p50": 7.7,
+    "p95": 14.2,
+    "min": 5.6,
+    "max": 14.2
+   },
+   "warm": {
+    "n": 5,
+    "p50": 6.6,
+    "p95": 10.9,
+    "min": 5.5,
+    "max": 10.9
+   },
+   "token": {
+    "n": 5,
+    "p50": 3.6,
+    "p95": 6.2,
+    "min": 2.4,
+    "max": 6.2
+   },
+   "asleep": 5,
+   "prewarmed": 5
+  },
+  "unknown, off": {
+   "cold": {
+    "n": 5,
+    "p50": 6.9,
+    "p95": 19,
+    "min": 6.4,
+    "max": 19
+   },
+   "warm": {
+    "n": 5,
+    "p50": 5.5,
+    "p95": 10.4,
+    "min": 4,
+    "max": 10.4
+   },
+   "token": {
+    "n": 5,
+    "p50": 2.2,
+    "p95": 6.3,
+    "min": 1.6,
+    "max": 6.3
+   },
+   "asleep": 5,
+   "prewarmed": 0
+  },
+  "known, on": {
+   "cold": {
+    "n": 5,
+    "p50": 5.1,
+    "p95": 9.4,
+    "min": 4.4,
+    "max": 9.4
+   },
+   "warm": {
+    "n": 5,
+    "p50": 3.3,
+    "p95": 6.1,
+    "min": 2.7,
+    "max": 6.1
+   },
+   "token": {
+    "n": 5,
+    "p50": 3.3,
+    "p95": 6.9,
+    "min": 3.1,
+    "max": 6.9
+   },
+   "asleep": 5,
+   "prewarmed": 3
+  },
+  "known, off": {
+   "cold": {
+    "n": 5,
+    "p50": 4.3,
+    "p95": 6.1,
+    "min": 3.9,
+    "max": 6.1
+   },
+   "warm": {
+    "n": 5,
+    "p50": 3.8,
+    "p95": 4.2,
+    "min": 2.4,
+    "max": 4.2
+   },
+   "token": {
+    "n": 5,
+    "p50": 3.2,
+    "p95": 4.6,
+    "min": 2.8,
+    "max": 4.6
+   },
+   "asleep": 5,
+   "prewarmed": 0
+  }
+ },
+ "colos": [
+  "local"
+ ],
+ "signIn": {
+  "n": 20,
+  "p50": 45.5,
+  "p95": 53.5,
+  "min": 40.9,
+  "max": 57.4
+ }
+}

@@ -36,14 +36,11 @@ function checked(x: unknown, path: string, absent?: boolean): unknown {
         return y.every((v, i) => Object.is(v, x[i])) ? x : y;
       }
       if (simple(x)) {
-        let same = true;
         const y = Object.entries(x).map(([k, v]: [string, unknown]) => {
           if (k.startsWith("$") && v !== undefined) throw new Error(`Field name ${k} starts with a '$', which is reserved${at}.`);
-          const w = checked(v, `${path}.${k}`, true);
-          same &&= Object.is(v, w);
-          return [k, w];
+          return [k, checked(v, `${path}.${k}`, true)] as const;
         });
-        return same ? x : Object.fromEntries(y);
+        return y.every(([k, v]) => Object.is(v, (x as Record<string, unknown>)[k])) ? x : Object.fromEntries(y);
       }
     }
   }
@@ -62,8 +59,9 @@ const copies = new WeakMap<object, unknown>();
  */
 export function own<T>(x: T): T {
   if (typeof x !== "object" || x === null) return x;
-  if (!copies.has(x)) keep(x, copy(x) as object);
-  return copies.get(x) as T;
+  let mine = copies.get(x) as object | undefined;
+  if (!mine) keep(x, (mine = copy(x) as object));
+  return mine as T;
 }
 
 function keep(x: object, mine: object): void {

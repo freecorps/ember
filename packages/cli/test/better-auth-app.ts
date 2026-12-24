@@ -11,6 +11,11 @@ export const AUTH = fileURLToPath(new URL("../../auth", import.meta.url));
 /** One folder per test file (they run at the same time). */
 export const ROOT = join(TMP, `migrate-better-auth-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
 
+/** The component's version that an app here has unless it has a lockfile of its own: not the one installed in this repository. */
+export const LOCK = '"@convex-dev/better-auth": ["@convex-dev/better-auth@0.12.7", "", {}],\n';
+mkdirSync(ROOT, { recursive: true });
+writeFileSync(join(ROOT, "bun.lock"), LOCK);
+
 /** A project folder whose `better-auth` is the repository's. */
 export function project(name: string): string {
   const dir = join(ROOT, name);

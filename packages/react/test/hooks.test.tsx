@@ -613,7 +613,7 @@ describe("useSuspenseQuery", () => {
       const pending: Array<{ go: () => void; signal: AbortSignal | undefined }> = [];
       const slowFetch = ((input: RequestInfo | URL, init?: RequestInit) =>
         new Promise<Response>((resolve, reject) => pending.push({ signal: init?.signal ?? undefined, go: () => void server.fetch(input, init).then(resolve, reject) }))) as typeof fetch;
-      const client = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: slowFetch, connectivity: null, heartbeat: false, defaultShard: SHARD });
+      const client = new EmberClient({ url: "https://ember.test", WebSocket: server.WebSocket, fetch: slowFetch, connectivity: null, heartbeat: false, httpFirst: true, defaultShard: SHARD });
       render(
         <EmberProvider client={client}>
           <Suspense fallback={<div data-testid="s">suspended</div>}>

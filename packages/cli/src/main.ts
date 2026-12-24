@@ -115,7 +115,9 @@ Commands:
                                           for a newer one (registry deploy history) unless --allow-schema-rollback;
                                           --dry-run reports it and exits 1.
                                           Stops when a var declared in defineApp({ env }) is neither a secret on
-                                          the Worker nor a var in ember.json, unless --allow-missing-env
+                                          the Worker nor a var in ember.json, unless --allow-missing-env, and when
+                                          an entry of defineApp({ origins }) is no exact origin (with that flag one
+                                          whose var is not set is left out)
                                           With .e2ee() tables, every shard first plans the schema against its
                                           documents and the deploy stops on an .e2ee() refusal, with the count per
                                           shard: "required" -> "optional" over encrypted documents or a mode dropped

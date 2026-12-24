@@ -1,0 +1,59 @@
+[2026-12-24T20:55:11.942Z]   deploy:   registry: created D1 database ember-bench-prewarm-a950af-registry
+[2026-12-24T20:55:21.378Z]   deploy: deploy ember-bench-prewarm-a950af-run: create (new DO classes: Shard, System, Auth)
+[2026-12-24T20:55:21.378Z]   deploy:   bundle 2420.8 KiB (main module 88.1 KiB + 51 chunks) sha256 6ae39a23039f
+[2026-12-24T20:55:21.378Z]   deploy:   auth: <url> (EMBER_AUTH_SECRET generated now)
+[2026-12-24T20:55:22.017Z]   deploy:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-24T20:55:22.454Z]   deploy:   directory: a new environment, born bucketed (N = 32, incarnation i33baeda212d144becf4c)
+[2026-12-24T20:55:22.668Z]   deploy:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i33baeda212d144becf4c:born), EMBER_INSTANCE_ID from the registry
+[2026-12-24T20:55:26.935Z]   deploy:   uploaded ember-bench-prewarm-a950af-run (created Shard, System, Auth)
+[2026-12-24T20:55:27.863Z]   deploy:   cron triggers: none
+[2026-12-24T20:55:34.295Z]   deploy:   auth: embedded the JWKS (1 key) as EMBER_AUTH_JWKS
+[2026-12-24T20:55:34.941Z]   deploy:   registry: recorded bench-prewarm-a950af/run
+[2026-12-24T20:55:37.879Z]   deploy:   warning: post-deploy verification: version <uuid>: its directory could not be read (answered as version <uuid>); it was not verified
+[2026-12-24T20:55:37.879Z]   deploy: 
+ember-bench-prewarm-a950af-run → <url>
+[2026-12-24T20:55:37.879Z]   deploy: waiting for shards to migrate (schema cde3f5ee965f)...
+[2026-12-24T20:55:38.871Z]   deploy:   shards ready: global:main
+[2026-12-24T20:55:42.992Z] inventory after the first deploy, before any trial: {"workers":["ember-bench-prewarm-a950af-run"],"queues":[],"buckets":[],"d1":["ember-bench-prewarm-a950af-registry"],"namespaces":["ember-bench-prewarm-a950af-run/Auth","ember-bench-prewarm-a950af-run/System","ember-bench-prewarm-a950af-run/Shard"]}
+[2026-12-24T20:56:43.132Z] the address answers: {"probes":824,"refused":0,"afterMs":0,"quietMs":60000}
+[2026-12-24T21:00:17.008Z] setup: {"organizations":520,"rowsWrittenInTheirShards":67080}
+[2026-12-24T21:00:44.491Z] 20 of 520 trials
+[2026-12-24T21:01:11.583Z] 40 of 520 trials
+[2026-12-24T21:01:39.277Z] 60 of 520 trials
+[2026-12-24T21:02:06.778Z] 80 of 520 trials
+[2026-12-24T21:02:34.385Z] 100 of 520 trials
+[2026-12-24T21:03:01.360Z] 120 of 520 trials
+[2026-12-24T21:03:28.443Z] 140 of 520 trials
+[2026-12-24T21:03:55.632Z] 160 of 520 trials
+[2026-12-24T21:04:22.741Z] 180 of 520 trials
+[2026-12-24T21:04:49.606Z] 200 of 520 trials
+[2026-12-24T21:05:17.123Z] 220 of 520 trials
+[2026-12-24T21:05:45.071Z] 240 of 520 trials
+[2026-12-24T21:06:12.507Z] 260 of 520 trials
+[2026-12-24T21:06:39.993Z] 280 of 520 trials
+[2026-12-24T21:07:07.475Z] 300 of 520 trials
+[2026-12-24T21:07:35.131Z] 320 of 520 trials
+[2026-12-24T21:08:02.442Z] 340 of 520 trials
+[2026-12-24T21:08:29.399Z] 360 of 520 trials
+[2026-12-24T21:08:56.719Z] 380 of 520 trials
+[2026-12-24T21:09:24.482Z] 400 of 520 trials
+[2026-12-24T21:09:51.722Z] 420 of 520 trials
+[2026-12-24T21:10:19.153Z] 440 of 520 trials
+[2026-12-24T21:10:46.296Z] 460 of 520 trials
+[2026-12-24T21:11:14.011Z] 480 of 520 trials
+[2026-12-24T21:11:41.621Z] 500 of 520 trials
+[2026-12-24T21:12:09.106Z] 520 of 520 trials
+[2026-12-24T21:12:09.110Z] unknown, on {"cold":{"n":200,"p50":340.8,"p95":416.9,"min":287.5,"max":456.9},"warm":{"n":200,"p50":288.9,"p95":319.1,"min":271.2,"max":342.7},"token":{"n":200,"p50":142.1,"p95":149.3,"min":133.6,"max":171},"asleep":200,"prewarmed":200}
+[2026-12-24T21:12:09.110Z] unknown, off {"cold":{"n":200,"p50":355.1,"p95":434.7,"min":318.6,"max":569.5},"warm":{"n":200,"p50":291,"p95":323,"min":270.7,"max":356.2},"token":{"n":200,"p50":142.3,"p95":151.3,"min":134.3,"max":244.1},"asleep":200,"prewarmed":0}
+[2026-12-24T21:12:09.110Z] known, on {"cold":{"n":60,"p50":296.8,"p95":332.1,"min":279.6,"max":443.9},"warm":{"n":60,"p50":290.6,"p95":306.9,"min":276.8,"max":313},"token":{"n":60,"p50":141.6,"p95":155.4,"min":136.6,"max":177.1},"asleep":60,"prewarmed":55}
+[2026-12-24T21:12:09.110Z] known, off {"cold":{"n":60,"p50":297.3,"p95":343.3,"min":277.4,"max":532.6},"warm":{"n":60,"p50":291,"p95":317.5,"min":271.6,"max":427.7},"token":{"n":60,"p50":141.1,"p95":146.1,"min":134.5,"max":151.2},"asleep":60,"prewarmed":0}
+[2026-12-24T21:12:10.953Z] PASS 1a: a client that learns its shard from the token: the first value of a sleeping shard comes sooner with the pre-warm (the whole 95 % interval above 0) {"savedMs":{"median":14.4,"low":3.7,"high":24.6},"penaltyOffMs":{"median":65.2,"low":55.3,"high":75.1},"penaltyOnMs":{"median":50.8,"low":46.4,"high":55.3},"overHalfMs":{"median":18.2,"low":11.4,"high":25}}
+[2026-12-24T21:12:10.953Z] FAIL 1b: its cold penalty is at most half of the one without it (the whole 95 % interval at or under 0): it is more than half {"median":18.2,"low":11.4,"high":25}
+[2026-12-24T21:12:10.953Z] PASS 2: a client that knows its shard: not slower with it (the 95 % interval is not all below 0) {"savedMs":{"median":0.6,"low":-5,"high":5.9},"penaltyOffMs":{"median":6.7,"low":2.5,"high":10.8},"penaltyOnMs":{"median":6.1,"low":2.7,"high":10.6},"overHalfMs":{"median":2.8,"low":-1.2,"high":7.4}}
+[2026-12-24T21:12:11.292Z] PASS 3: the token request takes no longer with it: the median's difference is under 10 ms, or its 95 % interval has 0 in it {"median":0,"low":-0.8,"high":0.6}
+[2026-12-24T21:17:15.952Z] rows as Cloudflare counted them: {"rowsWritten":39968,"rowsRead":148993}
+[2026-12-24T21:17:23.128Z] teardown: before {"workers":["ember-bench-prewarm-a950af-run"],"queues":[],"buckets":[],"d1":["ember-bench-prewarm-a950af-registry"],"namespaces":["ember-bench-prewarm-a950af-run/Auth","ember-bench-prewarm-a950af-run/System","ember-bench-prewarm-a950af-run/Shard"]}
+[2026-12-24T21:17:36.728Z]   destroy:   deleted worker ember-bench-prewarm-a950af-run
+[2026-12-24T21:17:36.728Z]   destroy:   deleted registry catalog of bench-prewarm-a950af/run (1 shard row)
+[2026-12-24T21:17:53.119Z] teardown verified by listing: no ember-bench-prewarm-a950af-* resource is left {"workers":[],"queues":[],"buckets":[],"d1":[],"namespaces":[]}
+[2026-12-24T21:17:53.136Z] remote: NOT every check passed (or the run is invalid)

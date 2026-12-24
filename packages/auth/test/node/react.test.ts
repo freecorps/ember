@@ -62,6 +62,7 @@ describe("useBetterAuthToken", () => {
     expect(seen.every((s) => s.isAuthenticated && !s.isLoading)).toBe(true);
     const source = last().fetchToken;
     expect(await source()).toBe(token);
+    expect(last().sessionId).toBe("s1");
     // The session itself, loaded: the same source, so the client does not start again.
     auth.set(session("s1", { session: { expiresAt: 1 } }));
     auth.set(session("s1", { session: { expiresAt: 2, updatedAt: 3 } }));
@@ -213,7 +214,20 @@ describe("useBetterAuthToken", () => {
     const token = await source();
     auth.set(session("s1", { session: { activeOrganizationId: "b" } }));
     expect(last().fetchToken).not.toBe(source);
+    expect(last().sessionId).toBe("s1");
     expect(await last().fetchToken()).not.toBe(token);
+  });
+
+  it("`sessionId` changes with `fetchToken`, never before it, and there is none once signed out", () => {
+    const auth = fake(session("s1"));
+    render(createElement(Probe, { auth: auth.client }));
+    const first = last();
+    auth.set(session("s2"));
+    // (Every pass counts, also one that React drops: a memo made in it stays.)
+    expect(seen.filter((s) => s.fetchToken === first.fetchToken).map((s) => s.sessionId)).not.toContain("s2");
+    expect(last().sessionId).toBe("s2");
+    auth.set(NONE);
+    expect(last().sessionId).toBeUndefined();
   });
 
   it("signed out: nobody, and a component mounted later does not start from the page's token again", () => {

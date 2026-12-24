@@ -65,6 +65,11 @@ export const send = mutation({
   shard they name, with `ctx.auth.operator` set and the claims of their own organization absent:
   [`operator-routing.md`](https://github.com/freecorps/ember/blob/main/docs/design/operator-routing.md)). Import
   them from `./_generated/server` in an app so `ctx.db` is typed.
+- **Pages on another origin**: `defineApp({ origins: ["https://app.example.com"] })` or `origins: (env) => [env.WEB_URL]`
+  in `ember/ember.config.ts` lets them call actions and one-shot queries and mutations over HTTP. Exact origins only. It
+  also adds them to Better Auth's `trustedOrigins`, which is more than CORS: read
+  ["Origins"](https://github.com/freecorps/ember/tree/main/packages/auth#origins) before you list one. Pages served from
+  Ember's own origin, the WebSocket, servers and React Native do not need it.
 - **Errors**: `defineErrors({ Code: { data?, message?, status? } })`; thrown errors reach clients typed.
 - **Scheduling and triggers**: `ctx.scheduler.runAfter` / `runAt` in mutations and actions, `cronJobs()` in
   `ember/crons.ts`, `defineTriggers` in `ember/triggers.ts` (run in the writing transaction).
