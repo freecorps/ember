@@ -63,10 +63,10 @@ async function same(source: string, out: string, name = "f", helpers: Record<str
       expect(kept).toEqual(await rolled(() => runConvex(load(HEAD + source, name, helpers), { ids, id }, rows)));
     }
 }
-/** `f` converts, with nothing left to do, and is the `same`. */
-async function converts(source: string, keeps?: RegExp, helpers?: Record<string, unknown>): Promise<string> {
+/** `f` converts, with nothing left to do but `item`, and is the `same`. */
+async function converts(source: string, keeps?: RegExp, helpers?: Record<string, unknown>, item = /^$/): Promise<string> {
   const { out, why, kept } = run(source);
-  expect(why).toBe("");
+  expect(why).toMatch(item);
   if (keeps) expect(kept).toMatch(keeps);
   else expect(kept).toBe("");
   expect(out).toMatch(/export const f = \w+\(\{ (args: \{\}, )?handler: (go|\(ctx)/);
@@ -1178,12 +1178,14 @@ function watch(db: MutationCtx["db"], seen: string[]): MutationCtx["db"] {
 async function name(ctx: MutationCtx, id: ItemId) { await ctx.db.patch(id, { name: "named" }); return (await sure(ctx, id)).name; }
 `;
   const app = (body: string, more = "") => `${WATCH}${more}function boxed(ctx: MutationCtx): Box {\n  ${body}\n}\n${f('const box = boxed(ctx); try { box.seen.push(await name(box.ctx, id)); } catch { box.seen.push("failed"); } return box.seen;')}`;
+  // (Its `patch` adds to a list after it has written, which another write of the same turn may come before in Convex: an item.)
+  const MORE = /^The app puts its own `ctx\.db\.patch` here \(a\.ts:\d+\), which does more than [^\n]*$/;
   it.each<[string, string]>([
     ["in the literal", app("const seen: string[] = []; return { ctx: { ...ctx, db: watch(ctx.db, seen) }, seen };")],
     ["after it", app("const box: Box = { ctx, seen: [] }; box.ctx = { ...ctx, db: watch(ctx.db, box.seen) }; return box;")],
     ["after it, in a branch", app("const box: Box = { ctx, seen: [] }; if (box.seen.length === 0) box.ctx = { ...ctx, db: watch(ctx.db, box.seen) }; return box;")],
   ])("%s: converts", async (_, source) => {
-    expect(await converts(source)).toContain("patch: (id: ItemId, value: Partial<Item>) => {");
+    expect(await converts(source, undefined, undefined, MORE)).toContain("patch: (id: ItemId, value: Partial<Item>) => {");
   });
   const PUT = "box.ctx = { ...ctx, db: watch(ctx.db, box.seen) };";
   it.each<[string, string, RegExp]>([
@@ -1236,15 +1238,17 @@ ${more}function watched(ctx: MutationCtx) {
   return box;
 }
 ${f(`const said: unknown[] = []; for (const k of [...ids, id]) { const w = watched(ctx); try { ${use} } catch (e) { said.push(w.wrote ? "wrote" : String(e)); } await ctx.db.patch("items:b" as ItemId, { name: "late" }); } return [said, (await itemOf(ctx, id))?.name, (ctx as { tour?: Tour }).tour?.names];`, "own")}`;
-  it.each<[string, string]>([
+  // (What the app's `Proxy` answers for the database is not seen whole: an item.)
+  const OWN = /^The app puts its own `ctx\.db` here, and what it does is not known: [^\n]*$/;
+  it.each<[string, string, RegExp?]>([
     ["in the literal", app("const box = { wrote: false, ctx: { ...ctx } };")],
-    ["after it", app(`const box = { wrote: false, ctx }; ${WATCH} ${PUT}`)],
-    ["after it, where it has a type", app(`const box: Box = { wrote: false, ctx }; ${WATCH} ${PUT}`)],
+    ["after it", app(`const box = { wrote: false, ctx }; ${WATCH} ${PUT}`), OWN],
+    ["after it, where it has a type", app(`const box: Box = { wrote: false, ctx }; ${WATCH} ${PUT}`), OWN],
     ["after it, the same one", app("const box = { wrote: true, ctx }; box.ctx = ctx;")],
-    ["after it, in a branch", app(`const box = { wrote: false, ctx }; ${WATCH} if (!box.wrote) ${PUT}`)],
-    ["after it, and taken out by its name", app(`const box = { wrote: false, ctx }; ${WATCH} ${PUT}`, "", "const { ctx: inner } = w; await lend(inner, k);")],
-  ])("%s: converts", async (_, source) => {
-    expect(await converts(source, /keeps the failed load/, BUILDERS)).toContain("items: Map<string, Kept<Item | null>>");
+    ["after it, in a branch", app(`const box = { wrote: false, ctx }; ${WATCH} if (!box.wrote) ${PUT}`), OWN],
+    ["after it, and taken out by its name", app(`const box = { wrote: false, ctx }; ${WATCH} ${PUT}`, "", "const { ctx: inner } = w; await lend(inner, k);"), OWN],
+  ])("%s: converts", async (_, source, item) => {
+    expect(await converts(source, /keeps the failed load/, BUILDERS, item)).toContain("items: Map<string, Kept<Item | null>>");
   });
   const PLAIN = "box.ctx = { ...ctx };";
   it.each<[string, string]>([
