@@ -23,6 +23,7 @@ import { indexForget } from "../../../../packages/cli/src/index-commands.ts";
 import { init } from "../../../../packages/cli/src/init.ts";
 import { streamLogs, type TailEvent } from "../../../../packages/cli/src/logs.ts";
 import { recordBookmark, restoreShard } from "../../../../packages/cli/src/restore.ts";
+import { partitionOf } from "../../../../packages/server/src/hash.ts";
 
 const MODE = process.argv[2] ?? "";
 if (!["local", "plan", "remote", "destroy"].includes(MODE)) throw new Error("usage: proj-shipped.ts local|plan|remote|destroy");
@@ -32,6 +33,7 @@ const STATE = join(TMP, "ember-bench-proj-state.json");
 const EVIDENCE = join(import.meta.dir, "../evidence");
 const EV_FILE = join(EVIDENCE, `proj-shipped-r28${LOCAL ? "-local" : ""}.json`);
 const LOG_FILE = join(EVIDENCE, `proj-shipped-r28${LOCAL ? "-local" : ""}-log.txt`);
+const RAW_FILE = join(EVIDENCE, `proj-shipped-r28${LOCAL ? "-local" : ""}-raw.jsonl`);
 const ACCOUNT_NAME = /freecorps/i;
 
 /** The load: tenants, changes of each (`deployTicks`: while version 2 goes live), and the time between two. `probes`: tenants whose first row is timed. */
@@ -79,10 +81,13 @@ const say = (...xs: unknown[]) => {
 };
 type Check = { q: string; rule: string; ok: boolean; got: unknown };
 const ev: Record<string, any> = old && existsSync(EV_FILE) ? JSON.parse(readFileSync(EV_FILE, "utf8")) : { mode: MODE, startedAt: new Date(st.startedAt).toISOString(), worker: WORKER, checks: [] as Check[], invalid: [] as string[] };
+/** Every probe, answer, push and call as it was seen, a line each (`t`: ms of the driver's clock): an aggregate does not say where a slow one was. */
+const raw: Array<{ q: string } & Record<string, unknown>> = [];
 const flush = () => {
   mkdirSync(EVIDENCE, { recursive: true });
   writeFileSync(EV_FILE, redact(JSON.stringify(ev, null, 1)) + "\n");
   writeFileSync(LOG_FILE, logLines.join("\n") + "\n");
+  if (raw.length) writeFileSync(RAW_FILE, redact(raw.map((r) => JSON.stringify(r)).join("\n")) + "\n");
 };
 /** A pass rule of the plan, with what was read. A failed one is a result, never retried. */
 const check = (q: string, rule: string, ok: boolean, got: unknown) => {
@@ -278,6 +283,8 @@ async function startTail() {
         const rpc = (e.event as { rpcMethod?: string } | undefined)?.rpcMethod;
         const kind = e.event?.scheduledTime !== undefined ? "alarm" : e.event?.queue ? "queue" : e.event?.request ? "fetch" : rpc ? `rpc:${rpc}` : "other";
         tail.push({ t: e.eventTimestamp ?? Date.now(), entrypoint: e.entrypoint ?? "", outcome: e.outcome ?? "", kind });
+        const { wallTime, cpuTime, durableObjectId } = e as { wallTime?: number; cpuTime?: number; durableObjectId?: string };
+        raw.push({ q: "tail", t: e.eventTimestamp ?? null, kind, outcome: e.outcome, wall: wallTime, cpu: cpuTime, object: durableObjectId?.slice(0, 8), ...(e.exceptions?.length ? { threw: e.exceptions.map((x) => x.message.slice(0, 200)) } : {}) });
       },
     }).catch(failed);
   });
@@ -305,10 +312,17 @@ async function q1Fresh() {
   await each(Array.from({ length: LOAD.probes }, (_, i) => i), LOAD.probes, async (i) => {
     await sleep(i * 700);
     const sent = Date.now();
-    await run(probe(i), "start", { ticks: 0 });
+    let colo = "";
+    await admin("run", probe(i), { fn: "bench:start", args: { ticks: 0 } }, (c) => (colo = c));
     at[probe(i)] = sent;
+    raw.push({ q: "1", shard: probe(i), bucket: partitionOf(probe(i), BUCKETS), t: sent, answered: Date.now(), colo });
   });
   await sleep(WINDOW + 10_000);
+  for (const r of raw.filter((x) => x.q === "1")) {
+    // `attempts` and `lastError` are of a send that has not worked yet.
+    const p = (await inspect(r.shard as string)).projections?.[0];
+    Object.assign(r, { shown: shown.find((s) => s.rows.some((x) => x.shard === r.shard))?.t ?? null, attempts: p?.attempts, lastError: p?.lastError });
+  }
   const lag = Object.entries(at).map(([shard, sent]) => (shown.find((s) => s.rows.some((r) => r.shard === shard))?.t ?? Infinity) - sent);
   ev.q1 = { probes: lag.length, lagMs: { min: Math.min(...lag), p50: pct(lag, 50), p95: pct(lag, 95), max: Math.max(...lag) } };
   say("q1:", ev.q1);
@@ -316,13 +330,15 @@ async function q1Fresh() {
 }
 
 /** Latency of a mutation of `global:main`, as the driver sees it, until `on` says stop. `colos`: where the requests came in. */
-async function pings(on: (n: number) => boolean) {
+async function pings(q: string, on: (n: number) => boolean) {
   const ms: number[] = [];
   const colos = new Set<string>();
   let failed = 0;
   while (on(ms.length + failed)) {
-    const t = performance.now();
-    await admin("run", MAIN, { fn: "bench:ping", args: {} }, (c) => colos.add(c)).then(() => ms.push(performance.now() - t), () => failed++);
+    const [t, at] = [performance.now(), Date.now()];
+    let colo = "";
+    const ok = await admin("run", MAIN, { fn: "bench:ping", args: {} }, (c) => colos.add((colo = c))).then(() => ms.push(performance.now() - t) > 0, () => (failed++, false));
+    raw.push({ q, t: at, ms: Math.round(performance.now() - t), colo, ok });
     await sleep(250);
   }
   return { n: ms.length, failed, colos: [...colos].sort(), p50: Math.round(pct(ms, 50)), p95: Math.round(pct(ms, 95)), max: Math.round(Math.max(...ms)) };
@@ -330,7 +346,7 @@ async function pings(on: (n: number) => boolean) {
 
 /** 2: every tenant changes in every window. */
 async function q2Load() {
-  const idle = await pings((n) => n < (LOCAL ? 20 : 120));
+  const idle = await pings("2 idle", (n) => n < (LOCAL ? 20 : 120));
   const orgs = Array.from({ length: LOAD.orgs }, (_, i) => org(i));
   const at = Date.now() + (LOCAL ? 3_000 : 30_000);
   await each(orgs, 25, (o, i) => run(o, "start", { ticks: LOAD.ticks, at: at + (i % 20) * 100 }));
@@ -341,7 +357,7 @@ async function q2Load() {
   const mid = await tenants();
   const [a, t0] = [await inspect(MAIN), Date.now()];
   const end = at + LOAD.ticks * LOAD.everyMs;
-  const busy = await pings(() => Date.now() < end);
+  const busy = await pings("2 load", () => Date.now() < end);
   const [b, t1] = [await inspect(MAIN), Date.now()];
   ev.tenants = (await tenants()).map((x, i) => ({ ...x, commitsInLoad: x.commits - mid[i]!.commits, rowsInLoad: x.rows - mid[i]!.rows }));
   const seconds = (t1 - t0) / 1_000;
@@ -384,6 +400,7 @@ async function q3Erase() {
   await sleep(60_000);
   on = false;
   await Promise.all(polling);
+  raw.push(...answers.map((a) => ({ q: "3", t: at + a.ms, rows: a.rows, has: a.has })));
   const live = shown.filter((s) => s.t >= at).map((s) => ({ ms: s.t - at, has: s.rows.some((r) => r.shard === gone) }));
   // An answer counts from when it arrived: one that was asked for before the command returned may arrive just after it.
   const [before, after60] = [answers.filter((a) => a.ms <= returned), answers.filter((a) => a.ms > returned)];
@@ -417,6 +434,7 @@ async function q4Version() {
   await sleepUntil(Math.max(deployed + 10_000, from + LOAD.deployTicks * LOAD.everyMs + WINDOW + 5_000));
   on = false;
   await polling;
+  raw.push(...lists.map((l) => ({ q: "4", t: from + l.t, code: l.code, rows: l.rows.length, complete: l.complete })));
   const pushed = shown.filter((s) => s.t >= from);
   const early = lists.filter((l) => l.complete && l.rows.length !== want);
   ev.q4 = { deployMs: deployed - from, lists: lists.length, errors, incomplete: lists.filter((l) => !l.complete).length, codes: [...new Set(lists.map((l) => l.code))], pushed: pushed.length, pushedCodes: [...new Set(pushed.map((p) => p.code))], fewestRowsPushed: Math.min(...pushed.map((p) => p.rows.length)) };

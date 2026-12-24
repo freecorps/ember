@@ -1,17 +1,17 @@
 {
  "mode": "local",
- "startedAt": "2026-12-24T15:33:52.044Z",
- "worker": "ember-bench-proj-983016-run",
+ "startedAt": "2026-12-24T16:11:15.238Z",
+ "worker": "ember-bench-proj-a3dc4b-run",
  "checks": [
   {
    "q": "1",
    "rule": "each tenant's row reaches a subscriber of the table within 10 s of the request that made it",
    "ok": true,
    "got": {
-    "min": 6025,
-    "p50": 6030,
-    "p95": 6070,
-    "max": 6070
+    "min": 6031,
+    "p50": 6046,
+    "p95": 6068,
+    "max": 6068
    }
   },
   {
@@ -19,7 +19,7 @@
    "rule": "global:main applies at most one page a second for each of the 32 buckets, whatever the number of tenants",
    "ok": true,
    "got": {
-    "commitsPerSecond": 4.318889832908524
+    "commitsPerSecond": 4.34874096934839
    }
   },
   {
@@ -33,9 +33,9 @@
      "colos": [
       "local"
      ],
-     "p50": 4,
-     "p95": 7,
-     "max": 7
+     "p50": 5,
+     "p95": 8,
+     "max": 8
     },
     "busy": {
      "n": 55,
@@ -43,9 +43,9 @@
      "colos": [
       "local"
      ],
-     "p50": 4,
-     "p95": 10,
-     "max": 25
+     "p50": 5,
+     "p95": 19,
+     "max": 47
     }
    }
   },
@@ -73,7 +73,7 @@
      "failing": [],
      "complete": true
     },
-    "afterMs": 6275
+    "afterMs": 6363
    }
   },
   {
@@ -90,19 +90,20 @@
    "rule": "no answer and no push has a row of another version than the code that gave it",
    "ok": true,
    "got": {
-    "deployMs": 1801,
-    "lists": 26,
+    "deployMs": 2495,
+    "lists": 25,
     "errors": 0,
     "incomplete": 1,
     "codes": [
      1,
      2
     ],
-    "pushed": 33,
+    "pushed": 26,
     "pushedCodes": [
+     1,
      2
     ],
-    "fewestRowsPushed": 5
+    "fewestRowsPushed": 4
    }
   },
   {
@@ -135,15 +136,15 @@
      "failing": [],
      "complete": true
     },
-    "afterMs": 179
+    "afterMs": 237
    }
   },
   {
    "q": "5",
-   "rule": "in 10.015 s without a change global:main commits nothing, and no call of a projection is made",
+   "rule": "in 10.086 s without a change global:main commits nothing, and no call of a projection is made",
    "ok": true,
    "got": {
-    "seconds": 10.015,
+    "seconds": 10.086,
     "commits": 0,
     "projectionCallsInTail": null,
     "tailAliveAfter": null
@@ -154,10 +155,10 @@
  "q1": {
   "probes": 6,
   "lagMs": {
-   "min": 6025,
-   "p50": 6030,
-   "p95": 6070,
-   "max": 6070
+   "min": 6031,
+   "p50": 6046,
+   "p95": 6068,
+   "max": 6068
   }
  },
  "tenants": [
@@ -175,24 +176,24 @@
   },
   {
    "commits": 9,
-   "rows": 219,
+   "rows": 218,
    "commitsInLoad": 7,
-   "rowsInLoad": 99
+   "rowsInLoad": 98
   }
  ],
  "q2": {
   "orgs": 40,
   "changesPerSecond": 20,
-  "seconds": 14.124,
+  "seconds": 14.257,
   "idle": {
    "n": 20,
    "failed": 0,
    "colos": [
     "local"
    ],
-   "p50": 4,
-   "p95": 7,
-   "max": 7
+   "p50": 5,
+   "p95": 8,
+   "max": 8
   },
   "busy": {
    "n": 55,
@@ -200,35 +201,36 @@
    "colos": [
     "local"
    ],
-   "p50": 4,
-   "p95": 10,
-   "max": 25
+   "p50": 5,
+   "p95": 19,
+   "max": 47
   },
   "main": {
-   "commitsPerSecond": 4.318889832908524,
-   "rowsWrittenPerSecond": 44.95893514585103,
+   "commitsPerSecond": 4.34874096934839,
+   "rowsWrittenPerSecond": 44.46938346075612,
    "restarted": false
   },
   "noticesInTail": null,
   "tailEvents": null
  },
  "q4": {
-  "deployMs": 1801,
-  "lists": 26,
+  "deployMs": 2495,
+  "lists": 25,
   "errors": 0,
   "incomplete": 1,
   "codes": [
    1,
    2
   ],
-  "pushed": 33,
+  "pushed": 26,
   "pushedCodes": [
+   1,
    2
   ],
-  "fewestRowsPushed": 5
+  "fewestRowsPushed": 4
  },
  "q5": {
-  "seconds": 10.015,
+  "seconds": 10.086,
   "commits": 0,
   "projectionCallsInTail": null,
   "tailAliveAfter": null

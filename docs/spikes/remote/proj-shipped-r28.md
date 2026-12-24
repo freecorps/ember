@@ -7,7 +7,8 @@ run deploys a small Ember app with the CLI's own `deploy` and this branch's runt
 Cloudflare what the design says.
 
 Driver and app: [`scripts/proj-shipped.ts`](scripts/proj-shipped.ts) (`local | plan | remote | destroy`). Evidence:
-`evidence/proj-shipped-r28*`.
+`evidence/proj-shipped-r28*`. `-raw.jsonl` has each probe, ping, answer and call of the tail as it was seen, a line each, with its time, bucket and colo:
+R29 kept aggregates only, and they could not say where its slow probes were.
 
 ## Plan (written before the run)
 
