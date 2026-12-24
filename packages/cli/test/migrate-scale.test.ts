@@ -104,6 +104,31 @@ function memoized<T>(ctx: QueryCtx, key: string, load: () => Promise<T>): Promis
   return started;
 }
 ${Array.from({ length: n }, (_, i) => `const known${i} = (ctx: QueryCtx, id: Id) => memoized(ctx, \`item${i}:\${id}\`, async () => (await sure(ctx, id)).name);\n`).join("")}${inTurn(n)}${handlers(n, "mutation", (i) => `const out: string[] = []; for (const k of ids) { try { out.push(await known${i}(ctx, k)); } catch (e) { out.push((e as Error).message); } } await ctx.db.insert("logs", { name: out.join() });`)}`;
+/** Twelve layers of `n` helpers that hash in the end, each of which calls three of the next one, one of them beside what it does; and `n` long actions that call the first layer. */
+const hashes = (n: number) => `import { action, mutation } from "./_generated/server";
+const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+const LABELS: Record<string, string> = { a: "A" };
+const turn = () => Promise.resolve();
+${Array.from({ length: 12 }, (_, l) => Array.from({ length: n }, (_, i) => `async function l${l}_${i}(book: { title: string }, out: string[]) {
+  let left = 0;
+  const mine: string[] = [];
+  const next = async (k: number): Promise<string> => k + ${l < 11 ? `(await l${l + 1}_${i}(book, []))` : "(await hash(book.title))"};
+  for (const c of await next(1)) { left++; mine.push(LABELS[c] ?? c); }
+  const held = ${l < 11 ? `l${l + 1}_${(i + 1) % n}(book, [])` : "book.title"};
+  await turn();
+  mine.push(await held, ${l < 11 ? `await l${l + 1}_${(i + 2) % n}(book, mine)` : "book.title"});
+  out.push(mine.join());
+  return mine.join() + left;
+}
+`).join("")).join("")}${Array.from({ length: n }, (_, i) => `export const f${i} = action({ args: {}, handler: async (_ctx, { title }: { title: string }) => {
+  const seen: string[] = [];
+  let all = 0;
+${Array.from({ length: 30 }, (_, k) => `  const s${k} = await l0_${(i + k) % n}({ title: title + ${k} }, seen);\n  all += s${k}.length;\n`).join("")}  const both = await Promise.all([l0_${i}({ title }, []), l0_${(i + 1) % n}({ title }, [])]);
+  return [both, seen, all];
+} });
+`).join("")}`;
 /** A mutation with `n` shelves that hold each other, through what fills them and what is picked of them, and `n` pairs of writes that are started together over some of them. */
 const linked = (n: number) => `${ITEMS}type Shelf = { at: string; next?: Shelf; all: Shelf[] };
 function fill(of: Shelf, by: Shelf, last: Shelf) { of.next = by; of.all.push(last, pick(by)); }
@@ -184,6 +209,13 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
       expect(b.names / a.names).toBeLessThan(2.5);
       expect([a, b].map(turns)).toEqual(what === "a component" ? [1, 1] : [0, 0]);
     }
+  });
+  it("grows with the calls that a hash is far below, in twelve layers of helpers", () => {
+    const [small, large] = [8, 32].map((n) => workOf({ "a.ts": hashes(n) }, 20_000_000)) as [Work, Work];
+    expect([small, large].map((w) => w.manual.length)).toEqual([0, 0]);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+    expect(large.types / small.types).toBeLessThan(5);
   });
   it("grows with the objects that hold each other, however many ways lead from one to another", () => {
     const [small, large] = [6, 24].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": linked(n) }, 2_000_000)) as [Work, Work];

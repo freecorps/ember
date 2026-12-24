@@ -365,6 +365,9 @@ with `strictHashing` on, and ends as an Ember identity in `ctx.auth`. The flows 
   secret on the user row without that flag, list it in `ember: { hiddenUserFields: ["myPluginSecret"] }`. It is then
   kept out of the profile sync (`users.sync`) and of the `auth:user` tables (replicas and generated types). Codegen
   rejects a name that is not a field of `user`.
+  A plugin that hides a field only as it starts (in its `init`) must be matched in `auth.config.ts`: with the profile sync
+  or the replicas on, the `Auth` object refuses every call with `AuthFieldHidden`, which names the field, until it is.
+  A field hidden in a later deploy is not sent from then on; what your tables already hold stays until you remove it.
 - **Runtime.** The `Auth` object is a Durable Object on workerd with `nodejs_compat`, so a plugin must not need
   Node-only APIs beyond that (native addons, `fs`, raw TCP database drivers). Outbound calls use `fetch`. CommonJS
   dependencies are fine in a deploy, because `ember deploy` bundles the Worker with esbuild. A test runner may still

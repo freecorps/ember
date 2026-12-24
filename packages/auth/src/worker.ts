@@ -9,7 +9,8 @@
  *   export default createEmberWorker({ ..., auth });   // auth.verify(token)
  *   // and in fetch: (await auth.fetch(request, env)) ?? <ember routes>
  */
-import { AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
+import { hiddenByInit, shownFields } from "./init-fields.ts";
+import { AUTH_FIELDS, AUTH_HIDDEN_USER, AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
@@ -599,6 +600,12 @@ const misroutedMessage = (routed: number | null, reached: number | null | undefi
 /** `request` naming the Auth shard it is routed to (§2.1): a client's routing headers are replaced or removed. */
 export { withRoutedShard };
 
+/**
+ * The methods `#watchFields` holds back nothing of (#507): what the boot runs, and what one Auth shard asks another, which
+ * never leaves the Auth objects (each of them refuses its own callers).
+ */
+const INSIDE: ReadonlySet<string> = new Set(["migrate", "alarm", "reserve", "queryKey", "deliver", "refAdd", "repState", "remote"]);
+
 export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, settings: EmberAuthSettings): EmberAuth {
   const getEnv = (): AuthEnv => settings.env ?? (workerEnv as unknown as AuthEnv);
   // The function form gets the Worker's env (`cloudflare:workers`, or `settings.env` in tests): the same bindings and
@@ -637,6 +644,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}), ...(layout.observeRpc ? { observe: (m: string) => layout.observeRpc!(shard, m) } : {}) } : undefined;
   const stubOf = (env: AuthEnv, shard = 0): AuthRpc => authStub<AuthRpc>(env, bindingName, instance, at(shard));
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
+  /** What the config lets out of the Auth object (#507): read here, before any object runs an `init` that may write in it. */
+  const shown = shownFields(config, !!settings.onUserChange);
   let placeKey: Promise<PlaceKey> | null = null;
   // Imported once per isolate (the flag's key, else the `EMBER_AUTH_PLACE_KEY` secret); a failure is not cached (the
   // next create tries again).
@@ -778,6 +787,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** The boot record (§11.1, #217 c6d), and why this object serves nothing (its boot stopped before `migrate()`). */
     #bootRecord: ShardsBootRecord | null = null;
     #stop: { why: string } | null = null;
+    /** #507: `AUTH_FIELDS`, and the error it rejects with once it did. */
+    #fields: Promise<void> | null = null;
+    #fieldHidden: Error | null = null;
 
     // #217 c6d: once the boot refused (`AuthShardsChanged`), every method serves nothing but the status, and the alarm
     // does nothing (no retry).
@@ -787,7 +799,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const f = Object.getOwnPropertyDescriptor(Auth.prototype, m)?.value as unknown;
         if (typeof f !== "function" || ["constructor", "boot", "authStatus", "fetch"].includes(m)) continue;
         proto[m] = function (this: Auth, ...a: unknown[]) {
-          if (!this.#stop) return (f as (...a: unknown[]) => unknown).apply(this, a);
+          const run = () => (f as (...a: unknown[]) => unknown).apply(this, a);
+          if (!this.#stop) return this.#fields && !INSIDE.has(m) ? this.#fields.then(run, (e: unknown) => (this.#fieldHidden ? Promise.reject(e as Error) : run())) : run();
           return m === "alarm" ? Promise.resolve() : Promise.reject(shardsChanged(this.#stop.why));
         };
       }
@@ -1017,9 +1030,26 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (router) writeFirst = writeFirstOf(this.#databaseHooks);
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = this.#databaseHooks.start(() => bounded(() => betterAuth(this.options))) as unknown as AuthInstance;
+      this.#watchFields();
       const userFields = getAuthTables(this.options).user?.fields ?? {};
       this.hiddenUser = hiddenFieldsOf("user", userFields, hiddenUserFieldsOf(config));
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());
+    }
+
+    /**
+     * #507 (`init-fields.ts`): compares what the config lets out (`shown`) with what is left of it once Better Auth's
+     * context is there. Registered here, before anything else waits for the context, so whoever sees it finds the answer.
+     * An `init` that fails may have hidden a field before it did, or another plugin's may have: nothing is sent, ever, by
+     * this object (`#fields` rejects). Its calls go on as they did: Better Auth fails those that need its context.
+     */
+    #watchFields(): void {
+      if (!shown) return;
+      this.#fields = this.auth.$context.then((c) => {
+        this.#fieldHidden = hiddenByInit(shown, (c as { options: BetterAuthOptions }).options);
+        if (this.#fieldHidden) throw this.#fieldHidden;
+        this.#fields = null;
+      });
+      this.#fields.catch((e: unknown) => console.error(`ember: auth ${e instanceof Error ? e.message : String(e)}`));
     }
 
     /** The bucket of each row created here (§2.2–§2.3), at N > 1. */
@@ -1174,6 +1204,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Why this shard serves nothing (§11.1, #217 c6d), or null: the runtime's outbox wrap refuses its own calls too. */
     [AUTH_STOPPED](): string | null {
       return this.#stop?.why ?? null;
+    }
+
+    /** What the runtime's outbox wrap waits for before it sends anything (#507). */
+    [AUTH_FIELDS](): Promise<void> | null {
+      return this.#fields;
+    }
+
+    /** What the runtime's outbox wrap takes out of the profile rows it sends (#507). */
+    [AUTH_HIDDEN_USER](): ReadonlySet<string> {
+      return this.hiddenUser;
     }
 
     /** The runtime's profile sync at N > 1 (#217 c5c): this shard's consistent read; undefined at N = 1. Not an RPC. */
@@ -1641,6 +1681,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * shard (N > 1) an `AuthShardStatus`: the key status and this shard's own lines (§9, #217 c6).
      */
     async authStatus(): Promise<AuthKeyStatus> {
+      if (this.#fieldHidden) throw this.#fieldHidden;
       const half: Pick<AuthKeyStatus, "savedHalfway"> = this.#db.savedHalfway ? { savedHalfway: this.#db.savedHalfway } : {};
       // A refused shard (§11.1) answers why, its record's N and fingerprint, and a transaction found saved halfway (the
       // constructor looked), nothing else (its boot read nothing more).
@@ -1650,6 +1691,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? bootLines(r) : {}), ...half } as AuthKeyStatus;
       }
       const status = { ...(await this.#keyStatus()), ...half };
+      // It waited for Better Auth's context: the answer that was not there yet above.
+      if (this.#fieldHidden) throw this.#fieldHidden;
       if (typeof this.#shard !== "number") return status;
       const sql = this.#db.sql;
       const now = Date.now();
