@@ -138,6 +138,11 @@ export const schema = defineSchema({
        * no index. (`"files"` since 0.12: widening a `_json` field, no migration.)
        */
       unsealable: v.optional(unsealableValidator),
+      /**
+       * Set on a message that has not ended when another reply to the same prompt puts one after it: the next step of its
+       * run goes after the last message of the `order`, which only such a run has to read (`nextStep`).
+       */
+      crowded: v.optional(v.boolean()),
     })
       .index("by_thread", ["thread", "order", "stepOrder"])
       .index("by_thread_status", ["thread", "status"])
@@ -307,6 +312,22 @@ const turnOfOrder = (ctx: ReadCtx, thread: MessageDoc["thread"], order: number):
     .withIndex("by_thread", (q) => q.eq("thread", thread).eq("order", order))
     .collect();
 const turnOf = (ctx: ReadCtx, m: MessageDoc): MessageDoc[] => turnOfOrder(ctx, m.thread, m.order);
+const lastOfOrder = (ctx: ReadCtx, thread: MessageDoc["thread"], order: number): MessageDoc | null =>
+  ctx.db
+    .query("messages")
+    .withIndex("by_thread", (q) => q.eq("thread", thread).eq("order", order))
+    .order("desc")
+    .first();
+/** The `stepOrder` after `last`, for a message of another run: `last` is no longer the last of its order (`crowded`). */
+function stepAfter(ctx: Ctx, last: MessageDoc | null): number {
+  if (last && !last.crowded && (last.status === "pending" || last.status === "streaming")) ctx.db.patch(last._id, { crowded: true });
+  return (last?.stepOrder ?? 0) + 1;
+}
+/**
+ * Where the run of `m` puts its next step: right after `m`, which is the last of its order unless another reply says that
+ * it is not (`crowded`). So a prompt with one reply at a time costs no read, and two replies never share a `stepOrder` (#637).
+ */
+const nextStep = (ctx: Ctx, m: MessageDoc): number => (m.crowded ? stepAfter(ctx, lastOfOrder(ctx, m.thread, m.order)) : m.stepOrder + 1);
 /**
  * A turn no generation step answered yet (only saved messages): what a later `sendMessage` without a prompt reads. A
  * saved message is always step 0 of its own turn (`send` with a prompt opens a new `order`), whatever its role; a
@@ -654,6 +675,26 @@ function recordUsage(ctx: Ctx, m: MessageDoc, usage: Usage | undefined, model: s
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/**
+ * What a model takes of these: each tool message right after the step whose calls it answers (two replies to one prompt
+ * take turns), and of a step whose calls have no result (another reply is still at it, or it was stopped) only what it
+ * said. Providers reject a call that its results do not follow.
+ */
+function paired(xs: readonly MessageDoc[]): MessageDoc[] {
+  const calls = (x: MessageDoc) => x.role === "assistant" && x.parts.some((p) => p.type === "tool-call");
+  const out: MessageDoc[] = [];
+  for (const x of xs) {
+    const ids = new Set(x.role === "tool" ? x.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : [])) : []);
+    const at = ids.size ? out.findLastIndex((y, i) => calls(y) && out[i + 1]?.role !== "tool" && y.parts.some((p) => p.type === "tool-call" && ids.has(p.toolCallId))) : -1;
+    out.splice(at < 0 ? out.length : at + 1, 0, x);
+  }
+  return out.flatMap((x, i) => {
+    if (!calls(x) || out[i + 1]?.role === "tool") return [x];
+    const parts = x.parts.filter((p) => p.type !== "tool-call");
+    return parts.some((p) => p.type === "text" || p.type === "file") ? [{ ...x, parts }] : [];
+  });
+}
+
 /** The context window for the message at (order, stepOrder): the last `recent` messages before it, plus search hits. */
 function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text: string; limit: number } | undefined): ContextMessage[] {
   // A sealed message (`zeroAccessHistory`) is not readable here: the client resends what the model should see.
@@ -675,7 +716,7 @@ function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text:
     }
     earlier.reverse();
   }
-  let window = [...earlier, ...sameTurn].slice(-Math.max(recent, sameTurn.length));
+  let window = paired([...earlier, ...sameTurn]).slice(-Math.max(recent, sameTurn.length));
   // A window never starts in the middle of a tool exchange (providers reject a tool result without its call).
   while (window.length && (window[0]!.role === "tool" || (window[0]!.role === "assistant" && window[0]!.parts.some((p) => p.type === "tool-call") && window[0]!.order !== m.order))) window = window.slice(1);
   const out: ContextMessage[] = [];
@@ -893,15 +934,9 @@ export const functions = {
           // After a prompt inserted here, the turn holds only it (step 0): no read for the next step. A prompt opens
           // order `lastOrder + 1`, which nothing holds yet: only `send` creates orders, and it always moves
           // `lastOrder` to them; a response without a prompt, tool messages and next steps use an existing order.
-          const last = messageId
-            ? undefined
-            : ctx.db
-                .query("messages")
-                .withIndex("by_thread", (q) => q.eq("thread", t._id).eq("order", order))
-                .order("desc")
-                .first();
+          const stepOrder = messageId ? 1 : stepAfter(ctx, lastOfOrder(ctx, t._id, order));
           const action = a.generate.action;
-          const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: t._id, order, stepOrder: (last?.stepOrder ?? 0) + 1, role: "assistant", parts: [], text: "", status: "pending", action };
+          const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: t._id, order, stepOrder, role: "assistant", parts: [], text: "", status: "pending", action };
           if (userId !== undefined) doc.userId = userId;
           if (a.generate.agentName !== undefined) doc.agentName = a.generate.agentName;
           if (a.generate.onUsage !== undefined) doc.onUsage = a.generate.onUsage;
@@ -1065,8 +1100,10 @@ export const functions = {
         const sealedRow = (x: MessageDoc) => x.sealed !== undefined || x.sealedAt !== undefined;
         if (sealedRow(m) || turnOf(ctx, m).some(sealedRow)) return false;
         clearDeltas(ctx, m);
+        // (Another reply may have come after it since, whose sender saw no running message here: `crowded`.)
+        const crowded = lastOfOrder(ctx, m.thread, m.order)!._id !== m._id || undefined;
         // `sealed: undefined`: never set here (refused above), kept so no stale seal can survive a reset.
-        ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, unsealable: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
+        ctx.db.patch(m._id, { status: "pending", crowded, parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, unsealable: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
         return true;
       },
     }),
@@ -1321,7 +1358,7 @@ export const functions = {
         recordUsage(ctx, m, a.usage, a.model, a.provider, { updatedAt: ctx.now });
         if (refused) return { ok: false, failed: true };
         if (!a.parts.some((p) => p.type === "tool-call")) return { ok: true };
-        const tool: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: m.stepOrder + 1, role: "tool", parts: [], text: "", status: "streaming", runId: a.runId };
+        const tool: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: nextStep(ctx, m), role: "tool", parts: [], text: "", status: "streaming", runId: a.runId };
         if (m.userId !== undefined) tool.userId = m.userId;
         if (m.agentName !== undefined) tool.agentName = m.agentName;
         // Carried for the next assistant step (`toolResults`), so it does not read this step back.
@@ -1344,8 +1381,8 @@ export const functions = {
         if (!a.next) return { ok: true };
         // The step's own action/onUsage (`finishStep` copies them on the tool message); a tool message from before
         // 0.10 has neither: read from the step before it. That step always exists: `finishStep` inserts a tool message
-        // only right after the assistant step it answers (stepOrder + 1, so never step 0), and a turn's messages are
-        // deleted only with the whole thread.
+        // only after the assistant step it answers (so never step 0), and a turn's messages are deleted only with the
+        // whole thread.
         const prev =
           m.action !== undefined
             ? m
@@ -1354,7 +1391,7 @@ export const functions = {
                 .withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).lt("stepOrder", m.stepOrder))
                 .order("desc")
                 .first();
-        const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: m.stepOrder + 1, role: "assistant", parts: [], text: "", status: "streaming", runId: a.runId };
+        const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: nextStep(ctx, m), role: "assistant", parts: [], text: "", status: "streaming", runId: a.runId };
         if (m.userId !== undefined) doc.userId = m.userId;
         if (m.agentName !== undefined) doc.agentName = m.agentName;
         if (prev?.action !== undefined) doc.action = prev.action;
