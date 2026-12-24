@@ -111,6 +111,7 @@ export class IndexBucket extends DirectoryObject {
   receive(a: GidxReceiveArgs): DirAnswer<{ replies: GidxReply[] }> {
     const bad = this.check(a);
     if (bad) return bad;
+    // Checked before it is charged: the sender bounds a request (`GIDX_BATCH` pairs a call, one call a lane), and shedding by `rate() + units` would make a shard with a backlog wait the longest.
     const busy = this.busy("deliveries", deliveryUnits(a.calls));
     if (busy) {
       this.missed(a.calls);
