@@ -32,6 +32,7 @@ import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isF
 import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
 import { testOf } from "./held.ts";
+import { LeftUnderWay } from "./left.ts";
 import { ownCtx } from "./own-ctx.ts";
 import { clash, Database, type SharedRow } from "./touches.ts";
 
@@ -101,6 +102,7 @@ const isMarked = (f: FnNode): boolean => {
 export class StartedCalls {
   private readonly a: Analysis;
   private readonly db: Database;
+  private readonly left: LeftUnderWay;
   private readonly found = new Map<FnNode, Started[]>();
   /** The sets that two calls of a list add to. */
   private readonly adds = new Map<ts.Node, { root: Candidate; n: ts.Node; x: ts.Node }>();
@@ -117,6 +119,7 @@ export class StartedCalls {
   constructor(a: Analysis) {
     this.a = a;
     this.db = new Database(a);
+    this.left = new LeftUnderWay(a, this.db);
     this.awaits = new Awaits(a, new Set());
   }
 
@@ -150,6 +153,8 @@ export class StartedCalls {
         const then = isSettle(n) ? a.thenStays(n as ts.CallExpression) : undefined;
         if (then) this.add(root, n, "calls", then.why, n);
         if (ts.isCallExpression(n) && waits) this.call(n, root, gives);
+        const left = (ts.isCallExpression(n) || ts.isNewExpression(n)) && !a.typeless ? this.left.why(n) : undefined;
+        if (left) this.add(root, n, "calls", left, n);
         if (ts.isExpression(n) && waits && this.holds(n)) this.taken(n, n, root, gives);
       });
       if (!c.parent) this.names(root);
@@ -640,11 +645,11 @@ export class StartedCalls {
     return this.db.isAtOnce(n);
   }
   /** Whether `n` only reads, and what it reads besides tables cannot be changed. */
-  onlyReads(n: ts.Expression): boolean {
+  onlyReads(n: ts.Node): boolean {
     return this.db.isRead(n) && !this.db.of(n).sees.size;
   }
   /** Whether what `x` runs may write a table that `n` reads. */
-  isWrittenBy(n: ts.Expression, x: ts.Node): boolean {
+  isWrittenBy(n: ts.Node, x: ts.Node): boolean {
     return clash(this.db.of(n), { reads: new Set(), writes: this.db.of(isFnNode(x) ? (x.body ?? x) : x).writes, changes: new Map(), sees: new Set() });
   }
   /** Why it matters when `n` runs; undefined: it only reads, and nothing changes what it reads. */

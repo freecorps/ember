@@ -254,9 +254,11 @@ export class Caches {
         const callee = skipOuter(p.expression);
         if (this.a.promiseStatic(p) === "all" && isField(path[0])) return out(p, path);
         if (ts.isPropertyAccessExpression(callee) && callee.name.text === "set" && p.arguments[1] === x) return this.isMap(callee.expression) ? from(callee.expression, [GET, ...path]) : lost(p);
-        const f = a.functionOf(callee);
-        const param = f && paramsOf(f)[p.arguments.indexOf(x)];
-        if (param && !param.dotDotDotToken && !p.arguments.some(ts.isSpreadElement)) return hold(param, path);
+        // (Each that it may run: `RULES[kind].open({ ctx, cache })`. One that does not take it does nothing with it.)
+        const fns = a.runsAt(callee);
+        const i = p.arguments.indexOf(x);
+        const params = fns?.flatMap((f) => paramsOf(f)[i] ?? []) ?? [];
+        if (fns && !p.arguments.some(ts.isSpreadElement) && fns.every((f) => !usesArguments(f) && !(paramsOf(f).at(-1)?.dotDotDotToken && paramsOf(f).length <= i + 1))) return params.forEach((q) => hold(q, path));
       }
       lost(p);
     };
@@ -284,8 +286,8 @@ export class Caches {
         const callee = skipOuter(x.expression);
         if (this.a.promiseStatic(x) === "all" && x.arguments[0] && isField(path[0])) return from(x.arguments[0], path);
         if (ts.isPropertyAccessExpression(callee) && callee.name.text === "get" && this.isMap(callee.expression)) return from(callee.expression, [GET, ...path]);
-        const f = a.functionOf(callee);
-        if (f) return returned(f, path);
+        const fns = a.runsAt(callee);
+        if (fns) return fns.forEach((f) => returned(f, path));
       }
       if (ts.isPropertyAccessExpression(x)) {
         const d = a.declOf(x.name);
@@ -317,7 +319,10 @@ export class Caches {
       if (ts.isParameter(v)) {
         const f = v.parent;
         if (isFnNode(f) && this.isSentTo(v, f, path)) return;
-        const calls = isFnNode(f) ? a.callsOf(f) : null;
+        // (Of a type, `open: (input: Input) => boolean`: what is given to it is followed where it is given.)
+        if (!isFnNode(f) && inType(v)) return;
+        const by = isFnNode(f) ? a.runOf(f) : null;
+        const calls = by && !by.built ? by.calls : null;
         if (!calls) return fail(`it is handed to \`${isFnNode(f) ? a.nameOf(f) : norm(f, 40)}\` (${a.where(f)}), not every call of which can be followed`);
         const i = paramsOf(f).indexOf(v);
         for (const call of calls) {
@@ -363,7 +368,8 @@ export class Caches {
       holds(f, path);
       if (f.type) note(f.type, path);
       for (const r of a.returnsOf(f)) if (r) from(r, path);
-      const calls = a.callsOf(f);
+      const by = a.runOf(f);
+      const calls = by && !by.built ? by.calls : null;
       if (!calls) return fail(`\`${a.nameOf(f)}\` (${a.where(f)}) returns it, and not every call of it can be followed`);
       for (const call of calls) out(call, path);
     };
@@ -903,7 +909,7 @@ export class Caches {
     if (hit !== undefined) return hit;
     this.once.set(f, false);
     if (this.a.candidates.has(f) || this.a.actionHandlers.has(f)) return false;
-    const uses = this.a.usesOf(f);
+    const uses = this.a.usesOf(f) ?? this.a.runOf(f)?.calls.map((call) => call.expression);
     // (A method of an instance runs there only when there is one: what that leaves is looked at in module-state.ts.)
     if (ts.isClassLike(f.parent) && !ts.isConstructorDeclaration(f) && !ts.getModifiers(f)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) return false;
     // (Not every use is seen, `export default function memoize`: it may be.)
