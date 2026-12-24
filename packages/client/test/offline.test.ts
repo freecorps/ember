@@ -192,8 +192,30 @@ describe("offline StorageAdapter", () => {
     c2.close();
   });
 
-  it("signed out, a queued mutation waits; the same identity signing back in sends it; discardPending drops the rest", async () => {
+  it("called after a restart, before the source answered: the stored identity's, shown at once, and not whose the source then says", async () => {
     const server = messagesServer();
+    const store = new FakeStore();
+    store.identity = { subject: "ada", issuer: "me" };
+    store.results.set(`${SHARD}|messages:list|{"channel":"a"}`, { shard: SHARD, fn: "messages:list", argsJson: '{"channel":"a"}', value: ["one"] } as unknown as QueryUpdate);
+    let answer!: (t: string) => void;
+    const c = makeClient(server, { storage: store.adapter(), auth: () => new Promise<string>((r) => (answer = r)), optimisticUpdates: appendBody });
+    const seen: unknown[] = [];
+    c.subscribe(unsafeRef("messages:list"), { channel: "a" }, {}, (s: QuerySnapshot<any>) => void seen.push(s.value));
+    await until(() => seen.length);
+    const p = c.mutation(unsafeRef("messages:send"), { channel: "a", body: "ada's" }).then(() => "ran", (e) => e.code);
+    expect(seen.at(-1)).toEqual(["one", "ada's"]);
+    answer(jwt({ sub: "bob", iss: "me" }));
+    expect(await p).toBe("identity_changed");
+    expect(server.rows(SHARD, "messages")).toEqual([]);
+    c.close();
+  });
+
+  it("signed out, a queued mutation waits; the same identity signing back in sends it; discardPending drops the rest", async () => {
+    const by: unknown[] = [];
+    const server = messagesServer({
+      verify: (t) => ({ subject: (JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string }).sub }),
+      mutations: { "messages:send": (db, { channel, body }, ctx) => (by.push(ctx.identity?.subject ?? null), db.insert("messages", { channel, body })) },
+    });
     const store = new FakeStore();
     const net = connectivity(true);
     const ada = () => jwt({ sub: "ada", iss: "me" });
@@ -212,6 +234,7 @@ describe("offline StorageAdapter", () => {
     // Ada again: it goes out.
     c.setAuth(ada);
     await p;
+    expect(by).toEqual(["ada"]);
     expect(server.rows(SHARD, "messages").map((r) => r.body)).toEqual(["later"]);
 
     // Queued again, then discarded: never sent, the caller is told.

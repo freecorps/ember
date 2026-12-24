@@ -37,6 +37,7 @@ import {
   type ProjectionDefinition,
   type SqlDriver,
 } from "../src/index.ts";
+import type { Limits } from "../src/limits.ts";
 import { HOP_FEED_MAX, HOP_PAGE } from "../src/projection-hop.ts";
 import { createNodeSqliteDriver, type NodeSqliteDriver } from "../src/testing.ts";
 
@@ -124,10 +125,10 @@ class World {
     this.boot();
   }
   /** `global:main` starts with this code. */
-  boot(code = this.code): void {
+  boot(code = this.code, limits: Partial<Limits> = {}): void {
     this.code = code;
     const list = code.manifest.to ? [code] : [];
-    this.engine = createEngine({ schema: withProjectionTables(base, list), functions: functions(() => list), driver: this.driver, now: () => this.now, shardName: () => "global:main" });
+    this.engine = createEngine({ schema: withProjectionTables(base, list), functions: functions(() => list), driver: this.driver, now: () => this.now, shardName: () => "global:main", limits });
     this.engine.migrate();
     this.target = new ProjectionTarget(this.driver, list, { n: N, incarnation: "inc" });
     this.driver.transaction(() => this.target.open(this.epoch));
@@ -450,6 +451,22 @@ describe("one tenant's value", () => {
     w.all();
     w.restore(copy(w.driver, MAIN_TABLES));
     expect(w.driver.exec("SELECT * FROM _ember_proj_invalid").rows).toEqual([]);
+    w.close();
+  });
+
+  it("a limit of the transaction is no row's fault: nothing of the page is applied, and the lane is failing with the limit's name", () => {
+    const w = new World();
+    w.names(0, 60).forEach((s, n) => w.say(s, { n }));
+    // Takes some of the page's rows, not all.
+    w.boot(w.code, { bytesWritten: 600 });
+    expect(() => w.pull(0)).toThrowError(expect.objectContaining({ code: "TooManyBytesWritten" }));
+    expect(w.table()).toEqual([]);
+    expect(w.target.status()[0]).toMatchObject({ rows: 0, invalid: { n: 0, shards: [] }, complete: false });
+    // The app raises it, as the docs say.
+    w.boot();
+    w.all();
+    expect(w.table()).toHaveLength(60);
+    expect(w.target.status()[0]).toMatchObject({ rows: 60, complete: true });
     w.close();
   });
 

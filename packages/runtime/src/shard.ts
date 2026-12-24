@@ -561,6 +561,12 @@ export function forgetVerifiedInIsolate(id: string): void {
   verifiedInIsolate.delete(id);
 }
 
+/**
+ * Per isolate: DO id -> nonce of the restore of `global:main` that was scheduled and is not finished. The storage goes back as a whole, so
+ * nothing in it says that it did (docs/design/projections.md §2.1).
+ */
+const restoredInIsolate = new Map<string, string>();
+
 /** A batch frame to a client stays well under the 1 MiB WebSocket message limit (UTF-16 units: ≤ 768 KiB of UTF-8). */
 const MAX_BATCH_BYTES = 256 * 1024;
 /**
@@ -1663,6 +1669,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // The upgrade may have filled the change log.
       if (upgrade) newest = undefined;
     }
+
+    // Before a query can read them: a table as it was at the bookmark can have a tenant that was erased since. `restoreFinish` empties
+    // them for good, and this is every start until then.
+    if (restoredInIsolate.has(idKey)) this.driver.transaction(() => forgetProjectionTargets(this.driver));
 
     this.engine = create({
       schema: this.cfg.schema,
@@ -9367,6 +9377,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     throw new EmberError("Unavailable", `directory_unavailable: the shard catalog's directory root did not record this restore of ${REPLICATED_SOURCE} after 3 attempts (${errInfo(last, "Error").message}); nothing was scheduled, retry`, { reason: "directory" } satisfies UnavailableData);
   }
 
+  /** The next instance starts at `bookmark`. In this isolate, it starts with empty tables of projections (`bootCurrent`). */
+  private async scheduleRestore(bookmark: string, nonce: string): Promise<string> {
+    const undo = await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
+    if (this.isReplicatedSource) restoredInIsolate.set(this.ctx.id.toString(), nonce);
+    return undo;
+  }
+
+  /** Restore `nonce` is over: done, or it never applied. A later one keeps its own mark. */
+  private restoreOver(nonce: string): void {
+    const id = this.ctx.id.toString();
+    if (restoredInIsolate.get(id) === nonce) restoredInIsolate.delete(id);
+  }
+
   private async restorePrepareHere(shard: string, bookmark: string, label: string, nonce: string): Promise<RestorePrepared> {
     await this.recordBookmark(`pre-restore:${label}`);
     const rows = await this.bookmarks(shard);
@@ -9375,7 +9398,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let undo: string;
     try {
       await journal?.restoreBegin({ shard, nonce, label, bookmark, rows, instance: this.instance });
-      undo = await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
+      undo = await this.scheduleRestore(bookmark, nonce);
     } catch (e) {
       // Nothing is scheduled: no marker and no journal entry. The `failed` outcome (not just a deleted marker, whose
       // absence means "applied") keeps a late finish of this nonce — the journal settle below is best effort — from
@@ -9415,7 +9438,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let undo: string;
     try {
       await journal?.restoreBegin({ shard, nonce, label, bookmark, rows, instance: this.instance });
-      undo = await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
+      undo = await this.scheduleRestore(bookmark, nonce);
     } catch (e) {
       // Nothing is scheduled. `failed` (not a deleted marker, whose absence would read as "applied") keeps a late
       // finish of this nonce from reporting a restore.
@@ -9575,6 +9598,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (d === "not_scheduled") throw notScheduled();
       if (d === "not_applied") throw new Error("restore_not_applied: the shard has not restarted since the restore was scheduled");
       if (d === "failed") {
+        this.restoreOver(info.nonce);
         await this.ctx.storage.put(AHEAD_MARKER_KEY, { nonce: info.nonce, stage: "failed" } satisfies AheadMarker);
         throw notScheduled();
       }
@@ -9602,6 +9626,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // which only a restore can do, so the restore applied (whether or not the platform rolled the marker back with it).
     const outcome = this.restoreOutcome(info.nonce);
     // A restore already recorded as done stays done, whatever marker is around.
+    if (outcome?.stage === "done" || outcome?.stage === "failed" || (kv?.nonce === info.nonce && kv.stage === "failed")) this.restoreOver(info.nonce);
     if (outcome?.stage === "done") return state();
     if (kv?.nonce === info.nonce && kv.stage === "failed") throw notScheduled();
     if (kv) await this.ctx.storage.delete(AHEAD_MARKER_KEY);
@@ -9613,6 +9638,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           this.deleteMeta("restore_pending");
           this.setRestoreOutcome(info.nonce, { stage: "failed", at: Date.now() });
         });
+        this.restoreOver(info.nonce);
         throw notScheduled();
       }
       const at = Date.now();
@@ -9702,6 +9728,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       this.setRestoreOutcome(info.nonce, { ...cur, stage: "done" });
     });
+    // Only once the emptied tables are durable: were that commit refused, the next start has to empty them again.
+    void this.ctx.storage.sync().then(() => this.restoreOver(info.nonce), () => undefined);
     // From here on no lookup that these buckets call complete misses a row the restore changed (docs/design/routing.md §3.6).
     // A restore to before this shard was registered has to register first.
     const until = Date.now() + RESTORE_OPENINGS_MS;

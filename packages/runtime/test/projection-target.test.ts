@@ -47,9 +47,9 @@ const functions = {
     edit: internalMutation({ args: {}, handler: (ctx) => void dbOf(ctx).insert(table(), { shard: "org:x", sum: 1 }) }),
   },
 };
-const deploy = (p: ProjectionDefinition, build = 1) => {
+const deploy = (p: ProjectionDefinition, build = 1, limits: { bytesWritten?: number } = {}) => {
   current = p;
-  createEmberWorker({ ...config, schema, functions, triggers: undefined, app: defineApp({ projections: [p] }) } as unknown as EmberConfig);
+  createEmberWorker({ ...config, schema, functions, triggers: undefined, app: defineApp({ projections: [p], limits }) } as unknown as EmberConfig);
   vars.EMBER_GIDX = JSON.stringify({ [p.manifest.id]: build });
 };
 /** The next call boots it with the version that is deployed. One that nobody called yet does that anyway. */
@@ -251,6 +251,25 @@ describe("what goes wrong", () => {
     expect([pulls.mock.calls.length, told.mock.calls.length]).toEqual([0, 0]);
   });
 
+  it("a page that is over the app's limits blames no tenant: the status says `failing` with the limit's name until the app raises it", async () => {
+    const error = quiet("error");
+    const tenants = together(6);
+    for (const s of tenants) await run(s);
+    await until(async () => expect(await status()).toMatchObject([{ rows: 6, complete: true }]));
+    // It reads the bucket from the beginning, all six in one page.
+    const anew = () => sql(shardStub(HUB), "DELETE FROM _ember_proj_targets");
+    await anew();
+    deploy(current, 1, { bytesWritten: 100 });
+    await restart();
+    const b = partitionOf(tenants[0]!, N);
+    await until(async () => expect(await status()).toMatchObject([{ rows: 0, invalid: { n: 0, shards: [] }, failing: [{ b, error: expect.stringMatching(/^TooManyBytesWritten: .*limit 100/) }], complete: false }]));
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/TooManyBytesWritten/));
+    expect(error).not.toHaveBeenCalledWith(expect.stringMatching(/cannot take the row/));
+    deploy(current);
+    await restart();
+    await until(async () => expect(await status()).toMatchObject([{ rows: 6, failing: [], complete: true }]));
+  });
+
   it("a bucket that heard late that the `global:main` before has no table goes on for the one that has", async () => {
     quiet("warn");
     const a = fresh();
@@ -292,7 +311,7 @@ describe("what goes wrong", () => {
     await shows([[a, 9]]);
   });
 
-  it("a restore of global:main empties the table in the restore's own transaction and reads the buckets again, without who was erased since", async () => {
+  it("a restore of global:main shows nobody who was erased since: from its first start in this isolate, and after the restore's own transaction", async () => {
     const [a, gone] = [fresh(), fresh()];
     await run(a);
     await run(gone, "put", { amount: 7 });
@@ -306,11 +325,37 @@ describe("what goes wrong", () => {
     // What a restore to before the erase leaves.
     const cols = Object.keys(old[0]!);
     await sql(shardStub(HUB), "DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'");
-    await sql(shardStub(HUB), `INSERT INTO "${table()}" (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...Object.values(old[0]!));
-    await restart();
+    const back = () => sql(shardStub(HUB), `INSERT OR REPLACE INTO "${table()}" (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...Object.values(old[0]!));
+    // Each start before the restore is finished: the caller can be gone, and the object can start more than once.
+    for (let i = 0; i < 2; i++) {
+      await back();
+      await restart();
+      expect((await top()).map(([s]) => s)).not.toContain(gone);
+    }
+    // One that this isolate knows nothing of (it began in another one) is emptied by the restore's own transaction.
+    await back();
     await shardStub(HUB).restoreFinish(HUB, { nonce: p.nonce, instance: p.instance, rows: p.rows, undo: p.undo, bookmark: mark, label: "t" });
     expect((await top()).map(([s]) => s)).not.toContain(gone);
     await shows([[a, 1]]);
+    await until(async () => expect(await status()).toMatchObject([{ rows: 1, complete: true }]));
+    // It is over: the next start keeps the table.
+    await restart();
+    expect(await top()).toEqual([[a, 1]]);
+  });
+
+  it("a restore that never applied empties the table once and no more", async () => {
+    const a = fresh();
+    await run(a);
+    await shows([[a, 1]]);
+    await runInDurableObject(shardStub(HUB), (_i, s) => void ((s.storage as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => "undo"));
+    const mark = (await shardStub(HUB).bookmarks(HUB))[0]!.bookmark;
+    const p = await shardStub(HUB).restorePrepare(HUB, mark, "t");
+    await restart();
+    const finish = () => runInDurableObject(shardStub(HUB), (i: Shard) => i.restoreFinish(HUB, { nonce: p.nonce, instance: p.instance, rows: p.rows, undo: p.undo, bookmark: mark, label: "t" }).then(() => "done", (e: Error) => e.message));
+    expect(await finish()).toContain("restore_not_scheduled");
+    await until(async () => expect(await status()).toMatchObject([{ rows: 1, complete: true }]));
+    await restart();
+    expect(await top()).toEqual([[a, 1]]);
   });
 
   it("`forget` answers once the table has let go of the tenant, and says which bucket is not done when global:main cannot be asked", async () => {

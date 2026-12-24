@@ -35,7 +35,10 @@ function Messages({ roomId }: { roomId: Id<"rooms"> }) {
 
 - `EmberQueryClient(client, options?)`: `.connect(queryClient)` / `.disconnect()`. Server patches and optimistic
   updates are pushed into the cache with `setQueryData`. With `{ ssr: true }` (the default when there is no
-  `window`) it fetches with HTTP one-shots and never subscribes.
+  `window`) it fetches with HTTP one-shots and never subscribes. `subscribeTo: "cached"` makes every cached Ember query
+  live until `gcTime`, observed or not, so a route loader's `ensureQueryData` starts the subscription its component goes
+  on with (default `"observed"`). `readKey: (key) => emberQuery(...).queryKey | undefined` makes queries under another
+  library's keys live, with `queryFn: (ctx) => emberQueryClient.fetch(ctx.queryKey)`.
 - `emberQuery(ref, args | "skip", { shard }?)`: `queryOptions` under the key `["ember", shard | null, "module:fn", args]`,
   `staleTime: Infinity`.
 - `emberMutation(ref, opts?)` (full `useMutation` options) and `emberMutationFn(ref, opts?)` (just the `mutationFn`).

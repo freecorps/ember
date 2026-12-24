@@ -8,10 +8,12 @@
 import { encodeKey, fromJSONValue, toJSONValue, v, type FieldShape, type JSONValue } from "@freecorps/ember-values";
 import { canonicalJson } from "./canonical-json.ts";
 import type { SqlDriver, SqlRow, SqlValue } from "./driver.ts";
+import { isEmberError } from "./errors.ts";
 import { shapeHasFiles } from "./files.ts";
 import { internalMutationGeneric } from "./functions.ts";
 import { partitionOf } from "./hash.ts";
 import { keyColumn } from "./layout.ts";
+import { isTransactionLimit } from "./limits.ts";
 import type { ProjectionHopRow } from "./projection-feed.ts";
 import { admit, askOf, goesOn, HOP_PAGE, laneAfter, NO_LANE, refill, type HopAnswer, type HopAsk, type HopLane } from "./projection-hop.ts";
 import type { ProjectionDefinition } from "./projection.ts";
@@ -144,8 +146,11 @@ function apply(ctx: Record<string | symbol, unknown>, a: ProjectionApplyArgs, ta
           // A bucket is asked again after a crash of either side: what is there already is no change for whoever watches the table.
           if (canonicalJson(toJSONValue(old)) !== canonicalJson(toJSONValue(doc))) db.replace(_id as string, doc);
         });
-      } catch {
-        // Whatever it is, it is about this row, and the bucket has others: in development `value` can change under the same `version`. An error
+      } catch (e) {
+        // A limit of the transaction is not about this row, and the savepoint does not take back what counts for it: every later
+        // row would fail too. Nothing of the answer is applied, and the bucket is `failing` with the limit's name.
+        if (isEmberError(e) && isTransactionLimit(e.code)) throw e;
+        // Any other error is about this row, and the bucket has others: in development `value` can change under the same `version`. An error
         // of the storage comes again at the next statement, and then nothing of the answer is applied.
         invalid.push(shard);
         drop(shard);
