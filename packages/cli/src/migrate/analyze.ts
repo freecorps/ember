@@ -1705,7 +1705,7 @@ export class Analysis {
     return at === top ? say(at) : `${say(at)}; in the end, because of ${isFnNode(top) ? `${this.nameOf(top)}: ` : ""}${say(top)}`;
   }
   private addCallbacks(fn: FnNode): void {
-    const params = fn.parameters.filter((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && !!promiseFn(p.type) && !this.reassigned(p));
+    const params = fn.parameters.filter((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && this.isCallback(p.type) && !this.reassigned(p));
     if (!params.length) return;
     const c = this.candidates.get(fn);
     if (c) {
@@ -1714,11 +1714,24 @@ export class Analysis {
     }
     if (!(isAsync(fn) || promiseReturn(fn) || (!fn.type && this.givesPromise(fn))) || this.actionHandlers.has(fn) || this.insideAction(fn) || this.takesAction(fn)) return;
     const shape = this.twinShape(fn);
-    if (typeof shape === "string") return;
+    // (The original and its copy have a type each, where it is written there.)
+    if (typeof shape === "string" || !params.every((p) => promiseFn(p.type))) return;
     const h = this.add(fn, "query", "helper", this.nameOf(fn));
     h.pure = true;
     h.mixed = { ...shape, param: params[0]! };
     h.callbacks = params;
+  }
+  /**
+   * The type of a callback that returns a Promise: written there (`promiseFn`), or that of a member (`Checks["book"]`), which
+   * goes with the function: of `type Checks = ReturnType<typeof checks>`, or a type that is written for it (written-types.ts).
+   */
+  isCallback(t: ts.TypeNode | undefined): boolean {
+    if (!t || promiseFn(t)) return !!t;
+    const [of, ...more] = (ts.isUnionTypeNode(t) ? [...t.types] : [t]).filter((x) => x.kind !== ts.SyntaxKind.UndefinedKeyword);
+    if (!of || more.length || !ts.isIndexedAccessTypeNode(of)) return false;
+    const [s, ...others] = this.checker.getTypeFromTypeNode(of).getCallSignatures();
+    const d = s && !others.length ? s.declaration : undefined;
+    return !!d && this.inProject(d) && (isFnNode(d) || ts.isMethodSignature(d) || ts.isFunctionTypeNode(d)) && !!this.checker.getPropertyOfType(this.checker.getApparentType(s!.getReturnType()), "then");
   }
   /** Whether a function with no return type written returns a Promise, by its type. */
   private givesPromise(fn: FnNode): boolean {
@@ -2804,7 +2817,12 @@ export class Analysis {
   /** The function a callback argument is: inline, or a function by (plain) name. */
   callbackOf(e: ts.Expression): FnNode | undefined {
     const x = skipOuter(e);
-    return isFnNode(x) ? x : ts.isIdentifier(x) ? this.functionOf(x) : undefined;
+    if (isFnNode(x)) return x;
+    if (ts.isIdentifier(x)) return this.functionOf(x);
+    // (`checks(ctx).book`, `RULES.book`: when no other can be there.)
+    const f = ts.isPropertyAccessExpression(x) ? this.functionOf(x) : undefined;
+    const all = f && this.callers.records.calledAt(x);
+    return all?.length === 1 && all[0] === f ? f : undefined;
   }
   /** The returned expressions of `fn`'s own body (`null` for a bare `return;`). */
   returnsOf(fn: FnNode): Array<ts.Expression | null> {
@@ -3357,7 +3375,7 @@ export class Analysis {
         if (this.givesBack.has(fn)) this.unpromise(fn.type, e);
         else if (rs.length === 1) this.madeType(fn.type, rs[0], e);
       }
-      for (const p of c.callbacks ?? []) this.unpromise(promiseFn(p.type)!.type, e);
+      for (const p of c.callbacks ?? []) if (promiseFn(p.type)) this.unpromise(promiseFn(p.type)!.type, e);
       const checked: ts.Node[] = [];
       /** `syncValue(<the expression>)` in place of `[from, x.end)`, which holds it. */
       const check = (from: ts.Node, x: ts.Expression) => {

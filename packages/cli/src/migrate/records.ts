@@ -11,7 +11,7 @@
 // runs (`syncValue`, analyze.ts).
 
 import ts from "typescript";
-import { isFnNode, outerOf, paramsOf, promiseFn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { isInNamespace, type References } from "./references.ts";
 
 /** Where a function ends: called at `at` (or given there to what calls it in place), or out of sight. */
@@ -296,6 +296,12 @@ class Walk {
   private lost(at: ts.Node): void {
     this.ends.push({ at, call: false });
   }
+  /** `map((x) => ...)`: a function that is written where it is given, to what calls it there. */
+  private isCalledBack(f: ts.Node): boolean {
+    const x = outerOf(f);
+    const call = x.parent;
+    return ts.isCallExpression(call) && this.r.callsBack(call, call.arguments.indexOf(x as ts.Expression));
+  }
   private called(at: ts.Node): End {
     let by: ts.CallExpression | undefined;
     // (Of one that is typed to give a Promise. Any other converts though it is not known, with a check of what it gives.)
@@ -304,8 +310,9 @@ class Walk {
       const e = skipOuter(x as ts.Expression);
       const d = ts.isIdentifier(e) ? this.a.declOf(e) : undefined;
       let fn: ts.Node = x.parent;
-      while (!isFnNode(fn) && !ts.isSourceFile(fn)) fn = fn.parent;
-      if (fn !== f.fn || !d || d.parent !== f.fn || !ts.isParameter(d) || !promiseFn(d.type) || this.r.references.isWritten(d)) return { at, call: true };
+      // (`items.map((x) => fn(x))` too: `map` runs that one there.)
+      while (!ts.isSourceFile(fn) && (!isFnNode(fn) || this.isCalledBack(fn))) fn = fn.parent;
+      if (fn !== f.fn || !d || d.parent !== f.fn || !ts.isParameter(d) || !this.a.isCallback(d.type) || this.r.references.isWritten(d)) return { at, call: true };
       by = f.call;
     }
     return by ? { at, call: true, by } : { at, call: true };
@@ -521,7 +528,8 @@ class Walk {
       if (path.length && of === "entries") return this.follow(call, [ITEM, "1", ...(path[0] === DEEP ? path : path.slice(1))]);
     }
     if (i === 0 && this.isKey(callee)) return undefined;
-    if (!path.length && this.r.callsBack(call, i)) return void this.ends.push(this.called(x));
+    // (Of an object that is followed whole: a function in it, which is only called there.)
+    if ((!path.length || path[0] === DEEP) && this.r.callsBack(call, i)) return void this.ends.push(this.called(x));
     const fns = this.r.calledAt(callee);
     if (!fns || (this.frame?.depth ?? 0) >= DEPTH) return this.lost(x);
     for (const f of fns) {
