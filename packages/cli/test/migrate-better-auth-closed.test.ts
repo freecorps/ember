@@ -442,6 +442,18 @@ export const g = action({ args: {}, handler: async (ctx) => await authComponent.
     expect(found(r)).toEqual(["review auth-read"]);
   });
 
+  it("a literal `undefined` stays where it is, for the helper to refuse: the clause is not dropped", () => {
+    for (const [none, name] of [["undefined", "undefined"], ["void 0", "void 0"], ["(args as { c?: string }).c", "(args as { c?: string }).c"]] as const) {
+      const where = `{ model: "member", where: [{ field: "organizationId", value: args.a }, { field: "userId", value: ${none} }] }`;
+      expect(app(inQuery(read("findOne", where))).outputs["a.ts"], none).toContain(`{ userId: ${name} }, { organizationId: args.a })`);
+      expect(app(inAction(read("findOne", where))).outputs["a.ts"], none).toContain(`{ field: "userId", value: ${name} }`);
+    }
+    // A clause with no value at all is not read as one: a manual item, and the call stays as it was.
+    const r = app(inQuery(read("findOne", '{ model: "member", where: [{ field: "organizationId", value: args.a }, { field: "userId" }] }')));
+    expect(r.outputs["a.ts"]).toContain("ctx.runQuery(components.betterAuth.adapter.findOne");
+    expect(found(r)).toContain("manual auth-adapter");
+  });
+
   it("an action's page: at most 999 rows, on the models that have an order", () => {
     const r = app(inAction(read("findMany", '{ model: "member", where: [], paginationOpts: { cursor: null, numItems: Number(args.a) } }')));
     expect(r.outputs["authCompat.ts"]).toMatch(/M extends "user" \| "session" \| "organization" \| "member" \| "invitation" \| "team"/);

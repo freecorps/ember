@@ -51,7 +51,6 @@ describe("a mutation of the plain builder", () => {
     ["gives it to a package that only takes it", `limiter.limit(ctx, "n");`, undefined, "const limiter = new Limiter({});", "Limiter"],
     ["does not call it", `skip(ctx); await other(ctx); await ctx.db.insert("audit", { by: "n" });`, undefined, `const other = async ({ db }: MutationCtx) => { await db.insert("audit", { by: "o" }); };`],
   ])("%s", async (_, use, names, pre, from) => void expect(await named(plain(use), pre, from)).toBe(names), 60_000);
-  it("has a handler that something made: said in the item it has", async () => void expect(await named(`export const plainFn = mutation({ args: {}, handler: logged(async (ctx: any) => { put(ctx); return 1; }) });`, "const logged = (f: any) => async (ctx: any, args: any) => f(ctx, args);")).toBeUndefined(), 60_000);
 });
 
 describe("another builder, that keeps nothing", () => {
@@ -83,7 +82,6 @@ describe("a builder that is not called by its name", () => {
     ["put in a record later", `const defs: any = {};\ndefs.a = mutation;\nexport const plainFn = defs.a(${FN});`, B("defs.a = mutation")],
     ["given to a package that gives it back", `const B = wrap(mutation);\nexport const plainFn = B(${FN});`, B("wrap(mutation)"), "", "wrap"],
     ["given to a package that defines with it", `export const plainFn = define(mutation, ${FN});`, "what is defined through `define(mutation, ", "", "define"],
-    ["with a handler that something after it has", `const base: any = { handler: async (ctx: any) => { put(ctx); return 1; } };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: async () => 1, ...base });`, READ],
     ["a function that a package runs", `export const pool = new Pool({}, { onComplete: async (ctx: any, _job) => { put(ctx); } });`, "a function given to `new Pool`", "", "Pool"],
     ["a function that a package is called with", `onNamed("n", (c: any) => { put(c); });`, "a function given to `onNamed`", "", "onNamed"],
     ["one that is assigned again", `let run2 = (c: any): void => { skip(c); };\nrun2 = (c: any) => { put(c); };\nonNamed("n", run2);`, "a function given to `onNamed`", "", "onNamed"],
@@ -116,6 +114,8 @@ describe("a builder that is not called by its name", () => {
   }, 60_000);
   // (Its handler has an item of its own: this is said there, and not twice.)
   it.each([
+    ["with a handler that something made", `const logged = (f: any) => async (ctx: any, args: any) => f(ctx, args);\nexport const plainFn = mutation({ args: {}, handler: logged(async (ctx: any) => { put(ctx); return 1; }) });`],
+    ["with a handler that something after it has", `const base: any = { handler: async (ctx: any) => { put(ctx); return 1; } };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: async () => 1, ...base });`],
     ["with a handler that is set again", `let run2 = async (_: any): Promise<number> => 1;\nrun2 = async (ctx: any) => { put(ctx); return 1; };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: run2 });`],
     ["a function that one of the app defines with", `const def = (_: string, fn: any) => mutation({ args: { id: v.id("docs") }, handler: fn });\nexport const plainFn = def("n", async (ctx: any) => { put(ctx); return 1; });`],
   ])("%s: said in the item it has", async (_, more) => {
@@ -136,6 +136,17 @@ describe("a builder that is not called by its name", () => {
   it("the item about the triggers names it too", async () => {
     const a = await app(`beside-${++n}`, `${HEAD}${PRE}${TRIGGER.replace("ctx.touched.add(change.newDoc!.body)", `await ctx.db.insert("audit", { by: "t" })`)}\nexport const wrapped = customMutation(mutation, customCtx(triggers.wrapDB));\nconst B = { m: mutation };\nexport const plainFn = B.m({ args: {}, handler: async (ctx: any) => { await ctx.db.insert("docs", { body: "b" }); return 1; } });\n`, {}, true);
     expect(a.r.findings.filter((f) => f.code === "trigger-builder" && f.severity === "manual").map((f) => f.message)).toEqual([expect.stringMatching(/^(?=.*This may write to a table)(?=.*what is defined through `m: mutation` \(b\.ts:\d+: look for what calls it\))/)]);
+  }, 60_000);
+  // (Of `mutation` what is defined with it is named. Of these it is not: what the function writes is.)
+  it.each<[string, string, isMade?: true]>([
+    ["a query's builder", "define(query, "],
+    ["an action's", "define(action, "],
+    ["one that wraps its `ctx`", "define(wrapped, "],
+    ["a mutation's", "define(mutation, ", true],
+  ])("a function given to a package beside %s is followed", async (_, call, isMade) => {
+    const a = await app(`beside-${++n}`, `${HEAD}${boxes("define")}${PRE}${TRIGGER.replace("ctx.touched.add(change.newDoc!.body)", `await ctx.db.insert("audit", { by: "t" })`)}\nexport const wrapped = customMutation(mutation, customCtx(triggers.wrapDB));\nexport const made = ${call}{ onComplete: async (ctx: any) => { await ctx.db.insert("docs", { body: "b" }); } });\n`, BOXES, true);
+    const [item] = a.r.findings.filter((f) => f.code === "trigger-builder").map((f) => [f.severity, /do(?:es)?: (.*?)\. Decide/.exec(f.message)?.[1]]);
+    expect(item).toEqual(["manual", expect.stringMatching(isMade ? /^what is defined through `define\(mutation, [^`]*` \(b\.ts:\d+\)$/ : /^a function given to `define` \(b\.ts:\d+\)$/)]);
   }, 60_000);
   it("says nothing of one that leads to definitions only", async () => {
     const more = `const base = mutation;\nconst withRole = (role: string) => customMutation(base, customCtx(async () => ({ role })));\nexport const plainFn = withRole("a")({ args: {}, handler: async (ctx) => { await ctx.db.insert("audit", { by: ctx.role }); return 1; } });`;

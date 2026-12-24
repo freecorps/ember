@@ -35,11 +35,13 @@ import {
   type Visibility,
 } from "@freecorps/ember-values";
 import { EmberError, isErrorFactory, type AnyErrorFactory, type ErrorFactory, type ErrorSpecsOf } from "./errors.ts";
+import { WATCHED } from "./hand-over.ts";
 import { checkLimits, QUERY_LIMIT_KEYS, type Limits, type MutationMeta, type QueryMeta } from "./limits.ts";
 import type { ActionImages, ActionStorage } from "./actionFiles.ts";
 import type { ActionBrowser } from "./actionBrowser.ts";
 import type { StorageReader, StorageWriter } from "./files.ts";
 import type { ActionTokens, TokenMinter } from "./tokens.ts";
+import type { DirectoryReader } from "./global-index.ts";
 import type { ListScheduledOptions, ScheduledFunction, SchedulerReader } from "./scheduled.ts";
 import type { AggregateRangeOptions } from "./aggregate.ts";
 import type { FieldTypeFromPath, IndexRange, IndexRangeBuilder, QueryInitializer } from "./query.ts";
@@ -167,7 +169,7 @@ export interface ActionAuth<Claims = AnyClaims> {
  * also see the jobs this mutation scheduled or cancelled so far.
  */
 export interface Scheduler extends SchedulerReader {
-  /** Schedules `fn` to run `delayMs` after this mutation commits. Returns the job id. */
+  /** Schedules `fn` to run `delayMs` after this mutation commits, with a copy of `args`. Returns the job id. */
   runAfter<F extends SchedulableReference>(delayMs: number, fn: F, ...args: OptionalRestArgs<F>): string;
   /** Schedules `fn` at `timestamp` (ms since epoch, or a Date). */
   runAt<F extends SchedulableReference>(timestamp: number | Date, fn: F, ...args: OptionalRestArgs<F>): string;
@@ -200,7 +202,8 @@ export interface QueryCtx<DM extends GenericDataModel = AnyDataModel, Claims = A
   /**
    * Runs a query in this transaction and returns its value (synchronous, PLAN D6): a function of this scope, a
    * public function of a direct child component (`components.rateLimit.lib.check`), or a function handle. Its
-   * reads join this query's read set (reactivity).
+   * reads join this query's read set (reactivity). The arguments and the value are copies: neither side sees what the
+   * other changes in them.
    */
   runQuery<F extends FunctionReference<"query", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
   /**
@@ -230,7 +233,8 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
   /**
    * Runs a mutation **inside this mutation's transaction** (a savepoint): synchronous, returns its value. If it
    * throws, its writes and scheduled jobs are undone and the error propagates (catch it to continue). Same
-   * targets as `runQuery`: own scope, a direct child component's public functions, or a function handle.
+   * targets as `runQuery`: own scope, a direct child component's public functions, or a function handle. The arguments
+   * and the value are copies, as there.
    */
   runMutation<F extends FunctionReference<"mutation", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
   /** The shard this mutation runs in (`<kind>:<key>`, as an action's `ctx.shard`). Absent in a local run (offline, optimistic) and where the engine is not told its shard. */
@@ -371,6 +375,12 @@ export interface ActionCtx<DM extends GenericDataModel = AnyDataModel, Claims = 
    * its shard with no request. `mint` as in a mutation, for this action's shard (not in an HTTP action).
    */
   tokens: ActionTokens;
+  /**
+   * Global indexes (contracts.md "Global indexes"): `await ctx.directory.lookup("mailboxes.by_address", [address])` names the shards
+   * that say they hold the key. Candidates, never proof: each shard has to check something the caller cannot make up. In
+   * HTTP and internal actions only (`DirectoryForbidden` in a public one).
+   */
+  directory: DirectoryReader<DM>;
   /** Images binding helpers (thumbnails). Throws when the Worker has no `EMBER_IMAGES` binding. */
   images: ActionImages;
   /**
@@ -758,7 +768,10 @@ function watched<T extends object>(o: T, mark: () => void): T {
       },
     };
   }
-  return found ? (Object.create(Object.getPrototypeOf(o) as object | null, props) as T) : o;
+  if (!found) return o;
+  const out = Object.create(Object.getPrototypeOf(o) as object | null, props) as T;
+  WATCHED.add(out);
+  return out;
 }
 
 function watchedIdentity(identity: Identity, track: IdentityTrack): Identity {

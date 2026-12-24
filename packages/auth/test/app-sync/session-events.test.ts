@@ -18,7 +18,8 @@ import { SESSION_EVENTS, type SessionEventKind } from "../../src/session-events.
 import * as inbox from "../../../runtime/src/auth-session-inbox.ts";
 import * as out from "../../../runtime/src/auth-session-out.ts";
 import { SYNC_TOMBSTONE_MS } from "../../../runtime/src/auth-inbox.ts";
-import { announceLineage, BEHIND, DRAIN_BYTES, DRAIN_FRESH, DRAIN_IN_FLIGHT, DRAIN_RETRIES, DRAIN_SPACING_MS, drainTargets, type AuditCursor, type DrainPace } from "../../../runtime/src/auth-sync-out.ts";
+import { announceLineage, BEHIND, DRAIN_BYTES, DRAIN_FRESH, DRAIN_IN_FLIGHT, DRAIN_RETRIES, DRAIN_SPACING_MS, drainTargets, type AuditCursor, type DrainPace, type SendAnswer } from "../../../runtime/src/auth-sync-out.ts";
+import type { OpenSends } from "../../../runtime/src/slow-sends.ts";
 import { open, type Db } from "./walk.ts";
 
 const ALL: SessionEventKind[] = ["create", "update", "delete"];
@@ -238,11 +239,36 @@ describe("the queue", () => {
     w.h.db.exec(`DELETE FROM "${out.SESSION_OUTBOX}" WHERE "shard" = 'app:x'`); // delivered
     const told: Array<[string, number | undefined]> = [];
     const announce = () => announceLineage({ sql: w.h.sql, queue: out.SESSION_QUEUE, source: 0, after: "", timeoutMs: 1_000, lineage: { epoch: "e", why: "generation", fn: FN }, send: async (t, _rows, l) => (told.push([t, l.tip]), 0) });
-    expect(await announce()).toEqual({ after: null, failed: [] });
+    expect(await announce()).toEqual({ after: null, failed: [], out: [] });
     expect(told).toEqual([["app:x", 1]]);
     w.h.db.exec(`DELETE FROM "${out.SESSION_OUTBOX}"`);
     await announce();
     expect(told.slice(1)).toEqual([["app:x", 1], ["app:y", 2]]);
+  });
+
+  it("an announcement's late answer counts until the timeout, under the lineage it was sent under (#597)", async () => {
+    const w = world((s) => `app:${s.id}`);
+    addUser(w.h, "u1");
+    addSession(w.h, "x", "u1");
+    w.convert();
+    w.h.db.exec(`DELETE FROM "${out.SESSION_OUTBOX}"`);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const run = async (answer: SendAnswer, current = true) => {
+      const said: unknown[] = [];
+      const open: OpenSends = new Set();
+      let release!: (a: SendAnswer) => void;
+      const held = new Promise<SendAnswer>((r) => (release = r));
+      const late = { waitMs: 5, open, current: () => current, told: (t: string) => void said.push(t) };
+      const r = await announceLineage({ sql: w.h.sql, queue: out.SESSION_QUEUE, source: 0, after: "", timeoutMs: 5_000, lineage: { epoch: "e", why: "generation", fn: FN }, send: () => held, late, onEnd: (e) => said.push(e.why) });
+      expect([r.failed, r.out, said, open.size]).toEqual([["app:x"], ["app:x"], [], 1]);
+      release(answer);
+      await Promise.all([...open].map((s) => s.done));
+      return said;
+    };
+    expect(await run(0)).toEqual(["app:x"]);
+    expect(await run({ refused: "stale_epoch", epoch: "f" })).toEqual(["refused", "app:x"]);
+    expect(await run(0, false)).toEqual([]);
+    vi.restoreAllMocks();
   });
 
   it("forgets a deleted user after 37 days, but never the last row to a target", () => {
@@ -303,6 +329,39 @@ describe("one pass of the queue (`drainTargets`)", () => {
     }
     expect(w.state.most).toBe(DRAIN_IN_FLIGHT);
     expect(await w.pass()).toBeNull();
+  });
+
+  it("goes on without a target slower than the wait; its answer still confirms the rows it carried, under the lineage they were sent under (#597)", async () => {
+    for (const how of ["answers", "another lineage", "refuses", "fails"] as const) {
+      const w = queueOf();
+      w.add("app:slow");
+      w.add("app:ok");
+      const open: OpenSends = new Set();
+      const [ends, due] = [[] as string[], [] as Array<number | null>];
+      let release!: (a: SendAnswer) => void;
+      let fail!: (e: Error) => void;
+      const held = new Promise<SendAnswer>((r, no) => ((release = r), (fail = no)));
+      const next = await drainTargets({
+        sql: w.h.sql, queue: out.SESSION_QUEUE, tx: w.h.tx, now: () => T0, batch: 50, delay: () => 60_000, warnAfter: 1e9, timeoutMs: 10_000, onEnd: (e) => ends.push(e.why),
+        late: { waitMs: 5, open, current: () => how !== "another lineage", then: (at) => void due.push(at) },
+        send: async (t, rows) => (t === "app:slow" ? held : rows.at(-1)!.pseq),
+      });
+      const rows = () => w.h.peek(`SELECT "seq", "shard", "attempts", "next_at" FROM "${out.SESSION_OUTBOX}" ORDER BY "seq"`);
+      // The other was served; this one is not due before its timeout, so no second send is out.
+      const waiting = { seq: 1, shard: "app:slow", attempts: 1, next_at: T0 + 70_000 };
+      expect([next, rows()]).toEqual([T0 + 70_000, [waiting]]);
+      w.add("app:slow", { at: BEHIND }); // written while it is out
+      if (how === "fails") fail(new Error("down"));
+      else release(how === "refuses" ? ({ refused: "stale_epoch", epoch: "f" }) : 1);
+      await Promise.all([...open].map((s) => s.done));
+      const behind = { seq: 3, shard: "app:slow", attempts: 0, next_at: BEHIND };
+      expect([rows(), ends, due], how).toEqual(
+        how === "answers" ? [[{ ...behind, next_at: 0 }], [], [0]]
+        : how === "another lineage" ? [[waiting, behind], [], []]
+        : how === "refuses" ? [[waiting, behind], ["refused"], [T0 + 70_000]]
+        : [[{ ...waiting, next_at: T0 + 60_000 }, behind], [], [T0 + 60_000]],
+      );
+    }
   });
 
   it("holds a bounded size of events in memory, and fails when the storage refuses an outcome", async () => {

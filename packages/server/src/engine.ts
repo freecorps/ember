@@ -8,7 +8,7 @@ import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
-import { EmberError, errorInfo, type WireError } from "./errors.ts";
+import { AppError, EmberError, errorInfo, type WireError } from "./errors.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
@@ -31,6 +31,7 @@ import {
   type Visibility,
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
+import { handOver } from "./hand-over.ts";
 import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { Importer } from "./importer.ts";
@@ -311,6 +312,24 @@ export function copyValue(x: unknown, meter?: { bytes: number; limit: number }):
     else out[k] = v;
   }
   return out;
+}
+/**
+ * A nested call as its caller sees it: an application error it throws comes with a copy of its `data`, which may be a
+ * constant of the module that threw it. The error is a new one of the same class, with all the other one has (its stack
+ * too): that one may be a constant itself.
+ */
+function nestedCall<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (e) {
+    if (!(e instanceof AppError) || typeof e.data !== "object" || e.data === null) throw e;
+    const out = Reflect.construct(Error, [e.message], e.constructor) as Error;
+    for (const k of Reflect.ownKeys(e)) if (k !== "stack") Object.defineProperty(out, k, Object.getOwnPropertyDescriptor(e, k)!);
+    if (e.stack !== undefined) out.stack = e.stack;
+    // (`true`: the identity may be in it.)
+    Object.defineProperty(out, "data", { value: handOver(e.data, true), enumerable: true, writable: true, configurable: true });
+    throw out;
+  }
 }
 export type MutationBatchItem = { name: string; args: unknown; ctx: AuthCtx };
 export type MutationBatchResult = ({ ok: true } & MutationResult) | { ok: false; error: WireError };
@@ -1815,7 +1834,7 @@ class EngineImpl implements Engine {
    */
   private schedulerReader(tx: TxState, touched: Set<string> | undefined, own?: { scheduled: Job[]; cancelled: string[]; now: number }): SchedulerReader {
     const { readSet } = tx;
-    const pendingOf = (j: Job): ScheduledFunction => ({ id: j.id, _creationTime: own!.now, name: j.fn, args: j.args, scheduledTime: j.runAt, state: { kind: "pending" }, attempts: 0 });
+    const pendingOf = (j: Job): ScheduledFunction => ({ id: j.id, _creationTime: own!.now, name: j.fn, args: handOver(j.args), scheduledTime: j.runAt, state: { kind: "pending" }, attempts: 0 });
     const cancel = (j: ScheduledFunction): ScheduledFunction =>
       own?.cancelled.includes(j.id) && j.state.kind === "pending" ? { ...j, state: { kind: "canceled" }, completedTime: own.now } : j;
     return {
@@ -1963,8 +1982,11 @@ class EngineImpl implements Engine {
       this.nestedNames.add(target.name);
       const from = claim === undefined || vouched ? st : { ...st, vouched: [...(st.vouched ?? []), claim] };
       const memo = st.memo;
-      if (!memo) return this.query(target.name, target.fn, a ?? {}, { ...from, depth: st.depth + 1 });
-      return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
+      return nestedCall(() => {
+        if (memo) return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
+        const value = this.query(target.name, target.fn, handOver(a ?? {}), { ...from, depth: st.depth + 1 });
+        return handOver(value, st.track?.read); // (after the run, which may be what read it)
+      });
     };
     const scheduler = this.schedulerReader(st.tx, st.touched);
     const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, scope, db, st.track), now: st.now, storage, scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
@@ -2000,7 +2022,7 @@ class EngineImpl implements Engine {
 
   private nestedQuery(name: string, fn: AnyRegisteredFunction, args: unknown, st: Parameters<EngineImpl["query"]>[3], memo: NestedQueryMemo): unknown {
     const inner = { ...st, depth: st.depth + 1 };
-    if (gated(fn)) this.query(name, fn, args, inner, "authorize");
+    if (gated(fn)) this.query(name, fn, (args = handOver(args)), inner, "authorize");
     const key = NestedQueryMemo.key(name, args);
     const hit = memo.get(key);
     if (hit && hit.relied.every((c) => st.vouched?.includes(c))) {
@@ -2008,7 +2030,7 @@ class EngineImpl implements Engine {
       for (const c of hit.relied) st.relied?.add(c);
       if (st.tx.readSet) for (const e of hit.readSet) st.tx.readSet.push(e);
       if (st.touched) for (const t of hit.touched) st.touched.add(t);
-      return copyValue(hit.value);
+      return handOver(hit.value);
     }
     memo.misses++;
     const track: IdentityTrack = { read: false, ...(st.track ? { parent: st.track } : {}) };
@@ -2018,7 +2040,8 @@ class EngineImpl implements Engine {
     const from = st.tx.readSet ? st.tx.readSet.length : 0;
     let value: unknown;
     try {
-      value = this.query(name, fn, args, { ...inner, track, touched, relied }, gated(fn) ? "handler" : undefined);
+      value = this.query(name, fn, gated(fn) ? args : handOver(args), { ...inner, track, touched, relied }, gated(fn) ? "handler" : undefined);
+      value = handOver(value, track.read || st.track?.read);
     } finally {
       // What the nested run read is the caller's too.
       if (track.read && st.track) st.track.read = true;
@@ -2299,13 +2322,13 @@ class EngineImpl implements Engine {
       runQuery: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "query");
-        return this.query(target.name, target.fn, a ?? {}, { tx: st.tx, now: st.now, auth: st.auth, touched: undefined, depth: st.depth + 1 });
+        return nestedCall(() => handOver(this.query(target.name, target.fn, handOver(a ?? {}), { tx: st.tx, now: st.now, auth: st.auth, touched: undefined, depth: st.depth + 1 })));
       },
       // Same transaction, inside a savepoint: a failing callee is undone alone (and the caller may catch).
       runMutation: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "mutation");
-        return this.savepoint(st, () => this.mutateIn(target.name, target.fn, a ?? {}, { ...st, depth: st.depth + 1, txn: st.txn.nested() }));
+        return nestedCall(() => handOver(this.savepoint(st, () => this.mutateIn(target.name, target.fn, handOver(a ?? {}), { ...st, depth: st.depth + 1, txn: st.txn.nested() }))));
       },
       sql: this.privateSqlCtx(st),
       meta: st.tx.meta,
@@ -2426,8 +2449,10 @@ class EngineImpl implements Engine {
   /** `ctx.scheduler` of a mutation: what it schedules or cancels goes in `st` (written with its commit). */
   private mutationScheduler(scope: Scope, st: MutationState) {
     const { now, random, scheduled, cancelled } = st;
-    const schedule = (runAt: number, ref: unknown, jobArgs: unknown): string => {
+    const schedule = (runAt: number, ref: unknown, given: unknown): string => {
       alive(st.tx);
+      // (The runtime encodes them with the commit: until then the caller may change what it gave.)
+      const jobArgs = handOver(given ?? {});
       // Names resolve relative to the scheduling scope; the job stores the absolute name (and so runs in its scope).
       const r = resolveReference(scope.path, ref as AnyFunctionReference);
       const target = r.name;
@@ -2438,13 +2463,13 @@ class EngineImpl implements Engine {
         throw new EmberError("FunctionNotFound", `Cannot schedule ${target}: function not found`);
       }
       if (f.type !== "mutation" && f.type !== "action") throw new EmberError("InvalidFunction", `Cannot schedule ${target}: only mutations and actions can be scheduled`);
-      this.checkArgs(target, f.e2ee ? this.e2eeArgs(target, f, jobArgs) : f.args, jobArgs ?? {});
+      this.checkArgs(target, f.e2ee ? this.e2eeArgs(target, f, jobArgs) : f.args, jobArgs);
       if (!Number.isFinite(runAt)) throw new EmberError("ValidationError", "Scheduled time must be a finite number");
       const usage = st.tx.usage;
       usage.functionsScheduled++;
-      usage.scheduledFunctionArgsBytes += valueSize(jobArgs ?? {});
+      usage.scheduledFunctionArgsBytes += valueSize(jobArgs);
       const id = makeId("job", now, random);
-      scheduled.push({ id, fn: target, args: jobArgs ?? {}, runAt, kind: f.type });
+      scheduled.push({ id, fn: target, args: jobArgs, runAt, kind: f.type });
       return id;
     };
     const reader = this.schedulerReader(st.tx, undefined, { scheduled, cancelled, now });

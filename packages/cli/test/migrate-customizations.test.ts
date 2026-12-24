@@ -358,6 +358,23 @@ ${desk("shelve", "triggers", "docs", '{ body: "x" }')}${desk("shelveDenied", "tr
     expect(Object.keys(holes(await compare(crossed, calls(...ALL, "cross")))).sort()).toEqual(["cross", "shelveDenied"]);
   }, 60_000);
 
+  // (A handler that is not found has its own item: with two `Triggers`, what its writes did not fire is said there, once.)
+  it("two `Triggers`: a function whose handler is not found is told of the triggers it did not fire", async () => {
+    const { r } = await app(
+      "two-triggers-unread",
+      `${HEAD}const triggers = new Triggers<any>();\nconst others = new Triggers<any>();\ntriggers.register("docs", async () => {});\nothers.register("audit", async () => {});\nconst made = (f: any) => async (ctx: any, args: any) => f(ctx, args);
+export const wrapped = customMutation(mutation, customCtx(triggers.wrapDB))({ args: {}, handler: made(async () => 1) } as any);
+export const plain = mutation({ args: {}, handler: made(async () => 1) });\n`,
+      {},
+      true,
+    );
+    const items = r.findings.filter((f) => f.code === "unread-handler").map((f) => [/^mutation (\w+)/.exec(f.message)![1], f.message.split("run the codemod again")[1]]);
+    expect(items).toEqual([
+      ["wrapped", ". In Convex its writes did not fire the triggers of another `Triggers` than its own, and in Ember they do (`audit`)"],
+      ["plain", ". In Convex its writes fired no trigger, and in Ember they do (`docs`, `audit`)"],
+    ]);
+  }, 60_000);
+
   // `names`: who the item names. `differs`: what does something else in Ember. Of a builder that refuses, nothing does.
   const fn = (n: string, builder: string, body: string) => `export const ${n} = ${builder}({ args: { id: v.id("docs") }, handler: async (ctx: any) => { ${body} return 1; } } as any);\n`;
   const NOTE = `const note = async (ctx: MutationCtx, by: string) => { await ctx.db.insert("audit", { by }); };\n`;
@@ -534,7 +551,8 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
     const N = kinds.length + 300;
     for (let i = 0; i < N; i++) {
       const kind = kinds[i];
-      // (Of these two nothing else may make the builder refuse.)
+      // (Of these two nothing else may make the builder refuse. What still differs from one to the next converts: a check of who
+      // is signed in, and an answer that has a name first.)
       const plain = kind === "unsaid" || kind === "wraps";
       const may = (p: number) => !plain && chance(p);
       const on = kind ? undefined : (next.pop() ?? (chance(0.35) ? pick(built) : undefined));

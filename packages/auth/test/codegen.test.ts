@@ -205,7 +205,7 @@ describe("organization replication (PLAN §22 L3)", () => {
     expect(spec.shardKind).toBe("org");
     expect(spec.tables.map((t) => t.name)).toEqual(["auth:organization", "auth:member", "auth:invitation", "auth:team", "auth:teamMember", "auth:user"]);
     // The same models the triggers journal, and the journal they write (the runtime reads both from the spec).
-    expect(spec.tables.map((t) => t.model)).toEqual([...REPLICATED_MODELS]);
+    expect(spec.tables.map((t) => t.model)).toEqual(REPLICATED_MODELS.filter((m) => m !== "subscription"));
     expect(spec.journal).toBe(REPLICA_JOURNAL_TABLE);
     const user = spec.tables.find((t) => t.model === "user")!;
     // twoFactor adds `twoFactorEnabled` (visible); secrets live in its own table, which is not replicated.
@@ -312,6 +312,148 @@ describe("organization replication (PLAN §22 L3)", () => {
   it("ember.replicate refuses indexes of a model this config does not have", () => {
     const noTeams = defineAuth({ plugins: [organization()], ember: { replicate: { organization: true, team: { indexes: { by_a: ["name"] } } } } });
     expect(() => authReplicaSpec(noTeams)).toThrow(/this auth config has no team model/);
+  });
+
+  describe("ember.replicate.subscription (#235)", () => {
+    const billing = (subscription: unknown, o: { orgs?: unknown; enabled?: boolean; serial?: boolean } = {}) =>
+      defineAuth({
+        emailAndPassword: { enabled: true },
+        ...(o.serial ? { advanced: { database: { generateId: "serial" as const } } } : {}),
+        plugins: [organization(), stripe({ stripeClient: {} as never, stripeWebhookSecret: "whsec_test", organization: { enabled: true }, subscription: { enabled: o.enabled ?? true, plans: [] } } as never)],
+        ember: { replicate: { organization: o.orgs ?? true, ...(subscription === undefined ? {} : { subscription }) } as never },
+      });
+    const models = (c: Parameters<typeof authReplicaSpec>[0]) => authReplicaSpec(c)!.tables.map((t) => t.model);
+
+    it("adds auth:subscription when asked; without it, the plugin alone changes neither the tables nor the version", () => {
+      const off = authReplicaSpec(billing(undefined))!;
+      expect(models(billing(undefined))).toEqual(["organization", "member", "invitation", "user"]);
+      expect(authReplicaSpec(billing(false))).toEqual(off);
+      const on = authReplicaSpec(billing(true))!;
+      expect(on.tables.slice(0, -1)).toEqual(off.tables);
+      expect(on.version).not.toBe(off.version);
+      const t = on.tables.at(-1)!;
+      expect(t).toMatchObject({ name: "auth:subscription", model: "subscription", table: "subscription", source: "auth" });
+      // The Stripe ids are there: contracts.md names them.
+      expect(t.fields.map((f) => f.name)).toEqual(expect.arrayContaining(["plan", "referenceId", "status", "periodEnd", "stripeCustomerId", "stripeSubscriptionId", "stripeScheduleId"]));
+      const indexed = authReplicaSpec(billing({ indexes: { by_status_plan: ["status", "plan"] } }))!;
+      expect(indexed.version).toBe(on.version);
+      expect(indexed.tables.at(-1)!.indexes).toEqual([...t.indexes, { name: "by_status_plan", fields: ["status", "plan"] }]);
+    });
+
+    it("is refused without the organizations, without the plugin's subscriptions, and with integer ids", () => {
+      expect(() => authReplicaSpec(billing(true, { orgs: false }))).toThrow(/ember\.replicate\.subscription copies .*set ember\.replicate\.organization too/);
+      expect(() => authReplicaSpec(billing({ indexes: {} }, { orgs: false }))).toThrow(/set ember\.replicate\.organization too/);
+      expect(() => authReplicaSpec(billing(true, { enabled: false }))).toThrow(/needs the subscriptions of @better-auth\/stripe/);
+      expect(() => authReplicaSpec(withOrgs({ organization: true, subscription: true }))).toThrow(/needs the subscriptions of @better-auth\/stripe/);
+      expect(() => authReplicaSpec(billing(true, { serial: true }))).toThrow(/does not work with integer ids/);
+      expect(authReplicaSpec(billing(undefined, { serial: true }))!.tables[0]!.idType).toBe("number");
+      expect(() => authReplicaSpec(billing("all"))).toThrow(/ember\.replicate\.subscription must be true, false or an object/);
+      expect(() => authReplicaSpec(billing({ fn: "x" }))).toThrow(/subscription\.fn: unknown option \(indexes\)/);
+    });
+
+    it("a boot of a version from before the subscriptions, and this one again: a resync, for the organizations written meanwhile", async () => {
+      await runInDurableObject(env.SQLBOX.get(env.SQLBOX.idFromName(`replication-${crypto.randomUUID()}`)), (_i, state) => {
+        const sql = state.storage.sql;
+        const o = codegenOptions(billing(true));
+        migrate(sql, o);
+        const boot = () => replicaJournalDDL(o, null, true).forEach((s) => sql.exec(s));
+        const journal = () => sql.exec(`SELECT model, row_id, event FROM _ember_replica_journal ORDER BY seq`).toArray().map((r) => `${r.model} ${r.row_id} ${r.event}`);
+        const org = (id: string) => sql.exec(`INSERT INTO "organization" (id, name, slug, createdAt) VALUES (?, ?, ?, '2026-01-01T00:00:00.000Z')`, id, id, id);
+        boot();
+        org("o1");
+        sql.exec(`DELETE FROM _ember_replica_journal`);
+        // That version with replication off drops the triggers it knows, and only those (main before #235's slice 6).
+        for (const m of REPLICATED_MODELS) if (m !== "subscription") for (const w of ["ins", "upd", "del"]) sql.exec(`DROP TRIGGER IF EXISTS "_ember_replica_journal_${m}_${w}"`);
+        sql.exec(`DROP TRIGGER IF EXISTS "_ember_replica_journal_team_bdel"`);
+        // No journal for the organizations. The triggers it left still write one row per write of an organization's
+        // subscription: the table is there (nothing drops it), and its reader comes back with this version.
+        org("o2");
+        sql.exec(`INSERT INTO "subscription" (id, plan, referenceId, status) VALUES ('s1', 'pro', 'o1', 'active'), ('su', 'pro', 'u1', 'active')`);
+        sql.exec(`DELETE FROM "organization" WHERE id = 'o1'`);
+        expect(journal()).toEqual(["subscription s1 upsert", "subscription s1 delete"]);
+        boot();
+        expect(journal()).toEqual(["subscription s1 upsert", "subscription s1 delete", "* * resync"]);
+        boot();
+        expect(journal()).toHaveLength(3);
+      });
+    });
+
+    it("the triggers journal an organization's subscriptions and never a user's", async () => {
+      await runInDurableObject(env.SQLBOX.get(env.SQLBOX.idFromName(`replication-${crypto.randomUUID()}`)), (_i, state) => {
+        const sql = state.storage.sql;
+        const o = codegenOptions(billing(true));
+        migrate(sql, o);
+        const boot = (subscriptions: boolean) => replicaJournalDDL(o, null, subscriptions).forEach((s) => sql.exec(s));
+        const d = "2026-01-01T00:00:00.000Z";
+        const org = (id: string) => sql.exec(`INSERT INTO "organization" (id, name, slug, createdAt) VALUES (?, ?, ?, ?)`, id, id, id, d);
+        const subscribe = (id: string, ref: string) => sql.exec(`INSERT INTO "subscription" (id, plan, referenceId, status) VALUES (?, 'pro', ?, 'active')`, id, ref);
+        let seen = 0;
+        /** What was journaled since the last call. */
+        const journaled = () => {
+          const rows = sql.exec(`SELECT seq, model, row_id, event, org FROM _ember_replica_journal WHERE seq > ? ORDER BY seq`, seen).toArray();
+          seen = Number(rows.at(-1)?.seq ?? seen);
+          return rows.map((r) => `${r.model} ${r.row_id} ${r.event} ${r.org}`);
+        };
+        // On before the subscriptions are: no trigger on them, and none left once they are off again.
+        boot(false);
+        org("o1");
+        subscribe("s0", "o1");
+        expect(journaled()).toEqual(["* * resync null", "organization o1 upsert o1"]);
+        boot(true);
+        expect(journaled(), "written while it was off").toEqual(["* * resync null"]);
+        boot(true);
+        expect(journaled()).toEqual([]);
+
+        sql.exec(`INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES ('u1', 'A', 'a@x', 0, ?, ?)`, d, d);
+        subscribe("su", "u1");
+        sql.exec(`UPDATE "subscription" SET status = 'canceled' WHERE id = 'su'`);
+        sql.exec(`DELETE FROM "subscription" WHERE id = 'su'`);
+        expect(journaled(), "a user's").toEqual([]);
+
+        subscribe("s1", "o1");
+        sql.exec(`UPDATE "subscription" SET status = 'past_due' WHERE id = 's1'`);
+        expect(journaled()).toEqual(["subscription s1 upsert o1", "subscription s1 upsert o1"]);
+
+        // Before its organization (an import): the organization's own insert brings it.
+        subscribe("s2", "o2");
+        subscribe("s3", "o2");
+        expect(journaled()).toEqual([]);
+        org("o2");
+        expect(journaled()).toEqual(["organization o2 upsert o2", "subscription s2 upsert o2", "subscription s3 upsert o2"]);
+
+        // Moved between organizations, to a user, and back.
+        const move = (id: string, ref: string) => sql.exec(`UPDATE "subscription" SET referenceId = ? WHERE id = ?`, ref, id);
+        move("s3", "o1");
+        expect(journaled()).toEqual(["subscription s3 delete o2", "subscription s3 upsert o1"]);
+        move("s3", "u1");
+        expect(journaled()).toEqual(["subscription s3 delete o1"]);
+        move("s3", "o1");
+        expect(journaled()).toEqual(["subscription s3 upsert o1"]);
+        sql.exec(`DELETE FROM "subscription" WHERE id = 's3'`);
+        expect(journaled()).toEqual(["subscription s3 delete o1"]);
+
+        // Better Auth keeps an organization's ended subscriptions: they leave its shard with it, and what comes after is nobody's.
+        sql.exec(`DELETE FROM "organization" WHERE id = 'o1'`);
+        expect(journaled().sort()).toEqual(["organization o1 delete o1", "subscription s0 delete o1", "subscription s1 delete o1"]);
+        expect(sql.exec(`SELECT id FROM "subscription" ORDER BY id`).toArray().map((r) => r.id)).toEqual(["s0", "s1", "s2"]);
+        sql.exec(`UPDATE "subscription" SET status = 'canceled' WHERE id = 's1'`);
+        sql.exec(`DELETE FROM "subscription" WHERE id = 's1'`);
+        expect(journaled()).toEqual([]);
+
+        // Both lookups by an index: a webhook never scans the table.
+        const plan = (q: string) => sql.exec(`EXPLAIN QUERY PLAN ${q}`).toArray().map((r) => String(r.detail)).join();
+        expect(plan(`SELECT id FROM "subscription" WHERE "referenceId" = 'o2'`)).toMatch(/USING (COVERING )?INDEX/);
+
+        boot(false);
+        const left = () => sql.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '_ember_replica_journal%' AND (tbl_name = 'subscription' OR sql LIKE '%subscription%')`).toArray();
+        expect(left()).toEqual([]);
+        subscribe("s4", "o2");
+        expect(journaled(), "the organizations' own triggers stood").toEqual([]);
+        boot(true);
+        replicaJournalDropDDL().forEach((s) => sql.exec(s));
+        expect(left()).toEqual([]);
+      });
+    });
   });
 
   it("replicaJournalDDL: writes journal with their organization, team members with their team's, a cascade before it happens", async () => {

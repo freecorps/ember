@@ -163,7 +163,7 @@ flowchart LR
 | [`@freecorps/ember-server`](packages/server) | `defineSchema`, `defineTable`, `defineShard`, `defineComponent`, `defineTriggers`, `defineTxnState`, `mergeStreams`, builders `query`/`mutation`/`action`, compilador SQL e planejador de schema |
 | [`@freecorps/ember-runtime`](packages/runtime) | Worker + Durable Objects (`Shard`, `Auth`, `System`): transações, group commit, protocolo WebSocket, scheduler, arquivos e replicação entre shards |
 | [`@freecorps/ember-values`](packages/values) | Validadores `v.*`, `Shape`, JSON Schema e codificação de chaves de índice preservando ordem |
-| [`@freecorps/ember-auth`](packages/auth) | Better Auth first-party em um Durable Object `Auth` dedicado, com replicação de organizações e membros para shards |
+| [`@freecorps/ember-auth`](packages/auth) | Better Auth first-party em um Durable Object `Auth` dedicado, com replicação de organizações e membros para shards, escritas transacionais a partir de mutations (`ctx.authCommands`) e eventos de sessão |
 
 ### Cliente, UI e Mobile
 

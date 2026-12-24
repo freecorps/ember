@@ -9,6 +9,7 @@ import { actionGeneric, defineSchema, queryGeneric, seededRandom, unsafeRef } fr
 import { emberTest } from "@freecorps/ember-testing";
 import { describe, expect, it, vi } from "vitest";
 import { Analysis } from "../src/migrate/analyze.ts";
+import { ModuleState } from "../src/migrate/module-state.ts";
 import { WORK } from "../src/migrate/records.ts";
 import { answered, app, compare, HEAD, holes, REFUSED, root, textOf, type Call } from "./migrate-app.ts";
 
@@ -188,6 +189,11 @@ const DROPPED: Record<string, [string, string, string?, string?]> = {
   storedKey: ["const mapF = new Map<any, number>();", "for (const f of mapF.keys()) await f(ctx);", "mapF.set(F, 1);"],
   storedSet: ["const setF = new Set<any>();", "for (const f of setF) await f(ctx);", "setF.add(F);"],
   storedMember: ["const keptF: any = {};", "await keptF.r.one(ctx);", "keptF.r = { one: F };"],
+  // (The same, by a package: a query may not write to a variable of the module at all, migrate-module-state.test.ts.)
+  handed: ["", "await F(ctx);", "keep(F);"],
+  handedKey: ["", "await F(ctx);", "keep(new Map<any, number>([[F, 1]]));"],
+  handedSet: ["", "await F(ctx);", "keep(new Set<any>([F]));"],
+  handedMember: ["", "await F(ctx);", "keep({ r: { one: F } });"],
   ownName: ["const keptF: any = {}; const goF = async function me(c: any): Promise<void> { keptF.f = me; await F(c); };", "await keptF.f(ctx);", "await goF(ctx);"],
   ownMap: ["const keptF: any = {}; const listF = { map(f: any) { keptF.f = f; } }; listF.map(F);", "await keptF.f(ctx);"],
   ownThen: ["const keptF: any = {}; const laterF = { then(f: any) { keptF.f = f; } }; laterF.then(F);", "await keptF.f(ctx);"],
@@ -196,6 +202,20 @@ const DROPPED: Record<string, [string, string, string?, string?]> = {
 };
 
 const own = (shape: string, text: string) => text.replace(/\bR\b/g, `R_${shape}`).replace(/\b([a-z]*)F\b/g, `$1F_${shape}`).replaceAll("FILE", `file_${shape}`);
+
+/**
+ * What a query keeps in a variable of the module is refused by itself (migrate-module-state.test.ts), so what this file
+ * asks of who finds it there, and calls it, is asked with that rule off.
+ */
+async function withoutState<T>(run: () => Promise<T>): Promise<T> {
+  const { find } = ModuleState.prototype;
+  ModuleState.prototype.find = function* () {};
+  try {
+    return await run();
+  } finally {
+    ModuleState.prototype.find = find;
+  }
+}
 
 describe("ember migrate convex: who may call a function", () => {
   const source = (extra: (shape: string, call: string) => string) => {
@@ -266,7 +286,8 @@ describe("ember migrate convex: who may call a function", () => {
     const a = await app("callers-dropped", `${HEAD}import { keep } from "guards";\n${text}`, files);
     const names = Object.keys(DROPPED);
     const out = await answered(a, names.flatMap((n): Call[] => [{ fn: `${n}_q`, kind: "query" }, { fn: `${n}_a`, kind: "action" }]));
-    for (const n of ["stored", "storedKey", "storedSet", "storedMember"]) expect(a.r.findings.filter((f) => f.severity === "manual" && f.message.includes(`hands F_${n} on`)), n).toHaveLength(1);
+    for (const n of ["stored", "storedKey", "storedSet", "storedMember"]) expect(a.r.findings.filter((f) => f.severity === "manual" && new RegExp(`query ${n}_q stays async because it uses \`(kept|map|set)F_${n}\` .*, which outlives a call, and`).test(f.message)), n).toHaveLength(1);
+    for (const n of ["handed", "handedKey", "handedSet", "handedMember"]) expect(a.r.findings.filter((f) => f.severity === "manual" && f.message.includes(`hands F_${n} on`)), n).toHaveLength(1);
     expect(Object.fromEntries(names.filter((n) => JSON.stringify(out[`${n}_a`]!.converted) !== JSON.stringify(RIGHT)).map((n) => [n, out[`${n}_a`]]))).toEqual({});
     expect(holes(out)).toEqual({});
   }, 120_000);
@@ -526,7 +547,7 @@ describe("ember migrate convex: who may call a function", () => {
     }
   }, 120_000);
   it("not one that has no ctx: who calls it by the class above says nothing of the others", async () => {
-    const { r } = await app(
+    const { r } = await withoutState(() => app(
       "callers-heir-data",
       `${HEAD}abstract class Shelf { abstract isOpen(row: { body: string }): boolean; first(rows: { body: string }[]) { return rows.find((x) => this.isOpen(x)); } }
 class Books extends Shelf { rows = [{ body: "secret" }]; isOpen(row: { body: string }) { return row.body.length > this.rows.length; } static async load(ctx: QueryCtx) { ${CHECK} } }
@@ -534,7 +555,7 @@ const kept: { shelf?: Shelf } = {};
 ${fnOf("query", "q", "await Books.load(ctx); kept.shelf = new Books();")}${fnOf("action", "a", `kept.shelf?.first([{ body: "x" }]);`)}`,
       {},
       true,
-    );
+    ));
     expect(r.outputs["b.ts"]).toContain("static load(ctx: QueryCtx)");
     expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
   }, 60_000);
@@ -551,11 +572,11 @@ ${fnOf("query", "q", "await Books.load(ctx); kept.shelf = new Books();")}${fnOf(
     };
     const pre = Object.entries(LIKE).map(([n, [before]]) => before.replace(/\b(kept|by|Like)\b/g, `$1_${n}`)).join("\n");
     const own = (n: string, text: string) => text.replace(/\b(kept|by|Like)\b/g, `$1_${n}`);
-    const a = await app(
-      "callers-like",
-      `${HEAD}class Desk { async check(ctx: QueryCtx) { ${CHECK} } }\nclass Night extends Desk {}\n${pre}\n${Object.entries(LIKE).map(([n, [, keep, call]]) => fnOf("query", `${n}Q`, `const desk = new ${n === "any" ? "Night" : "Desk"}(); ${own(n, keep)} await desk.check(ctx);`) + fnOf("action", `${n}A`, own(n, call))).join("")}`,
-    );
+    const text = `${HEAD}class Desk { async check(ctx: QueryCtx) { ${CHECK} } }\nclass Night extends Desk {}\n${pre}\n${Object.entries(LIKE).map(([n, [, keep, call]]) => fnOf("query", `${n}Q`, `const desk = new ${n === "any" ? "Night" : "Desk"}(); ${own(n, keep)} await desk.check(ctx);`) + fnOf("action", `${n}A`, own(n, call))).join("")}`;
     const names = Object.keys(LIKE);
+    const kept = (await app("callers-like-kept", text)).r.findings.filter((f) => f.code === "module-state").map((f) => /`(\w+)`/.exec(f.message)![1]);
+    expect(kept).toEqual(names.map((n) => `kept_${n}`));
+    const a = await withoutState(() => app("callers-like", text));
     const out = await answered(a, names.flatMap((n): Call[] => [{ fn: `${n}Q`, kind: "query" }, { fn: `${n}A`, kind: "action" }]));
     for (const n of names) {
       expect(out[`${n}Q`]!.converted, n).toEqual(RIGHT);
@@ -574,12 +595,19 @@ ${fnOf("query", "q", "await Books.load(ctx); kept.shelf = new Books();")}${fnOf(
   };
   it.each(Object.entries(KEPT))("the function of a query that is kept for an action never answers for nobody there: %s", async (name, [pre, handler, call]) => {
     const args = `args: { id: v.id("docs") }`;
-    const a = await app(`callers-kept-${name}`, `${HEAD}${pre}\nexport const q = query({ ${args}, handler: ${handler(`async (ctx: any) => { ${CHECK.replace(/return .*/, "")} return "secret"; }`)} });\nexport const act = action({ ${args}, handler: async (ctx) => ${call} });\n`);
-    const out = await compare(a, [{ fn: "q", kind: "query" }, { fn: "act", kind: "action" }]);
-    expect(out.act!.original).toEqual([{ error: "denied" }, { value: "secret" }]);
+    const text = `${HEAD}${pre}\nexport const q = query({ ${args}, handler: ${handler(`async (ctx: any) => { ${CHECK.replace(/return .*/, "")} return "secret"; }`)} });\nexport const act = action({ ${args}, handler: async (ctx) => ${call} });\n`;
+    const answers = async (a: Awaited<ReturnType<typeof app>>) => {
+      const out = await compare(a, [{ fn: "q", kind: "query" }, { fn: "act", kind: "action" }]);
+      expect(out.act!.original).toEqual([{ error: "denied" }, { value: "secret" }]);
+      return out;
+    };
     const both = (of: string) => [1, 2].map(() => ({ error: expect.stringMatching(of) }));
-    // Known by its own name, it is a query's and becomes synchronous: in the action the check fails, for everyone.
-    if (name === "itself") return expect([out.q!.converted, out.act!.converted]).toEqual([out.q!.original, both("syncValue\\(\\) was given a Promise")]);
+    // Known by its own name, it is a query's and would become synchronous: in the action the check fails, for everyone.
+    if (name === "itself") {
+      const out = await withoutState(async () => await answers(await app("callers-kept-itself-known", text)));
+      expect([out.q!.converted, out.act!.converted]).toEqual([out.q!.original, both("syncValue\\(\\) was given a Promise")]);
+    }
+    const out = await answers(await app(`callers-kept-${name}`, text));
     expect([out.q!.converted, out.act!.converted]).toEqual([both("returned a Promise"), out.act!.original]);
   }, 60_000);
 

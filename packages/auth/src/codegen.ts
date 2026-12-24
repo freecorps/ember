@@ -260,18 +260,31 @@ function declaredIndexes(replicate: unknown): Map<string, Record<string, unknown
     if (model === "events") continue; // `session-events.ts`
     const at = `auth: ember.replicate.${model}`;
     if (!models.includes(model)) throw new Error(`${at}: ${model} is not copied into the organization shards (models that are: ${models.join(", ")})`);
-    if (options === undefined || (model === "organization" && typeof options === "boolean")) continue;
-    if (typeof options !== "object" || options === null || Array.isArray(options)) throw new Error(`${at} must be ${model === "organization" ? "true, false or " : ""}an object like { indexes: { by_a_b: ["a", "b"] } }`);
+    const switches = model === "organization" || model === "subscription";
+    if (options === undefined || (switches && typeof options === "boolean")) continue;
+    if (typeof options !== "object" || options === null || Array.isArray(options)) throw new Error(`${at} must be ${switches ? "true, false or " : ""}an object like { indexes: { by_a_b: ["a", "b"] } }`);
     for (const k of Object.keys(options)) if (k !== "indexes" && !(model === "organization" && k === "shard")) throw new Error(`${at}.${k}: unknown option (${model === "organization" ? "shard, indexes" : "indexes"})`);
     const indexes = (options as { indexes?: unknown }).indexes;
     if (indexes === undefined) continue;
     if (typeof indexes !== "object" || indexes === null || Array.isArray(indexes)) throw new Error(`${at}.indexes must map an index name to its fields, like { by_a_b: ["a", "b"] }`);
     if (Object.keys(indexes).length) out.set(model, indexes as Record<string, unknown>);
   }
-  if (out.size && !(replicate as { organization?: unknown }).organization) {
+  const on = replicate as { organization?: unknown; subscription?: unknown };
+  if (on.subscription && !on.organization) throw new Error("auth: ember.replicate.subscription copies an organization's subscriptions into its shard, next to its other rows: set ember.replicate.organization too");
+  if (out.size && !on.organization) {
     throw new Error(`auth: ember.replicate.${[...out.keys()][0]!}.indexes: nothing is replicated; set ember.replicate.organization to copy the organization tables into their shards`);
   }
   return out;
+}
+
+/** What `ember.replicate.subscription` needs of the config: the stripe plugin's model, and ids that say whose a row is. */
+function checkSubscriptions(descriptors: ReadonlyMap<string, AuthTableDescriptor>): void {
+  if (!descriptors.get("subscription")?.fields.some((f) => f.name === "referenceId")) {
+    throw new Error("auth: ember.replicate.subscription needs the subscriptions of @better-auth/stripe: add stripe({ ..., subscription: { enabled: true, plans } }) to the plugins of auth.config.ts");
+  }
+  if (descriptors.get("organization")!.idType === "number") {
+    throw new Error('auth: ember.replicate.subscription does not work with integer ids (generateId: "serial"): a subscription names its owner by referenceId alone, and 5 is both a user and an organization, so a user\'s subscription could reach an organization\'s shard. Use text ids, or read subscriptions with ctx.authAdmin.subscription on a system shard');
+  }
 }
 
 /** Checks one model's declared indexes against its table and the indexes it already has. */
@@ -329,7 +342,10 @@ export function authReplicaSpec(config: EmberAuthConfig | EmberAuthFactory | Bet
   }
   const specs = new Map(tableSpecs(options).map((s) => [s.key, s]));
   const tables: AuthReplicaTable[] = [];
+  const subscriptions = !!resolved.ember?.replicate?.subscription;
+  if (subscriptions) checkSubscriptions(descriptors);
   for (const model of REPLICATED_MODELS) {
+    if (model === "subscription" && !subscriptions) continue;
     const d = descriptors.get(model);
     const s = specs.get(model);
     if (!d || !s) continue;

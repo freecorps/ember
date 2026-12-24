@@ -1,0 +1,280 @@
+{
+  "mode": "local",
+  "startedAt": "2026-12-23T23:35:19.961Z",
+  "dates": {
+    "old": "2026-09-30",
+    "new": "2026-10-01"
+  },
+  "rows": [
+    {
+      "side": "old",
+      "how": "floating",
+      "ms": 2000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 2006,
+      "sameInstance": true,
+      "alarmMs": 1,
+      "secondTurnMs": 1003,
+      "calleeEndedMs": 2005,
+      "boots": 1,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "92503576",
+          "at": 1798068922175,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "92503576",
+          "at": 1798068922184,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "92503576",
+          "at": 1798068922185,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "92503576",
+          "at": 1798068923187,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "92503576",
+          "at": 1798068924190,
+          "note": "ok"
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "waitUntil",
+      "ms": 2000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 2007,
+      "sameInstance": true,
+      "alarmMs": 1,
+      "secondTurnMs": 1004,
+      "calleeEndedMs": 2006,
+      "boots": 1,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "fd8dcf62",
+          "at": 1798068922175,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "fd8dcf62",
+          "at": 1798068922183,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "fd8dcf62",
+          "at": 1798068922184,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "fd8dcf62",
+          "at": 1798068923187,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "fd8dcf62",
+          "at": 1798068924190,
+          "note": "ok"
+        }
+      ]
+    },
+    {
+      "side": "old",
+      "how": "awaited",
+      "ms": 2000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 2008,
+      "sameInstance": true,
+      "alarmMs": 2008,
+      "secondTurnMs": 2011,
+      "calleeEndedMs": 2007,
+      "boots": 1,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "8abb5e9c",
+          "at": 1798068922175,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "8abb5e9c",
+          "at": 1798068922182,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "8abb5e9c",
+          "at": 1798068924190,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "8abb5e9c",
+          "at": 1798068924190,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "8abb5e9c",
+          "at": 1798068924193,
+          "note": null
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "floating",
+      "ms": 2000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 2006,
+      "sameInstance": true,
+      "alarmMs": 1,
+      "secondTurnMs": 1003,
+      "calleeEndedMs": 2005,
+      "boots": 1,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "d4923f18",
+          "at": 1798068922175,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "d4923f18",
+          "at": 1798068922184,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "d4923f18",
+          "at": 1798068922185,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "d4923f18",
+          "at": 1798068923187,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "d4923f18",
+          "at": 1798068924190,
+          "note": "ok"
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "waitUntil",
+      "ms": 2000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 2007,
+      "sameInstance": true,
+      "alarmMs": 1,
+      "secondTurnMs": 1004,
+      "calleeEndedMs": 2006,
+      "boots": 1,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "f1d59004",
+          "at": 1798068922175,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "f1d59004",
+          "at": 1798068922183,
+          "note": null
+        },
+        {
+          "what": "alarm returned",
+          "boot": "f1d59004",
+          "at": 1798068922184,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "f1d59004",
+          "at": 1798068923187,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "f1d59004",
+          "at": 1798068924190,
+          "note": "ok"
+        }
+      ]
+    },
+    {
+      "side": "new",
+      "how": "awaited",
+      "ms": 2000,
+      "i": 0,
+      "answer": "answered",
+      "answerMs": 2008,
+      "sameInstance": true,
+      "alarmMs": 2008,
+      "secondTurnMs": 2011,
+      "calleeEndedMs": 2007,
+      "boots": 1,
+      "log": [
+        {
+          "what": "boot",
+          "boot": "153545c3",
+          "at": 1798068922175,
+          "note": null
+        },
+        {
+          "what": "sent",
+          "boot": "153545c3",
+          "at": 1798068922182,
+          "note": null
+        },
+        {
+          "what": "answered",
+          "boot": "153545c3",
+          "at": 1798068924190,
+          "note": "ok"
+        },
+        {
+          "what": "alarm returned",
+          "boot": "153545c3",
+          "at": 1798068924190,
+          "note": null
+        },
+        {
+          "what": "second turn",
+          "boot": "153545c3",
+          "at": 1798068924193,
+          "note": null
+        }
+      ]
+    }
+  ]
+}

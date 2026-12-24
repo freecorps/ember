@@ -15,8 +15,9 @@ import { guarded, GUARD_DDL } from "@freecorps/ember-server/turn-guard";
 import { alarmTime } from "./alarm-time.ts";
 import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./auth-replicas.ts";
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
-import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
+import { drainReplication, ensureReplicationTables, nextReplicationAt, REPLICATION_META, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
 import type { Shard } from "./shard.ts";
+import { holdWhileAlone, keepOpen, OPEN_SENDS, openUntil, SEND_WAIT_MS, settled, within, type Late, type OpenSends } from "./slow-sends.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
 import { announceLineage, ANNOUNCE_PAGE, APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, PROFILE_QUEUE, recordSync, SYNC_OUT_DDL, type AppSyncRead, type AppSyncShard, type AuditCursor, type AuditPage, type DrainPace, type LineageEnd, type OutQueue } from "./auth-sync-out.ts";
 import { LINEAGE_EPOCH, type InboxAnswer, type InboxLineage, type LineageWhy, type SyncRowArgs } from "./auth-inbox.ts";
@@ -48,7 +49,10 @@ export interface AuthOutboxOptions {
   batch?: number;
   /** A journal row older than this has lost its hook (crash) and is recovered by the alarm. Default 60 s. */
   journalGraceMs?: number;
-  /** At N Auth shards (#217 c5c): a delivery to an app shard slower than this counts as a failed attempt. Default 10 s. */
+  /**
+   * A delivery to an app shard (profile sync, session events, replication) slower than this counts as failed: sent again
+   * with a backoff, never parked. The others never wait for it: the alarm's turn goes on after a second (#597). Default 10 s.
+   */
   sendTimeoutMs?: number;
   /** At N Auth shards: users re-sent per page of a restore audit (one transaction each). Default 200. */
   auditPage?: number;
@@ -58,7 +62,7 @@ export interface AuthOutboxOptions {
    */
   replicate?: AuthReplicaSpec;
   /** Delivery tuning of the replication (replication.ts). */
-  replication?: Pick<ReplicationOptions, "maxAttempts" | "backoffBaseMs" | "backoffMaxMs" | "batch" | "pageSize" | "deliver">;
+  replication?: Pick<ReplicationOptions, "maxAttempts" | "backoffBaseMs" | "backoffMaxMs" | "batch" | "pageSize" | "timeoutMs" | "deliver">;
   /** DO namespace binding of the `Auth` class (admin resyncs reach it). Default "AUTH". */
   binding?: string;
 }
@@ -135,8 +139,10 @@ export const SYNC_TARGETS_LISTED = 100;
 const metaReady = new WeakSet<SqlStorage>();
 const replicationReady = new WeakSet<SqlStorage>();
 const sessionsReady = new WeakSet<SqlStorage>();
-/** Characters of events one delivery carries: a resync may be hundreds of sessions, and an RPC holds 32 MiB. */
-const SESSION_DELIVERY_BYTES = 4 * 1024 * 1024;
+/** The sends each instance's turns went on without (#597). */
+const openSends = new WeakMap<SqlStorage, OpenSends>();
+/** Characters of rows one delivery carries: a resync may be hundreds of sessions, and an RPC holds 32 MiB. */
+const DELIVERY_BYTES = 4 * 1024 * 1024;
 /** Users one `sessionResync` call names (`SESSION_ASK_PAGE` of the app shard). */
 const SESSION_RESYNC_USERS = 500;
 
@@ -169,7 +175,7 @@ function hasJournal(sql: SqlStorage): boolean {
 }
 
 /** Where the outbox's lineage epoch is kept (#396): the Auth DO's small key-value table (`replicate` uses it too). */
-const OUTBOX_META = "_ember_replication_meta";
+const OUTBOX_META = REPLICATION_META;
 /** A queue to app shards with its lineage: where its epoch is kept, and the announcement of a newer one in progress. */
 interface Lane {
   queue: OutQueue;
@@ -444,7 +450,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   const reader = opts.replicate ? authReplicaReader(opts.replicate, (sql) => owners.get(sql)?.[APP_SYNC]?.()) : null;
   /** §6.5 (#217 c5b2): shard 0 keeps the source name `auth`; Auth shard k > 0 sends as `auth:<k>`; k outside 0..63 throws. */
   const sourceOf = (sql: SqlStorage): string => authReplicaSource(owners.get(sql)?.[APP_SYNC]?.()?.self ?? 0);
-  const META = "_ember_replication_meta";
+  const META = REPLICATION_META;
   const ensureMeta = (sql: SqlStorage) => {
     if (metaReady.has(sql)) return;
     sql.exec(`CREATE TABLE IF NOT EXISTS ${META} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
@@ -522,6 +528,13 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     const { sql } = dbOf(storage);
     if (reader!.journalPending(sql) || !bootstrapped(sql)) await armAt(storage, replicaConversion.at(sql));
   };
+  /** What a drain needs to go on without a slow app shard (`slow-sends.ts`), and to come back for its late answer. */
+  const lateOf = (storage: DurableObjectStorage): Late => {
+    const { sql } = dbOf(storage);
+    let open = openSends.get(sql);
+    if (!open) openSends.set(sql, (open = new Set()));
+    return { waitMs: SEND_WAIT_MS, open, then: (next) => (next === null ? undefined : armAt(storage, next)) };
+  };
   /**
    * One replication turn (alarm): bootstrap, journal → outbox, deliveries; re-arms for what is left. Answers the turn's
    * asks (`ReplicationDrain.asked`), which the alarm awaits after its other work (re-check C m-1): wrapped, since an
@@ -535,7 +548,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       // Journal → outbox in bounded transactions (each one atomic: journal rows out, outbox rows in).
       for (let i = 0; i < 20 && transaction(() => reader!.convert(sql)) > 0; i++);
     });
-    const r = await drainReplication(storage, env as EmberEnv, { source: sourceOf(sql), snapshot: (s, target) => reader!.snapshot(s, target), ...opts.replication });
+    const r = await drainReplication(storage, env as EmberEnv, { source: sourceOf(sql), snapshot: (s, target) => reader!.snapshot(s, target), timeoutMs: sendTimeout, late: lateOf(storage), ...opts.replication });
     let next = r.next;
     if (reader!.journalPending(sql) || !bootstrapped(sql)) next = Math.min(next ?? Infinity, replicaConversion.at(sql));
     if (next !== null) await armAt(storage, next);
@@ -595,7 +608,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     const r = await deliverLane<SessionRowArgs>(SESSIONS, storage, env, {
       self: src.self,
       fn: src.fn,
-      maxBytes: SESSION_DELIVERY_BYTES,
+      maxBytes: DELIVERY_BYTES,
       // The subscriber as the app names it now, not as it did when the event was queued.
       send: (target, rows, l) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authSessionEvents(target, src.self, rows.map((x) => ({ ...x, fn: src.fn })), l),
     });
@@ -619,6 +632,9 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     const { epoch, why } = await outboxEpoch(lane, storage, env, self);
     const lineage: InboxLineage = { epoch, why, fn: o.fn };
     const ends: LineageEnd[] = [];
+    const late = lateOf(storage);
+    // The epoch a late answer was sent under is still this queue's: else its numbers say nothing of these rows.
+    const current = () => lane.lineages.get(sql)?.epoch === epoch;
     let pace = lane.pace.get(sql);
     if (!pace) lane.pace.set(sql, (pace = { fresh: 0, retry: 0 }));
     let next = await drainTargets<A>({
@@ -632,6 +648,15 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       warnAfter: maxAttempts,
       send: (target, rows) => send(target, rows, lineage),
       timeoutMs: sendTimeout,
+      late: {
+        ...late,
+        current,
+        async then(at) {
+          if (!ends.length) return late.then(at);
+          await endLineage(lane, storage, env, self, epoch, ends.splice(0));
+          await armAt(storage, Date.now());
+        },
+      },
       pace,
       counts,
       lineage,
@@ -640,39 +665,60 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     // #396 m2: a newer epoch told to every app shard this shard sent rows to, a page per pass.
     // A target that failed is retried until it answers (#396 re-check, residual 3): durable, with a capped backoff, since an
     // app shard this shard sends no further row to would otherwise keep the erased rows until its own next delivery.
+    // A late answer may have ended this lineage while the pass waited: what is owed now is the newer one's, sent under it.
+    const over = () => ({ ...counts, next: Date.now() });
+    if (!current()) return over();
     const owed = sql.exec(`SELECT value FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey).toArray()[0]?.value;
     const announce = typeof owed === "string" ? (JSON.parse(owed) as Announcement) : null;
     if (announce && announce.epoch !== epoch) sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey);
     else if (announce) {
       const retry = { ...announce.retry };
-      const common = { sql, queue: lane.queue, source: self, lineage, send, timeoutMs: sendTimeout, onEnd: (e: LineageEnd) => ends.push(e) };
+      // A late answer: that app shard was told, so it is not told again.
+      const told = async (t: string) => {
+        if (ends.length) {
+          await endLineage(lane, storage, env, self, epoch, ends.splice(0));
+          return armAt(storage, Date.now());
+        }
+        const v = sql.exec(`SELECT value FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey).toArray()[0]?.value;
+        const a = typeof v === "string" ? (JSON.parse(v) as Announcement) : null;
+        if (a?.epoch !== epoch || !a.retry?.[t]) return;
+        delete a.retry[t];
+        if (a.after === null && !Object.keys(a.retry).length) sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey);
+        else sql.exec(`UPDATE ${OUTBOX_META} SET value = ? WHERE key = ?`, JSON.stringify(a), lane.announceKey);
+      };
+      const common = { sql, queue: lane.queue, source: self, lineage, send, timeoutMs: sendTimeout, late: { waitMs: late.waitMs, open: late.open, current, told }, onEnd: (e: LineageEnd) => ends.push(e) };
       const now = Date.now();
-      const due = Object.keys(retry).filter((t) => retry[t]!.at <= now).slice(0, ANNOUNCE_PAGE);
-      const failedDue = due.length ? (await announceLineage({ ...common, after: "", only: due })).failed : [];
+      // As many as there is room for among the open sends (#597): by their number alone, since these hold no rows.
+      const room = () => Math.max(0, Math.min(ANNOUNCE_PAGE, OPEN_SENDS - late.open.size));
+      const due = Object.keys(retry).filter((t) => retry[t]!.at <= now).slice(0, room());
+      // One without an answer yet is due past its timeout: until then the answer it may give counts.
+      const again = (t: string, tries: number, out: string[]) => (retry[t] = { tries, at: Date.now() + (out.includes(t) ? sendTimeout : 0) + announceDelay(tries) });
+      const asked = due.length ? await announceLineage({ ...common, after: "", only: due }) : { failed: [] as string[], out: [] as string[] };
       for (const t of due) {
-        if (!failedDue.includes(t)) delete retry[t];
+        if (!asked.failed.includes(t)) delete retry[t];
         else {
           const tries = retry[t]!.tries + 1;
-          retry[t] = { tries, at: Date.now() + announceDelay(tries) };
+          again(t, tries, asked.out);
           if (tries === maxAttempts) console.warn(`ember: auth ${lane.queue.label}: lineage ${epoch} still not announced to ${t} after ${tries} tries (retrying every ${announceDelay(tries)} ms)`);
         }
       }
       let after = announce.after;
-      if (after !== null) {
-        const page = await announceLineage({ ...common, after });
+      if (after !== null && room() > 0) {
+        const page = await announceLineage({ ...common, after, limit: room() });
         after = page.after;
-        for (const t of page.failed) retry[t] = { tries: 1, at: Date.now() + announceDelay(1) };
+        for (const t of page.failed) again(t, 1, page.out);
       }
+      if (!current()) return over();
       if (after === null && !Object.keys(retry).length) sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, lane.announceKey);
       else {
         sql.exec(`UPDATE ${OUTBOX_META} SET value = ? WHERE key = ?`, JSON.stringify({ epoch, after, retry } satisfies Announcement), lane.announceKey);
         const at = after !== null ? Date.now() : Math.min(...Object.values(retry).map((r) => r.at));
-        next = Math.min(next ?? Infinity, at);
+        next = Math.min(next ?? Infinity, room() > 0 ? at : Math.max(at, openUntil(late.open)));
       }
     }
     // #396: an answer proved this lineage over: nothing of it was deleted; a newer epoch, sent at once.
     if (ends.length) {
-      await endLineage(lane, storage, env, self, epoch, ends);
+      await endLineage(lane, storage, env, self, epoch, ends.splice(0));
       next = Date.now();
     }
     return { ...counts, next };
@@ -688,58 +734,97 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     if (shard) {
       // N > 1 (#217 c5c, §5.2): per target app shard, never parked, into its per-user inbox (`Shard.authInbox`).
       sql.exec(SYNC_OUT_DDL);
-      const r = await deliverLane<SyncRowArgs>(PROFILE, storage, env, { self: shard.self, fn, send: (target, rows, l) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authInbox(target, shard.self, rows, l) });
+      const r = await deliverLane<SyncRowArgs>(PROFILE, storage, env, { self: shard.self, fn, maxBytes: DELIVERY_BYTES, send: (target, rows, l) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authInbox(target, shard.self, rows, l) });
       const counts = { delivered: r.delivered, failed: r.failed };
       let next = r.next;
       if (hasJournal(sql)) {
         const j = sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];
         if (j && j.at !== null) next = Math.min(next ?? Infinity, (j.at as number) + grace);
       }
-      if (next !== null) await storage.setAlarm(alarmTime(next));
+      if (next !== null) await armAt(storage, next); // never later than what a late answer armed meanwhile
       return { ...counts, recovered };
     }
+    const headDue = (): number | null => (sql.exec(`SELECT next_at FROM _ember_outbox WHERE dead = 0 ORDER BY seq LIMIT 1`).toArray()[0]?.next_at as number | undefined) ?? null;
     let delivered = 0;
     let failed = 0;
+    const late = lateOf(storage);
+    const wait = Math.min(late.waitMs, sendTimeout);
+    const turn = Date.now();
     const rows = sql.exec(`SELECT seq, key, fn, shard, args, attempts, next_at FROM _ember_outbox WHERE dead = 0 ORDER BY seq LIMIT ?`, batch).toArray();
     for (const r of rows) {
-      const now = Date.now();
-      // In order: a row waiting for its retry holds back the ones after it (a user's create before its update).
-      if ((r.next_at as number) > now) break;
-      let err: string | null = null;
-      try {
+      // In order: a row waiting for its retry holds back the ones after it (a user's create before its update). And one
+      // turn: sessions and replication wait for it, so what is left after a second comes next time.
+      if ((r.next_at as number) > Date.now() || Date.now() - turn > wait) break;
+      const attempts = (r.attempts as number) + 1;
+      const took = () => sql.exec(`DELETE FROM _ember_outbox WHERE seq = ?`, r.seq);
+      /** True when the row is parked, which lets the ones behind it go. */
+      const lost = (e: unknown): boolean => {
+        const err = e instanceof Error ? e.message : String(e);
+        if (attempts < maxAttempts) {
+          sql.exec(`UPDATE _ember_outbox SET attempts = ?, next_at = ?, last_error = ? WHERE seq = ?`, attempts, Date.now() + announceDelay(attempts), err, r.seq);
+          return false;
+        }
+        console.error(`ember: auth outbox row ${r.key} (${r.fn} → ${r.shard}) failed ${attempts} times, parked: ${err}`);
+        sql.exec(`UPDATE _ember_outbox SET attempts = ?, dead = 1, last_error = ? WHERE seq = ?`, attempts, err, r.seq);
+        return true;
+      };
+      /** No answer is no refusal: it never parks the row (its call may still run), and its backoff grows by itself. */
+      const silent = (from: number, ms: number) => {
+        ensureMeta(sql);
+        const before = sql.exec(`SELECT value FROM ${META} WHERE key = 'outbox_silent'`).toArray()[0]?.value;
+        const was = typeof before === "string" ? (JSON.parse(before) as { seq: number; n: number }) : null;
+        const n = was?.seq === r.seq ? was!.n + 1 : 1;
+        transaction(() => {
+          sql.exec(`INSERT INTO ${META} (key, value) VALUES ('outbox_silent', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, JSON.stringify({ seq: r.seq, n }));
+          sql.exec(`UPDATE _ember_outbox SET next_at = ?, last_error = ? WHERE seq = ?`, from + announceDelay(n), `no answer within ${ms} ms`, r.seq);
+        });
+        if (n === maxAttempts) console.warn(`ember: auth outbox row ${r.key} (${r.fn} → ${r.shard}) got no answer ${n} times (retried, not parked; the rows behind it wait)`);
+      };
+      const started = Date.now();
+      const sent = settled(async () => {
         const stub = shardStub(env as EmberEnv, manifest, r.shard as string) as unknown as Shard;
+        // `dedupKey`: a delivery that ran after it was given up on, and is sent again, runs once.
         const out = await stub.mutation(r.shard as string, r.fn as string, JSON.parse(r.args as string), null, true, { dedupKey: r.key as string });
-        if (!out.ok) err = `${out.error.code}: ${out.error.message}`;
-      } catch (e) {
-        err = e instanceof Error ? e.message : String(e);
-      }
-      if (err === null) {
-        sql.exec(`DELETE FROM _ember_outbox WHERE seq = ?`, r.seq);
+        if (!out.ok) throw new Error(`${out.error.code}: ${out.error.message}`);
+      });
+      const answer = await within(sent, wait);
+      if (answer?.ok) {
+        took();
         delivered++;
         continue;
       }
       failed++;
-      const attempts = (r.attempts as number) + 1;
-      if (attempts >= maxAttempts) {
-        console.error(`ember: auth outbox row ${r.key} (${r.fn} → ${r.shard}) failed ${attempts} times, parked: ${err}`);
-        sql.exec(`UPDATE _ember_outbox SET attempts = ?, dead = 1, last_error = ? WHERE seq = ?`, attempts, err, r.seq);
-        continue;
+      if (answer) {
+        if (lost(answer.error)) continue;
+        break;
       }
-      const delay = Math.min(cap, base * 2 ** (attempts - 1));
-      sql.exec(`UPDATE _ember_outbox SET attempts = ?, next_at = ?, last_error = ? WHERE seq = ?`, attempts, now + delay, err, r.seq);
+      if (wait === sendTimeout) {
+        silent(Date.now(), wait);
+        break;
+      }
+      // #597: the turn goes on without it. It is due again after its timeout, and until then its answer counts.
+      silent(started + sendTimeout, wait);
+      const rest = async () => {
+        const a = await within(sent, started + sendTimeout - Date.now());
+        if (!a) return; // due as written
+        if (a.ok) took();
+        else lost(a.error);
+        const at = headDue();
+        if (at !== null) await armAt(storage, at);
+      };
+      keepOpen(late.open, started + sendTimeout, 0, "retry", `auth outbox row ${r.key} → ${r.shard}`, rest());
       break;
     }
     // Wake up for the head row only: rows behind it are held back until it is delivered or parked, so an earlier
     // `next_at` further down the queue must not schedule the alarm (it would re-fire in a tight loop until the head's
     // backoff expires).
-    const head = sql.exec(`SELECT next_at FROM _ember_outbox WHERE dead = 0 ORDER BY seq LIMIT 1`).toArray()[0];
-    let next = head ? (head.next_at as number) : null;
+    let next = headDue();
     // Journal rows still inside their grace period: come back when the oldest one expires.
     if (loadUser && hasJournal(sql)) {
       const j = sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];
       if (j && j.at !== null) next = Math.min(next ?? Infinity, (j.at as number) + grace);
     }
-    if (next !== null) await storage.setAlarm(alarmTime(next));
+    if (next !== null) await armAt(storage, next);
     return { delivered, failed, recovered };
   }
 
@@ -899,8 +984,12 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           // Org data written since the replication turn ended: by that alarm (D-94's backfill), or by a request while it
           // ran, which leaves an alarm already due as it is, and that alarm then replaces it with its own next one (#584).
           if (reader && hasWork) await armForJournal(storage);
-          // A waiting snapshot's asks (one per home, each bounded) never hold the turns above (re-check C m-1).
-          await turn?.asked;
+          // Still out: the app shards slower than a second, and a waiting snapshot's asks (one per home, each bounded),
+          // which never hold the turns above (re-check C m-1). The alarm stays open for them until something is due
+          // (#597): the next alarm waits for this one to end, and so does what it would deliver.
+          const { open } = lateOf(this.ctx.storage);
+          if (turn?.asked) keepOpen(open, Date.now() + sendTimeout, 0, "retry", "a waiting snapshot's asks", turn.asked);
+          await holdWhileAlone(this.ctx.storage, open);
         }
         /** #217 c5c: this Auth shard's profile sync (`AppSyncShard`), or a refusal at N = 1. */
         #appSync(): AppSyncShard {

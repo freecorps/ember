@@ -153,7 +153,7 @@ class Maker {
       if (n.kind === ts.SyntaxKind.ThisKeyword || ts.isAwaitExpression(n) || (isFnNode(n) && isAsync(n))) ok = false;
       const member = (ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n.parent) || ts.isQualifiedName(n.parent)) && (n.parent as { name?: ts.Node; right?: ts.Node }).name === n;
       if (ts.isIdentifier(n) && !member) {
-        const d = this.a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n)?.declarations?.[0];
+        const d = this.a.symbolOf(n)?.declarations?.[0];
         const inside = !!d && d.getSourceFile() === e.getSourceFile() && d.pos >= e.pos && d.end <= e.end;
         if (d && !inside && d.getSourceFile() === e.getSourceFile() && !isTopLevel(d) && !ts.isImportSpecifier(d) && !ts.isImportClause(d) && !ts.isNamespaceImport(d)) ok = false;
       }
@@ -651,7 +651,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   let wrapped = skipOuter(ctxValue);
   const names: ts.Symbol[] = [];
   if (ts.isIdentifier(wrapped)) {
-    const s = a.symbolOf(ts.isShorthandPropertyAssignment(wrapped.parent) ? wrapped.parent : wrapped);
+    const s = a.symbolOf(wrapped);
     const init = constantOf(a, wrapped);
     if (!s || !init) return undefined;
     names.push(s);

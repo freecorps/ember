@@ -20,7 +20,7 @@ import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvex
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { isDiscovered, RESERVED } from "../modules.ts";
 import { dbUsesItem } from "./db-uses.ts";
-import { errorText, FileError, inFile, isLeftOut, leftOutFile } from "./left-out.ts";
+import { errorText, FileError, inFile, isLeftOut, leftOutFile, NO_PARSE } from "./left-out.ts";
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
 import { renderReport } from "./report.ts";
@@ -28,7 +28,7 @@ import { reportReservedTables } from "./reserved-tables.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
 import { streamItems } from "./streams.ts";
-import { stateReadsItems, triggersItem } from "./trigger-writes.ts";
+import { heldBuildersItems, stateReadsItems, triggersItem } from "./trigger-writes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
@@ -240,6 +240,13 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const host = hostWith(new Map([...outside.texts].map(([f, text]) => [join(src, f), text])), compiler);
   const program = ts.createProgram([...abs.keys(), ...others], compiler, host);
   const rel = (file: string) => abs.get(file) ?? posix(relative(src, file));
+  // (TypeScript makes something of a file that has a syntax error, and what it made of it is not what was meant.)
+  const broken = [...abs].flatMap(([file, f]): Array<[string, string]> => {
+    const sf = program.getSourceFile(file);
+    const at = sf && program.getSyntacticDiagnostics(sf)[0];
+    return at ? [[f, `${NO_PARSE}, line ${sf.getLineAndCharacterOfPosition(at.start).line + 1}: ${ts.flattenDiagnosticMessageText(at.messageText, " ")}`]] : [];
+  });
+  if (broken.length) throw new FileError(new Map(broken));
   /** The module of the app an import of one names (paths relative to the folder), and its source as the conversion starts from it. */
   const resolved = new Map<string, string | undefined>();
   const resolveIn = (from: string, spec: string): string | undefined => {
@@ -302,7 +309,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
         `the codemod failed on this file (${error}), and left all of it out. The module in its place throws as it loads, with the original in comments, so the app cannot run until you port it by hand` +
         `${registers(f) ? "; the triggers it registers go in ember/triggers.ts, where they run on the writes of every mutation, also of those built without `wrapDB`, and of the writes of other triggers unless one is `trigger(fn, { nested: false })`: check what else writes to their tables" : ""}. ` +
         `${users.length ? `${users.join(", ")} import${users.length === 1 ? "s" : ""} it: what ${users.length === 1 ? "it calls" : "they call"} there is taken as not known, and stays as it was, \`await\` included. ` : ""}` +
-        "This is a fault of the codemod, not of your code: report it with the error, or change what it fails on and run the codemod again",
+        (error.startsWith(NO_PARSE) ? "Correct it, and run the codemod again" : "This is a fault of the codemod, not of your code: report it with the error, or change what it fails on and run the codemod again"),
     });
     if (/better-?auth/i.test(text)) auth.config?.close(`what ${from ?? f} has of Better Auth, which was not converted`, "tables");
   }
@@ -413,6 +420,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => {
     a.reportBlocked();
     streamItems(a);
+    heldBuildersItems(a);
     triggersItem(a);
     stateReadsItems(a);
     dbUsesItem(a);

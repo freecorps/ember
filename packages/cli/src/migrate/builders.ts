@@ -24,7 +24,7 @@
 import ts from "typescript";
 import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { replacedMember } from "./own-ctx.ts";
-import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
+import { BUILDERS, CUSTOM_BUILDERS, isServerModule, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
 import { keepsData, statesOf, type BuilderStates, type State } from "./states.ts";
 import { isOwn, isTest } from "./references.ts";
@@ -291,6 +291,8 @@ export interface OtherUse {
   at: ts.Node;
   kind: BuilderKind;
   builder?: ts.CallExpression;
+  /** It is a module that has builders, and not one of them. */
+  isWhole?: true;
 }
 const others = new WeakMap<Analysis, readonly OtherUse[]>();
 /**
@@ -302,7 +304,6 @@ export function otherUses(a: Analysis): readonly OtherUse[] {
   if (hit) return hit;
   const out: OtherUse[] = [];
   const seen = new Set<ts.Node>();
-  const isServer = (module: string) => module === "convex/server" || /(^|\/)_generated\/server(\.js)?$/.test(module);
   const follow = (value: ts.Node, kind: BuilderKind, builder?: ts.CallExpression): void => {
     if (seen.has(value)) return;
     seen.add(value);
@@ -327,19 +328,46 @@ export function otherUses(a: Analysis): readonly OtherUse[] {
     if (calls?.every((c) => c)) return calls.forEach((c) => follow(c!, kind, c));
     lost();
   };
+  /** The builder of Convex that a name, or `lib.query` of a module, is, through the app's own barrels. */
+  const kindOf = (e: ts.Expression): BuilderKind | undefined => ofServer(a.exportOf(e));
+  const ofServer = (from: { module: string; name: string } | undefined): BuilderKind | undefined => (from && isServerModule(from.module) && Object.hasOwn(BUILDERS, from.name) ? BUILDERS[from.name] : undefined);
+  /** Whether a module has them: `_generated/server`, or one of the app that exports some again. */
+  const hasBuilders = (spec: ts.Expression | undefined, depth = 0): boolean => {
+    if (!spec || !ts.isStringLiteralLike(spec)) return false;
+    if (isServerModule(spec.text)) return true;
+    const all = depth > 32 ? undefined : a.moduleOf(spec)?.statements.filter(ts.isExportDeclaration);
+    return !!all?.some((s) => (!s.exportClause ? hasBuilders(s.moduleSpecifier, depth + 1) : ts.isNamedExports(s.exportClause) && s.exportClause.elements.some((x) => ofServer(a.originOf(spec, x.name.text)))));
+  };
+  /** The module that a name is the whole of. */
+  const nsOf = (d: ts.Declaration | undefined): ts.Expression | undefined => (d && ts.isNamespaceImport(d) ? d.parent.parent.moduleSpecifier : undefined);
+  /** It goes somewhere whole: what is called of it there is not known. */
+  const whole = (at: ts.Node) => void out.push({ at, kind: "mutation", isWhole: true });
   const visit = (n: ts.Node): void => {
-    if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
+    if (ts.isImportDeclaration(n) || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
+    if (ts.isExportDeclaration(n)) {
+      const c = n.exportClause;
+      if (n.isTypeOnly || !c) return;
+      // `export * as server from "./_generated/server"`, and `export { server }` of one that is imported.
+      const isWhole = ts.isNamespaceExport(c) ? hasBuilders(n.moduleSpecifier) : !n.moduleSpecifier && c.elements.some((x) => !x.isTypeOnly && hasBuilders(nsOf(a.checker.getExportSpecifierLocalTargetSymbol(x)?.declarations?.[0])));
+      return isWhole ? whole(n) : undefined;
+    }
+    if (ts.isImportEqualsDeclaration(n)) {
+      // `import read = server.query`, `import server = require("./_generated/server")`. (Not `import Ctx = server.QueryCtx`.)
+      const r = n.moduleReference;
+      const isModule = ts.isExternalModuleReference(r);
+      const spec = isModule ? r.expression : nsOf(a.symbolOf(ts.isIdentifier(r) ? r : r.left)?.declarations?.[0]);
+      if (!n.isTypeOnly && spec && (isModule || ts.isIdentifier(r) ? hasBuilders(spec) : ofServer(a.originOf(spec, r.right.text)))) whole(n);
+      return;
+    }
+    // `await import("./_generated/server")`.
+    if (ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require")) && hasBuilders(n.arguments[0])) whole(n);
     if (ts.isIdentifier(n) && !isDeclaredName(n) && !isMemberName(n)) {
-      const from = a.exportOf(n);
-      const kind = from && isServer(from.module) ? BUILDERS[from.name] : undefined;
-      if (kind) follow(n, kind);
-      const ns = a.symbolOf(n)?.declarations?.[0];
-      if (ns && ts.isNamespaceImport(ns) && ts.isStringLiteral(ns.parent.parent.moduleSpecifier) && isServer(ns.parent.parent.moduleSpecifier.text)) {
-        const p = n.parent;
-        const of = ts.isPropertyAccessExpression(p) && p.expression === n ? BUILDERS[p.name.text] : undefined;
-        if (of) follow(p, of);
-        else if (!ts.isPropertyAccessExpression(p) && !ts.isQualifiedName(p)) out.push({ at: n, kind: "mutation" });
-      }
+      const p = n.parent;
+      const spec = nsOf(a.symbolOf(n)?.declarations?.[0]);
+      const member = spec && ts.isPropertyAccessExpression(p) && p.expression === n ? p : undefined;
+      const kind = kindOf(member ?? n);
+      if (kind) follow(member ?? n, kind);
+      else if (spec && !member && hasBuilders(spec)) whole(n);
     }
     ts.forEachChild(n, visit);
   };
@@ -535,7 +563,7 @@ export function onlyDecl(a: Analysis, id: ts.Identifier): ts.Declaration | undef
   return s?.declarations?.length === 1 ? s.declarations[0] : undefined;
 }
 function targetOf(a: Analysis, id: ts.Node): ts.Symbol | undefined {
-  const s = a.symbolOf(ts.isIdentifier(id) && ts.isShorthandPropertyAssignment(id.parent) ? id.parent : id);
+  const s = a.symbolOf(id);
   return s && s.flags & ts.SymbolFlags.Alias ? a.checker.getAliasedSymbol(s) : s;
 }
 /** The initializer of the `const` of the app a name refers to. */
@@ -661,7 +689,7 @@ export function triggerReads(a: Analysis, fn: FnNode, at = 0, seen = new Set<str
   const param = a.checker.getSymbolAtLocation(p.name);
   const visit = (n: ts.Node): void => {
     if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
-    if (ts.isIdentifier(n) && n !== p.name && !isMemberName(n) && a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === param) {
+    if (ts.isIdentifier(n) && n !== p.name && !isMemberName(n) && a.symbolOf(n) === param) {
       const x = outer(n);
       const up = x.parent;
       if (ts.isPropertyAccessExpression(up) && up.expression === x) return void (given(up.name.text) || out.push(up.name.text));
@@ -1079,7 +1107,7 @@ class Reader {
       if (isIdentityCall(n)) this.identities.add(n);
       if (n.kind === ts.SyntaxKind.ThisKeyword) this.reasons.add(HOW.calls("this"));
       if (ts.isIdentifier(n) && !isMemberName(n) && !isDeclaredName(n)) {
-        const s = this.a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n);
+        const s = this.a.symbolOf(n);
         const p = s && ctx.get(s);
         if (p) this.use(fn, n, p);
         else this.name(n);
@@ -1118,7 +1146,7 @@ class Reader {
       this.lose(at.parent, 60);
     };
     if (this.values.has(id)) return;
-    const s = this.a.symbolOf(ts.isShorthandPropertyAssignment(id.parent) ? id.parent : id);
+    const s = this.a.symbolOf(id);
     let fires: Fires = this.fires || (!!s && this.firing.get(s)) || false;
     // `triggers.wrapDB(ctx)` is `ctx`, and what is written through it fires them.
     if (ts.isCallExpression(p) && p.arguments[0] === at && this.a.isWrapDB(p)) {
@@ -1293,9 +1321,9 @@ function declaredArgs(a: Analysis, e: ts.Expression | undefined): { names: strin
   const names = literalNames(a, e);
   if (names) return { names };
   const x = skipOuter(e);
-  if (!ts.isIdentifier(x)) return undefined;
   const helper = helperArgs(a, x);
   if (helper) return { names: helper.names };
+  if (!ts.isIdentifier(x)) return undefined;
   const init = constantOf(a, x);
   const own = init && usesOf(a, x)?.every((u) => isRead(u)) ? literalNames(a, init) : undefined;
   return own ? { names: own, constant: x.text } : undefined;
@@ -1320,7 +1348,7 @@ function readsArgs(a: Analysis, fn: FnNode, beyond: (name: string) => boolean, n
   const param = a.checker.getSymbolAtLocation(name);
   let other = false;
   const visit = (n: ts.Node): void => {
-    if (ts.isIdentifier(n) && n !== name && !isMemberName(n) && a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === param) {
+    if (ts.isIdentifier(n) && n !== name && !isMemberName(n) && a.symbolOf(n) === param) {
       const x = outer(n);
       const up = x.parent;
       if (ts.isPropertyAccessExpression(up) && up.expression === x) other ||= beyond(up.name.text) || isAssigned(up) || ts.isDeleteExpression(outer(up).parent);
@@ -1447,7 +1475,7 @@ export function freshName(a: Analysis, name: string, moved: readonly ts.Node[], 
   const visit = (n: ts.Node, of: ts.Node): void => {
     // Not one it declares itself (`(ctx) => ...`).
     if (ts.isIdentifier(n) && !isMemberName(n)) {
-      const d = a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n)?.declarations;
+      const d = a.symbolOf(n)?.declarations;
       if (!d?.length || d.some((x) => x.getSourceFile() !== of.getSourceFile() || x.pos < of.pos || x.end > of.end)) used.add(n.text);
     }
     ts.forEachChild(n, (x) => visit(x, of));

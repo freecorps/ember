@@ -33,6 +33,12 @@ export type EmberErrorCode =
   | "StorageError"
   /** `ctx.tokens` without `EMBER_TOKEN_SECRET`, or with one shorter than 32 bytes (#248). */
   | "TokenSecretMissing"
+  /** `ctx.directory` in a public action, also when a cron or the scheduler runs it (#248). */
+  | "DirectoryForbidden"
+  /** `ctx.directory` in an environment whose shard catalog is not bucketed: global indexes live in its buckets (#248). */
+  | "DirectoryLayoutMissing"
+  /** `ctx.directory` without `EMBER_DIRECTORY_SECRET` (#248). */
+  | "DirectorySecretMissing"
   /** A query run offline (on a client replica) used something only the server has: aggregates, ctx.db.sql, files. */
   | "OfflineUnsupported"
   /** `ctx.sql` used without `defineSchema({ privateSql })`, or naming a schema table or an Ember internal. */

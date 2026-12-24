@@ -181,9 +181,73 @@ export class Database {
       for (const d of own.sees) all.sees.add(d);
       for (const y of own.runs) seen.add(y); // (a `Set` goes on to what is added)
     }
+    const left = this.leftBy(n, seen);
+    if (left.size) {
+      const isLost = (d: Held): boolean => typeof d !== "string" && (left.has(d) || (ts.isParameter(ownerOf(d)) && left.has(ownerOf(d).parent)));
+      for (const [d, how] of [...all.changes]) if (isLost(d)) this.toMaker(n, d as ts.Node, how, all.changes);
+      if ([...all.sees].some(isLost)) all.sees.add("any");
+    }
     this.given(n, all.changes, seen);
     this.known.set(n, all);
     return all;
+  }
+  /**
+   * The functions that one of `seen` was made in, and is called from outside of: `hit` of `const { hit } = makeHits(LOG)`,
+   * `h.hit`, `all.get(id).hit`. What such a function names of the parameters of the one that made it (`at`), or of its
+   * `this`, was given by a call that is not known here: a call of the maker in `seen` may be another.
+   */
+  private leftBy(n: ts.Node, seen: ReadonlySet<ts.Node>): ReadonlySet<ts.Node> {
+    const out = new Set<ts.Node>();
+    for (const in_ of seen)
+      for (const { f } of this.ownOf(in_).calls) {
+        for (let by = f.parent; !ts.isSourceFile(by) && !this.isIn(n, by) && !this.isIn(in_, by); by = by.parent) if (ts.isFunctionLike(by) && !out.has(by) && !this.isHandedTo(f, in_)) out.add(by);
+      }
+    return out;
+  }
+  /**
+   * What is changed of `d`, a parameter of a function that `n` is not in, is changed of what the calls of that function give
+   * it (`const load = userLoader(ctx, reads)`), when all of them are seen, and give it what is at module level or of a
+   * function that `n` is in. Else it may be anything. `d` stays too: the other functions made with this one have it.
+   */
+  private toMaker(n: ts.Node, d: ts.Node, how: string, changes: Map<Held, string>): void {
+    const to = new Map<Held, string>();
+    const done = new Set<ts.Node>();
+    const up = (x: ts.Node, as: string): boolean => {
+      const v = ownerOf(x);
+      const f = ts.isParameter(v) ? v.parent : undefined;
+      const calls = f && x === v && !done.has(x) && isFnNode(f) ? this.a.callsOf(f) : null;
+      done.add(x);
+      return !!f && !!calls?.length && calls.every((y) => {
+        const given = this.targets(y.expression)?.includes(f as FnNode) ? this.argsOf({ f: f as FnNode, x: y }, v as ts.ParameterDeclaration) : [];
+        return given.length > 0 && given.every((e) => {
+          const of = new Map<Held, string>();
+          if (e && ts.isExpression(e)) this.changed(e, as, of, e, true);
+          return of.size > 0 && [...of].every(([z, by]) => {
+            if (typeof z === "string") return false;
+            const g = this.fnAround(z);
+            if (g && !this.isIn(n, g)) return up(z, by);
+            change(to, z, by);
+            return true;
+          });
+        });
+      });
+    };
+    const isKnown = up(d, how);
+    changes.delete(d as Held);
+    if (!isKnown) changes.set("any", "");
+    for (const [z, by] of to) change(changes, z, by);
+    change(changes, d as Held, how);
+  }
+  /** The function that has the parameter, the variable or the `this`. */
+  private fnAround(d: ts.Node): ts.Node | undefined {
+    let f = isRuns(d) ? d : d.parent;
+    while (!ts.isSourceFile(f) && !ts.isFunctionLike(f) && !ts.isClassLike(f)) f = f.parent;
+    return ts.isSourceFile(f) ? undefined : f;
+  }
+  /** `each(rows, (row) => at.push(row))`: written in the call of the function that `body` is of, which calls it while the call runs. */
+  private isHandedTo(f: ts.Node, body: ts.Node): boolean {
+    const x = outerOf(f as ts.Expression);
+    return ts.isCallExpression(x.parent) && x.parent.expression !== x && !!this.targets(x.parent.expression)?.some((g) => g.body === body);
   }
   /** What is changed of a parameter of a function in `seen` is changed of what its calls there give it. */
   private given(n: ts.Node, changes: Map<Held, string>, seen: ReadonlySet<ts.Node>): void {
@@ -341,6 +405,8 @@ export class Database {
       if (ts.isHeritageClause(x) && x.token === ts.SyntaxKind.ExtendsKeyword) return x.types.forEach((y) => visit(y.expression));
       if (ts.isExpressionWithTypeArguments(x)) return visit(x.expression); // (`tools.id<string>`)
       if (ts.isTypeNode(x) || ts.isInterfaceDeclaration(x) || ts.isTypeAliasDeclaration(x) || ts.isTypeParameterDeclaration(x) || (ts.isToken(x) && !STILL.has(x.kind) && x.parent && !ts.isExpression(x))) return; // (`async`, `?.`, `=>`: no code)
+      const memo = this.memoOf(x);
+      if (memo) return memo.forEach(visit);
       if (ts.isCallExpression(x) || ts.isNewExpression(x)) this.call(x, own, n, all);
       else if (ts.isDeleteExpression(x)) this.write(x.expression, "", own, n, all);
       else if (ts.isPrefixUnaryExpression(x) || ts.isPostfixUnaryExpression(x)) {
@@ -388,6 +454,25 @@ export class Database {
     };
     visit(n);
     return own;
+  }
+
+  /**
+   * `cache.get(id)`, `cache.set(id, load(ctx, id))`, `pending ??= load(ctx)`: of a cache or a variable that caches.ts and
+   * held.ts follow, and that one load alone fills. Whoever asks first starts that load, and all get what it gives, so it does
+   * not show who did: what is done there is what the key and the load do.
+   */
+  private memoOf(x: ts.Node): ts.Expression[] | undefined {
+    const { caches, held } = this.a;
+    const c = caches.usedBy(x);
+    if (c && !held.isMemo(c)) return undefined;
+    if (ts.isCallExpression(x)) return c && [...x.arguments];
+    if (ts.isPropertyAccessExpression(x)) return c && [x.expression];
+    if (ts.isBinaryExpression(x)) {
+      const to = skipOuter(x.left);
+      if (c) return [(to as ts.PropertyAccessExpression).expression, x.right];
+      return writeOf(to) !== undefined && ts.isIdentifier(to) && held.isMemo(this.a.declOf(to)) ? [x.right] : undefined;
+    }
+    return ts.isIdentifier(x) && held.isMemo(this.a.declOf(x)) ? [] : undefined;
   }
 
   // ------------------------------------------------------------------------------- what runs where no call names it
@@ -857,6 +942,8 @@ export class Database {
   private targets(callee: ts.Expression): FnNode[] | undefined {
     const x = skipOuter(callee);
     const f = this.functionOf(x);
+    const handed = f ? undefined : this.a.handedTo(x); // (`fn(x)`, of a function that is given it by all that call it)
+    if (handed?.length) return handed;
     if (!f?.body || this.a.declaredAs(ts.isPropertyAccessExpression(x) ? x.name : x).length > 1) return undefined;
     if (!ts.isPropertyAccessExpression(x) || this.isSuper(x.expression) || ts.isFunctionDeclaration(f)) return [f];
     const hit = this.behind.get(x);
@@ -1045,6 +1132,7 @@ export class Database {
       else if (f) all();
     }
     if (ts.isCallExpression(x) && this.a.promiseStatic(x)) this.list(x.arguments[0], own);
+    if (ts.isCallExpression(x) && a.asyncMapOf(x)) return this.over(x.arguments[0]!, own, all); // (it calls what it is given)
     if (isFnNode(callee) || a.importOf(callee)?.module === "convex/values") return; // (walked; `new ConvexError(...)`)
     const fs = ts.isCallExpression(x) ? this.targets(callee) : undefined;
     if (fs) {
@@ -1643,11 +1731,14 @@ export class Database {
   /**
    * What `each`, that runs for every element of a list, does with a row that another element may write: a query of a table
    * that it also writes, or a `get` or a write by an id that is not the element, nor its own `_id` (`line.product`: two
-   * lines may have one). The elements read before any of them wrote, and now each sees the ones before it.
+   * lines may have one). The elements read before any of them wrote, and now each sees the ones before it. One of each
+   * function that `each` is given to call (`(x) => fn(x)`). `isItem`: its first parameter is the element.
    */
-  sharedRead(each: FnNode): SharedRow | undefined {
+  sharedRead(each: FnNode, isItem = true, asked = new Set<FnNode>()): SharedRow[] {
     const { writes } = this.of(each.body!);
-    if (!writes.size || this.isOneTurn(each)) return undefined;
+    if (!writes.size || asked.has(each) || this.isOneTurn(each)) return [];
+    asked.add(each);
+    const hits: SharedRow[] = [];
     let hit: SharedRow | undefined;
     const seen = new Set<FnNode>();
     const run = (f: FnNode, items: ReadonlySet<ts.Node>): void => {
@@ -1678,7 +1769,7 @@ export class Database {
             const to = new Set<ts.Node>();
             paramsOf(g).forEach((p, i) => !p.dotDotDotToken && isMine(n.arguments[i]) && rowIn(p, to));
             run(g, to);
-          }
+          } else if (!segs) for (const h of this.a.handedTo(n.expression) ?? []) if (h.body) hits.push(...this.sharedRead(h, isMine(n.arguments[0]), asked));
         }
         ts.forEachChild(n, visit);
       };
@@ -1686,9 +1777,9 @@ export class Database {
     };
     const items = new Set<ts.Node>();
     const row = paramsOf(each)[0];
-    if (row) rowIn(row, items);
+    if (row && isItem) rowIn(row, items);
     run(each, items);
-    return hit;
+    return hit ? [...hits, hit] : hits;
   }
 }
 /** `row`, or `_id` of `{ _id, ...rest }`. */

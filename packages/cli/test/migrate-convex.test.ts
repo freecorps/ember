@@ -126,7 +126,7 @@ describe("ember migrate convex: the fixture app", () => {
   it("runs the converted functions in emberTest", async () => {
     const load = async (p: string) => (await import(pathToFileURL(join(out, p)).href)) as Record<string, unknown>;
     const schema = (await load("schema.ts")).default as SchemaDefinition<GenericTables, GenericShards>;
-    const modules = { notes: await load("notes.ts"), files: await load("files.ts"), jobs: await load("jobs.ts"), maintenance: await load("maintenance.ts"), patterns: await load("patterns.ts"), twins: await load("twins.ts"), triggers: await load("triggers.ts") };
+    const modules = { notes: await load("notes.ts"), files: await load("files.ts"), jobs: await load("jobs.ts"), maintenance: await load("maintenance.ts"), caches: await load("caches.ts"), patterns: await load("patterns.ts"), twins: await load("twins.ts"), triggers: await load("triggers.ts") };
     const t = emberTest({ schema, modules });
     const { teamId } = await t.run((ctx) => {
       const userId = ctx.db.insert("users", { name: "Ana", tokenIdentifier: "ana" });
@@ -159,6 +159,20 @@ describe("ember migrate convex: the fixture app", () => {
     expect(await t.mutation(api.patterns.settle, { id: id2 })).toEqual({ body: "second", missing: null, writes: 1 });
     expect(await t.run((ctx) => (ctx.db.get(id2) as { views: bigint }).views)).toBe(0n);
     expect(await t.run((ctx) => ctx.db.query("audit").collect().filter((a) => a.op === "settle").length)).toBe(1);
+
+    // caches.ts (#238 item 6): a missing row is read once and remembered as missing, the cache of a call answers what it
+    // read first (after a write too), and a cache keyed by `ctx` starts empty in the next call.
+    const authorId = (await t.run((ctx) => ctx.db.query("users").first()))!._id as string;
+    const gone = await t.run((ctx) => {
+      const id = ctx.db.insert("users", { name: "Gone", tokenIdentifier: "gone" });
+      ctx.db.delete(id);
+      return id;
+    });
+    expect(await t.query(api.caches.authorNames, { ids: [authorId, gone, authorId, gone] })).toEqual({ names: ["Ana", null, "Ana", null], again: ["Ana", null, "Ana", null], reads: 2, sameTeam: true });
+    expect(await t.query(api.caches.lengths, { ids: [id2, id2] })).toEqual({ all: [6, 6], kept: 1, head: "not asked" });
+    expect(await t.query(api.caches.lengths, { ids: [], first: id2 })).toMatchObject({ head: "second" });
+    expect(await t.mutation(api.caches.renameTwice, { id: id2 })).toEqual({ before: "second", after: "second", stored: "second!", same: true });
+    expect(await t.mutation(api.caches.renameTwice, { id: id2 })).toMatchObject({ before: "second!", stored: "second!!" });
 
     const fail = async (p: Promise<unknown>) => {
       try {

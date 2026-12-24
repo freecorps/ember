@@ -30,6 +30,11 @@ const JOBS: Record<string, Omit<Job, "name">> = {
   "lost writes": { ...one, budget: { mutate: 3, snap: 1, lose: 1, late: 1 } },
   "lost writes, build": { ...one, budget: { mutate: 3, snap: 1, lose: 1, build: 1 } },
   "lost writes, two rows, build": { ...one, rows: 2, start: "bookmarked", budget: { mutate: 3, lose: 1, build: 1 } },
+  // A shard that lost the proof of an open layout, and gets it back.
+  "closed, late": { ...one, budget: { mutate: 3, late: 1, snap: 1, close: 1 } },
+  "closed twice, move": { ...two, budget: { mutate: 2, close: 2 } },
+  "closed, build, crash": { ...one, budget: { mutate: 2, close: 1, build: 1, crash: 1 } },
+  "closed, two shards": { ...one, sources: 2, budget: { mutate: 2, close: 1 } },
   // A bucket that lost its data.
   "wipe, late": { ...one, budget: { mutate: 2, late: 1, wipe: 1 } },
   "wipe, move, crash, fail": { ...two, budget: { mutate: 2, wipe: 1, crash: 1, fail: 1 } },
@@ -94,10 +99,13 @@ const SEEDS: Record<Bug, [job: string, breaks: RegExp]> = {
   "old-calls-count": ["remove, late", /^[279]:/],
   "lookup-ignores-since": ["remove, rollback", /^4:/],
   "held-back-drops-owed": ["forget, two rows, rollback", /^[24]:/],
+  "held-back-resent": ["forget, two rows, rollback", LIVELOCK],
   "epochs-start-at-one": ["forget, two rows, late", /^[24]:/],
   "resend-keeps-epochs": ["lost writes, two rows, build", /^2:/],
   "job-widened-keeps-cursor": ["first build, two pages, wipe, build", /^4:/],
   "restore-known-buckets-only": ["restore twice, late", /^2:/],
+  "closed-for-good": ["closed, late", /^[27]:/],
+  "closed-is-no-break": ["closed, late", /^[247]:/],
 };
 
 /** The jobs of more than about 10,000 states take a process each; the rest, and the seeds, share the first group. */
@@ -116,6 +124,8 @@ const HEAVY = [
   "forget, build, two shards",
   "restore, build, two indexes",
   "first build, two pages, wipe, build",
+  "closed, late",
+  "closed twice, move",
 ];
 const GROUPS: string[][] = [Object.keys(JOBS).filter((j) => !HEAVY.includes(j)), ...HEAVY.map((j) => [j])];
 
