@@ -29,6 +29,12 @@ export function renderReport(r: Omit<ClientResult, "report">): string {
   };
   out.push("## Needs a decision", "", ...(manual.length ? list(manual, "[ ] ") : ["Nothing."]), "");
   if (review.length) out.push("## To review", "", ...list(review, ""), "");
+  if (r.holds) {
+    out.push("## What holds the app on the compat package", "");
+    if (!r.holds.length) out.push("Nothing of these files.");
+    for (const { reason, names } of r.holds) out.push(`- ${names.map((n) => `${n.name === "*" ? `\`${n.module}\` as a whole` : `\`${n.name}\``} (${plural(n.files, "file")})`).join(", ")}: ${reason}.`);
+    out.push("");
+  }
   if (r.files.length) out.push("## Files", "", ...r.files.map((f) => `- \`${f.file}\`: ${plural(f.imports, "import")}`), "");
   out.push("## Next steps", "", "1. Install the packages above.", "2. Type-check the clients: a name that did not move, and a function whose caller has to name its shard, are type errors.", "3. Give the clients the address of the Ember app.", "4. Remove `convex` once nothing imports it.", "");
   return out.join("\n");

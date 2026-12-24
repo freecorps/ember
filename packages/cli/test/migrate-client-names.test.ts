@@ -3,7 +3,7 @@
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, test } from "vitest";
-import { BACKEND, LEFT, MODULES } from "../src/migrate-client/names.ts";
+import { BACKEND, COMPAT, HOLDS, LEFT, MODULES, NATIVE } from "../src/migrate-client/names.ts";
 
 const at = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const OURS: Record<string, string> = Object.fromEntries(Object.entries(MODULES).map(([m, { to }]) => [m, to]));
@@ -20,6 +20,7 @@ const file = (specifier: string) => {
   return hit.resolvedFileName;
 };
 const files = new Map<string, string>([...Object.entries(OURS).map(([m, to]) => [`ours ${m}`, file(to)] as const), ...Object.entries(THEIRS).map(([m, f]) => [`theirs ${m}`, f] as const), ["theirs @convex-dev/react-query", file("@convex-dev/react-query")] as const]);
+for (const [m, { to }] of Object.entries(NATIVE)) files.set(`native ${m}`, file(to));
 const program = ts.createProgram([...files.values()], options);
 const checker = program.getTypeChecker();
 const names = (key: string) => checker.getExportsOfModule(checker.getSymbolAtLocation(program.getSourceFile(files.get(key)!)!)!).map((s) => s.name);
@@ -52,4 +53,19 @@ test("each entry of `convex` moves, or stays with a reason", async () => {
   const entries = Object.keys(exports).flatMap((e) => (e === "." || e === "./package.json" ? [] : [`convex/${e.slice(2)}`]));
   expect(entries.length).toBeGreaterThan(5);
   expect(entries.filter((e) => !MODULES[e] && !LEFT.some(([re]) => re.test(e)))).toEqual([]);
+});
+
+describe("--native", () => {
+  const compat = Object.entries(MODULES).filter(([, { to }]) => to.startsWith(COMPAT));
+
+  test.each(Object.keys(NATIVE))("what moves from %s is on the compat package's list, and in Ember's own package", (module) => {
+    const { names: moves } = NATIVE[module]!;
+    expect([...moves].filter((n) => !MODULES[module]!.names.has(n) || !names(`native ${module}`).includes(n))).toEqual([]);
+  });
+
+  test("every other name stays for one reason, and each reason is of names that stay", () => {
+    const stays = compat.flatMap(([m, { names: all }]) => [...all].filter((n) => !NATIVE[m]?.names.has(n)));
+    const said = HOLDS.flatMap(([all]) => [...all]);
+    expect([...new Set(stays)].sort()).toEqual([...said].sort());
+  });
 });

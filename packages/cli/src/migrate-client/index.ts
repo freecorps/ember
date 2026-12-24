@@ -9,6 +9,7 @@ import ts from "typescript";
 import { CLI_ROOT } from "../source.ts";
 import { type ClientOptions, findLayout, inside, type Layout, moduleOf, posix, readJson, Resolver, type Through } from "./find.ts";
 import { MODULES } from "./names.ts";
+import { type Holds, planNative } from "./native.ts";
 import { renderReport } from "./report.ts";
 import { applyEdits, type Context, type Edit, type FileResult, type Finding, rewriteFile } from "./rewrite.ts";
 
@@ -32,6 +33,8 @@ export interface ClientResult {
   convexDir: string;
   emberDir: string;
   dryRun: boolean;
+  /** `--native`: what holds the app on the compat package. */
+  holds?: Holds;
   report: string;
 }
 
@@ -50,7 +53,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   if (!options.dryRun && !existsSync(join(emberDir, "_generated")))
     throw new Error(`${posix(relative(cwd, join(emberDir, "_generated")))} is not there. The clients import from it: run \`ember migrate convex\` and \`ember codegen\` first (--dry-run and --check work without it)`);
   const resolver = new Resolver(layout);
-  const cx: Context = { resolver, uploads: uploadFunctions(layout), harnesses: resolver.harnesses() };
+  const cx: Context = { resolver, uploads: uploadFunctions(layout), harnesses: resolver.harnesses(), ...(options.native && { native: true }) };
   const name = (path: string) => posix(relative(cwd, path));
 
   const findings: Finding[] = [];
@@ -76,6 +79,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   const otherApp = (path: string) => others.has(resolver.packageJson(path));
 
   const tests = testsOfFunctions(read);
+  const native = options.native ? planNative(read.filter(({ path, r }) => r.native && !otherApp(path) && !tests.has(path)), name) : undefined;
   /** What imports go through on their way to the Convex folder, with how many do. */
   const through = new Map<string, Through & { imports: number; files: Set<string> }>();
   const olds = new Set<string>();
@@ -98,7 +102,8 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       if (!types) p.stays.add(t.name);
     }
     const config = JS_CONFIG.test(posix(path));
-    for (const n of r.needs) p.needs.add(n);
+    const { edits, needs, imports } = native?.plans.get(path) ?? { ...r, imports: r.edits.length };
+    for (const n of needs) p.needs.add(n);
     for (const m of r.moved) p.moved.add(m);
     if (!config) for (const m of r.stayed) if (TALKS.test(m)) p.stays.add(m);
     for (const [w, line] of r.wrappers) {
@@ -107,13 +112,13 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       p.stays.add(w);
     }
     if (config) r.findings.push(...inConfig(source, LINT_CONFIG.test(posix(path)) ? "review" : "manual"));
-    const old = r.needs.size ? resolver.ignoresExports(path) : undefined;
+    const old = needs.size ? resolver.ignoresExports(path) : undefined;
     if (old && !olds.has(old)) findings.push({ file: name(old), line: 1, severity: "manual", code: "config", message: "its `moduleResolution` does not read the `exports` of a package, and `tsc` finds no module of Ember's: set it to `bundler`" });
     if (old) olds.add(old);
     findings.push(...r.findings.sort((a, b) => a.line - b.line).map((f) => ({ file: name(path), ...f })));
-    if (!r.edits.length) continue;
-    files.push({ file: name(path), imports: r.edits.length });
-    out.push({ path, text: applyEdits(source, r.edits) });
+    if (!edits.length) continue;
+    files.push({ file: name(path), imports });
+    out.push({ path, text: applyEdits(source, edits) });
   }
   for (const path of layout.other) {
     if (otherApp(path)) continue;
@@ -158,6 +163,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
     convexDir: name(convexDir) || ".",
     emberDir: name(emberDir) || ".",
     dryRun: !!options.dryRun,
+    ...(native && { holds: native.holds }),
   };
   return { ...result, report: renderReport(result) };
 }

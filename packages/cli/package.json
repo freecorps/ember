@@ -61,6 +61,7 @@
     "@convex-dev/react-query": "0.1.0",
     "@freecorps/ember-agent": "workspace:*",
     "@freecorps/ember-convex-compat": "workspace:*",
+    "@freecorps/ember-react": "workspace:*",
     "@freecorps/ember-dashboard": "workspace:*",
     "@freecorps/ember-expo-updates": "workspace:*",
     "@freecorps/ember-migrations": "workspace:*",

@@ -533,7 +533,9 @@ describe("the run", () => {
       expect(JSON.parse(readFileSync(join(cwd, "r.json"), "utf8"))).toMatchObject({ files: [{ file: "src/a.tsx", imports: 2 }], findings: [] });
       expect(readFileSync(report, "utf8")).toContain("`package.json` got `@freecorps/ember-convex-compat`");
       expect(migrateClientCommand([...args, "--check"])).toBe(0);
-      expect(() => migrateClientCommand(["convex-client", "--native"])).toThrow("not there yet");
+      commit(cwd);
+      expect(migrateClientCommand([...args, "--native", "--json", join(cwd, "r.json")])).toBe(0);
+      expect(JSON.parse(readFileSync(join(cwd, "r.json"), "utf8"))).toHaveProperty("holds");
       expect(() => migrateClientCommand(["convex-client", "src"])).toThrow("usage");
     } finally {
       for (const m of [log, error, at]) m.mockRestore();

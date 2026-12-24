@@ -19,6 +19,8 @@ export interface ClientOptions {
   dryRun?: boolean;
   /** Edits files with uncommitted changes too, and files that git does not know. */
   force?: boolean;
+  /** Moves the names that Ember's own packages have the same there, in place of the compat package. */
+  native?: boolean;
 }
 
 export interface Layout {
