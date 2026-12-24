@@ -20,6 +20,8 @@ export default defineAuth({
   ],
   ember: {
     claims: ({ user }) => ({ platformRole: ((user as { platformRole?: string | null }).platformRole ?? null) as string | null }),
+    // Not in the copies below: an organization's functions need not know who works for the platform.
+    hiddenUserFields: ["platformRole"],
     // Each organization's Better Auth rows (organization, members, invitations, teams, and its members' users) are
     // copied into the shard `org:<organizationId>` as read-only `auth:*` tables: functions there check membership with
     // a local read (ember/orgs.ts).
