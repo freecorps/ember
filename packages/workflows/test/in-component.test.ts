@@ -39,3 +39,13 @@ test("in a component: the workflow, its steps and onComplete are the component's
   expect(await t.run((ctx) => ctx.runQuery(unsafeRef<"query">("@outer/lib:names"), { id }))).toEqual(["lib:mut", "lib:read", "lib:act", "the app's"]);
   expect(await ran("lib:start")).toEqual(["app flow", "app mutation", "app query", "app action", "app done: success"]);
 });
+
+test("in a component: a workflow started before the upgrade goes on whole with what it was started with", async () => {
+  const outer = defineComponent({ name: "outer", functions: { lib: lib("component") } }).use(workflows);
+  const t = emberTest({ schema: defineSchema({ tables: {} }), modules: { lib: lib("app") }, app: defineApp().use(outer) });
+  seen.length = 0;
+  // Its row, as `start` in the component wrote it: bare handles, which are the app's functions.
+  await t.run((ctx) => ctx.runMutation(unsafeRef<"mutation">("&@outer/@workflows/lib:start"), { driver: "&lib:flow", args: {}, onComplete: "&lib:done" }));
+  await t.finishScheduled();
+  expect([...new Set(seen)]).toEqual(["app flow", "app mutation", "app query", "app action", "app done: success"]);
+});

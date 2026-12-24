@@ -55,3 +55,18 @@ test("in a component: what an abort leaves to seal is sealed by the component's 
   expect([...new Set(await send("@outer/lib:send", { abort: true }))]).toEqual(["component key"]);
   expect([...new Set(await send("lib:send", { abort: true }))]).toEqual(["app key"]);
 });
+
+test("in a component: a reply asked for before the upgrade stays as it was, since its stored action is the app's, which does not have the message", async () => {
+  const outer = defineComponent({ name: "outer", functions: { lib: lib("component") } }).use(agent);
+  const t = emberTest({ schema: defineSchema({ tables: {} }), modules: { lib: lib("app") }, app: defineApp().use(agent).use(outer) });
+  const inner = "&@outer/@agent/lib:";
+  const mutate = (fn: string, args = {}) => t.run((ctx) => ctx.runMutation(unsafeRef<"mutation">(fn), args));
+  const threadId = (await mutate(`${inner}createThread`, {})) as string;
+  // Its row, as `sendMessage` in the component wrote it: bare handles, which are the app's functions.
+  const { responseId: messageId } = (await mutate(`${inner}send`, { threadId, prompt: { parts: [{ type: "text", text: "hi" }] }, generate: { action: "&lib:generate", onUsage: "&lib:usage" } })) as { responseId: string };
+  const status = async () => ((await t.run((ctx) => ctx.runQuery(unsafeRef<"query">(`${inner}getMessage`), { messageId }))) as { status: string }).status;
+  await t.finishScheduled();
+  expect([seen, await status()]).toEqual([[], "pending"]); // it was never answered: neither function changes halfway
+  await mutate(`${inner}abort`, { threadId });
+  expect(await status()).toBe("aborted");
+});

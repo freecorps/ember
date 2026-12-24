@@ -57,6 +57,8 @@ ember migrations cancel migrations:addPlan --all
 - Starting a running migration changes nothing, unless its job is over without it (canceled from outside, or failed for
   good): then it goes on from its cursor. A `done` one is a no-op unless `reset`. `runSerially` starts each
   migration when the previous one is `done`; a failure or cancel stops the chain.
+- What is recorded belongs to the function that ran. Another function under the same name (inside a component, up to
+  0.11.0 the app's function of that name ran) starts from the beginning once that run is over, a `done` one included.
 - `MigrationStatus`: `status` (`running`, `done`, `failed`, `canceled`), `processed`, `changed`, `failed`, `batches`,
   `batchSize`, `cursor`, `lastError?`, timestamps, `next`.
 

@@ -195,6 +195,13 @@ export function isLive(ctx: ReadCtx, r: Row | null): r is Row {
   return job === "pending" || job === "inProgress";
 }
 
+/**
+ * Whether a row is what another function left under this name, and is not running. Nothing of it is this function's: not
+ * its cursor (another table's, maybe), nor its `done`, nor the chain after it. Before #636 a component's migration was
+ * recorded with the app's function of the same name.
+ */
+export const ofAnother = (ctx: ReadCtx, r: Row, fn: string) => r.fn !== fn && !isLive(ctx, r);
+
 const LIMIT_ERRORS = new Set(["TooManyReads", "TooManyWrites", "TooManyDocumentsRead", "TooManyBytesRead", "TooManyBytesWritten"]);
 
 /** Batches a job may run with batches of `size` (the cap `stepBatches` and the document budget). */
@@ -205,12 +212,12 @@ const schedule = (ctx: Ctx, id: Row["_id"], run: number) => ctx.scheduler.runAft
 /**
  * Starts (or resumes) a migration; returns its row. Starting a running one changes nothing (one whose job is over is not:
  * `isLive`). `next` omitted (a resume from the dashboard, a plain `start`): a migration that ran before keeps the chain
- * it had. `cursor`: start over from there (`reset`: from the beginning). `job: false`: the caller runs the first batch
- * itself (`runStep`).
+ * it had. `cursor`: start over from there (`reset`: from the beginning, and so does a function other than the row's:
+ * `ofAnother`). `job: false`: the caller runs the first batch itself (`runStep`).
  */
 export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: number | null; reset?: boolean; cursor?: string | null; next?: NextItem[]; chain?: Chain | undefined }, job = true): Row {
-  const from = a.reset ? null : a.cursor;
   const row = byName(ctx, a.name);
+  const from = a.reset ? null : row && ofAnother(ctx, row, a.fn) ? (a.cursor ?? null) : a.cursor;
   if (!row) {
     const doc = {
       name: a.name,
@@ -243,10 +250,11 @@ export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: numbe
   }
   if (row.pendingJob) ctx.scheduler.cancel(row.pendingJob);
   const run = row.run + 1;
+  const another = row.fn !== a.fn;
   // Resumed (or started over) without a chain of its own: the successors it was queued with still follow it.
-  const patch: Patch = { fn: a.fn, status: "running", run, next: a.next ?? row.next, updatedAt: ctx.now, lastError: undefined, finishedAt: undefined };
+  const patch: Patch = { fn: a.fn, status: "running", run, next: a.next ?? (another ? [] : row.next), updatedAt: ctx.now, lastError: undefined, finishedAt: undefined };
   if (row.paused) patch.paused = undefined;
-  if (a.next !== undefined && (a.chain || row.chain)) patch.chain = a.chain;
+  if ((a.next !== undefined || another) && (a.chain || row.chain)) patch.chain = a.chain;
   if (a.batchSize !== undefined) patch.batchSize = a.batchSize;
   // A new batch size, or a new start: the per-job budget starts over too.
   if ((a.batchSize !== undefined || from !== undefined) && row.stepBatches !== undefined) patch.stepBatches = undefined;
@@ -333,7 +341,8 @@ export const functions = {
   lib: {
     /**
      * Starts a migration in this shard (in the caller's transaction), or resumes a failed/canceled one from its
-     * cursor. Done: a no-op unless `reset` (back to the start, counters cleared). `dryRun`: runs one batch (from the
+     * cursor. Done: a no-op unless `reset` (back to the start, counters cleared). Another `fn` than the one that ran under
+     * this name: from the start, once that one is not running. `dryRun`: runs one batch (from the
      * cursor of an unfinished run, else from the start) in a savepoint that is rolled back, and returns what it would
      * change; nothing is recorded.
      */
@@ -352,7 +361,7 @@ export const functions = {
         for (const n of a.next ?? []) checkHandle(`next ${n.name}`, n.fn);
         if (a.dryRun) {
           const row = byName(ctx, a.name);
-          const cursor = row && row.status !== "done" && !a.reset ? row.cursor : null;
+          const cursor = row && row.fn === a.fn && row.status !== "done" && !a.reset ? row.cursor : null;
           try {
             batch(ctx, a.fn, cursor, a.batchSize ?? row?.batchSize ?? null, true);
           } catch (e) {
