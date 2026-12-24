@@ -172,6 +172,7 @@ flowchart LR
 | [`@freecorps/ember-client`](packages/client) | Sync client: WebSocket protocol, optimistic updates, offline queue, multi-tab sync, ephemeral channels, and client plugins |
 | [`@freecorps/ember-react`](packages/react) | React hooks: `EmberProvider`, `useQuery`, `useQueries`, `useMutation`, `useAction`, `usePaginatedQuery` |
 | [`@freecorps/ember-react-query`](packages/react-query) | `emberQuery()` adapter for TanStack Query |
+| [`@freecorps/ember-convex-compat`](packages/convex-compat) | Convex's client names (`convex/react`, `convex/browser`, `@convex-dev/react-query`) over Ember, for apps on their way from Convex |
 | [`@freecorps/ember-offline`](packages/offline) | Offline-first storage adapters (IndexedDB, OPFS SQLite-Wasm with FTS5, `expo-sqlite`, TinyBase), local query engine, and multi-tab coordination |
 | [`@freecorps/ember-react-native`](packages/react-native) | Expo / React Native integration: AppState + NetInfo connectivity, AsyncStorage queue, SecureStore auth, push registration |
 | [`@freecorps/ember-expo-push`](packages/expo-push) | Device side of encrypted push notifications: Expo config plugin (iOS Notification Service Extension), device keys, Android decrypt task |
