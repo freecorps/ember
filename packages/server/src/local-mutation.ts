@@ -16,6 +16,7 @@ import type { SchemaManifest } from "./schema.ts";
 import { writeShapeOf } from "./variants.ts";
 import { indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
+import { handOver } from "./hand-over.ts";
 import { authApi, failApi, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import type { ForeignIds } from "./foreignIds.ts";
 import { idMicros, isMaxIdAge, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
@@ -158,7 +159,8 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   const { tableOfId, acceptId } = localIds(m, o.foreignIds, (t, id) => o.reader.get(t, id));
   // `mutation({ e2ee })`: the same args check as the engine (e2ee.ts).
   const argsShape = fn.e2ee ? localE2eeArgs(fn, o.schema.manifest, args) : fn.args;
-  const a = withDefaults(argsShape, args ?? {});
+  // (A copy: a pending mutation runs again over each new state, with the arguments that are also to be sent.)
+  const a = withDefaults(argsShape, handOver(args ?? {}));
   const ra = validate(argsShape, a, { tableOfId, acceptId });
   if (!ra.ok) throw new EmberError("ValidationError", `Invalid arguments: ${ra.path}: ${ra.message}`, { path: ra.path, issues: [{ path: ra.path, message: ra.message }] });
   const now = o.now ?? Date.now();
@@ -195,19 +197,21 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     if (!t) return null;
     const doc = layer.get(t, id);
     count(doc ? 1 : 0);
-    return doc;
+    // (The handler's own: this one is the overlay's, whose changes the queries then read.)
+    return handOver(doc) as Doc | null;
   };
   const env: QueryEnv = {
     scan: (t, index, lo, hi, asc, n) => {
       const rows = layer.scan(t.name, index, lo, hi, asc, n);
       count(rows.length);
-      return rows;
+      // (Named: `key` is a getter of the class of a SQL row, which a spread leaves out.)
+      return rows.map((r) => ({ key: r.key, doc: handOver(r.doc) as Doc }));
     },
     pluginQuery: (kind, t, spec, arg) => {
       if (!layer.pluginQuery) throw unsupported(`${kind.kind} index ${t.name}.${spec.name}`);
       const out = layer.pluginQuery(t.name, kind, spec, arg);
       count(out.docs.length);
-      return out;
+      return { ...out, docs: out.docs.map((d) => handOver(d) as (typeof out.docs)[number]) };
     },
     table,
     readSet,
@@ -245,7 +249,8 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   };
   const normalize = (name: string, id: string, ct: number, fields: Record<string, unknown>): Doc => {
     const doc: Record<string, unknown> = { _id: id, _creationTime: ct };
-    for (const f of table(name).layout.fieldOrder) if (fields[f] !== undefined) doc[f] = fields[f];
+    // (Copies: the handler may change its objects after it wrote them.)
+    for (const f of table(name).layout.fieldOrder) if (fields[f] !== undefined) doc[f] = handOver(fields[f]);
     return doc as Doc;
   };
   const current = (id: string): { table: string; doc: Doc } => {
@@ -382,12 +387,12 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   const scheduler = {
     runAfter: (delayMs: number, ref: unknown, jobArgs?: unknown) => {
       const id = makeId("job", now, random);
-      jobs.push({ id, fn: nameOf(ref), args: jobArgs ?? {}, runAt: now + Math.max(0, finite(delayMs)) });
+      jobs.push({ id, fn: nameOf(ref), args: handOver(jobArgs ?? {}), runAt: now + Math.max(0, finite(delayMs)) });
       return id;
     },
     runAt: (at: number | Date, ref: unknown, jobArgs?: unknown) => {
       const id = makeId("job", now, random);
-      jobs.push({ id, fn: nameOf(ref), args: jobArgs ?? {}, runAt: finite(typeof at === "number" ? at : at.getTime()) });
+      jobs.push({ id, fn: nameOf(ref), args: handOver(jobArgs ?? {}), runAt: finite(typeof at === "number" ? at : at.getTime()) });
       return id;
     },
     cancel: (id: string) => {

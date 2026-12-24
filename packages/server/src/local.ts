@@ -21,6 +21,7 @@ import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { docKey, dbIndexesOf, indexFields, indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { passes } from "./filter.ts";
 import { EmberError } from "./errors.ts";
+import { handOver } from "./hand-over.ts";
 import { authApi, failApi, flattenFunctions, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import { foreignTableOf, isForeignId, type ForeignIds } from "./foreignIds.ts";
 import { idPrefix } from "./ids.ts";
@@ -145,7 +146,8 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
   const m = o.schema.manifest;
   const { tables } = runtimesOf(m);
   const { tableOfId, acceptId } = localIds(m, o.foreignIds, (t, id) => o.reader.get(t, id));
-  const a = withDefaults(fn.args, args ?? {});
+  // (A copy: a watched query runs again with the same arguments.)
+  const a = withDefaults(fn.args, handOver(args ?? {}));
   const ra = validate(fn.args, a, { tableOfId, acceptId });
   if (!ra.ok) throw new EmberError("ValidationError", `Invalid arguments: ${ra.path}: ${ra.message}`, { path: ra.path, issues: [{ path: ra.path, message: ra.message }] });
 
@@ -242,7 +244,7 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
   // `authorize` (a query whose result is shared by every authorized caller) runs first here too: same outcome.
   if (fn.authorize) {
     const { authorize } = fn;
-    const r = syncRun("authorize", "(local)", () => authorize(ctx, a));
+    const r = syncRun("authorize", "(local)", () => authorize(ctx, handOver(a)));
     if (r && typeof (r as PromiseLike<unknown>).then === "function") {
       Promise.resolve(r).catch(() => {});
       throw new EmberError("AsyncHandler", "query authorize must be synchronous");

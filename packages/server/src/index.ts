@@ -201,6 +201,8 @@ export {
   type DirLayoutRecord,
 } from "./directory.ts";
 export * from "./engine.ts";
+/** @internal The copy that crosses from one function to another: the runtime's, the clients' and the test harness's. */
+export { handOver } from "./hand-over.ts";
 export * from "./scheduled.ts";
 export * from "./limits.ts";
 export {

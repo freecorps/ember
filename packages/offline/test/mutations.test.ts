@@ -32,6 +32,14 @@ const scribble = mutation({
   },
 });
 
+/** Empties the list it was given, and changes an object it has written. */
+const sendAll = mutation({
+  args: { channel: v.string(), bodies: v.array(v.string()) },
+  handler: (ctx: any, { channel, bodies }: { channel: string; bodies: string[] }) => {
+    while (bodies.length) ctx.db.insert("messages", { channel, body: bodies.shift()! });
+  },
+});
+
 function setup() {
   const srv = engineServer();
   srv.m("messages:send", { channel: "a", body: "first" });
@@ -46,7 +54,7 @@ function setup() {
     heartbeat: false,
     optimisticUpdates: localOptimisticUpdates({
       schema,
-      mutations: { messages: { send: messages.send, edit: messages.edit, remove: messages.remove, scribble } },
+      mutations: { messages: { send: messages.send, edit: messages.edit, remove: messages.remove, scribble, sendAll } },
       // `count` is a derived number: the replica cannot reproduce it, so it keeps its confirmed value.
       queries: { messages: { list: messages.list, latest: messages.latest, count: messages.count } },
       onError: (fn, e) => errors.push(`${fn}: ${e.message}`),
@@ -120,6 +128,31 @@ describe("localOptimisticUpdates", () => {
     await Promise.all([p1, p2, p3]);
     await until(() => !list.last().optimistic);
     expect(list.last().value!.map((m) => m.body)).toEqual(["first, edited", "new"]);
+  });
+
+  it("a pending mutation that empties its arguments shows the same at each recompute, and leaves them whole", async () => {
+    const { srv, c, watch, errors } = setup();
+    const list = watch<Msg[]>("messages:list", { channel: "a" });
+    await until(() => list.last()?.status === "success");
+    for (const ws of srv.fake.open(SHARD)) ws.holdIncoming();
+    // (A clock of its own: rows of two mutations sent in one millisecond have no order between them.)
+    let at = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => at);
+    cleanups.push(() => clock.mockRestore());
+    const args = { channel: "a", bodies: ["x", "y"] };
+    const p = c.mutation(unsafeRef("messages:sendAll"), args);
+    p.catch(() => {}); // (the server of these tests has no such function)
+    const bodies = () => list.last().value!.map((m) => m.body);
+    await until(() => list.last().optimistic);
+    expect(bodies()).toEqual(["first", "second", "x", "y"]);
+    // Another pending mutation, a millisecond later: the first runs again, over the confirmed value.
+    at++;
+    const q = c.mutation(unsafeRef("messages:send"), { channel: "a", body: "z" });
+    await until(() => bodies().includes("z"));
+    expect(bodies()).toEqual(["first", "second", "x", "y", "z"]);
+    expect([args.bodies, errors]).toEqual([["x", "y"], []]);
+    for (const ws of srv.fake.open(SHARD)) ws.releaseIncoming();
+    await q;
   });
 
   it("pending inserts keep their local ids across recomputes and never collide, even in the same millisecond", async () => {

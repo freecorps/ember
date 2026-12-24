@@ -284,8 +284,8 @@ describe("a nested call hands over copies", () => {
       checked: queryGeneric({ args: { of: v.array(v.string()) }, authorize: add("authorize"), handler: add("handler") }),
       top: queryGeneric({ handler: (ctx) => { const a = { of: ["mine"] }; return [ctx.runQuery(q("checked"), a), ctx.runQuery(q("checked"), a), a.of]; } }),
     });
-    expect(e.runQuery("m:top", {}, undefined, isKept ? { nested: new NestedQueryMemo() } : undefined).value).toEqual([3, 3, ["mine"]]);
+    expect(e.runQuery("m:top", {}, undefined, isKept ? { nested: new NestedQueryMemo() } : undefined).value).toEqual([2, 2, ["mine"]]);
     // (The second time the handler's result is the memo's.)
-    expect(seen).toEqual(["authorize mine", "handler mine,authorize", "authorize mine", ...(isKept ? [] : ["handler mine,authorize"])]);
+    expect(seen).toEqual(["authorize mine", "handler mine", "authorize mine", ...(isKept ? [] : ["handler mine"])]);
   });
 });

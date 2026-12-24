@@ -38,6 +38,8 @@ export const probes = {
   /** `users:sync` fails while > 0 (decremented per call): exercises outbox retries. */
   syncFailures: 0,
   syncCalls: 0,
+  /** What `users:sync` does with the user it is given, before anything else. */
+  syncChanges: undefined as ((user: Record<string, unknown>) => void) | undefined,
   /** What each call `misc:late` made after its mutation ended answered (#518). */
   late: [] as string[],
 };
@@ -269,11 +271,13 @@ const users = {
     args: { event: v.string(), user: v.unsafeAny(), key: v.string() },
     handler: (ctx: M, { event, user }: { event: string; user: { id: string } }) => {
       probes.syncCalls++;
+      const label = `${event}:${user.id}`;
+      probes.syncChanges?.(user);
       if (probes.syncFailures > 0) {
         probes.syncFailures--;
         throw new Error("sync down");
       }
-      return ctx.db.insert("runs", { label: `${event}:${user.id}`, at: ctx.now });
+      return ctx.db.insert("runs", { label, at: ctx.now });
     },
   }),
 };
