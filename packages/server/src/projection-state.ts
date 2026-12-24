@@ -402,14 +402,13 @@ export class ProjectionBucket {
     if (verdict !== "take") return verdict;
     this.reorder(ix, m.shard, held?.ord ?? [], ord);
     const gone = m.says === "none" ? at : null;
+    // Before the row, which makes its entry.
     if (m.to) this.feed.follow(m.proj, at);
-    // What a reader sees of the shard, before and after: a repeat, and a failure that leaves the row, are no news.
-    const [before, after] = [!!held && held.build >= known!.ready && !held.gone && held.failing < 2, gone === null && failing < 2];
-    if (before !== after || (after && (held!.version !== version || row!.value !== value))) this.feed.changed(m.proj, m.shard, at);
     if (Number.isNaN(taken)) this.exec("UPDATE _ember_proj SET nonce = ?, v = ?, build = ?, failing = ? WHERE ix = ? AND shard = ?", m.nonce, m.v, build, failing, ix, m.shard);
     // Naming a column of an index writes that index, also when the value is the same: the usual row is one write.
     else if (held && held.build === build && held.version === version && held.failing === failing && !held.gone && gone === null) this.exec("UPDATE _ember_proj SET nonce = ?, v = ?, value = ?, ord = ?, at = ? WHERE ix = ? AND shard = ?", m.nonce, m.v, value, JSON.stringify(ord), at, ix, m.shard);
     else this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone, failing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ix, m.shard, m.nonce, m.v, build, version, value, JSON.stringify(ord), at, gone, failing);
+    this.feed.owe(at);
     if (gone !== null) this.owed();
     return { ok: true };
   }
@@ -489,13 +488,7 @@ export class ProjectionBucket {
     // `+` as in `list`.
     const live = "+version = ? AND +build >= ? AND gone IS NULL AND failing < 2";
     const rows = (sql: string, ...p: SqlValue[]) => (heard ? this.exec(`SELECT shard, value FROM _ember_proj WHERE ix = ? AND ${live} AND ${sql}`, heard.ix, q.version, heard.ready, ...p) : []);
-    return this.feed.answer(q, (of) => ("names" in of ? rows("shard IN (SELECT value FROM json_each(?)) ORDER BY shard", JSON.stringify(of.names)) : rows("shard > ? ORDER BY shard LIMIT ?", of.after, of.limit)).map((r) => ({ shard: r.shard as string, value: JSON.parse(r.value as string) as JSONValue })), at);
-  }
-
-  /** The row of `shard` in the projection with this number went. */
-  private went(ix: number, shard: string, at: number): void {
-    const id = this.exec("SELECT index_id FROM _ember_gidx_indexes WHERE ix = ?", ix)[0]?.index_id;
-    if (typeof id === "string") this.feed.changed(id, shard, at);
+    return this.feed.answer(q, (of) => ("names" in of ? rows("shard IN (SELECT value FROM json_each(?)) ORDER BY shard", JSON.stringify(of.names)) : rows("shard > ? ORDER BY shard LIMIT ?", of.after, of.limit)).map((r) => ({ shard: r.shard as string, value: r.value as string })), at);
   }
 
   /**
@@ -514,12 +507,10 @@ export class ProjectionBucket {
         this.exec("UPDATE _ember_proj SET nonce = ?, gone = ? WHERE ix = ? AND shard = ?", FORGOTTEN + this.nonce(), at, ix, shard);
         continue;
       }
-      if (row) {
-        this.reorder(ix, shard, JSON.parse(row.ord as string) as [string, string][], []);
-        this.went(ix, shard, at);
-      }
+      if (row) this.reorder(ix, shard, JSON.parse(row.ord as string) as [string, string][], []);
       this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone, failing) VALUES (?, ?, ?, 0, 0, 0, 'null', '[]', ?, ?, 0)", ix, shard, FORGOTTEN + this.nonce(), at, at);
     }
+    this.feed.owe(at);
     this.owed();
     return knew;
   }
@@ -540,7 +531,7 @@ export class ProjectionBucket {
   private leftover(limit: number, at: number): SqlRow[] {
     for (const ix of this.numbers()) {
       const heard = this.exec("SELECT ready FROM _ember_gidx_indexes WHERE ix = ? AND index_id IS NOT NULL", ix)[0];
-      const rows = heard ? this.exec("SELECT ix, shard, ord, 1 AS void FROM _ember_proj WHERE ix = ? AND build < ? AND gone IS NULL LIMIT ?", ix, heard.ready!, limit) : this.exec("SELECT ix, shard, ord FROM _ember_proj WHERE ix = ? LIMIT ?", ix, limit);
+      const rows = heard ? this.exec("SELECT ix, shard, ord FROM _ember_proj WHERE ix = ? AND build < ? AND gone IS NULL LIMIT ?", ix, heard.ready!, limit) : this.exec("SELECT ix, shard, ord FROM _ember_proj WHERE ix = ? LIMIT ?", ix, limit);
       if (rows.length) return rows;
     }
     return this.exec("SELECT ix, shard, ord FROM _ember_proj WHERE gone <= ? LIMIT ?", at - PROJECTION_GONE_MS, limit);
@@ -558,8 +549,8 @@ export class ProjectionBucket {
     for (const r of this.leftover(limit, at)) {
       this.reorder(Number(r.ix), r.shard as string, JSON.parse(r.ord as string) as [string, string][], []);
       this.exec("DELETE FROM _ember_proj WHERE ix = ? AND shard = ?", r.ix!, r.shard!);
-      if (r.void) this.went(Number(r.ix), r.shard as string, at);
     }
+    this.feed.owe(at);
     return this.nextAt(at);
   }
 }

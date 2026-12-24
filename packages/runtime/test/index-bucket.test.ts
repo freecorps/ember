@@ -179,6 +179,12 @@ describe("the limits", () => {
     const take = async (n: number, call: () => Promise<{ ok: boolean }>) => (await Promise.all(Array.from({ length: n }, call))).filter((r) => r.ok).length;
     expect(await take(GIDX_LIMITS.lookups + 50, () => lookup(b, 1))).toBe(GIDX_LIMITS.lookups);
     expect(await take(GIDX_LIMITS.deliveries + 50, () => receive(b))).toBe(GIDX_LIMITS.deliveries);
+    // An app that lists a projection all the time does not keep `global:main` from its rows, nor an operator from a `forget`.
+    const proj = "00000000000000b2";
+    const s = stub(b) as unknown as Shard;
+    const list = async () => s.projRead({ ...L, b, q: { kind: "get", proj, build: 1, version: 1, shards: [] } as never });
+    expect(await take(GIDX_LIMITS.reads + 50, list)).toBe(GIDX_LIMITS.reads);
+    expect(await take(GIDX_LIMITS.pulls + 50, async () => s.projPull({ ...L, b, proj, version: 1, ask: { token: null, follow: true } }))).toBe(GIDX_LIMITS.pulls);
     const shed = await lookup(b, 1);
     expect(shed).toMatchObject({ ok: false, code: "DirectoryBusy", reason: "lookups" });
     expect((shed as { retryAfterMs: number }).retryAfterMs).toBeGreaterThanOrEqual(1000);

@@ -9,6 +9,7 @@ import { setEmberConfig } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
 import { handleIndexAdmin } from "../src/index-admin.ts";
 import { createEmberWorker, type EmberConfig } from "../src/index.ts";
+import { IndexBucket } from "../src/index-bucket.ts";
 import { Shard } from "../src/shard.ts";
 import { gidxStub } from "../src/stubs.ts";
 import { connect, hello, shardStub, sleep } from "./helpers.ts";
@@ -126,7 +127,7 @@ describe("the table of global:main", () => {
     await shows([[a, 10], [b, 9]]);
     await run(b, "clear", {});
     await shows([[a, 10]]);
-    expect(await status()).toEqual([{ proj: current.manifest.id, rows: 1, maxRows: 100, short: false, waiting: 0 }]);
+    expect(await status()).toEqual([{ proj: current.manifest.id, rows: 1, maxRows: 100, short: false, waiting: 0, invalid: { n: 0, shards: [] }, failing: [], complete: true }]);
     expect((await shardStub(HUB).inspect()).stats).toMatchObject({ guardReopened: 0 });
     c.close();
   });
@@ -222,8 +223,73 @@ describe("what goes wrong", () => {
     notices((_projs, pass, from) => (from === partitionOf(a, N) && n > 0 ? Promise.reject(new Error("the network")) : pass()));
     await run(a);
     await run(b);
+    await until(async () => expect(await status()).toMatchObject([{ rows: 1, failing: [{ b: partitionOf(a, N), error: "the network" }], complete: false }]));
     await until(async () => expect((await top()).map(([s]) => s).sort()).toEqual([a, b].sort()));
+    expect(await status()).toMatchObject([{ rows: 2, failing: [], complete: true }]);
     expect(error).toHaveBeenCalledWith(expect.stringMatching(/index bucket \d+ could not be read for projection:.*the network/));
+  });
+
+  it("a tenant's value of each kind gets there, and one that the table cannot take holds back no other tenant and makes no call", async () => {
+    const error = quiet("error");
+    // `0 * -1`: JSON has no name for it.
+    deploy(projection(`neg${names++}`, { times: -1 }));
+    await restart();
+    const [a, b, c] = together(3) as [string, string, string];
+    await run(a, "put", { amount: 0 });
+    await run(b, "put", { amount: 5 });
+    await until(async () => expect(await status()).toMatchObject([{ rows: 2, complete: true }]));
+    expect((await top()).map(([s, n]) => [s, Object.is(n, -0) ? "-0" : n])).toEqual([[a, "-0"], [b, -5]]);
+    expect(error).not.toHaveBeenCalled();
+    // What `map` gave is not what `value` says any more.
+    await sql(bucket(partitionOf(a, N)), "UPDATE _ember_proj SET value = '{\"sum\":\"x\"}' WHERE shard = ?", a);
+    await run(c, "put", { amount: 7 });
+    await until(async () => expect(await status()).toMatchObject([{ rows: 2, invalid: { n: 1, shards: [a] }, failing: [], complete: false }]));
+    expect(await top()).toEqual([[b, -5], [c, -7]]);
+    const pulls = vi.spyOn(Shard.prototype, "projPull");
+    const told = notices((_projs, pass) => pass());
+    await sleep(2_500);
+    expect([pulls.mock.calls.length, told.mock.calls.length]).toEqual([0, 0]);
+  });
+
+  it("a bucket that heard late that the `global:main` before has no table goes on for the one that has", async () => {
+    quiet("warn");
+    const a = fresh();
+    const b = partitionOf(a, N);
+    let answer!: () => void;
+    const late = new Promise<void>((r) => (answer = r));
+    let went = 0;
+    notices(async (projs, pass) => {
+      if (!projs.includes(current.manifest.id) || went++) return pass();
+      await late;
+      return { ok: true, follows: [] };
+    });
+    const heard = vi.spyOn(IndexBucket.prototype, "unfollowed");
+    await run(a);
+    await until(() => expect(went).toBe(1));
+    // The next one starts meanwhile, and reads the bucket by itself.
+    await shows([[a, 1]]);
+    await run(a);
+    await until(async () => expect(await sql(bucket(b), "SELECT shard FROM _ember_proj_news WHERE proj = ?", current.manifest.id)).toEqual([{ shard: a }]));
+    answer();
+    await shows([[a, 2]]);
+    expect(heard.mock.calls.some(([given]) => given.some((x) => x.proj === current.manifest.id))).toBe(true);
+  });
+
+  it("a bucket from before the feed's triggers gets them, and what it had written then is read", async () => {
+    const a = fresh();
+    const b = partitionOf(a, N);
+    await run(a);
+    await shows([[a, 1]]);
+    await sql(bucket(b), "DROP TRIGGER _ember_proj_set");
+    await evictDurableObject(bucket(b));
+    await run(a);
+    await shows([[a, 2]]);
+    // An earlier version writes the row, and no time for the notice. The next boot finds it.
+    await sql(bucket(b), "UPDATE _ember_proj SET value = '{\"sum\":9}' WHERE shard = ?", a);
+    expect(await sql(bucket(b), "SELECT next_at FROM _ember_proj_feed WHERE proj = ?", current.manifest.id)).toEqual([{ next_at: null }]);
+    await evictDurableObject(bucket(b));
+    expect(await gidxStub(env as never, b).gidxManage({ ...L, b, ops: [] })).toMatchObject({ ok: true });
+    await shows([[a, 9]]);
   });
 
   it("a restore of global:main empties the table in the restore's own transaction and reads the buckets again, without who was erased since", async () => {

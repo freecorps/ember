@@ -40,7 +40,7 @@ import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from 
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
-import { isProjectionTable } from "./projection-target.ts";
+import { forgetTargetSql, isProjectionTable } from "./projection-target.ts";
 import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE, sourceFamilySql } from "./replica.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, tableLayout, type Layout, projectLayout } from "./layout.ts";
@@ -392,7 +392,8 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
     // Imported tables (foreign ids) and `.replicated()` tables (the source's ids in every shard) stay classic.
     const compact = (opts.compact ?? false) && !opts.classic?.has(table) && !t.replicated;
     if (!have) {
-      steps.push({ op: "createTable", table, sql: createTableDdl(table, t, kinds, compact && format), ...(compact ? { compact: format } : {}) });
+      const sql = createTableDdl(table, t, kinds, compact && format);
+      steps.push({ op: "createTable", table, sql: t.projection ? [...sql, ...forgetTargetSql(driver, table)] : sql, ...(compact ? { compact: format } : {}) });
       continue;
     }
     const prev = cur.stored?.tables[table];
@@ -407,7 +408,7 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
   }
   for (const [table, have] of cur.tables) {
     if (table in next.tables) continue;
-    if (isProjectionTable(table)) steps.push({ op: "dropTable", table, reason: "the projection has no named target any more", sql: dropTableSql(table, have) });
+    if (isProjectionTable(table)) steps.push({ op: "dropTable", table, reason: "the projection has no named target any more", sql: [...dropTableSql(table, have), ...forgetTargetSql(driver, table)] });
     else steps.push({ op: "keepTable", table, reason: "table removed from the schema; its data is kept" });
   }
   return { fromVersion: cur.stored?.version ?? null, toVersion: next.version, steps, ok: !steps.some((s) => s.op === "refuse") };
@@ -842,8 +843,7 @@ function planTable(
   if (refuse.length) return refuse;
   if (rebuild) {
     // An emptied replica forgets how far its source got: the next delivery finds the gap and asks for a resync.
-    // `ProjectionTarget.open` finds an empty table by itself.
-    const resync = replica && !projection && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
+    const resync = projection ? forgetTargetSql(driver, table) : replica && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
     return [
       { op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...createTableDdl(table, t, kinds, compact && format), ...resync], ...(compact ? { compact: format } : {}) },
     ];

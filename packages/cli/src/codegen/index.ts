@@ -614,8 +614,8 @@ const projectionTablesOf = (manifest: EmberManifest): ProjectionTable[] => (Obje
 function projectionDocumentsDts(tables: ProjectionTable[]): string {
   const note = (name: string) => `  /**
    * A row for each shard that \`${name.slice("projection:".length)}\` has a value of. **The table does not say whether it is complete**: while a build runs, while a
-   * \`map\` fails, or once it is full, shards are missing, and no query of it can tell. \`ctx.directory.projection\` in an action says \`complete\`,
-   * and so does \`ember index status\`.
+   * \`map\` fails, or once it is full, shards are missing, and no query of it can tell. \`ember index status\` can. \`complete\` of
+   * \`ctx.directory.projection\`, in an action, is about the rows that it answers with, not about this table.
    */
 `;
   const docs = tables.map(([name, t]) => `${note(name)}  ${propKey(name)}: ${shapeToTs({ kind: "object", fields: { _id: { shape: { kind: "id", table: name }, optional: false }, _creationTime: { shape: { kind: "number" }, optional: false }, ...t.document.fields } }, "  ")};`);

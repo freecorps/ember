@@ -3,7 +3,7 @@
 // `global-indexes.ts` and `deploy/global-indexes.ts`: `status` asks the deploy's own rule (`whyNew`), so it says what the
 // next deploy would do.
 
-import { compareCodePoints, shardKindOf } from "@freecorps/ember-server";
+import { compareCodePoints, shardKindOf, type ProjectionTargetStatus } from "@freecorps/ember-server";
 import { heldLock } from "./deploy-lease.ts";
 import { layoutSecretMissing, whyNew } from "./deploy/global-indexes.ts";
 import { preflightSupport } from "./deploy/preflight.ts";
@@ -33,8 +33,8 @@ const place = (o: Pick<IndexCommand, "project" | "env">) => `${o.project}/${o.en
 
 // ------------------------------------------------------------------ status
 
-/** The table of `global:main` that a projection's `to` asks for. `short`: it is full, and shards were left out. `waiting`: index buckets that it has not read to the end. `why`: nobody can say. */
-export type TargetStatus = { rows: number; maxRows: number; short: boolean; waiting: number } | { why: string };
+/** The table of `global:main` that a projection's `to` asks for, as it says itself. `why`: nobody can say. */
+export type TargetStatus = Omit<ProjectionTargetStatus, "proj"> | { why: string };
 export type IndexStatus = {
   index: string;
   id: string;
@@ -71,10 +71,12 @@ async function inService(o: Pick<IndexCommand, "target">): Promise<IndexRef[] | 
 /** What `global:main` says of the tables of projections, by the projection's id. */
 async function targetsOfMain(o: Pick<IndexCommand, "target">): Promise<(id: string) => TargetStatus> {
   try {
-    const said = (await adminRequest<{ shard: { projectionTargets?: Array<{ proj: string; rows: number; maxRows: number; short: boolean; waiting: number }> | null } }>(o.target, "GET", "/api/_ember/inspect?shard=global%3Amain")).shard.projectionTargets;
+    const said = (await adminRequest<{ shard: { projectionTargets?: ProjectionTargetStatus[] | null } }>(o.target, "GET", "/api/_ember/inspect?shard=global%3Amain")).shard.projectionTargets;
     return (id) => {
       const t = said?.find((x) => x.proj === id);
-      return t ? { rows: t.rows, maxRows: t.maxRows, short: t.short, waiting: t.waiting } : { why: "global:main has not read an index bucket yet" };
+      if (!t) return { why: "global:main has not read an index bucket yet" };
+      const { proj: _proj, ...status } = t;
+      return status;
     };
   } catch (e) {
     if (e instanceof AdminApiError && (e.status === 401 || e.status === 403)) throw e;
@@ -177,7 +179,9 @@ const targetLines = (name: string, t: TargetStatus): string[] =>
   "why" in t
     ? [`    projection:${name} in global:main: ${t.why}`]
     : [
-        `    projection:${name} in global:main: ${t.rows} of at most ${plural(t.maxRows, "row")}${t.waiting ? `, and ${plural(t.waiting, "index bucket")} still to be read` : ""}`,
+        `    projection:${name} in global:main: ${t.rows} of at most ${plural(t.maxRows, "row")}${t.waiting ? `, and ${plural(t.waiting, "index bucket")} still to be read` : ""}${t.complete ? "" : ": not complete"}`,
+        ...(t.failing.length ? [`    global:main could not read ${t.failing.map((f) => `index bucket ${f.b} (${f.error})`).join(", ")}: it tries again by itself`] : []),
+        ...(t.invalid.n ? [`    the table cannot take the row of ${plural(t.invalid.n, "shard")}, which is not what \`value\` says now: ${t.invalid.shards.join(", ")}${t.invalid.n > t.invalid.shards.length ? ", ..." : ""}. Raise the projection's \`version\` and deploy`] : []),
         ...(t.short ? [`    shards are missing there, since it was full (global:main's log names some). Raise maxRows (at most 10,000), or delete tenants: it takes them within a minute of having room`] : []),
       ];
 

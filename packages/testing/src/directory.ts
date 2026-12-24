@@ -137,6 +137,7 @@ export class HarnessDirectory {
           const done = engine.runMutation(this.apply as never, { proj, b, epoch: EPOCH, ask, answer, aside: false }).value as ProjectionApplied;
           if (done.stale) throw new Error(`emberTest: ${p.name}'s table refused an answer`);
           more = done.again;
+          if (done.invalid.length) console.error(`emberTest: projection:${p.name} cannot take the row of ${done.invalid.join(", ")}`);
           if (done.refused.n) console.warn(`emberTest: projection:${p.name} is full: ${done.refused.shards.join(", ")} left out`);
         }
       }

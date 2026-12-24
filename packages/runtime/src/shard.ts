@@ -3986,8 +3986,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Without an answer the next notice is due already.
     try {
       const main = singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard;
-      const r = await withTimeout(main.projNotice(news), PROJECTION_PULLER.timeoutMs, "global:main");
-      if (r.ok) bucket.unfollowed(news.projs.filter((p) => !r.follows.includes(p)));
+      const r = await withTimeout(main.projNotice(news.args), PROJECTION_PULLER.timeoutMs, "global:main");
+      if (r.ok) bucket.unfollowed(news.given.filter((x) => !r.follows.includes(x.proj)));
       else console.warn(`ember: ${dirRoleText(bucket.role)} has rows for global:main, which answers: ${r.message}`);
     } catch (e) {
       console.warn(`ember: ${dirRoleText(bucket.role)} has rows for global:main, and could not tell it: ${e instanceof Error ? e.message : String(e)}`);
