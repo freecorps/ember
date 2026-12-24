@@ -109,6 +109,7 @@ describe("from a commit to the bucket", () => {
     await until(async () => expect(await claims(a)).toEqual([org]));
     await run(org, "patch", { id, f: { address: b } });
     await until(async () => expect([await claims(a), await claims(b)]).toEqual([[], [org]]));
+    await delivered(org);
     await run(org, "patch", { id, f: { note: "x" } });
     expect(await waiting(org)).toBe(0);
     await run(org, "del", { id });
@@ -182,6 +183,7 @@ describe("a bucket that does not answer", () => {
     expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 0, target: 1, waiting: 1, since: expect.any(Number), failing: 1, lastError: "Unavailable: the bucket is down" }]);
     up = true;
     await until(async () => expect(await claims(a)).toEqual([org]));
+    await delivered(org);
     expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", rows: true, build: 1, target: 1, waiting: 0, since: null, failing: 0, lastError: null }]);
   });
 
@@ -720,6 +722,7 @@ describe("an import", () => {
     await until(async () => expect([await claims(a), await claims(b)]).toEqual([[org], [org]]));
     expect(await shardStub(org).importBatch(org, { table: "boxes", deletes: [ids[0]!] })).toMatchObject({ ok: true });
     await until(async () => expect(await claims(a)).toEqual([]));
+    await delivered(org);
     expect(await shardStub(org).importFinish(org)).toMatchObject({ ok: true });
     // Two steps had pairs. The state goes with the new epoch: nothing is owed.
     expect(await inside(org, (i) => [i.epoch === epoch, i.version])).toEqual([false, v0 + 2]);
