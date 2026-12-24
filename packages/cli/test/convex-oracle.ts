@@ -3,7 +3,8 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { compareValues, type Value } from "convex/values";
+import { getFunctionName, type FunctionReference } from "convex/server";
+import { compareValues, convexToJson, jsonToConvex, type Value } from "convex/values";
 
 type Row = Record<string, unknown> & { _id: string };
 type Fn = { _handler: (ctx: unknown, args: unknown) => unknown; isQuery?: boolean; isMutation?: boolean };
@@ -154,7 +155,16 @@ export async function oracle(dir: string): Promise<Oracle> {
         return p;
       };
       // An action's `ctx` has no `db`.
-      const ctx = fn.isQuery || fn.isMutation ? { db: { ...db, insert: issued(db.insert), patch: issued(db.patch), delete: issued(db.delete) }, auth, storage: {}, scheduler: {} } : { auth, storage: {}, scheduler: {} };
+      // (`ctx.runQuery(internal.b.f, args)`: what it is given and what it gives cross as JSON, as in Convex's own client.)
+      const sent = (x: unknown): unknown => jsonToConvex(convexToJson((x ?? null) as Value));
+      const nested = async (ref: FunctionReference<"query" | "mutation", "public" | "internal">, a: unknown = {}): Promise<unknown> => {
+        const f = mod[getFunctionName(ref).replace(/^b:/, "")];
+        if (!f) throw new Error(`no function ${getFunctionName(ref)}`);
+        const given = sent(a);
+        await later();
+        return sent(await f._handler(ctx, given));
+      };
+      const ctx = fn.isQuery || fn.isMutation ? { db: { ...db, insert: issued(db.insert), patch: issued(db.patch), delete: issued(db.delete) }, auth, storage: {}, scheduler: {}, runQuery: nested, runMutation: nested } : { auth, storage: {}, scheduler: {} };
       try {
         const value = await fn._handler(ctx, args);
         await Promise.allSettled(flying);

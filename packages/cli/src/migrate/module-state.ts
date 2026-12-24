@@ -95,9 +95,6 @@ export class ModuleState {
   private readonly sticky: ts.Node[] = [];
   /** The functions that are members of classes and of objects, by their name. */
   private readonly byName = new Map<string, FnNode[]>();
-  /** The handlers a nested `ctx.runQuery` or `ctx.runMutation` calls; `isAnyNested`: one of them does not say which. */
-  private readonly nested = new Set<ts.Node>();
-  private isAnyNested = false;
   constructor(a: Analysis) {
     this.a = a;
   }
@@ -108,7 +105,6 @@ export class ModuleState {
     const all: Array<{ d: ts.NamedDeclaration; f: FnNode | undefined }> = [];
     const others: Array<{ at: ts.Node; name: string; refs: ts.Expression[] }> = [];
     const globals = new Map<string, ts.Expression[]>();
-    const nested: ts.CallExpression[] = [];
     const add = (n: ts.BindingName, d: ts.NamedDeclaration, f: FnNode | undefined): void => {
       if (ts.isIdentifier(n)) all.push({ d, f });
       else for (const el of n.elements) if (ts.isBindingElement(el)) add(el.name, el, f);
@@ -129,12 +125,10 @@ export class ModuleState {
           if (f && ts.isFunctionLike(f) && key !== undefined) this.byName.set(key, [...(this.byName.get(key) ?? []), f as FnNode]);
         } else if (ts.isRegularExpressionLiteral(n) && /[gy][a-z]*$/.test(n.text) && !fnOf(n)) this.sticky.push(n);
         else if (ts.isIdentifier(n) && (n.text === "globalThis" || n.text === "self" || n.text === "global") && !(this.a.declOf(n) && this.a.inProject(this.a.declOf(n)!))) this.global(n, globals);
-        else if (this.isNested(n)) nested.push(n);
         ts.forEachChild(n, visit);
       };
       visit(sf);
     }
-    for (const n of nested) this.runs(n.arguments[0]!, sources);
     for (const { d, f } of all) {
       this.a.at = d;
       const s = this.ofDeclared(d, f);
@@ -146,37 +140,6 @@ export class ModuleState {
       const { use } = this.firstOf(refs, {}, at);
       if (use) yield { at, name, use, refs };
     }
-  }
-  /** `ctx.runQuery(…)` of a query or a mutation: Convex copies what it is given and what it gives, and Ember does not. (An action's goes to another object.) */
-  private isNested(n: ts.Node): n is ts.CallExpression {
-    if (!ts.isCallExpression(n) || !n.arguments.length) return false;
-    const callee = skipOuter(n.expression);
-    if (!ts.isPropertyAccessExpression(callee) || !/^run(Query|Mutation)$/.test(callee.name.text) || this.a.checker.getTypeAtLocation(callee.expression).getProperty("runAction")) return false;
-    const d = this.a.declOf(skipOuter(callee.expression));
-    return !(d && ts.isParameter(d) && this.a.actionHandlers.has(d.parent as FnNode));
-  }
-  /** Notes the handler that `internal.books.lend` names. */
-  private runs(ref: ts.Expression, sources: readonly ts.SourceFile[]): void {
-    const c = this.a.checker;
-    let x = skipOuter(ref);
-    const path: string[] = [];
-    for (;;) {
-      if (isMember(x)) path.unshift(nameOf(x) ?? "");
-      const next = isMember(x) ? x.expression : ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
-      if (!next) break;
-      x = skipOuter(next);
-    }
-    const from = this.a.importOf(x);
-    if (from?.name === "components") return;
-    const sf = sources.find((y) => this.a.rel(y.fileName).replace(/\.[a-z]+$/, "") === path.slice(0, -1).join("/"));
-    const of = sf && c.getSymbolAtLocation(sf);
-    let s = of && c.getExportsOfModule(of).find((y) => y.name === path.at(-1));
-    if (s && s.flags & ts.SymbolFlags.Alias) s = c.getAliasedSymbol(s);
-    const d = s?.valueDeclaration ?? s?.declarations?.[0];
-    const e = d && (ts.isVariableDeclaration(d) ? d.initializer : ts.isExportAssignment(d) ? d.expression : undefined);
-    const f = e && ts.isCallExpression(skipOuter(e)) ? this.a.handlerOf(skipOuter(e) as ts.CallExpression) : undefined;
-    if (f) this.nested.add(f);
-    else this.isAnyNested = true;
   }
   /** `globalThis.cache`, `(globalThis as any)["cache"]`, `const g = globalThis as any; g.cache`. */
   private global(n: ts.Identifier, to: Map<string, ts.Expression[]>): void {
@@ -411,7 +374,6 @@ export class ModuleState {
     const i = p.arguments!.indexOf(x);
     const to = (own: string): void => this.go(p, own, h, q);
     const isGivenToo = p.arguments!.some((y) => y !== x && (isFnNode(skipOuter(y)) || a.checker.getTypeAtLocation(y).getCallSignatures().length > 0));
-    if (this.isNested(p)) return this.refuse(q, p);
     if (ts.isCallExpression(p) && (a.ctxPath(callee) || a.chain(p))) return;
     if (ts.isPropertyAccessExpression(callee) && OF_FUNCTION.has(callee.name.text)) {
       const of = skipOuter(callee.expression);
@@ -496,7 +458,6 @@ export class ModuleState {
     if (f === h.by) return void q.back.add(own);
     if (f === h.load) return;
     const role = a.candidates.get(f)?.role;
-    if (role === "handler" && (this.isAnyNested || this.nested.has(f))) return this.refuse(q, x, false);
     if (role === "handler" || role === "trigger" || a.actionHandlers.has(f)) return;
     if (ts.isGetAccessor(f)) return this.refsTo(f as unknown as ts.NamedDeclaration).forEach((r) => this.go(r, own, h, q));
     if ((f as ts.FunctionDeclaration).asteriskToken) return this.refuse(q, x, false);
@@ -661,10 +622,17 @@ export class ModuleState {
   }
   /** `internal.books.lend`: the name of one. */
   private isReference(e: ts.Expression): boolean {
+    return isMember(skipOuter(e)) && this.isOfApi(e);
+  }
+  /** `internal`, `internal.books`, `refs.lend` of `const refs = internal.books` or of `const { books: refs } = internal`. */
+  private isOfApi(e: ts.Expression, depth = 0): boolean {
     let x = skipOuter(e);
-    if (!isMember(x)) return false;
     while (isMember(x)) x = skipOuter(x.expression);
-    return /(^|\/)_generated\/api(\.js)?$/.test(this.a.importOf(x)?.module ?? "");
+    if (/(^|\/)_generated\/api(\.js)?$/.test(this.a.importOf(x)?.module ?? "")) return true;
+    let d: ts.Node | undefined = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    if (d && ts.isBindingElement(d) && (d.initializer || d.dotDotDotToken)) return false;
+    while (d && ts.isBindingElement(d)) d = d.parent.parent;
+    return !!d && ts.isVariableDeclaration(d) && !!(d.parent.flags & ts.NodeFlags.Const) && !!d.initializer && depth < 8 && this.isOfApi(d.initializer, depth + 1);
   }
   /** Whether `n` runs before the end of `sf` does, where what it declares is frozen: at its top, or in a function that only the top of it calls. */
   private isBeforeEnd(n: ts.Node, sf: ts.SourceFile, seen = new Set<ts.Node>()): boolean {
@@ -924,8 +892,12 @@ export class ModuleState {
     visit(d.parent);
     return out;
   }
+  /** (Not `internal.jobs.run`: it is a function's name, and gives nothing of what `run` is.) */
   private lifted(refs: readonly ts.Identifier[]): ts.Expression[] {
-    return refs.filter((r) => !inType(r) && !ts.isExportAssignment(outer(r).parent)).map((r) => (ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r));
+    return refs
+      .filter((r) => !inType(r) && !ts.isExportAssignment(outer(r).parent))
+      .map((r) => (ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r))
+      .filter((r) => !this.isReference(r) && !(ts.isBindingElement(r.parent) && this.isOfApi(r)));
   }
   /** The constructor of a class of the app; null when it has none, nor one that it extends; undefined: not known. */
   private constructorOf(callee: ts.Expression): FnNode | null | undefined {
@@ -1180,7 +1152,7 @@ const isReset = (r: ts.Expression): boolean => {
 const isResetAt = (r: ts.Expression, refs: readonly ts.Expression[]): boolean => {
   if (isReset(r)) return true;
   const p = outer(r).parent;
-  if (!isMember(p) || p.expression !== outer(r) || !isCalled(p) || !["exec", "test"].includes(nameOf(p) ?? "")) return false;
+  if (!isMember(p) || p.expression !== outer(r) || !(isCalled(p) ? ["exec", "test"].includes(nameOf(p) ?? "") : nameOf(p) === "lastIndex" && !isTarget(p))) return false;
   const waits = (n: ts.Node): boolean => ts.isAwaitExpression(n) || ts.isYieldExpression(n) || (ts.isForOfStatement(n) && !!n.awaitModifier) || (!ts.isFunctionLike(n) && !!ts.forEachChild(n, (y) => waits(y) || undefined));
   return refs.some((z) => {
     if (z === r || !isReset(z) || fnOf(z) !== fnOf(r)) return false;

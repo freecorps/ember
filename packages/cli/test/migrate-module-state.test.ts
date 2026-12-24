@@ -5,6 +5,7 @@
 // names it stays async, which Ember does not run. The cases are the files of one app, converted once.
 import { beforeAll, describe, expect, it } from "vitest";
 import type { MigrateResult } from "../src/migrate/index.ts";
+import { app, compare, holes } from "./migrate-app.ts";
 import { load, type Outcome, runConvex, runEmber } from "./convex-sim.ts";
 import { migrateFiles } from "./migrate-oracle.ts";
 
@@ -235,6 +236,10 @@ const REFUSED: Record<string, string> = {
   "a regular expression that goes on, from the start after the first use": `const CELL = /a/g;\n${q('const d = await item(ctx, id); const was = CELL.test("a"); if (d?.n === 0) return "no"; CELL.lastIndex = 0; return was ? "no" : "yes";')}`,
   "a regular expression that goes on, from the start in one function of two": `const CELL = /a/g;\nconst has = (s: string) => { CELL.lastIndex = 0; return CELL.test(s); };\n${q('const d = await item(ctx, id); if (d?.n === 0) { has("a"); return "no"; } return CELL.test("a") ? "no" : "yes";')}`,
   "a regular expression that goes on, from another place than the start": `const CELL = /a/g;\n${q('CELL.lastIndex = CELL.lastIndex; const d = await item(ctx, id); return CELL.test("a") ? "no" : "yes";')}`,
+  "a regular expression that goes on, whose place is read and was never set": `const CELL = /a/g;\n${q('const d = await item(ctx, id); if (d?.n === 0) { CELL.lastIndex = 0; CELL.test("ba"); return "no"; } return CELL.lastIndex ? "yes" : "no";')}`,
+  "a regular expression that goes on, whose place is read before it is set": `const CELL = /a/g;\n${q('const d = await item(ctx, id); const was = CELL.lastIndex; CELL.lastIndex = 0; CELL.test("ba"); return was && d?.n ? "yes" : "no";')}`,
+  "a regular expression that goes on, whose place is read after a wait": `const CELL = /a/g;\nexport const g = action({ args: {}, handler: async (_ctx: any, { s }: any) => { CELL.lastIndex = 0; CELL.exec(s); await fetch("https://a.example"); return CELL.lastIndex; } });\n${q('const d = await item(ctx, id); CELL.lastIndex = 0; return CELL.test("a") ? d?.name : "no";')}`,
+  "a regular expression that goes on, whose place is moved": `const CELL = /a/g;\n${q('const d = await item(ctx, id); if (d?.n === 0) { CELL.lastIndex = 0; CELL.lastIndex++; return "no"; } CELL.lastIndex += 0; return CELL.test("a") ? "no" : "yes";')}`,
   "a regular expression that goes on, with a wait in between": `const CELL = /a/g;\nexport const g = action({ args: {}, handler: async (_ctx: any, { s }: any) => { CELL.lastIndex = 0; let n = 0; while (CELL.exec(s)) { n++; await fetch("https://a.example"); } return n; } });\n${q('const d = await item(ctx, id); CELL.lastIndex = 0; return CELL.test("a") ? d?.name : "no";')}`,
   "a map that is given to what is not followed": `const SEEN = new Map<string, boolean>([["b", false]]);\nexport const uses: Record<string, (m: Map<string, boolean>) => void> = { put: (m) => { m.set("a", true); } };\n${q('if (SEEN.get("a")) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses[on ? "put" : "x"]!(SEEN); return "no";')}`,
 };
@@ -292,6 +297,7 @@ const LEFT: Record<string, string> = {
   "a record of functions, walked by its keys": `type Sink = { create(n: number): string[]; flush(all: string[]): number; pending: (all: string[]) => boolean };\nconst SINKS: Record<string, Sink> = { mail: { create: (n) => [String(n)], flush: (all) => all.length, pending: (all) => all.length > 0 }, log: { create: () => [], flush: () => 0, pending: () => false } };\nfunction all(n: number) { const out: Record<string, unknown> = {}; for (const k of Object.keys(SINKS)) { const s = SINKS[k]!; const made = s.create(n); out[k] = [s.pending(made), s.flush(made)]; } return out; }\n${q("const d = await item(ctx, id); return all(d!.n);")}`,
   "a cursor whose field is a function that the caller gives": `type Input = { at: number; wanted: () => boolean };\nconst START: Input = { at: 0, wanted: () => true };\nfunction walk(input: Input) { return input.wanted() ? input.at + 1 : input.at; }\n${q("const d = await item(ctx, id); return [walk(START), walk({ ...START, wanted: () => d!.n > 0 }), walk({ at: 5, wanted: () => false })];")}`,
   "put in an object of the call that is given to a function that reads it": `const KINDS = [{ k: "a" }, { k: "b" }];\nconst size = (o: Record<string, unknown[]>) => Object.keys(o).length + o.a!.length;\n${q('const by: Record<string, { k: string }[]> = { a: [], b: [] }; for (const t of KINDS) by[t.k]!.push(t); const d = await item(ctx, id); return [size(by), d!.n];')}`,
+  "a regular expression that goes on, whose place is read after the start": `const CELL = /\[(\w+)\]/g;\nfunction parts(text: string) { const out: string[] = []; let end = 0; CELL.lastIndex = 0; for (let m = CELL.exec(text); m; m = CELL.exec(text)) { out.push(text.slice(end, m.index), m[1]!); end = CELL.lastIndex; } return [...out, text.slice(end)]; }\nconst placeOf = (s: string) => { CELL.lastIndex = 0; return CELL.test(s) ? CELL.lastIndex : -1; };\n${q('const d = await item(ctx, id); return [parts("a [b] c [d] e"), parts("none"), placeOf("x[y]z"), placeOf(""), d!.n];')}`,
   "a regular expression that goes on, from the start in each function": `const CELL = /a/g;\nconst cells = (s: string) => { const out: number[] = []; CELL.lastIndex = 0; let m: RegExpExecArray | null; while ((m = CELL.exec(s))) out.push(m.index); return out; };\nconst has = (s: string) => { if (!s) return false; CELL.lastIndex = 0; return CELL.test(s); };\n${q('const d = await item(ctx, id); return [has("ba"), cells("aXa"), has("a"), ["a", "b", "a"].map((s) => { CELL.lastIndex = 0; return CELL.test(s); }), d!.n];')}`,
 };
 
@@ -508,24 +514,48 @@ describe("a value that outlives the call", () => {
     expect([ofState(written).map((x) => x.severity), /deepFreeze/.test(written.outputs["a.ts"] ?? "")]).toEqual([["manual"], false]);
   });
 
-  it("a constant that a nested call gives or is given is frozen: Convex copies it there, and Ember does not", async () => {
-    const plans = (caller: string) => ({
-      "plans.ts": `import { internalQuery, query } from "./_generated/server";\nconst PLANS = { free: { n: 0 } };\nconst OTHER = { free: { n: 0 } };\nexport const get = internalQuery({ args: {}, handler: async () => PLANS });\nexport const other = query({ args: {}, handler: async () => OTHER });\n`,
-      "a.ts": `import { api, components, internal } from "./_generated/api";\nimport type { ActionCtx } from "./_generated/server";\n${HEAD}const GIVEN = { a: { n: 1 } };\n${caller}`,
+  it("a constant that a nested call gives, or is given, is left alone: both sides get a copy, in Convex and in Ember", async () => {
+    const source = `import { v } from "convex/values";
+import { internal } from "./_generated/api";
+import { internalMutation, internalQuery, mutation, query } from "./_generated/server";
+type Plan = { name: string; tags: string[] };
+const PLANS: Plan[] = [{ name: "pro", tags: ["x"] }, { name: "free", tags: [] }];
+const GIVEN = { all: [{ name: "pro", tags: ["x"] }, { name: "free", tags: [] }] as Plan[] };
+const id = v.id("docs");
+const ALL = v.object({ name: v.string(), tags: v.array(v.string()) });
+const spoil = (all: Plan[]) => { const saw = all.map((p) => p.name + p.tags.length).join(); all.reverse(); all[0]!.tags.push("spoiled"); return saw; };
+export const plans = internalQuery({ args: {}, handler: async (): Promise<Plan[]> => PLANS });
+export const take = internalQuery({ args: { all: v.array(ALL) }, handler: async (_ctx, { all }): Promise<string> => spoil(all) });
+export const takeAll = internalMutation({ args: { all: v.array(ALL) }, handler: async (_ctx, { all }): Promise<string> => spoil(all) });
+export const sorted = query({ args: { id }, handler: async (ctx): Promise<Plan[][]> => { const all = await ctx.runQuery(internal.b.plans, {}); all.sort((a, b) => a.name.localeCompare(b.name)); all[0]!.tags.push("mine"); return [all, await ctx.runQuery(internal.b.plans, {})]; } });
+export const lent = query({ args: { id }, handler: async (ctx): Promise<unknown> => [await ctx.runQuery(internal.b.take, GIVEN), await ctx.runQuery(internal.b.take, { all: GIVEN.all }), GIVEN.all.length] });
+export const lentAll = mutation({ args: { id }, handler: async (ctx): Promise<unknown> => [await ctx.runMutation(internal.b.takeAll, GIVEN), await ctx.runMutation(internal.b.takeAll, GIVEN), GIVEN.all.length] });
+`;
+    const a = await app("nested", source, {
+      "_generated/api.js": 'import { anyApi } from "convex/server";\nexport const api = anyApi;\nexport const internal = anyApi;\n',
+      "_generated/api.d.ts": 'import type { ApiFromModules, FilterApi, FunctionReference } from "convex/server";\nimport type * as b from "../b.js";\ndeclare const all: ApiFromModules<{ b: typeof b }>;\nexport declare const api: FilterApi<typeof all, FunctionReference<any, "public">>;\nexport declare const internal: FilterApi<typeof all, FunctionReference<any, "internal">>;\n',
     });
-    const frozen = (caller: string) => {
-      const all = migrateFiles(plans(caller));
-      expect(ofState(all), caller).toEqual([]);
-      return Object.values(all.outputs).flatMap((x) => [...x.matchAll(/^deepFreeze\(\{ (.*) \}\);$/gm)].map((m) => m[1])).sort();
-    };
-    expect(frozen(q("return await ctx.runQuery(internal.plans.get, {});"))).toEqual(["PLANS"]);
-    expect(frozen(q("const ref = internal.plans; return await ctx.runQuery(ref.get, {});"))).toEqual(["PLANS"]);
-    expect(frozen(q("return await ctx.runQuery(api.plans.other, { given: GIVEN });"))).toEqual(["GIVEN", "OTHER"]);
-    // (Which one is not known: any.)
-    expect(frozen("const run = async (ctx: QueryCtx, f: any) => await ctx.runQuery(f, {});\n" + q("return await run(ctx, internal.plans.get);"))).toEqual(["PLANS, OTHER"]);
-    expect(frozen(q("return await ctx.runQuery(components.mail.lib.get, {});"))).toEqual([]);
-    // (Nor what an action asks for: it is another object's, which sends a copy.)
-    expect(frozen("export const g = action({ args: {}, handler: async (ctx: ActionCtx) => await ctx.runQuery(internal.plans.get, {}) });\n" + q("return await item(ctx, id);"))).toEqual([]);
+    expect(a.r.findings.filter((x) => /module-state|frozen|stays-async/.test(x.code)).map((x) => x.message)).toEqual([]);
+    expect(a.text).not.toContain("deepFreeze(");
+    const out = await compare(a, [{ fn: "sorted", kind: "query" }, { fn: "lent", kind: "query" }, { fn: "lentAll", kind: "mutation" }]);
+    expect(holes(out)).toEqual({});
+    // (Each call as nobody, then as ana: the second is told nothing of the first.)
+    const [same, saw] = [{ value: [[{ name: "free", tags: ["mine"] }, { name: "pro", tags: ["x"] }], [{ name: "pro", tags: ["x"] }, { name: "free", tags: [] }]] }, { value: ["pro1,free0", "pro1,free0", 2] }];
+    expect(Object.values(out).map((x) => x.converted)).toEqual([[same, same], [saw, saw], [saw, saw]]);
+  });
+
+  it("the reference to a function is not a use of the value that registers it", () => {
+    const files = (uses: string) => ({
+      "_generated/api.d.ts": 'import type * as jobs from "../jobs.js";\nexport declare const internal: { jobs: typeof jobs };\n',
+      "jobs.ts": 'import { internalMutation } from "./_generated/server";\nconst made = (all: number[]) => ({ all, run: internalMutation({ args: {}, handler: async () => all.length }) });\nexport const runSeries = made([1]);\n',
+      "a.ts": `import { internal } from "./_generated/api";\nimport * as other from "./jobs";\nimport { createFunctionHandle } from "convex/server";\n${HEAD}declare const keep: { all: unknown[] };\nexport const g = action({ args: {}, handler: async (ctx: any) => { ${uses} } });\n${q("return await item(ctx, id);")}`,
+    });
+    const items = (uses: string) => ofState(migrateFiles(files(uses))).map((x) => `${x.file} ${/`(\w+)`/.exec(x.message)?.[1]}`);
+    expect(items('await ctx.runMutation(internal.jobs.runSeries, {}); await ctx.scheduler.runAfter(0, internal.jobs.runSeries, {}); await createFunctionHandle(internal.jobs.runSeries as never); const ref = internal.jobs.runSeries; await ctx.runMutation(ref, {}); keep.all.push(internal.jobs["runSeries"]);')).toEqual([]);
+    expect(items("const { jobs } = internal; await ctx.runMutation(jobs.runSeries, {}); const { runSeries } = internal.jobs; keep.all.push(runSeries);")).toEqual([]);
+    // (To use the value itself is one.)
+    expect(items("other.runSeries.all.push(1);")).toEqual(["jobs.ts runSeries"]);
+    expect(items("const jobs = other; await ctx.runMutation(internal.jobs.runSeries, {}); jobs.runSeries.all.push(1);")).toEqual(["jobs.ts runSeries"]);
   });
 
   it("one item for what a file freezes, which names the first use that is not followed; a second run adds nothing", () => {
