@@ -20,18 +20,26 @@ export interface AuthState {
   readonly refreshing: boolean;
 }
 
+interface AnyConn {
+  readonly helloSent: boolean;
+  readonly reauth?: unknown;
+  readonly freshNext?: boolean;
+}
+
 /** The client, as far as this goes (its private members: this is its own code, out of the bundle of who does not use it). */
 interface Host {
   readonly authFetcher: AuthTokenFetcher | undefined;
-  readonly authGen: number;
   readonly token: string | null;
   readonly tokenKnown: boolean;
   readonly tokenInFlight: Promise<unknown> | null;
   readonly tokenInFlightFresh: boolean;
   readonly refused: string | null;
-  readonly conns: ReadonlyMap<string, { readonly helloSent: boolean; readonly authGen?: number; readonly reauth?: unknown; readonly freshNext?: boolean }>;
+  readonly refreshTimer: unknown;
+  readonly conns: ReadonlyMap<string, AnyConn>;
   authWatchers: Set<() => void> | undefined;
-  reauthAll(identityChanged: boolean): Promise<void>;
+  reauthAll(): Promise<void>;
+  behind(conn: AnyConn): boolean;
+  expired(): boolean;
 }
 
 function statusOf(c: Host): AuthState["status"] {
@@ -39,8 +47,8 @@ function statusOf(c: Host): AuthState["status"] {
   if (!c.tokenKnown) return "loading";
   if (!c.token) return "unauthenticated";
   if (c.token === c.refused) return "refused";
-  // A socket opened under an earlier source runs as whoever that was, until it is sent the new token.
-  for (const conn of c.conns.values()) if (conn.helloSent && conn.authGen !== c.authGen) return "loading";
+  // A socket that said `hello` with an earlier token runs as whoever that was, until it is sent this one.
+  for (const conn of c.conns.values()) if (conn.helloSent && c.behind(conn)) return "loading";
   return "authenticated";
 }
 
@@ -55,7 +63,7 @@ export function watchAuth(client: EmberClient): { subscribe(listener: () => void
   let last: AuthState | undefined;
   const getSnapshot = (): AuthState => {
     const status = statusOf(c);
-    const refreshing = status === "authenticated" && ((c.tokenInFlight !== null && c.tokenInFlightFresh) || [...c.conns.values()].some((x) => x.reauth || x.freshNext));
+    const refreshing = status === "authenticated" && ((c.refreshTimer !== null && c.expired()) || (c.tokenInFlight !== null && c.tokenInFlightFresh) || [...c.conns.values()].some((x) => x.reauth || x.freshNext));
     return last?.status === status && last.refreshing === refreshing ? last : (last = Object.freeze({ status, refreshing }));
   };
   return {
@@ -70,7 +78,7 @@ export function watchAuth(client: EmberClient): { subscribe(listener: () => void
       };
       const all = (c.authWatchers ??= new Set());
       all.add(onMove);
-      if (c.authFetcher && !c.tokenKnown && !c.tokenInFlight) void c.reauthAll(false);
+      if (c.authFetcher && !c.tokenKnown && !c.tokenInFlight) void c.reauthAll();
       return () => void all.delete(onMove);
     },
   };

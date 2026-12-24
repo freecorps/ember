@@ -128,11 +128,15 @@ describe("watchAuth", () => {
     token = `user:ana:${EXP}`;
     // Another call asks the source again.
     await c.query(list, { channel: "a" }, { transport: "http" });
-    expect(f.now().status).toBe("authenticated");
+    if (hello) {
+      // That socket still runs signed out: it gets the token as soon as it answers.
+      expect(f.now().status).toBe("loading");
+      first.releaseIncoming();
+    }
+    await until(() => f.now().status === "authenticated");
     await until(() => server.open(SHARD)[0]?.identity?.subject === "ana");
     await until(() => values.at(-1) === "ana");
-    // Only the hello already sent costs another socket.
-    expect(server.history).toHaveLength(hello ? 2 : 1);
+    expect(server.history).toHaveLength(1);
     c.close();
   });
 
@@ -187,7 +191,7 @@ describe("watchAuth", () => {
     await until(() => f.now().status === "authenticated");
     next = deferred<string>();
     // What the timer of a renewal ahead of `exp` does.
-    const renewed = (c as unknown as { reauthAll(identityChanged: boolean): Promise<void> }).reauthAll(false);
+    const renewed = (c as unknown as { reauthAll(): Promise<void> }).reauthAll();
     expect(f.read()).toEqual({ status: "authenticated", refreshing: false });
     next.resolve("t:2");
     await renewed;
