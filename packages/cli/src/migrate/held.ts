@@ -465,11 +465,14 @@ export class Held {
     }
     return undefined;
   }
-  /** Whether `e` gives a Promise whatever happens: a call on the ctx, of an `async` function, or of one of which each `return` does. */
-  always(e: ts.Expression, depth = 0): boolean {
+  /**
+   * Whether `e` gives a Promise whatever happens: a call on the ctx, of an `async` function, or of one of which each `return` does.
+   * `isSaid`: only by the functions of the app. What a call on the ctx gives is a value in code that was converted before.
+   */
+  always(e: ts.Expression, depth = 0, isSaid = false): boolean {
     const x = skipOuter(e);
     if (depth > 8) return false;
-    const to = (y: ts.Expression): boolean => this.always(y, depth + 1);
+    const to = (y: ts.Expression): boolean => this.always(y, depth + 1, isSaid);
     if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
     if (ts.isIdentifier(x)) {
       const d = this.a.declOf(x);
@@ -491,7 +494,7 @@ export class Held {
     if (this.a.promiseStatic(x)) return true;
     // (`RULES[kind](ctx, id)`: each that the record has)
     const fns = this.callees(x.expression);
-    if (!fns?.length) return this.a.started.isStarted(x);
+    if (!fns?.length) return !isSaid && this.a.started.isStarted(x);
     return fns.every((g) => (isAsync(g) && !(g as ts.FunctionDeclaration).asteriskToken) || (!isAsync(g) && !!g.body && (!ts.isBlock(g.body) || leaves(g.body)) && this.a.returnsOf(g).every((r) => !!r && to(r))));
   }
   /**
@@ -782,7 +785,7 @@ export class Held {
     if (isAsync(fn) || refs.some((r) => ts.isAwaitExpression(outer(r).parent) || this.inAll(r))) return true;
     return starts.some((c) => {
       // (`load()`, of a function that is given it.)
-      return ((ts.isCallExpression(c) && this.callees(c.expression)) || []).some((g) => isAsync(g) || promiseReturn(g)) || this.always(c); // (`once(() => load(ctx))`: what it gives is one)
+      return ((ts.isCallExpression(c) && this.callees(c.expression)) || []).some((g) => isAsync(g) || promiseReturn(g)) || this.always(c, 0, true); // (`once(() => load(ctx))`: what it gives is one)
     });
   }
   /** A ctx call whose result is a value in Convex too: `ctx.db.normalizeId(...)`, a query not run yet. */
