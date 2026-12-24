@@ -162,23 +162,20 @@ export class Races {
   /** What a run of `f` has above it: something beside a call that it is in, or another run of the same function. */
   private higher(f: FnNode, run: Run): Race | undefined {
     if (!this.hasOthers(f)) return undefined;
-    let isTwice = false;
     for (const { sees, changes } of run.late())
       for (const [of, isRead] of [[sees, true], [changes, false]] as const)
         for (const [d, uses] of of) {
           const by = this.clash(f, d, isRead);
           const late = by && this.place(uses, isRead);
           if (late) return { late, by, isRead };
-          isTwice ||= this.mayMeet(f, d, isRead);
         }
     for (const { calls } of run.late())
       for (const [d, uses] of calls) {
         const by = this.clashOf(f, d, new Set());
         const late = by && this.place(uses, false);
         if (late) return { late, by, isRead: false };
-        isTwice = true;
       }
-    return isTwice ? this.above(f, run, new Set()) : undefined;
+    return this.above(f, run, new Set());
   }
   /** What runs beside a call of `f`, or of a function that has one, and changes `d`, which `f` reads (`isRead`), or reads what it changes. */
   private clash(f: FnNode, d: ts.Node, isRead: boolean): ts.Node | undefined {
@@ -205,7 +202,42 @@ export class Races {
   }
   /** Whether `f`, or a function that has a call of it, runs twice at a time, and each run of that does the other thing with `d` as well. */
   private mayMeet(f: FnNode, d: ts.Node, isRead: boolean): boolean {
-    return !!this.search(this.meets, f, d, isRead, ({ c, again, twins }, g, e) => ((again || twins.length) && g.body && this.db.outline(g.body)[isRead ? "changes" : "sees"].has(e) ? c : undefined));
+    return !!this.search(this.meets, f, d, isRead, (x, g, e) => (this.meetsAt(x, g, e, isRead) ? x.c : undefined));
+  }
+  private meetsAt(x: Around, f: FnNode, d: ts.Node, isRead: boolean): boolean {
+    const does = (n: ts.Node | undefined): boolean => !!n && this.doneBy(n)[isRead ? "changes" : "sees"].has(d);
+    return (!!x.again || x.twins.length > 0) && (does(f.body) || this.insteadOf(f, x).some((g) => does(g.body)));
+  }
+  /** The same of what the function changes that is given to `f` for `d`, which `f` calls. */
+  private mayMeetBy(f: FnNode, d: ts.Node, seen: Map<FnNode, Set<ts.Node>> = new Map()): boolean {
+    const hit = this.meetsBy.get(f)?.get(d);
+    if (hit !== undefined) return hit;
+    const isFirst = !seen.size;
+    const ds = seen.get(f) ?? seen.set(f, new Set()).get(f)!;
+    if (ds.has(d)) return false;
+    ds.add(d);
+    const is = this.around(f).some((x) => {
+      if (!this.names(f).has(d)) return this.mayMeetBy(x.home, d, seen); // (of a function around it)
+      return this.givenFor(d, f, x).some((e) => {
+        const { changes, calls } = this.db.changedBy(e);
+        return [...changes].some((y) => this.meetsAt(x, f, y, false) || this.mayMeet(x.home, y, false)) || [...calls].some((y) => this.mayMeetBy(x.home, y, seen));
+      });
+    });
+    const keep = (g: FnNode, y: ts.Node, was: boolean): unknown => (this.meetsBy.get(g) ?? this.meetsBy.set(g, new Map()).get(g)!).set(y, was);
+    if (is) keep(f, d, true);
+    else if (isFirst) for (const [g, ys] of seen) for (const y of ys) keep(g, y, false); // (all that was met on the way)
+    return is;
+  }
+  private readonly meetsBy = new Map<FnNode, Map<ts.Node, boolean>>();
+  /** Of what a run of `f` does after its hash, what may meet another run, there or further up: nothing else has to go up. */
+  private meeting(f: FnNode, late: Parts): Parts {
+    return late.flatMap((p) => {
+      const out = does();
+      for (const [d, uses] of p.sees) if (this.mayMeet(f, d, true)) out.sees.set(d, uses);
+      for (const [d, uses] of p.changes) if (this.mayMeet(f, d, false)) out.changes.set(d, uses);
+      for (const [d, uses] of p.calls) if (this.mayMeetBy(f, d)) out.calls.set(d, uses);
+      return out.sees.size || out.changes.size || out.calls.size ? [out] : [];
+    });
   }
   private readonly clashes: Found = [new Map(), new Map()];
   private readonly meets: Found = [new Map(), new Map()];
@@ -254,11 +286,13 @@ export class Races {
   private above(f: FnNode, run: Run, seen: Set<ts.Node>): Race | undefined {
     if (seen.has(f)) return undefined;
     seen.add(f);
+    const late = this.meeting(f, run.late());
+    if (!late.length) return undefined;
     for (const x of this.around(f)) {
       const { c, home, isCallee, again, isLate } = x;
-      const own = this.givenBy(run, f, x);
+      const own = this.givenBy({ late: () => late, early: run.early }, f, x);
       if (!own.late().length) continue;
-      const given: Run = { late: own.late, early: once(() => ({ ...own.early(), mid: [...own.early().mid, ...this.instead(f, x)] })) };
+      const given: Run = { late: own.late, early: once(() => ({ ...own.early(), mid: [...own.early().mid, ...this.insteadOf(f, x).map((g) => this.whole(g.body!))] })) };
       const found = (again && this.twice(given, again, again !== c && this.waitsAt(again, home))) ?? first(x.twins, (y) => this.twice(given, y, this.waits(home).some((w) => Math.min(c.end, y.end) <= w.pos && w.end <= Math.max(c.pos, y.pos))));
       if (found) return found;
       const early = once((): Early => {
@@ -273,15 +307,16 @@ export class Races {
     }
     return undefined;
   }
-  /** What the other functions do that the call may run in place of `f`: `keys.map((key) => RUNS[key](ctx))` runs one beside another. */
-  private instead(f: FnNode, { c, isCallee }: Around): Does[] {
-    return (isCallee ? (this.a.callers.records.calledAt(c.expression) ?? []) : []).flatMap((g) => {
-      if (g === f || !g.body || !this.goesOn(g.body)) return [];
-      const out = does();
-      this.put(g.body, out);
-      return [out];
-    });
+  /** The other functions that the call may run in place of `f`: `keys.map((key) => RUNS[key](ctx))` runs one beside another. */
+  private insteadOf(f: FnNode, { c, isCallee }: Around): readonly FnNode[] {
+    return isCallee ? this.runBy(c).filter((g) => g !== f) : [];
   }
+  private readonly runBy = kept((c: ts.CallExpression): readonly FnNode[] => (this.a.callers.records.calledAt(c.expression) ?? []).filter((g) => g.body && this.goesOn(g.body)));
+  private readonly whole = kept((n: ts.Node): Does => {
+    const out = does();
+    this.put(n, out);
+    return out;
+  });
   /** Each call of `f`, or that `f` is given to, and what is known of it whatever `f` does. */
   private readonly around = kept((f: FnNode): Around[] =>
     this.callsOf(f).flatMap((c) => {
