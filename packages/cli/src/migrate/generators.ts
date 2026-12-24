@@ -5,8 +5,8 @@
 //
 // Calling one runs nothing: each of its steps runs where it is read, so an error of a step comes out of that `for await`. It is
 // followed from the call to the one place that reads it: a `for await` or a `yield*`, there, through a `const` or a parameter
-// that nothing else uses. All else that may be done with it (`next()`, a member that keeps it, two loops, a closure that may run
-// when another one reads it, a function that gives it back) is not followed.
+// that nothing else uses and whose type is one of an async iterable. All else that may be done with it (`next()`, a member that
+// keeps it, two loops, a closure that may run when another one reads it, a function that gives it back) is not followed.
 import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, outerOf, paramsOf, skipOuter, usesArguments } from "./analyze.ts";
 import { fnOf } from "./held.ts";
@@ -78,8 +78,15 @@ export class Generators {
     if (!isNamed(d) || this.a.reassigned(d) || this.a.references.exposed(d)) return undefined;
     const f = ts.isParameter(d) ? d.parent : fnOf(d);
     if (ts.isParameter(d) && (!isFnNode(d.parent) || d.initializer || d.dotDotDotToken || usesArguments(d.parent) || this.a.references.hasKin(d.parent))) return undefined;
+    if (!this.isIterable(d)) return undefined;
     const [use, more] = this.a.references.of(d);
     return use && !more && f && fnOf(use) === f ? use : undefined;
+  }
+  /** Whether its type says that it is gone over by `for await`: not `any`, nor a list that a generator is cast to. */
+  private isIterable(d: Named): boolean {
+    const { checker } = this.a;
+    const t = checker.getApparentType(checker.getTypeAtLocation(d.name));
+    return (t.isUnion() ? t.types : [t]).some((p) => p.getProperties().some((q) => String(q.escapedName).startsWith("__@asyncIterator")));
   }
   /** Every call of a function, by any name; undefined when one is not seen. */
   private callsOf(f: FnNode): ts.CallExpression[] | undefined {
