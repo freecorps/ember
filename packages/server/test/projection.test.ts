@@ -308,6 +308,9 @@ describe("the source shard", () => {
   it("a burst of writes is one mark, one run and one call; a commit in the window writes nothing more", () => {
     const w = new World();
     const [s] = w.shards as [Shard];
+    s.put(1);
+    // The bucket's first answer to a shard only says what the next call has to name.
+    expect(w.drain().map((c) => c.was)).toEqual([null, w.registry.index(ID)!.inc]);
     expect(s.source.nextAt()).toBeNull();
     s.put(1);
     const at = s.source.nextAt()!;
@@ -321,7 +324,7 @@ describe("the source shard", () => {
     s.source.touched(new Set(["notes"]), w.now);
     expect([s.source.nextAt(), writes() - before]).toEqual([at, 0]);
     expect(w.drain()).toHaveLength(1);
-    expect([s.runs, s.source.nextAt(), w.get()]).toEqual([1, null, { rows: [{ shard: "org:0", value: value(1), at: w.now }], complete: true }]);
+    expect([s.runs, s.source.nextAt(), w.get()]).toEqual([3, null, { rows: [{ shard: "org:0", value: value(2), at: w.now }], complete: true }]);
     w.close();
   });
 
@@ -329,10 +332,12 @@ describe("the source shard", () => {
     const w = new World();
     const [s] = w.shards as [Shard];
     s.put(1);
+    w.drain();
+    s.put(1);
     w.now += 1_000;
     const call = s.run()!;
     expect([s.source.nextAt(), s.run()]).toEqual([null, null]); // one call at a time
-    s.put(2);
+    s.put(1);
     s.answer(call, w.receive(s, call));
     expect(s.source.nextAt()).toBe(w.now + 1_000);
     w.drain();
@@ -396,7 +401,7 @@ describe("the source shard", () => {
     w.build = 1;
     s.boot();
     expect(s.source.builds().get(ID)).toBe(0);
-    expect(w.drain()).toHaveLength(1);
+    expect(w.drain()).toHaveLength(2);
     expect(s.source.builds().get(ID)).toBe(1);
     const idle = new Shard("org:idle", w);
     expect([idle.source.nextAt(), idle.source.builds().get(ID)]).toEqual([null, 1]);
@@ -544,6 +549,21 @@ describe("the bucket", () => {
     w.sweep();
     expect(w.driver.exec("SELECT COUNT(*) AS n FROM _ember_proj WHERE gone IS NOT NULL").rows[0]!.n).toBe(0);
     expect(w.get().rows).toHaveLength(2);
+    w.close();
+  });
+
+  it("a bucket that lost its data after a `forget`, and the mark with it, takes no call from before: not even a shard's first", () => {
+    const w = new World();
+    const shard = new Shard("org:never", w);
+    shard.put(9);
+    w.now += 1_000;
+    const first = shard.run()!;
+    shard.answer(first, w.receive(shard, first));
+    const second = shard.run()!;
+    w.driver.transaction(() => w.bucket.forget("org:never", [ID], w.now));
+    w.wipe();
+    for (const call of [first, second]) expect(w.receive(shard, call)).toMatchObject({ ok: false, why: "held" });
+    expect(w.driver.exec("SELECT COUNT(*) AS n FROM _ember_proj").rows[0]!.n).toBe(0);
     w.close();
   });
 

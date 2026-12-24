@@ -53,6 +53,8 @@ const JOBS: Record<string, Omit<Job, "name">> = {
   "forget, first change": { ...one, start: "settled", budget: { mutate: 2, late: 2, forget: 1, fail: 1 } },
   "forget, version, late": { ...one, budget: { mutate: 2, late: 1, forget: 1, version: 1 } },
   "forget, wipe, late": { ...one, budget: { mutate: 2, late: 2, forget: 1, wipe: 1 } },
+  "forget, wipe, first change": { ...one, start: "settled", budget: { mutate: 2, late: 2, forget: 1, wipe: 1 } },
+  "forget, wipe twice, first build": { ...one, start: "added", budget: { mutate: 1, late: 2, forget: 1, wipe: 2 } },
   "forget, restore, late": { ...one, budget: { mutate: 2, late: 1, forget: 1, snap: 1, restore: 1 } },
   "forget, two shards": { ...two, budget: { mutate: 2, late: 1, forget: 1 } },
 };
@@ -62,6 +64,7 @@ const SEEDS: Record<Bug, [job: string, breaks: RegExp]> = {
   "no-version-check": ["changes, two copies, crash, fail", /^1:/],
   "nonce-not-checked": ["restore, two copies, fail", /^1:/],
   "opening-on-none": ["forget, wipe, late", /^3:/],
+  "null-is-none": ["forget, wipe, first change", /^3:/],
   "conflict-is-a-repeat": ["lost writes", /^1:/],
   "version-ignored": ["version, rollback, two shards", /^1:/],
   "rollback-keeps-nonce": ["version, rollback, forward again", /^[14]:/],

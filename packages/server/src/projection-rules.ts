@@ -12,7 +12,7 @@ export type ProjectionState = {
    * restore, a new build and a rollback each start another.
    */
   nonce: string;
-  /** What the bucket is thought to hold of this shard (null: nothing). */
+  /** What the bucket is thought to hold of this shard: a row's nonce, or the bucket's own (`judge`). Null: the shard never had an answer. */
   held: string | null;
   /** The build whose value the bucket has (0: it is still to be sent). */
   done: number;
@@ -32,8 +32,8 @@ export type ProjectionNow = { build: number; version: number };
 /** A value on its way. `was`: the nonce that it replaces in the bucket. `v`: the shard's version that `map` saw. */
 export type ProjectionStamp = ProjectionNow & { nonce: string; was: string | null; v: number };
 
-/** `held`: another nonce than `was` is there, `nonce`. `behind`: a newer value of the same nonce is, or another one of the same version. `old`: the projection was removed since that build. */
-export type ProjectionReply = { ok: true } | { ok: false; why: "held"; nonce: string | null } | { ok: false; why: "behind" | "old" };
+/** `held`: another nonce than `was` is there, `nonce`; the bucket's own when it has no row. `behind`: a newer value of the same nonce is, or another one of the same version. `old`: the projection was removed since that build. */
+export type ProjectionReply = { ok: true } | { ok: false; why: "held"; nonce: string } | { ok: false; why: "behind" | "old" };
 
 // ---- the source shard
 
@@ -89,13 +89,14 @@ export function failed(s: ProjectionState, error: string, attempts: number, next
 
 /**
  * What the bucket does with a value, given the nonce and version it holds of that shard: `take` it, or answer. A repeat
- * writes nothing. `same`: whether the row has the call's value. Another one
- * at the same version means that the shard lost writes and has made others since.
+ * writes nothing. `same`: whether the row has the call's value. Another one at the same version means that the shard lost
+ * writes and has made others since. `own`: the bucket's own nonce, another one after it lost its data. It stands for a shard
+ * without a row, so a value is only taken by a bucket that the shard has heard of since: a late call, also a shard's first
+ * one, cannot bring back a row that was deleted.
  */
-export function judge(row: { nonce: string; v: number; same: boolean } | undefined, m: Pick<ProjectionStamp, "nonce" | "was" | "v">): "take" | ProjectionReply {
+export function judge(row: { nonce: string; v: number; same: boolean } | undefined, m: Pick<ProjectionStamp, "nonce" | "was" | "v">, own: string): "take" | ProjectionReply {
   if (row && row.nonce === m.nonce) return m.v > row.v ? "take" : m.v === row.v && row.same ? { ok: true } : { ok: false, why: "behind" };
-  const nonce = row?.nonce ?? null;
-  // Also when it holds none: a value that replaces one which the bucket has lost since may be a late one.
+  const nonce = row?.nonce ?? own;
   return nonce === m.was ? "take" : { ok: false, why: "held", nonce };
 }
 

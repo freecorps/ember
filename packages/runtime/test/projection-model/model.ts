@@ -16,7 +16,8 @@ export const BUGS = {
   "commit-forgotten": "the answer clears the mark, though a commit came since `map` ran",
   "no-version-check": "the bucket takes a call of its row's nonce, whatever the version",
   "nonce-not-checked": "the bucket takes a call with a higher version, whatever its nonce",
-  "opening-on-none": "a call that replaces a nonce is taken by a bucket that has none",
+  "opening-on-none": "a call is taken by a bucket that has no row, whatever it replaces",
+  "null-is-none": "a shard's first call names no bucket, and one without a row takes it",
   "conflict-is-a-repeat": "another value at the row's own version is answered as a repeat",
   "version-ignored": "`complete` does not look whether a row is of another `version`",
   "rollback-keeps-nonce": "a shard goes on under its nonce when its build becomes a lower one",
@@ -57,8 +58,7 @@ type Source = Durable & {
   fly: (Msg & { touched: number }) | null;
   /**
    * For the invariants. `sent`: the bucket has taken a row of it, and lost no data since. `done`: the highest build that it has sent its row for, or had none. `lost`: writes went missing, and no row came since, or a
-   * copy of a call from before may still come. `back`: a call from before the shard was forgotten brought its row back (2: into a
-   * bucket that lost the mark with its data).
+   * copy of a call from before may still come. `back`: a call from before the shard was forgotten brought its row back.
    */
   sent: number;
   done: number;
@@ -179,22 +179,20 @@ export class ProjectionModel implements Model<State> {
     n.ix.build = Math.max(n.ix.build, build);
     return n.ix;
   }
-  private judge(row: Row | null, m: Msg): "take" | ProjectionReply {
+  private judge(row: Row | null, m: Msg, own: string): "take" | ProjectionReply {
     if (row && row.nonce === m.nonce && this.has("no-version-check")) return "take";
     if (row && row.nonce === m.nonce && row.v === m.v && this.has("conflict-is-a-repeat")) return { ok: true };
     if (row && m.v > row.v && this.has("nonce-not-checked")) return "take";
     if (!row && this.has("opening-on-none")) return "take";
-    return rules.judge(row ? { ...row, same: row.content === m.content } : undefined, m);
+    return rules.judge(row ? { ...row, same: row.content === m.content } : undefined, m, this.has("null-is-none") && !row && m.was === null ? (null as never) : own);
   }
   private receive(n: State, m: Msg): Exclude<ProjectionReply, { why: "old" }> {
     const row = n.rows[m.s]!;
-    const verdict = this.judge(row, m);
+    const { build, inc } = this.heard(n, m.build);
+    const verdict = this.judge(row, m, `${inc}`);
     if (verdict !== "take") return verdict as Exclude<ProjectionReply, { why: "old" }>;
-    // The limit of a bucket that lost its data, and with it the mark: a very late call is taken if it is the shard's first, and
-    // then the ones after it are.
     const y = n.src[m.s]!;
-    y.back = !m.old ? 0 : y.back === 2 || (m.was === null && this.j.budget.wipe) ? 2 : 1;
-    const { build } = this.heard(n, m.build);
+    y.back = m.old;
     n.rows[m.s] = { nonce: m.nonce, v: m.v, build: this.has("stamp-from-env") ? m.build : build, version: m.version, content: m.content, gone: 0 };
     y.sent = 1;
     return { ok: true };
@@ -326,7 +324,7 @@ export class ProjectionModel implements Model<State> {
   // ---- properties
 
   invariant(n: State): string | null {
-    if (n.src.some((x) => x.back === 1)) return "3: a call from before the shard was forgotten brought its row back";
+    if (n.src.some((x) => x.back)) return "3: a call from before the shard was forgotten brought its row back";
     const forgotten = (s: number) => n.left[FAULTS.indexOf("forget")]! < (this.j.budget.forget ?? 0) && !n.src[s]!.sent;
     const readers = [n.target, n.before, ...n.src.map((x) => x.env)].filter((x) => x.build);
     for (const asked of readers) {

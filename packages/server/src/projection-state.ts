@@ -286,10 +286,10 @@ export class ProjectionBucket {
     if (known && m.build < known.since) return { ok: false, why: "old" };
     const row = known && this.exec("SELECT nonce, v, value, ord FROM _ember_proj WHERE ix = ? AND shard = ?", known.ix, m.shard)[0];
     const value = JSON.stringify(m.value);
-    const verdict = judge(row && { nonce: row.nonce as string, v: Number(row.v), same: row.value === value }, m);
+    // Also when nothing is taken: the `inc` that a shard without a row has to name is of this line.
+    const { ix, inc, build } = this.registry.heard(m.proj, m.build, "");
+    const verdict = judge(row && { nonce: row.nonce as string, v: Number(row.v), same: row.value === value }, m, inc);
     if (verdict !== "take") return verdict;
-    // The highest build heard of, not the call's: a shard that was rolled back still counts.
-    const { ix, build } = this.registry.heard(m.proj, m.build, "");
     const order = Object.entries(m.order).map(([f, key]): [string, string] => [f, hex(key)]);
     this.reorder(ix, m.shard, row ? (JSON.parse(row.ord as string) as [string, string][]) : [], order);
     this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)", ix, m.shard, m.nonce, m.v, build, m.version, value, JSON.stringify(order), at);

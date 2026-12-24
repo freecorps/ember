@@ -49,7 +49,10 @@ restore, and a migration that rewrites a table of `from` each start another nonc
 | the call's nonce and `v`, the same value | nothing: a repeat |
 | the call's nonce, a higher `v`, or another value at the same `v` | `behind`: the shard lost writes and nobody noticed. It goes on under a new nonce |
 | `was` | takes the value |
-| anything else, nothing included | `held`, and which: the shard calls again and names it |
+| anything else | `held`, and which: the shard calls again and names it |
+
+For a shard without a row the bucket holds a nonce of its own, the `inc` of its list of projections. It is another one once the bucket lost its data. So a shard's first call is answered `held`, and
+its second one is taken: one request more in a shard's life, for which no late call can bring back a row that was deleted.
 
 **When an answer is complete.** Builds go by the rules of the global indexes, in the same table of the bucket (routing.md §3.7): `ready` is the last build that a walk found every shard done
 with. A shard is done with a build once its row was taken under it, or when its tables are empty and it never sent one: that shard has no row, and writes one line of state. A row has the highest build that the
@@ -58,8 +61,8 @@ bucket had heard of when it took it, so that a shard that was rolled back still 
 
 **What complete does not say:** a shard with a mark may have changed since, for a window and a call, or longer while `map` or the bucket fails. `inspect` shows how long.
 
-**`forget`** deletes the value and its places in the order at once, and leaves a mark with a nonce of its own for an hour, so that a call that was on its way is `held`. *Limit:* a bucket that loses
-its data in that hour loses the mark, and then takes the shard's very first call, if that one arrives after both.
+**`forget`** deletes the value and its places in the order at once, and leaves a mark with a nonce of its own for an hour, so that a call that was on its way is `held`. A bucket that loses its data in that hour
+loses the mark, and holds another nonce of its own by then: the call is `held` all the same.
 
 | Crash or event | What is left | Result |
 |---|---|---|
@@ -77,7 +80,7 @@ its data in that hour loses the mark, and then takes the shard's very first call
 | tenant deleted | its row, **in clear** | `forget` deletes it |
 | named target restored | rows of idle sources missing | B4 needs a walk or a rebuild of its own |
 
-**Checked by** an exhaustive model of the protocol (`packages/runtime/test/projection-model`, `test:model:projections`: 31 jobs, each explored to the end, and 17 seeded bugs, each found), which calls the functions
+**Checked by** an exhaustive model of the protocol (`packages/runtime/test/projection-model`, `test:model:projections`: 33 jobs, each explored to the end, and 18 seeded bugs, each found), which calls the functions
 of `projection-rules.ts` themselves; and by random histories of the real code on SQLite (`packages/server/test/projection.test.ts`). Not promised, so not in the model: writes that were lost without
 anybody noticing, together with a copy of a call from the lost stretch that arrives after the shard sent again. The shard's next change mends the row.
 
