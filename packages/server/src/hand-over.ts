@@ -1,0 +1,62 @@
+// What crosses from one function to another (#614): a copy, as in Convex. Neither side sees what the other changes in it
+// afterwards, nor may it change an object of the module that came with it, which the calls of every shard of the isolate share.
+
+/** The parts of an identity whose token fields are accessors that note the read (`watched`, functions.ts). */
+export const WATCHED = new WeakSet<object>();
+
+/** How deep a value goes before what is around it is kept, to find one that has itself in it. */
+const DEEP = 64;
+
+/**
+ * A copy of `x`: plain objects, lists and bytes. A member that is `undefined` goes, as over the wire. What is no value (an
+ * instance of a class, a function) stays as it is; so does all of an `x` that has itself in it, which only a function that
+ * declares no `returns` can give. `isAsked`: the run has read its caller's identity, so parts of it may be in `x`: to copy
+ * them is not to read the token. (Of arguments it is not asked: their check reads all of them.)
+ */
+export function handOver(x: unknown, isAsked = false): unknown {
+  try {
+    return copy(x, isAsked, 0, undefined);
+  } catch {
+    return x;
+  }
+}
+
+function copy(x: unknown, isAsked: boolean, depth: number, above: Set<object> | undefined): unknown {
+  if (typeof x !== "object" || x === null) return x;
+  // `new Uint8Array(x)` copies: a Node `Buffer`'s `slice()` is a view over the same memory.
+  if (x instanceof Uint8Array) return new Uint8Array(x);
+  const isList = Array.isArray(x);
+  if (!isList) {
+    const proto = Object.getPrototypeOf(x) as object | null;
+    if (proto !== Object.prototype && proto !== null) return x;
+  }
+  if (depth >= DEEP) {
+    above ??= new Set();
+    if (above.has(x)) throw new TypeError("it has itself in it");
+    above.add(x);
+  }
+  let out: unknown[] | Record<string, unknown>;
+  if (isList) {
+    out = new Array<unknown>(x.length);
+    for (let i = 0; i < x.length; i++) out[i] = copy(x[i], isAsked, depth + 1, above);
+  } else {
+    const from = x as Record<string, unknown>;
+    const isWatched = isAsked && WATCHED.has(x);
+    out = {};
+    if (isWatched) WATCHED.add(out);
+    for (const k in from) {
+      if (!Object.prototype.hasOwnProperty.call(from, k)) continue;
+      const own = isWatched ? Object.getOwnPropertyDescriptor(from, k) : undefined;
+      if (own?.get) {
+        Object.defineProperty(out, k, own);
+        continue;
+      }
+      const v = copy(from[k], isAsked, depth + 1, above);
+      if (v === undefined) continue;
+      if (k === "__proto__") Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+      else out[k] = v;
+    }
+  }
+  above?.delete(x);
+  return out;
+}

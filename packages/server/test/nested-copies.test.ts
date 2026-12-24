@@ -3,7 +3,7 @@
 // Without them a function that sorts what it got would change it for its caller, and a caller that changes a result would
 // change the constant it came from, which the calls of every shard of the isolate share.
 import { beforeEach, describe, expect, test } from "vitest";
-import { composeApp, componentBuilders, createEngine, defineApp, defineComponent, defineSchema, makeFunctionReference, mutationGeneric, NestedQueryMemo, queryGeneric, v } from "../src/index.ts";
+import { composeApp, componentBuilders, createEngine, defineApp, defineComponent, defineErrors, defineSchema, type Identity, type IdentityTrack, makeFunctionReference, mutationGeneric, NestedQueryMemo, queryGeneric, v } from "../src/index.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 
 type Shelf = { name: string; tags: string[] };
@@ -174,5 +174,90 @@ describe("a nested call hands over copies", () => {
     // (One that has itself in it has no copy.)
     kept.self = kept;
     expect(e.runQuery("m:same").value).toBe(true);
+  });
+
+  test("a value that has itself in it is found out in a few rounds, not when the stack is full: what is before it is copied in each", () => {
+    let copies = 0;
+    const kept: { self?: unknown } = {};
+    Object.defineProperty(kept, "rows", { enumerable: true, get: () => (copies++, [1]) });
+    kept.self = kept;
+    const e = engineOf({ dated: queryGeneric({ handler: () => kept }), same: queryGeneric({ handler: (ctx) => ctx.runQuery(q("dated")) === kept }) });
+    expect(e.runQuery("m:same").value).toBe(true);
+    // (With a thousand rows there, the whole stack of them took 4 s and 1 GB.)
+    expect(copies).toBeGreaterThan(0);
+    expect(copies).toBeLessThan(100);
+  });
+
+  test("a value is copied however deep it goes, also where one object is in it many times", () => {
+    const shared = { n: 1 };
+    let deep: unknown = [shared, shared];
+    for (let i = 0; i < 200; i++) deep = { deep, shared };
+    const e = engineOf({ deep: queryGeneric({ handler: () => deep }), top: queryGeneric({ handler: (ctx) => { const x = ctx.runQuery(q("deep")) as { shared: object }; return [x === deep, x.shared === shared, JSON.stringify(x) === JSON.stringify(deep)]; } }) });
+    expect(e.runQuery("m:top").value).toEqual([false, false, true]);
+  });
+
+  describe("a caller that is given the identity by a nested query", () => {
+    const eve = { subject: "eve", issuer: "https://idp.test", exp: 9, claims: { role: "admin", jti: "j1" } } as unknown as Identity;
+    const e = engineOf({
+      who: queryGeneric({ handler: (ctx) => ctx.auth.getUserIdentity() }),
+      held: queryGeneric({ handler: (ctx) => ({ all: [ctx.auth.getUserIdentity()] }) }),
+      through: queryGeneric({ handler: (ctx) => ctx.runQuery(q("who")) }),
+      ...Object.fromEntries(
+        Object.entries<(run: (name: string) => any) => any>({
+          who: (run) => run("who"),
+          held: (run) => run("held").all[0],
+          through: (run) => run("through"),
+        }).flatMap(([k, get]) => [
+          [`${k}Subject`, queryGeneric({ handler: (ctx) => { const me = get((n) => ctx.runQuery(q(n))); return [me.subject, me.claims.role, Object.keys(me).length, Object.keys(me.claims).length]; } })],
+          [`${k}Token`, queryGeneric({ handler: (ctx) => get((n) => ctx.runQuery(q(n))).claims.jti })],
+          [`${k}Exp`, queryGeneric({ handler: (ctx) => get((n) => ctx.runQuery(q(n))).exp })],
+        ]),
+      ),
+    });
+    const run = (name: string, nested?: NestedQueryMemo) => {
+      const track: IdentityTrack = { read: false };
+      const { value } = e.runQuery(`m:${name}`, {}, { identity: eve }, { identity: track, ...(nested && { nested }) });
+      return [value, track.read, track.token === true];
+    };
+    test.each(["who", "held", "through"])("%s: depends on the token only where it reads it", (k) => {
+      for (const memo of [undefined, new NestedQueryMemo()]) {
+        expect(run(`${k}Subject`, memo)).toEqual([["eve", "admin", 4, 2], true, false]);
+        expect(run(`${k}Token`, memo)).toEqual(["j1", true, true]);
+        expect(run(`${k}Exp`, memo)).toEqual([9, true, true]);
+      }
+    });
+  });
+
+  test("the data of an error is a copy: the one who catches it changes nothing of the function that threw it", () => {
+    const LIMIT = { of: ["a"] };
+    const errors = defineErrors({ Full: { data: v.object({ of: v.array(v.string()) }) } });
+    const caught = (run: () => unknown): unknown => {
+      try {
+        return run();
+      } catch (e) {
+        const { data } = e as { data: typeof LIMIT };
+        data.of.push("late");
+        return data.of.length;
+      }
+    };
+    const e = engineOf({
+      full: mutationGeneric({ errors: [errors.Full], handler: (ctx) => (ctx.fail as unknown as Record<string, (x: unknown) => never>).Full!(LIMIT) }) as unknown as Fns[string],
+      thrown: queryGeneric({ handler: () => { throw errors.Full(LIMIT); } }),
+      top: mutationGeneric({ handler: (ctx) => [caught(() => ctx.runMutation(m("full"))), caught(() => ctx.runQuery(q("thrown"))), caught(() => ctx.runMutation(m("full")))] }),
+    });
+    expect(e.runMutation("m:top").value).toEqual([2, 2, 2]);
+    expect(LIMIT).toEqual({ of: ["a"] });
+  });
+
+  test.each([false, true])("what `authorize` and the handler change in the arguments is not the caller's (with a memo: %s)", (isKept) => {
+    const seen: string[] = [];
+    const add = (who: string) => (_: unknown, a: { of: string[] }) => (seen.push(`${who} ${a.of.join()}`), a.of.push(who), a.of.length);
+    const e = engineOf({
+      checked: queryGeneric({ args: { of: v.array(v.string()) }, authorize: add("authorize"), handler: add("handler") }),
+      top: queryGeneric({ handler: (ctx) => { const a = { of: ["mine"] }; return [ctx.runQuery(q("checked"), a), ctx.runQuery(q("checked"), a), a.of]; } }),
+    });
+    expect(e.runQuery("m:top", {}, undefined, isKept ? { nested: new NestedQueryMemo() } : undefined).value).toEqual([3, 3, ["mine"]]);
+    // (The second time the handler's result is the memo's.)
+    expect(seen).toEqual(["authorize mine", "handler mine,authorize", "authorize mine", ...(isKept ? [] : ["handler mine,authorize"])]);
   });
 });

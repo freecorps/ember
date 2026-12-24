@@ -35,6 +35,7 @@ import {
   type Visibility,
 } from "@freecorps/ember-values";
 import { EmberError, isErrorFactory, type AnyErrorFactory, type ErrorFactory, type ErrorSpecsOf } from "./errors.ts";
+import { WATCHED } from "./hand-over.ts";
 import { checkLimits, QUERY_LIMIT_KEYS, type Limits, type MutationMeta, type QueryMeta } from "./limits.ts";
 import type { ActionImages, ActionStorage } from "./actionFiles.ts";
 import type { ActionBrowser } from "./actionBrowser.ts";
@@ -760,7 +761,10 @@ function watched<T extends object>(o: T, mark: () => void): T {
       },
     };
   }
-  return found ? (Object.create(Object.getPrototypeOf(o) as object | null, props) as T) : o;
+  if (!found) return o;
+  const out = Object.create(Object.getPrototypeOf(o) as object | null, props) as T;
+  WATCHED.add(out);
+  return out;
 }
 
 function watchedIdentity(identity: Identity, track: IdentityTrack): Identity {
