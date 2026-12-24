@@ -256,7 +256,7 @@ function isCondition(x: ts.Expression): boolean {
   return false;
 }
 
-const isIn = (n: ts.Node, of: ts.Node): boolean => {
+export const isIn = (n: ts.Node, of: ts.Node): boolean => {
   for (let p: ts.Node | undefined = n; p; p = p.parent) if (p === of) return true;
   return false;
 };
@@ -334,14 +334,25 @@ export class Held {
     return out;
   }
 
-  /** Whether the function that has `n` is one that converts or not by what is found in it. */
-  isDecided(n: ts.Node): boolean {
-    const f = fnOf(n);
-    return !!f && this.a.candidates.has(f);
+  /**
+   * The function that has `n` and converts or not by what is found in it, where Ember refuses to run one that does not: only
+   * queries, mutations and triggers may call it, as far as every call of it is seen. (An action waits for it as it did.)
+   */
+  decided(n: ts.Node): FnNode | undefined {
+    let f = fnOf(n);
+    while (f && !this.a.candidates.has(f)) f = fnOf(f);
+    let root = f && this.a.candidates.get(f);
+    while (root?.parent) root = root.parent;
+    return root && !root.pure && !root.mixed && !this.a.callers.unseen(root.node) ? f : undefined;
   }
-  /** Keeps the function that has the list `l` async, for what a cache would hold after it (kept.ts); whether that is new. */
-  refuse(l: ts.Expression, why: string): boolean {
-    const f = fnOf(l)!;
+  /** Whether `n` is in a function that stays async already, and that Ember refuses for it. */
+  isRefused(n: ts.Node): boolean {
+    const f = this.decided(n);
+    return !!f && !this.a.sync.has(f);
+  }
+  /** Keeps the function that has `l` async, for what a cache would hold after it (kept.ts); whether that is new. */
+  refuse(l: ts.Node, why: string): boolean {
+    const f = this.decided(l)!;
     const all = this.hazards(f);
     if (!this.a.sync.has(f) || all.some((h) => h.node === l)) return false;
     all.push({ node: l, why, when: () => true, fired: true });
@@ -1524,12 +1535,12 @@ export class Held {
   }
   /**
    * The lists that `n` is one of several in, there or in a caller: `[known(ctx, a), known(ctx, b)]`, `ids.map((id) => …)`.
-   * The first place that is not followed when it goes where they are not all seen: `list.push(known(ctx, id))`.
+   * `unseen`: each place where it goes on and that is not followed, so that not all of them are seen: `list.push(known(ctx, id))`.
    */
-  listsOf(n: ts.Expression): ts.Expression[] | ts.Node {
+  listsOf(n: ts.Expression): { lists: ts.Expression[]; unseen: ts.Node[] } {
     const lists = new Set<ts.Expression>();
-    for (const c of this.catchers(n, new Set(), [], lists)) if (c.unseen) return c.node;
-    return [...lists];
+    const unseen = [...this.catchers(n, new Set(), [], lists)].flatMap((c) => (c.unseen ? [c.node] : []));
+    return { lists: [...lists], unseen };
   }
   /** The functions that `n` runs itself. */
   runsIn(n: ts.Node): ReadonlySet<ts.Node> {

@@ -12,7 +12,8 @@
 //  - an entry is only asked for whether it is there, given another name, put in the cache, or waited for: `await`, `return`,
 //    an element of an awaited `Promise.all`. Of several in one list whose failure is caught, all are loaded before the first
 //    failure is thrown, by `runAll`, where that is the same (`Held.keptAll`). Where it is not, the function that has the list
-//    stays async, which Ember refuses to run, and the cache is written for the others;
+//    stays async, which Ember refuses to run, and the cache is written for the others. So does one that hands a load to code
+//    that is not followed (not one that an action may run: Ember waits for it there);
 //  - a load does not come back to its own cache. In Convex it would wait for itself, and the function ends with that; here it
 //    would call itself until the stack is full, which a `catch` may have.
 //
@@ -20,7 +21,7 @@
 import ts from "typescript";
 import { inType, isFnNode, isSettle, LOGICAL, norm, outerOf, paramsOf, skipOuter, type Analysis, type FnNode, writeOf } from "./analyze.ts";
 import type { Cache } from "./caches.ts";
-import { fnOf, isNull, isUndefined, type RunAll, testOf } from "./held.ts";
+import { fnOf, isIn, isNull, isUndefined, type RunAll, testOf } from "./held.ts";
 
 /** What is rewritten for a cache that holds `Kept`s. */
 export interface KeepPlan {
@@ -35,10 +36,11 @@ export interface KeepPlan {
   /** Each `Promise.all` of several loads whose failure is caught: all of them are loaded, then the first failure is thrown. */
   lists: Map<ts.CallExpression, RunAll>;
   /**
-   * The lists of several loads that cannot be written so, and why. The function that has one stays async, whatever else it
-   * does: the cache is right for all the others that ask it.
+   * The lists of several loads that cannot be written so, and the places where a load goes on that are not followed, and why.
+   * The function that has one stays async, whatever else it does, and Ember refuses to run what waits for it: the cache is
+   * right for all the others that ask it.
    */
-  stays: Map<ts.Expression, string>;
+  stays: Map<ts.Node, string>;
 }
 
 /** The `Promise`s of a type that are what an entry is: `Promise<T> | undefined`, `Map<K, Promise<T>>`. */
@@ -62,37 +64,52 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
   const starts = c.starts.flatMap((s) => held.begun(s.e));
   /** The lists whose failure is caught, and the loads of this cache in each. */
   const among = new Map<ts.Expression, ts.Expression[]>();
+  const waits: Array<[ts.CallExpression, ts.Expression[]]> = [];
+  // (`ids.map(JOBS.one)`: what each element runs is not in the list.)
+  const each = (l: ts.Expression) => (ts.isCallExpression(l) ? (a.asyncMapOf(l)?.fn ?? l.arguments[0]) : undefined);
+  /** Whether nothing of what goes on at `n` has to be the same: its function stays async, which Ember refuses to run. */
+  const isOff = (n: ts.Node): boolean => held.isRefused(n) || [...plan.stays.keys()].some((k) => isIn(n, held.decided(k)!));
+  /** Leaves the function that has `n` async; false when it is in none that Ember refuses to run for that. */
+  const stay = (n: ts.Node, why: string): boolean => {
+    if (!held.decided(n)) return false;
+    if (!isOff(n)) plan.stays.set(n, why);
+    return true;
+  };
   for (const e of starts) {
     const x = skipOuter(e);
     if (!ts.isCallExpression(x) || isSettle(x) || a.promiseStatic(x) || a.classify(x).k !== "sync" || !held.always(x)) return `${at(x)} is not one call that always gives a Promise`;
     if (!started.isNext(e, [...ends, ...held.ends(e)])) return `${at(x)} is not waited for next`;
     const early = held.early(x);
     if (early) return `${at(early)} may fail before there is a Promise to keep`;
-    const lists = held.listsOf(e);
-    if (!Array.isArray(lists)) {
-      const by = ts.isCallExpression(lists.parent) && lists.parent.expression !== lists ? lists.parent : lists;
-      return `not all that waits for ${at(x)} is seen: ${isFnNode(lists) ? `not every call of \`${a.nameOf(lists)}\` (${a.where(lists)}) is followed` : `what ${at(by)} does with it is not followed`}`;
+    const { lists, unseen } = held.listsOf(e);
+    for (const n of unseen) {
+      const by = ts.isCallExpression(n.parent) && n.parent.expression !== n ? n.parent : n;
+      const why = `not all that waits for ${at(x)} is seen: ${isFnNode(n) ? `not every call of \`${a.nameOf(n)}\` (${a.where(n)}) is followed` : `what ${at(by)} does with it is not followed`}`;
+      if (!stay(n, why)) return why;
     }
-    // (`ids.map(JOBS.one)`: what each element runs is not in the list.)
-    const each = (l: ts.Expression) => (ts.isCallExpression(l) ? (a.asyncMapOf(l)?.fn ?? l.arguments[0]) : undefined);
-    const dark = lists.find((l) => ts.isCallExpression(l) && !(each(l) && a.callbackOf(each(l)!)));
-    if (dark) return `${at(dark)} has several, and what each of them runs is not seen`;
-    const beside = lists.filter((l) => (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(each(l)!)!)));
-    for (const l of beside) {
-      const why = `${at(l)} has several, which in Convex go on by turns, and one may write what another one loads`;
-      if (!held.isDecided(l)) return why;
-      plan.stays.set(l, why);
+    for (const l of lists) {
+      if (!ts.isCallExpression(l) || (each(l) && a.callbackOf(each(l)!))) continue;
+      const why = `${at(l)} has several, and what each of them runs is not seen`;
+      if (!stay(l, why)) return why;
     }
-    lists.forEach((l) => !plan.stays.has(l) && held.swallowed(l) && among.set(l, [...(among.get(l) ?? []), x]));
+    waits.push([x, lists]);
     plan.loads.add(x);
   }
+  for (const [x, lists] of waits)
+    for (const l of lists) {
+      if (isOff(l)) continue;
+      const isBeside = (held.filledOf(l)?.items ?? [l]).some((y) => started.isWrittenBy(x, y)) || (ts.isCallExpression(l) && started.isWrittenBy(x, a.callbackOf(each(l)!)!));
+      const why = isBeside ? `${at(l)} has several, which in Convex go on by turns, and one may write what another one loads` : undefined;
+      if (why && !stay(l, why)) return why;
+      if (!why && held.swallowed(l)) among.set(l, [...(among.get(l) ?? []), x]);
+    }
   for (const [l, loads] of among) {
+    if (isOff(l)) continue;
     const all = held.keptAll(l, loads);
     const by = `${at(l)} has several, and a failure is caught (${a.where(held.swallowed(l)!)}): the ones past it would not be loaded`;
     if (typeof all === "string") {
       const why = `${by}, and \`runAll\` cannot load them, for ${all}`;
-      if (!held.isDecided(l)) return why;
-      plan.stays.set(l, why);
+      if (!stay(l, why)) return why;
       continue;
     }
     // (A load that starts later than the `catch` in Convex is there already.)

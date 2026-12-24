@@ -994,7 +994,6 @@ async function firstOf(ctx: QueryCtx, run: Run): Promise<Item> {
     ["in a list that is made before", app("all", { more: "" }).replace("try { const got", `const all = ${EACH}; try { const got`), /has several, and a failure is caught|without waiting for/],
     ["one of which may fail before there is a Promise", app("ids.map((k) => early(ctx, run, k))", { more: 'function early(ctx: QueryCtx, run: Run, id: ItemId): Promise<Item> { if (id === "items:x") throw new Error("early"); return itemOf(ctx, run, id); }\n' }), /may throw before it is a Promise/],
     ["by an `asyncMap`, one of which writes", app(`all`).replace("await Promise.all(all)", "await asyncMap(ids, async (k) => { const d = await itemOf(ctx, run, k); await log(ctx, d.name); return d; })").replace("type Run", 'import { asyncMap } from "convex-helpers";\ntype Run'), /an element writes|one may write|an element changes/],
-    ["that are given to a package", app(EACH).replace("Promise.all(", "allOf(").replace("type Run", 'import { allOf } from "some-lists";\ntype Run'), /not all that waits for `\S+.*` \(\S+\) is seen: what `allOf\(.*` \(\S+\) does with it is not followed/],
   ])("%s: stays", (_, source, why) => {
     stays(source, why);
   });
@@ -1038,6 +1037,35 @@ ${f('const out: string[] = []; const box = newBox(); for (const at of [0, 1]) { 
     expect(out).toContain("return (box.pending ??= keep(() => {");
     expect(out).toMatch(/export const f = mutation\(\{ handler: \(ctx/);
     await same(source, out);
+  });
+  const el = "(async () => { found.items.push((await reach(ctx, id, box)).a.name); })()";
+  const TOOLS = 'import { retry, settleAll } from "some-tools";\n';
+  const UNSEEN = /collect .*not all that waits for `\S+.*` \(a\.ts:\d+\) is seen: what `jobs\.push\(.*` \(a\.ts:\d+\) does with it is not followed/;
+  it.each<[string, string, RegExp]>([
+    ["a list that a loop fills", app(`for (const k of kinds) { const name = k + "!"; found.items.push(name); jobs.push(${el}); }`), UNSEEN],
+    ["a list that a callback fills", app(`kinds.forEach(() => { jobs.push(${el}); });`), UNSEEN],
+    ["a list that is made of something else too", app(`jobs.push(${el}); await log(ctx as MutationCtx, "x"); jobs.push(${el});`), UNSEEN],
+    ["a list of a package", app("await settleAll([reach(ctx, id, box), reach(ctx, id, box)]);", { some: TOOLS }), /collect stays async because it awaits `settleAll\(/],
+    ["what a package runs", app("await retry(() => reach(ctx, id, box));", { some: TOOLS }), /collect stays async because it awaits `retry\(/],
+    ["a list whose elements are of a record", app("await Promise.all([{ ctx, id }, { ctx, id }].map(HOW.one));", { some: "const HOW = { one: async (o: { ctx: QueryCtx; id: ItemId }) => { await reach(o.ctx, o.id, newBox()); } };\n" }), /`HOW\.one` is not a function the analysis can see/],
+  ])("a load that goes on in %s, which is not followed: that function stays, and the load is kept for the others", async (_, source, why) => {
+    const { out, why: said } = run(source);
+    expect(said).toMatch(why);
+    expect(said).not.toMatch(/reach stays async|mutation f stays async/);
+    expect(out).toContain("async function collect(");
+    expect(out).toContain("return (box.pending ??= keep(() => {");
+    expect(out).toMatch(/export const g = mutation\(\{ args: \{\}, handler: async \(ctx/);
+    expect(out).toMatch(/export const f = mutation\(\{ handler: \(ctx/);
+    await same(source, out);
+  });
+  it.each<[string, string]>([
+    ["a function that a package makes at module level", app("await fromAll(ctx, id);", { some: `${TOOLS}const fromAll = retry((ctx: QueryCtx, id: ItemId) => reach(ctx, id));\n` })],
+    ["a function that an action runs too", app(`for (const k of kinds) { const name = k + "!"; found.items.push(name); jobs.push(${el}); }`) + 'export const act = action({ args: {}, handler: async (ctx) => await collect(ctx as unknown as QueryCtx, "items:a" as ItemId, new Set(["a"])) });\n'],
+  ])("a load that goes on in %s: nothing of it converts, for Ember runs that one", (_, source) => {
+    const { out, why } = run(source);
+    expect(why).toMatch(/mutation f stays async because it awaits `reach`/);
+    expect(out).not.toContain("keep(");
+    expect(out).toContain("box.pending ??= (async () => {");
   });
   it("in the function that has the cache itself: nothing of it converts", () => {
     stays(app(`${push("a")} ${push("b")}`).replace("await Promise.all(jobs);", 'if (box.pending) found.items.push("there"); await Promise.all(jobs);'), /found|jobs|box/);

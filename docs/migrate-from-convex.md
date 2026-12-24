@@ -176,6 +176,7 @@ It is written so only where all of this holds, and the item says which part does
 - an `async function*` that asks for a load is followed to the one loop that reads it (`const rows = rowsOf(ctx, cache); return await firstOf(rows, 5)`), under names whose type is an async iterable: the error of a step comes out of that loop. One that is read twice, by `next()`, or kept elsewhere is not.
 
 When not all that waits for a load is seen, the item names the call or the function where the analysis stops.
+A load may go on where the analysis does not follow it: in a list that a loop fills, or handed to a package. Then the function that has that place stays async, with an item of its own, and the cache is written for all the others that ask it: Ember refuses to run a query, a mutation or a trigger that waits for something asynchronous, so what the place would do with the load does not count. Not so in a function that an action may run, or at module level: there the whole cache stays as it was.
 
 What stays as it was, each with one manual item (and one root) for the cache, however many places read it:
 
