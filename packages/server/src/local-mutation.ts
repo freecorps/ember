@@ -16,7 +16,7 @@ import type { SchemaManifest } from "./schema.ts";
 import { writeShapeOf } from "./variants.ts";
 import { indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
-import { handOver } from "./hand-over.ts";
+import { answerOf, handOver } from "./hand-over.ts";
 import { authApi, failApi, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import type { ForeignIds } from "./foreignIds.ts";
 import { idMicros, isMaxIdAge, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
@@ -431,7 +431,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   const meta = { getTransactionMetrics: call("ctx.meta.getTransactionMetrics") };
   // `ctx.authCommands` (#235, docs/design/auth-commands.md §2): a local run records nothing; the server's run writes the command.
   const ctx = { db, auth: authApi(identity, undefined, call("ctx.auth.user")), fail: failApi(fn), now, random, scheduler, storage, tokens, runQuery: call("ctx.runQuery"), runMutation: call("ctx.runMutation"), meta, authCommands: localAuthCommands(), txn: localTxn() };
-  const value = syncRun("mutation", "(local)", () => fn.handler(ctx, a));
+  const value = answerOf(syncRun("mutation", "(local)", () => fn.handler(ctx, a)));
   if (value && typeof (value as PromiseLike<unknown>).then === "function") {
     Promise.resolve(value).catch(() => {});
     throw new EmberError("AsyncHandler", "mutation handlers must be synchronous");
