@@ -1,0 +1,144 @@
+# @freecorps/ember-convex-compat
+
+The names of Convex's client packages, over [Ember](https://github.com/freecorps/ember). An app that moves from Convex
+changes its imports and keeps its components.
+
+It is a step, not a destination: the package adds bytes and hides what Ember's own names give you (a shard per call,
+typed errors, offline). When the app runs on Ember, move to [`@freecorps/ember-react`](../react) and
+[`@freecorps/ember-react-query`](../react-query) at your own pace: both work side by side, under one provider.
+
+```sh
+npm install @freecorps/ember-convex-compat
+```
+
+| Convex | Here |
+|---|---|
+| `convex/react` | `@freecorps/ember-convex-compat/react` |
+| `convex/browser` | `@freecorps/ember-convex-compat/browser` |
+| `convex/server`, in a client | `@freecorps/ember-convex-compat/server` |
+| `convex/values`, in a client | `@freecorps/ember-convex-compat/values` |
+| `@convex-dev/react-query` | `@freecorps/ember-convex-compat/react-query` (with `@freecorps/ember-react-query` and `@tanstack/react-query` installed) |
+
+Names, options and types are those of `convex` 1.52.0 and `@convex-dev/react-query` 0.1.0. The backend's own imports
+(`defineSchema`, `query`, `mutation`) are the work of `ember migrate convex`, not of this package.
+
+## Example
+
+```tsx
+import { ConvexProvider, ConvexReactClient, useMutation, usePaginatedQuery, useQuery } from "@freecorps/ember-convex-compat/react";
+import { api } from "../ember/_generated/api";
+
+const convex = new ConvexReactClient("https://my-app.example.com");
+
+export const App = () => (
+  <ConvexProvider client={convex}>
+    <Messages channel="general" />
+  </ConvexProvider>
+);
+
+function Messages({ channel }: { channel: string }) {
+  const unread = useQuery(api.messages.unread, { channel });
+  const { results, status, loadMore } = usePaginatedQuery(api.messages.list, { channel }, { initialNumItems: 20 });
+  const send = useMutation(api.messages.send);
+  // ...
+}
+```
+
+Everything Convex has no name for is one step away: `convex.ember` is the `EmberClient`, its options go in
+`new ConvexReactClient(url, { ember: { ... } })`, and the hooks of `@freecorps/ember-react` work below `ConvexProvider`.
+
+## Shards
+
+A Convex app has one database. An Ember app has a shard per tenant, and a function says where it runs:
+
+- Functions that say nothing run in the default shard: `global:main`, or `ember: { defaultShard }` (for
+  `ConvexHttpClient`, `defaultShard`).
+- Functions that route themselves (`shard: { org: "orgId" }`, `shard: { org: fromAuth("org") }`) work as they are.
+- For a function whose caller names the shard (`shard: "org"`) Convex's calls have no place for the name. It is a type
+  error and an error at run time, and both say what to use: Ember's own hook with `{ shard: "org:<key>" }`, or
+  `convex.ember`.
+
+An optimistic update finds the queries of the default shard, and of functions that route themselves, whatever the shard
+its mutation runs in.
+
+## Signing in
+
+`ConvexProviderWithAuth` and `setAuth` take the same `fetchAccessToken({ forceRefreshToken })`. The token is one that
+the Ember backend accepts, such as Better Auth's of [`@freecorps/ember-auth`](../auth).
+
+`isAuthenticated` is `true` when the client has a token: a little earlier than on Convex, which waits until the server
+has confirmed it. What an app can see of that:
+
+- While it is `true`, every query, mutation and action goes out with the token. None runs as nobody.
+- A token that the server refuses gives `true`, then `false`. In between `isRefreshing` is `true`: the client asks for
+  three more tokens by force, over 7 seconds at most, and the calls wait. Then it is signed out until the next
+  `setAuth`. A forced token that is the same as the refused one signs out at once.
+- A query that was already on screen before the sign-in shows its signed-out value until the new one arrives. On Convex
+  the two change together.
+
+## Differences
+
+What is not the same as in Convex, and is not refused either:
+
+- **Consistency.** Queries of one shard change together. Two queries of two shards may not.
+- **`outcome` of an error.** A mutation or an action that fails says whether it may have run: `"rejected"` (nothing was
+  written) or `"unknown"`. `ConvexHttpClient` sends a mutation once, as Convex's does.
+- **A mutation called while signed in never runs as nobody.** When the session ends first, it waits for the same user
+  to sign in again, and is refused (`identity_changed`) when another one does. Mutations queued on a
+  `ConvexHttpClient` go as who it was at the call, not as the `setAuth` that came after.
+- **`ConvexError`.** `e instanceof ConvexError` and `e.data` hold for the errors that a function throws with
+  `defineErrors`, which `ember migrate convex` makes of `throw new ConvexError(data)`. `e.name` is `"EmberError"`, and
+  `e.code` is there too. Other error messages are Ember's, not Convex's.
+- **Bytes** are `Uint8Array`, not `ArrayBuffer`.
+- **Connection state.** Ember has a socket per shard and closes idle ones: `isWebSocketConnected` is true while any is
+  open, and `connectionCount` counts them all.
+- **`usePreloadedQuery`** takes what Ember's `preloadQuery` made (`@freecorps/ember-react`), and suspends when the page
+  was rendered for someone else.
+- **Token renewal.** The first token is used until it is about to expire; Convex asks for another one right after the
+  first is confirmed. `initialAuthTokenReuse` has no effect.
+- **Pages** have no `id`, and a cursor that the server refuses starts the list over, with no warning in the console.
+- **`argsToMatch`** of the optimistic helpers compares by value.
+- **Logs.** What a function logs does not reach the browser's console. `watchQuery` has no `journal` and its result no
+  `localQueryLogs`.
+- **References by name** (`makeFunctionReference("messages")`) are not completed with `:default`.
+- **`skipConvexDeploymentUrlCheck`** has no effect: an Ember address has no form to check.
+- **React Query.** A server render reads each query's latest state, so two queries of one page may be of two moments:
+  `dangerouslyUseInconsistentQueriesDuringSSR` has no effect. When another user signs in, the queries of the one before
+  leave the cache.
+
+These throw, and are type errors: `consistentQuery` of `ConvexHttpClient`, and the options `reportDebugInfoToConvex` and
+`onServerDisconnectError` of `ConvexReactClient` (`ember: { onError }` hears of every error that is no call's). The
+option `baseClient` throws.
+
+## Not provided
+
+An import of one of these fails to build:
+
+- `convex/react`: `usePaginatedQuery_experimental`, and what Convex marks as internal: `convexQueryOptions`,
+  `includePage`, `page`, `resetPaginationId`, `usePaginatedQueryInternal`, `useSubscription`.
+- `convex/browser`: `ConvexClient` and `BaseConvexClient` (use `EmberClient` of `@freecorps/ember-client`).
+- `convex/values`: `convexToJson`, `jsonToConvex`, `getConvexSize`, `getDocumentSize`, `asObjectValidator`, `Base64`,
+  `CommitTsPlaceholder`.
+- `convex/server`: what a backend uses.
+- `convex/react-clerk`, `convex/react-auth0` (use `ConvexProviderWithAuth` with the provider's own hook) and
+  `convex/nextjs`.
+- `setAdminAuth` of the clients.
+
+## Size
+
+Minified and gzip, over the same app written with Ember's names. `test/bundle.test.ts` holds each one under a ceiling.
+
+| | |
+|---|---|
+| The hooks and the auth components | 0.6 KiB |
+| `ConvexReactClient` with `ConvexProvider` | 2.1 KiB |
+| The optimistic helpers for paginated lists | 1.0 KiB |
+| `/browser` | 0.8 KiB |
+| `/react-query`, over `@freecorps/ember-react-query` | 0.7 KiB, and 1.1 KiB for the HTTP client of a server render |
+
+An app pays only for what it imports.
+
+## License
+
+MIT. `test/convex` has tests of Convex, Inc. (Apache License 2.0, `test/convex/LICENSE`); they are not in the published
+package.
