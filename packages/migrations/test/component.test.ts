@@ -240,6 +240,19 @@ describe("migrations component", () => {
     expect(plans(h)).toEqual(["pro", "free", "free", "free", "pro", "free", "free", "free"]);
   });
 
+  test("a component's function over what the app's left (#636): no batch size of it stays, not even as the one to halve", () => {
+    const h = harness();
+    h.mutate("api:seed", { n: 8 });
+    probe.failOn = "org4";
+    h.mutate("api:run", { name: "addPlan", batchSize: 2 });
+    h.tick();
+    probe.failOn = "";
+    const sizes = () => h.sql(`SELECT fn, "batchSize", "lastBatchSize" FROM "migrations$migrations"`)[0];
+    expect(sizes()).toEqual({ fn: "&defs:addPlan", batchSize: 2, lastBatchSize: 2 });
+    h.mutate("@migrations/lib:start", { name: "defs:addPlan", fn: "&@outer/defs:addPlan" });
+    expect(sizes()).toEqual({ fn: "&@outer/defs:addPlan", batchSize: null, lastBatchSize: null });
+  });
+
   test("dryRun runs one batch in a savepoint that is rolled back and reports what would change", () => {
     const h = harness();
     h.mutate("api:seed", { n: 5 });

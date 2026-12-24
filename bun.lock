@@ -778,6 +778,9 @@
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
       },
+      "devDependencies": {
+        "@freecorps/ember-testing": "workspace:*",
+      },
     },
     "packages/workpool": {
       "name": "@freecorps/ember-workpool",
