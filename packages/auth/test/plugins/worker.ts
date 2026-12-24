@@ -23,6 +23,7 @@ export { System } from "@freecorps/ember-runtime";
 export { SessionsOneAuth, SessionsTwoAuth } from "./session-events-world.ts";
 export { SubsFourAuth, SubsOneAuth } from "./subscriptions-world.ts";
 export { OrgStripeFourAuth, OrgStripeOneAuth } from "./org-stripe.ts";
+export { HidesConfigAuth, HidesFourAuth, HidesNeitherAuth, HidesReplicasAuth, HidesSyncAuth } from "./init-hides.ts";
 export { InitWritesFourAuth, InitWritesOneAuth } from "./init-writes.ts";
 export { OrgFrozenFourAuth, OrgFrozenOneAuth, OrgGetterFourAuth, OrgGetterOneAuth, OrgInstanceFourAuth, OrgInstanceOneAuth } from "./org-options.ts";
 

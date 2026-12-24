@@ -134,6 +134,13 @@ const journalSeen = new WeakSet<SqlStorage>();
 const outboxReady = new WeakSet<SqlStorage>();
 /** Users one `appSyncRows` call reads (#396: an app shard's reconciles, a page per call). */
 const APP_SYNC_ROWS = 500;
+/** The next look of an Auth object that may send nothing (#507): a deploy that fixes its config finds the alarm set. */
+const FIELDS_RETRY_MS = 10 * 60_000;
+/**
+ * The same when a plugin's `init` failed or has not ended: only another object runs it again, and Cloudflare drops an
+ * idle one from memory after up to 140 s, which a sooner alarm would keep from happening.
+ */
+const INIT_RETRY_MS = 3 * 60_000;
 /** The app shards an Auth shard's status lists (§9, #217 c6): the endpoint asks each for its inbox. */
 export const SYNC_TARGETS_LISTED = 100;
 const metaReady = new WeakSet<SqlStorage>();
@@ -152,7 +159,9 @@ const SESSION_RESYNC_USERS = 500;
  * shard, never decided from storage (a table left by an earlier layout outlives it: shard 0 at N > 1 is the N = 1
  * object). No read: at N = 1 a map lookup and a method call. A storage no wrapped object owns is N = 1's.
  */
-type AppSyncOwner = { [APP_SYNC]?: () => AppSyncShard | undefined };
+type AppSyncOwner = { [APP_SYNC]?: () => AppSyncShard | undefined; [AUTH_HIDDEN_USER]?: () => ReadonlySet<string> | undefined };
+/** The `user` fields the config hides (`@freecorps/ember-auth`'s `AUTH_HIDDEN_USER`, #507). */
+const AUTH_HIDDEN_USER = Symbol.for("ember.auth.hiddenUser");
 /** #235: the app's subscription to session events, as the wrapped class answers it (undefined: none). */
 type SessionOwner = { [SESSION_EVENTS]?: () => SessionSource | undefined };
 const sessionsOf = (o: object): SessionSource | undefined => (o as SessionOwner)[SESSION_EVENTS]?.();
@@ -724,6 +733,16 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     return { ...counts, next };
   }
 
+  /**
+   * A profile row's arguments as they leave: without the `user` fields the config hides now (#507). A row written before a
+   * deploy hid one still holds it, and so does a delete's, whose fields may come from a journal row as old.
+   */
+  const shownArgs = <A extends { user: object }>(sql: SqlStorage, args: A): A => {
+    const hidden = owners.get(sql)?.[AUTH_HIDDEN_USER]?.();
+    if (!hidden?.size) return args;
+    return { ...args, user: Object.fromEntries(Object.entries(args.user).filter(([k]) => !hidden.has(k))) };
+  };
+
   async function drain(storage: DurableObjectStorage, env: Record<string, unknown>, loadUser?: UserLoader, shard?: AppSyncShard) {
     const { sql, transaction } = dbOf(storage);
     ensureOutbox(storage);
@@ -734,7 +753,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     if (shard) {
       // N > 1 (#217 c5c, §5.2): per target app shard, never parked, into its per-user inbox (`Shard.authInbox`).
       sql.exec(SYNC_OUT_DDL);
-      const r = await deliverLane<SyncRowArgs>(PROFILE, storage, env, { self: shard.self, fn, maxBytes: DELIVERY_BYTES, send: (target, rows, l) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authInbox(target, shard.self, rows, l) });
+      const r = await deliverLane<SyncRowArgs>(PROFILE, storage, env, { self: shard.self, fn, maxBytes: DELIVERY_BYTES, send: (target, rows, l) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authInbox(target, shard.self, rows.map((d) => ({ ...d, args: shownArgs(sql, d.args) })), l) });
       const counts = { delivered: r.delivered, failed: r.failed };
       let next = r.next;
       if (hasJournal(sql)) {
@@ -784,7 +803,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       const sent = settled(async () => {
         const stub = shardStub(env as EmberEnv, manifest, r.shard as string) as unknown as Shard;
         // `dedupKey`: a delivery that ran after it was given up on, and is sent again, runs once.
-        const out = await stub.mutation(r.shard as string, r.fn as string, JSON.parse(r.args as string), null, true, { dedupKey: r.key as string });
+        const out = await stub.mutation(r.shard as string, r.fn as string, shownArgs(sql, JSON.parse(r.args as string) as UserSyncArgs), null, true, { dedupKey: r.key as string });
         if (!out.ok) throw new Error(`${out.error.code}: ${out.error.message}`);
       });
       const answer = await within(sent, wait);
@@ -860,6 +879,16 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   const OWN_ALARM = Symbol.for("ember.auth.ownAlarm");
   /** Why the Auth shard serves nothing (`@freecorps/ember-auth`'s `AUTH_STOPPED`, #217 c6d), or null. */
   const AUTH_STOPPED = Symbol.for("ember.auth.stopped");
+  /** What to wait for before anything is sent (`@freecorps/ember-auth`'s `AUTH_FIELDS`, #507): it rejects when nothing may be. */
+  const AUTH_FIELDS = Symbol.for("ember.auth.fields");
+  /** The alarm's turn once `fields` lets it send. Else the rows stay, with an alarm set: no boot looks for a row without one. */
+  const alarmOnce = async (storage: DurableObjectStorage, fields: Promise<void>, run: () => unknown) => {
+    const answer = await within(settled(() => fields), sendTimeout);
+    if (answer?.ok) return run();
+    if (!answer) console.error(`ember: auth outbox sends nothing: a plugin's init has not ended after ${sendTimeout} ms; tried again in ${INIT_RETRY_MS / 60_000} minutes`);
+    const hidden = answer?.error instanceof Error && answer.error.name === "AuthFieldHidden";
+    await storage.setAlarm(alarmTime(Date.now() + (hidden ? FIELDS_RETRY_MS : INIT_RETRY_MS)));
+  };
   /** The storage, with `setAlarm` reporting each call (the rest untouched). */
   const noticingSetAlarm = (storage: DurableObjectStorage, noticed: () => void): DurableObjectStorage =>
     new Proxy(storage, {
@@ -921,7 +950,12 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             if (typeof f !== "function" || m === "constructor" || m === "authStatus") continue;
             proto[m] = function (this: WithOutbox, ...a: unknown[]) {
               const why = stoppedWhy(this);
-              if (why === null) return (f as (...a: unknown[]) => unknown).apply(this, a);
+              if (why === null) {
+                const run = () => (f as (...a: unknown[]) => unknown).apply(this, a);
+                const fields = (this as { [AUTH_FIELDS]?: () => Promise<void> | null })[AUTH_FIELDS]?.();
+                if (!fields) return run();
+                return m === "alarm" ? alarmOnce(this.ctx.storage, fields, run) : fields.then(run);
+              }
               return m === "alarm" ? Promise.resolve() : Promise.reject(Object.assign(new Error(`AuthShardsChanged: ${why}`), { name: "AuthShardsChanged" }));
             };
           }

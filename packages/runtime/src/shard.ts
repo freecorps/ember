@@ -4,7 +4,10 @@ import { installModuleEnv } from "./module-env.ts";
 import { claimKey, encodeParts, rowDiffJson, unverifiedJwtPayload, valueDiffJson, type EncodedValue } from "@freecorps/ember-values";
 import {
   createMatchIndex,
+  answerCopy,
+  answerText,
   errorInfo,
+  sendableError,
   kindReceivesReplicated,
   readReplicaStatus,
   replicaTablesOf,
@@ -1042,6 +1045,12 @@ const entryUnits = (e: OutcomeEntry): number => stringify([e[0], e[1], e[2], e[3
  * for a later row, so the value never grows past the limit because of them.
  */
 const MAX_RING_ROW_UNITS = 512 * 1024;
+/**
+ * The most a commit's own outcomes put in its ring row together: the length of their JSON, 3 MiB at worst as the row holds
+ * it (3 bytes a unit, or 2 for one it escapes), next to the commit's changes. One that does not fit has a dedup row of its
+ * own (#520): answers that fit alone never add up to a value SQLite refuses, which would undo the whole group.
+ */
+const MAX_RING_OUTCOME_UNITS = 1024 * 1024;
 
 const isExpired = (identity: Identity | null): boolean => identity?.exp !== undefined && identity.exp * 1000 <= Date.now();
 
@@ -5493,6 +5502,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const outcomes: (MutationOutcome | undefined)[] = new Array(batch.length);
     /** `stringify(outcomes[i])`, when the commit encoded it for the dedup/ring: the `mres` frame reuses it. */
     const encoded: (string | undefined)[] = new Array(batch.length);
+    /** Per item that ran, its answer's JSON: encoded once, in its own part of the transaction (`answer`). */
+    const texts: string[] = [];
     const toRun: number[] = [];
     const firstByKey = new Map<string, number>();
     let followers: Array<[number, number]> = [];
@@ -5550,7 +5561,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           // Group commit: the batch's rows are split evenly across its items (one transaction).
           const rr = share(this.driver.rowsRead - r0, results.length);
           const ww = share(this.driver.rowsWritten - w0, results.length);
-          perItem = results.map((r) => ({ rowsRead: rr, rowsWritten: ww, error: r.ok ? null : r.error, ...(r.ok ? { bytesOut: () => stringify(r.value ?? null).length, usage: r.usage } : {}) }));
+          perItem = results.map((r, j) => ({ rowsRead: rr, rowsWritten: ww, error: r.ok ? null : r.error, ...(r.ok ? { bytesOut: () => texts[j]!.length, usage: r.usage } : {}) }));
           const all: RowChange[] = [];
           const jobs: Job[] = [];
           const cancelled: string[] = [];
@@ -5571,21 +5582,28 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           const inRing: OutcomeEntry[] = [];
           const inTable: OutcomeEntry[] = [];
           const volatile: OutcomeEntry[] = [];
+          let ringUnits = 0;
+          const toRing = (e: OutcomeEntry) => {
+            const fits = ringUnits + e[3].length <= MAX_RING_OUTCOME_UNITS;
+            if (fits) ringUnits += e[3].length;
+            (fits ? inRing : inTable).push(e);
+          };
           results.forEach((r, j) => {
             const i = toRun[j]!;
-            const out: MutationOutcome = r.ok ? { ok: true, value: r.value, version: v } : { ok: false, error: r.error };
+            const out: MutationOutcome = r.ok ? { ok: true, value: r.value, version: v } : { ok: false, error: sendableError(r.error) };
             outcomes[i] = out;
             const d = batch[i]!.dedup;
             if (!d || (!out.ok && d.okOnly)) return;
-            const e: OutcomeEntry = [d.identity, d.clientId, d.mid, (encoded[i] = stringify(out))];
+            const e: OutcomeEntry = [d.identity, d.clientId, d.mid, (encoded[i] = r.ok ? `{"ok":true,"value":${texts[j]!},"version":${v}}` : stringify(out))];
             if (!batch[i]!.origin) inTable.push(e);
             else if (batch[i]!.acks && (!r.ok || (!wroteRows && !r.changes.length && !r.scheduled.length && !r.cancelled?.length && r.files === false && !r.authCommands))) {
               // No effect (an error is undone by its savepoint), for a client that acknowledges: in the ring row if
               // there is one (flagged: never spilled), else in memory (a large one in the dedup table, as before).
-              if (all.length) inRing.push([e[0], e[1], e[2], e[3], 1]);
+              if (all.length) toRing([e[0], e[1], e[2], e[3], 1]);
               else if (entryUnits(e) > MAX_VOLATILE_ENTRY_UNITS) inTable.push(e);
               else volatile.push(e);
-            } else (all.length ? inRing : inTable).push(e);
+            } else if (all.length) toRing(e);
+            else inTable.push(e);
           });
           const rest = () => {
             if (this.due.active) results.forEach((r, j) => r.ok && r.changes.length && ADMIN_EDITS.has(items[j]!.name) && this.due.operatorWrote(items[j]!.args as { table: string; id: string }, r.changes));
@@ -5603,7 +5621,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           };
           if (this.recordCommit(all, jobs, cancelled, rest, inRing) !== v) throw new Error("commit version mismatch");
           return { v, all, volatile };
-        }, { maxBytes: GROUP_BYTES }));
+        }, {
+          maxBytes: GROUP_BYTES,
+          // Here, not at the commit: an answer that cannot be encoded fails its own mutation, and undoes no other (#520).
+          answer: (value, j) => {
+            // A socket gets the text. The rest get the value over RPC, which must not refuse it once the row is stored.
+            const a = batch[toRun[j]!]!.origin ? { text: answerText(value), value } : answerCopy(value);
+            texts[j] = a.text;
+            return a.value;
+          },
+        }));
         this.insideEnded(true);
         putBack();
         this.version = res.v;

@@ -141,6 +141,9 @@ export function DataBrowser({ project, env, shard, initialTable, initialId }: { 
   const schema = useApi<{ tables: SchemaTable[] }>(path("/api/schema", { project, env }));
   const info = tables.data?.tables.find((t) => t.name === table);
   const spec = schema.data?.tables.find((t) => t.name === table) ?? null;
+  // Which view a table has depends on both answers: until then it has none, or a table of the app would flash read-only
+  // and ask for its rows twice. (An internal one has no schema to wait for.)
+  const waits = (!tables.data && !tables.error) || (info?.kind === "schema" && !schema.data && !schema.error);
   return (
     <div className="data">
       <nav className="table-list" aria-label="Tables">
@@ -162,6 +165,8 @@ export function DataBrowser({ project, env, shard, initialTable, initialId }: { 
       <div className="table-view">
         {!table ? (
           <Empty>Pick a table. Documents open with Enter or a click.</Empty>
+        ) : waits ? (
+          <Loading lines={8} />
         ) : info?.kind === "schema" && spec ? (
           <QueryView key={table} {...scope} table={spec} onChanged={tables.reload} {...(table === initialTable && initialId ? { initialId } : {})} />
         ) : (
