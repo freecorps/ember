@@ -1,6 +1,6 @@
 # Blob fields: large bodies in R2 (#244)
 
-Status: **proposed**. No code yet. "Measured" means run locally in workerd for this document; "read" means read in the code
+Status: **decided, revision 2** (after an independent review; what it changed is at the end of §1). No code yet. "Measured" means run locally in workerd for this document; "read" means read in the code
 of `main` (`98f19038b`) or in Cloudflare's documentation. Nothing here ran on Cloudflare.
 
 A shard holds 10 GB. In an app that syncs messages, most of that is not business data but bodies: tens of KB of text and
@@ -28,14 +28,15 @@ const html = await ctx.blobs.get(m.html); // string | Uint8Array | null
    them to R2 and deletes its own copy. A rollback leaves nothing and a crash loses nothing. The wire protocol and the
    meaning of an acknowledged mutation stay as they are.
 2. **The document holds `{ id, size }`, never a string.** A string written to the field is always content.
-3. **Built on `_files`:** a blob is a file with a state more (`local`), so reference counts, metadata and the garbage
-   collector are the ones that exist.
+3. **Built on `_files`:** a blob is a row there with two states of its own (`local`, `stored`), so reference counts and metadata
+   are the ones that exist. It is never a file: `v.file()` and `ctx.storage` do not take it, and `ctx.blobs` takes no file.
 4. **Bodies of up to 16 KB stay in the shard.** The document looks the same either way.
 5. **Content never changes under an id.** Writing the field again makes another blob.
 
 **Which one to use.** A mutation that receives or computes a body: `v.blob()`. An action that already has the bytes, a
 browser upload, anything over 2 MiB, or content that needs its own type or a `Range` request: `ctx.storage.store` or an
-upload, with a `v.file()` field. The documentation of the two stands side by side.
+upload, with a `v.file()` field. The documentation of the two stands side by side. **A short text stays a `v.string()`:** a body of
+200 bytes costs 5 rows written as a blob and 4 more when it goes, against none beyond its document's row (§6).
 
 **Rejected:**
 - *Writing to R2 after the commit with no local copy.* A crash in between loses bytes that were acknowledged.
@@ -52,8 +53,19 @@ upload, with a `v.file()` field. The documentation of the two stands side by sid
 |---|---|---|
 | A URL is R2's own once the body is there | Always the Worker's route (§3) | One place sets the headers, so both ways of serving are equal |
 | Garbage collection after 24 h, as files | After 31 days (§7) | A body in a row comes back with a point-in-time restore. A blob must too |
-| About 8 rows written for each blob | 10, measured (§6) | The outline left out part of the delete. 13 if the collector stayed as it is |
+| About 8 rows written for each blob | 10 (§6) | The outline left out part of the delete. 13 if the collector stayed as it is |
 | One table for the bytes | Two: to copy, and to keep (§4) | What waits is then counted without an index or a scan of the small ones |
+
+### Changed by the review
+
+| Before | Now | Why |
+|---|---|---|
+| A copied blob was `ready`, as a file | `stored`, a state of its own (§4) | A client could pass a blob's id as a file's, and take or delete a body that is being collected |
+| 31 days from the delete, or from the upload | And 31 days from the shard's last restore (§7) | Undoing a restore could find the document and not its body |
+| No `deleting` step, and nothing in its place | What takes its place (§5) | An import writes a key again, and the alarm would have fired without a pause |
+| An older CLI refuses a newer export | The shard refuses an older CLI (§7) | The older CLI is the one that writes the export: it would have left the bodies out and said nothing |
+| – | How an existing shard gets the column and the tables (§4) | A new `RUNTIME_SCHEMA` would make a rollback refuse every shard |
+| 16 MiB of bodies in one mutation | 8 MiB (§6) | The worst case in memory was 152 MiB, not the 58 written here |
 
 ## 2. Values and references
 
@@ -79,9 +91,21 @@ the read cache, and nested calls, triggers and components share the set. So:
   body that the caller was already given. A function that takes such an object is wrong whatever we do; the check makes
   the mistake harmless in every other case.
 
-`ctx.blobs.get(ref)` and `ctx.blobs.url(ref)` look the id up in the shard of the call, as `ctx.storage.get` and `getUrl`
-do. Which documents a caller may read is the app's decision, made on the document. Both ignore `size` except as a hint
-for where to look first.
+**`ctx.blobs.get(ref)` and `ctx.blobs.url(ref)` take any id of a blob in the shard of the call,** as `ctx.storage.get` and `getUrl`
+do for files. Nothing in them knows which document the caller may read. So **a function takes the document's id from its
+caller, reads the document, decides, and uses the reference that it finds there. It never takes a reference as an argument.**
+The documentation says so where it introduces the two. Both ignore `size` except as a hint for where to look first.
+
+**A blob's id is no file's id, and the other way round:**
+
+| Given the id of | `v.file()`, `_e2ee.files` | `ctx.storage.*` | `ctx.blobs.*`, `v.blob()` |
+|---|---|---|---|
+| a file (`pending`, `ready`, `failed`, `deleting`) | as today | as today | `null`; `BlobRefUnknown` |
+| a blob (`local`, `stored`) | `FileNotFound` | as for an id that does not exist: `null`, and `delete` does nothing | yes |
+
+**A copy of a document is not a document.** An app that keeps deleted rows as JSON in a `v.any()` field and inserts them again
+later gets `BlobRefUnknown`: the copy did not count as a reference, and the body goes after 31 days. Such an app keeps the row
+and marks it deleted, or moves it to a table with the same `v.blob()` field, in one transaction. The documentation shows the second.
 
 ### String or bytes
 
@@ -105,8 +129,9 @@ In TypeScript a document has `BlobRef`, and a write takes `string | Uint8Array |
 credentials**: HMAC with `EMBER_STORAGE_SECRET`, as proxy downloads. The signature covers the shard, the id, the expiry, the
 kind and the file name. The time is rounded as in `getUrl`, so the query's value stays the same while it re-runs.
 
-The route looks in R2 and in the shard. Which one first is part of the signed query (small or not yet copied: the shard).
-What one does not have, the other is asked for, so a URL signed before the copy works after it. Headers are written by the
+The route looks in R2 and in the shard: up to 16 KB in the shard first, above that in R2 first. The size class is part of the signed
+query; whether the copy has happened is not, since the query's value would then change once, with nothing written. What one does not have, the
+other is asked for, so a URL signed before the copy works after it. Headers are written by the
 route and never read from the object:
 
 | Header | From R2 | From the shard |
@@ -129,10 +154,15 @@ frame. There is no option for another content type: that is a file.
 **Rejected: R2's presigned URL when there are credentials.** It has no `nosniff` and no policy, cannot serve a body that is
 not there yet, and would make the two ways differ. The price is one Worker request for each body read.
 
+**During `ember deploy --gradual`** the older Worker version does not have this route and answers 404. The deploy's text says so:
+send the first version that uses `ctx.blobs.url` to everybody at once.
+
 ## 4. Storage and the transaction
 
 A blob has one row in `_files`: its id, `size`, `content_type`, `refcount`, `state`, and
-`key = b/<b64url(shard)>/<id>`. No token and no `sha256`. A new column `tbl` names the table it was first written in (§9).
+`key = b/<b64url(shard)>/<id>`. No `sha256`. `token` cannot be null, and an empty one would match an empty one, so it is random and
+never leaves the shard. A new column `tbl` names the table it was first written in (§9). The row is inserted with its final count, not with
+0 and then raised: that would write it twice, and `_files_gc_due` too.
 
 ```sql
 CREATE TABLE _ember_blobs_new  (id TEXT PRIMARY KEY, bytes BLOB NOT NULL) STRICT, WITHOUT ROWID;  -- to copy
@@ -142,10 +172,18 @@ CREATE TABLE _ember_blobs_kept (id TEXT PRIMARY KEY, bytes BLOB NOT NULL) STRICT
 | State of `_files` | Bytes |
 |---|---|
 | `local` | in one of the two tables |
-| `ready` | in R2 |
+| `stored` | in R2 |
 
-`local` is new. The collector of an older runtime names the states it takes, so after a rollback it leaves such rows
-alone; `getUrl` of an older runtime answers `null` for them.
+Both are new, and **a blob is never `ready`.** What exists names the states it works on, read in the code: a write to a `v.file()`
+field takes `pending` and `ready`, `getUrl` takes `ready`, the collector takes `pending`, `ready` and `failed`. So none of these touches a
+blob, in this runtime or in an older one after a rollback. The exception is `ctx.storage.delete`, which takes every state but `deleting` and ends the
+grace: it gets a check. In an older runtime it has none, so a blob without references that is "deleted" there by its id goes at the next turn of a newer one.
+
+**How a shard that exists gets this.** `RUNTIME_SCHEMA` does not change, as it did not for due indexes: an older runtime
+refuses every shard with a higher one, also in apps without blobs. Boot runs DDL only for objects that are missing, so it would never add a column.
+Therefore the first write of a blob does it, in its own transaction: it looks whether `_files` has `tbl`, and if not runs
+`ALTER TABLE "_files" ADD COLUMN "tbl" TEXT` and creates the two tables. After that the answer is kept in memory. A shard without blobs
+never gets any of it, and whatever reads the column or the tables looks first whether they are there. An older runtime ignores them, since its statements name their columns.
 
 - **The key is the blob's own.** There is no dedup by content, so a write never meets the collection of the same content,
   and two rows with an equal body are two objects.
@@ -160,27 +198,47 @@ alone; `getUrl` of an older runtime answers `null` for them.
 After a commit that wrote to `_ember_blobs_new`, the shard starts a copy without holding back the answer (`waitUntil`).
 One copy runs at a time:
 
-1. Read bodies in id order, up to 6 of them and 8 MiB. An object may have 6 connections open.
-2. `bucket.put(key, bytes, { sha256 })`, all at once. R2 checks the hash and refuses a body that differs. Writes are
+1. Read bodies in id order, up to 4 of them and 8 MiB. An object may have 6 connections open, and two stay free for everything else.
+2. `bucket.put(key, bytes, { sha256 })`, all at once, each with 30 s to answer. One that hangs counts as failed, so it does not stop the queue;
+   if it lands later, it writes the same bytes. R2 checks the hash and refuses a body that differs. Writes are
    strongly consistent once the promise resolves, so no `HEAD` follows.
-3. In one transaction, for those that succeeded: `_files.state = 'ready'`, and the row in `_ember_blobs_new` goes.
+3. In one transaction, for those that succeeded: `_files.state = 'stored'`, and the row in `_ember_blobs_new` goes.
 4. Again, until the table is empty.
 
 **When it fails.** The failed ones stay, and the copy goes on to the next ids, so one bad put does not hold back the others.
 A round with a failure is followed by a pause: 1 s, doubled up to 5 minutes, with jitter. The pause is the shard's, not
-the blob's, because what fails is R2.
+the blob's, because what fails is R2. A pause of over 5 s is the alarm's: a timer would keep the object awake, and billed.
 
 **When the shard dies.** Between the put and the transaction, the bytes are still in SQLite. The next start writes the same
 bytes to the same key again. That costs one R2 write and changes nothing. Before the put, the same.
 
-**Waking.** The commit arms the shard's alarm 60 s ahead when `_ember_blobs_new` was empty. It is the safety net for a
-shard that dies before it has copied. A shard with nothing to copy never wakes for blobs.
+**Waking.** A commit that finds `_ember_blobs_new` empty sets the time of the safety net, 60 s from then, for a shard that dies before it
+has copied. **That time stays fixed** until the alarm has fired or the table is empty: made from the clock at each arm, it would write the alarm again
+in every commit. Besides that, a shard wakes for blobs only for a deletion: 31 days later, and once at 30, because no alarm is set further ahead than that.
 
 | Case | Alarms | Cost |
 |---|---|---|
 | Idle, nothing to copy | none | nothing |
 | A burst of writes, copied | one, which finds nothing | 1 row written, 1 request |
 | R2 fails for an hour | at most 12 after the first minutes | the same for each |
+
+### The collection
+
+A deleted blob's row waits with `refcount = 0` and `zero_since`. The collector takes the rows of the two states apart from the files:
+
+1. **When.** Each state has its own seek on `_files_gc_due`, and its own grace: `zero_since` plus 31 days, and not before the shard may delete
+   at all (§7). With one grace for both, a blob would be "due" after a day and not collectable for thirty, and the alarm would fire without a pause.
+2. **Which.** Up to 100 rows that are due. Their ids are kept in memory while the turn runs. An import that writes one of them is refused and
+   repeats the call shortly after, as it does today for a file in `deleting`.
+3. **The objects** are deleted, in one call. If it fails nothing changes, and the next turn is 1 minute later, doubled up to an hour. The pause is
+   kept beside the seek, so the alarm does not come back at once.
+4. **The rows,** in one transaction: `DELETE … WHERE id = ? AND refcount = 0 AND zero_since = ?`, with the value read in step 2, and the
+   bytes of those that are in the shard.
+
+**When the shard dies** between 3 and 4, the row is still there and due, and the next turn deletes the object again, which does nothing.
+
+**Why no transaction can take such a blob back:** a reference is taken only from a document that this transaction has read (§2), and none
+has it. A file field cannot take it, since it is no file. An import can write the row, and step 2 is for that.
 
 **Without a bucket** nothing can be copied: `ember deploy` refuses a schema with `v.blob()` when `resources.files` is off.
 
@@ -189,17 +247,28 @@ shard that dies before it has copied. A shard with nothing to copy never wakes f
 | Limit | Value | Error |
 |---|---|---|
 | One body | 2 MiB, as a document's limit today. SQLite takes 8 MB in a row | `BlobTooLarge`, which names `v.file()` |
-| Bodies of one mutation | They count in `bytesWritten`: 16 MiB, at most 64 | `TooManyBytesWritten` |
+| Bodies of one mutation | 8 MiB (`BLOB_MUTATION_BYTES`), whatever `bytesWritten` is. They count in that, too | `TooManyBytesWritten` |
 | A client's call | The protocol's message, 1 MiB. Bytes travel as base64, so about 750 KB of them | As today |
 | Waiting for the copy, for each shard | 1 GiB (`BLOB_BACKLOG_BYTES`), a tenth of the shard | `BlobBacklogFull`, retryable |
 | A document | `documentSize` counts the reference, not the body | `DocumentTooLarge` |
 
 - **The backlog** is counted from `_ember_blobs_new` at the start and kept in memory. At the cap only writes of bodies over
   16 KB fail; everything else goes on. The alternative is a shard that fills up and then refuses every write.
-- **Memory.** A mutation holds a body as a JavaScript string (up to 2 bytes a character) and as UTF-8. With 16 MiB written
-  that is some 50 MB, plus the 8 MiB a copy holds, inside 128 MB. An app that raises `bytesWritten` to 64 MiB cannot do that
-  with bodies: the blobs of one mutation are capped at 16 MiB whatever the limit, with the same error. A group commit
-  already stops taking items at a number of bytes (`maxBytes`), and counts them.
+- **Memory.** An isolate has 128 MB, and may hold more than one shard. A body takes up to 3 times its size: 2 bytes a character as a
+  JavaScript string, and its UTF-8. The worst case is a group commit. It starts no further item once it has used 8 MiB (`GROUP_BYTES`), so the last one
+  comes on top, and if an item fails the batch runs again, perhaps before the first pass is freed. So a blob's bytes **count
+  twice** in that limit, and one mutation writes at most 8 MiB of them:
+
+  | | MiB |
+  |---|---|
+  | Bodies of the items before the last one | 4 |
+  | Bodies of the last one | 8 |
+  | As strings and as UTF-8 (× 3) | 36 |
+  | A second pass beside the first (× 2) | 72 |
+  | And what the copy holds | **80** |
+
+  With the 16 MiB of before and no double count it was 152, more than there is. 8 MiB are 4 bodies of the largest size or 32 of 250 KB. These are
+  estimates; slice 2 measures them in workerd with that batch.
 
 **Rows written for one blob over 16 KB** (measured in workerd, 40 bodies of 250 KB, each number the same for all):
 
@@ -210,11 +279,11 @@ shard that dies before it has copied. A shard with nothing to copy never wakes f
 | The last reference goes | 2 | `_files` 1, `_files_gc_due` 1 |
 | Collected | 1 | `_files`' delete |
 
-Ten, and the document's own. What can go:
+Ten, and the document's own. **Up to 16 KB** nothing is copied: 5 to write, and 4 when it goes (the same 2 for the last reference, then `_files` and
+the bytes). What can go:
 
-- **The collector's `deleting` step, 3 rows: gone.** It keeps other writes away from a key that is about to be deleted. A
-  blob's key is never written again, and no transaction can take a reference to a blob without references (§2). So the
-  object is deleted first and the row after it. Dying in between repeats the delete.
+- **The collector's `deleting` step, 3 rows: gone.** It keeps other writes away from a key that is about to be deleted. For blobs
+  only an import can write one, and ids in memory with a check in the last delete do that for no row (§5).
 - **`_files_sha`, 1 row: stays.** Blobs have no hash there, so the index could leave them out. Every shard that has files
   would build the index again, one row for each file, to save $1 per million blobs.
 - **`_files_key`, 1 row: stays**, for the same reason.
@@ -229,16 +298,59 @@ price is $0.0185 per GB-month from 2027 ($0.015 until then). The point of the fe
 | | Files today | Blobs |
 |---|---|---|
 | **Restore to before the copy** | – | The bytes come back in SQLite and are copied again to the same key. Same bytes, nothing lost |
-| **Restore to before a delete** | Rows come back. An object collected meanwhile does not; the grace is 24 h | **Not enough.** The grace is 31 days (`BLOB_GRACE_MS`), one more than a restore can reach, so the object is there |
-| **Restore to before the write** | The object has no row. The orphan sweep finds it | The sweep learns the `b/` keys. For them its grace is at least 31 days, so undoing the restore finds the object again |
+| **Restore to before a delete** | Rows come back. An object collected meanwhile does not; the grace is 24 h | **Not enough.** The grace is 31 days (`BLOB_GRACE_MS`), one more than a restore can reach, and it starts anew with each restore of the shard (below), so the object is there |
+| **Restore to before the write** | The object has no row. The orphan sweep finds it | The sweep learns the `b/` keys, and leaves them alone until 31 days after the shard's last restore, so undoing it finds the object again |
 | **`ember export`** | `ready` rows, bytes once for each content under their hash | Blobs in their own list, `_blobs/documents.jsonl` with id, size, kind and table, and `blobs/<shard>/<id>` with the bytes, `local` ones included. The bytes are read through the same lookup as a URL |
-| **`ember import`** | The Worker writes the object, then the rows | The same, with the ids kept: the documents name them. Rows are `ready`, small ones go into the shard. Counts are recounted at the end, as today |
+| **`ember import`** | The Worker writes the object, then the rows, and looks for the object again | The same, with the ids kept: the documents name them. Rows are `stored`; small ones go into the shard and are `local`. The rest is below |
 | **Import from Convex** | `_storage` | A string or bytes in a field that is now `v.blob()` becomes a blob |
-| **An older export, or an older CLI** | – | An export with blobs has another `version`, so an older CLI refuses it instead of leaving bodies out |
+| **An older CLI** | – | `import/meta`, `import/export` and `import/begin` of a shard that has blobs, or a schema with a blob field, answer 409 `blobs_not_understood` and "update the CLI", unless the request says `blobs=1`. The CLI is what writes an export's version, so an older one would make a backup without bodies that looks complete. An export with blobs has another `version` too, which an older CLI refuses to import |
 | **Rebuild of a table** (`rebuild.ts`) | Counts are made again from the documents | The same walk |
 | **Deleting a tenant** | There is no such operation in the runtime. Documents deleted one by one release their files | The same. Emptying a shard's storage by hand leaves its objects: the sweep finds them, as it does files |
 
-**31 days of deleted bodies.** For an app that must erase sooner, `files.blobGraceMs` in the config lowers it, and its text
+### No object goes until 31 days after a restore
+
+31 days from the delete are enough for one restore, not for two. Both of these lose a body with a fixed grace of any length, because
+restores can be chained, and `restoreFinish` keeps the bookmarks of the history that it undoes:
+
+- **The sweep.** Day 0, written and copied. Day 29, restored to before the write: the object has no row. Day 32, the sweep
+  deletes it, as it is 32 days old. Day 33, the restore is undone: the document is back without its body.
+- **The collector.** Day 0, the document is deleted. Day 20, restored to the day before. Day 25, undone: `zero_since` is day 0
+  again. Day 31, collected. Day 40, restored to the bookmark of day 24, when the document was alive.
+
+**The rule:** for `b/` keys neither the sweep nor the collector deletes anything until 31 days after the shard's last restore, on top of
+their own grace. Both sequences are tests of slice 3.
+
+**Why that is enough.** Take a delete on day D. The last restore was before D − 31, so every state that can still be restored, D − 30 to D, is one
+that the shard went through since then, in order. The collector's row had no reference in any of them. For the sweep the shard has no row now, and in
+that time only the collector takes one away, after the object.
+
+**Where the time of the last restore is kept.** In two places, and the later one counts:
+
+1. **In the shard:** the outcome that `restoreFinish` writes for each restore (`restore:<nonce>` in its meta table, with `at`). A restore can
+   undo the record of an earlier one, since it is in the same database. That alone does no harm, because the later restore then writes its own, with a later time.
+2. **In R2:** an object `b/<b64url(shard)>/_restored` with the time. `restorePrepare` writes it before it schedules the restore, in a shard that has
+   blobs or a schema with them. If it cannot, it schedules nothing and says so.
+
+The second is for the time in between. After the restart the shard has the old database and no outcome until `restoreFinish` ran, and nothing in
+it says that it was restored. That call may come late: the System object repeats it, with pauses, when the one who asked is gone. In that state deleted
+rows of a month ago are due at once, and the alarm may fire first. No restore undoes what is in R2.
+The first is for a restore that an older runtime did, which knows of no such object.
+
+So a turn that has something to delete reads that object once. If the read fails it deletes nothing, and pauses (§5). A later time goes into the shard's meta
+table, so that the alarm is set for the right day. The sweep asks the shard, as for files, and the shard answers by the same rule: it refuses with `restored` and the day from which it
+will not. `_restored` itself is no orphan. The cost is one R2 read for each turn that deletes.
+
+### What an import does to the rows
+
+- **It writes a key again,** most likely when somebody imports an old export to get deleted documents back. So it is refused for ids that are
+  being collected (§5), and the Worker looks for the objects once more after the rows are written, as it does for files.
+- **Its upsert clears `zero_since`.** The counts are made only at `finish`, and a turn of the collector before that would take the body from under
+  an imported document.
+- **`finish` starts the grace** of a blob that no document names after the recount (`zero_since` null and no reference). A file is kept in that case,
+  since `ctx.storage.delete` can remove it. For a blob there is no such call, so it would stay for ever.
+- **What is left,** as for files: a delete that R2 was sent just before the shard died, and that takes effect after the import wrote the object again.
+
+**31 days of deleted bodies.** For an app that must erase sooner, `files.blobGraceMs` in the config lowers it, for the time after a delete and after a restore alike, and its text
 says what is given up: a restore to before the delete finds the document without its body. `ctx.blobs.get` then gives
 `null` and the URL 404. The same happens when an object is deleted by hand.
 
@@ -268,7 +380,14 @@ Every refusal is at `defineSchema`, so `ember codegen` says it before a deploy, 
 
 **Changing a field.** On a table with rows, `v.string()` to `v.blob()` and back is refused by the migration (`MigrationRefused`).
 The message gives the way: a new optional field, a run of `@freecorps/ember-migrations` that writes it, and the old one
-dropped later. Doing it in the migration would rewrite the whole table in a shard's first request.
+dropped later. Doing it in the migration would rewrite the whole table in a shard's first request. Refused in the same way, on a table with rows:
+
+- **`v.blob()` to `v.any()`,** and to anything else that is no blob. The migration takes everything to `v.any()` as a widening today. The references would
+  stay in the documents and count no more.
+- **`v.object({ id, size })` to `v.blob()`,** though the stored values look alike: nothing there is a reference.
+- **`v.blob()` to `v.optional(v.blob())`** is a widening, as for any kind, and allowed.
+
+What looks for files by shape has to look for blobs as well: `shapeHasFiles`, `collectFiles`, `fileRefsMayDiffer` and the recount.
 
 **The codemod changes nothing.** `v.string()` stays `v.string()`: turning it into a blob changes what each query returns. At
 most a review item: a table whose field name and use look like a body (`html`, `body`, `raw`, with no index on it) gets a line
@@ -322,13 +441,13 @@ again, so the shard stops growing but does not get smaller.
 
 | Slice | What | Independent review |
 |---|---|---|
-| **1** | `v.blob()` in values, codegen and the validators; the engine's writes, references and refusals; `local` in `_files` and the two tables; the test harness. `defineSchema` refuses the kind without an internal flag, so nobody ships a table whose bodies never leave the shard | **Yes:** §2, who can reach a body |
-| **2** | The copy, the collector, `ctx.blobs`, the route, the deploy's check. A kill at every step of the copy and the collection. The flag goes | **Yes:** §3 and §5 |
-| **3** | Export, import, the import from Convex, the sweep, the rebuild, restores against the fake point-in-time recovery | **Yes:** it can lose bodies |
+| **1** | `v.blob()` in values, codegen and the validators; the engine's writes, references and refusals; `local` in `_files` and the two tables; the test harness; how an existing shard gets the column and the tables. `defineSchema` refuses the kind without an internal flag, so nobody ships a table whose bodies never leave the shard | **Yes:** §2, who can reach a body |
+| **2** | The copy, the collector, `ctx.blobs`, the route, the deploy's check. A kill at every step of the copy and the collection. The memory of the worst batch (§6) | **Yes:** §3 and §5 |
+| **3** | Export, import, the import from Convex, the refusal of an older CLI, the sweep, the rebuild, the rule after a restore, with both sequences of §7, a restore that undoes the record of the last one, and an alarm before `restoreFinish`, all against the fake point-in-time recovery. **The flag goes** | **Yes:** it can lose bodies |
 | **4** | Dashboard, `ember dev`, the codemod's line, the documentation beside `v.file()`, the measurement of §11 | No |
 | **5** | `.e2ee()` (§10), with its own design first | **Yes** |
 
-Slice 2 must not be released before slice 3: an export would leave the bodies out.
+The flag stays until slice 3, since before it an export would leave the bodies out and a chain of restores could lose one.
 
 ## 13. Decisions
 
