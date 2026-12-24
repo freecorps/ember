@@ -230,6 +230,27 @@ describe("API keys at N = 4 (D-71)", () => {
     expect(await onZero.json()).toMatchObject({ code: "AuthNotRoutable", message: expect.stringContaining("not routed here by that API key") });
   });
 
+  it("addMember with a key of another shard than the organization's (#604): it runs where the key is; into a team it is refused, with nothing written", async () => {
+    const [owner, keyed, plain] = [await signUpOn(1), await signUpOn(3), await signUpOn(3)];
+    const bearer = (token: string): [string, string][] => [["authorization", `Bearer ${token}`]];
+    const made = async (endpoint: string, body: object, token: string) => {
+      const r = await shardsAuth.api(endpoint, { headers: bearer(token), body: body as Record<string, unknown> });
+      expect(r, JSON.stringify(r)).toMatchObject({ ok: true });
+      return (r as { value: Record<string, string> }).value;
+    };
+    const org = await made("createOrganization", { name: "S", slug: `s-${rnd()}` }, owner.token);
+    expect(shardOf(org.id!, N)).toBe(1);
+    const team = await made("createTeam", { name: "T", organizationId: org.id }, owner.token);
+    const { key } = await made("createApiKey", {}, keyed.token);
+    const add = (body: object) => shardsAuth.api("addMember", { headers: [["x-api-key", key!]], body: { role: "member", organizationId: org.id, ...body } });
+    const members = (userId: string) =>
+      runInDurableObject(uncountedAuthStub<AuthRpc & DurableObjectStub>(bindings, "AUTH_SHARDS", "auth", { shard: 1 }), (_i, s) => Number(s.storage.sql.exec(`SELECT COUNT(*) AS "n" FROM "member" WHERE "userId" = ? AND "organizationId" = ?`, userId, org.id!).one().n));
+    expect(await add({ userId: plain.user.id, teamId: team.id })).toMatchObject({ ok: false, error: { status: 500, code: "AuthNotRoutable", message: expect.stringContaining("without the key") } });
+    expect(await members(plain.user.id)).toBe(0);
+    expect(await add({ userId: plain.user.id })).toMatchObject({ ok: true, value: { userId: plain.user.id, organizationId: org.id } });
+    expect(await members(plain.user.id)).toBe(1);
+  });
+
   it("a bearer whose tag and shape disagree, or that no header can carry, is invalid (null), never a router refusal or a throw (#424)", async () => {
     // A bearer whose part before its first `.` is 33 characters starting with a tag (bucket 1: shard 1) but that is not
     // session-shaped (the 33rd is `-`): the Auth DO reads it as an API key, whose missing suffix names shard 0. Only a

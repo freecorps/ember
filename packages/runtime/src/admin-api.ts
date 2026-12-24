@@ -355,6 +355,9 @@ export interface AdminShardRpc {
  */
 export type DueArmAnswer = { bindings: string[]; armed: number | null; refused: { code: string; message: string } | null; parked: Record<string, number> };
 
+/** A shard's answer to the walk of a global index's build: per index id, the build it is done with (0: not yet). */
+export type GidxArmAnswer = { done: Record<string, number>; refused: { code: string; message: string } | null };
+
 /** `POST /api/_ember/preflight`: one shard's answer (the plan runs in the shard, against its data, and is rolled back). */
 export type ShardPreflight = {
   shard: string;

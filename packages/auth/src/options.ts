@@ -8,6 +8,7 @@
 import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { bearer, jwt, magicLink, organization } from "better-auth/plugins";
+import { acceptOnce, refuseMember } from "./accept-invitation.ts";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
@@ -427,7 +428,9 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
     const enabled = options.emailAndPassword?.enabled ?? false;
     out.emailAndPassword = sectionOf(options.emailAndPassword, { enabled, password: r.password });
   }
-  return r.shards ? withShardHooks(out, r.shards) : out;
+  if (r.shards) return withShardHooks(out, r.shards);
+  out.plugins = plugins.map((p) => (p.id === "organization" ? acceptOnce(p) : p));
+  return out;
 }
 
 type OrganizationOptions = NonNullable<Parameters<typeof organization>[0]>;
@@ -440,7 +443,9 @@ type HookData<K extends keyof OrgHooks> = Parameters<NonNullable<OrgHooks[K]>>[0
  * `beforeCreateOrganization`, `beforeCreateInvitation`, `beforeAcceptInvitation`, `beforeAddMember` and
  * `beforeAddTeamMember` after its checks, outside any transaction, with the ids it read and verified (the session's
  * user, the user row), on every path (HTTP and `api()`). accept-invitation's hook runs before it marks the invitation
- * accepted, so a registration that fails answers with the invitation still pending. The app's own hooks run after it;
+ * accepted, so a registration that fails answers with the invitation still pending. After it, in `beforeAcceptInvitation`
+ * and `beforeAddMember`, somebody who is a member already is refused (#596, #604, `accept-invitation.ts`): several calls
+ * at once may all have waited for the registration. The app's own hooks run after both;
  * a row an app hook or another path writes for another user is registered by the router's check before each create.
  * Only the organization's shard registers: its id's tag (a new organization is placed on the shard creating it).
  * Its invitation email waits for the run that commits (RC17, `shards/sends.ts`).
@@ -453,15 +458,17 @@ function rebuildOrganization(p: BetterAuthPlugin, refAdd: ShardHooks["refAdd"]):
   /** `app`'s hooks, the five below run after the registration of the user each names. */
   const registering = (app: OrgHooks): OrgHooks => {
     const over: OrgHooks = {};
-    const first = <K extends keyof OrgHooks>(name: K, users: (d: HookData<K>) => [user: unknown, org: unknown]) =>
+    const first = <K extends keyof OrgHooks>(name: K, users: (d: HookData<K>) => [user: unknown, org: unknown], check?: (d: HookData<K>) => Promise<void>) =>
       wrapped(over, name, () => app[name], (hook) => (async (d: HookData<K>) => {
+        // First: it may wait for another shard, and what `check` reads must still hold when Better Auth writes.
         await register(...users(d));
+        await check?.(d);
         return (hook as ((d: HookData<K>) => unknown) | undefined)?.call(app, d);
       }) as OrgHooks[K]);
     first("beforeCreateOrganization", (d) => [d.user.id, null]);
     first("beforeCreateInvitation", (d) => [d.invitation.inviterId ?? d.inviter.id, d.organization.id]);
-    first("beforeAcceptInvitation", (d) => [d.user.id, d.organization.id]);
-    first("beforeAddMember", (d) => [d.member.userId, d.organization.id]);
+    first("beforeAcceptInvitation", (d) => [d.user.id, d.organization.id], refuseMember);
+    first("beforeAddMember", (d) => [d.member.userId, d.organization.id], refuseMember);
     first("beforeAddTeamMember", (d) => [d.teamMember.userId, d.organization.id]);
     return overlay(app, over);
   };

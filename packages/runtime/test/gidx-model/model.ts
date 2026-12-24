@@ -39,9 +39,12 @@ export const BUGS = {
   "old-calls-count": "a bucket takes a call that names a build from before the index was removed",
   "lookup-ignores-since": "a lookup of a version from before the index was removed can be complete",
   "held-back-drops-owed": "a version that holds the index back ends a lane's resend, and nothing owes it any more",
+  "held-back-resent": "a lane of an index that is held back is resent, and given up again, without end",
   "epochs-start-at-one": "every new source starts at epoch 1, as one that was forgotten did",
   "resend-keeps-epochs": "a resend for a new build does not open the lanes anew",
   "job-widened-keeps-cursor": "a resend that ends takes the shard's build of now, not the one it began with",
+  "closed-for-good": "a shard that lost the proof of an open layout never gets it again",
+  "closed-is-no-break": "such a shard goes on where it was, once it has the proof again",
   "restore-known-buckets-only": "after a restore, only the buckets the restored shard remembers are opened",
 } as const;
 export type Bug = keyof typeof BUGS;
@@ -61,7 +64,7 @@ export type Job = {
   /** How often each of these can happen in a run. */
   budget: Partial<Record<Fault, number>>;
 };
-const FAULTS = ["mutate", "crash", "fail", "late", "snap", "restore", "lose", "wipe", "build", "rollback", "forget", "remove", "abort", "race"] as const;
+const FAULTS = ["mutate", "crash", "fail", "late", "snap", "restore", "lose", "wipe", "build", "rollback", "forget", "remove", "abort", "race", "close"] as const;
 export type Fault = (typeof FAULTS)[number];
 
 type Pair = [row: number, key: number, present: number];
@@ -79,6 +82,8 @@ type Source = Durable & {
   env: number[];
   on: number[];
   snap: Durable | null;
+  /** 1: it has no proof that the layout is open, so it records and sends nothing, but knows that its history broke (§3.2). */
+  closed: number;
   /** In memory: openings under way (`[nonce, was]`), calls in flight, the page's pairs per lane. */
   opening: Array<[number, number] | null>;
   fly: Array<Msg | null>;
@@ -167,6 +172,7 @@ export class GidxModel implements Model<State> {
       env: Array.from({ length: indexes }, () => (added ? 0 : 1)),
       on: Array.from({ length: indexes }, () => 1),
       snap: null,
+      closed: 0,
       opening: nulls(indexes * buckets),
       fly: nulls(indexes * buckets),
       page: null,
@@ -238,11 +244,6 @@ export class GidxModel implements Model<State> {
     this.crash(x);
     if (this.has("boot-drops-job")) x.job = null;
     for (let i = 0; i < this.j.indexes; i++) {
-      // Held back: the resend in progress is over, and a lane's is owed again.
-      if (x.on[i] && !x.env[i] && x.job?.i === i) {
-        if (x.job.b !== -1 && !this.has("held-back-drops-owed")) x.lanes[this.lane(i, x.job.b)]!.owed = 1;
-        x.job = null;
-      }
       if (x.has[i] === x.on[i]) continue;
       x.has[i] = x.on[i]!;
       const empty = !x.row.some((k) => k);
@@ -333,11 +334,24 @@ export class GidxModel implements Model<State> {
   }
   private startable(x: Source): Resend | null {
     if (x.job) return x.job.i >= 0 && x.env[x.job.i] ? x.job : null;
+    return this.nextJob(x);
+  }
+  private nextJob(x: Source): Resend | null {
     for (let i = 0; i < this.j.indexes; i++) if (x.on[i] && x.st[i]! < x.env[i]!) return { i, b: -1, build: x.env[i]!, cur: 0, open: 0 };
-    const l = x.lanes.findIndex((y) => y?.owed === 1);
+    const l = x.lanes.findIndex((y, at) => y?.owed === 1 && (x.env[Math.floor(at / this.j.buckets)]! > 0 || this.has("held-back-resent")));
     return l < 0 ? null : { i: Math.floor(l / this.j.buckets), b: l % this.j.buckets, build: 0, cur: 0, open: 0 };
   }
+  /** A resend of an index that this version holds back: the next step ends it, and a lane's is owed again. */
+  private heldBack(x: Source): boolean {
+    return x.job !== null && x.job.i >= 0 && !x.env[x.job.i];
+  }
   private resend(x: Source) {
+    if (this.heldBack(x)) {
+      if (x.job!.b !== -1 && !this.has("held-back-drops-owed")) x.lanes[this.lane(x.job!.i, x.job!.b)]!.owed = 1;
+      // In the code the next one starts at once. Apart, so that the checker, which skips a step that changes nothing, sees a loop.
+      x.job = null;
+      return;
+    }
     const job = this.startable(x)!;
     if (!x.job) {
       x.job = { ...job };
@@ -371,7 +385,7 @@ export class GidxModel implements Model<State> {
     x.job = null;
   }
   private done(x: Source, i: number): number {
-    if (!x.on[i]) return 0;
+    if (!x.on[i] || x.closed) return 0;
     if (this.has("owed-says-done")) return x.env[i]!;
     if (x.job?.i === -1) return 0;
     if (!this.has("done-with-a-closed-lane")) for (let b = 0; b < this.j.buckets; b++) if (x.lanes[this.lane(i, b)]?.ep === 0) return 0;
@@ -481,7 +495,12 @@ export class GidxModel implements Model<State> {
     };
 
     st.src.forEach((x, s) => {
-      if (x.job?.i === -1)
+      if (x.closed && !this.has("closed-for-good"))
+        step("progress", `s${s} hears that the layout is open`, (n) => {
+          n.src[s]!.closed = 0;
+          if (!this.has("closed-is-no-break")) this.broken(n, s);
+        });
+      if (x.job?.i === -1 && !x.closed)
         for (let b = 0; b < buckets; b++)
           if (x.job.open & (1 << b))
             step("progress", `s${s} opens b${b} anew`, (n) => {
@@ -490,7 +509,7 @@ export class GidxModel implements Model<State> {
               y.job!.open &= ~(1 << b);
               if (!y.job!.open) y.job = null;
             });
-      if (!x.page && this.startable(x)) step("progress", `s${s} reads a page`, (n) => this.resend(n.src[s]!));
+      if (!x.closed && !x.page && (this.startable(x) || this.heldBack(x))) step("progress", `s${s} reads a page`, (n) => this.resend(n.src[s]!));
       for (let i = 0; i < indexes; i++)
         for (let b = 0; b < buckets; b++) {
           const l = this.lane(i, b);
@@ -517,7 +536,7 @@ export class GidxModel implements Model<State> {
             });
             continue;
           }
-          if (!this.call(st, s, i, b, true)) continue;
+          if (x.closed || !this.call(st, s, i, b, true)) continue;
           const send = (n: State) => (n.src[s]!.fly[l] = this.call(n, s, i, b)!);
           step("progress", `s${s} i${i} calls b${b}`, send);
           fault("late", `s${s} i${i} calls b${b}, and a copy stays on its way`, (n) => n.late.push(structuredClone(send(n))));
@@ -528,7 +547,7 @@ export class GidxModel implements Model<State> {
             fault("mutate", `s${s} row ${r} gets key ${k || "none"}`, (n) => {
               const y = n.src[s]!;
               y.v++;
-              for (const key of [y.row[r]!, k]) for (let i = 0; i < indexes; i++) if (key && y.on[i]) y.out[this.pair(i, r, key)] = y.v;
+              for (const key of [y.row[r]!, k]) for (let i = 0; i < indexes; i++) if (key && y.on[i] && !y.closed) y.out[this.pair(i, r, key)] = y.v;
               y.row[r] = k;
             });
       if (x.page || x.job || x.fly.some((m) => m) || x.opening.some((o) => o)) fault("crash", `s${s} restarts`, (n) => this.boot(n.src[s]!));
@@ -542,6 +561,16 @@ export class GidxModel implements Model<State> {
           else this.broken(n, s);
           this.boot(y);
         });
+      // Restored to before `open` or before it registered; or a version without the layout's secret, or with another one.
+      if (!x.closed)
+        for (const back of [true, false])
+          fault("close", `s${s} ${back ? "is restored, and" : "starts, and"} has no proof of an open layout`, (n) => {
+            const y = n.src[s]!;
+            if (back) Object.assign(y, durable(x.snap ?? this.initial()[0]!.src[s]!));
+            this.boot(y);
+            y.closed = 1;
+            y.brk.fill(1);
+          });
       for (let i = 0; i < indexes; i++) {
         if (x.env[i] !== st.target[i] || x.on[i] !== st.on[i]) {
           step("progress", `s${s} runs the current version`, (n) => current(n, s));
@@ -709,7 +738,7 @@ export class GidxModel implements Model<State> {
       }
     }
     // 8, where nothing but a build makes a shard send again: a call that says `more` makes nothing void that is still true.
-    if (!this.j.budget.restore && !this.j.budget.lose && !this.j.budget.forget)
+    if (!this.j.budget.restore && !this.j.budget.close && !this.j.budget.lose && !this.j.budget.forget)
       for (let i = 0; i < indexes; i++)
         for (let s = 0; s < sources; s++)
           for (let r = 0; r < rows; r++) {
@@ -793,7 +822,7 @@ export class GidxModel implements Model<State> {
     };
     st.src.forEach((x, at) => {
       held(x, at);
-      put(...x.env, ...x.on, x.snap ? 1 : 0);
+      put(...x.env, ...x.on, x.closed, x.snap ? 1 : 0);
       if (x.snap) held(x.snap, at);
       for (const o of x.opening) if (o) put(1, name(o[0]), name(o[1]));
       else put(0);
@@ -852,6 +881,7 @@ export class GidxModel implements Model<State> {
         ...held(),
         env: some(indexes),
         on: some(indexes),
+        closed: get(),
         snap: get() ? held() : null,
         opening: list(lanes, (): [number, number] | null => (get() ? [get(), get()] : null)),
         fly: list(lanes, msg),
@@ -890,7 +920,7 @@ export class GidxModel implements Model<State> {
     };
   }
   show(st: State): string {
-    const x = st.src.map((y) => JSON.stringify({ v: y.v, row: y.row, out: y.out, lanes: y.lanes, st: y.st, since: y.since, has: y.has, env: y.env, on: y.on, job: y.job, page: y.page, opening: y.opening, fly: y.fly.filter((m) => m), brk: y.brk, lost: y.lost }));
+    const x = st.src.map((y) => JSON.stringify({ v: y.v, row: y.row, out: y.out, lanes: y.lanes, st: y.st, since: y.since, has: y.has, env: y.env, on: y.on, closed: y.closed, job: y.job, page: y.page, opening: y.opening, fly: y.fly.filter((m) => m), brk: y.brk, lost: y.lost }));
     return [...x, JSON.stringify({ buc: st.buc, late: st.late, walk: st.walk, need: st.need, target: st.target, cut: st.cut, on: st.on, drop: st.drop, forgot: st.forgot })].join("\n        ");
   }
 }
@@ -910,6 +940,7 @@ const clone = (s: State): State => ({
     ...durable(x),
     env: [...x.env],
     on: [...x.on],
+    closed: x.closed,
     snap: x.snap && durable(x.snap),
     opening: x.opening.map((o) => o && [o[0], o[1]]),
     fly: x.fly.map(msgOf),

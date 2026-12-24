@@ -291,6 +291,9 @@ describe("what is void is deleted by the alarm", () => {
     expect(await manage(b, { op: "forget", shard: "org:gone" })).toMatchObject({ answers: [true], busy: true });
     await idle(b);
     await vi.waitFor(async () => expect([await rows(b, "SELECT * FROM _ember_gidx_sweep"), await alarm()]).toEqual([[], null]));
+    // Nor does a turn that finds nothing to do set one.
+    await runInDurableObject(stub(b), (i: Shard) => i.alarm());
+    expect(await alarm()).toBeNull();
     expect(await rows(b, "SELECT shard FROM _ember_gidx_sources")).toEqual([["org:a"]]);
   });
 
@@ -322,5 +325,24 @@ describe("what is void is deleted by the alarm", () => {
     await onStorage(stub(b), (s) => (s.sql.exec("DROP TRIGGER no"), s.setAlarm(Date.now())));
     await idle(b);
     expect(await rows(b, "SELECT COUNT(*) FROM _ember_gidx_sources")).toEqual([[0]]);
+  });
+
+  it("a turn that fails and cannot arm the next one either fails as a whole, so that the platform repeats it", async () => {
+    const b = 20;
+    quiet();
+    await receive(b, opening("org:a", 1, ["a"]));
+    const ended = await onStorage(stub(b), async (s, i) => {
+      const { dir } = i as unknown as { dir: IndexBucket };
+      vi.spyOn(dir, "work").mockImplementation(() => {
+        throw new Error("no work");
+      });
+      const armed = vi.spyOn(s, "setAlarm").mockImplementation(async () => {
+        await Promise.resolve();
+        throw new Error("no alarm");
+      });
+      const how = await i.alarm().then(() => "ended", (e: unknown) => (e as Error).message);
+      return [how, armed.mock.calls.length];
+    });
+    expect(ended).toEqual(["no alarm", 1]);
   });
 });

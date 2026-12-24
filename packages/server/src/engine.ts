@@ -283,10 +283,10 @@ function measureValue(x: unknown, meter: { bytes: number; limit: number }): void
 }
 
 /**
- * A deep copy of a query result (plain objects, arrays, bytes, primitives): what each memo hit hands out. Throws on
- * anything else (a copy would change what the caller gets).
+ * A deep copy of a query result (plain objects, arrays, bytes, primitives). Throws on anything else (a copy would change
+ * what the caller gets), unless `isHanded` (`handOver`): then it stays as it is, and a member that is `undefined` goes.
  */
-export function copyValue(x: unknown, meter?: { bytes: number; limit: number }): unknown {
+export function copyValue(x: unknown, meter?: { bytes: number; limit: number }, isHanded = false): unknown {
   if (meter) {
     // A cheap estimate of what the copy holds (V8-ish sizes), checked as it grows: an oversized value stops early.
     meter.bytes += typeof x === "string" ? 16 + x.length * 2 : x instanceof Uint8Array ? 64 + x.byteLength : 16;
@@ -297,20 +297,37 @@ export function copyValue(x: unknown, meter?: { bytes: number; limit: number }):
   if (x instanceof Uint8Array) return new Uint8Array(x);
   if (Array.isArray(x)) {
     const out = new Array<unknown>(x.length);
-    for (let i = 0; i < x.length; i++) out[i] = copyValue(x[i], meter);
+    for (let i = 0; i < x.length; i++) out[i] = copyValue(x[i], meter, isHanded);
     return out;
   }
   const proto = Object.getPrototypeOf(x);
-  if (proto !== Object.prototype && proto !== null) throw new TypeError("not plain data");
+  if (proto !== Object.prototype && proto !== null) {
+    if (isHanded) return x;
+    throw new TypeError("not plain data");
+  }
   const out: Record<string, unknown> = {};
   for (const k in x as Record<string, unknown>) {
     if (!Object.prototype.hasOwnProperty.call(x, k)) continue;
     if (meter) meter.bytes += 8 + k.length * 2;
-    const v = copyValue((x as Record<string, unknown>)[k], meter);
+    const v = copyValue((x as Record<string, unknown>)[k], meter, isHanded);
+    if (isHanded && v === undefined) continue;
     if (k === "__proto__") Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
     else out[k] = v;
   }
   return out;
+}
+/**
+ * What a nested `ctx.runQuery`/`ctx.runMutation` is given, and what it gives, as the other side gets it: a copy, as in
+ * Convex. Neither side sees what the other changes in it afterwards, nor may it change an object of the module that came
+ * with it, which the calls of every shard of the isolate share.
+ */
+function handOver(x: unknown): unknown {
+  try {
+    return copyValue(x, undefined, true);
+  } catch {
+    // (An object that has itself in it, returned by a function that declares no `returns`.)
+    return x;
+  }
 }
 export type MutationBatchItem = { name: string; args: unknown; ctx: AuthCtx };
 export type MutationBatchResult = ({ ok: true } & MutationResult) | { ok: false; error: WireError };
@@ -1963,7 +1980,7 @@ class EngineImpl implements Engine {
       this.nestedNames.add(target.name);
       const from = claim === undefined || vouched ? st : { ...st, vouched: [...(st.vouched ?? []), claim] };
       const memo = st.memo;
-      if (!memo) return this.query(target.name, target.fn, a ?? {}, { ...from, depth: st.depth + 1 });
+      if (!memo) return handOver(this.query(target.name, target.fn, handOver(a ?? {}), { ...from, depth: st.depth + 1 }));
       return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
     };
     const scheduler = this.schedulerReader(st.tx, st.touched);
@@ -2000,7 +2017,7 @@ class EngineImpl implements Engine {
 
   private nestedQuery(name: string, fn: AnyRegisteredFunction, args: unknown, st: Parameters<EngineImpl["query"]>[3], memo: NestedQueryMemo): unknown {
     const inner = { ...st, depth: st.depth + 1 };
-    if (gated(fn)) this.query(name, fn, args, inner, "authorize");
+    if (gated(fn)) this.query(name, fn, (args = handOver(args)), inner, "authorize");
     const key = NestedQueryMemo.key(name, args);
     const hit = memo.get(key);
     if (hit && hit.relied.every((c) => st.vouched?.includes(c))) {
@@ -2008,7 +2025,7 @@ class EngineImpl implements Engine {
       for (const c of hit.relied) st.relied?.add(c);
       if (st.tx.readSet) for (const e of hit.readSet) st.tx.readSet.push(e);
       if (st.touched) for (const t of hit.touched) st.touched.add(t);
-      return copyValue(hit.value);
+      return handOver(hit.value);
     }
     memo.misses++;
     const track: IdentityTrack = { read: false, ...(st.track ? { parent: st.track } : {}) };
@@ -2018,7 +2035,7 @@ class EngineImpl implements Engine {
     const from = st.tx.readSet ? st.tx.readSet.length : 0;
     let value: unknown;
     try {
-      value = this.query(name, fn, args, { ...inner, track, touched, relied }, gated(fn) ? "handler" : undefined);
+      value = handOver(this.query(name, fn, gated(fn) ? args : handOver(args), { ...inner, track, touched, relied }, gated(fn) ? "handler" : undefined));
     } finally {
       // What the nested run read is the caller's too.
       if (track.read && st.track) st.track.read = true;
@@ -2299,13 +2316,13 @@ class EngineImpl implements Engine {
       runQuery: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "query");
-        return this.query(target.name, target.fn, a ?? {}, { tx: st.tx, now: st.now, auth: st.auth, touched: undefined, depth: st.depth + 1 });
+        return handOver(this.query(target.name, target.fn, handOver(a ?? {}), { tx: st.tx, now: st.now, auth: st.auth, touched: undefined, depth: st.depth + 1 }));
       },
       // Same transaction, inside a savepoint: a failing callee is undone alone (and the caller may catch).
       runMutation: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "mutation");
-        return this.savepoint(st, () => this.mutateIn(target.name, target.fn, a ?? {}, { ...st, depth: st.depth + 1, txn: st.txn.nested() }));
+        return handOver(this.savepoint(st, () => this.mutateIn(target.name, target.fn, handOver(a ?? {}), { ...st, depth: st.depth + 1, txn: st.txn.nested() })));
       },
       sql: this.privateSqlCtx(st),
       meta: st.tx.meta,
