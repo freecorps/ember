@@ -617,6 +617,27 @@ describe("transport and counters", () => {
     expect(fake.handled.at(-1)).toEqual({ refresh: false });
   });
 
+  it("`?disableCookieCache=true` (remote auth, #651) is the session as it is now: one plain DO call, no grant, no place in the queue", async () => {
+    const path = makePath(fake, clock);
+    const now = (query: string, headers: Record<string, string> = {}) => path.send(new Request(`https://app.test/api/auth/token${query}`, { headers: { authorization: `Bearer ${TOKEN}`, ...headers } }), {}, undefined, undefined);
+    // A grant that the Worker mints from without the query.
+    const grant = await fake.grant(TOKEN);
+    const minted = await now("", { "x-ember-grant": grant });
+    expect([minted.headers.get("cache-control"), fake.calls.handle]).toEqual(["no-store", 0]);
+    await now("?disableCookieCache=true&n=1", { "x-ember-grant": grant });
+    expect(fake.handled).toEqual([{ refresh: false }]);
+    // Every place taken, and more in line: it does not wait.
+    const open = gate<void>();
+    fake.handleHook = () => open.p;
+    const flood = Array.from({ length: 6 }, (_, i) => path.send(tokenRequest({ token: `made-up-${i}` }), {}, undefined, undefined));
+    await vi.waitFor(() => expect(path.admission()).toEqual({ inFlight: 4, held: 2 }));
+    const before = fake.calls.handle;
+    const asked = now("?disableCookieCache=true", { "x-ember-grant": "none" });
+    await vi.waitFor(() => expect(fake.calls.handle).toBe(before + 1));
+    open.resolve();
+    await Promise.all([...flood, asked]);
+  });
+
   it("counts every reason once, refreshes, and DO feed reads (colo stays 0 in b5)", async () => {
     const path = makePath(fake, clock);
     await refresh(path, tokenRequest({ grant: "none" }));

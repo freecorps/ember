@@ -179,9 +179,12 @@ function currentExpiry(ctx: ReadCtx, r: RateLimitState & { name: string; expires
 export function save(ctx: Ctx, config: RateLimitConfig, name: string, key: string, cur: Row | null, state: RateLimitState, keepMs = 0): void {
   // An unchanged state (e.g. `count: 0` with nothing to refill) writes nothing.
   if (cur && cur.value === state.value && cur.ts === state.ts) return;
-  const expiresAt = Math.max(fullAt(config, state), keepMs && ctx.now + keepMs);
+  const full = fullAt(config, state);
+  // (Never full again, by a rate of 0: the row stays.)
+  const expiresAt = Number.isFinite(full) ? Math.max(full, keepMs && ctx.now + keepMs) : undefined;
   if (cur) ctx.db.patch(cur._id, { value: state.value, ts: state.ts, expiresAt });
-  else ctx.db.insert("rateLimits", { name, key, value: state.value, ts: state.ts, expiresAt });
+  else ctx.db.insert("rateLimits", { name, key, value: state.value, ts: state.ts, ...(expiresAt !== undefined && { expiresAt }) });
+  if (expiresAt === undefined) return;
   // Every write makes sure this shard has a GC job (one row read when it does): rows written while the GC
   // was off, or before it existed, are collected once it is on.
   const gc = gcOf(ctx);

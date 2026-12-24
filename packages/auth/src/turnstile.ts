@@ -141,6 +141,7 @@ async function siteverify(o: {
   const res = await fetch(o.siteVerifyURL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    redirect: "manual", // the secret goes nowhere else
     body: JSON.stringify({ secret: o.secretKey, response: o.captchaResponse, ...(o.remoteIP ? { remoteip: o.remoteIP } : {}) }),
     signal: AbortSignal.timeout(TURNSTILE_VERIFY_TIMEOUT_MS),
   });
