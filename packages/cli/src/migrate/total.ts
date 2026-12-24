@@ -5,7 +5,7 @@
 // It is a list of what is known to end with a value, of what the types say (a text, a number, bytes, a list of these); a type that
 // does not say the truth is not looked for. All else may fail.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, skipOuter } from "./analyze.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, outerOf, skipOuter, writeOf } from "./analyze.ts";
 
 const K = ts.SyntaxKind;
 const set = (names: string): ReadonlySet<string> => new Set(names.split(" "));
@@ -20,6 +20,9 @@ const PLAIN = TEXT | NUMBER | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.
 
 export class Total {
   private readonly known = new Map<FnNode, boolean>();
+  private readonly reasons = new Map<FnNode, ts.Node>();
+  /** The first thing, and the innermost, that is not known to end with a value, in the function that is looked at. */
+  private failed: ts.Node | undefined;
   private readonly a: Analysis;
   constructor(a: Analysis) {
     this.a = a;
@@ -31,13 +34,31 @@ export class Total {
     if (hit !== undefined) return hit;
     this.known.set(f, false); // (one that calls itself may not end)
     const { body } = f;
+    const outer = this.failed;
+    this.failed = undefined;
     const own = !!body && !(f as ts.FunctionDeclaration).asteriskToken && f.parameters.every((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && (!p.initializer || this.value(p.initializer)));
     const out = own && (ts.isBlock(body) ? this.steps(body) : this.value(body));
     this.known.set(f, out);
+    if (!out) this.reasons.set(f, this.failed ?? f);
+    this.failed = outer;
     return out;
+  }
+  /** What of `f`, or of a function that it calls, may fail. */
+  why(f: FnNode): ts.Node | undefined {
+    return this.is(f) ? undefined : (this.reasons.get(f) ?? f);
   }
 
   private steps(n: ts.Statement): boolean {
+    const out = this.isStep(n);
+    if (!out) this.failed ??= n;
+    return out;
+  }
+  private value(e: ts.Expression): boolean {
+    const out = this.isValue(e);
+    if (!out) this.failed ??= skipOuter(e);
+    return out;
+  }
+  private isStep(n: ts.Statement): boolean {
     if (ts.isBlock(n)) return n.statements.every((s) => this.steps(s));
     if (ts.isReturnStatement(n)) return !n.expression || this.value(n.expression);
     if (ts.isVariableStatement(n)) return this.names(n.declarationList);
@@ -59,7 +80,7 @@ export class Total {
     return !!d && ts.isVariableDeclarationList(d.parent) && !(d.parent.flags & ts.NodeFlags.Const) && !!home(d) && home(d) === home(x);
   }
 
-  private value(e: ts.Expression): boolean {
+  private isValue(e: ts.Expression): boolean {
     const x = skipOuter(e);
     if (ts.isStringLiteralLike(x) || ts.isNumericLiteral(x) || x.kind === K.TrueKeyword || x.kind === K.FalseKeyword || x.kind === K.NullKeyword || ts.isRegularExpressionLiteral(x) || isFnNode(x)) return true;
     if (ts.isIdentifier(x)) return this.name(x);
@@ -104,7 +125,11 @@ export class Total {
     if (this.a.subtleMethod(x)) return this.a.cryptoPlan(x)?.fn === "sha256" && this.value(args[1]!);
     const all = args.every((y) => !ts.isSpreadElement(y) && this.value(y));
     const f = this.a.functionOf(skipOuter(x.expression));
-    if (f) return all && this.is(f);
+    if (f) {
+      const isOk = this.is(f);
+      if (all && !isOk) this.failed ??= this.reasons.get(f);
+      return all && isOk;
+    }
     const callee = skipOuter(x.expression);
     if (ts.isIdentifier(callee)) return !this.isMine(callee) && all && args.length === 1 && ((callee.text === "String" && this.isOf(args[0]!, PLAIN)) || (callee.text === "btoa" && this.isBinary(args[0]!)));
     if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken) return false;
@@ -114,23 +139,85 @@ export class Total {
       if (on.text === "Array" && method === "from") return all && !!args[0] && this.isList(args[0]) && this.runs(args[1]) && args.length <= 2;
       if (on.text === "Buffer" && method === "from") return all && args.length === 1 && ["ArrayBuffer", "Uint8Array", "Buffer"].some((n) => this.isNamed(args[0]!, n));
       if (on.text === "JSON" && method === "stringify") return all && args.length === 1 && this.isData(this.a.checker.getTypeAtLocation(args[0]!));
-      if (on.text === "String" && method === "fromCharCode") return this.isBinary(x);
+      if (on.text === "String" && method === "fromCharCode") return this.isDigest(x) || (all && args.every((y) => this.isOf(y, PLAIN)));
     }
     if (!all || !this.value(on)) return false;
     if (method === "encode" && this.isNamed(on, "TextEncoder")) return args.length === 1 && this.isOf(args[0]!, TEXT);
     if (this.isNamed(on, "Buffer") && method === "toString") return args.length <= 1 && (!args[0] || /^(hex|base64|base64url)$/.test(textOf(args[0]) ?? ""));
     // (`(5).toString(99)` fails.)
     if (this.isOf(on, NUMBER)) return method === "toString" && (!args[0] || (ts.isNumericLiteral(skipOuter(args[0])) && +(skipOuter(args[0]) as ts.NumericLiteral).text >= 2 && +(skipOuter(args[0]) as ts.NumericLiteral).text <= 36));
-    if (this.isOf(on, TEXT)) return OF_TEXT.has(method) && args.every((y) => this.isOf(y, TEXT | NUMBER) || this.isNamed(y, "RegExp")) && !(method.startsWith("pad") && !ts.isNumericLiteral(skipOuter(args[0]!)));
+    // (`replaceAll` of a `RegExp` that is not global fails.)
+    if (this.isOf(on, TEXT)) return (OF_TEXT.has(method) || (method === "replaceAll" && this.isOf(args[0] ?? on, TEXT))) && args.every((y) => this.isOf(y, TEXT | NUMBER) || this.isNamed(y, "RegExp")) && !(method.startsWith("pad") && !ts.isNumericLiteral(skipOuter(args[0]!)));
     // (A frozen list has no `sort`.)
     if ((method === "sort" || method === "reverse") && !ts.isArrayLiteralExpression(on) && !ts.isCallExpression(on)) return false;
     return this.isList(on) && OF_LIST.has(method) && (method !== "join" || this.isPlainList(on)) && args.every((y) => (this.a.functionOf(y) || isFnNode(skipOuter(y)) ? this.runs(y) : !ts.isIdentifier(skipOuter(y)) || !this.a.checker.getTypeAtLocation(y).getCallSignatures().length));
   }
-  /** `String.fromCharCode(...hash)`: a text of bytes, of so few that they are arguments. */
-  private isBinary(e: ts.Expression): boolean {
+  /**
+   * A text that `btoa` takes: each character is a byte. `String.fromCharCode(b)` with `b` of a `Uint8Array`, what is made of that by
+   * `+`, by `+=` in a loop or by the `join` of a list, and texts written there.
+   */
+  private isBinary(e: ts.Expression, asked = new Set<ts.Node>()): boolean {
     const x = skipOuter(e);
-    const [of] = ts.isCallExpression(x) && x.arguments.length === 1 ? x.arguments : [];
-    if (!of || !ts.isSpreadElement(of) || (x as ts.CallExpression).expression.getText() !== "String.fromCharCode") return false;
+    const is = (y: ts.Expression) => this.isBinary(y, asked);
+    if (ts.isStringLiteralLike(x)) return isLatin(x.text);
+    if (ts.isTemplateExpression(x)) return isLatin(x.head.text) && x.templateSpans.every((s) => isLatin(s.literal.text) && is(s.expression));
+    if (ts.isConditionalExpression(x)) return is(x.whenTrue) && is(x.whenFalse);
+    if (ts.isBinaryExpression(x)) return x.operatorToken.kind === K.PlusToken && is(x.left) && is(x.right);
+    if (ts.isIdentifier(x)) {
+      const d = this.a.declOf(x);
+      if (!d || !ts.isVariableDeclaration(d) || !d.initializer || !ts.isIdentifier(d.name)) return false;
+      if (asked.has(d)) return true; // (`binary = binary + ...`)
+      asked.add(d);
+      return is(d.initializer) && (isLocal(d) || !!(d.parent.flags & ts.NodeFlags.Const)) && this.a.refsOf(d).every((r) => this.keepsBinary(r, is));
+    }
+    if (!ts.isCallExpression(x)) return false;
+    if (isFromCharCode(x)) return this.isDigest(x) || (!this.isMine((x.expression as ts.PropertyAccessExpression).expression as ts.Identifier) && x.arguments.every((y) => this.isByte(y)));
+    const callee = skipOuter(x.expression);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "join" || x.arguments.length !== 1 || !is(x.arguments[0]!)) return false;
+    const each = this.eachByte(callee.expression);
+    return !!each && ts.isArrowFunction(each) && !ts.isBlock(each.body) && is(each.body);
+  }
+  /** What a use of a text of bytes puts in it. */
+  private keepsBinary(r: ts.Identifier, is: (y: ts.Expression) => boolean): boolean {
+    const to = writeOf(r);
+    if (to !== "other") return !to || is(to);
+    const p = outerOf(r).parent;
+    return ts.isBinaryExpression(p) && p.operatorToken.kind === K.PlusEqualsToken && is(p.right);
+  }
+  /** `b` of `for (const b of bytes)`, or of the function that is given each of `bytes`. */
+  private isByte(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    if (!d || !(ts.isVariableDeclaration(d) || ts.isParameter(d)) || !ts.isIdentifier(d.name) || this.a.refsOf(d).some((r) => writeOf(r))) return false;
+    if (ts.isVariableDeclaration(d)) return ts.isForOfStatement(d.parent.parent) && d.parent.parent.initializer === d.parent && this.isBytes(d.parent.parent.expression);
+    const f = d.parent;
+    const by = ts.isArrowFunction(f) && f.parameters[0] === d && !d.initializer && !d.dotDotDotToken ? outerOf(f).parent : undefined;
+    return !!by && ts.isCallExpression(by) && this.eachByte(by) === f;
+  }
+  /** The function that `Array.from(bytes, f)`, `Array.from(bytes).map(f)` or `[...bytes].map(f)` calls with each byte. */
+  private eachByte(e: ts.Expression): ts.Expression | undefined {
+    const x = skipOuter(e);
+    if (!ts.isCallExpression(x)) return undefined;
+    const from = this.isFrom(x);
+    if (from) return x.arguments.length === 2 ? skipOuter(x.arguments[1]!) : undefined;
+    const callee = skipOuter(x.expression);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "map" || x.arguments.length !== 1) return undefined;
+    const on = skipOuter(callee.expression);
+    const isAll = ts.isArrayLiteralExpression(on) ? on.elements.length === 1 && ts.isSpreadElement(on.elements[0]!) && this.isBytes(on.elements[0].expression) : ts.isCallExpression(on) && on.arguments.length === 1 && this.isFrom(on);
+    return isAll ? skipOuter(x.arguments[0]!) : undefined;
+  }
+  /** `Array.from(bytes)`, with a function or without. */
+  private isFrom(x: ts.CallExpression): boolean {
+    const callee = skipOuter(x.expression);
+    return ts.isPropertyAccessExpression(callee) && callee.name.text === "from" && ts.isIdentifier(callee.expression) && callee.expression.text === "Array" && !this.isMine(callee.expression) && !!x.arguments[0] && this.isBytes(x.arguments[0]);
+  }
+  private isBytes(e: ts.Expression): boolean {
+    return this.isNamed(e, "Uint8Array") || this.isNamed(e, "Buffer");
+  }
+  /** `String.fromCharCode(...hash)`: so few bytes that they are arguments. (Some 100,000 are too many: a `RangeError`.) */
+  private isDigest(x: ts.CallExpression): boolean {
+    const [of] = x.arguments.length === 1 ? x.arguments : [];
+    if (!of || !ts.isSpreadElement(of) || !isFromCharCode(x)) return false;
     const digest = (y: ts.Expression, depth = 0): boolean => {
       const z = skipOuter(y);
       if (ts.isIdentifier(z) && depth < 4) return !!this.a.constInit(z) && digest(this.a.constInit(z)!, depth + 1);
@@ -182,4 +269,15 @@ export class Total {
     return t.getProperties().length > 0 && !checker.getIndexInfosOfType(t).length && t.getProperties().every((p) => p.name !== "toJSON" && this.isData(checker.getTypeOfSymbol(p), depth + 1));
   }
 }
+const isLatin = (text: string): boolean => [...text].every((c) => c.codePointAt(0)! < 256);
+const isFromCharCode = (x: ts.CallExpression): boolean => {
+  const callee = skipOuter(x.expression);
+  return ts.isPropertyAccessExpression(callee) && callee.name.text === "fromCharCode" && ts.isIdentifier(callee.expression) && callee.expression.text === "String";
+};
+/** Of a function: every use of it is in that file. */
+const isLocal = (d: ts.VariableDeclaration): boolean => {
+  let p: ts.Node = d;
+  while (!isFnNode(p) && !ts.isSourceFile(p)) p = p.parent;
+  return isFnNode(p);
+};
 const textOf = (e: ts.Expression): string | undefined => (ts.isStringLiteralLike(skipOuter(e)) ? (skipOuter(e) as ts.StringLiteralLike).text : undefined);

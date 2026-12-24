@@ -353,9 +353,10 @@ export class StartedCalls {
     if (ts.isSpreadElement(p) && isList && ts.isArrayLiteralExpression(p.parent)) return this.isItem(p.parent, true);
     return isList && ts.isCallExpression(p) && this.a.promiseStatic(p) === "all" && p.arguments[0] === y;
   }
-  private isTotal(n: ts.CallExpression, isList: boolean): boolean {
+  /** What of the function that an item calls may fail: `false`, nothing; `undefined`, it is not known which function that is. */
+  private mayFail(n: ts.CallExpression, isList: boolean): ts.Node | false | undefined {
     const f = isList ? this.eachIn(n) : this.a.functionOf(skipOuter(n.expression));
-    return !!f && this.a.total.is(f);
+    return f && (this.a.total.why(f) ?? false);
   }
   /** `each`: the method of a list that calls it for each. */
   private judge(n: ts.CallExpression, each: string | undefined, root: Candidate, gives: Map<FnNode, Candidate>): void {
@@ -363,7 +364,8 @@ export class StartedCalls {
     this.judged.add(n);
     const isList = !!each;
     if (each && !this.isMap(n)) return this.eachOf(root, n, each);
-    if (this.isItem(n, isList) && this.isTotal(n, isList)) return;
+    const fails = this.isItem(n, isList) ? this.mayFail(n, isList) : undefined;
+    if (fails === false) return;
     const wait = this.waitOf(n, isList);
     if (wait) return this.waited(root, n, n, wait, gives);
     const y = isList ? outerOf(n) : wholeOf(n);
@@ -377,7 +379,7 @@ export class StartedCalls {
     const inList = !isList && ts.isArrayLiteralExpression(p);
     const d = inList ? outerOf(p).parent : p;
     if (ts.isVariableDeclaration(d) && isLocalConst(d) && !this.a.references.exposed(d)) return this.kept(root, n, d, isList || inList, gives);
-    this.uses(root, n, ts.isIfStatement(p) || ts.isTemplateSpan(p) || !ts.isExpression(p) ? y : p, asks(p, y));
+    this.uses(root, n, ts.isIfStatement(p) || ts.isTemplateSpan(p) || !ts.isExpression(p) ? y : p, asks(p, y), fails);
   }
   /**
    * `list.map(...)` of an array: one that is made in sight, or one by its type (`ids: Id<"docs">[]`, and no `any`) in an app
@@ -807,8 +809,9 @@ export class StartedCalls {
 
   // ------------------------------------------------------------------------------------------------- the items
 
-  private uses(root: Candidate, n: ts.Expression, at: ts.Node, isTested: boolean): void {
+  private uses(root: Candidate, n: ts.Expression, at: ts.Node, isTested: boolean, fails?: ts.Node): void {
     const [on, where] = this.placed(root, n, at);
+    if (fails) return this.add(root, on, "uses", `\`${norm(at, 60)}\`${where} without waiting for \`${norm(n, 60)}\`: \`${norm(fails, 40)}\` (${this.a.where(fails)}) may fail, and once synchronous its error would come before what is beside it has started. Await it before, in a line of its own`, n);
     this.add(root, on, "uses", `\`${norm(at, 60)}\`${where} without waiting for \`${norm(n, 60)}\`: it is a Promise there, ${isTested ? "always truthy, and once synchronous it is the value. Await it first, and test what it gives" : "and what is done with it is not followed. Await it first, and use what it gives"}`, n);
   }
   private before(root: Candidate, n: ts.CallExpression, at: ts.Node): void {

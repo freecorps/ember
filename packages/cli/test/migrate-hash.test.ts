@@ -30,14 +30,34 @@ const CASES: Array<[what: string, body: string]> = [
 const KEYS = `const keyOf = async (a: string, b?: string) => (await hash(\`\${a.trim().toLowerCase()}:\${b ?? ""}\`)).slice(0, 12);
 async function pair(a: string, b: string) { return JSON.stringify({ a: await keyOf(a), both: [await keyOf(b, a), 1] }); }
 `;
+/** The base64 of bytes: `btoa` fails only for a character that is none. */
+const BASE64: Array<[what: string, code: string]> = [
+  ["in a loop", `function toHex(bytes: Uint8Array) { let binary = ""; for (const byte of bytes) binary += String.fromCharCode(byte); return btoa(binary); }`],
+  ["in a loop, by another function, for a link", `function encoded(bytes: Uint8Array) { let binary = ""; for (const byte of bytes) { binary = binary + String.fromCharCode(byte); } return btoa(binary); }\nconst toHex = (bytes: Uint8Array) => encoded(bytes).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");`],
+  ["`Array.from` with a function", `const toHex = (bytes: Uint8Array) => btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""));`],
+  ["`Array.from`, and `map`", `const toHex = (bytes: Uint8Array) => { const binary = Array.from(bytes).map((b) => String.fromCharCode(b)).join(""); return btoa(binary); };`],
+  ["a spread, and `map`", "const toHex = (bytes: Uint8Array) => btoa(`v1:${[...bytes].map((b) => String.fromCharCode(b)).join(\"\")}`);"],
+];
+/** `[what, how, what may fail]` */
+const BASE64_OF_MORE: Array<[what: string, code: string, may?: string]> = [
+  ["numbers that are no bytes", `const toHex = (bytes: Uint8Array) => { const all: number[] = [...bytes, 300]; let binary = ""; for (const n of all) binary += String.fromCharCode(n); return btoa(binary); };`],
+  ["a byte that is changed", `const toHex = (bytes: Uint8Array) => { let binary = ""; for (let b of bytes) { b += 300; binary += String.fromCharCode(b); } return btoa(binary); };`],
+  ["a byte and more", `const toHex = (bytes: Uint8Array) => btoa(Array.from(bytes, (b) => String.fromCharCode(b + 200)).join(""));`],
+  ["the place in the list too", `const toHex = (bytes: Uint8Array) => btoa(Array.from(bytes, (b, i) => String.fromCharCode(i * 9)).join(""));`],
+  ["what `map` gives a function by its name", `const toHex = (bytes: Uint8Array) => btoa(Array.from(bytes).map(String.fromCharCode).join(""));`, "String.fromCharCode`"],
+  ["a text that something else is added to", `const toHex = (bytes: Uint8Array, end = "\\u2014") => { let binary = ""; for (const b of bytes) binary += String.fromCharCode(b); binary += end; return btoa(binary); };`],
+  ["bytes joined by what is none", `const toHex = (bytes: Uint8Array) => btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join("\\u2014"));`],
+  ["so many arguments as there are bytes", `const toHex = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));`, "String.fromCharCode(...bytes)`"],
+];
 /** Each may fail: synchronous, before the call beside it is started. */
-const FAILS: Array<[what: string, helper: string]> = [
-  ["a signature, of a key that may be empty", `async function hash(text: string) { const key = await crypto.subtle.importKey("raw", encoder.encode(text.slice(99)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]); return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(text)))); }`],
-  ["a `throw`", `async function hash(text: string) { if (!text) throw new Error("empty"); return hex(new Uint8Array(${DIGEST})); }`],
-  ["a part that may not be there", `async function hash(text: string) { const part = text.split("@")[1]!.trim(); return part + hex(new Uint8Array(${DIGEST})); }`],
-  ["what has any type", `async function hash(text: any) { const part = text.trim(); return part + hex(new Uint8Array(${DIGEST})); }`],
-  ["JSON of what may not be data", `async function hash(value: unknown) { const text = JSON.stringify(value); return hex(new Uint8Array(${DIGEST})); }`],
-  ["a function that is not followed", `async function hash(text: string) { return decodeURIComponent(text) + hex(new Uint8Array(${DIGEST})); }`],
+const FAILS: Array<[what: string, helper: string, may: string]> = [
+  ["a signature, of a key that may be empty", `async function hash(text: string) { const key = await crypto.subtle.importKey("raw", encoder.encode(text.slice(99)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]); return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(text)))); }`, `crypto.subtle.importKey("raw", encoder.`],
+  ["a `throw`", `async function hash(text: string) { if (!text) throw new Error("empty"); return hex(new Uint8Array(${DIGEST})); }`, `throw new Error("empty");`],
+  ["a part that may not be there", `async function hash(text: string) { const part = text.split("@")[1]!.trim(); return part + hex(new Uint8Array(${DIGEST})); }`, `text.split("@")[1]`],
+  ["what has any type", `async function hash(text: any) { const part = text.trim(); return part + hex(new Uint8Array(${DIGEST})); }`, "text.trim()"],
+  ["JSON of what may not be data", `async function hash(value: unknown) { const text = JSON.stringify(value); return hex(new Uint8Array(${DIGEST})); }`, "JSON.stringify(value)"],
+  ["a function that is not followed", `async function hash(text: string) { return decodeURIComponent(text) + hex(new Uint8Array(${DIGEST})); }`, "decodeURIComponent(text)"],
+  ...BASE64_OF_MORE.map(([what, code, may]): [string, string, string] => [`base64 of ${what}`, `${code}\nasync function hash(text: string) { return toHex(new Uint8Array(${DIGEST})); }`, may ?? "btoa("]),
 ];
 const USES: Array<[what: string, body: string, use: string]> = [
   ["its Promise in a name", `await hash(id); const p = hash(id + 1); await wait(id); return await p;`, "hash(id + 1)"],
@@ -114,10 +134,26 @@ describe("what may fail is not synchronous beside something else", () => {
     items = manualOf((await app("hash-fails", all(beside), {}, true)).r);
     alone = manualOf((await app("hash-alone", all(`return await hash(id);`), {}, true)).r);
   });
-  it.each(FAILS.map(([what], i) => [what, i] as const))("%s", (_, i) => {
+  it.each(FAILS.map(([what, , may], i) => [what, may, i] as const))("%s", (_, may, i) => {
     expect(items.filter((m) => m.includes(`mutation add${i} `))).toEqual([expect.stringMatching(new RegExp(`awaits \`hash${i}\` \\(b\\.ts:\\d+\\), which stays async because it uses \`\\[hash${i}\\(id\\), wait\\(id\\)\\]\` \\(b\\.ts:\\d+\\) without waiting for \`hash${i}\\(id\\)\``))]);
+    expect(items.find((m) => m.includes(`mutation add${i} `))).toMatch(/: `[^:]*` \(b\.ts:\d+\) may fail, and once synchronous its error would come before/);
+    expect(items.find((m) => m.includes(`mutation add${i} `))).toContain(`: \`${own(i, may)}`);
   });
   it("alone the action fails as it did", () => expect(alone).toEqual([]));
+});
+
+describe("the base64 of a hash, beside something else", () => {
+  let a: Awaited<ReturnType<typeof app>>;
+  let out: Awaited<ReturnType<typeof compare>>;
+  beforeAll(async () => {
+    a = await app("hash-base64", HEAD + HEX + WAIT + BASE64.map(([, code], i) => own(i, `${code.replace(/\bencoded\b/g, `encoded${i}`)}\nasync function hash(text: string) { return toHex(new Uint8Array(${DIGEST})); }\n${add()}${ask(`const [x, y] = await Promise.all([hash(id), wait(id)]); return x + y;`)}`)).join(""));
+    out = await compare(a, BASE64.flatMap((_, i) => [{ fn: `add${i}`, kind: "mutation" as const }, { fn: `ask${i}`, kind: "action" as const }]));
+  });
+  it.each(BASE64.map(([what], i) => [what, i] as const))("%s", (_, i) => {
+    expect(manualOf(a.r)).toEqual([]);
+    expect(out[`ask${i}`]!.original[1]).toHaveProperty("value");
+    expect(holes({ add: out[`add${i}`]!, ask: out[`ask${i}`]! })).toEqual({});
+  });
 });
 
 describe("the item names what keeps it", () => {
