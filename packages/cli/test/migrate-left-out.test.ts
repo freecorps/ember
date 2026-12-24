@@ -3,6 +3,8 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import type ts from "typescript";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { codegen } from "../src/codegen/index.ts";
@@ -32,11 +34,16 @@ vi.mock("../src/migrate/rewrite.ts", async (importOriginal) => {
 });
 const ERROR = "RangeError: Maximum call stack size exceeded";
 
+const each = Analysis.prototype.each;
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as () => void;
+
 const root = join(TMP, `migrate-left-out-${process.pid}`);
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 afterEach(() => {
   fails.clear();
   vi.restoreAllMocks();
+  Analysis.prototype.each = each;
 });
 
 type Files = Record<string, string>;
@@ -164,7 +171,7 @@ describe("a file that the codemod throws on", () => {
 
   // (A whole conversion for each loop: a part of them in each case.)
   const PARTS = 4;
-  it.each(Array.from({ length: PARTS }, (_, i) => i))("is known in every loop over files and functions: one that throws in any of them names it (part %i)", (part) => {
+  it.each(Array.from({ length: PARTS }, (_, i) => i))("is known in every loop over files and functions: one that throws in any of them names it (part %i)", async (part) => {
     const files = {
       "access.ts": `${ACCESS}import { Triggers } from "convex-helpers/server/triggers";
 import { customCtx, customMutation, customQuery } from "convex-helpers/server/customFunctions";
@@ -183,21 +190,23 @@ export const add = write({ args: { body: v.string() }, handler: async (ctx, a) =
     failing(["access.ts"], "before");
     const out = convert(files);
     fails.clear();
-    const real = Analysis.prototype.each;
     let calls = 0;
     /** The call of `each` that throws at what is in access.ts. */
     let at = -1;
     let hit = false;
-    vi.spyOn(Analysis.prototype, "each").mockImplementation(function (this: Analysis, all, where, run) {
+    const made: WeakRef<Analysis>[] = [];
+    // (Not a spy: one keeps each thing it is called on, here the whole program of every conversion, 100 MB each.)
+    Analysis.prototype.each = function (this: Analysis, all, where, run) {
+      if (calls === 0) made.push(new WeakRef(this));
       const mine = calls++ === at;
-      real.call(this, all, where as (x: unknown) => ts.Node, (x) => {
+      each.call(this, all, where as (x: unknown) => ts.Node, (x) => {
         if (mine && where(x as never).getSourceFile().fileName.endsWith("/access.ts")) {
           hit = true;
           throw new RangeError("Maximum call\nstack `size` exceeded");
         }
         run(x as never);
       });
-    });
+    };
     expect(convert(files).notConverted).toEqual([]);
     const loops = calls;
     const threw: number[] = [];
@@ -212,6 +221,11 @@ export const add = write({ args: { body: v.string() }, handler: async (ctx, a) =
     }
     // (Every loop has that file, and there are many.)
     expect([threw, loops > 9]).toEqual([tried, true]);
+    // Nothing of a conversion stays once it is done, in the codemod or here: a run of these held 4 GB.
+    await new Promise((done) => setTimeout(done));
+    gc();
+    expect(made).toHaveLength(tried.length + 1);
+    expect(made.filter((x) => x.deref()).length).toBeLessThanOrEqual(1);
   });
 
   it("may be a copy of a module outside the folder: the item names the module", () => {
@@ -250,7 +264,7 @@ export const add = write({ args: { body: v.string() }, handler: async (ctx, a) =
     const r = convert(files);
     expect([r.triggers, Object.keys(r.outputs).includes("triggers.ts")]).toEqual([[], false]);
     expect(items(r)[0]!.message).toContain("the triggers it registers go in ember/triggers.ts");
-    expect(items(r)[0]!.message).toContain("also of those built without `wrapDB`: check what else writes to their tables");
+    expect(items(r)[0]!.message).toContain("also of those built without `wrapDB`, and of the writes of other triggers unless one is `trigger(fn, { nested: false })`");
     // A builder that is not known makes no query or mutation known: its handler is as it was.
     expect(r.outputs["notes.ts"] ?? files["notes.ts"]).toContain("handler: async (ctx, a) => { await ctx.db.insert");
   });
@@ -265,6 +279,24 @@ export const add = write({ args: { body: v.string() }, handler: async (ctx, a) =
     expect(items(convert(files), "custom-builder")).toEqual([]);
     failing(["hooks.ts"]);
     expect(items(convert(files), "custom-builder").map((f) => [f.severity, f.file])).toEqual([["manual", "fns.ts"]]);
+  });
+
+  it("may register triggers: one may write to a table through `ctx.db`, so none of it is known to run for no trigger's write", () => {
+    const pre = `import { Triggers } from "convex-helpers/server/triggers";\nimport type { DataModel } from "./_generated/dataModel";\n`;
+    const files = {
+      "hooks.ts": `${pre}export const others = new Triggers<DataModel>();\nothers.register("notes", async (ctx, change) => { await ctx.db.insert("log", { by: change.id }); });\n`,
+      "fns.ts": `${pre}export const triggers = new Triggers<DataModel>();\ntriggers.register("notes", async (ctx, change) => { await ctx.innerDb.insert("log", { by: change.id }); });\ntriggers.register("log", async (_ctx, change) => { console.log(change.id); });\n`,
+    };
+    failing(["hooks.ts"]);
+    const r = convert(files);
+    expect(items(r, "trigger").filter((f) => f.severity === "manual").map((f) => f.message)).toEqual([expect.stringContaining("and one in the file that was left out may write there through `ctx.db`, which does")]);
+    expect(r.outputs["fns.ts"]).not.toContain("nested: false }");
+    expect(r.outputs["fns.ts"]).toContain("the trigger on notes is not migrated yet");
+    // (Without it, it is known.)
+    fails.clear();
+    const alone = convert({ "fns.ts": files["fns.ts"] });
+    expect(items(alone, "trigger").filter((f) => f.severity === "manual")).toEqual([]);
+    expect(alone.outputs["fns.ts"]).toContain("{ nested: false }");
   });
 
   it("may have a part of Better Auth: ember/auth.config.ts refuses too", () => {
