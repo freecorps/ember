@@ -92,7 +92,7 @@ const intIn = (x: unknown, min: number, max: number): x is number => typeof x ==
  * - While `map` throws, the row stays as it was and the answers count it as `failing`; a shard that never had a row makes
  *   them say `complete: false`.
  *
- * Untyped; `_generated/server` will re-export it with the app's DataModel.
+ * Named in `defineApp({ projections: [...] })`. Untyped here; `_generated/server` will export it with the app's DataModel, once a deploy announces projections.
  */
 export const defineProjection: DefineProjection<AnyDataModel> = (name, options) => {
   const o = (options ?? {}) as unknown as Record<string, unknown>;

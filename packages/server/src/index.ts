@@ -30,6 +30,7 @@ export {
 export * from "./gidx.ts";
 export * from "./projection.ts";
 export * from "./projection-state.ts";
+export * from "./projection-read.ts";
 export { directoryReader, type DirectoryReaderOptions } from "./global-lookup.ts";
 export { DUE_TABLE, DUE_PARKED_MAX, DUE_COUNT_MAX, DUE_DDL, DueStore, dueBindingsOf, dueKeys, dueAt, dueTimeOfKey, dueLeaseOf, sameDueFields, type DueBinding, type DueKeys, type DueEntry, type DuePolicy, type DueNext, type DueParkedRow, type DuePostCheck } from "./due-state.ts";
 export {

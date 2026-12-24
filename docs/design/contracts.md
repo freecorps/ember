@@ -742,6 +742,37 @@ Used by `ember deploy` (CLI `src/deploy/global-indexes.ts`) and by `ember dev` (
 - **The deploy lock**: `environments.deploy_op`, `deploy_op_at`, `deploy_op_until` (D1 ms), 5 minutes per renewal. `DirectoryLock.acquire` refuses while it is valid, and it is not taken while `dir_op` is held.
 - **The walk** (`finishBuilds`) ends as `ready`; `incomplete` (run it again: it goes on where it stopped, also under a later deployment that names the same build. Of the shards before that point it asks those again that were not done and the groups of `seen` in which a name is new or gone; all of them if every group changed or `seen` is absent); `restart` (the build is spent, in the registry too: a bucket lost its data, the secret changed, a later number is known, or a version that does not name the build had traffic since it began, which is recorded as a removal, also when Cloudflare's list does not go back to `live_since`); or `overtaken` (the index has another build or a removal since; `complete` names the indexes whose later build has ended). A spent build with accepted shards is recorded as a removal whatever spent it. After a recorded removal of the same build it takes `ready` back in every bucket, and `lookups`, beside `why`, says what lookups answer until the next deploy, or names the buckets that could not be told.
 
+## Projections (`@freecorps/ember-server` ⇄ `@freecorps/ember-runtime`, `@freecorps/ember-testing`) — PLAN §5, `docs/design/projections.md` (#249)
+
+**No deploy announces a projection yet (slice B3).** Until then the shards of a deployed environment keep their marks and send nothing, and every answer says `complete: false`; so `_generated/server` does not export `defineProjection` before that slice either. `emberTest` has all of it.
+
+```ts
+// ember/projections.ts
+export const orgSummary = defineProjection("orgSummary", {      // from ./_generated/server (B3)
+  from: ["orders"], shard: "org", version: 1,
+  value: v.object({ open: v.number() }), orderBy: ["open"],
+  map: ({ db }) => ({ open: db.query("orders").withIndex("by_status", (q) => q.eq("status", "open")).collect().length }),
+});
+// ember.config.ts: defineApp({ projections: [orgSummary] })
+
+// In an internal action or an HTTP action:
+const p = ctx.directory.projection(orgSummary);
+await p.list({ orderBy: "open", order: "desc", limit: 50, cursor });  // { rows: [{ shard, value, at }], cursor, complete, failing }
+await p.get("org:a");                                                 // { row, complete, failing: boolean }
+await p.getMany(["org:a", "org:b"]);                                  // { rows, complete, failing }
+```
+
+- **Whoever reads it reads every tenant.** A public `action()` gets `DirectoryForbidden`; an internal or HTTP action has to check its caller. A component's functions have none of the app's.
+- **Eventual.** A row is computed and sent `debounceMs` after the first change (5 s by default, at least 1 s), and a burst of writes is one row. `at` is when the bucket took it.
+- **A shard whose tables of `from` are all empty has no row**, so a deleted tenant is in no list. `forget` in the index buckets (above) deletes a row at once, also one of a shard that is gone.
+- **`complete: false`:** a row may be missing or left over (a build is under way, a bucket lost its data), is of another `version`, or a shard's `map` never gave one. `true` does not say that a row is of this moment.
+- **`failing`:** the shards whose `map` throws; counted up to 1,000 in each bucket. One that had a row keeps it, as old as it is, and is counted after about two minutes; one that had none is counted at once. The error's text is in the shard's log and never in an answer.
+- **`list`** asks every bucket. A page can be short, or empty, and still have a `cursor`. A row that changes between two pages can be on both or on none. A cursor is of one projection, field and direction: with another it is `InvalidCursor`. Errors otherwise as `ctx.directory.lookup`: `Unavailable`, `DirectoryLayoutMissing`, and `ValidationError` for a field that is not in `orderBy`, a `limit` outside 1 to 100, more than 1,000 shards, or a projection that `defineApp` does not name.
+- **What `map` may do:** read the tables of `from`, synchronously. Another table, `env`, a write or a Promise is an error; the ESLint rule `no-nondeterministic-in-sync` finds clocks, randomness and `fetch()`. As in a query or a mutation, nothing at run time stops a `fetch()` whose Promise is dropped: the request goes out, at every run. `composeApp` checks the definitions against the schema (`checkProjections`).
+- **The shard's side** (runtime `src/projection-sender.ts`, `ProjectionSender`; the state is `ProjectionSource`, server `projection-state.ts`): a commit leaves a mark in its transaction (`_ember_proj_state`, meta `projections`), and everything else happens in alarm turns. A turn waits up to 1 s for its run. The turn after one that was killed runs no `map`, since the platform drops an alarm that fails 7 times in a row. **During an import none runs either**, until `importFinish` or 15 minutes after the import's last call: a row stays as it was, and the end sends it again.
+- **The bucket's side:** the index bucket `_dir:gidx:<b>` with `b = partitionOf(shard, n)`, tables `_ember_proj` and `_ember_proj_ord`, the builds in `_ember_gidx_indexes` with an empty check value. Two RPCs, with `p`, `n`, `incarnation` and `b` as the others: `projReceive({ shard, calls })` → `{ replies }`, and `projRead({ q })` → `{ rows, more, complete, failing }`. It admits 400 units of rows and 200 of reads a second (a read is 1 and one more per 1,000 rows it reads or 25 it returns), each apart from the other and from the indexes' own (`DirectoryBusy`, reasons `upserts` and `reads`). `gidxManage`'s `announce`, `ready`, `withdraw` and `remove` take a projection's id, and `forget` covers every projection that the bucket knows.
+- **`emberTest`:** every commit is in the rows of the next read, without a window, and `t.directory.hold()`, `deliver()` and `failNext(n)` work as for lookups. A `map` that throws is printed, and counted in `failing` at once.
+
 ## Due indexes (`@freecorps/ember-server` ⇄ `@freecorps/ember-runtime` ⇄ `@freecorps/ember-cli`, `@freecorps/ember-testing`) — PLAN §8, `docs/design/due-indexes.md` (#247)
 
 `.index(name, fields).due(field, internal.mod.fn, { where?, after?, batch?, maxAttempts?, coalesceMs? })`: a row whose `field + after` is at or before now wakes its own shard, which hands it to an internal mutation. The design has the reasons; this section is what each side relies on.

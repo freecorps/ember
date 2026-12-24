@@ -13,9 +13,12 @@ describe("session lookup: deadline and cache", () => {
   it("one deadline covers the request and the answer's body (a slow body after a slow response fails closed)", async () => {
     const lines: string[] = [];
     let signal: AbortSignal | undefined;
+    let onSent = () => {};
+    const sent = new Promise<void>((r) => (onSent = r));
     vi.useFakeTimers();
     const fetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       signal = init?.signal ?? undefined;
+      onSent();
       await sleep(60);
       const body = new ReadableStream<Uint8Array>({
         async start(c) {
@@ -30,6 +33,8 @@ describe("session lookup: deadline and cache", () => {
     try {
       const t0 = Date.now();
       const said = s.check(claims("s1")).then(() => "an answer", (e: { code?: string }) => [e.code, Date.now() - t0]);
+      // (The request is signed first, by WebCrypto, which takes real time: the clock stands still until it is sent.)
+      await sent;
       await vi.advanceTimersByTimeAsync(300);
       // The response came at 60 ms, and its body would have at 120.
       expect(await said).toEqual(["AuthUnavailable", 100]);

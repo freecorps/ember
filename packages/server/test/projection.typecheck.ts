@@ -1,6 +1,6 @@
 // `defineProjection` (docs/design/projections.md): the tables that `map` reads, the value and the fields a list is ordered by
 // are typed by the schema and by `value`. Checked by `tsc -b`.
-import { defineProjection as untyped, defineSchema, defineTable, v, type DataModelFromSchema, type DefineProjection, type ProjectionDefinition } from "../src/index.ts";
+import { defineProjection as untyped, defineSchema, defineTable, v, type DataModelFromSchema, type DefineProjection, type DirectoryReader, type ProjectionDefinition } from "../src/index.ts";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 const assert = <T extends true>() => {};
@@ -24,6 +24,14 @@ type Parts = typeof summary extends ProjectionDefinition<infer N, infer V, infer
 assert<Equal<Parts[0], "orgSummary">>();
 assert<Equal<Parts[2], "open" | "first">>();
 assert<Equal<Parts[1]["first"], string | null>>();
+
+declare const directory: DirectoryReader<DataModelFromSchema<typeof schema>>;
+const rows = directory.projection(summary);
+type Row = NonNullable<Awaited<ReturnType<typeof rows.get>>["row"]>;
+assert<Equal<Row["value"]["first"], string | null>>();
+void rows.list({ orderBy: "first", order: "desc" });
+// @ts-expect-error not one of its orderBy
+void rows.list({ orderBy: "tags" });
 
 defineProjection("a", {
   ...base,

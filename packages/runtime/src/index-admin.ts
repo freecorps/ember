@@ -75,7 +75,7 @@ async function lookup({ index, key, cursor }: Record<string, unknown>, { env, ma
   if (typeof index !== "string" || !Array.isArray(key) || (cursor !== undefined && cursor !== null && typeof cursor !== "string")) return error(400, "bad_request", "body must be { index: \"<table>.<index>\", key: [...], cursor? }");
   const tables = new Map(Object.keys(manifest.tables).map((t) => [t, t]));
   try {
-    const page = await indexReader({ env, manifest, tables, forbidden: null, budget: new RpcBudget(100) }).lookup(index as never, key as never, { cursor: cursor ?? null });
+    const page = await indexReader({ env, manifest, tables, forbidden: null, projections: [], budget: new RpcBudget(100) }).lookup(index as never, key as never, { cursor: cursor ?? null });
     return json({ ok: true, ...page });
   } catch (e) {
     if (!(e instanceof EmberError)) throw e;
