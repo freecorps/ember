@@ -15,7 +15,7 @@
 //   new / changed index                    createIndex (staged + backfill if the table has data); `sparse` on or
 //                                          off is a change (the key column and the SQLite index are rebuilt)
 //   removed index                          dropIndex
-//   removed table                          keepTable (data kept)
+//   removed table                          keepTable (data kept); dropTable for a projection's named target
 
 import { columnSpecFor, type FieldShape, type ObjectShape, type Shape, storageShape, validate } from "@freecorps/ember-values";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
@@ -40,6 +40,7 @@ import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from 
 import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
+import { isProjectionTable } from "./projection-target.ts";
 import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE, sourceFamilySql } from "./replica.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, tableLayout, type Layout, projectLayout } from "./layout.ts";
@@ -62,6 +63,8 @@ export type MigrationStep =
   /** The id index of rows older than the table's compact storage, missing (storage.ts `legacyIdIndex`). */
   | { op: "createLegacyIndex"; table: string; sql: string[] }
   | { op: "keepTable"; table: string; reason: string }
+  /** The table of a projection whose named target the code does not have: copies of other shards' rows, which nobody would erase there. */
+  | { op: "dropTable"; table: string; reason: string; sql: string[] }
   | {
       op: "refuse";
       table: string;
@@ -259,7 +262,7 @@ function readDroppedTables(driver: SqlDriver): Record<string, TableManifest> {
 /** The dropped tables once `next` applies: those it leaves out as the schema before it had them, never one it has. */
 function droppedTables(driver: SqlDriver, next: SchemaManifest): Record<string, TableManifest> {
   const kept = { ...readDroppedTables(driver), ...readStoredManifest(driver, true)?.tables };
-  return Object.fromEntries(Object.entries(kept).filter(([table]) => !Object.hasOwn(next.tables, table)));
+  return Object.fromEntries(Object.entries(kept).filter(([table]) => !Object.hasOwn(next.tables, table) && !isProjectionTable(table)));
 }
 
 export function storedVersion(driver: SqlDriver): string | null {
@@ -402,8 +405,10 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
     }
     steps.push(...planTable(driver, table, t, have, prev, kinds, compact, format, tableOfId, target, opts.e2eeAllow, opts.countsFiles === false ? undefined : (prev ?? cur.dropped[table])));
   }
-  for (const [table] of cur.tables) {
-    if (!(table in next.tables)) steps.push({ op: "keepTable", table, reason: "table removed from the schema; its data is kept" });
+  for (const [table, have] of cur.tables) {
+    if (table in next.tables) continue;
+    if (isProjectionTable(table)) steps.push({ op: "dropTable", table, reason: "the projection has no named target any more", sql: dropTableSql(table, have) });
+    else steps.push({ op: "keepTable", table, reason: "table removed from the schema; its data is kept" });
   }
   return { fromVersion: cur.stored?.version ?? null, toVersion: next.version, steps, ok: !steps.some((s) => s.op === "refuse") };
 }
@@ -482,6 +487,9 @@ function countStored(driver: SqlDriver, table: string, prev: TableManifest, have
   }
 }
 
+/** The table with the tables that its indexes own. */
+const dropTableSql = (table: string, have: IntrospectedTable): string[] => [...[...have.objects.values()].filter((o) => o.type === "table").map((o) => `DROP TABLE IF EXISTS ${q(o.name)}`), `DROP TABLE ${q(table)}`];
+
 function planTable(
   driver: SqlDriver,
   table: string,
@@ -506,6 +514,9 @@ function planTable(
   // A replica table holds copies: any change its rows cannot take is a rebuild (emptied), then a resync refills it.
   const replica = t.replica !== undefined || replicatedCopy;
   const source = t.replica?.source ?? REPLICATED_SOURCE;
+  // The rows of a named target are those of one `version`: of another one, or of a code nobody knows any more, none may be read.
+  const projection = t.projection;
+  if (projection && (prev?.projection?.version !== projection.version || prev.projection.digest !== projection.digest)) rebuild = "the projection's rows are of another version";
   // A `.replicated()` table still in compact storage (it existed before `.replicated()`): rebuilt as classic where
   // that loses nothing (empty, or a copy); the source's own rows stay where they are (its ids are its own).
   if (t.replicated && have.storage.compact && (!have.hasData || replicatedCopy)) rebuild = "replicated tables use classic storage (copies keep the source's ids)";
@@ -830,13 +841,11 @@ function planTable(
   }
   if (refuse.length) return refuse;
   if (rebuild) {
-    const dropOwned = [...have.objects.values()]
-      .filter((o) => o.type === "table")
-      .map((o) => `DROP TABLE IF EXISTS ${q(o.name)}`);
     // An emptied replica forgets how far its source got: the next delivery finds the gap and asks for a resync.
-    const resync = replica && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
+    // `ProjectionTarget.open` finds an empty table by itself.
+    const resync = replica && !projection && have.hasData ? [REPLICA_STATE_DDL, `DELETE FROM "${REPLICA_STATE_TABLE}" WHERE ${t.replica ? sourceFamilySql(t.replica.source) : `"source" = ${lit(source)}`}`] : [];
     return [
-      { op: "rebuildTable", table, reason: rebuild, sql: [...dropOwned, `DROP TABLE ${q(table)}`, ...createTableDdl(table, t, kinds, compact && format), ...resync], ...(compact ? { compact: format } : {}) },
+      { op: "rebuildTable", table, reason: rebuild, sql: [...dropTableSql(table, have), ...createTableDdl(table, t, kinds, compact && format), ...resync], ...(compact ? { compact: format } : {}) },
     ];
   }
 
@@ -909,8 +918,8 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
   driver.transaction(() => {
     for (const s of SYSTEM_DDL) driver.exec(s);
     for (const step of plan.steps) {
-      if (step.op === "dropIndex" || step.op === "rebuildTable" || step.op === "createIndex") {
-        if (step.op === "rebuildTable") driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ?`, step.table);
+      if (step.op === "dropIndex" || step.op === "rebuildTable" || step.op === "createIndex" || step.op === "dropTable") {
+        if (step.op === "rebuildTable" || step.op === "dropTable") driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ?`, step.table);
         else driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, step.table, step.index);
       }
       if ("sql" in step) for (const s of step.sql) driver.exec(s);

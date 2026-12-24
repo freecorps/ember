@@ -1207,11 +1207,18 @@ class EngineImpl implements Engine {
       if (cache) remember(cache, id, cloneBytes(row, t.layout.bytesColumns));
       return { t, row, doc: t.decode(row) };
     };
+    // A projection's table is empty in every shard but one, where a page of it would read as "no tenant".
+    const here = (table: string): string => {
+      const me = this.shardName();
+      if (me && me !== REPLICATED_SOURCE && this.tables.get(table)?.manifest.projection) throw new EmberError("WrongShard", `${table} has rows in ${REPLICATED_SOURCE} only, not in ${me}: read it in a query that runs there`, { table, source: REPLICATED_SOURCE, shard: me });
+      return table;
+    };
     const getById = (id: string): Doc | null => {
       alive(tx); // a mutation's row cache answers without SQL, also for a `by_id` query built before the end
       if (typeof id !== "string") throw new EmberError("ValidationError", "db.get() needs an id string");
       const table = this.tableOfId(id);
       if (!table) return null;
+      here(table);
       this.ownTable(scope, table, id);
       touched?.add(table);
       if (tx.readSet) {
@@ -1278,7 +1285,7 @@ class EngineImpl implements Engine {
       query: (logical: string) => {
         alive(tx);
         usage.databaseQueries++;
-        const table = this.phys(scope, logical);
+        const table = here(this.phys(scope, logical));
         touched?.add(table);
         return QueryImpl.of(env, this.table(table));
       },
@@ -1302,7 +1309,8 @@ class EngineImpl implements Engine {
       replicaStatus: (logical: string): ReplicaStatus => {
         alive(tx);
         const table = this.phys(scope, logical);
-        const t = this.table(table);
+        const t = this.table(here(table));
+        if (t.manifest.projection) throw new EmberError("QueryError", `${table} is the table of a projection, which does not say how complete it is: ask ctx.directory.projection in an action`);
         if (!t.manifest.replicated && !t.manifest.replica) throw new EmberError("QueryError", `${table} is not a replicated table`);
         touched?.add(table);
         const { lo, hi } = rangeFor([]);
@@ -1321,7 +1329,7 @@ class EngineImpl implements Engine {
           if (profile) profile.sql++;
           const { lo, hi } = rangeFor([]);
           for (const logical of c.tables) {
-            const table = this.phys(scope, logical);
+            const table = here(this.phys(scope, logical));
             touched?.add(table);
             tx.readSet?.push({ table, index: "by_creation_time", lo, hi, kind: "db" });
           }
@@ -1352,8 +1360,9 @@ class EngineImpl implements Engine {
   ) {
     const { db, getRaw: read } = this.reader(tx, undefined, scope);
     // Replica tables (replica.ts) are written only by the replication applier.
-    const writable = <T extends { manifest: { replica?: unknown; replicated?: unknown }; name: string }>(t: T): T => {
+    const writable = <T extends { manifest: { replica?: unknown; replicated?: unknown; projection?: unknown }; name: string }>(t: T): T => {
       if (replica) return t;
+      if (t.manifest.projection) throw new EmberError("ReadOnlyTable", `${t.name} is the table of a projection: its rows are what map returns in their own shards`);
       if (t.manifest.replica) throw new EmberError("ReadOnlyTable", `${t.name} is a replica table: it is read-only (its source writes it)`);
       // `.replicated()` tables: written in global:main only, copied to the other shards.
       if (t.manifest.replicated) {

@@ -6,14 +6,16 @@
 import type { JSONValue } from "@freecorps/ember-values";
 import type { GidxBucket } from "./gidx.ts";
 import type { ProjectionManifest } from "./projection.ts";
+import { ProjectionFeed, PROJECTION_FEED_DDL, type ProjectionHopAsk, type ProjectionHopRow } from "./projection-feed.ts";
+import type { HopAnswer } from "./projection-hop.ts";
 import { adopt, answered, broken, failed, isComplete, judge, NO_PROJECTION, stampOf, stands, suspect, tells, touch, type ProjectionReply, type ProjectionStamp, type ProjectionState } from "./projection-rules.ts";
 import { hex, hexToBytes } from "./sigv4.ts";
 import type { SqlDriver, SqlRow, SqlValue } from "./driver.ts";
 
 /** A row as `map` gives it. `order`: the keys of the fields that lists are ordered by (`encodeKey`). */
 export type ProjectionValue = { value: JSONValue; order: Record<string, Uint8Array> };
-/** What a shard tells its bucket. No error text: it can hold data, and stays in the shard (`lag`). */
-export type ProjectionCall = ProjectionStamp & { proj: string } & (({ says: "value" } & ProjectionValue) | { says: "none" | "failing" });
+/** What a shard tells its bucket. No error text: it can hold data, and stays in the shard (`lag`). `to`: the projection has a named target, and the bucket keeps a feed for it. */
+export type ProjectionCall = ProjectionStamp & { proj: string; to?: true } & (({ says: "value" } & ProjectionValue) | { says: "none" | "failing" });
 export type { ProjectionReply } from "./projection-rules.ts";
 /** A call as the bucket gets it: with the source shard's name. */
 export type ProjectionMessage = ProjectionCall & { shard: string };
@@ -241,7 +243,7 @@ export class ProjectionSource {
     if (!run) return null;
     run.touched = false;
     const s = this.load(id)!;
-    const send = (c: { says: "none" | "failing" } | ({ says: "value" } & ProjectionValue)): ProjectionCall => (run.sent = { ...stampOf(s, v), proj: id, ...c });
+    const send = (c: { says: "none" | "failing" } | ({ says: "value" } & ProjectionValue)): ProjectionCall => (run.sent = { ...stampOf(s, v), proj: id, ...(p.to ? { to: true as const } : {}), ...c });
     const p = this.byId.get(id)!;
     if (this.isEmpty(p)) return send({ says: "none" });
     if (run.counted && !s.failing && tells(s)) return send({ says: "failing" });
@@ -340,6 +342,7 @@ export const PROJECTION_BUCKET_DDL: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS _ember_proj_failing ON _ember_proj (ix, failing, build) WHERE failing > 0",
   "CREATE INDEX IF NOT EXISTS _ember_proj_gone ON _ember_proj (gone) WHERE gone IS NOT NULL",
   "CREATE TABLE IF NOT EXISTS _ember_proj_ord (ix INTEGER NOT NULL, f TEXT NOT NULL, key BLOB NOT NULL, shard TEXT NOT NULL, PRIMARY KEY (ix, f, key, shard)) WITHOUT ROWID",
+  ...PROJECTION_FEED_DDL,
 ];
 
 /** Who asks: the build and the `version` that their deploy knows. */
@@ -358,6 +361,9 @@ export class ProjectionBucket {
     private readonly owed: () => void = () => {},
     private readonly nonce: () => string = randomNonce,
   ) {}
+
+  /** For `global:main`, of the projections with a named target. */
+  readonly feed = new ProjectionFeed((sql, ...p) => this.exec(sql, ...p), () => this.nonce(), () => this.owed());
 
   /** Rows read so far: what a call cost is known once it ran. */
   rowsRead = 0;
@@ -396,6 +402,10 @@ export class ProjectionBucket {
     if (verdict !== "take") return verdict;
     this.reorder(ix, m.shard, held?.ord ?? [], ord);
     const gone = m.says === "none" ? at : null;
+    if (m.to) this.feed.follow(m.proj, at);
+    // What a reader sees of the shard, before and after: a repeat, and a failure that leaves the row, are no news.
+    const [before, after] = [!!held && held.build >= known!.ready && !held.gone && held.failing < 2, gone === null && failing < 2];
+    if (before !== after || (after && (held!.version !== version || row!.value !== value))) this.feed.changed(m.proj, m.shard, at);
     if (Number.isNaN(taken)) this.exec("UPDATE _ember_proj SET nonce = ?, v = ?, build = ?, failing = ? WHERE ix = ? AND shard = ?", m.nonce, m.v, build, failing, ix, m.shard);
     // Naming a column of an index writes that index, also when the value is the same: the usual row is one write.
     else if (held && held.build === build && held.version === version && held.failing === failing && !held.gone && gone === null) this.exec("UPDATE _ember_proj SET nonce = ?, v = ?, value = ?, ord = ?, at = ? WHERE ix = ? AND shard = ?", m.nonce, m.v, value, JSON.stringify(ord), at, ix, m.shard);
@@ -473,6 +483,21 @@ export class ProjectionBucket {
     return { without: this.without(heard, version, limit), failing: kept.map((r) => r.shard as string) };
   }
 
+  /** What `global:main` asks of a projection with a named target (docs/design/projections.md §2.1). It writes: the caller opens the transaction. */
+  hop(q: ProjectionHopAsk, at: number): HopAnswer<ProjectionHopRow> {
+    const heard = this.registry.index(q.proj);
+    // `+` as in `list`.
+    const live = "+version = ? AND +build >= ? AND gone IS NULL AND failing < 2";
+    const rows = (sql: string, ...p: SqlValue[]) => (heard ? this.exec(`SELECT shard, value FROM _ember_proj WHERE ix = ? AND ${live} AND ${sql}`, heard.ix, q.version, heard.ready, ...p) : []);
+    return this.feed.answer(q, (of) => ("names" in of ? rows("shard IN (SELECT value FROM json_each(?)) ORDER BY shard", JSON.stringify(of.names)) : rows("shard > ? ORDER BY shard LIMIT ?", of.after, of.limit)).map((r) => ({ shard: r.shard as string, value: JSON.parse(r.value as string) as JSONValue })), at);
+  }
+
+  /** The row of `shard` in the projection with this number went. */
+  private went(ix: number, shard: string, at: number): void {
+    const id = this.exec("SELECT index_id FROM _ember_gidx_indexes WHERE ix = ?", ix)[0]?.index_id;
+    if (typeof id === "string") this.feed.changed(id, shard, at);
+  }
+
   /**
    * The shard's tenant was deleted: its rows go at once, since they are in clear. A mark stays in the place of each, and for
    * every other projection that the bucket knows, so that a call that was on its way does not bring a row back. A shard that
@@ -489,7 +514,10 @@ export class ProjectionBucket {
         this.exec("UPDATE _ember_proj SET nonce = ?, gone = ? WHERE ix = ? AND shard = ?", FORGOTTEN + this.nonce(), at, ix, shard);
         continue;
       }
-      if (row) this.reorder(ix, shard, JSON.parse(row.ord as string) as [string, string][], []);
+      if (row) {
+        this.reorder(ix, shard, JSON.parse(row.ord as string) as [string, string][], []);
+        this.went(ix, shard, at);
+      }
       this.exec("INSERT OR REPLACE INTO _ember_proj (ix, shard, nonce, v, build, version, value, ord, at, gone, failing) VALUES (?, ?, ?, 0, 0, 0, 'null', '[]', ?, ?, 0)", ix, shard, FORGOTTEN + this.nonce(), at, at);
     }
     this.owed();
@@ -512,7 +540,7 @@ export class ProjectionBucket {
   private leftover(limit: number, at: number): SqlRow[] {
     for (const ix of this.numbers()) {
       const heard = this.exec("SELECT ready FROM _ember_gidx_indexes WHERE ix = ? AND index_id IS NOT NULL", ix)[0];
-      const rows = heard ? this.exec("SELECT ix, shard, ord FROM _ember_proj WHERE ix = ? AND build < ? AND gone IS NULL LIMIT ?", ix, heard.ready!, limit) : this.exec("SELECT ix, shard, ord FROM _ember_proj WHERE ix = ? LIMIT ?", ix, limit);
+      const rows = heard ? this.exec("SELECT ix, shard, ord, 1 AS void FROM _ember_proj WHERE ix = ? AND build < ? AND gone IS NULL LIMIT ?", ix, heard.ready!, limit) : this.exec("SELECT ix, shard, ord FROM _ember_proj WHERE ix = ? LIMIT ?", ix, limit);
       if (rows.length) return rows;
     }
     return this.exec("SELECT ix, shard, ord FROM _ember_proj WHERE gone <= ? LIMIT ?", at - PROJECTION_GONE_MS, limit);
@@ -530,6 +558,7 @@ export class ProjectionBucket {
     for (const r of this.leftover(limit, at)) {
       this.reorder(Number(r.ix), r.shard as string, JSON.parse(r.ord as string) as [string, string][], []);
       this.exec("DELETE FROM _ember_proj WHERE ix = ? AND shard = ?", r.ix!, r.shard!);
+      if (r.void) this.went(Number(r.ix), r.shard as string, at);
     }
     return this.nextAt(at);
   }
