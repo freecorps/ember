@@ -32,6 +32,8 @@ export class Callers {
   private readonly inputs = new Set<FnNode>();
   /** Those of a `customCtx`, which return what goes on the ctx itself. */
   private readonly onlyCtx = new Set<FnNode>();
+  /** `triggers.register(table, fn)`, each of them. */
+  readonly triggers: ts.CallExpression[] = [];
   /** The uses of each function, class or object of the app. */
   readonly references: References;
   /** Where each function is called. */
@@ -198,7 +200,10 @@ export class Callers {
           const of = mw && skipOuter((ts.isIdentifier(skipOuter(mw)) && this.a.constInit(skipOuter(mw) as ts.Identifier)) || mw);
           if (input && of && ts.isCallExpression(of) && this.a.importOf(of.expression)?.name === "customCtx") this.onlyCtx.add(input);
         } else {
-          if (this.registersTrigger(n)) add(n.arguments[1] && this.a.functionOf(n.arguments[1]), n);
+          if (this.registersTrigger(n)) {
+            this.triggers.push(n);
+            add(n.arguments[1] && this.a.functionOf(n.arguments[1]), n);
+          }
           // (Ember's own, in an app that was converted: `defineTriggers({ … })`.)
           const r = this.a.importOf(n.expression);
           if (r && (isEmber(r.module) || r.name === "defineTriggers") && !Object.hasOwn(BUILDERS, r.name)) for (const x of n.arguments) if (ts.isObjectLiteralExpression(x)) for (const p of x.properties) add(ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.a.functionOf(p.initializer) : undefined, n);

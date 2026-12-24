@@ -554,3 +554,73 @@ describe("what has no effect converts, with nothing to say", () => {
     expect(r.findings.filter((f) => f.severity !== "info" && f.code !== "sync-value" && f.file === "a.ts" && !except.some((n) => f.message.includes(` f${names.indexOf(n)} `))).map((f) => f.message)).toEqual([]);
   });
 });
+
+describe("what a trigger is told of a write, where the app has a `Proxy`", () => {
+  const P = `export interface Mailer { send(to: string): string; name: string }
+export const lazy = (make: () => Mailer): Mailer => new Proxy({} as Mailer, { get: (_t, k) => Reflect.get(make(), k) });
+export const mailer = () => lazy(() => ({ send: (to) => to, name: "a" }));
+`;
+  const APP = `import { mutation } from "./fn";
+import type { MutationCtx } from "./_generated/server";
+async function mark(ctx: MutationCtx, shelf: string) { const rows: { _id: string; shelf: string }[] = await ctx.db.query("books").collect(); await Promise.all(rows.filter((r) => r.shelf === shelf).map((r) => ctx.db.patch(r._id, { n: 1 }))); }
+export const m = mutation({ args: {}, handler: async (ctx, { id }: { id: string }) => { try { await mark(ctx, id); } catch { return "no"; } return "yes"; } });
+`;
+  const PATCH = 'await ctx.db.patch(d.shelf, { name: "t" });';
+  const TOUCH = `async function touch(ctx: MutationCtx, d: any) { if (d?.shelf) ${PATCH} }\n`;
+  const app = (body: string, { more = TOUCH, other = "", register = `triggers.register("books", async (ctx, change) => { ${body} });` } = {}) => ({
+    "fn.ts": `import { customMutation, customCtx } from "convex-helpers/server/customFunctions";
+import { Triggers } from "convex-helpers/server/triggers";
+import { mutation as raw, type MutationCtx } from "./_generated/server";
+import { mailer } from "./p";
+export const triggers = new Triggers<any>();
+${more}${register}
+export const mutation = customMutation(raw, customCtx(triggers.wrapDB));
+`,
+    "a.ts": APP,
+    "p.ts": `${P}${other}`,
+  });
+  /** What is said of the `Promise.all` of `mark`, and what it becomes. */
+  const mark = (files: Record<string, string>) => {
+    const r = migrateFiles(files);
+    return { why: r.findings.filter((x) => x.code === "async-helper").map((x) => x.message).join("\n"), out: r.outputs["a.ts"] ?? "" };
+  };
+  const CALL = "await touch(ctx, change.newDoc);";
+  it.each<[string, Record<string, string>]>([
+    ["read there", app(`if (change.newDoc?.shelf) await ctx.db.patch(change.newDoc.shelf, { name: change.id });`)],
+    ["by a `const` of either row", app(`const d = change.newDoc ?? change.oldDoc; if (d) ${PATCH}`)],
+    ["by a `const`, cast", app(`const d = (change.newDoc ?? change.oldDoc) as { shelf: string } | null; if (d) ${PATCH}`)],
+    ["by a pattern", app(`const { newDoc: d } = change; if (d) ${PATCH}`)],
+    ["by the pattern of the parameter", app("", { register: `triggers.register("books", async (ctx, { newDoc: d }) => { if (d) ${PATCH} });` })],
+    ["a member of a member of it", app(`const d = change.newDoc; if (d?.meta.a.b) ${PATCH}`)],
+    ["by a helper that is given a row", app("await touch(ctx, change.newDoc ?? change.oldDoc);")],
+    ["by a helper that is given all of it", app("await seen(ctx, change);", { more: `${TOUCH}async function seen(ctx: MutationCtx, of: any) { ${CALL.replace("change", "of")} }\n` })],
+    ["by a helper that asks for an object of anything", app(CALL, { more: TOUCH.replace("d: any", "d: Record<string, any> | null") })],
+    ["by a trigger with a name", app("", { more: `${TOUCH}async function booksChanged(ctx: MutationCtx, change: any) { ${CALL} }\n`, register: 'triggers.register("books", booksChanged);' })],
+    ["where a number is put in it", app(`const d = change.newDoc; if (d) d.seen = 1; ${CALL}`)],
+    ["where a helper gives a member of it", app(`if (shelfOf(change.newDoc) === "a") ${CALL}`, { more: `${TOUCH}const shelfOf = (d: any): string => d?.shelf;\n` })],
+  ])("%s: it is a row, which runs nothing", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).not.toMatch(/not known/);
+    expect(out).toContain("runAll(rows.filter(");
+  });
+  it.each<[string, Record<string, string>]>([
+    ["is given another row", app(`change.newDoc = mailer(); ${CALL}`)],
+    ["is given what a `Proxy` may be, by a `const`", app(`const d = change.newDoc; d.meta = mailer(); ${CALL}`)],
+    ["is given it by a helper", app(CALL, { more: TOUCH.replace("{ if", "{ d.meta = mailer(); if") })],
+    ["is given it by a helper that takes a row of texts", app(`fix(change.newDoc as { title: string }); ${CALL}`, { more: `${TOUCH}const fix = (d: { title: string }) => void ((d as any).title = mailer());\n` })],
+    ["is given it by who has it back from a helper", app(`const d = same(change.newDoc); d.meta = mailer(); ${CALL}`, { more: `${TOUCH}const same = (d: any) => d;\n` })],
+    ["is given it by a closure", app(`const d = () => change.newDoc; d().meta = mailer(); ${CALL}`)],
+    ["is given it by `Object.assign`", app(`Object.assign(change.newDoc, { shelf: mailer() }); ${CALL}`)],
+    ["is given an accessor", app(`change.newDoc = { get shelf() { return mailer().name; } }; ${CALL}`)],
+    ["is given it by another trigger", app(CALL, { other: 'import { triggers } from "./fn";\ntriggers.register("shelves", async (_ctx: any, change: any) => { change.newDoc.meta = mailer(); });\n' })],
+    ["is handed to a package", app(`install(change); ${CALL}`, { more: `import { install } from "watch-rows";\n${TOUCH}` })],
+    ["is of a `Triggers` that a package is handed", app(CALL, { other: 'import { install } from "watch-rows";\nimport { triggers } from "./fn";\ninstall(triggers);\n' })],
+    ["is of an app that makes a `Proxy` of a row", app(CALL, { other: 'interface Book { _id: string; _creationTime: number; shelf: string }\nexport const watched = (r: Book): Book => new Proxy(r, { get: (t, k) => Reflect.get(t, k) });\n' })],
+    ["goes by a variable that is set again", app(`let d = change.newDoc; d = mailer(); if (d?.shelf) ${PATCH}`)],
+    ["goes to a helper that is given something else too", { ...app(CALL, { more: `export ${TOUCH}` }), "b.ts": 'import { mutation } from "./fn";\nimport { touch } from "./fn";\nexport const go = mutation({ args: {}, handler: async (ctx, { row }: { row: any }) => { await touch(ctx, row); } });\n' }],
+  ])("%s: stays not known", (_, files) => {
+    const { why, out } = mark(files);
+    expect(why).toMatch(/what an element changes is not known, by `/);
+    expect(out).not.toContain("runAll(");
+  });
+});

@@ -110,6 +110,10 @@ interface Fills {
   put: ts.Expression[];
   given: Array<{ x: ts.CallExpression; f: FnNode; i: number }>;
   open: boolean;
+  /** The calls that are given it where its type has nothing but texts and numbers. */
+  flat: Array<{ x: ts.CallExpression | ts.NewExpression; i: number }>;
+  /** What is returned of it, by any function. */
+  back: ts.Expression[];
 }
 const ANY_NAME = "*";
 const TO_TEXT = ["toString", "valueOf", "@@toPrimitive"];
@@ -627,6 +631,7 @@ export class Database {
     if (partsOf(t).every(isValue)) return [];
     if (ts.isObjectLiteralExpression(x)) return [{ t, made: x }];
     const isAny = this.parts(t).some((p) => this.isAnything(p));
+    if (isAny && this.isOfChange(x)) return [];
     const itself = [{ t }];
     const all = (...xs: Array<ts.Expression | null | undefined>): readonly Source[] => {
       const out = xs.flatMap((y) => (y ? this.sourcesOf(y, names, seen) : []));
@@ -654,6 +659,101 @@ export class Database {
     const f = ts.isCallExpression(x) ? this.functionOf(x.expression) : undefined;
     if (!f?.body || !a.declName(f) || f.asteriskToken || isAsync(f) !== isWaited || a.declaredAs((x as ts.CallExpression).expression).length > 1) return itself;
     return once(f, () => a.returnsOf(f));
+  }
+  private plainChange: boolean | undefined;
+  /**
+   * Whether `e` is what a trigger of convex-helpers is told of a write (`change`), or a member of it (`change.newDoc?.a.b`):
+   * a row, which is data all the way down, whatever type it goes by. Under the names of a `const`, a pattern or `??`, and as a
+   * parameter of a function of the app that every call gives one of these. All triggers of a write are given the same object,
+   * so it is asked of all of them that none puts anything else in it (`changesArePlain`).
+   */
+  private isOfChange(e: ts.Expression, seen = new Set<ts.Node>()): boolean {
+    const { a } = this;
+    if (!a.callers.triggers.length) return false;
+    const of = (y: ts.Expression | undefined): boolean => !!y && this.isOfChange(y, seen);
+    let x = skipOuter(e);
+    while (ts.isPropertyAccessExpression(x)) x = skipOuter(x.expression);
+    if (ts.isBinaryExpression(x)) return x.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && of(x.left) && of(x.right);
+    let d: ts.Node | undefined = ts.isIdentifier(x) ? a.declOf(x) : undefined;
+    while (d && ts.isBindingElement(d)) d = d.dotDotDotToken || d.initializer || a.reassigned(d) || !ts.isObjectBindingPattern(d.parent) ? undefined : d.parent.parent;
+    if (!d || a.reassigned(d as ts.Declaration)) return false;
+    // (What is asked for already is among what is given there.)
+    if (seen.has(d)) return true;
+    seen.add(d);
+    if (ts.isVariableDeclaration(d)) return !!(ts.getCombinedNodeFlags(d) & ts.NodeFlags.Const) && ts.isVariableStatement(d.parent.parent) && of(d.initializer);
+    if (!ts.isParameter(d) || d.initializer || d.dotDotDotToken || !isFnNode(d.parent)) return false;
+    const isTold = a.callers.triggers.some((c) => c.arguments[1] && a.functionOf(c.arguments[1]) === d!.parent) && paramsOf(d.parent)[1] === d;
+    const calls = isTold ? this.callsBesides(d) : this.callsOf(d);
+    return !!calls && (isTold || calls.length > 0) && calls.every((y) => of(y.x)) && this.changesArePlain();
+  }
+  /** The calls of a trigger by its name, but where it is registered; undefined when one may not be seen. */
+  private callsBesides(d: ts.ParameterDeclaration): Array<{ x: ts.Expression | undefined }> | undefined {
+    const { a } = this;
+    const f = a.declName(d.parent as FnNode)?.parent as ts.Declaration | undefined;
+    if (!f) return a.callers.triggers.some((c) => skipOuter(c.arguments[1]!) === d.parent) ? [] : undefined;
+    if (a.reassigned(f) || a.references.exposed(f)) return undefined;
+    const out: Array<{ x: ts.Expression | undefined }> = [];
+    for (const r of a.references.of(f)) {
+      const x = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
+      const call = x.parent;
+      if (!ts.isCallExpression(call) || call.arguments.some(ts.isSpreadElement)) return undefined;
+      if (call.arguments[1] === x && a.callers.triggers.includes(call)) continue;
+      if (call.expression !== x) return undefined;
+      out.push({ x: call.arguments[1] });
+    }
+    return out;
+  }
+  /**
+   * Whether what the triggers are told stays what convex-helpers made: each `Triggers` only registers and wraps, no trigger, nor
+   * a function that one gives it to, puts more than data in it, and no row of the app is a `Proxy`.
+   */
+  private changesArePlain(): boolean {
+    if (this.plainChange !== undefined) return this.plainChange;
+    this.plainChange = false; // (What asks meanwhile, for what is put there, goes by the type.)
+    const { a } = this;
+    if (this.written.trapped.some((x) => x.types.some((t) => !!t.getProperty("_creationTime")))) return false;
+    const params = new Set<ts.ParameterDeclaration>();
+    const by = new Map<ts.Node, ts.CallExpression[]>();
+    const returned: ts.Expression[] = [];
+    for (const c of a.callers.triggers) {
+      const d = a.registryOf((skipOuter(c.expression) as ts.PropertyAccessExpression).expression)!;
+      const isAlone = !a.references.exposed(d) && a.references.of(d).every((r) => {
+        const p = outerOf(r).parent;
+        const call = outerOf(p).parent;
+        return ts.isPropertyAccessExpression(p) && writeOf(p) === undefined && (p.name.text === "wrapDB" || (p.name.text === "register" && ts.isCallExpression(call) && call.expression === outerOf(p)));
+      });
+      const f = c.arguments.length === 2 && c.arguments[1] ? a.functionOf(c.arguments[1]) : undefined;
+      if (!isAlone || !f || usesArguments(f) || paramsOf(f).some((p) => p.dotDotDotToken)) return false;
+      if (paramsOf(f)[1]) params.add(paramsOf(f)[1]!);
+    }
+    const told = new Set<ts.Node>([...params].map((p) => p.parent));
+    for (const p of params) {
+      const names: ts.Node[] = [];
+      const under = (n: ts.BindingName): void => (ts.isIdentifier(n) ? void names.push(n.parent) : n.elements.forEach((y) => ts.isBindingElement(y) && under(y.name)));
+      under(p.name);
+      for (const d of names) {
+        const { put, given, open, flat, back } = this.fills(d);
+        if (open || !put.every((y) => this.isPlain(y))) return false;
+        returned.push(...back);
+        for (const { x, i } of [...given, ...flat]) {
+          const f = ts.isCallExpression(x) ? this.functionOf(x.expression) : undefined;
+          if (!f?.body || usesArguments(f) || x.arguments!.some(ts.isSpreadElement) || paramsOf(f).some((q) => q.dotDotDotToken)) return false;
+          push(by, f as ts.Node, x as ts.CallExpression);
+          if (paramsOf(f)[i]) params.add(paramsOf(f)[i]!);
+        }
+      }
+    }
+    // (`return change.newDoc;`: whoever calls it has it. A callback of a list gives it to the list.)
+    const isData = (t: ts.Type | undefined): boolean => !!t && partsOf(t).every(isValue);
+    const goesOn = returned.some((y) => {
+      let f: ts.Node = y;
+      while (!isFnNode(f)) f = f.parent;
+      const at = outerOf(f).parent;
+      const isCallback = ts.isCallExpression(at) && at.expression !== outerOf(f) && !this.functionOf(at.expression);
+      return !told.has(f) && !isCallback && !by.get(f)?.every((x) => isData(a.checker.getAwaitedType(a.checker.getTypeAtLocation(x)))) && !isData(a.checker.getTypeAtLocation(y));
+    });
+    if (goesOn) return false;
+    return (this.plainChange = true);
   }
   /** Whether a read of `e` (of one of the members `names`; undefined: of any) runs code that is not seen. */
   private isTrap(e: ts.Expression, names?: readonly (string | undefined)[]): boolean {
@@ -1283,7 +1383,7 @@ export class Database {
   private fills(d: ts.Node): Fills {
     const hit = this.filled.get(d);
     if (hit) return hit;
-    const all: Fills = { put: [], given: [], open: false };
+    const all: Fills = { put: [], given: [], open: false, flat: [], back: [] };
     this.filled.set(d, all);
     const names = new Set<ts.Node>([d]);
     const under = (n: ts.BindingName): void => (ts.isIdentifier(n) ? void names.add(n.parent) : n.elements.forEach((y) => ts.isBindingElement(y) && under(y.name)));
@@ -1312,7 +1412,7 @@ export class Database {
       if (ts.isVariableDeclaration(p) && p.initializer === e) return under(p.name);
       if (ts.isForOfStatement(p) && p.expression === e) return void (ts.isVariableDeclarationList(p.initializer) ? p.initializer.declarations.forEach((y) => under(y.name)) : (all.open = true));
       if (ts.isCallExpression(p) || ts.isNewExpression(p)) {
-        if (this.isFlat(this.a.checker.getTypeAtLocation(e))) return;
+        if (this.isFlat(this.a.checker.getTypeAtLocation(e))) return void all.flat.push({ x: p, i: p.arguments!.indexOf(e as ts.Expression) });
         const callee = skipOuter(p.expression);
         const f = ts.isCallExpression(p) ? this.functionOf(callee) : undefined;
         if (f) return void all.given.push({ x: p as ts.CallExpression, f, i: p.arguments!.indexOf(e as ts.Expression) });
@@ -1335,6 +1435,7 @@ export class Database {
       if (ts.isConditionalExpression(p)) return p.condition === e ? undefined : flow(p);
       if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p) || ts.isSpreadAssignment(p)) return flow(p.parent);
       if (ts.isArrayLiteralExpression(p) || ts.isSpreadElement(p) || ts.isAwaitExpression(p) || ts.isYieldExpression(p)) return flow(p);
+      if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === e)) all.back.push(e as ts.Expression);
       // (Given to the caller, who has it under a name of its own; or only asked for.)
       if (ts.isReturnStatement(p) || ts.isArrowFunction(p) || ts.isExpressionStatement(p) || ts.isTypeOfExpression(p) || ts.isVoidExpression(p) || ts.isPrefixUnaryExpression(p) || ts.isDeleteExpression(p) || ts.isTemplateSpan(p) || ts.isThrowStatement(p)) return;
       if (ts.isIfStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p) || ts.isForStatement(p) || ts.isForInStatement(p) || ts.isSwitchStatement(p) || ts.isCaseClause(p) || ts.isElementAccessExpression(p) || ts.isExportSpecifier(p) || ts.isExportAssignment(p)) return;
