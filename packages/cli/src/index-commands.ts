@@ -33,6 +33,8 @@ const place = (o: Pick<IndexCommand, "project" | "env">) => `${o.project}/${o.en
 
 // ------------------------------------------------------------------ status
 
+/** The table of `global:main` that a projection's `to` asks for. `short`: it is full, and shards were left out. `waiting`: index buckets that it has not read to the end. `why`: nobody can say. */
+export type TargetStatus = { rows: number; maxRows: number; short: boolean; waiting: number } | { why: string };
 export type IndexStatus = {
   index: string;
   id: string;
@@ -50,7 +52,7 @@ export type IndexStatus = {
   accepted: string[];
   offered: string[];
   /** Of a projection, some of its shards: `without` have no row of `version`, and each keeps it from being complete; `failing` keep one of before while their `map` fails. */
-  projection?: { version: number; shard: string; without: string[]; failing: string[] };
+  projection?: { version: number; shard: string; without: string[]; failing: string[]; target?: TargetStatus };
   /** The command that goes on from here. */
   next: string | null;
 };
@@ -63,6 +65,20 @@ async function inService(o: Pick<IndexCommand, "target">): Promise<IndexRef[] | 
   } catch (e) {
     if (e instanceof AdminApiError && e.code === "not_bucketed") return null;
     throw e;
+  }
+}
+
+/** What `global:main` says of the tables of projections, by the projection's id. */
+async function targetsOfMain(o: Pick<IndexCommand, "target">): Promise<(id: string) => TargetStatus> {
+  try {
+    const said = (await adminRequest<{ shard: { projectionTargets?: Array<{ proj: string; rows: number; maxRows: number; short: boolean; waiting: number }> | null } }>(o.target, "GET", "/api/_ember/inspect?shard=global%3Amain")).shard.projectionTargets;
+    return (id) => {
+      const t = said?.find((x) => x.proj === id);
+      return t ? { rows: t.rows, maxRows: t.maxRows, short: t.short, waiting: t.waiting } : { why: "global:main has not read an index bucket yet" };
+    };
+  } catch (e) {
+    if (e instanceof AdminApiError && (e.status === 401 || e.status === 403)) throw e;
+    return () => ({ why: `global:main does not answer (${(e as Error).message})` });
   }
 }
 
@@ -90,6 +106,8 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
   const seen = await inspected(o, ids);
   if (seen.missed.length) warnings.push(`${seen.missed.length} of ${seen.n} index buckets did not answer (${some(seen.missed.map(String), 8)}): ${seen.error}. What they hold is not in this report`);
   const names = new Map<string, string>([...[...records.values()].map((r) => [r.id, r.name] as const), ...seen.indexes.map((i) => [i.id, i.name] as const)]);
+  const targeted = new Set(seen.indexes.flatMap((x) => (x.projection?.to ? [x.id] : [])));
+  const targetOf = targeted.size ? await targetsOfMain(o) : null;
   const out: IndexStatus[] = [];
   for (const [i, id] of ids.entries()) {
     const r = records.get(id);
@@ -97,7 +115,7 @@ export async function indexStatus(o: IndexCommand): Promise<IndexesStatus> {
     const at = seen.at.map((a) => a[i] ?? null);
     const s: IndexStatus = { index, id, state: "incomplete", build: r?.build ?? 0, why: [], stale: 0, holding: [...new Set(at.flatMap((x) => x?.holding ?? []))], accepted: r?.accepted ?? [], offered: r?.offered ?? [], next: null };
     const p = seen.indexes.find((x) => x.id === id)?.projection ?? r?.projection;
-    if (p) s.projection = { version: p.version, shard: p.shard, without: at.flatMap((x) => x?.without ?? []).sort(compareCodePoints), failing: at.flatMap((x) => x?.failing ?? []).sort(compareCodePoints) };
+    if (p) s.projection = { version: p.version, shard: p.shard, without: at.flatMap((x) => x?.without ?? []).sort(compareCodePoints), failing: at.flatMap((x) => x?.failing ?? []).sort(compareCodePoints), ...(targetOf && targeted.has(id) ? { target: targetOf(id) } : {}) };
     if (!seen.indexes.some((x) => x.id === id)) {
       if (!r || r.removed < r.build) s.why.push("the version in service does not have it: a rollback, or a deploy made outside this CLI"), (s.next = deploy);
       else if (r.erased >= r.removed) continue;
@@ -155,6 +173,14 @@ const level44 = <T>(target: AdminTarget, answer: Promise<T>): Promise<T> =>
     throw e;
   });
 
+const targetLines = (name: string, t: TargetStatus): string[] =>
+  "why" in t
+    ? [`    projection:${name} in global:main: ${t.why}`]
+    : [
+        `    projection:${name} in global:main: ${t.rows} of at most ${plural(t.maxRows, "row")}${t.waiting ? `, and ${plural(t.waiting, "index bucket")} still to be read` : ""}`,
+        ...(t.short ? [`    shards are missing there, since it was full (global:main's log names some). Raise maxRows (at most 10,000), or delete tenants: it takes them within a minute of having room`] : []),
+      ];
+
 export function statusLines(s: IndexesStatus, env: string): string[] {
   const out = s.warnings.map((w) => `warning: ${w}`);
   if (!s.indexes.length) out.push("no global index, and no projection");
@@ -164,6 +190,7 @@ export function statusLines(s: IndexesStatus, env: string): string[] {
     for (const w of x.why.slice(1)) out.push(`    also: ${w}`);
     const old = x.projection?.failing ?? [];
     if (old.length) out.push(`    map fails in shards that keep a row of before: ${some(old)}. ember shards inspect ${old[0]} --env ${env} says why`);
+    if (x.projection?.target) out.push(...targetLines(x.index, x.projection.target));
     if (x.stale && !(x.state === "building" && x.accepted.length)) out.push(`    ${plural(x.stale, "index bucket")} still ${x.stale === 1 ? "calls" : "call"} its ${x.projection ? "answers" : "lookups"} complete, although rows may be missing. To end that now: ember index ready ${x.index} --env ${env}`);
     if (x.state === "building" && x.holding.length) out.push(`    still sending: ${some(x.holding)}`);
     if (x.state === "building" && x.offered.length) out.push(`    listed by the last --accept-missing: ${someOf(x.offered)}`);

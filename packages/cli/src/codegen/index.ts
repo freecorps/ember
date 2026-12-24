@@ -15,7 +15,7 @@ import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, isProjectionTable, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, withProjectionTables, type AppDefinition, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
 import { notMigratedWarning } from "../not-migrated.ts";
 import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, projectionRuntimeProblem, projectionsOf, runtimeDueIndexes, runtimeGlobalIndexes, runtimeProjections, type LoadedProject } from "../build.ts";
@@ -208,8 +208,9 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const replicaNames = auth?.mode === "local" ? (auth.replicas ?? []).map((r) => r.name) : [];
   checkTriggers(loaded, { ...manifest.schema.tables, ...Object.fromEntries(replicaNames.map((n) => [n, {}])) });
   generated.set("server.js", serverJs(envDeclarationOf(loaded.app as Parameters<typeof envDeclarationOf>[0])));
-  // Replica tables join the server's DataModel (ctx.db.query("auth:member")): server.d.ts says so.
-  if (auth?.mode === "local" && auth.replicas?.length) generated.set("server.d.ts", serverDts(!!files.appConfig, true));
+  // Replica tables and those of projections join the server's DataModel (ctx.db.query("auth:member")): server.d.ts says so.
+  const joined = [...(auth?.mode === "local" && auth.replicas?.length ? ["ReplicaDataModel"] : []), ...(projectionTablesOf(manifest).length ? ["ProjectionDataModel"] : [])];
+  if (joined.length) generated.set("server.d.ts", serverDts(!!files.appConfig, joined));
   // The identity's claims, from ember/auth.config.ts (its own program: Better Auth's types stay out of the modules').
   const oracle = opts.oracle ?? new TypeOracle();
   let claims: string | null = null;
@@ -405,7 +406,9 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
     app: (loaded.app as Parameters<typeof composeApp>[0]["app"]) ?? null,
     http: (loaded.http as HttpRouter | undefined) ?? null,
   });
-  checkTriggers(loaded, composed.schema.manifest.tables, true);
+  // With the tables of projections' named targets, as the Worker's schema has them: a preflight compares the shards with this one.
+  const schemaManifest = withProjectionTables(composed.schema, (loaded.app as AppDefinition | undefined)?.projections ?? []).manifest;
+  checkTriggers(loaded, schemaManifest.tables, true);
   const functions: FunctionManifest[] = [];
   for (const [name, x] of Object.entries(composed.functions)) {
     if (!x || typeof x !== "object" || (x as unknown as Record<symbol, unknown>)[IS_FUNCTION] !== true) continue;
@@ -473,7 +476,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
   const routes = ((loaded.http as HttpRouter | undefined)?.routes ?? []).flatMap((r) => (r.typed ? [r.typed] : []));
   return {
     formatVersion: 1,
-    schema: composed.schema.manifest as unknown as EmberManifest["schema"],
+    schema: schemaManifest as unknown as EmberManifest["schema"],
     functions,
     crons,
     ...(env.length ? { env } : {}),
@@ -604,6 +607,39 @@ ${models.join("\n")}
 `;
 }
 
+type ProjectionTable = [string, { document: ObjectShape; indexes: Array<{ name: string; fields: string[] }> }];
+/** The tables of the projections whose `to` is `global:main` (contracts.md "Projections"). */
+const projectionTablesOf = (manifest: EmberManifest): ProjectionTable[] => (Object.entries(manifest.schema.tables) as ProjectionTable[]).filter(([name]) => isProjectionTable(name));
+
+function projectionDocumentsDts(tables: ProjectionTable[]): string {
+  const note = (name: string) => `  /**
+   * A row for each shard that \`${name.slice("projection:".length)}\` has a value of. **The table does not say whether it is complete**: while a build runs, while a
+   * \`map\` fails, or once it is full, shards are missing, and no query of it can tell. \`ctx.directory.projection\` in an action says \`complete\`,
+   * and so does \`ember index status\`.
+   */
+`;
+  const docs = tables.map(([name, t]) => `${note(name)}  ${propKey(name)}: ${shapeToTs({ kind: "object", fields: { _id: { shape: { kind: "id", table: name }, optional: false }, _creationTime: { shape: { kind: "number" }, optional: false }, ...t.document.fields } }, "  ")};`);
+  const models = tables.map(([name, t]) => {
+    const paths = ["_id", "_creationTime", ...Object.keys(t.document.fields)].map((x) => JSON.stringify(x)).join(" | ");
+    const indexes = [...t.indexes.map((i) => `${propKey(i.name)}: [${[...i.fields, "_creationTime"].map((x) => JSON.stringify(x)).join(", ")}]`), 'by_id: ["_id"]', 'by_creation_time: ["_creationTime"]'];
+    return `  ${propKey(name)}: { document: ProjectionDocuments[${JSON.stringify(name)}]; fieldPaths: ${paths}; indexes: { ${indexes.join("; ")} }; ext: {} };`;
+  });
+  return `
+/**
+ * Tables of projections with \`to: "global:main"\`: read-only, and read in \`global:main\` alone (any other shard throws
+ * WrongShard; writes throw ReadOnlyTable).
+ */
+export type ProjectionDocuments = {
+${docs.join("\n")}
+};
+export type ProjectionTableNames = keyof ProjectionDocuments & string;
+/** Merged into the server's DataModel (_generated/server.d.ts). */
+export type ProjectionDataModel = {
+${models.join("\n")}
+};
+`;
+}
+
 const authFieldTs = (t: AuthTableDescriptor["fields"][number]["type"]): string => {
   if (typeof t === "object") return t.enum.map((e) => JSON.stringify(e)).join(" | ") || "string";
   switch (t) {
@@ -672,7 +708,7 @@ const serverJs = (decl: EnvDeclaration | null) =>
 export const env = moduleEnv(${decl ? JSON.stringify(decl) : ""});
 `;
 
-const serverDts = (hasApp: boolean, hasReplicas = false) => `${HEADER}// Server-only: typed builders over the schema. Client code should import ./api and ./dataModel instead.
+const serverDts = (hasApp: boolean, joined: readonly string[] = []) => `${HEADER}// Server-only: typed builders over the schema. Client code should import ./api and ./dataModel instead.
 import type {
   ActionBuilder,
   ClaimName,
@@ -699,8 +735,8 @@ import type {
 } from "@freecorps/ember-server";
 import type schema from "../schema";
 import type { Claims } from "./claims";
-${hasApp ? 'import type app from "../ember.config";\n' : ""}${hasReplicas ? 'import type { ReplicaDataModel } from "./dataModel";\n' : ""}
-export type DataModel = DataModelFromSchema<typeof schema>${hasReplicas ? " & ReplicaDataModel" : ""};
+${hasApp ? 'import type app from "../ember.config";\n' : ""}${joined.length ? `import type { ${joined.join(", ")} } from "./dataModel";\n` : ""}
+export type DataModel = DataModelFromSchema<typeof schema>${joined.map((m) => ` & ${m}`).join("")};
 export type { Claims };
 /** The signed-in caller, as \`ctx.auth.getUserIdentity()\` / \`ctx.auth.require()\` return it (claims from ./claims). */
 export type Identity = GenericIdentity<Claims>;
@@ -824,7 +860,8 @@ function e2eeDocTs(withSystem: ObjectShape, e: E2eeManifest, indent: string): st
 
 export function dataModelDts(manifest: EmberManifest): string {
   // Component tables (`<install>$<table>`) are not the app's: they stay out of its data model.
-  const tables = Object.entries(manifest.schema.tables as Record<string, { document: ObjectShape; variants?: ObjectShape[]; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$"));
+  const tables = Object.entries(manifest.schema.tables as Record<string, { document: ObjectShape; variants?: ObjectShape[]; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$") && !isProjectionTable(name));
+  const projections = projectionTablesOf(manifest);
   const plain: string[] = [];
   const docs = tables.map(([name, t]) => {
     const system = (doc: ObjectShape): ObjectShape => ({
@@ -844,21 +881,14 @@ export function dataModelDts(manifest: EmberManifest): string {
   });
   const auth = manifest.auth?.mode === "local" ? manifest.auth.tables : null;
   const replicas = manifest.auth?.mode === "local" && manifest.auth.replicas?.length ? manifest.auth.replicas : null;
-  const docType = auth && replicas
-    ? `export type Doc<TableName extends TableNames | AuthTableNames> = TableName extends TableNames
+  // Replica tables are among the auth ones, whose documents are of the Auth DO.
+  const others = [...(projections.length ? [["ProjectionTableNames", "ProjectionDocuments"]] : []), ...(auth && replicas ? [["ReplicaTableNames", "ReplicaDocuments"]] : []), ...(auth ? [["AuthTableNames", "AuthDocuments"]] : [])] as Array<[string, string]>;
+  const names = ["TableNames", ...(projections.length ? ["ProjectionTableNames"] : []), ...(auth ? ["AuthTableNames"] : [])].join(" | ");
+  const docType = !others.length
+    ? "export type Doc<TableName extends TableNames> = Documents[TableName];"
+    : `export type Doc<TableName extends ${names}> = TableName extends TableNames
   ? Documents[TableName]
-  : TableName extends ReplicaTableNames
-    ? ReplicaDocuments[TableName]
-    : TableName extends AuthTableNames
-      ? AuthDocuments[TableName]
-      : never;`
-    : auth
-    ? `export type Doc<TableName extends TableNames | AuthTableNames> = TableName extends TableNames
-  ? Documents[TableName]
-  : TableName extends AuthTableNames
-    ? AuthDocuments[TableName]
-    : never;`
-    : "export type Doc<TableName extends TableNames> = Documents[TableName];";
+${others.map(([of, docs], i) => `${"  ".repeat(i + 1)}: TableName extends ${of}\n${"  ".repeat(i + 2)}? ${docs}[TableName]\n`).join("")}${"  ".repeat(others.length + 1)}: never;`;
   return `${HEADER}// Static document types (from the schema manifest). No imports: safe for client code.
 
 export type Id<TableName extends string> = string & { readonly __tableName: TableName };
@@ -868,7 +898,7 @@ export type Documents = {
 ${docs.join("\n")}
 };
 export type TableNames = keyof Documents & string;
-${plain.length ? e2eePlainDts(plain) : ""}${auth ? authDocumentsDts(auth) : ""}${replicas ? replicaDocumentsDts(replicas) : ""}${docType}
+${plain.length ? e2eePlainDts(plain) : ""}${auth ? authDocumentsDts(auth) : ""}${replicas ? replicaDocumentsDts(replicas) : ""}${projections.length ? projectionDocumentsDts(projections) : ""}${docType}
 `;
 }
 
