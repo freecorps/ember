@@ -2,7 +2,7 @@
 // whole project for each exported variable took a 1,000-file app from one minute to four. Counted in work, not in time:
 // the nodes visited, the names resolved and the types asked for, on an app and on one four times as large.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type tsTypes from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import { migrateConvex } from "../src/migrate/index.ts";
@@ -79,10 +79,36 @@ export const rename = mutation({ handler: async (ctx: MutationCtx, { id }: { id:
 `;
 };
 
+const SERVER = `type Reader = { get(id: string): Promise<unknown> };
+export type QueryCtx = { db: Reader };
+export type MutationCtx = { db: Reader & { insert(table: string, doc: object): Promise<string> } };
+export declare const mutation: (def: { args?: object; handler: (ctx: MutationCtx, args: any) => unknown }) => unknown;
+`;
+const ITEMS = `import { mutation, type MutationCtx, type QueryCtx } from "./_generated/server";
+type Id = string & { __tableName: "items" };
+type Item = { _id: Id; _creationTime: number; name: string };
+async function sure(ctx: QueryCtx, id: Id): Promise<Item> { const d = await ctx.db.get(id); if (!d) throw new Error("no item"); return d as Item; }
+`;
+/** `n` helpers, each of which calls the next one. */
+const inTurn = (n: number) => Array.from({ length: n }, (_, i) => `async function h${i}(ctx: MutationCtx, id: Id): Promise<number> { const d = await sure(ctx, id); return d.name.length${i + 1 < n ? ` + (await h${i + 1}(ctx, id))` : ""}; }\n`).join("");
+const handlers = (n: number, builder: string, body: (i: number) => string) => Array.from({ length: n }, (_, i) => `export const f${i} = ${builder}({ args: {}, handler: async (ctx: MutationCtx, { ids, id }: { ids: Id[]; id: Id }) => { ${body(i)} return await h0(ctx, id); } });\n`).join("");
+/** `n` handlers that catch a load of a memo that they all use, and then write and run the same `n` helpers. */
+const memos = (n: number) => `${ITEMS}const memos = new WeakMap<object, Map<string, Promise<unknown>>>();
+function memoized<T>(ctx: QueryCtx, key: string, load: () => Promise<T>): Promise<T> {
+  let memo = memos.get(ctx.db);
+  if (!memo) { memo = new Map(); memos.set(ctx.db, memo); }
+  const hit = memo.get(key);
+  if (hit) return hit as Promise<T>;
+  const started = load();
+  memo.set(key, started);
+  return started;
+}
+${Array.from({ length: n }, (_, i) => `const known${i} = (ctx: QueryCtx, id: Id) => memoized(ctx, \`item${i}:\${id}\`, async () => (await sure(ctx, id)).name);\n`).join("")}${inTurn(n)}${handlers(n, "mutation", (i) => `const out: string[] = []; for (const k of ids) { try { out.push(await known${i}(ctx, k)); } catch (e) { out.push((e as Error).message); } } await ctx.db.insert("logs", { name: out.join() });`)}`;
 interface Work {
   nodes: number;
   names: number;
   types: number;
+  out: string;
   manual: string[];
   review: string[];
 }
@@ -92,12 +118,15 @@ const work = (n: number): Work => workOf({ "helpers.ts": HELPERS, ...Object.from
 function workOf(files: Record<string, string>, most = Infinity): Work {
   const dir = join(TMP, `migrate-scale-${process.pid}`, "convex");
   mkdirSync(dir, { recursive: true });
-  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
   Object.assign(count, { nodes: 0, names: 0, types: 0, most });
   try {
     const r = migrateConvex({ src: dir, dryRun: true });
     const of = (severity: string) => r.findings.filter((f) => f.severity === severity).map((f) => `${f.code}: ${f.message}`);
-    return { ...count, manual: of("manual"), review: of("review") };
+    return { ...count, out: r.outputs["a.ts"] ?? "", manual: of("manual"), review: of("review") };
   } finally {
     count.most = Infinity;
     rmSync(join(dir, ".."), { recursive: true, force: true });
@@ -145,5 +174,13 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
       expect(b.names / a.names).toBeLessThan(2.5);
       expect([a, b].map(turns)).toEqual(what === "a component" ? [1, 1] : [0, 0]);
     }
+  });
+  it("grows with the loads of one memo that are caught, each before the same chain of helpers", () => {
+    const [small, large] = [20, 80].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": memos(n) })) as [Work, Work];
+    const done = (w: Work) => w.out.match(/= mutation\(\{ args: \{\}, handler: \(ctx/g)?.length;
+    expect([small, large].map(done)).toEqual([20, 80]);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+    expect(large.types / small.types).toBeLessThan(5);
   });
 });

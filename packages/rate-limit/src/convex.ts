@@ -29,7 +29,7 @@ import {
   type AppClaims,
   type QueryCtx,
 } from "@freecorps/ember-server";
-import { checkConfig, DAY, refill, takeChecked, type RateLimitConfig as Config, type RateLimitState } from "./algorithms.ts";
+import { DAY, type RateLimitConfig as Config, type RateLimitState } from "./algorithms.ts";
 import { dashboard, dashboardFunctions, edgeBindingsOf, functions, installConfigValidator, mutation, query, row, save, schema, type ReadCtx } from "./component.ts";
 
 export { SECOND, MINUTE, HOUR, DAY } from "./algorithms.ts";
@@ -107,36 +107,29 @@ export function isRateLimitError(error: unknown): error is { data: RateLimitErro
 
 const invalid = (message: string) => new EmberError("ValidationError", message);
 
-/** `config` as Ember's algorithms take it, or a clear refusal. */
-function emberConfig(name: string, c: AnyConfig): Config {
+/** Refuses, by name, the options that Ember has no use for. A number is let be, whatever it is: `step` does with it what Convex's does. */
+function checked(name: string, c: AnyConfig): Config {
   if (c.applyUpdates === "asynchronously") throw invalid(`Rate limit ${name}: applyUpdates "asynchronously" is not supported; a limit is exact and its writes are part of the mutation (remove the option)`);
   if (c.shards !== undefined && c.shards !== 1) throw invalid(`Rate limit ${name}: shards is not supported; a limit has one row per name and key in each Ember shard (remove the option)`);
-  const { rate, period, capacity, maxReserved } = c;
-  const out: Config = { kind: c.kind, rate, period };
-  if (capacity !== undefined) out.capacity = capacity;
-  if (maxReserved !== undefined) out.maxReserved = maxReserved;
-  if (out.kind === "fixed window" && typeof c.start === "number") out.start = c.start;
-  try {
-    // (0 tokens is a rate and a capacity in Convex: a limit that never fills again, or that never allows.)
-    checkConfig({ ...out, rate: rate === 0 ? 1 : rate, ...(capacity === 0 ? { capacity: 1 } : {}) });
-  } catch (e) {
-    throw invalid((e as Error).message);
-  }
-  return out;
+  return c as Config;
 }
 
 /**
- * A fixed window's `start` in Convex: only the first window is aligned to it (to `phase` without one); from then on each
- * window follows the stored one, whatever the config says. A first window still to come (`start` in the future) counts
- * back from it, in debt of the windows it skips.
+ * Convex's arithmetic, operation by operation (`calculateRateLimit` in its shared.ts), so that a negative rate, a period of 0
+ * and `NaN` come to what they do there. Only the wait is rounded up, to whole ms.
+ * A fixed window's `start` counts for the first window alone: from then on each follows the stored one.
  */
-function anchor(c: Config, prev: RateLimitState | null, now: number, phase: () => number): { config: Config; prev: RateLimitState | null } {
-  if (c.kind !== "fixed window") return { config: c, prev };
-  if (prev) return { config: { ...c, start: prev.ts }, prev };
-  const start = c.start ?? phase();
-  if (start <= now) return { config: { ...c, start }, prev };
-  const windows = Math.ceil((start - now) / c.period);
-  return { config: { ...c, start }, prev: { value: (c.capacity ?? c.rate) - windows * c.rate, ts: start - windows * c.period } };
+function step(c: Config, prev: RateLimitState | null, now: number, count: number, phase: () => number) {
+  const { rate, period } = c;
+  const max = c.capacity ?? rate;
+  const isWindow = c.kind === "fixed window";
+  const from = prev ? { value: Number.isFinite(prev.value) ? prev.value : max, ts: prev.ts } : { value: max, ts: isWindow ? (c.start ?? phase()) : now };
+  const periods = isWindow ? Math.floor((now - from.ts) / period) : 0;
+  const value = Math.min(from.value + (isWindow ? rate * periods : ((now - from.ts) * rate) / period), max) - count;
+  const ts = isWindow ? from.ts + periods * period : now;
+  const wait = isWindow ? ts + period * Math.ceil(-value / rate) - now : (-value * period) / rate;
+  // (With a negative rate the wait is behind: rounded to what is not 0 either.)
+  return { value, ts, retryAfter: value < 0 ? (wait < 0 ? Math.floor(wait) : Math.ceil(wait)) : undefined, windowStart: isWindow ? from.ts : undefined };
 }
 
 /**
@@ -149,23 +142,22 @@ export function calculateRateLimit(
   now: number = Date.now(),
   count: number = 0,
 ): { value: number; ts: number; retryAfter: number | undefined; windowStart: number | undefined } {
-  const c = emberConfig("", config);
-  const a = anchor(c, existing, now, () => now - Math.floor(Math.random() * c.period));
-  const { result, state } = takeChecked({ ...a.config, maxReserved: Infinity }, a.prev, now, count, true);
-  return { ...state!, retryAfter: result.retryAfter, windowStart: c.kind === "fixed window" ? (a.prev?.ts ?? (a.config as { start: number }).start) : undefined };
+  return step(checked("", config), existing, now, count, () => now - Math.floor(Math.random() * config.period));
 }
 
 // ---------------------------------------------------------------------------------------------------- component
 
 type Bucket = { name: string; key?: string | undefined; config: unknown };
 
-/** The bucket's row, and the config its windows follow. */
-function bucket(ctx: ReadCtx, a: Bucket) {
-  const config = emberConfig(a.name, a.config as AnyConfig);
+/** The bucket's row, and what it has at `ctx.now` once `count` is taken. */
+function bucket(ctx: ReadCtx, a: Bucket, count: number) {
+  const config = checked(a.name, a.config as AnyConfig);
   const cur = row(ctx, a.name, a.key ?? "");
   // The same for the same bucket: a random one would start a new window each time the GC deletes a full bucket.
-  const phase = () => Math.floor((stableHash(`${a.name}\0${a.key ?? ""}`) / 2 ** 32) * config.period);
-  return { cur, ...anchor(config, cur, ctx.now, phase) };
+  const { period } = config;
+  const phase = () => ctx.now - ((((ctx.now - Math.floor((stableHash(`${a.name}\0${a.key ?? ""}`) / 2 ** 32) * period)) % period) + period) % period);
+  const now = step(config, cur, ctx.now, count, phase);
+  return { config: config.kind === "fixed window" ? { ...config, start: now.ts } : config, cur, max: config.capacity ?? config.rate, ...now };
 }
 
 function checkCount(name: string, count: number, most = Infinity) {
@@ -173,18 +165,22 @@ function checkCount(name: string, count: number, most = Infinity) {
   if (count > most) throw invalid(`Rate limit ${name} count ${count} exceeds ${most}.`);
 }
 
+/** (`retryAfter` may be infinite: with a rate of 0 the tokens never come.) */
+function checkState(name: string, count: number, s: RateLimitState) {
+  if (!Number.isFinite(s.value) || !Number.isFinite(s.ts)) throw invalid(`Rate limit ${name} count ${count} is too large to track.`);
+}
+
 /** `lib:rateLimit` without its write, which is all of `lib:checkRateLimit`. */
 function decide(ctx: ReadCtx, a: Bucket & { count?: number | undefined; reserve?: boolean | undefined; throws?: boolean | undefined }) {
-  const b = bucket(ctx, a);
   const { count = 1, reserve = false } = a;
-  const capacity = b.config.capacity ?? b.config.rate;
-  checkCount(a.name, count, reserve ? capacity + (b.config.maxReserved ?? Infinity) : capacity);
-  const { result, state } = takeChecked(b.config, b.prev, ctx.now, count, reserve);
-  const retryAfter = result.retryAfter;
-  // (With a rate of 0 the tokens never come: `Infinity`, as in Convex.)
-  if (b.config.rate > 0 && retryAfter !== undefined && !Number.isFinite(retryAfter)) throw invalid(`Rate limit ${a.name} count ${count} is too large to track.`);
+  const b = bucket(ctx, a, count);
+  const { value, ts, retryAfter, config } = b;
+  checkCount(a.name, count, reserve ? b.max + (config.maxReserved ?? Infinity) : b.max);
+  checkState(a.name, count, b);
   if (retryAfter && a.throws) throw new AppError("RateLimited", `Rate limit ${a.name} exceeded; retry in ${retryAfter} ms`, { kind: "RateLimited", name: a.name, retryAfter }, 429);
-  return { ...b, state, status: result };
+  const isRefused = value < 0 && (!reserve || (config.maxReserved !== undefined && -value > config.maxReserved));
+  const status: RateLimitReturns = isRefused ? { ok: false, retryAfter: retryAfter! } : { ok: true, ...(retryAfter !== undefined && { retryAfter }) };
+  return { ...b, state: isRefused ? undefined : { value, ts }, status };
 }
 
 /**
@@ -209,11 +205,13 @@ const lib = {
     returns: v.null(),
     handler: (ctx, a) => {
       checkCount(a.name, a.count);
-      const { config, cur, prev } = bucket(ctx, a);
+      const { config, cur, max, value, ts } = bucket(ctx, a, 0);
       if (!cur) return null; // no row: a full bucket
-      const s = refill(config, prev, ctx.now);
-      const capacity = config.capacity ?? config.rate;
-      if (a.count > 0 && s.value < capacity) save(ctx, config, a.name, a.key ?? "", cur, { value: Math.min(capacity, s.value + a.count), ts: s.ts }, KEEP_MS);
+      const credited = Math.min(Math.max(max - value, 0), a.count);
+      if (!(credited > 0)) return null;
+      // (Convex writes it, and every later call throws, whatever its config, until a reset.)
+      checkState(a.name, a.count, { value, ts });
+      save(ctx, config, a.name, a.key ?? "", cur, { value: value + credited, ts }, KEEP_MS);
       return null;
     },
   }),
@@ -231,7 +229,8 @@ const lib = {
     args: { ...bucketArgs, config: configValidator, sampleShards: v.optional(v.number()) },
     returns: valueReturns,
     handler: (ctx, a) => {
-      const { cur } = bucket(ctx, a);
+      checked(a.name, a.config);
+      const cur = row(ctx, a.name, a.key ?? "");
       const config = { ...a.config, shards: 1, capacity: a.config.capacity ?? a.config.rate };
       const { value, ts } = cur ?? { value: config.capacity, ts: 0 };
       if (config.kind === "fixed window" && !config.start) config.start = ts;

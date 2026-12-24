@@ -3,7 +3,7 @@
 // with backoff 1, 2, 4, 8, 16, 32 s instead of running signed out), and HTTP calls (a fresh retry, then one more 2 s
 // later). On simulated time: no real waits.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EmberClient, EmberError, unsafeRef, type AuthTokenFetcher } from "../src/index.ts";
+import { EmberClient, EmberError, unsafeRef, watchAuth, type AuthTokenFetcher } from "../src/index.ts";
 import { makeClient, messagesServer, SHARD } from "./helpers.ts";
 import { settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
 
@@ -245,6 +245,83 @@ describe("revoked refusals over the socket", () => {
     const gaps = at.slice(1).map((x, i) => Math.round((x - at[i]!) / 1000));
     expect(gaps).toEqual([0, 1, 2, 4, 8, 16, 32]);
     expect(tok.calls).toEqual([undefined, true, true, true, true, true, true, true]);
+    c.close();
+  });
+});
+
+describe("what watchAuth says of a revoked token", () => {
+  /** What its listeners were told: `*` while a newer token is awaited. */
+  const follow = (c: EmberClient) => {
+    const w = watchAuth(c);
+    const seen: string[] = [];
+    w.subscribe(() => seen.push(w.getSnapshot().status + (w.getSnapshot().refreshing ? "*" : "")));
+    return seen;
+  };
+
+  it("a refused `auth`: refreshing along the backoff, then authenticated", async () => {
+    let refuseUpTo = 0;
+    const server = messagesServer({ revoked: (t) => Number(t.split(":")[2]) <= refuseUpTo });
+    const c = makeClient(server, { auth: fetcher().f });
+    const seen = follow(c);
+    c.subscribe(me, {}, {}, () => {});
+    await until(() => server.open(SHARD)[0]?.subs.size === 1);
+    refuseUpTo = 4_000_000_003;
+    server.revokeSockets(SHARD);
+    await until(() => server.open(SHARD)[0]?.identity?.exp === 4_000_000_004, 10_000);
+    // A token sent looks good until its refusal comes; never signed out meanwhile.
+    expect(seen.slice(0, 2)).toEqual(["authenticated", "authenticated*"]);
+    expect(new Set(seen)).toEqual(new Set(["authenticated", "authenticated*"]));
+    expect(seen.at(-1)).toBe("authenticated");
+    c.close();
+  });
+
+  it("a source with nothing newer: refreshing until the backoff gives up, then refused", async () => {
+    const server = messagesServer({ revoked: () => false });
+    const c = makeClient(server, { auth: () => "user:ana:4000000001", onError: () => {} });
+    const seen = follow(c);
+    c.subscribe(me, {}, {}, () => {});
+    await until(() => server.open(SHARD)[0]?.subs.size === 1);
+    server.revokeSockets(SHARD);
+    await until(() => seen.at(-1) === "refused", 120_000);
+    expect(seen).toEqual(["authenticated", "authenticated*", "refused"]);
+    c.close();
+  });
+
+  it("a refused `hello`: refreshing until the next socket, then refused once it gives up", async () => {
+    let revoked = true;
+    const server = messagesServer({ revoked: () => revoked });
+    const c = makeClient(server, { auth: fetcher().f });
+    const seen = follow(c);
+    const w = watchAuth(c);
+    let last = Date.now();
+    let was = w.getSnapshot();
+    const ms = { waiting: 0, not: 0 };
+    w.subscribe(() => {
+      if (was.status === "authenticated") ms[was.refreshing ? "waiting" : "not"] += Date.now() - last;
+      [last, was] = [Date.now(), w.getSnapshot()];
+    });
+    c.subscribe(me, {}, {}, () => {});
+    await until(() => seen.at(-1) === "refused", 120_000);
+    expect(new Set(seen.slice(0, -1))).toEqual(new Set(["authenticated", "authenticated*"]));
+    // The whole backoff (1, 2, 4... 32 s) shows as refreshing.
+    expect(ms.waiting).toBeGreaterThanOrEqual(63_000);
+    expect(ms.not).toBeLessThan(1_000);
+    revoked = false;
+    c.close();
+  });
+
+  it("over HTTP: refreshing while the fresh token comes, refused when it was refused too (a 400, as the runtime answers)", async () => {
+    const server = messagesServer({ revoked: () => true });
+    let n = 0;
+    let give!: () => void;
+    const held = new Promise<void>((r) => (give = r));
+    const c = new EmberClient({ url: "https://ember.test", WebSocket: null, fetch: server.fetch, connectivity: null, heartbeat: false, defaultShard: SHARD, auth: async (o) => (o?.fresh && (await held), `user:ana:${4_000_000_000 + ++n}`) });
+    const seen = follow(c);
+    const q = c.query(list, { channel: "a" }).catch((x: unknown) => x);
+    await until(() => seen.at(-1) === "authenticated*");
+    give();
+    await settled(q, 10_000);
+    expect(seen.at(-1)).toBe("refused");
     c.close();
   });
 });

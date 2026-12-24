@@ -565,7 +565,8 @@ describe("auth", () => {
     await until(() => c.last()?.value === null && c.last()?.status === "success");
     expect(server.history.length).toBe(1);
     const auths = server.open()[0]!.sent.filter((m) => m !== "ping" && m.t === "auth");
-    expect(auths).toEqual([{ t: "auth", token: "user:bob" }, { t: "auth", token: null }]);
+    // (Signed out before another user's token: refused, it leaves nobody.)
+    expect(auths).toEqual([{ t: "auth", token: null }, { t: "auth", token: "user:bob" }, { t: "auth", token: null }]);
     client.close();
   });
 

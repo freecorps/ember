@@ -170,8 +170,9 @@ flowchart LR
 | Pacote | Descrição |
 |---|---|
 | [`@freecorps/ember-client`](packages/client) | Cliente de sincronização: protocolo WebSocket, atualizações otimistas, fila offline, coordenação entre abas, canais efêmeros e plugins de cliente |
-| [`@freecorps/ember-react`](packages/react) | Hooks React: `EmberProvider`, `useQuery`, `useMutation`, `useAction`, `usePaginatedQuery` |
+| [`@freecorps/ember-react`](packages/react) | Hooks React: `EmberProvider`, `useQuery`, `useQueries`, `useMutation`, `useAction`, `usePaginatedQuery` |
 | [`@freecorps/ember-react-query`](packages/react-query) | Adaptador `emberQuery()` para TanStack Query |
+| [`@freecorps/ember-convex-compat`](packages/convex-compat) | Os nomes do cliente Convex (`convex/react`, `convex/browser`, `@convex-dev/react-query`) sobre o Ember, para apps em migração do Convex |
 | [`@freecorps/ember-offline`](packages/offline) | Adaptadores offline-first (IndexedDB, SQLite-Wasm no OPFS com FTS5, `expo-sqlite`, TinyBase), motor de queries local e coordenação entre abas |
 | [`@freecorps/ember-react-native`](packages/react-native) | Integração Expo / React Native: conectividade AppState + NetInfo, fila em AsyncStorage, auth em SecureStore e registro de push |
 | [`@freecorps/ember-expo-push`](packages/expo-push) | Lado do dispositivo para push cifrado: config plugin Expo (iOS Notification Service Extension), chaves no dispositivo e task de decifragem Android |

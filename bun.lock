@@ -369,6 +369,37 @@
         "wrangler": "^4.157.0",
       },
     },
+    "packages/convex-compat": {
+      "name": "@freecorps/ember-convex-compat",
+      "version": "0.11.0",
+      "dependencies": {
+        "@freecorps/ember-client": "workspace:*",
+        "@freecorps/ember-react": "workspace:*",
+        "@freecorps/ember-values": "workspace:*",
+      },
+      "devDependencies": {
+        "@freecorps/ember-react-query": "workspace:*",
+        "@tanstack/react-query": "5",
+        "@testing-library/react": "^16.3.3",
+        "@types/react": "19",
+        "@types/react-dom": "19",
+        "convex": "1.52.0",
+        "esbuild": "0.28.2",
+        "happy-dom": "^21.0.4",
+        "react": "19",
+        "react-dom": "19",
+        "typescript": "^5.9.3",
+      },
+      "peerDependencies": {
+        "@freecorps/ember-react-query": "workspace:^",
+        "@tanstack/react-query": ">=5.89.0",
+        "react": ">=18",
+      },
+      "optionalPeers": [
+        "@freecorps/ember-react-query",
+        "@tanstack/react-query",
+      ],
+    },
     "packages/dashboard-sdk": {
       "name": "@freecorps/ember-dashboard-sdk",
       "version": "0.11.0",
@@ -622,7 +653,9 @@
         "@freecorps/ember-values": "workspace:*",
       },
       "devDependencies": {
+        "@convex-dev/rate-limiter": "0.5.0",
         "@freecorps/ember-testing": "workspace:*",
+        "convex": "1.52.0",
         "esbuild": "0.28.2",
       },
     },
@@ -1005,6 +1038,10 @@
 
     "@cloudflare/workers-types": ["@cloudflare/workers-types@5.20261104.1", "", {}, "sha512-XSPcK88JXnW/oC82wuXvaP7vgyk2myydugbgOd/RcLKwqkwW0cP09Ozp9ItACa4IAZ7uKtMIfxZpUTXajYVd1Q=="],
 
+    "@convex-dev/batch-worker": ["@convex-dev/batch-worker@0.3.5", "", { "dependencies": { "convex-helpers": "^0.1.127" }, "peerDependencies": { "convex": "^1.43.0" } }, "sha512-kTxLGy1TXRN6WLcENcoRWWnvPshv1sIZp2EpPqGqCB4FxDI7m8tEHUr+jCLdhGtSZT1UHkWtb1w8YYuEzTxHWQ=="],
+
+    "@convex-dev/rate-limiter": ["@convex-dev/rate-limiter@0.5.0", "", { "dependencies": { "@convex-dev/batch-worker": "0.3.5" }, "peerDependencies": { "convex": "^1.43.0", "react": "^18.2.0 || ^19.0.0" }, "optionalPeers": ["react"] }, "sha512-QwfZBQXXw5RkU7VvzKMcmBh/dNf5c5c1AxSfP8/8NPymLrynWtvuRcvAl7WI6Fnbg9Er9bvurP6/EdBtEeUFmA=="],
+
     "@cspotcode/source-map-support": ["@cspotcode/source-map-support@0.8.1", "", { "dependencies": { "@jridgewell/trace-mapping": "0.3.9" } }, "sha512-IchNf6dN4tHoMFIn/7OE8LWZ19Y6q/67Bmf6vnGREv8RSbBVb9LPJxEcnwrcwX6ixSvaiGoomAUvu4YSxXrVgw=="],
 
     "@emnapi/core": ["@emnapi/core@1.11.2", "", { "dependencies": { "@emnapi/wasi-threads": "1.2.2", "tslib": "^2.4.0" } }, "sha512-TC8MkTuZUtcTSiFeuC0ksCh9QIJ5+F21MvZ4Wn4ORfYaFJ/0dsiudv5tVkejgwZlwQ39jL9WWDe2lz8x0WglOA=="],
@@ -1168,6 +1205,8 @@
     "@freecorps/ember-cli": ["@freecorps/ember-cli@workspace:packages/cli"],
 
     "@freecorps/ember-client": ["@freecorps/ember-client@workspace:packages/client"],
+
+    "@freecorps/ember-convex-compat": ["@freecorps/ember-convex-compat@workspace:packages/convex-compat"],
 
     "@freecorps/ember-dashboard": ["@freecorps/ember-dashboard@workspace:apps/dashboard"],
 

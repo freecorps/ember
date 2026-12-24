@@ -1,0 +1,95 @@
+{
+  "name": "@freecorps/ember-convex-compat",
+  "version": "0.11.0",
+  "description": "Convex's client names (convex/react, convex/browser, convex/server, convex/values, @convex-dev/react-query) over Ember, for apps on their way from Convex.",
+  "keywords": [
+    "ember",
+    "convex",
+    "cloudflare",
+    "workers",
+    "react",
+    "migration"
+  ],
+  "homepage": "https://github.com/freecorps/ember/tree/main/packages/convex-compat#readme",
+  "bugs": {
+    "url": "https://github.com/freecorps/ember/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/freecorps/ember.git",
+    "directory": "packages/convex-compat"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./react": {
+      "@freecorps/ember-source": "./src/react.ts",
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
+    },
+    "./react-query": {
+      "@freecorps/ember-source": "./src/react-query.ts",
+      "types": "./dist/react-query.d.ts",
+      "default": "./dist/react-query.js"
+    },
+    "./browser": {
+      "@freecorps/ember-source": "./src/browser.ts",
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    },
+    "./server": {
+      "@freecorps/ember-source": "./src/server.ts",
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./values": {
+      "@freecorps/ember-source": "./src/values.ts",
+      "types": "./dist/values.d.ts",
+      "default": "./dist/values.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@freecorps/ember-client": "workspace:*",
+    "@freecorps/ember-react": "workspace:*",
+    "@freecorps/ember-values": "workspace:*"
+  },
+  "devDependencies": {
+    "@freecorps/ember-react-query": "workspace:*",
+    "@tanstack/react-query": "5",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "19",
+    "@types/react-dom": "19",
+    "convex": "1.52.0",
+    "esbuild": "0.28.2",
+    "happy-dom": "^21.0.4",
+    "react": "19",
+    "react-dom": "19",
+    "typescript": "^5.9.3"
+  },
+  "peerDependencies": {
+    "@freecorps/ember-react-query": "workspace:^",
+    "@tanstack/react-query": ">=5.89.0",
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "@freecorps/ember-react-query": {
+      "optional": true
+    },
+    "@tanstack/react-query": {
+      "optional": true
+    }
+  }
+}
