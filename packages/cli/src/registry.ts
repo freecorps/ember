@@ -37,9 +37,10 @@ export const REGISTRY_DDL: string[] = [
   // Due indexes: the bindings every shard of an environment was armed for and the walk under way (`state`, JSON), true
   // for the version `version_id` alone (due.ts, docs/design/due-indexes.md §6.1).
   "CREATE TABLE IF NOT EXISTS due_armed (project TEXT NOT NULL, env TEXT NOT NULL, version_id TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (project, env))",
-  // Global indexes: the last number each index got for a build and for a removal, what the buckets answered to its
-  // announcement, and the walk under way (global-indexes.ts, docs/design/routing.md §3.7).
-  "CREATE TABLE IF NOT EXISTS gidx_builds (project TEXT NOT NULL, env TEXT NOT NULL, index_id TEXT NOT NULL, name TEXT NOT NULL, build INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, ready INTEGER NOT NULL DEFAULT 0, incs TEXT, secret_check TEXT, walk TEXT, PRIMARY KEY (project, env, index_id))",
+  // Global indexes: the last number each index got for a build and for a removal, the removal up to which every bucket has
+  // deleted its entries (`erased`, slice 2c2), what the buckets answered to its announcement, and the walk under way
+  // (global-indexes.ts, docs/design/routing.md §3.7).
+  "CREATE TABLE IF NOT EXISTS gidx_builds (project TEXT NOT NULL, env TEXT NOT NULL, index_id TEXT NOT NULL, name TEXT NOT NULL, build INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, erased INTEGER NOT NULL DEFAULT 0, ready INTEGER NOT NULL DEFAULT 0, incs TEXT, secret_check TEXT, walk TEXT, PRIMARY KEY (project, env, index_id))",
   // The Ember Dashboard's audit log and its CSRF key (apps/dashboard audit.ts; the dashboard also creates them).
   ...DASHBOARD_DDL,
 ];
