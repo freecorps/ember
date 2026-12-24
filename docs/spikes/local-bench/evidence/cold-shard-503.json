@@ -1,0 +1,1014 @@
+{
+ "at": "2026-12-24",
+ "commit": "7d7d204a8",
+ "starts": 2,
+ "shards": 24,
+ "body": 10,
+ "loadavg": [
+  12.6,
+  8.8,
+  9.5
+ ],
+ "5x20": {
+  "workerKiB": 1033,
+  "workerd ready": {
+   "n": 2,
+   "median": 166.83,
+   "min": 163.58,
+   "max": 166.83
+  },
+  "modules evaluated": {
+   "n": 2,
+   "median": 0,
+   "min": 0,
+   "max": 0
+  },
+  "first HTTP answer": {
+   "n": 2,
+   "median": 17.54,
+   "min": 17.54,
+   "max": 17.54
+  },
+  "HTTP answer, awake": {
+   "n": 6,
+   "median": 1.07,
+   "min": 0.53,
+   "max": 4.49
+  },
+  "process": {
+   "warm": {
+    "n": 2,
+    "median": 9,
+    "min": 8,
+    "max": 9
+   },
+   "before the constructor": {
+    "n": 2,
+    "median": 3,
+    "min": 3,
+    "max": 3
+   },
+   "guard, runtime tables": {
+    "n": 2,
+    "median": 2,
+    "min": 2,
+    "max": 2
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 2,
+    "median": 1,
+    "min": 1,
+    "max": 1
+   },
+   "match index": {
+    "n": 2,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 2,
+    "median": 1,
+    "min": 1,
+    "max": 1
+   },
+   "rest of the boot": {
+    "n": 2,
+    "median": 1,
+    "min": 1,
+    "max": 1
+   },
+   "first bench:first": {
+    "n": 2,
+    "median": 5,
+    "min": 5,
+    "max": 5
+   },
+   "then bench:first": {
+    "n": 2,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 2,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "object": {
+   "warm": {
+    "n": 22,
+    "median": 2,
+    "min": 2,
+    "max": 4
+   },
+   "before the constructor": {
+    "n": 22,
+    "median": 1,
+    "min": 1,
+    "max": 2
+   },
+   "guard, runtime tables": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "match index": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "schema check or migration": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "rest of the boot": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "first bench:first": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:first": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "again": {
+   "warm": {
+    "n": 22,
+    "median": 1,
+    "min": 0,
+    "max": 3
+   },
+   "before the constructor": {
+    "n": 22,
+    "median": 1,
+    "min": 0,
+    "max": 2
+   },
+   "guard, runtime tables": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "match index": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "rest of the boot": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "first bench:first": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:first": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "born": {
+   "warm": {
+    "n": 24,
+    "median": 9,
+    "min": 8,
+    "max": 15
+   },
+   "before the constructor": {
+    "n": 24,
+    "median": 2,
+    "min": 1,
+    "max": 3
+   },
+   "guard, runtime tables": {
+    "n": 24,
+    "median": 3,
+    "min": 2,
+    "max": 7
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "match index": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 24,
+    "median": 2,
+    "min": 1,
+    "max": 6
+   },
+   "rest of the boot": {
+    "n": 24,
+    "median": 2,
+    "min": 1,
+    "max": 3
+   },
+   "first bench:seed": {
+    "n": 24,
+    "median": 41,
+    "min": 32,
+    "max": 78
+   }
+  },
+  "next deploy": {
+   "warm": {
+    "n": 24,
+    "median": 20,
+    "min": 17,
+    "max": 24
+   },
+   "before the constructor": {
+    "n": 24,
+    "median": 1,
+    "min": 1,
+    "max": 2
+   },
+   "guard, runtime tables": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "match index": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 24,
+    "median": 15,
+    "min": 13,
+    "max": 19
+   },
+   "rest of the boot": {
+    "n": 24,
+    "median": 3,
+    "min": 2,
+    "max": 5
+   },
+   "first bench:first": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:first": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 2
+   },
+   "then bench:next": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "next deploy, first query on a new index": {
+   "ok": 24
+  }
+ },
+ "27x183": {
+  "workerKiB": 1248,
+  "workerd ready": {
+   "n": 2,
+   "median": 213.5,
+   "min": 185.64,
+   "max": 213.5
+  },
+  "modules evaluated": {
+   "n": 2,
+   "median": 0,
+   "min": 0,
+   "max": 0
+  },
+  "first HTTP answer": {
+   "n": 2,
+   "median": 22.8,
+   "min": 19.43,
+   "max": 22.8
+  },
+  "HTTP answer, awake": {
+   "n": 6,
+   "median": 0.88,
+   "min": 0.47,
+   "max": 0.97
+  },
+  "process": {
+   "warm": {
+    "n": 2,
+    "median": 11,
+    "min": 9,
+    "max": 11
+   },
+   "before the constructor": {
+    "n": 2,
+    "median": 4,
+    "min": 2,
+    "max": 4
+   },
+   "guard, runtime tables": {
+    "n": 2,
+    "median": 2,
+    "min": 2,
+    "max": 2
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 2,
+    "median": 2,
+    "min": 2,
+    "max": 2
+   },
+   "match index": {
+    "n": 2,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   },
+   "schema check or migration": {
+    "n": 2,
+    "median": 1,
+    "min": 1,
+    "max": 1
+   },
+   "rest of the boot": {
+    "n": 2,
+    "median": 1,
+    "min": 1,
+    "max": 1
+   },
+   "first bench:first": {
+    "n": 2,
+    "median": 6,
+    "min": 6,
+    "max": 6
+   },
+   "then bench:first": {
+    "n": 2,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 2,
+    "median": 1,
+    "min": 1,
+    "max": 1
+   }
+  },
+  "object": {
+   "warm": {
+    "n": 22,
+    "median": 3,
+    "min": 3,
+    "max": 7
+   },
+   "before the constructor": {
+    "n": 22,
+    "median": 2,
+    "min": 2,
+    "max": 3
+   },
+   "guard, runtime tables": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 22,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   },
+   "match index": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "rest of the boot": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "first bench:first": {
+    "n": 22,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:first": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "again": {
+   "warm": {
+    "n": 22,
+    "median": 3,
+    "min": 2,
+    "max": 9
+   },
+   "before the constructor": {
+    "n": 22,
+    "median": 2,
+    "min": 1,
+    "max": 3
+   },
+   "guard, runtime tables": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 22,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   },
+   "match index": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "rest of the boot": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "first bench:first": {
+    "n": 22,
+    "median": 1,
+    "min": 0,
+    "max": 2
+   },
+   "then bench:first": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "born": {
+   "warm": {
+    "n": 24,
+    "median": 15,
+    "min": 13,
+    "max": 20
+   },
+   "before the constructor": {
+    "n": 24,
+    "median": 2,
+    "min": 1,
+    "max": 3
+   },
+   "guard, runtime tables": {
+    "n": 24,
+    "median": 3,
+    "min": 2,
+    "max": 4
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 24,
+    "median": 1,
+    "min": 0,
+    "max": 2
+   },
+   "match index": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 24,
+    "median": 6,
+    "min": 5,
+    "max": 8
+   },
+   "rest of the boot": {
+    "n": 24,
+    "median": 3,
+    "min": 3,
+    "max": 5
+   },
+   "first bench:seed": {
+    "n": 24,
+    "median": 36,
+    "min": 32,
+    "max": 58
+   }
+  },
+  "next deploy": {
+   "warm": {
+    "n": 24,
+    "median": 29,
+    "min": 23,
+    "max": 41
+   },
+   "before the constructor": {
+    "n": 24,
+    "median": 2,
+    "min": 1,
+    "max": 4
+   },
+   "guard, runtime tables": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "match index": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 24,
+    "median": 24,
+    "min": 18,
+    "max": 35
+   },
+   "rest of the boot": {
+    "n": 24,
+    "median": 3,
+    "min": 2,
+    "max": 4
+   },
+   "first bench:first": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:first": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:next": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "next deploy, first query on a new index": {
+   "ok": 24
+  }
+ },
+ "271x1830": {
+  "workerKiB": 3384,
+  "workerd ready": {
+   "n": 2,
+   "median": 326.77,
+   "min": 319.42,
+   "max": 326.77
+  },
+  "modules evaluated": {
+   "n": 2,
+   "median": 0,
+   "min": 0,
+   "max": 0
+  },
+  "first HTTP answer": {
+   "n": 2,
+   "median": 33.75,
+   "min": 28.01,
+   "max": 33.75
+  },
+  "HTTP answer, awake": {
+   "n": 6,
+   "median": 0.63,
+   "min": 0.4,
+   "max": 0.93
+  },
+  "process": {
+   "warm": {
+    "n": 2,
+    "median": 22,
+    "min": 18,
+    "max": 22
+   },
+   "before the constructor": {
+    "n": 2,
+    "median": 7,
+    "min": 5,
+    "max": 7
+   },
+   "guard, runtime tables": {
+    "n": 2,
+    "median": 2,
+    "min": 2,
+    "max": 2
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 2,
+    "median": 8,
+    "min": 6,
+    "max": 8
+   },
+   "match index": {
+    "n": 2,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 2,
+    "median": 1,
+    "min": 1,
+    "max": 1
+   },
+   "rest of the boot": {
+    "n": 2,
+    "median": 1,
+    "min": 1,
+    "max": 1
+   },
+   "first bench:first": {
+    "n": 2,
+    "median": 7,
+    "min": 6,
+    "max": 7
+   },
+   "then bench:first": {
+    "n": 2,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 2,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "object": {
+   "warm": {
+    "n": 22,
+    "median": 10,
+    "min": 8,
+    "max": 19
+   },
+   "before the constructor": {
+    "n": 22,
+    "median": 5,
+    "min": 4,
+    "max": 6
+   },
+   "guard, runtime tables": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 22,
+    "median": 4,
+    "min": 3,
+    "max": 10
+   },
+   "match index": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "rest of the boot": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "first bench:first": {
+    "n": 22,
+    "median": 2,
+    "min": 2,
+    "max": 3
+   },
+   "then bench:first": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "again": {
+   "warm": {
+    "n": 22,
+    "median": 12,
+    "min": 6,
+    "max": 40
+   },
+   "before the constructor": {
+    "n": 22,
+    "median": 8,
+    "min": 3,
+    "max": 10
+   },
+   "guard, runtime tables": {
+    "n": 22,
+    "median": 1,
+    "min": 0,
+    "max": 1
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 22,
+    "median": 3,
+    "min": 2,
+    "max": 36
+   },
+   "match index": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "rest of the boot": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "first bench:first": {
+    "n": 22,
+    "median": 2,
+    "min": 1,
+    "max": 3
+   },
+   "then bench:first": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 22,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "born": {
+   "warm": {
+    "n": 24,
+    "median": 192,
+    "min": 140,
+    "max": 264
+   },
+   "before the constructor": {
+    "n": 24,
+    "median": 2,
+    "min": 1,
+    "max": 2
+   },
+   "guard, runtime tables": {
+    "n": 24,
+    "median": 3,
+    "min": 2,
+    "max": 4
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 24,
+    "median": 4,
+    "min": 3,
+    "max": 12
+   },
+   "match index": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 24,
+    "median": 143,
+    "min": 106,
+    "max": 201
+   },
+   "rest of the boot": {
+    "n": 24,
+    "median": 36,
+    "min": 21,
+    "max": 67
+   },
+   "first bench:seed": {
+    "n": 24,
+    "median": 42,
+    "min": 30,
+    "max": 96
+   }
+  },
+  "next deploy": {
+   "warm": {
+    "n": 24,
+    "median": 79,
+    "min": 63,
+    "max": 108
+   },
+   "before the constructor": {
+    "n": 24,
+    "median": 4,
+    "min": 3,
+    "max": 10
+   },
+   "guard, runtime tables": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "engine (tables, codecs, functions)": {
+    "n": 24,
+    "median": 3,
+    "min": 3,
+    "max": 5
+   },
+   "match index": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 0
+   },
+   "schema check or migration": {
+    "n": 24,
+    "median": 67,
+    "min": 52,
+    "max": 98
+   },
+   "rest of the boot": {
+    "n": 24,
+    "median": 3,
+    "min": 2,
+    "max": 8
+   },
+   "first bench:first": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 2
+   },
+   "then bench:first": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:other": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   },
+   "then bench:next": {
+    "n": 24,
+    "median": 0,
+    "min": 0,
+    "max": 1
+   }
+  },
+  "next deploy, first query on a new index": {
+   "ok": 24
+  }
+ }
+}

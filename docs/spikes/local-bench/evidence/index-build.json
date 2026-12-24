@@ -1,0 +1,639 @@
+{
+  "at": "2026-12-24",
+  "budget": {
+    "rows": 2000,
+    "bytes": 2097152
+  },
+  "runs": 7,
+  "loadavg": [
+    17.5,
+    26.4,
+    23.9
+  ],
+  "cases": {
+    "1 row, 1 index": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 2,
+        "min": 1,
+        "max": 2
+      },
+      "durable": {
+        "staged": {
+          "median": 1,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 2,
+          "min": 2,
+          "max": 3
+        }
+      },
+      "rowsWritten": 11,
+      "leftStaged": 0
+    },
+    "100 small rows, 1 index": {
+      "staged": {
+        "median": 1,
+        "min": 0,
+        "max": 1
+      },
+      "built": {
+        "median": 3,
+        "min": 2,
+        "max": 3
+      },
+      "durable": {
+        "staged": {
+          "median": 1,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 3,
+          "min": 2,
+          "max": 5
+        }
+      },
+      "rowsWritten": 308,
+      "leftStaged": 0
+    },
+    "small rows at the budget, 1 index": {
+      "staged": {
+        "median": 2,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 26,
+        "min": 23,
+        "max": 45
+      },
+      "durable": {
+        "staged": {
+          "median": 3,
+          "min": 2,
+          "max": 4
+        },
+        "built": {
+          "median": 31,
+          "min": 26,
+          "max": 48
+        }
+      },
+      "rowsWritten": 5993,
+      "leftStaged": 0
+    },
+    "small rows over it, 1 index": {
+      "staged": {
+        "median": 4,
+        "min": 3,
+        "max": 6
+      },
+      "built": {
+        "median": 4,
+        "min": 4,
+        "max": 6
+      },
+      "durable": {
+        "staged": {
+          "median": 5,
+          "min": 4,
+          "max": 8
+        },
+        "built": {
+          "median": 5,
+          "min": 5,
+          "max": 7
+        }
+      },
+      "rowsWritten": 6007,
+      "leftStaged": 1
+    },
+    "4 KB rows, 1 index": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 9,
+        "min": 8,
+        "max": 13
+      },
+      "durable": {
+        "staged": {
+          "median": 1,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 15,
+          "min": 13,
+          "max": 20
+        }
+      },
+      "rowsWritten": 758,
+      "leftStaged": 0
+    },
+    "1 KB rows at the budget, 1 index": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 14,
+        "min": 13,
+        "max": 16
+      },
+      "durable": {
+        "staged": {
+          "median": 2,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 18,
+          "min": 17,
+          "max": 24
+        }
+      },
+      "rowsWritten": 2858,
+      "leftStaged": 0
+    },
+    "30 rows of 1 MB, 1 index": {
+      "staged": {
+        "median": 9,
+        "min": 8,
+        "max": 14
+      },
+      "built": {
+        "median": 11,
+        "min": 7,
+        "max": 17
+      },
+      "durable": {
+        "staged": {
+          "median": 9,
+          "min": 8,
+          "max": 14
+        },
+        "built": {
+          "median": 11,
+          "min": 8,
+          "max": 17
+        }
+      },
+      "rowsWritten": 37,
+      "leftStaged": 1
+    },
+    "1 MB rows, 1 index": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 3,
+        "min": 3,
+        "max": 3
+      },
+      "durable": {
+        "staged": {
+          "median": 2,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 7,
+          "min": 7,
+          "max": 8
+        }
+      },
+      "rowsWritten": 11,
+      "leftStaged": 0
+    },
+    "4 KB rows, 4 indexes": {
+      "staged": {
+        "median": 2,
+        "min": 2,
+        "max": 3
+      },
+      "built": {
+        "median": 10,
+        "min": 9,
+        "max": 12
+      },
+      "durable": {
+        "staged": {
+          "median": 3,
+          "min": 2,
+          "max": 3
+        },
+        "built": {
+          "median": 12,
+          "min": 11,
+          "max": 14
+        }
+      },
+      "rowsWritten": 767,
+      "leftStaged": 0
+    },
+    "small rows, aggregate, a group each": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 8
+      },
+      "built": {
+        "median": 54,
+        "min": 48,
+        "max": 86
+      },
+      "durable": {
+        "staged": {
+          "median": 1,
+          "min": 1,
+          "max": 8
+        },
+        "built": {
+          "median": 64,
+          "min": 50,
+          "max": 88
+        }
+      },
+      "rowsWritten": 3760,
+      "leftStaged": 0
+    },
+    "small rows, aggregate of 8 fields": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 7
+      },
+      "built": {
+        "median": 42,
+        "min": 34,
+        "max": 77
+      },
+      "durable": {
+        "staged": {
+          "median": 2,
+          "min": 1,
+          "max": 11
+        },
+        "built": {
+          "median": 46,
+          "min": 36,
+          "max": 83
+        }
+      },
+      "rowsWritten": 3583,
+      "leftStaged": 0
+    },
+    "small rows, aggregate of 30 fields": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 44,
+        "min": 40,
+        "max": 66
+      },
+      "durable": {
+        "staged": {
+          "median": 2,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 45,
+          "min": 42,
+          "max": 69
+        }
+      },
+      "rowsWritten": 3544,
+      "leftStaged": 0
+    },
+    "small rows, 30 sums": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 1
+      },
+      "built": {
+        "median": 49,
+        "min": 41,
+        "max": 76
+      },
+      "durable": {
+        "staged": {
+          "median": 1,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 54,
+          "min": 44,
+          "max": 78
+        }
+      },
+      "rowsWritten": 846,
+      "leftStaged": 0
+    },
+    "small rows, aggregate of 30 fields, one group": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 38,
+        "min": 31,
+        "max": 56
+      },
+      "durable": {
+        "staged": {
+          "median": 1,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 39,
+          "min": 32,
+          "max": 57
+        }
+      },
+      "rowsWritten": 3431,
+      "leftStaged": 0
+    },
+    "1 KB groups, aggregate of 8 fields": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 9
+      },
+      "built": {
+        "median": 68,
+        "min": 63,
+        "max": 79
+      },
+      "durable": {
+        "staged": {
+          "median": 1,
+          "min": 1,
+          "max": 9
+        },
+        "built": {
+          "median": 78,
+          "min": 74,
+          "max": 87
+        }
+      },
+      "rowsWritten": 1225,
+      "leftStaged": 0
+    },
+    "small rows, key of 16 fields": {
+      "staged": {
+        "median": 2,
+        "min": 2,
+        "max": 3
+      },
+      "built": {
+        "median": 51,
+        "min": 50,
+        "max": 68
+      },
+      "durable": {
+        "staged": {
+          "median": 3,
+          "min": 3,
+          "max": 3
+        },
+        "built": {
+          "median": 59,
+          "min": 55,
+          "max": 73
+        }
+      },
+      "rowsWritten": 5993,
+      "leftStaged": 0
+    },
+    "1 KB keys, 1 index": {
+      "staged": {
+        "median": 2,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 58,
+        "min": 54,
+        "max": 90
+      },
+      "durable": {
+        "staged": {
+          "median": 2,
+          "min": 2,
+          "max": 2
+        },
+        "built": {
+          "median": 103,
+          "min": 98,
+          "max": 135
+        }
+      },
+      "rowsWritten": 2858,
+      "leftStaged": 0
+    },
+    "1 KB keys, 16 indexes": {
+      "staged": {
+        "median": 5,
+        "min": 5,
+        "max": 6
+      },
+      "built": {
+        "median": 76,
+        "min": 66,
+        "max": 93
+      },
+      "durable": {
+        "staged": {
+          "median": 6,
+          "min": 6,
+          "max": 6
+        },
+        "built": {
+          "median": 106,
+          "min": 97,
+          "max": 128
+        }
+      },
+      "rowsWritten": 2915,
+      "leftStaged": 0
+    },
+    "120 fields, 1 index": {
+      "staged": {
+        "median": 2,
+        "min": 2,
+        "max": 4
+      },
+      "built": {
+        "median": 24,
+        "min": 21,
+        "max": 26
+      },
+      "durable": {
+        "staged": {
+          "median": 3,
+          "min": 2,
+          "max": 5
+        },
+        "built": {
+          "median": 28,
+          "min": 24,
+          "max": 30
+        }
+      },
+      "rowsWritten": 2108,
+      "leftStaged": 0
+    },
+    "120 fields, key of 16": {
+      "staged": {
+        "median": 2,
+        "min": 2,
+        "max": 3
+      },
+      "built": {
+        "median": 28,
+        "min": 26,
+        "max": 32
+      },
+      "durable": {
+        "staged": {
+          "median": 3,
+          "min": 2,
+          "max": 3
+        },
+        "built": {
+          "median": 32,
+          "min": 31,
+          "max": 36
+        }
+      },
+      "rowsWritten": 2108,
+      "leftStaged": 0
+    },
+    "small rows, search": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 12,
+        "min": 12,
+        "max": 14
+      },
+      "durable": {
+        "staged": {
+          "median": 2,
+          "min": 1,
+          "max": 11
+        },
+        "built": {
+          "median": 14,
+          "min": 13,
+          "max": 16
+        }
+      },
+      "rowsWritten": 2006,
+      "leftStaged": 0
+    },
+    "4 KB rows, search": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 24,
+        "min": 22,
+        "max": 29
+      },
+      "durable": {
+        "staged": {
+          "median": 1,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 27,
+          "min": 25,
+          "max": 31
+        }
+      },
+      "rowsWritten": 101,
+      "leftStaged": 0
+    },
+    "4 KB rows, trigram search": {
+      "staged": {
+        "median": 1,
+        "min": 1,
+        "max": 2
+      },
+      "built": {
+        "median": 14,
+        "min": 12,
+        "max": 15
+      },
+      "durable": {
+        "staged": {
+          "median": 1,
+          "min": 1,
+          "max": 2
+        },
+        "built": {
+          "median": 14,
+          "min": 13,
+          "max": 15
+        }
+      },
+      "rowsWritten": 20,
+      "leftStaged": 0
+    },
+    "100 tables of 1 row, 1 index each": {
+      "staged": {
+        "median": 81,
+        "min": 77,
+        "max": 96
+      },
+      "built": {
+        "median": 110,
+        "min": 106,
+        "max": 126
+      },
+      "durable": {
+        "staged": {
+          "median": 82,
+          "min": 79,
+          "max": 97
+        },
+        "built": {
+          "median": 113,
+          "min": 108,
+          "max": 128
+        }
+      },
+      "rowsWritten": 803,
+      "leftStaged": 0
+    }
+  }
+}

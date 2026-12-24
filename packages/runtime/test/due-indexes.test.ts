@@ -1018,6 +1018,21 @@ describe("held back", () => {
     expect(await entries(shard)).toEqual([]);
   });
 
+  it("a deploy that adds .due to few rows already due delivers them with no backfill turn first (#503)", async () => {
+    const shard = "due:built";
+    deploy(withTables({ ...tables, sessions: defineTable(expiry) }));
+    await restart(shard).catch(() => {});
+    const ids = await put(shard, "sessions", Array.from({ length: 9 }, (_, i) => ({ expiresAt: Date.now() - 1000 + i })));
+    const { indexBuildBudget: _off, ...byDefault } = dueConfig;
+    deploy(byDefault);
+    await restart(shard);
+    await rows(shard, "plain");
+    await until("the delivery", () => of("sessions").length > 0);
+    expect(of("sessions").map((c) => c.ids)).toEqual([ids]);
+    expect(await inside(shard, (inst) => (inst as unknown as { stats: { backfillSteps: number } }).stats.backfillSteps)).toBe(0);
+    await until("the end of it", async () => (await entries(shard)).length === 0);
+  });
+
   /** Makes the shard's commits of due batches fail as the replicated cap and `ember replicas migrate`'s pause do. */
   const refuseCommits = (shard: string, refuse: (changes: number) => Error | null) =>
     inside(shard, (inst) => {

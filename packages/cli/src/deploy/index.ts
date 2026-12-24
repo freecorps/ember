@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { refuseAuthTodos } from "../auth-todo.ts";
+import { deployOrigins, originsOf } from "../origins.ts";
 import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
 import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, projectionRuntimeProblem, projectionsOf, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen } from "../codegen/index.ts";
@@ -30,7 +31,7 @@ import { GIDX_VAR } from "../global-indexes.ts";
 import { directoryStatus } from "../directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
 import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
-import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, type ProjectionManifest, replicatedDeployNotes, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
+import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, type AppOrigins, type ProjectionManifest, replicatedDeployNotes, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
 
 /** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
 export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
@@ -96,9 +97,9 @@ export interface DeployOptions {
   log?: (line: string) => void;
   /**
    * Skip codegen + bundling (tests). `schema`: the manifest (external indexes); default none. `env`: the manifest's
-   * declared env vars (`defineApp({ env })`), `projections`: the app's; default none.
+   * declared env vars (`defineApp({ env })`), `projections`, `origins`: the app's; default none.
    */
-  prebuilt?: { build: WorkerBuild; hasCrons: boolean; crons?: ReadonlyArray<{ schedule: string; tz?: string }>; schemaVersion: string; schema?: SchemaManifestLike; env?: ReadonlyArray<DeclaredEnv>; projections?: readonly ProjectionManifest[] };
+  prebuilt?: { build: WorkerBuild; hasCrons: boolean; crons?: ReadonlyArray<{ schedule: string; tz?: string }>; schemaVersion: string; schema?: SchemaManifestLike; env?: ReadonlyArray<DeclaredEnv>; projections?: readonly ProjectionManifest[]; origins?: AppOrigins | undefined };
   sleep?: (ms: number) => Promise<void>;
   /**
    * Admin token: uploaded as the `EMBER_ADMIN_TOKEN` secret (enables `GET /api/_ember/status`) and used by
@@ -381,7 +382,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     for (const w of gen.warnings) log(`warning: ${w}`);
     refuseAuthTodos(gen.loaded.authTodos);
     const build = await buildWorker(project, { outDir: join(project.stateDir, "build", env.name), env: env.name, loaded: gen.loaded, minify: true });
-    prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.manifest.schema.version, schema: gen.manifest.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [], projections: projectionsOf(gen.loaded) };
+    prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.manifest.schema.version, schema: gen.manifest.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [], projections: projectionsOf(gen.loaded), origins: originsOf(gen.loaded.app) };
   }
   const { build, hasCrons, schemaVersion } = prepared;
   // `todo()` left in ember/auth.config.ts (#238), one codegen did not reach too, before anything is written to the account.
@@ -609,6 +610,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     printPlan(plan, build, log, true);
     const notVars = missingEnv(prepared.env ?? [], Object.keys(metaInput.vars ?? {}));
     if (notVars.length) log(`  env: ${notVars.join(", ")} (defineApp({ env })) not in ember.json vars; a real deploy checks the Worker's secrets for ${notVars.length === 1 ? "it" : "them"}`);
+    // (Which secrets the Worker has is not known here: a var that ember.json does not set may be one.)
+    for (const w of deployOrigins(prepared.origins, metaInput.vars ?? {}, notVars, { env: env.name, allowMissing: opts.allowMissingEnv })) log(`  origins: ${w}`);
     // `.replicated()` tables: the layout, its bucket and the floor need global:main's status and R2, which a dry run does
     // not touch: the real deploy decides them (and refuses there, before uploading, when the floor says so).
     if (schemaReplicated) log("  replicas: the layout is decided by the real deploy (it reads the registry and global:main, and creates the R2 bucket)");
@@ -661,6 +664,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       `  warning: ${unset.join(", ")} (defineApp({ env })) ${unset.length === 1 ? "is" : "are"} not set on ${worker}${current.exists ? " (--allow-missing-env)" : " (a first deploy: set them right after it with `ember env set <NAME> --env " + env.name + "`)"}; actions reading ${unset.length === 1 ? "it" : "them"} throw EnvMissing`,
     );
   }
+  // `defineApp({ origins })`: every entry an exact origin, as far as it can be known here.
+  const sent = ("secrets" in metaInput ? metaInput.secrets : undefined) ?? {};
+  for (const w of deployOrigins(prepared.origins, metaInput.vars ?? {}, [...(current.secrets ?? []), ...Object.keys(sent)], { env: env.name, allowMissing: opts.allowMissingEnv })) log(`  warning: defineApp({ origins }): ${w}`);
   // Before anything is created or uploaded (R2 credentials, queues, the Worker): a schema rollback stops here.
   const schemaHistory = await schemaCheck(registry, { exists: current.exists, split: current.activeVersions.length > 1 });
   reportSchemaHistory(schemaHistory, false);

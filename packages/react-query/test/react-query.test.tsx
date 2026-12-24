@@ -15,8 +15,8 @@ const api = anyApi as unknown as {
   };
 };
 
-function setup(gcTime = 5 * 60_000, opts: { ident?: boolean } & EmberQueryClientOptions = {}) {
-  const { unsubscribeGraceMs, subscribeTo, readKey, ssr, ...serverOpts } = opts;
+function setup(gcTime = 5 * 60_000, opts: { ident?: boolean; httpFirst?: boolean } & EmberQueryClientOptions = {}) {
+  const { httpFirst, unsubscribeGraceMs, subscribeTo, readKey, ssr, ...serverOpts } = opts;
   const server = new FakeEmberServer({
     ...serverOpts,
     queries: {
@@ -38,6 +38,7 @@ function setup(gcTime = 5 * 60_000, opts: { ident?: boolean } & EmberQueryClient
     heartbeat: false,
     defaultShard: SHARD,
     backoff: { initialMs: 5, maxMs: 10 },
+    ...(httpFirst === undefined ? {} : { httpFirst }),
   });
   const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime, retry: false } } });
   const eqc = new EmberQueryClient(ember, { ...(unsubscribeGraceMs === undefined ? {} : { unsubscribeGraceMs }), ...(subscribeTo ? { subscribeTo } : {}), ...(readKey ? { readKey } : {}), ...(ssr === undefined ? {} : { ssr }) }).connect(queryClient);
@@ -495,10 +496,18 @@ describe("SSR", () => {
     ember.close();
   });
 
-  it("the hydrated value is resumed: the browser's subscription downloads nothing (unchanged)", async () => {
-    const { server, ember } = setup(undefined, { ident: true });
+  // (`httpFirst` is off by default in a page on another origin than Ember's: the value has to be resumed without it too.
+  // And a server that only prefetches has no `EmberQueryClient` connected.)
+  it.each([
+    ["httpFirst", true, false],
+    ["no httpFirst", false, false],
+    ["httpFirst, the server's QueryClient connected", true, true],
+    ["no httpFirst, the server's QueryClient connected", false, true],
+  ])("the hydrated value is resumed: the browser downloads nothing, over the socket (unchanged) or HTTP: %s", async (_, httpFirst, connected) => {
+    const { server, ember } = setup(undefined, { ident: true, httpFirst });
     server.mutateDirect(SHARD, "messages:send", { channel: "h", body: "ssr" });
     const serverQc = new QueryClient();
+    if (connected) new EmberQueryClient(ember, { ssr: true }).connect(serverQc);
     await prefetchEmberQuery(serverQc, ember, api.messages.list, { channel: "h" });
     const state = JSON.parse(JSON.stringify(dehydrate(serverQc)));
     const browserQc = new QueryClient();
@@ -515,13 +524,15 @@ describe("SSR", () => {
     await waitFor(() => expect(ws.received.some((m) => m !== "pong" && m.t === "snap")).toBe(true));
     const snaps = ws.received.filter((m) => m !== "pong" && m.t === "snap") as Array<{ unchanged?: boolean }>;
     expect(snaps.map((m) => m.unchanged)).toEqual([true]);
+    // The server's own.
+    expect(server.httpRequests).toHaveLength(1);
     act(() => void server.mutateDirect(SHARD, "messages:send", { channel: "h", body: "live" }));
     await waitFor(() => expect(screen.getByTestId("list").textContent).toBe("ssr,live"));
     ember.close();
   });
 
   it("hydrated data that is not the server's value any more (lossy JSON, setQueryData) is not resumed: the real value comes", async () => {
-    const { server, ember } = setup(undefined, { ident: true });
+    const { server, ember } = setup(undefined, { ident: true, httpFirst: true });
     const blob = makeFunctionReference<"query", Record<string, never>, { n: bigint; bytes: Uint8Array }>("messages:blob");
     const serverQc = new QueryClient();
     new EmberQueryClient(ember, { ssr: true }).connect(serverQc);

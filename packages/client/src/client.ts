@@ -123,7 +123,8 @@ export interface EmberClientOptions {
    * While a shard's socket is still opening, fetch the first value of a new subscription over HTTP (one round trip
    * to the shard instead of the upgrade plus `sub`) and subscribe with `resume`, so the socket answers `unchanged`.
    * Only when there is no auth, or the token is known before the socket opens (a token fetched over the network takes
-   * as long as the upgrade: nothing to save). At most `httpFirstLimit` (default 8) per connection attempt. Default true.
+   * as long as the upgrade: nothing to save). At most `httpFirstLimit` (default 8) per connection attempt. Default true,
+   * but false in a page on another origin than Ember's: there each fetch costs a preflight, or is refused.
    * The fetches of one turn for one shard go out as one `POST /api/query/batch` (one request and one shard call) on a
    * runtime that serves it (feature "qbatch"); an older one gets `POST /api/query` per query.
    */
@@ -614,6 +615,18 @@ const MAX_QUERY_BATCH = 32;
 function queryEntry(fn: string, args: string, shard?: string): string {
   return `{"fn":${JSON.stringify(fn)},"args":${args}${shard === undefined ? "" : `,"shard":${JSON.stringify(shard)}`}}`;
 }
+
+/** Whether this is a page (or a worker of one) on another origin than `base`'s. */
+const crossOrigin = (base: string) => {
+  const g = globalThis as { location?: { href: string; origin: string }; navigator?: { product?: string } };
+  // (Expo gives React Native a `location`, but its `fetch` has no CORS.)
+  if (!g.location || g.navigator?.product === "ReactNative") return false;
+  try {
+    return new URL(base, g.location.href).origin !== g.location.origin;
+  } catch {
+    return false; // a `location` that some code made up, not a page's
+  }
+};
 
 /** An HTTP query answer as `httpFirst` uses it: a value with version, epoch and `ik` (an older runtime: null). */
 function httpFirstValue(r: unknown): HttpFirstValue | null {
@@ -2480,7 +2493,7 @@ export class EmberClient {
    * and identity tag, so the `sub` that follows asks to `resume` from it.
    */
   private maybeHttpFirst(conn: Conn, sub: Sub): void {
-    if (this.options.httpFirst === false || !this.fetchImpl || this.closed || !this.online) return;
+    if (!(this.options.httpFirst ?? !crossOrigin(this.httpBase)) || !this.fetchImpl || this.closed || !this.online) return;
     if (this.authFetcher && !this.tokenKnown) {
       // Decided once the token is known: worth it only if the socket has not opened meanwhile (a token read from
       // local storage); a token fetched over the network took as long as the upgrade. Signed out (known, null) it

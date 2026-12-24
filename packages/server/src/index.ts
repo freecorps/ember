@@ -132,6 +132,7 @@ export * from "./components.ts";
 export { deterministicSection, envDeclarationOf, moduleEnv, setEnvSource, type EnvDeclaration, type EnvSource } from "./env.ts";
 export { actionRun, outsideAction, setActionScope, syncRun, syncValue, syncValues, type ActionScope, type SyncValue } from "./sync-value.ts";
 export * from "./channels.ts";
+export type { AppOrigins, OriginProblem, OriginsInput } from "./origins.ts";
 export * from "./dashboard.ts";
 export * from "./http.ts";
 export { MAX_HTTP_BODY_BYTES, readLimited, readLimitedText } from "./body.ts";
@@ -174,6 +175,7 @@ export {
   type MigrationReport,
   type MigrationStep,
   type BackfillProgress,
+  type IndexBuildBudget,
 } from "./migrate.ts";
 export { makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 export { convexTableNumber, isConvexId, isForeignId, makeConvexId, foreignTableOf, parseForeignIds, mergeForeignIds, FOREIGN_IDS_META, type ForeignIds } from "./foreignIds.ts";

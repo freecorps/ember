@@ -667,8 +667,8 @@ no row yet).
 
 ### 6.3 Schema migration that adds a `.due` to a table that already has due rows
 
-Same as §6.1. With a new index, its staged backfill completes first. Rows due long ago are delivered in index order,
-oldest first, in batches.
+Same as §6.1. A new index is filled first: by the migration itself on a small shard (#503), else by its staged backfill.
+Rows due long ago are delivered in index order, oldest first, in batches.
 
 ### 6.4 Restore and import
 

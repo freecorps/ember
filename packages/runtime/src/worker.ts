@@ -3,13 +3,14 @@ import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
 import { ADMIN_MODULE, adminDataFunctions } from "./admin-data.ts";
-import { compactFormatOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
+import { compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionStorage, r2BucketOf, isR2Event, type FileRpc, type R2EventMessage, type StorageDeps } from "./files.ts";
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
+import { withOrigins } from "./origins.ts";
 import { metricsEnabled, recordCall, recordPrewarmEvent } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
@@ -437,6 +438,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   if (input.triggers !== undefined) resolveTriggers(schema.manifest, input.triggers);
   // Also checked here, not first at a shard's boot: a bad value, or the config and the app disagreeing.
   compactFormatOf(input);
+  indexBuildBudgetOf(input);
   const basePath = normalizeBasePath(input.basePath);
   const { basePath: _given, ...rest } = input;
   // `.replicated()` tables (replicated.ts): global:main is their source; the admin endpoints reach it like the others.
@@ -1368,7 +1370,16 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         return error(500, "internal", "internal error");
       }
     });
-  worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => onFetch(request, env, ctx)) : onFetch(request, env, ctx));
+  // Pages on another origin (`defineApp({ origins })`, origins.ts): around all of `fetch`, so a failure has the headers too.
+  const { origins } = config.app ?? {};
+  const answer: EmberWorker["fetch"] = !origins
+    ? onFetch
+    : (request, env, ctx) => {
+        const url = new URL(request.url);
+        const path = mounted(url.pathname) ? (basePath ? unmount(url, basePath) : url).pathname : "";
+        return withOrigins(origins, request, env, path, () => onFetch(request, env, ctx));
+      };
+  worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => answer(request, env, ctx)) : answer(request, env, ctx));
   worker.scheduled = (controller, env, ctx) => (metricsEnabled(env) ? scoped(() => onScheduled(controller, env, ctx)) : onScheduled(controller, env, ctx));
   worker.queue = (batch, env, ctx) => (metricsEnabled(env) ? scoped(() => onQueue(batch, env, ctx)) : onQueue(batch, env, ctx));
   worker.email = (message, env, ctx) => (metricsEnabled(env) ? scoped(() => onEmail(message, env, ctx)) : onEmail(message, env, ctx));

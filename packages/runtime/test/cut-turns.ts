@@ -146,6 +146,9 @@ export const withTables = (t: Record<string, unknown>): EmberConfig => ({
 export const v1 = withTables(tables);
 /** The next deploy: a new index over existing rows (staged above its limit or not), another that gets one more field, and a due binding gone. */
 export const v2 = withTables({ ...tables, docs: docs(["room", "n"]).index("by_n", ["n"]), sessions: defineTable({ at: v.union(v.number(), v.null()), note: v.optional(v.string()) }).index("by_at", ["at"]) });
+/** The same deploy, whose migration builds the new indexes itself (#503), as by default. */
+const { indexBuildBudget: _off, ...byDefault } = v2;
+export const v2Built: EmberConfig = byDefault;
 const { attached: _a, ...others } = tables;
 /** The next deploy: a table gone, whose rows stay, and one more. */
 export const v2Tables = withTables({ ...others, added: defineTable({ body: v.string(), file: v.optional(v.file()) }).index("by_body", ["body"]) });
@@ -488,6 +491,17 @@ export const turns: Record<string, Turn> = {
     previous: true,
     keeps: true,
     pair: (d) => (metaOf(d, "schema_version") === v2.schema.manifest.version) === (rowsOf(d, "_ember_due").length === 0),
+  },
+  "a deploy's migration that builds its new indexes itself": {
+    setup: async (i, _s, shard) => {
+      for (const n of [1, 2]) await mutate(i, shard, "t:add", { room: "a", n });
+    },
+    run: bootAs(v2Built),
+    boot: true,
+    previous: true,
+    keeps: true,
+    // All of the new version, with its mark gone and every index filled, or none of it.
+    pair: (d) => rowsOf(d, "_ember_indexes").length === 0 && (metaOf(d, "schema_version") === v1.schema.manifest.version || metaOf(d, "index_build") === null),
   },
   "a new version's bookmark": {
     setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
