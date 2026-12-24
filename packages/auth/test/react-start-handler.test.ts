@@ -17,7 +17,7 @@ describe("the path", () => {
 
   it("anywhere else is a 404, and nothing is sent", async () => {
     const app = echo();
-    const paths = ["/", "/api/authx", "/api/authx/ok", "/api/AUTH/ok", "/_ember/admin", "/api/auth/../x", "/api/auth/%2e%2e/x", "/api/auth/.%2E/x", "/api/auth/..\\x", "/api/auth/..%2fx", "/api/auth/%2e%2e%2fx", "/api/auth/..%5cx", "/api/auth//evil.example", "/api/auth/a//b", "//evil.example/api/auth", "//evil.example//api/auth/ok", "/https://evil.example/api/auth/ok", "/api/auth%2fok"];
+    const paths = ["/", "/api/authx", "/api/authx/ok", "/api/AUTH/ok", "/_ember/admin", "/api/auth/../x", "/api/auth/%2e%2e/x", "/api/auth/.%2E/x", "/api/auth/..\\x", "/api/auth/..%2fx", "/api/auth/%2e%2e%2fx", "/api/auth/..%5cx", "/api/auth/a%2Fb", "/api/auth/a%5Cb", "/api/auth//evil.example", "/api/auth/a//b", "//evil.example/api/auth", "//evil.example//api/auth/ok", "/https://evil.example/api/auth/ok", "/api/auth%2fok"];
     for (const path of paths) expect([path, (await app.handler(get(path))).status]).toEqual([path, 404]);
     expect(app.sent).toEqual([]);
   });

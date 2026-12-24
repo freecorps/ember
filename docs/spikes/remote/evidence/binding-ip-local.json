@@ -1,49 +1,396 @@
 {
   "mode": "local",
-  "at": "2026-12-24T19:21:05.673Z",
+  "at": "2026-12-24T19:37:10.784Z",
   "compatibilityDate": "2026-10-01",
-  "status": 200,
-  "result": {
-    "asked": {
-      "visitor": true,
-      "cf": true,
-      "x-real-ip": "FORGED"
+  "verdict": {
+    "forged": "pass",
+    "kept": "pass"
+  },
+  "left": [],
+  "asked": [
+    {
+      "visitor": "usual",
+      "status": 200,
+      "web": true,
+      "seen": {
+        "asked": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "FORGED",
+          "true-client-ip": "FORGED",
+          "cf": true
+        },
+        "binding": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internet": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "mistaken": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "control": {
+          "cf-connecting-ip": "none",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "bindingRaw": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internetRaw": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "internetRawRealIp": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "gzip": "plain"
+      }
     },
-    "binding": {
-      "cf-connecting-ip": "visitor",
-      "x-real-ip": "none",
-      "x-forwarded-for": "none",
-      "true-client-ip": "none",
-      "cf": false
+    {
+      "visitor": "forger",
+      "status": 200,
+      "web": true,
+      "seen": {
+        "asked": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "FORGED",
+          "true-client-ip": "FORGED",
+          "cf": true
+        },
+        "binding": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internet": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "mistaken": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "control": {
+          "cf-connecting-ip": "none",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "bindingRaw": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internetRaw": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "internetRawRealIp": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "gzip": "plain"
+      }
     },
-    "internet": {
-      "cf-connecting-ip": "visitor",
-      "x-real-ip": "none",
-      "x-forwarded-for": "none",
-      "true-client-ip": "none",
-      "cf": true
+    {
+      "visitor": "usual",
+      "status": 200,
+      "web": true,
+      "seen": {
+        "asked": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "FORGED",
+          "true-client-ip": "FORGED",
+          "cf": true
+        },
+        "binding": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internet": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "mistaken": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "control": {
+          "cf-connecting-ip": "none",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "bindingRaw": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internetRaw": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "internetRawRealIp": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "gzip": "plain"
+      }
     },
-    "mistaken": {
-      "cf-connecting-ip": "visitor",
-      "x-real-ip": "none",
-      "x-forwarded-for": "none",
-      "true-client-ip": "none",
-      "cf": true
+    {
+      "visitor": "forger",
+      "status": 200,
+      "web": true,
+      "seen": {
+        "asked": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "FORGED",
+          "true-client-ip": "FORGED",
+          "cf": true
+        },
+        "binding": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internet": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "mistaken": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "control": {
+          "cf-connecting-ip": "none",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "bindingRaw": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internetRaw": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "internetRawRealIp": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "gzip": "plain"
+      }
     },
-    "raw": {
-      "cf-connecting-ip": "visitor",
-      "x-real-ip": "none",
-      "x-forwarded-for": "none",
-      "true-client-ip": "none",
-      "cf": true
+    {
+      "visitor": "usual",
+      "status": 200,
+      "web": true,
+      "seen": {
+        "asked": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "FORGED",
+          "true-client-ip": "FORGED",
+          "cf": true
+        },
+        "binding": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internet": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "mistaken": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "control": {
+          "cf-connecting-ip": "none",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "bindingRaw": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internetRaw": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "internetRawRealIp": {
+          "cf-connecting-ip": "visitor",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "gzip": "plain"
+      }
     },
-    "rawRealIp": {
-      "cf-connecting-ip": "visitor",
-      "x-real-ip": "FORGED",
-      "x-forwarded-for": "none",
-      "true-client-ip": "none",
-      "cf": true
-    },
-    "gzip": "plain"
-  }
+    {
+      "visitor": "forger",
+      "status": 200,
+      "web": true,
+      "seen": {
+        "asked": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "FORGED",
+          "true-client-ip": "FORGED",
+          "cf": true
+        },
+        "binding": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internet": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "mistaken": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "control": {
+          "cf-connecting-ip": "none",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "bindingRaw": {
+          "cf-connecting-ip": "FORGED",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": false
+        },
+        "internetRaw": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "none",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "internetRawRealIp": {
+          "cf-connecting-ip": "other",
+          "x-real-ip": "FORGED",
+          "x-forwarded-for": "none",
+          "true-client-ip": "none",
+          "cf": true
+        },
+        "gzip": "plain"
+      }
+    }
+  ]
 }

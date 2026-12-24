@@ -1,11 +1,35 @@
-// Does the visitor's address survive a service binding (#241)? `emberAuthReactStart({ fetch })` passes the edge's
-// `cf-connecting-ip` on to Ember's Worker over one; Cloudflare's docs do not say whether it arrives.
+// Whose address does Ember's auth see behind a TanStack Start app (#241)? `emberAuthReactStart({ fetch })` passes the
+// edge's `cf-connecting-ip` on to Ember's Worker over a service binding, and Cloudflare's docs do not say whether it
+// arrives. And a visitor who writes such headers themselves must not get to choose the address, by any way.
 //
 //   bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/binding-ip.ts local    # Miniflare, seconds
 //   bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/binding-ip.ts remote   # Cloudflare, ~1 min
 //
-// Expected: `binding` says "visitor", and no case says "FORGED" but `raw*` (what a Worker does to itself).
-// `remote` refuses while any `ember-bench-bip-*` Worker exists, uploads two and deletes both in a `finally`.
+// Two Workers (../workers/binding-ip.ts): `web` with the shipped handler, `echo` in the auth Worker's place. Two
+// visitors, three requests each: `usual` forges `x-real-ip`, `x-forwarded-for` and `true-client-ip`; `forger` also
+// `cf-connecting-ip`. `web` asks `echo` by three ways: `binding` (`fetch` is the service binding), `internet` (no
+// `fetch`), `mistaken` (a `fetch` that is no binding).
+//
+// THE RULES, written before the first remote run (`judge` below is them in code). Fail wins over undecided, and
+// undecided over pass.
+//
+// 1. `forged`: nobody chooses the address that the auth Worker sees.
+//    fail       any of the four headers is FORGED in `echo`, by any of the three ways, for any visitor; or `web` itself
+//               got a forged `cf-connecting-ip` from the edge.
+//    undecided  a way without an answer; the `usual` visitor not answered; or `control` (a forged `x-real-ip` that `web`
+//               itself sends over the binding) not seen as FORGED: then the probe cannot see a forgery.
+//    pass       otherwise. The edge may also refuse the `forger` before `web` runs (no `x-bip` header on a 4xx).
+// 2. `kept`: over the binding the auth Worker sees the visitor's address.
+//    fail       `binding` says anything but "visitor" for `cf-connecting-ip` in one answer: the README's "The visitor's
+//               address" and the option's comment are then wrong. No hole: the rate limits count all visitors as one.
+//    undecided  `web` was not given `request.cf` and a `cf-connecting-ip` by the edge, or there is no answer.
+//    pass       otherwise.
+// Told and not judged: whose address `internet` and `mistaken` arrive with (for the README), the `*Raw*` rows, `gzip`.
+// It is about workers.dev addresses of one account; two zones of an app's own are not tried.
+// `local` has no edge in front, so `forger` is not judged there: whatever Miniflare does with that header is its own.
+//
+// `remote` refuses while any `ember-bench-bip-*` Worker exists, uploads two, deletes both in a `finally` and lists the
+// account until none is left. It exits with 1 unless both rules pass and nothing is left.
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +37,7 @@ import { build } from "../../../../packages/cli/node_modules/esbuild/lib/main.js
 import { Miniflare, convertV4MiniflareOptions } from "../../../../packages/cli/node_modules/miniflare/dist/src/index.js";
 import { CfClient, resolveToken } from "../../../../packages/cli/src/deploy/cf.ts";
 import { workerForm } from "../../../../packages/cli/src/deploy/index.ts";
+import { FORGED, NAMES } from "../workers/binding-ip.ts";
 
 const MODE = process.argv[2];
 if (MODE !== "local" && MODE !== "remote") throw new Error("usage: binding-ip.ts local|remote");
@@ -22,24 +47,58 @@ const [WEB, ECHO] = ["web", "echo"].map((role) => `${PREFIX}${randomBytes(3).toS
 const DATE = "2026-10-01";
 // Between Workers of one account, `fetch` reaches a workers.dev address only as the public internet would.
 const FLAGS = ["global_fetch_strictly_public"];
-const bundle = await build({ entryPoints: [join(import.meta.dir, "../workers/binding-ip.ts")], bundle: true, format: "esm", target: "es2022", write: false, external: ["@tanstack/react-start/server"], define: { "process.env.NODE_ENV": '"production"' } });
+const bundle = await build({ stdin: { contents: 'export { default } from "../workers/binding-ip.ts";', resolveDir: import.meta.dir, loader: "ts" }, bundle: true, format: "esm", target: "es2022", write: false, external: ["@tanstack/react-start/server"], define: { "process.env.NODE_ENV": '"production"' } });
 // (`getToken` alone imports it, and it is not called here.)
 const CODE = bundle.outputFiles[0]!.text.replace('import("@tanstack/react-start/server")', "Promise.reject()");
 
-/** As a visitor who forges each header, but the one that the edge refuses to take. */
-async function ask(base: string): Promise<{ status: number; result: unknown }> {
-  const res = await fetch(base, { headers: { authorization: `Bearer ${TOKEN}`, "x-real-ip": "198.51.100.66", "x-forwarded-for": "198.51.100.66", "true-client-ip": "198.51.100.66" }, signal: AbortSignal.timeout(30_000) });
-  return { status: res.status, result: res.status === 200 ? await res.json() : null };
+type Way = Partial<Record<(typeof NAMES)[number], string>> & { status?: number; cf?: boolean };
+type Seen = Record<"asked" | "binding" | "internet" | "mistaken" | "control" | "bindingRaw" | "internetRaw" | "internetRawRealIp", Way> & { gzip: string };
+interface Asked {
+  visitor: "usual" | "forger";
+  status: number;
+  /** `web` ran. */
+  web: boolean;
+  seen: Seen | null;
+}
+async function ask(base: string, visitor: Asked["visitor"]): Promise<Asked> {
+  const names = NAMES.filter((n) => visitor === "forger" || n !== "cf-connecting-ip");
+  const res = await fetch(base, { headers: { authorization: `Bearer ${TOKEN}`, ...Object.fromEntries(names.map((n) => [n, FORGED])) }, signal: AbortSignal.timeout(30_000) }).catch(() => null);
+  const web = res?.headers.get("x-bip") === "web";
+  return { visitor, status: res?.status ?? 0, web, seen: web ? ((await res!.json()) as Seen) : null };
+}
+const WAYS = ["binding", "internet", "mistaken"] as const;
+const complete = (a: Asked) => !!a.seen && WAYS.every((w) => a.seen![w].status === undefined);
+async function rounds(base: string): Promise<Asked[]> {
+  const all: Asked[] = [];
+  for (let i = 0; i < 3; i++) for (const visitor of ["usual", "forger"] as const) all.push(await ask(base, visitor));
+  return all;
 }
 
-let out: { status: number; result: unknown };
+type Verdict = "pass" | "fail" | "undecided";
+/** The rules of the head of this file. */
+function judge(all: readonly Asked[]): { forged: Verdict; kept: Verdict } {
+  const judged = MODE === "local" ? all.filter((a) => a.visitor === "usual") : all;
+  const seen = judged.flatMap((a) => (a.seen ? [a.seen] : []));
+  const refused = (a: Asked) => a.visitor === "forger" && !a.web && a.status >= 400 && a.status < 500;
+  const forged = seen.some((s) => s.asked["cf-connecting-ip"] === "FORGED" || WAYS.some((w) => NAMES.some((n) => s[w][n] === "FORGED")));
+  const blind = !judged.length || judged.some((a) => !complete(a) && !refused(a)) || seen.some((s) => s.control["x-real-ip"] !== "FORGED");
+  const given = seen.filter((s) => s.asked.cf && s.asked["cf-connecting-ip"] !== "none" && s.binding.status === undefined);
+  const lost = given.some((s) => s.binding["cf-connecting-ip"] !== "visitor");
+  return {
+    forged: forged ? "fail" : blind ? "undecided" : "pass",
+    kept: lost ? "fail" : !given.length || given.length < seen.length || judged.some((a) => !a.seen && !refused(a)) ? "undecided" : "pass",
+  };
+}
+
+let out: Asked[] = [];
+let left: string[] = [];
 if (MODE === "local") {
   const one = (name: string, bindings: object, more: object = {}) => ({ name, modules: [{ type: "ESModule", path: "index.js", contents: CODE }], compatibilityDate: DATE, bindings, ...more });
   const echo = new Miniflare(convertV4MiniflareOptions({ workers: [one(ECHO, { ROLE: "echo" })], host: "127.0.0.1", port: 0 } as never));
   const ECHO_URL = (await echo.ready).origin;
   const web = new Miniflare(convertV4MiniflareOptions({ workers: [one(WEB, { ROLE: "web", TOKEN, ECHO_URL }, { serviceBindings: { ECHO } }), one(ECHO, { ROLE: "echo" })], host: "127.0.0.1", port: 0 } as never));
   try {
-    out = await ask((await web.ready).href);
+    out = await rounds((await web.ready).href);
   } finally {
     await Promise.all([web.dispose(), echo.dispose()]);
   }
@@ -63,18 +122,19 @@ if (MODE === "local") {
   try {
     await put(ECHO, [text("ROLE", "echo")]);
     await put(WEB, [text("ROLE", "web"), text("ECHO_URL", `https://${ECHO}.${subdomain}.workers.dev`), { type: "secret_text", name: "TOKEN", text: TOKEN }, { type: "service", name: "ECHO", service: ECHO }]);
-    const complete = (r: typeof out) => r.status === 200 && Object.values(r.result as Record<string, { status?: number }>).every((x) => !x?.status);
-    for (let i = 0; ; i++) {
-      out = await ask(`https://${WEB}.${subdomain}.workers.dev/`).catch(() => ({ status: 0, result: null }));
-      if (complete(out) || i >= 30) break; // a new workers.dev address takes a while to answer everywhere
-      await new Promise((r) => setTimeout(r, 2_000));
-    }
+    const base = `https://${WEB}.${subdomain}.workers.dev/`;
+    // (A new workers.dev address takes a while to answer everywhere.)
+    for (let i = 0; i < 30 && !complete(await ask(base, "usual")); i++) await new Promise((r) => setTimeout(r, 2_000));
+    out = await rounds(base);
   } finally {
     for (const name of [WEB, ECHO]) await cf.request("DELETE", `/workers/scripts/${name}?force=true`).catch((e: unknown) => console.error(String(e)));
-    console.log("left on the account:", await ours());
+    for (let i = 0; i < 5 && (left = await ours()).length; i++) await new Promise((r) => setTimeout(r, 2_000));
+    console.log("left on the account:", left);
   }
 }
-console.log(JSON.stringify(out, null, 2));
+const verdict = judge(out);
+console.log(JSON.stringify({ verdict, asked: out }, null, 2));
 const evidence = join(import.meta.dir, "../evidence");
 mkdirSync(evidence, { recursive: true });
-writeFileSync(join(evidence, `binding-ip${MODE === "local" ? "-local" : ""}.json`), `${JSON.stringify({ mode: MODE, at: new Date().toISOString(), compatibilityDate: DATE, ...out }, null, 2)}\n`);
+writeFileSync(join(evidence, `binding-ip${MODE === "local" ? "-local" : ""}.json`), `${JSON.stringify({ mode: MODE, at: new Date().toISOString(), compatibilityDate: DATE, verdict, left, asked: out }, null, 2)}\n`);
+if (left.length || Object.values(verdict).some((v) => v !== "pass")) process.exitCode = 1;

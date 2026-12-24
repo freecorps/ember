@@ -140,6 +140,17 @@ describe("the page that a token was given to is nobody else's", () => {
     await bare();
     expect(warn).toHaveBeenCalledTimes(1);
   });
+
+  it("without `keepTokenPrivate`, in production: over what was set before the token, but what is set after it wins", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("NODE_ENV", "production");
+    const before = await inPage(page(), async () => { await set("public, s-maxage=60"); await app().getToken(); }, false);
+    expect(Object.fromEntries(before.headers)).toEqual({ "cache-control": "private, no-store", "cdn-cache-control": "no-store", "cloudflare-cdn-cache-control": "no-store" });
+    // What the warning is about. (The CDNs' own two headers still say `no-store`.)
+    const after = await inPage(page(), async () => { await app().getToken(); await set("public, s-maxage=60"); }, false);
+    expect(Object.fromEntries(after.headers)).toEqual({ "cache-control": "public, s-maxage=60", "cdn-cache-control": "no-store", "cloudflare-cdn-cache-control": "no-store" });
+    warn.mockRestore();
+  });
 });
 
 describe("a session that only pages rendered on the server use", () => {

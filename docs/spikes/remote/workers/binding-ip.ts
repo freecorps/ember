@@ -5,8 +5,9 @@ import { emberAuthReactStart } from "../../../../packages/auth/src/react-start.t
 
 type Env = { ROLE: string; TOKEN: string; ECHO: { fetch(r: Request): Promise<Response> }; ECHO_URL: string };
 type Echo = { headers: Record<string, string>; cf: boolean };
-const NAMES = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for", "true-client-ip"];
-const FORGED = "198.51.100.66";
+/** The headers that say who a visitor is, and the address that the driver writes in each of them. */
+export const NAMES = ["cf-connecting-ip", "x-real-ip", "x-forwarded-for", "true-client-ip"] as const;
+export const FORGED = "198.51.100.66";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -17,9 +18,11 @@ export default {
     }
     if (request.headers.get("authorization") !== `Bearer ${env.TOKEN}`) return new Response(null, { status: 404 });
     const visitor = request.headers.get("cf-connecting-ip");
-    const whose = (ip: string | undefined) => (ip === undefined ? "none" : ip === visitor ? "visitor" : ip === FORGED ? "FORGED" : ip === "2a06:98c0:3600::103" ? "cloudflare" : "other");
-    const read = async (answer: Response) => {
-      if (answer.status !== 200) return { status: answer.status };
+    // (FORGED before "visitor": should the edge ever let the visitor's own header in, the two are the same.)
+    const whose = (ip: string | null | undefined) => (!ip ? "none" : ip.includes(FORGED) ? "FORGED" : ip === visitor ? "visitor" : ip === "2a06:98c0:3600::103" ? "cloudflare" : "other");
+    const read = async (asked: Promise<Response>) => {
+      const answer = await asked.catch(() => null);
+      if (answer?.status !== 200) return { status: answer?.status ?? 0 };
       const { headers, cf } = (await answer.json()) as Echo;
       return { ...Object.fromEntries(NAMES.map((n) => [n, whose(headers[n])])), cf };
     };
@@ -28,15 +31,21 @@ export default {
     const internet = emberAuthReactStart({ url: env.ECHO_URL });
     // The app says that its own `fetch` is a binding, and it is not.
     const mistaken = emberAuthReactStart({ url: env.ECHO_URL, fetch: (r) => fetch(r) });
-    return Response.json({
-      asked: { visitor: visitor !== null, cf: !!(request as { cf?: unknown }).cf, "x-real-ip": whose(request.headers.get("x-real-ip") ?? undefined) },
-      binding: await read(await binding.handler(auth())),
-      internet: await read(await internet.handler(auth())),
-      mistaken: await read(await mistaken.handler(auth())),
-      // Without the handler: what a Worker can make the next one see over the internet.
-      raw: await read(await fetch(`${env.ECHO_URL}/`, { headers: { "cf-connecting-ip": FORGED } })),
-      rawRealIp: await read(await fetch(`${env.ECHO_URL}/`, { headers: { "x-real-ip": FORGED } })),
-      gzip: await (await binding.handler(auth("/gzip"))).text(),
-    });
+    const forged = (name: string) => ({ headers: { [name]: FORGED } });
+    return Response.json(
+      {
+        asked: { ...Object.fromEntries(NAMES.map((n) => [n, whose(request.headers.get(n))])), cf: !!(request as { cf?: unknown }).cf },
+        binding: await read(binding.handler(auth())),
+        internet: await read(internet.handler(auth())),
+        mistaken: await read(mistaken.handler(auth())),
+        // Without the handler: what a Worker can make the next one see.
+        control: await read(env.ECHO.fetch(new Request("https://ember.internal/", forged("x-real-ip")))),
+        bindingRaw: await read(env.ECHO.fetch(new Request("https://ember.internal/", forged("cf-connecting-ip")))),
+        internetRaw: await read(fetch(`${env.ECHO_URL}/`, forged("cf-connecting-ip"))),
+        internetRawRealIp: await read(fetch(`${env.ECHO_URL}/`, forged("x-real-ip"))),
+        gzip: await (await binding.handler(auth("/gzip"))).text(),
+      },
+      { headers: { "x-bip": "web" } },
+    );
   },
 };

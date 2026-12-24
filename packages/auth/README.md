@@ -163,11 +163,17 @@ browser's own `/get-session` does (`authClient.useSession()`, which `EmberAuthPr
 - Over a service binding (`fetch` above), the handler sends on the `cf-connecting-ip` that Cloudflare's edge wrote on the
   visitor's request, and no address that the visitor could have written. Cloudflare's documentation says nothing of this
   header over a service binding; it does arrive on Miniflare. Check `session.ipAddress` once after your first deploy.
-- Without a binding, it is not sent, and all visitors count as one: 3 sign-ins per 10 s for everybody together. See
-  "Server-to-server callers" in [Better Auth plugins](#better-auth-plugins) for the ways out, and
-  [#723](https://github.com/freecorps/ember/issues/723). If your `fetch` goes over the internet instead of a binding, the
-  header is Cloudflare's to write ([its rules](https://developers.cloudflare.com/fundamentals/reference/http-headers/)):
-  the address may be wrong, never one that a visitor chose.
+- In every other case the handler sends no address: without `fetch`, and on a web server that is not behind Cloudflare's
+  edge itself (Node, say, where a request has no `cf`). Ember then sees one address for all visitors: over the internet,
+  that of the web app's server (for a Worker in another zone, by Cloudflare's docs, a fixed one of Cloudflare's), and over
+  a binding none. So **all visitors share one bucket per path**: 3 sign-ins per 10 s for everybody together, and one
+  visitor who keeps trying locks the others out. `session.ipAddress` and Turnstile's `remoteip` are not the visitor's
+  either. See "Server-to-server callers" in [Better Auth plugins](#better-auth-plugins) for the ways out, and
+  [#723](https://github.com/freecorps/ember/issues/723).
+- If your `fetch` goes over the internet instead of a binding, the header is Cloudflare's to write ([its
+  rules](https://developers.cloudflare.com/fundamentals/reference/http-headers/)): expect the shared bucket too.
+- The handler drops `x-real-ip`, `x-forwarded-*`, `forwarded` and every other `cf-*` header always. Inside one zone
+  Cloudflare makes a Worker's `cf-connecting-ip` out of the `x-real-ip` it sends, which would be the visitor's to choose.
 
 ## Better Auth's data in your functions
 
