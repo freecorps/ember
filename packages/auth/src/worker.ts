@@ -1291,6 +1291,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // sso (#408): a provider's accounts go with its row and a providerId in use is not taken again; N = 1 only.
       const sso = layout ? ssoGuardDropDDL() : ssoGuardDDL(this.options);
       // One `member` row per person and organization (#611), on every Auth shard: each holds its organizations' members.
+      // `migrate()` made them with the tables; here for a database whose tables are older than they are.
       const members = oneMemberDDL(this.options);
       // Session events (#235): the journal and its triggers only while the app subscribes (the runtime's outbox drops the
       // table of a subscription that ended).
@@ -1299,7 +1300,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       transaction(() => { for (const stmt of session) sql.exec(stmt); });
       if (user.length) transaction(() => { for (const stmt of user) sql.exec(stmt); });
       transaction(() => { for (const stmt of replica) sql.exec(stmt); });
-      transaction(() => { for (const stmt of [...sso, ...members]) sql.exec(stmt); });
+      transaction(() => { for (const stmt of sso) sql.exec(stmt); });
+      if (!triggersCurrent(sql, members)) transaction(() => { for (const stmt of members) sql.exec(stmt); });
     }
 
     /**
@@ -1690,6 +1692,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (row?.value === fp) return;
       this.#db.transaction(() => {
         this.applied = migrate(sql, this.options, opts);
+        // In the unit that makes (or rebuilds) `member`: no boot leaves that table without them (#611).
+        for (const stmt of oneMemberDDL(this.options)) sql.exec(stmt);
         sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('schema', ?)`, fp);
       });
     }
