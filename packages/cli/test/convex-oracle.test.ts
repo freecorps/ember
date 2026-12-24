@@ -1,6 +1,7 @@
 // The oracle of the codemod's tests itself: what a mutation undoes when one that it runs fails and it goes on.
 import { expect, test } from "vitest";
-import { app, compare, HEAD } from "./migrate-app.ts";
+import { oracle } from "./convex-oracle.ts";
+import { app, compare, HEAD, outcome } from "./migrate-app.ts";
 
 test("a mutation that fails undoes its own writes, and none of the one that runs it at the same time", async () => {
   const a = await app(
@@ -33,6 +34,13 @@ export const outer = mutation({ args: { id: v.id("docs") }, handler: async (ctx)
 } });
 `,
   );
-  const out = await compare(a, [{ fn: "outer", kind: "mutation" }]);
-  expect(out.outer!.original).toEqual([{ value: ["inner"] }, { value: ["inner"] }]);
+  // Only the oracle is asked. In Ember `later` stays async, with an item, and each call of it is refused; what it started goes on
+  // after that, and has no `ctx` to write with: a rejection that nothing awaits.
+  expect(a.r.findings.filter((f) => f.code === "async-handler").map((f) => f.message)).toEqual([expect.stringMatching(/^mutation later stays async because it calls .* without waiting for it/)]);
+  const original = await oracle(a.dir);
+  for (const subject of [undefined, "ana"]) {
+    const id = original.reset();
+    expect(await outcome(() => original.call("outer", { id }, subject))).toEqual({ value: ["inner"] });
+    expect(original.rows().audit).toEqual([expect.objectContaining({ by: "inner" })]);
+  }
 });
