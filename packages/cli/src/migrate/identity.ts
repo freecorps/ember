@@ -39,7 +39,7 @@ export function claimAdvice(field: string): string {
   if (IN_TOKEN.has(field)) return `read it as \`${read}\` (Ember's tokens have it already)`;
   if (field === "org") return `read it as \`${read}\` (Ember's tokens have the active organization there with Better Auth's \`organization()\` plugin)`;
   if (RESERVED.has(field)) return `an Ember identity has no \`${field}\`, and \`ember.claims\` cannot add that name: check something else, or return the value from \`ember.claims\` in ember/auth.config.ts under another name`;
-  return `add \`${field}\` to what \`ember.claims\` returns in ember/auth.config.ts, then read it as \`${read}\`. Only a JWT has it, not a session cookie or a session token, so refuse when it is missing`;
+  return `add \`${field}\` to what \`ember.claims\` returns in ember/auth.config.ts, then read it as \`${read}\`. Refuse when it is missing: a user may have none, and with \`remoteAuth\` only the origin's JWTs have it`;
 }
 
 /**

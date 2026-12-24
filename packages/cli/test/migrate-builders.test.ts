@@ -530,7 +530,7 @@ export const others = query({ args: {}, handler: async (ctx) => { const identity
     expect(a.text).toContain("!identity.claims?.emailVerified");
     // Each says which claim to add, and how to read it.
     const message = (start: string) => a.r.findings.find((f) => f.message.startsWith(`\`${start}\``))!.message;
-    expect(message("who.banned")).toMatch(/always passes or always fails until this is done: add `banned` to what `ember\.claims` returns in ember\/auth\.config\.ts, then read it as `identity\.claims\?\.banned`.*refuse when it is missing/);
+    expect(message("who.banned")).toMatch(/always passes or always fails until this is done: add `banned` to what `ember\.claims` returns in ember\/auth\.config\.ts, then read it as `identity\.claims\?\.banned`.*Refuse when it is missing/);
     expect(message("who!.nickname")).toMatch(/: use identity\.claims\?\.nickname$/);
     expect(message(`identity["https://a.test/role"]`)).toContain('read it as `identity.claims?.["https://a.test/role"]`');
     expect(message("identity.tokenIdentifier")).toMatch(/until this is done: use `\$\{identity\.issuer\}\|\$\{identity\.subject\}`$/);
