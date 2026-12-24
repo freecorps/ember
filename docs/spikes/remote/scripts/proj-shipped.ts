@@ -25,7 +25,7 @@ import { streamLogs, type TailEvent } from "../../../../packages/cli/src/logs.ts
 import { recordBookmark, restoreShard } from "../../../../packages/cli/src/restore.ts";
 
 const MODE = process.argv[2] ?? "";
-if (!["local", "remote", "destroy"].includes(MODE)) throw new Error("usage: proj-shipped.ts local|remote|destroy");
+if (!["local", "plan", "remote", "destroy"].includes(MODE)) throw new Error("usage: proj-shipped.ts local|plan|remote|destroy");
 const LOCAL = MODE === "local";
 const TMP = join(import.meta.dir, "../../../../packages/cli/.tmp");
 const STATE = join(TMP, "ember-bench-proj-state.json");
@@ -190,6 +190,7 @@ function writeProject(version: number) {
     if (account) cfg.account = account;
     cfg.metrics = { enabled: false };
     cfg.dashboard = false;
+    cfg.environments = { [ENV]: {} };
     writeFileSync(join(ROOT, "ember.json"), JSON.stringify(cfg, null, 2) + "\n");
     writeFileSync(join(ROOT, "ember/schema.ts"), SCHEMA);
     writeFileSync(join(ROOT, "ember/bench.ts"), APP);
@@ -552,6 +553,18 @@ if (LOCAL) {
   process.exit(passed() ? 0 : 1);
 }
 
+// The remote deploy's dry run: it reads the account and creates nothing.
+if (MODE === "plan") {
+  await connect();
+  writeProject(1);
+  try {
+    const r = await deploy(loadProject(ROOT), { env: ENV, adminToken: st.adminToken, registryName: REGISTRY, token, dryRun: true, log: (l) => say(`  deploy: ${l}`) });
+    say("the deploy's dry run went through:", { bindings: r.plan.metadata.bindings.length, resourcesOfThisRun: names(await listed(OURS)) });
+  } finally {
+    rmSync(ROOT, { recursive: true, force: true });
+  }
+  process.exit(0);
+}
 if (MODE === "destroy") process.exit((await teardown()) ? 0 : 1);
 
 // remote

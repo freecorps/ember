@@ -6,7 +6,7 @@ bucket, a notice to `global:main`, and `global:main`'s pull. So far it has run o
 run deploys a small Ember app with the CLI's own `deploy` and this branch's runtime, and asks whether that path does on
 Cloudflare what the design says.
 
-Driver and app: [`scripts/proj-shipped.ts`](scripts/proj-shipped.ts) (`local | remote | destroy`). Evidence:
+Driver and app: [`scripts/proj-shipped.ts`](scripts/proj-shipped.ts) (`local | plan | remote | destroy`). Evidence:
 `evidence/proj-shipped-r28*`.
 
 ## Plan (written before the run)
@@ -28,8 +28,8 @@ through the admin API, and one WebSocket subscriber watches the table. All data 
 | 5 | Idle: 75 s of quiet, then 5 minutes with no change | `global:main` commits nothing, and the tail shows no call of a projection. The tail must show events after the window, or the window proves nothing |
 
 **What question 3 does not promise.** `ember restore` restarts `global:main` at the bookmark and then finishes the restore, in a
-transaction that empties the table. Between the two the table is as it was at the bookmark, with the tenant
-(projections.md §2.1). The driver reads the table without a pause from before the restore, and the run records how many
+transaction that empties the table for good. Between the two, `global:main` starts with an empty table in the isolate that
+scheduled the restore; in another one the table is as it was at the bookmark, with the tenant (projections.md §2.1). The driver reads the table without a pause from before the restore, and the run records how many
 answers and pushes in that time had the tenant, the first and the last of them, and when the command returned.
 
 Reported, not gates: the lag's percentiles, the pages and rows a second in `global:main`, the notices in the tail, how
