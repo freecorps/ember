@@ -1162,3 +1162,40 @@ ${f(`const said: unknown[] = []; for (const k of [...ids, id]) { const w = watch
     expect(r.out).toMatch(/export const f = own\(\{ handler: async/);
   });
 });
+
+describe("a list of loads of a memo that is not async, whose failure is caught", () => {
+  const app = ({ test = "!all", block = "all = new Map(); byDb.set(ctx.db, all);", more = "", rates = "(await sure(ctx, id)).name" } = {}) => `type Run = { asked: Map<string, number>; isOpen: boolean };
+const byDb = new WeakMap<object, Map<string, Promise<unknown>>>();
+${more}function memo<T>(ctx: QueryCtx, run: Run, key: string, load: () => Promise<T>): Promise<T> {
+  let all = byDb.get(ctx.db);
+  if (${test}) { ${block} }
+  const there = all.get(key) as Promise<T> | undefined;
+  if (there) return there;
+  const p = load();
+  all.set(key, p);
+  return p;
+}
+const ratesOf = (ctx: QueryCtx, run: Run, id: ItemId) => memo(ctx, run, "rates:" + id, async () => ${rates});
+const classesOf = (ctx: QueryCtx, run: Run, id: ItemId) => memo(ctx, run, "classes:" + id, async () => { const d = (await ctx.db.get(id)) as Item | null; return d ? d.name : "none"; });
+async function both(ctx: QueryCtx, run: Run, id: ItemId) { const [r, c] = await Promise.all([ratesOf(ctx, run, id), classesOf(ctx, run, id)]); return r + c; }
+${f('const run: Run = { asked: new Map(), isOpen: false }; const said: string[] = []; for (const k of [...ids, id, ...ids]) { try { said.push(await both(ctx, run, k)); } catch (e) { said.push(String(e)); } await ctx.db.patch("items:b" as ItemId, { name: "late" }); await ctx.db.patch("items:c" as ItemId, { name: "later" }); } return said;')}`;
+  it.each<[string, string]>([
+    ["that makes its map when it is first asked", app()],
+    ["the same, asked by the memo", app({ test: "!all || !byDb.has(ctx.db)" })],
+    ["the same, in one statement each", app({ test: "all === undefined", block: "const made = new Map<string, Promise<unknown>>(); byDb.set(ctx.db, made); all = made;" })],
+  ])("%s: `runAll`", async (_, source) => {
+    const out = await converts(source, /in Convex `\S+` keeps the failed load/);
+    expect(out).toContain("runAll([() => ratesOf(ctx, run, id), () => classesOf(ctx, run, id)])");
+  });
+  // (What a load reads after its first step, the start of every element has put there in Convex. After `runAll`'s first, only its own.)
+  const SEEN = "const seen = new WeakMap<object, string[]>();\n";
+  it.each<[string, string, RegExp]>([
+    ["and puts in another map what a load reads", app({ block: "all = new Map(); byDb.set(ctx.db, all); run.asked.set(key, 1);", rates: "(await sure(ctx, id)).name + run.asked.size" }), /an element changes `run: Run`/],
+    ["and adds to a list", app({ more: SEEN, block: "all = new Map(); byDb.set(ctx.db, all); seen.get(ctx.db)!.push(key);" }), /an element changes `seen = /],
+    ["by a function of the app", app({ more: 'const made = (key: string) => { if (key.endsWith("x")) throw new Error("no " + key); return new Map<string, Promise<unknown>>(); };\n', block: "all = made(key); byDb.set(ctx.db, all);" }), /an element may throw before it is a Promise/],
+    ["where what an earlier load changes says so", app({ test: "!all || run.isOpen", rates: "{ const d = await sure(ctx, id); run.isOpen = true; return d.name; }" }), /what `run: Run` \(a\.ts:\d+\) does is not known/],
+    ["or fails", app({ block: 'if (key === "rates:items:x") throw new Error("no"); all = new Map(); byDb.set(ctx.db, all);' }), /an element may throw before it is a Promise/],
+  ])("%s: stays", (_, source, why) => {
+    stays(source, why);
+  });
+});

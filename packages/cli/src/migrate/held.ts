@@ -1339,6 +1339,7 @@ export class Held {
         // (`if (hit) return hit;`)
         const then = ts.isIfStatement(y) && !y.elseStatement ? y.thenStatement : undefined;
         const back = then && ts.isBlock(then) ? (then.statements.length === 1 ? then.statements[0] : undefined) : then;
+        if (ts.isIfStatement(y) && !y.elseStatement && this.a.total.ends(y) && this.isOfCache(y)) return undefined;
         return back && ts.isReturnStatement(back) && back.expression ? (quiet((y as ts.IfStatement).expression) ?? to(back.expression)) : y;
       };
       return first(n.body.statements.slice(0, -1), (y) => step(y as ts.Statement)) ?? to(last.expression);
@@ -1368,6 +1369,18 @@ export class Held {
     const f = this.a.functionOf(callee);
     const fns = f ? [f] : this.a.handedTo(callee);
     return fns?.length ? (first(x.arguments, plain) ?? first(fns, to)) : x;
+  }
+  /**
+   * `if (!all) { all = new Map(); memos.set(ctx.db, all); }`: names of the function, a ctx, and what is asked or put in a cache whose
+   * every use is known. Nothing else: the loads of the elements before it have ended by then, which in Convex had only started, so
+   * what they change must not be read there, and they must not miss what is put there.
+   */
+  private isOfCache(n: ts.Node): boolean {
+    if (ts.isCallExpression(n)) return !!this.a.caches.usedBy(n) && n.arguments.every((y) => this.isOfCache(y));
+    if (ts.isPropertyAccessExpression(n)) return !!this.a.ctxPath(n);
+    const d = ts.isIdentifier(n) ? this.a.declOf(n) : undefined;
+    if (d && this.a.inProject(d) && fnOf(d) !== fnOf(n)) return false;
+    return !ts.forEachChild(n, (y) => (ts.isTypeNode(y) ? false : !this.isOfCache(y)));
   }
   /** `(q) => q.eq("ownerId", id)`: what in it may throw. */
   private asksOf(f: FnNode): ts.Node | undefined {
@@ -1403,13 +1416,9 @@ export class Held {
     if (ts.isBinaryExpression(x) && (LOGICAL.has(x.operatorToken.kind) || SAME.has(x.operatorToken.kind) || (CALCULATES.has(x.operatorToken.kind) && this.isPrimitive(x.left) && this.isPrimitive(x.right)))) return parts([x.left, x.right]);
     if (ts.isCallExpression(x) && !x.arguments.length && x.expression.getText() === "Date.now") return undefined;
     // (`kinds.has("loan")` of a `Set` or a `Map`, in an app where nothing else has a `has`.)
-    const callee = ts.isCallExpression(x) && !x.questionDotToken ? x.expression : undefined;
-    if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "has" && !callee.questionDotToken && this.isThere(callee.expression) && this.isOfSets(callee.expression) && !this.a.callers.records.membersOf("has").length) return parts([callee.expression, ...(x as ts.CallExpression).arguments]);
+    const callee = ts.isCallExpression(x) ? x.expression : undefined;
+    if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "has" && this.isThere(callee.expression) && this.a.total.isOfSets(x as ts.CallExpression)) return parts([callee.expression, ...(x as ts.CallExpression).arguments]);
     return x;
-  }
-  private isOfSets(e: ts.Expression): boolean {
-    const t = this.a.checker.getTypeAtLocation(e);
-    return (t.isUnion() ? t.types : [t]).every((p) => /^(Readonly)?(Set|Map)$/.test(p.symbol?.name ?? "") && !!p.symbol.declarations?.some((d) => this.a.program.isSourceFileDefaultLibrary(d.getSourceFile())));
   }
   /** Whether `e` is there to have a member read, by its type, and none that it only claims (`x!`, `x as T`, `xs[i]`). */
   private isThere(e: ts.Expression): boolean {
