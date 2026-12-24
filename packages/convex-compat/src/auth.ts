@@ -86,7 +86,8 @@ export function ConvexProviderWithAuth({
   );
 }
 
-function Effect({ run, deps }: { run: () => (() => void) | undefined; deps: unknown[] }) {
+/** An effect with a place among the children: effects run in their order. */
+export function Effect({ run, deps }: { run: () => (() => void) | void; deps: unknown[] }) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(run, deps);
   return null;

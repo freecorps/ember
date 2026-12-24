@@ -16,6 +16,8 @@ import { isAsync, isFnNode, isTypeOnly, keyOf, skipOuter, type Analysis, type Fn
 import { envWrites, loadedBy, outer, quiet, type OptionsPath, type Problem, sharedPackage, writeOf } from "./auth-path.ts";
 import { Edits, reindent } from "./edits.ts";
 
+/** What a page on another origin than Ember's can do (#729): said of `crossDomain()` and of `registerRoutes`. */
+export const OTHER_ORIGIN = "From a page on another origin a browser refuses the answers of Ember's HTTP API: signing in and all of `/api/auth/*`, actions, and calls of an HTTP client. `trustedOrigins` does not change that: it only says which origins Better Auth takes requests from. Queries and mutations go over the WebSocket and work. Serve Ember from the page's own origin (`/api/*` and `/ws` of its domain, or a proxy), or let the web app's server call it: `@freecorps/ember-auth/react-start` serves `/api/auth/*` on TanStack Start, and an action can go through a function of that server";
 export const BETTER_AUTH_PKG = /^@convex-dev\/better-auth(\/|$)/;
 const CONVEX = /^convex(-helpers|-test)?(\/|$)/;
 
@@ -484,7 +486,8 @@ export class AuthConfigWriter {
     if (imp && BETTER_AUTH_PKG.test(imp.module)) {
       if (!here) return true;
       if (imp.name === "convex") this.convexPlugin(el, call!, made!.changes, maybe || !!made!.maybe);
-      else this.dropped.push({ node: el, message: `the \`${imp.name}()\` plugin left out of ember/auth.config.ts: ${imp.name === "crossDomain" ? "Ember's client sends a bearer token, so another origin needs only `trustedOrigins`" : "Ember signs the JWT of `ctx.auth` itself"}` });
+      else if (imp.name === "crossDomain") this.review.push({ node: el, message: `the \`crossDomain()\` plugin left out of ember/auth.config.ts: Ember has none. ${OTHER_ORIGIN}` });
+      else this.dropped.push({ node: el, message: `the \`${imp.name}()\` plugin left out of ember/auth.config.ts: Ember signs the JWT of \`ctx.auth\` itself` });
       this.drop(el);
       return true;
     }

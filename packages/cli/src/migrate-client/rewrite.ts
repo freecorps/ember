@@ -4,7 +4,7 @@
 import ts from "typescript";
 import { compatModule, type Native, nativeOf } from "./native.ts";
 import { moduleOf, type Resolver, type Through } from "./find.ts";
-import { BACKEND, CLIENT_MODULES, isConvex, isHarness, LEFT, MODULES, NAME_HINTS, packageOf } from "./names.ts";
+import { BACKEND, CLIENT_MODULES, GUARD, GUARD_MODULE, isConvex, isHarness, LEFT, MODULES, NAME_HINTS, packageOf, START } from "./names.ts";
 
 export type Severity = "manual" | "review";
 export interface Finding {
@@ -37,6 +37,10 @@ export interface FileResult {
   harness: boolean;
   /** It imports a client of Convex's. */
   client: boolean;
+  /** The line that imports `convexBetterAuthReactStart`, Convex's or the compat package's. */
+  start?: number;
+  /** It uses `keepTokenPrivate`, no test does. Where it uses it is not looked at (`src/start.ts`, the first middleware). */
+  guards: boolean;
   /** The first line that imports from Convex or from the functions. */
   line: number;
   /** Packages that work with Convex's own client, with the line that imports each. */
@@ -192,6 +196,26 @@ function usesOf(sf: ts.SourceFile): { uses: Use[]; computed: ts.Node[] } {
   return { uses, computed };
 }
 
+/** Whether `keepTokenPrivate` is imported, from Ember's module or one of the app's that hands it on, and then used. */
+function usesGuard(sf: ts.SourceFile): boolean {
+  const locals = new Set<string>();
+  let used = false;
+  for (const n of sf.statements) {
+    const c = ts.isImportDeclaration(n) && !n.importClause?.isTypeOnly ? n.importClause?.namedBindings : undefined;
+    if (!c) continue;
+    if (ts.isNamedImports(c)) for (const e of c.elements) if (!e.isTypeOnly && (e.propertyName ?? e.name).text === GUARD) locals.add(e.name.text);
+    // (Taken whole and handed on, `guardOf(start)`: it may be.)
+    if (ts.isNamespaceImport(c) && (n as ts.ImportDeclaration).moduleSpecifier.getText(sf).slice(1, -1) === GUARD_MODULE) used ||= namespaceNames(c.name)?.includes(GUARD) ?? true;
+  }
+  const visit = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isTypeNode(n)) return;
+    if (ts.isIdentifier(n) && locals.has(n.text) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n)) used = true;
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return used;
+}
+
 export interface Context {
   resolver: Resolver;
   /** `module:function` (`files:generateUploadUrl`) of the functions that give an upload's address. */
@@ -209,7 +233,7 @@ const CLIENTS = new Set(["ConvexReactClient", "ConvexHttpClient", "ConvexClient"
 
 export function rewriteFile(file: string, source: string, cx: Context): FileResult {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, /\.[cm]?tsx?$/.test(file) ? (file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS) : ts.ScriptKind.JSX);
-  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), ours: false, needs: new Set(), through: [], imports: [], harness: false, client: false, line: 1, wrappers: new Map() };
+  const r: FileResult = { edits: [], findings: [], moved: new Set(), stayed: new Set(), ours: false, needs: new Set(), through: [], imports: [], harness: false, client: false, guards: false, line: 1, wrappers: new Map() };
   const find = (n: ts.Node, severity: Severity, code: string, message: string) => {
     const line = sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
     if (!r.findings.some((f) => f.line === line && f.code === code && f.message === message)) r.findings.push({ line, severity, code, message });
@@ -228,6 +252,11 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
   r.imports = known.flatMap((u) => (u.resolved !== undefined && u.module === undefined && !/[/\\]node_modules[/\\]/.test(u.resolved) ? [u.resolved] : []));
   r.harness = known.some((u) => isHarness(u.specifier) || (u.module !== undefined && cx.harnesses.has(moduleOf(u.resolved!))));
   r.client = known.some((u) => u.theirs && CLIENT_MODULES.has(u.specifier));
+  const reactStart = "@convex-dev/better-auth/react-start";
+  // (`open`: taken whole, as `make(start)` or `export *`. The name may be among what is used.)
+  const start = known.find((u) => !u.mock && (u.names.includes(START) ? u.theirs || u.specifier === MODULES[reactStart]!.to : !!u.open && ((u.theirs && u.specifier === reactStart) || u.specifier === MODULES[reactStart]!.to)));
+  if (start) r.start = sf.getLineAndCharacterOfPosition(start.node.getStart(sf)).line + 1;
+  r.guards = !/\.(test|spec)\.\w+$|[/\\]__tests__[/\\]/.test(file) && usesGuard(sf);
   const first = known.find((u) => u.theirs || u.module !== undefined || isHarness(u.specifier));
   if (first) r.line = sf.getLineAndCharacterOfPosition(first.node.getStart(sf)).line + 1;
   /** Goes on using it: its types and its stylesheets hold no client. */

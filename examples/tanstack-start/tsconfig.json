@@ -8,7 +8,8 @@
     "types": ["vite/client", "node"]
   },
   "include": ["ember", "src", "test", "vite.config.ts"],
-  // (Added to the app's own routes by test/app.ts: this project's route tree does not have them.)
-  "exclude": ["test/routes"],
+  // (Added to the app's own routes by test/app.ts: this project's route tree does not have them. The app in Convex's form
+  // is checked by its own test.)
+  "exclude": ["test/routes", "test/convex"],
   "references": [{ "path": "../../packages/client" }, { "path": "../../packages/auth" }, { "path": "../../packages/react" }, { "path": "../../packages/react-query" }, { "path": "../../packages/server" }, { "path": "../../packages/cli" }]
 }
