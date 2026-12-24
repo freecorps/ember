@@ -32,6 +32,7 @@ import {
   type AnyDataModel,
   type FunctionReference,
   type GenericDataModel,
+  type AppClaims,
   type MutationCtx,
   type RegisteredMutation,
 } from "@freecorps/ember-server";
@@ -82,7 +83,7 @@ export interface MigrationDef<DM extends GenericDataModel, T extends keyof DM & 
    * write through `ctx.db` (any table). Synchronous, like any mutation. Throwing stops the migration at this batch
    * (status `failed`, nothing of the batch written); `start` again resumes from it.
    */
-  migrateOne: (ctx: MutationCtx<DM>, doc: Doc<DM, T>) => MigrationPatch<Doc<DM, T>> | void | undefined | null;
+  migrateOne: (ctx: MutationCtx<DM, AppClaims>, doc: Doc<DM, T>) => MigrationPatch<Doc<DM, T>> | void | undefined | null;
 }
 
 /** Mutation/query ctx: `ctx.run*` returns values (same transaction). */

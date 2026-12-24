@@ -174,7 +174,8 @@ to: in convex-helpers a write through the plain `ctx.db` fires none, in Ember ev
 
 One trap: a trigger that reads a field the builder added (`triggers.wrapDB({ ...ctx, viewer })`, then `ctx.viewer` in the trigger).
 Ember's triggers also run in jobs and dashboard edits, and get a plain `TriggerCtx`. Such a trigger is converted to **throw**, not to
-read `undefined`, until it is rewritten. A value that needs nothing of the call becomes a slot
+read `undefined`, until it is rewritten (`if (true as boolean) throw …`: a plain `throw` would leave the rest unreachable, where
+TypeScript does not narrow `change` by its `operation`). A value that needs nothing of the call becomes a slot
 (§3). One read from it, such as `viewer`, does not: the trigger reads it itself (`ctx.auth`), or the builder puts it in a slot by hand.
 
 The same for who is calling: a trigger gets the `auth` of the `ctx` that was wrapped, and in Ember always the one of who calls. When the app may have put another there (`ctx.auth = system`, `wrapDB({ ...ctx, auth })`, a helper whose callers are not all seen) and the trigger uses `ctx.auth`, the trigger refuses, with a manual item.
