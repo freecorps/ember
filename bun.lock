@@ -608,6 +608,10 @@
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
       },
+      "devDependencies": {
+        "@freecorps/ember-testing": "workspace:*",
+        "esbuild": "0.28.2",
+      },
     },
     "packages/react": {
       "name": "@freecorps/ember-react",
@@ -781,6 +785,7 @@
         "@cloudflare/workers-types": "^5.20261104.1",
         "@freecorps/ember-runtime": "workspace:*",
         "@freecorps/ember-testing": "workspace:*",
+        "esbuild": "0.28.2",
         "wrangler": "^4.157.0",
       },
     },

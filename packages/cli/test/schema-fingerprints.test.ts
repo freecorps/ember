@@ -17,6 +17,9 @@
 // (no DDL), `uploads` has the aggregate `count_by_status`, and the table `uploadTotals` is new.
 // #248 (slice 1b) re-recorded it (hash and DDL) on purpose: the table `inviteLinks` and its two indexes are new; the
 // other tables' manifests and DDL are byte-identical, in the same order.
+// #239 (slice 1) re-recorded only the hash of `components/workpool`: `work.convex` and `work.delayed`, optional objects in
+// `_json` that only items of the `/convex` entry have (DDL unchanged, the plan is `noop`s; the way back too, while no row
+// has them: packages/workpool/test/rollback.test.ts).
 // #239 (slice 2) re-recorded `components/migrations` (hash and DDL) on purpose: the optional fields `chain` (in `_json`)
 // and `paused` (a column), which only migrations of `/convex` have; the migration from the previous schema is one
 // `addColumn paused`, and every other field and both indexes are as they were (`packages/migrations/test/rollback.test.ts`).

@@ -28,7 +28,7 @@ const SAFE: ReadonlyArray<readonly [name: string, pre: string, files?: Files, im
 const BACK: Files = {
   ...BOXES,
   "../node_modules/boxes/index.js": `${BOXES["../node_modules/boxes/index.js"]}let named;
-export const onNamed = (o) => { named = o; hits.push(o); };
+export const onItem = (o) => { named = o; hits.push(o); };
 export const lastNamed = () => named;
 export const keepNamed = (o) => { hits.push(o); return o; };
 export const made = (fn) => fn();
@@ -51,7 +51,7 @@ export const slow = { promised: async (c) => named, later: async (c) => named, l
 export const onText = (o) => { hits.push(o); };
 `,
   "../node_modules/boxes/index.d.ts": `${BOXES["../node_modules/boxes/index.d.ts"]}export interface Named { name: string }
-export declare function onNamed(o: Named): void;
+export declare function onItem(o: Named): void;
 export declare function lastNamed(): Named;
 export declare function keepNamed(o: Named): Named;
 export declare function made<T>(fn: () => T): T;
@@ -83,6 +83,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
     "any key": [used(`markAny(ctx, "x");`), BOXES, boxes("markAny")],
     "an object to put it in": [used(`const out: any = {}; fill(ctx, out); out.c[K]?.add("x");`), BOXES, boxes("fill")],
     "an object of the package": [used(`limiter.limit(ctx, "x");`, `const use = (l: any) => { l.on((c: any) => { c[K]?.add("p"); }); };\nuse(limiter);`), BOXES, boxes("limiter")],
+    "a name, given to another package with a function": [used("meter.limit(ctx, name);", `const name = "x";\nconst meter = new Meter();\nonNamed(name, (c: any) => { c[K]?.add("p"); });`), BOXES, `${boxes("onNamed")}import { Meter } from "meters";\n`, true],
     "an object that holds one": [used(`deps.own.limit(ctx, "x");`, `const deps = { own: new Limiter({}) };\ndeps.own.on((c: any) => { c[K]?.add("p"); });`), BOXES, boxes("Limiter")],
   },
   "options with a callback, by a type of the package": Object.fromEntries(
@@ -159,9 +160,9 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["by a callback that has it", "put(made(() => o));\nonHit(o);"],
         ["by a callback that has it in a literal", "put(made(() => ({ inner: o })).inner);\nonHit(o);"],
         ["by one it made with it", "const held = new Box(o);\nput(held.get());\nonHit(o);"],
-        ["later, by another call", "onNamed(o);\nput(lastNamed());\nonHit(o);"],
+        ["later, by another call", "onItem(o);\nput(lastNamed());\nonHit(o);"],
         ["that was made in place", "put(keepNamed({ name: \"a\" }));"],
-        ["that was made in place, later", "onNamed({ name: \"a\" });\nput(lastNamed());"],
+        ["that was made in place, later", "onItem({ name: \"a\" });\nput(lastNamed());"],
         ["and nothing is put on it", "const { name } = wrap(o);\nonHit(o);\nexport const said = name + wrap(o).name;", true],
         // (By a type of its own, that what it was given has not.)
         ["with more on it", "add(o);\nObject.assign(last(), HOOK);"],
@@ -184,7 +185,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
             ["in a `Map`", "(await slow.map(ctx)).get(\"a\")!"],
             ["in a `Set`", "[...(await slow.set(ctx))][0]!"],
           ] as const
-        ).map(([name, got]) => [`by a call with the \`ctx\`: ${name}`, `onNamed(o);\nexport const late = async (ctx: MutationCtx) => { put(${got}); };`] as [string, string]),
+        ).map(([name, got]) => [`by a call with the \`ctx\`: ${name}`, `onItem(o);\nexport const late = async (ctx: MutationCtx) => { put(${got}); };`] as [string, string]),
         ["by a call with the `ctx`, that has another type", "export const take = async (ctx: MutationCtx) => { const got = limiter.limit(ctx, \"a\"); return got; };", true],
       ] as Array<[string, string, true?]>
     ).map(([name, pre, same]) => [
@@ -192,7 +193,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       [
         used(`hit(ctx, "x");`, `const HOOK = { onHit: (c: any) => { c[K]?.add("p"); } };\nconst put = (x: { onHit?: (c: any) => void }): void => { x.onHit = HOOK.onHit; };\nconst o = { name: "a" };\n${pre}`),
         BACK,
-        boxes("add, box, Box, defaults, dict, find, hit, keepNamed, last, lastNamed, limiter, made, onHit, onNamed, placed, registry, settings, slow, use, wrap"),
+        boxes("add, box, Box, defaults, dict, find, hit, keepNamed, last, lastNamed, limiter, made, onHit, onItem, placed, registry, settings, slow, use, wrap"),
         same,
       ],
     ]),
@@ -221,6 +222,20 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["calls a function that does", "(doc: any) => bodyOf(doc)", true],
         ["is a function that does", "bodyOf", true],
         ["has a type", "(doc: { body: string }) => doc.body.length", true],
+        ["ranks them by a constant", "(doc: any) => RANK[doc.kind] ?? 0", true],
+        ["ranks them by a constant with no type", "(doc: any) => PLACE[doc.kind] ?? 0", true],
+        ["ranks them by a list", "(doc: any) => ORDER[doc._creationTime] ?? \"z\"", true],
+        ["finds a function by a computed key", "(doc: any) => { (OWN as any)[\"p\" + \"ut\"](doc); return 1; }"],
+        ["keeps it in each of a list outside", "(doc: any) => { lists.forEach((s) => { s.last = doc; }); return 1; }"],
+        ["gives each of a list outside to what may be a function", "(_: any) => { made.forEach(later); return 1; }"],
+        ["gives each of a list outside to a member that may be one", "(_: any) => { made.forEach(OWN2.put); return 1; }"],
+        ["gives each of a list outside to what it was given", "(doc: any) => { lists.forEach(doc.each); return 1; }"],
+        ["keeps it in a member of what is outside", "(doc: any) => { const s: any = store.inner; s.kept = doc; return 1; }"],
+        ["keeps it in a member, by its text", "(doc: any) => { const s: any = store[\"inner\"]; s.kept = doc; return 1; }"],
+        ["keeps it in what a constant got later", "(doc: any) => { const s: any = LATER[doc.kind ?? \"a\"]; s.kept = doc; return 1; }"],
+        ["keeps it in what a constant was assigned", "(doc: any) => { const s: any = GIVEN[doc.kind ?? \"a\"]; s.kept = doc; return 1; }"],
+        ["keeps it in what a constant has by a cast", "(doc: any) => { const s: any = CAST[doc.kind ?? \"a\"]; s.kept = doc; return 1; }"],
+        ["keeps it in a member of what a constant with no type has", "(doc: any) => { const s: any = STORED[doc.kind ?? \"a\"]; s.kept = doc; return 1; }"],
         ["reads the key", "(doc: any) => { doc.touched?.add(\"p\"); return 1; }"],
         ["reads it deeper", "(doc: any) => { doc.a?.b?.touched?.add(\"p\"); return 1; }"],
         ["takes it out", "({ touched }: any) => { touched?.add(\"p\"); return 1; }"],
@@ -238,7 +253,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       ] as Array<[string, string, true?]>
     ).map(([name, fn, same]) => [
       name,
-      [used(`tree.leak(ctx, { a: 1 } as any);`.replace("leak", same ? "insert" : "leak"), `const bodyOf = (doc: any) => doc.body?.length ?? 0;\nconst put = (c: any): void => { c[K]?.add("p"); };\nconst TOOLS = new Map([["put", put]]);\nlet last: any;\nconst all: any[] = [];\nconst store: any = {};\nconst stores = new Map([["a", store]]);\nconst tree = new Tree({}, { sortKey: ${fn} });`).replace("{ a: 1 } as any", same ? `{ body: "x", kind: "b", _creationTime: 1 }` : `"x"`), BOXES, boxes("Tree"), same],
+      [used(`tree.leak(ctx, { a: 1 } as any);`.replace("leak", same ? "insert" : "leak"), `const bodyOf = (doc: any) => doc.body?.length ?? 0;\nconst put = (c: any): void => { c[K]?.add("p"); };\nconst TOOLS = new Map([["put", put]]);\nlet last: any;\nconst all: any[] = [];\nconst store: any = { inner: {} };\nconst lists: any[] = [store];\nconst made: any[] = [];\nlet later: any = put;\nconst OWN = { put };\nconst OWN2: any = OWN;\nconst RANK: Record<string, number> = { a: 1, b: 2 };\nconst PLACE = { a: 1, b: 2 };\nconst STORED = { a: store };\nconst ORDER = ["x", "y"] as const;\nconst LATER: Record<string, number> = { a: 1 };\nLATER.a = store;\nconst GIVEN: Record<string, number> = { a: 1 };\nObject.assign(GIVEN, { a: store });\nconst CAST: Record<string, number> = { a: store as unknown as number };\nconst stores = new Map([["a", store]]);\nconst tree = new Tree({}, { sortKey: ${fn} });`).replace("{ a: 1 } as any", same ? `{ body: "x", kind: "b", _creationTime: 1 }` : `"x"`), BOXES, boxes("Tree"), same],
     ]),
   ),
   "a function of the app in options whose type does not say": Object.fromEntries(

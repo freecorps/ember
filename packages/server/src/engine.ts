@@ -1414,6 +1414,11 @@ class EngineImpl implements Engine {
       }
       return out;
     };
+    /** The fields as the commit's change keeps them: the handler may change its objects after it wrote them. */
+    const ownFields = (fields: Record<string, unknown>): Record<string, unknown> => {
+      for (const k in fields) if (typeof fields[k] === "object") fields[k] = handOver(fields[k]);
+      return fields;
+    };
     /** Checks a document about to be written; returns its encoded size (`bytesWritten` counts it when it is written). */
     const checkDoc = (t: ReturnType<EngineImpl["table"]>, fields: Record<string, unknown>): number => {
       if (t.e2ee) {
@@ -1602,13 +1607,13 @@ class EngineImpl implements Engine {
           }
           keys.push(k);
           if (x === undefined) delete fields[k];
-          else fields[k] = x;
+          else fields[k] = handOver(x);
           continue;
         }
         // Never "__proto__" here (it starts with "_", refused above): `fields[k] = x` sets an own field.
         keys.push(k);
         if (x === undefined) delete fields[k];
-        else fields[k] = x;
+        else fields[k] = handOver(x);
       }
       const size = checkDoc(cur.t, fields);
       const doc = normalize(cur.t, before._id, before._creationTime, fields);
@@ -1652,7 +1657,7 @@ class EngineImpl implements Engine {
       }
     };
     const replaceRaw = (cur: NonNullable<ReturnType<typeof getRaw>>, id: string, value: unknown): void => {
-      const fields = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.t.e2ee)).filter(([, x]) => x !== undefined));
+      const fields = ownFields(Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.t.e2ee)).filter(([, x]) => x !== undefined)));
       const size = checkDoc(cur.t, fields);
       const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
       const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));
@@ -1677,7 +1682,7 @@ class EngineImpl implements Engine {
           // The encoded size of the document written (`checkDoc`'s, for `bytesWritten`).
           let size = 0;
           const fieldsOf = (x: unknown) => {
-            const f = checkFields(x, undefined, t.e2ee);
+            const f = ownFields(checkFields(x, undefined, t.e2ee));
             size = checkDoc(t, f);
             return f;
           };
@@ -1918,7 +1923,8 @@ class EngineImpl implements Engine {
     const memo = opts?.nested;
     let value: unknown;
     try {
-      value = this.query(fnName, fn, args, { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo }, phase);
+      // (A copy: the caller runs a subscription again with these, and they are the memo's key below.)
+      value = this.query(fnName, fn, handOver(args), { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo }, phase);
     } finally {
       tx.ended = fnName;
     }
@@ -1994,7 +2000,7 @@ class EngineImpl implements Engine {
     if (component) c.component = component;
     // `authorize` first (nested calls run it too): the caller's access, then the handler (PLAN §4, shared results).
     if (fn.authorize && phase !== "handler") {
-      const ok = deterministicSection("authorize", fnName, () => fn.authorize!(c, args ?? {}));
+      const ok = deterministicSection("authorize", fnName, () => fn.authorize!(c, phase === undefined ? handOver(args ?? {}) : (args ?? {})));
       if (isThenable(ok)) {
         Promise.resolve(ok).catch(() => {});
         throw new EmberError("AsyncHandler", `Query ${fnName} has an async authorize: it must be synchronous`);
@@ -2022,7 +2028,7 @@ class EngineImpl implements Engine {
 
   private nestedQuery(name: string, fn: AnyRegisteredFunction, args: unknown, st: Parameters<EngineImpl["query"]>[3], memo: NestedQueryMemo): unknown {
     const inner = { ...st, depth: st.depth + 1 };
-    if (gated(fn)) this.query(name, fn, (args = handOver(args)), inner, "authorize");
+    if (gated(fn)) this.query(name, fn, handOver(args), inner, "authorize");
     const key = NestedQueryMemo.key(name, args);
     const hit = memo.get(key);
     if (hit && hit.relied.every((c) => st.vouched?.includes(c))) {
@@ -2040,7 +2046,7 @@ class EngineImpl implements Engine {
     const from = st.tx.readSet ? st.tx.readSet.length : 0;
     let value: unknown;
     try {
-      value = this.query(name, fn, gated(fn) ? args : handOver(args), { ...inner, track, touched, relied }, gated(fn) ? "handler" : undefined);
+      value = this.query(name, fn, handOver(args), { ...inner, track, touched, relied }, gated(fn) ? "handler" : undefined);
       value = handOver(value, track.read || st.track?.read);
     } finally {
       // What the nested run read is the caller's too.
@@ -2056,6 +2062,7 @@ class EngineImpl implements Engine {
   runMutation(name: FnArg, args: unknown = {}, ctx: AuthCtx = ANON, opts?: { lateCtx?: () => boolean }): MutationResult {
     this.ensureMigrated();
     const { name: fnName, fn } = this.resolve(name, "mutation");
+    // (`args` as given, not a copy: it runs once, and a member that is `undefined` keeps its meaning. The shard runs batches.)
     return this.driver.transaction(() => this.mutate(fnName, fn, args, ctx, opts?.lateCtx));
   }
 
@@ -2092,6 +2099,14 @@ class EngineImpl implements Engine {
   /** Bytes read, written and given to scheduled functions by the mutations of the batch that is running (`upTo`). */
   private batchBytes = 0;
 
+  /**
+   * What an item of a batch runs with: a copy. The batch may run again (one failed, or the runtime's commit did), and who gave
+   * the item goes on with it after the run (a due batch's ids, the row of an inbox), also when it is alone.
+   */
+  private argsOf(item: MutationBatchItem): unknown {
+    return handOver(item.args);
+  }
+
   /** `run` for each item, in order, until they have used `maxBytes` (`MutationBatchLimit`). */
   private upTo(maxBytes: number | undefined, items: MutationBatchItem[], run: (item: MutationBatchItem, i: number) => MutationBatchResult): MutationBatchResult[] {
     const out: MutationBatchResult[] = [];
@@ -2106,7 +2121,7 @@ class EngineImpl implements Engine {
       let r: MutationBatchResult;
       try {
         const { name, fn } = this.resolve(item.name, "mutation");
-        r = { ok: true, ...this.driver.transaction(() => this.mutate(name, fn, item.args, item.ctx)) };
+        r = { ok: true, ...this.driver.transaction(() => this.mutate(name, fn, this.argsOf(item), item.ctx)) };
       } catch (e) {
         r = { ok: false, error: errorInfo(e) };
       }
@@ -2120,7 +2135,7 @@ class EngineImpl implements Engine {
     return this.upTo(maxBytes, items, (item): MutationBatchResult => {
       try {
         const { name, fn } = this.resolve(item.name, "mutation");
-        return { ok: true, ...this.mutate(name, fn, item.args, item.ctx) };
+        return { ok: true, ...this.mutate(name, fn, this.argsOf(item), item.ctx) };
       } catch (e) {
         throw new BatchItemFailed(e);
       }
@@ -2257,7 +2272,13 @@ class EngineImpl implements Engine {
     return {
       has: (table) => this.triggers.has(table),
       enqueue: (table, change) => {
-        for (const fn of this.triggers.get(table)!) if (!inTrigger || !skipsNested(fn)) trig.queue.push({ fn, change });
+        // (The first runs with this one, each after it with a copy made before any has run.)
+        let isGiven = false;
+        for (const fn of this.triggers.get(table)!) {
+          if (inTrigger && skipsNested(fn)) continue;
+          trig.queue.push({ fn, change: isGiven ? (handOver(change) as Change) : change });
+          isGiven = true;
+        }
       },
       // Every write with triggers gets its savepoint, also inside a trigger (a trigger catching its own write's error
       // gets that write and what it enqueued undone). Inside a trigger the loop already running drains what this

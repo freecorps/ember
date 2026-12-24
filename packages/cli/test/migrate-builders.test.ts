@@ -178,7 +178,7 @@ const SHAPES: Record<string, Shape> = {
   tokenPassed: { is: inputOf(`${SIGNED} return { ctx: {}, args: {} };`, "ctx", `{ token: v.string() }`), sent: { token: "t" }, handler: `async (_ctx: any, args: any) => whoOf({ who: args })`, stops: /would see the arguments the builder takes away/ },
   tokenNamed: { is: inputOf(`${SIGNED} return { ctx: {}, args: {} };`, "ctx", `{ token: v.string() }`), sent: { token: "t" }, handler: `keysOf`, pre: `const keysOf = async (_ctx: any, args: any) => Object.keys(args);`, stops: /would see the arguments the builder takes away/ },
   twice: { is: inputOf(`${SIGNED} return { ctx: {}, args: {} };`, "ctx", `{ id: v.id("docs") }`), handler: `async () => 1`, stops: /`id` is declared by it and by/ },
-  argsUnread: { is: inputOf(`return { ctx: { ${WHO} }, args: {} };`, "ctx, args", `{ ...SessionIdArg }`), ...mallory, stops: /what its `args` declares cannot be read/ },
+  argsUnread: { is: inputOf(`return { ctx: { ${WHO} }, args: {} };`, "ctx, args", `{ ...moreArgsOf() }`), ...mallory, pre: `const moreArgsOf = () => ({ who: v.optional(v.string()) });`, stops: /what its `args` declares cannot be read/ },
 
   // N1: claims of the token, which in Ember are in the identity's `claims`. (`ana` is banned.)
   claim: { is: ctxOf(`const who = await ctx.auth.getUserIdentity(); if (who && !who.banned) throw new Error("denied"); return { role: who ? 1 : 2 };`), stops: /`who\.banned`: Ember's identity has/ },

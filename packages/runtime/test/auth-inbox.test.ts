@@ -155,6 +155,27 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
     expect(await synced(shard, "k1-stu")).toEqual({ uver: 2, deleted: 0 });
   });
 
+  it("a subscriber that deletes a field of the user it is given: it runs once, and a failure of it is counted; the next user is applied", async () => {
+    const shard = "org:inbox-changes";
+    appProbes.syncChanges = (user) => void delete user.id;
+    try {
+      await auth(1).writeUser("create", { id: "k1-ann", org: "inbox-changes" });
+      await auth(1).writeUser("create", { id: "k1-bob", org: "inbox-changes" });
+      expect((await until(() => runs(shard), (l) => l.length >= 2)).sort()).toEqual(["create:k1-ann", "create:k1-bob"]);
+      expect(await synced(shard, "k1-ann")).toMatchObject({ deleted: 0 });
+      const tried = appProbes.syncCalls;
+      await sleep(300);
+      expect(appProbes.syncCalls).toBe(tried);
+      // One that throws after it changed the user: its attempts are counted, up to the report.
+      appProbes.syncChanges = (user) => { delete user.id; throw new Error("sync broke"); };
+      await auth(1).writeUser("update", { id: "k1-ann", email: "a2@x.test" });
+      const status = await until(() => shardStub(shard).status(shard), (s) => (s.authInbox?.stuckProfileSync.length ?? 0) > 0);
+      expect(status.authInbox!.stuckProfileSync).toMatchObject([{ userId: "k1-ann", attempts: 10, error: expect.stringContaining("sync broke") }]);
+    } finally {
+      appProbes.syncChanges = undefined;
+    }
+  });
+
   it("after a restore the app shard asks every Auth shard for its rows above the restored marks (D-90): a user first seen after the restore point included, a delivery before the audit not raising the marks", async () => {
     const shard = "org:inbox-restore";
     await auth(1).writeUser("create", { id: "k1-old", org: "inbox-restore" });

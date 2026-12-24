@@ -164,6 +164,34 @@ describe("due turns in the harness", () => {
     expect(t.due.rows()).toMatchObject([{ id: bad, state: "retry", attempts: 1, lastError: expect.stringContaining("bad row") as string }]);
   });
 
+  it.each(["left", "thrown", "leased"])("a handler that empties `args.ids` is charged, or its lease held, as one that does not: %s", async (how) => {
+    let runs = 0;
+    const jobs: string[] = [];
+    const { t, db } = harness(undefined, {
+      modules: {
+        t: {
+          sessions: internalMutation({
+            args: dueArgs("sessions"),
+            handler: (ctx, a) => {
+              if (++runs > 50) throw new Error("it runs without end");
+              const [id] = (a.ids as string[]).splice(0);
+              if (how === "thrown") throw new Error("no");
+              if (how === "left") return null;
+              jobs.push((ctx as unknown as Ctx).scheduler.runAfter(3_600_000_000, ref("t:free"), { id }));
+              return { leaseJob: jobs[0]! } as never;
+            },
+          }),
+          slow: internalMutation({ args: dueArgs("slow"), handler: () => null }),
+          free: internalMutation({ args: { id: v.string() }, handler: () => null }),
+        },
+      },
+    });
+    const id = await db(add(T0));
+    await t.advance(3_600_000);
+    expect(runs).toBe(how === "leased" ? 1 : 5);
+    expect(t.due.rows()).toMatchObject([how === "leased" ? { id, state: "leased", jobId: jobs[0] } : { id, state: "parked", attempts: 5 }]);
+  });
+
   it("a lease holds its rows until the job ends: released if handled, charged if still due", async () => {
     const jobs: string[] = [];
     const run = (fn: string) =>
