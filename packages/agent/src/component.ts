@@ -173,7 +173,7 @@ export type AgentInstallConfig = {
 const SEARCH_OFF = "agent: full-text search is off; install the component with { config: { search: true } }";
 const searchOn = (ctx: { component: { config: AgentInstallConfig | undefined } }) => ctx.component.config?.search === true;
 /** The search index, only in an install with `{ search: true }`. */
-function checkSearch(ctx: { component: { config: AgentInstallConfig | undefined } }) {
+export function checkSearch(ctx: { component: { config: AgentInstallConfig | undefined } }) {
   if (!searchOn(ctx)) throw new EmberError("ValidationError", SEARCH_OFF);
 }
 
@@ -391,7 +391,7 @@ export const bytesUsed = (ctx: ReadCtx): number => ctx.meta.getTransactionMetric
  * again what the one before read (at what that cost) plus as many more as what is left can hold. Best first, as
  * before; fewer results once another might not fit.
  */
-function takeWithin<T>(ctx: ReadCtx, take: (n: number) => T[], n: number): T[] {
+export function takeWithin<T>(ctx: ReadCtx, take: (n: number) => T[], n: number): T[] {
   let k = Math.min(n, fitting(ctx));
   if (k < 1) return [];
   let before = bytesUsed(ctx);

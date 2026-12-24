@@ -330,8 +330,12 @@ bounded pool is a planned follow-up.
 
 `@freecorps/ember-agent/convex` has the names, shapes and types of `@convex-dev/agent` **0.7.14**
 ([`3d2a7be`](https://github.com/get-convex/agent/tree/3d2a7be81464cb9bdde693d64dd5cc155547b554)) over this package's
-threads and messages. **So far only the data**: threads, messages and their conversion to and from the AI SDK's. Its
-`Agent`, `createTool`, streaming, the React hooks and tool approvals are not in it yet.
+threads and messages: threads, messages and their conversion to and from the AI SDK's, the `Agent` class, generation and
+tools. **Not in it yet**: `saveStreamDeltas` and the React hooks (a client sees a step when it is saved, not while it is
+written), and tool approvals. Both are refused with an error, before anything is written.
+
+Install [`ai`](https://www.npmjs.com/package/ai) `^7.0.129` with it, and a provider: it is an optional peer that this
+entry's `Agent` calls. An app that uses only the data functions bundles nothing of it, and the main entry never does.
 
 ```ts
 // ember/ember.config.ts                                   // was: convex/convex.config.ts
@@ -350,13 +354,44 @@ export const start = mutation({
 });
 ```
 
-`createThread`, `getThreadMetadata`, `updateThreadMetadata`, `saveMessage`, `saveMessages`, `listMessages`,
+```ts
+// ember/support.ts
+import { Agent, createTool, stepCountIs } from "@freecorps/ember-agent/convex";
+const support = new Agent(components.agent, {
+  name: "Support",
+  languageModel: openai.chat("gpt-5"),
+  instructions: "You answer questions about orders.",
+  tools: {
+    order: createTool({
+      inputSchema: z.object({ id: z.string() }),
+      execute: (ctx, { id }) => ctx.runQuery(internal.orders.get, { id }),
+    }),
+  },
+  stopWhen: stepCountIs(5),
+});
+export const answer = internalAction({
+  args: { threadId: v.string(), promptMessageId: v.string() },
+  handler: async (ctx, { threadId, promptMessageId }) => {
+    await support.generateText(ctx, { threadId }, { promptMessageId });
+  },
+});
+```
+
+**The data**: `createThread`, `getThreadMetadata`, `updateThreadMetadata`, `saveMessage`, `saveMessages`, `listMessages`,
 `listUIMessages`, `toUIMessages`, `toModelMessage`, `docsToModelMessages`, `serializeDataOrUrl`, `extractText`, `isTool`, `sorted`, the validators
 (`vMessage`, `vMessageDoc`, `vThreadDoc`, ...) and their types. The component answers under Convex's own names too:
 `components.agent.threads` (`createThread`, `getThread`, `listThreadsByUserId`, `updateThread`,
 `deleteAllForThreadIdAsync`), `.messages` (`addMessages`, `listMessagesByThreadId`, `getMessagesByIds`, `updateMessage`,
 `deleteByIds`, `deleteByOrder`) and `.users` (`listUsersWithThreads`, `deleteAllForUserIdAsync`). The types of the
-messages are those of `ai` (`^7.0.129`, an optional peer); nothing of it is bundled.
+messages are those of `ai`.
+
+**Generation**: `Agent` (`generateText`, `streamText`, `generateObject`, `streamObject`, `start`, `createThread`,
+`continueThread`, `saveMessage(s)`, `saveStep`, `saveObject`, `listMessages`, `fetchContextMessages`, `finalizeMessage`,
+`updateMessage`, `deleteMessage(s)`, `deleteMessageRange`, `deleteThreadAsync`, `getThreadMetadata`,
+`updateThreadMetadata`), `startGeneration`, `createTool`, `hasSuccessfulToolCall`, `isStepCount`, `stepCountIs`,
+`fetchContextMessages`, `fetchContextWithPrompt`, `filterOutOrphanedToolMessages`, `mockModel`, and the options
+`contextOptions`, `contextHandler`, `storageOptions`, `usageHandler`, `rawRequestResponseHandler`, `callSettings`,
+`providerOptions`, `maxSteps`, `prepareStep`. The model calls and the loop over the steps are the AI SDK's own.
 
 It is the main entry's component with one table more, `messageDetails`: what an AI SDK message has and Ember's `parts` do
 not (a file by its URL or bytes, provider options, sources, citations). The main entry's `Agent` works over it, on the
@@ -380,8 +415,22 @@ What is not as in Convex:
 | A file of Ember's storage, saved by the main entry | | `data` is its signed URL, made at each read |
 | `updateMessage` of a pending message | its content may change | refused: its generation ends it |
 | `updateMessage` with content or metadata `parts` do not hold, on a message over 30 days old that had none | works | refused, nothing changed: save a new message |
-| `zeroAccessHistory` | | refused at the first call: the seal does not cover `messageDetails`. Install `agent` from `@freecorps/ember-agent` to have it, after `purgeDetails` (below) |
+| `saveStreamDeltas` | supported | refused, until streaming is here. `streamText` works, and saves each step as it ends |
+| A tool with `needsApproval`, `toolApproval` | asks the user | refused, until approvals are here |
+| `embeddingModel`, `textEmbeddingModel`, `onSaveMessages`, `searchOptions.vectorSearch` | supported | refused with an error that names it |
+| `searchOptions.textSearch` | always there | needs the install's `{ config: { search: true } }`; an error without it |
+| An answer to a prompt that had failed | saved as failed, after the model was asked | an error before the model is asked, nothing written |
+| A step that ends after its generation was stopped (called again, message deleted) | saved, as failed | not saved: the call throws why it was stopped |
+| `regenerate`: what goes with the reply it replaces | the messages that answer it, whoever saved them, and those saved under the agent's name without a generation | the results of its calls only; a message your app saved after it stays |
+| Citations a provider put on an empty text | kept, on an empty text part | dropped; the message's `sources` are kept |
+| A tool result over the document limit | moved to file storage | the step cannot be saved, and the generation fails (`DocumentTooLarge`) |
+| An `Agent`'s thread and message methods in a query or a mutation | Promises | values, as above; `fetchContextMessages` only in an action |
+| `zeroAccessHistory` | | refused: by this `Agent` when it is made, by the main entry's over this component at the first call: the seal does not cover `messageDetails`. Install `agent` from `@freecorps/ember-agent` to have it, after `purgeDetails` (below) |
 | A message the main entry had sealed | | listed with an empty content (`status` as it was); `updateMessage` refuses it |
+
+Of an `Agent`, not here (a type error): `generateAction` and `retryGeneration` (Convex's durable turns), `asTextAction`,
+`asObjectAction`, `createThreadMutation`, `asSaveMessagesMutation`, `syncStreams`, `deleteThreadSync`, `addToolOutput`, the
+approval methods (`approveToolCall`, `denyToolCall`, ...) and those of embeddings.
 
 Not here: `fromUIMessages`, vector search and embeddings, `searchThreadTitles`, `cloneThread`, the playground, the file helpers
 (`storeFile`, `getFile`, `guessMimeType`), and the actions `deleteAllForThreadIdSync` and `deleteAllForUserId` (use the
@@ -390,6 +439,22 @@ Not here: `fromUIMessages`, vector search and embeddings, `searchThreadTitles`, 
 **Deletes** take a message's row, its details, what it streamed and its job, together: by ids, by order, a thread, a
 user, from `/convex` or from the main entry's `deleteThread`. By ids and by order, they also stop what is being generated
 in the orders of the deleted messages (`failed`, "Message deleted"), as in Convex, and drop what it had streamed.
+
+**When an action dies in the middle of a generation.** Nothing calls it again by itself (use a workflow, a workpool, or
+your own retry), and its last message stays `pending`. Save the prompt first and generate with its `promptMessageId`: the
+same call made again goes on from what was saved.
+
+- Each step is saved once, when it ends: its text and tool calls, and the results of its tools, in one transaction. The
+  steps that were saved are not asked again, and their tools do not run again.
+- **The step that was under way is lost**: the model is asked for it again, and is paid again. If its tools had run, they
+  run again, with new call ids: make their effects idempotent on something of your own, not on `toolCallId`.
+- The row the dead call had open is `failed` ("Restarting") once the call is made again. Until then it stays `pending`:
+  end it with `finalizeMessage`, or delete it.
+- If all of the answer had been saved, the same call gives it again without the model (`regenerate: true` for another).
+- `regenerate: true` deletes the reply first, as in Convex: if the action dies then, the old one is gone. Called again, it
+  goes on from the new one's steps; called again after that one ended, it makes another.
+- The dead call, if it was only late, saves nothing more: it throws.
+- A call with `prompt` and no `promptMessageId` saves that prompt again each time it is made.
 
 **Going back** to the main entry, or to a release without `/convex`: every thread and message opens as before, without
 what `messageDetails` holds, which stays in its table. Coming forward, the messages are whole again, with no index to

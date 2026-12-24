@@ -1,7 +1,11 @@
 // What `ember codegen` types for the schema, by hand.
 import {
+  actionGeneric,
+  internalActionGeneric,
+  internalMutationGeneric,
   mutationGeneric,
   queryGeneric,
+  type ActionBuilder,
   type ActionCtx as GenericActionCtx,
   type DataModelFromSchema,
   type MutationBuilder,
@@ -17,3 +21,6 @@ export type MutationCtx = GenericMutationCtx<DataModel>;
 export type ActionCtx = GenericActionCtx<DataModel>;
 export const query = queryGeneric as QueryBuilder<DataModel, "public">;
 export const mutation = mutationGeneric as MutationBuilder<DataModel, "public">;
+export const internalMutation = internalMutationGeneric as MutationBuilder<DataModel, "internal">;
+export const action = actionGeneric as unknown as ActionBuilder<"public", DataModel>;
+export const internalAction = internalActionGeneric as unknown as ActionBuilder<"internal", DataModel>;

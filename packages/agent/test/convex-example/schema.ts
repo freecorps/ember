@@ -1,3 +1,4 @@
 import { defineSchema } from "@freecorps/ember-server";
-// The example's own tables are other modules' (its RAG and its usage tracking).
-export default defineSchema({ tables: {} });
+import usageTables from "./usage_tracking/tables.ts";
+// Without the example's RAG.
+export default defineSchema({ tables: { ...usageTables } });

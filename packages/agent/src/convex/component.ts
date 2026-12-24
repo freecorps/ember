@@ -5,12 +5,16 @@ import { defineComponent, defineSchema, defineTable, EmberError, paginationOptsV
 import { encodeJsonStable } from "@freecorps/ember-values";
 import * as main from "../component.ts";
 import { DELETE_BATCH, deleteSome, fitting, internalMutation, message, mustThread, mutation, query, thread, type Ctx, type ReadCtx } from "../component.ts";
-import { extractText, isTool, joinContent, splitContent, storedMessage, type Overlay } from "./content.ts";
-import { vMessage, vMessagePatch, vMessageStatus, vMessageWithMetadata, vThreadStatus, type Message, type MessageDoc, type MessageStatus, type ThreadDoc, type Usage } from "./validators.ts";
+import { extractText, isTool, joinContent, sortedByThread, splitContent, storedMessage, type Overlay } from "./content.ts";
+import { vMessage, vMessagePatch, vMessageStatus, vMessageWithMetadata, vThreadStatus, type Message, type MessageDoc, type MessageStatus, type MessageWithMetadata, type ThreadDoc, type Usage } from "./validators.ts";
 
 type Row = main.MessageDoc;
 /** The fields of a doc that are not the row's: as they were saved. */
-type Kept = Pick<MessageDoc, "providerMetadata" | "sources" | "warnings" | "reasoning" | "reasoningDetails" | "providerOptions" | "usage"> & { messageOptions?: Message["providerOptions"] };
+type Kept = Pick<MessageDoc, "providerMetadata" | "sources" | "warnings" | "reasoning" | "reasoningDetails" | "providerOptions" | "usage"> & {
+  messageOptions?: Message["providerOptions"];
+  /** A generation's: which of the replies `to` a prompt it is a step of (`begin`). */
+  reply?: { key: string; to: string };
+};
 type Details = { content?: Overlay; fields?: Kept };
 /** `of`: the content they belong to (`contentKey`). */
 type StoredDetails = Details & { of: string };
@@ -60,7 +64,7 @@ function splitUsage(u: Usage): { usage: main.Usage; kept?: Usage } {
 }
 
 function docOf(ctx: ReadCtx, m: Row, d: Details | null = detailsOf(ctx, m)): MessageDoc {
-  const { messageOptions, ...kept } = d?.fields ?? {};
+  const { messageOptions, reply: _, ...kept } = d?.fields ?? {};
   const content = joinContent(m.role, m.parts, d?.content, (file) => ctx.storage.getUrl(file));
   const message = defined({ role: m.role, content, providerOptions: messageOptions }) as Message;
   const reasoning = typeof content === "string" ? [] : (content as Array<{ type: string; text?: string }>).filter((p) => p.type === "reasoning");
@@ -106,6 +110,105 @@ function writeDetails(ctx: Ctx, m: Row, { content, fields }: Details, known = tr
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------- saves
+
+/** The last message of a thread, or of one of its orders. */
+const lastOf = (ctx: ReadCtx, t: Row["thread"], order?: number) =>
+  ctx.db
+    .query("messages")
+    .withIndex("by_thread", (q) => (order === undefined ? q.eq("thread", t) : q.eq("thread", t).eq("order", order)))
+    .order("desc")
+    .first();
+
+type Who = { userId?: string | undefined; agentName?: string | undefined };
+/** A message given to a save: its row's fields, its details, its tokens. `failure`: what it answers failed. */
+function rowOf({ message: given, status, text: _, usage: used, model, provider, finishReason, error, ...fields }: MessageWithMetadata, who: Who, failure?: string, reply?: Kept["reply"]) {
+  const stored = storedMessage(given);
+  const { parts, overlay } = splitContent(stored);
+  const tokens = used && splitUsage(used);
+  const mine = stored.role === "assistant" ? reply : undefined;
+  return {
+    row: defined({ role: stored.role, parts, text: main.textOf(parts), status: failure !== undefined ? ("failed" as const) : (status ?? "success"), error: failure ?? error, userId: who.userId, agentName: who.agentName, model, provider, finishReason, usage: tokens?.usage }),
+    details: { ...(overlay ? { content: overlay } : {}), fields: defined({ ...fields, usage: tokens?.kept, messageOptions: stored.providerOptions, reply: mine }) as Kept } satisfies Details,
+    usage: tokens?.usage,
+  };
+}
+type At = { order: number; stepOrder: number };
+function insertRow(ctx: Ctx, t: Row["thread"], at: At, { row, details }: ReturnType<typeof rowOf>): MessageDoc {
+  const saved = ctx.db.get(ctx.db.insert("messages", { thread: t, ...at, ...row }))!;
+  writeDetails(ctx, saved, details, false);
+  return docOf(ctx, saved, details);
+}
+
+type SaveArgs = Who & { threadId: string; promptMessageId?: string; order?: number | "next"; messages: MessageWithMetadata[] };
+/** Saves messages where Convex does; their docs, and the place of the last. */
+function save(ctx: Ctx, a: SaveArgs): { messages: MessageDoc[]; at: At } {
+  const t = mustThread(ctx, a.threadId);
+  const who = { userId: a.userId || t.userId, agentName: a.agentName };
+  if (typeof a.order === "number" && !(Number.isSafeInteger(a.order) && a.order >= 0 && a.order < Number.MAX_SAFE_INTEGER)) throw bad("order must be a non-negative safe integer less than Number.MAX_SAFE_INTEGER");
+  if (a.order !== undefined && a.promptMessageId !== undefined) throw bad("order and promptMessageId cannot both be provided");
+  // The place of the message before the first one, as Convex finds it.
+  let lastOrder = t.lastOrder;
+  let order = -1;
+  let step = -1;
+  let failure: string | undefined;
+  if (a.order === "next") order = ++lastOrder;
+  else if (a.order !== undefined) {
+    order = a.order;
+    step = lastOf(ctx, t._id, order)?.stepOrder ?? -1;
+  } else if (a.promptMessageId !== undefined) {
+    const prompt = message(ctx, a.promptMessageId);
+    if (!prompt || prompt.thread !== t._id) throw bad(`parent message ${a.promptMessageId} not found`);
+    if (STATUS[prompt.status] === "failed") failure = prompt.error ?? "The prompt message failed";
+    order = prompt.order;
+    step = lastOf(ctx, t._id, order)!.stepOrder;
+  } else if (a.messages[0]?.message.role !== "user") {
+    const last = lastOf(ctx, t._id);
+    if (last) [order, step] = [last.order, last.stepOrder];
+  }
+  let usage = t.usage;
+  const messages = a.messages.map((given, i) => {
+    if (given.message.role === "user" && !(i === 0 && a.order !== undefined)) [order, step] = [++lastOrder, 0];
+    else [order, step] = [Math.max(order, 0), step + 1];
+    const x = rowOf(given, who, failure);
+    if (x.usage) usage = main.addUsage(usage, x.usage);
+    return insertRow(ctx, t._id, { order, stepOrder: step }, x);
+  });
+  ctx.db.patch(t._id, { lastOrder: Math.max(lastOrder, order), updatedAt: ctx.now, ...(usage !== t.usage ? { usage } : {}) });
+  return { messages, at: { order, stepOrder: step } };
+}
+
+// ----------------------------------------------------------------------------------------------------- generations
+
+/**
+ * A step a generation of `/convex` is about to make: a row like the one a step of the main entry's `Agent` streams into,
+ * so that what stops, lists or deletes one does the other. `runId` is the generation's, the same for all its steps.
+ */
+function openStep(ctx: Ctx, t: Row["thread"], at: At, who: Who, runId: string): MessageDoc {
+  const id = ctx.db.insert("messages", defined({ thread: t, ...at, role: "assistant" as const, parts: [], text: "", status: "streaming" as const, runId, userId: who.userId, agentName: who.agentName }));
+  return docOf(ctx, ctx.db.get(id)!, null);
+}
+/** The end of the `runId`s of one reply: a step under way has no details to keep its key in. */
+const replyTag = (reply: Kept["reply"]) => (reply ? `-${stableHash(encodeJsonStable([reply.key, reply.to])).toString(36)}` : "");
+type CallPart = { toolCallId: string };
+const callsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : []));
+const resultsOf = (m: Row) => m.parts.flatMap((p) => (p.type === "tool-result" ? [(p as CallPart).toolCallId] : []));
+/** The calls of a step that nothing in it answers: a tool without `execute`, for the app to answer. */
+const openCalls = (m: Row) => callsOf(m).filter((id) => !resultsOf(m).includes(id));
+
+/** What a prompt has after it, oldest first, the steps of `reply` among them (the ended ones), and its last good one. */
+function answersOf(ctx: ReadCtx, prompt: Row, reply: NonNullable<Kept["reply"]>) {
+  const rows = ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", prompt.thread).eq("order", prompt.order).gt("stepOrder", prompt.stepOrder)).collect();
+  const steps = rows.filter((m) => {
+    if (m.role !== "assistant" || STATUS[m.status] === "pending") return false;
+    const of = detailsOf(ctx, m)?.fields?.reply;
+    return of ? of.key === reply.key && of.to === reply.to : (m.runId?.endsWith(replyTag(reply)) ?? false); // one that failed keeps its run's id
+  });
+  return { rows, steps, last: steps.findLast((m) => m.status === "success") };
+}
+/** Whether a reply's last step ended it: the model does not go on from it, as it does once a call of it is answered. */
+const endsReply = ({ rows, last }: ReturnType<typeof answersOf>) => !!last && !rows.some((m) => m.stepOrder > last.stepOrder && m.status === "success" && resultsOf(m).some((id) => callsOf(last).includes(id)));
+
 // -------------------------------------------------------------------------------------------------------- deletes
 
 function deleteDetails(ctx: Ctx, m: Row) {
@@ -133,6 +236,11 @@ function stopGenerations(ctx: Ctx, deleted: Row[]) {
       main.stop(ctx, m, "Message deleted", false);
     }
   }
+}
+/** Ends a message under way with what it had streamed: with an `error`, failed. */
+function end(ctx: Ctx, m: Row, error?: string) {
+  main.stop(ctx, m, error ?? "", false);
+  ctx.db.patch(m._id, error === undefined ? { status: "success", error: undefined, runId: undefined } : { status: "failed" });
 }
 /** One batch of a thread's deletion; the thread's row goes with the last one. */
 function deleteThreadStep(ctx: Ctx, threadId: string, max?: number): boolean {
@@ -321,57 +429,90 @@ const functions = {
     _deleteAllForUserIdAsync: internalMutation({ args: { userId: v.string() }, handler: (ctx, a): boolean => deleteUser(ctx, a.userId) }),
   },
 
+  generations: {
+    /**
+     * Opens a generation: saves its input, or takes the message `promptMessageId`, and adds the row its first step goes
+     * in. At a prompt, what was under way there fails ("Restarting"). `reply`: a finished reply with the same `replyKey`,
+     * and nothing is written; with `regenerate` that one is deleted, for the new one to take its place.
+     */
+    begin: mutation({
+      args: { threadId, userId: v.optional(v.string()), agentName: v.optional(v.string()), promptMessageId: v.optional(v.string()), messages: v.array(vMessageWithMetadata), replyKey: v.optional(v.string()), regenerate: v.optional(v.boolean()) },
+      handler: (ctx, a): { messages: MessageDoc[]; pending: MessageDoc; runId: string } | { reply: MessageDoc } => {
+        const t = mustThread(ctx, a.threadId);
+        const who = { userId: a.userId || t.userId, agentName: a.agentName };
+        const reply = a.promptMessageId !== undefined && a.replyKey !== undefined ? { key: a.replyKey, to: a.promptMessageId } : undefined;
+        const runId = `${ctx.now.toString(36)}-${Math.floor(ctx.random() * 2 ** 48).toString(36)}${replyTag(reply)}`;
+        if (a.promptMessageId === undefined) {
+          const { messages, at } = save(ctx, a);
+          if (at.order < 0) ctx.db.patch(t._id, { lastOrder: 0 });
+          return { messages, pending: openStep(ctx, t._id, { order: Math.max(at.order, 0), stepOrder: at.stepOrder + 1 }, who, runId), runId };
+        }
+        const prompt = message(ctx, a.promptMessageId);
+        if (!prompt || prompt.thread !== t._id) throw bad(`parent message ${a.promptMessageId} not found`);
+        if (STATUS[prompt.status] === "failed") throw bad(prompt.error ?? "the prompt message failed");
+        const answers = reply && answersOf(ctx, prompt, reply);
+        if (answers?.last && endsReply(answers)) {
+          const { rows, steps, last } = answers;
+          const underWay = rows.some((m) => STATUS[m.status] === "pending" && m.runId?.endsWith(replyTag(reply)));
+          if (!a.regenerate && !underWay) return { reply: docOf(ctx, last) };
+          if (a.regenerate && !openCalls(last).length) {
+            const calls = new Set(steps.flatMap(callsOf));
+            const results = rows.filter((m) => m.role === "tool" && resultsOf(m).some((id) => calls.has(id)));
+            for (const m of [...steps, ...results]) deleteMessage(ctx, m);
+          }
+        }
+        for (const m of [...running(ctx, t._id, "pending"), ...running(ctx, t._id, "streaming")]) if (m.order === prompt.order) end(ctx, m, "Restarting");
+        ctx.db.patch(t._id, { updatedAt: ctx.now });
+        return { messages: [], pending: openStep(ctx, t._id, { order: prompt.order, stepOrder: lastOf(ctx, t._id, prompt.order)!.stepOrder + 1 }, who, runId), runId };
+      },
+    }),
+    /**
+     * Saves a step at the end of the generation's order, its first message in the row opened for it (`messageId`), and
+     * with `next` opens the row of the next one. `stopped`: why nothing was written, once that row, or the prompt, is no
+     * longer there for it.
+     */
+    saveStep: mutation({
+      args: { threadId, order: v.number(), messageId: v.optional(v.string()), runId: v.string(), userId: v.optional(v.string()), agentName: v.optional(v.string()), promptMessageId: v.optional(v.string()), replyKey: v.optional(v.string()), messages: v.array(vMessageWithMetadata), next: v.boolean() },
+      handler: (ctx, a): { messages: MessageDoc[]; pending: MessageDoc | null } | { stopped: string } => {
+        const t = thread(ctx, a.threadId);
+        const m = t && a.messageId !== undefined ? main.owned(ctx, a.messageId, a.runId) : null;
+        if (!t || (a.messageId !== undefined ? !m : a.promptMessageId !== undefined && !message(ctx, a.promptMessageId))) {
+          const now = a.messageId === undefined ? null : message(ctx, a.messageId);
+          return { stopped: now ? (now.error ?? "The pending message has its answer already") : "The prompt message was deleted" };
+        }
+        const reply = a.promptMessageId !== undefined && a.replyKey !== undefined ? { key: a.replyKey, to: a.promptMessageId } : undefined;
+        const who = { userId: a.userId || t.userId, agentName: a.agentName };
+        const given = a.messages.map((x) => rowOf(x, who, undefined, reply));
+        const messages: MessageDoc[] = [];
+        if (m && given[0]) {
+          main.clearDeltas(ctx, m);
+          ctx.db.patch(m._id, { ...given[0].row, runId: undefined });
+          const row = ctx.db.get(m._id)!;
+          writeDetails(ctx, row, given[0].details, false);
+          messages.push(docOf(ctx, row, given[0].details));
+        }
+        let step = given.length > messages.length || a.next ? (lastOf(ctx, t._id, a.order)?.stepOrder ?? -1) : 0;
+        for (const x of given.slice(messages.length)) messages.push(insertRow(ctx, t._id, { order: a.order, stepOrder: ++step }, x));
+        const usage = given.reduce((sum, x) => (x.usage ? main.addUsage(sum, x.usage) : sum), t.usage);
+        ctx.db.patch(t._id, { updatedAt: ctx.now, ...(usage !== t.usage ? { usage } : {}) });
+        return { messages, pending: a.next ? openStep(ctx, t._id, { order: a.order, stepOrder: step + 1 }, who, a.runId) : null };
+      },
+    }),
+    /** Ends a generation that failed: the row it left open, whichever that is. */
+    fail: mutation({
+      args: { threadId, runId: v.string(), error: v.string() },
+      handler: (ctx, a) => {
+        const t = thread(ctx, a.threadId);
+        for (const m of t ? running(ctx, t._id, "streaming") : []) if (m.runId === a.runId) end(ctx, m, a.error);
+      },
+    }),
+  },
+
   messages: {
     addMessages: mutation({
       args: { threadId, userId: v.optional(v.string()), agentName: v.optional(v.string()), promptMessageId: v.optional(v.string()), order: v.optional(v.union(v.number(), v.literal("next"))), messages: v.array(vMessageWithMetadata) },
       handler: (ctx, a): { messages: MessageDoc[] } => {
-        const t = mustThread(ctx, a.threadId);
-        const userId = a.userId || t.userId;
-        if (typeof a.order === "number" && !(Number.isSafeInteger(a.order) && a.order >= 0 && a.order < Number.MAX_SAFE_INTEGER)) throw bad("order must be a non-negative safe integer less than Number.MAX_SAFE_INTEGER");
-        if (a.order !== undefined && a.promptMessageId !== undefined) throw bad("order and promptMessageId cannot both be provided");
-        const lastOf = (order?: number) =>
-          ctx.db
-            .query("messages")
-            .withIndex("by_thread", (q) => (order === undefined ? q.eq("thread", t._id) : q.eq("thread", t._id).eq("order", order)))
-            .order("desc")
-            .first();
-        // The place of the message before the first one, as Convex finds it.
-        let lastOrder = t.lastOrder;
-        let order = -1;
-        let step = -1;
-        let failure: string | undefined;
-        if (a.order === "next") order = ++lastOrder;
-        else if (a.order !== undefined) {
-          order = a.order;
-          step = lastOf(order)?.stepOrder ?? -1;
-        } else if (a.promptMessageId !== undefined) {
-          const prompt = message(ctx, a.promptMessageId);
-          if (!prompt || prompt.thread !== t._id) throw bad(`parent message ${a.promptMessageId} not found`);
-          if (STATUS[prompt.status] === "failed") failure = prompt.error ?? "The prompt message failed";
-          order = prompt.order;
-          step = lastOf(order)!.stepOrder;
-        } else if (a.messages[0]?.message.role !== "user") {
-          const last = lastOf();
-          if (last) [order, step] = [last.order, last.stepOrder];
-        }
-        let usage = t.usage;
-        const messages = a.messages.map(({ message: given, status, text: _, usage: used, model, provider, finishReason, error, ...fields }, i) => {
-          if (given.role === "user" && !(i === 0 && a.order !== undefined)) [order, step] = [++lastOrder, 0];
-          else [order, step] = [Math.max(order, 0), step + 1];
-          const stored = storedMessage(given);
-          const { parts, overlay } = splitContent(stored);
-          const tokens = used && splitUsage(used);
-          if (tokens) usage = main.addUsage(usage, tokens.usage);
-          const id = ctx.db.insert(
-            "messages",
-            defined({ thread: t._id, order, stepOrder: step, role: stored.role, parts, text: main.textOf(parts), status: failure !== undefined ? ("failed" as const) : (status ?? "success"), error: failure ?? error, userId, agentName: a.agentName, model, provider, finishReason, usage: tokens?.usage }),
-          );
-          const details: Details = { ...(overlay ? { content: overlay } : {}), fields: defined({ ...fields, usage: tokens?.kept, messageOptions: stored.providerOptions }) as Kept };
-          const row = ctx.db.get(id)!;
-          writeDetails(ctx, row, details, false);
-          return docOf(ctx, row, details);
-        });
-        ctx.db.patch(t._id, { lastOrder: Math.max(lastOrder, order), updatedAt: ctx.now, ...(usage !== t.usage ? { usage } : {}) });
+        const { messages } = save(ctx, a);
         return { messages };
       },
     }),
@@ -429,6 +570,37 @@ const functions = {
         const row = ctx.db.get(m._id)!;
         writeDetails(ctx, row, { ...(content ? { content } : {}), fields: defined({ ...kept, ...fields, messageOptions: options }) as Kept });
         return docOf(ctx, row);
+      },
+    }),
+
+    /** Ends a pending message as it is, with what it had streamed. One that ended keeps its end. */
+    finalizeMessage: mutation({
+      args: { messageId: v.string(), result: v.union(v.object({ status: v.literal("success") }), v.object({ status: v.literal("failed"), error: v.string() })) },
+      handler: (ctx, { messageId, result }) => {
+        const m = message(ctx, messageId);
+        if (!m) throw bad(`message ${messageId} not found`);
+        if (STATUS[m.status] === "pending") end(ctx, m, result.status === "failed" ? result.error : undefined);
+      },
+    }),
+
+    /** Finished messages that say `text`, of a thread or of a user's threads, in the order the model reads them. */
+    searchMessages: query({
+      args: { text: v.string(), threadId: v.optional(v.string()), searchAllMessagesForUserId: v.optional(v.string()), targetMessageId: v.optional(v.string()), limit: v.number().int().min(1).max(100) },
+      handler: (ctx, a): MessageDoc[] => {
+        const user = a.searchAllMessagesForUserId;
+        if (user === undefined && a.threadId === undefined) throw bad("specify userId or threadId");
+        main.checkSearch(ctx);
+        const t = user === undefined ? ctx.db.normalizeId("threads", a.threadId!) : undefined;
+        if (t === null) return [];
+        const target = a.targetMessageId === undefined ? null : message(ctx, a.targetMessageId);
+        const before = (m: Row) => !target || m.thread !== target.thread || m.order < target.order || (m.order === target.order && m.stepOrder < target.stepOrder);
+        const usable = (m: Row) => m.status === "success" && !isTool({ role: m.role, content: m.parts }) && before(m);
+        // The filter comes after the index: more is taken while it leaves too few.
+        for (let n = a.limit * 2; ; n *= 2) {
+          const hits = main.takeWithin(ctx, (k) => ctx.db.query("messages").withSearchIndex("search_text", (q) => (t ? q.search("text", a.text).eq("thread", t) : q.search("text", a.text).eq("userId", user!))).take(k), n);
+          const found = hits.filter(usable).slice(0, a.limit);
+          if (found.length === a.limit || hits.length < n || n > 400) return sortedByThread(found.map((m) => docOf(ctx, m)));
+        }
       },
     }),
 

@@ -136,8 +136,12 @@ function modelContentPart(p: Fields): unknown {
 
 /** Whether a saved call or result is of a dynamic tool (MCP): Convex marks it in the part's options. */
 export const isDynamic = (p: Fields): boolean => ((p.providerOptions as ProviderOptions | undefined)?.convexAgent as Fields | undefined)?.dynamic === true;
+export const markDynamic = (p: Fields): Fields => {
+  const options = p.providerOptions as ProviderOptions | undefined;
+  return { ...p, providerOptions: { ...options, convexAgent: { ...options?.convexAgent, dynamic: true } } };
+};
 /** The options of a saved part as the model gets them: without what is not for it (`isDynamic`). */
-function sentOptions(options: ProviderOptions | undefined): ProviderOptions | undefined {
+export function sentOptions(options: ProviderOptions | undefined): ProviderOptions | undefined {
   if (!options?.convexAgent) return options;
   const { convexAgent, ...others } = options;
   const { dynamic: _, toolMetadata: _m, toolMetadataEncoding: _e, ...rest } = convexAgent as Fields;
@@ -195,6 +199,10 @@ export function extractText(m: MessageLike): string | undefined {
 }
 export const sorted = <T extends { order: number; stepOrder: number }>(messages: T[], order: "asc" | "desc" = "asc"): T[] =>
   [...messages].sort((a, b) => (a.order - b.order || a.stepOrder - b.stepOrder) * (order === "asc" ? 1 : -1));
+/** The messages of each thread together and in order, the threads by where they first are in `messages`. */
+export function sortedByThread<T extends { threadId: string; order: number; stepOrder: number }>(messages: T[]): T[] {
+  return [...new Set(messages.map((m) => m.threadId))].flatMap((t) => sorted(messages.filter((m) => m.threadId === t)));
+}
 
 // --------------------------------------------------------------------------------------------------- Ember's parts
 
