@@ -403,7 +403,9 @@ describe("leaves to a person", () => {
 
   describe("Better Auth in TanStack Start", () => {
     const SERVER = { "src/auth-server.ts": 'import { convexBetterAuthReactStart } from "@convex-dev/better-auth/react-start";\nexport const { getToken } = convexBetterAuthReactStart(urls);\n' };
-    const START = { "src/start.ts": 'import { keepTokenPrivate } from "@freecorps/ember-auth/react-start";\n' };
+    const GUARD = 'import { keepTokenPrivate } from "@freecorps/ember-auth/react-start";\n';
+    const USE = "createStart(() => ({ requestMiddleware: [createMiddleware().server(keepTokenPrivate)] }));\n";
+    const START = { "src/start.ts": GUARD + USE };
 
     test("the three entries move, with the packages they need", () => {
       const r = run({
@@ -443,6 +445,34 @@ describe("leaves to a person", () => {
       expect(has(server, `${ours}export const { handler } = auth.emberAuthReactStart(urls);\n`)).toBe(true);
       // Ember's own entry is no use of Convex's: no item for it.
       expect(has(`${ours}export const made = make(auth);\n`)).toBe(false);
+    });
+
+    test("only a use of the middleware counts, in the app's own code", () => {
+      const said = (files: Files) => run({ ...SERVER, ...files }).findings.some((f) => f.code === "start");
+      const from = '"@freecorps/ember-auth/react-start"';
+      for (const [path, code] of [
+        ["src/start.ts", GUARD],
+        ["src/start.ts", `export * from ${from};\n`],
+        ["src/start.ts", `export { keepTokenPrivate } from ${from};\n`],
+        ["src/start.ts", `${GUARD}export { keepTokenPrivate };\n`],
+        ["src/start.ts", `import type { keepTokenPrivate } from ${from};\nlet x: typeof keepTokenPrivate;\n`],
+        ["src/start.ts", `import { type keepTokenPrivate } from ${from};\nlet x: typeof keepTokenPrivate;\n`],
+        ["src/start.ts", `${GUARD}let x: typeof keepTokenPrivate;\nx.keepTokenPrivate = { keepTokenPrivate: 1 };\n`],
+        ["src/start.test.ts", GUARD + USE],
+        ["src/__tests__/start.ts", GUARD + USE],
+      ] as const)
+        expect(said({ [path]: code }), `${path}: ${code}`).toBe(true);
+      expect(said(START)).toBe(false);
+      expect(said({ "src/start.ts": `import { keepTokenPrivate as guard } from ${from};\ncreateMiddleware().server(guard);\n` })).toBe(false);
+      // Handed on by a module of the app's.
+      expect(said({ "src/guard.ts": `export { keepTokenPrivate } from ${from};\n`, "src/start.ts": `import { keepTokenPrivate } from "./guard";\n${USE}` })).toBe(false);
+    });
+
+    test("each package of a workspace has its own: one that is guarded says nothing of the other", () => {
+      const web = (name: string, start: Files) => Object.fromEntries(Object.entries({ "package.json": `{ "name": "${name}" }`, ...SERVER, ...start }).map(([f, text]) => [`apps/${name}/${f}`, text]));
+      const said = (a: Files, b: Files) => run({ ...web("a", a), ...web("b", b) }).findings.flatMap((f) => (f.code === "start" ? [f.file] : []));
+      expect(said(START, {})).toEqual(["apps/b/src/auth-server.ts"]);
+      expect(said(START, START)).toEqual([]);
     });
 
     test("another app's middleware does not count", () => {

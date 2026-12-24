@@ -81,7 +81,8 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   const otherApp = (path: string) => others.has(resolver.packageJson(path));
 
   const tests = testsOfFunctions(read);
-  const guarded = read.some(({ path, r }) => r.guards && !otherApp(path));
+  /** The packages whose own code guards the pages: another Start app of the workspace says nothing of this one. */
+  const guarded = new Set(read.flatMap(({ path, r }) => (r.guards ? [resolver.packageJson(path)] : [])));
   const native = options.native ? planNative(read.filter(({ path, r }) => r.native && !otherApp(path) && !tests.has(path)), name) : undefined;
   /** What imports go through on their way to the Convex folder, with how many do. */
   const through = new Map<string, Through & { imports: number; files: Set<string> }>();
@@ -94,8 +95,8 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
       else if (r.edits.length || r.findings.length || r.through.length) findings.push({ file: name(path), line: r.line, severity: "review", code: "functions-test", message: "only the tests of the functions use it: left whole, to move with them" });
       continue;
     }
-    if (r.start !== undefined && !guarded)
-      r.findings.push({ line: r.start, severity: "manual", code: "start", message: `in \`src/start.ts\`, add \`createMiddleware().server(${GUARD})\`, of \`@freecorps/ember-auth/react-start\`, as the first of \`requestMiddleware\`: without it a call for a signed-in visitor fails in development, and a page with a token may be cached in production. If you make the file for this, add \`createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" })\` after it: Start's own check of who calls a server function is only there while the app has no \`src/start.ts\`. README of the compat package, "Better Auth"` });
+    if (r.start !== undefined && !guarded.has(resolver.packageJson(path)))
+      r.findings.push({ line: r.start, severity: "manual", code: "start", message: `in \`src/start.ts\`, add \`createMiddleware().server(${GUARD})\`, of \`@freecorps/ember-auth/react-start\`, as the first of \`requestMiddleware\`: without it a call for a signed-in visitor fails in development, and a page with a token may be cached in production. After it there has to be \`createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" })\`, whether you make the file for this or have it already: Start's own check of who calls a server function is only there while the app has no \`src/start.ts\`. README of the compat package, "Better Auth"` });
     const p = packageOf(path);
     for (const { types, ...t } of r.through) {
       const key = `${t.file}\0${t.name}`;

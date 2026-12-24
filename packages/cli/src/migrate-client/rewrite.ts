@@ -39,7 +39,7 @@ export interface FileResult {
   client: boolean;
   /** The line that imports `convexBetterAuthReactStart`, Convex's or the compat package's. */
   start?: number;
-  /** It imports `keepTokenPrivate`. That is all that is looked at: not whether it is used, nor in which file. */
+  /** It uses `keepTokenPrivate`, no test does. Where it uses it is not looked at (`src/start.ts`, the first middleware). */
   guards: boolean;
   /** The first line that imports from Convex or from the functions. */
   line: number;
@@ -196,6 +196,26 @@ function usesOf(sf: ts.SourceFile): { uses: Use[]; computed: ts.Node[] } {
   return { uses, computed };
 }
 
+/** Whether `keepTokenPrivate` is imported, from Ember's module or one of the app's that hands it on, and then used. */
+function usesGuard(sf: ts.SourceFile): boolean {
+  const locals = new Set<string>();
+  let used = false;
+  for (const n of sf.statements) {
+    const c = ts.isImportDeclaration(n) && !n.importClause?.isTypeOnly ? n.importClause?.namedBindings : undefined;
+    if (!c) continue;
+    if (ts.isNamedImports(c)) for (const e of c.elements) if (!e.isTypeOnly && (e.propertyName ?? e.name).text === GUARD) locals.add(e.name.text);
+    // (Taken whole and handed on, `guardOf(start)`: it may be.)
+    if (ts.isNamespaceImport(c) && (n as ts.ImportDeclaration).moduleSpecifier.getText(sf).slice(1, -1) === GUARD_MODULE) used ||= namespaceNames(c.name)?.includes(GUARD) ?? true;
+  }
+  const visit = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isTypeNode(n)) return;
+    if (ts.isIdentifier(n) && locals.has(n.text) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n)) used = true;
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return used;
+}
+
 export interface Context {
   resolver: Resolver;
   /** `module:function` (`files:generateUploadUrl`) of the functions that give an upload's address. */
@@ -236,7 +256,7 @@ export function rewriteFile(file: string, source: string, cx: Context): FileResu
   // (`open`: taken whole, as `make(start)` or `export *`. The name may be among what is used.)
   const start = known.find((u) => !u.mock && (u.names.includes(START) ? u.theirs || u.specifier === MODULES[reactStart]!.to : !!u.open && ((u.theirs && u.specifier === reactStart) || u.specifier === MODULES[reactStart]!.to)));
   if (start) r.start = sf.getLineAndCharacterOfPosition(start.node.getStart(sf)).line + 1;
-  r.guards = known.some((u) => !u.mock && (u.names.includes(GUARD) || (!!u.open && u.specifier === GUARD_MODULE)));
+  r.guards = !/\.(test|spec)\.\w+$|[/\\]__tests__[/\\]/.test(file) && usesGuard(sf);
   const first = known.find((u) => u.theirs || u.module !== undefined || isHarness(u.specifier));
   if (first) r.line = sf.getLineAndCharacterOfPosition(first.node.getStart(sf)).line + 1;
   /** Goes on using it: its types and its stylesheets hold no client. */
