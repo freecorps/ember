@@ -13,7 +13,8 @@
 // comes out the same. What one does before its hash and another sees after its own does too while they all come to it together, as
 // from the start of a `map`: each stops at its `await`, and then each goes on. Not when they come to it one by one: after another
 // wait, or when they are started apart. (`await load(t); left++; const key = await hash(t); if (left > 1) ...`.) What a run has for
-// itself, a variable of that function which no function in it names, is nothing to the other.
+// itself is nothing to the other: a variable of that function, and a row that it read. What both hold goes by a name of outside too: the
+// cache that the row came from, or what the runs are given.
 //
 // A hash may be far below many callers. So the sets that touches.ts keeps are asked first, and where a variable is used only of one
 // that both have; what is known of a function or of a call is kept; and a call that nothing was found above is not gone up from again.
@@ -323,11 +324,14 @@ export class Races {
     if (!this.db.isLeftIn(d, f)) out.add(d);
     return out;
   }
-  /** What `f` does with its parameters, it does with what the call gives it. */
+  /**
+   * What `f` does with its parameters, it does with what the call gives it. For another run, which has variables of its own: what one of
+   * `f` holds is another's too only by the name of what gave it, a cache or a parameter, and touches.ts has that one as well.
+   */
   private givenBy(run: Run, f: FnNode, x: Around): Run {
     const all = (parts: Parts): Parts => {
       const up = does();
-      for (const p of parts) for (const what of ["sees", "changes"] as const) for (const [d, uses] of p[what]) for (const y of this.givenAs(d, f, x)) add(up[what], y, uses);
+      for (const p of parts) for (const what of ["sees", "changes"] as const) for (const [d, uses] of p[what]) for (const y of this.givenAs(d, f, x)) if (!this.db.isOf(y, f)) add(up[what], y, uses);
       return up.sees.size || up.changes.size ? [up] : [];
     };
     return { late: once(() => all(run.late())), early: once(() => ({ mid: all(run.early().mid), start: all(run.early().start) })) };

@@ -6,6 +6,9 @@ const S = `const shelf = { at: "a" };`;
 const M = `const moves = async () => { await turn(); shelf.at = "b"; return ""; };`;
 const L = `const looks = async () => { const key = await hash("x"); return key + shelf.at; };`;
 const T = `const titles = ["x", "y", "z"]; let n = 0;`;
+/** Runs that come to the hash one by one, each with a row that `load` gives it; each puts what it did in one list. */
+const KEPT = `${T} const kept = new Map<string, { at: string; parts: string[] }>(); const log: string[] = []; const mark = (x: { row: { at: string } }) => { x.row.at += "!"; };`;
+const ROWS = (load: string) => `return await Promise.all(titles.map(async (t, i) => { for (let k = 0; k < i * 3; k++) await turn(); const row = await ${load}(t); const parts = row.parts.map((p) => p + row.at.length); mark({ row }); const key = await hash(t); log.push(t); return key + row.at + parts.length + (log.length > 0); }));`;
 /** `[what, body of the action, what comes after the hash, what is beside it]` */
 const RACES: Array<[what: string, body: string, late: string, by: string]> = [
   ["in a list", `${S} ${M} ${L} return await Promise.all([looks(), moves()]);`, "shelf.at", "moves()"],
@@ -37,6 +40,9 @@ const RACES: Array<[what: string, body: string, late: string, by: string]> = [
   ["runs that a loop starts, with a wait between", `${T} const one = async (t: string) => { n++; const key = await hash(t); return key + n; }; const all: Promise<string>[] = []; for (const t of titles) { all.push(one(t)); await turn(); await turn(); await turn(); } return await Promise.all(all);`, "n", "another run of that function changes before its own hash, `n++`"],
   ["runs of what calls it", `${T} const one = async (t: string) => { const key = await hash(t); return key + n; }; return await Promise.all(titles.map(async (t, i) => { for (let k = 0; k < i * 3; k++) await turn(); n++; return await one(t); }));`, "n", "another run of that function changes before its own hash, `n++`"],
   ["runs, the other way round", `${T} return await Promise.all(titles.map(async (t, i) => { for (let k = 0; k < i * 3; k++) await turn(); const was = n; const key = await hash(t); n++; return key + was; }));`, "n++", "another run of that function reads before its own hash, `n`"],
+  ["runs that have one row, out of a cache that both have", `${KEPT} const load = async (t: string) => { const hit = kept.get("row"); if (hit) return hit; await turn(); const row = { at: t, parts: [t] }; kept.set("row", row); return row; }; ${ROWS("load")}`, "return key + row.at", "another run of that function changes before its own hash, `kept.set("],
+  ["runs that are given one row", `${KEPT} const one = { at: "a", parts: ["a"] }; const load = async (_: string) => one; ${ROWS("load")}`, "return key + row.at", "another run of that function changes before its own hash, `mark({ row });`"],
+  ["changed by a function in one that is given it in parts", `${S} ${L} const moves = async ({ s }: { s: { at: string } }) => { await turn(); const put = () => { s.at = "b"; }; put(); return ""; }; return await Promise.all([looks(), moves({ s: shelf })]);`, "shelf.at", "moves({ s: shelf })"],
   ["the other way round", `${S} const puts = async () => { shelf.at = await hash("x"); return ""; }; const reads = async () => { await turn(); return shelf.at; }; return await Promise.all([puts(), reads()]);`, "shelf.at = await hash", "reads()"],
 ];
 /** The hash is synchronous, and the action answers as it did. */
@@ -53,6 +59,9 @@ const SAME: Array<[what: string, body: string]> = [
   ["runs one after the other", `${T} const out: string[] = []; for (const t of titles) { await turn(); n++; const key = await hash(t); out.push(key + n); } return out;`],
   ["runs that each have their own count", `${T} return await Promise.all(titles.map(async (t, i) => { let own = 0; for (let k = 0; k < i * 3; k++) { await turn(); own++; } const key = await hash(t); return key + own; }));`],
   ["runs of a function that each have their own list", `${T} const one = async (t: string, i: number) => { const own: string[] = []; for (let k = 0; k < i * 3; k++) { await turn(); own.push(t); } const key = await hash(t); return key + own.length; }; return await Promise.all(titles.map(async (t, i) => await one(t, i)));`],
+  ["runs that each read their own row", `${KEPT} const load = async (t: string) => { await turn(); return { at: t, parts: [t] }; }; ${ROWS("load")}`],
+  ["runs that each count in a function of their own", `${KEPT} return await Promise.all(titles.map(async (t, i) => { let own = 0; for (let k = 0; k < i * 3; k++) { await turn(); [t].forEach(() => { own++; }); } const key = await hash(t); log.push(t); return key + own + (log.length > 0); }));`],
+  ["runs beside a function that calls the same one", `${T} const one = async (t: string) => { let own = 0; const more = () => { own++; }; await turn(); more(); const key = await hash(t); return key + own; }; const again = async (t: string) => { await turn(); return await one(t); }; return await Promise.all([one("x"), again("y")]);`],
   ["each puts its own", `const out: Record<string, string> = {}; await Promise.all([(async () => { out.a = await hash("x"); })(), (async () => { await turn(); out.b = "b"; })()]); return [out.a, out.b];`],
   ["what the other does not change", `${S} ${M} const looks = async (x: string) => { const key = await hash(x); return key + x.length; }; const all = await Promise.all([looks("x"), moves()]); return [...all, shelf.at];`],
 ];

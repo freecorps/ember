@@ -224,10 +224,11 @@ export class Database {
       const below = this.outline(b);
       low = Math.min(low, this.low);
       const f = b.parent;
-      for (const d of below.sees) if (!this.isLeftIn(d, f)) sees.add(d);
+      // (Its own variables are gone with the run: a function that it made, and is called from outside of it, says itself which it has.)
+      for (const d of below.sees) if (!this.isOf(d, f)) sees.add(d);
       for (const [d, how] of below.changes) {
         if ((ts.isParameter(d) ? d.parent : d) !== f) {
-          if (!this.isLeftIn(d, f)) change(changes, d, how);
+          if (!this.isOf(d, f)) change(changes, d, how);
         } else for (const c of own.calls) if (c.f === f) for (const e of this.argsOf(c, d)) if (e) ts.isExpression(e) ? this.changed(e, how, changes, n, true) : change(changes, e, "");
       }
     }
@@ -247,6 +248,10 @@ export class Database {
   private readonly above = new Map<ts.Node, number>();
   private depth = 0;
   private low = Infinity;
+  /** Whether `d` is a variable of `f`: each run of it has its own. */
+  isOf(d: ts.Node, f: ts.Node): boolean {
+    return this.isIn(d, f) && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d));
+  }
   /** Whether `d` is a variable of `f` that no function in it names: it is gone with the run. */
   isLeftIn(d: ts.Node, f: ts.Node): boolean {
     if (!this.isIn(d, f) || !(ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d)) || !ts.isIdentifier(d.name)) return false;
