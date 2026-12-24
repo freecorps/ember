@@ -68,6 +68,8 @@ export interface Candidate {
    * `mixed`); with one, every call must hand it synchronous functions.
    */
   callbacks?: ts.ParameterDeclaration[];
+  /** It gives a function of its own that runs one of `callbacks`: `const once = (load) => { let p; return () => (p ??= load()); }`. */
+  isLoader?: true;
 }
 
 /** The synchronous copy of a mixed-ctx helper (`Candidate.mixed`) and the references that call it instead. */
@@ -1729,6 +1731,7 @@ export class Analysis {
     h.pure = true;
     h.mixed = { ...shape, param: params[0]! };
     h.callbacks = params;
+    if (this.isLoader(fn, params)) h.isLoader = true;
   }
   /** Whether a function gives one of its own that runs what it is given: `(load) => { let p; return () => (p ??= load()); }`. */
   private isLoader(fn: FnNode, params: readonly ts.ParameterDeclaration[]): boolean {
@@ -2094,9 +2097,10 @@ export class Analysis {
     const visit = (n: ts.Node): void => {
       // (`{ seats: once(() => loadSeats(ctx)) }`: what a call gives, or a name)
       const given = ts.isPropertyAssignment(n) && !isFnNode(skipOuter(n.initializer)) ? n.initializer : ts.isShorthandPropertyAssignment(n) ? n.name : undefined;
-      const type = given && this.givenAt(n.parent as ts.ObjectLiteralExpression, (n as ts.PropertyAssignment).name);
+      // (Asked for only where a function is given: the type of what an object is written for may be a long way off.)
+      const type = given && this.checker.getTypeAtLocation(given).getCallSignatures().length ? this.givenAt(n.parent as ts.ObjectLiteralExpression, (n as ts.PropertyAssignment).name) : undefined;
       if (isPromised(type)) {
-        const fns = this.checker.getTypeAtLocation(given!).getCallSignatures().length ? this.callers.records.calledAt(given!) : [];
+        const fns = this.callers.records.calledAt(given!);
         if (fns) for (const f of fns) all.set(type.type, all.get(type.type) !== false && this.becomesSync(f));
         else all.set(type.type, false);
       }
@@ -2157,7 +2161,10 @@ export class Analysis {
       if (n !== c.node && isFnNode(n) && n.body) {
         const own = this.add(n, c.kind, "nested", `${c.name} (nested function)`, c);
         const params = givenFns(n);
-        if (this.isLoader(n, params)) own.callbacks = params;
+        if (this.isLoader(n, params)) {
+          own.callbacks = params;
+          own.isLoader = true;
+        }
         this.addNested(own);
         return;
       }
@@ -2256,6 +2263,11 @@ export class Analysis {
   hidden(c: Candidate): boolean {
     for (let x: Candidate | undefined = c; x; x = x.parent) if (x.pure && !this.sync.has(x.node)) return true;
     return false;
+  }
+  /** A function that only a call of the app runs: one that is given a ctx, or a load. Not `memoize(load)`, which may be called as the module loads. */
+  runsInCall(fn: FnNode): boolean {
+    for (let c = this.candidates.get(fn); c; c = c.parent) if (c.isLoader) return false;
+    return this.candidates.has(fn) || this.actionHandlers.has(fn);
   }
   /** Whether `fn` itself is synchronous in the output: not one that only gets a synchronous copy (`twins`). */
   becomesSync(fn: FnNode): boolean {

@@ -101,6 +101,18 @@ ${wrap}
 const own = customMutation(mutation, ${input});
 export const book = own({ args: {}, handler: async (ctx: MutationCtx, { ids }: { ids: ItemId[] }) => { const out = []; for (const id of ids) out.push((await itemOf(ctx, id))?.name); return out; } });
 ${tail}`;
+  /** The same, whose `TOURS` is what `kind` gives for functions that are given by their names. */
+  const kinds = (kind = "function kind<Run>(d: Kind<Run>) { return d; }", tours = "kind<Tour>({ create: newTour, flush: (ctx, run) => flushTour(ctx, run) })") => {
+    const at = /const TOURS = .*\n/;
+    const source = app();
+    expect(source).toMatch(at);
+    return source.replace(at, () => `type Kind<Run> = { create: () => Run; flush: (ctx: MutationCtx, run: Run) => Promise<void> };
+${kind}
+const newTour = () => ({ items: new Map<string, Promise<Item | null>>(), names: [] as string[] });
+async function flushTour(ctx: MutationCtx, run: Tour) { for (const n of run.names) await ctx.db.insert("logs", { name: n }); }
+const TOURS = ${tours};
+`);
+  };
   const g = (body: string, before = "") => app(`${before}export const g = mutation({ args: {}, handler: async (ctx, { key }: any) => { ${body} } });\n`);
   // (The builder itself refuses every call, for a reason of its own: what is asked here is the cache.)
   it.each<[string, string]>([
@@ -108,6 +120,10 @@ ${tail}`;
     ["by an object that is written out", app("", { create: "function createRuns(): Runs { return { tour: TOURS.create(), seen: SEEN.create() }; }" })],
     ["by `customCtx`", app("", { wrap: "", input: "customCtx(async (ctx) => ({ ...createRuns() }))" })],
     ["by `customCtx`, by its name", app("", { wrap: "", input: "customCtx(async () => ({ tour: TOURS.create() }))" })],
+    ["by a function that a call is given by its name", kinds()],
+    ["the same, of an object that is made of it", kinds("const kind = <Run>({ create, flush }: Kind<Run>): Kind<Run> => ({ create, flush: async (ctx, run) => { await flush(ctx, run); } });")],
+    ["by one that is written where the call is, whose type the call says", kinds(undefined, "kind<Tour>({ create: () => ({ items: new Map(), names: [] }), flush: flushTour })")],
+    ["with triggers around whose type says what is on the ctx", app("", { wrap: `const triggers = new Triggers<any, MutationCtx & Runs>();\n${WRAP.replace("{ ...ctx, ...runs }", "triggers.wrapDB({ ...ctx, ...runs })")}` })],
     ["with triggers around", app("", { wrap: `const triggers = new Triggers<any, MutationCtx>();\n${WRAP.replace("{ ...ctx, ...runs }", "triggers.wrapDB({ ...ctx, ...runs })")}` })],
     ["where another handler reads a member by its name", g('const { db } = ctx; return await db.get((ctx as any)["key"] ?? key);')],
     ["where another handler gives the ctx to a package", g("await notes.add(ctx, key); return 1;", 'import { notes } from "some-notes";\n')],
@@ -140,6 +156,10 @@ ${tail}`;
     ["given to a package with a function", g("return await notes.each(ctx, (c: any) => c[key]);", 'import { notes } from "some-notes";\n'), /`notes\.each\(/],
     ["given to a package with an object that has one", g("return await notes.each(ctx, by);", 'import { notes } from "some-notes";\nconst by = { of: (c: any, key: string) => c[key] };\n'), /`notes\.each\(/],
     ["given to a package that a function was given before", g("return await notes.go(ctx, key);", 'import { notes } from "some-notes";\nnotes.on((c: MutationCtx, key: string) => (c as any)[key]);\n'), /`\(c as any\)\[key\]`/],
+    ["made by what a package is given", kinds('import { kind } from "some-kinds";'), /a cache of Promises kept in an object or a class \(a\.ts:\d+\)/],
+    ["of the type that a class of the app is made with", app("class Hooks<A, C> { readonly all: Array<(c: C, a: A) => void> = []; }\nexport const hooks = new Hooks<string, MutationCtx & Runs>();\n"), /`new Hooks<string, MutationCtx & Runs>\(\)` \(a\.ts:\d+\) uses it where/],
+    ["made by what a call is given in an object that is not written there", kinds("function kind<Run>(d: Kind<Run>) { return d; }\nconst parts = (): any => ({ create: newTour, flush: flushTour });", "kind<Tour>(parts())"), /`kind<Tour>\(parts\(\)\)`/],
+    ["made as the module loads, by a call that is given its maker", kinds("function kind<Run>(d: Kind<Run>): Kind<Run> { const one = d.create(); return { ...d, create: () => one }; }"), /it lives as long as the isolate: .*keyed by `ctx`\. \(`[^`]*new Map<[^`]*`, a\.ts:\d+\)/],
     ["kept at module level", g("kept.push((ctx as { tour?: Tour }).tour!); return 1;", "const kept: Tour[] = [];\n"), /`kept\.push\(/],
     ["whose Promise is asked for", app('export async function peek(ctx: MutationCtx) { const run = (ctx as { tour?: Tour }).tour; return run?.items.get("a")?.then((d) => d?.name) ?? null; }\n'), /also used at a\.ts:\d+ by `peek`/],
     ["that is one for all calls", app("", { create: "const ONE = TOURS.create();\nfunction createRuns(): Runs { return { tour: ONE, seen: SEEN.create() }; }" }), /it is at module level/],

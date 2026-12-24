@@ -784,12 +784,35 @@ export class Caches {
       if (picked !== undefined) return picked ? typed(p as ts.TypeNode, path) : undefined;
       if (ts.isIndexedAccessTypeNode(p) && p.objectType === t && indexOf(p) !== undefined) return indexOf(p) === path[0] || path[0] === ANY ? typed(p as ts.TypeNode, path.slice(1)) : undefined;
       if (ts.isTypeReferenceNode(p) && MAPS.has(p.typeName.getText()) && p.typeArguments?.[1] === t) return typed(p, [GET, ...path]);
-      if (ts.isNewExpression(p) && p.typeArguments?.[1] === t) return create(p, [GET, ...path]);
+      if (ts.isNewExpression(p) && p.typeArguments?.[1] === t && ts.isIdentifier(p.expression) && MAPS.has(p.expression.text)) return create(p, [GET, ...path]);
+      // (`new Triggers<DataModel, MutationCtx & Runs>()` holds none: it says what is on the ctx, which is found by its names.)
+      if (ts.isNewExpression(p) && ((of) => of?.name === "Triggers" && of.module === "convex-helpers/server/triggers")(a.exportOf(p.expression))) return;
+      if (ts.isCallExpression(p) && p.typeArguments?.includes(t) && a.runsAt(skipOuter(p.expression)) && p.arguments.every((x) => given(x, path))) return;
       if ((ts.isAsExpression(p) || ts.isSatisfiesExpression(p)) && p.type === t) {
         from(p.expression, path);
         return out(p, path);
       }
       lost(p);
+    };
+    /**
+     * What a call that names the type (`counter<Run>({ create, flush: (ctx, run) => … })`) is given: objects that are written there, of
+     * functions of the app, followed by what each takes and gives. What the call does with them is followed by their values.
+     */
+    const given = (e: ts.Expression, path: Path): boolean => {
+      const x = skipOuter(e);
+      if (ts.isObjectLiteralExpression(x)) {
+        if (this.leads(this.typeOf(x), path, x) === "yes") return (literal(x, path), true);
+        return x.properties.every((p) => (ts.isPropertyAssignment(p) ? given(p.initializer, path) : ts.isShorthandPropertyAssignment(p) ? given(p.name, path) : ts.isMethodDeclaration(p) && ofFn(p, path)));
+      }
+      if (this.isPlain(this.typeOf(x))) return true;
+      const fns = this.typeOf(x).getCallSignatures().length ? a.heldAt(x) : undefined;
+      return !!fns && fns.every((f) => ofFn(f, path));
+    };
+    const ofFn = (f: FnNode, path: Path): boolean => {
+      for (const q of paramsOf(f)) if (this.leads(a.checker.getTypeAtLocation(q), path, q) === "yes") hold(q, path);
+      const t = a.checker.getSignatureFromDeclaration(f)?.getReturnType();
+      if (t && this.leads(a.checker.getAwaitedType(t) ?? t, path, f) === "yes") returned(f, path);
+      return true;
     };
     /** What a field that holds one Promise is given. */
     const start = (e: ts.Expression, by: ts.Node): void => {
@@ -911,7 +934,7 @@ export class Caches {
     const shared = vars.find((v) => this.atModule(v) && !(this.isWeakVar(v) && !weak.length)) ?? [...made].find((n) => this.atModule(n) && !this.isWeak(n));
     const home1 = shared && fnOf(shared);
     if (home1 && this.unseen.has(home1)) c.problem ??= `it is made in \`${a.nameOf(home1)}\` (${a.where(home1)}), which is handed over, so not every call of it can be followed. Call it by its name in the function that uses what it makes`;
-    else if (shared) c.problem = `it ${home1 ? "lives as long as the isolate" : "is at module level"}${weak.length ? ` and \`${norm(weak[0]!.parent, 50)}\` keys it by something other than \`ctx\`` : ""}: ${MODULE_WHY}`;
+    else if (shared) c.problem = `it ${home1 ? "lives as long as the isolate" : "is at module level"}${weak.length ? ` and \`${norm(weak[0]!.parent, 50)}\` keys it by something other than \`ctx\`` : ""}: ${MODULE_WHY}. (\`${norm(shared, 50)}\`, ${a.where(shared)})`;
     const trigger = !c.problem && vars.some((v) => this.atModule(v)) ? [...c.touches.keys()].map((f) => this.inTrigger(f)).find(Boolean) : undefined;
     if (trigger) c.problem = this.triggerWhy(trigger);
     // (`new Map()` where a variable, a parameter, a function or a field says what it is.)
@@ -1387,7 +1410,7 @@ export class Caches {
     const hit = this.once.get(f);
     if (hit !== undefined) return hit;
     this.once.set(f, false);
-    if (this.a.candidates.has(f) || this.a.actionHandlers.has(f)) return false;
+    if (this.a.runsInCall(f)) return false;
     const uses = this.a.usesOf(f) ?? this.a.runOf(f)?.calls.map((call) => call.expression);
     // (A method of an instance runs there only when there is one: what that leaves is looked at in module-state.ts.)
     if (ts.isClassLike(f.parent) && !ts.isConstructorDeclaration(f) && !ts.getModifiers(f)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) return false;

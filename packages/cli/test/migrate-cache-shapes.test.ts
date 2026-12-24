@@ -467,8 +467,13 @@ ${ONCE}const newDesk = (ctx: QueryCtx): Desk => ({ count: once(async (): Promise
 async function told(desk: Desk) { return await desk.count(); }
 ${f('const desk = newDesk(ctx);\n  const first = await told(desk);\n  await log(ctx, "new");\n  return [first, await told(desk), ids.length];')}`],
   ])("%s: converts", async (_, source) => void expect(await converts(source)).not.toMatch(/Promise/));
+  const LOADS_AT = `const once = <T>(load: (ctx: QueryCtx) => Promise<T>) => { let p: Promise<T> | undefined; return (ctx: QueryCtx) => (p ??= load(ctx)); };
+async function itemsOf(ctx: QueryCtx) { return (await ctx.db.query("items").collect()) as Item[]; }
+const ALL = once(itemsOf);
+`;
   const OTHER = "const other = async (): Promise<Item[]> => { await new Promise((r) => setTimeout(r, 1)); return []; };\n";
   it.each<[string, string, RegExp]>([
+    ["that one keeps for all calls", `${LOADS_AT}${f("return [(await ALL(ctx)).length, ids.length];")}`, /`p` \(a\.ts:\d+\), (which outlives a call|a Promise kept)|lives as long as the isolate|outlives a call/],
     ["given a load that waits for something else", `${OTHER}${DESK(BACK.replace("async () => await itemsOf(ctx)", "other"))}${HELP}${f(USE)}`, /`other` \(a\.ts:\d+\), an async function/],
     ["where one of two objects has such a load", `${OTHER}${DESK()}${HELP}${f(USE.replace("const desk = newDesk(ctx, ids);", "const desk: Desk = ids.length ? newDesk(ctx, ids) : { ...newDesk(ctx, ids), items: other };"))}`, /`other` \(a\.ts:\d+\), an async function/],
     ["where a call gives a helper another object", `${OTHER}${DESK()}${HELP}${f(USE.replace("return [", "await namesOf(ctx, { ...desk, items: other });\n  return ["))}`, /`other` \(a\.ts:\d+\), an async function/],

@@ -988,7 +988,7 @@ export class ModuleState {
     const hit = this.onlyAtLoad.get(f);
     if (hit !== undefined) return hit;
     this.onlyAtLoad.set(f, false);
-    const calls = this.a.candidates.has(f) || this.a.actionHandlers.has(f) ? undefined : this.callsOf(f);
+    const calls = this.a.runsInCall(f) ? undefined : this.callsOf(f);
     const is = !!calls?.length && calls.every((c) => this.isAtLoad(c, {}));
     this.onlyAtLoad.set(f, is);
     return is;
@@ -998,7 +998,7 @@ export class ModuleState {
     const hit = this.called.get(f);
     if (hit !== undefined) return hit;
     this.called.set(f, false);
-    if (this.a.candidates.has(f) || this.a.actionHandlers.has(f)) return false;
+    if (this.a.runsInCall(f)) return false;
     const isAt = (n: ts.Node): boolean => {
       const g = this.homeOf(n);
       return !g || this.isCalledAtLoad(g);

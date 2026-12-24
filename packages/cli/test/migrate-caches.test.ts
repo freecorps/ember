@@ -435,6 +435,22 @@ ${q("  return await get(ctx, id, { items: new Map() });")}`;
     expect(r.out).toContain("function get(ctx: QueryCtx, k: ItemId, caches: { items: Map<ItemId, Item | null> })");
     expect(r.out).toContain("pages: Map<string, Promise<string>>");
   });
+  it("a factory that is handed the load, called inside the function: its cache is the call's own, and holds results", async () => {
+    const source = `function memoize(load: (id: ItemId) => Promise<Item | null>) {
+  const cache = new Map<ItemId, Promise<Item | null>>();
+  return (id: ItemId) => {
+    if (!cache.has(id)) cache.set(id, load(id));
+    return cache.get(id)!;
+  };
+}
+${q("  const cached = memoize((k) => item(ctx, k));\n  return await cached(id);")}`;
+    const r = run(source);
+    expect(r.why).toBe("");
+    expect(r.out).toContain("function memoize(load: (id: ItemId) => Item | null) {");
+    expect(r.out).toContain("const cache = new Map<ItemId, Item | null>();");
+    expect(r.out).toContain("export const f = query({ handler: (ctx");
+    await same(source, r.code);
+  });
 });
 
 describe("a cache that stays as it was", () => {
@@ -675,19 +691,18 @@ export const f = query({ handler: (ctx) => {
     expect(r.manual.filter((x) => x.code === "async-handler").map((x) => x.message)).toEqual([expect.stringMatching(/^query f stays async because .*`names`.*, which outlives a call, and `names\.set\(id, d\)`/)]);
   });
 
-  it("the same factory called inside the function stays as it was for a reason of its own", () => {
-    const source = `function memoize(load: (id: ItemId) => Promise<Item | null>) {
+  it("the same factory called in both: neither changes", () => {
+    const source = `function memoize(load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null>) {
   const cache = new Map<ItemId, Promise<Item | null>>();
-  return (id: ItemId) => {
-    if (!cache.has(id)) cache.set(id, load(id));
+  return (ctx: QueryCtx, id: ItemId) => {
+    if (!cache.has(id)) cache.set(id, load(ctx, id));
     return cache.get(id)!;
   };
 }
-${q("  const cached = memoize((k) => item(ctx, k));\n  return await cached(id);")}`;
+const cached = memoize(item);
+${q("  const own = memoize(item);\n  return [await own(ctx, id), await cached(ctx, id)];")}`;
     const r = run(source);
-    expect(r.why).not.toMatch(SHARDS);
-    expect(r.why).toMatch(/runs `load`, a function handed to `memoize` \(a\.ts:\d+\).*Hand `memoize` the `ctx` and call the function there by its name/);
-    expect(r.out).toContain("export const f = query({ handler: async (ctx");
-    expect(r.out).toContain("const cache = new Map<ItemId, Promise<Item | null>>();");
+    expect(r.why).toMatch(SHARDS);
+    expect(r.out).toBe(source);
   });
 });
