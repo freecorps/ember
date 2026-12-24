@@ -106,6 +106,32 @@ describe("commitMutationBatch: one transaction while no item fails", () => {
     expect(count()).toBe(0);
   });
 
+  it("`answer` runs once in each item's own part of the transaction: what it returns is the value, a throw fails that item alone (#520)", () => {
+    const { engine, stats, count } = counted();
+    const items = ["x", "bad", "y"].map((a) => ({ name: mutationGeneric({ handler: (ctx: any) => (ctx.db.insert("t", { a, n: 1 }), a) }) as any, args: {}, ctx: { identity: null } as any }));
+    const seen: Array<[unknown, number]> = [];
+    const answer = (value: unknown, i: number) => {
+      seen.push([value, i]);
+      if (value === "bad") throw new Error("not this one");
+      return `${value as string}!`;
+    };
+    const shape = (rs: MutationBatchResult[]) => rs.map((r) => (r.ok ? r.value : r.error));
+    const error = { code: "ResultNotEncodable", message: expect.stringMatching(/^The result of .* cannot be encoded: not this one$/) };
+    expect(engine.commitMutationBatch(items, shape, { answer })).toEqual(["x!", error, "y!"]);
+    expect(count()).toBe(2);
+    // The first pass stopped at the item that failed; the second one runs each item again, under its savepoint.
+    expect(seen).toEqual([["x", 0], ["bad", 1], ["x", 0], ["bad", 1], ["y", 2]]);
+
+    const t0 = stats.transactions;
+    seen.length = 0;
+    expect(engine.commitMutationBatch([items[0]!, items[2]!], shape, { answer })).toEqual(["x!", "y!"]);
+    expect([stats.transactions - t0, seen]).toEqual([1, [["x", 0], ["y", 1]]]);
+    expect(engine.commitMutationBatch([items[1]!], shape, { answer })).toEqual([error]);
+    expect(engine.runMutation(items[0]!.name, {}, undefined, { answer }).value).toBe("x!");
+    expect(() => engine.runMutation(items[1]!.name, {}, undefined, { answer })).toThrow(/cannot be encoded: not this one/);
+    expect(count()).toBe(5);
+  });
+
   it("`maxBytes`: no item starts once the ones that ran have read, written and scheduled that much, failed ones included", () => {
     const { engine, count } = counted({ t: { later: mutationGeneric({ args: { a: v.string() }, handler: () => {} }) } });
     const item = (name: any) => ({ name, args: {}, ctx: { identity: null } as any });

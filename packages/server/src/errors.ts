@@ -47,6 +47,8 @@ export type EmberErrorCode =
   | "Unauthenticated"
   /** A function declared for one shard kind called on another (`shard:` in its definition). */
   | "WrongShard"
+  /** A mutation answered with something that has no wire form (a function, a cycle, a getter that throws): rolled back (#520). */
+  | "ResultNotEncodable"
   /** An action read a declared env var (`defineApp({ env })`) that is not set or invalid. */
   | "EnvMissing"
   /**
@@ -231,6 +233,16 @@ export type WireError = { code: string; message: string; data?: WireData; kind?:
 
 /** Wire form of any thrown value. `fallback` is the code of values that carry none. */
 export function errorInfo(e: unknown, fallback = "Error"): WireError {
+  try {
+    return infoOf(e, fallback);
+  } catch {
+    // Anything can be thrown: an object without a prototype has no text, and a getter of it may throw. A caller here is
+    // often about to undo that one mutation, and its neighbours with it if this threw.
+    return { code: fallback, message: "What was thrown cannot be read" };
+  }
+}
+
+function infoOf(e: unknown, fallback: string): WireError {
   if (isAppError(e)) {
     const out: WireError = { code: e.code, message: String((e as { message?: unknown }).message ?? e.code), kind: "app" };
     if (e.data !== undefined) out.data = e.data as WireData;
@@ -248,8 +260,7 @@ export function errorInfo(e: unknown, fallback = "Error"): WireError {
     const data = (e as { data?: unknown }).data;
     return data === undefined ? { code, message: e.message } : { code, message: e.message, data: data as WireData };
   }
-  if (e instanceof Error) return { code, message: e.message };
-  return { code, message: String(e) };
+  return { code, message: String(e instanceof Error ? e.message : e) };
 }
 
 /** Rebuilds a thrown error from its wire form (an action calling a shard, a job outcome). */

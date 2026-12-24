@@ -4,6 +4,8 @@
  */
 import {
   action,
+  AppError,
+  MAX_ANSWER_BYTES,
   fromAuth,
   defineErrors,
   internalAction,
@@ -290,6 +292,55 @@ const users = {
   }),
 };
 
+class Point {
+  constructor(readonly x = 1) {}
+}
+const cycle = () => {
+  const o: Record<string, unknown> = {};
+  o.self = o;
+  return o;
+};
+/** What `misc:answers` answers with, per `kind`. */
+const answers: Record<string, (ctx: M) => unknown> = {
+  plain: () => ({ a: [1, "two", null], n: 5n, b: new Uint8Array([1, 2]) }),
+  instance: () => ({ at: new Point(), points: [new Point(2)] }),
+  getter: () => ({ get rows(): never { throw new Error("no rows"); } }),
+  // Good for the two reads of the encoding (its check, then the text): a later one, the RPC's, would throw.
+  twice: () => {
+    let reads = 0;
+    return { get rows() { if (++reads > 2) throw new Error("read again"); return 7; } };
+  },
+  // Its read needs the mutation's ctx, which has ended when the answer is read.
+  late: (ctx) => ({ get rows() { return ctx.db.query("messages").withIndex("by_channel", (q: any) => q.eq("channel", "x")).collect(); } }),
+  function: () => ({ f: () => 1 }),
+  symbol: () => Symbol("s"),
+  /** A new number at each read. */
+  counting: () => {
+    let reads = 0;
+    return { get n() { return ++reads; } };
+  },
+  huge: () => "x".repeat(MAX_ANSWER_BYTES),
+  large: () => "x".repeat(MAX_ANSWER_BYTES - 2),
+  // 3 bytes each: over the limit in bytes, well under it in characters.
+  hugeWide: () => "€".repeat(MAX_ANSWER_BYTES / 3),
+  cycle,
+  hugeError: () => {
+    throw new AppError("Refused", "m".repeat(9_000_000), { s: "x".repeat(9_000_000) });
+  },
+  nullError: () => {
+    throw Object.create(null);
+  },
+  getterError: () => {
+    throw Object.defineProperty(new Error("x"), "message", { get() { throw new Error("no message"); } });
+  },
+  errorData: () => {
+    throw new AppError("Refused", "refused", { reason: 1, get rows(): never { throw new Error("no rows"); } });
+  },
+  errorInstance: () => {
+    throw new AppError("Refused", "refused", { at: new Point() });
+  },
+};
+
 const misc = {
   // Deliberately async: the engine must reject it and roll back.
   async: mutation((async (ctx: M) => {
@@ -312,6 +363,14 @@ const misc = {
     }
   }) as any),
   ping: internalMutation({ args: { n: v.optional(v.number()), fail: v.optional(v.boolean()) }, handler: () => null }),
+  /** Stores a row, then answers (or fails) with something of `kind` that may not travel (#520). */
+  answers: mutation({
+    args: { channel: v.string(), kind: v.string() },
+    handler: (ctx: M, { channel, kind }: { channel: string; kind: string }) => {
+      ctx.db.insert("messages", { channel, body: kind });
+      return answers[kind]!(ctx);
+    },
+  }),
   /** Writes nothing (rows-written bench: a barrier on the socket). */
   noop: mutation({ handler: () => null }),
   /** Writes nothing and answers with its argument (large effect-free outcomes). */
