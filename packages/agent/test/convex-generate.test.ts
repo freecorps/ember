@@ -369,6 +369,37 @@ describe("the same call again", () => {
     expect(run((ctx) => ctx.runQuery(c.lib.getThread, { threadId: id }))!.usage!.outputTokens).toBeGreaterThan(usage!.outputTokens!);
   });
 
+  test.each([["dies", false], ["dies", true], ["throws", false], ["throws", true]] as const)("cut at its `fail`: the action %s (made: %s)", async (how, made) => {
+    const id = thread();
+    const promptMessageId = ask(id, "go");
+    const found: string[] = [];
+    const go = (ctx: ActionCtx, m: AgentOptions["languageModel"]) => make(m, { tools: { find: find(found) }, maxSteps: 3, callSettings: { maxRetries: 0 } }).generateText(ctx, { threadId: id }, { promptMessageId });
+    const failing = model([call("a")]);
+    const generate = failing.doGenerate.bind(failing);
+    let asked = 0;
+    failing.doGenerate = (o) => (asked++ ? Promise.reject(new Error("gone")) : generate(o));
+    let writes = 0; // begin, the first step's save, fail
+    const cut = action((ctx) => {
+      const runMutation = async (ref: never, args: never) => {
+        const write = () => (ctx.runMutation as (ref: never, args: never) => Promise<unknown>)(ref, args);
+        if (writes++ !== 2) return write();
+        if (made) await write();
+        if (how === "dies") return never;
+        throw new Error("cut");
+      };
+      return go(Object.assign(Object.create(ctx), { runMutation }), failing);
+    });
+    const saved = ["0.0 user go", "0.1 assistant tool-call:a", "0.2 tool tool-result:a"];
+    if (how === "throws") await expect(cut).rejects.toThrow("cut");
+    else void cut;
+    // Not made, the row it had open stays pending, whoever hears of it.
+    await vi.waitFor(() => expect([writes, short(id)]).toEqual([3, [...saved, made ? "0.3 assistant failed(gone)" : "0.3 assistant pending"]]));
+    const m = model([text("done")]);
+    expect((await action((ctx) => go(ctx, m))).text).toBe("done");
+    expect([found, m.doGenerateCalls.length]).toEqual([["a"], 1]);
+    expect(short(id)).toEqual([...saved, `0.3 assistant failed(${made ? "gone" : "Restarting"})`, "0.4 assistant done"]);
+  });
+
   test("regenerate that dies: the old reply is gone, and the same call goes on from the new one's steps", async () => {
     const id = thread();
     const promptMessageId = ask(id, "go");
@@ -694,6 +725,19 @@ describe("context", () => {
     const other = thread();
     await expect(action((ctx) => make(m, { contextOptions }).generateText(ctx, { threadId: other }, { prompt: "pears" }))).rejects.toThrow("search is off");
     expect(list(other)).toEqual([]);
+  });
+  test("vectorSearch is refused, and the model is not asked", async () => {
+    const contextOptions = { searchOptions: { limit: 5, vectorSearch: true } };
+    const m = model([text("x")]);
+    const id = thread();
+    const go = (args: object) => action((ctx) => make(m, { contextOptions }).generateText(ctx, { threadId: id }, args));
+    await expect(go({ prompt: "pears" })).rejects.toThrow("searchOptions.vectorSearch is not supported");
+    expect(list(id)).toEqual([]);
+    // At a saved prompt the context is read once the reply is open: that fails with it.
+    const promptMessageId = ask(id, "pears");
+    await expect(go({ promptMessageId })).rejects.toThrow("searchOptions.vectorSearch is not supported");
+    expect(short(id)).toEqual(["0.0 user pears", expect.stringMatching(/^0\.1 assistant failed\(.*searchOptions\.vectorSearch is not supported.*\)$/)]);
+    expect(m.doGenerateCalls).toEqual([]);
   });
   test("of the user's other threads, only when asked", async () => {
     const other = thread({ userId: "u1" });
