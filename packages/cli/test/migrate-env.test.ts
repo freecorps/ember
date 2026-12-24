@@ -100,8 +100,8 @@ export const cloud = action({ args: {}, handler: async () => env.CONVEX_CLOUD_UR
     expect(snippet({ "schema.ts": SCHEMA, "site.ts": site }).findings.filter((f) => f.code === "convex-platform-env")).toHaveLength(2);
   });
 
-  it("with components (app.use) the file stays a manual item; a foreign helper in env is flagged", () => {
-    const withUse = CONFIG.replace("export default app;", 'import rateLimiter from "@convex-dev/rate-limiter/convex.config";\napp.use(rateLimiter);\nexport default app;').replace("APP_URL: v.string(),", "APP_URL: urlValidator,");
+  it("with a component that Ember has not (app.use) the file stays a manual item; a foreign helper in env is flagged", () => {
+    const withUse = CONFIG.replace("export default app;", 'import retrier from "@convex-dev/action-retrier/convex.config";\napp.use(retrier);\nexport default app;').replace("APP_URL: v.string(),", "APP_URL: urlValidator,");
     const r = snippet({ "convex.config.ts": `const urlValidator = null as any;\n${withUse}`, "schema.ts": SCHEMA });
     expect(r.outputs["ember.config.ts"]).toContain("APP_URL: urlValidator,");
     expect(r.findings.filter((f) => f.file === "convex.config.ts").map((f) => [f.severity, f.code])).toEqual(
