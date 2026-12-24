@@ -40,7 +40,7 @@ export function sessionSubscriptionOf(ember: unknown, who: string): SessionSubsc
   if (events === undefined) return null;
   const at = `${who}: ember.replicate.events`;
   if (!isObject(events)) throw new Error(`${at} must be an object like { session: { to, fn } }`);
-  for (const k of Object.keys(events)) if (k !== "session") throw new Error(`${at}.${k}: only session events are sent to the app (events.session)`);
+  for (const k of Object.keys(events)) if (k !== "session") throw new Error(`${at}.${k}: only session events are sent to the app (events.session)${k === "subscription" ? "; an organization's subscriptions are copied into its shard, where a trigger sees them change: ember.replicate.subscription" : ""}`);
   const s = events.session;
   if (s === undefined) return null;
   if (!isObject(s)) throw new Error(`${at}.session must be an object like { to: (s) => \`user:\${s.userId}\`, fn: internal.sessions.onEvent }`);

@@ -344,6 +344,34 @@ export const see = query({ handler: async (ctx: QueryCtx, { id, kind }: { id: st
   expect(await onEmber({ "a.ts": out })).toBe("secret");
 });
 
+it("without semicolons, a statement that is removed takes its `;` along, and the next one stays one of its own", () => {
+  const code = `import { Triggers } from "convex-helpers/server/triggers"
+import { mutation } from "./_generated/server"
+const seen: string[] = []
+const n = String("secret")
+const triggers = new Triggers()
+;(() => { seen.push(n) })()
+const m = String("x")
+import { customCtx } from "convex-helpers/server/customFunctions"
+;[m].forEach((x) => { seen.push(x) })
+export const add = mutation({ handler: async (ctx) => {
+  if (n) {
+    await ctx.db.query("docs").collect()
+  }
+  await (n ? ctx.db.query("docs").first() : ctx.db.query("docs").collect())
+  return seen
+} })
+triggers.register("docs", async () => {})
+`;
+  const out = migrateFiles({ "a.ts": code }).outputs["a.ts"]!;
+  expect(out).not.toContain("new Triggers");
+  expect(out).not.toContain("customCtx");
+  expect(out).toMatch(/String\("secret"\)\s*;\(\(\) => \{ seen\.push\(n\) \}\)\(\)/);
+  expect(out).toMatch(/String\("x"\)\s*;\[m\]\.forEach/);
+  // (Nothing goes on a block.)
+  expect(out).toMatch(/\}\n {2}\(n \? ctx\.db/);
+});
+
 // Whatever a rewrite writes at the start of a statement, with and without semicolons the converted function has the same ones.
 it.each<[string, string]>([
   ["a cast in `Promise.resolve`", "await Promise.resolve(id as any)"],
