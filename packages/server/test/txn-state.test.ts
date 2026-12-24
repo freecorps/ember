@@ -398,6 +398,28 @@ describe("transaction state and what is rolled back", () => {
     expect(() => late.txn.get(slot)).toThrow(code("TxnStateFlushed"));
   });
 
+  test("runMutationHeld (convexTest's t.run): one mutation across awaits, flushed once at its end, and its ctx ends with it", async () => {
+    const slot = touched();
+    const s = setup({ triggers: fills(slot) });
+    let kept: Ctx;
+    const ran = await s.e.runMutationHeld(mutation(async (ctx) => {
+      kept = ctx;
+      ctx.db.insert("loans", { bookId: "1", who: "a" });
+      await Promise.resolve();
+      ctx.db.insert("loans", { bookId: "2", who: "a" });
+      expect(ctx.db.query("search").collect()).toEqual([]);
+      return "answer";
+    }));
+    expect(ran.value).toBe("answer");
+    // One change record, of every write: what other shards and subscribers are told.
+    expect(ran.changes.map((c) => c.table).sort()).toEqual(["loans", "loans", "search", "search"]);
+    expect(s.rows("search").map((d) => d.bookId).sort()).toEqual(["1", "2"]);
+    expect(() => kept.db.insert("loans", { bookId: "3", who: "a" })).toThrow(code("AsyncHandler"));
+
+    await expect(s.e.runMutationHeld(mutation(async (ctx) => { kept = ctx; await Promise.resolve(); throw new Error("late"); }))).rejects.toThrow("late");
+    expect(() => kept.db.query("loans").collect()).toThrow(code("AsyncHandler"));
+  });
+
   test("lateCtx: a late write whose flush failed leaves nothing for the next; a mutation that throws never goes on", () => {
     const search = defineTxnState("search", { create: () => [] as string[], flush: (ctx, xs) => { for (const x of xs) say(ctx, x); }, order: 1 });
     const strict = defineTxnState("strict", { create: () => ({}), flush: () => { throw new Error("cannot index"); }, order: 2 });

@@ -53,16 +53,32 @@ const storedFile = (storageId: string, sha256: string | null, contentType: strin
 });
 
 /** `ctx.storage` of an action / HTTP action on `shard`. */
-export function memoryStorage(opts: { shard: string; driver: () => SqlDriver; bucket: MemoryBucket; now: () => number }): ActionStorage {
+export function memoryStorage(opts: {
+  shard: string;
+  driver: () => SqlDriver;
+  bucket: MemoryBucket;
+  now: () => number;
+  /** What to await before the shard's database is used (held-run.ts): `convexTest`'s open `t.run`. */
+  wait?: (what: string) => Promise<void> | undefined;
+  /** Told of each object `store` puts in the bucket. */
+  added?: (key: string) => void;
+}): ActionStorage {
   const files = () => FileStore.ofDriver(opts.driver(), { shard: () => opts.shard, signer: testSigner });
   const tx = <T>(fn: (f: FileStore) => T): T => {
     const d = opts.driver();
     return d.transaction(() => fn(files()));
   };
   return {
-    getUrl: async (id, o) => files().getUrl(id, o ?? {}, opts.now()),
-    getMetadata: async (id) => files().getMetadata(id),
+    async getUrl(id, o) {
+      for (let w; (w = opts.wait?.("ctx.storage.getUrl")); ) await w;
+      return files().getUrl(id, o ?? {}, opts.now());
+    },
+    async getMetadata(id) {
+      for (let w; (w = opts.wait?.("ctx.storage.getMetadata")); ) await w;
+      return files().getMetadata(id);
+    },
     async get(id) {
+      for (let w; (w = opts.wait?.("ctx.storage.get")); ) await w;
       const r = files().get(id);
       if (!r || r.state !== "ready") return null;
       const o = opts.bucket.objects.get(r.key);
@@ -74,11 +90,20 @@ export function memoryStorage(opts: { shard: string; driver: () => SqlDriver; bu
       const key = fileKey(opts.shard, sha);
       const contentType = o?.contentType ?? (data instanceof Blob && data.type ? data.type : null);
       // Content-addressed: the same bytes are one object (and one ready row) per shard.
-      if (!opts.bucket.objects.has(key)) opts.bucket.objects.set(key, { bytes, contentType: contentType ?? "application/octet-stream" });
-      return tx((f) => f.register({ sha256: sha, size: bytes.byteLength, contentType, etag: null }, opts.now()).id) as FileId;
+      for (let w; (w = opts.wait?.("ctx.storage.store")); ) await w;
+      const registered = tx((f) => f.register({ sha256: sha, size: bytes.byteLength, contentType, etag: null }, opts.now()).id) as FileId;
+      if (!opts.bucket.objects.has(key)) {
+        opts.bucket.objects.set(key, { bytes, contentType: contentType ?? "application/octet-stream" });
+        opts.added?.(key);
+      }
+      return registered;
     },
-    generateUploadUrl: async (o) => tx((f) => f.generateUploadUrl(o ?? {}, opts.now())),
+    async generateUploadUrl(o) {
+      for (let w; (w = opts.wait?.("ctx.storage.generateUploadUrl")); ) await w;
+      return tx((f) => f.generateUploadUrl(o ?? {}, opts.now()));
+    },
     async delete(id) {
+      for (let w; (w = opts.wait?.("ctx.storage.delete")); ) await w;
       tx((f) => f.delete(id, opts.now()));
       // The shard's alarm runs a GC turn right after (an explicit delete is due at once): so does the harness.
       collectFiles(opts.driver(), opts.shard, opts.bucket, opts.now());
