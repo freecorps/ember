@@ -44,8 +44,7 @@ function opOf(x: unknown, buckets: number, validShard: (s: string) => boolean): 
   if (op === "forget") return typeof shard === "string" && validShard(shard) ? { op, shard } : null;
   if (!isIndex(index)) return null;
   if (op === "announce") return isNumber(build) && build > 0 && isNumber(since) ? { op, index, build, since } : null;
-  if (op === "withdraw") return { op, index };
-  if (op === "remove") return isNumber(upTo) ? { op, index, upTo } : null;
+  if (op === "withdraw" || op === "remove") return isNumber(upTo) ? { op, index, upTo } : null;
   if (op === "ready") return isNumber(build) && build > 0 && Array.isArray(incs) && incs.length === buckets && incs.every((i) => typeof i === "string") ? { op, index, build, incs: incs as string[] } : null;
   return null;
 }
@@ -95,7 +94,7 @@ async function buckets(body: Record<string, unknown>, { env, manifest, validShar
   const raw = Array.isArray(body.ops) && body.ops.length <= OPS_MAX ? body.ops : [null];
   const ops = raw.map((o) => opOf(o, end - from, validShard));
   const secret = directorySecretOf(env);
-  if (ops.includes(null)) return error(400, "bad_request", `ops: up to ${OPS_MAX} of announce { index, build, since }, ready { index, build, incs }, withdraw { index }, remove { index, upTo } and forget { shard }`);
+  if (ops.includes(null)) return error(400, "bad_request", `ops: up to ${OPS_MAX} of announce { index, build, since }, ready { index, build, incs }, withdraw { index, upTo }, remove { index, upTo } and forget { shard }`);
   if (!secret && ops.some((o) => o!.op === "ready" || o!.op === "announce")) return error(409, "no_directory_secret", "EMBER_DIRECTORY_SECRET is not set, and `announce` and `ready` need its check value");
   // An index bucket keeps the first layout it is written under, so none is written before the layout is final (§3.2).
   if (ops.length) {

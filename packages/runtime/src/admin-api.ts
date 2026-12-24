@@ -623,8 +623,11 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   }
   if (url.pathname === "/api/_ember/dashboards" || url.pathname === "/api/_ember/dashboards/query" || url.pathname === "/api/_ember/dashboards/run") return handleDashboards(request, url, deps);
   if (url.pathname === "/api/_ember/dashboards/embed") return handleEmbed(request, url, deps);
-  const indexes = await handleIndexAdmin(request, url, { env: deps.env, manifest: deps.config.schema.manifest, validShard: deps.validShard, arm: (s) => deps.stub(s).gidxArm(s), error: deps.error, json: deps.json });
-  if (indexes) return indexes;
+  // Only these read the schema: every other endpoint answers without one.
+  if (url.pathname.startsWith("/api/_ember/directory/")) {
+    const indexes = await handleIndexAdmin(request, url, { env: deps.env, manifest: deps.config.schema.manifest, validShard: deps.validShard, arm: (s) => deps.stub(s).gidxArm(s), error: deps.error, json: deps.json });
+    if (indexes) return indexes;
+  }
   const ops = await handleOps(request, url, deps, reply);
   if (ops) return ops;
   if (url.pathname.startsWith("/api/_ember/import/")) return handleImport(request, url, deps);

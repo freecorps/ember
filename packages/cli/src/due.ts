@@ -10,7 +10,7 @@ import { compareCodePoints } from "@freecorps/ember-server";
 import { runtimeCatalog, wholeCatalog } from "./catalog.ts";
 import { catalogProblems } from "./deploy/preflight.ts";
 import { directoryLosses } from "./directory-losses.ts";
-import { type NotDone, untilLive, walkShards } from "./shard-walk.ts";
+import { type NotDone, seenIn, untilLive, type WalkProgress, walkShards } from "./shard-walk.ts";
 import { AdminApiError, adminRequest, type AdminTarget } from "./shards.ts";
 
 /** Shards per second (`--due-arm-rate`, `ember due arm --rate`). */
@@ -30,7 +30,7 @@ export function dueBindingKeys(schema: { tables?: Record<string, unknown> } | un
 // ------------------------------------------------------------------ what was armed (registry)
 
 /** How far a walk that did not finish went: every shard up to `after` is armed for `bindings`, except `failed`. */
-export type DueWalk = { bindings: string[]; after: string | null; failed: string[] };
+export type DueWalk = WalkProgress & { bindings: string[] };
 /**
  * An environment's row of `due_armed`. It holds for `versionId` alone: a deploy that keeps a binding stamps it again
  * (`stampDeployed`), so a version this registry did not see in between (a rollback made elsewhere) is never trusted.
@@ -42,12 +42,12 @@ const names = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is s
 export async function readDueRecord(exec: Exec, project: string, env: string): Promise<DueRecord | null> {
   const [r] = await exec("SELECT version_id, state FROM due_armed WHERE project = ? AND env = ?", project, env);
   if (!r) return null;
-  const s = JSON.parse(String(r.state)) as { armed?: unknown; walk?: { bindings?: unknown; after?: unknown; failed?: unknown } | null };
+  const s = JSON.parse(String(r.state)) as { armed?: unknown; walk?: { bindings?: unknown; after?: unknown; failed?: unknown; seen?: unknown } | null };
   const w = s.walk;
   return {
     versionId: String(r.version_id),
     armed: names(s.armed),
-    walk: w ? { bindings: names(w.bindings), after: typeof w.after === "string" ? w.after : null, failed: names(w.failed) } : null,
+    walk: w ? { bindings: names(w.bindings), after: typeof w.after === "string" ? w.after : null, failed: names(w.failed), seen: seenIn(w.seen) } : null,
   };
 }
 
@@ -138,7 +138,7 @@ export interface DueArmWalk {
   from?: DueWalk | null;
   rate?: number;
   /** The progress to keep: about every `REPORT_S` seconds, and once at the end, also when the walk throws. */
-  save?(p: Pick<DueWalk, "after" | "failed">): Promise<void>;
+  save?(p: WalkProgress): Promise<void>;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   log?: (line: string) => void;

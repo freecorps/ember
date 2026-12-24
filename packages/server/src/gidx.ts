@@ -859,18 +859,28 @@ export class GidxBucket {
     return { inc: now.inc, least: Math.max(now.build, now.since) };
   }
 
-  /** Every shard is done with `build`. False: this bucket lost its data, `ready` was taken back or the secret is another one, since `announce`. */
+  /**
+   * Every shard is done with `build`. False: this bucket lost its data, `ready` was taken back or the secret is another one,
+   * since `announce`; or it never heard of `build`, so its sources cannot have it.
+   */
   ready(index: string, build: number, inc: string, check: string): boolean {
     const row = this.index(index);
-    if (!row || row.inc !== inc || build < row.since || row.secret !== check) return false;
+    if (!row || row.inc !== inc || build < row.since || build > row.build || row.secret !== check) return false;
     if (build >= row.ready) this.exec("UPDATE _ember_gidx_indexes SET ready = ? WHERE ix = ?", build, row.ix);
     if (this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND build < ? LIMIT 1", row.ix, build).length) this.oweSweep(false);
     return true;
   }
 
-  /** Before a version without the index takes traffic: the index is not complete until a new build is. */
-  withdraw(index: string): void {
-    this.exec("UPDATE _ember_gidx_indexes SET ready = 0, inc = ? WHERE index_id = ?", this.nonce(), index);
+  /**
+   * Before a version without the index takes traffic, for the removal with the number `upTo`: the index is not complete until
+   * a new build is. False, and nothing changes: a later build came.
+   */
+  withdraw(index: string, upTo: number): boolean {
+    const row = this.index(index);
+    if (!row) return true;
+    if (Math.max(row.build, row.since) > upTo) return row.build <= upTo;
+    this.exec("UPDATE _ember_gidx_indexes SET ready = 0, inc = ? WHERE ix = ?", this.nonce(), row.ix);
+    return true;
   }
 
   /**

@@ -96,6 +96,14 @@ export function leaseMessage(project: string, env: string, h: Held): string {
   return `${project}/${env}: ${h.by} holds the deploy lock since ${iso(h.since)}, until ${iso(h.until)} at the latest unless it is renewed. Retry once it is done; if it was killed, the lock ends by itself at that time.`;
 }
 
+/** Who holds the environment, for what may touch it only while nobody does (`ember destroy`): a directory operation, or a deploy in its last step. Null: nobody. */
+export async function heldLock(exec: RegistryExec, project: string, env: string): Promise<string | null> {
+  const d = await readDirectoryEnv(exec, project, env);
+  if (d?.op) return lockedMessage(project, env, d);
+  const l = await readLease(exec, project, env);
+  return l?.held && l.held.until > l.now ? leaseMessage(project, env, l.held) : null;
+}
+
 /** The condition of a registry write that only the lock's holder may do; its three parameters are `leaseArgs`. */
 export const LEASED = `EXISTS (SELECT 1 FROM environments WHERE project = ? AND env = ? AND deploy_op = ? AND deploy_op_until > ${D1_NOW_MS})`;
 export const leaseArgs = (l: DeployLease): [string, string, string] => [l.project, l.env, l.holder];

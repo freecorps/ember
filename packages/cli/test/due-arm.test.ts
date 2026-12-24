@@ -10,7 +10,7 @@ import { deploy, type DeployOptions } from "../src/deploy/index.ts";
 import { destroy } from "../src/destroy.ts";
 import { dueArmCommand, dueArmOne, walkDueArm, type DueArmAnswer } from "../src/due.ts";
 import { deployWithDashboard } from "../src/dashboard-link.ts";
-import { keptProgress } from "../src/shard-walk.ts";
+import { keptProgress, type WalkProgress } from "../src/shard-walk.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { TMP } from "./helpers.ts";
 
@@ -91,7 +91,7 @@ function world() {
   /** The registry's row: what is armed and the walk under way, with whether it holds for the environment's version. */
   const record = () => {
     const [r] = sql("SELECT a.state, a.version_id IS e.version_id AS current FROM due_armed a LEFT JOIN environments e ON e.project = a.project AND e.env = a.env WHERE a.project = 'chat' AND a.env = 'prod'");
-    return r ? { ...(JSON.parse(String(r.state)) as { armed: string[]; walk: { bindings: string[]; after: string | null; failed: string[] } | null }), current: r.current === 1 } : null;
+    return r ? { ...(JSON.parse(String(r.state)) as { armed: string[]; walk: { bindings: string[]; after: string | null; failed: string[]; seen: unknown } | null }), current: r.current === 1 } : null;
   };
   const armed = () => record()?.armed ?? [];
   /** A deployment made outside this CLI (`wrangler rollback`): the registry does not know. */
@@ -286,7 +286,7 @@ describe("ember deploy: the arm walk", () => {
     expect(w.live.asked.filter((s) => s === "room:003")).toHaveLength(1);
     expect(w.live.asked.filter((s) => s === "room:007")).toHaveLength(4);
     expect(w.due()).toMatch(/warning: due indexes: 2 shards not armed: .*ember due arm --env prod --resume .*\n {4}room:003: MigrationRefused: no\n {4}room:007: .*Unavailable: busy/);
-    expect(w.record()).toEqual({ armed: [], walk: { bindings: [A], after: "room:009", failed: ["room:003", "room:007"] }, current: true });
+    expect(w.record()).toEqual({ armed: [], walk: { bindings: [A], after: "room:009", failed: ["room:003", "room:007"], seen: { n: 10, digest: expect.any(String) } }, current: true });
 
     // --resume, from the registry alone (another machine), asks only them.
     w.live.fail = {};
@@ -605,7 +605,7 @@ describe("ember due arm", () => {
     w.shards(rooms(4));
     w.live.fail["room:002"] = unauthorized;
     await expect(w.command({ rate: 1 })).rejects.toThrow(/unauthorized/);
-    expect(w.record()).toEqual({ armed: [], walk: { bindings: [A], after: "room:001", failed: [] }, current: true });
+    expect(w.record()).toEqual({ armed: [], walk: { bindings: [A], after: "room:001", failed: [], seen: { n: 2, digest: expect.any(String) } }, current: true });
     w.live.fail = {};
     await w.run(p, [A]);
     expect(w.live.asked).toEqual(["global:main", "room:002", "room:003"]);
@@ -613,6 +613,40 @@ describe("ember due arm", () => {
     w.outside("elsewhere");
     await w.command({ resume: true });
     expect(w.live.asked).toEqual(["global:main", "global:main", ...rooms(4)]);
+  });
+
+  it("a walk that goes on asks a shard created below where it stopped, also when the list of the end could not be read", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    w.shards(["room:b", "room:c"]);
+    w.live.fail["room:c"] = () => REFUSED;
+    await w.run(p, [A]);
+    expect(w.record()!.walk).toMatchObject({ after: "room:c", failed: ["room:c"] });
+    w.shards(["room:a"]);
+    w.live.fail = {};
+    await w.command({ resume: true });
+    expect(w.live.asked).toEqual(["global:main", "global:main", "room:a", "room:b", "room:c"]);
+    expect(w.due()).toContain("the shards up to where the last walk stopped are not the same ones any more");
+    expect(w.armed()).toEqual([A]);
+
+    // The same with a list that fails at the walk's end, after the shard was created.
+    let lists = 0;
+    const catalog = async () => {
+      if (lists++) throw new Error("D1 is down");
+      return ["global:main", "room:b", "room:c"];
+    };
+    const saved: WalkProgress[] = [];
+    const walk = (o: Partial<Parameters<typeof walkDueArm>[0]>) => walkDueArm({ target: w.target, bindings: [A], catalog, sleep: async () => {}, save: async (x) => void saved.push(x), ...o });
+    await expect(walk({})).rejects.toThrow("D1 is down");
+    expect(saved).toEqual([]);
+    // What was saved before that says which shards it knew.
+    lists = 0;
+    await expect(walk({ rate: 1, catalog: async () => (lists++ ? Promise.reject(new Error("D1 is down")) : rooms(12)) })).rejects.toThrow("D1 is down");
+    expect(saved).toEqual([{ after: "room:009", failed: [], seen: { n: 10, digest: expect.any(String) } }]);
+    w.live.asked.length = 0;
+    await walk({ from: { bindings: [A], ...saved[0]! }, catalog: async () => [...rooms(12), "room:0005"] });
+    expect(w.live.asked).toHaveLength(14);
   });
 
   it("--resume while global:main still answers from the version before says so, instead of nothing to resume", async () => {
@@ -688,7 +722,7 @@ describe("ember deploy: parked rows (§6.2)", () => {
     // The first walk leaves room:004 alone unarmed, so the next one asks global:main and room:004.
     w.live.fail["room:004"] = busy;
     await w.run(p, [A]);
-    expect(w.record()!.walk).toEqual({ bindings: [A], after: "room:005", failed: ["room:004"] });
+    expect(w.record()!.walk).toEqual({ bindings: [A], after: "room:005", failed: ["room:004"], seen: { n: 6, digest: expect.any(String) } });
     const rows: Record<string, number> = { "global:main": 1, "room:001": 3, "room:002": 9, "room:004": 5 };
     const asked = parkedOn(w, rows);
     w.live.fail = Object.fromEntries(Object.entries(rows).map(([s, n]) => [s, () => ({ parked: { [A]: n } })]));

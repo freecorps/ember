@@ -78,7 +78,10 @@ describe("a build, as the CLI drives it", () => {
     expect(await lookup("a@example.test")).toEqual([["org:a"], true]);
     expect(await lookup("nobody@example.test")).toEqual([[], true]);
 
-    await everywhere({ op: "withdraw", index: IX });
+    // A withdrawal from before this build does nothing.
+    expect((await everywhere({ op: "withdraw", index: IX, upTo: 0 })).some((x) => x.answers[0] === true)).toBe(false);
+    expect(await lookup("a@example.test")).toEqual([["org:a"], true]);
+    expect((await everywhere({ op: "withdraw", index: IX, upTo: 2 })).every((x) => x.answers[0] === true)).toBe(true);
     expect(await lookup("a@example.test")).toEqual([["org:a"], false]);
     // A late `ready` of the same build has the `inc` from before.
     expect((await everywhere({ op: "ready", index: IX, build: 1 }, incs)).some((x) => x.answers[0] === true)).toBe(false);
@@ -100,7 +103,7 @@ describe("a build, as the CLI drives it", () => {
     vars.EMBER_DIRECTORY_SECRET = undefined;
     expect((await read()).check).toBeNull();
     // What needs no secret goes on without it, so that a deploy can withdraw.
-    expect((await post("directory/buckets", { limit: 1, ops: [{ op: "withdraw", index: IX }] })).status).toBe(200);
+    expect((await post("directory/buckets", { limit: 1, ops: [{ op: "withdraw", index: IX, upTo: 2 }] })).status).toBe(200);
     for (const op of [{ op: "ready", index: IX, build: 1, incs: ["x"] }, { op: "announce", index: IX, build: 1, since: 0 }])
       expect(await post("directory/buckets", { limit: 1, ops: [op] })).toMatchObject({ status: 409, error: { code: "no_directory_secret" } });
   });
@@ -123,7 +126,7 @@ describe("a build, as the CLI drives it", () => {
       if (a.b === 2) throw new Error("the bucket is down");
       return real.call(this, a);
     });
-    const r = await post("directory/buckets", { from: 1, limit: 3, ops: [{ op: "withdraw", index: IX }] });
+    const r = await post("directory/buckets", { from: 1, limit: 3, ops: [{ op: "withdraw", index: IX, upTo: 2 }] });
     expect(r.buckets).toEqual([{ b: 1, answers: [true], busy: false }, { b: 2, error: expect.stringContaining("the bucket is down") }, { b: 3, answers: [true], busy: false }]);
   });
 });
@@ -153,7 +156,7 @@ describe("what refuses", () => {
 
   it("a malformed call", async () => {
     const bad = [
-      ...[{ op: "announce", index: IX, build: 0, since: 0 }, { op: "announce", index: "boxes", build: 1, since: 0 }, { op: "ready", index: IX, build: 1, incs: ["a"] }, { op: "remove", index: IX }, { op: "forget", shard: "nobody" }, { op: "drop", index: IX }, null].map((o) => ({ ops: [o] })),
+      ...[{ op: "announce", index: IX, build: 0, since: 0 }, { op: "announce", index: "boxes", build: 1, since: 0 }, { op: "ready", index: IX, build: 1, incs: ["a"] }, { op: "remove", index: IX }, { op: "withdraw", index: IX }, { op: "forget", shard: "nobody" }, { op: "drop", index: IX }, null].map((o) => ({ ops: [o] })),
       { ops: "announce" }, {}, { from: N, ops: [] }, { from: -1, ops: [] }, { limit: GIDX_BUCKETS_PAGE + 1, ops: [] },
     ];
     for (const b of bad) expect([b, (await post("directory/buckets", b)).status]).toEqual([b, 400]);

@@ -63,6 +63,14 @@ const JOBS: Record<string, Omit<Job, "name">> = {
   "remove, two deploys at once, two shards": { ...one, sources: 2, budget: { mutate: 1, remove: 1, race: 1 } },
   "build, remove, two shards": { ...one, sources: 2, budget: { mutate: 1, build: 1, remove: 1 } },
   "remove, backlog": { ...one, keys: 2, budget: { mutate: 3, remove: 1 } },
+  // A version without the index that the CLI did not put in service, before, during and after a walk; and a shard that such
+  // a version creates while the walk goes on.
+  "gap, build, late": { ...one, budget: { mutate: 2, build: 1, gap: 1, late: 1 } },
+  "gap twice, build": { ...one, budget: { mutate: 2, build: 1, gap: 2 } },
+  "first build, gap": { ...one, start: "added", budget: { mutate: 2, gap: 1 } },
+  "build, gap, two shards": { ...one, sources: 2, budget: { mutate: 1, build: 1, gap: 1 } },
+  "first build, a new shard": { ...one, sources: 2, unborn: 1, start: "added", budget: { mutate: 2, born: 1, crash: 1 } },
+  "build, a new shard": { ...one, sources: 2, unborn: 1, budget: { mutate: 2, build: 1, born: 1 } },
   // `forget`, and then a write.
   "forget, late": { ...one, budget: { mutate: 3, late: 1, forget: 1 } },
   "forget, two rows, rollback": { ...one, rows: 2, start: "bookmarked", budget: { mutate: 2, forget: 1, rollback: 1 } },
@@ -103,6 +111,10 @@ const SEEDS: Record<Bug, [job: string, breaks: RegExp]> = {
   "epochs-start-at-one": ["forget, two rows, late", /^[24]:/],
   "resend-keeps-epochs": ["lost writes, two rows, build", /^2:/],
   "job-widened-keeps-cursor": ["first build, two pages, wipe, build", /^4:/],
+  "gap-unseen": ["gap twice, build", /^4:/],
+  "gap-walked-again": ["gap, build, late", /^2:/],
+  "gap-without-a-number": ["gap, build, late", /^2:/],
+  "new-shard-unseen": ["first build, a new shard", /^4:/],
   "restore-known-buckets-only": ["restore twice, late", /^2:/],
   "closed-for-good": ["closed, late", /^[27]:/],
   "closed-is-no-break": ["closed, late", /^[247]:/],

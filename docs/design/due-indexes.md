@@ -579,7 +579,9 @@ row per environment. `state` holds the bindings every shard is armed for and, wh
 went: its bindings, the last shard before which every one was asked, and those of them still to ask (at most 500 names:
 with more, the walk goes on from the last that fits). A deploy walks only for the schema's bindings that are not armed,
 and only over what the recorded walk left, so one shard that never arms costs each later deploy one call, and `ember due
-arm --resume` or the next deploy goes on from any machine. A deploy with nothing new walks no shard. A binding the schema
+arm --resume` or the next deploy goes on from any machine. It does so only while the catalog has the same names up to that
+last shard (a count and a digest of them are kept): a shard created below it since was never asked, so then every shard is
+asked again. Nothing is kept when the walk could not read the list again at its end. A deploy with nothing new walks no shard. A binding the schema
 loses is dropped from the row, so it is armed again if it comes back. A first deploy has no shard, so it records its
 bindings without a walk.
 

@@ -6,7 +6,7 @@ import { GIDX_BUCKET_DDL, GidxBucket } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { DeployLease, LEASE_MS } from "../src/deploy-lease.ts";
 import { DirectoryLock } from "../src/directory-registry.ts";
-import { type BuildRun, finishBuilds, type GidxArmAnswer, type IndexBuild, liveVersions, readBuilds, recordRemoval, removeIndexes, startBuilds, withdrawReady } from "../src/global-indexes.ts";
+import { type BuildRun, finishBuilds, type GidxArmAnswer, type IndexBuild, readBuilds, recordRemoval, removeIndexes, servedVersions, startBuilds, withdrawReady } from "../src/global-indexes.ts";
 import { D1Registry } from "../src/registry.ts";
 import { fakeAccount } from "./fake-account.ts";
 
@@ -38,7 +38,7 @@ async function world() {
   };
   const live = {
     /** What a shard is done with; `others`: the shards not named. */
-    done: {} as Record<string, () => Partial<GidxArmAnswer> | Response>, others: (): Partial<GidxArmAnswer> => ({ done: {} }),
+    done: {} as Record<string, () => Partial<GidxArmAnswer> | Response | Promise<Partial<GidxArmAnswer>>>, others: (): Partial<GidxArmAnswer> => ({ done: {} }),
     asked: [] as string[], calls: [] as Array<Record<string, any>>,
     /** Buckets that do not answer, and how many more calls of `buckets` fail as a whole. */
     dead: new Set<number>(), down: 0,
@@ -47,6 +47,8 @@ async function world() {
     api: {} as Record<string, () => unknown>, features: [] as string[],
     /** Before a call of `buckets` is applied. */
     before: null as null | ((body: Record<string, any>) => void),
+    /** The version of the last deploy from here. */
+    since: "",
   };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const path = new URL(String(input)).pathname.slice("/api/_ember/".length);
@@ -55,7 +57,7 @@ async function world() {
     const body = JSON.parse(String(init?.body ?? "{}"));
     if (path === "directory/arm") {
       live.asked.push(body.shard);
-      const a = (live.done[body.shard] ?? live.others)();
+      const a = await (live.done[body.shard] ?? live.others)();
       return a instanceof Response ? a : Response.json({ ok: true, shard: body.shard, done: {}, refused: null, ...a });
     }
     if (path !== "directory/buckets") return Response.json({ ok: false }, { status: 404 });
@@ -67,7 +69,7 @@ async function world() {
     const answer = (b: number) => {
       if (live.dead.has(b)) return { b, error: `index bucket ${b}: no answer` };
       const x = bucket(b);
-      const run = (o: any) => o.op === "announce" ? x.announce(o.index, o.build, live.check, o.since) : o.op === "ready" ? x.ready(o.index, o.build, o.incs[b - from], live.check) : o.op === "remove" ? x.remove(o.index, o.upTo) : (x.withdraw(o.index), true);
+      const run = (o: any) => o.op === "announce" ? x.announce(o.index, o.build, live.check, o.since) : o.op === "ready" ? x.ready(o.index, o.build, o.incs[b - from], live.check) : o.op === "remove" ? x.remove(o.index, o.upTo) : x.withdraw(o.index, o.upTo);
       return { b, answers: ops.map(run), busy: x.erasing() };
     };
     return Response.json({ ok: true, n: N, incarnation: "i1", check: live.check, indexes: [], buckets: Array.from({ length: end - from }, (_, i) => answer(from + i)), next: end < N ? end : null });
@@ -78,8 +80,17 @@ async function world() {
   const now = () => clock.now;
   const lines: string[] = [];
   /** A deployment of versions that name `builds`. */
-  const goLive = (...versions: Array<Record<string, number> | null>) =>
-    cf.deployNow(WORKER, versions.map((v) => ({ version_id: cf.addVersion(WORKER, v ? [{ type: "plain_text", name: "EMBER_GIDX", text: JSON.stringify(v) }] : []), percentage: 100 / versions.length })));
+  const goLive = (...versions: Array<Record<string, number> | null>) => {
+    const ids = versions.map((v) => cf.addVersion(WORKER, v ? [{ type: "plain_text", name: "EMBER_GIDX", text: JSON.stringify(v) }] : []));
+    serve(...ids);
+    return ids;
+  };
+  const serve = (...ids: string[]) => cf.deployNow(WORKER, ids.map((version_id) => ({ version_id, percentage: 100 / ids.length })));
+  /** `ember deploy` of a version that names `builds`, whose shards are done with them. */
+  const deployed = (builds: IndexBuild[]) => {
+    live.since = goLive(map(builds))[0]!;
+    live.others = () => ({ done: map(builds) });
+  };
   const lease = (by = "deploy") => DeployLease.acquire(exec, "chat", "prod", by, now);
   const start = async (...indexes: Array<{ id: string; name: string; above?: number }>): Promise<IndexBuild[]> => {
     const l = await lease();
@@ -97,7 +108,7 @@ async function world() {
   };
   const finish = (builds: IndexBuild[], o: Partial<BuildRun> = {}) => {
     live.asked.length = live.calls.length = 0;
-    return finishBuilds({ exec, project: "chat", env: "prod", target, sleep, now, builds, live: () => liveVersions(cf.client, WORKER), log: (l) => lines.push(l), ...o });
+    return finishBuilds({ exec, project: "chat", env: "prod", target, sleep, now, builds, served: () => servedVersions(cf.client, WORKER, live.since), log: (l) => lines.push(l), ...o });
   };
   const shards = async (...names: string[]) => {
     for (const s of names) await exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES ('chat', 'prod', ?, 'room', ?, 0)", s, s.slice(5));
@@ -107,7 +118,7 @@ async function world() {
   /** The bucket is emptied (its Durable Object was reset). */
   const lose = (b: number) => void (buckets.delete(b), rows.delete(b));
   const record = async (index = A) => (await readBuilds(exec, "chat", "prod")).get(index.id)!;
-  return { clock, cf, exec, live, target, sleep, now, waits, lines, goLive, lease, start, remove, finish, shards, ready, lose, bucket, record };
+  return { clock, cf, exec, live, target, sleep, now, waits, lines, goLive, serve, deployed, lease, start, remove, finish, shards, ready, lose, bucket, record };
 }
 const map = (builds: IndexBuild[]) => Object.fromEntries(builds.map((b) => [b.id, b.build]));
 /** One build of A whose version is live and whose shards are done with it. */
@@ -115,8 +126,7 @@ async function building(...names: string[]) {
   const w = await world();
   await w.shards(...names);
   const builds = await w.start(A);
-  w.goLive(map(builds));
-  w.live.others = () => ({ done: map(builds) });
+  w.deployed(builds);
   return { ...w, builds, build: builds[0]!.build };
 }
 
@@ -228,8 +238,34 @@ describe("numbers and announcements", () => {
     const w = await building();
     expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
     w.live.dead = new Set([9]);
-    expect(await withdrawReady(w, [A])).toEqual({ missed: [9], error: "index bucket 9: no answer" });
+    const lease = await w.lease();
+    const upTo = await recordRemoval(w.exec, lease, A);
+    expect(await withdrawReady({ ...w, lease }, [{ id: A.id, upTo }])).toEqual({ missed: [9], error: "index bucket 9: no answer", later: [] });
     expect(w.ready(A.id, w.build)).toBe(1);
+  });
+
+  it("a deploy that slept past its lock takes no `ready` back from the build that another one gave since", async () => {
+    const w = await building();
+    const asleep = await w.lease();
+    const removal = { id: A.id, upTo: await recordRemoval(w.exec, asleep, A) };
+    w.clock.now += LEASE_MS;
+    const again = await w.start(A);
+    w.deployed(again);
+    expect(await w.finish(again)).toMatchObject({ state: "ready" });
+    w.live.calls.length = 0;
+    await expect(withdrawReady({ ...w, lease: asleep }, [removal])).rejects.toThrow("no longer holds the deploy lock");
+    expect(w.live.calls).toEqual([]);
+    // The lock was over only after the renewal: the buckets refuse by themselves.
+    const renew = async () => LEASE_MS;
+    expect(await withdrawReady({ ...w, lease: Object.assign(Object.create(asleep), { renew }) as DeployLease }, [removal])).toEqual({ missed: [], error: null, later: [A.id] });
+    expect(w.ready(A.id, again[0]!.build)).toBe(N);
+  });
+
+  it("stops when the buckets' secret or layout changes between two pages of them", async () => {
+    const w = await building();
+    w.live.before = (b) => void (b.from === 64 && (w.live.check = "another"));
+    await expect(w.start(A)).rejects.toThrow("the index buckets' layout or secret changed while they were asked");
+    expect(await w.record()).toMatchObject({ incs: null });
   });
 
   it("a removal leaves a later build alone", async () => {
@@ -265,7 +301,7 @@ describe("the walk", () => {
     w.live.done["room:b"] = () => ({ done: { [A.id]: 0 } });
     expect(await w.finish(w.builds, { workingMs: 60_000 })).toMatchObject({ state: "incomplete", why: "1 shard is not done", report: { failed: [{ shard: "room:b", error: "still sending its rows of orders.by_ref" }] } });
     expect(w.ready(A.id, w.build)).toBe(0);
-    expect((await w.record()).walk).toEqual({ after: "room:c", failed: ["room:b"] });
+    expect((await w.record()).walk).toEqual({ after: "room:c", failed: ["room:b"], seen: { n: 3, digest: expect.any(String) }, deployment: "d-ember-chat-prod-1" });
     delete w.live.done["room:b"];
     expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
     expect(w.live.asked).toEqual(["global:main", "room:b"]);
@@ -275,9 +311,11 @@ describe("the walk", () => {
     const w = await world();
     await w.shards("room:a", "room:b");
     const builds = await w.start(A, B);
-    w.goLive(map(builds));
-    w.live.others = () => ({ done: map(builds) });
-    await w.exec("UPDATE gidx_builds SET walk = ? WHERE index_id = ?", JSON.stringify({ after: "room:b", failed: [] }), A.id);
+    w.deployed(builds);
+    w.live.done["room:b"] = () => ({ done: { ...map(builds), [B.id]: 0 } });
+    expect(await w.finish(builds, { workingMs: 0 })).toMatchObject({ state: "incomplete" });
+    delete w.live.done["room:b"];
+    await w.exec("UPDATE gidx_builds SET walk = NULL WHERE index_id = ?", B.id);
     expect(await w.finish(builds)).toMatchObject({ state: "ready", shards: 3 });
   });
 
@@ -285,9 +323,9 @@ describe("the walk", () => {
     const w = await building("room:a");
     w.live.features = ["shards", "shards-kinds-all", "shards-losses", "shards-migration", "shards-occupancy-cross-check"];
     w.live.api.shards = () => ({ ok: true, shards: [{ shard: "global:main" }, { shard: "room:a" }], next: null });
-    w.live.api["shards/migration"] = () => ({ ok: true, layout: "buckets", root: "decided", n: N, incarnation: "i1", dirDoId: "d", maxRowid: 0, losses: { since: 1, acked: 0 } });
+    w.live.api["shards/migration"] = () => ({ ok: true, layout: "buckets", root: "decided", n: N, incarnation: "i1", dirDoId: "d", maxRowid: 0, losses: { since: 1, acked: 0, rows: [] } });
     w.live.api["shards/buckets"] = () => ({ ok: true, missing: [], errors: [], next: null });
-    expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringContaining("the shard catalog may miss shards") });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringMatching(/the shard catalog may miss shards: the directory records loss \d, acknowledged up to \d/) });
     expect(w.ready(A.id, w.build)).toBe(0);
   });
 
@@ -295,7 +333,7 @@ describe("the walk", () => {
     const w = await building("room:a", "room:b");
     let removed: Promise<number> | undefined;
     w.live.done["room:b"] = () => ((removed ??= w.remove(A)), { done: map(w.builds) });
-    expect(await w.finish(w.builds)).toMatchObject({ state: "overtaken", why: expect.stringContaining("a deploy without it took the number") });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "overtaken", why: expect.stringContaining("a version without it took the number") });
     await removed;
     expect(w.ready(A.id, w.build)).toBe(0);
     expect(await w.record()).toMatchObject({ ready: 0, walk: null });
@@ -304,10 +342,10 @@ describe("the walk", () => {
   it("needs a new build when a bucket lost its data before the walk, or during it", async () => {
     const w = await building("room:a");
     w.lose(5);
-    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", above: w.build, why: expect.stringContaining("is not the one that build") });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", spent: [{ index: A.id, build: w.build, above: w.build }], why: expect.stringContaining("is not the one that build") });
     expect(w.live.asked).toEqual([]);
     const again = await w.start({ ...A, above: w.build });
-    w.goLive(map(again));
+    w.deployed(again);
     w.live.others = () => (w.lose(7), { done: map(again) });
     expect(await w.finish(again)).toMatchObject({ state: "restart", why: expect.stringContaining("lost its data") });
     expect((await w.record()).ready).toBe(0);
@@ -316,10 +354,10 @@ describe("the walk", () => {
   it("needs a new build when the directory secret changed before the walk, or during it", async () => {
     const w = await building("room:a");
     w.live.check = "another";
-    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", above: w.build, why: expect.stringContaining("or the directory secret changed since") });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", why: expect.stringContaining("or the directory secret changed since") });
     expect(w.live.asked).toEqual([]);
     const again = await w.start({ ...A, above: w.build });
-    w.goLive(map(again));
+    w.deployed(again);
     w.live.others = () => ((w.live.check = "a third"), { done: map(again) });
     expect(await w.finish(again)).toMatchObject({ state: "restart", why: expect.stringContaining("or the directory secret changed") });
     expect([w.ready(A.id, w.build), w.ready(A.id, again[0]!.build), (await w.record()).ready]).toEqual([0, 0, 0]);
@@ -340,14 +378,16 @@ describe("the walk", () => {
   it("needs a higher build when a bucket knows a later one that the registry does not", async () => {
     const w = await building("room:a");
     w.bucket(3).announce(A.id, w.build + 5, "check");
-    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", above: w.build + 5 });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", spent: [{ above: w.build + 5 }] });
     expect(w.live.asked).toEqual([]);
+    // The registry says so: no later run goes on with it, and the next number is above.
+    expect(await w.record()).toMatchObject({ build: w.build + 5, incs: null });
   });
 
   it("needs a higher build when a shard is done with a later one", async () => {
     const w = await building("room:a");
     w.live.done["room:a"] = () => ({ done: { [A.id]: w.build + 9 } });
-    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", above: w.build + 9 });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", spent: [{ above: w.build + 9 }] });
   });
 
   it("says that the layout secret or the directory secret is missing", async () => {
@@ -371,29 +411,214 @@ describe("the walk", () => {
   });
 });
 
-describe("what is live decides `ready`", () => {
-  // The deploy that had the lock before was killed once its last call was sent, and Cloudflare applied it late: the registry
-  // knows nothing of it.
+describe("a walk that goes on", () => {
+  /** A walk of rooms b and c that stopped because of room:c; nothing of it is left to do but that shard. */
+  const stopped = async () => {
+    const w = await building("room:b", "room:c");
+    w.live.done["room:c"] = () => ({ done: { [A.id]: 0 } });
+    expect(await w.finish(w.builds, { workingMs: 0 })).toMatchObject({ state: "incomplete" });
+    delete w.live.done["room:c"];
+    return w;
+  };
+  const all = ["global:main", "room:b", "room:c"];
+
+  it("asks only what is left under the same deployment and the same shards", async () => {
+    const w = await stopped();
+    await w.shards("room:d");
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+    expect(w.live.asked).toEqual(["global:main", "room:d", "room:c"]);
+  });
+
+  it("asks a shard that was created below its cursor since", async () => {
+    const w = await stopped();
+    await w.shards("room:a");
+    w.live.done["room:a"] = () => ({ done: { [A.id]: 0 } });
+    expect(await w.finish(w.builds, { workingMs: 0 })).toMatchObject({ state: "incomplete", report: { failed: [{ shard: "room:a" }] } });
+    expect(w.live.asked).toEqual(expect.arrayContaining(["room:a", ...all]));
+    expect(w.ready(A.id, w.build)).toBe(0);
+    // Its own list counts from here on: only what is left.
+    delete w.live.done["room:a"];
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+    expect(w.live.asked).toEqual(["global:main", "room:a"]);
+  });
+
+  it("also when one of the same count was deleted, or the progress is from before the names were kept", async () => {
+    const w = await stopped();
+    await w.shards("room:a");
+    await w.exec("DELETE FROM shards WHERE shard = 'room:b'");
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+    expect(w.live.asked).toEqual(["global:main", "room:a", "room:c"]);
+
+    const old = await stopped();
+    await old.exec("UPDATE gidx_builds SET walk = json_remove(walk, '$.seen')");
+    expect(await old.finish(old.builds)).toMatchObject({ state: "ready" });
+    expect(old.live.asked).toEqual(all);
+  });
+
+  it("keeps no cursor when the shards could not be listed again at the end", async () => {
+    const w = await building("room:b", "room:c");
+    let lists = 0;
+    const exec: typeof w.exec = async (sql, ...p) => {
+      if (/SELECT shard.* FROM shards/s.test(sql) && lists++ > 0) {
+        await w.shards("room:a");
+        throw new Error("D1 is down");
+      }
+      return w.exec(sql, ...p);
+    };
+    await expect(w.finish(w.builds, { exec })).rejects.toThrow("D1 is down");
+    expect((await w.record()).walk).toBeNull();
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+    expect(w.live.asked).toEqual(["global:main", "room:a", "room:b", "room:c"]);
+  });
+
+  it("starts from the first shard under another deployment, also one that names the same build", async () => {
+    const w = await stopped();
+    w.goLive(map(w.builds));
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+    expect(w.live.asked).toEqual(all);
+    expect(w.lines.join("\n")).toContain("another deployment is in service than when the last walk stopped");
+  });
+
+  it("gives no `ready` when another deployment went live during the walk, and the next run asks every shard", async () => {
+    const w = await building("room:b", "room:c");
+    let once = false;
+    w.live.done["room:c"] = () => (once || w.goLive(map(w.builds)), (once = true), { done: map(w.builds) });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringContaining("another deployment went live during the walk") });
+    expect(w.ready(A.id, w.build)).toBe(0);
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+    expect(w.live.asked).toEqual(all);
+  });
+
+  it("asks again to the end a shard that was at work and then did not answer for a moment", async () => {
+    const w = await building("room:a");
+    let n = 0;
+    w.live.done["room:a"] = () => (++n < 5 ? { done: { [A.id]: 0 } } : n < 7 ? Response.json({ ok: false }, { status: 503 }) : { done: map(w.builds) });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+    expect(n).toBe(7);
+  });
+
+  it("asks a shard that was created during the walk", async () => {
+    const w = await building("room:b", "room:c");
+    w.live.done["room:c"] = async () => (await w.shards("room:a"), { done: map(w.builds) });
+    w.live.done["room:a"] = () => ({ done: { [A.id]: 0 } });
+    expect(await w.finish(w.builds, { workingMs: 0 })).toMatchObject({ state: "incomplete", report: { failed: [{ shard: "room:a" }] } });
+    expect(w.ready(A.id, w.build)).toBe(0);
+    // It is among the names that the progress is of.
+    delete w.live.done["room:a"];
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+    expect(w.live.asked).toEqual(["global:main", "room:a"]);
+  });
+
+  it("gives no `ready` when the catalog lost shards during the walk", async () => {
+    const w = await building("room:a");
+    const losses = { since: 1, acked: 1, rows: [] };
+    w.live.features = ["shards", "shards-kinds-all", "shards-losses", "shards-migration", "shards-occupancy-cross-check"];
+    w.live.api.shards = () => ({ ok: true, shards: [{ shard: "global:main" }, { shard: "room:a" }], next: null });
+    w.live.api["shards/migration"] = () => ({ ok: true, layout: "buckets", root: "decided", n: N, incarnation: "i1", dirDoId: "d", maxRowid: 0, losses });
+    w.live.api["shards/buckets"] = () => ({ ok: true, missing: [], errors: [], next: null });
+    w.live.done["room:a"] = () => ((losses.since = 2), { done: map(w.builds) });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringMatching(/the shard catalog may miss shards: the directory records loss \d, acknowledged up to \d/) });
+    expect(w.live.asked).toEqual(["global:main", "room:a"]);
+    expect(w.ready(A.id, w.build)).toBe(0);
+    // Nothing else held it back.
+    losses.acked = 2;
+    expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+  });
+});
+
+describe("what was in service decides `ready`", () => {
+  // The deploy that had the lock before was killed once its last call was sent, and Cloudflare applied it late, or somebody
+  // went back to another version outside the CLI: the registry knows nothing of it.
   const landed: Array<[string, (w: Awaited<ReturnType<typeof building>>) => void, string]> = [
-    ["a version without the index", (w) => w.goLive(null), "without orders.by_ref"],
-    ["a version with the build before", (w) => w.goLive({ [A.id]: w.build - 1 }), `with the build ${seconds - 1} of orders.by_ref, not ${seconds}`],
-    ["a share of the traffic on another version", (w) => w.goLive(map(w.builds), null), "without orders.by_ref"],
+    ["a version without the index", (w) => w.goLive(null), "serves traffic without orders.by_ref"],
+    ["a version with the build before", (w) => w.goLive({ [A.id]: w.build - 1 }), `serves traffic with the build ${seconds - 1} of orders.by_ref, not ${seconds}`],
+    ["a share of the traffic on another version", (w) => w.goLive(map(w.builds), null), "serves traffic without orders.by_ref"],
+    ["a version without the index that came and went", (w) => (w.goLive(null), w.serve(w.live.since)), "served traffic without orders.by_ref"],
   ];
-  it.each(landed)("%s that lands during the walk keeps the index incomplete", async (_, land, why) => {
+  it.each(landed)("%s during the walk spends the build", async (_, land, why) => {
     const w = await building("room:a");
     w.live.done["room:a"] = () => (land(w), { done: map(w.builds) });
-    expect(await w.finish(w.builds)).toMatchObject({ state: "incomplete", why: expect.stringContaining(why) });
+    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", why: expect.stringContaining(why), spent: [{ index: A.id, build: w.build, above: null }] });
     expect(w.ready(A.id, w.build)).toBe(0);
-    expect((await w.record()).ready).toBe(0);
+    const { removed } = await w.record();
+    expect(await w.record()).toMatchObject({ build: w.build, ready: 0, incs: null, walk: null });
+    expect(removed).toBeGreaterThan(w.build);
+    // Nor does a later run go on with it, although the version is alone in service again.
+    w.serve(w.live.since);
+    expect(await w.finish(w.builds)).toMatchObject({ state: "overtaken", why: expect.stringContaining("a version without it took the number") });
+    expect(w.live.asked).toEqual([]);
+    expect(w.ready(A.id, w.build)).toBe(0);
+  });
+
+  it("also between two runs of the walk, with only `global:main` left to ask", async () => {
+    const w = await building("room:a", "room:b");
+    w.live.done["room:b"] = () => ({ done: { [A.id]: 0 } });
+    expect(await w.finish(w.builds, { workingMs: 0 })).toMatchObject({ state: "incomplete" });
+    delete w.live.done["room:b"];
+    w.goLive(null);
+    w.serve(w.live.since);
+    expect(await w.finish(w.builds)).toMatchObject({ state: "restart", why: expect.stringContaining("served traffic without orders.by_ref") });
+    expect(w.live.asked).toEqual([]);
+    const again = await w.start(A);
+    // Nothing sent before that version counts in the new build, however late it comes.
+    expect(w.live.calls.at(-1)!.ops).toEqual([{ op: "announce", index: A.id, build: again[0]!.build, since: again[0]!.build }]);
+    expect(again[0]!.build).toBeGreaterThan(w.build);
+    w.deployed(again);
+    expect(await w.finish(again)).toMatchObject({ state: "ready", shards: 3 });
+  });
+
+  it("spends only the builds that such a version does not name, and never one that another deploy began meanwhile", async () => {
+    const w = await world();
+    const builds = await w.start(A, B);
+    w.deployed(builds);
+    w.goLive({ [A.id]: builds[0]!.build });
+    let next: IndexBuild[] = [];
+    const exec: typeof w.exec = async (sql, ...p) => {
+      if (!next.length && sql.includes("SET removed = MAX(build + 1")) next = await w.start(B);
+      return w.exec(sql, ...p);
+    };
+    expect(await w.finish(builds, { exec })).toMatchObject({ state: "restart", spent: [{ index: B.id }] });
+    expect(await w.record(A)).toMatchObject({ build: builds[0]!.build, incs: expect.any(String) });
+    expect(await w.record(B)).toMatchObject({ build: next[0]!.build, incs: expect.any(String) });
+  });
+
+  it("waits for a list that does not have the deploy yet, and spends the builds when it does not go back that far", async () => {
+    const w = await building("room:a");
+    let late = 2;
+    const served = () => (late-- > 0 ? Promise.resolve(null) : servedVersions(w.cf.client, WORKER, w.live.since));
+    expect(await w.finish(w.builds, { served })).toMatchObject({ state: "ready" });
+    expect(await w.finish(w.builds, { served: async () => null })).toMatchObject({ state: "restart", why: expect.stringContaining("does not go back") });
   });
 
   it("nothing is marked while Cloudflare does not say what is live, or a deploy is in its last step", async () => {
     const w = await building("room:a");
-    await expect(w.finish(w.builds, { live: () => Promise.reject(new Error("no answer")) })).rejects.toThrow("no answer");
+    await expect(w.finish(w.builds, { served: () => Promise.reject(new Error("no answer")) })).rejects.toThrow("no answer");
     const other = await w.lease();
     await expect(w.finish(w.builds)).rejects.toThrow("holds the deploy lock");
     expect(w.ready(A.id, w.build)).toBe(0);
     await other.release();
     expect(await w.finish(w.builds)).toMatchObject({ state: "ready" });
+  });
+
+  it("nor once the lock was over when Cloudflare had answered", async () => {
+    const w = await building("room:a");
+    let n = 0;
+    const served = async () => {
+      const r = await servedVersions(w.cf.client, WORKER, w.live.since);
+      if (++n === 2) w.clock.now += LEASE_MS;
+      return r;
+    };
+    await expect(w.finish(w.builds, { served })).rejects.toThrow("no longer holds the deploy lock");
+    expect(w.ready(A.id, w.build)).toBe(0);
+  });
+
+  it("an answer that does not say it is an error, never \"no other version\"", async () => {
+    const ask = (deployments: unknown, version: unknown = { resources: { bindings: [] } }) =>
+      servedVersions({ call: async (_: string, path: string) => (path.endsWith("/deployments") ? { deployments } : version) } as never, WORKER, "v1");
+    const one = { id: "d1", versions: [{ version_id: "v1" }] };
+    for (const none of [undefined, [], [{ id: "d1" }], [{ id: "d1", versions: [] }, one], [{ versions: one.versions }]]) await expect(ask(none)).rejects.toThrow("Cloudflare names no deployment in service, or no version of it");
+    for (const v of [null, {}, { resources: {} }, { resources: { bindings: "x" } }]) await expect(ask([one], v)).rejects.toThrow("version v1 of ember-chat-prod: no bindings in the answer");
+    expect(await ask([{ id: "d2", versions: [{ version_id: "v2" }] }])).toBeNull();
+    expect(await ask([one])).toEqual({ deployment: "d1", versions: [{ id: "v1", builds: {}, serving: true }] });
   });
 });

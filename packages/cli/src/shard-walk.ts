@@ -2,6 +2,7 @@
 // the builds of global indexes (global-indexes.ts, docs/design/routing.md §3.7) have in common. What a shard is asked, and
 // what the registry keeps, is the caller's.
 
+import { createHash } from "node:crypto";
 import { compareCodePoints } from "@freecorps/ember-server";
 import { AdminApiError } from "./shards.ts";
 
@@ -15,7 +16,7 @@ export const FAILED_KEPT = 500;
 const REPORT_S = 10;
 /** The waits before the walk asks again the shards that could not be reached or ran an older version. */
 const RETRY_MS = [2_000, 5_000, 15_000];
-/** Then the wait between two rounds of the shards that are still `working`. */
+/** Then the wait between two rounds of the shards that were `working` and are not done. */
 const WORKING_MS = 15_000;
 /** How long the walk waits for the deployed version to answer (route propagation). */
 const LIVE_MS = 60_000;
@@ -29,8 +30,13 @@ const realSleep: Sleep = (ms) => new Promise<void>((r) => setTimeout(r, ms));
  */
 export type NotDone = { error: string; old?: true; refused?: true; working?: true };
 
-/** How far a walk that did not finish went: every shard up to `after` is done, except `failed`. */
-export type WalkProgress = { after: string | null; failed: string[] };
+/** The catalog's names up to a walk's cursor, without `global:main`. */
+export type SeenShards = { n: number; digest: string };
+/**
+ * How far a walk that did not finish went: every shard up to `after` is done, except `failed`. It holds only while the
+ * catalog has the very same names up to there (`seen`): one that is new among them was never asked.
+ */
+export type WalkProgress = { after: string | null; failed: string[]; seen: SeenShards | null };
 
 export interface ShardWalk {
   /** How the lines of `log` begin, and their two verbs ("due indexes", "arming", "armed"). */
@@ -50,7 +56,7 @@ export interface ShardWalk {
   rate: number;
   /** The progress to keep: about every `REPORT_S` seconds, and once at the end, also when the walk throws. */
   save?(p: WalkProgress): Promise<void>;
-  /** How long to ask again the shards that are `working`, once the others were. */
+  /** How long to ask again the shards that were `working`, once the others were. */
   workingMs?: number;
   /** Asked with every report and before every round of retries: why the walk is of no use any more. */
   overtaken?(): Promise<string | null>;
@@ -123,9 +129,19 @@ async function paced(items: readonly string[], rate: number, run: (item: string,
  * The progress worth keeping: at most `cap` names. With more shards to ask again, the walk goes on from the last one
  * whose name fits. `global:main` is left out: every walk asks it first.
  */
-export function keptProgress(after: string | null, failed: Iterable<string>, cap = FAILED_KEPT): WalkProgress {
+export function keptProgress(after: string | null, failed: Iterable<string>, cap = FAILED_KEPT): Pick<WalkProgress, "after" | "failed"> {
   const left = [...failed].filter((s) => s !== "global:main" && after !== null && compareCodePoints(s, after) <= 0).sort(compareCodePoints);
   return left.length <= cap ? { after, failed: left } : { after: left[cap - 1]!, failed: left.slice(0, cap) };
+}
+
+const seenUpTo = (names: Iterable<string>, after: string): SeenShards => {
+  const upTo = [...names].filter((s) => compareCodePoints(s, after) <= 0).sort(compareCodePoints);
+  return { n: upTo.length, digest: createHash("sha256").update(JSON.stringify(upTo)).digest("hex") };
+};
+/** `seen` of a stored progress; null: it is not there, as in one that an older CLI wrote. */
+export function seenIn(x: unknown): SeenShards | null {
+  const { n, digest } = (x && typeof x === "object" ? x : {}) as Record<string, unknown>;
+  return typeof n === "number" && typeof digest === "string" ? { n, digest } : null;
 }
 
 /** Asks every shard but `global:main`, `rate` a second, then again those that are not done. */
@@ -138,9 +154,12 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
   const all = listed.filter((s) => s !== "global:main").sort(compareCodePoints);
   const known = new Set(all);
   const failed = new Map<string, NotDone>();
+  /** Shards that were at work once: any other answer of theirs is one of the moment. */
+  const worked = new Set<string>();
   let stopped: string | undefined;
   let finished = 0;
   const settle = (shard: string, r: NotDone | null) => {
+    if (r?.working) worked.add(shard);
     if (r) return void failed.set(shard, r);
     failed.delete(shard);
     finished++;
@@ -150,6 +169,13 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
   settle("global:main", o.main);
 
   let after = o.from?.after ?? null;
+  if (after !== null) {
+    const now = seenUpTo(known, after);
+    if (now.n !== o.from!.seen?.n || now.digest !== o.from!.seen.digest) {
+      o.log?.(`  ${o.label}: the shards up to where the last walk stopped are not the same ones any more: starting from the first`);
+      after = null;
+    }
+  }
   const left = after === null ? all : all.filter((s) => compareCodePoints(s, after!) > 0);
   // A shard deleted since is not asked again.
   const before = after === null ? [] : (o.from?.failed ?? []).filter((s) => known.has(s) && compareCodePoints(s, after!) <= 0);
@@ -157,9 +183,12 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
 
   let saving: Promise<void> = Promise.resolve();
   let unsaved: Error | null = null;
+  /** The list of the end could not be read: what was created below the cursor is unknown. */
+  let unread = false;
   const save = () => {
-    if (!o.save || incomplete.length) return;
-    const p = keptProgress(after, failed.keys());
+    if (!o.save || incomplete.length || unread) return;
+    const kept = keptProgress(after, failed.keys());
+    const p = { ...kept, seen: kept.after === null ? null : seenUpTo(known, kept.after) };
     saving = saving.then(() => o.save!(p)).then(() => void (unsaved = null), (e: unknown) => void (unsaved = e as Error));
   };
   try {
@@ -190,14 +219,19 @@ export async function walkShards(o: ShardWalk): Promise<ShardWalkReport> {
     }, { sleep, now });
     if (!stopped) {
       // Shards created meanwhile: some may still have booted the version before.
+      unread = true;
       const later = (await o.catalog()).filter((s) => s !== "global:main" && !known.has(s));
-      for (const s of later) failed.set(s, { error: "not asked yet" });
+      unread = false;
+      for (const s of later) {
+        known.add(s);
+        failed.set(s, { error: "not asked yet" });
+      }
       await paced(later, rate, async (s) => (await ask(s), true), { sleep, now });
       const until = now() + (o.workingMs ?? 0);
       for (let round = 0; ; round++) {
         // A refusal is the shard's answer: asking again changes nothing until a deploy or its data does.
         const last = round >= RETRY_MS.length;
-        const again = [...failed].flatMap(([s, f]) => (f.refused || (last && !f.working) ? [] : [s]));
+        const again = [...failed].flatMap(([s, f]) => (f.refused || (last && !worked.has(s)) ? [] : [s]));
         if (!again.length || (last && now() >= until)) break;
         await sleep(RETRY_MS[round] ?? WORKING_MS);
         if (await overtaken()) break;
