@@ -22,6 +22,7 @@ function setup(gcTime = 5 * 60_000, opts: { ident?: boolean } & EmberQueryClient
     queries: {
       "messages:list": (db, { channel }) => db.where<{ body: string }>("messages", "channel", channel).map((m) => m.body),
       "messages:docs": (db, { channel }) => db.where("messages", "channel", channel),
+      "messages:elsewhere": (db) => db.all("messages").length,
       "messages:blob": () => ({ n: 7n, bytes: new Uint8Array([1, 2, 3]) }),
       "boom:q": () => {
         throw new FakeFunctionError("nope", "exploded");
@@ -872,6 +873,19 @@ describe('subscribeTo: "cached"', () => {
     // What it resumed from is used up: the query alone is left.
     expect(queryClient.getQueryCache().getAll().map((x) => x.queryKey[0])).toEqual(["ember"]);
     first.ember.close();
+    ember.close();
+  });
+
+  it("a hydrated query of a function nobody named here yet is the shard's it was read from, refetched too", async () => {
+    const from = new QueryClient({ defaultOptions: { queries: { queryKeyHashFn: emberQueryKeyHashFn } } });
+    const key: EmberQueryKey = ["ember", null, "messages:elsewhere", {}];
+    from.setQueryData(key, 7);
+    from.setQueryData(emberHydrationKey(key), { shard: "org:other", version: 1, epoch: "e", ik: "anon", fp: "of another value" });
+    const { server, ember, queryClient, eqc } = setup(undefined, { subscribeTo: "cached" });
+    hydrate(queryClient, dehydrate(from));
+    await waitFor(() => expect(queryClient.getQueryData(key)).toBe(0));
+    expect([server.subscriptionCount("org:other"), server.subscriptionCount(SHARD)]).toEqual([1, 0]);
+    expect(await queryClient.fetchQuery({ queryKey: key, queryFn: (ctx) => eqc.fetch(ctx.queryKey), staleTime: 0 })).toBe(0);
     ember.close();
   });
 });

@@ -80,8 +80,8 @@ const keyRefs = new WeakMap<QueryKey, QueryRef>();
  */
 const namedRefs = new Map<string, QueryRef>();
 
-/** The reference that routes `key` (and, for a query, the key arrays its observers were built with). */
-function refFor(key: EmberQueryKey, query?: Live["query"]): QueryRef {
+/** The reference that routes `key` (and, for a query, the key arrays its observers were built with), if one was seen. */
+function knownRef(key: EmberQueryKey, query?: Live["query"]): QueryRef | undefined {
   const bound = keyRefs.get(key);
   if (bound) return bound;
   // A query restored from a persisted cache keeps its restored key array: an observer's `emberQuery` built its own.
@@ -89,8 +89,9 @@ function refFor(key: EmberQueryKey, query?: Live["query"]): QueryRef {
     const r = keyRefs.get(o.options.queryKey as QueryKey);
     if (r) return r;
   }
-  return namedRefs.get(key[2]) ?? unsafeRef<"query">(key[2]);
+  return namedRefs.get(key[2]);
 }
+const refFor = (key: EmberQueryKey, query?: Live["query"]): QueryRef => knownRef(key, query) ?? unsafeRef<"query">(key[2]);
 
 function connected(qc: QueryClient): EmberQueryClient {
   const e = registry.get(qc);
@@ -287,6 +288,8 @@ const DEFAULT_UNSUBSCRIBE_GRACE_MS = 5_000;
 interface Live {
   off: () => void;
   query: Query<any, any, any, any>;
+  /** Where the server read it, when nothing else says how it is routed. */
+  shard?: ShardOptions | undefined;
   /**
    * The query's `queryFn`s waiting for its first value (an observer's fetch, a `refetch`/`fetchQuery` racing it): the
    * observer's subscription answers them all (one subscription, and one cache update, the fetch's, instead of
@@ -470,7 +473,7 @@ export class EmberQueryClient {
   fetch(queryKey: QueryKey): Promise<unknown> {
     const key = this.keyOf(queryKey);
     if (!key || key[3] === "skip") return Promise.reject(new Error("Ember: not an ember query key"));
-    const { args, opts } = this.target(key);
+    const { args, opts: named } = this.target(key);
     const byKey = this.liveByKey.get(queryKey);
     let hash: string | undefined;
     const hashOf = () => (hash ??= this.hashKey(queryKey));
@@ -480,10 +483,11 @@ export class EmberQueryClient {
     const ref = refFor(key, query);
     if (this.ssr) {
       const qc = this.queryClient;
-      return this.client.fetchForHydration(ref, args, opts).then((h) => (qc ? keepMeta(qc, key, h) : h.value));
+      return this.client.fetchForHydration(ref, args, named).then((h) => (qc ? keepMeta(qc, key, h) : h.value));
     }
-    const now = this.client.localQueryResult(ref, args, opts);
     const l = byKey && this.live.get(byKey.query.queryHash) === byKey ? byKey : this.live.get(hashOf());
+    const opts = named ?? l?.shard;
+    const now = this.client.localQueryResult(ref, args, opts);
     // After an identity change, until the subscription hands over a new snapshot: what it holds (or is about to show
     // again, while the token is fetched) is the previous identity's. Read over HTTP, as whoever is signed in now.
     if (l?.stale && (now === l.stale || now.status === "loading")) {
@@ -582,7 +586,7 @@ export class EmberQueryClient {
     if (this.ssr || this.live.has(query.queryHash)) return;
     const key = this.keyOf(query.queryKey);
     if (!key || key[3] === "skip") return;
-    const { fn, args, opts } = this.target(key);
+    const { fn, args, opts: named } = this.target(key);
     const hash = query.queryHash;
     // A value rendered on the server: the subscription starts from it (resume) instead of downloading it again.
     const qc = this.queryClient;
@@ -600,7 +604,11 @@ export class EmberQueryClient {
     const live: Live = { off: () => {}, query };
     this.live.set(hash, live);
     this.liveByKey.set(query.queryKey, live);
-    const off = this.client.subscribe(refFor(key, query), args, opts, (s) => this.push(hash, s));
+    const ref = knownRef(key, query);
+    // Hydrated before any `emberQuery` of the function was called here (`"cached"` follows it at once): nothing says how
+    // it is routed but where the server read it.
+    const opts = named ?? (!ref && meta ? (live.shard = { shard: meta.shard }) : undefined);
+    const off = this.client.subscribe(ref ?? unsafeRef<"query">(fn), args, opts, (s) => this.push(hash, s));
     // That value may have made a cache listener remove the query (`unwatch` ran the placeholder): let go at once.
     if (this.live.get(hash) === live) live.off = off;
     else off();
