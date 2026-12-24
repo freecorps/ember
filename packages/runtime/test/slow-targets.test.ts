@@ -6,7 +6,8 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReplicaApplyArgs, ReplicaApplyResult } from "@freecorps/ember-server";
 import { drainReplication, enqueueReplica, ensureReplicationTables, replicationTargets, requestSnapshot, Shard, type ReplicationOptions } from "../src/index.ts";
-import type { Late } from "../src/slow-sends.ts";
+import { DRAIN_BYTES, drainTargets, outboxDDL, queueIndexes } from "../src/auth-sync-out.ts";
+import { OPEN_BYTES, OPEN_SENDS, type Late } from "../src/slow-sends.ts";
 import { probes, type ReplicaBoxInstance } from "./worker.ts";
 
 const HEALTHY = 10;
@@ -117,15 +118,52 @@ describe("one Auth DO's profile sync, in order: a delivery with no answer yet", 
     expect(w.calls).toEqual([a, b]);
   });
 
-  it("with no answer at all it is parked after its last attempt, as a refusal is, and the row behind it goes", async () => {
+  it("with no answer at all it is never parked, whatever the attempts: it is sent again, and the row behind it waits its turn", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const w = start();
+    const [a, b] = [crypto.randomUUID(), crypto.randomUUID()];
+    let release = (): void => undefined;
+    w.answers.set(a, new Promise<void>((r) => (release = r)));
+    await w.user(a);
+    await w.user(b);
+    // One more than `maxAttempts` (3), and none of them an attempt.
+    await vi.waitFor(() => expect(w.calls).toEqual([a, a, a, a]), 12_000);
+    expect(await w.rows()).toMatchObject([{ attempts: 0, dead: 0 }, { attempts: 0, dead: 0 }]);
+    expect(warn.mock.calls.filter(([m]) => String(m).includes("got no answer 3 times")).length).toBe(1);
+    release();
+    await vi.waitFor(async () => expect(await w.rows()).toEqual([]), 6_000);
+    expect(w.calls.at(-1)).toBe(b);
+  }, 20_000);
+
+  it("a late refusal is an attempt like any other: after the last one the row is parked, and the row behind it goes", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     const w = start();
     const [a, b] = [crypto.randomUUID(), crypto.randomUUID()];
-    w.answers.set(a, new Promise(() => {}));
+    w.answers.get = (user) => (user === a ? new Promise((_, no) => setTimeout(() => no(new Error("refused")), 1_100)) : undefined);
     await w.user(a);
     await w.user(b);
-    await vi.waitFor(async () => expect(await w.rows()).toMatchObject([{ attempts: 3, dead: 1 }]), 12_000);
+    await vi.waitFor(async () => expect(await w.rows()).toMatchObject([{ attempts: 3, dead: 1 }]), 8_000);
     expect(w.calls).toEqual([a, a, a, b]);
+  }, 20_000);
+
+  it("a turn takes one second of its rows, though each answers in time: an organization's change waits no longer", async () => {
+    const box = env.N1_LEFTOVER.get(env.N1_LEFTOVER.idFromName(`slow-${crypto.randomUUID()}`));
+    const real = Shard.prototype.mutation;
+    let rows = 0;
+    vi.spyOn(Shard.prototype, "mutation").mockImplementation(async function (this: Shard, ...a: Parameters<Shard["mutation"]>) {
+      if (a[0] !== "org:slow-rows") return real.apply(this, a);
+      await new Promise((r) => setTimeout(r, 400));
+      rows++;
+      return real.apply(this, a);
+    });
+    await runInDurableObject(box, async (b, s) => {
+      setup(s.storage.sql, ["ok"]);
+      for (let i = 0; i < 12; i++) await b.change("create", { id: crypto.randomUUID(), org: "slow-rows" });
+      probes.replicaDeliveries.length = 0;
+      s.storage.sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, org, at) VALUES ('organization', 'ok', 'upsert', 'ok', 0)`);
+    });
+    await until(() => probes.replicaDeliveries.some((d) => d.target === "org:ok"));
+    expect(rows).toBeLessThanOrEqual(4);
   }, 20_000);
 });
 
@@ -168,10 +206,10 @@ describe("replication: a late answer", () => {
       change(w.sql, "delete");
       await w.drain();
       expect(w.calls.length).toBe(1);
-      expect(w.target()).toMatchObject({ pending: 2, attempts: 1, last_error: "no answer within 20 ms" });
+      expect(w.target()).toMatchObject({ pending: 2, attempts: 0, silent: 1, last_error: "no answer within 20 ms" });
       w.calls[0]!.answer();
       await w.settle();
-      expect(w.target()).toMatchObject({ pending: 1, attempts: 0, last_seq: 1, last_error: null });
+      expect(w.target()).toMatchObject({ pending: 1, attempts: 0, silent: 0, last_seq: 1, last_error: null });
       const next = w.drain(); // due at once
       await vi.waitFor(() => expect(w.calls.length).toBe(2));
       expect([seqs(w.calls[0]!.args), seqs(w.calls[1]!.args)]).toEqual([[1], [2]]);
@@ -200,22 +238,74 @@ describe("replication: a late answer", () => {
     }
   });
 
-  it("that never comes does not park the target; it leaves the errors that follow half of the attempts", async () => {
+  it("that never comes does not park the target and is no attempt: its backoff grows to the longest, and the errors that follow have every attempt", async () => {
     await world(async (w) => {
       requestSnapshot(w.sql, "org:t");
-      for (let i = 0; i < 6; i++) {
-        await w.drain({ timeoutMs: 40 });
+      const waits: number[] = [];
+      for (let i = 1; i <= 11; i++) {
+        await w.drain({ timeoutMs: 40, backoffBaseMs: 1_000 });
         await w.settle();
-        expect(w.target()).toMatchObject({ dead: 0, snapshot: 1, attempts: Math.min(i + 1, 2) });
+        expect(w.target()).toMatchObject({ dead: 0, snapshot: 1, attempts: 0, silent: i });
+        waits.push(Math.round((w.target().next_at - Date.now()) / 1_000));
         w.due();
       }
+      expect(waits).toEqual([1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
       vi.spyOn(console, "error").mockImplementation(() => undefined);
-      for (const dead of [0, 1]) {
+      for (const dead of [0, 0, 0, 1]) {
         await w.drain({ deliver: () => Promise.reject(new Error("refused")) });
         expect(w.target().dead).toBe(dead);
         w.due();
       }
     });
+  });
+
+  it("is counted in a table an older runtime made too, which that runtime still writes after a rollback", async () => {
+    await world(async (w) => {
+      w.sql.exec(`ALTER TABLE _ember_replication_targets DROP COLUMN silent`);
+      w.sql.exec(`INSERT INTO _ember_replication_targets (target, snapshot, next_at) VALUES ('org:t', 1, 0)`);
+      ensureReplicationTables(w.sql);
+      ensureReplicationTables(w.sql);
+      await w.drain({ timeoutMs: 40 });
+      await w.settle();
+      expect(w.target()).toMatchObject({ silent: 1, attempts: 0 });
+      w.sql.exec(`INSERT INTO _ember_replication_targets (target, next_at) VALUES ('org:u', 0) ON CONFLICT (target) DO NOTHING`);
+      expect(replicationTargets(w.sql, { target: "org:u" })).toMatchObject([{ silent: 0 }]);
+    });
+  });
+
+  it("of a page: the target is not due before the page after it may be answered, however long the resync takes", async () => {
+    await world(async (w) => {
+      requestSnapshot(w.sql, "org:t");
+      const o = { timeoutMs: 300, pageSize: 1, snapshot: () => ["a", "b", "c", "d"].map((id) => ({ table: "auth:member", id, doc: {} })) };
+      for (let page = 1; page <= 4; page++) {
+        await w.drain(o); // the alarm of another change: nothing more starts there
+        await vi.waitFor(() => expect(w.calls.length).toBe(page));
+        await new Promise((r) => setTimeout(r, 150)); // two pages: as long as one send may take
+        await w.drain(o);
+        expect(w.calls.length).toBe(page);
+        w.calls[page - 1]!.answer();
+      }
+      await w.settle();
+      expect(new Set(w.calls.map((c) => (c.args as { snapshot: { id: string } }).snapshot.id)).size).toBe(1);
+      expect(w.target()).toMatchObject({ snapshot: 0, silent: 0 });
+    });
+  });
+
+  it("that refuses a page whose resync the target no longer knows says so, and only a newer resync there is called newer", async () => {
+    for (const [ahead, said] of [[0, "refused: the target no longer holds the pages before this one"], [5, "refused as older than a resync that began there since"]] as const) {
+      await world(async (w) => {
+        requestSnapshot(w.sql, "org:t");
+        await w.drain({
+          deliver: async (_e, _t, args) => {
+            const { first, at } = (args as { snapshot: { first?: true; at: number } }).snapshot;
+            return first ? { seq: 0, applied: 0, skipped: 0 } : { seq: 0, applied: 0, skipped: 0, stale: true, at: at + ahead };
+          },
+          pageSize: 1,
+          snapshot: () => ["a", "b"].map((id) => ({ table: "auth:member", id, doc: {} })),
+        });
+        expect(w.target().last_error).toContain(said);
+      });
+    }
   });
 
   it("each resync is numbered above the one before it, with a clock that stands still or steps back, and after the source was restored", async () => {
@@ -254,6 +344,149 @@ describe("replication: a late answer", () => {
       clock.mockReturnValue(T + 60_000);
       await resync();
       expect([sent.at(-1), w.target().snapshot]).toEqual([T + 60_000, 0]);
+    });
+  });
+});
+
+describe("the sends that are out are bounded, though the turns go on without them", () => {
+  const never = () => new Promise<never>(() => {});
+  const inBox = (run: (state: DurableObjectState, late: Late) => Promise<void>) =>
+    runInDurableObject(env.OUTBOX.get(env.OUTBOX.idFromName(`open-${crypto.randomUUID()}`)), async (_i, state) => {
+      ensureReplicationTables(state.storage.sql);
+      await run(state, { waitMs: 20, open: new Set(), then: () => undefined });
+    });
+  /** Another queue's sends that nobody answers. */
+  const fill = (late: Late, n: number, size: number, ms: number) => {
+    for (let i = 0; i < n; i++) late.open.add({ until: Date.now() + ms, size, first: true, done: never() });
+  };
+  const change = (sql: SqlStorage, target: string, doc: Record<string, unknown> = {}) => enqueueReplica(sql, [{ target, table: "auth:member", id: "m", op: "upsert", doc }]);
+
+  it("200 organizations whose resyncs answer slowly: their lists of rows stay below the bound, and every one is served", async () => {
+    await inBox(async (state, late) => {
+      const { sql } = state.storage;
+      const ORGS = 200;
+      const rows = Array.from({ length: 1_000 }, (_, i) => ({ table: "auth:member", id: `m${i}`, doc: { role: "x".repeat(300) } }));
+      const list = rows.length * 500;
+      for (let i = 0; i < ORGS; i++) requestSnapshot(sql, `org:${i}`, 0);
+      let held = 0;
+      let most = 0;
+      let ends = 0;
+      const o: ReplicationOptions = {
+        source: "auth", late, timeoutMs: 2_000, pageSize: 250,
+        snapshot: () => ((most = Math.max(most, ++held)), rows.slice()),
+        deliver: async (_e, _t, args) => {
+          await new Promise((r) => setTimeout(r, 30));
+          if ((args as { snapshot?: { end?: unknown } }).snapshot?.end) held--, ends++;
+          return { seq: 0, applied: 0, skipped: 0 };
+        },
+      };
+      let turns = 0;
+      for (const t0 = Date.now(); ends < ORGS && Date.now() - t0 < 20_000; turns++) {
+        const { next } = await drainReplication(state.storage, env as never, o);
+        // As the alarm: at `next`, or when a late answer arms it.
+        if (next !== null && next > Date.now()) await Promise.race([new Promise((r) => setTimeout(r, next - Date.now())), ...[...late.open].map((s) => s.done)]);
+      }
+      expect(ends).toBe(ORGS);
+      expect(most * list).toBeLessThanOrEqual(OPEN_BYTES + 8 * list); // and those one turn has under way
+      expect(turns).toBeLessThan(ORGS * 2);
+    });
+  }, 30_000);
+
+  it("40 app shards that never answer, 1 MB each: at most 16 MB are out", async () => {
+    await inBox(async (state, late) => {
+      const { sql } = state.storage;
+      sql.exec(outboxDDL("open_q"));
+      for (const q of queueIndexes("open_q")) sql.exec(q);
+      for (let i = 0; i < 40; i++) sql.exec(`INSERT INTO open_q (key, fn, shard, event, args, next_at, created_at) VALUES ('k', 'f', ?, 'x', ?, 0, 0)`, `org:${i}`, JSON.stringify({ key: "k", x: "x".repeat(1_000_000) }));
+      let bytes = 0;
+      const next = await drainTargets({
+        sql: sql as never, queue: { label: "q", table: "open_q", sev: "open_s", mine: () => "" }, tx: (f) => f(), now: Date.now, batch: 50, delay: () => 60_000, warnAfter: 1e9, timeoutMs: 1_000,
+        late: { ...late, current: () => true },
+        send: (_t, rows) => ((bytes += JSON.stringify(rows).length), never()),
+      });
+      expect(bytes).toBeGreaterThan(8_000_000);
+      expect(bytes).toBeLessThanOrEqual(DRAIN_BYTES + 1_001_000); // one more may start below it
+      // The others go when the first of these ends, not at once.
+      expect(next! - Date.now()).toBeGreaterThan(300);
+      expect(next! - Date.now()).toBeLessThanOrEqual(1_000);
+    });
+  });
+
+  it.each([["by number", OPEN_SENDS, 0], ["by size", 8, OPEN_BYTES / 8]])("full %s, a target that did not fail is still served, in small batches; a retry and a resync wait for the first of them to end", async (_n, n, size) => {
+    await inBox(async (state, late) => {
+      const { sql } = state.storage;
+      fill(late, n, size, 700);
+      change(sql, "org:retry");
+      sql.exec(`UPDATE _ember_replication_targets SET silent = 1, next_at = 0`);
+      requestSnapshot(sql, "org:resync", 0);
+      for (let i = 0; i < 4; i++) change(sql, "org:ok", { x: "x".repeat(40_000) });
+      const sent: string[] = [];
+      const drain = () => drainReplication(state.storage, env as never, { source: "auth", late, snapshot: () => [], deliver: async (_e, t, args) => (sent.push(`${t} ${(args as { rows?: unknown[] }).rows?.length ?? "resync"}`), { seq: 0, applied: 0, skipped: 0 }) });
+      const { next } = await drain();
+      expect(sent).toEqual(Array(4).fill("org:ok 1"));
+      expect(next! - Date.now()).toBeGreaterThan(300); // no turn after turn
+      late.open.clear();
+      sent.length = 0;
+      await drain();
+      expect(sent.sort()).toEqual(["org:resync resync", "org:retry 1"]);
+    });
+  });
+
+  it.each([["by number", OPEN_SENDS, 0], ["by size", 8, OPEN_BYTES / 8]])("full %s, a queue too: first tries in small batches, no retry until the first of them ends", async (_n, n, size) => {
+    await inBox(async (state, late) => {
+      const { sql } = state.storage;
+      sql.exec(outboxDDL("open_q"));
+      for (const q of queueIndexes("open_q")) sql.exec(q);
+      const row = (to: string, due: number) => sql.exec(`INSERT INTO open_q (key, fn, shard, event, args, attempts, next_at, created_at) VALUES ('k', 'f', ?, 'x', ?, ?, ?, 0)`, to, JSON.stringify({ key: "k", x: "x".repeat(40_000) }), due === 1 ? 1 : 0, due);
+      fill(late, n, size, 700);
+      row("org:retry", 1);
+      row("org:ok", 0);
+      row("org:ok", Number.MAX_SAFE_INTEGER);
+      const sent: string[] = [];
+      const pace = { fresh: 0, retry: 0 };
+      const drain = () =>
+        drainTargets({
+          sql: sql as never, queue: { label: "q", table: "open_q", sev: "open_s", mine: () => "" }, tx: (f) => f(), now: Date.now, batch: 50, delay: () => 60_000, warnAfter: 1e9, timeoutMs: 1_000, pace,
+          late: { ...late, current: () => true },
+          send: async (t, rows) => (sent.push(`${t} ${rows.length}`), rows.at(-1)!.pseq),
+        });
+      await drain();
+      const next = await drain();
+      expect(sent).toEqual(["org:ok 1", "org:ok 1"]);
+      expect(next! - Date.now()).toBeGreaterThan(300);
+      late.open.clear();
+      pace.retry = 0; // that time, come
+      expect(await drain()).toBeNull();
+      expect(sent.slice(2)).toEqual(["org:retry 1"]);
+    });
+  });
+
+  it("nearly full, a queue's pass starts no more retries than there is room for, and the others wait for the first to end", async () => {
+    await inBox(async (state, late) => {
+      const { sql } = state.storage;
+      sql.exec(outboxDDL("open_q"));
+      for (const q of queueIndexes("open_q")) sql.exec(q);
+      for (let i = 0; i < 20; i++) sql.exec(`INSERT INTO open_q (key, fn, shard, event, args, attempts, next_at, created_at) VALUES ('k', 'f', ?, 'x', '{"key":"k"}', 1, 1, 0)`, `org:${i}`);
+      fill(late, OPEN_SENDS - 5, 0, 700);
+      let calls = 0;
+      const next = await drainTargets({
+        sql: sql as never, queue: { label: "q", table: "open_q", sev: "open_s", mine: () => "" }, tx: (f) => f(), now: Date.now, batch: 50, delay: () => 60_000, warnAfter: 1e9, timeoutMs: 1_000,
+        late: { ...late, current: () => true },
+        send: () => (calls++, never()),
+      });
+      expect(calls).toBe(5);
+      expect(next! - Date.now()).toBeGreaterThan(300);
+    });
+  });
+
+  it("a turn tries 8 of the targets that failed before again, and waits for them once", async () => {
+    await inBox(async (state, late) => {
+      const { sql } = state.storage;
+      for (let i = 0; i < 30; i++) change(sql, `org:${i}`);
+      sql.exec(`UPDATE _ember_replication_targets SET silent = 1, next_at = 0`);
+      let calls = 0;
+      await drainReplication(state.storage, env as never, { source: "auth", late, snapshot: () => [], deliver: () => (calls++, never()) });
+      expect(calls).toBe(8);
     });
   });
 });

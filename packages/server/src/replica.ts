@@ -359,7 +359,7 @@ export type ReplicaApplyArgs =
   /**
    * A page of a resync (`id` names it). `first` clears what an interrupted one left; `end` (with `cut`, the source's
    * last seq when it read the rows) deletes the rows no page carried and sets the high-water mark to `cut`. `at` orders
-   * the resyncs of a source (#597): each one's is above the one before it (`resyncSourceOf`).
+   * the resyncs of a source (#597): each one's is above the one before it (`resyncAtKey`).
    */
   | { source: string; snapshot: { id: string; at?: number; first?: boolean; rows: ReplicaSnapshotRow[]; end?: { cut: number } } }
   /** A pull (runtime only, never sent by RPC): re-validated against the mark and the pull row inside the transaction. */
@@ -372,11 +372,12 @@ export type ReplicaApplyArgs =
 export type ReplicaApplyResult = { seq: number; applied: number; skipped: number; resync?: true; stale?: true; at?: number };
 
 /**
- * The row that keeps, as its `seq`, the `at` of the last resync of `source` that began here (#597). A source gives up on a
- * resync that gets no answer and sends another; the first may still run here, and would bring back rows deleted since.
- * `readReplicaStatus` reads the source's own row, never this one (as with `pullSourceOf`).
+ * The `_ember_meta` key of the `at` of the last resync of `source` that began here (#597). A source gives up on a resync
+ * that gets no answer and sends another; the first may still run here, and would bring back rows deleted since. Not a row
+ * of `_ember_replicas`, where it could be taken for a source; and what clears a source's mark there (a rebuilt table,
+ * `forgetReplicas`) leaves it, since every later resync is above it anyway. An older runtime never reads the key.
  */
-export const resyncSourceOf = (source: string): string => `${source}#resync`;
+export const resyncAtKey = (source: string): string => `replica_resync:${source}`;
 
 /**
  * The pull row's source key (`global:main#pull`): its `snapshot` column holds `{ tl, g, at }` as JSON, written in the
@@ -506,14 +507,14 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
     const cur = find(table, id);
     if (cur) db.delete(cur._id);
   };
-  const setState = (seq: number, snapshot: string | null, of = source) => {
+  const setState = (seq: number, snapshot: string | null) => {
     if (!stateTable) {
       exec(REPLICA_STATE_DDL);
       stateTable = true;
     }
     exec(
       `INSERT INTO "${REPLICA_STATE_TABLE}" ("source", "seq", "at", "snapshot") VALUES (?, ?, ?, ?) ON CONFLICT ("source") DO UPDATE SET "seq" = excluded."seq", "at" = excluded."at", "snapshot" = excluded."snapshot"`,
-      of, seq, ctx.now as number, snapshot,
+      source, seq, ctx.now as number, snapshot,
     );
   };
 
@@ -638,10 +639,10 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
   if ("snapshot" in args && args.snapshot !== undefined) {
     const s = args.snapshot;
     if (typeof s?.at === "number") {
-      const last = Number((stateTable ? exec(`SELECT "seq" FROM "${REPLICA_STATE_TABLE}" WHERE "source" = ?`, resyncSourceOf(source))[0]?.seq : undefined) ?? 0);
+      const last = Number(exec(`SELECT "value" FROM "_ember_meta" WHERE "key" = ?`, resyncAtKey(source))[0]?.value ?? 0);
       // A later page belongs to the resync in progress here, or to one that another has replaced.
       if (s.first ? s.at < last : state?.snapshot !== s.id) return { seq: hwm ?? 0, applied: 0, skipped: s.rows?.length ?? 0, stale: true, at: last };
-      if (s.first) setState(s.at, null, resyncSourceOf(source));
+      if (s.first) exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES (?, ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, resyncAtKey(source), String(s.at));
     }
     dropPull();
     return resync(s);

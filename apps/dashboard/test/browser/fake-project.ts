@@ -260,7 +260,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
               enabled: true,
               journal: 0,
               convert: null,
-              targets: [target({ target: "org:down", last_seq: 120, attempts: 10, dead: 1, last_error: `org:down is unreachable ${XSS}`, pending: 3, oldest_at: now - 25 * 60_000 }), target({ target: "org:acme", last_seq: 140, pending: 0 }), target({ target: "org:rebuild", last_seq: 90, snapshot: 1, attempts: 3, next_at: now + 60_000, last_error: "snapshot page refused" })],
+              targets: [target({ target: "org:down", last_seq: 120, attempts: 10, dead: 1, last_error: `org:down is unreachable ${XSS}`, pending: 3, oldest_at: now - 25 * 60_000 }), target({ target: "org:acme", last_seq: 140, pending: 0 }), target({ target: "org:rebuild", last_seq: 90, snapshot: 1, attempts: 3, next_at: now + 60_000, last_error: "snapshot page refused" }), target({ target: "org:silent", last_seq: 100, silent: 2, next_at: now + 60_000, pending: 1, oldest_at: now - 60_000, last_error: "no answer within 10000 ms" })],
               next: null,
               outbox: { seq: 152, depth: 3, parked: 2, oldestAt: now - 25 * 60_000 },
               maxAttempts: 10,

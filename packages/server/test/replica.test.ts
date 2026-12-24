@@ -9,6 +9,7 @@ import {
   defineTable,
   defineTxnState,
   EmberError,
+  forgetReplicas,
   internalMutationGeneric,
   makeId,
   MAX_AUTH_SHARDS,
@@ -143,7 +144,7 @@ describe("replica tables", () => {
   });
 
   test("a resync or a batch that runs late, after a newer one, changes nothing (#597)", () => {
-    const { engine, apply } = setup();
+    const { engine, apply, driver } = setup();
     const doc = (role: string) => ({ userId: "u", role, createdAt: 1 });
     const page = (id: string, at: number, rows: string[], o: { first?: true; end?: { cut: number } } = {}) =>
       apply({ source: "auth", snapshot: { id, at, ...o, rows: rows.map((m) => ({ table: "auth:member", id: m, doc: doc(id) })) } }).value;
@@ -168,6 +169,11 @@ describe("replica tables", () => {
     expect(apply({ source: "auth", prev: 3, rows: [up(4, "m4", doc("batch"))] }).value).toEqual({ seq: 5, applied: 0, skipped: 1 });
     expect(held()).toEqual(["m1:newer", "m3:newer"]);
     expect(engine.runQuery("t:status").value).toMatchObject({ seq: 5 });
+
+    // Its number is nobody's source here, and outlives the marks (a half-saved transaction found: `forgetReplicas`).
+    expect(driver.db.prepare(`SELECT "source" FROM "_ember_replicas"`).all()).toEqual([{ source: "auth" }]);
+    forgetReplicas(driver);
+    expect(page("old", 5, ["m2"], { first: true, end: { cut: 0 } })).toEqual(stale(21));
 
     // An Auth shard of an older version sends no `at`: applied as before, and what this shard holds stays.
     apply({ source: "auth", snapshot: { id: "plain", first: true, rows: [{ table: "auth:member", id: "m5", doc: doc("plain") }], end: { cut: 6 } } });

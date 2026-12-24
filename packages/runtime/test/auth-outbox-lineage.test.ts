@@ -25,11 +25,11 @@
 //
 // Each Auth shard pair here is its own (`<world>:<k>`, ids `k<k>.<world>.<name>`), so a rewind touches no other test.
 import { evictDurableObject, env, runInDurableObject } from "cloudflare:test";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import { outboxDDL } from "../src/auth-sync-out.ts";
 import type { InboxLineage } from "../src/auth-inbox.ts";
-import type { Shard } from "../src/shard.ts";
+import { Shard } from "../src/shard.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -762,4 +762,134 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     expect(audits.filter((x) => x.k === 1 && x.target === shard)[0]).toEqual({ k: 1, target: shard, mark: 4, epoch: e1 });
     expect((await runs(shard)).filter((l) => l.endsWith(`:${V}`))).toEqual([`create:${V}`, `create:${V}`]);
   });
+});
+
+describe("#597: an answer that comes after the pass went on without its send (N = 2)", () => {
+  beforeAll(() => setEmberConfig({ ...config, auth: { ...config.auth!, appSync } }));
+  afterAll(() => setEmberConfig(config));
+  afterEach(() => void vi.restoreAllMocks());
+  type Call = { to: string; rows: number; epoch: string };
+  /**
+   * An Auth shard whose rows reached app shards x, y and z, all of it settled. `answer` stands in for one app shard's
+   * delivery: it gets the call and what really delivers it.
+   */
+  const start = async (answer: (c: Call, real: () => Promise<unknown>) => Promise<unknown>) => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const world = `late${crypto.randomUUID().slice(0, 6)}`;
+    const a = auth(world, 1);
+    const id = (o: string) => `k1.${world}.${o}`;
+    const inbox = Shard.prototype.authInbox;
+    const calls: Call[] = [];
+    let on = false;
+    vi.spyOn(Shard.prototype, "authInbox").mockImplementation(async function (this: Shard, ...p: Parameters<Shard["authInbox"]>) {
+      const c = { to: p[0].slice(-1), rows: p[2].length, epoch: p[3]!.epoch };
+      // An earlier test's Auth shard may still be sending what it is owed.
+      if (!on || !p[0].startsWith(`org:${world}-`)) return inbox.apply(this, p);
+      calls.push(c);
+      return (await answer(c, () => inbox.apply(this, p) as Promise<unknown>)) as never;
+    });
+    const meta = (key: string) => inDO(a, (_i, st) => JSON.parse(String(st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = ?`, key).toArray()[0]?.value ?? "null")) as Record<string, unknown> | null);
+    const owed = () => meta("outbox_announce");
+    const epoch = async () => (await lineageOf(a))!.epoch;
+    const write = (o: string, event: "create" | "update" = "update") => a.writeUser(event, { id: id(o), email: `${crypto.randomUUID()}@x.test`, org: `${world}-${o}` });
+    const rowsTo = (o: string) => inDO(a, (_i, st) => Number(st.storage.sql.exec(`SELECT COUNT(*) AS n FROM _ember_outbox WHERE shard = ?`, `org:${world}-${o}`).one().n));
+    for (const o of ["x", "y", "z"]) await write(o, "create");
+    await until(() => a.outbox(), (r) => r.length === 0);
+    await until(owed, (v) => v === null);
+    /** The present epoch owed to every app shard again, and a pass now. */
+    const announce = () =>
+      inDO(a, async (_i, st) => {
+        const { epoch } = JSON.parse(String(st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_epoch'`).one().value)) as { epoch: string };
+        st.storage.sql.exec(`INSERT INTO _ember_replication_meta (key, value) VALUES ('outbox_announce', ?)`, JSON.stringify({ epoch, after: "", retry: {} }));
+        await st.storage.setAlarm(Date.now());
+      });
+    on = true;
+    return { a, world, calls, owed, epoch, write, rowsTo, announce };
+  };
+  /** What an app shard that holds a newer epoch answers (a restore of the Auth shard the generation missed). */
+  const refusal = () => ({ refused: "stale_epoch", epoch: `${"0".repeat(8)}${(Date.now() + 5_000).toString(16).padStart(12, "0")}${"a".repeat(12)}` });
+
+  it.each(["while a pass sends another app shard's row", "while a pass announces the epoch before it"])("a late refusal, %s: every app shard is told the newer epoch", async (when) => {
+    const pages = when.includes("announces");
+    let refuse = true;
+    const w = await start(async (c, real) => {
+      if (c.to === "x" && c.rows && refuse) {
+        refuse = false;
+        await sleep(1_500);
+        return refusal();
+      }
+      // Healthy, and out when x answers: a row, or the page of the announcement the pass waits for.
+      if (c.to === "y") await sleep(800);
+      return real();
+    });
+    const e1 = await w.epoch();
+    if (pages) await w.announce();
+    await w.write("x");
+    if (!pages) {
+      await sleep(1_100); // the pass goes on without x after a second
+      await w.write("y");
+    }
+    const e2 = await until(w.epoch, (e) => e !== e1);
+    await until(w.owed, (v) => v === null);
+    expect(w.calls.filter((c) => c.to === "z" && c.epoch === e2)).toEqual([{ to: "z", rows: 0, epoch: e2 }]);
+  }, 40_000);
+
+  it("a late answer to a send of the epoch before confirms nothing: its rows stay, for the newer one", async () => {
+    let first = true;
+    const w = await start(async (c, real) => {
+      if (c.to === "x" && c.rows && first) {
+        first = false;
+        const r = await real();
+        await sleep(1_400);
+        return r;
+      }
+      return c.to === "z" && c.rows && c.epoch === e1 ? refusal() : real();
+    });
+    const e1 = await w.epoch();
+    await w.write("x");
+    await sleep(200);
+    await w.write("z");
+    await until(w.epoch, (e) => e !== e1);
+    await sleep(1_800); // x answered meanwhile
+    expect(await w.rowsTo("x")).toBe(1);
+    expect(await w.rowsTo("z")).toBe(0);
+  }, 40_000);
+
+  it("a late answer to an announcement: that app shard was told, and is not told again", async () => {
+    const w = await start(async (c, real) => {
+      if (c.to === "z") await sleep(1_300);
+      return real();
+    });
+    await w.announce();
+    await until(async () => w.calls.length, (n) => n === 3);
+    await until(w.owed, (v) => v === null, 5_000);
+    expect(w.calls.map((c) => c.to).sort()).toEqual(["x", "y", "z"]);
+  }, 40_000);
+
+  it("120 app shards that never answer the announcement: 100 calls are out, no more", async () => {
+    const w = await start(() => new Promise(() => {}));
+    await inDO(w.a, (_i, st) => {
+      for (let i = 0; i < 117; i++) st.storage.sql.exec(`INSERT INTO "_ember_auth_user_sev" ("userId", "target", "kind", "sev", "source", "pseq") VALUES (?, ?, 'profile', NULL, 1, 1)`, `u${i}`, `org:${w.world}-silent${i}`);
+    });
+    await w.announce();
+    await until(async () => w.calls.length, (n) => n >= 100);
+    await sleep(2_500); // two passes more, had there been room
+    expect(w.calls.length).toBe(100);
+  }, 40_000);
+
+  it("a late answer, while a pass waits for its announcements: what is behind the row goes at once, not when that pass meant to come back", async () => {
+    const w = await start(async (c, real) => {
+      if (c.to === "x" && c.rows === 1 && w.calls.filter((k) => k.to === "x" && k.rows).length === 1) await sleep(1_500);
+      if (!c.rows) await sleep(900);
+      return real();
+    });
+    await w.write("x");
+    await until(async () => w.calls.length, (n) => n === 1);
+    await w.write("x"); // behind the one that is out
+    await sleep(1_100);
+    await w.announce(); // its answers come after x's
+    const t0 = Date.now();
+    await until(() => w.rowsTo("x"), (n) => n === 0);
+    expect(Date.now() - t0).toBeLessThan(4_000);
+  }, 40_000);
 });

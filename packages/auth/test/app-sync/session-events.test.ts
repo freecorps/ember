@@ -239,7 +239,7 @@ describe("the queue", () => {
     w.h.db.exec(`DELETE FROM "${out.SESSION_OUTBOX}" WHERE "shard" = 'app:x'`); // delivered
     const told: Array<[string, number | undefined]> = [];
     const announce = () => announceLineage({ sql: w.h.sql, queue: out.SESSION_QUEUE, source: 0, after: "", timeoutMs: 1_000, lineage: { epoch: "e", why: "generation", fn: FN }, send: async (t, _rows, l) => (told.push([t, l.tip]), 0) });
-    expect(await announce()).toEqual({ after: null, failed: [] });
+    expect(await announce()).toEqual({ after: null, failed: [], out: [] });
     expect(told).toEqual([["app:x", 1]]);
     w.h.db.exec(`DELETE FROM "${out.SESSION_OUTBOX}"`);
     await announce();
@@ -260,7 +260,7 @@ describe("the queue", () => {
       const held = new Promise<SendAnswer>((r) => (release = r));
       const late = { waitMs: 5, open, current: () => current, told: (t: string) => void said.push(t) };
       const r = await announceLineage({ sql: w.h.sql, queue: out.SESSION_QUEUE, source: 0, after: "", timeoutMs: 5_000, lineage: { epoch: "e", why: "generation", fn: FN }, send: () => held, late, onEnd: (e) => said.push(e.why) });
-      expect([r.failed, said, open.size]).toEqual([["app:x"], [], 1]);
+      expect([r.failed, r.out, said, open.size]).toEqual([["app:x"], ["app:x"], [], 1]);
       release(answer);
       await Promise.all([...open].map((s) => s.done));
       return said;
