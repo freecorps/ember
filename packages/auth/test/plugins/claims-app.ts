@@ -17,7 +17,7 @@ const claimsLater = async (ctx: any) => (await ctx.auth.getUserIdentity())?.clai
 
 export const queryAllow = query({ args: {}, handler: (ctx) => allow(claims(ctx)) });
 export const queryDeny = query({ args: {}, handler: (ctx) => deny(claims(ctx)) });
-export const queryRoute = query({ shard: byTier, args: {}, handler: (ctx) => claims(ctx) ?? null } as never);
+export const queryRoute = query({ shard: byTier, args: {}, handler: (ctx: unknown) => claims(ctx) ?? null } as never);
 export const mutationAllow = mutation({ args: {}, handler: (ctx) => allow(claims(ctx)) });
 export const mutationDeny = mutation({ args: {}, handler: (ctx) => deny(claims(ctx)) });
 export const mutationRoute = mutation({ shard: byTier, args: {}, handler: (ctx: unknown) => claims(ctx) ?? null } as never);

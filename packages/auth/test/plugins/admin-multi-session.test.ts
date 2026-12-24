@@ -145,9 +145,12 @@ describe("multiSession", () => {
     expect(active.status, active.text).toBe(200);
     const aliceJwt = await jwtOf(browser);
     expect(await whoami(aliceJwt)).toMatchObject({ subject: alice.id, claims: { email: alice.email } });
-    // The Worker's own view of the browser (the cookie cache set-active rewrote, then the session cookie) agrees.
+    // The Worker's own view of the browser agrees: its cookies, the cookie cache that set-active rewrote alone, and the
+    // session cookie alone. (This app has `ember.claims`: the cache says which session it is, the Auth object the rest.)
     const cookieOnly = new Request(`${ORIGIN}/`, { headers: { cookie: browser.cookieHeader() } });
-    expect(await auth.verifyRequestDetailed(cookieOnly)).toMatchObject({ via: "cookie-cache", identity: { subject: alice.id } });
+    expect(await auth.verifyRequestDetailed(cookieOnly)).toMatchObject({ via: "session", identity: { subject: alice.id } });
+    const cacheOnly = new Request(`${ORIGIN}/`, { headers: { cookie: `plug.session_data=${browser.jar.get("plug.session_data")!}` } });
+    expect(await auth.verifyRequestDetailed(cacheOnly)).toMatchObject({ via: "session", identity: { subject: alice.id } });
     const noCache = new Request(`${ORIGIN}/`, { headers: { cookie: browser.cookieHeader().replace(/plug\.session_data=[^;]*(; )?/, "") } });
     expect(await auth.verifyRequestDetailed(noCache)).toMatchObject({ via: "session", identity: { subject: alice.id } });
 
