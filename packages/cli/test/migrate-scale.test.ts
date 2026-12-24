@@ -171,6 +171,12 @@ function newDesk(ctx: Ctx, id: Id): Desk { return { one: once(async () => await 
 ${Array.from({ length: n }, (_, i) => `async function a${i}(ctx: Ctx, desk: Desk): Promise<string> { ctx.say?.("a"); ${i ? `await a${i - 1}(ctx, desk); ` : ""}return (await desk.one()).name; }
 async function b${i}(ctx: Ctx, id: Id, given: { desk?: Desk } = {}): Promise<string> { const desk = given.desk ?? newDesk(ctx, id); await a${i}(ctx, desk); ${i ? `await b${i - 1}(ctx, id, { desk }); ` : ""}return (await desk.two()).name; }
 `).join("")}${inTurn(1)}${handlers(n, "mutation", (i) => `await b${i}(own(ctx), id);`)}`;
+/** The same as `caught`, in an app that gives the ctx to a package in `n` places. */
+const given = (n: number) => `import { allows } from "some-limits";\n${caught(n).replaceAll("=> { try {", "=> { if (!allows(ctx)) return 0; try {")}`;
+/** `n` helpers that take one member of the ctx, beside `n` objects, casts and calls that might bring another one. */
+const parts = (n: number) => `${ITEMS}${Array.from({ length: n }, (_, i) => `interface Box${i} { id: Id; at: number }
+async function names${i}(ctx: { runQuery: QueryCtx["runQuery"] }, box: Box${i}) { const rows: { name: string }[] = await ctx.runQuery("names", { id: box.id }); return rows.length + box.at; }
+`).join("")}${handlers(n, "mutation", (i) => `const box = { ...{ id }, at: ids.length } as Box${i}; const n = await names${i}(ctx, box); if (n > 99) return n;`)}${inTurn(1)}`;
 interface Work {
   nodes: number;
   names: number;
@@ -286,10 +292,12 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
   });
   it.each<[string, (n: number) => string, RegExp]>([
     ["caught calls, each before the same chain of helpers", caught, /runAll\(/g],
+    ["caught calls, in an app that gives the ctx to a package (which stay)", given, /await Promise\.all\(ids\.map/g],
+    ["helpers that take one member of the ctx", parts, /\nfunction names\d+\(ctx/g],
     ["loads of one memo that are kept, for what follows writes what they read", (n) => memos(n).replaceAll('insert("logs"', 'insert("items"'), /= mutation\(\{ args: \{\}, handler: \(ctx/g],
     ["functions that one function gives, each called by several others", loaders, /= mutation\(\{ args: \{\}, handler: \(ctx/g],
   ])("grows with the %s", (_, source, done) => {
-    const [small, large] = [20, 80].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": source(n) })) as [Work, Work];
+    const [small, large] = [20, 80].map((n) => workOf({ "_generated/server.d.ts": SERVER, "../node_modules/some-limits/index.d.ts": "export declare function allows(ctx: unknown): boolean;\n", "a.ts": source(n) })) as [Work, Work];
     expect([small, large].map((w) => w.out.match(done)?.length)).toEqual([20, 80]);
     expect(large.nodes / small.nodes).toBeLessThan(5);
     expect(large.names / small.names).toBeLessThan(5);

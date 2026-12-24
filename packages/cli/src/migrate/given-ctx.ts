@@ -8,13 +8,11 @@
 //   }
 //
 // What such a call gives is the ctx for who is given it, as long as `insert` becomes synchronous too: the functions it puts
-// there are candidates of their own, and one that stays async is an item at the call (`reportOther`). The forms are a list of
-// what is accepted; any other object is something else than a ctx (own-ctx.ts).
+// there are candidates of their own. One that does more than the call it is asked for is an item (`onlyPasses`). The forms are a
+// list of what is accepted; any other object that is typed as a ctx is taken for one, as in the rest of the codemod.
 import ts from "typescript";
 import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, outerOf, paramsOf, skipOuter, usesArguments, writeOf } from "./analyze.ts";
-
-/** The members of a ctx whose calls the codemod makes synchronous. */
-export const MEMBERS = new Set(["db", "auth", "storage", "scheduler", "runQuery", "runMutation", "meta"]);
+import { MEMBERS } from "./own-ctx.ts";
 
 /** A function that an app's wrapper puts on the ctx it gives back: `insert` of `ctx.db`. */
 export interface Own {

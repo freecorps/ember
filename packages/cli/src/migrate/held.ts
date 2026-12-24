@@ -1173,8 +1173,8 @@ export class Held {
   }
   /**
    * What may ask for what is on the ctx once the failure is caught: the code after it, up to the handler, or what gives it
-   * another name there before (`const kept = [ctx.run.ids]`), anywhere in the functions it is written in. A package that the
-   * app gives a ctx to may have kept it: nothing of that one may come after.
+   * another name there before (`const kept = [ctx.run.ids]`), anywhere in the functions it is written in. Nor may any of them
+   * run something of a package whose code is not known, before it or after.
    */
   private asksCtx(c: Catcher): ts.Node | undefined {
     const { started } = this.a;
@@ -1183,7 +1183,7 @@ export class Held {
       if (!x) return c.node;
       const code = isFnNode(x) ? x.body! : x;
       if (x !== c.node) {
-        const at = started.leavesCtx(code) ? (started.keepsCtx(code) ?? started.ofKeeper(code, true)) : code;
+        const at = started.leavesCtx(code) ? started.keepsCtx(code) : code;
         if (at) return at;
       }
       let home: FnNode | undefined;
@@ -1192,7 +1192,7 @@ export class Held {
       homes.add(home);
     }
     for (const f of homes) {
-      const at = started.keepsCtx(f) ?? started.ofKeeper(f, false);
+      const at = started.keepsCtx(f) ?? started.ofPackage(f);
       if (at) return at;
     }
     return undefined;

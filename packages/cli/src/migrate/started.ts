@@ -730,8 +730,8 @@ export class StartedCalls {
   keepsCtx(n: ts.Node): ts.Node | undefined {
     return this.db.keepsCtx(n);
   }
-  ofKeeper(n: ts.Node, isLater: boolean): ts.Node | undefined {
-    return this.db.ofKeeper(n, isLater);
+  ofPackage(n: ts.Node): ts.Node | undefined {
+    return this.db.ofPackage(n);
   }
   /** Whether Convex does `n` whole where it is called too: a call on the ctx. Only its error comes later. */
   isAtOnce(n: ts.Expression): boolean {

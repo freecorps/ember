@@ -26,8 +26,9 @@ import { Generators } from "./generators.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
-import { type CtxWrapper, ctxWrapper } from "./given-ctx.ts";
-import { ownCtx, reportOther } from "./own-ctx.ts";
+import { ctxParts } from "./ctx-parts.ts";
+import { type CtxWrapper, ctxWrapper, onlyPasses } from "./given-ctx.ts";
+import { MEMBERS, ownCtx } from "./own-ctx.ts";
 import { StartedCalls, STAYS } from "./started.ts";
 import { WrittenTypes } from "./written-types.ts";
 import { MemberWrites } from "./member-writes.ts";
@@ -1289,13 +1290,11 @@ export class Analysis {
     }
     if (ts.isTypeLiteralNode(t)) {
       // (`{ db: QueryCtx["db"] }`, `{ runQuery: QueryCtx["runQuery"] }`: a part of a ctx, under its own name.)
-      const kinds = new Set<BuilderKind>();
-      for (const m of t.members) {
-        const key = ts.isPropertySignature(m) ? keyOf(m.name) : undefined;
-        const r = key !== undefined ? this.ctxType((m as ts.PropertySignature).type, depth + 1) : undefined;
-        if (r && r.path.join(".") === `ctx.${key}`) for (const k of r.kinds) kinds.add(k);
-      }
-      return kinds.size ? { kinds, path: ["ctx"] } : undefined;
+      const parts = t.members.flatMap((m) => this.partOf(m, depth) ?? []);
+      const db = parts.find((p) => p.key === "db");
+      if (db) return { kinds: db.kinds, path: ["ctx"] };
+      if (!parts.length || !parts.every((p) => this.isCtxs(p.key))) return undefined;
+      return { kinds: new Set(parts.flatMap((p) => [...p.kinds])), path: ["ctx"] };
     }
     if (ts.isIndexedAccessTypeNode(t)) return this.indexedCtx(t, depth);
     let name: ts.EntityName | ts.Expression | undefined;
@@ -1336,6 +1335,24 @@ export class Analysis {
    * Indexed access on a ctx type: `QueryCtx["db"]` (the ctx path one segment down) and `Parameters<typeof fn>[i]`
    * (the type of `fn`'s parameter `i`: its annotation, or the ctx of a query/mutation handler for `[0]`).
    */
+  /** `runQuery: QueryCtx["runQuery"]`, of a type literal: a member of the ctx under its own name. */
+  private partOf(m: ts.TypeElement, depth = 0): { key: string; kinds: Set<BuilderKind> } | undefined {
+    const key = ts.isPropertySignature(m) ? keyOf(m.name) : undefined;
+    if (key === undefined || !MEMBERS.has(key)) return undefined;
+    const r = this.ctxType((m as ts.PropertySignature).type, depth + 1);
+    return r?.path.join(".") === `ctx.${key}` ? { key, kinds: r.kinds } : undefined;
+  }
+  /** Whether nothing but a ctx has a member of this name in the app (ctx-parts.ts). */
+  private isCtxs(key: string): boolean {
+    if (!this.hasParts) {
+      this.hasParts = true; // (Asked while it is looked for: no.)
+      this.parts = ctxParts(this, (m) => this.partOf(m)?.key);
+    }
+    return this.parts.has(key);
+  }
+  private parts: ReadonlySet<string> = new Set();
+  private hasParts = false;
+
   private indexedCtx(t: ts.IndexedAccessTypeNode, depth: number): { kinds: Set<BuilderKind>; path: string[] } | undefined {
     const idx = t.indexType;
     if (!ts.isLiteralTypeNode(idx)) return undefined;
@@ -1695,7 +1712,13 @@ export class Analysis {
     this.at = undefined;
     this.settle();
     this.awaits = new Awaits(this, ownCtx(this));
-    reportOther(this, wrappers);
+    // (What such a function does besides goes on by turns in Convex with what its caller does, and nothing at the caller says it.)
+    for (const { fn, own } of wrappers.values())
+      for (const o of own) {
+        if (this.sync.has(o.fn) && onlyPasses(this, o, (n) => this.started.touches(n))) continue;
+        const does = this.sync.has(o.fn) ? `does more than the \`ctx.db.${o.name}\` that it is asked for. In Convex that takes turns with what else runs: the order may be another one. Do the rest in the functions that call it, by its name` : `stays async, and who calls \`ctx.db.${o.name}\` on that ctx does not wait for it. Make it synchronous: its own item says what it waits for`;
+        this.find(fn, "manual", "ctx-wrapper", `\`${this.nameOf(fn)}\` gives back a ctx with its own \`${o.name}\` (${this.where(o.fn)}), which ${does}`);
+      }
     this.planTwins();
   }
 
