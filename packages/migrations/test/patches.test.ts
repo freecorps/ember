@@ -20,7 +20,7 @@ const shapes = {
     return { tags };
   },
   nested: (_ctx, doc) => {
-    doc.any.v = 2;
+    (doc.any as { v: number }).v = 2;
     return { any: doc.any };
   },
   whole: (_ctx, doc) => {
@@ -36,7 +36,7 @@ const shapes = {
     if (doc.n === 0) ctx.runMutation(unsafeRef<"mutation">("api:nine"), {});
     return { seats: doc.seats ?? 1 };
   },
-  same: (_ctx, doc) => ({ seats: doc.seats, tags: [...doc.tags!] }),
+  same: (_ctx, doc) => ({ seats: doc.seats!, tags: [...doc.tags!] }),
 } satisfies Record<string, MigrateOne>;
 type Shape = keyof typeof shapes;
 
