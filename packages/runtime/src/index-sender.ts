@@ -215,11 +215,16 @@ export class IndexSender {
 
   // ---- the alarm
 
-  /** `armAlarm`'s candidate: behind a run, else when the first lane may go. */
+  /**
+   * `armAlarm`'s candidate: behind a run, else when the first lane may go. None while the shard may not send: an alarm would
+   * find nothing to do and be due again at once. Whoever ends that arms.
+   */
   nextAt(now: number): number | null {
-    if (!this.active || !this.secret) return null;
-    if (this.running || this.kicked) return this.fallback > now ? this.fallback : (this.fallback = now + INDEX_SENDER.fallbackMs);
-    return this.dueAt(now) ?? (this.fallback > now ? this.fallback : null);
+    if (!this.active || !this.secret || this.host.sendsAs() === null) return null;
+    const at = this.running ? null : this.dueAt(now);
+    // `kicked` alone starts no run: what waits may be of lanes that wait after a failure, and then the alarm is theirs.
+    if (this.running || (this.kicked && at !== null && at <= now)) return this.fallback > now ? this.fallback : (this.fallback = now + INDEX_SENDER.fallbackMs);
+    return at ?? (this.fallback > now ? this.fallback : null);
   }
 
   /** When a run has something to do, or null. */
@@ -290,7 +295,7 @@ export class IndexSender {
     for (;;) {
       const over = calls >= INDEX_SENDER.runCalls || Date.now() >= until || this.host.sendsAs() === null;
       this.tellOpened(false);
-      const { groups, wait, step } = over ? { groups: [], wait: null, step: false } : this.next();
+      const { groups, wait, step } = over ? { groups: [], wait: null, step: false } : this.next(until - Date.now() >= INDEX_SENDER.timeoutMs);
       for (const { b, ...group } of groups) {
         calls++;
         const p = this.deliver(b, group).finally(() => active.delete(p));
@@ -319,14 +324,15 @@ export class IndexSender {
 
   /**
    * The calls that may leave now, by bucket. `wait`: ms until a lane that only waits for its pace. `step`: a part of the
-   * resend was done, so there may be more.
+   * resend was done, so there may be more. `failing`: whether lanes that failed may go. Not in the end of a run, which
+   * would wait for one that hangs and start nothing else meanwhile; the next run begins with them.
    */
-  private next(): { groups: Array<Group & { b: number }>; wait: number | null; step: boolean } {
+  private next(failing: boolean): { groups: Array<Group & { b: number }>; wait: number | null; step: boolean } {
     const s = this.source!;
     const now = Date.now();
     const groups = new Map<string, Group & { b: number }>();
     let wait: number | null = null;
-    const room = { well: INDEX_SENDER.lanes - this.busy.well, failing: INDEX_SENDER.failing - this.busy.failing };
+    const room = { well: INDEX_SENDER.lanes - this.busy.well, failing: failing ? INDEX_SENDER.failing - this.busy.failing : 0 };
     for (const [k, at] of this.left) if (at + INDEX_SENDER.paceMs <= now) this.left.delete(k);
     try {
       for (const w of s.work(room.well && room.well + this.left.size, room.failing && room.failing + this.left.size)) {

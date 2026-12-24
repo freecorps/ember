@@ -348,14 +348,17 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
    lanes at once. A lane that fails backs off alone, from 1 to 60 s, and until a call succeeds it is one of the *failing*
    lanes, which share 2 slots of their own: a bucket that hangs holds a slot for the 10 s of its time-out, and must not
    keep it from a bucket that answers. So hung buckets delay the others once, by up to 10 s for every 8 of them, until each
-   has failed for the first time. Nothing is ever parked: a batch cannot fail because
-   of its data. A batch also ends once the rows it reads are 1 MiB: a short key may be of a row that has a long one now.
+   has failed for the first time. A run takes nothing new at its end and waits for the calls under way, so it starts no
+   failing lane in its last 10 s: the next run begins with them. Only a run that ends by its number of requests can still
+   wait for one, up to 10 s: that takes 400 requests in less than 20 s, which is a long resend, not commits. Nothing is
+   ever parked: a batch cannot fail because of its data. A batch also ends once the rows it reads are 1 MiB: a short key may be of a row that has a long one now.
    The alarm starts such a run and does not wait for it, since the platform runs no other alarm meanwhile and jobs would
    wait for a long resend. A run ends after 400 requests or 20 s, and the alarm starts the next. The alarm that a commit
    set stays until it fires, also when nothing waits any more: so a shard that writes all the time sets one in 30 s
    (2b). When it fires and nothing waits, no run starts and no other alarm is set: an idle shard sleeps. What throws in the
    shard itself waits, too, from 1 to 60 s and in memory: a page of a resend that cannot be read stops only the resend, and
-   anything else the run.
+   anything else the run. While the shard may not send (a restore is being prepared, or waits for the restart) it has no
+   alarm for this, and the end of a restore that was refused sets it.
 3. **When a batch is sent**, in one synchronous step the shard reads its current version `v` and, for each pair, whether
    the row has that key **now**. The batch says the lane's `(ep, nonce)`, `v`, `present` or `absent` per pair, and `more`:
    the lane has other pairs waiting, or a resend of it is **owed or running**.

@@ -33,6 +33,7 @@ const functions = {
     bare: mutation({ args: { n: v.number() }, handler: (ctx, a) => void Array.from({ length: a.n }, () => app(ctx).db.insert("boxes", {})) }),
     patch: mutation({ args: { id: v.string(), f: v.any() }, handler: (ctx, a) => void app(ctx).db.patch(a.id, a.f) }),
     del: mutation({ args: { id: v.string() }, handler: (ctx, a) => void app(ctx).db.delete(a.id) }),
+    putAndLater: mutation({ args: { address: v.string(), ms: v.number() }, handler: (ctx, a) => (app(ctx).db.insert("boxes", { address: a.address }), void app(ctx).scheduler.runAfter(a.ms, unsafeRef<"mutation">("boxes:bare"), { n: 0 })) }),
     later: mutation({ args: { address: v.string() }, handler: (ctx, a) => void app(ctx).scheduler.runAfter(0, unsafeRef<"mutation">("boxes:fromJob"), a) }),
     fromJob: internalMutation({ args: { address: v.string() }, handler: (ctx, a) => void app(ctx).db.insert("boxes", { address: a.address }) }),
   },
@@ -258,6 +259,55 @@ describe("a bucket that does not answer", () => {
     }
   });
 
+  it("a run starts no failing lane that could outlast it: the commits to a bucket that answers do not wait for one", async () => {
+    const [org, { some, other }] = [fresh(), spread(3)];
+    const { timeoutMs, runMs } = INDEX_SENDER;
+    Object.assign(INDEX_SENDER, { timeoutMs: 1500, runMs: 2000 });
+    try {
+      const down = some.map(bucketOf);
+      let hung = 0;
+      network((a, pass) => (down.includes(a.b) ? (hung++, new Promise(() => {})) : pass()));
+      await run(org, "put", { addresses: some });
+      await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]!.failing).toBe(3));
+      // A commit each 100 ms keeps a run going, and one lane's wait ends every 700 ms: also in the last 1.5 s of each run.
+      const [t0, before] = [Date.now(), hung];
+      await sql(org, `UPDATE _ember_gidx_lanes SET next_at = CASE b ${down.map((b, i) => `WHEN ${b} THEN ${t0 + 700 * (i + 1)}`).join(" ")} END WHERE attempts > 0`);
+      const [id] = (await run(org, "put", { addresses: [other] })) as [string];
+      const mine = Array.from({ length: 4000 }, (_, i) => `r${i}-${org}@example.test`).filter((x) => bucketOf(x) === bucketOf(other));
+      let slowest = 0;
+      for (let i = 0; Date.now() < t0 + 7000; i++) {
+        const t = Date.now();
+        await run(org, "patch", { id, f: { address: mine[i]! } });
+        await until(async () => expect(await claims(mine[i]!)).toEqual([org]));
+        slowest = Math.max(slowest, Date.now() - t);
+      }
+      expect(slowest).toBeLessThan(1000);
+      // They are tried all the same.
+      expect(hung - before).toBeGreaterThanOrEqual(3);
+    } finally {
+      Object.assign(INDEX_SENDER, { timeoutMs, runMs });
+    }
+  });
+
+  it("a commit of a lane that waits after a failure does not put the alarm of its retry off", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    let up = false;
+    network(async (_a, pass) => {
+      if (!up) throw new Error("the bucket is down");
+      return pass();
+    });
+    await run(org, "put", { addresses: [a] });
+    await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]).toMatchObject({ failing: 1 }));
+    const at = Date.now() + 1400;
+    await sql(org, `UPDATE _ember_gidx_lanes SET next_at = ${at} WHERE attempts > 0`);
+    up = true;
+    const same = Array.from({ length: 4000 }, (_, i) => `l${i}-${org}@example.test`).find((x) => bucketOf(x) === bucketOf(a))!;
+    // The job makes the commit arm: before, 30 s from now.
+    await run(org, "putAndLater", { address: same, ms: 60_000 });
+    expect(await inside(org, (i) => i.storedAlarm)).toBeLessThanOrEqual(at + 100);
+    await until(async () => expect([await claims(a), await claims(same)]).toEqual([[org], [org]]), 5000);
+  });
+
   it("the time-out also covers the key's import, which may never settle", async () => {
     const [org, a] = [fresh(), addr("a")];
     const { timeoutMs } = INDEX_SENDER;
@@ -318,6 +368,24 @@ describe("the alarm of a shard with nothing to send", () => {
     } finally {
       INDEX_SENDER.fallbackMs = fallbackMs;
     }
+  });
+
+  it("while a restore is prepared it has none, and one that is refused sends what waits", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    await run(org, "bare", { n: 1 });
+    let refuse = () => {};
+    await inside(org, (i) => {
+      (i as unknown as { fenceBeforeRestore: () => Promise<void> }).fenceBeforeRestore = () => new Promise((_, no) => (refuse = () => no(new Error("the bucket cannot be reached"))));
+    });
+    const mark = (await shardStub(org).bookmarks(org))[0]?.bookmark ?? "mark";
+    const prepared = inside(org, (i) => (i as unknown as Shard).restorePrepare(org, mark, "t").then(() => "prepared", (e: Error) => e.message));
+    await until(async () => expect(await inside(org, (i) => (i as unknown as { restoring: string | null }).restoring)).not.toBeNull());
+    await run(org, "put", { addresses: [a] });
+    expect(await alarms(org, async () => (await inside(org, (i) => ((i.lastArmed = undefined), i.armAlarm())), await sleep(1500)))).toBeLessThanOrEqual(1);
+    expect(await waiting(org)).toBe(1);
+    await inside(org, () => refuse());
+    expect(await prepared).toContain("cannot be reached");
+    await until(async () => expect(await claims(a)).toEqual([org]), 3000);
   });
 });
 

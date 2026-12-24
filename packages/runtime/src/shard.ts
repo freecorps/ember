@@ -8993,8 +8993,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } finally {
       if (this.restoring === RESTORE_RESERVED) {
         this.restoring = null;
-        // A post-restore fence or a report the reservation held (II2) is retried now that it ended.
-        if (this.reportsLive() && (this.reports.refenceAt() !== null || this.reports.dueAt() !== null)) this.armAlarm();
+        // A post-restore fence or a report the reservation held (II2) is retried now that it ended, and so are the index deliveries.
+        if ((this.reportsLive() && (this.reports.refenceAt() !== null || this.reports.dueAt() !== null)) || this.gidx.nextAt(Date.now()) !== null) this.armAlarm();
       }
     }
   }
