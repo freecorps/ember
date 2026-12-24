@@ -29,7 +29,8 @@ export interface Native {
   needs: Set<string>;
 }
 
-const FORM = "imported in a form that is not split (`export … from`, `import()`, a namespace, a mock)";
+const FORM = "imported in a form that is not split (`export … from`, `import()`, a namespace; a mock is not counted here)";
+const MOCKED = "mocked in the app's tests: a mock gives its names to the module that it is written for, so they move with the mock";
 const DIRECT: Readonly<Record<string, string>> = {
   useQuery: "not just called with a function of an imported `api`: Ember's `useQuery` takes other arguments over a type parameter",
   useMutation: "its result is handed on, or has an optimistic update: Ember's `useMutation` gives another type. It moves where the result is just called",
@@ -46,7 +47,7 @@ export function nativeOf(sf: ts.SourceFile, uses: readonly { node: ts.Node; from
     const bindings = ts.isImportDeclaration(s) && s.parent === sf && !s.importClause?.name ? s.importClause?.namedBindings : undefined;
     if (!bindings || !ts.isNamedImports(bindings)) {
       if (fromConvex) for (const n of MODULES[from]!.needs) r.needs.add(n);
-      for (const name of names ?? ["*"]) r.others.push({ from, name, reason: NATIVE[from]?.names.has(name) || name === "*" ? FORM : reasonFor(name) });
+      if (!mock) for (const name of names ?? ["*"]) r.others.push({ from, name, reason: NATIVE[from]?.names.has(name) || name === "*" ? FORM : reasonFor(name) });
       continue;
     }
     r.imports.push({
@@ -136,11 +137,12 @@ export interface Plan {
   imports: number;
   needs: Set<string>;
 }
-/** What holds the app on the compat package: the names by the reason, each with the number of its files. */
-export type Holds = { reason: string; names: { module: string; name: string; files: number }[] }[];
+export type Counted = { module: string; name: string; files: number }[];
+/** What holds the app on the compat package: the names by the reason, each with the number of its files. `tests`: the files with the mocks that hold them, and how many files each one holds. */
+export type Holds = { reason: string; names: Counted; tests?: { file: string; files: number }[] }[];
 
 /** `name`: a path as the report writes it. */
-export function planNative(files: readonly { path: string; r: FileResult }[], name: (path: string) => string): { plans: Map<string, Plan>; holds: Holds } {
+export function planNative(files: readonly { path: string; r: FileResult }[], name: (path: string) => string): { plans: Map<string, Plan>; holds: Holds; moved: Counted } {
   const by = new Map(files.map((f) => [f.path, f.r]));
   const uses = (path: string, from: string, names: string[] | undefined) => by.get(path)!.native!.imports.some((i) => i.names.some((n) => n.from === from && (!names || names.includes(n.name))));
   /** By file, the mocks that its imports may meet. */
@@ -157,25 +159,41 @@ export function planNative(files: readonly { path: string; r: FileResult }[], na
     }
   }
   const plans = new Map<string, Plan>();
-  const held = new Map<string, Map<string, { module: string; name: string; files: Set<string> }>>();
-  const hold = (path: string, n: Name, reason: string) => {
-    // (Not in the compat package either: an item of its own.)
-    if (n.name !== "*" && !MODULES[n.from]!.names.has(n.name)) return;
-    let names = held.get(reason);
-    if (!names) held.set(reason, (names = new Map()));
+  type Counts = Map<string, { module: string; name: string; files: Set<string> }>;
+  const count = (names: Counts, path: string, n: Name) => {
     const key = `${n.from}\0${n.name}`;
     let h = names.get(key);
     if (!h) names.set(key, (h = { module: n.from, name: n.name, files: new Set() }));
     h.files.add(path);
   };
+  const counted = (names: Counts): Counted => [...names.values()].map((h) => ({ module: h.module, name: h.name, files: h.files.size })).sort((a, b) => b.files - a.files || (a.name < b.name ? -1 : 1));
+  const held = new Map<string, Counts>();
+  const moved: Counts = new Map();
+  /** By file with a mock, the files that it holds a name of. */
+  const tests = new Map(files.flatMap(({ path, r }) => (r.native!.mocks.length ? [[path, new Set<string>()] as const] : [])));
+  if (tests.size) held.set(MOCKED, new Map());
+  const hold = (path: string, n: Name, reason: string) => {
+    // (Not in the compat package either: an item of its own.)
+    if (n.name !== "*" && !MODULES[n.from]!.names.has(n.name)) return;
+    let names = held.get(reason);
+    if (!names) held.set(reason, (names = new Map()));
+    count(names, path, n);
+  };
   for (const { path, r } of files) {
     const { imports, others, needs } = r.native!;
     const plan: Plan = { edits: [...r.edits], imports: r.edits.length, needs: new Set([...r.needs, ...needs]) };
     for (const i of imports) {
-      const mock = (n: Name) => mocked.get(path)?.find((m) => m.from === n.from && (!m.names || m.names.includes(n.name)));
-      const reasons = new Map(i.names.map((n) => [n, n.reason ?? (mock(n) && `mocked in the app's tests (\`${name(mock(n)!.by)}\`): the mock gives it to the module it is imported from now`)]));
+      const byMock = (n: Name) => {
+        const by = (mocked.get(path) ?? []).filter((m) => m.from === n.from && (!m.names || m.names.includes(n.name)));
+        for (const m of by) tests.get(m.by)!.add(path);
+        return by.length ? MOCKED : undefined;
+      };
+      const reasons = new Map(i.names.map((n) => [n, n.reason ?? byMock(n)]));
       if ([...reasons.values()].some((x) => x !== undefined) && commented(i)) for (const [n, x] of reasons) reasons.set(n, x ?? COMMENTED);
-      for (const [n, reason] of reasons) if (reason !== undefined) hold(path, n, reason);
+      for (const [n, reason] of reasons) {
+        if (reason === undefined) count(moved, path, n);
+        else hold(path, n, reason);
+      }
       const { edits, renamed } = splitImport(i, new Set([...reasons].flatMap(([n, reason]) => (reason === undefined ? [n] : []))));
       const start = i.node.moduleSpecifier.getStart() + 1;
       if (renamed) {
@@ -192,8 +210,9 @@ export function planNative(files: readonly { path: string; r: FileResult }[], na
   }
   const holds = [...held].map(([reason, names]) => ({
     reason,
-    names: [...names.values()].map((h) => ({ module: h.module, name: h.name, files: h.files.size })).sort((a, b) => b.files - a.files || (a.name < b.name ? -1 : 1)),
+    names: counted(names),
+    ...(reason === MOCKED && { tests: [...tests].map(([path, held]) => ({ file: name(path), files: held.size })).sort((a, b) => b.files - a.files || (a.file < b.file ? -1 : 1)) }),
   }));
   const total = (h: Holds[number]) => h.names.reduce((n, x) => n + x.files, 0);
-  return { plans, holds: holds.sort((a, b) => total(b) - total(a) || (a.reason < b.reason ? -1 : 1)) };
+  return { plans, moved: counted(moved), holds: holds.sort((a, b) => total(b) - total(a) || (a.reason < b.reason ? -1 : 1)) };
 }

@@ -170,9 +170,9 @@ An app pays only for what it imports.
    | `/values` | `@freecorps/ember-values` | `v`, `compareValues`, `Infer`, `GenericId` and the types of validators |
    | `/server` | `@freecorps/ember-client` | `getFunctionName`, `FunctionArgs`, `FunctionReturnType`, `FunctionType`, `PaginationOptions`, `PaginationResult` |
 
-   It makes the use of this package smaller, and does not remove it: the client and its provider stay. The report lists
-   by reason what holds the app here. A name that a test mocks stays in the files that the test imports. A second run
-   changes nothing.
+   It makes the use of this package smaller, and does not remove it: the client and its provider stay. The report says
+   how much moved, and lists by reason what holds the app here. A name that a test mocks stays in the files that the test
+   imports: the report names the tests that hold the most. A second run changes nothing.
 2. **Take the other names one by one**, still below `ConvexProvider`:
    - `useAction`: Ember's rejects without a connection, and does not wait for one.
    - `usePaginatedQuery`: Ember's `loadMore` stays the same function. An effect that lists it to load the next page has to

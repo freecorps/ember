@@ -9,7 +9,7 @@ import ts from "typescript";
 import { CLI_ROOT } from "../source.ts";
 import { type ClientOptions, findLayout, inside, type Layout, moduleOf, posix, readJson, Resolver, type Through } from "./find.ts";
 import { MODULES } from "./names.ts";
-import { type Holds, planNative } from "./native.ts";
+import { type Counted, type Holds, planNative } from "./native.ts";
 import { renderReport } from "./report.ts";
 import { applyEdits, type Context, type Edit, type FileResult, type Finding, rewriteFile } from "./rewrite.ts";
 
@@ -35,6 +35,8 @@ export interface ClientResult {
   dryRun: boolean;
   /** `--native`: what holds the app on the compat package. */
   holds?: Holds;
+  /** `--native`: the names that come from Ember's own packages by this run. */
+  moved?: Counted;
   report: string;
 }
 
@@ -163,7 +165,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
     convexDir: name(convexDir) || ".",
     emberDir: name(emberDir) || ".",
     dryRun: !!options.dryRun,
-    ...(native && { holds: native.holds }),
+    ...(native && { holds: native.holds, moved: native.moved }),
   };
   return { ...result, report: renderReport(result) };
 }

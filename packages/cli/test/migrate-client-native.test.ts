@@ -143,7 +143,7 @@ describe("mocks", () => {
     expect(r.files.map((f) => f.file)).toEqual(["src/b.tsx", "src/c.tsx"]);
     expect(r.text("src/b.tsx")).toContain(`import { useQuery } from "${COMPAT}/react";\nimport { useMutation } from "@freecorps/ember-react";`);
     expect(r.text("src/c.tsx")).toContain('import { useMutation, useQuery } from "@freecorps/ember-react";');
-    expect(r.holds.useQuery).toContain("`src/a.test.tsx`");
+    expect(r.holds.useQuery).toContain("mocked in the app's tests");
   });
 
   test.each([
@@ -212,6 +212,41 @@ describe("the report", () => {
     expect(r.report).toContain("- `useAction` (2 files): waits for a connection");
     expect(r.report).toContain('"Leaving this package" in the README of `@freecorps/ember-convex-compat`');
     expect(r.report).toContain("- `convex/values` as a whole (1 file): imported in a form");
+  });
+
+  test("the mocks are one entry: the names, then the tests by how many files each holds, ten of them", () => {
+    const tests = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`src/t${String(i).padStart(2, "0")}.test.tsx`, `import "./a";${i === 7 ? '\nimport "./b";' : ""}\nvi.mock("${COMPAT}/react", () => ({ useQuery: vi.fn() }));`]));
+    const hooks = `${API}import { useQuery } from "${COMPAT}/react"; useQuery(api.a.b);`;
+    const files = { ...tests, "src/a.tsx": hooks, "src/b.tsx": hooks, "src/c.tsx": `import { useAction, useQueries } from "${COMPAT}/react";`, "src/d.tsx": `import { useAction } from "${COMPAT}/react";`, "src/e.tsx": `import { useAction } from "${COMPAT}/react";` };
+    const r = run(files, { dryRun: true });
+    const section = r.report.slice(r.report.indexOf("## What holds"), r.report.indexOf("\n\nHow to take")).split("\n");
+    expect(section.map((l) => l.replace(/: (waits for|mocked in|Ember's|another).*(?=\. By|\.$)/, ": $1 …"))).toEqual([
+      "## What holds the app on the compat package",
+      "",
+      "- `useAction` (3 files): waits for ….",
+      "- `useQuery` (2 files): mocked in …. By the files that each test holds:",
+      "  - `src/t07.test.tsx` (2 files)",
+      ...["00", "01", "02", "03", "04", "05", "06", "08", "09"].map((i) => `  - \`src/t${i}.test.tsx\` (1 file)`),
+      "  - and 2 more",
+      expect.stringMatching(/^- `useQueries` \(1 file\): /),
+    ]);
+    expect(r.report).not.toContain("form that is not split");
+    expect(migrateClient({ cwd: r.cwd, native: true, dryRun: true }).holds!.find((h) => h.tests)!.tests).toHaveLength(12);
+  });
+
+  test("a mock of names that stay for another reason still imports the package", () => {
+    const r = run({ "src/a.test.tsx": `import "./a";\nvi.mock("${COMPAT}/react", () => ({ useAction: vi.fn() }));`, "src/a.tsx": `import { useAction } from "${COMPAT}/react";` });
+    expect(r.report).toContain("- Mocks in the app's tests, of names that nothing imports or that stay anyway:\n  - `src/a.test.tsx` (0 files)");
+  });
+
+  test("says in one line how much moved", () => {
+    const files = { "src/a.tsx": `${API}import { useQuery, useAction } from "${COMPAT}/react"; useQuery(api.a.b);`, "src/b.tsx": `${API}import { useQuery } from "convex/react"; useQuery(api.a.b);\nimport { v } from "convex/values";` };
+    const line = (r: { report: string }) => r.report.split("\n").find((l) => l.includes("Ember's own packages"));
+    const r = run(files);
+    expect(line(r)).toBe("| Moved to Ember's own packages (`--native`) | `useQuery` in 2 files, `v` in 1 file |");
+    expect(line(r.go())).toBe("| Moved to Ember's own packages (`--native`) | nothing |");
+    expect(line(run(files, { dryRun: true }))).toContain("| To move to Ember's own packages (`--native`) | `useQuery` in 2 files");
+    expect(line(run(files, { native: false }))).toBeUndefined();
   });
 
   test("a name that the compat package does not have is an item, and holds nothing", () => {
