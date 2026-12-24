@@ -15,13 +15,22 @@
 // The budget counts documents, not time: the Workers clock does not move during synchronous code, and the shard's
 // row limits are what a transaction can run into.
 
-import { componentBuilders, defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type PatchValue } from "@freecorps/ember-server";
+import { componentBuilders, defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DashboardSpecInput, type DataModelFromSchema, type Infer, type PatchValue, type RegisteredMutation } from "@freecorps/ember-server";
 
 const status = v.union(v.literal("running"), v.literal("done"), v.literal("failed"), v.literal("canceled"));
 const nextItem = v.object({ name: v.string(), fn: v.string() });
+type NextItem = Infer<typeof nextItem>;
+/**
+ * How the chain of a `/convex` run goes on: every migration of it with this batch size (null: its definition's), from the
+ * beginning with `reset`; it ends at one that is running already.
+ */
+const chain = v.object({ batchSize: v.union(v.number(), v.null()), reset: v.optional(v.literal(true)) });
+type Chain = Infer<typeof chain>;
 
-const schema = defineSchema({
+export const schema = defineSchema({
   tables: {
+    // An app that goes back to an earlier release opens these rows with the schema of that one. So nothing that release
+    // knows changes, and what only `/convex` needs is in optional fields that only its migrations have.
     migrations: defineTable({
       /** The migration's name: the app function's name (`migrations:addPlan`). */
       name: v.string(),
@@ -47,6 +56,9 @@ const schema = defineSchema({
       pendingJob: v.optional(v.string()),
       /** Migrations to start after this one completes (`runSerially`). */
       next: v.array(nextItem),
+      chain: v.optional(chain),
+      /** Of a canceled one: nobody canceled it, its one batch is over (`oneBatchOnly`). A start goes on from there. */
+      paused: v.optional(v.literal(true)),
       startedAt: v.number(),
       updatedAt: v.number(),
       finishedAt: v.optional(v.number()),
@@ -57,11 +69,11 @@ const schema = defineSchema({
   },
 });
 
-const { query, mutation, internalMutation, internalQuery } = componentBuilders<typeof schema, undefined>();
+export const { query, mutation, internalMutation, internalQuery } = componentBuilders<typeof schema, undefined>();
 
-type Ctx = ComponentCtx<typeof schema, undefined>["mutation"];
-type ReadCtx = ComponentCtx<typeof schema, undefined>["query"];
-type Row = DataModelFromSchema<typeof schema>["migrations"]["document"];
+export type Ctx = ComponentCtx<typeof schema, undefined>["mutation"];
+export type ReadCtx = ComponentCtx<typeof schema, undefined>["query"];
+export type Row = DataModelFromSchema<typeof schema>["migrations"]["document"];
 /** A patch: `undefined` removes an optional field. */
 type Patch = PatchValue<Row>;
 
@@ -113,9 +125,9 @@ export type DryRunReport = {
 };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-const codeOf = (e: unknown) => (e instanceof EmberError ? e.code : undefined);
+export const codeOf = (e: unknown) => (e instanceof EmberError ? e.code : undefined);
 
-function byName(ctx: ReadCtx, name: string) {
+export function byName(ctx: ReadCtx, name: string) {
   return ctx.db.query("migrations").withIndex("by_name", (q) => q.eq("name", name)).unique();
 }
 
@@ -138,17 +150,17 @@ function view(r: Row): MigrationStatus {
   return out;
 }
 
-function checkHandle(what: string, fn: string) {
+export function checkHandle(what: string, fn: string) {
   if (!fn.startsWith("&")) throw new EmberError("ValidationError", `migrations: ${what} must be a function handle (createFunctionHandle), got ${JSON.stringify(fn)}`);
 }
 
-function checkBatchSize(n: number | undefined) {
+export function checkBatchSize(n: number | undefined) {
   if (n !== undefined && (!Number.isInteger(n) || n < 1 || n > MAX_BATCH_SIZE)) throw new EmberError("ValidationError", `migrations: batchSize must be an integer in 1..${MAX_BATCH_SIZE}`);
 }
 
 /** One batch of the app's function, in a savepoint of this transaction. */
-function batch(ctx: Ctx, fn: string, cursor: string | null, batchSize: number | null, dryRun: boolean): unknown {
-  const args: Record<string, unknown> = { cursor };
+export function batch(ctx: Ctx, fn: string, cursor: string | null, batchSize: number | null, dryRun: boolean): unknown {
+  const args: Record<string, unknown> = { cursor, batch: true };
   if (batchSize !== null) args.batchSize = batchSize;
   if (dryRun) args.dryRun = true;
   return ctx.runMutation(unsafeRef<"mutation">(fn), args);
@@ -169,6 +181,20 @@ function priorAttempts(ctx: Ctx, job: string | undefined): number {
   }
 }
 
+/**
+ * What the scheduler says of a running migration's job: "gone" when it has no such job. One that is over will not go on:
+ * it was canceled from outside, or failed for good.
+ */
+export function jobOf(ctx: ReadCtx, r: Row): "pending" | "inProgress" | "success" | "failed" | "canceled" | "gone" {
+  return (r.pendingJob && ctx.scheduler.get(r.pendingJob)?.state.kind) || "gone";
+}
+/** Whether a migration is running, and its job is still there to go on. */
+export function isLive(ctx: ReadCtx, r: Row | null): r is Row {
+  if (r?.status !== "running") return false;
+  const job = jobOf(ctx, r);
+  return job === "pending" || job === "inProgress";
+}
+
 const LIMIT_ERRORS = new Set(["TooManyReads", "TooManyWrites", "TooManyDocumentsRead", "TooManyBytesRead", "TooManyBytesWritten"]);
 
 /** Batches a job may run with batches of `size` (the cap `stepBatches` and the document budget). */
@@ -176,16 +202,21 @@ const batchesFor = (r: Row, size: number) => Math.max(1, Math.min(r.stepBatches 
 
 const schedule = (ctx: Ctx, id: Row["_id"], run: number) => ctx.scheduler.runAfter(0, "lib:step", { id, run });
 
-/** Starts (or resumes) a migration; returns its row. Starting a running one changes nothing. */
-/** `next` omitted (a resume from the dashboard, a plain `start`): a migration that ran before keeps the chain it had. */
-function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: number; reset?: boolean; next?: Array<{ name: string; fn: string }> }): Row {
+/**
+ * Starts (or resumes) a migration; returns its row. Starting a running one changes nothing (one whose job is over is not:
+ * `isLive`). `next` omitted (a resume from the dashboard, a plain `start`): a migration that ran before keeps the chain
+ * it had. `cursor`: start over from there (`reset`: from the beginning). `job: false`: the caller runs the first batch
+ * itself (`runStep`).
+ */
+export function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: number | null; reset?: boolean; cursor?: string | null; next?: NextItem[]; chain?: Chain | undefined }, job = true): Row {
+  const from = a.reset ? null : a.cursor;
   const row = byName(ctx, a.name);
   if (!row) {
     const doc = {
       name: a.name,
       fn: a.fn,
       status: "running" as const,
-      cursor: null,
+      cursor: from ?? null,
       batchSize: a.batchSize ?? null,
       processed: 0,
       changed: 0,
@@ -193,38 +224,109 @@ function begin(ctx: Ctx, a: { name: string; fn: string; batchSize?: number; rese
       batches: 0,
       run: 1,
       next: a.next ?? [],
+      ...(a.chain ? { chain: a.chain } : {}),
       startedAt: ctx.now,
       updatedAt: ctx.now,
     };
     // Written once, with the job that runs it (no insert and then a patch).
-    const id = ctx.db.insert("migrations", (id) => ({ ...doc, pendingJob: schedule(ctx, id, 1) }));
+    const id = ctx.db.insert("migrations", (id) => (job ? { ...doc, pendingJob: schedule(ctx, id, 1) } : doc));
     return ctx.db.get(id)!;
   }
-  if (row.status === "running" && !a.reset) {
+  if (from === undefined && isLive(ctx, row)) {
     if (a.next?.length) ctx.db.patch(row._id, { next: [...row.next, ...a.next], updatedAt: ctx.now });
     return ctx.db.get(row._id)!;
   }
-  if (row.status === "done" && !a.reset) {
+  if (row.status === "done" && from === undefined) {
     // Already done: a no-op, but a chain moves on to its next migration.
-    if (a.next?.length) startNext(ctx, a.next);
+    if (a.next?.length) startNext(ctx, a.next, a.chain);
     return row;
   }
   if (row.pendingJob) ctx.scheduler.cancel(row.pendingJob);
   const run = row.run + 1;
   // Resumed (or started over) without a chain of its own: the successors it was queued with still follow it.
   const patch: Patch = { fn: a.fn, status: "running", run, next: a.next ?? row.next, updatedAt: ctx.now, lastError: undefined, finishedAt: undefined };
+  if (row.paused) patch.paused = undefined;
+  if (a.next !== undefined && (a.chain || row.chain)) patch.chain = a.chain;
   if (a.batchSize !== undefined) patch.batchSize = a.batchSize;
-  // A new batch size, or a reset: the per-job budget starts over too.
-  if ((a.batchSize !== undefined || a.reset) && row.stepBatches !== undefined) patch.stepBatches = undefined;
-  if (a.reset) Object.assign(patch, { cursor: null, processed: 0, changed: 0, failed: 0, batches: 0, startedAt: ctx.now });
-  patch.pendingJob = schedule(ctx, row._id, run);
+  // A new batch size, or a new start: the per-job budget starts over too.
+  if ((a.batchSize !== undefined || from !== undefined) && row.stepBatches !== undefined) patch.stepBatches = undefined;
+  if (from !== undefined) Object.assign(patch, { cursor: from, processed: 0, changed: 0, failed: 0, batches: 0, startedAt: ctx.now });
+  patch.pendingJob = job ? schedule(ctx, row._id, run) : undefined;
   ctx.db.patch(row._id, patch);
   return ctx.db.get(row._id)!;
 }
 
-function startNext(ctx: Ctx, next: Array<{ name: string; fn: string }>) {
+export function startNext(ctx: Ctx, next: NextItem[], chain?: Chain) {
   const [head, ...rest] = next;
-  if (head) begin(ctx, { name: head.name, fn: head.fn, next: rest });
+  if (!head) return;
+  if (!chain) return void begin(ctx, { ...head, next: rest });
+  if (!isLive(ctx, byName(ctx, head.name))) begin(ctx, { ...head, batchSize: chain.batchSize, ...(chain.reset ? { reset: true } : {}), next: rest, chain });
+}
+
+/**
+ * Batches of `run`, while the job's budget lasts: the app's function and the cursor commit together. `inline`: one
+ * batch, in the transaction that starts the migration; `"only"`: and nothing after it.
+ */
+export function runStep(ctx: Ctx, id: Row["_id"], run: number, inline?: "first" | "only"): void {
+  const r = ctx.db.get(id);
+  if (!r || r.status !== "running" || r.run !== run) return; // canceled, restarted, or a duplicate
+  const prior = priorAttempts(ctx, r.pendingJob);
+  if (prior > 0) {
+    // The previous run of this job failed as a whole transaction: over the shard's limits (or a crash). Less
+    // work per job: first one batch per job (as many batches would only fail again), then half the batch size.
+    const size = r.batchSize ?? r.lastBatchSize ?? DEFAULT_BATCH_SIZE;
+    if (r.stepBatches !== 1) {
+      ctx.db.patch(id, { stepBatches: 1, updatedAt: ctx.now, lastError: `a job of up to ${batchesFor(r, size)} batch(es) failed as a whole transaction (shard limits?): one batch per job now`, pendingJob: schedule(ctx, id, run) });
+      return;
+    }
+    if (size <= 1) {
+      ctx.db.patch(id, { status: "failed", failed: r.failed + 1, lastError: `batch at cursor ${r.cursor ?? "start"} failed ${prior} time(s) as a whole transaction, even with 1 document per batch`, pendingJob: undefined, updatedAt: ctx.now });
+      return;
+    }
+    const half = Math.floor(size / 2);
+    ctx.db.patch(id, { batchSize: half, updatedAt: ctx.now, lastError: `batch of ${size} failed as a whole transaction (shard limits?): batch size lowered to ${half}`, pendingJob: schedule(ctx, id, run) });
+    return;
+  }
+  // What the batches so far add up to (written once, with the cursor after the last one that committed).
+  const acc = { cursor: r.cursor, processed: 0, changed: 0, batches: 0, lastBatchSize: r.lastBatchSize };
+  const progress = (): Patch => {
+    const p: Patch = { updatedAt: ctx.now };
+    if (acc.batches === 0) return p;
+    Object.assign(p, { cursor: acc.cursor, processed: r.processed + acc.processed, changed: r.changed + acc.changed, batches: r.batches + acc.batches });
+    if (acc.lastBatchSize !== r.lastBatchSize) p.lastBatchSize = acc.lastBatchSize;
+    return p;
+  };
+  for (;;) {
+    let out: unknown;
+    try {
+      out = batch(ctx, r.fn, acc.cursor, r.batchSize, false);
+    } catch (e) {
+      const code = codeOf(e);
+      // Over the limits: this transaction is spent (every further statement throws). Let the job fail; its
+      // retry lowers the work (above).
+      if (code && LIMIT_ERRORS.has(code)) throw e;
+      ctx.db.patch(id, { ...progress(), status: "failed", failed: r.failed + 1, lastError: code ? `${code}: ${message(e)}` : message(e), pendingJob: undefined });
+      console.error(`migrations: ${r.name} failed at cursor ${acc.cursor ?? "start"}: ${message(e)}`);
+      return;
+    }
+    if (!isBatchResult(out)) {
+      ctx.db.patch(id, { ...progress(), status: "failed", failed: r.failed + 1, lastError: `InvalidBatch: ${r.name} returned ${JSON.stringify(out)?.slice(0, 200)} (is fn a function made by Migrations.define?)`, pendingJob: undefined });
+      return;
+    }
+    acc.cursor = out.continueCursor;
+    acc.processed += out.processed;
+    acc.changed += out.changed;
+    acc.batches++;
+    acc.lastBatchSize = out.batchSize;
+    if (out.isDone) {
+      ctx.db.patch(id, { ...progress(), status: "done", finishedAt: ctx.now, pendingJob: undefined, next: [], chain: undefined, lastError: undefined });
+      startNext(ctx, r.next, r.chain);
+      return;
+    }
+    // Another batch within the job's budget? (A batch that saw nothing without being done: leave it to a new job.)
+    if (inline || out.processed === 0 || acc.batches >= batchesFor(r, out.batchSize)) break;
+  }
+  ctx.db.patch(id, { ...progress(), ...(inline === "only" ? { status: "canceled" as const, paused: true as const } : { pendingJob: schedule(ctx, id, run) }) });
 }
 
 export const functions = {
@@ -288,7 +390,7 @@ export const functions = {
         const r = byName(ctx, name);
         if (!r || r.status !== "running") return false;
         if (r.pendingJob) ctx.scheduler.cancel(r.pendingJob);
-        ctx.db.patch(r._id, { status: "canceled", pendingJob: undefined, next: [], updatedAt: ctx.now, finishedAt: ctx.now });
+        ctx.db.patch(r._id, { status: "canceled", pendingJob: undefined, next: [], chain: undefined, updatedAt: ctx.now, finishedAt: ctx.now });
         return true;
       },
     }),
@@ -312,67 +414,7 @@ export const functions = {
     /** Batches while the job's budget lasts: the app's function and the cursor commit together. */
     step: internalMutation({
       args: { id: v.id("migrations"), run: v.number() },
-      handler: (ctx, { id, run }) => {
-        const r = ctx.db.get(id);
-        if (!r || r.status !== "running" || r.run !== run) return; // canceled, restarted, or a duplicate
-        const prior = priorAttempts(ctx, r.pendingJob);
-        if (prior > 0) {
-          // The previous run of this job failed as a whole transaction: over the shard's limits (or a crash). Less
-          // work per job: first one batch per job (as many batches would only fail again), then half the batch size.
-          const size = r.batchSize ?? r.lastBatchSize ?? DEFAULT_BATCH_SIZE;
-          if (r.stepBatches !== 1) {
-            ctx.db.patch(id, { stepBatches: 1, updatedAt: ctx.now, lastError: `a job of up to ${batchesFor(r, size)} batch(es) failed as a whole transaction (shard limits?): one batch per job now`, pendingJob: schedule(ctx, id, run) });
-            return;
-          }
-          if (size <= 1) {
-            ctx.db.patch(id, { status: "failed", failed: r.failed + 1, lastError: `batch at cursor ${r.cursor ?? "start"} failed ${prior} time(s) as a whole transaction, even with 1 document per batch`, pendingJob: undefined, updatedAt: ctx.now });
-            return;
-          }
-          const half = Math.floor(size / 2);
-          ctx.db.patch(id, { batchSize: half, updatedAt: ctx.now, lastError: `batch of ${size} failed as a whole transaction (shard limits?): batch size lowered to ${half}`, pendingJob: schedule(ctx, id, run) });
-          return;
-        }
-        // What the batches so far add up to (written once, with the cursor after the last one that committed).
-        const acc = { cursor: r.cursor, processed: 0, changed: 0, batches: 0, lastBatchSize: r.lastBatchSize };
-        const progress = (): Patch => {
-          const p: Patch = { updatedAt: ctx.now };
-          if (acc.batches === 0) return p;
-          Object.assign(p, { cursor: acc.cursor, processed: r.processed + acc.processed, changed: r.changed + acc.changed, batches: r.batches + acc.batches });
-          if (acc.lastBatchSize !== r.lastBatchSize) p.lastBatchSize = acc.lastBatchSize;
-          return p;
-        };
-        for (;;) {
-          let out: unknown;
-          try {
-            out = batch(ctx, r.fn, acc.cursor, r.batchSize, false);
-          } catch (e) {
-            const code = codeOf(e);
-            // Over the limits: this transaction is spent (every further statement throws). Let the job fail; its
-            // retry lowers the work (above).
-            if (code && LIMIT_ERRORS.has(code)) throw e;
-            ctx.db.patch(id, { ...progress(), status: "failed", failed: r.failed + 1, lastError: code ? `${code}: ${message(e)}` : message(e), pendingJob: undefined });
-            console.error(`migrations: ${r.name} failed at cursor ${acc.cursor ?? "start"}: ${message(e)}`);
-            return;
-          }
-          if (!isBatchResult(out)) {
-            ctx.db.patch(id, { ...progress(), status: "failed", failed: r.failed + 1, lastError: `InvalidBatch: ${r.name} returned ${JSON.stringify(out)?.slice(0, 200)} (is fn a function made by Migrations.define?)`, pendingJob: undefined });
-            return;
-          }
-          acc.cursor = out.continueCursor;
-          acc.processed += out.processed;
-          acc.changed += out.changed;
-          acc.batches++;
-          acc.lastBatchSize = out.batchSize;
-          if (out.isDone) {
-            ctx.db.patch(id, { ...progress(), status: "done", finishedAt: ctx.now, pendingJob: undefined, next: [], lastError: undefined });
-            startNext(ctx, r.next);
-            return;
-          }
-          // Another batch within the job's budget? (A batch that saw nothing without being done: leave it to a new job.)
-          if (out.processed === 0 || acc.batches >= batchesFor(r, out.batchSize)) break;
-        }
-        ctx.db.patch(id, { ...progress(), pendingJob: schedule(ctx, id, run) });
-      },
+      handler: (ctx, { id, run }) => runStep(ctx, id, run),
     }),
   },
 };
@@ -380,64 +422,64 @@ export const functions = {
 /** Documents per batch when neither the definition nor the run says. */
 export const DEFAULT_BATCH_SIZE = 100;
 
-const lib = functions.lib;
+/** The migrations' screen in the Ember Dashboard (contracts.md "Declarative screens"): per shard, where each one runs. */
+export const dashboard = (lib: Pick<typeof functions.lib, "runs" | "status" | "start"> & { cancel: RegisteredMutation<"public", { name: string }, unknown> }): DashboardSpecInput => ({
+  label: "Data migrations",
+  icon: "database",
+  description: "Batched data migrations in this shard: progress, errors; cancel, resume, or start over. Across shards: `ember migrations`.",
+  tabs: [
+    {
+      id: "runs",
+      label: "Migrations",
+      blocks: [
+        {
+          kind: "table",
+          id: "runs",
+          query: lib.runs,
+          rowKey: "name",
+          columns: [
+            { label: "Migration", path: "name", format: "code" },
+            { label: "Status", path: "status", format: "badge" },
+            { label: "Processed", path: "processed", format: "number" },
+            { label: "Changed", path: "changed", format: "number" },
+            { label: "Batches", path: "batches", format: "number" },
+            { label: "Updated", path: "updatedAt", format: "ago" },
+          ],
+          detail: {
+            query: lib.status,
+            fromRow: { name: "name" },
+            sections: [
+              {
+                kind: "kv",
+                items: [
+                  { label: "Status", path: "status", format: "badge" },
+                  { label: "Processed", path: "processed", format: "number" },
+                  { label: "Changed", path: "changed", format: "number" },
+                  { label: "Failed batches", path: "failed", format: "number" },
+                  { label: "Batch size", path: "batchSize", format: "number" },
+                  { label: "Cursor", path: "cursor", format: "code" },
+                  { label: "Started", path: "startedAt", format: "date" },
+                  { label: "Finished", path: "finishedAt", format: "date" },
+                ],
+              },
+              { kind: "stacktrace", label: "Last error", path: "lastError" },
+              { kind: "json", label: "Next in the chain", path: "next" },
+            ],
+          },
+          rowActions: [
+            { id: "cancel", label: "Cancel", fn: lib.cancel, fromRow: { name: "name" }, description: "Stops after the batch in flight." },
+            { id: "resume", label: "Resume", fn: lib.start, fromRow: { name: "name", fn: "fn" }, description: "A failed or canceled migration resumes from its cursor; a running or done one is left as is." },
+            { id: "restart", label: "Start over", fn: lib.start, args: { reset: true }, fromRow: { name: "name", fn: "fn" }, destructive: true, description: "Runs it again from the beginning, counters cleared." },
+          ],
+        },
+      ],
+    },
+  ],
+});
 
 export const migrations = defineComponent({
   name: "migrations",
   schema,
   functions,
-  // The migrations' screen in the Ember Dashboard (contracts.md "Declarative screens"): per shard, where each one runs.
-  dashboard: {
-    label: "Data migrations",
-    icon: "database",
-    description: "Batched data migrations in this shard: progress, errors; cancel, resume, or start over. Across shards: `ember migrations`.",
-    tabs: [
-      {
-        id: "runs",
-        label: "Migrations",
-        blocks: [
-          {
-            kind: "table",
-            id: "runs",
-            query: lib.runs,
-            rowKey: "name",
-            columns: [
-              { label: "Migration", path: "name", format: "code" },
-              { label: "Status", path: "status", format: "badge" },
-              { label: "Processed", path: "processed", format: "number" },
-              { label: "Changed", path: "changed", format: "number" },
-              { label: "Batches", path: "batches", format: "number" },
-              { label: "Updated", path: "updatedAt", format: "ago" },
-            ],
-            detail: {
-              query: lib.status,
-              fromRow: { name: "name" },
-              sections: [
-                {
-                  kind: "kv",
-                  items: [
-                    { label: "Status", path: "status", format: "badge" },
-                    { label: "Processed", path: "processed", format: "number" },
-                    { label: "Changed", path: "changed", format: "number" },
-                    { label: "Failed batches", path: "failed", format: "number" },
-                    { label: "Batch size", path: "batchSize", format: "number" },
-                    { label: "Cursor", path: "cursor", format: "code" },
-                    { label: "Started", path: "startedAt", format: "date" },
-                    { label: "Finished", path: "finishedAt", format: "date" },
-                  ],
-                },
-                { kind: "stacktrace", label: "Last error", path: "lastError" },
-                { kind: "json", label: "Next in the chain", path: "next" },
-              ],
-            },
-            rowActions: [
-              { id: "cancel", label: "Cancel", fn: lib.cancel, fromRow: { name: "name" }, description: "Stops after the batch in flight." },
-              { id: "resume", label: "Resume", fn: lib.start, fromRow: { name: "name", fn: "fn" }, description: "A failed or canceled migration resumes from its cursor; a running or done one is left as is." },
-              { id: "restart", label: "Start over", fn: lib.start, args: { reset: true }, fromRow: { name: "name", fn: "fn" }, destructive: true, description: "Runs it again from the beginning, counters cleared." },
-            ],
-          },
-        ],
-      },
-    ],
-  },
+  dashboard: dashboard(functions.lib),
 });
