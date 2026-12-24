@@ -22,6 +22,8 @@ export type LiveStream = {
   ready: boolean;
   /** Whether a message named it as being written. */
   seen: boolean;
+  /** While it was listed, a message that names no stream was being written in its order. */
+  open: boolean;
   /** The listing does not have it any more. */
   gone: boolean;
   createdAt: number;
@@ -42,8 +44,12 @@ function isOver(info: StreamMessage, marks: Array<Placed & { streamId: string; l
   return marks.some((m) => m.order === info.order && !m.live && m.streamId > info.streamId);
 }
 
-/** Whether these rows, of messages that do not name their streams, are a reply that is over: a save opens the next step's row as it writes one. */
-const areOver = (rows: LiveRow[]) => rows.some((r) => !r.stream) && rows.every((r) => r.status !== "pending" && r.status !== "streaming");
+const isOpen = (r: LiveRow) => r.status === "pending" || r.status === "streaming";
+/**
+ * Whether these rows, of messages that do not name their streams, are a reply that is over: a save opens the next step's
+ * row as it writes one, and one that is asked again ends the one before it as failed.
+ */
+const areOver = (rows: LiveRow[]) => rows.some((r) => !r.stream) && (!rows.some(isOpen) || rows.some((r) => r.status === "failed"));
 
 /**
  * `s` with what the queries say now: `listed` the streams, `answer` what the ones of `cursorsOf(s)` said. `s` itself when
@@ -61,11 +67,15 @@ export function advance(s: LiveState, now: { listed?: StreamMessage[] | undefine
     const info = infos.get(id) ?? before!.info;
     if (isOver(info, marks)) continue;
     const marked = marks.some((m) => m.streamId === id);
-    const next: LiveStream = { ...(before ?? { cursor: 0, asked: 0, since: 0, said: NOTHING, ready: false, seen: false, createdAt: now.at }), info: before?.info ?? info, gone: !infos.has(id) };
+    const next: LiveStream = { ...(before ?? { cursor: 0, asked: 0, since: 0, said: NOTHING, ready: false, seen: false, open: false, createdAt: now.at }), info: before?.info ?? info, gone: !infos.has(id) };
     next.seen ||= marked;
+    const mine = rows.filter((r) => r.order === info.order);
+    // Of one that went on after another, a UI message begins where that one did: then all of the order says it.
+    const placed = mine.filter((r) => r.stepOrder >= info.stepOrder);
+    next.open ||= !next.gone && mine.some(isOpen);
     // A stream that ended while the messages still show it as being written: they are behind. When they showed it and do
     // not any more it was deleted, and when they do not name streams at all, the ones in its place say whether it is over.
-    if (next.gone && (!now.rows || (!marked && (next.seen || areOver(rows.filter((r) => r.order === info.order && r.stepOrder >= info.stepOrder)))))) continue;
+    if (next.gone && (!now.rows || (!marked && (next.seen || areOver(placed.length ? placed : next.open ? mine : []))))) continue;
     if (before && now.answer) {
       const parts: unknown[] = [];
       for (const d of now.answer.deltas) {

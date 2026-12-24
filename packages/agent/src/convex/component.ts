@@ -468,12 +468,12 @@ function keepStreamed(ctx: Ctx, was: Row) {
   const m = id ? message(ctx, was._id) : null;
   if (!id || !m || STATUS[m.status] === "pending") return;
   const s = theStream(ctx, id);
-  const said = endStream(ctx, id, true);
+  const { said, all } = endStream(ctx, id, true);
   const status = m.status === "success" ? "success" : "failed";
   const as = ({ role, content, sources }: (typeof said)[number], end: { status: "success" | "failed"; error?: string | undefined }) => rowOf(defined({ message: { role, content } as Message, sources, ...end, model: s?.by.model, provider: s?.by.provider }) as MessageWithMetadata, m);
   const step = said.length > 1 ? lastOf(ctx, m.thread, m.order)!.stepOrder : 0;
   const kept: Array<{ id: string; said: (typeof said)[number] }> = [];
-  let refused = false;
+  let refused = !all;
   for (const [i, x] of said.entries()) {
     // Its text at least, when it is a call that cannot be stored: a reader has seen it.
     const text = x.role === "assistant" ? x.content.filter((p) => p.type === "text") : [];
@@ -482,8 +482,8 @@ function keepStreamed(ctx: Ctx, was: Row) {
       if (id !== null) kept.push({ id, said });
       return id !== null;
     };
-    refused = !store(x);
-    if (!refused) continue;
+    if (store(x)) continue;
+    refused = true;
     if (text.length && text.length < x.content.length) store({ ...x, content: text });
     break;
   }
