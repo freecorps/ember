@@ -15,10 +15,10 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { encodeJson } from "@freecorps/ember-values";
-import { convexTableNumber, type ForeignIds, type ImportDoc, type SchemaManifest } from "@freecorps/ember-server";
+import { convexTableNumber, REPLICATED_SOURCE, type ForeignIds, type ImportDoc, type SchemaManifest } from "@freecorps/ember-server";
 import type { Project } from "./config.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
-import { AdminClient, finishImport, loadImport, makePipeline, type ImportTarget, type RouteStore } from "./import-convex.ts";
+import { AdminClient, finishImport, isCopy, loadImport, makePipeline, type ImportTarget, type RouteStore } from "./import-convex.ts";
 import { checkCredentialUrl } from "./secure-url.ts";
 import { directFetch } from "./direct-fetch.ts";
 
@@ -424,17 +424,19 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
           }
           const id = String(v._id);
           const prev = getRoute.get(id) as { tbl: string; shard: string | null } | undefined;
+          // (An earlier version could send a `.replicated()` table's document to a copy: it is removed where it is written.)
+          const from = prev?.shard && isCopy(manifest, table, prev.shard) ? REPLICATED_SOURCE : prev?.shard;
           if (v._deleted === true) {
-            if (prev?.shard) up.delete(prev.shard, table, id);
+            if (from) up.delete(from, table, id);
             delRoute.run(id);
             report.deltas.deletes++;
             continue;
           }
           if (learn(table, id)) up.setForeign(foreign());
           const r = pipe.route(table, strip(v));
-          if (prev?.shard && prev.shard !== r.shard) {
+          if (from && from !== r.shard) {
             // The route changed (tenant field edited, parent moved): out of the old shard.
-            up.delete(prev.shard, table, id);
+            up.delete(from, table, id);
             report.deltas.moved++;
           }
           if (r.shard) {

@@ -20,6 +20,7 @@ import {
   DocSetHash,
   isImportConfig,
   parseId,
+  REPLICATED_SOURCE,
   shapeHasBlobs,
   storageDigestDoc,
   storedDocument,
@@ -252,6 +253,9 @@ export interface Pipeline {
   unsure(table: string): string[];
 }
 
+/** Whether `shard` has only a copy of `table`: a `.replicated()` table is written in `global:main`. */
+export const isCopy = (m: SchemaManifest, table: string, shard: string): boolean => m.tables[table]?.replicated !== undefined && shard !== REPLICATED_SOURCE;
+
 export function documentShape(m: SchemaManifest, table: string): ObjectShape {
   return m.tables[table]!.document;
 }
@@ -378,6 +382,9 @@ export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: st
           if (!shard) why = "skipped";
         }
         if (shard !== null && !SHARD_RE.test(shard)) throw new Error(`import.config route: ${table} ${doc._id} → ${JSON.stringify(shard)} is not a shard name (kind:key)`);
+        if (shard !== null && isCopy(m, table, shard)) {
+          throw new Error(`import.config: ${table} ${doc._id} → ${JSON.stringify(shard)}, but ${table} is a .replicated() table: its documents go to ${JSON.stringify(REPLICATED_SOURCE)} alone, which sends them to the other shards`);
+        }
       }
       const out = doc ?? converted;
       if (store) store.set(table, String(out._id), shard);
@@ -1004,6 +1011,8 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
     let compared = 0;
     for (const shard of [...shards].sort()) {
       for (const table of tables) {
+        // Not a copy: the import writes none, and its rows follow the source's in their own time.
+        if (isCopy(manifest, table, shard)) continue;
         const got = new DocSetHash();
         let after = 0;
         for (;;) {

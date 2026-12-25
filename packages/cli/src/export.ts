@@ -16,11 +16,11 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { isProjectionTable, refsOf, type ForeignIds, type ImportBody, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
+import { isProjectionTable, refsOf, REPLICATED_SOURCE, type ForeignIds, type ImportBody, type ImportExportPage, type ImportFileRow, type ImportMeta, type SchemaManifest } from "@freecorps/ember-server";
 import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
 import { sendBodies, type OutBody } from "./import-bodies.ts";
-import { AdminClient, finishImport, type ImportTarget } from "./import-convex.ts";
+import { AdminClient, finishImport, isCopy, type ImportTarget } from "./import-convex.ts";
 import { ZipReader, ZipWriter } from "./zip.ts";
 
 export const EXPORT_FORMAT = "ember-export";
@@ -80,6 +80,7 @@ export async function exportEmber(o: { project: Project; target: ImportTarget; s
         entry.tables[t.name] = n;
       }
       if (meta.projections?.length) log(`${shard}: ${meta.projections.join(", ")} left out: a projection's rows are other shards', and come back by themselves`);
+      if (meta.copies?.length) log(`${shard}: ${meta.copies.join(", ")} left out: here they are copies, whose rows come from their source`);
       // (Also when it had none at first: a document that came since may name one.)
       if (meta.files || named.size) {
         let n = 0;
@@ -218,17 +219,25 @@ export async function importEmber(o: { project: Project; target: ImportTarget; z
     const save = () => writeFileSync(file, JSON.stringify(state, null, 2));
     const admin = new AdminClient(o.target);
     const report: EmberImportReport = { shards: [] };
+    /** The rows that each `.replicated()` table has at its source, in the export. */
+    const source = manifest.shards.find((s) => s.name === REPLICATED_SOURCE)?.tables ?? {};
     for (const s of manifest.shards) {
       const r = { name: s.name, documents: 0, invalid: 0, files: 0, blobs: 0, skippedTables: [] } as EmberImportReport["shards"][number];
       report.shards.push(r);
       if (state.finished.includes(s.name)) continue;
       const tables = Object.keys(s.tables).filter((t) => {
-        if (local.tables[t] && !t.includes("$")) return true;
+        if (local.tables[t] && !t.includes("$") && !isCopy(local, t, s.name)) return true;
         r.skippedTables.push(t);
         return false;
       });
-      const own = r.skippedTables.filter((t) => !isProjectionTable(t));
-      if (own.length < r.skippedTables.length) log(`${s.name}: ${r.skippedTables.filter(isProjectionTable).join(", ")} not imported: a projection's rows come back by themselves, from the index buckets`);
+      const projections = r.skippedTables.filter(isProjectionTable);
+      if (projections.length) log(`${s.name}: ${projections.join(", ")} not imported: a projection's rows come back by themselves, from the index buckets`);
+      // An export made before the runtime left them out has them. (`<source>:<table>`: no table of a schema has a colon in its name.)
+      const copies = r.skippedTables.filter((t) => !isProjectionTable(t) && (t.includes(":") || isCopy(local, t, s.name)));
+      if (copies.length) log(`${s.name}: ${copies.join(", ")} not imported: here they are copies, whose rows come from their source`);
+      const lost = copies.filter((t) => !t.includes(":") && !source[t]);
+      if (lost.length) log(`warning: ${s.name}: ${lost.join(", ")}: .replicated() in ember/schema.ts, with rows in this shard and none in the export's ${REPLICATED_SOURCE}: those rows are not imported anywhere`);
+      const own = r.skippedTables.filter((t) => !projections.includes(t) && !copies.includes(t));
       if (own.length) log(`warning: ${s.name}: tables not in ember/schema.ts, not imported: ${own.join(", ")}`);
       await admin.call("POST", "/api/_ember/import/begin", { shard: s.name, tables, blobs: true, ...(s.foreignIds ? { foreignIds: s.foreignIds } : {}) });
       const bodiesEntry = zip.entry(`shards/${b64url(s.name)}/_blobs/documents.jsonl`);

@@ -901,6 +901,7 @@ class EngineImpl implements Engine {
       documentSize: this.limits.documentSize,
       ...(this.storageOpts.blobGraceMs === undefined ? {} : { blobGraceMs: this.storageOpts.blobGraceMs }),
       shard: () => this.storageOpts.shard(),
+      shardName: () => this.shardName(),
       tableOfId: (id) => this.tableOfId(id),
       ensureMigrated: () => this.ensureMigrated(),
       refresh: () => {
