@@ -1,0 +1,1 @@
+{ "extends": "../../tsconfig.base.json", "compilerOptions": { "outDir": ".tsbuild", "rootDir": ".", "types": ["node"] }, "include": ["src", "test", "bench"], "exclude": ["test/workerd", "bench/worker.ts"], "references": [{"path":"../server"},{"path":"../testing"}] }
