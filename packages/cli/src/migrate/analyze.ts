@@ -3848,6 +3848,9 @@ export class Analysis {
         if (ts.isArrowFunction(fn) && !fn.parameters.length && !x.arguments.length && this.sync.has(fn)) {
           e.replace(x.getStart(sf), fn.getStart(sf), `${name}(`);
           e.replace(fn.end, x.end, ")");
+        } else if (isSettle(x)) {
+          // (`load(id).then(f)` is written anew, as `f(load(id))`: all of that is in the function.)
+          e.rearrange(x.getStart(sf), x.end, [`${name}(() => `, [x.getStart(sf), x.end], ")"]);
         } else {
           e.insert(x.getStart(sf), `${name}(() => `);
           e.insert(x.end, ")");
