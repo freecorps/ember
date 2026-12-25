@@ -3,6 +3,19 @@ import { decodeServerMessage, encodeClientMessage, type ClientMessage, type Serv
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** For `vi.waitFor` and `expect.poll` of something that only has to happen. Their own 1 s passes when the computer stands still. */
+export const SOON = { timeout: 10_000 };
+
+/**
+ * Time in turns of a 50 ms timer, for a test that has to tell a short wait from a long one: a computer that stands still for a second or
+ * two is one turn, where by the clock it looks like the long wait. A slow one takes fewer turns than the time says, never more.
+ */
+export function turns(): { n: number; stop(): void } {
+  const t = { n: 0, stop: () => clearInterval(timer) };
+  const timer = setInterval(() => void t.n++, 50);
+  return t;
+}
+
 /**
  * The hang guard of a loop that polls for a short-lived token's expiry (`soon:<subject>:<ms>`, test/worker.ts; #330).
  * The loop exits on the first refusal it observes; the guard is never a pass condition. Called at each iteration, it
