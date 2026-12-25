@@ -287,7 +287,7 @@ export class Total {
     if (this.isOf(on, TEXT)) return (OF_TEXT.has(method) || (method === "replaceAll" && this.isOf(args[0] ?? on, TEXT))) && args.every((y) => this.isOf(y, TEXT | NUMBER) || this.isNamed(y, "RegExp")) && !(method.startsWith("pad") && !ts.isNumericLiteral(skipOuter(args[0]!)));
     // (A frozen list has no `sort`.)
     if ((method === "sort" || method === "reverse") && !ts.isArrayLiteralExpression(on) && !ts.isCallExpression(on)) return false;
-    return this.isList(on) && OF_LIST.has(method) && (method !== "join" || this.isPlainList(on)) && args.every((y) => (this.a.functionOf(y) || isFnNode(skipOuter(y)) ? this.runs(y) : !ts.isIdentifier(skipOuter(y)) || !this.a.checker.getTypeAtLocation(y).getCallSignatures().length));
+    return this.isList(on) && OF_LIST.has(method) && (method !== "join" || this.isPlainList(on)) && args.every((y) => (this.a.functionOf(y) || isFnNode(skipOuter(y)) ? this.runs(y) : this.isNoFunction(this.a.checker.getTypeAtLocation(y))));
   }
   /**
    * A text that `btoa` takes: each character is a byte. `String.fromCharCode(b)` with `b` of a `Uint8Array`, what is made of that by
@@ -362,6 +362,10 @@ export class Total {
       return ts.isAwaitExpression(z) ? digest(z.expression, depth) : ts.isCallExpression(z) && this.a.cryptoPlan(z)?.fn === "sha256" && this.value(z);
     };
     return digest(of.expression);
+  }
+  /** Whether a type says that what a method of a list is given is no function, which that would call: `pads.concat(more)`, and not `names.map(kit.see)`, of which it is not known what it runs. */
+  private isNoFunction(t: ts.Type): boolean {
+    return (t.isUnion() ? t.types : [t]).every((p) => !!(p.flags & PLAIN) || (!!(p.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) && !p.getCallSignatures().length && p.getProperties().length > 0));
   }
   /** A function that a method of a list calls. */
   private runs(e: ts.Expression | undefined): boolean {
