@@ -42,7 +42,7 @@ describe("push component in workerd (direct APNs + FCM, fake endpoints)", () => 
     expect(apns.host).toBe("api.push.apple.com");
     expect(apns.headers).toMatchObject({ "apns-topic": "dev.ember.mail", "apns-push-type": "alert", "apns-priority": "10", "apns-collapse-id": "m-1" });
     expect(apns.body.aps).toEqual({ alert: { title: "New mail", body: "Open Mail to read it" }, "mutable-content": 1, "interruption-level": "time-sensitive" });
-    expect(JSON.stringify(apns.body)).not.toMatch(/Ana|orçamento/);
+    expect(JSON.stringify(apns.body)).not.toMatch(/Souza|orçamento/); // (Not "Ana": three letters turn up by chance in about 1 of 1,000 ciphertexts.)
     expect(await openPushEnvelope(iphone.recipient, apns.body.ember)).toMatchObject({ title: "Ana Souza", body: "Re: orçamento" });
 
     const fcm = log.find((r) => r.service === "fcm" && r.body.message.token === fcmToken("pixel"))!;
