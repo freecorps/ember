@@ -796,7 +796,8 @@ now: `update({ id, title, body: current.body })`.
 - **What cannot be opened** in its own org (the key of its scope is gone, or the chain was reset): `onRefused` comes without `opened`,
   and `error` says why: `E2eeKeyMissing`, or `E2eeDecryptFailed` where a scope of the same name has another key now. The record stays.
   Only the current generation of the chain is tried.
-- **A record without an org's id** (queued by a version from before this one, or sealed by the app itself): a failure to open it
+- **A record without an org's id** (queued by a version from before this one, or sealed by the app itself), when neither its generated
+  id nor an `org:` scope tells the org: a failure to open it
   says nothing, since the org may be the wrong one. Each org that is unlocked is tried once, and `onRefused` is called when one opens
   it. If none ever does, the record stays on the disk and the app is not told.
 - **No time limit.** If its owner never unlocks again, the ciphertext stays on that disk. What `opened` hands over in clear is the
@@ -907,7 +908,7 @@ covered text field with what should be found.
 
 - **`/blobs`** is an entry of its own, passed to `e2eeClient({ blobs })`: 19.8 KiB gzip, sealing, opening, the handles of §10.7.2 and the
   refused calls of §10.7.3. An app whose manifest has a covered `v.blob()` and that does not pass it is told so when it makes the client.
-- The hook points for it are in `/client` and `/offline`, whose ceilings went from 63 to 63.5 KiB and from 12.5 to 13 KiB.
+- The hook points for it are in `/client` and `/offline`, whose ceilings went from 63 to 63.5 KiB and from 12.5 to 13 KiB (13.5 with #788).
 - An app without covered blobs pays nothing at run time: the search for descriptors of §10.7.1 runs only with `blobs`.
 
 ### 10.12 Two PRs

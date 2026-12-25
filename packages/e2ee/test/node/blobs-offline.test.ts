@@ -5,12 +5,9 @@ import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { describe, expect, it } from "vitest";
 import { e2eeBlobs, openBody, type E2eeRefusedCall } from "../../src/blobs.ts";
 import { e2eeClient, type E2eeClient } from "../../src/client-plugin.ts";
-import { generateSigningKeyPair } from "../../src/crypto/index.ts";
 import { newScopeSecret, scopePublicKey } from "../../src/keys.ts";
 import { e2eeOfflineStorage, e2eeRestoredMutations } from "../../src/offline.ts";
-import { linkRef, signLink, signingKeyId, verifyOrgSigchain, type SignedLink } from "../../src/sigchain.ts";
-import { append, memberKey, pub, signer } from "../chains.ts";
-import { client, SHARD, tick, until, world } from "../client-world.ts";
+import { client, resetOrg, SHARD, tick, until, world } from "../client-world.ts";
 import { api, blobWorld, encodeJson, manifest, schema, type Page } from "./blobs-world.ts";
 
 const dump = (b: MemoryBackend) => encodeJson({ pending: [...b.pending], queries: [...b.queries], log: [...b.log], rows: [...b.rows].map(([s, t]) => [s, [...t].map(([n, r]) => [n, [...r]])]) });
@@ -328,26 +325,6 @@ describe("of which org it is", () => {
     };
     return { t, b, r: r!, args: { id, title: "offline", ...box }, unlockGlobex };
   };
-  /** The org acme after a reset (generation 2), with the scopes `names` and their new keys. */
-  const reset = (t: ReturnType<typeof offlineWorld>, names: string[]) => {
-    const [ana, root] = [t.w.ana, generateSigningKeyPair("classic")];
-    const chain: SignedLink[] = [
-      signLink({ chain: "org", entity: "acme", chainGen: 2, seq: 1, prevHash: null, time: 1, event: { type: "recovery_reset", orgId: "acme", orgRootKey: pub(root), creatorUserId: "ana", creatorMasterKey: pub(ana.master), replaces: linkRef(t.w.org.chain.at(-1)!, "org"), approvers: [] }, signers: [signer(root), signer(ana.master)] }),
-    ];
-    append(chain, "org", "acme", memberKey(ana), [signer(ana.master)]);
-    const keys = names.map((scope) => {
-      const [secret, ref] = [newScopeSecret(), { orgId: "acme", chainGen: 2, scope, epoch: 1 }];
-      const publicKey = scopePublicKey(secret, "x25519", ref);
-      append(chain, "org", "acme", scope === "org:acme" ? { type: "rotate_org_epoch", epoch: 1, publicKey } : { type: "create_scope", scope, epoch: 1, publicKey, corporate: false }, [signer(ana.master)]);
-      return [ref, secret] as const;
-    });
-    const org = verifyOrgSigchain(chain, { orgId: "acme", pin: t.w.verify().pin, previous: t.w.org.chain, acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(root)), verifiedBy: "user-confirmation" } });
-    return (e2ee: E2eeClient) => {
-      for (const [ref, secret] of keys) e2ee.keyring.addScope(ref, secret, "x25519");
-      e2ee.unlock({ userId: "ana", org });
-    };
-  };
-
   it("another org of the same user is unlocked first: it waits, in the session of the refusal and in the next; acme gets it opened", async () => {
     for (const table of ["mine", "boxed"] as const) {
       const { t, b, r, args, unlockGlobex } = await refused(table);
@@ -372,7 +349,7 @@ describe("of which org it is", () => {
       // (A new scope of the same name has the epoch, with another key.)
       for (const [code, ...scopes] of [["E2eeKeyMissing", "org:acme"], ["E2eeDecryptFailed", "org:acme", "mailbox:mbx_1", "user:ana"]]) {
         const { t, b, r, unlockGlobex } = await refused(table);
-        const unlock = reset(t, scopes);
+        const unlock = resetOrg(t.w, scopes);
         const next = await t.boot({ as: null });
         for (const x of [b, next]) {
           unlockGlobex(x.e2ee);
@@ -397,7 +374,7 @@ describe("of which org it is", () => {
     const { t, b, r, args, unlockGlobex } = await refused("mine", true);
     const next = await t.boot({ as: null });
     for (const x of [b, next]) {
-      for (const unlock of [unlockGlobex, reset(t, ["org:acme", "user:ana"])]) {
+      for (const unlock of [unlockGlobex, resetOrg(t.w, ["org:acme", "user:ana"])]) {
         unlock(x.e2ee);
         await settle();
         x.e2ee.lock();
