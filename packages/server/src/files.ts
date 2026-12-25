@@ -192,8 +192,8 @@ export function s3Signer(c: S3Config): FileSigner {
     },
     getUrl(key, o) {
       const u = new URL(s3ObjectUrl(c, key));
-      // R2 answers these itself, so of the headers only these two can be chosen. Without a type in the ticket the object
-      // has the one its upload sent, which is not known here.
+      // R2 answers these itself, so of the headers only these two can be chosen. Without a type (none in the ticket, and none
+      // that the confirmation found: `markReady`) R2 sends the object's, which is not known here.
       const h = storedFileHeaders(o.contentType, o.download, { scripts: true });
       if (o.contentType) u.searchParams.set("response-content-type", h["content-type"]!);
       if (h["content-disposition"]) u.searchParams.set("response-content-disposition", h["content-disposition"]);
@@ -274,6 +274,8 @@ const MEDIA_TYPE = /^([\w!#$&^.+-]+\/[\w!#$&^.+-]+)(?:[ \t]*;[ \t]*[\w!#$&^.+-]+
 const SCRIPT_TYPE = /^(?:text|application)\/(?:x-)?(?:java|ecma|j|live)script[\d.]*$/;
 /** What a header's value cannot carry. */
 const NOT_IN_A_HEADER = /[^\t\x20-\x7e\x80-\xff]/;
+/** The type of an object that was stored without one. */
+const UNTYPED = "application/octet-stream";
 const isType = (x: unknown): x is string => typeof x === "string" && x.length <= 255 && !NOT_IN_A_HEADER.test(x);
 
 /** For every answer of a route that serves stored files, errors included. `media-src`: a video or a sound opened by its URL. */
@@ -538,6 +540,13 @@ const loosened = (r: FileReads): FileReads => {
 
 type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];
 
+/**
+ * What storing bytes that the shard has already gives: "shared", the id of the file that has them; "unique", an id of
+ * its own each time, as Convex does, with its own `_creationTime` and content type. The object in R2 is one either way,
+ * and goes with the last file that has it.
+ */
+export type FileIds = "shared" | "unique";
+
 export interface FileStoreOptions {
   /** This shard's name (`<kind>:<key>`): the object key prefix. */
   shard: () => string | null;
@@ -545,6 +554,8 @@ export interface FileStoreOptions {
   /** Grace before an unreferenced file is collected (default 24 h). */
   gcGraceMs?: number;
   urlTtlSeconds?: number;
+  /** `defineApp({ storage: { fileIds } })` (default "shared"). */
+  fileIds?: FileIds;
   /** The most bytes of `v.blob()` bodies that may wait for their copy (default `BLOB_BACKLOG_BYTES`). Tests lower it. */
   blobBacklogBytes?: number;
   /** What waits for its copy, shared by the engine, which writes it, and the shard, which copies it. */
@@ -668,9 +679,9 @@ export class FileStore {
     const multipart = !!o.multipart || (o.size !== undefined && o.size > MAX_SINGLE_PUT);
     if (o.sha256) {
       // Only a ready copy is reused (a pending one is not, and is not worth reading).
-      const same = this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "sha256" = ? AND "state" = 'ready' ORDER BY "created_at" LIMIT 1`, o.sha256)[0];
+      const same = this.readyOf(o.sha256);
       if (same) {
-        const r = toRow(same);
+        const r = this.again(same, o.contentType ?? same.contentType, now);
         return { storageId: r.id, shard, token: r.token, exists: true, expiresAt: now + ttl * 1000 };
       }
     }
@@ -757,7 +768,10 @@ export class FileStore {
       throw err("StorageError", "the object is being garbage collected; retry shortly");
   }
 
-  /** `info.contentType`: the type that the upload was sent with, for a ticket that has none (the object is shared by content, and has one type). */
+  /**
+   * `info.contentType`: the type of the object that was confirmed, for a ticket that has none. For a `t/` upload it is what the
+   * upload was sent with; at an `f/` key (`sha256` in the ticket) it is the last writer's, since files of one content share the object.
+   */
   markReady(id: string, info: { size: number; etag: string | null; sha256?: string; key?: string; contentType?: string }, now: number): FileRow {
     const cur = this.get(id);
     if (!cur) throw err("FileNotFound", `File ${id} not found`);
@@ -775,12 +789,37 @@ export class FileStore {
     this.write(`UPDATE ${q(FILES_TABLE)} SET "state" = 'failed', "zero_since" = 0, "updated_at" = ? WHERE "id" = ? AND "state" = 'pending'`, now, id);
   }
 
-  /** A ready row for content stored directly by the Worker (`ctx.storage.store` in actions). */
-  register(info: { sha256: string; size: number; contentType: string | null; etag: string | null }, now: number): FileRow {
-    const shard = this.shardName();
-    const same = this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "sha256" = ? AND "state" = 'ready' ORDER BY "created_at" LIMIT 1`, info.sha256)[0];
-    if (same) return toRow(same);
-    this.notBeingDeleted(fileKey(shard, info.sha256));
+  /** The oldest ready file with this content; one that was deleted, and waits for its GC turn, only if there is no other. */
+  private readyOf(sha256: string): FileRow | null {
+    const r = this.exec(`SELECT * FROM ${q(FILES_TABLE)} WHERE "sha256" = ? AND "state" = 'ready' ORDER BY "zero_since" IS 0, "created_at" LIMIT 1`, sha256)[0];
+    return r ? toRow(r) : null;
+  }
+
+  /** The file for content that `same` has: `same` itself, or a new one (`fileIds: "unique"`, or `same` was deleted). */
+  private again(same: FileRow, contentType: string | null, now: number): FileRow {
+    if (this.options.fileIds === "unique" || same.zeroSince === 0) return this.insertReady({ ...same, contentType }, now);
+    // Whoever gets the id now has the whole grace period to name it in a document.
+    if (same.zeroSince !== null) this.write(`UPDATE ${q(FILES_TABLE)} SET "zero_since" = ?, "updated_at" = ? WHERE "id" = ? AND "zero_since" IS NOT NULL`, now, now, same.id);
+    return same;
+  }
+
+  /**
+   * A ready row for content stored directly by the Worker (`ctx.storage.store` in actions). `objectType`: the type of the
+   * object that was there, which is another file's word.
+   */
+  register(info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string }, now: number): FileRow {
+    const { objectType, ...file } = info;
+    const key = fileKey(this.shardName(), file.sha256);
+    const contentType = file.contentType ?? (objectType !== undefined && objectType !== UNTYPED ? UNTYPED : null);
+    const same = this.readyOf(file.sha256);
+    // (No GC turn took the object of a ready row: a `deleting` one beside it shares it, `gcBegin`.)
+    if (same) return this.again(same, contentType, now);
+    this.notBeingDeleted(key);
+    return this.insertReady({ ...file, contentType, key }, now);
+  }
+
+  /** A new file whose object is there. */
+  private insertReady(info: Pick<FileRow, "sha256" | "size" | "contentType" | "key" | "etag">, now: number): FileRow {
     const row: FileRow = {
       id: newStorageId(now),
       sha256: info.sha256,
@@ -788,7 +827,7 @@ export class FileStore {
       contentType: info.contentType,
       refcount: 0,
       state: "ready",
-      key: fileKey(shard, info.sha256),
+      key: info.key,
       etag: info.etag,
       token: randomToken(),
       multipart: false,

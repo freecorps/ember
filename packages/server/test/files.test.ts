@@ -20,6 +20,7 @@ import {
   tmpKey,
   v,
   type EmberError,
+  type FileIds,
   type UploadTicket,
 } from "../src/index.ts";
 import { DEFAULT_URL_TTL_S, GC_RETRY_MS, ORPHAN_CLAIM_MS, URL_TIME_WINDOW_MS } from "../src/files.ts";
@@ -63,8 +64,8 @@ const functions = {
 
 const S3 = { accountId: "acct", bucket: "ember-app-prod", credentials: { accessKeyId: "AK", secretAccessKey: "SK" } };
 
-function setup(signer: "s3" | "proxy" | null = "s3", now = { t: 1_700_000_000_000 }) {
-  const driver = createNodeSqliteDriver();
+function setup(signer: "s3" | "proxy" | null = "s3", now = { t: 1_700_000_000_000 }, fileIds?: FileIds, driver = createNodeSqliteDriver()) {
+  const ids = fileIds ? { fileIds } : {};
   const engine = createEngine({
     schema,
     functions,
@@ -74,14 +75,16 @@ function setup(signer: "s3" | "proxy" | null = "s3", now = { t: 1_700_000_000_00
       shard: () => "org:acme",
       signer: signer === "s3" ? s3Signer(S3) : signer === "proxy" ? proxySigner({ secret: "s3cr3t", baseUrl: "https://app.test" }) : null,
       gcGraceMs: 1000,
+      ...ids,
     },
   });
   engine.migrate();
-  const store = FileStore.ofDriver(driver, { shard: () => "org:acme", gcGraceMs: 1000 });
+  const store = FileStore.ofDriver(driver, { shard: () => "org:acme", gcGraceMs: 1000, ...ids });
   const upload = (opts: object = {}) => engine.runMutation("files:upload", { opts }).value as UploadTicket;
   const ready = (id: string, size = 3) => store.markReady(id, { size, etag: "e" }, now.t);
   const refs = (id: string) => store.get(id)?.refcount;
-  return { driver, engine, store, upload, ready, refs, now };
+  const stored = (contentType: string | null = null, objectType?: string) => store.register({ sha256: SHA, size: 3, contentType, etag: "e", ...(objectType ? { objectType } : {}) }, now.t);
+  return { driver, engine, store, upload, ready, refs, now, stored };
 }
 
 const code = (fn: () => unknown) => {
@@ -169,6 +172,95 @@ describe("keys", () => {
     const huge = partPlan(500 * 1024 ** 3);
     expect(huge.parts).toBeLessThanOrEqual(10_000);
     expect(partPlan(1, 1024).partSize).toBe(5 * 1024 ** 2);
+  });
+});
+
+describe("content that the shard has already (`fileIds`)", () => {
+  const KEY = fileKey("org:acme", SHA);
+
+  test("shared: the id of the file that has it, whose grace period starts again", () => {
+    const { store, stored, upload, engine, now } = setup();
+    const first = stored("image/png");
+    for (const again of [() => stored("text/plain").id, () => upload({ sha256: SHA }).storageId]) {
+      now.t += 900;
+      expect(again()).toBe(first.id);
+      expect([store.get(first.id), store.nextGcAt()]).toMatchObject([{ contentType: "image/png", createdAt: first.createdAt, zeroSince: now.t }, now.t + 1000]);
+    }
+    // One that a document names has no grace period to start.
+    engine.runMutation("posts:insert", { doc: { title: "x", cover: first.id } });
+    expect([stored().id, store.get(first.id)!.zeroSince, store.nextGcAt()]).toEqual([first.id, null, null]);
+  });
+
+  test("shared: a deleted file does not come back, though its object does; one that is there is found before it", () => {
+    const { store, stored, upload, engine, now } = setup();
+    const deleted = stored("image/png").id;
+    engine.runMutation("files:del", { id: deleted });
+    now.t += 1;
+    const next = stored("text/plain");
+    expect(next).toMatchObject({ contentType: "text/plain", createdAt: now.t, key: KEY });
+    expect(next.id).not.toBe(deleted);
+    expect(upload({ sha256: SHA })).toMatchObject({ storageId: next.id, exists: true });
+    expect(store.gcBegin(now.t)).toEqual([{ id: deleted, key: KEY, deleteObject: false }]);
+    // The same through an upload, whose ticket says that there is nothing to send.
+    engine.runMutation("files:del", { id: next.id });
+    const ticket = upload({ sha256: SHA, contentType: "image/gif" });
+    expect(ticket).toMatchObject({ exists: true });
+    expect([next.id, deleted]).not.toContain(ticket.storageId);
+    expect(store.get(ticket.storageId)).toMatchObject({ state: "ready", contentType: "image/gif", size: 3, key: KEY });
+  });
+
+  test("unique: an id, a time and a type of its own each time, over one object, which goes with the last", () => {
+    const { store, stored, upload, engine, now } = setup("s3", undefined, "unique");
+    const a = stored("image/png");
+    now.t += 5;
+    const b = stored("text/plain");
+    now.t += 5;
+    const ticket = upload({ sha256: SHA, size: 3, contentType: "image/gif" });
+    expect(ticket).toMatchObject({ exists: true });
+    expect(ticket.url).toBeUndefined();
+    const c = store.get(ticket.storageId)!;
+    expect(new Set([a.id, b.id, c.id]).size).toBe(3);
+    expect([a, b, c].map((r) => [r.key, r.contentType, r.createdAt, r.state])).toEqual([[KEY, "image/png", now.t - 10, "ready"], [KEY, "text/plain", now.t - 5, "ready"], [KEY, "image/gif", now.t, "ready"]]);
+    // Its token is its own: one ticket is no capability over another's file.
+    expect(new Set([a.token, b.token, c.token]).size).toBe(3);
+    const doc = engine.runMutation("posts:insert", { doc: { title: "x", cover: b.id } }).value;
+    engine.runMutation("files:del", { id: a.id });
+    expect(store.gcBegin(now.t)).toEqual([{ id: a.id, key: KEY, deleteObject: false }]);
+    // While that turn is under way the content is still there for new files: `b` holds the object.
+    const d = stored();
+    store.gcFinish([a.id]);
+    now.t += 1001;
+    expect(store.gcBegin(now.t).map((x) => [x.id, x.deleteObject]).sort()).toEqual([[c.id, false], [d.id, false]].sort());
+    store.gcFinish([c.id, d.id]);
+    engine.runMutation("posts:remove", { id: doc });
+    now.t += 1001;
+    expect(store.gcBegin(now.t)).toEqual([{ id: b.id, key: KEY, deleteObject: true }]);
+    // Now it is being deleted, and no new file may have it.
+    expect(code(() => stored())).toBe("StorageError");
+  });
+
+  test("the setting may change on a shard that has files: each keeps its id, and nothing is migrated", () => {
+    const one = setup();
+    const a = one.stored("image/png").id;
+    const doc = one.engine.runMutation("posts:insert", { doc: { title: "x", cover: a } }).value;
+    const two = setup("s3", one.now, "unique", one.driver);
+    const b = two.stored("text/plain").id;
+    expect(b).not.toBe(a);
+    const three = setup("s3", one.now, "shared", one.driver);
+    // (The oldest one.)
+    expect([three.stored().id, three.upload({ sha256: SHA }).storageId]).toEqual([a, a]);
+    expect([a, b].map((id) => three.store.get(id))).toMatchObject([{ id: a, refcount: 1, contentType: "image/png" }, { id: b, refcount: 0, contentType: "text/plain" }]);
+    three.engine.runMutation("posts:remove", { id: doc });
+    one.now.t += 1001;
+    expect(three.store.gcBegin(one.now.t).filter((x) => x.deleteObject).length).toBe(2);
+  });
+
+  test("a store without a type does not take that of the object that was there", () => {
+    const { stored } = setup("s3", undefined, "unique");
+    expect(stored("image/png").contentType).toBe("image/png");
+    expect(stored(null, "image/png").contentType).toBe("application/octet-stream");
+    expect(stored(null, "application/octet-stream").contentType).toBeNull();
+    expect(stored().contentType).toBeNull();
   });
 });
 
@@ -483,6 +575,20 @@ describe("storedFileHeaders", () => {
       expect(() => upload({ contentType })).toThrow(/bad contentType/);
     }
     expect(upload({ contentType: 'text/plain;\tname="caf\u00e9"' }).url).toBeTruthy();
+  });
+
+  test("S3 mode: an upload whose ticket has no type is shown by the type that its object had, if that is on the list", () => {
+    const { upload, store, engine, now } = setup();
+    const query = (type?: string) => {
+      const id = upload({}).storageId;
+      store.markReady(id, { size: 1, etag: null, ...(type ? { contentType: type } : {}) }, now.t);
+      const u = new URL(engine.runQuery("files:url", { id }).value as string);
+      return [u.searchParams.get("response-content-type"), u.searchParams.get("response-content-disposition")];
+    };
+    expect(query("image/png")).toEqual(["image/png", null]);
+    expect(query("text/html")).toEqual(["text/html", "attachment"]);
+    expect(query("application/octet-stream")).toEqual(["application/octet-stream", "attachment"]);
+    expect(query()).toEqual([null, "attachment"]);
   });
 
   test("a download name makes any type a download, under that name", () => {

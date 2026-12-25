@@ -59,6 +59,51 @@ http.route({ path: "/about", method: "GET", handler: httpAction(async () => new 
 export default http;
 `;
 
+describe("an app that stores files: `storage.fileIds` in ember.config.ts", () => {
+  const LINE = 'storage: { fileIds: "unique" },';
+  const DIRECT = 'import { action } from "./_generated/server";\nexport const keep = action({ args: {}, handler: async (ctx) => ctx.storage.store(new Blob(["x"])) });\n';
+  const ids = (files: Record<string, string>) => {
+    const r = snippet({ "schema.ts": SCHEMA, ...files });
+    return { config: r.outputs["ember.config.ts"], r, items: r.findings.filter((f) => f.code === "file-ids").map((f) => `${f.file} ${f.severity}`) };
+  };
+
+  it("with no convex.config.ts, in each way that a call may be hidden", () => {
+    const ways = {
+      direct: DIRECT,
+      destructured: 'import { action } from "./_generated/server";\nexport const keep = action({ args: {}, handler: async ({ storage }) => storage.store(new Blob(["x"])) });\n',
+      any: 'export const keep = async (anything: any) => anything["storage"]["store"](new Blob(["x"]));\n',
+      upload: 'import { mutation } from "./_generated/server";\nexport const ticket = mutation({ args: {}, handler: async (ctx) => ctx.storage.generateUploadUrl() });\n',
+      field: 'import { v } from "convex/values";\nexport const file = v.id("_storage");\n',
+    };
+    for (const [way, text] of Object.entries(ways)) {
+      const { config, r, items } = ids({ "receipts.ts": text });
+      expect(config, way).toContain(`export default defineApp({\n  // Each file`);
+      expect(config, way).toContain(`\n  ${LINE}\n});\n`);
+      expect(items, way).toEqual(["ember.config.ts info"]);
+      expect(r.files.find((f) => f.file === "ember.config.ts"), way).toMatchObject({ status: "generated", changes: { fileIds: 1 } });
+    }
+    expect(ids({ "receipts.ts": BILLING.replace("env.APP_URL.length", "1") }).config).toBeUndefined();
+  });
+
+  it("beside what convex.config.ts gives, and alone where its env is for a person", () => {
+    const own = ids({ "receipts.ts": DIRECT, "convex.config.ts": CONFIG }).config!;
+    expect(own.indexOf("env: {")).toBeGreaterThan(0);
+    expect(own).toContain(`\n  ${LINE}\n});\n`);
+    const parts = ids({ "receipts.ts": DIRECT, "convex.config.ts": 'import { defineApp } from "convex/server";\nimport workpool from "@convex-dev/workpool/convex.config";\nconst app = defineApp();\napp.use(workpool, { name: "pool" });\nexport default app;\n' }).config!;
+    expect(parts).toContain(`\n  ${LINE}\n}).use(workpool, { name: "pool" });\n`);
+    const unread = ids({ "receipts.ts": DIRECT, "convex.config.ts": 'import { defineApp } from "convex/server";\nimport { v } from "convex/values";\nconst env = { KEY: v.string() };\nexport default defineApp({ env });\n' });
+    expect(unread.config).toContain(LINE);
+    expect(unread.r.findings.map((f) => f.code)).toContain("convex-config");
+  });
+
+  it("an ember.config.ts that is there is the app's: an item, unless it says how ids are given", () => {
+    const config = (storage: string) => `import { defineApp } from "@freecorps/ember-server";\nexport default defineApp({${storage}});\n`;
+    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config("") })).toMatchObject({ config: undefined, items: ["ember.config.ts manual"] });
+    expect(ids({ "receipts.ts": DIRECT, "ember.config.ts": config(' storage: { fileIds: "shared" } ') })).toMatchObject({ config: undefined, items: [] });
+    expect(ids({ "ember.config.ts": config("") }).items).toEqual([]);
+  });
+});
+
 describe("convex.config.ts's defineApp({ env })", () => {
   it("moves to ember.config.ts; queries' and mutations' vars go to publicEnv, each read flagged for review", () => {
     const r = snippet({ "convex.config.ts": CONFIG, "schema.ts": SCHEMA, "billing.ts": BILLING, "settings.ts": SETTINGS, "http.ts": HTTP });

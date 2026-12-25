@@ -36,6 +36,7 @@ import { cronFunctionName, cronList, type CronDef, type CronsExport } from "./cr
 import { rewriteComponentDue } from "./due.ts";
 import { checkGlobalIndexes, rewriteComponentGlobal } from "./global-index.ts";
 import type { ActionCtx } from "./functions.ts";
+import type { FileIds } from "./files.ts";
 import { checkChannels, type ChannelsConfig } from "./channels.ts";
 import { appOrigins, type AppOrigins, type OriginsInput } from "./origins.ts";
 import { checkProjections, type ProjectionDefinition } from "./projection.ts";
@@ -406,7 +407,7 @@ export interface AppDefinition<Components extends Record<string, AnyComponentDef
   readonly publicEnv: readonly string[];
   /** Project limits (`defineApp({ limits })`, PLAN §3): over `DEFAULT_LIMITS`, under `MAX_LIMITS`. */
   readonly limits: Readonly<Partial<Limits>>;
-  /** Storage choices (`defineApp({ storage })`): `compactFormat` of the tables created from now on (contracts.md "Compact storage"). */
+  /** Storage choices (`defineApp({ storage })`): `compactFormat` of the tables created from now on (contracts.md "Compact storage"), `fileIds` ("Files"). */
   readonly storage: Readonly<AppStorage>;
   /**
    * Ephemeral channels (`defineApp({ channels })`, contracts.md "Feature `ephemeral`"): name patterns sockets may join,
@@ -443,16 +444,23 @@ export interface AppStorage {
    * and 3 never skips a pending classic → compact conversion.
    */
   compactFormat?: 2 | 3;
+  /**
+   * What `ctx.storage.store` answers for bytes that the shard has already, and `generateUploadUrl({ sha256 })` of them.
+   * "shared" (default): the id of the file that has them. "unique": a new id each time, as Convex does, with its own
+   * `_creationTime` and content type. The bytes are stored once either way. `ember migrate convex` sets "unique". It may
+   * be changed at any time: the files that are there keep their ids.
+   */
+  fileIds?: FileIds;
 }
 
 function checkStorage(storage: unknown): Readonly<AppStorage> {
   if (storage === undefined) return Object.freeze({});
-  if (typeof storage !== "object" || storage === null || Array.isArray(storage)) throw new Error("defineApp: storage must be an object ({ compactFormat?: 2 | 3 })");
-  for (const k of Object.keys(storage)) if (k !== "compactFormat") throw new Error(`defineApp: unknown storage option ${JSON.stringify(k)} (known: compactFormat)`);
-  const f = (storage as AppStorage).compactFormat;
-  if (f === undefined) return Object.freeze({});
-  if (f !== 2 && f !== 3) throw new Error(`defineApp: storage.compactFormat must be 2 or 3 (got ${JSON.stringify(f) ?? String(f)})`);
-  return Object.freeze({ compactFormat: f });
+  if (typeof storage !== "object" || storage === null || Array.isArray(storage)) throw new Error("defineApp: storage must be an object ({ compactFormat?: 2 | 3, fileIds?: \"shared\" | \"unique\" })");
+  for (const k of Object.keys(storage)) if (k !== "compactFormat" && k !== "fileIds") throw new Error(`defineApp: unknown storage option ${JSON.stringify(k)} (known: compactFormat, fileIds)`);
+  const { compactFormat: f, fileIds } = storage as AppStorage;
+  if (f !== undefined && f !== 2 && f !== 3) throw new Error(`defineApp: storage.compactFormat must be 2 or 3 (got ${JSON.stringify(f) ?? String(f)})`);
+  if (fileIds !== undefined && fileIds !== "shared" && fileIds !== "unique") throw new Error(`defineApp: storage.fileIds must be "shared" or "unique" (got ${JSON.stringify(fileIds) ?? String(fileIds)})`);
+  return Object.freeze({ ...(f === undefined ? {} : { compactFormat: f }), ...(fileIds === undefined ? {} : { fileIds }) });
 }
 
 /**
@@ -461,7 +469,8 @@ function checkStorage(storage: unknown): Readonly<AppStorage> {
  * is missing (or invalid) throws `EnvMissing` with the `ember env set` to run, and `ember dev` warns when `.dev.vars`
  * lacks a required one. `publicEnv`: the declared vars queries and mutations may read (`EnvNotPublic` otherwise). `limits`: the project's per-transaction
  * limits (`DEFAULT_LIMITS` otherwise; each function may set its own), at most `MAX_LIMITS`. `storage.compactFormat`: 2 makes
- * migrations create format 2 compact tables from now on (the rollback lever for format 3; default 3). `channels`: the
+ * migrations create format 2 compact tables from now on (the rollback lever for format 3; default 3); `storage.fileIds`:
+ * "unique" gives each stored file an id of its own, also for bytes that are there (default "shared"). `channels`: the
  * ephemeral channels sockets may join (`{ "room:*": { authorize: (identity, { param, shard }) => boolean, payload?, state? } }`).
  * `onError`: called with each unhandled function error (`FunctionErrorReport`; not application errors, not refusals),
  * after the caller got its failure: an error tracker's hook (`sentryErrorReporter` of `@freecorps/ember-sentry`).

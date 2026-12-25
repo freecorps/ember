@@ -109,7 +109,7 @@ import { collectFiles, memoryBlobs, MemoryBucket, memoryStorage, serveStorage, S
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
-import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, blobsOf, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
+import { ALONE, APPLY_ROWS, AUTH_HOST, type AuthHost, type AuthRun, blobsOf, FILE_IDS, type FileIdsDefault, HELD_WAIT, type HeldEnd, type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD, SHARD } from "./held-run.ts";
 import { systemReader } from "./system-tables.ts";
 import { fromTemplate, keepTemplate, templateKey, weightOf } from "./template.ts";
 import { thrown } from "./thrown.ts";
@@ -605,6 +605,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const overrides = Object.fromEntries(Object.entries(options.limits ?? {}).filter(([, v]) => v !== undefined));
   const limits = options.app || options.limits ? { ...options.app?.limits, ...overrides } : undefined;
 
+  const ownFileIds = options.app?.storage.fileIds;
+  const fileIdsDefault = ownFileIds ? undefined : (options as { [FILE_IDS]?: FileIdsDefault })[FILE_IDS];
+  const fileIds = ownFileIds ?? fileIdsDefault?.value ?? "shared";
+  const again = () => fileIdsDefault?.told();
+
   const engineOf = (shard: string): Engine => {
     if (closed) throw new Error("emberTest: this harness is closed (t.close())");
     let e = engines.get(shard);
@@ -621,7 +626,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         ...(triggers ? { triggers } : {}),
         scheduledFunctions: readerOf(shard),
         // `ctx.storage` of queries and mutations over the shard's `_files`, with the test deployment's URLs.
-        storage: { shard: () => shard, signer: testSigner, blobUrls: testBlobUrls },
+        storage: { shard: () => shard, signer: testSigner, blobUrls: testBlobUrls, fileIds },
         tokens: () => tokenKeys(tokenSecrets),
         ...(limits ? { limits } : {}),
         ...(authHost ? { authShards: authHost.shards } : {}),
@@ -989,6 +994,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           bucket,
           now,
           wait: (what) => runs.wait(what),
+          fileIds,
+          again,
         }),
         blobs: memoryBlobs({
           driver: () => {
@@ -1160,6 +1167,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           },
           bucket,
           now,
+          fileIds,
+          again,
           added: (key) => void added.push(key),
         });
         const inline = {

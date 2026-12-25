@@ -106,6 +106,7 @@ import {
   DEFAULT_CREATE_ENGINE,
   blobGraceOf,
   compactFormatOf,
+  fileIdsOf,
   filesGraceOf,
   indexBuildBudgetOf,
   SYSTEM,
@@ -1427,12 +1428,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.hasExternal = this.externalTables.size > 0;
     this.replicated = replicatedSet(this.cfg.schema.manifest);
     const blobBacklog: BlobBacklog = { bytes: undefined };
+    const fileIds = fileIdsOf(this.cfg);
     const [filesGrace, blobGrace] = [filesGraceOf(this.cfg, env), blobGraceOf(this.cfg, env)];
     this.storageOpts = {
       shard: () => this.shardName,
       signer: fileSignerFromEnv(env, this.cfg.basePath),
       ...(filesGrace !== undefined ? { gcGraceMs: filesGrace } : {}),
       ...(this.cfg.files?.urlTtlSeconds !== undefined ? { urlTtlSeconds: this.cfg.files.urlTtlSeconds } : {}),
+      ...(fileIds ? { fileIds } : {}),
       onWrite: () => {
         this.nextFilesAt = undefined;
         this.blobs.changed();
@@ -10378,7 +10381,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r.value;
   }
 
-  async fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null }): Promise<FileResult<string>> {
+  async fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string }): Promise<FileResult<string>> {
     return this.fileOp(shard, () => this.files.register(info, Date.now()).id, false, false, () => true);
   }
 

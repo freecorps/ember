@@ -173,6 +173,8 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   }
 }
 
+const EMBER_CONFIG = /^ember\.config\.(ts|js|mts)$/;
+
 /** One conversion, written only once it is whole. `left`: the files that are not to be converted (paths in the folder), and why. */
 function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): MigrateResult {
   const src = resolve(options.src);
@@ -221,7 +223,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
       }
       // (A name that is not read is not guessed: `createClient(components.x)` may still say it.)
       for (const c of auth) if (c.name !== null) authNames.push(c.name || (BETTER_AUTH_PKG.test(c.module) ? "betterAuth" : authDirs.get(c.module.replace(/\.(ts|js)$/, ""))!.name));
-      const hasEmberConfig = all.some((x) => /^ember\.config\.(ts|js|mts)$/.test(x));
+      const hasEmberConfig = all.some((x) => EMBER_CONFIG.test(x));
       const own = hasEmberConfig || config.unreadEnv ? { installs: [], left: 0, done: [], items: [] } : emberInstalls(f, config);
       for (const c of own.done) installed.push({ ...c, file: f });
       installItems.push(...own.items);
@@ -487,15 +489,23 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const reads = envReads(a, [...abs.keys()].flatMap((file) => program.getSourceFile(file) ?? []));
   a.findings.push(...platformEnvFindings(reads));
   a.findings.push(...installItems);
+  // Any word of storage: a call that is not recognized (`const { storage } = ctx`, a package that is given the ctx) would share ids without a sign.
+  const stores = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts") && /storage/i.test(start(f)));
+  const ownConfig = all.find((x) => EMBER_CONFIG.test(x));
+  if (stores.length && ownConfig === undefined) {
+    a.findings.push({ file: "ember.config.ts", line: 1, severity: "info", code: "file-ids", message: 'files: `storage: { fileIds: "unique" }` gives each stored file an id of its own, as in Convex. Ember\'s default is one id for the same bytes in a shard' });
+  } else if (ownConfig !== undefined && stores.length && !/\bfileIds\b/.test(read(ownConfig))) {
+    a.findings.push({ file: ownConfig, line: 1, severity: "manual", code: "file-ids", message: `the app stores files (${stores[0]}), and each has an id of its own in Convex. Ember gives the same bytes in a shard one id, so two rows, or two tenants, may share a file: add \`storage: { fileIds: "unique" }\` to defineApp here (or "shared", if that is what the app wants)` });
+  }
   if (appConfig) {
     const { config, file, installs } = appConfig;
     const declared = new Set(config.names);
     const publicEnv = [...new Set(reads.filter((r) => r.kind && declared.has(r.name)).map((r) => r.name))].sort();
-    outputs.set("ember.config.ts", emberConfigFile(config, publicEnv, file, installs));
-    files.push({ file: "ember.config.ts", status: "generated", changes: { ...(config.env !== null ? { "env vars": config.names.length } : {}), ...(publicEnv.length ? { publicEnv: publicEnv.length } : {}), ...(installs.length ? { components: installs.length } : {}) } });
+    outputs.set("ember.config.ts", emberConfigFile({ own: appConfig, publicEnv, files: stores.length > 0 }));
+    files.push({ file: "ember.config.ts", status: "generated", changes: { ...(stores.length ? { fileIds: 1 } : {}), ...(config.env !== null ? { "env vars": config.names.length } : {}), ...(publicEnv.length ? { publicEnv: publicEnv.length } : {}), ...(installs.length ? { components: installs.length } : {}) } });
     if (config.env !== null) a.findings.push(...envFindings(config, file, reads));
     componentCalls(a, installs);
-  }
+  } else if (stores.length && ownConfig === undefined) generated("ember.config.ts", emberConfigFile({ files: true }), { fileIds: 1 });
   for (const { from, ...at } of installed) if (!st.entries.has(from)) st.entries.set(from, at);
   a.findings.push(...entryFindings(st.entries));
   for (const [f, note] of inComponent) files.push(auth.carried.has(f) ? { file: f, status: "copied", changes: {} } : { file: f, status: "skipped", changes: {}, note });

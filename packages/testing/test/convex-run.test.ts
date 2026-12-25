@@ -1,9 +1,10 @@
 // `t.run` of `@freecorps/ember-testing/convex-test` (#242): one transaction whatever its callback awaits, as convex-test's,
 // with `ctx.storage.store` and `get` in it. The app is a gym: classes, bookings, posters.
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   actionGeneric as action,
   anyApi,
+  defineApp,
   defineSchema,
   defineShard,
   defineTable,
@@ -353,10 +354,42 @@ it("a file of a run that fails is gone, and one the run deletes is back when it 
   expect((await t.fetch(link)).status).toBe(404);
 });
 
-it("the same bytes stored twice are one file, as in production", async () => {
-  const t = start();
-  const [a, b] = await t.run(async (ctx) => [await ctx.storage.store(new Blob(["x"])), await ctx.storage.store(new Blob(["x"]))]);
-  expect(a).toBe(b);
+describe("the same bytes stored twice", () => {
+  const twice = async (t: ReturnType<typeof start>) => {
+    const ids = await t.run(async (ctx) => [await ctx.storage.store(new Blob(["x"], { type: "image/png" })), await ctx.storage.store(new Blob(["x"], { type: "text/plain" }))]);
+    return { ids, same: ids[0] === ids[1] };
+  };
+  const warnings = async (fn: () => Promise<void>) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await fn();
+      return warn.mock.calls.map(String).filter((x) => x.includes("fileIds")).length;
+    } finally {
+      warn.mockRestore();
+    }
+  };
+
+  it("are two files, as in Convex: each with its type, and one stays when the other goes; the console says once what production does", async () => {
+    expect(await warnings(async () => {
+      const t = start();
+      const { ids: [a, b], same } = await twice(t);
+      expect(same).toBe(false);
+      expect(await t.run(async (ctx) => [(await ctx.storage.get(a!))!.type, (await ctx.storage.get(b!))!.type])).toEqual(["image/png", "text/plain"]);
+      await t.run(async (ctx) => ctx.storage.delete(a!));
+      expect(await t.run(async (ctx) => [await ctx.storage.get(a!), await (await ctx.storage.get(b!))!.text()])).toEqual([null, "x"]);
+      await twice(t);
+    })).toBe(1);
+  });
+
+  it("are what the app says, without a word", async () => {
+    expect(await warnings(async () => {
+      for (const fileIds of ["unique", "shared"] as const) {
+        const t = convexTest(schema, { gym }, { triggers, app: defineApp({ storage: { fileIds } }) });
+        open.push(t);
+        expect((await twice(t)).same).toBe(fileIds === "shared");
+      }
+    })).toBe(0);
+  });
 });
 
 it("emberTest's own t.run is as before: what follows the first await is after the commit", async () => {

@@ -207,18 +207,35 @@ export interface EmberInstall {
   name: string;
 }
 
-/** `ember.config.ts` for a Convex `defineApp`: its `env`, and its components that Ember has; `publicEnv`: the vars queries or mutations read. */
-export function emberConfigFile(config: ConvexAppConfig, publicEnv: readonly string[], from: string, installs: readonly EmberInstall[] = []): string {
+/** What `ember.config.ts` has of the app. */
+export interface EmberConfigParts {
+  /** Convex's `convex.config.ts`, with its `defineApp`: its `env`, and its components that Ember has. */
+  own?: { file: string; config: ConvexAppConfig; installs: readonly EmberInstall[] };
+  /** The declared vars that queries or mutations read. */
+  publicEnv?: readonly string[];
+  /** The app stores files. */
+  files?: boolean;
+}
+
+const FILE_IDS = `  // Each file that is stored has an id of its own, as in Convex, also when the bytes are there already (they are kept once).
+  // Without this, \`ctx.storage.store\` of bytes that the shard has answers the id of the file that has them.
+  storage: { fileIds: "unique" },
+`;
+
+/** `ember.config.ts` for a Convex app. */
+export function emberConfigFile({ own, publicEnv = [], files = false }: EmberConfigParts): string {
+  const { file: from, installs = [] } = own ?? {};
+  const env = own?.config.env ?? null;
   const names = new Map<string, string[]>();
   for (const i of installs) names.set(i.module, [...new Set([...(names.get(i.module) ?? []), i.export])]);
   const imports = [...names].map(([m, all]) => `import { ${all.join(", ")} } from ${JSON.stringify(m)};\n`).join("");
   const uses = installs.map((i) => `.use(${i.export}${i.name ? `, { name: ${JSON.stringify(i.name)} }` : ""})`);
   const chain = uses.length > 1 ? uses.map((u) => `\n  ${u}`).join("") : uses.join("");
-  if (config.env === null) {
-    return `// From ${from} (\`ember migrate convex\`): the app's components.
+  if (env === null) {
+    return `// ${installs.length ? `From ${from} (\`ember migrate convex\`): the app's components.` : "The app's settings (`ember migrate convex`)."}
 import { defineApp } from "@freecorps/ember-server";
 ${imports}
-export default defineApp()${chain};
+export default defineApp(${files ? `{\n${FILE_IDS}}` : ""})${chain};
 `;
   }
   const list = publicEnv.length
@@ -233,8 +250,8 @@ export default defineApp()${chain};
 import { defineApp, v } from "@freecorps/ember-server";
 ${imports}
 export default defineApp({
-  env: ${reindent(config.env!, 2)},
-${list}})${chain};
+  env: ${reindent(env, 2)},
+${list}${files ? FILE_IDS : ""}})${chain};
 `;
 }
 
