@@ -81,6 +81,7 @@ export interface Touches {
 type Runs = FnNode | ts.ConstructorDeclaration | ts.AccessorDeclaration;
 /** The functions that are made and given back, each once, with all that is known of how it is given. */
 type Makes = ReadonlyMap<Runs, Given>;
+const WITH_MADE: Given = { isDeep: true, names: new Set() };
 const NONE_MADE: Makes = new Map();
 const putMade = (to: Map<Runs, Given>, f: Runs, given: Given): unknown => to.set(f, allGiven([to.get(f), given])!);
 type Made = ts.CallExpression | ts.NewExpression;
@@ -169,6 +170,8 @@ interface Written {
   mixed: Array<ts.CallExpression | ts.ObjectLiteralExpression>;
   /** The classes that are made of another. */
   derived: ts.ClassLikeDeclaration[];
+  /** What an object of a class is cast to. */
+  cast: Map<ts.Node, ts.Type[]>;
 }
 /** The variables that some code reads, and those that it changes. */
 export interface Outline {
@@ -825,11 +828,15 @@ export class Database {
     const out = new Set<ts.Node>();
     // (`ids.map(async (id) => ...)`: whether what an async one gives is waited for is asked of the call.)
     const add = (f: Runs): unknown => f.body && !(isFnNode(f) && isAsync(f) && isRun(f)) && out.add(f.body);
-    // (`{ get: () => () => mark(shelf) }`: who runs the one that is not known has what it gives, too. Of one that a call is given: `madeByCall`.)
+    // (`{ get: () => () => mark(shelf) }`: who runs the one that is not known has what it gives, too.)
     const addMade = (f: Runs): void => f.body && this.madeIn(f.body).forEach((_, g) => void (g.body && !out.has(g.body) && (add(g), addMade(g))));
     const visit = (x: ts.Node): void => {
       if (ts.isTypeNode(x) || over.has(x)) return;
-      if (isRuns(x)) return void ((this.uses.of(x) && !isCallee(x)) || (add(x), ts.isCallExpression(outerOf(x).parent) || addMade(x)));
+      if (isRuns(x)) {
+        if (isCallee(x) || !this.uses.of(x)) return add(x), addMade(x);
+        // (`on(() => () => mark(shelf))`: `on` calls it, and may give what that gives to another.)
+        return void (x.body && this.madeIn(x.body).size && !this.uses.of(x, WITH_MADE) && addMade(x));
+      }
       if (ts.isPropertyDeclaration(x) && x.initializer) out.add(x.initializer);
       for (const b of this.unnamedAt(x)) out.add(b);
       const made = ts.isCallExpression(x) ? this.madeByCall(x) : NONE_MADE;
@@ -1014,11 +1021,13 @@ export class Database {
     };
     for (const e of this.proxiedAs(name, t)) add(e);
     for (const m of this.written.members.get(name) ?? []) {
-      if (isWrittenTo(m) ? t && !this.isAlike(this.a.checker.getTypeAtLocation(m.expression), t) : !ts.isObjectLiteralExpression(m.parent) || (t && !this.mayBe(m.parent, t))) continue;
+      const o = m.parent;
+      if (isWrittenTo(m) ? t && !this.isAlike(this.a.checker.getTypeAtLocation(m.expression), t) : ts.isClassLike(o) ? !t || !this.mayBe(o, t) : !ts.isObjectLiteralExpression(o) || (t && !this.mayBe(o, t))) continue;
       const f = this.codeOf(m);
       if (f) fs.add(f);
-      // (One that is a `ctx` or a `db` but for this.)
-      else if (!ts.isObjectLiteralExpression(m.parent) || !m.parent.properties.some(ts.isSpreadAssignment)) continue;
+      else if (ts.isClassLike(o)) isOpen ||= this.mayBeCode(m);
+      // (One that is a `ctx` or a `db` but for this, or that is said to be one.)
+      else if (!ts.isObjectLiteralExpression(o) || !(o.properties.some(ts.isSpreadAssignment) || (t && this.isAlike(this.a.checker.getTypeAtLocation(outerOf(o)), t)))) continue;
       else if (ts.isPropertyAssignment(m) || ts.isShorthandPropertyAssignment(m)) add(ts.isPropertyAssignment(m) ? m.initializer : m.name);
       else isOpen = true; // (an accessor)
     }
@@ -1994,7 +2003,7 @@ export class Database {
   private index: Written | undefined;
   private get written(): Written {
     if (this.index) return this.index;
-    const all: Written = { members: new Map(), accessors: new Map(), iterators: [], iterated: [], generates: false, traps: false, handlers: [], everywhere: false, trapped: [], proxied: new Map(), defined: new Map(), patched: new Set(), mixed: [], derived: [] };
+    const all: Written = { members: new Map(), accessors: new Map(), iterators: [], iterated: [], generates: false, traps: false, handlers: [], everywhere: false, trapped: [], proxied: new Map(), defined: new Map(), patched: new Set(), mixed: [], derived: [], cast: new Map() };
     this.index = all;
     /** The `Proxy` that `n` is in the handler of. */
     const proxyOf = (n: ts.Node): ts.NewExpression | undefined => {
@@ -2022,6 +2031,11 @@ export class Database {
       if (isFnNode(n) && n.asteriskToken) all.generates = true;
       if (ts.isObjectLiteralExpression(n) ? n.properties.some(ts.isSpreadAssignment) : ts.isCallExpression(n) && memberName(n.expression) === "assign") all.mixed.push(n as ts.CallExpression | ts.ObjectLiteralExpression);
       if (ts.isClassLike(n) && baseOf(n)) all.derived.push(n);
+      if (ts.isCallExpression(n)) this.puts(n, all);
+      if (ts.isAsExpression(n) || ts.isTypeAssertionExpression(n)) {
+        const c = this.a.checker.getTypeAtLocation(skipOuter(n)).symbol?.valueDeclaration;
+        if (c && ts.isClassLike(c)) push(all.cast, c, this.a.checker.getTypeAtLocation(n));
+      }
       if (ts.isNewExpression(n) && this.isProxy(n.expression)) this.trap(all, this.goesBy(n, n.arguments?.[0]), undefined, new Set(), true, this.handlerOf(n));
       if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "revocable" && this.isProxy(n.expression.expression)) this.trap(all, this.goesBy(n, n.arguments[0]), undefined, new Set(), true);
       if (ts.isCallExpression(n) && n.arguments[1] && memberName(n.expression) === "create" && ofLibrary(n.expression)[0]?.text === "Object") this.trap(all, this.goesBy(n, undefined), undefined, undefined, true);
@@ -2730,6 +2744,23 @@ export class Database {
     }
     return true;
   }
+  /** `Object.assign(o, v)`, `Object.setPrototypeOf(o, v)`, `Reflect.set(o, key, v)`, of a `v` that may be anything: `o` has it as a member then, under any name. */
+  private puts(n: ts.CallExpression, all: Written): void {
+    const f = skipOuter(n.expression);
+    const on = ts.isPropertyAccessExpression(f) ? skipOuter(f.expression) : undefined;
+    if (!on || !ts.isIdentifier(on) || !["Object", "Reflect"].includes(on.text) || !this.isLibrary(this.a.declOf(on))) return;
+    const [o, ...given] = n.arguments;
+    const name = memberName(f);
+    const key = name === "set" && given[0] ? skipOuter(given[0]) : undefined;
+    const vs = name === "assign" ? given : name === "setPrototypeOf" ? given.slice(0, 1) : key ? given.slice(1, 2) : [];
+    for (const v of vs) {
+      const { checker } = this.a;
+      if (!o || !isOpen(checker.getTypeAtLocation(v))) continue;
+      const by = ts.isSpreadElement(v) ? n : v; // (`...parts`)
+      push(all.members, key && ts.isStringLiteralLike(key) ? key.text : ANY_NAME, by);
+      all.defined.set(by, [checker.getTypeAtLocation(o)]);
+    }
+  }
   /** `new.target.prototype`, or the `prototype` of the class it is written in: what the object has already. */
   private isOwnPrototype(e: ts.Expression): boolean {
     if (!ts.isPropertyAccessExpression(e) || e.name.text !== "prototype") return false;
@@ -3047,7 +3078,11 @@ export class Database {
   private mayBe(o: ts.Node, t: ts.Type): boolean {
     const { checker } = this.a;
     // (`{ ... } as unknown as Quiet`: it has what it has.)
-    if (ts.isObjectLiteralExpression(o) && ts.isAsExpression(o.parent)) return true;
+    let at = o.parent;
+    while (ts.isParenthesizedExpression(at)) at = at.parent;
+    if (ts.isObjectLiteralExpression(o) && ts.isAsExpression(at)) return true;
+    // (`new Own() as unknown as ActionCtx`)
+    if (this.written.cast.get(o)?.some((y) => this.isAlike(y, t))) return true;
     const own = checker.getTypeAtLocation(o);
     const made = ts.isClassExpression(o) ? own.getConstructSignatures().map((s) => s.getReturnType()) : [];
     const has = new Set([own, ...made, ...(ts.isClassLike(o) && o.name ? [checker.getTypeOfSymbolAtLocation(checker.getSymbolAtLocation(o.name)!, o)] : [])].flatMap((x) => x.getProperties().map((p) => p.name)));
