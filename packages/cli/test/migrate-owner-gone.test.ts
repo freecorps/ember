@@ -88,6 +88,11 @@ export const counted = action({ args: { id: v.id("docs") }, handler: async () =>
 export const stock = mutation({ args: { id: v.id("docs") }, handler: async (ctx, args) => { const db = signed(ctx.db, "cellar"); await db.insert("audit", { by: "stock" }); await db.patch(args.id, { depth: 4 }); return (await db.get(args.id))?.depth; } });
 `;
 const CALLS = [{ fn: "bottle", kind: "mutation" }, { fn: "shown", kind: "query" }, { fn: "stock", kind: "mutation" }, { fn: "counted", kind: "action" }, { fn: "poor", kind: "query" }] as const;
+/** Writes what the loads read before, and after, what it is given to run. */
+const ASIDE = `async function visit(ctx: Any, id: Id<"docs">, by: { cellar: Cellar; memo: Memo }): Promise<string> { const d = await ctx.db.get(id); return String(d?.body) + String(await bothRipe(ctx, by.cellar, by.memo, id)); }
+function roundOf(ctx: Any, cellar: Cellar) { const seen = newMemo(); return { visit: async (id: Id<"docs">) => { const d = await ctx.db.get(id); return [d?.body, await visit(ctx, id, { cellar, memo: seen }).catch(() => "none")]; } }; }
+async function away<T>(ctx: MutationCtx, id: Id<"docs">, work: () => Promise<T>): Promise<T> { const d = await ctx.db.get(id); if (d) await ctx.db.patch(id, { depth: 0 }); try { const out = await work(); if (d) await ctx.db.patch(id, { next: id }); return out; } finally { if (d) await ctx.db.patch(id, { depth: 3 }); } }
+`;
 /** Other ways to have such an object, and to hand it on: each says what it is of all that are given. */
 const all = (says: string) => `handler: async (ctx, args) => { ${FILL} const says: unknown[] = []; for (const id of all) { says.push(${says}); await ctx.db.patch(id, { depth: 7 }); } return says; }`;
 const FORMS: Record<string, string> = {
@@ -130,6 +135,9 @@ export const other = query({ args: { id: v.id("docs") }, handler: async (ctx, ar
 `,
   "in what a function is given to run, that writes before and after it": `async function aside(ctx: MutationCtx, id: Id<"docs">, work: () => Promise<string>) { await ctx.db.patch(id, { depth: 5 }); const says = await work(); await ctx.db.patch(id, { depth: 0 }); return says; }
 export const f = noting({ args: { id: v.id("docs") }, ${all("await aside(ctx, id, async () => await labelOf(ctx, { min: 1 }, id))")} });
+`,
+  "caught in a closure, of an object that is gone in what is given to run": `${ASIDE}async function rounds(ctx: Any, ids: Id<"docs">[]) { const round = roundOf(ctx, { min: 1 }); const says: unknown[] = []; for (const id of ids) says.push(await round.visit(id), await round.visit(id)); return says; }
+export const f = noting({ args: { id: v.id("docs") }, ${all("await away(ctx, id, async () => { const n = await rounds(ctx, [id, args.id]); return [n, 1]; })")} });
 `,
   "a test of a tree, in a query": `type Rule = { all: Rule[] } | { body: string } | { isRipe: boolean };
 async function fits(rule: Rule, test: (rule: Rule) => Promise<boolean>): Promise<boolean> { const go = async (r: Rule): Promise<boolean> => { if (!("all" in r)) return await test(r); for (const x of r.all) if (!(await go(x))) return false; return true; }; return await go(rule); }
@@ -174,6 +182,10 @@ export const o = ${twice("await sharedIn(ctx, all, args.id)", "await sharedIn(ct
   "it is made before the `try`": `export const o = mutation({ args: { id: v.id("docs") }, handler: async (ctx, args) => { const memo = newMemo(); const says: unknown[] = []; for (const _ of [1, 2]) { try { says.push(await bothRipe(ctx, { min: 1 }, memo, args.id)); } catch { says.push("none"); } await ctx.db.patch(args.id, { next: args.id, depth: 9 }); } return says; } });
 `,
   "it is made in the `try`, and kept": `export const o = mutation({ args: { id: v.id("docs") }, handler: async (ctx, args) => { const last: { memo?: Memo } = {}; const says: unknown[] = []; for (const _ of [1, 2]) { try { const memo = last.memo ?? newMemo(); last.memo = memo; says.push(await bothRipe(ctx, { min: 1 }, memo, args.id)); } catch { says.push("none"); } await ctx.db.patch(args.id, { next: args.id, depth: 9 }); } return says; } });
+`,
+  "the object is made outside of what is given to run": `${ASIDE}export const o = mutation({ args: { id: v.id("docs") }, handler: async (ctx, args) => { const round = roundOf(ctx, { min: 1 }); const says: unknown[] = []; for (const _ of [1, 2]) says.push(await away(ctx, args.id, async () => await round.visit(args.id))); return says; } });
+`,
+  "what is given to run gives the object out": `${ASIDE}export const o = mutation({ args: { id: v.id("docs") }, handler: async (ctx, args) => { const got = await away(ctx, args.id, async () => { const round = roundOf(ctx, { min: 1 }); return { round, first: await round.visit(args.id) }; }); return [got.first, await got.round.visit(args.id)]; } });
 `,
   "a stream with its closure is kept": `type Last = { rows?: () => Promise<string[]> };
 async function pick(ctx: Any, last: Last) { const palate = palateOf(ctx, { min: 1 }); const poor = stream(ctx.db, schema).query("docs").filterWith(async (d) => (await palate.ripe(d._id)) === null); last.rows = async () => (await poor.take(3)).map((d) => d.body); return await last.rows(); }
@@ -223,6 +235,14 @@ describe("a caught failure of a load whose cache is gone by then", () => {
     expect(a.r.findings.filter((f) => f.message.startsWith("tasted stays async")).map((f) => f.message)).toEqual([expect.stringContaining("keeps the failed load")]);
     // (One that is not converted answers nobody in Ember: it is refused.)
     expect(out.o!.converted).toEqual([{ error: "refused" }, { error: "refused" }]);
+  }, 60_000);
+  it("not where two that write what the loads of the other read go on at once: that has nothing to do with a failure", async () => {
+    const { a, out, isAsync } = await run(`${HEAD}${FACTORY}${ASIDE}async function rounds(ctx: Any, id: Id<"docs">) { const round = roundOf(ctx, { min: 1 }); return await round.visit(id); }
+export const o = mutation({ args: { id: v.id("docs") }, handler: async (ctx, args) => await Promise.all([1, 2].map(async () => await away(ctx, args.id, async () => await rounds(ctx, args.id)))) });
+`, {}, [{ fn: "o", kind: "mutation" }]);
+    expect(holes(out)).toEqual({});
+    expect(isAsync("o")).toBe(true);
+    expect(a.r.findings.map((f) => f.message).join()).toContain("in Convex go on by turns, and one may write what another one loads");
   }, 60_000);
   // (What may be anything may be that one. Its database is not one that `bottle` has.)
   it.each(Object.entries(PROXIES).map(([name, code]) => ({ name, code })))("not beside a `Proxy` or the like of which more is to be known: $name", async ({ code }) => {
