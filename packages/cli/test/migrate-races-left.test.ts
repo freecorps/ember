@@ -55,6 +55,8 @@ export const laterWith = (x, o) => (void turns().then(o.done), 1);
 export class Bell { constructor(f) { this.size = 1; void turns().then(f); } }
 export class Count { constructor(n) { this.size = n; } }
 export const line = (texts, ...xs) => texts.join("-") + xs.join();
+export const loaded = async (by) => { await turns(); return by; };
+export const retried = async (f) => await f();
 export const ring = (_texts, f) => (void turns().then(f), 1);
 `,
   "../node_modules/bells/index.d.ts": `export declare function later(x: object, f: () => unknown): number;
@@ -62,6 +64,8 @@ export declare function laterWith(x: object, o: { by?: string; done: () => unkno
 export declare class Bell { constructor(f: () => void); size: number }
 export declare class Count { constructor(n: number); size: number }
 export declare function line(texts: TemplateStringsArray, ...xs: string[]): string;
+export declare function loaded(by: string): Promise<string>;
+export declare function retried<T>(f: () => Promise<T>): Promise<T>;
 export declare function ring(texts: TemplateStringsArray, f: () => unknown): number;
 export interface Desk { name: string; go(): void }
 `,
@@ -624,6 +628,52 @@ const NOT_KNOWN: readonly Row[] = [
   ...KICK("data under another name", `${TOUR} const kick = () => { const base = { ..._ctx, ${NEW_TOUR} }; const own = { ...(base as ActionCtx), ${OVER} }; ${TOURS} return { n, later: own.later }; };`),
   ...KICK("data under another name, or nothing", `${TOUR} const kick = () => { const own = { ..._ctx, ${OVER} }; const t = (own as { tour_I?: Tour_I }).tour_I; return { n: t ? t.notes.length : 0, later: own.later }; };`),
 ];
+/** `start` gave its value, and what it called goes on (#769). */
+const FACTORY = (load: string): string => `${SHELF} const shelfOf = (read: (id: string) => Promise<void>) => ({ async load(id: string) { ${load} return null; } });`;
+const LEAVES: readonly Row[] = [
+  ["left by a function that is waited for", `${SHELF} const start = async () => { void mark(shelf); return 1; }; await start(); ${READ}`],
+  ["left by one that is not async", `${SHELF} const start = () => { void mark(shelf); return 1; }; start(); ${READ}`],
+  ["left by one that is not async, and waited for", `${SHELF} const start = () => { void mark(shelf); return 1; }; await start(); ${READ}`],
+  ["kept in a list", `${SHELF} const kept: unknown[] = []; const start = async () => { kept.push(mark(shelf)); return 1; }; await start(); ${READ}`],
+  ["kept in a map", `${SHELF} const kept = new Map<string, Promise<void>>(); const start = async () => { kept.set("a", mark(shelf)); return 1; }; await start(); ${READ}`],
+  ["given in an object", `${SHELF} const start = async () => ({ done: mark(shelf) }); await start(); ${READ}`],
+  ["left two functions deep", `${SHELF} const start = async () => { void mark(shelf); }; const both = async () => { await start(); return 2; }; await both(); ${READ}`],
+  ["left with what the call gives", `${SHELF} const start = async (y: { at: string }) => { void mark(y); }; const both = async (z: { at: string }) => { await start(z); }; await both(shelf); ${READ}`],
+  ["waited for later, but not always", `${SHELF} const start = async (is: boolean) => { const p = mark(shelf); if (is) return 1; await p; return 2; }; await start(true); ${READ}`],
+  ["waited for later, in a branch", `${SHELF} const start = async (is: boolean) => { const p = mark(shelf); if (is) await p; return 2; }; await start(false); ${READ}`],
+  ["waited for later, in a race", `${SHELF} const start = async () => { const p = mark(shelf); await Promise.race([p, null]); return 2; }; await start(); ${READ}`],
+  ["left by a method of a factory, that calls what this was given", `${FACTORY("void read(id);")} const books = shelfOf((_id) => mark(shelf)); await books.load("a"); ${READ}`],
+  ["a method of a factory that is not waited for", `${FACTORY("await read(id);")} const books = shelfOf((_id) => mark(shelf)); void books.load("a"); ${READ}`],
+  ["left by what a function gave", `${SHELF} const loader = (read: (id: string) => Promise<void>) => async (id: string) => { void read(id); return null; }; const load = loader((_id) => mark(shelf)); await load("a"); ${READ}`],
+  ["left by one that calls what it is given", `${SHELF} const run = async (f: () => Promise<void>) => { void f(); return 1; }; await run(() => mark(shelf)); ${READ}`],
+  ["left by a method, of what its object has", `${SHELF} class Desk_I { private readonly box: { at: string }; constructor(box: { at: string }) { this.box = box; } async open() { void mark(this.box); return 1; } } await new Desk_I(shelf).open(); ${READ}`],
+  ["left by a method, of its own object", `class Shelf_I { at = "a"; async open() { void this.mark(); return 1; } async mark() { ${TURNS} this.at = "b"; } } const shelf = new Shelf_I(); await shelf.open(); ${READ}`],
+  ["one of a race", `${SHELF} await Promise.race([mark(shelf), null]); ${READ}`],
+  ["left in a list that is waited for", `${SHELF} const start = async () => { void mark(shelf); return 1; }; await Promise.all([start(), null]); ${READ}`],
+  ["left by what a package was given, and waited for", `${SHELF} await retried(async () => { void mark(shelf); return 1; }); ${READ}`],
+  ["read in a function that is called after it", `${SHELF} const start = async () => { void mark(shelf); }; await start(); const label = async () => { ${READ} }; return await label();`],
+  ["it reads what changes after the hash", `const shelf = { at: "a" }; const log: string[] = []; const note = async () => { ${TURNS} log.push(shelf.at); }; const start = async () => { void note(); }; await start(); const key = await hash("t"); shelf.at = "z"; for (let i = 0; i < 9; i++) await null; return key + log.join();`],
+];
+const SLEEP = `const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));`;
+const LEAVES_NONE: readonly Row[] = [
+  ["it waited for the call", `${SHELF} const start = async () => { await mark(shelf); return 1; }; await start(); ${READ}`],
+  ["it waited for the call later", `${SHELF} const start = async () => { const p = mark(shelf); const n = await Promise.resolve(1); await p; return n; }; await start(); ${READ}`],
+  ["it waited for a list of them later", `${SHELF} const start = async () => { const all = [mark(shelf), mark(shelf)]; const n = ["a"].length; const [, b] = await Promise.all(all); return [n, b]; }; await start(); ${READ}`],
+  ["it gave the call", `${SHELF} const start = () => mark(shelf); await start(); ${READ}`],
+  ["it waited for all of a list", `${SHELF} const start = async () => { await Promise.all(["a", "b"].map(() => mark(shelf))); }; await start(); ${READ}`],
+  ["it waited for what it was given", `${SHELF} const again = async <T>(f: () => Promise<T>): Promise<T> => { for (let i = 0; ; i++) { try { return await f(); } catch (e) { if (i > 2) throw e; } } }; await again(() => mark(shelf)); ${READ}`],
+  ["a method of a factory waited for it", `${FACTORY("await read(id);")} const books = shelfOf((_id) => mark(shelf)); await books.load("a"); ${READ}`],
+  ["what is left changes something else", `${SHELF} const other = { at: "" }; const start = async (y: { at: string }, z: { at: string }) => { z.at = "c"; await null; void mark(y); }; await start(other, shelf); ${READ}`],
+  ["what is left is only read", `${SHELF} const seen: string[] = []; const see = async (x: { at: string }) => { ${TURNS} seen.push(x.at); }; const start = async () => { shelf.at = "c"; void see(shelf); }; await start(); ${READ}`],
+  ["it is read before the hash", `${SHELF} const start = async () => { void mark(shelf); }; await start(); const was = shelf.at; return was + (await hash("t"));`],
+  ["it is waited for by its name", `${SHELF} const p = mark(shelf); await p; ${READ}`],
+  ["what a package was given, and waited for", `${SHELF} await retried(() => mark(shelf)); ${READ}`],
+  ["one of a map, that is waited for", `${SHELF} const all = new Map([["a", async (x: { at: string }) => { x.at = "c"; }]]); await all.get("a")!(shelf); ${READ}`],
+  ["a list by its name", `${SHELF} const all = ["a", "b"].map(() => mark(shelf)); await Promise.all(all); ${READ}`],
+  ["a Promise of it", `${SHELF} await Promise.resolve(mark(shelf)); ${READ}`],
+  ["a wait for some time", `${SHELF} ${SLEEP} shelf.at = "c"; await sleep(1); ${READ}`],
+  ["a wait for a package, and for the language", `${SHELF} shelf.at = await loaded("a"); shelf.at += (await new Response("x").text()) + (await crypto.subtle.digest("SHA-512", new Uint8Array(1))).byteLength; ${READ}`],
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -644,11 +694,12 @@ describe.each([
   ["found", all("a member whose function is not found", FOUND, FOUND_NONE)],
   ["seen", all("where it comes from", SEEN, [])],
   ["not known", all("an object that comes from anywhere", NOT_KNOWN, [])],
+  ["left running", all("a call that is waited for, or gives no Promise", LEAVES, LEAVES_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
-    const using = `import { Bell, Count, later, laterWith, line, ring, type Desk } from "bells"; import { kick, sizeOf, wait } from "../lib/print"; import { shelfLines, summary } from "../lib/line"; import { beginAt, cardsOf, mine, titleOf } from "../lib/cards"; ${HEAD}`;
+    const using = `import { Bell, Count, later, laterWith, line, loaded, retried, ring, type Desk } from "bells"; import { kick, sizeOf, wait } from "../lib/print"; import { shelfLines, summary } from "../lib/line"; import { beginAt, cardsOf, mine, titleOf } from "../lib/cards"; ${HEAD}`;
     a = await app(`races-left-${which.replace(" ", "-")}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
     out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
   });
