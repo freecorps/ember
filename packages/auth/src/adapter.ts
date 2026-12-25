@@ -82,7 +82,7 @@ export type DOSqliteAdapterConfig = {
    * id is given twice (`idFloor`, and `jwksRowidFloor` for a kid that an emergency rotation deleted, #217).
    */
   rowidFloor?: (table: string) => number | null;
-  /** What a `create` waits for (the Auth DO: until its boot can answer `rowidFloor`); undefined: nothing. */
+  /** What a `create` and a delete wait for (the Auth DO: until its boot can answer `rowidFloor` and sees each delete); undefined: nothing. */
   ready?: () => Promise<void> | undefined;
   /**
    * The Auth DO's placement at N > 1 (`shards/placement.ts`, #217 c1); absent: none of it. `generateId` is the
@@ -483,10 +483,14 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
           return `rowid = (SELECT rowid FROM ${q(model)}${w.sql} LIMIT 1)`;
         };
 
+        const ready = async () => {
+          const wait = config.ready?.();
+          if (wait) await wait;
+        };
+
         const methods: CustomAdapter = {
           async create({ model, data }) {
-            const ready = config.ready?.();
-            if (ready) await ready;
+            await ready();
             const entries = Object.entries(data as Record<string, unknown>).filter(([, v]) => v !== undefined);
             // A `jwks` key with a text id gets the table's lowest rowid (#298): a version before #298 (a rollback) reads
             // the first `defaultFindManyLimit` rows (100 by default) by rowid, so it finds the newest key minted here.
@@ -589,10 +593,12 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
           },
           async delete({ model, modelKey = model, where }) {
             if (!where.length) return;
+            await ready();
             const w = whereSql(modelKey, where);
             await stamped(model, async (x) => x.exec(`DELETE FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)}`, w.params));
           },
           async deleteMany({ model, modelKey = model, where }) {
+            await ready();
             const w = whereSql(modelKey, where);
             // Rows this statement deleted, without FK cascades or triggers (`rowsWritten` counts those, and index
             // writes, too): `changes()`, or RETURNING with an executor that cannot report it. One DELETE either way:
@@ -609,6 +615,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             });
           },
           async consumeOne({ model, modelKey = model, where }) {
+            await ready();
             const w = whereSql(modelKey, where);
             const { rows } = await run(`DELETE FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)} RETURNING *`, w.params);
             return (rows[0] ?? null) as any;

@@ -11,12 +11,13 @@
  */
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { betterAuth } from "better-auth";
-import { toExpJWT } from "better-auth/plugins/jwt";
+import { jwt, toExpJWT } from "better-auth/plugins/jwt";
 import { organization } from "better-auth/plugins";
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify, type JSONWebKeySet } from "jose";
 import { describe, expect, it } from "vitest";
 import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adapter.ts";
 import { migrate, type SqlLike } from "../../src/ddl.ts";
+import { idFloorDDL } from "../../src/id-floor.ts";
 import { defineAuth, type AuthSession } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
 import { REGISTERED_CLAIMS } from "../../src/refresh/claims.ts";
@@ -1136,7 +1137,10 @@ describe("#298: more than 100 jwks rows", () => {
       const o = await outage();
       const last = ids(o.d).at(-1)!;
       expire(o.d, [last], 0);
+      const trigger = idFloorDDL({ advanced: { database: { generateId: "serial" } }, plugins: [jwt()] }).find((stmt) => stmt.startsWith("CREATE") && stmt.includes('ON "jwks"'))!;
+      idFloorDDL({ advanced: { database: { generateId: "serial" } }, plugins: [jwt()] }).filter((stmt) => stmt.startsWith("CREATE TABLE") || stmt === trigger).forEach((stmt) => o.d.store.sql.exec(stmt));
       expect(pass(o.d).recovered).toBeDefined();
+      expect(o.d.store.sql.exec(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'jwks' AND sql = ?`, trigger).toArray()).toHaveLength(1);
       expect(ids(o.d)).not.toContain(last);
       await o.d.rotate();
       expect(ids(o.d).at(-1)).toBe(String(Number(last) + 1));

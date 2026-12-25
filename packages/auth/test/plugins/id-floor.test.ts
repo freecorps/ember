@@ -93,6 +93,24 @@ it("a cascade: the rows that go with their user or their organization", async ()
   expect({ member: await top("member"), session: await top("session"), account: await top("account") }).toEqual({ member: was.member + 1, session: was.session + 1, account: was.account + 1 });
 });
 
+it("a signing key's kid is not the next one's, whatever deletes its row", async () => {
+  type A = { create(o: object): Promise<{ id: string }>; delete(o: object): Promise<void>; deleteMany(o: object): Promise<number> };
+  const add = () => adapter((a) => (a as unknown as A).create({ model: "jwks", data: { publicKey: "{}", privateKey: "x", createdAt: new Date(0), expiresAt: new Date(0) } })) as Promise<{ id: string }>;
+  const where = (id: string) => ({ model: "jwks", where: [{ field: "id", value: id }] });
+  let { id } = await add();
+  for (const del of [
+    () => sql(`DELETE FROM "jwks" WHERE "id" = ?`, Number(id)),
+    () => adapter((a) => (a as unknown as A).delete(where(id))),
+    () => adapter((a) => a.deleteMany(where(id))),
+  ]) {
+    await del();
+    const next = (await add()).id;
+    expect(Number(next)).toBe(Number(id) + 1);
+    id = next;
+  }
+  await sql(`DELETE FROM "jwks" WHERE "id" = ?`, Number(id));
+});
+
 it("a delete writes one row more, and only for the newest of the table", async () => {
   const people = [await person(), await person(), await person()];
   const written = (q: string, ...args: SqlStorageValue[]) => runInDurableObject(stub(), (_i, s) => {
@@ -158,20 +176,22 @@ it("a restore: the ids given since are not given again, and a start without one 
   }
 });
 
-describe("what a plugin creates in its `init`, which runs before the boot is over", () => {
+describe("what a plugin creates and deletes in its `init`, which runs before the boot is over", () => {
   /** An object of its own; `made`: the ids that the last start's `init` gave, one alone and one in a transaction. */
   const object = (name: string) => {
     const s = () => env.AUTH_TENANT_SERIAL.get(env.AUTH_TENANT_SERIAL.idFromName(name));
     const user = () => ({ model: "user", data: { name: "Synthetic", email: `init-${rnd()}@example.test`, emailVerified: false, createdAt: new Date(), updatedAt: new Date() } });
-    type A = { create(o: object): Promise<{ id: string }>; transaction<R>(fn: (a: A) => Promise<R>): Promise<R> };
+    type A = { create(o: object): Promise<{ id: string }>; delete(o: object): Promise<void>; deleteMany(o: object): Promise<number>; consumeOne(o: object): Promise<unknown>; transaction<R>(fn: (a: A) => Promise<R>): Promise<R> };
     let made: number[] = [];
     return {
       run: <R>(fn: (sql: SqlStorage) => R) => runInDurableObject(s(), (_i, state) => fn(state.storage.sql)),
-      async start(init = true): Promise<number[]> {
+      /** `del`: how its `init` deletes the user of this id first. */
+      async start(init = true, del?: readonly ["delete" | "deleteMany" | "consumeOne", number]): Promise<number[]> {
         await evictDurableObject(s()).catch(() => undefined);
         made = [];
         if (init) serialInit.run = async ({ adapter }) => {
           const a = adapter as A;
+          if (del) await a[del[0]]({ model: "user", where: [{ field: "id", value: String(del[1]) }] });
           made.push(Number((await a.create(user())).id));
           made.push(Number((await a.transaction((tx) => tx.create(user()))).id));
         };
@@ -198,6 +218,18 @@ describe("what a plugin creates in its `init`, which runs before the boot is ove
     generations.set("init-floor", "00000001");
     expect(await o.start()).toEqual([11 + GAP, 12 + GAP]);
     expect(await o.start(false)).toEqual([]);
+  });
+
+  it.each(["delete", "deleteMany", "consumeOne"] as const)("%s of the newest row, at the first start with the floors: its id is not given again", async (how) => {
+    const o = object(`init-${how}`);
+    generations.set(`init-${how}`, "00000000");
+    expect(await o.start()).toEqual([1, 2]);
+    await o.run((sql) => {
+      for (const t of sql.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '${ID_FLOOR_TABLE}%'`).toArray()) sql.exec(`DROP TRIGGER "${t.name}"`);
+      sql.exec(`DROP TABLE "${ID_FLOOR_TABLE}"`);
+      sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'id_floor'`);
+    });
+    expect(await o.start(true, [how, 2])).toEqual([3, 4]);
   });
 });
 

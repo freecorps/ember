@@ -61,14 +61,14 @@ const highestOf = (x: string) => `(SELECT MAX(${idOf("value")}) FROM json_each(C
 
 /**
  * The table and its triggers; none with text ids. Keyed by the model, which keeps its floor when its table gets another name
- * (`tbl`: the last one). `jwks` has no trigger: its recovery renames it, and whatever deletes a key keeps its id
- * (`JWKS_ID_FLOOR_META`).
+ * (`tbl`: the last one). The recovery of `jwks`, which moves rows out and deletes none, keeps their ids itself
+ * (`JWKS_ID_FLOOR_META`) and makes the table's triggers again.
  */
 export function idFloorDDL(options: BetterAuthOptions): string[] {
   if (!usesNumericIds(options)) return [];
   return [
     `CREATE TABLE IF NOT EXISTS "${ID_FLOOR_TABLE}" ("model" TEXT PRIMARY KEY, "tbl" TEXT NOT NULL, "id" INTEGER NOT NULL, "at" INTEGER NOT NULL) WITHOUT ROWID`,
-    ...tableSpecs(options).filter((t) => t.key !== "jwks").flatMap((t) => {
+    ...tableSpecs(options).flatMap((t) => {
       const name = q(`${ID_FLOOR_TABLE}_${t.key}`);
       return [
         `DROP TRIGGER IF EXISTS ${name}`,
@@ -164,7 +164,7 @@ export function bootIdFloors(sql: SqlLike, options: BetterAuthOptions, current: 
     if (!r || Number(r.at) >= next.steps) continue;
     const top = Math.max(Number(r.id), highest(sql, t.name));
     // Always an integer that JavaScript holds, with as much room again above it. (Two restores to one time from fields so
-    // high, 2^29 steps and for `GAP_MANY` 2^21, would go on from one place.)
+    // high, 2^28 steps and for `GAP_MANY` 2^20, would go on from one place.)
     const gap = Math.min((next.steps - Number(r.at)) * (MANY.has(t.key) ? GAP_MANY : GAP), Math.floor((Number.MAX_SAFE_INTEGER - top) / 2));
     sql.exec(`UPDATE "${ID_FLOOR_TABLE}" SET "id" = ?, "at" = ? WHERE "model" = ?`, top + gap, next.steps, t.key);
   }

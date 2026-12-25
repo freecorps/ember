@@ -645,6 +645,8 @@ What differs from Convex:
   for sessions and verifications, or a multiple of it. Ember sees a restore by a change of the object's bookmark, which
   Cloudflare does not document as a mark of one. It was seen to change without one too, with the same gap, and how often
   is not measured: do not keep these ids in a 32-bit column. Text ids, the default, are not affected.
+  **Before the upgrade of an app with integer ids**, check the columns and the code that keep one in 32 bits: at the first
+  start after it, the ids can go up by a large number at once (a bookmark's field above 100 is some 2 billion).
 - **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
   wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
   awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.
