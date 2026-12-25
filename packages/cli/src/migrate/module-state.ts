@@ -98,6 +98,8 @@ const SAYS = set("debug error fatal info log trace warn");
 const CHANGES = /^(Object\.(assign|definePropert(y|ies)|setPrototypeOf)|Reflect\.(set|deleteProperty|defineProperty|setPrototypeOf))$/;
 /** Functions of the language that make a new object of what they are given, or give it back. */
 const MAKES = /^(Object\.(freeze|seal|keys|values|entries|fromEntries)|Array(\.(from|of))?|JSON\.parse|structuredClone)$/;
+/** What a key of the platform may be made with, beside what `SAME_AGAIN` has: nothing that is drawn, nor what is of who asks. */
+const KEYING = /^(crypto\.subtle\.(deriveBits|deriveKey|digest|importKey)|TextEncoder|Uint8Array(\.from)?|atob)$/;
 const OF_FUNCTION = set("apply arguments bind call caller displayName length name prototype toString");
 /** `Object.prototype.hasOwnProperty.call(TABLE, name)`. */
 const ASKS = set("hasOwnProperty propertyIsEnumerable toString");
@@ -226,6 +228,7 @@ export class ModuleState {
     this.intoPackages = undefined;
     if (this.isMemo(d, init, refs)) return undefined;
     const copy = this.intoPackages;
+    if (this.isKeyOfEnv(d, init, refs)) return undefined;
     const written = refs.filter((r) => isTarget(r) && !this.isAtLoad(r, home));
     const once = written.length ? this.madeOnce(d, refs) : undefined;
     if (written.length && !once) return at(outer(written[0]!).parent, { copy });
@@ -441,6 +444,66 @@ export class ModuleState {
     if (!made || !this.isOneValue(made) || (by && !this.callsOf(by)?.every((c) => this.isAtLoad(c, {})))) return false;
     return (!init || this.isSteady(init, d)) && this.isSteady(made, d);
   }
+  /** `crypto.subtle.importKey`, `TextEncoder`: the platform's. */
+  private isKeying(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    const isSubtle = ts.isPropertyAccessExpression(x) && skipOuter(x.expression).getText() === "crypto.subtle" && this.isGlobal(x.expression);
+    return KEYING.test(x.getText()) && (isSubtle || this.isGlobal(x));
+  }
+  /**
+   * `if (kept?.secret !== secret) kept = { secret, key: derive() };`, and then `kept.key`: a key of the platform that is made of a variable
+   * of the environment alone, and kept with that. Who asks finds the one of the environment as it is, whoever asked first; and nothing
+   * can be written to a `CryptoKey`.
+   */
+  private isKeyOfEnv(d: ts.NamedDeclaration, init: ts.Expression | undefined, refs: readonly ts.Expression[]): boolean {
+    if (!ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || fnOf(d) || this.a.references.exposed(d) || (init && init.kind !== ts.SyntaxKind.NullKeyword && init.getText() !== "undefined")) return false;
+    const [write, ...more] = refs.filter((x) => isTarget(x));
+    const set = write && outer(write).parent;
+    if (!set || more.length || !ts.isBinaryExpression(set) || set.operatorToken.kind !== ts.SyntaxKind.EqualsToken || !ts.isExpressionStatement(set.parent)) return false;
+    const made = skipOuter(set.right);
+    const test = ts.isBlock(set.parent.parent) ? set.parent.parent.parent : set.parent.parent;
+    const f = fnOf(set);
+    if (!f || !ts.isIfStatement(test) || test.elseStatement || !ts.isObjectLiteralExpression(made) || fnOf(test) !== f) return false;
+    const isIt = (e: ts.Expression): boolean => refs.includes(skipOuter(e));
+    /** The member of what is kept that `e` reads. */
+    const read = (e: ts.Expression): string | undefined => ((x) => (ts.isPropertyAccessExpression(x) && isIt(x.expression) ? x.name.text : undefined))(skipOuter(e));
+    const isNone = (e: ts.Expression): boolean => {
+      const x = skipOuter(e);
+      return (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.ExclamationToken && isIt(x.operand)) || (ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken && isIt(x.left) && x.right.kind === ts.SyntaxKind.NullKeyword);
+    };
+    let asked = skipOuter(test.expression);
+    if (ts.isBinaryExpression(asked) && asked.operatorToken.kind === ts.SyntaxKind.BarBarToken && isNone(asked.left)) asked = skipOuter(asked.right);
+    if (!ts.isBinaryExpression(asked) || asked.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken) return false;
+    const name = read(asked.left);
+    const of = this.declared(asked.right);
+    if (name === undefined || !of || !ts.isVariableDeclaration(of) || !ts.isIdentifier(of.name) || !(of.parent.flags & ts.NodeFlags.Const) || !of.initializer || fnOf(of) !== f || !this.isVar(of.initializer)) return false;
+    const keys = new Set<string>();
+    for (const p of made.properties) {
+      const key = p.name && keyOf(p.name);
+      const value = ts.isShorthandPropertyAssignment(p) ? p.name : ts.isPropertyAssignment(p) ? p.initializer : undefined;
+      if (key === undefined || key === "__proto__" || !value || keys.has(key)) return false;
+      keys.add(key);
+      // (`{ secret }`: the name there is that of the member too.)
+      const d = ts.isShorthandPropertyAssignment(p) ? this.a.checker.getShorthandAssignmentValueSymbol(p)?.valueDeclaration : this.declared(value);
+      if (key === name ? d !== of : !this.givesKey(value) || !this.isSteadyIn(value, set, of)) return false;
+    }
+    return keys.has(name) && refs.every((x) => x === write || (fnOf(x) === f && ((x.pos >= test.expression.pos && x.end <= test.expression.end) || (x.pos >= test.end && isMember(outer(x).parent) && read(outer(x).parent as Member) !== undefined && !isTarget(outer(x).parent as Member)))));
+  }
+  /** Whether `e` is what `crypto.subtle.importKey(…)` or `deriveKey(…)` gives, by itself or by a function of the app. */
+  private givesKey(e: ts.Expression, seen: readonly ts.Node[] = []): boolean {
+    let x = skipOuter(e);
+    if (ts.isAwaitExpression(x)) x = skipOuter(x.expression);
+    if (ts.isIdentifier(x)) {
+      const d = this.a.declOf(x);
+      return !!d && ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && !!d.initializer && !!fnOf(d) && !this.a.references.isWritten(d) && !seen.includes(d) && this.givesKey(d.initializer, [...seen, d]);
+    }
+    if (!ts.isCallExpression(x)) return false;
+    if (this.isKeying(x.expression)) return /\.(importKey|deriveKey)$/.test(skipOuter(x.expression).getText());
+    const f = ts.isIdentifier(skipOuter(x.expression)) ? this.a.functionOf(x.expression) : undefined;
+    if (!f?.body || seen.includes(f) || (f as ts.FunctionDeclaration).asteriskToken) return false;
+    const all = ts.isBlock(f.body) ? this.a.returnsOf(f) : [f.body];
+    return all.length > 0 && all.every((y) => !!y && this.givesKey(y, [...seen, f]));
+  }
   /** Whether `e` makes a text, a number, `true` or `false`, by how it is written: `{ … } as unknown as number` has that type too. */
   private isOneValue(e: ts.Expression, seen: readonly ts.Node[] = []): boolean {
     const x = skipOuter(e);
@@ -471,15 +534,27 @@ export class ModuleState {
    * Whether a call of `f`, a function of the app that is given what is steady, gives the same each time, and does nothing else: it
    * writes only to what it makes, and names nothing around it that may be another later.
    */
-  private isSteadyFn(f: FnNode, by: ts.Node): boolean {
+  private isSteadyFn(f: FnNode, by: ts.Node, only?: ts.Declaration): boolean {
     // (`const len = () => name.length` is the same for what is kept beside it, by the same call, and not for what the module keeps.)
     const at = fnOf(by) ?? by.getSourceFile();
-    const key = [at, f].map((n) => `${n.getSourceFile().fileName}:${n.pos}-${n.end}`).join("|");
+    const key = [at, f, ...(only ? [only] : [])].map((n) => `${n.getSourceFile().fileName}:${n.pos}-${n.end}`).join("|");
     const hit = this.steadyFns.get(key);
     if (hit === false) this.intoPackages ??= this.intoPackagesOf.get(f);
     if (hit !== undefined) return hit;
-    if (!f.body || isAsync(f) || (f as ts.FunctionDeclaration).asteriskToken || ["toJSON", "toString", "valueOf"].some((k) => this.byName.has(k))) return false;
+    if (!f.body || (isAsync(f) && !only) || (f as ts.FunctionDeclaration).asteriskToken || ["toJSON", "toString", "valueOf"].some((k) => this.byName.has(k))) return false;
     this.steadyFns.set(key, true); // (one that calls itself)
+    const is = this.isSteadyIn(f, by, only) || (!only && this.isFilling(f, by));
+    // (What was asked meanwhile may have gone by this one.)
+    if (!is) for (const g of [...this.steadyFns.keys()].slice([...this.steadyFns.keys()].indexOf(key))) this.steadyFns.delete(g);
+    this.steadyFns.set(key, is);
+    if (!is) this.intoPackagesOf.set(f, this.intoPackages);
+    return is;
+  }
+  /**
+   * The same of `f`, a function, or an expression of one. `only`: it makes a key of the platform (`KEYING`), which is waited for, of this
+   * one variable around it, and of nothing else that a call has, nor by a package.
+   */
+  private isSteadyIn(f: ts.Node, by: ts.Node, only: ts.Declaration | undefined): boolean {
     const isNameOnly = (n: ts.Identifier): boolean => ((ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n.parent)) && n.parent.name === n) || (ts.isBindingElement(n.parent) && n.parent.propertyName === n) || ts.isBreakOrContinueStatement(n.parent) || ts.isLabeledStatement(n.parent);
     const isIn = (d: ts.Node): boolean => d.getSourceFile() === f.getSourceFile() && d.pos >= f.pos && d.end <= f.end;
     const isMine = (e: ts.Expression): boolean => {
@@ -489,7 +564,7 @@ export class ModuleState {
     };
     const isOk = (n: ts.Node): boolean => {
       if (ts.isTypeNode(n)) return true;
-      if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword || ts.isClassLike(n) || ts.isAwaitExpression(n) || ts.isYieldExpression(n) || ts.isTaggedTemplateExpression(n) || (ts.isForOfStatement(n) && !!n.awaitModifier)) return false;
+      if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword || ts.isClassLike(n) || (ts.isAwaitExpression(n) && !only) || ts.isYieldExpression(n) || ts.isTaggedTemplateExpression(n) || (ts.isForOfStatement(n) && !!n.awaitModifier)) return false;
       if (ts.isExpression(n) && isTarget(n)) {
         const x = skipOuter(n);
         const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
@@ -504,9 +579,10 @@ export class ModuleState {
         return (!!way || isMine(x.expression)) && (ts.isElementAccessExpression(x) ? isOk(x.argumentExpression) : x.name.text !== "__proto__");
       }
       if (ts.isRegularExpressionLiteral(n)) return true; // (made anew each time)
+      if (only && ts.isExpression(n) && this.isKeying(n)) return true;
       if (ts.isPropertyAccessExpression(n)) return this.isGlobal(n) ? SAME_AGAIN.test(n.getText()) && n.getText() !== "Math.random" : !this.a.references.isGetter(n) && isOk(n.expression);
       if (ts.isElementAccessExpression(n) && this.a.references.isGetter(n)) return false;
-      if (ts.isNewExpression(n)) return this.isGlobal(n.expression) && /^(Set|Map|Array|\w*Error)$/.test(n.expression.getText()) && (n.arguments ?? []).every(isOk);
+      if (ts.isNewExpression(n)) return ((only && this.isKeying(n.expression)) || (this.isGlobal(n.expression) && /^(Set|Map|Array|\w*Error)$/.test(n.expression.getText()))) && (n.arguments ?? []).every(isOk);
       if (ts.isCallExpression(n)) return isCall(n) && isAll(n);
       if (ts.isIdentifier(n)) return isNameOnly(n) || isName(n);
       return isAll(n);
@@ -514,13 +590,15 @@ export class ModuleState {
     const isAll = (n: ts.Node): boolean => !ts.forEachChild(n, (x) => !isOk(x));
     const isCall = (n: ts.CallExpression): boolean => {
       const callee = skipOuter(n.expression);
-      if (isFnNode(callee)) return true;
+      if (isFnNode(callee) || (only && this.isKeying(callee))) return true;
       // (`const { lends } = spec; lends()`, a parameter: any function.)
-      if (ts.isIdentifier(callee)) return !!this.a.functionOf(callee) || (this.isGlobal(callee) && (callee.text !== "structuredClone" || (n.arguments.length === 1 && !this.hasReplaced))) || (!!this.a.importOf(callee) && !this.isApps(callee));
+      if (ts.isIdentifier(callee)) return !!this.a.functionOf(callee) || (this.isGlobal(callee) && (callee.text !== "structuredClone" || (n.arguments.length === 1 && !this.hasReplaced))) || (!only && !!this.a.importOf(callee) && !this.isApps(callee));
       if (!ts.isPropertyAccessExpression(callee)) return false;
       if (this.isGlobal(callee)) return callee.getText() === "Object.assign" ? !!n.arguments[0] && (this.isFresh(n.arguments[0]) || isMine(n.arguments[0])) : !/^(Object\.(define\w+|setPrototypeOf|freeze|seal|preventExtensions)|Reflect\.(?!ownKeys|has|get)\w+)$/.test(callee.getText());
       const m = callee.name.text;
-      if (this.isOf(callee.expression, "language")) return ((PUTS.has(m) || SELF.has(m) || TAKES.has(m)) && isMine(callee.expression)) || ((LOOKS.has(m) || ONE.has(m) || LIST.has(m) || (BY_CALLBACK.has(m) && !["then", "catch", "finally"].includes(m)) || STEADY.has(m)) && !OF_FUNCTION.has(m) || m === "toString");
+      if (only && m === "charCodeAt" && this.isText(this.a.checker.getTypeAtLocation(callee.expression))) return true;
+      if (this.isOf(callee.expression, "language") && !(only && m === "encode")) return ((PUTS.has(m) || SELF.has(m) || TAKES.has(m)) && isMine(callee.expression)) || ((LOOKS.has(m) || ONE.has(m) || LIST.has(m) || (BY_CALLBACK.has(m) && !["then", "catch", "finally"].includes(m)) || STEADY.has(m)) && !OF_FUNCTION.has(m) || m === "toString");
+      if (only) return callee.name.text === "encode" && ts.isNewExpression(skipOuter(callee.expression)) && this.isKeying((skipOuter(callee.expression) as ts.NewExpression).expression);
       if (this.isPackages(callee) || this.isOf(callee.expression, "package")) return true;
       // (`RULES.reduce((sum, r) => sum + r.size(), 0)`: each that may be there. What it names is there as long as it is.)
       const all = this.a.callers.records.calledAt(callee) ?? this.a.callers.records.calledInReduce(callee);
@@ -531,23 +609,22 @@ export class ModuleState {
       if (n.text === "arguments") return false;
       const d = this.a.declOf(n);
       if (d && isIn(d)) return true;
-      return this.isGlobal(n) ? SAME_AGAIN.test(n.text) || n.text === "structuredClone" : this.isSteadyOther(n, d, by);
+      if (only && d && fnOf(d) && !this.a.functionOf(n)) return d === only;
+      if (only && this.isSteadyMade(n)) return false;
+      return this.isGlobal(n) ? SAME_AGAIN.test(n.text) || n.text === "structuredClone" : this.isSteadyOther(n, d, by, only);
     };
-    const is = isAll(f) || this.isFilling(f);
-    // (What was asked meanwhile may have gone by this one.)
-    if (!is) for (const g of [...this.steadyFns.keys()].slice([...this.steadyFns.keys()].indexOf(key))) this.steadyFns.delete(g);
-    this.steadyFns.set(key, is);
-    if (!is) this.intoPackagesOf.set(f, this.intoPackages);
-    return is;
+    return isFnNode(f) ? isAll(f) : isOk(f);
   }
-  /** `() => (size ??= …)`, where the text or the number that it keeps is the same whoever asks first (`isMemo`). */
-  private isFilling(f: FnNode): boolean {
+  /** `() => (size ??= …)`, where the text or the number that it keeps is the same whoever asks first (`isMemo`), and is there as long as `by`. */
+  private isFilling(f: FnNode, by: ts.Node): boolean {
     let d: ts.Declaration | undefined;
     const visit = (n: ts.Node): void => {
       if (!d && ts.isIdentifier(n) && isTarget(n)) d = this.a.declOf(n);
       if (!d) ts.forEachChild(n, visit);
     };
     if (f.body) visit(f.body);
+    const home = d && fnOf(d);
+    if (home && !(by.getSourceFile() === home.getSourceFile() && by.pos >= home.pos && by.end <= home.end)) return false;
     return !!d && ts.isVariableDeclaration(d) && this.isMemo(d, d.initializer && skipOuter(d.initializer), this.refsTo(d));
   }
   /**
@@ -592,9 +669,9 @@ export class ModuleState {
   /** By where what is kept is, and the function. */
   private readonly steadyFns = new Map<string, boolean>();
   /** A name of what is there before the call: a function that is steady, what a package exports or made, or plain data. */
-  private isSteadyOther(n: ts.Identifier, d: ts.Declaration | undefined, by: ts.Node): boolean {
+  private isSteadyOther(n: ts.Identifier, d: ts.Declaration | undefined, by: ts.Node, only?: ts.Declaration): boolean {
     const f = this.a.functionOf(n);
-    if (f && this.a.inProject(f)) return !!d && !this.a.references.isWritten(d as ts.NamedDeclaration) && this.isSteadyFn(f, by);
+    if (f && this.a.inProject(f)) return !!d && !this.a.references.isWritten(d as ts.NamedDeclaration) && this.isSteadyFn(f, by, only);
     return this.isSteadyMade(n) || this.isSteadyName(n, by) || (!!d && (this.isSteadyList(d) || this.isRegistry(d)));
   }
   /**
@@ -891,6 +968,8 @@ export class ModuleState {
     if (f === null) return; // (a class that takes nothing)
     // (`ops.go(kept)`, after `ops.go = …`.)
     if (f && isMember(callee) && !ts.isClassLike(f.parent) && this.isReplaced(callee.expression, callee)) return this.refuse(q, p);
+    // (`asJson(schema)`: it is given nothing of the call, so what it may leave there is the same whoever calls. What it answers may be shared.)
+    if (!f && !isLoad && !own && ts.isCallExpression(p) && p.arguments.length === 1 && !!a.importOf(callee) && !this.isApps(callee) && !this.isConvex(callee) && this.isMadeByPackage(x)) return to("");
     if (!f) return (isLoad && !this.isApps(callee)) || (this.isConvex(callee) && !isGivenToo) || h.isPackages || this.isPackagesAt(x, own) ? undefined : this.refuse(q, p);
     if (p.arguments!.slice(0, i).some(ts.isSpreadElement)) return this.refuse(q, p);
     for (const g of this.withOverrides(f, is?.more)) {
@@ -1597,6 +1676,56 @@ export class ModuleState {
       seen.add(init);
       x = skipOuter(init);
     }
+  }
+  /**
+   * The same through the app: `spec.schema`, where each call of `defineTool({ schema: strictObject({ … }) })` writes out what it gives,
+   * and `strict(fields)`, a function that gives back what the package made. By what is written, never by its type.
+   */
+  private isMadeByPackage(e: ts.Expression, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (depth > 8) return false;
+    if (this.isPackages(x)) return !this.isConvex(x);
+    const of = (y: ts.Expression): boolean => this.isMadeByPackage(y, depth + 1);
+    if (ts.isCallExpression(x)) {
+      const f = ts.isIdentifier(skipOuter(x.expression)) ? this.a.functionOf(x.expression) : undefined;
+      if (!f?.body || isAsync(f) || (f as ts.FunctionDeclaration).asteriskToken) return false;
+      const all = ts.isBlock(f.body) ? this.a.returnsOf(f) : [f.body];
+      return all.length > 0 && all.every((y) => !!y && of(y));
+    }
+    /** What each call gives for the parameter `z`; none, when it may be something else. */
+    const given = (z: ts.ParameterDeclaration): readonly ts.Expression[] => {
+      const i = z.dotDotDotToken || z.initializer || !isFnNode(z.parent) ? -1 : paramsOf(z.parent).indexOf(z);
+      const all = i < 0 ? [] : (this.callsOf(z.parent as FnNode) ?? []).map((c) => (c.arguments.slice(0, i + 1).some(ts.isSpreadElement) ? undefined : c.arguments[i]));
+      return all.every((y) => !!y) ? (all as ts.Expression[]) : [];
+    };
+    /** Whether each has it under `key`, in an object that is written there. */
+    const isUnder = (all: readonly ts.Expression[], key: string | undefined): boolean =>
+      key !== undefined && all.length > 0 && all.every((y) => {
+        const made = skipOuter(y);
+        if (!ts.isObjectLiteralExpression(made) || hasThis(made) || !made.properties.every((q) => !ts.isSpreadAssignment(q) && !ts.isAccessor(q) && keyOf(q.name) !== undefined)) return false;
+        const [one, ...more] = made.properties.filter((q) => keyOf(q.name!) === key);
+        return !!one && !more.length && (ts.isPropertyAssignment(one) ? of(one.initializer) : ts.isShorthandPropertyAssignment(one) && of(one.name));
+      });
+    /** The parameter `y` names, of which only members are read. */
+    const readOnly = (y: ts.Expression): readonly ts.Expression[] => {
+      const z = ts.isIdentifier(skipOuter(y)) ? this.a.declOf(skipOuter(y)) : undefined;
+      if (!z || !ts.isParameter(z) || !ts.isIdentifier(z.name) || this.a.references.isWritten(z)) return [];
+      const isRead = (r: ts.Expression): boolean => {
+        const p = outer(r).parent;
+        return (ts.isPropertyAccessExpression(p) && p.expression === outer(r) && !isTarget(p)) || ts.isSpreadAssignment(p) || (ts.isVariableDeclaration(p) && p.initializer === outer(r) && ts.isObjectBindingPattern(p.name));
+      };
+      return this.refsTo(z).every(isRead) ? given(z) : [];
+    };
+    if (ts.isPropertyAccessExpression(x)) return isUnder(readOnly(x.expression), x.name.text);
+    const d = ts.isIdentifier(x) ? (ts.isShorthandPropertyAssignment(x.parent) ? this.a.checker.getShorthandAssignmentValueSymbol(x.parent)?.valueDeclaration : this.a.declOf(x)) : undefined;
+    if (!d || !this.a.inProject(d) || this.a.references.isWritten(d)) return false;
+    if (ts.isParameter(d)) return ts.isIdentifier(d.name) && ((all) => all.length > 0 && all.every(of))(given(d));
+    if (ts.isVariableDeclaration(d)) return !!(d.parent.flags & ts.NodeFlags.Const) && ts.isIdentifier(d.name) && !!d.initializer && of(d.initializer);
+    if (!ts.isBindingElement(d) || d.dotDotDotToken || d.initializer || !ts.isIdentifier(d.name) || !ts.isObjectBindingPattern(d.parent)) return false;
+    const from = d.parent.parent;
+    const key = keyOf(d.propertyName ?? d.name);
+    if (ts.isParameter(from)) return isUnder(given(from), key);
+    return ts.isVariableDeclaration(from) && !!(from.parent.flags & ts.NodeFlags.Const) && !!from.initializer && isUnder(readOnly(from.initializer), key);
   }
   private isApps(e: ts.Expression): boolean {
     const d = this.a.declOf(ts.isPropertyAccessExpression(skipOuter(e)) ? (skipOuter(e) as ts.PropertyAccessExpression).name : skipOuter(e));
