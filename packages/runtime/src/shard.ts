@@ -10334,7 +10334,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.fileOp(shard, () => this.files.uploadTarget(id, token), false, true);
   }
 
-  async fileReady(shard: string, id: string, info: { size: number; etag: string | null; sha256?: string; key?: string }): Promise<FileResult<FileRow>> {
+  async fileReady(shard: string, id: string, info: { size: number; etag: string | null; sha256?: string; key?: string; contentType?: string }): Promise<FileResult<FileRow>> {
     return this.fileOp(shard, () => this.files.markReady(id, info, Date.now()), false, false, () => true);
   }
 

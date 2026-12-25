@@ -116,6 +116,7 @@ describe("ctx.storage in actions and HTTP actions", () => {
       args: { size: v.number(), sha256: v.string() },
       handler: async (ctx, { size, sha256 }) => ctx.storage.generateUploadUrl({ contentType: "text/plain", size, sha256 }),
     }),
+    uploadBare: action({ handler: async (ctx) => ctx.storage.generateUploadUrl() }),
     attach: mutation({ args: { name: v.string(), file: v.file() }, handler: (ctx, a) => ctx.db.insert("docs", a) }),
     /** The mutation side sees the same `_files`. */
     metaInQuery: query({ args: { id: v.file() }, handler: (ctx, { id }) => ctx.storage.getMetadata(id) }),
@@ -253,6 +254,34 @@ describe("ctx.storage in actions and HTTP actions", () => {
     expect((await put(second, "ok")).status).toBe(200);
     expect((await confirm(second)).status).toBe(200);
     expect(await t.action(api.files.read, { id: first.storageId })).toMatchObject({ text: "ok" });
+  });
+
+  it("an upload that is refused leaves the object that another file uses, and takes its own", async () => {
+    using t = emberTest({ schema, modules: { files } });
+    const refused = async (size: number) => {
+      const tk = await t.action(api.files.uploadHashed, { size, sha256: await sha256("ok") });
+      return { tk, confirm: () => t.fetch("/api/storage/confirm", { method: "POST", body: JSON.stringify({ shard: tk.shard, storageId: tk.storageId, token: tk.token }) }) };
+    };
+    const other = await refused(3);
+    const id = await t.action(api.files.store, { text: "ok" });
+    const answer = await other.confirm();
+    expect([answer.status, await answer.json()]).toMatchObject([400, { error: { code: "size_mismatch" } }]);
+    expect(await t.action(api.files.meta, { id: other.tk.storageId })).toBeNull();
+    expect(await t.action(api.files.read, { id })).toMatchObject({ text: "ok" });
+    await t.action(api.files.remove, { id });
+    expect(await t.action(api.files.read, { id })).toBeNull();
+  });
+
+  it("two uploads of the same bytes each have the type that they were sent with", async () => {
+    using t = emberTest({ schema, modules: { files } });
+    const types = [];
+    for (const type of ["image/png", "text/plain"]) {
+      const tk = await t.action(api.files.uploadBare, {});
+      expect((await t.fetch(tk.url!, { method: "PUT", body: "same", headers: { "content-type": type } })).status).toBe(200);
+      expect((await t.fetch("/api/storage/confirm", { method: "POST", body: JSON.stringify({ shard: tk.shard, storageId: tk.storageId, token: tk.token }) })).status).toBe(200);
+      types.push((await t.action(api.files.meta, { id: tk.storageId }))?.contentType, (await t.action(api.files.read, { id: tk.storageId }))?.contentType);
+    }
+    expect(types).toEqual(["image/png", "image/png", "text/plain", "text/plain"]);
   });
 
   it("HTTP actions get ctx.storage too", async () => {
