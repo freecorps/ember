@@ -7,11 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { importPlaceKey, shardOf } from "../../src/routing.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { ORIGIN, password, rnd, until } from "./helpers.ts";
-import { SUBS_PLACE_KEY, SUBS_SHARDS, subsFour, subsOne } from "./subscriptions-world.ts";
+import { SUBS_PLACE_KEY, SUBS_SHARDS, subsFour, subsOne, subsSerial } from "./subscriptions-world.ts";
 
 type Row = Record<string, unknown>;
 /** What `getCurrentBookmark` says of every object: so many generations on (never back: the tests share the Auth objects), and whether it can be read. */
-const bookmark = { by: 0, readable: true };
+const bookmark = { by: 0, readable: true, silent: false };
 let patched = false;
 async function patchBookmarks(any: DurableObjectStub) {
   if (patched) return;
@@ -19,6 +19,7 @@ async function patchBookmarks(any: DurableObjectStub) {
     const proto = Object.getPrototypeOf(s.storage) as { getCurrentBookmark(): Promise<string> };
     const real = proto.getCurrentBookmark;
     proto.getCurrentBookmark = async function (this: unknown) {
+      if (bookmark.silent) return new Promise(() => {});
       if (!bookmark.readable) throw new Error("injected: no bookmark");
       const { by } = bookmark;
       return (await real.call(this)).replace(/^[0-9a-f]+/i, (g) => (parseInt(g, 16) + by).toString(16).padStart(g.length, "0"));
@@ -27,7 +28,7 @@ async function patchBookmarks(any: DurableObjectStub) {
   });
 }
 afterEach(() => {
-  bookmark.readable = true;
+  Object.assign(bookmark, { readable: true, silent: false });
   vi.restoreAllMocks();
 });
 
@@ -120,6 +121,10 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
     const [bea, cid] = [await w.join(), await w.join()];
     await until(() => members(w.org), (m) => m.length === 3, 15_000);
     await sent(w.home, w.org);
+    const other = (await call("/organization/create", w.token, { name: "Other", slug: `rest-${rnd()}` })).id as string;
+    expect(homeOf(other)).toBe(homeOf(w.org));
+    await until(() => members(other), (m) => m.length === 1, 15_000);
+    await sent(w.home, other);
     const p = await point(w.home);
     const dan = await w.join();
     await until(() => members(w.org), (m) => m.includes(dan), 15_000);
@@ -127,7 +132,7 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     await restore(w.home, p, readable);
-    return { ...w, bea, cid, dan };
+    return { ...w, bea, cid, dan, other };
   }
 
   it("after a restore the organization's shard has the Auth object's rows again, by itself, and then every change", async () => {
@@ -154,11 +159,43 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
     expect(await until(() => members(w.org), (m) => !m.includes(w.dan) && !m.includes(w.bea), 15_000)).toEqual([w.owner, w.cid].sort());
     await sent(w.home, w.org);
     const before = await kept(w.home);
+    // It is read again at the next turn, in the same start.
     bookmark.readable = true;
-    await evictDurableObject(w.home);
-    await w.home.replicaStatus();
+    await w.leave(w.cid);
     const after = await until(() => kept(w.home), (k) => k.generation !== before.generation && k.resync > before.resync, 15_000);
     expect([after.generation !== before.generation, after.resync > before.resync]).toEqual([true, true]);
+    expect(await until(() => members(w.org), (m) => !m.includes(w.cid), 15_000)).toEqual([w.owner]);
+  }, 60_000);
+
+  it("that cannot be read, and other organizations' changes take the numbers past the shard's mark: the removal is not lost", async () => {
+    const w = await restored(false);
+    // In one burst: a member of this organization leaves, and another organization's rows change 40 times.
+    await runInDurableObject(w.home, async (_i, s) => {
+      const { sql } = s.storage;
+      s.storage.transactionSync(() => {
+        sql.exec(`DELETE FROM "member" WHERE "userId" = ? AND "organizationId" = ?`, w.bea, w.org);
+        for (let i = 0; i < 40; i++) sql.exec(`UPDATE "organization" SET "name" = ? WHERE "id" = ?`, `n${i}`, w.other);
+      });
+      await s.storage.setAlarm(Date.now());
+    });
+    expect(await until(() => members(w.org), (m) => !m.includes(w.bea) && !m.includes(w.dan), 15_000)).toEqual([w.owner, w.cid].sort());
+  }, 60_000);
+
+  it("a bookmark that never comes does not hold the object's start", async () => {
+    const w = await restored();
+    // (The restore has stopped it: the next call starts it.)
+    bookmark.silent = true;
+    const at = Date.now();
+    await w.home.replicaStatus();
+    expect(Date.now() - at).toBeLessThan(15_000);
+    // The generation it keeps is still the old one, so the move is seen once the bookmark comes.
+    const before = (await kept(w.home)).generation;
+    await w.leave(w.bea);
+    expect(await until(() => members(w.org), (m) => !m.includes(w.bea), 30_000)).toEqual([w.owner, w.cid].sort());
+    expect((await kept(w.home)).generation).toBe(before);
+    bookmark.silent = false;
+    await w.leave(w.cid);
+    expect((await until(() => kept(w.home), (k) => k.generation !== before, 15_000)).generation).not.toBe(before);
   }, 60_000);
 
   it("with no restore, no start asks for a resync", async () => {
@@ -174,3 +211,19 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
     expect(await kept(w.home)).toEqual(before);
   }, 60_000);
 });
+
+it("integer ids: a bookmark that never comes does not hold the start, and the ids go up as after a restore", async () => {
+  const home = env.AUTH_SUBS_SERIAL.get(env.AUTH_SUBS_SERIAL.idFromName("auth"));
+  const signUp = async () => {
+    const res = (await subsSerial.fetch(new Request(`${ORIGIN}/api/auth/sign-up/email`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN }, body: JSON.stringify({ email: `rest-${rnd()}@example.test`, password, name: "Synthetic" }) }), env as never))!;
+    return Number(((await res.json()) as { user: { id: string } }).user.id);
+  };
+  const first = await signUp();
+  expect((await signUp()) - first).toBe(1);
+  await patchBookmarks(home);
+  bookmark.silent = true;
+  await evictDurableObject(home);
+  const at = Date.now();
+  expect((await signUp()) - first).toBeGreaterThan(2 ** 24);
+  expect(Date.now() - at).toBeLessThan(15_000);
+}, 60_000);
