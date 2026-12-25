@@ -316,6 +316,57 @@ export function cmdRecord(sql: Sql, target: number, sent: readonly CmdRow[], ans
   return ended;
 }
 
+/** §4.3: the wait after a failed call or a `retry`: 1 s, doubling, capped at 5 minutes. */
+export const cmdBackoff = (attempts: number, base = AUTH_COMMANDS_BACKOFF_BASE_MS, max = AUTH_COMMANDS_BACKOFF_MAX_MS): number => Math.min(base * 2 ** Math.max(0, attempts - 1), max);
+
+/** §6.1: the log line of a command that failed and has no `onComplete`. */
+export const cmdFailedLine = (row: CmdRow, e: { code: string; message: string }): string =>
+  `ember: AuthCommandFailed: ${e.code}: ${e.message} (command ${row.id}, authCommands.${row.model}.${row.op}, no onComplete)`;
+
+/** What sends a pair's rows (the shard's, or a test's). */
+export interface CmdSendHost extends CmdRecordHost {
+  batch?: number;
+  /** Default `AUTH_COMMANDS_TIMEOUT_MS`. `Infinity`: no timer (a test with fake ones). */
+  timeoutMs?: number;
+  /** `applyCommands(source, rows)` of Auth shard `target`. What it throws is why the call failed. */
+  apply(target: number, rows: AuthCommandSend[]): Promise<unknown>;
+}
+
+/**
+ * §4.3: one pair's call. Its first rows go to the Auth shard as one `applyCommands(source, rows)`; the answer is recorded in
+ * one transaction (`cmdRecord`). A call that throws, times out or answers what the rows cannot be matched with is a failed
+ * call: nothing is recorded, the pair backs off, and the same rows go again (the Auth shard answers the ones it applied from
+ * `seen`, §5). An answer that comes after the timeout is dropped.
+ */
+export async function cmdSendPair(sql: Sql & Pick<SqlDriver, "transaction">, target: number, host: CmdSendHost): Promise<void> {
+  const rows = cmdBatch(sql, target, host.batch ?? AUTH_COMMANDS_BATCH);
+  if (!rows.length) return;
+  const timeoutMs = host.timeoutMs ?? AUTH_COMMANDS_TIMEOUT_MS;
+  let answers: unknown;
+  let failure: string | null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const call = host.apply(target, rows.map(cmdSend));
+    // The call may still answer after the timeout: dropped, never unhandled.
+    call.catch(() => {});
+    const late = new Promise<never>((_, reject) => {
+      if (timeoutMs !== Infinity) timer = setTimeout(() => reject(new Error(`applyCommands: no answer within ${timeoutMs} ms`)), timeoutMs);
+    });
+    answers = await Promise.race([call, late]);
+    failure = cmdCheckAnswer(rows, answers, host.shards);
+  } catch (e) {
+    failure = e instanceof Error ? e.message : String(e);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  if (failure !== null) {
+    const why = failure;
+    sql.transaction(() => cmdCallFailed(sql, target, why, Date.now(), host.backoff));
+    return;
+  }
+  sql.transaction(() => cmdRecord(sql, target, rows, answers as AuthCommandAnswer[], Date.now(), host));
+}
+
 /** A failed call (an error, a timeout, an answer refused): the pair backs off; its head is failing since the first. */
 export function cmdCallFailed(sql: Sql, target: number, error: string, now: number, backoff: (attempts: number) => number): number {
   const prev = sql.exec(`SELECT "attempts" FROM "_ember_auth_cmd_pairs" WHERE "target" = ?`, target).rows[0];

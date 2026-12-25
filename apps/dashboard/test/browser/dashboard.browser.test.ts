@@ -442,6 +442,54 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     await org.close();
   });
 
+  it("data: a table waits for its schema: never read-only on the way, its rows asked for once; an internal one does not wait", async () => {
+    const isTables = (u: URL) => u.pathname === "/api/data" && !u.searchParams.has("table");
+    const isSchema = (u: URL) => u.pathname === "/api/schema";
+    /** Opens `table` with the answers of `held` held back, until `let go`. */
+    const wait = async (table: string, held: (u: URL) => boolean) => {
+      const { page, problems, close } = await open("#/p/chat/prod/health");
+      const asked: string[] = [];
+      let go = () => {};
+      const gone = new Promise<void>((r) => (go = r));
+      let met = () => {};
+      const asks = new Promise<void>((r) => (met = r));
+      await page.route(held, async (route) => (met(), await gone, route.continue()));
+      page.on("request", (r) => {
+        const u = new URL(r.url());
+        if (u.searchParams.get("table") === table) asked.push(u.pathname);
+      });
+      await page.goto(`${origin}/#/p/chat/prod/data/global%3Amain/${table}`);
+      await asks;
+      return { page, asked, go, rows: page.getByRole("table", { name: `${table} rows` }), done: async () => (expect(problems).toEqual([]), await close()) };
+    };
+    for (const held of [isSchema, isTables]) {
+      const { page, asked, go, rows, done } = await wait("messages", held);
+      // The other answer is there, and the page has had the time to ask for rows with it.
+      if (held === isSchema) await page.getByRole("navigation", { name: "Tables" }).getByRole("button", { name: /messages/ }).waitFor();
+      await page.waitForTimeout(300);
+      expect([asked, await rows.count(), await page.getByText("read-only", { exact: true }).count()]).toEqual([[], 0, 0]);
+      await page.locator(".table-view").getByRole("status").waitFor();
+      go();
+      await rows.waitFor();
+      expect(await rows.getByRole("checkbox").count()).toBeGreaterThan(0);
+      expect(asked).toHaveLength(1);
+      await done();
+    }
+    const internal = await wait("_jobs", isSchema);
+    await internal.rows.waitFor();
+    expect(internal.asked).toHaveLength(1);
+    internal.go();
+    await internal.done();
+    // A schema that fails: the rows by their id, read-only, below the error.
+    const failed = await open("#/p/chat/prod/health");
+    await failed.page.route(isSchema, (route) => route.fulfill({ status: 500, contentType: "application/json", body: '{"ok":false,"error":{"code":"internal","message":"no schema today"}}' }));
+    await failed.page.goto(`${origin}/#/p/chat/prod/data/global%3Amain/messages`);
+    await failed.page.getByRole("table", { name: "messages rows" }).waitFor();
+    expect(await failed.page.getByText("no schema today").count()).toBe(1);
+    expect(await failed.page.getByText("read-only", { exact: true }).count()).toBe(1);
+    await failed.close();
+  });
+
   it("data v2: open by _id, links of v.id() and v.file() fields, range bounds, full-text search, bulk delete (typed on prod), auto-refresh", async () => {
     const { page, problems, close } = await open("#/p/chat/prod/data/global%3Amain/messages");
     const t = page.getByRole("table", { name: "messages rows" });

@@ -1,0 +1,398 @@
+// @vitest-environment happy-dom
+/** `@freecorps/ember-auth/react`: the token that a page came with, then the session's own. */
+import { act, cleanup, render } from "@testing-library/react";
+import { createAuthClient } from "better-auth/react";
+import { createElement, StrictMode, useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { renderToString } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EmberAuthProvider, useBetterAuthToken, type BetterAuthReactClient, type BetterAuthToken } from "../../src/react.ts";
+
+type Session = { data: { session: Record<string, unknown>; user: Record<string, unknown> } | null; isPending: boolean; error?: { status?: number } | null };
+const session = (id: string, more: { session?: object; user?: object } = {}): Session => ({ data: { session: { id, userId: "u", ...more.session }, user: { id: "u", ...more.user } }, isPending: false });
+const NONE: Session = { data: null, isPending: false };
+const PENDING: Session = { data: null, isPending: true };
+/** The server could not say; `status` undefined: no network. */
+const failed = (status?: number): Session => ({ data: null, isPending: false, error: status === undefined ? {} : { status } });
+let made = 0;
+const jwt = (sid: string, seconds = 300) => `h.${btoa(JSON.stringify({ sid, n: ++made, exp: Math.floor(Date.now() / 1000) + seconds })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "")}.s`;
+
+/** Better Auth's React client, with its answers to `/token`. */
+function fake(first: Session = PENDING) {
+  let now = first;
+  const listeners = new Set<() => void>();
+  const answers: ((query: unknown) => unknown)[] = [];
+  const asked: unknown[] = [];
+  const redirects: unknown[] = [];
+  const signals = new Set<() => void>();
+  const notify = vi.fn((_signal: string) => signals.forEach((l) => l()));
+  const client: BetterAuthReactClient = {
+    $store: { notify, atoms: { $sessionSignal: { listen: (l: () => void) => (signals.add(l), () => void signals.delete(l)) } } },
+    useSession: () =>
+      useSyncExternalStore(
+        (l) => (listeners.add(l), () => void listeners.delete(l)),
+        () => now,
+        () => PENDING,
+      ),
+    async $fetch(path, options) {
+      redirects.push(options?.redirect);
+      asked.push(options?.query ? [path, options.query] : path);
+      return (await (answers.shift() ?? (() => ({ data: { token: jwt("s1") } })))(options?.query)) as { data?: unknown };
+    },
+  };
+  return { client, asked, redirects, answers, signals, notify, signal: () => act(() => notify("$sessionSignal")), set: (s: Session) => act(() => ((now = s), listeners.forEach((l) => l()))) };
+}
+
+let seen: BetterAuthToken[] = [];
+const last = () => seen.at(-1)!;
+function Probe({ auth, token }: { auth: BetterAuthReactClient; token?: string | null }): ReactNode {
+  const state = useBetterAuthToken(auth, token);
+  seen.push(state);
+  return `${state.isLoading ? "loading" : state.isAuthenticated ? "in" : "out"}`;
+}
+afterEach(() => {
+  cleanup();
+  seen = [];
+  vi.useRealTimers();
+});
+
+describe("useBetterAuthToken", () => {
+  it("starts signed in from the page's token, as the server rendered it, and asks for none while it lasts", async () => {
+    const auth = fake();
+    const token = jwt("s1");
+    expect(renderToString(createElement(Probe, { auth: auth.client, token }))).toBe("in");
+    render(createElement(Probe, { auth: auth.client, token }));
+    expect(seen.every((s) => s.isAuthenticated && !s.isLoading)).toBe(true);
+    const source = last().fetchToken;
+    expect(await source()).toBe(token);
+    expect(last().sessionId).toBe("s1");
+    // The session itself, loaded: the same source, so the client does not start again.
+    auth.set(session("s1", { session: { expiresAt: 1 } }));
+    auth.set(session("s1", { session: { expiresAt: 2, updatedAt: 3 } }));
+    expect(last().fetchToken).toBe(source);
+    expect(await source()).toBe(token);
+    expect(auth.asked).toEqual([]);
+  });
+
+  it("`/token` follows no redirect, a fresh one neither: another address gets no question and gives no token (#731)", async () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client }));
+    auth.set(session("s1"));
+    await last().fetchToken();
+    await last().fetchToken({ fresh: true });
+    expect(auth.asked).toHaveLength(2);
+    expect(auth.redirects).toEqual(["manual", "manual"]);
+  });
+
+  it("the page's token is over with the first answer about the session: a sign-out is not undone by the next question", async () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: jwt("s1") }));
+    auth.set(session("s1"));
+    auth.set(NONE);
+    expect(last()).toMatchObject({ isLoading: false, isAuthenticated: false });
+    // (Better Auth asks again when the window has the focus: no data, and pending.)
+    auth.set(PENDING);
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+    auth.set(NONE);
+    expect(seen.slice(-3).some((s) => s.isAuthenticated)).toBe(false);
+  });
+
+  it("a page's token whose session has ended is not used after the first answer either", () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: jwt("s1") }));
+    auth.set(NONE);
+    auth.set(PENDING);
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+  });
+
+  it("without one it waits for the session, then asks once for all who want it", async () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client }));
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+    auth.set(session("s1"));
+    expect(last()).toMatchObject({ isLoading: false, isAuthenticated: true });
+    const [a, b] = await Promise.all([last().fetchToken(), last().fetchToken()]);
+    expect([a === b, await last().fetchToken(), auth.asked]).toEqual([true, a, ["/token"]]);
+  });
+
+  it("asks again when the token is about to end, and when the server refused it", async () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: jwt("s1", 20) }));
+    const second = await last().fetchToken();
+    expect(auth.asked).toEqual(["/token"]);
+    const third = await last().fetchToken({ fresh: true });
+    expect(auth.asked).toEqual(["/token", ["/token", { disableCookieCache: true }]]);
+    expect([second === third, await last().fetchToken()]).toEqual([false, third]);
+  });
+
+  it("a plain answer that comes after a fresh one does not replace it", async () => {
+    const auth = fake(session("s1"));
+    render(createElement(Probe, { auth: auth.client }));
+    const [old, fresh] = [jwt("s1"), jwt("s1")];
+    let answer!: (x: unknown) => void;
+    auth.answers.push(() => new Promise((r) => (answer = r)), () => ({ data: { token: fresh } }));
+    const plain = last().fetchToken();
+    expect(await last().fetchToken({ fresh: true })).toBe(fresh);
+    answer({ data: { token: old } });
+    await plain;
+    expect(await last().fetchToken()).toBe(fresh);
+  });
+
+  it.each([[500], [503], [429], [undefined]])("a first answer that says nothing of the session (%s) is none: the page's token stays, and an answer ends it", async (status) => {
+    const auth = fake();
+    const token = jwt("s1");
+    render(createElement(Probe, { auth: auth.client, token }));
+    const source = last().fetchToken;
+    for (const s of [failed(status), PENDING, failed(status)]) {
+      auth.set(s);
+      expect(last()).toMatchObject({ isLoading: false, isAuthenticated: true, fetchToken: source });
+    }
+    expect(await source()).toBe(token);
+    auth.set(session("s1"));
+    expect(last().fetchToken).toBe(source);
+    auth.set(NONE);
+    expect(last().isAuthenticated).toBe(false);
+  });
+
+  it("a 401 is an answer: nobody", () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: jwt("s1") }));
+    auth.set(failed(401));
+    auth.set(PENDING);
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+  });
+
+  it("a sign-out before the first answer ends the page's token, also when no answer comes after it", () => {
+    const auth = fake();
+    const { unmount } = render(createElement(Probe, { auth: auth.client, token: jwt("s1") }));
+    auth.signal();
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+    auth.set(failed(503));
+    expect(last()).toMatchObject({ isLoading: false, isAuthenticated: false });
+    auth.set(PENDING);
+    expect(last().isAuthenticated).toBe(false);
+    unmount();
+    expect(auth.signals.size).toBe(0);
+  });
+
+  it("a page's token of another session is dropped when the session is here", async () => {
+    const auth = fake();
+    const token = jwt("s1");
+    render(createElement(Probe, { auth: auth.client, token }));
+    const source = last().fetchToken;
+    auth.set(session("s2"));
+    expect(last().fetchToken).not.toBe(source);
+    const mine = jwt("s2");
+    auth.answers.push(() => ({ data: { token: mine } }));
+    expect(await last().fetchToken()).toBe(mine);
+  });
+
+  it("nor is it used when the session was known before the page's token came", async () => {
+    const auth = fake(session("s2"));
+    render(createElement(Probe, { auth: auth.client, token: jwt("s1") }));
+    const mine = jwt("s2");
+    auth.answers.push(() => ({ data: { token: mine } }));
+    expect(await last().fetchToken()).toBe(mine);
+  });
+
+  it("an answer for another session is not taken: Better Auth is asked whose the cookie is now", async () => {
+    const auth = fake(session("s1"));
+    render(createElement(Probe, { auth: auth.client }));
+    auth.answers.push(() => ({ data: { token: jwt("s2") } }), () => ({ data: { token: "h.e30.s" } }));
+    await act(() => expect(last().fetchToken()).rejects.toThrow("another session"));
+    expect(auth.notify.mock.calls).toEqual([["$sessionSignal"]]);
+    // (And it was not kept. A token that does not say its session is taken as it is.)
+    expect(await last().fetchToken()).toBe("h.e30.s");
+  });
+
+  it("a page's token that does not say its session takes the next one, whatever session that names", async () => {
+    const payload = btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 300 })).replace(/=/g, "");
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client, token: `h.${payload}.s` }));
+    expect([last().isAuthenticated, last().sessionId]).toEqual([true, undefined]);
+    const next = jwt("s1");
+    auth.answers.push(() => ({ data: { token: next } }));
+    expect(await last().fetchToken({ fresh: true })).toBe(next);
+    expect(auth.notify).not.toHaveBeenCalled();
+  });
+
+  it("a session does not wait for the token that another one asked for", async () => {
+    const auth = fake(session("s1"));
+    render(createElement(Probe, { auth: auth.client }));
+    let first!: (answer: unknown) => void;
+    auth.answers.push(() => new Promise((r) => (first = r)));
+    const theirs = last().fetchToken();
+    auth.set(session("s2"));
+    const mine = jwt("s2");
+    auth.answers.push(() => ({ data: { token: mine } }));
+    expect(await last().fetchToken()).toBe(mine);
+    first({ data: { token: jwt("s1") } });
+    await theirs;
+    expect(await last().fetchToken()).toBe(mine);
+  });
+
+  it("another organization is another token; the session's times are not", async () => {
+    const auth = fake(session("s1", { session: { activeOrganizationId: "a" } }));
+    render(createElement(Probe, { auth: auth.client }));
+    const source = last().fetchToken;
+    const token = await source();
+    auth.set(session("s1", { session: { activeOrganizationId: "b" } }));
+    expect(last().fetchToken).not.toBe(source);
+    expect(last().sessionId).toBe("s1");
+    expect(await last().fetchToken()).not.toBe(token);
+  });
+
+  it("`sessionId` changes with `fetchToken`, never before it, and there is none once signed out", () => {
+    const auth = fake(session("s1"));
+    render(createElement(Probe, { auth: auth.client }));
+    const first = last();
+    auth.set(session("s2"));
+    // (Every pass counts, also one that React drops: a memo made in it stays.)
+    expect(seen.filter((s) => s.fetchToken === first.fetchToken).map((s) => s.sessionId)).not.toContain("s2");
+    expect(last().sessionId).toBe("s2");
+    auth.set(NONE);
+    expect(last().sessionId).toBeUndefined();
+  });
+
+  it("signed out: nobody, and a component mounted later does not start from the page's token again", () => {
+    const auth = fake();
+    const token = jwt("s1");
+    const { unmount } = render(createElement(Probe, { auth: auth.client, token }));
+    auth.set(NONE);
+    expect(last()).toMatchObject({ isLoading: false, isAuthenticated: false });
+    unmount();
+    auth.set(PENDING);
+    render(createElement(Probe, { auth: auth.client, token }));
+    expect(last()).toMatchObject({ isLoading: true, isAuthenticated: false });
+  });
+
+  it("a session that ended gives null; a server that could not say, an error without the answer's text", async () => {
+    const auth = fake(session("s1"));
+    render(createElement(Probe, { auth: auth.client }));
+    auth.answers.push(() => ({ data: null, error: { status: 401 } }), () => ({ data: null, error: { status: 503, message: "s3cret" } }), () => ({ data: {} }));
+    expect(await last().fetchToken()).toBeNull();
+    await expect(last().fetchToken()).rejects.toThrow(/^auth: \/token answered 503$/);
+    await expect(last().fetchToken()).rejects.toThrow(/^auth: \/token gave no token$/);
+  });
+});
+
+describe("EmberAuthProvider", () => {
+  const log: string[] = [];
+  const target = () => ({ setAuth: vi.fn((_: unknown) => void log.push("setAuth")), clearAuth: vi.fn(() => void log.push("clearAuth")) });
+  function Child() {
+    useEffect(() => void log.push("child"), []);
+    return null;
+  }
+  afterEach(() => void (log.length = 0));
+
+  it.each([false, true])("the client has the token before the children subscribe, and gets a source once for a session (StrictMode: %s)", (strict) => {
+    const auth = fake();
+    const client = target();
+    const tree = createElement(EmberAuthProvider, { client, authClient: auth.client, initialToken: jwt("s1") }, createElement(Child));
+    render(strict ? createElement(StrictMode, null, tree) : tree);
+    expect(log.slice(0, 2)).toEqual(["setAuth", "child"]);
+    auth.set(session("s1"));
+    expect(client.setAuth).toHaveBeenCalledTimes(1);
+    auth.set(session("s2"));
+    expect(client.setAuth).toHaveBeenCalledTimes(2);
+    auth.set(NONE);
+    expect(client.clearAuth).toHaveBeenCalledTimes(1);
+    auth.set(session("s2"));
+    expect(client.setAuth).toHaveBeenCalledTimes(3);
+  });
+
+  it("a client that had a source has none while it is not known who is signed in", () => {
+    const auth = fake();
+    const client = target();
+    render(createElement(EmberAuthProvider, { client, authClient: auth.client, initialToken: jwt("s1") }));
+    // Signed out, and the session's next answer never comes.
+    auth.signal();
+    expect(client.clearAuth).toHaveBeenCalledTimes(1);
+    auth.set(NONE);
+    expect(client.clearAuth).toHaveBeenCalledTimes(1);
+    auth.set(session("s2"));
+    expect(client.setAuth).toHaveBeenCalledTimes(2);
+  });
+
+  it("a server that could not say leaves the client as it is", () => {
+    const auth = fake();
+    const client = target();
+    render(createElement(EmberAuthProvider, { client, authClient: auth.client, initialToken: jwt("s1") }));
+    auth.set(failed(503));
+    auth.set(PENDING);
+    auth.set(session("s1"));
+    expect([client.setAuth.mock.calls.length, client.clearAuth.mock.calls.length]).toEqual([1, 0]);
+  });
+
+  it("leaves the client alone while nobody knows, and when nobody was ever signed in", () => {
+    const auth = fake();
+    render(createElement(EmberAuthProvider, { client: target(), authClient: auth.client }, createElement(Child)));
+    auth.set(NONE);
+    expect(log).toEqual(["child"]);
+  });
+
+  describe("a signal whose question ends in a 5xx, with Better Auth's own client", () => {
+    /** Signed in, with the client's calls answered by `on`. */
+    async function signedIn(on: Record<string, () => Response>) {
+      const asked: string[] = [];
+      const me = { session: { id: "s1", userId: "u" }, user: { id: "u", name: "A" } };
+      const answers: Record<string, () => Response> = { "/get-session": () => Response.json(me), "/token": () => Response.json({ token: jwt("s1") }) };
+      const customFetchImpl = async (input: RequestInfo | URL) => {
+        const path = new URL(input instanceof Request ? input.url : String(input)).pathname.replace("/api/auth", "");
+        asked.push(path);
+        return answers[path]!();
+      };
+      const authClient = createAuthClient({ baseURL: "https://app.test", fetchOptions: { customFetchImpl, retry: 0 } });
+      const client = target();
+      render(createElement(EmberAuthProvider, { client, authClient }, createElement(Probe, { auth: authClient })));
+      await vi.waitFor(() => expect(last().isAuthenticated).toBe(true));
+      expect(client.setAuth).toHaveBeenCalledTimes(1);
+      Object.assign(answers, on);
+      asked.length = 0;
+      /** What the client asks now, of the source it has. */
+      const token = () => (client.setAuth.mock.calls.at(-1)![0] as BetterAuthToken["fetchToken"])();
+      await token();
+      return { asked, authClient, client, token, answers };
+    }
+    const down = () => new Response(null, { status: 503 });
+
+    it("a sign-out: the client's token ends", async () => {
+      const { authClient, client, token, asked, answers } = await signedIn({ "/sign-out": () => Response.json({ success: true }), "/get-session": down });
+      answers["/token"] = () => new Response(null, { status: 401 });
+      await act(() => authClient.signOut());
+      await vi.waitFor(() => expect(client.setAuth).toHaveBeenCalledTimes(2));
+      expect(await token()).toBeNull();
+      // Better Auth keeps the session, and is believed.
+      expect([last().isAuthenticated, client.clearAuth.mock.calls.length]).toEqual([true, 0]);
+      expect(asked).toEqual(["/token", "/sign-out", "/get-session", "/token"]);
+    });
+
+    it("another change: the visitor stays signed in, with one source more, and a later 5xx is none", async () => {
+      const { authClient, client, token, answers, asked } = await signedIn({ "/update-user": () => Response.json({ status: true }), "/get-session": down });
+      await act(() => authClient.updateUser({ name: "B" }));
+      await vi.waitFor(() => expect(client.setAuth).toHaveBeenCalledTimes(2));
+      expect([await token(), last().isAuthenticated, client.clearAuth.mock.calls.length]).toEqual([expect.stringMatching(/^h\./), true, 0]);
+      // The window has the focus again: no signal, so nothing is in doubt.
+      const again = () => act(() => (authClient.$store.atoms.session!.get() as { refetch(): Promise<void> }).refetch());
+      await again();
+      // And a signal whose question was answered leaves no doubt for the next one.
+      answers["/get-session"] = () => Response.json({ session: { id: "s1", userId: "u" }, user: { id: "u", name: "A" } });
+      await act(() => authClient.updateUser({ name: "A" }));
+      await vi.waitFor(() => expect(asked.filter((p) => p === "/get-session")).toHaveLength(3));
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      answers["/get-session"] = down;
+      await again();
+      expect([asked.filter((p) => p === "/get-session").length, client.setAuth.mock.calls.length, last().isAuthenticated]).toEqual([4, 2, true]);
+    });
+
+    it("a token of another session, while the session cannot be asked: not in a circle", async () => {
+      const { client, answers, asked, authClient } = await signedIn({ "/get-session": down });
+      answers["/token"] = () => Response.json({ token: jwt("s2") });
+      const fresh = (client.setAuth.mock.calls.at(-1)![0] as BetterAuthToken["fetchToken"])({ fresh: true });
+      await expect(fresh).rejects.toThrow("another session");
+      await vi.waitFor(() => expect(asked).toContain("/get-session"));
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(authClient.$store.atoms.session!.get()).toMatchObject({ error: { status: 503 } });
+      expect(client.setAuth).toHaveBeenCalledTimes(1);
+    });
+  });
+});

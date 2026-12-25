@@ -439,4 +439,26 @@ describe("ember import convex", () => {
     expect(v).toMatchObject({ ok: true, mismatches: [] });
     expect(v.warnings.join("\n")).toMatch(new RegExp(`_storage ${file}: sha256 in the snapshot .* differs from its bytes`));
   }, 60_000);
+
+  it("a document whose file the shard does not have is written, and the import says so until the bytes come", async () => {
+    const org = { _id: id("orgs"), _creationTime: 1690000000000, name: "Umbrella" };
+    const own = { _id: id("projects"), _creationTime: 1690000000001, orgId: org._id, name: "Labs" };
+    const file = id("_storage");
+    const task = { _id: id("tasks"), _creationTime: 1690000000002, projectId: own._id, title: "a", points: 1, file };
+    const p = join(root, "missing.zip");
+    const w = new ZipWriter(p);
+    await w.add("_tables/documents.jsonl", Object.entries(N).filter(([t]) => t !== "_storage").map(([name, n]) => `${JSON.stringify({ name, id: n })}\n`).join(""));
+    for (const [t, d] of Object.entries({ orgs: org, projects: own, tasks: task })) await w.add(`${t}/documents.jsonl`, `${JSON.stringify(d)}\n`);
+    await w.add("_storage/documents.jsonl", `${JSON.stringify({ _id: file, _creationTime: 1690000000000, sha256: createHash("sha256").update("x").digest("hex"), size: 1, contentType: "text/plain" })}\n`);
+    await w.add(`_storage/${file}`, Buffer.from("x"));
+    await w.close();
+    const about = (r: { warnings: string[] }) => r.warnings.filter((x) => x.includes("does not have"));
+    logs.length = 0;
+    const bare = await importConvex({ project, zip: p, target, only: ["orgs", "projects", "tasks"], log });
+    expect(about(bare)).toEqual([expect.stringMatching(new RegExp(`^org:${org._id}: its documents name 1 file\\(s\\) or v\\.blob\\(\\) bodies that this shard does not have \\("${file}"\\): import again`))]);
+    expect(logs).toContain(`warning: ${about(bare)[0]}`);
+    expect(await call("query", "tasks:get", { id: task._id }, `org:${org._id}`)).toMatchObject({ file });
+    const whole = await importConvex({ project, zip: p, target, log });
+    expect([whole.files.imported, about(whole)]).toEqual([1, []]);
+  }, 60_000);
 });

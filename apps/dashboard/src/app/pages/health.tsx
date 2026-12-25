@@ -4,7 +4,7 @@
 
 import { useState, type ReactNode } from "react";
 import { path } from "../api.ts";
-import { fmtNum, fmtPct, short, windowLabel, windows } from "../format.ts";
+import { blobBacklogText, fmtNum, fmtPct, short, windowLabel, windows } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
 import { Badge, Empty, Loading, Meter, Mono, Problem, Section, Stat, Table } from "../ui.tsx";
 import { limitWarnings, singletonStat, type FunctionTotals } from "../../metrics-sql.ts";
@@ -88,6 +88,7 @@ export function Health({ project, env }: { project: string; env: string }) {
   const attention: Array<{ tone: "bad" | "warn"; text: ReactNode }> = [];
   if (caps.data && caps.data.level < 2) attention.push({ tone: "warn", text: <>This project runs an older runtime (admin API level {caps.data.level}). Update <code>@freecorps/ember-runtime</code> and redeploy for every screen.</> });
   if (liveNow) for (const s of pending) attention.push({ tone: s.migrationError ? "bad" : "warn", text: <><Mono>{s.shard}</Mono> migration {migrationState(s).text}</> });
+  for (const s of status?.shards ?? []) if (s.blobBacklog) attention.push({ tone: s.blobBacklog.bytes >= s.blobBacklog.limit * 0.9 ? "bad" : "warn", text: <><Mono>{s.shard}</Mono> {blobBacklogText(s.blobBacklog)}</> });
   for (const r of unchecked.slice(0, 5)) attention.push({ tone: "warn", text: <><Mono>{r.shard}</Mono> reported an older schema ({short(r.schema_version)}): check its live status</> });
   for (const x of failing.filter((x) => x.errorRate >= BAD_ERROR_RATE).slice(0, 3)) attention.push({ tone: "bad", text: <><Mono>{x.fn}</Mono> fails {fmtPct(x.errorRate)} of {fmtNum(x.calls)} calls</> });
   // Functions that came within 70% of a per-transaction limit (the `ember dev` warning, from the metrics' peaks).

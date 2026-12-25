@@ -1,1 +1,1 @@
-{ "extends": "../../tsconfig.base.json", "compilerOptions": { "outDir": ".tsbuild", "rootDir": ".", "jsx": "react-jsx" }, "include": ["src", "test"], "references": [{"path":"../values"},{"path":"../server"},{"path":"../client"},{"path":"../react"},{"path":"../react-query"}] }
+{ "extends": "../../tsconfig.base.json", "compilerOptions": { "outDir": ".tsbuild", "rootDir": ".", "jsx": "react-jsx" }, "include": ["src", "test"], "references": [{"path":"../values"},{"path":"../server"},{"path":"../client"},{"path":"../react"},{"path":"../react-query"},{"path":"../auth"}] }

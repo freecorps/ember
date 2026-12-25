@@ -44,6 +44,18 @@
 //              "expired"), "", "", ""
 //   double1..12 = 0   double13 = weight (1 / sample rate; double5, the execution weight, is 0)
 //
+// Pre-warms that did not wake their shard (#243, `recordPrewarmEvent`): a point with `blob5 = "prewarm"` per one that failed
+// or took too long, sampled as executions are (a deployment in trouble fails every one):
+//   blob1..9 = project, env, shard kind, "", "prewarm", why ("failed" | "timeout"), "", shard name, ""
+//   double1..12 = 0   double13 = weight (1 / sample rate; double5, the execution weight, is 0)
+//
+// Failed deliveries to the index buckets (#706, `recordDeliveryEvent`): a point with `blob5 = "delivery"` per lane (an index in a
+// bucket) whose call got no answer, was refused or threw, sampled as executions are (a bucket in trouble fails every shard's), 100 a run at most:
+//   blob1..9 = project, env, shard kind, index, "delivery", why ("time-out" | "refused" | "threw"), error code, shard name, ""
+//   double1..12 = 0   double13 = weight (1 / sample rate; double5, the execution weight, is 0)   double14 = the bucket
+//   double15 = the lane's failures in a row, this one included (1: a delivery that needs more than one attempt)
+//   double16 = how long the call was under way, in ms
+//
 // Sampling: EMBER_METRICS_SAMPLE (Worker var, 0..1, default 1). Errors are always written.
 // EMBER_TRACE = "1" also logs one `ember:exec {json}` line per execution (what `ember logs --fn/--shard` filters on).
 //
@@ -346,6 +358,47 @@ export function recordTokenEvent(env: TelemetryEnv, why: "invalid" | "ahead" | "
       indexes: [`${project}/${envName}`],
       blobs: [project, envName, "", "", "token", why, "", "", ""],
       doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 / sampleRate(env)],
+    });
+  } catch (err) {
+    console.error("ember: metrics write failed", err);
+  }
+}
+
+/** Counts a pre-warm that failed or took too long (#243), under the sample rate. Never throws, and logs nothing by itself. */
+export function recordPrewarmEvent(env: TelemetryEnv, shard: string, why: "failed" | "timeout", random: () => number = Math.random): void {
+  try {
+    const project = str(env.EMBER_PROJECT, "unknown");
+    const envName = str(env.EMBER_ENV, "unknown");
+    if (env.EMBER_TRACE === "1") console.log(`ember:prewarm ${JSON.stringify({ project, env: envName, shard, why })}`);
+    if (!sampleExecution(env, false, random)) return;
+    dataset(env)?.writeDataPoint({
+      indexes: [`${project}/${envName}`],
+      blobs: [project, envName, shard.slice(0, shard.indexOf(":")), "", "prewarm", why, "", shard, ""],
+      doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 / sampleRate(env)],
+    });
+  } catch (err) {
+    console.error("ember: metrics write failed", err);
+  }
+}
+
+/** Why a call to an index bucket did not deliver: no answer in its time, an answer that refused it, or an error. */
+export type DeliveryFailureReason = "time-out" | "refused" | "threw";
+
+/** Counts a delivery to an index bucket that failed (#706), under the sample rate. Never throws, and logs nothing by itself. */
+export function recordDeliveryEvent(
+  env: TelemetryEnv,
+  e: { shard: string; index: string; bucket: number; reason: DeliveryFailureReason; errorCode: string; attempts: number; durationMs: number },
+  random: () => number = Math.random,
+): void {
+  try {
+    const project = str(env.EMBER_PROJECT, "unknown");
+    const envName = str(env.EMBER_ENV, "unknown");
+    if (env.EMBER_TRACE === "1") console.log(`ember:delivery ${JSON.stringify({ project, env: envName, ...e })}`);
+    if (!sampleExecution(env, false, random)) return;
+    dataset(env)?.writeDataPoint({
+      indexes: [`${project}/${envName}`],
+      blobs: [project, envName, e.shard.slice(0, e.shard.indexOf(":")), e.index, "delivery", e.reason, e.errorCode, e.shard, ""],
+      doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 / sampleRate(env), e.bucket, e.attempts, e.durationMs],
     });
   } catch (err) {
     console.error("ember: metrics write failed", err);

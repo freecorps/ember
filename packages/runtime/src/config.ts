@@ -11,6 +11,7 @@ import {
 } from "@freecorps/ember-server";
 import type { AuthCtx, CreateEngine, Identity, SchemaLike } from "./engine-types.ts";
 import type { FilesConfig } from "./files.ts";
+import { INDEX_BUILD_BUDGET } from "./index-budget.ts";
 import type { AppSyncRead, AuditCursor, AuditPage } from "./auth-sync-out.ts";
 import type { AuthCommandAnswer, AuthCommandSend } from "./auth-commands.ts";
 
@@ -106,9 +107,12 @@ export interface EmberAuthHook {
   renews?(): boolean;
   /**
    * Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. `ctx`: the request's,
-   * for work that outlives the answer (`ember.refresh`'s background feed refreshes).
+   * for work that outlives the answer (`ember.refresh`'s background feed refreshes). `minted` (#243): call it, in
+   * `ctx.waitUntil`, with the claims of a JWT that this answer hands out and the shard kinds to wake, each with its claim
+   * (`{ org: "org" }`). The claims name the shard, and nobody verifies them again: pass those of the token in the
+   * answer, never anything of the request. A wake gives no access and answers nothing.
    */
-  fetch?(request: Request, env: EmberEnv, ctx?: { waitUntil(p: Promise<unknown>): void }): Promise<Response | null | undefined> | Response | null | undefined;
+  fetch?(request: Request, env: EmberEnv, ctx?: { waitUntil(p: Promise<unknown>): void }, minted?: (claims: Record<string, unknown>, kinds: Readonly<Record<string, string>>) => void): Promise<Response | null | undefined> | Response | null | undefined;
   /**
    * Key rotation (`ember keys rotate --jwt`, admin `POST /api/_ember/keys/rotate`): retire the current JWT signing
    * key(s) and mint a new one; returns the new public JWKS (old keys stay published for their grace period) and
@@ -331,6 +335,13 @@ export interface EmberConfig {
   compactFormat?: 2 | 3;
   /** Rows backfilled per alarm turn for staged indexes (default 500). */
   backfillChunk?: number;
+  /**
+   * New indexes over existing rows that a shard's migration may build itself, so that the request that wakes the shard finds
+   * them ready: at most this many rows and bytes, over all of them together (default 2,000 rows and 2 MiB; `false`: none). What
+   * a kind of index writes for a row counts: a plain index, twice the row's stored bytes. The others are staged: built in the
+   * background, `IndexNotReady` until then.
+   */
+  indexBuildBudget?: { rows: number; bytes: number } | false;
   /** The `crons.ts` default export: `cronJobs()` or `CronDef[]` (fn by reference or name). */
   crons?: CronsExport;
   groupCommit?: { maxBatch?: number; windowMs?: number };
@@ -512,4 +523,43 @@ export function compactFormatOf(cfg: Pick<EmberConfig, "compactFormat" | "app">)
     throw new Error(`compactFormat ${own} differs from the app's defineApp({ storage: { compactFormat: ${fromApp} } }): set it in one place`);
   }
   return own ?? fromApp;
+}
+
+/** A Worker variable as a number. An empty one is none: `Number("")` is 0. */
+const numberOf = (raw: unknown): unknown => (typeof raw === "string" ? (raw.trim() ? Number(raw) : Number.NaN) : raw);
+
+/** How long an unreferenced file stays: `files.gcGraceMs`, else `EMBER_FILES_GC_GRACE_MS` where it is a number of 0 or more, else undefined (24 h). */
+export function filesGraceOf(cfg: Pick<EmberConfig, "files">, env: Record<string, unknown>): number | undefined {
+  if (cfg.files?.gcGraceMs !== undefined) return cfg.files.gcGraceMs;
+  const ms = numberOf(env.EMBER_FILES_GC_GRACE_MS);
+  return typeof ms === "number" && ms >= 0 ? ms : undefined;
+}
+
+/**
+ * How long a body of a `v.blob()` field stays once no document holds it: `files.blobGraceMs`, else `EMBER_BLOB_GRACE_MS`, else undefined
+ * (31 days). Throws on one that is no number of 0 or more, the empty variable too: bodies would go at once, or never.
+ */
+export function blobGraceOf(cfg: Pick<EmberConfig, "files">, env: Record<string, unknown>): number | undefined {
+  const own: unknown = cfg.files?.blobGraceMs;
+  const raw = own === undefined ? env.EMBER_BLOB_GRACE_MS : own;
+  if (raw === undefined) return undefined;
+  const ms = own === undefined ? numberOf(raw) : own;
+  if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) return ms;
+  throw new Error(`${own === undefined ? "EMBER_BLOB_GRACE_MS" : "EmberConfig.files.blobGraceMs"}: expected milliseconds, 0 or more, got ${typeof raw === "string" ? JSON.stringify(raw) : String(raw)}`);
+}
+
+/**
+ * What a shard's migration may index itself: `indexBuildBudget` of the config, else the default; undefined: nothing. Throws
+ * on anything but two whole numbers from 0: SQLite refuses the rest as a `LIMIT`, and a missing one would be no limit.
+ */
+export function indexBuildBudgetOf(cfg: Pick<EmberConfig, "indexBuildBudget">): { rows: number; bytes: number } | undefined {
+  const own: unknown = cfg.indexBuildBudget;
+  if (own === undefined) return INDEX_BUILD_BUDGET;
+  if (own === false) return undefined;
+  const { rows, bytes } = (own ?? {}) as Record<string, unknown>;
+  const whole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+  if (!whole(rows) || !whole(bytes)) {
+    throw new Error(`createEmberWorker: indexBuildBudget must be false or { rows, bytes }, both whole numbers from 0 (got ${typeof own === "object" && own ? `{ rows: ${String(rows)}, bytes: ${String(bytes)} }` : shown(own)})`);
+  }
+  return { rows, bytes };
 }

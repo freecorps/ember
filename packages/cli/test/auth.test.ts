@@ -66,7 +66,7 @@ describe("codegen and entry with ember/auth.config.ts", () => {
     // Better Auth and auth.config.ts behind import(): the Shard isolates never evaluate them.
     expect(src).toContain(`import { emberAuthLazy } from "@freecorps/ember-auth/lazy";`);
     expect(src).not.toMatch(/^import authConfig/m);
-    expect(src).toMatch(/const auth = emberAuthLazy\(\(\) => import\(".*auth\.config\.ts"\), \{ project: "chat", onUserChange: outbox\.onUserChange, static: \{"basePath":"\/api\/auth","cookieStrategy":"compact","appClaims":false,"worker":\{"hasher":"default"\}\} \}\);/);
+    expect(src).toMatch(/const auth = emberAuthLazy\(\(\) => import\(".*auth\.config\.ts"\), \{ project: "chat", onUserChange: outbox\.onUserChange, static: \{"basePath":"\/api\/auth","cookieStrategy":"compact","appClaims":false,"worker":\{"hasher":"default"\},"prewarm":\{"org":"org"\}\} \}\);/);
     expect(src).toContain("export const Auth = outbox.wrap(auth.Auth);");
     expect(src).toContain("createEmberWorker({ schema, functions, crons, auth, app, http, triggers })");
   });
@@ -174,6 +174,13 @@ describe("codegen and entry with ember/auth.config.ts", () => {
     expect(src).toContain(`import { emberAuth } from "@freecorps/ember-auth/worker";`);
     expect(src).toContain(`const auth = emberAuth(authConfig, { project: "chat", onUserChange: outbox.onUserChange });`);
     expect(src).toContain("export const Auth = outbox.wrap(auth.Auth);");
+  });
+
+  it("with an ember.config.ts, Better Auth gets the app's origins, in the lazy entry and in the eager one (#729)", () => {
+    const files = { ...discover(project.dir), appConfig: join(project.dir, "ember.config.ts") };
+    const auth = { kind: "local", project: "chat", syncShard: "global:main" } as const;
+    expect(workerEntrySource(files, auth, "eager")).toContain(`const auth = emberAuth(authConfig, { project: "chat", origins: app.origins, onUserChange: outbox.onUserChange });`);
+    expect(workerEntrySource(files, auth)).toMatch(/const auth = emberAuthLazy\(\(\) => import\(.*\), \{ project: "chat", origins: app\.origins, onUserChange: outbox\.onUserChange, static: null \}\);/);
   });
 
   it("SSO (auth.from) uses remoteAuth and no Auth DO; refuses a local auth.config.ts too", () => {

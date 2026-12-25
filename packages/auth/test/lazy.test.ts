@@ -52,14 +52,15 @@ describe("emberAuthLazy", () => {
   let sessionToken = "";
 
   it("static settings come from the config (value form) and not from the function form", () => {
-    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: 300, worker: { hasher: "default" } });
-    expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, worker: { hasher: "default" } });
-    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, worker: { hasher: "default" } });
+    expect(known).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: 300, prewarm: { org: "org" }, worker: { hasher: "default" } });
+    expect(plainStatic).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, prewarm: { org: "org" }, worker: { hasher: "default" } });
+    expect(authStaticSettings(defineAuth({ emailAndPassword: { enabled: true } }))).toEqual({ basePath: "/api/auth", cookieStrategy: "compact", appClaims: false, prewarm: { org: "org" }, worker: { hasher: "default" } });
     expect(authStaticSettings(defineAuth({ basePath: "/auth", baseURL: "https://x.test", session: { cookieCache: { enabled: true, strategy: "jwe" } } }))).toEqual({
       basePath: "/auth",
       baseURL: "https://x.test",
       cookieStrategy: "jwe",
       appClaims: false,
+      prewarm: { org: "org" },
       worker: { hasher: "default" },
     });
     // What the Worker's own /api/auth work needs: the config's password hooks (both, as `userPasswordHooks`) and ipAddress.
@@ -385,7 +386,17 @@ describe("emberAuthLazy", () => {
     const full = await lazyAuth.load();
     for (const t of [jwt, sessionToken, alice.jar.get("acme.session_data")!, "garbage"]) {
       const { a } = fresh();
-      expect(await a.verifyDetailed(t)).toEqual(await full.verifyDetailed(t));
+      // Each check of a session token answers an expiry counted from its own second: the light one's is between those
+      // of the full checks before and after it, and everything else is equal.
+      const before = await full.verifyDetailed(t);
+      const light = await a.verifyDetailed(t);
+      const after = await full.verifyDetailed(t);
+      const exp = light?.identity.exp;
+      if (exp !== undefined) {
+        expect(exp).toBeGreaterThanOrEqual(before!.identity.exp!);
+        expect(exp).toBeLessThanOrEqual(after!.identity.exp!);
+      }
+      expect(light).toEqual(before && { ...before, identity: { ...before.identity, ...(exp !== undefined && { exp }) } });
     }
   });
 

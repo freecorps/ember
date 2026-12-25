@@ -132,6 +132,7 @@ export * from "./components.ts";
 export { deterministicSection, envDeclarationOf, moduleEnv, setEnvSource, type EnvDeclaration, type EnvSource } from "./env.ts";
 export { actionRun, outsideAction, setActionScope, syncRun, syncValue, syncValues, type ActionScope, type SyncValue } from "./sync-value.ts";
 export * from "./channels.ts";
+export type { AppOrigins, OriginProblem, OriginsInput } from "./origins.ts";
 export * from "./dashboard.ts";
 export * from "./http.ts";
 export { MAX_HTTP_BODY_BYTES, readLimited, readLimitedText } from "./body.ts";
@@ -174,10 +175,11 @@ export {
   type MigrationReport,
   type MigrationStep,
   type BackfillProgress,
+  type IndexBuildBudget,
 } from "./migrate.ts";
-export { makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
+export { canonicalInteger, makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 export { convexTableNumber, isConvexId, isForeignId, makeConvexId, foreignTableOf, parseForeignIds, mergeForeignIds, FOREIGN_IDS_META, type ForeignIds } from "./foreignIds.ts";
-export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "./importer.ts";
+export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta, type ImportBlobRow, type ImportBody, type ImportBodiesResult, type ImportBodiesTurn } from "./importer.ts";
 export { rebuildDerived, RECOUNT_MAX_ROWS, type RebuildOptions, type RebuildReport } from "./rebuild.ts";
 export { defineImport, isImportConfig, type ImportConfig, type ImportDoc } from "./importConfig.ts";
 export { classicTables, CLASSIC_TABLES_META } from "./migrate.ts";
@@ -237,8 +239,14 @@ export { runLocalMutation, overlayReader, assertLocalMutation, type OverlayReade
 export { createEngine as default } from "./engine.ts";
 export { v, paginationOptsValidator, paginationResultValidator, unsafeRef } from "@freecorps/ember-values";
 export type { GenericValidator, ObjectValidator, PaginationOptions as PaginationOpts, PropertyValidators, Validator } from "@freecorps/ember-values";
-export type { Infer, GenericId, FileId } from "@freecorps/ember-values";
+export type { BlobContent, BlobRef, Infer, GenericId, FileId } from "@freecorps/ember-values";
+export { BLOB_GRACE_MS, refsOf, shapeHasBlobs, BLOB_KEEP_BYTES, BLOB_MAX_BYTES, blobFields, blobPlan, mapBlobs, BLOBS_DDL, BLOBS_NEW, type BlobBacklog, type BlobPlan, BLOB_BACKLOG_BYTES } from "./blobs.ts";
+export * from "./blob-bodies.ts";
 export * from "./files.ts";
+export { isStorageId } from "./storage-ids.ts";
+/** @internal The id in the header of a sealed body: the one rule of the engine and of `@freecorps/ember-e2ee/blobs`. */
+export { sealedBodyId } from "./e2ee-bodies.ts";
+export { areBodyNames } from "./e2ee-names.ts";
 export type * from "./actionFiles.ts";
 export type * from "./actionBrowser.ts";
 export {

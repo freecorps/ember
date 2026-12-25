@@ -35,6 +35,11 @@
       "@freecorps/ember-source": "./src/worker-entry.ts",
       "types": "./dist/worker-entry.d.ts",
       "default": "./dist/worker-entry.js"
+    },
+    "./auth-replicas": {
+      "@freecorps/ember-source": "./src/auth-replicas.ts",
+      "types": "./dist/auth-replicas.d.ts",
+      "default": "./dist/auth-replicas.js"
     }
   },
   "files": [
@@ -64,6 +69,7 @@
     "test:model:f": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings --max-old-space-size=6144 test/directory-model/run.ts",
     "test:model:replicated": "node --experimental-transform-types --no-warnings test/replicated-model/job.ts",
     "test:model:gidx": "node --experimental-transform-types --no-warnings test/gidx-model/job.ts",
+    "test:model:gidx-sender": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings test/gidx-model/sender.ts",
     "test:model:projections": "node --experimental-transform-types --no-warnings test/projection-model/job.ts"
   },
   "dependencies": {

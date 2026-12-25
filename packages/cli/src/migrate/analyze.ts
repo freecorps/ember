@@ -232,11 +232,12 @@ function join(a: Klass, b: Klass): Klass {
   return a.k === "sync" || b.k === "sync" ? { k: "sync" } : { k: "value" };
 }
 
-/** The base of a method chain and its method names: `helper(ctx).withIndex(...).first()` → helper(ctx), [withIndex, first]. */
-export function queryBase(e: ts.Expression): { base: ts.Expression; segs: string[] } {
+/** The base of a method chain and its method names: `helper(ctx).withIndex(...).first()` → helper(ctx), [withIndex, first]. `isBase`: a call that is one, though of a member (`H.mergedStream(...)`). */
+export function queryBase(e: ts.Expression, isBase?: (x: ts.CallExpression) => boolean): { base: ts.Expression; segs: string[] } {
   const segs: string[] = [];
   for (;;) {
     e = skipOuter(e);
+    if (ts.isCallExpression(e) && isBase?.(e)) return { base: e, segs };
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(skipOuter(e.expression))) e = e.expression;
     else if (ts.isPropertyAccessExpression(e)) {
       segs.unshift(e.name.text);
@@ -1606,6 +1607,13 @@ export class Analysis {
     const f = this.findings.find((x) => x.code === "unread-handler" && this.nodeOf.get(x) === call);
     if (f && !f.message.endsWith(text)) f.message += text;
     return !!f;
+  }
+  /** Whether something in `e` has an item that says that a handler was not found. */
+  isUnread(e: ts.Expression): boolean {
+    return this.findings.some((x) => {
+      const n = x.code === "unread-handler" ? this.nodeOf.get(x) : undefined;
+      return !!n && n.getSourceFile() === e.getSourceFile() && n.pos >= e.pos && n.end <= e.end;
+    });
   }
   /** Drops the findings about code the output only has in a comment: inside a key of `gone` and outside its value. */
   forget(gone: ReadonlyMap<ts.Node, ts.Node | undefined>): void {
@@ -3045,13 +3053,13 @@ export class Analysis {
     e = skipOuter(e);
     if (ts.isAwaitExpression(e)) return this.isQueryValue(e.expression, seen); // (a query is no Promise: the same one)
     if (this.isOpenQuery(e)) return true;
-    const { base, segs } = queryBase(e);
+    const { base, segs } = queryBase(e, (x) => this.isMerged(x));
     if (segs.some((s) => QUERY_TERMINALS.has(s) || s === "then" || s === "catch" || s === "finally")) return false;
     return this.isQueryBase(base, seen);
   }
   /** `q.first()` (any terminal, after any builder calls) on a query value that is not a ctx chain. */
   isQueryTerminal(e: ts.CallExpression): boolean {
-    const { base, segs } = queryBase(e);
+    const { base, segs } = queryBase(e, (x) => this.isMerged(x));
     const last = segs[segs.length - 1];
     if (!last || !QUERY_TERMINALS.has(last) || segs.slice(0, -1).some((s) => QUERY_TERMINALS.has(s) || s === "then" || s === "catch" || s === "finally")) return false;
     return this.isQueryBase(base, new Set());

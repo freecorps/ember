@@ -28,7 +28,7 @@ import { organizationGuardDDL } from "../../src/one-member.ts";
 import { migrate, tableSpecs, userJournalDDL, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth, type EmberAuthConfig } from "../../src/define.ts";
 import { ownDeleteUser, resolveAuthOptions } from "../../src/options.ts";
-import { apiKeyShardOf, failureStatus, importPlaceKey, place } from "../../src/routing.ts";
+import { apiKeyShardOf, failureStatus, importPlaceKey, isAuthShardCount, place } from "../../src/routing.ts";
 import { DIRECTORY_TABLES_DDL, directoryTriggersDDL, keyOf, keySpecsOf, ownerOf, type KeySpec } from "../../src/shards/directory.ts";
 import type { AuthDeadline, RouteTrace } from "../../src/shards/flag.ts";
 import { createPlacement } from "../../src/shards/placement.ts";
@@ -313,6 +313,8 @@ export async function cluster(
     rep?: { columns: readonly string[] | null; version: string };
   } = {},
 ): Promise<Cluster> {
+  // As production: with another number, a shard's buckets are not all in [0, 4096) (#473).
+  if (!isAuthShardCount(n)) throw new Error(`directory-harness: the number of shards is a power of two from 1 to 64 (got ${n})`);
   if (o.plain && (n !== 1 || o.router)) throw new Error("directory-harness: plain is one shard with no router");
   const cfg = o.config ?? pluginsConfig();
   const placeKey = importPlaceKey(KEY);

@@ -19,7 +19,7 @@
 | D6 | Mutations are synchronous inside, with no I/O. They run entirely inside a `transactionSync` ✅ and are atomic, also when the CPU or memory limit stops them. The platform alone does not give the last part: a kill by the memory limit keeps the writes made before it (R22, #493). Ember's guard makes it refuse such a commit; in Ember on Cloudflare no half-written state was found in 200 such kills (R24 and R25, `docs/design/partial-writes.md`). All I/O belongs in `action`. |
 | D7 | Index kinds are plugins. Core includes `.index()`. `searchIndex` (FTS5), `vectorIndex` (Vectorize), and `aiSearchIndex` (AI Search) are official plugins. Users can build their own ✅. |
 | D8 | Auth: first-party Better Auth running in the `Auth` DO ✅, optionally N ≤ 64 Auth shards keyed by the user's home (`ember.shards`, [`auth-sharding.md`](design/auth-sharding.md)) ✅. `ctx.auth` uses a short-lived JWT verified in the Worker ✅. |
-| D9 | Files: metadata only in the DO, bytes in R2, addressed by sha256. |
+| D9 | Files: metadata only in the DO, bytes in R2, addressed by sha256. Amended for blob fields (`v.blob()`, #244, decided, not built yet: [docs/design/blob-fields.md](design/blob-fields.md)): a mutation's bytes go through the shard's SQLite first and then to R2, under a key of their own; small ones stay in the shard. |
 | D10 | Scheduling: a jobs table in each shard triggered by the alarm ✅. A table's own rows wake their shard through the same alarm when they fall due (`.index(...).due(...)`, #247) ✅. `crons.ts` goes through the `System` DO: it is for work on the clock that belongs to no row. |
 | D11 | First-party clients: TS core, React, **React Query**, React Native/Expo (EAS and TestFlight compatible, no required native module). |
 | D12 | The repo starts from scratch. Brigade is reference only. |
@@ -188,7 +188,7 @@ export default defineSchema({
 
 ## 6. Pluggable indexes
 
-Plugin API ✅ (spike): `defineIndexKind({ builder, ddl, backfill, query, matchesChange, types })`, typed via interface augmentation.
+Plugin API ✅ (spike): `defineIndexKind({ builder, ddl, backfill, buildWeight, query, matchesChange, types })`, typed via interface augmentation.
 
 | Plugin | Where | Usage | Reactive | Status |
 |---|---|---|---|---|
@@ -223,6 +223,7 @@ Plugin API ✅ (spike): `defineIndexKind({ builder, ddl, backfill, query, matche
 Implemented ✅ (details in `docs/design/contracts.md`, section "Files"; real E2E in `docs/spikes/remote/files-e2e.md`).
 
 - `v.file()` stores a `storageId` (`_storage_<ULID>`). Each shard's `_files` system table holds `{sha256, size, contentType, refcount, state (pending|ready|deleting|failed), key, createdAt}`.
+- `v.blob()` ([#244](design/blob-fields.md)) is for text and bytes that a mutation has in hand: written in its transaction, copied to `b/…` after the commit, and named by a reference in the document. What follows is about `v.file()`.
 - **Per-shard keys and dedup:** `f/<base64url(shard)>/<sha256>`. Content is content-addressed and deduplicated **within the shard**, not across shards. Each shard owns its prefix, so the local refcount is the entire truth and GC needs no global registry or cross-shard coordination. The trade-off is storing identical content twice if uploaded to different shards.
 - **Upload:**
   - `ctx.storage.generateUploadUrl({contentType?, size?, sha256?, multipart?})` runs inside the mutation, which is synchronous. Therefore SigV4 signing is pure synchronous JS, verified against AWS test vectors and WebCrypto.
@@ -233,7 +234,7 @@ Implemented ✅ (details in `docs/design/contracts.md`, section "Files"; real E2
 - **Confirmation:**
   - `object-create` events for `f/` and `t/` prefixes go to the `ember-<project>-<env>-files` Queue, and the consumer marks the file `ready` ✅🌐 (1–4 s after PUT, measured).
   - There is also `POST /api/storage/confirm`, which the client helper always calls. Both paths are idempotent.
-- **Download:** `ctx.storage.getUrl()` in a query or mutation, after the app's permission check. Signing rounds timestamps to 5-minute windows so query results remain stable. Actions have `ctx.storage.get/store/getUrl/generateUploadUrl/delete`.
+- **Download:** `ctx.storage.getUrl()` in a query or mutation, after the app's permission check. Signing rounds timestamps to 5-minute windows so query results remain stable. Actions have `ctx.storage.get/open/store/getUrl/generateUploadUrl/delete` (`open`: a file read in parts).
 - **Thumbnails:** `ctx.images.transform/info/thumbnail` over the Images binding. PNG to WebP tested live 🌐; **HEIC too** ✅🌐 (R14: `info` recognizes `image/heic`, and HEIC → WebP/JPEG/AVIF works; iPhone photos work directly with no fallback).
 - **Garbage collection:**
   - Refcount updates **in the same transaction** as insert, patch, replace, and delete on documents with `v.file()` fields.
@@ -425,7 +426,7 @@ Distributed as `@freecorps/ember-cli` (`ember` binary, Node >= 22, no experiment
    - new optional field → no-op;
    - new optional scalar → `ADD COLUMN`;
    - required field or type change → rejected if data exists (requires an explicit migration);
-   - new index → *staged*, backfilled in 500-row batches via alarm, activated upon completion.
+   - new index → built by the migration itself on a small shard (✅ #503: at most 2,000 rows and 2 MiB written over all the new indexes, some 1 MiB of documents, `indexBuildBudget`), so it is ready for the first request after the deploy; else *staged*, backfilled in 500-row batches via alarm, activated upon completion.
 3. Multipart upload via the Workers API with the **full** `exports` map (R1). No wrangler required: either wrangler's OAuth token or an API token works. Code-only changes use versioned gradual deploys (R2: each DO stays pinned to a version). Changes to `exports` always go 100% in a script PUT (gradual returns error `100405`; a version whose binding points to the new class is rejected with `100406`).
 4. Records the new schema version in D1.
 5. Each shard applies the migration under a lock on first wake and reports back to the catalog.
@@ -603,6 +604,7 @@ All run on a disposable `ember-spike-*` Worker that is deleted afterward.
 | R26 | A job that is always killed, on a real deployment with the fix: CPU, memory and action killers, 8 in one group, the marker's `sync()` in an alarm, what a boot reads from `getAlarm()` (#505) | `docs/design/partial-writes.md` §11. 🌐 (`docs/spikes/remote/killed-jobs-r26.md`, 2026-12-23, `ember-bench-505-*`, deleted and verified): **6 rules passed, none failed, 3 not shown** (the memory limit was not named as what ended those turns; 50 jobs over the limit only together were not killed). Found: an alarm set again to the moment that just fired comes 26 to 60 s late (fixed since, #561, §2) |
 | R28 | Projections with a table in `global:main`, on a real deployment: freshness, load, erase and restore, a new `version` under load, idle (#249 slice B5) | `docs/design/projections.md`. 🌐 (`docs/spikes/remote/proj-shipped-r28.md`, 2026-12-24, `ember-bench-proj-*`, deleted and verified): **9 of 11 rules passed.** ❌ Idle: 5 calls in the window, made by a start of `global:main` that the driver's own request caused. Not shown: the table whole within 30 s of the load's end (it was by 34 s) |
 | R29 | Global indexes as shipped, on a real deployment: commit to lookup at 100 indexed writes/s and in a burst at 5,000/s, and whether every row is found (#248 slice 2d) | #228's target of p99 under 1 s; `docs/design/routing.md` §6. ❌🌐 (`docs/spikes/remote/gidx-shipped-r29.md`, 2026-12-24, `ember-bench-gidx-*`, deleted and verified): **p99 1,009 ms at 100/s for 120 s, which fails the rule;** 493 ms in the 10 s burst. All 65,219 rows found after 30 s, none missing from a `complete` answer then. Open in #705 |
+| R30 | The pre-warm at a JWT handed out, as shipped, on a real deployment: a new client's first value from a sleeping organization's shard, with it and without it (#243) | ✅❌🌐 (`docs/spikes/remote/prewarm-shipped-r30.md`, 2026-12-24, `ember-bench-prewarm-*`, deleted and verified): ✅ a client that learns its shard from the token gains 14 ms (95 % interval 4 to 25), and the token request takes no longer; ❌ the cold penalty is not halved (65 → 51 ms); a client that knows its shard gains nothing (7 → 6 ms) |
 
 R1–R8 block Phase 1. R9–R15 can run ahead of the phases that depend on them.
 

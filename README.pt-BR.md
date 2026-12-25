@@ -172,7 +172,7 @@ flowchart LR
 | [`@freecorps/ember-client`](packages/client) | Cliente de sincronização: protocolo WebSocket, atualizações otimistas, fila offline, coordenação entre abas, canais efêmeros e plugins de cliente |
 | [`@freecorps/ember-react`](packages/react) | Hooks React: `EmberProvider`, `useQuery`, `useQueries`, `useMutation`, `useAction`, `usePaginatedQuery` |
 | [`@freecorps/ember-react-query`](packages/react-query) | Adaptador `emberQuery()` para TanStack Query |
-| [`@freecorps/ember-convex-compat`](packages/convex-compat) | Os nomes do cliente Convex (`convex/react`, `convex/browser`, `@convex-dev/react-query`) sobre o Ember, para apps em migração do Convex |
+| [`@freecorps/ember-convex-compat`](packages/convex-compat) | Os nomes do cliente Convex (`convex/react`, `convex/browser`, `@convex-dev/react-query`, `@convex-dev/better-auth`) sobre o Ember, para apps em migração do Convex |
 | [`@freecorps/ember-offline`](packages/offline) | Adaptadores offline-first (IndexedDB, SQLite-Wasm no OPFS com FTS5, `expo-sqlite`, TinyBase), motor de queries local e coordenação entre abas |
 | [`@freecorps/ember-react-native`](packages/react-native) | Integração Expo / React Native: conectividade AppState + NetInfo, fila em AsyncStorage, auth em SecureStore e registro de push |
 | [`@freecorps/ember-expo-push`](packages/expo-push) | Lado do dispositivo para push cifrado: config plugin Expo (iOS Notification Service Extension), chaves no dispositivo e task de decifragem Android |
@@ -217,7 +217,7 @@ flowchart LR
 
 ## Exemplos
 
-Cada exemplo traz um backend `ember/` completo, uma página Vite + React em `web/` (exceto `email-lite` e `webhooks`) e testes de integração executados por `bun run check`.
+Cada exemplo traz um backend `ember/` completo, uma página Vite + React em `web/` (`src/` no `tanstack-start`; nenhuma em `email-lite` e `webhooks`) e testes de integração executados por `bun run check`.
 
 | Exemplo | Destaques |
 |---|---|
@@ -225,6 +225,7 @@ Cada exemplo traz um backend `ember/` completo, uma página Vite + React em `web
 | [`examples/todo`](examples/todo) | Índices compostos, filtros reativos, storage offline IndexedDB, queries locais e fila de mutations offline |
 | [`examples/files-auth-jobs`](examples/files-auth-jobs) | Login e organizações com Better Auth, uploads pré-assinados no R2 (`v.file()`), jobs agendados, índices de vencimento (`.due()`) e crons |
 | [`examples/e2ee`](examples/e2ee) | Organização cifrada ponta a ponta: sigchains, vault/lock, docs `.e2ee()`, arquivos `EMBERF2` no R2, compartilhamento O(1), email zero-access, busca híbrida cifrada e pareamento |
+| [`examples/tanstack-start`](examples/tanstack-start) | TanStack Start com Better Auth: a página é renderizada no servidor já como o visitante e segue ao vivo no navegador, sem baixar os dados de novo |
 | [`examples/email-lite`](examples/email-lite) | App mínimo demonstrando `@freecorps/ember-email` |
 | [`examples/webhooks`](examples/webhooks) | Webhook de um provedor que não diz o tenant: um índice global e `ctx.directory.lookup` levam ao shard da organização, que confere |
 | [`apps/example-expo`](apps/example-expo) | App de chat Expo / React Native com login, fila offline e notificações push |
@@ -271,9 +272,10 @@ Veja [`packages/e2ee/README.md`](packages/e2ee/README.md), [`examples/e2ee`](exa
 
 ### Vindo do Convex
 
-O Ember oferece tanto um **codemod de código** quanto um **importador de dados** para migrar apps Convex existentes:
+O Ember oferece **codemods** e um **importador de dados** para migrar apps Convex existentes:
 
 - **Migração de código**: `ember migrate convex` reescreve um diretório `convex/` para Ember (`schema.ts`, funções, triggers, middleware) — veja [docs/migrate-from-convex.md](docs/migrate-from-convex.md).
+- **Migração dos clientes**: `ember migrate convex-client` move os imports dos clientes para os nomes do Convex sobre o Ember ([`@freecorps/ember-convex-compat`](packages/convex-compat)) e lista o que não conhece. Com `--native`, os nomes que são iguais nos pacotes do próprio Ember vêm deles.
 - **Migração de dados**: `ember import convex` importa snapshots ZIP do Convex (incluindo arquivos) diretamente para os shards do Ember preservando `_id`, `_creationTime` e storage IDs.
 
 ```ts
@@ -290,8 +292,10 @@ export default defineImport({
 ember import convex snapshot.zip --dry-run
 EMBER_ADMIN_TOKEN=... ember import convex snapshot.zip --env staging
 ember import verify convex snapshot.zip --env staging
-CONVEX_DEPLOY_KEY=... EMBER_ADMIN_TOKEN=... ember import convex --from-deployment https://x.convex.cloud --env staging --watch
+CONVEX_DEPLOY_KEY=... EMBER_ADMIN_TOKEN=... ember import convex --from-deployment https://x.convex.cloud --env staging --watch --allow-missing
 ```
+
+Um import cujos documentos citam arquivos que o shard não tem faz todo o resto, avisa e sai com 1; `--allow-missing` aceita isso (um snapshot sem os arquivos, ou `--from-deployment`, que só traz documentos). Um import posterior com os arquivos os envia.
 
 Detalhes sobre formatos, delta streaming e `ember export` / `ember import ember`: [docs/design/contracts.md](docs/design/contracts.md) ("Importing from Convex").
 

@@ -56,6 +56,8 @@ const K = ts.SyntaxKind;
 const KEEPS = new Set([K.EqualsToken, K.QuestionQuestionEqualsToken, K.BarBarEqualsToken]);
 const SETTLES = new Set(["then", "catch", "finally"]);
 /** A function of any kind, a field's initial value, a static block: its code runs when something else says so. */
+/** What an element of a list is: of `...ids.map(load)`, the call. */
+const listed = (e: ts.Node): ts.Expression => skipOuter((ts.isSpreadElement(e) ? e.expression : e) as ts.Expression);
 const isOwnRun = (n: ts.Node): boolean => ts.isFunctionLike(n) || ts.isPropertyDeclaration(n) || ts.isClassStaticBlockDeclaration(n);
 const runOf = (n: ts.Node): ts.Node => {
   let p = n.parent;
@@ -111,6 +113,8 @@ export class StartedCalls {
   /** The sets that two calls of a list add to. */
   private readonly adds = new Map<ts.Node, { root: Candidate; n: ts.Node; x: ts.Node }>();
   /** The lists of which each item reads or changes a row that another may write, with the function around each. */
+  /** The lists whose calls insert into one table, whose rows may come in another order; `by`: beside another call. */
+  private readonly rows = new Map<ts.Node, { root: Candidate; table: string; at: ts.Node; by?: ts.Node }>();
   private readonly shared = new Map<ts.Node, { root: Candidate; shared: readonly SharedRow[] }>();
   /** The lists of which each item adds to one list, or changes what it is given. */
   private readonly items = new Map<ts.Node, { root: Candidate; adds?: ts.Node; given?: boolean }>();
@@ -314,7 +318,8 @@ export class StartedCalls {
     const each = made ? (this.a.asyncMapOf(made) ? undefined : "from") : methodOf(call as ts.CallExpression, e.at);
     if (each && SETTLES.has(each)) return; // (`x.then(f)`: what that gives is asked there.)
     this.judge(call as ts.CallExpression, each, by && !stays ? rootOf(by) : root, gives);
-    if (!by || stays) this.sooner(root, call as ts.CallExpression);
+    // (Actions call the original of one that gets a copy, which waits as it did.)
+    if (!by || stays || a.isMixed(by.node)) this.sooner(root, call as ts.CallExpression);
   }
   /** `const key = await hash(title); return key + shelf.at`, in a function that stays async, beside a call that changes `shelf` (races.ts). */
   private sooner(root: Candidate, n: ts.CallExpression): void {
@@ -582,6 +587,8 @@ export class StartedCalls {
     }
     const shared = this.db.sharedRead(each, on);
     if (shared.length) this.shared.set(n, { root, shared });
+    const [rows] = this.db.rowsApart(each).filter((x) => !shared.some((y) => y.table === x.table || y.table === "*"));
+    if (rows) this.rows.set(skipOuter(n), { root, table: rows.table, at: rows.at });
     return false;
   }
   /**
@@ -638,6 +645,9 @@ export class StartedCalls {
       const both = this.db.bothAdd(n, other);
       if (both) this.adds.set(both, { root, n, x });
       if (clash(mine, this.db.of(other))) return this.add(root, n, "calls", `\`${norm(n, 60)}\` beside \`${norm(x, 60)}\`, and one reads or changes what the other writes: in Convex they go on by turns, one step at each \`await\`, and once synchronous the first ends before the second begins, which may read something else. Await each in turn, in the order that is meant`, n);
+      const [one, two] = x.end <= n.pos ? [other, n] : [n, other];
+      const table = this.db.rowsOfBoth(one, two);
+      if (table) this.rows.set(listed(one), { root, table, at: listed(one), by: listed(two) });
       const load = this.db.otherLoad(n, other);
       if (load) return this.add(root, n, "calls", `\`${norm(n, 60)}\` beside \`${norm(x, 60)}\`, and ${whoFirst(load)}`, n);
     }
@@ -1051,6 +1061,8 @@ export class StartedCalls {
         ? `\`${norm(read, 60)}\` changes a row of ${t} for each item of \`${norm(list, 40)}\`, by an id that two of them may have: in Convex they go on by turns, and now each ends before the next begins, so the last of the list has the last word. Check that this is what is meant`
         : `\`${norm(read, 60)}\` reads ${t}, which \`${norm(list, 40)}\` also writes for each item: in Convex the items read before any of them wrote, and now each sees what the ones before it wrote. It differs only when two items are about the same row. Check that this is what is meant`);
     }
+    for (const [list, { root, table, at, by }] of this.rows)
+      say(root, at.getSourceFile() === list.getSourceFile() ? at : list, "parallel-writes", `${by ? `\`${norm(list, 60)}\` and \`${norm(by, 60)}\`, started together,` : `the items of \`${norm(list, 60)}\``} insert into ${table === "*" ? "a table that is not known here" : `\`${table}\``}${by ? "" : " more than once, or after a wait that not all of them have"}: in Convex they go on by turns, one step at each \`await\`, and now each ends, with its triggers, before the next begins. The rows are the same, made in another order. Check that nothing reads them by it (\`_creationTime\`, \`.first()\`, \`.order()\`, \`.take(n)\`)`);
     for (const [list, { root, adds, given }] of this.items) {
       if (adds) say(root, list, "parallel-writes", `each item of \`${norm(list, 60)}\` adds to one list or \`Set\` (${this.a.where(adds)}): in Convex they go on by turns, and now all that one adds comes before what the next adds. It holds the same; check that nothing depends on its order`);
       if (given) say(root, list, "parallel-writes", `each item of \`${norm(list, 60)}\` changes what it is given: if one object is in the list twice, in Convex both change it by turns, and now one after the other. Check that no two are the same`);

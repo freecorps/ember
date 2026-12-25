@@ -1,16 +1,18 @@
 import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, withProjectionTables, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { isEmbedPage, withEmbedPolicy } from "./embed-policy.ts";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
 import { ADMIN_MODULE, adminDataFunctions } from "./admin-data.ts";
-import { compactFormatOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
+import { blobGraceOf, compactFormatOf, indexBuildBudgetOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionStorage, r2BucketOf, isR2Event, type FileRpc, type R2EventMessage, type StorageDeps } from "./files.ts";
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
-import { metricsEnabled, recordCall } from "./metrics.ts";
+import { withOrigins } from "./origins.ts";
+import { metricsEnabled, recordCall, recordPrewarmEvent } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
 import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
@@ -18,7 +20,7 @@ import { isKnownShard, knownShardKinds } from "./shard-name.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
-import { installModuleEnv } from "./module-env.ts";
+import { installModuleEnv, moduleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
 import { isRefusedCommit, READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
 
@@ -223,6 +225,8 @@ const QUEUE_CONCURRENCY = 8;
 /** A shard reached from this isolate this recently is taken as awake: no pre-warm (`prewarm` in the Worker). */
 export const WARM_TTL_MS = 30_000;
 const WARM_CACHE_MAX = 1024;
+/** How long a pre-warm may hold the Worker's request open. */
+const WAKE_MS = 10_000;
 /** Bearer tokens look like this (JWT, session token, cookie cache value): anything else is not worth waking a shard for. */
 const TOKEN_SHAPE = /^[A-Za-z0-9._~+/=-]{8,8192}$/;
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
@@ -435,6 +439,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   if (input.triggers !== undefined) resolveTriggers(schema.manifest, input.triggers);
   // Also checked here, not first at a shard's boot: a bad value, or the config and the app disagreeing.
   compactFormatOf(input);
+  indexBuildBudgetOf(input);
+  blobGraceOf(input, moduleEnv());
   const basePath = normalizeBasePath(input.basePath);
   const { basePath: _given, ...rest } = input;
   // `.replicated()` tables (replicated.ts): global:main is their source; the admin endpoints reach it like the others.
@@ -553,7 +559,45 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (at !== undefined && now - at < WARM_TTL_MS) return;
     if (contacted.size >= WARM_CACHE_MAX) contacted.clear();
     contacted.set(shard, now);
+    // Whoever sent the token chose the shard's name: a wake that fails leaves it nowhere.
     ctx.waitUntil(stub(env, shard).warm(shard).catch(() => undefined));
+  };
+  /** Wakes the shard of a JWT handed out. Never throws and never waits past `WAKE_MS`: a wake that failed or hangs is counted (`recordPrewarmEvent`). */
+  const wake = async (env: EmberEnv, shard: string): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const late = new Promise<"timeout">((ok) => (timer = setTimeout(() => ok("timeout"), WAKE_MS)));
+      if ((await Promise.race([stub(env, shard).warm(shard), late])) === "timeout") recordPrewarmEvent(env, shard, "timeout");
+    } catch {
+      recordPrewarmEvent(env, shard, "failed");
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+  /** The kinds a shard of this app can have: the schema's or, when it declares none, those its functions name. */
+  let ownKinds: ReadonlySet<string> | null = null;
+  const unknownKinds = new Set<string>();
+  /**
+   * #243: an auth answer hands out a JWT with these claims, so the tenant's shard is woken before the client asks for it:
+   * `kinds` (`ember.prewarm`) says which. The claims are those of the token in the answer, read and not verified. `global` is not among them (D16).
+   */
+  const mintedFor = (env: EmberEnv, ctx: ExecutionContext) => (claims: Record<string, unknown>, wanted: Readonly<Record<string, string>>): void => {
+    ownKinds ??= kinds ?? new Set([...(fns ??= flattenFunctions(config.functions)).values()].flatMap((f) => ("shard" in f && f.shard ? [f.shard.kind] : [])));
+    for (const [kind, claim] of Object.entries(wanted)) {
+      if (kind === "global") continue;
+      if (!ownKinds.has(kind)) {
+        // The default (`org`) in an app without organizations' shards is no mistake; a kind of its own is.
+        if (kind !== "org" && !unknownKinds.has(kind)) console.error(`ember: ember.prewarm names the shard kind ${labelOf(kind)}, which this app does not have`);
+        unknownKinds.add(kind);
+        continue;
+      }
+      const shard = checkShard(claimShardOf({ kind, fromClaim: claim }, { subject: "", claims }));
+      if (!shard) continue;
+      const at = contacted.get(shard);
+      if (at !== undefined && Date.now() - at < WARM_TTL_MS) continue;
+      reached(shard);
+      ctx.waitUntil(wake(env, shard));
+    }
   };
   /** The shard was just reached (a call, a socket): no pre-warm for a while. */
   const reached = (shard: string) => {
@@ -774,7 +818,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         url = unmount(url, basePath);
         // Auth goes to its hook untouched: rewriting the request would move its body (a sign-in POST) into the copy.
         if (url.pathname === "/api/auth" || url.pathname.startsWith("/api/auth/")) {
-          const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx) : null;
+          const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx, mintedFor(env, ctx)) : null;
           return authResponse ?? error(404, "not_found", "not found");
         }
         // A WebSocket upgrade is left as it came (the `/ws` branch builds its own request for the shard): workerd
@@ -1092,12 +1136,13 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           // that cannot be checked (#424) is a 503: never run anonymous for a caller who may be signed in.
           const label = `http:${hit.route.method} ${hit.route.path ?? hit.route.pathPrefix + "*"}`;
           const identity = (await verify(bearer(request, url), false, ctx, { fn: label, kind: "http", shard: null })) ?? null;
-          return actions(env).runHttp(hit.route, request, identity, (p) => ctx.waitUntil(p));
+          const res = await actions(env).runHttp(hit.route, request, identity, (p) => ctx.waitUntil(p));
+          return isEmbedPage(config.dashboards, hit.route, url.pathname) ? withEmbedPolicy(res) : res;
         }
       }
 
       // Auth routes (`/api/auth/*` with @freecorps/ember-auth): the hook returns null for paths it does not own.
-      const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx) : null;
+      const authResponse = config.auth?.fetch ? await config.auth.fetch(original, env, ctx, mintedFor(env, ctx)) : null;
       if (authResponse) return authResponse;
 
       return error(404, "not_found", "not found");
@@ -1328,7 +1373,16 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         return error(500, "internal", "internal error");
       }
     });
-  worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => onFetch(request, env, ctx)) : onFetch(request, env, ctx));
+  // Pages on another origin (`defineApp({ origins })`, origins.ts): around all of `fetch`, so a failure has the headers too.
+  const { origins } = config.app ?? {};
+  const answer: EmberWorker["fetch"] = !origins
+    ? onFetch
+    : (request, env, ctx) => {
+        const url = new URL(request.url);
+        const path = mounted(url.pathname) ? (basePath ? unmount(url, basePath) : url).pathname : "";
+        return withOrigins(origins, request, env, path, () => onFetch(request, env, ctx));
+      };
+  worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => answer(request, env, ctx)) : answer(request, env, ctx));
   worker.scheduled = (controller, env, ctx) => (metricsEnabled(env) ? scoped(() => onScheduled(controller, env, ctx)) : onScheduled(controller, env, ctx));
   worker.queue = (batch, env, ctx) => (metricsEnabled(env) ? scoped(() => onQueue(batch, env, ctx)) : onQueue(batch, env, ctx));
   worker.email = (message, env, ctx) => (metricsEnabled(env) ? scoped(() => onEmail(message, env, ctx)) : onEmail(message, env, ctx));

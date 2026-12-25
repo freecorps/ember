@@ -9,9 +9,9 @@ import { convexTest } from "@freecorps/ember-testing/convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { runToCompletion, type MigrationFunctionReference } from "../src/convex.ts";
 import { components, internal } from "./convex-example/_generated/api.ts";
-import app from "./convex-example/ember.config.ts";
 import * as example from "./convex-example/example.ts";
 import schema from "./convex-example/schema.ts";
+import component from "../src/test.ts";
 
 const { migrations } = example;
 const setOptionalField = migrations.define({
@@ -43,7 +43,8 @@ test("example.ts is the public example's code", () => {
 let t: ReturnType<typeof convexTest>;
 beforeEach(() => {
   vi.useFakeTimers();
-  t = convexTest(schema, { example, fns: { setOptionalField } }, { app });
+  t = convexTest(schema, { example, fns: { setOptionalField } });
+  component.register(t);
 });
 afterEach(() => {
   t.close();

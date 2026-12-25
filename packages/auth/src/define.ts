@@ -12,7 +12,9 @@
  */
 import type { BetterAuthOptions } from "better-auth";
 import { commandClassesOf, type EmberAuthCommands } from "./command-classes.ts";
+import { usesNumericIds } from "./ddl.ts";
 import { installFetchTimeout } from "./fetch-timeout.ts";
+import { prewarmOf } from "./minted.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
 import type { ReservedClaim } from "./refresh/claims.ts";
 import { claimsVersionOf, refreshOptionsOf, type RefreshSettings } from "./refresh/options.ts";
@@ -150,6 +152,14 @@ export interface EmberAuthExtras {
    * `reconfirmAfter`; list in `ignoreColumns` the columns no claim reads that the app writes often.
    */
   refresh?: RefreshSettings;
+  /**
+   * Wake the caller's tenant shard when an answer hands out a JWT (`/token`, `/get-session`): after a sign-in or a change of
+   * the active organization, it is awake by the app's first query. `{ "<shard kind>": "<claim>" }`, as in
+   * `shard: { org: fromAuth("org") }`; default `{ org: "org" }`, in an app that has the kind. `false`: never. It costs one
+   * request to the shard, at most once per 30 s and shard in each Worker isolate, after the answer. A kind listed here is
+   * woken for every user with the claim, which makes a shard that has never been used: list only kinds the app opens with.
+   */
+  prewarm?: false | Readonly<Record<string, string>>;
 }
 
 /** Options Ember owns; setting them in auth.config.ts is an error. */
@@ -254,6 +264,7 @@ function assertEmberExtras(ember: unknown): void {
   commandClassesOf(e, "defineAuth");
   sessionSubscriptionOf(e, "defineAuth");
   fetchTimeoutMsOf(e.fetchTimeoutMs, "defineAuth");
+  prewarmOf(e.prewarm, "defineAuth");
   refreshOptionsOf(e as { refresh?: unknown; jwtTtl?: unknown }, "defineAuth");
   if (e.shards !== undefined && !isAuthShardCount(e.shards)) throw new Error(`defineAuth: ember.shards must be a power of two from 1 to 64 (got ${String(e.shards)})`);
   if (e.locationHint !== undefined) {
@@ -280,7 +291,7 @@ const UNSHARDABLE: Record<string, string> = {
 const SHARDABLE = new Set(["organization", "admin", "two-factor", "passkey", "api-key", "sso", "magic-link", "email-otp", "phone-number", "username", "anonymous", "multi-session", "jwt", "bearer", "expo", "stripe", "siwe", "generic-oauth", "one-tap", "one-time-token", "custom-session", "have-i-been-pwned", "captcha", "open-api", "last-login-method", "additional-fields"]);
 
 /** D-c10 (§8, §15 row 4): what `ember.shards` > 1 refuses. Nothing is checked at N = 1. */
-function assertShardable(options: DefineAuthInput): void {
+export function assertShardable(options: DefineAuthInput): void {
   const refuse = (what: string, why: string) => new Error(`defineAuth: ${what} is not supported with ember.shards > 1 (${why}); see docs/design/auth-sharding.md §8`);
   for (const p of options.plugins ?? []) {
     if (UNSHARDABLE[p.id] !== undefined) throw refuse(`plugin "${p.id}"`, UNSHARDABLE[p.id]!);
@@ -288,6 +299,7 @@ function assertShardable(options: DefineAuthInput): void {
     if (p.id === "anonymous" && typeof (p as { options?: { generateRandomEmail?: unknown } }).options?.generateRandomEmail === "function") throw refuse('plugin "anonymous" with a custom generateRandomEmail', "a custom email generator is not audited across Auth shards");
   }
   if ((options as { advanced?: { database?: { generateId?: unknown } } }).advanced?.database?.generateId !== undefined) throw refuse("advanced.database.generateId", "ids carry their Auth shard's tag");
+  if (usesNumericIds(options)) throw refuse("advanced.database.useNumberId", "ids carry their Auth shard's tag");
 }
 
 /** A valid `ember.fetchTimeoutMs` as milliseconds (0: no bound); anything else throws, so a typo never turns it off. */

@@ -322,8 +322,8 @@ function docWrite(op: "insert" | "patch" | "replace" | "delete", action: string,
 const UPLOAD_MAX = 25 * 1024 * 1024;
 
 /** A file's bytes passed through as a download that nothing renders (the SPA previews only safe types itself). */
-async function passFile(res: Response, target: Target): Promise<Response> {
-  if (!res.ok) return pass(res, target, "files/content");
+async function passFile(res: Response, target: Target, feature = "files/content"): Promise<Response> {
+  if (!res.ok) return pass(res, target, feature);
   const headers: Record<string, string> = {
     "content-type": "application/octet-stream",
     "content-disposition": "attachment",
@@ -474,6 +474,22 @@ export const ROUTES: Route[] = [
   adminGet("/api/crons", "crons", [], "crons and their System state"),
   adminGet("/api/data", "data", ["shard", "table", "cursor", "limit", "jobs"], "tables of a shard, or a page of one (read-only; `jobs=open|done` filters `_jobs`)"),
   adminGet("/api/inspect", "inspect", ["shard"], "one shard's live counters (re-runs, subscriptions, SQL)"),
+  adminGet("/api/blobs", "blobs", ["shard"], "how many bodies of v.blob() fields each table of a shard has, and their bytes (reads up to 100,000 rows: on demand)"),
+  {
+    method: "GET",
+    path: "/api/blobs/body",
+    role: "read",
+    feature: "blobs/body",
+    summary: "the content of a v.blob() field, always as an attachment (text or bytes in x-ember-content-type)",
+    async run(c) {
+      const t = await targetOf(c, "blobs/body");
+      if (t instanceof Response) return t;
+      const shard = c.q.get("shard") ?? "";
+      const id = c.q.get("id") ?? "";
+      if (!SHARD.test(shard) || !DOC_ID.test(id)) return err(400, "bad_request", "?shard=&id= required");
+      return passFile(await projectAdmin(c.env, t.target, `/api/_ember/blobs/body?${new URLSearchParams({ shard, id })}`, c.fetch), t.target, "blobs/body");
+    },
+  },
   adminGet("/api/bookmarks", "bookmarks", ["shard"], "point-in-time bookmarks of a shard"),
   adminGet("/api/schema", "schema", [], "the app's tables: document shape and indexes"),
   adminGet("/api/fn/list", "functions", [], "the app's functions: type, visibility, args shape, shard, sensitive"),

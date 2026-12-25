@@ -5,7 +5,8 @@ changes its imports and keeps its components.
 
 It is a step, not a destination: the package adds bytes and hides what Ember's own names give you (a shard per call,
 typed errors, offline). When the app runs on Ember, move to [`@freecorps/ember-react`](../react) and
-[`@freecorps/ember-react-query`](../react-query) at your own pace: both work side by side, under one provider.
+[`@freecorps/ember-react-query`](../react-query) at your own pace: both work side by side, under one provider
+("Leaving this package", below).
 
 ```sh
 npm install @freecorps/ember-convex-compat
@@ -18,9 +19,11 @@ npm install @freecorps/ember-convex-compat
 | `convex/server`, in a client | `@freecorps/ember-convex-compat/server` |
 | `convex/values`, in a client | `@freecorps/ember-convex-compat/values` |
 | `@convex-dev/react-query` | `@freecorps/ember-convex-compat/react-query` (with `@freecorps/ember-react-query` and `@tanstack/react-query` installed) |
+| `@convex-dev/better-auth/react`, `/react-start` and `/client/plugins` | `@freecorps/ember-convex-compat/better-auth/react`, `/better-auth/react-start` and `/better-auth/client/plugins` (with `@freecorps/ember-auth` installed) |
 
-Names, options and types are those of `convex` 1.52.0 and `@convex-dev/react-query` 0.1.0. The backend's own imports
-(`defineSchema`, `query`, `mutation`) are the work of `ember migrate convex`, not of this package.
+Names, options and types are those of `convex` 1.52.0, `@convex-dev/react-query` 0.1.0 and `@convex-dev/better-auth` 0.13.1. The backend's own imports
+(`defineSchema`, `query`, `mutation`) are the work of `ember migrate convex`, not of this package. `ember migrate convex-client` moves the clients' imports
+to the table's right side, and lists what it does not know.
 
 ## Example
 
@@ -46,6 +49,23 @@ function Messages({ channel }: { channel: string }) {
 
 Everything Convex has no name for is one step away: `convex.ember` is the `EmberClient`, its options go in
 `new ConvexReactClient(url, { ember: { ... } })`, and the hooks of `@freecorps/ember-react` work below `ConvexProvider`.
+
+## The address
+
+Convex answers a page on any origin. Ember's WebSocket does too, but its HTTP API (`/api/query`, `/api/mutation`,
+`/api/action`) only answers the pages of the origins that the app lists. From any other page queries and mutations of the
+hooks work, since they go over the socket, but **an action, and any call of a `ConvexHttpClient`, fails**. (On a server, or
+in React Native, both work.) List the page's origin:
+
+```ts
+// ember/ember.config.ts
+export default defineApp({ env: { WEB_URL: v.string() }, origins: (env) => [env.WEB_URL] });
+```
+
+With Ember's own sign-in the origin becomes one that Better Auth trusts too, which is more than CORS:
+["Origins"](../auth/README.md#origins). Better Auth's own routes (`/api/auth/*`) stay closed to a page on another origin.
+Serve them from the page's origin, by routes of the web app's domain (`/api/*` and `/ws`) that lead to Ember's Worker, or a
+proxy, as Vite's in development; then no list is needed.
 
 ## Shards
 
@@ -78,9 +98,57 @@ has confirmed it. What an app can see of that:
   value, its mutations wait, and `isAuthenticated` stays `true`.
 - A query that was already on screen before the sign-in shows its signed-out value until the new one arrives. On Convex
   the two change together.
-- Another `fetchAccessToken` for the same user (the same issuer and subject in the token) changes nothing on the screen.
+- Another `fetchAccessToken` for the same user (the same issuer and subject in the token) changes no value on the screen.
+  `ConvexProviderWithAuth` is `isLoading` until its token came, as on Convex, and what is below `Authenticated` is mounted
+  anew. `ConvexBetterAuthProvider` gives one function for a session, so this happens there only for another session.
 - When another user signs in, or the user signs out, a query on the screen is `undefined` until the server answered.
   Convex shows the value of the user before until then.
+
+## Better Auth
+
+An app with `@convex-dev/better-auth` keeps `ConvexBetterAuthProvider`, `AuthBoundary`, `convexClient()` and, on TanStack
+Start, `convexBetterAuthReactStart` with `getToken`, `handler`, `fetchAuthQuery`, `fetchAuthMutation` and
+`fetchAuthAction`. They stand on [`@freecorps/ember-auth`](../auth), whose README ("TanStack Start") says how the web
+app's address, its caches and the visitor's IP address have to be set. Three things are the app's to do:
+
+1. **`src/start.ts`** needs `keepTokenPrivate` as the first of its request middleware, or a page with a visitor's token
+   may be cached. Without it a call for a signed-in visitor is an error in development, and a warning in production. The
+   second line is needed too: Start checks by itself that server functions are called from the app's own pages, but only
+   while there is no `src/start.ts`. If the app has the file, add `keepTokenPrivate` as the first of its list, and look
+   whether `createCsrfMiddleware` is in it: without it another site can call the server functions as the visitor.
+
+   ```ts
+   import { keepTokenPrivate } from "@freecorps/ember-auth/react-start";
+   import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/react-start";
+
+   export const startInstance = createStart(() => ({
+     requestMiddleware: [
+       createMiddleware().server(keepTokenPrivate),
+       createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" }),
+     ],
+   }));
+   ```
+2. **`convexUrl` and `convexSiteUrl`** are both the address of the Ember app, with no path. Two that are not the same, and an
+   address of Convex, are refused.
+3. **On Cloudflare**, give `convexBetterAuthReactStart` a service binding: `fetch: (request) => env.EMBER.fetch(request)`.
+
+What is not the same as in Convex:
+
+- **When the token cannot be had** (Ember is out of reach, a 5xx), `getToken()` and the `fetchAuth` functions throw, and
+  the provider asks again. Convex takes the visitor for signed out in both places. The same when the first
+  `/get-session` of a page fails: the page's token goes on until it is known who is signed in. One case is as on Convex:
+  when the server has refused a token, and the next one cannot be had at that moment, the visitor is signed out, and it is
+  not asked for again until something of the session changes.
+- **When the user or the session changes** (another name, another active organization) a new token is asked for at once,
+  and the calls wait for it. What is on the screen stays. Convex goes on with the token it has until that ends. A
+  mutation called between two quick changes may be refused (`identity_changed`, `outcome: "rejected"`): nothing was
+  written. One that a child calls in `useLayoutEffect` still goes out with the token before, as below
+  `EmberAuthProvider`: call it in `useEffect`.
+- `jwtCache` and `cookiePrefix` have no effect. The token is asked for once for each page.
+- `authClient.convex.token()` asks Ember's `/token`. `authClient.convex.jwks()` and the OpenID configuration are not there,
+  and the user of a session has no `userId` field of Convex's.
+- The web app has to answer `/api/auth/*` itself, with `handler`. There is no plugin for a client on another domain than
+  its auth server's (`crossDomainClient`), and `ConvexBetterAuthProvider` does not read the `?ott=` of one.
 
 ## Differences
 
@@ -89,6 +157,11 @@ What is not the same as in Convex, and is not refused either:
 - **Consistency.** Queries of one shard change together. Two queries of two shards may not.
 - **`outcome` of an error.** A mutation or an action that fails says whether it may have run: `"rejected"` (nothing was
   written) or `"unknown"`. `ConvexHttpClient` sends a mutation once, as Convex's does.
+- **Redirects.** `ConvexReactClient` and `ConvexHttpClient` follow none: a 3xx is an error (`bad_response`), and the token
+  and the arguments go to the address that the client was given ("Redirects" in `@freecorps/ember-client`'s README, with
+  what does not hold in React Native). A `fetch` of your own has to keep the request's `redirect`, or it follows one with
+  the token. `authClient.convex.token()` follows none either. The rest of Better Auth's client does, unless you tell it
+  ("Redirects" in `@freecorps/ember-auth`'s README).
 - **A mutation called while signed in never runs as nobody.** When the session ends first, it waits for the same user
   to sign in again, and is refused (`identity_changed`) when another one does. Mutations queued on a
   `ConvexHttpClient` go as who it was at the call, not as the `setAuth` that came after.
@@ -139,6 +212,8 @@ An import of one of these fails to build:
   `CommitTsPlaceholder`, `VCommitTs`, `VFunction`, and the types `AsObjectValidator`, `ObjectFieldType`,
   `ValidatorJSON`, `RecordKeyValidatorJSON` and `RecordValueValidatorJSON`.
 - `convex/server`: what a backend uses.
+- `@convex-dev/better-auth/client/plugins`: `crossDomainClient`, `getCookie` and `getSetCookie`; the type
+  `AuthClientWithCrossDomain` of `@convex-dev/better-auth/react`; and the entry `/nextjs`.
 - `convex/react-clerk`, `convex/react-auth0` (use `ConvexProviderWithAuth` with the provider's own hook) and
   `convex/nextjs`.
 - `setAdminAuth` of the clients.
@@ -156,6 +231,35 @@ Minified and gzip, over the same app written with Ember's names. `test/bundle.te
 | `/react-query`, over `@freecorps/ember-react-query` | 0.8 KiB, and 1.0 KiB for the HTTP client of a server render |
 
 An app pays only for what it imports.
+
+## Leaving this package
+
+1. **Let the codemod take what is the same.** `ember migrate convex-client --native`, at the move from Convex or any time
+   after it, imports these from Ember's own packages and splits an import where only some of its names move:
+
+   | From | To | Names |
+   |---|---|---|
+   | `/react` | `@freecorps/ember-react` | `useQuery` where it is called with a function of an imported `api`; `useMutation` where its result is just called |
+   | `/values` | `@freecorps/ember-values` | `v`, `compareValues`, `Infer`, `GenericId` and the types of validators |
+   | `/server` | `@freecorps/ember-client` | `getFunctionName`, `FunctionArgs`, `FunctionReturnType`, `FunctionType`, `PaginationOptions`, `PaginationResult` |
+
+   It makes the use of this package smaller, and does not remove it: the client and its provider stay. The report says
+   how much moved, and lists by reason what holds the app here. A name that a test mocks stays in the files that the test
+   imports: the report names the tests that hold the most. A second run changes nothing.
+2. **Take the other names one by one**, still below `ConvexProvider`:
+   - `useAction`: Ember's rejects without a connection, and does not wait for one.
+   - `usePaginatedQuery`: Ember's `loadMore` stays the same function. An effect that lists it to load the next page has to
+     list `status` or `results` too.
+   - `useMutation(ref).withOptimisticUpdate(...)`: the update writes to Ember's store, which has more methods and other
+     types. `FunctionReference` and `useQueries` have other types too.
+   - `e instanceof ConvexError`: `isAppError(e)` of `@freecorps/ember-client`.
+3. **Change the client last, all at once:** `ConvexReactClient` to `EmberClient({ url, auth })`, `ConvexProvider` and
+   `ConvexProviderWithAuth` to `EmberProvider`, `useConvexAuth` to `watchAuth(client)`, and React Query to
+   `EmberQueryClient` and `emberQuery` (its cache starts empty: the keys are others). Two things end with this client:
+   - A result is the app's own copy. Ember's is shared by all who show it: copy it before you change it in place
+     (`rows.toReversed()`, not `rows.reverse()`).
+   - An argument that Convex refuses is refused. Ember's client sends a `Date` or a `Map` as `{}`
+     ([#691](https://github.com/freecorps/ember/issues/691)).
 
 ## License
 

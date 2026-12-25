@@ -126,6 +126,38 @@ describe("ember dev", () => {
     rmSync(join(dir, "backend"), { recursive: true, force: true });
   });
 
+  it("defineApp({ origins }): an entry without a value is an error, and the running app stays; then its page is let in", async () => {
+    const page = "http://localhost:3000";
+    const preflight = async () => {
+      const res = await fetch(new URL("/api/action", session.url), { method: "OPTIONS", headers: { origin: page } });
+      return [res.status, res.headers.get("access-control-allow-origin")];
+    };
+    const save = async (file: string, text: string, said: RegExp) => {
+      const from = lines.length;
+      writeFileSync(join(dir, file), text);
+      await logged(said, from);
+      await session.idle();
+    };
+    await session.idle();
+    expect(await preflight()).toEqual([405, null]);
+    const app = `import { defineApp, v } from "@freecorps/ember-server";\nexport default defineApp({ env: { WEB_URL: v.string() }, origins: (env) => [env.WEB_URL] });\n`;
+    await save("ember/ember.config.ts", app, /^error: defineApp\(\{ origins \}\): entry 1 is not set \(no value: WEB_URL\)\.\n {2}Set WEB_URL in \.dev\.vars/);
+    expect(await preflight()).toEqual([405, null]);
+    // Its value alone lets the saved code run.
+    await save(".dev.vars", `GREETING=three\nWEB_URL=${page}\n`, /^reloaded$/);
+    expect(await preflight()).toEqual([204, page]);
+    // A wrong value: the values of before go on.
+    await save(".dev.vars", `GREETING=three\nWEB_URL=${page}/\n`, /^error: defineApp\(\{ origins \}\): entry 1, from WEB_URL, is not an exact origin/);
+    expect(await preflight()).toEqual([204, page]);
+    await expect(dev(loadProject(dir), { port: 0, persist: false, log: () => {} })).rejects.toThrow("entry 1, from WEB_URL, is not an exact origin");
+    await save(".dev.vars", `GREETING=three\nWEB_URL=${page}\n`, /\.dev\.vars: reloaded/);
+    const from = lines.length;
+    rmSync(join(dir, "ember/ember.config.ts"));
+    await logged(/^reloaded$/, from);
+    await session.idle();
+    expect(await preflight()).toEqual([405, null]);
+  });
+
   it("idle() waits for a reload that is still in the watcher's debounce (#673)", async () => {
     const file = "saved-just-now.ts";
     const saved = new Promise<void>((r) => {

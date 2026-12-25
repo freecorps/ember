@@ -119,6 +119,7 @@ export const GIDX_MODEL_PATHS = [
   /^packages\/runtime\/test\/(gidx|projection)-model\//,
   /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
   /^packages\/runtime\/package\.json$/,
+  /^packages\/runtime\/src\/index-sender\.ts$/,
   /^packages\/server\/src\/(gidx|projection-rules|projection-hop)\.ts$/,
 ];
 
@@ -210,6 +211,7 @@ export const DEDICATED_TEST_PACKAGES = new Set([
   "@freecorps/ember-auth",
   "@freecorps/ember-e2ee",
   "@freecorps/ember-example-e2ee",
+  "@freecorps/ember-example-tanstack-start",
   "@freecorps/ember-offline",
   "@freecorps/ember-dashboard",
 ]);
@@ -218,6 +220,7 @@ export const BROWSER_PACKAGES = [
   "@freecorps/ember-offline",
   "@freecorps/ember-dashboard",
   "@freecorps/ember-e2ee",
+  "@freecorps/ember-example-tanstack-start",
 ];
 
 /**

@@ -12,7 +12,7 @@ import {
   type ArgsAndOptions,
   type FunctionReference,
 } from "./functions.ts";
-import { applyRowDiff, applyValueDiff, claimKey, reuseUnchanged, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
+import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
 import { jwtPayload } from "./jwt.ts";
 import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
 import type { RumCollector, RumMetric, RumOptions } from "./rum.ts";
@@ -79,7 +79,11 @@ export interface EmberClientOptions {
    * once (`fetchForHydration` + `hydrate`) instead of subscribing.
    */
   WebSocket?: WebSocketConstructor | null;
-  /** fetch implementation for one-shot queries. Default: `globalThis.fetch`. */
+  /**
+   * fetch implementation for the calls over HTTP. Default: `globalThis.fetch`. No redirect is an answer: `url` has to be
+   * the final address. One of your own has to pass `init.redirect` (`"manual"`) on, or it takes the arguments, and
+   * maybe the token, to where a redirect points.
+   */
   fetch?: typeof fetch;
   /** Network / lifecycle hooks. Default: browser `online`/`offline`/`visibilitychange` when available; null disables. */
   connectivity?: ConnectivitySource | null;
@@ -123,7 +127,8 @@ export interface EmberClientOptions {
    * While a shard's socket is still opening, fetch the first value of a new subscription over HTTP (one round trip
    * to the shard instead of the upgrade plus `sub`) and subscribe with `resume`, so the socket answers `unchanged`.
    * Only when there is no auth, or the token is known before the socket opens (a token fetched over the network takes
-   * as long as the upgrade: nothing to save). At most `httpFirstLimit` (default 8) per connection attempt. Default true.
+   * as long as the upgrade: nothing to save). At most `httpFirstLimit` (default 8) per connection attempt. Default true,
+   * but false in a page on another origin than Ember's: there each fetch costs a preflight, or is refused.
    * The fetches of one turn for one shard go out as one `POST /api/query/batch` (one request and one shard call) on a
    * runtime that serves it (feature "qbatch"); an older one gets `POST /api/query` per query.
    */
@@ -615,6 +620,18 @@ function queryEntry(fn: string, args: string, shard?: string): string {
   return `{"fn":${JSON.stringify(fn)},"args":${args}${shard === undefined ? "" : `,"shard":${JSON.stringify(shard)}`}}`;
 }
 
+/** Whether this is a page (or a worker of one) on another origin than `base`'s. */
+const crossOrigin = (base: string) => {
+  const g = globalThis as { location?: { href: string; origin: string }; navigator?: { product?: string } };
+  // (Expo gives React Native a `location`, but its `fetch` has no CORS.)
+  if (!g.location || g.navigator?.product === "ReactNative") return false;
+  try {
+    return new URL(base, g.location.href).origin !== g.location.origin;
+  } catch {
+    return false; // a `location` that some code made up, not a page's
+  }
+};
+
 /** An HTTP query answer as `httpFirst` uses it: a value with version, epoch and `ik` (an older runtime: null). */
 function httpFirstValue(r: unknown): HttpFirstValue | null {
   const b = r as { ok?: unknown; value?: unknown; version?: unknown; epoch?: unknown; ik?: unknown } | null;
@@ -1047,7 +1064,8 @@ export class EmberClient {
         );
       }
     }
-    this.fetchImpl = options.fetch ?? (typeof fetch === "function" ? fetch.bind(globalThis) : undefined);
+    // (The global one is looked up at each call: an app or a test may replace it after this.)
+    this.fetchImpl = options.fetch ?? (typeof fetch === "function" ? (input, init) => fetch(input, init) : undefined);
     this.offline = isStorageAdapter(options.storage) ? options.storage : null;
     this.storage = this.offline ? this.offline.persistPending : ((options.storage as PendingStorage | undefined) ?? new MemoryPendingStorage());
     this.snapshots = this.offline ? null : (options.snapshotCache ?? null);
@@ -2480,7 +2498,7 @@ export class EmberClient {
    * and identity tag, so the `sub` that follows asks to `resume` from it.
    */
   private maybeHttpFirst(conn: Conn, sub: Sub): void {
-    if (this.options.httpFirst === false || !this.fetchImpl || this.closed || !this.online) return;
+    if (!(this.options.httpFirst ?? !crossOrigin(this.httpBase)) || !this.fetchImpl || this.closed || !this.online) return;
     if (this.authFetcher && !this.tokenKnown) {
       // Decided once the token is known: worth it only if the socket has not opened meanwhile (a token read from
       // local storage); a token fetched over the network took as long as the upgrade. Signed out (known, null) it
@@ -2573,9 +2591,11 @@ export class EmberClient {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (this.token) headers.authorization = `Bearer ${this.token}`;
     // `warm`: the `sub` follows, and the shard keeps this run for it (a runtime before it ignores the field).
-    const init: RequestInit = { method: "POST", headers, body: stringify({ fn, args, shard, warm: true }) };
+    const init: RequestInit = { method: "POST", headers, body: stringify({ fn, args, shard, warm: true }), redirect: "manual" };
     if (signal) init.signal = signal;
-    const res = await this.fetchImpl!(`${this.httpBase}/api/query`, init);
+    const url = `${this.httpBase}/api/query`;
+    const res = await this.fetchImpl!(url, init);
+    if (redirected(res, url, !this.options.fetch)) return null;
     return httpFirstValue(parse(await res.text()));
   }
 
@@ -2645,9 +2665,11 @@ export class EmberClient {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (this.token) headers.authorization = `Bearer ${this.token}`;
     const queries = items.map((i) => ({ fn: i.sub.fn, args: i.sub.args, warm: true }));
-    const init: RequestInit = { method: "POST", headers, body: stringify({ shard, queries }) };
+    const init: RequestInit = { method: "POST", headers, body: stringify({ shard, queries }), redirect: "manual" };
     if (signal) init.signal = signal;
-    const res = await this.fetchImpl!(`${this.httpBase}/api/query/batch?shard=${encodeURIComponent(shard)}`, init);
+    const url = `${this.httpBase}/api/query/batch?shard=${encodeURIComponent(shard)}`;
+    const res = await this.fetchImpl!(url, init);
+    if (redirected(res, url, !this.options.fetch)) return null;
     let b: { ok?: unknown; results?: unknown } | null;
     try {
       b = parse(await res.text()) as { ok?: unknown; results?: unknown } | null;
@@ -3061,6 +3083,9 @@ export class EmberClient {
     let token = await this.httpToken(!!by);
     // Whoever the call runs as: a 401 is retried only for them (a renewed JWT), never as someone the fetcher now answers for.
     const idGen = this.identityGen;
+    const url = `${this.httpBase}/api/${path}`;
+    // An answer that is not Ember's (a redirect, a proxy's, one cut short) says nothing of what ran.
+    const bad = (why: string) => new EmberError("bad_response", why, undefined, kind === "query" ? {} : { outcome: "unknown" });
     for (let tries = 0; ; tries++) {
       if (by) this.checkAsker(by, token);
       const headers: Record<string, string> = { "content-type": "application/json" };
@@ -3069,17 +3094,18 @@ export class EmberClient {
       const sentAt = this.tokenSeq;
       let res: Response;
       try {
-        res = await this.fetchImpl(`${this.httpBase}/api/${path}`, { method: "POST", headers, body: payload });
+        res = await this.fetchImpl(url, { method: "POST", headers, body: payload, redirect: "manual" });
       } catch (e) {
         // A query sent twice is harmless: only writes have an outcome. An action is not one transaction: never "rejected".
         throw new EmberError("network_error", (e as Error).message ?? "network error", undefined, kind === "query" ? {} : { outcome: "unknown" });
       }
+      const redirect = redirected(res, url, !this.options.fetch);
+      if (redirect) throw bad(redirect);
       let body: unknown;
       try {
         body = parse(await res.text());
       } catch {
-        // Not Ember's answer (a proxy's, or one cut short): it says nothing of what ran.
-        throw new EmberError("bad_response", `HTTP ${res.status}: response is not JSON`, undefined, kind === "query" ? {} : { outcome: "unknown" });
+        throw bad(`HTTP ${res.status}: response is not JSON`);
       }
       const refusal = (body as { error?: { code?: unknown; revoked?: unknown } } | null)?.error;
       const unauthenticated = refusal?.code === "unauthenticated";
@@ -3338,7 +3364,7 @@ export class EmberClient {
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
     const fn = getFunctionName(ref);
-    return (await this.out("action", fn, shard, await this.http("action", fn, a, shard, by))) as A["_returnType"];
+    return (await this.out("action", fn, shard, await this.http("action", fn, this.px?.actionArgs?.(a, { kind: "action", fn, shard }) ?? a, shard, by))) as A["_returnType"];
   }
 
   // ---------------------------------------------------------------------------------------------- optimistic view

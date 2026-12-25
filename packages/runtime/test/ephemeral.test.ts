@@ -260,6 +260,44 @@ describe("ephemeral channels", () => {
     b.close();
   });
 
+  it("a renewal in place asks the channels about the new token: out of those that refuse it, no frame about the others", async () => {
+    const shard = "eph:renewal";
+    const a = await member(shard, "sess:ana:s1:100");
+    const b = await member(shard, "sess:bia:s2:100");
+    const ja = await join(a, "before:200", { name: "Ana" });
+    await join(b, "before:200");
+    await join(a, "before:400");
+    await join(b, "before:400");
+    await a.waitFor(is("members", (m) => m.ch === "before:400"));
+    const renewals = async () => (await shardStub(shard).inspect()).stats.authRenewals;
+    const before = await renewals();
+    const quiet = [a.frames.length, b.frames.length];
+
+    // Both channels take this token: nobody hears of the renewal.
+    a.send({ t: "auth", token: "sess:ana:s1:150" });
+    a.send({ t: "pub", ch: "before:400", data: 1 });
+    await b.waitFor(is("msg"));
+    expect(await renewals()).toBe(before + 1);
+    expect([a.frames.length, b.frames.length]).toEqual(quiet);
+
+    // One of them does not take this one. `a` stays in the other, which says nothing.
+    a.send({ t: "auth", token: "sess:ana:s1:300" });
+    expect(await a.waitFor<Left>(is("left"))).toMatchObject({ ch: "before:200", code: "channel_denied" });
+    expect(await b.waitFor<Members>(is("members"))).toEqual({ t: "members", ch: "before:200", leave: [ja.self] });
+    b.send({ t: "pub", ch: "before:200", data: "without a" });
+    b.send({ t: "pub", ch: "before:400", data: "with a" });
+    expect((await a.waitFor<Msg>(is("msg"))).data).toBe("with a");
+    a.send({ t: "pub", ch: "before:200", data: "no" });
+    expect(await a.waitFor(is("err"))).toMatchObject({ code: "not_joined", ch: "before:200" });
+    expect(await renewals()).toBe(before + 2);
+    expect([a.frames.length, b.frames.length]).toEqual(quiet);
+    // Out for good: the wake finds it in one channel only.
+    await evictDurableObject(shardStub(shard));
+    expect((await shardStub(shard).inspect()).ephemeral).toMatchObject({ channels: 2, members: 3 });
+    a.close();
+    b.close();
+  });
+
   it("ref: the answer to a join or pub carries it; a pub with ref is answered published once it went out", async () => {
     const shard = "eph:ref";
     const a = await member(shard, "good:ana");

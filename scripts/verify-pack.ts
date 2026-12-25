@@ -93,11 +93,17 @@ import { usePresence } from "@freecorps/ember-presence/react";
 import { useFlag } from "@freecorps/ember-flags/react";
 import { connect, embedPage, type DashboardBridge } from "@freecorps/ember-dashboard-sdk";
 import { EmberProvider, useMutation, useQuery } from "@freecorps/ember-react";
+import { EmberAuthProvider } from "@freecorps/ember-auth/react";
+import { register as registerAuth, type BetterAuthTestApi } from "@freecorps/ember-auth/test";
+import { emberAuthReactStart, keepTokenPrivate } from "@freecorps/ember-auth/react-start";
 import { ConvexProviderWithAuth, ConvexReactClient, useQuery as useConvexQuery, usePaginatedQuery } from "@freecorps/ember-convex-compat/react";
 import { ConvexHttpClient } from "@freecorps/ember-convex-compat/browser";
 import { ConvexQueryClient, convexQuery } from "@freecorps/ember-convex-compat/react-query";
 import type { FunctionArgs, FunctionReturnType } from "@freecorps/ember-convex-compat/server";
 import { ConvexError } from "@freecorps/ember-convex-compat/values";
+import { ConvexBetterAuthProvider, type AuthClient } from "@freecorps/ember-convex-compat/better-auth/react";
+import { convexBetterAuthReactStart } from "@freecorps/ember-convex-compat/better-auth/react-start";
+import { convexClient } from "@freecorps/ember-convex-compat/better-auth/client/plugins";
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
 import { api } from "../ember/_generated/api";
 
@@ -115,7 +121,11 @@ export const online = (): readonly { user: string | null; state: { name: string 
 export const fresh = (): boolean => useFlag("newCheckout", false);
 export const embedded = (): Promise<number> => { const dash: DashboardBridge = connect(); return dash.query<number>("lib:count", {}); };
 export const useGeneralAsOnConvex = (): FunctionReturnType<typeof api.messages.count> | undefined => useConvexQuery(api.messages.count, { channel: "general" } satisfies FunctionArgs<typeof api.messages.count>);
+export const authApi: (t: Parameters<typeof registerAuth>[0]) => BetterAuthTestApi = registerAuth;
+export const start = [EmberAuthProvider, emberAuthReactStart, keepTokenPrivate] as const;
 export const convexNames = [ConvexProviderWithAuth, ConvexReactClient, usePaginatedQuery, ConvexHttpClient, ConvexQueryClient, convexQuery, ConvexError] as const;
+export type ConvexAuthClient = AuthClient;
+export const convexAuth = [ConvexBetterAuthProvider, convexBetterAuthReactStart, convexClient] as const;
 export const page: string = embedPage({ title: "t", script: "EmberDashboard.connect()" });
 `;
 const CONSUMER_ERR = `import { useQuery } from "@freecorps/ember-react";
@@ -279,7 +289,7 @@ try {
        c.close();`,
     ),
     nodeCheck(
-      "runtime imports on node (values, server, server/testing, client, push, rate-limit, workflows, migrations, migrations/convex, email, email/cloudflare, email/schema, agent, agent/convex, workpool, workpool/convex, rate-limit/convex, presence, flags, flags/eval, webhooks, webhooks/verify, expo-updates, dashboard-sdk, sentry, sentry/client)",
+      "runtime imports on node (values, server, server/testing, client, push, rate-limit, workflows, migrations, migrations/convex, email, email/cloudflare, email/schema, agent, agent/convex, workpool, workpool/convex, rate-limit/convex, {workpool,rate-limit,migrations,agent}/test, presence, flags, flags/eval, webhooks, webhooks/verify, expo-updates, dashboard-sdk, sentry, sentry/client)",
       `const m = await Promise.all(["@freecorps/ember-values", "@freecorps/ember-server", "@freecorps/ember-server/testing", "@freecorps/ember-client", "@freecorps/ember-push", "@freecorps/ember-rate-limit", "@freecorps/ember-workflows", "@freecorps/ember-email", "@freecorps/ember-email/cloudflare", "@freecorps/ember-email/schema", "@freecorps/ember-migrations"].map((p) => import(p)));
        if (typeof m[1].defineSchema !== "function" || typeof m[0].v?.string !== "function" || typeof m[2].createNodeSqliteDriver !== "function" || typeof m[3].EmberClient !== "function") throw new Error("missing exports");
        if (typeof m[1].defineComponent !== "function" || m[5].rateLimit?.name !== "rateLimit" || m[6].workflows?.name !== "workflows" || m[4].pushComponent?.name !== "push" || m[10].migrations?.name !== "migrations" || typeof m[10].Migrations !== "function") throw new Error("missing component exports");
@@ -299,6 +309,11 @@ try {
        if (typeof wpc.Workpool !== "function" || wpc.Workpool === wp.Workpool) throw new Error("missing workpool/convex exports");
        const rlc = await import("@freecorps/ember-rate-limit/convex");
        if (rlc.rateLimiter?.name !== "rateLimiter" || typeof rlc.RateLimiter !== "function") throw new Error("missing rate-limit/convex exports");
+       for (const [pkg, name] of [["workpool", "workpool"], ["rate-limit", "rateLimiter"], ["migrations", "migrations"], ["agent", "agent"]]) {
+         const { register, default: all } = await import(\`@freecorps/ember-\${pkg}/test\`);
+         const t = { registerComponent: (...a) => a };
+         if (JSON.stringify(register(t).slice(0, 1)) !== JSON.stringify([name]) || all.register !== register || register(t, "x")[1] !== all.schema || !all.schema?.manifest) throw new Error("missing " + pkg + "/test exports");
+       }
        const pr = await import("@freecorps/ember-presence");
        if (typeof pr.Presence !== "function" || typeof pr.presenceChannel !== "function" || pr.presenceMessage().shape?.kind !== "union") throw new Error("missing presence exports");
        const ff = await import("@freecorps/ember-flags");
@@ -322,8 +337,22 @@ try {
        if (env.items.length !== 1 || env.items[0].header.type !== "event") throw new Error("sentry envelope round trip");`,
     ),
     nodeCheck(
+      "auth/test on node: convexTest over the auth database, with ember-runtime/auth-replicas",
+      `const { convexTest } = await import("@freecorps/ember-testing/convex-test");
+       const { register } = await import("@freecorps/ember-auth/test");
+       const { defineAuth } = await import("@freecorps/ember-auth");
+       const { defineSchema } = await import("@freecorps/ember-server");
+       const t = convexTest(defineSchema({ tables: {} }), { "../ember/_generated/api.js": {}, "../ember/auth.config.js": { default: defineAuth({ emailAndPassword: { enabled: true } }) } });
+       const { adapter } = register(t);
+       const user = await t.mutation(adapter.create, { input: { model: "user", data: { name: "Ana", email: "ana@x.test", emailVerified: true, createdAt: 1, updatedAt: 1 } } });
+       if ((await t.query(adapter.findOne, { model: "user" }))?._id !== user._id || user.createdAt !== 1) throw new Error("missing auth/test exports");
+       t.close();`,
+    ),
+    nodeCheck(
       "convex-compat on node: every entry",
       `const [r, q, b, s, v] = await Promise.all(["react", "react-query", "browser", "server", "values"].map((e) => import("@freecorps/ember-convex-compat/" + e)));
+       const [ba, bs, bp] = await Promise.all(["react", "react-start", "client/plugins"].map((e) => import("@freecorps/ember-convex-compat/better-auth/" + e)));
+       if (typeof ba.AuthBoundary !== "function" || typeof bs.convexBetterAuthReactStart({ convexUrl: "https://x.test", convexSiteUrl: "https://x.test" }).handler !== "function" || bp.convexClient().id !== "convex") throw new Error("missing convex-compat/better-auth exports");
        if (typeof r.ConvexReactClient !== "function" || typeof r.useQueries !== "function" || typeof q.ConvexQueryClient !== "function" || typeof b.ConvexHttpClient !== "function" || typeof s.getFunctionName !== "function" || !(new v.ConvexError("x") instanceof v.ConvexError)) throw new Error("missing convex-compat exports");`,
     ),
     nodeCheck(

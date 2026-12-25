@@ -254,6 +254,7 @@ const KIND_KEYS: Readonly<Record<Shape["kind"], readonly string[]>> = {
   null: [],
   bytes: ["min", "max"],
   file: [],
+  blob: ["min", "max"],
   // Quoted: `bun run lint:any` would read a bare `any:` key as the type.
   "any": ["min", "max"],
   id: ["ref"],
@@ -999,7 +1000,8 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
       }
       case "null":
         return () => null;
-      case "any": {
+      case "any":
+      case "blob": {
         const [min, max] = range(s, this.text.min, this.text.max, where);
         return (rng) => text(rng, rng.int(min, max));
       }

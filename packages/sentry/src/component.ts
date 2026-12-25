@@ -7,7 +7,7 @@
 //   POST /<mount>/admin/sourcemaps, PUT /<mount>/admin/sourcemaps/blobs/<sha256> ─ source maps per release (the CLI)
 //   cron `retention` (daily) ─ deletes R2 date prefixes older than `retentionDays`, in bounded batches
 
-import { componentBuilders, cronJobs, defineComponent, defineSchema, defineTable, EmberError, httpRouter, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema } from "@freecorps/ember-server";
+import { componentBuilders, cronJobs, defineComponent, defineSchema, defineTable, EMBED_PAGE_POLICY, EmberError, httpRouter, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema } from "@freecorps/ember-server";
 import { alertValidator, postWebhook, type SentryAlert } from "./alerts.ts";
 import { alertsFor, analyticsBinding, checkConfig, DEFAULT_DATASET, DEFAULT_MAX_ALERTS_PER_HOUR, DEFAULT_RETENTION_DAYS, DEFAULT_THROTTLE_MINUTES, installConfigValidator, MiB, queueOf, r2Of, shardOf, type SentryInstallConfig } from "./config.ts";
 import { artifactKey, consume, debugKey, LOOKUP_LIMITS, type ArtifactLookup, type IssueGroup } from "./consumer.ts";
@@ -391,12 +391,14 @@ const lib = {
           if (s >= 200 && s < 300) sent++;
           else console.error(`ember-sentry: webhook ${w.url} answered ${s}`);
         }
-        if (cfg.handler) {
+        // (A string: a reference in the config is a handle by now, `ConfigFunction`.)
+        const handler = cfg.handler as string | undefined;
+        if (handler) {
           try {
-            await ctx.runMutation(unsafeRef<"mutation">(cfg.handler.startsWith("&") ? cfg.handler : `&${cfg.handler}`), { alert });
+            await ctx.runMutation(unsafeRef<"mutation">(handler.startsWith("&") ? handler : `&${handler}`), { alert });
             sent++;
           } catch (e) {
-            console.error(`ember-sentry: alert handler ${cfg.handler} failed: ${(e as Error).message}`);
+            console.error(`ember-sentry: alert handler ${handler} failed: ${(e as Error).message}`);
           }
         }
       }
@@ -595,7 +597,7 @@ const http = httpRouter()
   .route({ pathPrefix: ROUTES.envelope, method: "OPTIONS", handler: ingest })
   .route({ path: ROUTES.manifest, method: "POST", handler: postManifest })
   .route({ pathPrefix: ROUTES.blobs, method: "PUT", handler: putBlob })
-  .route({ path: ROUTES.eventPage, method: "GET", handler: httpAction(async () => new Response(EVENT_PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" } })) });
+  .route({ path: ROUTES.eventPage, method: "GET", handler: httpAction(async () => new Response(EVENT_PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff", "content-security-policy": EMBED_PAGE_POLICY } })) });
 
 export const functions = { lib, dashboard };
 

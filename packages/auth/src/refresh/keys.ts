@@ -427,9 +427,10 @@ export function jwksReadLimit(options: BetterAuthOptions): number | null {
  */
 export const JWKS_ROWID_META = "jwks_rowid";
 /**
- * `_ember_auth_meta` key, under `generateId: "serial"` only: the highest `jwks` rowid (the kid) an emergency rotation
- * deleted (#217 b4). SQLite hands an emptied table's next row rowid 1 again, so Ember's adapter inserts a `jwks` key
- * above it (`jwksRowidFloor`, the `rowidFloor` hook): a deleted kid never names a new key.
+ * `_ember_auth_meta` key, under `generateId: "serial"` only: the highest `jwks` rowid (the kid) there was when rows were
+ * last deleted: by a prune, a recovery or an emergency rotation (#217 b4). SQLite hands an emptied table's next row rowid
+ * 1 again, so Ember's adapter inserts a `jwks` key above it (`jwksRowidFloor`, the `rowidFloor` hook): a deleted kid never
+ * names a new key.
  */
 export const JWKS_ID_FLOOR_META = "jwks_id_floor";
 /**
@@ -567,7 +568,10 @@ function prune(sql: SqlLike, n: JwksNames & { expiresAt: string }, graceMs: numb
   if (!Number.isFinite(cutoff)) return 0;
   const sel = `SELECT rowid FROM ${qi(n.table)} WHERE ${qi(n.expiresAt)} IS NOT NULL AND ${qi(n.expiresAt)} <= ? LIMIT ${JWKS_BATCH}`;
   const c = count(sql, `SELECT COUNT(*) AS n FROM (${sel})`, iso(cutoff));
-  if (c) sql.exec(`DELETE FROM ${qi(n.table)} WHERE rowid IN (${sel})`, iso(cutoff));
+  if (c) {
+    keepKid(sql, n);
+    sql.exec(`DELETE FROM ${qi(n.table)} WHERE rowid IN (${sel})`, iso(cutoff));
+  }
   return c;
 }
 
@@ -613,7 +617,13 @@ const setMeta = (sql: SqlLike, key: string, v: number) => {
   if (readMeta(sql, key) !== v) sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, key, String(v));
 };
 const maxRowid = (sql: SqlLike, n: JwksNames) => Number(one(sql, `SELECT MAX(rowid) AS r FROM ${qi(n.table)}`)?.r ?? 0);
-/** The rowid a new serial `jwks` key must go above (`JWKS_ID_FLOOR_META`); `null` for text ids or before any emergency. */
+/** Before `jwks` rows go: their kids are kept (`JWKS_ID_FLOOR_META`), under serial ids only. */
+function keepKid(sql: SqlLike, n: JwksNames): void {
+  if (!n.idIsRowid) return;
+  const max = maxRowid(sql, n);
+  if (max > (readMeta(sql, JWKS_ID_FLOOR_META) ?? 0)) setMeta(sql, JWKS_ID_FLOOR_META, max);
+}
+/** The rowid a new serial `jwks` key must go above (`JWKS_ID_FLOOR_META`); `null` for text ids or before any row was deleted. */
 export const jwksRowidFloor = (sql: SqlLike, n: JwksNames | null): number | null => (n?.idIsRowid ? readMeta(sql, JWKS_ID_FLOOR_META) : null);
 /**
  * At the end of a boot pass that completed (recovery included): every row is accounted for, so the mark is the table's
@@ -780,6 +790,7 @@ function recover(sql: SqlLike, n: JwksNames & { expiresAt: string }, now: number
   const mark = readMeta(sql, JWKS_ROWID_META);
   const cut = mark === null ? Number(atLimit.r) : Math.max(mark, Number(atLimit.r));
   if (!one(sql, `SELECT 1 AS x FROM ${t} WHERE rowid > ? LIMIT 1`, cut)) return null;
+  keepKid(sql, n);
   const keep = newestLivePerAlg(sql, n, nowIso);
   const ddl = one(sql, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, n.table)?.sql;
   if (typeof ddl !== "string") throw new Error("auth: no DDL for the jwks table");
@@ -966,10 +977,7 @@ export async function emergencyJwkRows(o: {
     retire(o.sql, n, iso(o.now ?? Date.now()), []);
     deletedKids = allKids(o.sql, n);
     // Serial ids: the table emptied would hand the mint rowid 1 again, a deleted kid; the adapter inserts above this.
-    if (n.idIsRowid) {
-      const max = maxRowid(o.sql, n);
-      if (max > (readMeta(o.sql, JWKS_ID_FLOOR_META) ?? 0)) setMeta(o.sql, JWKS_ID_FLOOR_META, max);
-    }
+    keepKid(o.sql, n);
     o.sql.exec(`DELETE FROM ${qi(n.table)}`);
     lowerMark(o.sql, n);
     // Any stored row, an unreadable one included (D-b12: the emergency rotation is its recovery).

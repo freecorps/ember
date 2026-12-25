@@ -24,6 +24,7 @@ import { dbUsesItem } from "./db-uses.ts";
 import { errorText, FileError, inFile, isLeftOut, leftOutFile, NO_PARSE } from "./left-out.ts";
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
+import { type Packaged, packageItems } from "./package-functions.ts";
 import { renderReport } from "./report.ts";
 import { loadedBy, Loads } from "./loads.ts";
 import { reportReservedTables } from "./reserved-tables.ts";
@@ -388,6 +389,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     }
   };
 
+  const packaged: Packaged[] = [];
   const threw = new Map<string, unknown>();
   for (const [file, f] of abs) {
     const sf = program.getSourceFile(file);
@@ -425,6 +427,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     files.push({ file: f, status: text === null && !moved ? "unchanged" : "converted", changes: { ...Object.fromEntries(rw.counts), ...(moved ? { "import paths": 1 } : {}) }, ...(from ? { from } : {}) });
     if (text !== null || moved) outputs.set(f, text ?? sf.text);
     for (const [node, kept] of rw.dropped) dropped.set(node, kept);
+    packaged.push(...rw.packaged);
   }
   if (threw.size) throw new FileError(threw);
   lostModules();
@@ -434,6 +437,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     a.reportBlocked();
     streamItems(a);
     heldBuildersItems(a);
+    packageItems(a, packaged);
     triggersItem(a);
     unloadedTriggersItems(a);
     triggersOrderItem(a);
@@ -489,7 +493,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const errors = [...st.errors.values()].sort((x, y) => (x.code === "AppError" ? 1 : y.code === "AppError" ? -1 : x.code.localeCompare(y.code)));
   if (errors.length) {
     const f = `${errorsModule}.ts`;
-    outputs.set(f, errorsFile(errors));
+    outputs.set(f, errorsFile(errors, !!st.errorBase));
     files.push({ file: f, status: "generated", changes: { "error codes": errors.length } });
   }
   if (st.triggers.length) {
@@ -591,7 +595,16 @@ function onlyBetterAuth(text: string): boolean {
   return !!list && list.elements.every((e) => /^getAuthConfigProvider\(/.test(e.getText(sf)) || /CONVEX_SITE_URL[\s\S]*applicationID:\s*["']convex["']/.test(e.getText(sf)));
 }
 
-function errorsFile(errors: ErrorSite[]): string {
+const BASE = `
+/** For a class of errors of the app: \`class Missing extends ErrorBase<string>\`, whose constructor calls \`super(errors.X(data))\`. */
+export class ErrorBase<Data> extends AppError<string, Data> {
+  declare name: string;
+  constructor(of: AppError<string, unknown>) {
+    super(of.code, of.message, of.data as Data, of.status);
+  }
+}
+`;
+function errorsFile(errors: ErrorSite[], hasBase: boolean): string {
   const lines = errors.map((e) => {
     const from = e.code === "AppError" ? "ConvexError without a code (data: the original payload)" : `from ${[...e.raw].map((r) => JSON.stringify(r)).join(", ")}`;
     const sites = e.sites.length > 4 ? `${e.sites.slice(0, 4).join(", ")} (+${e.sites.length - 4})` : e.sites.join(", ");
@@ -600,7 +613,7 @@ function errorsFile(errors: ErrorSite[]): string {
   return `// From the ConvexError codes found by \`ember migrate convex\` (one per code). The payload is the one the Convex code
 // threw (\`{ code, ... }\` or a string), so clients reading \`error.data\` keep working; refine each \`v.any()\` into the
 // payload's validator and give the errors messages of their own (docs/design/dx.md §3.2).
-import { defineErrors, v } from "@freecorps/ember-server";
+import { ${hasBase ? "AppError, " : ""}defineErrors, v } from "@freecorps/ember-server";
 
 /** The payload's \`message\` (or the payload itself when it is a string), else the code. */
 const messageOf =
@@ -615,7 +628,7 @@ const messageOf =
 export const errors = defineErrors({
 ${lines.join("\n")}
 });
-`;
+${hasBase ? BASE : ""}`;
 }
 
 /** What each trigger is called in ember/triggers.ts: two files may have one of the same name, and so may `text`, which has those of `skipModule`. */

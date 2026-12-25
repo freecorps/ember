@@ -3,6 +3,7 @@
  * the app shard's name, which the runtime states from the Durable Object's own name, never the command. Plain data and
  * string rules only (`defineAuth` reads this at codegen too); the checks are in `command-authority.ts`.
  */
+import { canonicalInteger } from "@freecorps/ember-server";
 
 /** `ember.commands` in `auth.config.ts` (§7.1). */
 export interface EmberAuthCommands {
@@ -58,9 +59,6 @@ export function commandClassesOf(ember: unknown, who: string): Classes {
   if (userShard === org) throw bad(`.userShard is ${JSON.stringify(org)}, the kind of the organizations' shards`);
   return { system: system as string[], org, user: userShard ?? null, memberUsers: orgMemberUsers };
 }
-
-/** Whether `key` is how an integer id is written: `5`, never `05`, `5.0`, ` 5` or `0x5`, which name the same row. */
-const canonicalInteger = (key: string): boolean => Number.isSafeInteger(Number(key)) && String(Number(key)) === key;
 
 /**
  * §7.1's table: the authority of the shard named `source`. `numericIds`: the ids are integers (`generateId: "serial"`),

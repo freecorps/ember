@@ -56,7 +56,9 @@
  */
 import { unsafeRef, type LocalQueryRequest, type LocalQueryResult, type PendingMutationRecord, type PendingStorage, type QueryUpdate, type StorageAdapter, type SyncSpec } from "@freecorps/ember-client";
 import { e2eeMeta, type E2eeClient, type E2eeIdOrigin, type E2eeVerifiedOrg } from "./client-plugin.ts";
+import type { E2eeKeptCalls, E2eeOnRefused } from "./blobs.ts";
 import { hex } from "./crypto/bytes.ts";
+import type { E2eeClientTable } from "@freecorps/ember-server";
 import { isE2eeEnvelope } from "./envelope.ts";
 import { assertBytes, invalidInput, isOwnErrorCode, policyRefused } from "./errors.ts";
 import type { SearchIndexer } from "./search/indexer.ts";
@@ -67,8 +69,12 @@ export type E2eeOfflineOptions = {
   search?: readonly { indexer: SearchIndexer; fn: string | readonly string[]; complete?: boolean }[];
   /** How long `persistPending.load()` waits for an unlock when it restores sealed mutations (ms, default 0). */
   waitForUnlockMs?: number;
-  /** A restored mutation dropped: sealed under a superseded epoch and not sealable again (the write did not happen). */
-  onRefused?: (record: PendingMutationRecord, error: unknown) => void;
+  /**
+   * A restored mutation dropped: sealed under a superseded epoch and not sealable again (the write did not happen). With
+   * `blobs`, also one that was refused with `E2eeBodyConflict` in an earlier session: kept, `opened` what it was made of, until
+   * `blobs.discardRefused(record.mid)`. (Of the two `onRefused`, `e2eeRestoredMutations`' own is told of those, if it has one.)
+   */
+  onRefused?: E2eeOnRefused;
   /** An indexer that failed on an update (default: ignored; the next update or a backfill indexes it again). */
   onSearchError?: (error: unknown) => void;
 };
@@ -76,30 +82,26 @@ export type E2eeOfflineOptions = {
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !(x instanceof Uint8Array);
 
 /** The encrypted fields of the manifest's "required" tables, by id prefix (once per manifest). */
-const required = new WeakMap<object, Map<string, readonly string[]>>();
-function requiredByPrefix(e2ee: E2eeClient): Map<string, readonly string[]> {
+const required = new WeakMap<object, Map<string, E2eeClientTable>>();
+function requiredByPrefix(e2ee: E2eeClient): Map<string, E2eeClientTable> {
   let m = required.get(e2ee.manifest);
   if (!m) {
     m = new Map();
-    for (const t of Object.values(e2ee.manifest.tables)) if (t.mode === "required") m.set(t.prefix, t.fields);
+    for (const t of Object.values(e2ee.manifest.tables)) if (t.mode === "required") m.set(t.prefix, t);
     required.set(e2ee.manifest, m);
   }
   return m;
 }
 
 const isBytesLike = (x: unknown): boolean => x instanceof Uint8Array || (isObj(x) && typeof x.$bytes === "string");
-/**
- * An `E2eeFileRef` of `/files` (PR 8) in clear: its `key` is the File DEK. Structural (`/files` is not imported here):
- * `v: 1`, a string `id`, bytes `key` and `fid`, numbers `chunk` and `size`, a string `sha256`.
- */
-const isFileRef = (x: Record<string, unknown>): boolean =>
-  x.v === 1 && typeof x.id === "string" && isBytesLike(x.key) && isBytesLike(x.fid) && typeof x.chunk === "number" && typeof x.size === "number" && typeof x.sha256 === "string";
+/** An `E2eeFileRef` (`/files`) or a body's descriptor (`/blobs`) in clear: `key` opens the file or body that `fid` names. */
+const hasFileKey = (x: Record<string, unknown>): boolean => isBytesLike(x.key) && isBytesLike(x.fid);
 
 /**
  * Throws `E2eeInvalidInput { offline }` when `value` holds plaintext the storage must never see: a document the
  * plugin decrypted (`e2eeMeta(doc).encrypted`), an object whose `_id` names a `"required"` table of the manifest
- * that carries one of its encrypted fields in clear, or an encrypted file's reference (`E2eeFileRef`, with its File
- * DEK) anywhere, under any field name: inside a sealed document it is ciphertext, so one in clear was copied out of
+ * that carries one of its encrypted fields in clear, or the key of an encrypted file or body (`E2eeFileRef`, `E2eeBody`)
+ * anywhere, under any field name: inside a sealed document it is ciphertext, so one in clear was copied out of
  * a decrypted one.
  */
 export function assertNoPlaintext(e2ee: E2eeClient, value: unknown, depth = 0): void {
@@ -109,12 +111,14 @@ export function assertNoPlaintext(e2ee: E2eeClient, value: unknown, depth = 0): 
     return;
   }
   if (!isObj(value)) return;
-  if (e2eeMeta(value)?.encrypted === true || isFileRef(value)) throw invalidInput("offline", "mismatch");
+  if (e2eeMeta(value)?.encrypted === true || hasFileKey(value)) throw invalidInput("offline", "mismatch");
   const id = value._id;
   if (typeof id === "string") {
     const at = id.lastIndexOf("_");
     const t = at > 0 ? requiredByPrefix(e2ee).get(id.slice(0, at)) : undefined;
-    if (t && t.some((f) => value[f] !== undefined)) throw invalidInput("offline", "mismatch");
+    // (Beside an envelope, the reference `{ id, size }` to a sealed body and nothing else: anything more there could be its content.)
+    const ref = (f: string) => !!t?.bodies && f in t.bodies && isE2eeEnvelope(value._e2ee) && e2ee.blobs?.isRef(value[f]);
+    if (t?.fields.some((f) => value[f] !== undefined && !ref(f))) throw invalidInput("offline", "mismatch");
   }
   for (const [k, v] of Object.entries(value)) if (k !== "_e2ee") assertNoPlaintext(e2ee, v, depth + 1);
 }
@@ -124,7 +128,7 @@ function assertSealedRecord(e2ee: E2eeClient, r: PendingMutationRecord): void {
   const f = e2ee.manifest.functions[r.fn];
   const t = f && e2ee.manifest.tables[f.table];
   if (t?.mode === "required" && !isE2eeEnvelope(r.args?._e2ee)) throw invalidInput("offline", "mismatch");
-  if (f && isE2eeEnvelope(r.args?._e2ee) && f.fields.some((k) => r.args[k] !== undefined)) throw invalidInput("offline", "mismatch");
+  if (f && t && isE2eeEnvelope(r.args?._e2ee) && !e2ee.sealedOnly(r.args, f.fields, t)) throw invalidInput("offline", "mismatch");
   assertNoPlaintext(e2ee, r.args);
 }
 
@@ -284,7 +288,7 @@ type Replacement = {
  * is found by its envelope, or, sent in clear (a fresh id for a call of an "optional" table queued in clear), by its
  * document id (`byDocId`): it has no envelope, and the client may seal it on its way out under one the handler never saw.
  */
-type Coordination = { holds: Map<string, Promise<boolean>>; replacing: WeakMap<object, Replacement>; byDocId: Map<string, Replacement>; byMid: Map<string, Replacement> };
+type Coordination = E2eeKeptCalls & { holds: Map<string, Promise<boolean>>; replacing: WeakMap<object, Replacement>; byDocId: Map<string, Replacement>; byMid: Map<string, Replacement> };
 
 /** The key of `args`' document id for `byDocId` (undefined: the function names no id, or the args hold none). */
 const docIdKey = (e2ee: E2eeClient, r: { fn: string; shard: string; args?: Record<string, unknown> }): string | undefined => {
@@ -310,7 +314,7 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
   if (!e2ee || !inner) throw invalidInput("offline", "type");
   const feeds = (o.search ?? []).map((s) => ({ ...s, fns: new Set(typeof s.fn === "string" ? [s.fn] : s.fn) }));
   const pending = inner.persistPending;
-  const co: Coordination = { holds: new Map(), replacing: new WeakMap(), byDocId: new Map(), byMid: new Map() };
+  const co: Coordination = { inner: pending, onRefused: o.onRefused, holds: new Map(), replacing: new WeakMap(), byDocId: new Map(), byMid: new Map() };
   const persistPending: PendingStorage = {
     getClientId: () => pending.getClientId(),
     setClientId: (id) => pending.setClientId(id),
@@ -319,9 +323,12 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
       // without it) is removed from the disk and never handed out.
       const loaded = await pending.load();
       const gone = superseded(loaded);
+      // Refused in an earlier session and kept for the app: never sent again, whatever else is on disk.
+      const refused = e2ee.blobs?.kept(e2ee, co, loaded);
       const kept: PendingMutationRecord[] = [];
       for (const r of loaded) {
-        if (gone.has(r.mid)) {
+        if (refused?.has(r.mid)) continue;
+        if (gone.has(r.mid) || refused?.has(linkOf(r)?.of ?? "")) {
           // Replaced by a record stored after it (a crash before its removal): never run as a second execution.
           await removeQuietly(pending, r.mid);
           continue;
@@ -344,9 +351,10 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
       }
       return revalidate(e2ee, pending, kept, o);
     },
-    put: (r0) => {
+    put: (given) => {
       // Refused synchronously, before the inner storage sees anything.
-      assertSealedRecord(e2ee, r0);
+      assertSealedRecord(e2ee, given);
+      const r0 = e2ee.blobs?.ofOrg(e2ee, given) ?? given;
       // Whose generated id this is (kept with the record: a restart has only the wire args).
       const origin = e2ee.generatedOrigin(r0.args) ?? genIdOf(r0);
       const r = origin ? ({ ...r0, e2eeGenId: { userId: origin.userId, orgId: origin.orgId, chainGen: origin.chainGen } } as LinkedRecord) : r0;
@@ -461,14 +469,23 @@ export function e2eeRestoredMutations(o: {
   storage: Pick<StorageAdapter, "persistPending"> | PendingStorage;
   /** The app's verification of the org (`E2eeClient.verifyOrg`'s callback), run when the server's epoch is newer. */
   verifyOrg?: () => Promise<E2eeVerifiedOrg>;
-  onRefused?: (record: PendingMutationRecord, error: unknown) => void;
+  onRefused?: E2eeOnRefused;
   onResult?: (record: PendingMutationRecord, result: { ok: true; value: unknown } | { ok: false; error: unknown }) => void;
 }): (record: PendingMutationRecord, result: { ok: true; value: unknown } | { ok: false; error: unknown }) => void {
   const pending: PendingStorage | undefined = (o.storage as Pick<StorageAdapter, "persistPending">)?.persistPending ?? (o.storage as PendingStorage | undefined);
   if (!o.e2ee || typeof o.client !== "function" || typeof pending?.put !== "function") throw invalidInput("offline", "type");
   const co = COORDINATION.get(pending);
   const e2ee = o.e2ee;
+  if (co) co.onRefused = o.onRefused ?? co.onRefused;
   const stale = (e: unknown) => (e as { code?: unknown } | null)?.code === "E2eeStaleEpoch";
+  const keep = (e: unknown, r: PendingMutationRecord) => {
+    const stored = co && e2ee.blobs?.keep(e2ee, co, r, e);
+    // Somebody hears of it.
+    if (stored && !co.onRefused) o.onResult?.(r, { ok: false, error: e });
+    return stored;
+  };
+  /** The last call sealed again for each document: the next one waits for it, so two edits arrive in the order they were made. */
+  const last = new Map<unknown, Promise<void>>();
   /**
    * Refused for its µs SLOT only (`DocumentExists { slot: true }`: another document holds that microsecond; this id
    * was never written) on an id the plugin generated (`e2eeGenId`) and that the error names. An exact id that exists
@@ -487,6 +504,9 @@ export function e2eeRestoredMutations(o: {
   return (record, result) => {
     const err0 = result.ok ? undefined : result.error;
     const slot = slotTaken(err0, record);
+    const marked = keep(err0, record);
+    // (Stored under the same mid: the client's removal must not go through. Not stored, it goes: never sent again.)
+    if (marked) return void co!.holds.set(String(record.mid), marked.then((ok) => !ok));
     if (!stale(err0) && !slot) return void o.onResult?.(record, result);
     // ---- synchronous (the client removes the refused record right after this returns): park it, hold the removal.
     const link = linkOf(record);
@@ -505,8 +525,11 @@ export function e2eeRestoredMutations(o: {
         () => (co ? record.mid : null),
       );
     co?.holds.set(String(record.mid), put.then((kept) => kept !== record.mid));
-    void (async () => {
+    const doc = record.args[e2ee.manifest.functions[record.fn]?.id ?? ""] ?? record.mid;
+    const before = last.get(doc);
+    const turn = (async () => {
       const kept = await put;
+      await before?.catch(() => {});
       let dropped = kept === null;
       const drop = async () => {
         if (dropped) return;
@@ -609,6 +632,12 @@ export function e2eeRestoredMutations(o: {
           err = out.error;
           continue;
         }
+        // Its body was replaced meanwhile: the parked copy becomes the one that is kept for the app.
+        const refused = out.ok ? undefined : keep(out.error, { ...rest, mid: kept ?? parked.mid });
+        if (refused) {
+          await refused;
+          return decide();
+        }
         if (co && rep.mid === undefined) {
           // Rejected by the client before it was stored or sent: the parked copy stays (not in flight) for the next start.
           decide();
@@ -621,6 +650,7 @@ export function e2eeRestoredMutations(o: {
         return void o.onResult?.(record, out);
       }
     })();
+    last.set(doc, turn);
   };
 }
 

@@ -8,7 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { setEmberConfig } from "../src/config.ts";
 import { CUT_TEST_FLAG, cutTest } from "../src/cut-test.ts";
 import type { Shard } from "../src/index.ts";
-import { accept, codeOf, cutAt, deploy, filled, forget, fresh, inside, later, mutate, past, rowsOf, stop, storeMark, type Inst, type Turn, turns, v1, VEC } from "./cut-turns.ts";
+import { accept, codeOf, cutAt, deploy, filled, forget, fresh, inside, later, metaOf, mutate, past, rowsOf, stop, storeMark, type Inst, type Turn, turns, v1, v2, VEC } from "./cut-turns.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -163,6 +163,38 @@ describe("a turn stopped at every one of its writes", () => {
       if (t.pair) expect(without.apart.length, "without the guard, some cut parts the writes that must agree").toBeGreaterThan(0);
     }, 120_000);
   }
+});
+
+describe("a migration killed while it builds its new indexes itself (#503)", () => {
+  it("does not build at the next start: that one opens, answers, and leaves the indexes to the alarm", async () => {
+    const t = turns["a deploy's migration that builds its new indexes itself"]!;
+    const next = { built: 0, staged: 0 };
+    for (let k = 0; ; k++) {
+      const c = await cutAt(t, k);
+      if (!c.cut) break;
+      if (metaOf(c.found, "schema_version") === v2.schema.manifest.version) {
+        await forget(c.shard); // the migration was over
+        continue;
+      }
+      // The mark is there from before the migration's first write: a kill anywhere in it is one in the build.
+      const began = metaOf(c.found, "index_build") !== null;
+      expect(began || !c.inside || !c.during.includes("_ember_indexes"), `stopped at write ${k}`).toBe(true);
+      await filled(c.shard);
+      const { backfillSteps } = (await shardStub(c.shard).inspect()).stats;
+      expect(backfillSteps > 0, `stopped at write ${k}, ${began ? "in" : "before"} the build`).toBe(began);
+      next[began ? "staged" : "built"]++;
+      expect(await shardStub(c.shard).status(c.shard)).toMatchObject({ ready: true, staged: [] });
+      const now = await inside(c.shard, async (i, s) => ({
+        writes: (await mutate(i, c.shard, "t:add", { room: "b", n: 4 })).ok,
+        mark: s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'index_build'").toArray(),
+        keyless: s.storage.sql.exec('SELECT count(*) AS n FROM docs WHERE "_k_by_n" IS NULL').one().n,
+      }));
+      expect(now).toEqual({ writes: true, mark: [], keyless: 0 });
+      await forget(c.shard);
+    }
+    expect(next.built).toBeGreaterThan(0);
+    expect(next.staged).toBeGreaterThan(5);
+  }, 120_000);
 });
 
 describe("a turn stopped in its second group", () => {

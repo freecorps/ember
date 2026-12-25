@@ -3,6 +3,7 @@
 // keeps is projection-state.ts, and what it decides projection-rules.ts; calls, alarms and reads are the runtime's.
 
 import { hasDefaults, storageShape, toJSONValue, type GenericValidator, type Infer, type JSONValue, type ObjectShape, type Shape } from "@freecorps/ember-values";
+import { shapeHasBlobs } from "./blobs.ts";
 import { canonicalJson } from "./canonical-json.ts";
 import type { DatabaseReader, TableNamesIn } from "./functions.ts";
 import { projectionIdOf, projectionTableManifest } from "./projection-target.ts";
@@ -130,6 +131,7 @@ export const defineProjection: DefineProjection<AnyDataModel> = (name, options) 
   const value = (o.value as GenericValidator | undefined)?.shape as Shape | undefined;
   if (value?.kind !== "object") return fail("value: a v.object({ ... })");
   if (hasDefaults(value)) return fail("value: .default() is for function arguments (a row has what map returned)");
+  if (shapeHasBlobs(value)) return fail("value: no v.blob(): a body is in its own shard, and nobody who reads the row could get it. Give a summary of it");
   const orderBy = o.orderBy ?? [];
   if (!strings(orderBy) || orderBy.length > ORDER_MAX) return fail(`orderBy: up to ${ORDER_MAX} fields of value, each once`);
   for (const f of orderBy) {

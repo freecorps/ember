@@ -45,6 +45,17 @@ describe("ctx.directory in emberTest", () => {
     expect(await (await t.fetch("/look")).json()).toMatchObject({ claimants: [{ shard: "org:b", more: false }] });
   });
 
+  test("what an async t.run writes after its first await is found too (#656)", async () => {
+    using t = harness();
+    await db(t, "org:a", async (d) => {
+      await Promise.resolve();
+      const id = d.insert("identities", { provider: "google", team: 1 });
+      expect(await shards(t, "identities.by_team", [1])).toEqual(["org:a"]);
+      d.patch(id, { team: 2 });
+    });
+    expect([await shards(t, "identities.by_team", [1]), await shards(t, "identities.by_team", [2])]).toEqual([[], ["org:a"]]);
+  });
+
   test("hold() keeps what is committed out of the lookups, and deliver() sends it", async () => {
     using t = harness();
     t.directory.hold();

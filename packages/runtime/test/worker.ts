@@ -105,6 +105,8 @@ export const input: EmberConfig = {
   changeLogVersions: 5,
   reactivity: { searchDebounceMs: 150 },
   backfillChunk: 2,
+  // Every new index is staged, as over a large table (test/index-build-shard.test.ts has the default).
+  indexBuildBudget: false,
   dispatchAction: async (_env, msg) => {
     probes.actions.push(msg);
     if ((msg.args as { fail?: boolean }).fail) throw new Error("queue down");

@@ -44,7 +44,7 @@ import { validate, withDefaults } from "@freecorps/ember-values";
 import { authAdminHost, type AuthAdminRun } from "./auth-admin.ts";
 import { appEnv, indexEnv, isValidShardName, type EmberConfig, type EmberEnv } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
-import { actionImages, actionStorage, type FileRpc, type ImagesBindingLike } from "./files.ts";
+import { actionBlobs, actionImages, actionStorage, type FileRpc, type ImagesBindingLike } from "./files.ts";
 import { indexReader } from "./index-reader.ts";
 import { recordCall, recordExecution, recordTokenEvent } from "./metrics.ts";
 import { reportFunctionError } from "./on-error.ts";
@@ -350,7 +350,7 @@ export class ActionRunner {
     const { scopes } = lookup(this.config);
     const scope = scopes.scopeOfFunction(fn) ?? scopes.root;
     // The Worker has no shard's table-number map: a foreign id (an import kept it) passes here, the shard checks it.
-    const r = validate(shape, value, { tableOfId: (id) => scopes.tableOfIdIn(scope, id), acceptId: isForeignId });
+    const r = validate(shape, value, { tableOfId: (id) => scopes.tableOfIdIn(scope, id), acceptId: isForeignId, ...(what === "return value" && { blobs: "reference" }) });
     return r.ok ? null : failWith({ code: "ValidationError", message: `Invalid ${what} of ${fn}: ${r.path}: ${r.message}`, data: { path: r.path, issues: [{ path: r.path, message: r.message }] } });
   }
 
@@ -435,6 +435,7 @@ export class ActionRunner {
     system &&= identity === null;
     const handle = this.handle(shard, identity, scope, system);
     const storage = actionStorage(this.env, shard, () => this.shardApi(shard));
+    const blobs = actionBlobs(this.env, shard, () => this.shardApi(shard));
     let seen: Identity | undefined;
     /** What the action gets: its own copy (its calls go on with `identity`), the same object for the whole run. */
     const me = () => identity && (seen ??= ownIdentity(identity));
@@ -442,6 +443,7 @@ export class ActionRunner {
     return {
       ...handle,
       storage,
+      blobs,
       tokens: this.tokens(scope, http ? null : shard),
       directory: indexReader({ env: this.env, manifest: this.config.schema.manifest, tables: scope.tables, forbidden: publicFn, projections: scope.path.length ? [] : (this.config.app?.projections ?? []), budget: this.budget }),
       images,

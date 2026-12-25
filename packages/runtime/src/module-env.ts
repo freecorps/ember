@@ -7,6 +7,9 @@ import { env } from "cloudflare:workers";
 import { setEnvSource } from "@freecorps/ember-server";
 import { appEnv } from "./config.ts";
 
+/** This isolate's env, for what is checked before any request. */
+export const moduleEnv = (): Record<string, unknown> => env as unknown as Record<string, unknown>;
+
 export function installModuleEnv(): void {
-  setEnvSource(() => appEnv(env as unknown as Record<string, unknown>));
+  setEnvSource(() => appEnv(moduleEnv()));
 }

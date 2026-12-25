@@ -3,7 +3,7 @@
 // other shards' rows are asked for again. In the build that ships; every cut of every turn: accept-sweep.ts.
 import { evictDurableObject } from "cloudflare:test";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { createEngine, readReplicaStatus } from "@freecorps/ember-server";
+import { BLOBS_DDL, createEngine, readReplicaStatus } from "@freecorps/ember-server";
 import { INBOX_DDL } from "../src/auth-inbox.ts";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/index.ts";
@@ -107,6 +107,18 @@ describe("the first start with accepted data", () => {
       await inside(shard, async (_i, s) => (s.storage.sql.exec(`DROP TABLE "${gone}"`), s.storage.sync()));
       expect(await accept(shard)).toMatchObject({ ok: true });
       expect(await of(shard)).toEqual(whole);
+    }
+  });
+
+  it("has both tables of the bodies when a cut left one of them", async () => {
+    const of = (shard: string) => inside(shard, (_i, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_ember\\_blobs%' ESCAPE '\\' ORDER BY name").toArray().map((r) => String(r.name)));
+    for (const left of [...BLOBS_DDL.map((_, i) => [i]), []]) {
+      const shard = await made("bodies");
+      await stop(shard);
+      await inside(shard, async (_i, s) => (left.forEach((i) => s.storage.sql.exec(BLOBS_DDL[i]!)), s.storage.sync()));
+      expect(await of(shard)).toHaveLength(left.length);
+      expect(await accept(shard)).toMatchObject({ ok: true });
+      expect(await of(shard)).toEqual(left.length ? ["_ember_blobs_kept", "_ember_blobs_new"] : []);
     }
   });
 

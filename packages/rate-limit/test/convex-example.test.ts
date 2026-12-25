@@ -6,9 +6,9 @@ import { readFileSync } from "node:fs";
 import { convexTest } from "@freecorps/ember-testing/convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "./convex-example/_generated/api.ts";
-import app from "./convex-example/ember.config.ts";
 import * as example from "./convex-example/example.ts";
 import schema from "./convex-example/schema.ts";
+import rateLimiter from "../src/test.ts";
 
 /** The code without comment lines, imports, async/await and spacing. */
 const normal = (code: string) =>
@@ -27,7 +27,11 @@ test("it is the public example's code", () => {
 });
 
 describe("the example's functions", () => {
-  const start = () => convexTest(schema, { example }, { app });
+  const start = () => {
+    const t = convexTest(schema, { example });
+    rateLimiter.register(t);
+    return t;
+  };
   let t: ReturnType<typeof start>;
   beforeEach(() => {
     vi.useFakeTimers({ now: 1_800_000_000_123 });

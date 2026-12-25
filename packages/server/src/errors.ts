@@ -30,7 +30,19 @@ export type EmberErrorCode =
   | "InvalidCursor"
   | "FileNotFound"
   | "FileInUse"
+  /** A part of a file (`ctx.storage.open`) whose object was deleted or replaced after it was opened. */
+  | "FileChanged"
   | "StorageError"
+  /** More than 2 MiB in one `v.blob()` field. */
+  | "BlobTooLarge"
+  /** An object written to a `v.blob()` field that is no reference this mutation has read from a document of the shard. */
+  | "BlobRefUnknown"
+  /** An envelope (`.e2ee()`) without the key of a body its document refers to: the body was replaced since the client read it. Read again and repeat. */
+  | "E2eeBodyConflict"
+  /** The shard holds as many bytes of `v.blob()` bodies as may wait for their copy to R2. Nothing was written: retry later. */
+  | "BlobBacklogFull"
+  /** Export or import of a shard with `v.blob()` fields by a caller that does not say it knows them (an older CLI). */
+  | "BlobsNotUnderstood"
   /** `ctx.tokens` without `EMBER_TOKEN_SECRET`, or with one shorter than 32 bytes (#248). */
   | "TokenSecretMissing"
   /** `ctx.directory` in a public action, also when a cron or the scheduler runs it (#248). */
@@ -140,7 +152,7 @@ const ERROR_FACTORY = Symbol.for("ember.errorFactory");
 
 /** An application error (`errors.X(data)`): `kind: "app"`, a code of the app, and a payload checked by its validator. */
 export class AppError<Code extends string = string, Data = unknown> extends EmberError<Code> {
-  override readonly name = "AppError";
+  override readonly name: string = "AppError";
   override readonly kind = "app" as const;
   declare readonly data: Data;
   /** HTTP status for typed routes (`defineErrors({ X: { status } })`). */
@@ -319,6 +331,9 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "TooManyBytesRead",
   "TooManyBytesWritten",
   "DocumentTooLarge",
+  "BlobTooLarge",
+  "BlobRefUnknown",
+  "E2eeBodyConflict",
   "LimitExceeded",
   "IndexNotReady",
   "MigrationRefused",

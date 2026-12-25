@@ -147,6 +147,32 @@ ${inTurn(n)}${handlers(n, "own", () => "try { await Promise.all(ids.map((x) => t
 /** `n` functions that one function gives, which runs what it is given, each called by ten handlers. */
 const loaders = (n: number) => `${ITEMS}const guard = (load: (ctx: QueryCtx, id: Id) => Promise<Item>) => async (ctx: QueryCtx, id: Id) => { const d = await load(ctx, id); return d.name.length; };
 ${Array.from({ length: n }, (_, i) => `const g${i} = guard(async (ctx, id) => await sure(ctx, id));\n`).join("")}${inTurn(1)}${handlers(n, "mutation", (i) => Array.from({ length: 10 }, (_, j) => `await g${(i + j) % n}(ctx, id);`).join(" "))}`;
+/**
+ * `n` helpers, each of which calls the next two, gives functions of its own to two others that run them, and calls the one it is given;
+ * `n` actions that run the helpers out of a table, for each item of a list. `isShared`: what one of those functions changes, the other reads after a hash.
+ */
+const given = (n: number, isShared: boolean) => `import { action, mutation } from "./_generated/server";
+const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+type Say = (x: string) => void;
+const once = async (f: () => Promise<string>, done: Say) => { const x = await f(); done(x); return x; };
+const both = async (f: () => Promise<string>, g: () => Promise<string>) => await Promise.all([f(), g()]);
+${Array.from({ length: n }, (_, i) => `async function a${i}(title: string, say: Say): Promise<string> {
+  let own = 0;
+  const mine: string[] = [];
+  const key = ${i + 1 < n ? `await a${i + 1}(title, (x) => { x.trim(); })` : "await hash(title)"};
+  const two = await both(async () => { const k = await hash(key + own); return k + ${isShared ? "mine.length" : "title"}; }, async () => { await Promise.resolve(); return ${i + 2 < n ? `await a${i + 2}(title, say)` : "title"}; });
+  await once(async () => await hash(title), (x) => { ${isShared ? "mine.push(x); own++;" : "x.trim();"} });
+  say(key);
+  return two.join() + own + mine.length;
+}
+`).join("")}const RUNS: Record<string, (title: string) => Promise<string>> = { ${Array.from({ length: n }, (_, i) => `r${i}: async (title) => await a${i}(title, (x) => { x.trim(); })`).join(", ")} };
+${Array.from({ length: n }, (_, i) => `export const f${i} = action({ args: {}, handler: async (_ctx, { names, title }: { names: string[]; title: string }) => {
+  const one = await a${i}(title, (x) => { x.trim(); });
+  return [one, await Promise.all(names.map(async (k) => await RUNS[k]!(title)))];
+} });
+`).join("")}`;
 /** A mutation with `n` shelves that hold each other, through what fills them and what is picked of them, and `n` pairs of writes that are started together over some of them. */
 const linked = (n: number) => `${ITEMS}type Shelf = { at: string; next?: Shelf; all: Shelf[] };
 function fill(of: Shelf, by: Shelf, last: Shelf) { of.next = by; of.all.push(last, pick(by)); }
@@ -172,7 +198,7 @@ ${Array.from({ length: n }, (_, i) => `async function a${i}(ctx: Ctx, desk: Desk
 async function b${i}(ctx: Ctx, id: Id, given: { desk?: Desk } = {}): Promise<string> { const desk = given.desk ?? newDesk(ctx, id); await a${i}(ctx, desk); ${i ? `await b${i - 1}(ctx, id, { desk }); ` : ""}return (await desk.two()).name; }
 `).join("")}${inTurn(1)}${handlers(n, "mutation", (i) => `await b${i}(own(ctx), id);`)}`;
 /** The same as `caught`, in an app that gives the ctx to a package in `n` places. */
-const given = (n: number) => `import { allows } from "some-limits";\n${caught(n).replaceAll("=> { try {", "=> { if (!allows(ctx)) return 0; try {")}`;
+const allowed = (n: number) => `import { allows } from "some-limits";\n${caught(n).replaceAll("=> { try {", "=> { if (!allows(ctx)) return 0; try {")}`;
 /** `n` helpers that take one member of the ctx, beside `n` objects, casts and calls that might bring another one. */
 const parts = (n: number) => `${ITEMS}${Array.from({ length: n }, (_, i) => `interface Box${i} { id: Id; at: number }
 async function names${i}(ctx: { runQuery: QueryCtx["runQuery"] }, box: Box${i}) { const rows: { name: string }[] = await ctx.runQuery("names", { id: box.id }); return rows.length + box.at; }
@@ -259,6 +285,27 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
   });
+  // (What is kept of who changes what is no node visited: it is counted by what is put in a map. It was 13 and 145 times as much.)
+  it.each([["", false], [", which share a variable", true]] as const)("grows with the helpers that are given functions%s, however many calls are above a hash", (_, isShared) => {
+    const put = Map.prototype.set;
+    const sets = (n: number): number => {
+      let all = 0;
+      Map.prototype.set = function (this: Map<unknown, unknown>, k: unknown, v: unknown) {
+        if (++all > 20_000_000) throw new Error("more than 20,000,000 entries put in maps");
+        return put.call(this, k, v) as Map<unknown, unknown>;
+      };
+      try {
+        expect(workOf({ "a.ts": given(n, isShared) }).manual).toEqual([]);
+      } finally {
+        Map.prototype.set = put;
+      }
+      return all;
+    };
+    sets(1); // (what is loaded once)
+    const [small, large] = [sets(20), sets(80)];
+    expect(small).toBeGreaterThan(20_000);
+    expect(large / small).toBeLessThan(8);
+  });
   it("grows with the objects that hold each other, however many ways lead from one to another", () => {
     const [small, large] = [6, 24].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": linked(n) }, 2_000_000)) as [Work, Work];
     expect([small, large].map((w) => w.manual.length)).toEqual([1, 1]);
@@ -292,7 +339,7 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
   });
   it.each<[string, (n: number) => string, RegExp]>([
     ["caught calls, each before the same chain of helpers", caught, /runAll\(/g],
-    ["caught calls, in an app that gives the ctx to a package (which stay)", given, /await Promise\.all\(ids\.map/g],
+    ["caught calls, in an app that gives the ctx to a package (which stay)", allowed, /await Promise\.all\(ids\.map/g],
     ["helpers that take one member of the ctx", parts, /\nfunction names\d+\(ctx/g],
     ["loads of one memo that are kept, for what follows writes what they read", (n) => memos(n).replaceAll('insert("logs"', 'insert("items"'), /= mutation\(\{ args: \{\}, handler: \(ctx/g],
     ["functions that one function gives, each called by several others", loaders, /= mutation\(\{ args: \{\}, handler: \(ctx/g],

@@ -23,6 +23,13 @@ export function ulid(time: number, random: () => number): string {
   return ts + rnd;
 }
 
+/**
+ * Whether `key` is how an integer id is written (Better Auth's `generateId: "serial"`): `5`, never `05`, `5.0`, ` 5` or
+ * `0x5`, for which SQLite finds the same row, nor a number above 2^53, which a JavaScript number cannot tell apart.
+ * @internal
+ */
+export const canonicalInteger = (key: string): boolean => Number.isSafeInteger(Number(key)) && String(Number(key)) === key;
+
 export const makeId = (prefix: string, time: number, random: () => number): string => `${prefix}_${ulid(time, random)}`;
 
 /**

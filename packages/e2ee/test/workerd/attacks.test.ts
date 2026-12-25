@@ -11,6 +11,7 @@ import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { makeIdMicros } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { generateSigningKeyPair, randomBytes } from "../../src/crypto/index.ts";
+import { e2eeClient, e2eeMeta } from "../../src/client-plugin.ts";
 import { envelopeContext, sealEnvelope, unwrapDek } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
 import { createGrant, createLinkGrant, openGrant, openLink, openSharedItem, type SignedGrant } from "../../src/grants.ts";
@@ -382,6 +383,42 @@ describe("grants and links under a malicious server", () => {
     const swapped = async () => (calls++, { ...(await fetch()), envelope: other });
     expect(await refusal(() => openSharedItem({ item: s.doc, fetch: swapped, grantor: anaChain, key, now: Date.now(), backoffMs: () => 1, verifiedOrg: s.verifiedOrg }))).toBe("E2eeKeyMissing");
     expect(calls).toBe(3);
+  });
+
+  it("openShared: an encrypted field in the row's clear part is refused; the clear fields are handed out", async () => {
+    const w = await world();
+    const s = await sharedMessage(w);
+    const grantor = verifyUserSigchain(((await call("query", "chain:userLinks", { userId: w.ana.id }, "global:main", w.bobA)) as { links: SignedLink[] }).links, { verificationMode: "tofu-alert", userId: w.ana.id }).state;
+    const bob = e2eeClient({
+      manifest: { tables: { messages: { prefix: "messages", mode: "required", scope: "org", fields: ["subject", "body", "note"], wkms: ["scope-aes-gcm"] } }, functions: {}, queries: {} },
+    });
+    bob.unlock({ userId: w.bob.id, org: s.verifiedOrg });
+    const open = async () => {
+      const row = (await call("query", "msgs:get", { id: s.id }, w.shard, w.bobA)) as Record<string, unknown>;
+      return bob.openShared(row, {
+        item: s.doc,
+        grantor,
+        key: { kind: "user", userId: w.bob.id, keyVersion: 1, kem: "x25519", secretKey: w.bob.userKey.secretKey },
+        now: Date.now(),
+        verifiedOrg: s.verifiedOrg,
+        fetch: async () => {
+          const r = (await call("query", "share:item", { shard: w.shard, docId: s.id, target: `user:${w.bob.id}` }, w.shard, w.bobA)) as { envelope: E2eeEnvelope; grants: SignedGrant[] };
+          return { doc: s.doc, envelope: r.envelope, grant: r.grants[0]! };
+        },
+      });
+    };
+    const write = (fields: Record<string, unknown>) => sql(w.shard, `UPDATE "messages" SET "_json" = ? WHERE "_id" = ?`, encodeJson(fields), s.id);
+    const [stored] = await sql<{ _json: string | null }>(w.shard, `SELECT "_json" FROM "messages" WHERE "_id" = ?`, s.id);
+    const json = stored!._json ? (decodeJson(stored!._json) as Record<string, unknown>) : {};
+    await sql(w.shard, `UPDATE "messages" SET "pinned" = 1 WHERE "_id" = ?`, s.id);
+    const out = await open();
+    expect(out).toMatchObject({ _id: s.id, subject: "q3", body: "the merger", pinned: true });
+    expect(e2eeMeta(out)).toMatchObject({ provenance: "grant" });
+    for (const f of ["note", "subject"]) {
+      await write({ ...json, [f]: "in clear" });
+      expect(((await call("query", "msgs:get", { id: s.id }, w.shard, w.bobA)) as Record<string, unknown>)[f]).toBe("in clear");
+      expect(await refusal(open), f).toBe("E2eeInvalidEnvelope:shape");
+    }
   });
 
   it("B2/B3: the server's key for a member gets no DEK; a user chain it forges for the grantor opens nothing", async () => {

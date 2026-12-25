@@ -32,6 +32,8 @@ export type Shape =
   | { kind: "null" }
   | { kind: "bytes" }
   | { kind: "file" }
+  /** A large body (docs/design/blob-fields.md): a document holds `{ id, size }`, what is written is a string or bytes. */
+  | { kind: "blob" }
   | { kind: "any" }
   | { kind: "id"; table: string }
   /** bigint literals are stored as `{ $int64: "..." }` so the shape stays JSON. */

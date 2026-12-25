@@ -5,7 +5,9 @@
 //
 //   mode "optional"   a document is either in clear (covered fields as declared, no `_e2ee`) or encrypted (`_e2ee`,
 //                     none of the covered fields). Covered fields keep their (nullable) columns.
-//   mode "required"   every document is encrypted: covered fields have no column at all.
+//   mode "required"   every document is encrypted: covered fields have no column at all, but a `v.blob()`'s.
+//
+// The one covered field beside `_e2ee` is a `v.blob()`: the reference to a body that the client sealed (e2ee-bodies.ts).
 //
 // Storage: a dedicated `"_e2ee" TEXT` column holding the envelope as Ember's tagged JSON (the same text `_json` uses:
 // `{"$bytes": …}` for the binary parts), `NULL` for a document in clear; one `"_bi_<name>" TEXT` column per blind
@@ -72,6 +74,8 @@ const flatten = (s: Shape): Shape[] => (s.kind === "union" ? s.members.flatMap(f
 const isStringField = (f: FieldShape): boolean =>
   flatten(f.shape).every((m) => m.kind === "string" || m.kind === "id" || m.kind === "file" || m.kind === "null" || (m.kind === "literal" && typeof m.value === "string")) &&
   flatten(f.shape).some((m) => m.kind !== "null");
+/** A `v.blob()`, nullable or not: `checkTableBlobs` refuses the ones inside another type. */
+const isBodyField = (f: FieldShape): boolean => flatten(f.shape).some((m) => m.kind === "blob");
 /** The kind of scope key a member of a scope field's shape gives (`_e2ee.scope` is `<kind>:<String(value)>`). */
 const scopeKeyKind = (m: Shape): "string" | "number" | "int64" | undefined => {
   if (m.kind === "string" || m.kind === "id") return "string";
@@ -191,13 +195,16 @@ export function resolveE2ee(table: string, config: unknown, document: ObjectShap
 }
 
 /** The top-level fields an index reads (every kind: the db key, FTS text and filters, aggregate groups and values…). */
-export function indexReadFields(spec: { kind: string; fields: string[]; config?: unknown }): string[] {
+export const indexReadFields = (spec: { kind: string; fields: string[]; config?: unknown }): string[] => indexReadPaths(spec).map((f) => f.split(".")[0]!);
+
+/** `indexReadFields`, each with its whole path. */
+export function indexReadPaths(spec: { kind: string; fields: string[]; config?: unknown }): string[] {
   const out = [...spec.fields];
   if (spec.kind === "aggregate" && isPlainObject(spec.config)) {
     const c = spec.config as { sum?: unknown; min?: unknown; max?: unknown };
     for (const xs of [c.sum, c.min, c.max]) if (Array.isArray(xs)) for (const f of xs) if (typeof f === "string") out.push(f);
   }
-  return out.map((f) => f.split(".")[0]!);
+  return out;
 }
 
 /**
@@ -246,7 +253,8 @@ export function storedDocument(document: ObjectShape, e: E2eeManifest | undefine
   const fields: Record<string, FieldShape> = {};
   for (const [k, f] of Object.entries(document.fields)) {
     if (!encrypted.has(k)) fields[k] = f;
-    else if (e.mode === "optional") fields[k] = f.optional ? f : { ...f, optional: true };
+    // (A `v.blob()` keeps its column in both modes: the reference to the sealed body, e2ee-bodies.ts.)
+    else if (e.mode === "optional" || isBodyField(f)) fields[k] = f.optional ? f : { ...f, optional: true };
   }
   fields[E2EE_FIELD] = { shape: ENVELOPE_SHAPE, optional: e.mode === "optional" };
   for (const name of Object.keys(e.blindIndexes ?? {})) fields[blindIndexField(name)] = { shape: { kind: "string" }, optional: true };
@@ -268,6 +276,8 @@ export type E2eeWritePlan = {
   document: ObjectShape;
   /** The fields in clear only: what the rest of an encrypted document is validated against. */
   meta: ObjectShape;
+  /** The covered `v.blob()` fields, and whether a document may be without one. */
+  bodies: ReadonlyMap<string, boolean>;
   /** `_bi_<name>` field names. */
   blind: ReadonlySet<string>;
   wkms: ReadonlySet<E2eeWkm>;
@@ -285,6 +295,7 @@ export function e2eePlan(table: string, document: ObjectShape, e: E2eeManifest, 
     encrypted: e.fields,
     document,
     meta,
+    bodies: new Map(e.fields.flatMap((k) => (isBodyField(document.fields[k]!) ? [[k, document.fields[k]!.optional || flatten(document.fields[k]!.shape).some((m) => m.kind === "null")] as const] : []))),
     blind: new Set(Object.keys(e.blindIndexes ?? {}).map(blindIndexField)),
     wkms: new Set(e.wkms),
     hasFiles,
@@ -299,7 +310,8 @@ export type E2eeRefusal = { message: string; path: string };
 
 /**
  * Checks one document of an `.e2ee()` table (`fields`: everything but `_id`/`_creationTime`, `_e2ee` and `_bi_*`
- * included). Always: `_e2ee` structurally valid and in an accepted mode, no covered field beside it, its scope the
+ * included). Always: `_e2ee` structurally valid and in an accepted mode, no covered field beside it (of a `v.blob()` its
+ * reference and nothing else; whether it is the envelope's: `checkBodies` in e2ee-bodies.ts), its scope the
  * document's, `_bi_*` values well formed, `required` documents encrypted. With `validation` (the schema's
  * `schemaValidation`), the rest against the schema: the whole document in clear, or its fields in clear. Returns
  * undefined when the document may be written.
@@ -316,7 +328,7 @@ export function checkE2eeDoc(plan: E2eeWritePlan, fields: Record<string, unknown
     rest ??= { ...fields };
     delete rest[k];
   }
-  const own = rest ?? fields;
+  let own = rest ?? fields;
   const env = fields[E2EE_FIELD];
   if (env === undefined) {
     if (plan.mode === "required") return { message: `e2ee: table ${plan.table} requires encrypted writes (_e2ee)`, path: E2EE_FIELD };
@@ -328,7 +340,10 @@ export function checkE2eeDoc(plan: E2eeWritePlan, fields: Record<string, unknown
   }
   // Invariant §2.2.1: a covered field never sits in clear next to `_e2ee` (null is a value too).
   for (const f of plan.encrypted) {
-    if (own[f] !== undefined) return { message: `e2ee: plaintext fields not allowed alongside _e2ee (${f})`, path: f };
+    if (own[f] === undefined) continue;
+    if (!plan.bodies.has(f) || !isReference(own[f])) return { message: `e2ee: plaintext fields not allowed alongside _e2ee (${f})`, path: f };
+    if (own === fields) own = { ...fields };
+    delete own[f];
   }
   if (!isE2eeEnvelope(env)) return { message: `e2ee: _e2ee of ${plan.table} is not a valid E2eeEnvelope v1`, path: E2EE_FIELD };
   const e = env as E2eeEnvelope;
@@ -351,6 +366,9 @@ export function checkE2eeDoc(plan: E2eeWritePlan, fields: Record<string, unknown
   }
   return undefined;
 }
+
+/** The reference of a `v.blob()`, as a document holds it: `{ id, size }` and nothing else. */
+const isReference = (x: unknown): boolean => validate({ kind: "blob" }, x, { blobs: "reference" }).ok;
 
 /** Whether a stored document is encrypted (has `_e2ee`). */
 export const isEncryptedDoc = (doc: Record<string, unknown> | null | undefined): boolean => !!doc && doc[E2EE_FIELD] !== undefined && doc[E2EE_FIELD] !== null;
@@ -379,7 +397,9 @@ export function e2eeFunctionProblem(args: ObjectShape, e: Pick<E2eeManifest, "fi
   return undefined;
 }
 
-/** `mutation({ e2ee: { table } })`: the table's mode, the arguments it seals and the shape of the sealed arguments. */
+const SEALED_BODY_ARG: FieldShape = { shape: { kind: "union", members: [{ kind: "bytes" }, { kind: "null" }] }, optional: true };
+
+/** `mutation({ e2ee: { table } })`: the table's mode, the arguments a sealed call leaves out and the shape of its arguments. */
 export type E2eeArgsPlan = { table: string; mode: "optional" | "required"; sealedFields: readonly string[]; plain: ObjectShape; sealed: ObjectShape };
 
 export function e2eeArgsPlan(args: ObjectShape, plan: E2eeWritePlan): E2eeArgsPlan {
@@ -387,14 +407,17 @@ export function e2eeArgsPlan(args: ObjectShape, plan: E2eeWritePlan): E2eeArgsPl
   const fields: ObjectShape["fields"] = {};
   for (const [k, f] of Object.entries(args.fields)) if (!sealedFields.includes(k)) fields[k] = f;
   fields[E2EE_FIELD] = { shape: ENVELOPE_SHAPE, optional: false };
+  // A sealed body beside the envelope that has its key, `null` to remove the document's, nothing to keep it (e2ee-bodies.ts).
+  const bodies = sealedFields.filter((f) => plan.bodies.has(f));
+  for (const f of bodies) fields[f] = SEALED_BODY_ARG;
   for (const b of plan.blind) fields[b] = { shape: { kind: "string" }, optional: true };
-  return { table: plan.table, mode: plan.mode, sealedFields, plain: args, sealed: { kind: "object", fields } };
+  return { table: plan.table, mode: plan.mode, sealedFields: sealedFields.filter((f) => !plan.bodies.has(f)), plain: args, sealed: { kind: "object", fields } };
 }
 
 /**
  * The args shape a call of an `e2ee: { table }` mutation is checked against (docs/design/e2ee.md §4.3): its own, for
  * arguments in clear ("optional" tables only), or, with `_e2ee`, the same without the arguments named like an
- * encrypted field and with `_e2ee` and the `_bi_*` fields. Arguments in clear beside `_e2ee` are refused. Throws
+ * encrypted field and with `_e2ee` and the `_bi_*` fields (a `v.blob()` one is there as sealed bytes). Arguments in clear beside `_e2ee` are refused. Throws
  * `ValidationError`.
  */
 export function e2eeArgsShape(name: string, p: E2eeArgsPlan, args: unknown): ObjectShape {
@@ -434,6 +457,8 @@ export type E2eeClientTable = {
   readonly fields: readonly string[];
   readonly wkms: readonly E2eeWkm[];
   readonly files?: Readonly<Record<string, Shape>>;
+  /** The encrypted `v.blob()` fields (present only when there are some), and what a document without one has there: nothing, or `null`. */
+  readonly bodies?: Readonly<Record<string, "required" | "optional" | "nullable">>;
   /** The table's blind indexes (present only when it declares some): the client computes and checks `_bi_*`. */
   readonly blindIndexes?: Readonly<Record<string, { readonly field: string; readonly normalize: BlindIndexNormalization }>>;
 };
@@ -449,6 +474,7 @@ export function e2eeClientManifest(
     const e = m.e2ee;
     if (!e) continue;
     const files: Record<string, Shape> = {};
+    const { bodies } = e2eePlan(name, m.document, e, false);
     for (const f of e.fields) {
       const s = m.document.fields[f]?.shape;
       if (s && shapeHasFiles(s)) files[f] = s;
@@ -460,6 +486,7 @@ export function e2eeClientManifest(
       fields: e.fields,
       wkms: e.wkms,
       ...(Object.keys(files).length ? { files } : {}),
+      ...(bodies.size ? { bodies: Object.fromEntries([...bodies].map(([f, optional]) => [f, !optional ? "required" : flatten(m.document.fields[f]!.shape).some((x) => x.kind === "null") ? "nullable" : "optional"])) } : {}),
       ...(e.blindIndexes && Object.keys(e.blindIndexes).length ? { blindIndexes: e.blindIndexes } : {}),
     };
   }

@@ -40,6 +40,8 @@ describe("RUM in the dashboard", () => {
       expect(q, name).toContain("blob5 != 'queue'");
       expect(q, name).toContain("blob5 != 'lineage'");
       expect(q, name).toContain("blob5 != 'token'");
+      expect(q, name).toContain("blob5 != 'prewarm'");
+      expect(q, name).toContain("blob5 != 'delivery'");
     }
     const sql = rumSql({ dataset: "ember_metrics", project: "chat", env: "prod", sinceHours: 24 });
     expect(sql).toContain("blob5 = 'rum'");

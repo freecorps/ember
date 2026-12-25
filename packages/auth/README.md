@@ -99,8 +99,113 @@ On the client, any Better Auth client works against `/api/auth/*`; `@freecorps/e
 | `@freecorps/ember-auth/lazy` | `emberAuthLazy`: what the generated Worker uses, so Better Auth and `auth.config.ts` load only in the `Auth` object and on `/api/auth/*` |
 | `@freecorps/ember-auth/remote` | `remoteAuth` alone, with no Better Auth in its import graph: what the generated Worker uses for SSO (`auth.from`) |
 | `@freecorps/ember-auth/plugins` | re-export of `better-auth/plugins` |
+| `@freecorps/ember-auth/react-start` | `emberAuthReactStart`, `keepTokenPrivate`: a TanStack Start app's server ([below](#tanstack-start)) |
+| `@freecorps/ember-auth/react` | `EmberAuthProvider`, `useBetterAuthToken`: the browser's tokens from a Better Auth React client |
 | `@freecorps/ember-auth/reserved-tables` | `RESERVED_AUTH_TABLES`, `isReservedAuthTable`: the table names an app may not use with auth, with no Better Auth in its import graph: what `ember codegen` and `ember migrate convex` share |
 | `@freecorps/ember-auth/session-lookup` | `signSessionLookup` / `verifySessionLookupRequest`: the origin side of the signed session check a backend you are moving away from answers |
+| `@freecorps/ember-auth/test` | `register(t)`: Better Auth's rows in a `convexTest` ([below](#testing-a-suite-that-comes-from-convex)) |
+
+## TanStack Start
+
+Pages rendered on the server as their visitor, and live in the browser without a second download. The whole app is
+[`examples/tanstack-start`](https://github.com/freecorps/ember/tree/main/examples/tanstack-start); its four pieces are:
+
+```ts
+// src/lib/auth-server.ts
+import { emberAuthReactStart } from "@freecorps/ember-auth/react-start";
+export const { getToken, handler } = emberAuthReactStart({
+  url: process.env.EMBER_URL!, // Ember's Worker
+  fetch: (request) => env.EMBER.fetch(request), // on Cloudflare: a service binding to it (see "The visitor's address")
+});
+
+// src/routes/api/auth/$.ts: the web app's own /api/auth/*, sent on to Ember
+export const Route = createFileRoute("/api/auth/$")({ server: { handlers: { ANY: ({ request }) => handler(request) } } });
+
+// src/start.ts: required. If you have one, add the first line to its list, as the first (see "src/start.ts")
+export const startInstance = createStart(() => ({
+  requestMiddleware: [
+    createMiddleware().server(keepTokenPrivate),
+    createCsrfMiddleware({ filter: (c) => c.handlerType === "serverFn" }),
+  ],
+}));
+
+// src/routes/__root.tsx
+const getAuth = createServerFn({ method: "GET" }).handler(async () => (await getToken()) ?? null);
+// beforeLoad: const token = await getAuth(); on the server, ember.setAuth(() => token); return { token }
+// component:  <EmberProvider client={ember}><EmberAuthProvider client={ember} authClient={authClient} initialToken={token}>
+```
+
+- **`getToken()`** gives the token of the page's visitor, `undefined` when nobody is signed in. It sends the page's
+  cookie (and a bearer) to Ember's `/token`, once for each page. When Ember cannot say who the visitor is (out of reach, a
+  5xx, no answer within 10 s), it throws: a signed-in visitor is not sent to the sign-in page by a network error.
+- **`handler`** sends what is below `basePath` to Ember, and nothing else. Cookies and redirects come back as they are, and
+  Better Auth checks the `Origin` of each call as it does without the web app in between.
+- **`EmberAuthProvider`** starts from the page's token, so the socket opens as the visitor that the page was rendered for
+  and the values in it are not downloaded again. After that it asks `/token` itself. `EmberClient` must be made without
+  `auth`, and `EmberQueryClient` without `subscribeTo: "cached"`, which would subscribe before the token is there.
+
+**Redirects.** `/token`, as `EmberAuthProvider` asks for it, follows none. The rest of Better Auth's client is yours, and it
+does: a 307 or a 308 in front of your auth address would take a sign-in's password to where it points. Turn that off for
+the whole client:
+
+```ts
+export const authClient = createAuthClient({ fetchOptions: { redirect: "manual" } });
+```
+
+Sign-in works as before, and a redirect is an `error` of the call. That goes also for a call that Better Auth itself answers
+with one, such as `verifyEmail` with a `callbackURL`: the server has done its part, and the client reports an error. React
+Native's own `fetch` ignores the option.
+
+**Which address is whose.** Visitors only see the web app's address. Put it in `trustedOrigins`, and in `ember.json` as
+`"auth": { "url": "https://app.example.com" }`: links in mails and OAuth callbacks are made from it, and their cookies
+have to be set there. (`ember deploy` then reads the JWT keys through the web app. If that is not up yet, it warns, and the
+next deploy does it.)
+
+**`src/start.ts`.** Start refuses calls of server functions that come from another site, but does it by itself only while
+the app has no `src/start.ts`. An app that adds the file has to add that check too, or another site can call its server
+functions with the visitor's cookie: `createCsrfMiddleware` above, from `@tanstack/react-start`. If your app already has
+the file, keep its list, put `createMiddleware().server(keepTokenPrivate)` first, and look whether `createCsrfMiddleware` is
+in it.
+
+**Caches.** The visitor's token is in the page, so a cache that keeps the page gives one visitor's session to another. A
+page (or a server function's answer) with a token leaves with `Cache-Control: private, no-store`, and says the same in
+the headers that a CDN reads before it: `CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`, `Netlify-CDN-Cache-Control`,
+`Vercel-CDN-Cache-Control`, `Surrogate-Control` and `X-Accel-Expires`. `keepTokenPrivate` writes them
+last, over any `s-maxage` of a route, a loader or a middleware after it. Without it `getToken()` throws, and so it does once
+the page's headers are sent (a deferred loader); with `NODE_ENV=production` each is one warning instead, and the token is
+given. Do not cache pages by a rule of the CDN that ignores these headers. A page without a token keeps its own headers.
+
+**The token's life.** 5 minutes (`ember.jwtTtl`), wherever it is. A page that was being rendered when its visitor signed
+out in another tab still has a token that works until it ends, as every token of that session does; `sensitive` functions
+refuse it at once.
+
+A sign-out in the page itself ends at once what the page uses. If Better Auth cannot say afterwards who is signed in (a
+5xx), its `useSession()` keeps the session it had, and so does `isAuthenticated`; the page asks `/token` again, whose 401
+ends the client's token. Only when `/token` does not answer either is this not known, and the client then has no token.
+
+**The session's life.** Better Auth extends a session when it is used and a day has passed since the last time
+(`session.updateAge`), with a new cookie. `getToken()` never does, since that cookie would not reach the browser. The
+browser's own `/get-session` does (`authClient.useSession()`, which `EmberAuthProvider` uses), on the first page of the day.
+
+**The visitor's address** is what Better Auth's rate limits count by, and what `session.ipAddress` and Turnstile get.
+
+- Over a service binding (`fetch` above), the handler sends on the `cf-connecting-ip` that Cloudflare's edge wrote on the
+  visitor's request, and no address that the visitor could have written. Cloudflare's documentation says nothing of this
+  header over a service binding; it does arrive on Miniflare. Check `session.ipAddress` once after your first deploy.
+- In every other case the handler sends no address: without `fetch`, and on a web server that is not behind Cloudflare's
+  edge itself (Node, say, where a request has no `cf`). Ember then sees one address for all visitors: over the internet,
+  that of the web app's server (for a Worker in another zone, by Cloudflare's docs, a fixed one of Cloudflare's), and over
+  a binding none. So **all visitors share one bucket per path**: 3 sign-ins per 10 s for everybody together, and one
+  visitor who keeps trying locks the others out. `session.ipAddress` and Turnstile's `remoteip` are not the visitor's
+  either. See "Server-to-server callers" in [Better Auth plugins](#better-auth-plugins) for the ways out, and
+  [#723](https://github.com/freecorps/ember/issues/723).
+- A rate-limit rule of your own for every path (`"/**"` in `rateLimit.customRules`) counts `/token` and
+  `/get-session` too. In the shared bucket one visitor could then make `getToken()` throw for all: leave both out, with
+  `"/token": false, "/get-session": false` before that rule.
+- If your `fetch` goes over the internet instead of a binding, the header is Cloudflare's to write ([its
+  rules](https://developers.cloudflare.com/fundamentals/reference/http-headers/)): expect the shared bucket too.
+- The handler drops `x-real-ip`, `x-forwarded-*`, `forwarded` and every other `cf-*` header always. Inside one zone
+  Cloudflare makes a Worker's `cf-connecting-ip` out of the `x-real-ip` it sends, which would be the visitor's to choose.
 
 ## Better Auth's data in your functions
 
@@ -164,6 +269,8 @@ export const rename = mutation({
   organization's shard (`org:<id>`) writes that organization's rows, and another's answer `NotFound`. A user's shard
   writes that user's, once you name its kind in `ember.commands.userShard`. Every other shard is refused.
 - **Check the caller yourself.** A command has its shard's authority, not the caller's.
+- **An id is text**, here and in the `auth:*` tables, also with Better Auth's integer ids (`generateId: "serial"`): `"5"`,
+  never `5`. With those the database draws the id, so neither this nor `ctx.authAdmin` can `create`: use Better Auth's API.
 - **It is a raw write.** `member.delete` leaves the user's `teamMember` rows, which Better Auth's own endpoint also
   deletes: delete those too, or the user is back in their teams if they are added again.
 
@@ -250,6 +357,32 @@ export const onEvent = internalMutation({
 
 The complete rules, error codes and limits are in contracts.md: "Auth commands", "Session events", "`ctx.authAdmin`" and
 "Organizations in the org shard".
+
+## Origins
+
+`defineApp({ origins })` lists the other origins whose pages may call the app's functions over HTTP. Better Auth gets the
+same origins, after the ones of your `trustedOrigins`; what you write in `trustedOrigins` is not added to `origins`. So a
+listed origin may also do what Better Auth 1.7 lets a trusted one do. List only origins whose pages you control, and put
+each whole origin in one variable (`env.WEB_URL`), not a part of it: without the part, a name is left that somebody else may
+own. A part that is not set, or empty, makes its entry an error.
+
+- **Send requests with the visitor's session cookie** to `/api/auth/*`: they pass the check of the `Origin`. The browser
+  decides whether the cookie goes along. It is `SameSite=Lax` by default, so it goes from another subdomain of the same
+  site and not from another site. The page cannot read the answers: `/api/auth/*` sends no CORS header. That also stops
+  a call with a JSON body, whose preflight is not answered. A call without a body goes through (`/sign-out`,
+  `/revoke-other-sessions`), and so does a sign-in sent as a form. So a listed subdomain that somebody else takes over can
+  sign your visitors out, or in to another account.
+- **Be redirected to** after a sign-in, a sign-up or a mail's link: `callbackURL`, `errorCallbackURL`,
+  `newUserCallbackURL` and `redirectTo`. Some of these addresses get a token in the URL (a password reset's).
+- **With the plugin:** `oauthPopup` opens for its pages and hands them the outcome, the session's token included;
+  `oAuthProxy` takes it for the address where a sign-in ends; `@better-auth/passkey` accepts a passkey used on its pages;
+  `@better-auth/sso` accepts it as a place to go to after SAML, and as an identity provider's address even when that is on a
+  private network; `@better-auth/oauth-provider` accepts a client's keys (`jwks_uri`) from it; `@better-auth/stripe` sends
+  the visitor there after a checkout or the billing portal (`successUrl`, `cancelUrl`, `returnUrl`).
+
+What a cookie is made with does not change. An app whose sign-in is another project's (`auth.from`) has no Better Auth of its
+own: list the origin at that project too, if its pages go there to sign in. In a Worker of your own, give it to
+`emberAuth(config, { origins: app.origins })`.
 
 ## Better Auth plugins
 
@@ -394,6 +527,102 @@ and tests that drive HTTP as a browser would. Each test ends by checking the Emb
 what reached the profile outbox. `schema.test.ts` checks that the tables codegen sees are the ones the `Auth` object
 migrated, and that secret fields are hidden.
 
+## Testing: a suite that comes from Convex
+
+`@freecorps/ember-auth/test` has the names of `@convex-dev/better-auth/test` (0.13.1), for the `convexTest` of
+[`@freecorps/ember-testing/convex-test`](https://github.com/freecorps/ember/tree/main/packages/testing#readme):
+
+```ts
+import { register } from "@freecorps/ember-auth/test";
+import { convexTest } from "@freecorps/ember-testing/convex-test";
+import schema from "../ember/schema";
+
+const t = convexTest(schema, import.meta.glob("../ember/**/*.ts"));
+const { adapter } = register(t); // before the first call of t
+const now = Date.now();
+const user = await t.run((ctx) =>
+  ctx.runMutation(adapter.create, { input: { model: "user", data: { name: "Ana", email: "ana@gym.test", emailVerified: true, createdAt: now, updatedAt: now } } }),
+);
+```
+
+It opens an auth database for the test, with the tables of the `ember/auth.config.ts` among the modules. It runs in
+Node, and needs `@freecorps/ember-runtime` installed (`bun add @freecorps/ember-runtime`).
+
+- **The calls** are `create`, `findOne`, `findMany`, `updateOne`, `updateMany`, `deleteOne`, `deleteMany`, `consumeOne`
+  and `incrementOne`, with Convex's arguments and documents: `_id` and `_creationTime`, no `id`, dates as numbers. As in
+  Convex's adapter, no default, transform or database hook of Better Auth runs, so give every required field.
+- **Secret fields are answered** (`token`, `password`), as on Convex. `ctx.authAdmin`, the `auth:*` tables and the
+  triggers never have them, in a test either.
+- **Only the test's own code may call it**: `t.query`, `t.mutation`, `t.run`, and a function given to `t.query`,
+  `t.mutation` or `t.action`. The app's functions have `ctx.authCommands` and `ctx.authAdmin` instead.
+- **An organization's rows are in its shard when the call ends** (`ember.replicate`), and the app's triggers have run
+  there. Within a `t.run` the shard gets them when the run ends. If the suite also calls the trigger's function by hand,
+  it runs twice: remove that call.
+- **`t.withIdentity({ subject, sessionId })`** of a session that the test wrote has the claims of Ember's token: `org`
+  (the active organization), `sid`, `email` and those of `ember.claims`. A claim you give wins, also `org: undefined`.
+
+**`ctx.authCommands` and `ctx.authAdmin`** work in the app's functions, through Better Auth itself, with your plugins and
+database hooks:
+
+```ts
+await t.mutation(internal.members.join, { userId, organizationId }); // calls ctx.authCommands.member.create
+await t.finishAllScheduledFunctions(vi.runAllTimers); // applies the command, then runs its onComplete
+```
+
+- A command is applied as a function scheduled for now is: by `finishAllScheduledFunctions`, or by
+  `finishInProgressScheduledFunctions` once a timer has fired. The rows are in the organization's shard, and its triggers
+  have run, before `onComplete` runs and before a write of `ctx.authAdmin` answers. In production they come a moment later,
+  in no fixed order: do not count on it.
+- A command that is tried again (a hook of yours threw, or took too long) says why on the console, once. With fake timers
+  its waits pass at once, and it ends as `HookFailed`, as in production after ten tries and ten minutes. `ctx.authAdmin`
+  answers `Unavailable` at the first.
+- **The limits of time are production's**: 8 s for each try of a command with its hooks, 2 s for a call of `ctx.authAdmin`.
+  With fake timers (`vi.useFakeTimers()`) what is late fails as there. What counts is what your hooks wait for with
+  `setTimeout` and `setInterval`: neither how far the test moves its clock, nor work without a timer. A hook that waits for
+  nothing and does not end within 2 s of real time fails too, once the clock gets to the limit. With real timers nothing
+  fails, since a slow machine is no failure: the console says so once, as it does when a test fakes or restores the timers
+  while a call runs. Not followed, so that a hook may be late without a word: what `node:timers`, `timers/promises` and
+  `promisify(setTimeout)` give (they run in real time, where only the 2 s count), timers that a call finds real, then
+  faked, then real again, and an interval or several waits beside a longer timer once `vi.runAllTimers()` passed the limit.
+- **After `Unavailable` the hook goes on**, as in production, and the test's next call waits for its end. If it waits for a
+  timer, the test has to move the clock there (`vi.runAllTimers()`, `vi.advanceTimersByTime(ms)`); the console says so
+  after 2 s.
+- A trigger that throws on such a row is printed, since no call is there to reject: the row waits for the next auth write.
+- **`ember.shards`** of your config counts, and `convexTest`'s option `authShards` sets another number. With more than one,
+  what a command, a read or a hook of yours may ask of the other shards is decided by the Auth object's own router
+  (`CommandNotRoutable`, and more than 8 answers of other shards for one command is the hook's failure). A hook that needs one
+  of those answers runs again from its start, as there.
+- **What a test does not simulate** of several shards:
+  - a shard that is down, slow or restarts, and two shards that race for one key, one user or one row;
+  - rows that arrive late: a user's copy, a membership and a deleted user are known to every shard at once;
+  - reads of SSO providers by their domain, in a hook or a command: refused here, also where production answers them;
+  - rows of `verification`, `rateLimit` and `jwks` that the test wrote itself: each shard has its own of those, so a hook sees
+    the ones that its own shard's hooks wrote, and the test's only by an id of that shard.
+- **Two things do not run after a write**, and the console says so once: the profile sync (`users.sync`) and session events
+  (`ember.replicate.events`). Call their functions yourself in a test that needs them.
+
+What differs from Convex:
+
+- **A trigger that throws does not undo the write.** The call rejects with the trigger's error, and says that the auth row
+  was kept: on Ember the trigger runs after the write, in another object. The row then holds back the organization's
+  later ones, whose calls reject too, until the test does one of two things: change the row (`updateOne`) to one that the
+  trigger takes, or delete it (`deleteOne`). The shard gets the row as it is then, not the versions that it refused.
+- **A user who is in no organization reaches no shard**, so a trigger on `auth:user` does not run for them until they
+  become a member. The console says so, once per test.
+- **The tables have references.** A `member` of a user that does not exist is refused, and deleting a user deletes their
+  sessions, accounts and memberships. A second `member` row of one person in one organization is refused too, as in
+  production.
+- **`onCreateHandle`, `onUpdateHandle` and `onDeleteHandle` are refused**: triggers are in `ember/triggers.ts`.
+- **The order of rows.** Without `sortBy` they come in the order they were written; Convex's may come in the order of an
+  index. With a `sortBy` that no index of the component serves they come sorted; Convex's come unsorted, with
+  `unservedSort` in the answer.
+- **A row whose sorted field changes between two pages** of a `sortBy` may come again in Convex, and does not here.
+- **A page has `numItems` rows while there are as many.** Convex's may have fewer, or none, when a filter that no index
+  serves reads more than 200 rows for it: go on until `isDone`, as there.
+- **A field set to `null` is absent** in the document that comes back, and `gte null` and `lte null`, which on Convex tell
+  the two apart, are refused. So is a date with a fraction of a millisecond, which Ember's tables do not hold.
+- `updateOne` that finds no row answers `null`, as 0.13.1 does; versions up to 0.12.7 threw.
+
 ## Worth knowing
 
 - `ember.json` `auth.from` points a project at another project's auth (SSO): no `Auth` object there, tokens are
@@ -409,6 +638,21 @@ migrated, and that secret fields are hidden.
   - **Redirects**: one is followed, to the same scheme, host and port (a slash at the end). To another address none is,
     but for `/jwks`: `auth.from` is the address that answers, not one that leads there.
   - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).
+- **An integer id is never given twice** (`advanced.database.generateId: "serial"`), not even the newest one once its row
+  is deleted, so ids can have gaps. What Ember does not know: on an `Auth` object from before this version, an id whose
+  row was deleted then and that nothing in the object names any more; and a row that your own SQL replaces (`REPLACE`).
+  After a restore of the object to an earlier time the ids go on after a gap: 16.7 million (2^24), and 4.3 billion (2^32)
+  for sessions and verifications, or a multiple of it. Ember sees a restore by a change of the object's bookmark, which
+  Cloudflare does not document as a mark of one. It was seen to change without one too, with the same gap, and how often
+  is not measured: do not keep these ids in a 32-bit column. Text ids, the default, are not affected.
+  **Before the upgrade of an app with integer ids**, check the columns and the code that keep one in 32 bits: at the first
+  start after it, the ids can go up by a large number at once (a bookmark's field above 100 is some 2 billion).
+- **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
+  wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
+  awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.
+  A tab that stays open renews its JWT every `jwtTtl` (5 minutes by default), and each time is one such request.
+  Set `ember: { prewarm: { tenant: "tenantId" } }` (shard kind: claim) when your tenant is not the `org` claim in the
+  `org` shard, or `ember: { prewarm: false }` to turn it off.
 - A claim used as a shard key (`fromAuth("org")`, the active organization) holds until the JWT expires; for immediate
   loss of access use `revokeSockets` or a membership check in the shard.
 - **Operators** (`fromAuth("org", { operator })`): the claim that makes one comes from `ember.claims`, from a field with

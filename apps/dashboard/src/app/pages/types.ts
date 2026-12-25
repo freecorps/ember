@@ -41,6 +41,22 @@ export interface ShardStatus {
   migrationError: { at: number; fromVersion: string; toVersion: string; code: string; message: string } | null;
   version: number;
   databaseSize: number;
+  /** Bodies of `v.blob()` fields that wait for their copy to R2 take over half of what may wait. */
+  blobBacklog?: BlobWaiting;
+}
+
+/** Bodies of `v.blob()` fields that wait for their copy to R2. Past `limit` bytes, writes of bodies are refused. */
+export interface BlobWaiting {
+  bodies: number;
+  bytes: number;
+  oldestAt: number | null;
+  limit: number;
+  lastError: string | null;
+}
+
+export interface BlobUsageBody {
+  tables: Array<{ table: string; bodies: number; bytes: number; hereBodies: number; hereBytes: number; goneBodies: number; goneBytes: number }>;
+  atLeast: boolean;
 }
 
 export interface StatusBody {
@@ -83,7 +99,7 @@ export interface AuditEntry {
 
 /** A field's shape (`GET /api/schema`, @freecorps/ember-values `Shape`). */
 export type Shape =
-  | { kind: "string" | "number" | "int64" | "boolean" | "null" | "bytes" | "file" | "any" }
+  | { kind: "string" | "number" | "int64" | "boolean" | "null" | "bytes" | "file" | "blob" | "any" }
   | { kind: "id"; table: string }
   | { kind: "literal"; value: unknown }
   | { kind: "array"; item: Shape }

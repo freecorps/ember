@@ -17,6 +17,7 @@
 // Bytes are never copied to upload them: an `ArrayBuffer` or `Uint8Array` goes as it is, and a part of one is a view
 // over it (`subarray` / `new Uint8Array(buffer, offset, length)`), not a copy (`ArrayBuffer.slice`).
 
+import { redirected } from "@freecorps/ember-values";
 import type { EmberClient, FilesApi } from "./client.ts";
 import { EmberError } from "./errors.ts";
 import type { FunctionReference } from "./functions.ts";
@@ -63,7 +64,7 @@ export interface UploadFileOptions {
    * the server hashes it while confirming.
    */
   sha256?: string | false;
-  /** Default `globalThis.fetch`. */
+  /** Default `globalThis.fetch`. One of your own has to pass `init.redirect` on (no redirect is followed). */
   fetch?: typeof fetch;
   onProgress?: (p: { loaded: number; total: number }) => void;
   /** Cancels the upload, a part being sent again or waiting to be included. */
@@ -172,8 +173,15 @@ export class ClientFiles implements FilesApi {
   }
 
   async upload(data: UploadData, opts: UploadFileOptions = {}): Promise<UploadedFile> {
-    const doFetch = opts.fetch ?? (globalThis.fetch ? globalThis.fetch.bind(globalThis) : undefined);
-    if (!doFetch) throw new EmberError("no_fetch", "no fetch implementation available");
+    const send = opts.fetch ?? (globalThis.fetch ? globalThis.fetch.bind(globalThis) : undefined);
+    if (!send) throw new EmberError("no_fetch", "no fetch implementation available");
+    // The file, and the token of its upload, go to the address of the ticket and to no other.
+    const doFetch = async (url: string, init: RequestInit): Promise<Response> => {
+      const res = await send(url, { ...init, redirect: "manual" });
+      const redirect = redirected(res, url, !opts.fetch);
+      if (redirect) throw new EmberError("bad_response", `upload failed: ${redirect}`);
+      return res;
+    };
     const args = copyArgs(opts.args ?? {}); // (as they are at the call: the hash takes time)
     const size = sizeOf(data);
     const contentType = opts.contentType ?? (typeof Blob !== "undefined" && data instanceof Blob && data.type ? data.type : "application/octet-stream");
@@ -249,7 +257,7 @@ export class ClientFiles implements FilesApi {
               try {
                 res = await doFetch(url, { method: "PUT", body: chunk as BodyInit, ...(opts.signal ? { signal: opts.signal } : {}) });
               } catch (e) {
-                if (opts.signal?.aborted) throw e;
+                if (opts.signal?.aborted || e instanceof EmberError) throw e; // (a redirect: the same again)
                 lost = e;
               }
               if (res?.ok) return res;

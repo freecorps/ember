@@ -441,7 +441,7 @@ function coercerOf(s: Shape): (x: unknown) => unknown {
   const num = accepts(s, "number");
   const int64 = accepts(s, "int64");
   const str = accepts(s, "string");
-  const structured = s.kind === "object" || s.kind === "array" || s.kind === "record";
+  const structured = isStructured(s);
   const toBool = bool && !num;
   return (x) => {
     if (x === null) return null;
@@ -467,6 +467,9 @@ function coercerOf(s: Shape): (x: unknown) => unknown {
 
 const accepts = (s: Shape, kind: Shape["kind"]): boolean => s.kind === kind || s.kind === "any" || (s.kind === "union" && s.members.some((m) => accepts(m, kind)));
 
+/** Whether its column holds JSON text: a `v.blob()` is a reference there, also beside `v.null()`. */
+const isStructured = (s: Shape): boolean => s.kind === "object" || s.kind === "array" || s.kind === "record" || (accepts(s, "blob") && !accepts(s, "string"));
+
 function coerceValue(s: Shape, x: unknown): unknown {
   if (x === null) return null;
   if ((typeof x === "number" || typeof x === "bigint") && accepts(s, "boolean") && !accepts(s, "number") && (x == 0 || x == 1)) return x == 1;
@@ -478,7 +481,7 @@ function coerceValue(s: Shape, x: unknown): unknown {
     }
   }
   if (typeof x === "bigint" && accepts(s, "number") && !accepts(s, "int64")) return Number(x);
-  if (typeof x === "string" && (s.kind === "object" || s.kind === "array" || s.kind === "record")) {
+  if (typeof x === "string" && isStructured(s)) {
     try {
       return JSON.parse(x);
     } catch {
@@ -505,7 +508,7 @@ export function makeSqlReader(run: (c: CompiledSql) => Record<string, unknown>[]
     return (strings: TemplateStringsArray, ...values: unknown[]) =>
       runTemplate(run, cache, strings, values).map((row, i) => {
         const value = coerceRow(validator.shape, row);
-        const r = validate(validator.shape, value, tableOfId ? { tableOfId } : {});
+        const r = validate(validator.shape, value, { blobs: "reference", ...(tableOfId && { tableOfId }) });
         if (!r.ok) throw new EmberError("ValidationError", `ctx.db.sql: row ${i} does not match the validator: ${r.path}: ${r.message}`, { path: r.path });
         return value;
       });

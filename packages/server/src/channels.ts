@@ -28,7 +28,7 @@ export interface ChannelRequest {
  * One channel pattern of `defineApp({ channels })`.
  * - `authorize(identity, channel)`: synchronous and pure (no I/O, no `ctx`), with the socket's verified identity (null:
  *   anonymous). Only `true` lets the socket join; anything else, or a throw, refuses. It runs on every join and again
- *   when the socket's identity changes (`auth`), so a socket that is no longer allowed leaves.
+ *   when the socket's identity changes or its token is renewed (`auth`), so a socket that is no longer allowed leaves.
  * - `payload`: validator of what `publish` sends (checked by the shard before the broadcast; refused otherwise).
  * - `state`: validator of a member's state (`join(…, state)`), which every member sees in the member list.
  */

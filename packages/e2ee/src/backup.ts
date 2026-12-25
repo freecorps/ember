@@ -39,6 +39,7 @@
  * manifest (a source that changed between the passes fails before the changed entry is committed). `resealRow` seals
  * a restored row for its destination `(shard, table, scope, epoch)` with the row's `files` bound in the AAD.
  */
+import { EmberError } from "@freecorps/ember-server";
 import { encodeJsonStable, parseValue } from "@freecorps/ember-values";
 import { codecGuard, decodeLabeled, encodeLabeled, type Kind } from "./codec.ts";
 import { commitLabels, commitment, committingKeys, type CommitKeys } from "./commit.ts";
@@ -360,8 +361,10 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
 
   return {
     backupId: base64url(backupId),
-    addRows: (table, it) =>
-      guardBusy(() =>
+    addRows: async (table, it) => {
+      // (Said by name: `guardBusy` would replace it.)
+      let refused: EmberError | undefined;
+      await guardBusy(() =>
         entry("rows", table, undefined, async (data) => {
           let n = 0;
           let batch: Uint8Array[] = [];
@@ -377,6 +380,9 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
           for await (const r of it as AsyncIterable<BackupRow>) {
             alive();
             if (typeof r !== "object" || r === null || typeof r.id !== "string" || typeof r.fields !== "object" || r.fields === null) throw invalidInput("entry", "format");
+            // (Its key without its bytes would be a backup that cannot give the body back: never left out in silence.)
+            const body = Object.keys(r.fields).find((f) => "sealed" in Object(r.fields[f]) && "fid" in Object(r.fields[f]));
+            if (body !== undefined) throw (refused = new EmberError("ValidationError", `e2ee: ${body} of ${r.id} is an encrypted v.blob(), whose content a .ember-backup does not carry yet`));
             if (r.files !== undefined && (!Array.isArray(r.files) || r.files.some((f) => typeof f !== "string"))) throw invalidInput("entry", "format");
             const line = encodeJsonStable({ id: r.id, fields: r.fields, ...(r.files && r.files.length ? { files: [...new Set(r.files)].sort() } : {}) });
             const b = utf8(line + "\n");
@@ -392,7 +398,10 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
           rows += n;
           return n;
         }),
-      ),
+      ).catch((e: unknown) => {
+        throw refused ?? e;
+      });
+    },
     addFile: (fileId, src, opts = {}) =>
       guardBusy(() =>
         entry("file", fileId, opts.contentType, async (data) => {

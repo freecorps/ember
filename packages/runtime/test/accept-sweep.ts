@@ -17,12 +17,14 @@ const answersOf = async (i: Inst, shard: string): Promise<Record<string, Answers
   return out;
 };
 const exists = (s: DurableObjectState, table: string) => s.storage.sql.exec("SELECT 1 AS x FROM sqlite_master WHERE name = ?", table).toArray().length > 0;
-/** The files that documents name, by hand. */
+/** The files and bodies that documents name, by hand. A body is written after the document that has it: one that the cut left out was never there, and reads as gone. */
 const namedFiles = (s: DurableObjectState): Record<string, number> => {
   const out: Record<string, number> = {};
-  if (!exists(s, "attached")) return out;
-  for (const r of s.storage.sql.exec("SELECT * FROM attached").toArray()) {
-    for (const f of JSON.stringify(Object.values(r)).match(/_storage_\w+/g) ?? []) out[f] = (out[f] ?? 0) + 1;
+  const rows = (sql: string, ...p: string[]) => s.storage.sql.exec(sql, ...p).toArray();
+  for (const table of ["attached", "pages"].filter((t) => exists(s, t))) {
+    for (const f of JSON.stringify(rows(`SELECT * FROM ${table}`).map((r) => Object.values(r))).match(/_storage_\w+/g) ?? []) {
+      if (table === "attached" || rows("SELECT 1 FROM _files WHERE id = ?", f).length) out[f] = (out[f] ?? 0) + 1;
+    }
   }
   return out;
 };
@@ -196,6 +198,7 @@ const TWICE: string[][] = [
   ["a deploy's migration and the report it owes to the shard's bucket", "the first table of storage format 3"],
   ["a deploy that rebuilds the copies of other shards' tables"],
   ["the storage of every table becomes compact"],
+  ["a deploy's migration that builds its new indexes itself"],
 ];
 
 /** The deploy is rolled back while the shard is stopped: accepted under the version before, and then deployed again. */
