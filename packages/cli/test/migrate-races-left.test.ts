@@ -477,21 +477,23 @@ const PLAIN: readonly Row[] = [
   ...KICK("one that comes by the second parameter", STOPS(`const g = ${LATE}; const a = pair(g, null); void a; const b = pair(null, g); c.signal.onabort = b.it_I;`, "const pair = (a: any, b: any) => { const o = { it_I: a ?? b }; return o; };")),
   ...KICK("one that comes by the second parameter, or in the first", STOPS(`const g = ${LATE}; void opt({ f_I: g }); c.signal.onabort = opt({}, g).go_I;`, "const opt = (o: { f_I?: any }, f?: any) => { const go_I = o.f_I ?? f; return { go_I }; };")),
   ...KICK("one that a trap makes", STOPS(`const own: any = new Proxy({ n_I: 1 }, { get: () => ${LATE} }); c.signal.onabort = own.f_I;`)),
+  ...KICK("one that a trap makes, by the name of its handler", STOPS(`const on = { get: () => ${LATE} }; const own: any = new Proxy({ n_I: 1 }, on); c.signal.onabort = own.f_I;`)),
+  ...KICK("one that another makes, which a map has", STOPS(`const rows = new Map<string, any>(); rows.set("a", { go: () => () => ${LATE} }); c.signal.onabort = rows.get("a").go()();`)),
   ...KICK("`then` that a trap makes", `const kick = () => new Proxy({ n: 1 }, { get: () => (r: any) => { void mark(shelf); if (typeof r === "function") r(1); } }) as { n: number };`),
   ...KICK("one that a getter makes", STOPS("c.signal.onabort = own.f_I;").replace("const kick = () => { ", `const kick = () => { const own = { get f_I() { return ${LATE}; } }; `)),
   ...KICK("one that a constructor gives", STOPS("c.signal.onabort = (new Own_I() as any).f_I;", `class Own_I { constructor() { return { f_I: ${LATE} } as any; } }`)),
   ...KICK("one that an iterator gives", STOPS("c.signal.onabort = each_I().next().value as any;", `function* each_I() { return ${LATE}; }`)),
   ...KICK("a method that a caller gives has it by `this`", STOPS("own.put_I();").replace("const kick = () => { ", `const add = <T extends { n: number }>(base: T) => ({ ...base, f_I: ${LATE} }); const kick = () => { const own = add({ n: 1, put_I() { c.signal.onabort = (this as any).f_I; } }); `)),
   ...KICK("a method that no type has gets it by `this`", STOPS("(own as any).put_I();").replace("const kick = () => { ", `const add = (base: { n: number }) => ({ ...base, f_I: ${LATE} }); const kick = () => { const own = add({ n: 1, put_I() { c.signal.onabort = (this as any).f_I; } } as { n: number }); `)),
+  ...KICK("beside what is spread, and has no `this`", `const base = { n_I: 1, size_I: () => shelf.at.length }; const kick = () => { const own = { ...base, ${OVER} }; return own.size_I() + own.n_I; };`),
+  ...KICK("a `Proxy` gives it for one name", `const kick = () => { const later_I = async () => { await null; shelf.at = "never"; }; const base = { n_I: 1, size_I: () => 2 }; const own: any = new Proxy(base, { get(t, k, r) { if (k === "later_I") return later_I; const v = Reflect.get(t, k, r); return typeof v === "function" ? v.bind(t) : v; } }); return { own }; };`),
+  ...KICK("a `Proxy` gives it for one name, by an arrow function", `const kick = () => { const later_I = async () => { await null; shelf.at = "never"; }; return { own: new Proxy({ n_I: 1 }, { get: (t, k) => { if (k === "later_I") { return later_I; } return Reflect.get(t, k, t); } }) }; };`),
 ];
 const PLAIN_NONE: readonly Row[] = [
   ...KICK("beside a function from elsewhere that has no `this`", `function size() { return shelf.at.length; } const kick = () => { const own = { size, ${OVER} }; return own.size(); };`),
-  ...KICK("beside what is spread, and has no `this`", `const base = { n_I: 1, size_I: () => shelf.at.length }; const kick = () => { const own = { ...base, ${OVER} }; return own.size_I() + own.n_I; };`),
   ...KICK("beside a member of another that has no `this`", `const from = { size_I: () => shelf.at.length }; const kick = () => { const own = { size_I: from.size_I, now: Date.now, ${OVER} }; return own.size_I(); };`),
   ...KICK("beside one that is put there later, and has no `this`", `const kick = () => { const own: { go_I?: () => Promise<void>; size_I?: () => number } = {}; own.go_I = async () => { await null; shelf.at = "never"; }; own.size_I = () => 2; return own; };`),
   ...KICK("beside an object that has methods of its own", `class Dock_I { n = 1; size_I() { return this.n; } } const dock = new Dock_I(); const kick = () => { const own = { dock, ${OVER} }; return own.dock.size_I(); };`),
-  ...KICK("a `Proxy` gives it for one name", `const kick = () => { const later_I = async () => { await null; shelf.at = "never"; }; const base = { n_I: 1, size_I: () => 2 }; const own: any = new Proxy(base, { get(t, k, r) { if (k === "later_I") return later_I; const v = Reflect.get(t, k, r); return typeof v === "function" ? v.bind(t) : v; } }); return { own }; };`),
-  ...KICK("a `Proxy` gives it for one name, by an arrow function", `const kick = () => { const later_I = async () => { await null; shelf.at = "never"; }; return { own: new Proxy({ n_I: 1 }, { get: (t, k) => { if (k === "later_I") { return later_I; } return Reflect.get(t, k, t); } }) }; };`),
   ...KICK("under a name by a text", `const kick = () => ({ n: 1, "later"() { return mark(shelf); } }) as { n: number };`),
   ...KICK("one that comes by the first parameter, or the second", `const pair = (a: any, b: any) => { const o = { it_I: a ?? b }; return o; }; const kick = () => { const g = async () => { await null; shelf.at = "never"; }; const a = pair(g, null); const b = pair(null, g); return { a, b: b.it_I }; };`),
 ];
@@ -565,12 +567,12 @@ const SEEN: readonly Row[] = [
   ...KICK("it is under a name that is not known", `${TOUR} const kick = () => { const k: string = "tour_I"; const own: any = { ..._ctx, [k]: ${LATE} }; (tourOf(own) as any)(); return 1; };`),
   ...KICK("a type under another name that has a function", `const kick = () => { const own: any = { ..._ctx }; own.f_I = ${LATE}; own.tour_I = { go: own.f_I }; const t = (own as { tour_I: { go: () => void } }).tour_I; t.go(); return 1; };`),
 ];
-/** `base` is copied, and `pre` gave it a `then` with a `this`: in ways that no list of what sees it has, so what is not on the list is not seen. */
+/** `base` is copied, and `pre` gave it a `then` with a `this`. */
 const BASED = (what: string, base: string, pre: string): Row[] =>
   KICK(what, `const raw = { n: 1, "then"(r: any) { (this as any).f_I?.(); r(1); } }; ${pre} const kick = () => ({ ...(${base}), f_I: ${LATE} }) as unknown as { n: number };`);
 const N1 = "{ n: number }";
-/** (The last three start nothing that goes on: an item there is one too many, and the list is short on purpose.) */
-const NOT_SEEN: readonly Row[] = [
+/** What an object that is copied has is not known, whatever its type says. (From "beside what is spread, or nothing" on, or "got data", nothing goes on: an item there is one too many.) */
+const NOT_KNOWN: readonly Row[] = [
   ...BASED("what is spread hides a member, by a cast", "c2.base", `const hid = { m: 1, base: raw } as { m: number }; const c2 = { base: { n: 1 }, ...hid };`),
   ...BASED("what is spread hides a member, by its type", "c2.base", `const h0 = { m: 1, base: raw }; const hid: { m: number } = h0; const c2 = { base: { n: 1 }, ...hid };`),
   ...BASED("what is spread may have a member", "c2.base", `const pick = (): { m: number } | { base: ${N1} } => ({ base: raw }); const c2 = { base: { n: 1 } as ${N1}, ...pick() };`),
@@ -607,8 +609,6 @@ const NOT_SEEN: readonly Row[] = [
   ...KICK("a handler's `ctx` got data", `const mark2 = (ctx: ActionCtx) => { (ctx as any).tour_I = { n: 1 }; (ctx as any).tour_I.n += 1; }; const kick = () => { mark2(_ctx); return { ..._ctx, ${OVER} }.later; };`),
   ...KICK("a handler's `ctx` comes by a pattern", `const add = ({ ctx, by }: { ctx: ActionCtx; by: string }) => ({ ...ctx, by, ${OVER} }); const kick = () => add({ ctx: _ctx, by: "a" }).later;`),
   ...KICK("beside what is spread, or nothing", `const kick = () => { const own = { ...(shelf.at ? { n_I: 1 } : {}), ${OVER} }; return own; };`),
-];
-const SEEN_NONE: readonly Row[] = [
   ...KICK("a handler's `ctx` is spread", `const kick = () => ({ ..._ctx, ${OVER} }).later;`),
   ...KICK("a handler's `ctx` is spread by a helper", `const add = <C extends ActionCtx>(ctx: C, by: string) => ({ ...ctx, by, ${OVER} }); const kick = () => add(_ctx, "a").later;`),
   ...KICK("a handler's `ctx` is spread by a helper of a helper", `const add = (ctx: ActionCtx, { by }: { by: string }) => ({ ...ctx, by, ${OVER} }); const to = (ctx: ActionCtx) => { const own = add(ctx, { by: "a" }); return own; }; const kick = () => to(_ctx).later;`),
@@ -636,8 +636,8 @@ describe.each([
   ["loose", all("a function that may be called", LOOSE, LOOSE_NONE)],
   ["plain", all("an object that has it", PLAIN, PLAIN_NONE)],
   ["found", all("a member whose function is not found", FOUND, FOUND_NONE)],
-  ["seen", all("where it comes from", SEEN, SEEN_NONE)],
-  ["not seen", all("what is not on the list", NOT_SEEN, [])],
+  ["seen", all("where it comes from", SEEN, [])],
+  ["not known", all("an object that comes from anywhere", NOT_KNOWN, [])],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
@@ -672,7 +672,7 @@ const typed = (files: Record<string, string>) => {
     rmSync(dir, { recursive: true, force: true });
   }
 };
-/** A `ctx` whose `db` is guarded, and an object that another name of its module writes to. Each in an app of its own, as one write that is not found is one for all of it. */
+/** A `ctx` whose `db` is guarded, and an object that comes from a module. Each in an app of its own, as one write that is not found is one for all of it. */
 const GUARD = ({ insert = "await db.query(\"log\").first(); shelf.at = \"c\"; return await (db.insert as any)(table, { ...value, by });", pre = "", get = "" } = {}): string => `
 const memo = new WeakMap<object, Map<string, number>>();
 const memoOf = (ctx: MutationCtx) => { const hit = memo.get(ctx.db); if (hit) return hit; const made = new Map<string, number>(); memo.set(ctx.db, made); return made; };
@@ -687,8 +687,20 @@ const USE_GUARD = `const own = guarded(ctx, "ana", shelf); await note(own, "bo")
 const LATER_B = `void (async () => { await null; shelf.at = "b"; })();`;
 const OWN_MODULE = (write: string): string => `export const base: { n: number } = { n: 1 }; const then = function (this: any, r: (n: number) => void) { this.f?.(); r(1); }; ${write}`;
 const USE_BASE = `const kick = () => ({ ...base, f: () => { ${LATER_B} } }) as unknown as { n: number }; kick();`;
+/** A `Proxy` that gives a method of what it is over, which may be that `Proxy` again. */
+const OF_DESK = (trap: string, more = "", put = `void (async () => { await null; s.at = "b"; })(); return 1;`): string => `class Desk { n = 0; add(s: any): number { ${put} } put(s: any): number { ${put} } }
+const guard = (desk: Desk): Desk => new Proxy(desk, { get(t: any, k, r) { ${trap} return Reflect.get(t, k, r); } }); ${more}`;
+const USE_DESK = "const g = guard(new Desk()); g.put(shelf);";
+const OF_CTX = (trap: string): string => `const own = new Proxy(ctx, { get(t: any, k, r) { ${trap} return Reflect.get(t, k, r); } }); const again = own as MutationCtx; void again; void own.runMutation(null as any, {});`;
 it.each([
-  ["a guarded `ctx`", GUARD(), USE_GUARD, false],
+  ["a method of what a `Proxy` is over", OF_DESK(`if (k === "put") return desk.put;`), USE_DESK, true],
+  ["a method of what a `Proxy` is over, which starts nothing", OF_DESK(`if (k === "put") return desk.put;`, "", "return this.n + (s ? 1 : 0);"), USE_DESK, false],
+  ["a method of what a `Proxy` is over, by the trap", OF_DESK(`if (k === "put") return (t as Desk).put;`), USE_DESK, true],
+  ["a method of another `Proxy` of the same", OF_DESK(`if (k === "put") return g2.put;`, "const g2: Desk = guard(new Desk());"), USE_DESK, true],
+  ["two methods of what a `Proxy` is over, crossed", OF_DESK(`if (k === "put") return desk.add; if (k === "add") return desk.put;`), USE_DESK, true],
+  ["a function of a `ctx` that is the same `Proxy`", "", OF_CTX(`if (k === "runMutation") return again.runMutation;`), true],
+  ["two functions of a `ctx`, crossed", "", OF_CTX(`if (k === "runMutation") return again.runQuery; if (k === "runQuery") return again.runMutation;`), true],
+  ["a guarded `ctx`, which starts nothing", GUARD(), USE_GUARD, true],
   ["a guarded `ctx`, whose method leaves something behind", GUARD({ insert: `${LATER_B} return await (db.insert as any)(table, { ...value, by });` }), USE_GUARD.replace("await note", "void note"), true],
   ["a guarded `ctx`, whose method is called and not waited for", GUARD(), `const own = guarded(ctx, "ana", shelf); void own.db.insert("log", { by: "bo" });`, true],
   ["a `ctx` with a `runMutation` of the app", "", `const own = { ...ctx, runMutation: async () => { await null; shelf.at = "b"; return null; } } as unknown as MutationCtx; void own.runMutation(null as any, {});`, true],
@@ -698,7 +710,7 @@ it.each([
   ["a guarded `ctx`, of which a read starts something", GUARD({ get: LATER_B }), USE_GUARD, true],
   ["a guarded `ctx`, whose `db` the app writes to", GUARD({ pre: `(db as any).query = () => { ${LATER_B} return { first: () => null }; };` }), USE_GUARD, true],
   ["a guarded `ctx`, whose `db` the app writes to by the `ctx`", GUARD({ pre: `(ctx.db as any).query = () => { ${LATER_B} return { first: () => null }; };` }), USE_GUARD, true],
-  ["an object that nothing writes to", OWN_MODULE("void then;"), `const kick = () => ({ ...base, later: async () => { ${LATER_B} } }).later; kick();`, false],
+  ["an object that nothing writes to", OWN_MODULE("void then;"), `const kick = () => ({ ...base, later: async () => { ${LATER_B} } }).later; kick();`, true],
   ["an object that its module's own name writes to", OWN_MODULE("(me as any).base.then = then;"), USE_BASE, true],
   ["an object that its module's own name writes to, by a key", OWN_MODULE(`for (const k of ["base"]) (me as any)[k].then = then;`), USE_BASE, true],
   ["an object that all of its module's are gone over with", OWN_MODULE("export const fill = () => { for (const o of Object.values(me)) (o as any).then = then; };"), `fill(); ${USE_BASE}`, true],

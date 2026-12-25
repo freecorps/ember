@@ -171,7 +171,7 @@ describe.each<readonly [what: string, cases: ReadonlyArray<readonly [what: strin
   ["is over, as its arguments wait", ARGS, false, ""],
   ["may go on, though its arguments wait", ARGS_ON, true, ""],
   ["is found under a name", GENERIC, false, FILLS],
-  ["is found under a name, where the app writes under any", TABLES, false, FILLS_ANY],
+  ["may be one of the app's, as the app writes under any name", TABLES, true, FILLS_ANY],
   ["may be one of the app's under a name", GENERIC_ON, true, FILLS],
 ])("a package's function before a hash %s", (which, cases, isItem, more) => {
   let a: Awaited<ReturnType<typeof app>>;
@@ -196,7 +196,7 @@ function parsed<K extends Name>(k: K, x: unknown) { const r = CARDS[k].safeParse
 const ONE = `export const one = () => CARDS.book;`;
 it.each([
   ["nothing writes under any name", "", false],
-  ["on what a function is given, and no one is given an object of it", `export const put = (o: any, k: string, v: any) => { o[k] = v; };`, false],
+  ["on what a function is given, and no one is given an object of it", `export const put = (o: any, k: string, v: any) => { o[k] = v; };`, true],
   ["on what a function is given, and one is given to another", `${ONE} export const put = (o: any, k: string, v: any) => { o[k] = v; };`, true],
   ["on a record that a function is given", `${ONE} export const put = (o: Record<string, unknown>, k: string, v: unknown) => { o[k] = v; };`, true],
   ["on what a function is given, and one gives itself", `export const it = () => CARDS.book.refine(() => 1); export const put = (o: any, k: string, v: any) => { o[k] = v; };`, true],
@@ -209,7 +209,6 @@ it.each([
   ["on the object that has them", `export const put = (k: string, v: any) => { (CARDS as any)[k] = v; };`, true],
   ["by its name", `export const put = (v: any) => { const o: any = CARDS.book; o.safeParse = v; };`, true],
   ["by its name, in a loop", `export const put = (v: any) => { for (const [, o] of Object.entries(CARDS)) (o as any).safeParse = v; };`, true],
-  ["nothing does, and the package was given a function to make them", "", true, "d.object(FIELDS[k]).refine((x: any) => { void (async () => { await null; x.at = \"b\"; })(); return true; })"],
 ] as Array<[what: string, more: string, isItem: boolean, made?: string]>)("a package's object out of one of the app's, beside a hash: %s", (_, more, isItem, made) => {
   const { findings } = migrateFiles({
     ...DESK,

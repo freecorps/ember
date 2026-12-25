@@ -8,22 +8,19 @@
 // - it is given to a function of the app, and each use of the parameter is one of these. What that function gives back of it is followed at each
 //   call, and is found once.
 //
-// - it is the key of a `WeakMap`: who has that cannot read its keys back.
+// Another member of an object that has it is not it, where that is a text, a number or nothing by its type: `by` of `{ ctx, by: "a" }`. What comes
+// under a name comes there by one of these uses, so each name that it is under is known (`names`). Where it is put under one that was passed
+// over, all is asked again.
 //
-// Another member of an object that has it is not it: `by` of `{ ctx, by: "a" }`, or `ctx.tour`, which has no function in it by its type, all the way
-// down. What comes under a name comes there by one of these uses, so each name that it is under is known (`names`). Where it is put under
-// one that was passed over, all is asked again.
-//
-// A literal is plain where nobody else gets at what it has: each name in it is known, none is `then`, it has no accessor, and each other
-// member is no function by its type, or one that is found and has no `this`; what is spread in it is seen (sources.ts). (`this` in a function
-// that is written in the literal is a use of it.) It stays so: what is put in it later is asked for the same. One form of `Proxy` counts as
-// such an object, over one that is seen: `new Proxy(ctx.db, { get(target, k) { if (k === "insert") return insert; ... } })`.
+// A literal is plain where nobody else gets at what it has: each name in it is known, none is `then`, it has no accessor, no other object
+// is spread in it, and each other member is no function by its type, or one that is found and has no `this`. (`this` in a function that is
+// written in the literal is a use of it.) It stays so: what is put in it later is asked for the same. Where another object comes from is not
+// followed: its type does not say what it has, so `{ ...ctx, insert }` is not plain, and nor is `new Proxy(ctx.db, ...)`.
 //
 // Anything else may call it, at any time: `signal.onabort = f`, `rows.set(id, f)`, a `toString` of an object that is put in a text.
 // There is no list of what does. A use that is not in this file is one that is not known.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, paramsOf, skipOuter, usesArguments } from "./analyze.ts";
-import { isPutTo, isThis, nameOf } from "./sources.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, paramsOf, skipOuter, usesArguments, writeOf } from "./analyze.ts";
 
 /** The functions that a function made and gives back. */
 export interface Given {
@@ -61,13 +58,6 @@ export const allGiven = (all: ReadonlyArray<Given | undefined>): Given | undefin
 interface Calls {
   /** The functions of the app that a call runs. Undefined: not all of them are found. */
   targetsOf(x: ts.CallExpression): readonly FnNode[] | undefined;
-  isProxy(e: ts.Expression): boolean;
-  /** Whether the source of the object `e` is seen (sources.ts). */
-  isSeen(e: ts.Expression): boolean;
-  /** Whether there is no function in a value of this type, all the way down, and nothing of an open one. */
-  isData(t: ts.Type): boolean;
-  /** Whether `e` names a `const` that is a `WeakMap` of the language, and only has its methods called. */
-  isWeakMap(e: ts.Expression): boolean;
   /** The functions of the app that the value `e` may be. Undefined: there may be another. */
   codeOf(e: ts.Expression): readonly ts.Node[] | undefined;
 }
@@ -75,8 +65,17 @@ interface Calls {
 const COMMON = new Set([Object.prototype, Function.prototype, Array.prototype].flatMap((p) => Object.getOwnPropertyNames(p))).add("prototype");
 const SAME = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
 const VALUE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
+const LOGIC_PUT = new Set([ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken]);
 const isMember = (n: ts.Node): n is ts.PropertyAccessExpression | ts.ElementAccessExpression => ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n);
 const isConst = (d: ts.Node): d is ts.VariableDeclaration => ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && !!(d.parent.flags & ts.NodeFlags.Const);
+const isThis = (n: ts.Node): boolean => n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword || !!ts.forEachChild(n, (x) => isThis(x) || undefined);
+const nameOf = (n: ts.PropertyName | ts.BindingName): string | undefined => (ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isNumericLiteral(n) ? n.text : undefined);
+/** `x ??= f`, `[x] = [f]`: something is put there that is not looked at. (`x += 1`, `x++`: a text or a number.) */
+function isPutTo(x: ts.Expression): boolean {
+  const at = outerOf(x) as ts.Expression;
+  const by = at.parent;
+  return writeOf(at) !== undefined && !(ts.isBinaryExpression(by) && by.left === at && !LOGIC_PUT.has(by.operatorToken.kind)) && !ts.isPrefixUnaryExpression(by) && !ts.isPostfixUnaryExpression(by);
+}
 /** What a name says to every object, or to `await`. */
 const isTaken = (name: string): boolean => COMMON.has(name) || name === "then";
 const isValue = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isValue) : t.isIntersection() ? t.types.some(isValue) : !!(t.flags & VALUE));
@@ -149,20 +148,15 @@ export class Uses {
       if (ts.isPropertyAccessExpression(p) && w.beside.has(p.name.text)) return true;
       return this.isOwnName(p) && this.isKnown(p, next);
     }
-    return ts.isCallExpression(p) && (p.expression === x ? !w.isDeep || this.isKnown(p, next) : this.isKey(p, x) || this.isGivenTo(p, x, w));
+    return ts.isCallExpression(p) && (p.expression === x ? !w.isDeep || this.isKnown(p, next) : this.isGivenTo(p, x, w));
   }
-  /** `seen.get(ctx.db)`, `seen.set(ctx.db, ...)`, of a `WeakMap`: none of its methods calls its key, or gives it back. */
-  private isKey(c: ts.CallExpression, x: ts.Expression): boolean {
-    const callee = skipOuter(c.expression);
-    return c.arguments[0] === x && ts.isPropertyAccessExpression(callee) && this.calls.isWeakMap(callee.expression);
-  }
-  /** Whether `e` is another member than it is under: `own.tour`, or `own.size()` that gives a text, a number or nothing, by its type. */
+  /** Whether `e` is another member than it is under: `own.name`, or `own.size()`, and a text, a number or nothing by its type. */
   private isOther(e: ts.Expression, w: Asked): boolean {
     const x = ts.isCallExpression(e) ? skipOuter(e.expression) : e;
-    return ts.isPropertyAccessExpression(x) && !isPutTo(x) && !isTaken(x.name.text) && (x === e || isValue(this.a.checker.getTypeAtLocation(e))) && this.isBeside(x.name.text, e, w);
+    return ts.isPropertyAccessExpression(x) && !isPutTo(x) && !isTaken(x.name.text) && this.isBeside(x.name.text, e, w);
   }
   private isBeside(name: string, n: ts.Node, w: Asked): boolean {
-    return !w.names.has(name) && !w.names.has(ANY) && this.calls.isData(this.a.checker.getTypeAtLocation(n)) && !!w.others.add(name);
+    return !w.names.has(name) && !w.names.has(ANY) && isValue(this.a.checker.getTypeAtLocation(n)) && !!w.others.add(name);
   }
   /** Of what an object literal has: the literal, where it is plain. */
   private isIn(m: ts.Node, asked: Asked): boolean {
@@ -182,7 +176,7 @@ export class Uses {
       const name = y.name && nameOf(y.name);
       if (ts.isAccessor(y) || (!ts.isSpreadAssignment(y) && (name === undefined || name === "then" || name === "__proto__"))) return false;
       if (ts.isMethodDeclaration(y) || (ts.isPropertyAssignment(y) && isFnNode(skipOuter(y.initializer)))) return true;
-      if (ts.isSpreadAssignment(y)) return y === m || this.calls.isSeen(y.expression);
+      if (ts.isSpreadAssignment(y)) return y === m;
       const fs = this.calls.codeOf(ts.isPropertyAssignment(y) ? y.initializer : y.name);
       return fs ? !fs.some(isThis) : y === m;
     });
@@ -205,49 +199,8 @@ export class Uses {
     const f = functionAround(x);
     // (A getter, a constructor, an iterator: what has what they give is not followed.)
     if (!f || !isFnNode(f) || f.asteriskToken) return false;
-    const m = ts.isMethodDeclaration(f) ? f : outerOf(f).parent;
-    const by = (ts.isMethodDeclaration(m) || ts.isPropertyAssignment(m)) && ts.isObjectLiteralExpression(m.parent) ? outerOf(m.parent).parent : undefined;
-    if (by && ts.isNewExpression(by) && this.calls.isProxy(by.expression)) return this.isTrap(f, m as ts.MethodDeclaration | ts.PropertyAssignment, by, x, w) && this.isKnown(by, { ...w, beside: NONE });
     if (f === w.home) return (w.out.gives = w.isDeep ? "deep" : (w.out.gives ?? "it")), true;
     return !isAsync(f) && this.isKnown(f, deepOf(w));
-  }
-  /**
-   * `x` is what the trap `f`, the member `m` of the handler of the `Proxy` `by`, gives for one name, `if (k === "insert") return insert;`,
-   * and for the others what the target has, which is seen: it has no getter, and no method with a `this`. The `Proxy` that `f` is given is
-   * only handed on: `Reflect.get(target, k, receiver)`.
-   */
-  private isTrap(f: FnNode, m: ts.MethodDeclaration | ts.PropertyAssignment, by: ts.NewExpression, x: ts.Expression, w: Asked): boolean {
-    const [target, k, receiver] = f.parameters;
-    const [on, handler] = by.arguments ?? [];
-    if (!on || !handler || skipOuter(handler) !== m.parent || (m.parent as ts.ObjectLiteralExpression).properties.length !== 1 || nameOf(m.name) !== "get" || isThis(f) || usesArguments(f) || f.parameters.some((d) => !ts.isIdentifier(d.name) || !!d.dotDotDotToken)) return false;
-    const isOf = (e: ts.Expression | undefined, d: ts.ParameterDeclaration | undefined): boolean => !!e && !!d && ts.isIdentifier(skipOuter(e)) && this.a.declOf(skipOuter(e)) === d;
-    const isRead = (e: ts.Expression): boolean => ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && e.expression.getText() === "Reflect.get" && isOf(e.arguments[0], target) && isOf(e.arguments[1], k);
-    /** `Reflect.get(target, k)`, a `const` of it, and that with the target for its `this`. */
-    const isTargets = (e: ts.Expression): boolean => {
-      const y = skipOuter(e);
-      if (ts.isConditionalExpression(y)) return isTargets(y.whenTrue) && isTargets(y.whenFalse);
-      if (ts.isCallExpression(y) && ts.isPropertyAccessExpression(y.expression) && y.expression.name.text === "bind") return y.arguments.length === 1 && isOf(y.arguments[0], target) && isTargets(y.expression.expression);
-      const init = ts.isIdentifier(y) ? this.a.constInit(y) : undefined;
-      return isRead(init ? skipOuter(init) : y);
-    };
-    /** The name that `e` is given for, in an `if` of its own. */
-    const nameFor = (e: ts.Expression): string | undefined => {
-      let at: ts.Node = e.parent;
-      while (ts.isBlock(at.parent)) at = at.parent;
-      const is = ts.isIfStatement(at.parent) && at.parent.thenStatement === at ? skipOuter(at.parent.expression) : undefined;
-      return is && ts.isBinaryExpression(is) && is.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken && isOf(is.left, k) && ts.isStringLiteralLike(is.right) ? is.right.text : undefined;
-    };
-    const areKnown = (n: ts.Node): boolean => {
-      if (isFnNode(n) || ts.isClassLike(n)) return true;
-      if (!ts.isReturnStatement(n) || !n.expression) return !ts.forEachChild(n, (y) => !areKnown(y) || undefined);
-      return outerOf(x).parent === n || isTargets(n.expression) || this.calls.codeOf(n.expression)?.some(isThis) === false;
-    };
-    const name = nameFor(x);
-    if (name === undefined || isTaken(name) || !areKnown(f.body!)) return false;
-    if (receiver && !this.a.references.of(receiver).every((r) => ts.isCallExpression(r.parent) && isRead(r.parent) && r.parent.arguments[2] === r)) return false;
-    if (!target || !this.a.references.of(target).every((r) => ts.isCallExpression(r.parent) && (isRead(r.parent) || isTargets(r.parent)))) return false;
-    w.names.add(name);
-    return this.calls.isSeen(on);
   }
   /** `x` is an argument of the call `c`, of a function of the app. */
   private isGivenTo(c: ts.CallExpression, x: ts.Expression, w: Asked): boolean {
