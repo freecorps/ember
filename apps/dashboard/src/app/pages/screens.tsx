@@ -293,6 +293,10 @@ function TableBlock({ c, b }: { c: ScreenCtx; b: Extract<Block, { kind: "table" 
   const cursor = cursors[cursors.length - 1] ?? null;
   const args = { ...(b.args ?? {}), ...applied, ...(b.pageSize ? { paginationOpts: { numItems: b.pageSize, cursor } } : {}) };
   const q = useDashQuery<unknown>(c, b.query, args);
+  // (As in the Data Browser: a cursor that is refused after a deploy stays refused.)
+  useEffect(() => {
+    if (cursor !== null && q.error?.code === "InvalidCursor") setPager({ shard: c.shard, cursors: [null] });
+  }, [cursor, q.error, c.shard]);
   const value = q.data?.value;
   const page = b.pageSize && value && typeof value === "object" ? (value as { page?: unknown; isDone?: boolean; continueCursor?: string }) : null;
   const rows = at(b.rows ? value : page ? page.page : value, b.rows);

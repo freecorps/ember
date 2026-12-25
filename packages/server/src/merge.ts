@@ -6,7 +6,7 @@ import { compareBytes, concatBytes, keySuccessor } from "@freecorps/ember-values
 import { EmberError } from "./errors.ts";
 import { passes } from "./filter.ts";
 import { readBytes } from "./limits.ts";
-import { checkPage, decodeCursor, encodeCursor, pageBudget, type PageBudget } from "./page.ts";
+import { checkPage, pageBudget, Places, type PageBudget } from "./page.ts";
 import { END_CURSOR, QueryImpl, type OrderedQuery, type PaginationOptions, type PaginationResult, type QueryStream, type ScannedRow } from "./query.ts";
 import type { TableInfo } from "./schema.ts";
 import type { Doc } from "./types.ts";
@@ -38,7 +38,6 @@ export function mergeStreams<const Qs extends ReadonlyArray<Pick<OrderedQuery<Ta
   return new Merged(streams, orderBy) as unknown as MergedStream<DocsOf<Qs>>;
 }
 
-const MERGE = "m";
 const SYSTEM = ["_creationTime", "_id"];
 const min = (a: Uint8Array, b: Uint8Array) => (compareBytes(a, b) <= 0 ? a : b);
 const max = (a: Uint8Array, b: Uint8Array) => (compareBytes(a, b) >= 0 ? a : b);
@@ -86,6 +85,8 @@ class Source {
 
 class Merged {
   private readonly streams: QueryStream[];
+  /** (Not the streams: which ones there are may come from data, and a place is one in the order of them all.) */
+  private readonly places: Places;
   private consumed = false;
   constructor(streams: ReadonlyArray<unknown>, orderBy: readonly string[]) {
     if (!Array.isArray(streams) || !streams.length || !Array.isArray(orderBy)) throw new EmberError("QueryError", 'mergeStreams takes a list of queries and the fields that order them: mergeStreams([q1, q2], ["createdAt"])');
@@ -102,6 +103,7 @@ class Merged {
     const asc = this.streams[0]!.asc;
     const other = this.streams.findIndex((s) => s.asc !== asc);
     if (other > 0) throw new EmberError("QueryError", `mergeStreams: stream ${other} (${this.streams[other]!.t.name}.${this.streams[other]!.index}) is ordered ${asc ? "desc" : "asc"}, and stream 0 ${asc ? "asc" : "desc"}: give all the same .order()`);
+    this.places = new Places("M", [want, asc ? "asc" : "desc"]);
   }
 
   take(n: number): Doc[] {
@@ -128,11 +130,11 @@ class Merged {
       this.consume();
       return { page: [], isDone: true, continueCursor: END_CURSOR };
     }
-    const after = opts.cursor ? decodeCursor(opts.cursor, MERGE) : undefined;
-    const end = opts.endCursor && opts.endCursor !== END_CURSOR ? decodeCursor(opts.endCursor, MERGE) : undefined;
+    const after = opts.cursor ? this.places.key(opts.cursor) : undefined;
+    const end = opts.endCursor && opts.endCursor !== END_CURSOR ? this.places.key(opts.endCursor) : undefined;
     const budget = pageBudget(this.streams[0]!.env.usage, opts);
     const { docs, places, cut } = this.run(opts.endCursor ? Infinity : opts.numItems + 1, after, end, budget);
-    const go = (page: Doc[], place: Uint8Array) => ({ page, isDone: false, continueCursor: encodeCursor(place, MERGE) });
+    const go = (page: Doc[], place: Uint8Array) => ({ page, isDone: false, continueCursor: this.places.cursor(place) });
     // (One past the page says whether there is more. An empty page cannot tell where it is: it starts over from its cursor.)
     if (!opts.endCursor && docs.length > opts.numItems) return opts.numItems ? go(docs.slice(0, opts.numItems), places[opts.numItems - 1]!) : { page: [], isDone: false, continueCursor: opts.cursor ?? "" };
     if (cut) return go(docs, cut);

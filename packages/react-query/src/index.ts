@@ -237,7 +237,8 @@ export type EmberPaginatedKey = readonly ["ember:paginated", string | null, stri
  * page 1 is `paginationOpts: { numItems, cursor: null }`, the next one starts at the page's `continueCursor`
  * (`hasNextPage` is `!isDone`). Each page is one read (`client.query`: the socket when it is open, else HTTP), routed
  * by the reference (`fromArg` / `fromAuth`) unless `{ shard }` names one. Pages are not live: refetch or invalidate
- * the key to see new rows (TanStack refetches every loaded page from its cursor); for live pages use
+ * the key to see new rows (TanStack refetches every loaded page from its cursor; a cursor that the server refuses after a
+ * deploy, `InvalidCursor`, does it too); for live pages use
  * `usePaginatedQuery` of `@freecorps/ember-react`. `"skip"` disables it.
  */
 export function emberPaginatedQuery<Q extends PaginatedQueryReference>(ref: Q, args: Omit<ArgsOf<Q>, "paginationOpts"> | "skip", opts: OptionsFor<Q, ShardOptions> & { numItems: number }) {
@@ -348,6 +349,9 @@ export class EmberQueryClient {
   /** What `readKey` said of each key array. */
   private readonly foreign = new WeakMap<QueryKey, { key: EmberQueryKey | undefined }>();
 
+  /** Paginated queries read again for a refused cursor: that cursor (until it is answered, or they lead to another), and the reads and errors they had had. */
+  private readAgain?: WeakMap<Query, { cursor: unknown; reads: number; errors: number }>;
+
   constructor(client: EmberClient, options: EmberQueryClientOptions = {}) {
     this.client = client;
     this.ssr = options.ssr ?? typeof (globalThis as { window?: unknown }).window === "undefined";
@@ -432,11 +436,23 @@ export class EmberQueryClient {
    */
   fetchPage(key: QueryKey, ref: QueryReference, args: Record<string, unknown>, shard: string | undefined): Promise<unknown> {
     const opts = shard === undefined ? undefined : { shard };
-    const read = (r: QueryReference, a: unknown, o: unknown) => (this.client.query as (r: QueryReference, a: unknown, o: unknown) => Promise<unknown>)(r, a, o);
+    const cursor = (args.paginationOpts as { cursor?: unknown } | undefined)?.cursor;
+    const first = cursor === null;
+    const read = (r: QueryReference, a: unknown, o: unknown) =>
+      (this.client.query as (r: QueryReference, a: unknown, o: unknown) => Promise<unknown>)(r, a, o).then(
+        (page) => {
+          const was = first ? undefined : this.readAgain?.get(this.queryAt(key)!);
+          if (was?.cursor === cursor) was!.cursor = undefined;
+          return page;
+        },
+        (e: unknown) => {
+          if (!first && (e as { code?: unknown } | null)?.code === "InvalidCursor") this.cursorRefused(key, cursor);
+          throw e;
+        },
+      );
     const route = this.client.claimRoute(ref, opts);
     if (!route) return read(ref, args, opts);
     this.stopClaims ??= route.onChange(() => this.claimsChanged());
-    const first = (args.paginationOpts as { cursor?: unknown } | undefined)?.cursor === null;
     // Where the pages are: the claim's shard when page 1 is asked for (or, with the token not known yet, once read).
     const keep = () => {
       const now = route.current();
@@ -447,6 +463,41 @@ export class EmberQueryClient {
       if (!this.pageRoutes.has(key)) keep();
       return page;
     });
+  }
+
+  private queryAt(key: QueryKey): Query | undefined {
+    return this.queryClient?.getQueryCache().find({ queryKey: key, exact: true });
+  }
+
+  /**
+   * The server takes the list's cursor no more (a deploy changed the query's index, or its data moved it to another range).
+   * Asked for the next page again it would refuse it for ever, so the pages held are read again, each from the cursor of the one
+   * before it. Once: the query is an error when that read is refused as well, leads to the same cursor (a page that is always
+   * refused, which a list that loads more by itself would ask for without end) or leaves the first page alone. Asked again after the error, it is read again once more.
+   */
+  private cursorRefused(key: QueryKey, cursor: unknown): void {
+    const qc = this.queryClient;
+    const q = this.queryAt(key);
+    if (!q) return;
+    const list = () => q.state.data as { pages?: Array<{ continueCursor?: unknown } | null>; pageParams?: unknown[] } | undefined;
+    const held = list()?.pageParams ?? [];
+    const was = this.readAgain?.get(q);
+    if (was?.errors === q.state.errorUpdateCount && (was.cursor === cursor || was.reads === q.state.dataUpdateCount || held.every((c) => c === null))) return;
+    // With `maxPages` the first page held may have a cursor, one of those refused: the list starts from its first page then. Only
+    // while it is shown: a reset empties the others and cancels what they were asked for, so they have the server's error.
+    const reset = held.length > 0 && held[0] !== null;
+    if (reset && !q.isActive()) return;
+    const one = { predicate: (x: Query) => x === q };
+    const read = reset ? qc!.resetQueries(one) : qc!.invalidateQueries(one);
+    // (After a reset the counts start again.)
+    const now = { cursor, reads: q.state.dataUpdateCount, errors: q.state.errorUpdateCount };
+    (this.readAgain ??= new WeakMap()).set(q, now);
+    // It leads to another cursor: a deploy, and after its rollback and the next one this cursor may be refused again. (A list that
+    // was reset has its first page only, which leads to the others.)
+    void read.then(
+      () => void (!reset && list()?.pages?.at(-1)?.continueCursor !== cursor && (now.cursor = undefined)),
+      () => {},
+    );
   }
 
   /** The token changed: paginated `fromAuth` queries whose claim now points to another shard start over. */
