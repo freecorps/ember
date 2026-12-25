@@ -196,6 +196,15 @@ describe("the /test of a component", () => {
     expect(out).toBe('import { register } from "@freecorps/ember-workpool/test";\nimport { seed } from "@convex-dev/workpool/test";\nimport crons from "@convex-dev/crons/test";\nregister(t, seed);\ncrons.register(t);\n');
     expect(items).toEqual(["1 manual convex-component", "2 manual convex-component"]);
   });
+
+  it("a function of a component that Ember's lacks has an item, by the name that the app installs it by", () => {
+    const { items, messages } = one(
+      'import { components } from "./_generated/api";\nawait t.query(components.agent.threads.getThread, {});\nawait t.query(components.agent.threads.searchThreadTitles, {});\nawait t.mutation(components.writer.gone.add, {});\nawait t.query(components.shop.items.list, {});\ncreateThread(ctx, components.agent, {});\n',
+      { "convex.config.ts": 'import { defineApp } from "convex/server";\nimport agent from "@convex-dev/agent/convex.config";\nconst app = defineApp();\napp.use(agent);\napp.use(agent, { name: "writer" });\nexport default app;\n' },
+    );
+    expect(items).toEqual(["3 manual convex-component", "4 manual convex-component"]);
+    expect(messages[0]).toContain("`components.agent.threads.searchThreadTitles`: the component of @freecorps/ember-agent/convex has no such function");
+  });
 });
 
 describe("t.registerComponent", () => {

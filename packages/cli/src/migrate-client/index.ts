@@ -214,7 +214,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
 
 /** What the app's tests may install. With the Convex folder gone, only that Better Auth is there is known. */
 function installsOf({ convexDir, emberDir }: Layout): TestPlace["components"] {
-  if (!existsSync(convexDir)) return { auth: new Set(existsSync(join(emberDir, "auth.config.ts")) ? ["betterAuth"] : []), local: [], triggers: new Set() };
+  if (!existsSync(convexDir)) return { auth: new Set(existsSync(join(emberDir, "auth.config.ts")) ? ["betterAuth"] : []), local: [], entries: new Map(), triggers: new Set() };
   const files = ts.sys.readDirectory(convexDir, [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"], ["**/node_modules", "**/_generated"]).map((f) => posix(relative(convexDir, f)));
   return testComponents(convexDir, files, (f) => readFileSync(join(convexDir, f), "utf8"));
 }

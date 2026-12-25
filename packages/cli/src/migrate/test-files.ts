@@ -6,7 +6,7 @@
 import ts from "typescript";
 import { keyOf, type Finding } from "./analyze.ts";
 import { EMBER_SERVER, EMBER_VALUES, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY } from "./apis.ts";
-import { entryOf, nameIn } from "./component-calls.ts";
+import { type ComponentEntry, entryOf, installOf, nameIn } from "./component-calls.ts";
 import { COMPONENT_ENTRIES } from "./component-entries.ts";
 import { findLocalComponents, type LocalComponent } from "./components.ts";
 import { readConvexAppConfig } from "./env.ts";
@@ -169,6 +169,8 @@ export interface TestComponents {
   auth: ReadonlySet<string>;
   /** The folders of the app's own components, which are not converted; Better Auth's is one of them when it is a folder. */
   local: ReadonlyArray<Pick<LocalComponent, "dir" | "name">>;
+  /** The components of packages that Ember has, by the name that the app has each by. */
+  entries: ReadonlyMap<string, ComponentEntry>;
   /** Modules with the functions of `triggersApi()`. */
   triggers: ReadonlySet<string>;
 }
@@ -178,9 +180,14 @@ export function testComponents(src: string, files: string[], textOf: (f: string)
   const local = findLocalComponents(src, files);
   const auth = new Set(local.filter((c) => c.files.some((f) => CODE.test(f) && textOf(f).includes(BETTER_AUTH))).map((c) => c.name));
   const config = files.find((f) => /^convex\.config\.(ts|js)$/.test(f));
-  for (const c of config ? readConvexAppConfig(config, textOf(config)).installed : []) if (c.name !== null && c.module.startsWith(`${BETTER_AUTH}/`)) auth.add(c.name || "betterAuth");
+  const entries = new Map<string, ComponentEntry>();
+  for (const c of config ? readConvexAppConfig(config, textOf(config)).installed : []) {
+    const entry = installOf(c.module);
+    if (c.name !== null && c.module.startsWith(`${BETTER_AUTH}/`)) auth.add(c.name || "betterAuth");
+    if (c.name !== null && entry) entries.set(c.name || entry.component.name, entry);
+  }
   const triggers = files.filter((f) => CODE.test(f) && /\.\s*triggersApi\s*\(/.test(textOf(f))).map((f) => f.replace(CODE, ""));
-  return { auth, local, triggers: new Set(triggers) };
+  return { auth, local, entries, triggers: new Set(triggers) };
 }
 
 interface Spec {
@@ -205,7 +212,7 @@ export function rewriteTest(sf: ts.SourceFile, place: TestPlace): TestResult {
   const find = (n: ts.Node, severity: TestFinding["severity"], code: string, message: string) => void r.findings.push({ line: lineOf(n), severity, code, message });
   const count = (what: string) => void r.counts.set(what, (r.counts.get(what) ?? 0) + 1);
   const replace = (n: ts.Node, text: string) => void r.edits.push({ start: n.getStart(sf), end: n.end, text });
-  const { auth, local, triggers } = place.components;
+  const { auth, local, entries, triggers } = place.components;
   const folderOf = (module: string | undefined) => (module === undefined ? undefined : local.find((c) => module === c.dir || module.startsWith(`${c.dir}/`)));
 
   const uses = new Map<string, ts.Identifier[]>();
@@ -306,6 +313,18 @@ export function rewriteTest(sf: ts.SourceFile, place: TestPlace): TestResult {
   /** A name that nothing uses once the installs are gone. */
   const isEmptied = (name: string) => (uses.get(name)?.length ?? 0) > 0 && !isLeft(name);
 
+  /** `components.agent.threads.getThread`, of a function that Ember's component does not have. */
+  const notInEntry = (components: ts.Expression): void => {
+    const path: string[] = [];
+    let e = components;
+    for (; path.length < 3 && ts.isPropertyAccessExpression(e.parent) && e.parent.expression === e; e = e.parent) path.push(e.parent.name.text);
+    const [name, module, fn] = path;
+    const entry = name === undefined ? undefined : entries.get(name);
+    if (!entry || module === undefined || fn === undefined) return;
+    const functions = Object.hasOwn(entry.component.functions, module) ? entry.component.functions[module]! : {};
+    if (!Object.hasOwn(functions, fn)) find(e, "manual", "convex-component", `\`${e.getText(sf)}\`: the component of ${entry.to}/convex has no such function, or one with other arguments or another result. "Coming from Convex" in its README says what there is`);
+  };
+
   // Imports.
   const more = [...registers].map(([pkg, name]) => `import { register as ${name} } from "${pkg}/test";`);
   let last: ts.ImportDeclaration | undefined;
@@ -340,6 +359,7 @@ export function rewriteTest(sf: ts.SourceFile, place: TestPlace): TestResult {
         if (TO_SERVER[module] === s.imported) {
           const mine = s.imported === "components" && namesOfAuth(uses.get(s.local) ?? [], auth);
           if (mine) r.components = true;
+          if (s.imported === "components") for (const u of uses.get(s.local) ?? []) notInEntry(u);
           put(mine ? beside(TEST_COMPONENTS) : beside("_generated/server"), s);
         } else {
           put(now, s);
