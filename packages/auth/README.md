@@ -69,7 +69,8 @@ has its shard ask for them again before `ember.jwtTtl` is over: either way a cha
 (`sensitive` mutations go by the claims of now). That costs an `Auth` call per token and shard each `jwtTtl` while the
 socket has traffic. It is no use of an API key, and it extends a session only when the client itself sent something
 since the last time: a tab that only listens does not keep its session alive (one that sends a JWT does, since it asks
-`/token` for the next one). A custom `verify` hook around this one has to pass its second argument on, and `renews` too:
+`/token` for the next one). A custom `verify` hook around this one has to pass its second argument on, and `renews` too (and `shardOf` with
+several Auth shards, so that one which does not answer holds back only its own tokens):
 without `renews` a socket opened with a session token ends after `jwtTtl`, and its client has no other token to send. While the `Auth` object cannot answer, such a socket goes on
 until its claims are too old, holds everything for up to 30 s, and then reconnects. With `remoteAuth`, a session
 token is exchanged for a JWT at the origin's `/token` at each check, so it has the claims of the origin's JWTs.

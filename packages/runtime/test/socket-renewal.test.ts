@@ -35,6 +35,8 @@ let known: (TokenRenewal | undefined)[] = [];
 let gate: Promise<unknown> | null = null;
 let down = false;
 let renews: boolean | undefined = true;
+/** What the shard asked `shardOf`. */
+let placed: unknown[] = [];
 const verify = async (token: string, o?: { renewal?: TokenRenewal }): Promise<Identity | null> => {
   asked.push(token);
   known.push(o?.renewal);
@@ -71,7 +73,7 @@ beforeAll(() => {
     }),
     schema: defineSchema({ tables: { notes: defineTable({ body: v.string() }) } }),
     functions,
-    auth: { verify, renews: () => renews === true },
+    auth: { verify, renews: () => renews === true, shardOf: (token: string, renewal: unknown) => (placed.push([token, renewal]), 3) },
   } as never);
   // The upgrade is the Worker's, which has its own config.
   vi.spyOn(config.auth!, "verify").mockImplementation(verify);
@@ -721,6 +723,78 @@ describe("a line of checks (`TokenChecks`), on a clock of the test's own", () =>
     expect((checks as unknown as { busy: number }).busy).toBe(0);
   });
 
+  /** Tokens `<shard>:<n>`, asked for at a steady pace beside the 640 of each shard that hangs: how long each of the others took. */
+  const beside = async (hang: number[], shardOf?: (token: string) => number | undefined) => {
+    const flight = { all: 0, most: 0, one: new Map<string, number>(), mostOfOne: 0 };
+    const checks = new TokenChecks(
+      async (token) => {
+        const shard = token.split(":")[0]!;
+        flight.one.set(shard, (flight.one.get(shard) ?? 0) + 1);
+        flight.most = Math.max(flight.most, ++flight.all);
+        flight.mostOfOne = Math.max(flight.mostOfOne, flight.one.get(shard)!);
+        try {
+          await sleep(hang.includes(Number(shard)) ? 10 * SECOND : 100);
+          if (hang.includes(Number(shard))) throw new Error("injected: it hangs");
+          return { subject: token, exp: Date.now() / 1000 + HOUR };
+        } finally {
+          flight.all--;
+          flight.one.set(shard, flight.one.get(shard)! - 1);
+        }
+      },
+      () => [],
+      shardOf,
+    );
+    const took = async (token: string, from = Date.now()) => ({ ok: !!(await checks.insist(token, asker())), ms: Date.now() - from });
+    const stuck = hang.flatMap((k) => Array.from({ length: 640 }, (_, i) => took(`${k}:${i}`)));
+    const others: ReturnType<typeof took>[] = [];
+    for (let i = 0; i < 60; i++) {
+      // More than have a place at once, each time.
+      for (let j = 0; j < 40; j++) others.push(took(`9:${i}-${j}`));
+      await vi.advanceTimersByTimeAsync(SECOND);
+    }
+    await vi.advanceTimersByTimeAsync(120 * SECOND);
+    expect((await Promise.all(stuck)).some((x) => x.ok)).toBe(false);
+    expect((checks as unknown as { busy: number }).busy).toBe(0);
+    return { others: await Promise.all(others), flight, groups: (checks as unknown as { groups: Map<unknown, unknown> }).groups.size };
+  };
+  const byShard = (token: string) => Number(token.split(":")[0]);
+
+  it.each([[[1]], [[1, 2, 3]]])("Auth shards %j hang: the tokens of the others are answered as if all were well (#670)", async (hang) => {
+    const well = await beside([], byShard);
+    expect(well.others.every((x) => x.ok)).toBe(true);
+    const r = await beside(hang, byShard);
+    expect(r.others).toEqual(well.others);
+    expect(r.flight.mostOfOne).toBe(16);
+    expect(r.flight.most).toBe(16 * (hang.length + 1));
+  });
+
+  it("more of them hang than the total has places for: never more than 64 calls at once, and the others end within 40 s", async () => {
+    const r = await beside([1, 2, 3, 4, 5, 6], byShard);
+    expect(r.flight.most).toBe(64);
+    expect(Math.max(...r.others.map((x) => x.ms))).toBeLessThanOrEqual(40 * SECOND);
+    expect(r.others.at(-1)!.ok).toBe(true);
+  });
+
+  it.each<[string, (() => number | undefined) | undefined]>([
+    ["is not there", undefined],
+    ["does not say", () => undefined],
+    ["throws", () => { throw new Error("injected"); }],
+    ["says no number", () => Number.NaN],
+  ])("a hook that %s: one count of 16, as with one Auth object", async (_what, shardOf) => {
+    const r = await beside([1], shardOf);
+    expect([r.flight.most, r.groups]).toEqual([16, 1]);
+    expect(r.others.some((x) => x.ms > SECOND)).toBe(true);
+  });
+
+  it("the shards that nobody asks any more are forgotten", async () => {
+    const checks = new TokenChecks(async (token) => ({ subject: token }), () => [], (token) => Number(token));
+    for (let i = 0; i < 500; i++) {
+      await checks.early(`${i}`, 0, asker());
+      await vi.advanceTimersByTimeAsync(SECOND);
+    }
+    expect((checks as unknown as { groups: Map<unknown, unknown> }).groups.size).toBeLessThan(50);
+  });
+
   it("a check that nobody waits for any more is not made, nor made again", async () => {
     const calls: string[] = [];
     const checks = new TokenChecks(async (token) => {
@@ -758,6 +832,17 @@ it("`operator` in what the hook says at a renewal is not taken", async () => {
     await until(async () => asked.length === 1 && (await attachments(shard))[0]!.renew! > 1, "renewed");
     expect((await attachments(shard))[0]!.identity).not.toHaveProperty("operator");
   }
+});
+
+it("the hook is asked which Auth object answers (`shardOf`), with whose the token was", async () => {
+  const shard = newShard();
+  const token = session({ org: "a", sid: "s1" });
+  const c = await open(shard, token);
+  placed = [];
+  await pass(shard, "end");
+  await sub(c, "l");
+  expect(placed).toEqual([[token, { subject: "ann", sid: "s1" }]]);
+  expect(await inside(shard, (i) => [...(i.tokenChecks as unknown as { groups: Map<unknown, unknown> }).groups.keys()])).toEqual([3]);
 });
 
 it("the hook is told whose the token was, and whether the client sent something since its last check", async () => {

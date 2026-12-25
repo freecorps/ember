@@ -106,6 +106,12 @@ export interface EmberAuthHook {
    */
   renews?(): boolean;
   /**
+   * Which of several Auth objects answers for `token` at such a renewal (#670), by any number: the shard counts the checks in
+   * flight for each, so one that hangs does not hold up the tokens of the others. Asks nothing. Absent, undefined or a
+   * throw: one count for all such tokens.
+   */
+  shardOf?(token: string, renewal: Omit<TokenRenewal, "used">): number | undefined;
+  /**
    * Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. `ctx`: the request's,
    * for work that outlives the answer (`ember.refresh`'s background feed refreshes). `minted` (#243): call it, in
    * `ctx.waitUntil`, with the claims of a JWT that this answer hands out and the shard kinds to wake, each with its claim

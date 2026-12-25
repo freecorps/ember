@@ -1221,7 +1221,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly tokenChecks = new TokenChecks(async (token, renewal) => {
     const identity = await this.cfg.auth?.verify(token, { waitUntil: this.waitUntil, renewal });
     return identity ? outsideIdentity(identity) : null;
-  }, () => [...this.attachments.values()].map((a) => a.token));
+  }, () => [...this.attachments.values()].map((a) => a.token), (token, renewal) => this.cfg.auth?.shardOf?.(token, renewal));
   /** Sids whose identity still holds and is being asked about again: nothing waits for it. */
   private readonly renewingEarly = new Set<string>();
   /** Sids whose identity ended and is being asked about again (`renew`), with what came in meanwhile. */
