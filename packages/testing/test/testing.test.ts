@@ -310,6 +310,12 @@ describe("replica tables (seedReplica)", () => {
     await t.seedReplica("auth:member", [{ id: "m1", userId: "ana", role: "member" }]);
     await t.seedReplica("auth:member", [{ id: "m1", userId: "ana", role: "admin" }, { id: "m1", delete: true }]);
     expect(await t.query(api.messages.log, {})).toEqual(["insert member", "update admin", "delete admin"]);
+    // What a trigger schedules is scheduled, as after a mutation (#242).
+    const later = defineTriggers({ "auth:member": (ctx) => void ctx.scheduler.runAfter(0, "messages:audit", { what: "later" }) });
+    const t3 = emberTest({ schema, modules: { messages }, replicas, triggers: later });
+    await t3.seedReplica("auth:member", [{ id: "m1", userId: "ana", role: "member" }]);
+    await t3.finishScheduled();
+    expect(await t3.query(api.messages.log, {})).toEqual(["later"]);
     const bad = defineTriggers({ log: (ctx) => void ctx.db.insert("auth:member", { id: "y", userId: "u", role: "x" }) });
     const t2 = emberTest({ schema, modules: { messages }, replicas, triggers: bad });
     await expect(t2.run((ctx) => ctx.db.insert("log", { what: "x" }))).rejects.toMatchObject({ code: "ReadOnlyTable" });

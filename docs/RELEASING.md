@@ -8,6 +8,7 @@ So is `@freecorps/ember-e2ee` (entry points `.`, `/envelope`, `/seal`, `/crypto`
 `@freecorps/ember-convex-compat` (#241; entry points `/react`, `/react-query`, `/browser`, `/server`, `/values`, `/better-auth/react`, `/better-auth/react-start`, `/better-auth/client/plugins`, no root one) takes `@freecorps/ember-react-query` and `@tanstack/react-query` as optional peers, which only its `/react-query` imports, and `@freecorps/ember-auth`, which only `/better-auth/*` do.
 `@freecorps/ember-workpool`, `@freecorps/ember-rate-limit` and `@freecorps/ember-migrations` have a second entry point, `/convex` (#239).
 Those three and `@freecorps/ember-agent` have `/test` (#242), which registers the component with `convexTest`; it imports neither `@freecorps/ember-testing` nor, in the agent's, `ai`.
+`@freecorps/ember-auth/test` (#242) is the same for Better Auth. It runs in Node only, and imports its optional peer `@freecorps/ember-runtime`, by the entry `/auth-replicas` that is there for it alone (internal: no user imports it).
 `@freecorps/ember-agent` has an entry point `/convex` (#239), which imports its optional peer `ai` (types and code): its users install `ai` themselves, also those that only read threads, and the other entries never import it. Its hooks are in `/convex/react`, which takes from `ai` only types. `verify:pack` installs it at the version this repository tests with.
 `apps/*`, `examples/*` and `bench/*` (the megatenant harness) are private and never published (the CLI ships a prebuilt copy of the dashboard).
 
