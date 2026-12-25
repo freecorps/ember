@@ -409,6 +409,17 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
         requestSnapshot(sql, t.target);
         return false;
       }
+      const given = currentSeq(sql);
+      if (res.seq > given) {
+        // #602: no change of this source had that number, so this source was restored to an earlier time and the target may
+        // have skipped these rows. The numbers go on above it, so the same answer never asks for a second resync.
+        console.error(`ember: replication target ${t.target} (${opts.source}) holds seq ${res.seq}, above the source's ${given}: resyncing it`);
+        transaction(() => {
+          sql.exec(`UPDATE sqlite_sequence SET seq = ? WHERE name = '${REPLICATION_TABLE}'`, res.seq);
+          requestSnapshot(sql, t.target);
+        });
+        return false;
+      }
       const last = seqs[seqs.length - 1]!;
       transaction(() => {
         sql.exec(`DELETE FROM ${REPLICATION_TABLE} WHERE target = ? AND seq <= ? AND dead = 0`, t.target, last);

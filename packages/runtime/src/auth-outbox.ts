@@ -218,6 +218,7 @@ function bookmarkGeneration(bookmark: string): string | null {
   const m = /^([0-9a-f]+)-/i.exec(bookmark);
   return m ? m[1]!.toLowerCase() : null;
 }
+const generationOf = async (storage: DurableObjectStorage): Promise<string | null> => bookmarkGeneration(await storage.getCurrentBookmark());
 
 /** An epoch's order: its bookmark generation (8 hex digits), then its mint time (ms, 12 hex digits); 0s for anything else. */
 const epochOrder = (epoch: string | null | undefined): { g: number; t: number } => (epoch && LINEAGE_EPOCH.test(epoch) ? { g: parseInt(epoch.slice(0, 8), 16), t: parseInt(epoch.slice(8, 20), 16) } : { g: 0, t: 0 });
@@ -291,7 +292,7 @@ async function outboxEpoch(lane: Lane, storage: DurableObjectStorage, env: Recor
   if (known !== undefined) return known;
   let gen: string | null = null;
   try {
-    gen = bookmarkGeneration(await storage.getCurrentBookmark());
+    gen = await generationOf(storage);
   } catch (e) {
     console.error("ember: auth outbox: could not read the object's bookmark (a new lineage epoch is minted: nothing vouches that no restore happened)", e);
   }
@@ -318,7 +319,7 @@ async function endLineage(lane: Lane, storage: DurableObjectStorage, env: Record
   if (lane.lineages.get(sql)?.epoch !== ended || !ends.length) return;
   let gen: string | null = null;
   try {
-    gen = bookmarkGeneration(await storage.getCurrentBookmark());
+    gen = await generationOf(storage);
   } catch {
     gen = null;
   }
@@ -465,6 +466,34 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     sql.exec(`CREATE TABLE IF NOT EXISTS ${META} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
     metaReady.add(sql);
   };
+  /** #602: the bookmark generation the organizations' shards were last served under. */
+  const GENERATION = "replica_generation";
+  const keepGeneration = (sql: SqlStorage, gen: string) => sql.exec(`INSERT INTO ${META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, GENERATION, gen);
+  /** The objects that found another generation at their start, until `replicate` has asked for the resyncs. */
+  const moved = new WeakMap<SqlStorage, string>();
+  /**
+   * #602: at the start, before anything is sent. A restore to an earlier time takes the numbers of the changes back, and an
+   * organization's shard skips each one up to the mark it holds. So under another generation every organization is resynced.
+   * The first start only keeps the generation; one that cannot be read is compared at the next start, and until then an
+   * answer can still show it (`drainReplication`).
+   */
+  const noticeRestore = async (storage: DurableObjectStorage) => {
+    let gen: string | null = null;
+    try {
+      gen = await generationOf(storage);
+    } catch (e) {
+      console.error("ember: auth replication: could not read the object's bookmark; the next start compares it", e);
+    }
+    if (gen === null) return;
+    const { sql } = dbOf(storage);
+    ensureMeta(sql);
+    const have = sql.exec(`SELECT value FROM ${META} WHERE key = ?`, GENERATION).toArray()[0]?.value;
+    if (have === undefined) keepGeneration(sql, gen);
+    else if (have !== gen) {
+      moved.set(sql, gen);
+      await armAt(storage, Date.now());
+    }
+  };
   const replicationDue = (sql: SqlStorage) => {
     ensureReplication(sql);
     return nextReplicationAt(sql);
@@ -552,6 +581,17 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   async function replicate(storage: DurableObjectStorage, env: Record<string, unknown>): Promise<{ asked: Promise<void> | null }> {
     const { sql, transaction } = dbOf(storage);
     ensureReplication(sql);
+    const gen = moved.get(sql);
+    if (gen !== undefined) {
+      const targets = transaction(() => {
+        const all = reader!.allTargets(sql);
+        for (const t of all) requestSnapshot(sql, t);
+        keepGeneration(sql, gen);
+        return all.length;
+      });
+      moved.delete(sql);
+      console.warn(`ember: auth replication (${sourceOf(sql)}): this object may have been restored to an earlier time (another bookmark generation, ${gen}); resyncing ${targets} organization shards`);
+    }
     replicaConversion.run(sql, () => {
       transaction(() => reader!.bootstrap(sql));
       // Journal → outbox in bounded transactions (each one atomic: journal rows out, outbox rows in).
@@ -983,6 +1023,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             }
             try {
               if (reader) {
+                await noticeRestore(storage);
                 // Replication: unconverted journal rows, queued rows, or a first boot with it enabled (bootstrap).
                 const due = replicationDue(dbOf(storage).sql);
                 if (due !== null) await armAt(storage, due);

@@ -158,6 +158,41 @@ describe("replication outbox", () => {
     });
   });
 
+  it("a target above every number the source gave (the source was restored) is resynced, once per answer (#602)", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = fakeTargets();
+    await runInDurableObject(box(), async (_i, state) => {
+      const { sql } = state.storage;
+      ensureReplicationTables(sql);
+      const row = (id: string) => ({ table: "auth:member", id, doc: { role: "member" } });
+      const add = (id: string) => enqueueReplica(sql, [{ target: "org:a", op: "upsert", ...row(id) }]);
+      let now = [row("m1")];
+      const drain = (deliver: unknown = t.deliver) => drainReplication(state.storage, env as never, { ...opts(t, () => now), deliver: deliver as NonNullable<ReplicationOptions["deliver"]> });
+      const resyncs = () => t.calls.filter((c) => "snapshot" in c.args).length;
+      // The source before its restore: its last number was 19, and it had sent `m0`.
+      t.state.set("org:a", { seq: 19, rows: new Map([["auth:member/m0", {}]]) });
+      add("m1");
+      expect(await drain()).toMatchObject({ delivered: 0, failed: 0 });
+      expect(replicationTargets(sql)[0]).toMatchObject({ snapshot: 1, attempts: 0, pending: 1 });
+      expect(logged).toHaveBeenCalledTimes(1);
+      expect(await drain()).toMatchObject({ snapshots: 1, next: null });
+      expect([...t.state.get("org:a")!.rows.keys()]).toEqual(["auth:member/m1"]);
+      now = [row("m1"), row("m2")];
+      add("m2");
+      expect(await drain()).toMatchObject({ delivered: 1, next: null });
+      expect([...t.state.get("org:a")!.rows.keys()]).toEqual(["auth:member/m1", "auth:member/m2"]);
+      expect([resyncs(), t.state.get("org:a")!.seq]).toEqual([1, 20]);
+      // One that answers the same high number whatever it is sent, its resync too: one more, and then its rows count as sent.
+      const stuck = async (e: unknown, target: string, args: ReplicaApplyArgs) => ({ ...(await t.deliver(e, target, args)), seq: 500 });
+      for (let i = 0; i < 6; i++) {
+        add(`n${i}`);
+        await drain(stuck);
+      }
+      expect(await drain(stuck)).toMatchObject({ next: null });
+      expect([resyncs(), logged.mock.calls.length]).toEqual([2, 2]);
+    });
+  });
+
   it("a snapshot that answers `{ wait }` delivers nothing, deletes nothing and never parks; it is served once ready (#217 c5b2, review A M1)", async () => {
     const t = fakeTargets();
     await runInDurableObject(box(), async (_i, state) => {

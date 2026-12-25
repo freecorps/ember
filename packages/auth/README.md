@@ -647,6 +647,15 @@ What differs from Convex:
   is not measured: do not keep these ids in a 32-bit column. Text ids, the default, are not affected.
   **Before the upgrade of an app with integer ids**, check the columns and the code that keep one in 32 bits: at the first
   start after it, the ids can go up by a large number at once (a bookmark's field above 100 is some 2 billion).
+- **An `Auth` object restored to an earlier time** (with Cloudflare's own point-in-time restore: Ember has no command for
+  this object) sends every organization's shard its rows again, at its next start. Members who joined after that time leave
+  the shard, and changes made since the restore arrive. Three things need you:
+  - **A restore from before this version, or to a time before its first start, needs one resync by hand:**
+    `POST /api/_ember/replicas/resync` with `{ "all": true, "source": "auth" }` and the admin token. Until then a member who
+    is removed can keep their access in the organization's shard.
+  - An organization that was created after that time is gone from the `Auth` object, and its shard keeps its rows.
+  - Ember sees a restore by a change of the object's bookmark, which can change without one too: then each organization's
+    shard is sent its rows once more, which changes nothing.
 - **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
   wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
   awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.
