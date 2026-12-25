@@ -25,7 +25,7 @@ const functions = {
   },
 };
 
-type Op = { kind: "put" | "delete"; keys: string[]; bytes?: Uint8Array; end: (apply: boolean, ok: boolean) => void };
+type Op = { kind: "put" | "delete"; keys: string[]; /** Of a shard that has died since. */ orphan: () => boolean; bytes?: Uint8Array; end: (apply: boolean, ok: boolean) => void };
 type How = "done" | "refused" | "done, answered with an error";
 
 class World {
@@ -47,6 +47,8 @@ class World {
     return this.ops.length > 0 || this.alarmAt !== null || this.turn !== null;
   }
   private life = 0;
+  /** The deploy that runs refuses this shard's migration. */
+  refused = false;
   private n = 0;
 
   constructor(state: DurableObjectState, readonly random: () => number) {
@@ -63,6 +65,7 @@ class World {
       bodies: BlobBodies.ofDriver(this.driver, options),
       backlog: blobBacklog,
       bucket: () => (alive() ? { put: (key, bytes) => this.op("put", [key], bytes.slice()), delete: (keys) => this.op("delete", [...keys]) } : null),
+      mayWrite: () => !this.refused,
       transaction: (fn) => {
         if (!alive()) throw new Error("dead");
         return this.driver.transaction(fn);
@@ -74,11 +77,14 @@ class World {
     this.mover = mover;
     this.engine = createEngine({ schema, functions, driver: this.driver, now: () => Date.now(), random: this.random, storage: options });
     this.engine.migrate();
-    this.arm();
   }
 
-  /** The shard dies: what is in memory is gone, the platform runs an alarm that did not end again, and what R2 was asked for goes on. */
-  kill(): void {
+  /**
+   * The shard dies: what is in memory is gone, the platform runs an alarm that did not end again, and what R2 was asked for goes on.
+   * The next start sets no alarm: the one that is set has to do.
+   */
+  kill(refused = this.refused): void {
+    this.refused = refused;
     if (this.turn) this.alarmAt = Date.now() + 2000;
     this.turn = null;
     this.boot();
@@ -86,7 +92,8 @@ class World {
 
   arm(): void {
     const at = this.mover.nextAt(Date.now());
-    this.alarmAt = at.length ? Math.max(Math.min(...at), Date.now() + 1) : null;
+    // (A refused shard's floor: shard.ts, REFUSED_ALARM_MS.)
+    this.alarmAt = at.length ? Math.max(Math.min(...at), Date.now() + (this.refused ? 300_000 : 1)) : null;
   }
 
   async alarm(): Promise<void> {
@@ -95,6 +102,10 @@ class World {
     const turn = (this.turn = Symbol());
     this.alarmAt = null;
     this.mover.beginTurn(Date.now());
+    if (this.refused) {
+      this.turn = null;
+      return this.arm();
+    }
     const ended = this.mover.collect().then(() => {
       if (this.life !== life || this.turn !== turn) return;
       this.turn = null;
@@ -108,7 +119,7 @@ class World {
     const { life } = this;
     return new Promise((resolve, reject) => {
       this.ops.push({
-        kind, keys,
+        kind, keys, orphan: () => life !== this.life,
         ...(bytes ? { bytes } : {}),
         end: (apply, ok) => {
           for (const key of apply ? keys : []) {
@@ -200,7 +211,14 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
     const x = random();
     const doc = () => w.docs[pick(w.docs.length)]!;
     let did: string;
-    if (x < 0.2 || !w.docs.length) {
+    if (w.refused && x < 0.44) {
+      w.kill(false);
+      did = "a good deploy";
+    } else if (x < 0.02) {
+      w.kill(true);
+      kills++;
+      did = "a deploy that refuses the migration";
+    } else if (x < 0.2 || !w.docs.length) {
       const d: Record<string, string> = { body: w.content(random() < 0.8), ...(random() < 0.3 ? { more: w.content(true) } : {}) };
       const id = w.run("insert", { doc: d });
       w.docs.push(id);
@@ -227,7 +245,9 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
       const how = HOW[pick(HOW.length)]!;
       const at = pick(w.ops.length);
       did = `${w.ops[at]!.kind} ${how}`;
-      await w.end(at, how);
+      // What a shard asked for before it died takes long to end, or it would never be late.
+      if (w.ops[at]!.orphan() && random() < 0.8) did = "nothing";
+      else await w.end(at, how);
     } else if (x < 0.78) {
       w.kill();
       kills++;
@@ -242,6 +262,7 @@ async function play(state: DurableObjectState, seed: number, steps: number) {
     w.check(`seed ${seed}, step ${i} (${did})`);
   }
   // R2 works from now on, and nobody writes: everything ends.
+  w.kill(false);
   let turns = 0;
   for (; turns < 60 && w.busy; turns++) {
     while (w.ops.length) await w.end(0, "done");
@@ -356,6 +377,73 @@ describe("a body is never lost", () => {
     expect(turns).toBeLessThan(22);
   }));
 
+  it("one body that R2 refuses is put ever less often also while others go through all the time", () => world(async (w) => {
+    const bad = w.read(large(w)).body!.id;
+    let puts = 0;
+    let good = 0;
+    for (let i = 0; i < 600; i++) {
+      large(w);
+      await w.settle();
+      while (w.ops.length) {
+        const isBad = w.ops[0]!.keys[0]!.endsWith(bad);
+        if (isBad) puts++;
+        else good++;
+        await w.end(0, isBad ? "refused" : "done");
+      }
+      await w.pass(1000);
+      await w.alarm();
+    }
+    // Ten minutes, a body each second.
+    expect(puts).toBeGreaterThan(5);
+    expect(puts).toBeLessThan(15);
+    expect(good).toBeGreaterThan(595);
+  }));
+
+  it("a put that hangs alone wakes the shard every five minutes, no more", () => world(async (w) => {
+    large(w);
+    await w.settle();
+    let turns = 0;
+    for (let i = 0; i < 360; i++) {
+      await w.pass(10_000);
+      if (w.alarmAt !== null && w.alarmAt <= Date.now()) turns++;
+      await w.alarm();
+    }
+    expect(w.ops).toHaveLength(1);
+    expect(turns).toBeGreaterThan(5);
+    expect(turns).toBeLessThan(15);
+    await w.end(0, "done");
+    for (let i = 0; i < 40 && w.busy; i++) {
+      while (w.ops.length) await w.end(0, "done");
+      await w.pass(10_000);
+      await w.alarm();
+    }
+    expect([w.rows().map((r) => r.state), w.busy]).toEqual([["stored"], false]);
+  }));
+
+  it("a put that hangs does not slow the collection of the others", () => world(async (w) => {
+    large(w);
+    await w.settle();
+    for (let i = 0; i < 300; i++) w.docs.push(w.run("insert", { doc: { body: `${i}` } }));
+    for (const id of w.docs) w.run("remove", { id });
+    expect(w.rows()).toHaveLength(301);
+    await w.pass(GRACE + 1000);
+    const from = Date.now();
+    for (let i = 0; i < 20 && w.rows().length > 1; i++) {
+      await w.alarm();
+      await w.pass(100);
+    }
+    expect(w.rows()).toHaveLength(1);
+    expect(Date.now() - from, "one turn after the other").toBeLessThan(5000);
+    // And the one that is left waits, without a turn each moment.
+    let turns = 0;
+    for (let i = 0; i < 600; i++) {
+      if (w.alarmAt !== null && w.alarmAt <= Date.now()) turns++;
+      await w.alarm();
+      await w.pass(1000);
+    }
+    expect(turns).toBeLessThan(10);
+  }));
+
   it("a delete that fails or hangs is tried again later, and the alarm waits for it", () => world(async (w) => {
     large(w);
     await w.settle();
@@ -399,6 +487,6 @@ describe("a body is never lost", () => {
     expect(sum.blobsCopied).toBeGreaterThan(400);
     expect(sum.blobsCollected).toBeGreaterThan(100);
     expect(sum.kills).toBeGreaterThan(100);
-    expect(sum.late).toBeGreaterThan(0);
+    expect(sum.late, JSON.stringify(sum)).toBeGreaterThan(0);
   }, 60_000);
 });

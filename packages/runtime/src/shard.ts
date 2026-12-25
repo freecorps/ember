@@ -1411,7 +1411,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.blobs = new BlobMover({
       bodies: this.bodies,
       backlog: blobBacklog,
-      bucket: () => (this.refused || this.readOnlyStop ? null : (r2BucketOf(this.env) as BlobBucket | undefined) ?? null),
+      bucket: () => (r2BucketOf(this.env) as BlobBucket | undefined) ?? null,
+      mayWrite: () => !this.refused && !this.readOnlyStop,
       transaction: (fn) => this.driver.transaction(fn),
       arm: () => this.armAlarm(),
       background: (p) => this.ctx.waitUntil(p),
@@ -5987,6 +5988,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.backfillDue = undefined;
     this.reportTimes = undefined;
     this.due.reset();
+    this.blobs.changed();
   }
 
   /**
@@ -7518,6 +7520,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     /** What this turn does about jobs whose turn was killed (`jobTurn`). */
     let kind: JobTurn | undefined;
     turn: try {
+      this.blobs.beginTurn(Date.now());
       if (this.refused) {
         // An acceptance whose caller died before the restart: this one, retried on the new instance, starts the backfill.
         // A shard that only reads (`readOnlyStop`): the alarm that fired was theirs (jobs, leases, maintenance). It is armed
@@ -7531,7 +7534,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         else this.armAlarm(Date.now() + REFUSED_ALARM_MS);
         return;
       }
-      this.blobs.beginTurn(Date.now());
       try {
         this.gidx.beginTurn();
       } catch (e) {

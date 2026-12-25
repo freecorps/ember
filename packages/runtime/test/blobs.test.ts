@@ -2,7 +2,7 @@
 // kill at each step of it leaves, the collection likewise, and what `ctx.blobs` and the URLs answer before and after. The orders
 // of all this are test/blob-model.test.ts, and the cuts inside the two transactions test/turn-guard.test.ts.
 import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { actionGeneric as action, blobKey, defineApp, defineSchema, defineTable, mutationGeneric as mutation, queryGeneric as query, unsafeRef, v } from "@freecorps/ember-server";
+import { actionGeneric as action, BlobBodies, BLOBS_DDL, blobKey, defineApp, defineSchema, defineTable, mutationGeneric as mutation, queryGeneric as query, unsafeRef, v } from "@freecorps/ember-server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { BLOB_MOVER } from "../src/blobs.ts";
 import { setEmberConfig } from "../src/config.ts";
@@ -140,6 +140,21 @@ describe("the copy", () => {
     expect(await inside(shard, (_i, s) => s.storage.getAlarm())).toBe(at);
   });
 
+  it("what says that all of the alarm's times are read again says so of the bodies too", async () => {
+    const shard = fresh();
+    await save(shard);
+    await copied(shard);
+    await inside(shard, (i, s) => {
+      i.armAlarm();
+      expect(i.blobs.due).toBeNull();
+      // As an import writes: past the functions that say what they changed.
+      s.storage.sql.exec("UPDATE _files SET refcount = 0, zero_since = 7");
+      (i as unknown as { resetAlarmCache(): void }).resetAlarmCache();
+      i.armAlarm();
+      expect(i.blobs.due).toBe(7 + GRACE);
+    });
+  });
+
   it("a shard without bodies asks for no alarm and has no tables", async () => {
     const shard = fresh();
     await call("query", shard, "url", { id: "none" }).catch(() => undefined);
@@ -234,6 +249,26 @@ describe("the collection", () => {
     log.mockRestore();
   });
 
+  it("a turn while a refused schema is deployed keeps the alarm, and a good deploy that migrates nothing finds it", async () => {
+    const { shard, blob } = await gone();
+    // An idle shard: nothing else asks for an alarm.
+    await inside(shard, (i, s) => {
+      s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'next_maint'");
+      i.refused = { code: "MigrationFailed", message: "test" };
+    });
+    const alarm = () => inside(shard, async (_i, s) => (await s.storage.getAlarm()) ?? 0);
+    await inside(shard, (_i, s) => s.storage.deleteAlarm());
+    const now = Date.now();
+    // Past the net of the copy, which is spent then: only the collection is left.
+    await alarmIn(shard, 120_000);
+    const at = await alarm();
+    expect(at).toBeGreaterThan(now + 29 * 24 * HOUR);
+    await kill(shard);
+    expect(await alarm()).toBe(at);
+    await alarmIn(shard, GRACE + HOUR);
+    expect([(await rows(shard)).files, await inR2(shard, blob.id)]).toEqual([[], null]);
+  });
+
   it("the sweep of files without a row leaves bodies alone", async () => {
     const shard = fresh();
     const { blob } = await save(shard);
@@ -243,6 +278,79 @@ describe("the collection", () => {
     expect(r.ok).toBe(true);
     expect(await inR2(shard, blob.id)).toBe(BIG);
   });
+});
+
+describe("the statements", () => {
+  type Sql = { bodies: BlobBodies; exec: (sql: string, ...p: unknown[]) => Array<Record<string, unknown>>; read: () => number };
+  const sql = (f: (s: Sql) => void) =>
+    inside(fresh(), (_i, s) => {
+      let read = 0;
+      const exec = (q: string, ...p: unknown[]) => {
+        const c = s.storage.sql.exec(q, ...(p as never[]));
+        const out = c.toArray();
+        read += c.rowsRead;
+        return out as Array<Record<string, unknown>>;
+      };
+      exec("ALTER TABLE _files ADD COLUMN tbl TEXT");
+      for (const ddl of BLOBS_DDL) exec(ddl);
+      f({ bodies: new BlobBodies(exec as never, { blobGraceMs: 1000 }), exec, read: () => [read, (read = 0)][0]! });
+    });
+  const body = (exec: Sql["exec"], id: string, o: { state?: string; key?: string; refs?: number; zero?: number | null; size?: number } = {}) =>
+    exec("INSERT INTO _files (id, size, content_type, refcount, state, key, token, created_at, updated_at, zero_since) VALUES (?, ?, 'application/octet-stream', ?, ?, ?, '', 0, 0, ?)", id, o.size ?? 20_000, o.refs ?? 1, o.state ?? "local", o.key ?? `k-${id}`, o.zero ?? null);
+  const bytes = (exec: Sql["exec"], table: "new" | "kept", id: string) => exec(`INSERT INTO _ember_blobs_${table} VALUES (?, ?)`, id, new Uint8Array([1, 2]));
+
+  it("whether a body waits is asked of those that wait, not of every file", () =>
+    sql(({ bodies, exec, read }) => {
+      exec("INSERT INTO _files (id, size, refcount, state, key, token, created_at, updated_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) SELECT 'f' || i, 20000, 1, 'stored', 'k' || i, '', 0, 0 FROM n");
+      read();
+      expect(bodies.isWaiting()).toBe(false);
+      expect(read()).toBeLessThan(5);
+      body(exec, "x");
+      bytes(exec, "new", "x");
+      read();
+      expect([bodies.isWaiting(), bodies.isWaiting(["x"]), bodies.waiting(4).map((b) => b.id), bodies.waiting(4, ["x"])]).toEqual([true, false, ["x"], []]);
+      expect(read()).toBeLessThan(25);
+    }));
+
+  it("a put counts for the key it wrote, not for one that the row has since", () =>
+    sql(({ bodies, exec }) => {
+      body(exec, "x", { key: "old" });
+      bytes(exec, "new", "x");
+      const [was] = bodies.waiting(1);
+      exec("UPDATE _files SET key = 'new' WHERE id = 'x'");
+      expect(bodies.copied([was!], 5)).toBe(0);
+      expect([bodies.isWaiting(), bodies.read("x")]).toMatchObject([true, { key: "new", bytes: new Uint8Array([1, 2]) }]);
+      expect(bodies.copied(bodies.waiting(1), 5)).toBe(1);
+      expect([bodies.isWaiting(), bodies.read("x")]).toMatchObject([false, { key: "new", bytes: null }]);
+    }));
+
+  it("a row that has changed since it was due stays: held again, or let go of later", () =>
+    sql(({ bodies, exec }) => {
+      for (const id of ["held", "later", "same"]) body(exec, id, { state: "stored", refs: 0, zero: 10 });
+      const due = bodies.due(5000, 10);
+      expect(due.map((b) => b.id).sort()).toEqual(["held", "later", "same"]);
+      exec("UPDATE _files SET refcount = 1 WHERE id = 'held'");
+      exec("UPDATE _files SET zero_since = 4500 WHERE id = 'later'");
+      expect(bodies.collected(due)).toBe(1);
+      expect(exec("SELECT id FROM _files WHERE state = 'stored' ORDER BY id").map((r) => r.id)).toEqual(["held", "later"]);
+    }));
+
+  it("half-saved data that an operator accepted: a body is found with one of the tables, and its bytes go with it", () =>
+    sql(({ bodies, exec }) => {
+      body(exec, "stored", { state: "stored", refs: 0, zero: 10 });
+      bytes(exec, "new", "stored");
+      expect(bodies.collected(bodies.due(5000, 10))).toBe(1);
+      expect(exec("SELECT id FROM _ember_blobs_new")).toEqual([]);
+      for (const [has, not] of [["new", "kept"], ["kept", "new"]] as const) {
+        exec(`DROP TABLE _ember_blobs_${not}`);
+        body(exec, has, { refs: 0, zero: 10 });
+        bytes(exec, has, has);
+        expect(bodies.read(has)?.bytes, has).toEqual(new Uint8Array([1, 2]));
+        expect(bodies.collected(bodies.due(5000, 10)), has).toBe(1);
+        expect(exec(`SELECT id FROM _ember_blobs_${has}`), has).toEqual([]);
+        for (const ddl of BLOBS_DDL) exec(ddl);
+      }
+    }));
 });
 
 describe("ctx.blobs and the URLs", () => {
@@ -314,8 +422,9 @@ describe("ctx.blobs and the URLs", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(now + 3 * 3_600_000);
     expect((await fetch(String(url))).status).toBe(403);
     clock.mockRestore();
+    const etag = (await fetch(String(url))).headers.get("etag")!;
     await inside(shard, (_i, s) => void s.storage.sql.exec("DELETE FROM _files WHERE id = ?", a.blob.id));
-    expect((await fetch(String(url))).status).toBe(404);
+    for (const headers of [{}, { "if-none-match": etag }]) expect((await fetch(String(url), { headers })).status).toBe(404);
     expect(await call("action", shard, "read", { id: a.id })).toEqual([null, null]);
   });
 

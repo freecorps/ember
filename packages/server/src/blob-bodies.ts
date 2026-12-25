@@ -99,10 +99,10 @@ export async function serveBlob(
   if (!t) return [403, "bad_signature", "invalid signature"];
   if (t.exp * 1000 < o.now) return [403, "expired", "the URL has expired"];
   const headers = new Headers(blobHeaders(t));
-  // The content of an id never changes.
-  if (matchesEtag(request.headers.get("if-none-match"), `"${t.id}"`)) return new Response(null, { status: 304, headers });
   const bytes = await o.read(t);
   if (!bytes) return [404, "not_found", "no such body"];
+  // The content of an id never changes.
+  if (matchesEtag(request.headers.get("if-none-match"), `"${t.id}"`)) return new Response(null, { status: 304, headers });
   headers.set("content-length", String(bytes.byteLength));
   return new Response(request.method === "HEAD" ? null : (bytes as Uint8Array<ArrayBuffer>), { headers });
 }
@@ -145,15 +145,15 @@ export class BlobBodies {
     }
   }
 
-  /** Whether a body waits for its copy; null in a shard that never had a body. */
-  isWaiting(): boolean | null {
-    const r = this.rows(`SELECT EXISTS (SELECT 1 FROM ${WAITING}) AS x`)[0];
+  /** Whether a body waits for its copy, other than `except`; null in a shard that never had a body. */
+  isWaiting(except: readonly string[] = []): boolean | null {
+    const r = this.rows(`SELECT EXISTS (SELECT 1 FROM ${WAITING}) AS x`, JSON.stringify(except))[0];
     return r ? Boolean(r.x) : null;
   }
 
-  /** The next bodies to copy with an id above `after`, in order. */
-  waiting(after: string, limit: number): WaitingBody[] {
-    return this.rows(`SELECT n."id" AS id, n."bytes" AS bytes, f."key" AS key, f."content_type" AS type FROM ${WAITING} WHERE n."id" > ? ORDER BY n."id" LIMIT ?`, after, limit).map((r) => ({
+  /** The next bodies to copy, in the order of their ids. */
+  waiting(limit: number, except: readonly string[] = []): WaitingBody[] {
+    return this.rows(`SELECT n."id" AS id, n."bytes" AS bytes, f."key" AS key, f."content_type" AS type FROM ${WAITING} ORDER BY n."id" LIMIT ?`, JSON.stringify(except), limit).map((r) => ({
       id: String(r.id),
       key: String(r.key),
       type: String(r.type),
@@ -161,12 +161,12 @@ export class BlobBodies {
     }));
   }
 
-  /** R2 has these: the shard's own bytes go. How many did. */
-  copied(ids: readonly string[], now: number): number {
+  /** R2 has these under these keys: the shard's own bytes go. How many did. */
+  copied(bodies: ReadonlyArray<Pick<WaitingBody, "id" | "key">>, now: number): number {
     let n = 0;
-    for (const id of ids) {
-      // Only with the row that says where the body is now: bytes without one are the last there are.
-      const r = this.exec(`UPDATE ${q(FILES_TABLE)} SET "state" = 'stored', "updated_at" = ? WHERE "id" = ? AND "state" = 'local' RETURNING "size"`, now, id)[0];
+    for (const { id, key } of bodies) {
+      // Only with the row that says where the body is now: bytes without one, or with another key by now, are the last there are.
+      const r = this.exec(`UPDATE ${q(FILES_TABLE)} SET "state" = 'stored', "updated_at" = ? WHERE "id" = ? AND "key" = ? AND "state" = 'local' RETURNING "size"`, now, id, key)[0];
       if (!r) continue;
       this.exec(`DELETE FROM ${q(BLOBS_NEW)} WHERE "id" = ?`, id);
       this.freed(Number(r.size));
@@ -206,11 +206,12 @@ export class BlobBodies {
   collected(bodies: readonly DueBody[]): number {
     let n = 0;
     for (const b of bodies) {
-      const r = this.exec(`DELETE FROM ${q(FILES_TABLE)} WHERE "id" = ? AND ${IS_BLOB} AND "refcount" = 0 AND "zero_since" = ? RETURNING "size", "state"`, b.id, b.zeroSince)[0];
+      const r = this.exec(`DELETE FROM ${q(FILES_TABLE)} WHERE "id" = ? AND ${IS_BLOB} AND "refcount" = 0 AND "zero_since" = ? RETURNING "size"`, b.id, b.zeroSince)[0];
       if (!r) continue;
       n++;
-      if (r.state !== "local") continue;
-      if (!this.exec(`DELETE FROM ${q(BLOBS_KEPT)} WHERE "id" = ? RETURNING 1 AS x`, b.id).length && this.exec(`DELETE FROM ${q(BLOBS_NEW)} WHERE "id" = ? RETURNING 1 AS x`, b.id).length) this.freed(Number(r.size));
+      // From both tables, whatever the state says: half-saved data that an operator accepted may have a `stored` body with its bytes still here.
+      this.rows(`DELETE FROM ${q(BLOBS_KEPT)} WHERE "id" = ?`, b.id);
+      if (this.rows(`DELETE FROM ${q(BLOBS_NEW)} WHERE "id" = ? RETURNING 1 AS x`, b.id).length) this.freed(Number(r.size));
     }
     return n;
   }
@@ -219,7 +220,9 @@ export class BlobBodies {
   read(id: string): StoredBody | null {
     const r = this.exec(`SELECT "key", "size", "content_type", "state" FROM ${q(FILES_TABLE)} WHERE "id" = ? AND ${IS_BLOB}`, id)[0];
     if (!r) return null;
-    const bytes = r.state === "local" ? this.rows(`SELECT "bytes" FROM ${q(BLOBS_KEPT)} WHERE "id" = ?1 UNION ALL SELECT "bytes" FROM ${q(BLOBS_NEW)} WHERE "id" = ?1 LIMIT 1`, id)[0]?.bytes : undefined;
+    // One table after the other: the same data may have only one of them.
+    const at = (table: string) => this.rows(`SELECT "bytes" FROM ${q(table)} WHERE "id" = ?`, id)[0]?.bytes;
+    const bytes = r.state === "local" ? (at(BLOBS_KEPT) ?? at(BLOBS_NEW)) : undefined;
     return { key: String(r.key), text: r.content_type === TEXT_TYPE, size: Number(r.size), bytes: bytes === undefined ? null : asBytes(bytes) };
   }
 
@@ -235,5 +238,6 @@ export class BlobBodies {
 
 const STATES = ["local", "stored"] as const;
 /** The bodies to copy: those whose row says that the bytes are still here. */
-const WAITING = `${q(BLOBS_NEW)} n JOIN ${q(FILES_TABLE)} f ON f."id" = n."id" AND f."state" = 'local'`;
+/** (`CROSS JOIN`: from the few that wait to their rows. Left to choose, SQLite reads all of `_files`, once for each start of the shard.) */
+const WAITING = `${q(BLOBS_NEW)} n CROSS JOIN ${q(FILES_TABLE)} f ON f."id" = n."id" AND f."state" = 'local' WHERE n."id" NOT IN (SELECT "value" FROM json_each(?))`;
 const UNREFERENCED = (state: string) => `${q(FILES_TABLE)} WHERE "refcount" = 0 AND "zero_since" IS NOT NULL AND "state" = '${state}'`;

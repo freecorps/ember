@@ -32,8 +32,9 @@ export type BlobBucket = {
 export interface BlobHost {
   readonly bodies: BlobBodies;
   readonly backlog: BlobBacklog;
-  /** Null: no bucket, or this shard may not write (a refused migration). */
   bucket(): BlobBucket | null;
+  /** Not in a shard whose migration was refused: nothing is copied or deleted there, and the alarm goes on for the next deploy. */
+  mayWrite(): boolean;
   transaction<T>(fn: () => T): T;
   /** Arms the alarm again. */
   arm(): void;
@@ -64,8 +65,9 @@ class Backoff {
 export class BlobMover {
   private running = false;
   private kicked = false;
-  /** The copy goes on after this id: not from the first one again, or one body that R2 refuses would hold back the others. */
-  private after = "";
+  /** Bodies whose last put failed, each with its own pause: one that R2 refuses holds back no other, and no other shortens its pause. */
+  private readonly failing = new Map<string, Backoff>();
+  /** After a round in which every put failed: R2 does not work. */
   private readonly retry = new Backoff(() => BLOB_MOVER.retryMs, () => BLOB_MOVER.retryMaxMs);
   /** The alarm for the copy. It stays where it is until it has fired: made anew from the clock, each commit would write it again. */
   private copyAt: number | null = null;
@@ -103,11 +105,12 @@ export class BlobMover {
   nextAt(now: number): number[] {
     const { backlog, bodies } = this.host;
     if (!this.host.bucket()) return [];
+    const mayWrite = this.host.mayWrite();
     this.look();
     const at: number[] = [];
     if (backlog.waits) {
       this.copyAt ??= now + BLOB_MOVER.netMs;
-      this.kick();
+      if (mayWrite) this.kick();
     }
     // Also when the copy is done: to move the alarm costs a row, as the turn that finds nothing does.
     if (this.copyAt !== null) at.push(this.copyAt);
@@ -137,59 +140,77 @@ export class BlobMover {
         this.copy()
           .catch((e: unknown) => {
             console.error("ember: the copy of v.blob() bodies to R2 failed (tried again later)", e);
-            this.failed();
+            this.retry.failed();
+            this.pause(this.retry.until);
           })
           .finally(() => (this.running = false)),
       );
     });
   }
 
-  private failed(): void {
-    const ms = this.retry.failed();
+  /** The copy goes on at `at`, or earlier when a commit or a put that ends asks for it. */
+  private pause(at: number): void {
+    const ms = at - Date.now();
     if (ms <= BLOB_MOVER.timerMs) {
-      setTimeout(() => this.kick(), Math.max(0, this.retry.until - Date.now()));
+      setTimeout(() => this.kick(), Math.max(0, ms));
       return;
     }
-    this.copyAt = this.retry.until;
+    this.copyAt = at;
     this.host.arm();
   }
 
-  /** Until none waits, or a round has a failure. */
+  /** Those that no put may be made for now: with one under way, being deleted, or in their own pause. */
+  private notNow(): string[] {
+    const now = Date.now();
+    return [...this.putting, ...this.collecting, ...[...this.failing].filter(([, b]) => b.until > now).map(([id]) => id)];
+  }
+
+  /** What is left can only wait: for a pause, or for a put that hangs, whose end asks again (`put`). */
+  private rest(): void {
+    const now = Date.now();
+    const next: number[] = [];
+    for (const [id, b] of this.failing) {
+      if (this.putting.has(id)) continue;
+      // Its pause is over and it was not among those to try: it is gone.
+      if (b.until <= now) this.failing.delete(id);
+      else next.push(b.until);
+    }
+    this.pause(Math.max(this.retry.until, Math.min(now + BLOB_MOVER.retryMaxMs, ...next)));
+  }
+
+  /** Until none waits, or none may be tried now. */
   private async copy(): Promise<void> {
     const { bodies, backlog } = this.host;
-    /** Since the pass over the table began: one that tried nothing is the last. */
-    let tried = this.after !== "";
     for (;;) {
       const bucket = this.host.bucket();
+      if (!bucket || !this.host.mayWrite()) return;
       const room = BLOB_MOVER.puts - this.putting.size;
-      if (!bucket) return;
-      if (room <= 0) return this.failed();
-      const rows = bodies.waiting(this.after, room);
+      if (room <= 0) return this.rest();
+      const rows = bodies.waiting(room, this.notNow());
       if (!rows.length) {
-        if (this.after === "") {
-          // Nothing waits (and whatever a rollback left in the sum goes).
-          backlog.waits = false;
-          backlog.bytes = 0;
-          return;
-        }
-        this.after = "";
-        if (!tried) return;
-        tried = false;
-        continue;
+        if (bodies.isWaiting()) return this.rest();
+        // Nothing waits (and whatever a rollback left in the sum goes).
+        backlog.waits = false;
+        backlog.bytes = 0;
+        this.failing.clear();
+        return;
       }
-      this.after = rows.at(-1)!.id;
-      const mine = rows.filter((r) => !this.putting.has(r.id) && !this.collecting.has(r.id));
-      if (!mine.length) continue;
-      tried = true;
-      const results = await Promise.allSettled(mine.map((r) => this.put(bucket, r)));
-      const done = mine.filter((_, i) => results[i]!.status === "fulfilled").map((r) => r.id);
-      if (done.length && this.host.bucket()) this.host.stats.blobsCopied += this.host.transaction(() => bodies.copied(done, Date.now()));
+      const results = await Promise.allSettled(rows.map((r) => this.put(bucket, r)));
+      const done = rows.filter((_, i) => results[i]!.status === "fulfilled");
+      if (done.length && this.host.bucket() && this.host.mayWrite()) this.host.stats.blobsCopied += this.host.transaction(() => bodies.copied(done, Date.now()));
+      rows.forEach((r, i) => {
+        if (results[i]!.status === "fulfilled") return void this.failing.delete(r.id);
+        let b = this.failing.get(r.id);
+        if (!b) this.failing.set(r.id, (b = new Backoff(() => BLOB_MOVER.retryMs, () => BLOB_MOVER.retryMaxMs)));
+        b.failed();
+      });
       const bad = results.find((r) => r.status === "rejected");
-      if (bad) {
-        console.error(`ember: ${mine.length - done.length} v.blob() bodies could not be copied to R2 (they stay in the shard, and are tried again)`, bad.reason);
-        return this.failed();
+      if (bad) console.error(`ember: ${rows.length - done.length} v.blob() bodies could not be copied to R2 (they stay in the shard, and are tried again)`, bad.reason);
+      if (done.length) this.retry.went();
+      else {
+        this.retry.failed();
+        return bodies.isWaiting(this.notNow()) ? this.pause(this.retry.until) : this.rest();
       }
-      this.retry.went();
     }
   }
 
@@ -206,6 +227,7 @@ export class BlobMover {
     // One that lands late: there is room again, and R2 answers.
     ended.then(
       () => {
+        this.failing.delete(b.id);
         if (this.running || !this.host.backlog.waits) return;
         this.retry.went();
         this.kick();
@@ -222,7 +244,7 @@ export class BlobMover {
     const { bodies, backlog } = this.host;
     const bucket = this.host.bucket();
     const now = Date.now();
-    if (!bucket || now < this.again.until) return;
+    if (!bucket || !this.host.mayWrite() || now < this.again.until) return;
     this.look();
     if (!backlog.used) return;
     this.due ??= bodies.nextDueAt();
@@ -231,8 +253,8 @@ export class BlobMover {
     // A put that has not ended could write the object after its delete.
     const mine = due.filter((b) => !this.putting.has(b.id) && !this.collecting.has(b.id));
     this.changed();
-    if (mine.length < due.length) this.again.failed();
-    if (!mine.length) return;
+    // The others go on: the pause is for a turn that can do nothing.
+    if (!mine.length) return void this.again.failed();
     for (const b of mine) this.collecting.add(b.id);
     const release = () => mine.forEach((b) => this.collecting.delete(b.id));
     const keys = mine.filter((b) => b.object).map((b) => b.key);
@@ -251,7 +273,7 @@ export class BlobMover {
         }
       }
       this.host.stats.blobsCollected += this.host.transaction(() => bodies.collected(mine));
-      if (mine.length === due.length) this.again.went();
+      this.again.went();
     } catch (e) {
       console.error("ember: v.blob() bodies that no document holds could not be deleted (tried again later)", e);
       this.again.failed();
