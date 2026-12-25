@@ -81,10 +81,13 @@ export function layoutOf(table: string, document: ObjectShape, e2ee?: E2eeManife
     expr(path, rowRef) {
       const p = rowRef ? `${rowRef}.` : "";
       if (path === "_id" || path === "_creationTime" || byField.has(path)) return `${p}${q(path)}`;
-      return `json_extract(${p}"_json", ${lit("$." + path.split(".").map((s) => `"${s}"`).join("."))})`;
+      return `json_extract(${p}"_json", ${jsonPath(path)})`;
     },
   };
 }
+
+/** The SQLite JSON path, as an SQL literal, of the dotted `path` in `_json`. */
+export const jsonPath = (path: string): string => lit("$." + path.split(".").map((s) => `"${s}"`).join("."));
 
 /** The layout of a table of a manifest: `layoutOf` over its stored document (`.e2ee()` tables: e2ee.ts). */
 export function tableLayout(table: string, t: { document: ObjectShape; e2ee?: E2eeManifest }): Layout {
