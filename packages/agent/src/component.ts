@@ -143,7 +143,7 @@ export const schema = defineSchema({
        * run goes after the last message of the `order`, which only such a run has to read (`nextStep`).
        */
       crowded: v.optional(v.boolean()),
-      /** On a tool message: the step (`_id`) whose calls it answers. Absent on one that the app saved, or from before it (#637). */
+      /** On a tool message: the step (`_id`) whose calls it answers. Absent where that is not known, or from before it (#637). */
       answers: v.optional(v.string()),
     })
       .index("by_thread", ["thread", "order", "stepOrder"])
@@ -677,59 +677,70 @@ function recordUsage(ctx: Ctx, m: MessageDoc, usage: Usage | undefined, model: s
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+const callsIn = (x: MessageDoc): string[] => x.parts.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : []));
 const resultsIn = (x: MessageDoc): string[] => x.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : []));
-/**
- * The step that called what tool message `xs[i]` answers, when it is one of `xs`. Never by the call ids alone: a provider
- * may number them per conversation, so that two replies have the same ones.
- */
-function stepOf(xs: readonly MessageDoc[], i: number): MessageDoc | undefined {
-  const t = xs[i]!;
-  if (t.answers !== undefined) return xs.find((x) => x._id === t.answers);
-  const ids = new Set(resultsIn(t));
-  const called = (x: MessageDoc | undefined): boolean => x?.role === "assistant" && x.parts.some((p) => p.type === "tool-call" && ids.has(p.toolCallId));
-  // A step's results from before `answers` had the `stepOrder` after its own (two such steps: nothing says whose).
-  let steps = t.stepOrder > 0 ? xs.filter((x) => x.order === t.order && x.stepOrder === t.stepOrder - 1 && called(x)) : [];
-  if (t.stepOrder === 0) {
-    // Saved by the app: right after the step, or after other results of it.
-    let j = i - 1;
-    while (xs[j]?.role === "tool") j--;
-    steps = called(xs[j]) ? [xs[j]!] : xs.slice(0, i).filter(called);
-  }
-  return steps.length === 1 ? steps[0] : undefined;
-}
-
 /**
  * What a model takes of these: the results of a step right after it (two replies to one prompt take turns), and no call
  * without its result (another reply is still at it, or it was stopped) or result without its call (older than the
  * window). Providers reject both.
  */
 function paired(xs: readonly MessageDoc[]): MessageDoc[] {
+  /** The calls of each step that have no result yet: each result takes one (a saved message may hold its own). */
+  const open = new Map<MessageDoc, string[]>();
+  const take = (step: MessageDoc, id: string): boolean => {
+    const calls = open.get(step) ?? [];
+    const at = calls.indexOf(id);
+    if (at >= 0) calls.splice(at, 1);
+    return at >= 0;
+  };
+  for (const x of xs) {
+    if (x.role !== "assistant") continue;
+    open.set(x, callsIn(x));
+    for (const id of resultsIn(x)) take(x, id);
+  }
   const answers = new Map<MessageDoc, MessageDoc[]>();
   const isResults = (x: MessageDoc) => x.role === "tool" && resultsIn(x).length > 0;
   xs.forEach((x, i) => {
-    const step = isResults(x) ? stepOf(xs, i) : undefined;
-    if (step) answers.set(step, [...(answers.get(step) ?? []), x]);
+    if (!isResults(x)) return;
+    const of = x.parts.map((p) => {
+      const step = p.type === "tool-result" ? stepOf(xs, i, p.toolCallId, (y) => !!open.get(y)?.includes(p.toolCallId)) : undefined;
+      return step && p.type === "tool-result" && take(step, p.toolCallId) ? step : undefined;
+    });
+    // (Its results may be of several steps; what else it has goes with the first of them.)
+    [...new Set(of.filter((step) => step !== undefined))].forEach((step, n) => {
+      const parts = x.parts.filter((p, j) => of[j] === step || (!n && p.type !== "tool-result"));
+      answers.set(step, [...(answers.get(step) ?? []), { ...x, parts }]);
+    });
   });
   return xs.flatMap((x) => {
     if (isResults(x)) return []; // with its step
     if (x.role !== "assistant") return [x];
-    /** The calls that have no result yet: each result takes one (a saved message may hold its own). */
-    const open = x.parts.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : []));
-    const take = (id: string): boolean => {
-      const at = open.indexOf(id);
-      if (at >= 0) open.splice(at, 1);
-      return at >= 0;
-    };
-    resultsIn(x).forEach(take);
-    const results = (answers.get(x) ?? []).flatMap((t) => {
-      const parts = t.parts.filter((p) => p.type !== "tool-result" || take(p.toolCallId));
-      return parts.some((p) => p.type === "tool-result") ? [{ ...t, parts }] : [];
-    });
-    if (!open.length) return [x, ...results];
-    const parts = x.parts.filter((p) => p.type !== "tool-call" || !take(p.toolCallId));
+    const results = answers.get(x) ?? [];
+    if (!open.get(x)!.length) return [x, ...results];
+    const parts = x.parts.filter((p) => p.type !== "tool-call" || !take(x, p.toolCallId));
     // (Reasoning alone is no message.)
     return parts.some((p) => p.type !== "reasoning") ? [{ ...x, parts }, ...results] : [];
   });
+}
+/**
+ * The step whose call `id` tool message `xs[i]` has a result of, when it is one of `xs`. Never by the id alone where two
+ * match: a provider may number them per conversation, so that two replies have the same ones. `isOpen`: it has no result yet.
+ */
+function stepOf(xs: readonly MessageDoc[], i: number, id: string, isOpen: (x: MessageDoc) => boolean): MessageDoc | undefined {
+  const t = xs[i]!;
+  if (t.answers !== undefined) return xs.find((x) => x._id === t.answers);
+  const called = (x: MessageDoc | undefined): boolean => x?.role === "assistant" && callsIn(x).includes(id);
+  // A step's results from before `answers` had the `stepOrder` after its own (two such steps: nothing says whose).
+  const near = t.stepOrder > 0 ? xs.filter((x) => x.order === t.order && x.stepOrder === t.stepOrder - 1 && called(x)) : [];
+  if (near.length) return near.length === 1 ? near[0] : undefined;
+  // Saved by the app: after other results of the step, a decision, a text. (At the start of an order, the step is in one before it.)
+  if (t.stepOrder === 0) {
+    let j = i - 1;
+    while (xs[j]?.role === "tool") j--;
+    if (called(xs[j])) return xs[j];
+  }
+  const steps = xs.slice(0, i).filter((x) => (t.stepOrder === 0 || x.order === t.order) && called(x) && isOpen(x));
+  return steps.length === 1 ? steps[0] : undefined;
 }
 
 /** The context window for the message at (order, stepOrder): the last `recent` messages before it, plus search hits. */
