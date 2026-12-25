@@ -143,6 +143,12 @@ export function notOneLoad(a: Analysis, keys: Keys, starts: readonly Start[], lo
   return why === undefined ? undefined : other(why);
 }
 
+/** A question that is still open; `isAsked`: something has gone by its answer. */
+interface Open {
+  isAsked: boolean;
+}
+type Asks<K> = Map<K, boolean | Open>;
+
 class OneLoad {
   private readonly a: Analysis;
   private readonly keys: Keys;
@@ -160,6 +166,25 @@ class OneLoad {
     this.by = by;
     this.isOneRun = isOneRun;
     this.isOfApp = isOfApp;
+  }
+
+  private readonly yes: Array<() => void> = [];
+  /**
+   * The answer to a question that may come back to itself (`walk(memo, depth - 1)`, in itself): what hands on what it was given has it
+   * from nobody else, so it is as all the others say. Should one of them say no, what has gone by the open one is asked again.
+   */
+  private once<K>(of: Asks<K>, key: K, ask: () => boolean): boolean {
+    const hit = of.get(key);
+    if (typeof hit === "boolean") return hit;
+    if (hit) return (hit.isAsked = true);
+    const open: Open = { isAsked: false };
+    of.set(key, open);
+    const from = this.yes.length;
+    const is = ask();
+    if (!is && open.isAsked) for (const forget of this.yes.splice(from)) forget();
+    of.set(key, is);
+    if (is) this.yes.push(() => of.delete(key));
+    return is;
   }
 
   /** Each way on which the calls come to the load, with what it goes by there; a text: why that is not known. */
@@ -251,7 +276,7 @@ class OneLoad {
     const here = asked.filter((x) => this.isRun(x.at));
     return here.length > 0 && here.every((x) => !!x.on && this.isMade(x.on, "", x.slot));
   }
-  private readonly making = new Map<string, boolean>();
+  private readonly making: Asks<string> = new Map();
   /** Whether what `e` is, or has at `path`, is a new cache each time that the calls come there, or nothing. */
   private isMade(e: ts.Expression, path: string, slot: string | undefined): boolean {
     const x = skipOuter(e);
@@ -274,13 +299,7 @@ class OneLoad {
     const isLeftOut = f?.body === this.by.at && !!this.by.by && ts.isParameter(top.d) && this.isLeftOut(top.d, f, this.by.by, top.path);
     if (!f || this.isSetAgain(top.d) || !(isIn(top.d, this.by.at) || isLeftOut || (this.isActive(f) && !isIn(this.by.at, f)))) return false;
     const key = `${top.d.getSourceFile().fileName}:${top.d.pos}${top.path}`;
-    const hit = this.making.get(key);
-    if (hit !== undefined) return hit;
-    // (`walk(memo, depth - 1)`, in itself.)
-    this.making.set(key, true);
-    const is = this.keeps(top.d, top.path) && (ts.isParameter(top.d) ? this.isGivenNew(top.d, f, top.path, slot) : ts.isVariableDeclaration(top.d) && !!top.d.initializer && this.isMade(top.d.initializer, top.path, slot));
-    this.making.set(key, is);
-    return is;
+    return this.once(this.making, key, () => this.keeps(top.d, top.path) && (ts.isParameter(top.d) ? this.isGivenNew(top.d, f, top.path, slot) : ts.isVariableDeclaration(top.d) && !!top.d.initializer && this.isMade(top.d.initializer, top.path, slot)));
   }
   /**
    * Whether the call `c` of `f` is seen to give nothing at `path` of the parameter `d`: no argument, `undefined`, or a literal without
@@ -368,20 +387,15 @@ class OneLoad {
     });
   }
 
-  private readonly kept = new Map<string, boolean>();
+  private readonly kept: Asks<string> = new Map();
   /** Whether what the variable or the parameter `d` has at `path` stays in the call: it is asked there, or handed to a function that keeps it so. */
   private keeps(d: ts.Declaration, path: string): boolean {
     if (this.isOver(d)) return false;
     const { name } = d as ts.NamedDeclaration;
     if (name && ts.isObjectBindingPattern(name)) return this.keepsIn(name, path);
     const key = `${d.getSourceFile().fileName}:${d.pos}${path}`;
-    const hit = this.kept.get(key);
-    if (hit !== undefined) return hit;
-    this.kept.set(key, true);
     const home = fnOf(d);
-    const is = !!name && ts.isIdentifier(name) && !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || ((this.isHeld(r, home) || (this.isLent(r, home) && (this.isOfApp || this.isOfRun(r, home)))) && this.stays(r, path)));
-    this.kept.set(key, is);
-    return is;
+    return this.once(this.kept, key, () => !!name && ts.isIdentifier(name) && !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || ((this.isHeld(r, home) || (this.isLent(r, home) && (this.isOfApp || this.isOfRun(r, home)))) && this.stays(r, path))));
   }
   /** `{ memo, at }`: the names that a pattern gives to what is at `path`. */
   private keepsIn(name: ts.BindingName, path: string): boolean {
@@ -433,20 +447,14 @@ class OneLoad {
     const home = fnOf(d);
     return !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || ((this.isHeld(r, home) || this.isLent(r, home)) && this.isLet(r)));
   }
-  private readonly lent = new Map<ts.Node, boolean>();
+  private readonly lent: Asks<ts.Node> = new Map();
   /** Whether what has such a function in it goes no further than the calls that are asked for: a call, a constant, a member, an argument of a function that lets it no further, and what one of these gives back to a caller. */
   private isLet(e: ts.Node): boolean {
     const x = outerOf(e);
-    const hit = this.lent.get(x);
-    if (hit !== undefined) return hit;
     const t = this.a.checker.getTypeAtLocation(x);
     // (`sight.mark`: a text, a number or nothing by its type, which has no function in it. Not where a cast says so of what has one.)
     if (isValue(t)) return e === x && ts.isPropertyAccessExpression(x);
-    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
-    this.lent.set(x, true);
-    const is = this.isLetAt(x);
-    this.lent.set(x, is);
-    return is;
+    return this.once(this.lent, x, () => !(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && this.isLetAt(x));
   }
   private isLetAt(x: ts.Node): boolean {
     if (this.isOver(x)) return false;
@@ -482,7 +490,7 @@ class OneLoad {
       return !d || this.isLetName(d, d.name);
     });
   }
-  private readonly here = new Map<FnNode, boolean>();
+  private readonly here: Asks<string> = new Map();
   /**
    * Whether what `n` finds in `home` is of a run of `home` that the calls make: that they run `home` too says nothing of a closure that
    * they are given (`opts.shed ?? shedOf(ctx)`). Each function around `n` is asked for as a member of what they have made themselves.
@@ -492,12 +500,7 @@ class OneLoad {
     return true;
   }
   private isHere(g: FnNode, home: FnNode): boolean {
-    const hit = this.here.get(g);
-    if (hit !== undefined) return hit;
-    this.here.set(g, true);
-    const is = this.a.oneRun.endsOf(g).every(({ at }) => !this.isRun(at) || (isIn(at, home) ? this.isOfRun(at, home) : ts.isExpression(at) && this.isBorn(at, "", home)));
-    this.here.set(g, is);
-    return is;
+    return this.once(this.here, `${g.getSourceFile().fileName}:${g.pos} ${home.pos}`, () => this.a.oneRun.endsOf(g).every(({ at }) => !this.isRun(at) || (isIn(at, home) ? this.isOfRun(at, home) : ts.isExpression(at) && this.isBorn(at, "", home))));
   }
   /** Whether what `e` has at `path` is made in the calls by `home`, or by a function written there, or is nothing. (Nobody puts another one there: `isLet`.) */
   private isBorn(e: ts.Expression, path: string, home: FnNode, depth = 0): boolean {
@@ -505,14 +508,9 @@ class OneLoad {
     let of = this.born.get(x);
     if (!of) this.born.set(x, (of = new Map()));
     const key = `${home.pos}:${home.getSourceFile().fileName}${path}`;
-    let is = of.get(key);
-    if (is !== undefined) return is;
-    // (A function that hands itself what it was given: not told.)
-    of.set(key, false);
-    of.set(key, (is = !this.isOver(x) && this.isBornAt(x, path, home, depth)));
-    return is;
+    return this.once(of, key, () => !this.isOver(x) && this.isBornAt(x, path, home, depth));
   }
-  private readonly born = new Map<ts.Node, Map<string, boolean>>();
+  private readonly born = new Map<ts.Node, Asks<string>>();
   private isBornAt(x: ts.Expression, path: string, home: FnNode, depth: number): boolean {
     if (depth > MOST_HANDED) return false;
     const to = (y: ts.Expression, at = path): boolean => this.isBorn(y, at, home, depth + 1);
@@ -543,8 +541,12 @@ class OneLoad {
     // (Who runs `f` as what these calls are the body of; else each of the calls that they make of it.)
     if (f.body === this.by.at ? !this.by.by || !this.isLeftOut(of, f, this.by.by, at) : !this.isActive(f)) return false;
     const i = paramsOf(f).indexOf(of);
-    return this.a.oneRun.endsOf(f).every((y) => {
+    const ends = this.a.oneRun.endsOf(f);
+    // (Who calls it but itself?)
+    if (f.body !== this.by.at && ends.every((y) => isIn(y.at, f) || !this.isRun(y.at))) return false;
+    return ends.every((y) => {
       if (!this.isRun(y.at)) return true;
+
       const c = outerOf(y.at).parent;
       if (!y.call || !ts.isCallExpression(c) || c.expression !== outerOf(y.at) || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
       return !c.arguments[i] || to(c.arguments[i]!, at);
