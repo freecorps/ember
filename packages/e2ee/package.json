@@ -116,6 +116,11 @@
       "types": "./dist/files.d.ts",
       "default": "./dist/files.js"
     },
+    "./blobs": {
+      "@freecorps/ember-source": "./src/blobs.ts",
+      "types": "./dist/blobs.d.ts",
+      "default": "./dist/blobs.js"
+    },
     "./rn": {
       "@freecorps/ember-source": "./src/rn.ts",
       "types": "./dist/rn.d.ts",

@@ -70,6 +70,7 @@
  * Mutations stay synchronous (D6): every crypto runs in actions or on the client; mutations only compare and write.
  */
 import {
+  EmberError,
   internalActionGeneric,
   internalMutationGeneric,
   internalQueryGeneric,
@@ -803,9 +804,7 @@ export class E2eeMigrations {
   }
 
   private table(name: string): E2eeClientTable {
-    const t = this.options.manifest.tables[name];
-    if (!t) throw migrationFailed("table");
-    return t;
+    return migratable(this.options.manifest, name);
   }
 
   /**
@@ -1537,6 +1536,13 @@ function trusted(org: TrustedOrgChain, orgId?: string): TrustedOrgChain {
 }
 
 /** A Key Transparency view with links the witness does not cover yet (an absent count counts as some). */
+/** The table's manifest entry. A table with sealed bodies is refused: no direction seals or opens them yet (blob-fields.md §10.12). */
+function migratable(manifest: E2eeClientManifest, name: string): E2eeClientTable {
+  const t = manifest.tables[name];
+  if (!t) throw migrationFailed("table");
+  if (t.bodies) throw new EmberError("ValidationError", `e2ee: table ${name} cannot be migrated: the migrations do not take an encrypted v.blob() field yet (${Object.keys(t.bodies).join(", ")}). Nothing was changed`);
+  return t;
+}
 const ktPending = (org: TrustedOrgChain): boolean => org.ktStatus === "verified" && org.pendingLinks !== 0;
 /** Whether head `a` is before head `b` (an older generation, or the same one at a smaller seq). */
 const headBefore = (a: { chainGen: number; seq: number }, b: MigrationMinHead): boolean => a.chainGen < b.chainGen || (a.chainGen === b.chainGen && a.seq < b.seq);
@@ -1550,8 +1556,7 @@ const isHead = (h: unknown): h is MigrationMinHead =>
  */
 export async function runClientMigration(o: ClientMigrationOptions): Promise<E2eeMigrationStatus> {
   if (!isDirection(o.direction)) throw migrationFailed("direction");
-  const t = o.manifest.tables[o.table];
-  if (!t) throw migrationFailed("table");
+  const t = migratable(o.manifest, o.table);
   if (o.direction === "decrypt" && t.mode === "required") throw migrationFailed("direction");
   if (o.direction === "encrypt" && !t.wkms.includes("scope-aes-gcm")) throw migrationFailed("direction");
   if (o.concurrency !== undefined && (!Number.isSafeInteger(o.concurrency) || o.concurrency < 1 || o.concurrency > MAX_MIGRATION_CONCURRENCY)) throw migrationFailed("batch");

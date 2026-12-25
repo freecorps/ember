@@ -1,6 +1,6 @@
 # Blob fields: large bodies in R2 (#244)
 
-Status: **decided, revision 2** (after an independent review; what it changed is at the end of §1). Slices 1 to 3 are in code (§12). "Measured" means run locally in workerd for this document; "read" means read in the code
+Status: **decided, revision 2** (after an independent review; what it changed is at the end of §1). Slices 1 to 4 and the first PR of slice 5 are in code (§12). "Measured" means run locally in workerd for this document; "read" means read in the code
 of `main` (`98f19038b`) or in Cloudflare's documentation. Nothing here ran on Cloudflare.
 
 A shard holds 10 GB. In an app that syncs messages, most of that is not business data but bodies: tens of KB of text and
@@ -534,7 +534,7 @@ Three more things go with it:
 | **`.shard()` by the field** | Refused |
 | **`.replicated()` tables** | Refused: the copies in other shards would name bytes that are not theirs |
 | **A projection's value** | Refused, as `v.file()`: give its URL or a summary |
-| **`.e2ee()`, the field in `fields`** | Refused in the first version, with an error that names `@freecorps/ember-e2ee/files` (§10) |
+| **`.e2ee()`, the field in `fields`** | Refused until the second PR of slice 5 (§10.12): the error names `@freecorps/ember-e2ee/files`. In code behind an internal flag |
 | **`.e2ee()`, the field in clear** | Allowed |
 | **The offline adapter** | Documents and references: allowed. `ctx.blobs` throws `OfflineUnsupported`, as `ctx.storage`. An optimistic mutation that writes content gets a reference marked as pending, without a URL; the pending call holds the content |
 
@@ -567,20 +567,402 @@ that names this document. It counts as information, not as `manual`.
 - **The Data Browser** shows a blob as its kind and size, with a button that loads the body as text in a box. It is never
   rendered. Editing the field writes new content.
 
-## 10. How `.e2ee()` comes in the second PR
+## 10. In the encrypted fields of an `.e2ee()` table
 
-The issue stays open until this is done. The client seals the body with the document's key into its own ciphertext, and
-writes the ciphertext as the content of the blob field. The envelope in the row keeps the small fields, and carries the
-ciphertext's digest.
+Slice 5, with an independent review of its design. What needs the second of its two PRs is marked so (§10.12).
 
-- **The server sees bytes**, stores them as any blob, and never learns the text or the kind. The kind is inside.
-- **What the ciphertext is bound to** is the document's id, the field and the epoch, never the blob's id: the server makes that
-  one, after the seal.
-- **Reading:** the query returns the envelope and the reference; the client's plugin fetches the URL, checks the digest and
-  opens it.
+### 10.1 In one paragraph
 
-For this, the first PR must keep three things: content may be bytes and stays opaque, the reference stays outside anything
-signed, and counting is by position in the document's shape, as it is for the ids in `_e2ee.files` today.
+The client seals each body on its own, with a key made for that body, in the sealed-file format we already have
+(`EMBERF2`, `@freecorps/ember-e2ee/files`). The sealed bytes travel and are stored as any other blob: the row keeps the
+clear reference. The body's key goes in a descriptor **inside** the document's envelope. Who can open the document can open
+its bodies; the server never can.
+
+### 10.2 Why each body has a key of its own
+
+With the document's key it would not work: `sealEnvelope` makes a new document key at every write, so a change of the title
+would have to download, encrypt and send the body again.
+
+Rejected: a body with an envelope of its own under the scope key. A grant holds the document key only, so a shared
+document would not open its body, and nothing would tie the body to its document.
+
+### 10.3 Who encrypts, and where
+
+| Writer | Where the body is sealed |
+|---|---|
+| A client with the scope's key | In the client plugin, before the mutation is sent |
+| A zero-access writer (`encrypt`, path A) | In the Worker's action, which had the plaintext anyway |
+| `runClientMigration` (path B) | On the operator's machine |
+
+The Shard never seals and never opens. What the envelope holds as the value of the covered field is the descriptor.
+
+*Document key* is the DEK of an envelope, *sealed body* the bytes that are stored, *reference* the clear `{ id, size }` in the row, where
+`size` is that of the sealed body, and *descriptor* the small record that opens one body:
+
+`{ v, key (32 bytes), fid (16 bytes), chunk, size (plaintext), sha256 (of the sealed bytes), text (string or bytes), sealed: { chainGen, scope, epoch, wkm } }`
+
+`key` and `fid` are random for each seal, and neither is used again for other content. `sealed` says under what the body was
+sealed. It does not change when only the envelope is sealed again, and `rekey` works from it (§10.8).
+
+### 10.4 What the server sees
+
+- Which field of which document has a body, the blob's id (and so when it was made), when it is replaced, and **which edits
+  left it alone**.
+- The sealed size, which gives the **exact** plaintext size: `68 + size + 16 × chunks`. No padding, as with files today.
+- The sealed bytes, and so their digest. That is also the `sha256` in the descriptor; it says nothing about the content.
+- `fid`, a random id with no meaning, in the body's header and in the envelope (§10.6).
+- That two documents hold the same reference, when they do.
+- Who fetches which body, and when.
+
+It does not see the content, the key, or whether the content is text. The content type is always `application/octet-stream`.
+`ctx.blobs.url` gives a URL to the sealed bytes, `ctx.blobs.get` gives the sealed bytes.
+
+### 10.5 What the AAD binds
+
+- **Each chunk:** `fid`, its index, the number of chunks, the "last" flag, and the hash of the header, which commits to the
+  key. Chunks cannot be reordered, dropped, or moved to another body.
+- **The descriptor:** the envelope's AAD, unchanged: shard, table, document id, scope, epoch, mode, files.
+- **Descriptor to body:** the key, `fid` and `sha256`. The client always reads the whole body and always checks `sha256`.
+- **Not bound: the blob's id.** The server makes it after the seal. If the server points the row at another body, the client
+  fails with an error and shows nothing.
+
+**Who can forge a body.** It is the same as for any encrypted field, and no more:
+
+| The reader opens with | Who can make a forged body that opens |
+|---|---|
+| The scope's key, `scope-aes-gcm` | Only somebody with that key. A person with a grant cannot, also with the server's help |
+| A grant or a `#k=` link | Anybody else who has this document's key, together with the server: the reader does not check `wk` (`openEnvelopeWithDek`) |
+| `hpke-*` (zero-access) | The server alone. `hpke-*` never says who wrote it (e2ee.md §3.2) |
+
+**Rollback.** The server can show an old envelope with its old body, as with any document today. What is particular here: an
+honest client that then copies the body or edits the title puts the old descriptor in a **new** envelope, and the old body
+becomes the current one for good. An old title has the same effect today.
+
+### 10.6 The checks of the engine
+
+#### 10.6.1 The race: the wrong body beside an envelope
+
+Client A replaces the body. Client B, who read the document before, changes the title and sends an envelope with the **old**
+descriptor. With the last write winning, the row would hold A's body and the key of the old one: **unreadable for good**, and
+the old body collected later.
+
+The fix is one new optional clear key in the envelope: `bodies: { <field>: <fid> }`. The engine checks, in the transaction:
+
+1. The fields named in `bodies` are exactly the covered blob fields that have a reference after the write.
+2. New content is bytes with an `EMBERF2` header, a length that fits it, and the `fid` named.
+3. A kept reference has the `fid` named. The engine knows it from the envelope of a document that this transaction **read or
+   wrote**. No new column and no read of R2. If two documents give one id two different `fid`s, the write is refused.
+
+**When they run:** only when the write changes `_e2ee` or a covered blob field. A patch of the status passes also on a row that an
+import brought in with a wrong name.
+
+**Where they run:** in every `.e2ee()` table, also one without a covered blob field, and in the local engine. There `bodies` may name
+nothing. Otherwise a client could store a name that no import takes, and that would make a clear body look sealed. A name counts only
+for a covered blob field: of any other field the reference is to a clear body, whatever the envelope says.
+
+**The errors.** `E2eeBodyConflict { table, id, fields }` when 1 or 3 fails for a body that is kept, or that the write does not
+name. Everything else is a plain `ValidationError`.
+
+`bodies` is not authenticated, like `gid` and `fv`. The client opens with the descriptor only. A server that lies there can cause a
+refusal, which it can do anyway.
+
+The same checks refuse mixing: a clear body's reference beside `_e2ee`, a sealed body's reference in a clear document or a plain
+table, and a string as content beside `_e2ee` (plaintext sent by mistake).
+
+#### 10.6.2 Keeping, replacing and removing a body
+
+These rules hold for every write that brings a **new `_e2ee`**, in `patch` and `replace`, on the server and in the optimistic
+local engine:
+
+| The covered blob field in the write | What happens |
+|---|---|
+| Absent, or `undefined` | **The document's current reference stays** |
+| `null` | The reference is removed. Refused when the field is not optional or nullable |
+| Bytes | A new body |
+| A reference (a copy, §10.6.4) | That one, by check 3 |
+
+So `patch(id, rest)`, `patch(id, { title, body: args.body })` and `replace(id, rest)` all keep it. Without the first row the last two
+would drop the reference, and every honest edit would be refused.
+
+- **Beside `_e2ee` the row never holds `null`** for such a field: no reference is no column value. For a nullable field, `null` is in
+  the envelope.
+- **The client removes with an explicit `null`.** A call that just leaves `body` out of a document that has one is
+  refused with `E2eeBodyConflict`, whose text names both ways: pass `doc.body` to keep it, or `null` to remove it. It must not mean
+  "remove", or code that does not know the field would delete bodies.
+- **A write without `_e2ee`** follows today's rules. `replace` with the whole document in clear is a decryption: the sealed reference is
+  not taken over.
+
+#### 10.6.3 The client's side of the exception
+
+§2.2.1 of e2ee.md says "no covered field in clear beside `_e2ee`". The one exception is exact:
+
+- Beside `_e2ee`, a covered `v.blob()` field may hold exactly `{ id, size }`, **only if the opened envelope has a descriptor for that
+  field**, and only if `size` is the sealed size that the descriptor gives.
+- **An error, never a value:** a reference without a descriptor, a descriptor without a reference (it must not look like "no body"),
+  any other shape (a string, more keys), and any other covered field in clear.
+- **`openShared` does the same check.**
+- **The merged value** is `{ id, size, key, fid, chunk, sha256, text, sealed }`, where `size` is the **plaintext** size, as in an
+  `E2eeFileRef`.
+- **`openBody` refuses a value without a descriptor,** so a forged clear value never reaches the fetch.
+
+In `required` mode the stored document keeps such a field, for the reference.
+
+#### 10.6.4 Copying a body to another document
+
+This works in one mutation when the function reads X. The client seals Y's envelope with X's descriptor (the app passes `x.body`), and
+the function writes `{ ...args, body: x.body }`. Both documents then name one body, and no bytes are sent or copied. The condition is
+not new: a reference can be written only if this mutation read a document that holds it (`BlobRefUnknown`).
+
+- **Refused:** a reference the mutation has not read, one from another shard, and one from a sealed document into a clear one or the
+  other way round. The way there is to open the body and send it again.
+- **On a conflict the app reads X again, not Y.** The error names Y, the document that was written, but it is X's body that has
+  changed. With `current` taken from Y the app would repeat for ever. The error's text says so.
+- **Shared key.** Who can open Y can open that body, also when Y has another scope. The client chose that when it sealed the
+  descriptor. `rekey` of X writes a new body for X only: **Y keeps the old body and its old key** until Y is rekeyed as well. The docs
+  of `rekey` say so.
+
+#### 10.6.5 Compatibility
+
+The envelope's validator is strict, so a client or runtime from before this slice refuses an envelope with `bodies`. **One
+such document makes the whole query fail on an old client,** not only that document. So every client is upgraded before the first
+sealed body, and the operator notes say it. Envelopes without bodies keep their bytes.
+
+### 10.7 Writing and reading
+
+- **Write:** `mutation({ args: { body: v.blob() }, e2ee: { table } })`. On the wire: `{ _e2ee, body: <sealed bytes> }`.
+- **Edit that keeps the body:** the app passes back the `doc.body` it read. Its descriptor goes in the new envelope and nothing
+  else is sent.
+- **Read:** `openBody(bytes or URL, doc.body)` gives the string or bytes. The app gets the URL as in the clear case: from a query that
+  takes the document's id.
+- **Size.** Two limits, and the docs give both:
+
+| Who writes | Largest plaintext |
+|---|---|
+| A client: one message is 1 MiB and bytes travel as base64 | about 750 KB, as for a clear body (§6) |
+| A function or an action on the server | 2,097,052 bytes (the sealed body may have 2 MiB) |
+
+#### 10.7.1 A descriptor never leaves in clear
+
+- **On the wire.** The plugin never sends a descriptor outside an envelope, for any function, `e2ee` or not. It looks for one (`key`
+  and `fid` together) at any depth, and the call fails before it is sent. In an `optional` table whose policy allows plaintext, an edit
+  of a sealed document must therefore carry the body's content, not `doc.body`.
+- **On disk.** The offline store refuses an object with `key` and `fid`, with or without an `id`. The exception for sealed
+  calls accepts only bytes with an `EMBERF2` header and the `fid` that the envelope names.
+- **The other way round.** A clear document edited under a policy that encrypts has a reference and no descriptor. The plugin
+  refuses `doc.body` there, and the app sends the content.
+
+#### 10.7.2 Offline
+
+- **The queue and the local store hold sealed bytes only.**
+- **Sealed again after a rotation:** only the envelope. The sealed bytes that were not sent yet are carried over as they are, with
+  their descriptor. (Never the opened fields laid over the arguments: that would put the descriptor in the place of the bytes.)
+- **Order.** Restored calls that were refused as stale are sealed and sent one after another **for each document**, in the order in which
+  they were queued (#782). So a title edit does not pass the new body it depends on. Two edits of which only the first was stale are not
+  ordered by this: the second was sent already, and the first, sealed again, puts its older title over it. The operator notes say so.
+- **Two edits of one's own:** first a new body, then the title. The second must not conflict with the first. The plugin gives the
+  optimistic update a **handle**: `{ pending: <random id>, size, text }`, without a key. When the title edit passes it
+  back, its seal waits for that of the first and takes the descriptor from it. If the first is refused, the second is too, and
+  both reach the app. After a restart no handle is needed: the envelope of the first call has the descriptor, and the offline store shows
+  the document with it.
+
+#### 10.7.3 After a conflict: the app reads again and repeats
+
+Sent again as it is, the call would be refused. **The library never repeats it. The app does**, with the body of the document as it is
+now: `update({ id, title, body: current.body })`.
+
+| Where the call was made | What the app gets |
+|---|---|
+| In this session, online or queued offline | The call's promise rejects with `E2eeBodyConflict`, and the optimistic update is undone. The app still has the text |
+| Restored after a restart, with `e2eeRestoredMutations` | The call is **kept as refused** (below), and `onRefused(record, error, opened)` |
+| Restored, without that helper | `onRestoredMutationResult` with the error, as for any refused call. Nothing is kept |
+
+**A refused call that is kept:**
+
+- **It is never sent again.** Its record gets a durable mark, `refused`, before the client's own removal goes. `load()` never gives a marked
+  record to the client. Parking it like a stale one would not do: a later removal, a restore or a copy can bring its `fid` back, and
+  the old title would then be written over newer ones.
+- **It stays until the app says so:** `discardRefused(record.mid)`. Until then `onRefused` is called for it once in each session. So
+  a crash, a handler that fails, or a fetch that does not answer loses nothing. The handler can run more than once for one record,
+  so it tells them apart by `record.mid`.
+- **Without `e2eeOfflineStorage`** there is nowhere to put the mark, and nothing is kept. If the mark cannot be written, the app is told of the
+  call and it is removed, at the next start at the latest: it is never sent again.
+- **An app without `onRefused`** gets the refusal in `onResult`, once: in the session in which the call was refused. The record stays.
+- **`opened`** is `{ args, keptBodies }`: the app's arguments in clear, without the kept bodies, and the names of the fields whose body
+  was kept. So "kept" and "no body" do not look the same.
+- **Who may open it.** Only the user that queued it: the record's identity must match the session's. Until that user unlocks, the record is
+  left alone, and `onRefused` is not called. A record without an identity is never opened.
+- **In which org.** The store writes the org's id into the record (`e2eeOrg`) when the call is queued. While the same user has another org
+  unlocked, the record waits, whatever the names of the scopes: two orgs can both have a `user:<id>` or a mailbox of one name.
+- **What cannot be opened** in its own org (the key of its scope is gone, or the chain was reset): `onRefused` comes without `opened`,
+  and `error` says why: `E2eeKeyMissing`, or `E2eeDecryptFailed` where a scope of the same name has another key now. The record stays.
+  Only the current generation of the chain is tried.
+- **A record without an org's id** (queued by a version from before this one, or sealed by the app itself): a failure to open it
+  says nothing, since the org may be the wrong one. Each org that is unlocked is tried once, and `onRefused` is called when one opens
+  it. If none ever does, the record stays on the disk and the app is not told.
+- **No time limit.** If its owner never unlocks again, the ciphertext stays on that disk. What `opened` hands over in clear is the
+  app's, and `lock()` does not reach it.
+
+One mark, one callback, one call to discard. The code is in `@freecorps/ember-e2ee/blobs`.
+
+**Why the plugin does not repeat by itself:** an envelope holds all covered fields. Suppose the client queued T1 (a title) and then T2 (a new
+title and a new body). T1 is refused and T2 is accepted. A T1 repeated by itself would put the old title over the new one.
+
+### 10.8 Sharing and `rekey`
+
+- **A grant or a `#k=` link** holds the document key, which opens the descriptor, which opens the body. One row, whatever the
+  body's size, and no change to grants. The function that serves the shared document also gives the URL.
+- **An edit does not change the body's key.** This is new compared with a covered string, whose key changes at each edit.
+
+**Who that leaves with a key.** A **member who was removed**, and a person whose grant was revoked, may have kept the key of every body that they could open.
+Rotating the epoch does not change those keys, and later edits of the documents do not either.
+
+**What `rekey` does** (with the second PR)**.** It seals each body again under a new key and writes it as a new blob, together with the envelope and under the same
+comparison as today (the `kc` and the grants version). `upgrade-pq` and `reseal-scope` do the same.
+
+- **It goes by the body, not only by the envelope.** A document whose envelope is of the current epoch is left alone today. With a body it
+  is opened, and a descriptor whose `sealed` is of an older epoch, generation, scope or mode is work to do. Otherwise a title edit after the
+  rotation would hide the old body's key, and the job would say `done`.
+
+**What `rekey` does not do.** It protects what is read **from now on**. A body that somebody could open before stays readable to them if they have
+or get its **old** sealed bytes:
+
+- from a copy of their own;
+- through a URL that was signed before, for as long as it lasts: up to 7 days. The route does not ask whether a document still holds the body;
+- from a server that helps them and kept the old bytes;
+- after a restore of the shard to before the `rekey`, which also takes the `rekey` back;
+- through a copy in another document, which keeps the old body and key until that document is rekeyed as well (§10.6.4).
+
+The old object stays in R2 for the grace (31 days). `rekey` prints the dates of §10.8.2, and **how many old bodies other documents still
+hold**. The engine knows that in the same transaction: a replaced body whose count did not reach zero.
+
+#### 10.8.1 Bodies in the migrations (second PR)
+
+- **`encrypt`, `decrypt`, `reshape-fields`** seal or open the bodies too.
+- **Path A** runs in the Worker: at most 8 MiB of bodies in a mutation.
+- **Path B** sends messages of at most 1 MiB, so it packs a batch by its **encoded** size.
+- **A large body on path B** (over about 700 KB): the runner sends the sealed body in pieces of 512 KiB through the
+  function that already uploads files for a migration (`writeFile`). An action in the Worker, a new `applyLarge`, puts them together and calls the
+  same mutation with the content. So the three checks of §10.6.1, the comparison and the transaction are those of any other write. The pieces are
+  deleted after the call, and a run that dies leaves them to the files' GC after 24 h.
+- **Why not `PUT import/body`:** its object has no row, so the shard would need a second way to accept a reference that no document gave it. The pieces
+  need no change in the engine or the runtime. Path A then refuses nothing because of size.
+- **`decrypt`** sends pieces in clear, which are deleted in the same way. It writes the body in clear anyway.
+
+#### 10.8.2 After `encrypt` or `rekey`: until when the old bodies stay (second PR)
+
+"Done" means that no document of the table holds an old body, not that the bytes are gone:
+
+| What | Gone after |
+|---|---|
+| A body over 16 KB: its object in R2 | The grace (31 days, or what `EMBER_BLOB_GRACE_MS` says), at the collector's next passes |
+| The same, in point-in-time recovery | 30 days after its copy to R2, which was soon after it was written. With a short grace this is the later of the two |
+| A body up to 16 KB: its bytes in the shard | The grace |
+| The same, in point-in-time recovery | **30 days more**, since it was in the database until it was collected |
+| Clear fields that were in the row | 30 days, as today |
+| A URL signed before | When it ends, at most 7 days. After `encrypt` it still serves the **clear** text |
+
+The command says the dates for each shard when its job is done, and `ember e2ee status` asks again:
+
+```
+org:acme: done. 1,204 clear bodies are no longer used. They are deleted from 2027-01-25 on,
+  and can come back in a point-in-time restore until 2027-02-24.
+  Later if this shard is restored before then. 3 more stay: another document refers to them.
+  A URL signed before now works until it ends, 2027-01-01 at the latest.
+```
+
+- The shard gives the first date, since only it knows its grace and its last restore. A restore moves it, so `status` does not repeat a stored
+  one. With `--json` all dates are fields. If the shard cannot answer, the command says that it does not know the date, never "done" alone.
+
+### 10.9 Export and import
+
+- **`ember export` and `import ember`** carry the sealed bytes, the reference and the envelope as they are, with no key. The
+  document keeps its id and shard name, which the AAD binds. What is missing is reported as for any blob.
+- **Of §10.6.1's three checks, an import runs the first,** on each document alone: the names in `bodies` are exactly the covered
+  fields with a reference, and each `fid` is well formed. A document that fails is refused, by id.
+- **Not the second:** a document of an import holds references only. The bodies come in calls of their own, which know no document, and a
+  large one goes to R2 without being read.
+- **Not the third:** there is no document read before. The envelope and the reference come as the pair the source shard had checked. So
+  the import trusts its file here, as it does for every envelope, which it cannot open either.
+- **If the file is wrong:**
+  - A wrong body: an error when the client opens it, and never other content.
+  - **Only the name in `bodies` is wrong:** the body opens, but every edit that keeps it would conflict for ever. So the client compares
+    `bodies` with the descriptor when it opens the document. If they differ, `doc.body.resend` is `true`, a call with that `doc.body` is refused before
+    it is sent, and the content has to be sent again. That write repairs the document.
+- **`.ember-backup`** holds decrypted documents, so it must carry the body's content too. Until it does, it refuses a document
+  with a sealed body by name. It never leaves one out in silence.
+
+### 10.10 What stays refused
+
+At `defineSchema`:
+- A covered `v.blob()` that is not a top-level field, or is in a union with other types. Optional and nullable are allowed.
+- Any index, blind index or aggregate on it, and `.replicated()`, as for a clear blob.
+- Until the second PR: any covered `v.blob()`, without an internal flag (§10.12).
+
+At run time: everything in §10.6 and §10.7.1, and reading a part of a body or as a stream (use `@freecorps/ember-e2ee/files`).
+
+Never possible: the server reading the text. Search in the client does not find a body's text; an app that wants that keeps a
+covered text field with what should be found.
+
+### 10.11 What it adds to the client
+
+- **`/blobs`** is an entry of its own, passed to `e2eeClient({ blobs })`: 19.8 KiB gzip, sealing, opening, the handles of §10.7.2 and the
+  refused calls of §10.7.3. An app whose manifest has a covered `v.blob()` and that does not pass it is told so when it makes the client.
+- The hook points for it are in `/client` and `/offline`, whose ceilings went from 63 to 63.5 KiB and from 12.5 to 13 KiB.
+- An app without covered blobs pays nothing at run time: the search for descriptors of §10.7.1 runs only with `blobs`.
+
+### 10.12 Two PRs
+
+1. **The field:** engine checks, envelope key, client plugin and `/blobs`, codegen types, sharing, offline, export and import, the
+   dashboard's badge.
+2. **The migrations and `.ember-backup`** (§10.8.1, §10.8.2).
+
+**After the first, `defineSchema` still refuses a covered `v.blob()` without an internal flag,** as it did for `v.blob()` in slices 1 to 3. Otherwise an app that uses the
+field could not run `rekey`, `upgrade-pq` or `decrypt` on that table: an org that removes a member in that window could not react. The
+migrations and `.ember-backup` also refuse such a table by name, in case the flag is set. The flag goes in the second PR, and the operator
+notes come with it.
+
+### 10.13 Tests that decide
+
+**First PR, the engine**
+- The race of §10.6.1, both orders, on the real engine; with check 3 removed the test must fail. The other two conflicts: the body removed, and
+  the first body added.
+- Keep, replace and remove, each through `patch` with the field named, `patch` with the rest, and `replace` (§10.6.2). Leaving the field out of a
+  document that has a body. A status patch on a row whose `bodies` is wrong.
+- A copy into another document with and without reading X, from another shard, between clear and sealed, and with X changed meanwhile: the app
+  repeats with X. Two writes in one mutation. One id with two `fid`s.
+- A property test: random writes by several clients; every committed encrypted document opens, body included.
+- An import: names that do not match are refused. A wrong body is an error on opening. Only `bodies` wrong: it opens, the title edit is
+  refused before it is sent, and a write with the content repairs it.
+- Export and import into an empty environment, then open.
+
+**First PR, the client**
+- A server that edits its own SQLite and R2 (`packages/e2ee/test/workerd/blobs.test.ts`): swaps the body, the id, `bodies`, two fields, two
+  documents, and cuts the bytes. It adds a string or a reference where the envelope has no descriptor, and removes a reference where it has one.
+  All of it through `openShared` too. Each gives an error, never a value.
+- A descriptor passed in a call that goes in clear, to a function that is not `e2ee`, and to the offline store with and without an `id`: refused,
+  and the key is not in any message. A clear document edited under a policy that encrypts.
+- A forged body for a reader with a grant opens: the documented limit of §10.5, asserted. For a member it does not.
+- No plaintext and no key in SQLite, R2, the wire or the offline store.
+- A grant opens the body. An old client's validator refuses an envelope with `bodies`.
+
+**First PR, offline**
+- A queued title edit whose body was replaced: in this session, and restored after a restart. Refused once and never sent again, also when the old `fid` is
+  back at the next start. T1 and T2 of §10.7.3: T2's title stays.
+- A handler that throws, one that never settles, and a crash before `discardRefused`: the record is there at the next start.
+- Another user of the org unlocks on that device: the record is not opened, handed over or deleted. After an epoch change it opens; after a
+  lost scope and a chain reset it stays, without `opened`.
+- A new body and then a title edit of the same document: both accepted; the first refused, both reach the app; the same after a restart. New content sealed
+  again after a rotation keeps its bytes. Two restored edits of one document arrive in order.
+
+**Second PR**
+- Remove a member, rotate, edit the title, `rekey` without `--all-documents`: the body has a new key. The same for `upgrade-pq`.
+- After `rekey` the old key does not open the new body; the limits of §10.8 as tests: an old URL still serves the old bytes, a restore to before the `rekey` brings
+  them back, a copy in Y keeps the old key and is counted.
+- `rekey` beside an edit, in both orders.
+- A body between 750 KB and 2 MiB through `encrypt`, then `rekey`, then `decrypt`; a run that dies between two pieces.
+- The dates: with the default grace, a shorter one, and a restore after the job.
+
+**Both:** `hot-path.test.ts`, the ceilings, and no cost for a table without covered blobs.
 
 ## 11. Measurements
 
@@ -630,7 +1012,7 @@ again, so the shard stops growing but does not get smaller.
 | **2** | The copy, the collector, `ctx.blobs`, the route, the deploy's check. A kill at every step of the copy and the collection. The memory of the worst batch (§6) | **Yes:** §3 and §5 |
 | **3** | Export, import, the import from Convex, the refusal of an older CLI, the sweep, the rebuild, the rule after a restore, with both sequences of §7, a restore that undoes the record of the last one, and an alarm before `restoreFinish`, all against the fake point-in-time recovery. **The flag goes** | **Yes:** it can lose bodies |
 | **4** | Dashboard, `ember dev`, the codemod's line, the documentation beside `v.file()`, the measurement of §11 | No |
-| **5** | `.e2ee()` (§10), with its own design first | **Yes** |
+| **5** | `.e2ee()` (§10), with its own design first. Two PRs: the field, behind an internal flag, then the migrations and `.ember-backup`, with which the flag goes | **Yes** |
 
 The flag stayed until slice 3, since before it an export would have left the bodies out and a chain of restores could have lost one.
 

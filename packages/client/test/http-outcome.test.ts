@@ -17,6 +17,7 @@ const CODES: Record<EmberErrorCode, "nothing" | "may have written" | "not a muta
   DocumentTooLarge: "nothing",
   BlobTooLarge: "nothing",
   BlobRefUnknown: "nothing",
+  E2eeBodyConflict: "nothing",
   BlobBacklogFull: "nothing",
   BlobsNotUnderstood: "not a mutation's",
   SchemaError: "nothing",

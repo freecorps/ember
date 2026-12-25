@@ -25,6 +25,7 @@ import * as clientPlugin from "../src/client-plugin.ts";
 import * as multitab from "../src/multitab.ts";
 import * as migrations from "../src/migrations.ts";
 import * as blindIndex from "../src/blind-index.ts";
+import * as blobs from "../src/blobs.ts";
 import * as offline from "../src/offline.ts";
 import * as search from "../src/search/index.ts";
 import * as searchWorker from "../src/search/worker.ts";
@@ -159,6 +160,7 @@ describe("entry point surfaces", () => {
     ["@freecorps/ember-e2ee/multitab", multitab, MULTITAB],
     ["@freecorps/ember-e2ee/migrations", migrations, MIGRATIONS],
     ["@freecorps/ember-e2ee/blind-index", blindIndex, BLIND_INDEX],
+    ["@freecorps/ember-e2ee/blobs", blobs, ["E2eeBlobs", "e2eeBlobs", "openBody"]],
     ["@freecorps/ember-e2ee/offline", offline, OFFLINE],
     ["@freecorps/ember-e2ee/search", search, SEARCH],
     ["@freecorps/ember-e2ee/search/worker", searchWorker, SEARCH_WORKER],
@@ -169,7 +171,7 @@ describe("entry point surfaces", () => {
   });
 
   it("no internal helper is reachable from any entry point", () => {
-    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab, migrations, blindIndex, offline, search, searchWorker, files] as Array<Record<string, unknown>>) {
+    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab, migrations, blindIndex, blobs, offline, search, searchWorker, files] as Array<Record<string, unknown>>) {
       for (const name of INTERNAL) expect(name in mod, name).toBe(false);
     }
   });

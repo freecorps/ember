@@ -15,6 +15,7 @@ import { EmberError } from "./errors.ts";
 import { isExternalKind, outboxEnqueue } from "./external.ts";
 import { blobKey, collectFiles, FILES_DDL, FILES_TABLE, fileKey, IS_BLOB, newStorageId, parseBlobKey, randomToken, shapeHasFiles, STORAGE_ID_PREFIX } from "./files.ts";
 import { checkE2eeDoc, e2eePlan, storedDocument, type E2eeManifest, type E2eeWritePlan } from "./e2ee.ts";
+import { namedBodies } from "./e2ee-bodies.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { parseId } from "./ids.ts";
 import type { IndexKind } from "./indexKinds.ts";
@@ -146,6 +147,9 @@ export function checkImportDoc(
     // The engine's own checks (e2ee.ts): an imported document mixes no field in clear with `_e2ee` either.
     const bad = checkE2eeDoc(importPlan(table, shape, e2ee), rest, { tableOfId: o.tableOfId, blobs: "reference" });
     if (bad) return `${bad.path}: ${bad.message}`;
+    // Of the checks of sealed bodies, the one that a document alone can have (docs/design/blob-fields.md §10).
+    const odd = namedBodies(importPlan(table, shape, e2ee), rest);
+    if (odd) return `${odd.path}: ${odd.message}`;
     fields = storedDocument(shape, e2ee).fields;
   } else {
     for (const k of Object.keys(rest)) if (k.startsWith("_")) return `system field ${k} cannot be imported`;

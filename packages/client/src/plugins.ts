@@ -5,6 +5,7 @@
 // Where the hooks run:
 // - `queryArgs` (sync): the args of a subscription (`watchQuery`, pages of `watchPaginatedQuery`) and of `query()`,
 //   before they are keyed and sent. Errors become the query's error.
+// - `actionArgs` (sync): the args of an `action()`, before they are sent; a throw rejects the call.
 // - `mutationArgs`: called at once with the args of a new `mutation()`, after the client validates them (`validate`
 //   checks the args the app passed); a throw rejects the call before anything is queued. `wireArgs` (or a promise of
 //   them) is what is sent and stored (`storage`, offline queue); `optimisticArgs` (default: the args the app passed)
@@ -68,6 +69,7 @@ export interface ClientPlugin {
   readonly name: string;
   attach?(host: ClientPluginHost): void;
   queryArgs?(args: Record<string, unknown>, call: ClientPluginCall): Record<string, unknown>;
+  actionArgs?(args: Record<string, unknown>, call: ClientPluginCall): Record<string, unknown>;
   mutationArgs?(args: Record<string, unknown>, call: ClientPluginCall): ClientPluginMutation | Promise<ClientPluginMutation>;
   restoredArgs?(wireArgs: Record<string, unknown>, call: ClientPluginCall): Record<string, unknown> | undefined;
   /**
@@ -123,6 +125,7 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
     name: ps.map((p) => p.name).join("+"),
     attach: (h) => ps.forEach((p) => p.attach?.(h)),
     queryArgs: (a, c) => ps.reduce((x, p) => (p.queryArgs ? p.queryArgs(x, c) : x), a),
+    actionArgs: (a, c) => ps.reduce((x, p) => (p.actionArgs ? p.actionArgs(x, c) : x), a),
     mutationArgs: (a, c) =>
       pipe(
         { wireArgs: a },

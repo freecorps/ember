@@ -17,8 +17,9 @@
  */
 import { APIError } from "better-auth/api";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { importPlaceKey, place } from "../../src/routing.ts";
 import { ownerOf } from "../../src/shards/directory.ts";
-import { cluster, Crashed, homeOtherThan, sleep, type Cluster, type Shard } from "./directory-harness.ts";
+import { cluster, Crashed, homeOtherThan, KEY, sleep, type Cluster, type Shard } from "./directory-harness.ts";
 
 const PASSWORD = "password-1234";
 const now = () => new Date();
@@ -141,14 +142,14 @@ afterEach(() => vi.restoreAllMocks());
 describe("two racers per key, every kind (U1 and U2 after each step)", () => {
   for (const cr of CREATORS) {
     it(`${cr.kind} (${cr.create.toString().includes("call(i, \"") ? cr.create.toString().match(/call\(i, "(\w+)"/)![1] : "adapter"})`, async () => {
-      const c = await cluster(3);
+      const c = await cluster(4);
       let round = 0;
       for (const pair of ["colocated-vs-remote", "remote-vs-remote", "same-home"] as const) {
         const tag = `${cr.kind}${round++}x${Math.random().toString(36).slice(2, 8)}`;
         const key = cr.key(tag);
         const d = await c.dirOf(cr.kind, key);
-        const other = homeOtherThan(3, d);
-        const [a, b] = pair === "colocated-vs-remote" ? [d, other] : pair === "remote-vs-remote" ? [other, homeOtherThan(3, d, [other])] : [other, other];
+        const other = homeOtherThan(4, d);
+        const [a, b] = pair === "colocated-vs-remote" ? [d, other] : pair === "remote-vs-remote" ? [other, homeOtherThan(4, d, [other])] : [other, other];
         const owners = [cr.setup ? await cr.setup(c, a, tag + "a") : "", cr.setup ? await cr.setup(c, b, tag + "b") : ""];
         const results = await Promise.allSettled([cr.create(c, a, key, owners[0]!), cr.create(c, b, key, owners[1]!)]);
         const won = results.filter((r) => r.status === "fulfilled");
@@ -171,6 +172,14 @@ describe("two racers per key, every kind (U1 and U2 after each step)", () => {
       }
     });
   }
+});
+
+it("a key whose bucket is the last one: a user of it on every shard; no cluster of a number that is no power of two (#473)", async () => {
+  const email = "last-1416@example.com";
+  expect(await place(await importPlaceKey(KEY), `email:${email}`)).toBe(4095);
+  for (const i of [0, 1, 2, 3]) expect(await (await cluster(4)).call(i, "signUpEmail", { body: { email, password: PASSWORD, name: "Last" } })).toMatchObject({ user: { email } });
+  // Of three, shards 1 and 2 would have the buckets 4096 and 4097 for it, which do not exist.
+  await expect(cluster(3)).rejects.toThrow("a power of two");
 });
 
 /** The commit trigger's refusals (§5.1): no binding, a fenced or used grant, another row's binding; then a commit under its own grant. */
@@ -244,10 +253,10 @@ describe("the commit triggers", () => {
 
 describe("updates, key changes and deletes", () => {
   it("a profile update leaves the binding alone; a key change releases the old key; a delete releases the new one", async () => {
-    const c = await cluster(3);
+    const c = await cluster(4);
     const email = "change@example.com";
     const d = await c.dirOf("email", email);
-    const h = homeOtherThan(3, d);
+    const h = homeOtherThan(4, d);
     const { user } = await c.call(h, "signUpEmail", { body: { email, password: PASSWORD, name: "Before" } });
     await c.alarms({ rounds: 2 });
     const binding = () => c.shards[h]!.store.peek(`SELECT * FROM "_ember_auth_bindings" WHERE "owner" = ?`, user.id);
@@ -263,7 +272,7 @@ describe("updates, key changes and deletes", () => {
     expect(await c.entry("email", email)).toBeUndefined();
     expect((await c.entry("email", next))?.owner).toBe(user.id);
     // Another user may take the old email now.
-    await c.call(homeOtherThan(3, d, [h]), "signUpEmail", { body: { email, password: PASSWORD, name: "Second" } });
+    await c.call(homeOtherThan(4, d, [h]), "signUpEmail", { body: { email, password: PASSWORD, name: "Second" } });
     await c.inRequest(h, [], async (s) => (await ctxOf(s)).adapter.delete({ model: "user", where: [{ field: "id", value: user.id }] }));
     await c.alarms({ rounds: 2 });
     expect(await c.entry("email", next)).toBeUndefined();
@@ -294,10 +303,10 @@ describe("updates, key changes and deletes", () => {
   });
 
   it("an update of a key outside a reservation scope is refused, not written (c3b reserves it)", async () => {
-    const c = await cluster(3);
+    const c = await cluster(4);
     const email = "scope@example.com";
     const d = await c.dirOf("email", email);
-    const h = homeOtherThan(3, d);
+    const h = homeOtherThan(4, d);
     const { user } = await c.call(h, "signUpEmail", { body: { email: "first-" + email, password: PASSWORD, name: "A" } });
     const ctx = await ctxOf(c.shards[h]!);
     await expect(ctx.adapter.update({ model: "user", where: [{ field: "id", value: user.id }], update: { email } })).rejects.toMatchObject({ name: "AuthNotRoutable" });
@@ -397,10 +406,10 @@ describe("the reserve", () => {
   });
 
   it("D refuses a reserve for a key it is not the directory of", async () => {
-    const c = await cluster(3);
+    const c = await cluster(4);
     const key = "x@example.com";
     const d = await c.dirOf("email", key);
-    await expect(c.shards[homeOtherThan(3, d)]!.dir.reserve({ kind: "email", key, home: 0, r: "r", owner: null, sentAt: Date.now() })).rejects.toMatchObject({ name: "AuthNotRoutable" });
+    await expect(c.shards[homeOtherThan(4, d)]!.dir.reserve({ kind: "email", key, home: 0, r: "r", owner: null, sentAt: Date.now() })).rejects.toMatchObject({ name: "AuthNotRoutable" });
   });
 
   it("D unreachable: AUTH_BUSY with Retry-After, nothing written", async () => {
@@ -420,7 +429,7 @@ describe("the reserve", () => {
 
 describe("faults: loss, duplicate, delay, abort, crash", () => {
   it("loss and duplicates of every RPC: one winner, entries settle, nothing left over", async () => {
-    const c = await cluster(3);
+    const c = await cluster(4);
     let seed = 7;
     const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
     c.fault = () => {
@@ -430,11 +439,11 @@ describe("faults: loss, duplicate, delay, abort, crash", () => {
     let winners = 0;
     for (let k = 0; k < 4; k++) {
       const email = `faulty-${k}@example.com`;
-      const results = await Promise.allSettled([0, 1, 2].map((i) => c.call(i, "signUpEmail", { body: { email, password: PASSWORD, name: "F" } })));
+      const results = await Promise.allSettled(c.shards.map((_, i) => c.call(i, "signUpEmail", { body: { email, password: PASSWORD, name: "F" } })));
       const won = results.filter((r) => r.status === "fulfilled").length;
       const busy = results.filter((r) => r.status === "rejected" && r.reason?.body?.code === "AUTH_BUSY").length;
       // At most one winner; a loser is the conflict or AUTH_BUSY, nothing else; and the race is resolved (a winner,
-      // or a racer told to retry), never three conflicts.
+      // or a racer told to retry), never a conflict for all.
       expect(won).toBeLessThanOrEqual(1);
       for (const r of results) {
         if (r.status === "fulfilled") continue;
@@ -570,8 +579,8 @@ describe("faults: loss, duplicate, delay, abort, crash", () => {
  */
 async function staleAtD(c: Cluster, msg: "confirm" | "cancel" | "release", email: string) {
   const d = await c.dirOf("email", email);
-  const h = homeOtherThan(3, d);
-  const other = homeOtherThan(3, d, [h]);
+  const h = homeOtherThan(4, d);
+  const other = homeOtherThan(4, d, [h]);
   const queueDown = () => (c.fault = (call) => (call.op === "deliver" && call.from === h && call.to === d ? "loss" : undefined));
   if (msg === "release") {
     // Committed and confirmed, then deleted with the queue down: the release waits; a rival's dispute frees the entry.
@@ -624,14 +633,14 @@ const staleSeeds = {
 describe("stale messages at D (review A-10)", () => {
   for (const msg of ["confirm", "cancel", "release"] as const) {
     it(`an old request's ${msg}, delivered after the same home's newer reserve, leaves the newer entry pending`, async () => {
-      const c = await cluster(3, { checkEveryStep: false });
+      const c = await cluster(4, { checkEveryStep: false });
       const { r2, home, after } = await staleAtD(c, msg, `stale-${msg}@example.com`);
       expect(after).toMatchObject({ home, req: r2, state: 1, owner: null });
       await c.alarms({ rounds: 3, all: true });
       c.invariants();
     });
     it(`seeded in the code: the ${msg} without its request id is caught`, async () => {
-      const c = await cluster(3, { checkEveryStep: false, mutateSql: staleSeeds[msg] });
+      const c = await cluster(4, { checkEveryStep: false, mutateSql: staleSeeds[msg] });
       const { r2, home, after } = await staleAtD(c, msg, `stale-${msg}@example.com`);
       expect(after).not.toMatchObject({ home, req: r2, state: 1, owner: null });
     });
@@ -640,7 +649,7 @@ describe("stale messages at D (review A-10)", () => {
 
 describe("D's check is fair across homes (review A-3)", () => {
   it("a down shard's many due entries do not starve a reachable home's entry", async () => {
-    const c = await cluster(3, { checkEveryStep: false });
+    const c = await cluster(4, { checkEveryStep: false });
     const [d, x, y] = [0, 1, 2];
     const D = c.shards[d]!.store;
     const at = c.now(d) - 120_000;
@@ -663,7 +672,7 @@ describe("D's check is fair across homes (review A-3)", () => {
 
 describe("per-pair queues", () => {
   it("one stuck target does not block another, nothing parks, and a stuck pair is reported", async () => {
-    const c = await cluster(3);
+    const c = await cluster(4);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const src = c.shards[0]!;
     const { enqueue } = await import("../../src/shards/queues.ts");

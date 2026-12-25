@@ -1,9 +1,10 @@
 /**
  * An org on the real Worker (Better Auth DO + org Shard DO) for the workerd suites that only need the honest path
- * (files.test.ts): ana (owner) and bob (member) with published user chains, the org chain (org_init, member keys,
+ * (files.test.ts, blobs.test.ts): ana (owner) and bob (member) with published user chains, the org chain (org_init, member keys,
  * epoch 1, policy) and the keyboxes of epoch 1. attacks.test.ts keeps its own copy (it also builds eve and the pin).
  */
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import type { WebSocketLike } from "@freecorps/ember-client";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { generateSigningKeyPair } from "../../src/crypto/index.ts";
 import { newScopeSecret, scopePublicKey, sealForMembers } from "../../src/keys.ts";
@@ -70,6 +71,47 @@ export async function call(kind: "query" | "mutation", fn: string, args: Record<
 /** Runs SQL in a shard's own SQLite. */
 export const sql = <T = Record<string, unknown>>(shard: string, statement: string, ...params: unknown[]) =>
   runInDurableObject(shardStub(shard), (_i, state) => state.storage.sql.exec(statement, ...(params as never[])).toArray()) as Promise<T[]>;
+
+/** The Worker's WebSocket upgrade, as an `EmberClient` opens it. */
+export class SelfWebSocket implements WebSocketLike {
+  readyState = 0;
+  onopen: ((ev: any) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  onclose: ((ev: any) => void) | null = null;
+  onerror: ((ev: any) => void) | null = null;
+  private ws: WebSocket | null = null;
+  constructor(url: string) {
+    SELF.fetch(url.replace(/^ws/, "http"), { headers: { Upgrade: "websocket" } }).then(
+      (res) => {
+        const ws = res.webSocket;
+        if (!ws || this.readyState !== 0) return this.closed(1006);
+        ws.accept();
+        this.ws = ws;
+        this.readyState = 1;
+        ws.addEventListener("message", (e) => this.onmessage?.({ data: e.data }));
+        ws.addEventListener("close", (e) => this.closed(e.code));
+        this.onopen?.({});
+      },
+      () => this.closed(1006),
+    );
+  }
+  private closed(code: number): void {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.onclose?.({ code });
+  }
+  send(data: string): void {
+    this.ws!.send(data);
+  }
+  close(code = 1000, reason = ""): void {
+    this.readyState = 3;
+    try {
+      this.ws?.close(code, reason);
+    } catch {
+      /* already closed */
+    }
+  }
+}
 
 export type World = { orgId: string; shard: string; anaA: Account; bobA: Account; ana: TestUser; bob: TestUser; secret: Uint8Array; verified: (who: Account) => Promise<VerifiedOrgChain> };
 

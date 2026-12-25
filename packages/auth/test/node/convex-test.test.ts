@@ -127,13 +127,47 @@ describe("the calls of the test", () => {
 
   it("_creationTime: never the same twice, as Convex's; nor an integer id, though the newest row is gone", async () => {
     vi.useFakeTimers({ now: NOW });
-    const { t, adapter, create } = start({ "../ember/auth.config.ts": { default: defineAuth({ emailAndPassword: { enabled: true }, advanced: { database: { generateId: "serial" } } } as never) }, "../ember/triggers.ts": {} });
+    const { t, adapter, create } = start({ "../ember/auth.config.ts": { default: defineAuth({ ...authConfig, advanced: { database: { generateId: "serial" } } } as never) } });
     const [ana, bia] = [await create(user("Ana")), await create(user("Bia"))];
     expect([ana._creationTime, bia._creationTime]).toEqual([NOW, expect.closeTo(NOW + 0.001, 3)]);
     expect(bia._creationTime).toBeGreaterThan(NOW);
     await t.mutation(adapter.deleteOne, { input: { model: "user", where: [{ field: "email", value: "bia@gym.test" }] } });
     vi.setSystemTime(NOW + 50);
-    expect(await create(user("Caio"))).toMatchObject({ _id: 3, _creationTime: NOW + 50 });
+    expect(await create(user("Caio"))).toMatchObject({ _id: "3", _creationTime: NOW + 50 });
+  });
+
+  it("integer ids are text, as in the tables of the shards", async () => {
+    const { t, adapter, create, find, all } = start({ "../ember/auth.config.ts": { default: defineAuth({ ...authConfig, advanced: { database: { generateId: "serial" } } } as never) } });
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await create(user("Ana"));
+    expect(warned.mock.calls).toEqual([[expect.stringContaining("a user was written who is in no organization")]]);
+    const [bia, iron] = [await create(user("Bia", { level: 5 })), await create(org("iron"))];
+    expect([bia._id, iron._id]).toEqual(["2", "1"]);
+    const its = await create(member(iron._id, bia._id));
+    expect(its).toMatchObject({ _id: "1", userId: "2", organizationId: "1" });
+    expect(await t.query(api.gym.members, {}, { shard: "gym:1" } as never)).toEqual(["2"]);
+    // By each of them; `02` is no id, though SQLite takes it for 2.
+    expect(await find("member", [{ field: "userId", value: "2" }])).toEqual(its);
+    expect(names(await all("user", [{ field: "_id", operator: "in", value: ["2", "1", "02"] }]))).toEqual(["Bia", "Ana"]);
+    expect(await find("user", [{ field: "_id", value: "02" }])).toBeNull();
+    await expect(create(member("1", "02"))).rejects.toThrow('member.userId is an id, an integer as text ("5"), not "02"');
+    await expect(create(member("1", 1 as never))).rejects.toThrow("not 1");
+    await expect(find("user", [{ field: "_id", value: 2 }])).rejects.toThrow('where _id: an id is text ("5")');
+    await expect(find("member", [{ field: "userId", operator: "in", value: [2] }])).rejects.toThrow("where userId: an id is text");
+    // What is a number stays one.
+    expect(await find("user", [{ field: "level", value: 5 }])).toMatchObject({ _id: "2", level: 5 });
+    expect(await t.mutation(adapter.updateMany, { input: { model: "member", where: [{ field: "_id", value: "1" }], update: { role: "coach" } }, paginationOpts: { numItems: 9, cursor: null } })).toMatchObject({ ids: ["1"] });
+    await t.mutation(adapter.deleteOne, { input: { model: "user", where: [{ field: "_id", value: "2" }] } });
+    expect(await all("member")).toEqual([]);
+  });
+
+  it("with integer ids, the claims of a session are given its rows as Better Auth gives them", async () => {
+    const claims = ({ user, session }: { user: { id: unknown }; session: { id: unknown; userId: unknown } }) => ({ ids: [user.id, session.id, session.userId] });
+    const { t, create } = start({ "../ember/auth.config.ts": { default: defineAuth({ ...authConfig, advanced: { database: { generateId: "serial" } }, ember: { replicate: { organization: { shard: "gym" } }, claims } } as never) } });
+    const [ana, iron] = [await create(user("Ana")), await create(org("iron"))];
+    await create(member(iron._id, ana._id));
+    const session = await create({ model: "session", data: { token: "t", userId: ana._id, activeOrganizationId: iron._id, expiresAt: Date.now() + 1e6, createdAt: NOW, updatedAt: NOW } });
+    expect(await t.withIdentity({ subject: ana._id, sessionId: session._id }).query(api.gym.mine, {} as never)).toMatchObject({ ids: ["1", "1", "1"] });
   });
 
   it("ids of a list: all of them, in its order, whatever the page; one row by its id or a unique field", async () => {
