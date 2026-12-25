@@ -1,5 +1,5 @@
-import { api } from "@backend/_generated/api";
-import { isFull } from "@backend/lib/seats";
+import { api } from "@functions/_generated/api";
+import { isFull } from "@functions/lib/seats";
 import { openGym } from "@helpers/gym";
 import { ConvexError } from "convex/values";
 import { expect, test } from "vitest";

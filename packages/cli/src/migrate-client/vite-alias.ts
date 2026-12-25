@@ -93,7 +93,7 @@ export function viteAliases(file: string): Record<string, string[]> {
       if (ts.isPropertyAssignment(p)) add(nameOf(p.name), p.initializer);
       if (ts.isSpreadAssignment(p)) alias(p.expression, depth + 1);
     }
-    // `[{ find: "@backend", replacement: … }]`
+    // `[{ find: "@functions", replacement: … }]`
     if (ts.isArrayLiteralExpression(n)) for (const x of n.elements) {
       const o = ts.isObjectLiteralExpression(x) ? new Map(x.properties.flatMap((p) => (ts.isPropertyAssignment(p) ? [[nameOf(p.name), p.initializer] as const] : []))) : undefined;
       const [find, replacement] = [o?.get("find"), o?.get("replacement")];

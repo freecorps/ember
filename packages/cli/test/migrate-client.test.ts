@@ -407,14 +407,14 @@ describe("leaves to a person", () => {
 
     describe("an alias that only the config of the tests, or of the bundler, has", () => {
       const NODE = 'import { join, resolve } from "node:path";\nimport { fileURLToPath } from "node:url";\n';
-      const source = 'import { convexTest } from "convex-test";\nimport { api } from "@backend/_generated/api";\nimport { format } from "@backend/lib/format";\nvi.mock("@backend/lib");\n';
+      const source = 'import { convexTest } from "convex-test";\nimport { api } from "@functions/_generated/api";\nimport { format } from "@functions/lib/format";\nvi.mock("@functions/lib");\n';
       const now = 'import { convexTest } from "@freecorps/ember-testing/convex-test";\nimport { api } from "../ember/_generated/api";\nimport { format } from "../ember/lib/format";\nvi.mock("../ember/lib");\n';
       const convert = (config: string, file = "vitest.config.ts", more: Files = {}) => {
         const r = run({ "tests/a.test.ts": source, [file]: NODE + config, ...more });
         return { out: r.text("tests/a.test.ts"), items: r.items.filter((i) => i.startsWith("tests/a.")) };
       };
       const known = (config: string, file?: string, more?: Files) => expect(convert(config, file, more), config).toEqual({ out: now, items: ["tests/a.test.ts:1 review convex-test"] });
-      const alias = (value: string) => `export default { resolve: { alias: { "@backend": ${value} } } };\n`;
+      const alias = (value: string) => `export default { resolve: { alias: { "@functions": ${value} } } };\n`;
 
       test("in each form that is read", () => {
         for (const value of [
@@ -428,11 +428,11 @@ describe("leaves to a person", () => {
           "`${__dirname}/convex`",
           '__dirname + "/convex"',
         ]) known(alias(value));
-        known('const root = fileURLToPath(new URL(".", import.meta.url));\nconst at = (path: string) => join(root, path);\nexport default { resolve: { alias: { "@backend": at("convex") } } };\n');
-        known('function at(path: string) { return resolve(__dirname, path); }\nconst alias = { "@backend": at("convex") };\nexport default { test: { alias } };\n');
-        known('const shared = { "@backend": resolve(__dirname, "convex") };\nexport default { test: { projects: [{ resolve: { alias: { ...shared, x: "y" } } }] } };\n');
-        known('export default { resolve: { alias: [{ find: /^x$/, replacement: "y" }, { find: "@backend", replacement: resolve(__dirname, "convex") }] } };\n');
-        known('export default { resolve: { alias: { "@backend/": resolve(__dirname, "convex") + "/" } } };\n');
+        known('const root = fileURLToPath(new URL(".", import.meta.url));\nconst at = (path: string) => join(root, path);\nexport default { resolve: { alias: { "@functions": at("convex") } } };\n');
+        known('function at(path: string) { return resolve(__dirname, path); }\nconst alias = { "@functions": at("convex") };\nexport default { test: { alias } };\n');
+        known('const shared = { "@functions": resolve(__dirname, "convex") };\nexport default { test: { projects: [{ resolve: { alias: { ...shared, x: "y" } } }] } };\n');
+        known('export default { resolve: { alias: [{ find: /^x$/, replacement: "y" }, { find: "@functions", replacement: resolve(__dirname, "convex") }] } };\n');
+        known('export default { resolve: { alias: { "@functions/": resolve(__dirname, "convex") + "/" } } };\n');
         known(alias('resolve(__dirname, "convex")'), "vite.config.mts");
         known(alias('resolve(__dirname, "../convex")'), "tests/vitest.config.ts");
       });
@@ -440,7 +440,7 @@ describe("leaves to a person", () => {
       test("Vitest's own comes before Vite's, the nearest first, and a tsconfig before both", () => {
         known(alias('resolve(__dirname, "convex")'), "vitest.config.ts", { "vite.config.ts": NODE + alias('resolve(__dirname, "convex/lib")') });
         known(alias('resolve(__dirname, "../convex")'), "tests/vitest.config.ts", { "vitest.config.ts": NODE + alias('resolve(__dirname, "convex/lib")') });
-        known(alias('resolve(__dirname, "convex/lib")'), "vitest.config.ts", { "tsconfig.json": '{ "compilerOptions": { "paths": { "@backend/*": ["./convex/*"] } } }' });
+        known(alias('resolve(__dirname, "convex/lib")'), "vitest.config.ts", { "tsconfig.json": '{ "compilerOptions": { "paths": { "@functions/*": ["./convex/*"] } } }' });
       });
 
       test("one that is not read: what it leads to of `_generated` has an item, also in a test of the functions", () => {

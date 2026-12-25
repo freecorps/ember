@@ -4,7 +4,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   resolve: {
     alias: {
-      "@backend": fileURLToPath(new URL("./convex", import.meta.url)),
+      "@functions": fileURLToPath(new URL("./convex", import.meta.url)),
       "@helpers": fileURLToPath(new URL("./tests/helpers", import.meta.url)),
     },
   },
