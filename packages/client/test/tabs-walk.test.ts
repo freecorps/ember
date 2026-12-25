@@ -182,8 +182,6 @@ async function walk(seed: number): Promise<string[]> {
 
   const tabs = [open("tab 1", "ana"), open("tab 2", rnd() < 0.8 ? "ana" : "bob")];
   let names = 2;
-  // A write called as the client starts, and dropped before what is stored was read, comes back as a restored one.
-  await pass(1);
 
   /** The end, by the server's clock, of the token that the shared sockets have. */
   const nextEnd = () => Math.min(...server.open(SHARD).flatMap((x) => (x.identity?.exp ? [x.identity.exp * S - Date.now()] : [])).filter((ms) => ms > -5 * S), LIFE);
@@ -223,9 +221,8 @@ async function walk(seed: number): Promise<string[]> {
     commit: [2, () => void server.mutateDirect(SHARD, "messages:send", { id: -1 }, { subject: "server" })],
     tabOpens: [
       2,
-      async () => {
+      () => {
         if (tabs.length < 4) tabs.push(open(`tab ${++names}`, pick(["ana", "ana", "bob"])));
-        await pass(1);
       },
     ],
     tabCloses: [
