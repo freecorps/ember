@@ -385,7 +385,7 @@ describe("grants and links under a malicious server", () => {
     expect(calls).toBe(3);
   });
 
-  it("openShared: an encrypted field in the row's clear part is refused, as a normal read does; the clear fields are handed out", async () => {
+  it("openShared: an encrypted field in the row's clear part is refused; the clear fields are handed out", async () => {
     const w = await world();
     const s = await sharedMessage(w);
     const grantor = verifyUserSigchain(((await call("query", "chain:userLinks", { userId: w.ana.id }, "global:main", w.bobA)) as { links: SignedLink[] }).links, { verificationMode: "tofu-alert", userId: w.ana.id }).state;

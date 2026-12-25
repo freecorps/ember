@@ -1362,23 +1362,30 @@ export class E2eeClient {
 
   /**
    * Opens a document shared with this user through a grant (`openSharedItem`): handed out like a decoded document,
-   * with `provenance: "grant"` (never `"member"`: a DEK holder can write a payload that opens this way). Its clear
-   * fields are checked as a normal read's are: an encrypted field of the table among them is refused. So the table
-   * (`input.item.table`) has to be one of the manifest.
+   * with `provenance: "grant"` (never `"member"`: a DEK holder can write a payload that opens this way). `doc` is the
+   * row as the server sent it, not a document that was decoded: an encrypted field of the table in clear is refused, and
+   * so are an `_id` that is not `input.item`'s and a scope field that does not give the envelope's scope. Every other
+   * clear field is the server's word. The table (`input.item.table`) has to be one of the manifest.
    */
   async openShared<T extends Record<string, unknown> = Record<string, unknown>>(doc: Record<string, unknown>, input: OpenSharedItemInput): Promise<T> {
     const gen = this.gen;
     if (!this.session) throw locked("locked");
-    const t = this.o.manifest.tables[input.item?.table];
-    if (!t) throw invalidInput("manifest", "mismatch");
+    const { tables } = this.o.manifest;
+    if (!Object.hasOwn(tables, input.item?.table)) throw invalidInput("manifest", "mismatch");
+    const t = tables[input.item.table]!;
     // (A copy, taken before the wait: what was checked is what is handed out.)
     const { _e2ee: _drop, ...rest } = doc;
     noneInClear(rest, t.fields);
+    if (rest._id !== undefined && rest._id !== input.item.docId) throw invalidEnvelope("shape");
     const opened = await openSharedItem<T>(input);
     // ---- synchronous section.
     if (gen !== this.gen || !this.session) {
       zeroBytes(opened.fields);
       throw locked("cancelled");
+    }
+    if (typeof t.scope === "object" && rest[t.scope.field] !== undefined && this.expectedScope(t, rest, this.session) !== opened.scope) {
+      zeroBytes(opened.fields);
+      throw invalidEnvelope("scope");
     }
     const out = { ...rest, ...opened.fields } as T;
     INTERNAL.set(out, { meta: Object.freeze({ encrypted: true, mode: "e2ee", table: input.item.table, scope: opened.scope, epoch: opened.epoch, provenance: "grant", verified: false }) });

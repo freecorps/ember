@@ -719,13 +719,17 @@ describe("e2ee client plugin: provenance", () => {
     expect(out).toMatchObject({ _id: id, folder: "inbox", subject: "shared" });
     expect(e2eeMeta(out)).toMatchObject({ provenance: "grant", verified: false });
     // The document's clear part, checked as a normal read's.
-    for (const f of ["attachments", "body"]) await rejectsWith(() => e2ee.openShared({ ...row, [f]: "in clear" }, input), "E2eeInvalidEnvelope", { reason: "shape" });
+    for (const [f, x] of [["attachments", "in clear"], ["body", "in clear"], ["body", null], ["_id", "messages_other"]] as const) await rejectsWith(() => e2ee.openShared({ ...row, [f]: x }, input), "E2eeInvalidEnvelope", { reason: "shape" });
+    for (const x of ["mbx_2", null]) await rejectsWith(() => e2ee.openShared({ ...row, mailboxId: x }, input), "E2eeInvalidEnvelope", { reason: "scope" });
+    // A query may leave them out of what it returns.
+    const { _id: _, mailboxId: _m, ...part } = row;
+    expect(await e2ee.openShared<Msg>(part, input)).toMatchObject({ subject: "shared" });
     // What is handed out is what was checked, whatever the caller's object becomes meanwhile.
     const mine: Record<string, unknown> = { ...row };
     const p = e2ee.openShared<Msg>(mine, input);
     mine.attachments = ["later"];
     expect(await p).not.toHaveProperty("attachments");
-    await rejectsWith(() => e2ee.openShared(row, { ...input, item: { ...docCtx, table: "elsewhere" } }), "E2eeInvalidInput", { what: "manifest" });
+    for (const table of ["elsewhere", "constructor", "__proto__"]) await rejectsWith(() => e2ee.openShared(row, { ...input, item: { ...docCtx, table } }), "E2eeInvalidInput", { what: "manifest" });
     c.close();
   });
 });
