@@ -50,3 +50,17 @@ test("in a component: a workflow started before the upgrade goes on whole with w
   await t.finishScheduled();
   expect([...new Set(seen)]).toEqual(["app flow", "app mutation", "app query", "app action", "app done: success"]);
 });
+
+test("a `Date` in a workflow's arguments, or in a step's, is refused with its path (#691)", async () => {
+  const at = { when: { from: new Date(7) } };
+  const flows = {
+    start: mutationGeneric({ args: { when: v.any() }, handler: (ctx, args) => manager.start(ctx, "flows:flow", args) }),
+    bad: mutationGeneric({ args: {}, handler: (ctx) => manager.start(ctx, "flows:flow", at) }),
+    flow: manager.define({ args: { when: v.any() }, handler: async (step) => void (await step.runMutation("flows:mut", at)) }),
+    mut: internalMutationGeneric({ args: { when: v.any() }, handler: () => 1 }),
+  };
+  const t = emberTest({ schema: defineSchema({ tables: {} }), modules: { flows }, app: defineApp().use(workflows) });
+  await expect(t.mutation(unsafeRef<"mutation">("flows:bad"), {})).rejects.toThrow("Invalid arguments for @workflows/lib:start: args.when.from: Unsupported value Date");
+  await t.mutation(unsafeRef<"mutation">("flows:start"), { when: 1 });
+  await expect(t.finishScheduled()).rejects.toThrow("Invalid arguments for @workflows/lib:advance: outcome.step.args.when.from: Unsupported value Date");
+});

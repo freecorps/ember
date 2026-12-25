@@ -37,6 +37,19 @@ function setup() {
 }
 
 describe("Presence", () => {
+  it("a cursor that JSON cannot carry is refused at the call, throttled or not (#691)", async () => {
+    const { client, presence, pubs } = setup();
+    const a = presence(client("ana"), { cursorThrottleMs: 20 });
+    await until(() => a.members().length === 1);
+    const bad = () => a.moveCursor({ at: new Date(7) } as never);
+    const refused = expect.objectContaining({ code: "bad_args", message: "Cannot convert Date to JSON (at cursor.at): give its getTime() or toISOString()" });
+    expect(bad).toThrow(refused);
+    a.moveCursor({ x: 1, y: 1 });
+    expect(bad).toThrow(refused);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(pubs().map((m) => (m as { data: { at: unknown } }).data.at)).toEqual([{ x: 1, y: 1 }]);
+  });
+
   it("members of the room, with their state; a member that leaves goes", async () => {
     const { client, presence } = setup();
     const a = presence<{ name: string }>(client("ana"), { state: { name: "Ana" } });

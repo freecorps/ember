@@ -1,12 +1,87 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
-import { MAX_ANSWER_BYTES } from "@freecorps/ember-server";
-import { describe, expect, it } from "vitest";
-import { probes } from "./app.ts";
+import { defineSchema, defineTable, MAX_ANSWER_BYTES, mutation, query, v } from "@freecorps/ember-server";
+import { afterAll, describe, expect, it } from "vitest";
+import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { Shard } from "../src/shard.ts";
+import { appWithoutScreens } from "./components-app.ts";
 import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { config } from "./worker.ts";
 
 type Mres = Extract<ServerMessage, { t: "mres" }>;
+
+const insert = (ctx: any, text: string) => ctx.db.insert("notes", { text });
+const FILE = "file_01J9Z3ABCDEFGHJKMNPQRSTVWX";
+const BODY = "blob_01J9Z3ABCDEFGHJKMNPQRSTVWX";
+/** Every call of `reads` and `writes` in server test/ended-ctx.test.ts, on the ctx that a shard makes. */
+const lateCalls: Record<string, (ctx: any, id: string) => unknown> = {
+  "db.get": (ctx, id) => ctx.db.get(id),
+  "db.query": (ctx) => ctx.db.query("notes").collect(),
+  "db.sql": (ctx) => ctx.db.sql`SELECT text FROM notes`,
+  "storage.getUrl": (ctx) => ctx.storage.getUrl(FILE),
+  "storage.getMetadata": (ctx) => ctx.storage.getMetadata(FILE),
+  "scheduler.get": (ctx) => ctx.scheduler.get("job_1"),
+  "scheduler.list": (ctx) => ctx.scheduler.list(),
+  runQuery: (ctx) => ctx.runQuery("late:texts", {}),
+  "db.insert": (ctx) => insert(ctx, "late"),
+  "db.patch": (ctx, id) => ctx.db.patch(id, { text: "late" }),
+  "db.patch that changes nothing": (ctx, id) => ctx.db.patch(id, { text: "seed" }),
+  "db.replace": (ctx, id) => ctx.db.replace(id, { text: "late" }),
+  "db.delete": (ctx, id) => ctx.db.delete(id),
+  "scheduler.runAfter": (ctx) => ctx.scheduler.runAfter(0, "late:seed", {}),
+  "scheduler.runAt": (ctx) => ctx.scheduler.runAt(0, "late:seed", {}),
+  "scheduler.cancel": (ctx) => ctx.scheduler.cancel("job_1"),
+  "storage.generateUploadUrl": (ctx) => ctx.storage.generateUploadUrl(),
+  "storage.delete": (ctx) => ctx.storage.delete(FILE),
+  "sql.exec": (ctx) => ctx.sql.exec("INSERT INTO ledger (k) VALUES ('late')"),
+  "sql.transaction": (ctx) => ctx.sql.transaction(() => null),
+  authCommands: (ctx) => ctx.authCommands.organization.create({ name: "late", slug: "late" }),
+  runMutation: (ctx) => ctx.runMutation("late:seed", {}),
+  "tokens.mint": (ctx) => ctx.tokens.mint({ purpose: "late", ttlMs: 60_000 }),
+  "blobs.url": (ctx) => ctx.blobs.url({ id: BODY, size: 1 }),
+};
+/** What each late call answered. */
+let answers: Record<string, string> = {};
+const callAll = (ctx: any, id: string) => {
+  for (const [name, call] of Object.entries(lateCalls)) {
+    try {
+      call(ctx, id);
+      answers[name] = "accepted";
+    } catch (e) {
+      answers[name] = (e as { code?: string }).code ?? String(e);
+    }
+  }
+};
+const byId = { id: v.string() };
+const { crons: _crons, triggers: _triggers, ...base } = config;
+const lateConfig: EmberConfig = {
+  ...base,
+  app: appWithoutScreens,
+  schema: defineSchema({ tables: { notes: defineTable({ text: v.string() }) }, privateSql: { tables: ["ledger"], ddl: ["CREATE TABLE IF NOT EXISTS ledger (k TEXT)"] } }),
+  functions: {
+    late: {
+      seed: mutation({ handler: (ctx: any) => (ctx.sql.exec("INSERT INTO ledger (k) VALUES ('seed')"), insert(ctx, "seed")) }),
+      texts: query({ handler: (ctx: any) => ctx.db.query("notes").collect().map((d: any) => d.text) }),
+      refused: mutation({
+        args: byId,
+        handler: (async (ctx: any, { id }: { id: string }) => {
+          insert(ctx, "before");
+          ctx.db.get(id); // in the transaction's row cache: a late `get` of it runs no SQL
+          await null;
+          callAll(ctx, id);
+        }) as any,
+      }),
+      floating: mutation({
+        args: byId,
+        handler: (ctx: any, { id }: { id: string }) => {
+          insert(ctx, "kept");
+          void Promise.resolve().then(() => callAll(ctx, id));
+        },
+      }),
+      during: mutation({ args: byId, handler: (ctx: any, { id }: { id: string }) => callAll(ctx, id) }),
+    },
+  },
+};
 
 describe("group commit", () => {
   it("N concurrent mutations -> one transaction, one version, one patch; a failing item is isolated", async () => {
@@ -108,20 +183,47 @@ describe("group commit", () => {
     expect((await shardStub(shard).inspect()).version).toBe(0);
   });
 
-  it("what an async handler does after its first await is refused: no row, no job, no version (#518)", async () => {
-    const shard = "chat:late";
-    probes.late = [];
-    const r = await api("mutation", { fn: "misc:late", args: {}, shard });
-    expect(r.body).toMatchObject({ ok: false, error: { code: "AsyncHandler" } });
-    await sleep(20);
-    const stored = await runInDurableObject(shardStub(shard) as unknown as DurableObjectStub<Shard>, (_s, state) => ({
-      messages: state.storage.sql.exec("SELECT count(*) AS n FROM messages").one().n,
-      jobs: state.storage.sql.exec("SELECT count(*) AS n FROM _jobs").one().n,
-    }));
-    expect(stored).toEqual({ messages: 0, jobs: 0 });
-    expect((await shardStub(shard).inspect()).version).toBe(0);
-    expect(new Set(probes.late)).toEqual(new Set(["AsyncHandler"]));
-    expect(probes.late.length).toBeGreaterThanOrEqual(3);
+  describe("a mutation's ctx after it ended (#518)", () => {
+    afterAll(() => setEmberConfig(config));
+
+    for (const kind of ["refused", "floating"] as const) {
+      it(`${kind === "refused" ? "an async handler, refused" : "a promise that a handler left behind"}: every late call is refused, and leaves no row, no job and no version`, async () => {
+        setEmberConfig(lateConfig);
+        const shard = `chat:late-${kind}`;
+        const stub = shardStub(shard) as unknown as DurableObjectStub<Shard>;
+        const run = async (fn: string, args: object = {}) => (await stub.mutation(shard, fn, args, null)) as { ok: boolean; value?: unknown; error?: { code: string } };
+        const id = String((await run("late:seed")).value);
+        const stored = () =>
+          runInDurableObject(stub, (_s, state) => {
+            const rows = (sql: string) => state.storage.sql.exec(sql).toArray();
+            const have = new Set(rows("SELECT name FROM sqlite_master WHERE type = 'table'").map((r) => r.name));
+            const count = (table: string) => (have.has(table) ? rows(`SELECT count(*) AS n FROM "${table}"`)[0]!.n : 0);
+            return { notes: rows("SELECT text FROM notes ORDER BY text").map((r) => r.text), ledger: rows("SELECT k FROM ledger").map((r) => r.k), jobs: count("_jobs"), files: count("_files"), commands: count("_ember_auth_commands") };
+          });
+        const before = await stored();
+        expect(before).toEqual({ notes: ["seed"], ledger: ["seed"], jobs: 0, files: 0, commands: 0 });
+        answers = {};
+        const r = await run(`late:${kind}`, { id });
+        if (kind === "refused") expect(r).toMatchObject({ ok: false, error: { code: "AsyncHandler" } });
+        else expect(r).toMatchObject({ ok: true });
+        await expect.poll(() => Object.keys(answers).length).toBe(Object.keys(lateCalls).length);
+        expect(answers).toEqual(Object.fromEntries(Object.keys(lateCalls).map((name) => [name, "AsyncHandler"])));
+        await sleep(20);
+        expect(await stored()).toEqual(kind === "refused" ? before : { ...before, notes: ["kept", "seed"] });
+        expect((await shardStub(shard).inspect()).version).toBe(kind === "refused" ? 1 : 2);
+      });
+    }
+
+    it("the same calls work while the mutation runs: what they need is there", async () => {
+      setEmberConfig(lateConfig);
+      const shard = "chat:late-control";
+      const stub = shardStub(shard) as unknown as DurableObjectStub<Shard>;
+      const id = String(((await stub.mutation(shard, "late:seed", {}, null)) as { value: unknown }).value);
+      answers = {};
+      expect(await stub.mutation(shard, "late:during", { id }, null)).toMatchObject({ ok: true });
+      expect(Object.keys(answers)).toEqual(Object.keys(lateCalls));
+      expect(Object.entries(answers).filter(([, x]) => x !== "accepted")).toEqual([]);
+    });
   });
 
   describe("an answer that cannot be encoded is that mutation's own failure (#520)", () => {

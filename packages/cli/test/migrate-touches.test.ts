@@ -334,6 +334,22 @@ const EFFECTS: Record<string, Effect> = {
   "a method of what a function makes, beside one that is made there of another": log("make({ n: 0 }).hit(); hit();", `${MAKE}const { hit } = make(LOG);\n`),
   "a method that a function wraps": log("hit();", "function wrap(fn: () => number) { return () => fn(); }\nfunction make(at: { n: number }) { return { hit: wrap(() => at.n++) }; }\nconst { hit } = make(LOG);\n"),
   "a method of what a method makes, of its `this`": log("hit();", "class Hitter { at = LOG; make() { return () => { this.at.n++; }; } }\nconst hit = new Hitter().make();\n"),
+  // What has its text, its number or its method from another object (#560).
+  "a text that a member is given later": log('void `${all.row}`;', 'const all = { row: { a: 1 } };\nObject.assign(all.row, { toString() { return String(++LOG.n); } });\n'),
+  "a text that a member is given later, by a name of it": log('const { row } = all; void `${row}`;', 'const all = { row: { a: 1 } };\nObject.assign(all.row, { toString() { return String(++LOG.n); } });\n'),
+  "a text that a member is given later, of an object with a name": log('void `${all.row}`;', 'const loud = { toString() { return String(++LOG.n); } };\nconst all = { row: { a: 1 } };\nObject.assign(all.row, loud);\n'),
+  "a text that a member is given later, of an `any`": log('void `${all.row}`;', 'const loud: any = { toString() { return String(++LOG.n); } };\nconst all = { row: { a: 1 } };\nObject.assign(all.row, loud);\n'),
+  "a text that a member is given later, by a function": log('void `${all.row}`;', 'const all = { row: { a: 1 } };\nconst put = (x: object) => { Object.assign(x, { toString() { return String(++LOG.n); } }); };\nput(all.row);\n'),
+  "a text that one of a list is given later": log('void `${all[0]}`;', 'const all = [{ a: 1 }];\nObject.assign(all[0]!, { toString() { return String(++LOG.n); } });\n'),
+  "a text that one of a `Map` is given later": log('void `${all.get("a")}`;', 'const all = new Map([["a", { a: 1 }]]);\nObject.assign(all.get("a")!, { toString() { return String(++LOG.n); } });\n'),
+  "a text that a spread gives": log('void `${row}`;', 'const loud = { toString() { return String(++LOG.n); } };\nconst row = { a: 1, ...loud };\n'),
+  "a text that a spread gives, behind a type": log('void `${all.row}`;', 'const loud = { toString() { return String(++LOG.n); } };\nconst all: { row: { a: number } } = { row: { a: 1, ...loud } };\n'),
+  "a text that `Object.assign` gives to what it makes": log('void `${all.row}`;', 'const loud = { toString() { return String(++LOG.n); } };\nconst all = { row: Object.assign({ a: 1 }, loud) };\n'),
+  "a number that a member is given later": log('void +all.row;', 'const all = { row: { a: 1 } };\nObject.assign(all.row, { valueOf() { return ++LOG.n; } });\n'),
+  "a `then` that a member is given later": log('await all.row;', 'const all = { row: { a: 1 } };\nObject.assign(all.row, { then(f: (x: number) => void) { f(++LOG.n); } });\n'),
+  "a member that is copied through `any`": log('hooks.note();', 'const loud: any = { note() { LOG.n++; } };\nconst hooks: { note(): void } = { note() {} };\nhooks.note = loud.note;\n'),
+  "a member that is copied through `any`, by its name": log('hooks.note!();', 'const loud: any = { note() { LOG.n++; } };\nconst hooks: Record<string, () => void> = { note() {} };\nfor (const k of ["note"]) hooks[k] = loud[k];\n'),
+  "a row behind a `Proxy`, read as a row": log('const all: Array<{ body: string }> = [track((await ctx.db.query("docs").first())!) as Doc<"docs">]; void all[0]!.body;', `const track = (x: { _id: unknown }): { _id: unknown } => new Proxy(x, ${TRAPS});\n`),
   // The parameter of a callback.
   "an object that the callback of a list gives": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { return xs.map((x) => x)[0]; }\n"),
   "an object that a callback keeps in a variable": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { let r: Box | undefined; xs.forEach((x) => { r = x; }); return r; }\n"),
@@ -529,7 +545,8 @@ describe("what has no effect converts, with nothing to say", () => {
     ["", {}, []],
     // (`String(e)`, of whatever is caught: one of those texts may be its own. So may an accessor be an entry's.)
     [", in an app that has accessors, iterators and texts of its own", { "noise.ts": NOISE }, ["an error", "the entries of a record", "a part of a row, printed"]],
-    [", in an app that has a `Proxy`, and objects that are given members by a descriptor", { "trapped.ts": TRAPPED }, ["an error"]],
+    // (`t[k] = v`, of a `t` and a `v` of type `any`, may be the `plus` of what it makes.)
+    [", in an app that has a `Proxy`, and objects that are given members by a descriptor", { "trapped.ts": TRAPPED }, ["an error", "an object that it makes"]],
   ] as Array<[string, Files, string[]]>)("all of them%s", (_, more, except) => {
     const r = migrateFiles(files(more));
     const names = Object.keys(STILL);

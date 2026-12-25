@@ -12,7 +12,7 @@ import {
   type ArgsAndOptions,
   type FunctionReference,
 } from "./functions.ts";
-import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
+import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, unencodable, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
 import { jwtPayload, tokenEnd } from "./jwt.ts";
 import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
 import type { RumCollector, RumMetric, RumOptions } from "./rum.ts";
@@ -1162,6 +1162,18 @@ export class EmberClient {
     const fresh: Pending[] = [];
     for (const record of restored) {
       if (this.pendingByMid.has(record.mid)) continue;
+      const why = unencodable(record.args, "args");
+      if (why) {
+        // Queued by a version that sent `{}` for a `Date`, which IndexedDB kept as one. It is not sent again, and may have
+        // run with the `{}`: the app is told, then it goes. The ones after it go on.
+        const error = new EmberError("bad_args", `Invalid arguments for ${record.fn}: ${why}; it was not sent again, and may have run before`, undefined, { outcome: "unknown" });
+        void Promise.resolve()
+          .then(() => void this.options.onRestoredMutationResult?.(record, { ok: false, error }))
+          .catch((e: unknown) => this.report(new EmberError("listener_failed", `onRestoredMutationResult: ${(e as Error)?.message ?? String(e)}`), { shard: record.shard }))
+          .then(() => this.storage.remove(record.mid))
+          .catch(() => undefined);
+        continue;
+      }
       // Plugins: the stored args are the wire's; the update runs with what `restoredArgs` makes of them (or not at all).
       const px = this.px;
       const opt = px?.restoredArgs ? px.restoredArgs(record.args, { kind: "mutation", fn: record.fn, shard: record.shard }) : record.args;
@@ -2115,12 +2127,24 @@ export class EmberClient {
 
   // ---------------------------------------------------------------------------------------------- queries
 
-  /** Rejects invalid args when the client knows the function's shape (`validate` option). */
-  private checkArgs(fn: string, args: Record<string, unknown>): void {
+  /**
+   * Rejects args that cannot be sent (`wireArgs`), before anything is stored or sent, and invalid ones when the client
+   * knows the function's shape (`validate` option). With a plugin that has `hook`, which may make values of them, the
+   * former is asked of what it gave.
+   */
+  private checkArgs(fn: string, args: Record<string, unknown>, hook?: "queryArgs" | "mutationArgs" | "actionArgs"): void {
+    if (!hook || !this.px?.[hook]) this.wireArgs(fn, args);
     const shape = this.options.validate?.[fn] as ObjectShape | undefined;
     if (!shape) return;
     const r = validate(shape, args);
     if (!r.ok) throw new EmberError("ValidationError", `Invalid arguments for ${fn}: ${r.path}: ${r.message}`, { path: r.path, issues: [{ path: r.path, message: r.message }] }, { outcome: "rejected" });
+  }
+
+  /** `args` as they are sent. Throws for a `Date`, a `Map`, a `Set`, an `ArrayBuffer`, a function: JSON would lose them. */
+  private wireArgs(fn: string, args: Record<string, unknown>): Record<string, unknown> {
+    const why = unencodable(args, "args");
+    if (why) throw new EmberError("bad_args", `Invalid arguments for ${fn}: ${why}`, undefined, { outcome: "rejected" });
+    return args;
   }
 
   /**
@@ -2169,7 +2193,7 @@ export class EmberClient {
   /** Plugins' `queryArgs` (the args as they are without plugins); the app's args are kept for `getAllQueries`. */
   private qArgs(a: Record<string, unknown>, fn: string, shard: string): Record<string, unknown> {
     if (!this.px?.queryArgs) return a;
-    const w = this.px.queryArgs(a, { kind: "query", fn, shard });
+    const w = this.wireArgs(fn, this.px.queryArgs(a, { kind: "query", fn, shard }));
     if (w !== a) (this.app ??= new WeakMap()).set(w, a);
     return w;
   }
@@ -2263,7 +2287,7 @@ export class EmberClient {
     const shard = this.shardOf(opts, ref, a);
     const fn = getFunctionName(ref);
     try {
-      this.checkArgs(fn, a);
+      this.checkArgs(fn, a, "queryArgs");
       a = this.qArgs(a, fn, shard);
     } catch (e) {
       const snap = snapOf("error", undefined, plugErr(e)) as QuerySnapshot<Q["_returnType"]>;
@@ -2318,7 +2342,7 @@ export class EmberClient {
     const withOpts = (paginationOpts: Record<string, unknown>) => this.qArgs({ ...a, paginationOpts }, fn, shard);
     try {
       const first = { numItems: opts.initialNumItems, cursor: null };
-      this.checkArgs(fn, { ...a, paginationOpts: first });
+      this.checkArgs(fn, { ...a, paginationOpts: first }, "queryArgs");
       withOpts(first);
     } catch (e) {
       return plugErr(e);
@@ -2789,7 +2813,7 @@ export class EmberClient {
     const [args, opts] = rest as unknown as [Q["_args"] | undefined, ShardOptions | undefined];
     const fn = getFunctionName(ref);
     let a = toArgs(args);
-    this.checkArgs(fn, a);
+    this.checkArgs(fn, a, "queryArgs");
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
     // As a subscription sends and keys them (plugins' `queryArgs`). The value stays the wire's: `hydrate` hands it
@@ -3004,7 +3028,7 @@ export class EmberClient {
     const [args, opts] = rest as unknown as [Q["_args"] | undefined, QueryOptions | undefined];
     const fn = getFunctionName(ref);
     let a = toArgs(args);
-    this.checkArgs(fn, a);
+    this.checkArgs(fn, a, "queryArgs");
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
     a = this.qArgs(a, fn, shard);
@@ -3293,7 +3317,7 @@ export class EmberClient {
     if (this.closed) return Promise.reject(new EmberError("closed", "client closed"));
     let shard: string;
     try {
-      this.checkArgs(getFunctionName(ref), a);
+      this.checkArgs(getFunctionName(ref), a, "mutationArgs");
       shard = this.shardOf(opts, ref, a);
     } catch (e) {
       return Promise.reject(e);
@@ -3377,11 +3401,12 @@ export class EmberClient {
     const [args, opts] = rest as unknown as [A["_args"] | undefined, ShardOptions | undefined];
     const by = this.asker();
     const a = toArgs(args);
-    this.checkArgs(getFunctionName(ref), a);
+    const fn = getFunctionName(ref);
+    this.checkArgs(fn, a, "actionArgs");
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
-    const fn = getFunctionName(ref);
-    return (await this.out("action", fn, shard, await this.http("action", fn, this.px?.actionArgs?.(a, { kind: "action", fn, shard }) ?? a, shard, by))) as A["_returnType"];
+    const px = this.px;
+    return (await this.out("action", fn, shard, await this.http("action", fn, px?.actionArgs ? this.wireArgs(fn, px.actionArgs(a, { kind: "action", fn, shard }) ?? a) : a, shard, by))) as A["_returnType"];
   }
 
   // ---------------------------------------------------------------------------------------------- optimistic view
@@ -4493,7 +4518,8 @@ export class EmberClient {
           const sub = conn.qids.get(String(c.qid));
           if (!sub) continue;
           // (What is on the screen stays until the new source answers, and is kept up to date.)
-          if (this.foreign(conn) && (!sub.confirmed || sub.error)) {
+          // (A diff after an error is from a value that this client never got: the whole one, again.)
+          if (sub.error ? c.diff || c.vdiff || this.foreign(conn) : !sub.confirmed && this.foreign(conn)) {
             this.subAgain(conn, sub);
             continue;
           }
