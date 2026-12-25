@@ -44,8 +44,10 @@ interface Call {
 interface Era {
   /** Who its source first said it is: whose the calls before that are. */
   first?: string;
-  /** Who it said last. */
-  now?: string;
+  /** Everyone it said, in order: its last answer may still be on its way when an earlier one gets to the client. */
+  said: string[];
+  /** Which of them the client knows of. It goes forward only. */
+  heard: number;
 }
 
 async function walk(seed: number): Promise<string[]> {
@@ -70,7 +72,7 @@ async function walk(seed: number): Promise<string[]> {
   });
 
   let n = 0;
-  let era: Era = { first: NOBODY, now: NOBODY };
+  let era: Era = { first: NOBODY, said: [NOBODY], heard: 0 };
   /** Undefined until the client knows it. */
   let user: string | undefined = NOBODY;
   /** Who was signed in last, as far as the client knows, and what the keys showed (whose) when that ended. */
@@ -109,16 +111,19 @@ async function walk(seed: number): Promise<string[]> {
   /** From when on the client knows the source's answer (only the moment is the client's word, not who it is). */
   const heard = () => {
     const { token, tokenKnown } = c as unknown as { token: string | null; tokenKnown: boolean };
-    if (user === era.now || !tokenKnown || (token ? read(token).sub : NOBODY) !== era.now) return;
+    if (!tokenKnown) return;
+    const at = era.said.indexOf(token ? read(token).sub : NOBODY, Math.max(era.heard, 0));
+    if (at < 0 || at === era.heard) return;
+    era.heard = at;
     if (user !== undefined) snapshot();
-    user = era.now;
+    user = era.said[at];
     if (before === NOBODY) for (const k of subs.keys()) fromNobody.add(k);
   };
   const leave = () => {
     heard();
     if (user !== undefined) snapshot();
     user = undefined;
-    era = {};
+    era = { said: [], heard: -1 };
   };
 
   /** What the sources answer now, by generation. */
@@ -135,7 +140,7 @@ async function walk(seed: number): Promise<string[]> {
       if (failures-- > 0) throw new Error("no network");
       if (token && (o?.fresh || revoked.has(token))) token = kinds[kind]({ sub: who, n: ++n });
       own.first ??= who;
-      own.now = who;
+      if (own.said.at(-1) !== who) own.said.push(who);
       return token;
     };
     speak = () => {
@@ -191,7 +196,7 @@ async function walk(seed: number): Promise<string[]> {
       () => {
         log.push("clearAuth");
         leave();
-        era.first = era.now = NOBODY;
+        era = { first: NOBODY, said: [NOBODY], heard: 0 };
         speak = () => {};
         c.clearAuth();
         user = NOBODY;
@@ -247,9 +252,9 @@ async function walk(seed: number): Promise<string[]> {
           (v) => {
             const got = whose(v)!;
             // (Signed out, the source is asked once more: a user it has by then may be the answer's.)
-            if (as === NOBODY && got === asked.now) return;
-            // (A source that fails: the query goes out signed out.)
-            if (as !== undefined ? got !== as : got !== asked.first && got !== NOBODY) bad(`a query asked as ${as ?? `who the source says (${asked.first})`} answered as ${got}`);
+            if (as === NOBODY && got === asked.said.at(-1)) return;
+            // (A source that fails: the query goes out signed out. One that says someone else before it went: as them.)
+            if (as !== undefined ? got !== as : !asked.said.includes(got) && got !== NOBODY) bad(`a query asked as ${as ?? `who the source says (${asked.said.join()})`} answered as ${got}`);
           },
           () => {},
         );
@@ -298,7 +303,8 @@ async function walk(seed: number): Promise<string[]> {
           rooms.delete(i);
           ch.leave();
         } else if (what === "setState") ch.setState(int(9));
-        else if (ch.publish(w.getSnapshot().status === "refused" ? NOBODY : (user ?? "?")) && user === undefined) bad(`room ${i} took a message while the new source is asked`);
+        // (Refused: as nobody, or as before under the older token. The list says which.)
+        else if (ch.publish(w.getSnapshot().status === "refused" ? (listOf(ch) ?? NOBODY) : (user ?? "?")) && user === undefined) bad(`room ${i} took a message while the new source is asked`);
       },
     ],
     commit: [2, () => void s.mutateDirect(SHARD, "messages:send", { id: -1 })],

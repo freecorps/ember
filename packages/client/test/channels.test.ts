@@ -653,6 +653,45 @@ describe("client.channel()", () => {
       });
     });
 
+    it("a refused channel asked for again and left before the answer: the shard does not keep it", async () => {
+      let open = false;
+      const s = server({ ephemeral: { authorize: () => open } });
+      const a = client(s, "user:ana");
+      const ch = a.channel("room:1");
+      await until(() => ch.status() === "refused");
+      const ws = s.open("org:acme")[0]!;
+      open = true;
+      ws.hold();
+      a.signIn("user:ana");
+      await until(() => sent(s, "join").length === 2);
+      expect(ch.status()).toBe("refused");
+      ch.leave();
+      await tick(5);
+      expect([...ws.chans.keys()]).toEqual([]);
+    });
+
+    it("a channel opened as the socket goes: one next socket, and what is asked on it while its token is renewed is answered", async () => {
+      let n = 0;
+      const auth = async (o?: { fresh?: boolean }) => {
+        if (o?.fresh) await tick(80); // longer than the backoff
+        return o?.fresh || !n ? `user:ana:${++n}` : `user:ana:${n}`;
+      };
+      const s = server({ verify: (t) => ({ subject: t.split(":")[1]!, exp: 4_000_000_000 }) });
+      const a = client(s, null, { auth, backoff: { initialMs: 60 }, random: () => 0 });
+      const ch = a.channel("room:1");
+      await until(() => ch.status() === "joined");
+      let second: ReturnType<EmberClient["channel"]> | undefined;
+      ch.onChange(() => void (ch.status() === "connecting" && (second ??= a.channel("room:2"))));
+      s.open("org:acme")[0]!.drop();
+      await until(() => second?.status() === "joined");
+      s.revokeSockets();
+      await tick();
+      const me = unsafeRef<"query", Record<string, never>, string | null>("users:me");
+      a.subscribe(me, {}, {}, () => {});
+      await until(() => a.localQueryResult(me, {})?.value === "ana", 500);
+      expect(s.history).toHaveLength(2);
+    });
+
     it.each(["signs in", "signs out"])("someone %s: no channel of any shard gives the list before, or takes a message, once one is told", async (how) => {
       const s = server();
       const a = client(s, "user:ana");

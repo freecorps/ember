@@ -235,13 +235,13 @@ export class Channels {
     const set = this.byShard.get(e.shard);
     set?.delete(e);
     if (set && !set.size) this.byShard.delete(e.shard);
-    const was = e.status;
     e.status = "closed";
     e.self = null;
     e.asked = null;
     e.byId.clear();
     e.members = EMPTY;
-    if (sendLeave && (was === "joined" || was === "connecting") && this.host.ready(e.shard)?.ephemeral) this.host.send(e.shard, { t: "leave", ch: e.name });
+    // (A refused one too: a `join` sent again since may let it in yet.)
+    if (sendLeave && this.host.ready(e.shard)?.ephemeral) this.host.send(e.shard, { t: "leave", ch: e.name });
     this.notify(e);
     if (sendLeave) this.host.release(e.shard);
   }

@@ -3818,6 +3818,8 @@ export class EmberClient {
   }
 
   private scheduleRetry(conn: Conn): void {
+    // A listener told that the socket went (a channel's) asked for something, and the next one is opening already.
+    if (conn.ws) return;
     if (this.closed || !this.online || !this.needed(conn)) {
       conn.state = this.online ? "idle" : "offline";
       this.emitState();
