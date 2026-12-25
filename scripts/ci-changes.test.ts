@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { ROOT, detectChanges, readWorkspaces } from "./ci-changes.mjs";
-import { shardWorkspaces } from "./run-rest-tests.mjs";
+import { sharedReferences, shardWorkspaces } from "./run-rest-tests.mjs";
 
 const workspaces = readWorkspaces();
 
@@ -391,5 +391,13 @@ describe("cross-workspace path imports", () => {
       }
     }
     expect(missing).toEqual([]);
+  });
+
+  test("the projects that several rest workspaces build with tsgo -b are found, to be built once before them", () => {
+    const of = (...names: string[]) => sharedReferences(workspaces.filter((w) => names.includes(w.name)));
+    const refs = of("@freecorps/ember-example-chat", "@freecorps/ember-example-todo", "@freecorps/ember-values");
+    expect(refs).toEqual(["packages/client", "packages/offline", "packages/runtime", "packages/server"]);
+    // One of them alone has nobody to run into.
+    expect(of("@freecorps/ember-example-chat", "@freecorps/ember-values")).toEqual([]);
   });
 });
