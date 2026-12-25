@@ -106,7 +106,9 @@ import { collectFiles, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
 import { HarnessDirectory } from "./directory.ts";
-import { type HeldRunCtx, type HeldRunner, HeldRuns, RUN_HELD } from "./held-run.ts";
+import { type HeldKind, type HeldRunner, HeldRuns, RUN_ACTION, RUN_HELD } from "./held-run.ts";
+import { systemReader } from "./system-tables.ts";
+import { thrown } from "./thrown.ts";
 import { HarnessDue, type DueRow } from "./due.ts";
 
 export type { DueRow } from "./due.ts";
@@ -630,7 +632,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
 
   /** Rethrows engine errors as they would reach a client (code, data, kind). */
   const asClientError = (e: unknown): never => {
-    throw errorFromWire(sendableError(errorInfo(e)));
+    const sent = errorFromWire(sendableError(errorInfo(e)));
+    thrown.set(sent, thrown.get(e as object) ?? e);
+    throw sent;
   };
 
   /** Arguments as the function gets them: a copy, as over the wire. The test, or a job that is retried, uses its own again. */
@@ -1042,9 +1046,20 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       }
     };
 
-    /** `convexTest`'s `t.run`: `fn` and what it awaits are one mutation (held-run.ts). */
-    const runHeld = (fn: (ctx: HeldRunCtx) => unknown, opts?: Options): Promise<unknown> =>
-      runs.alone("t.run", async () => {
+    /** The answer of a function that the test wrote in the call, as one of the app's gets it: encoded, or refused. */
+    const inlineAnswer = (what: string, value: unknown): unknown => {
+      try {
+        return answer(value);
+      } catch (e) {
+        throw new Error(`The result of the function given to ${what} cannot be encoded: ${errorInfo(e).message}`);
+      }
+    };
+    /**
+     * `convexTest`'s `t.run` and the functions given to its `t.mutation` and `t.query`: `fn` and what it awaits are one
+     * mutation (held-run.ts). A query's ctx has nothing that writes.
+     */
+    const runHeld = (kind: HeldKind, fn: (ctx: never, args: never) => unknown, args: unknown, opts?: Options): Promise<unknown> =>
+      runs.alone(`t.${kind}`, async () => {
         const shard = opts?.shard ?? defaultShard;
         if (globalIndexes.fills(shard)) await filled(shard);
         const engine = engineOf(shard);
@@ -1067,20 +1082,40 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           type: "mutation",
           visibility: "internal",
           args: { kind: "object", fields: {} },
-          handler: (ctx: MutationCtx) => fn({ ...ctx, storage: { ...ctx.storage, store: files.store, get: files.get } }),
+          handler: (ctx: MutationCtx, given: unknown) => {
+            const system = systemReader({ scheduler: ctx.scheduler, driver: drivers.get(shard)! });
+            const { auth, now, meta, runQuery, scheduler, storage } = ctx;
+            const { get, query, normalizeId, aggregate, replicaStatus, sql } = ctx.db;
+            const own = {
+              run: () => ({ ...ctx, db: { ...ctx.db, system }, storage: { ...storage, store: files.store, get: files.get } }),
+              mutation: () => ({ ...ctx, db: { ...ctx.db, system } }),
+              query: () => ({
+                db: { get, query, normalizeId, aggregate, replicaStatus, sql, system },
+                auth,
+                now,
+                meta,
+                runQuery,
+                scheduler: { get: scheduler.get, list: scheduler.list },
+                storage: { getUrl: storage.getUrl, getMetadata: storage.getMetadata },
+              }),
+            }[kind]();
+            return fn(own as never, given as never);
+          },
         };
         db.exec("SAVEPOINT ember_run");
         try {
-          const r = await engine.runMutationHeld(inline as never, {}, auth);
+          const r = await engine.runMutationHeld(inline as never, sent(args), auth);
+          const value = kind === "run" ? r.value : inlineAnswer(`t.${kind}`, r.value);
           open = false;
           if (closed) throw new Error("emberTest: this harness was closed (t.close()) before t.run ended: nothing of the run was kept");
           db.exec("RELEASE ember_run");
           record(r.usage);
+          if (kind === "query") return value;
           logChanges(shard, r.changes);
           queue(shard, r.scheduled, r.cancelled);
           // As after an action's `ctx.storage.delete`: the shard's GC turn takes the object of a file the run deleted.
           if (r.files) collectFiles(drivers.get(shard)!, shard, bucket, now());
-          return r.value;
+          return value;
         } catch (e) {
           if (open && !closed) {
             db.exec("ROLLBACK TO ember_run");
@@ -1092,6 +1127,13 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           open = false;
         }
       });
+
+    /** A function given to `convexTest`'s `t.action`: with an internal action's ctx. */
+    const runGivenAction = async (fn: (ctx: never, args: never) => unknown, args: unknown, opts?: Options): Promise<unknown> => {
+      for (let w; (w = runs.wait("t.action")); ) await w;
+      const shard = opts?.shard ?? defaultShard;
+      return inlineAnswer("t.action", answerOf(await actionRun(async (own) => fn(own(actionCtx(shard)) as never, sent(args) as never))));
+    };
 
     const fetchRoute = async (path: string, init?: RequestInit): Promise<Response> => {
       for (let w; (w = runs.wait("t.fetch")); ) await w;
@@ -1139,7 +1181,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       _action: (name, args, shard) => runAction(name, args, shard, true),
       withIdentity: (id) => make(outsideIdentity({ ...id } as Identity)),
       run: (fn, opts) => tracked(() => runInline(fn, opts)),
-      [RUN_HELD]: (fn, opts) => tracked(() => runHeld(fn, opts)),
+      [RUN_HELD]: (kind, fn, args, opts) => tracked(() => runHeld(kind, fn, args, opts)),
+      [RUN_ACTION]: (fn, args, opts) => tracked(() => runGivenAction(fn, args, opts)),
       scheduled: () => [...jobs],
       async advance(ms) {
         if (external) throw new Error("advance(): this harness reads an outside clock (options.clock): move it, then runScheduled(id)");

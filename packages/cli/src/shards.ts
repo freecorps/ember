@@ -232,7 +232,8 @@ export interface ShardReport {
 
 /** A projection (runtime `ProjectionInspection`). `due`: when its row is sent next; `failing`: the readers are told that `map` fails. */
 type ShardProjection = { projection: string; version: number; rows: boolean; build: number; target: number; due: number | null; attempts: number; lastError: string | null; failing: boolean; importUntil?: number };
-type ShardIndex = { index: string; rows?: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null };
+/** `retried` and `lastFailure`: absent from an older runtime. */
+type ShardIndex = { index: string; rows?: boolean; build: number; target: number; waiting: number; since: number | null; failing: number; lastError: string | null; retried?: number; lastFailure?: { at: number; reason: string; bucket: number; error: string } | null };
 
 type RawInspection = {
   epoch: string;
@@ -315,7 +316,7 @@ export function formatShardReport(r: ShardReport): string {
     const o = l.outbox;
     if ((o.pending ?? 0) + (o.inFlight ?? 0) + (o.parked ?? 0)) out.push(`  outbox      ${o.pending ?? 0} pending, ${o.inFlight ?? 0} in flight, ${o.parked ?? 0} parked`);
     for (const g of l.globalIndexes)
-      out.push(`  index       ${g.index}: ${g.build === g.target && g.target ? "done" : g.target ? `not done with the build ${g.target}` : "this version names no build of it"}; ${g.waiting} waiting${g.since ? ` since ${when(g.since)}` : ""}${g.failing ? `; ${g.failing} index buckets fail: ${g.lastError ?? ""}` : g.lastError ? `; ${g.lastError}` : ""}`);
+      out.push(`  index       ${g.index}: ${g.build === g.target && g.target ? "done" : g.target ? `not done with the build ${g.target}` : "this version names no build of it"}; ${g.waiting} waiting${g.since ? ` since ${when(g.since)}` : ""}${g.failing ? `; ${g.failing} index buckets fail: ${g.lastError ?? ""}` : g.lastError ? `; ${g.lastError}` : ""}${g.retried ? `; ${g.retried} deliver${g.retried === 1 ? "y" : "ies"} needed more than one attempt` : ""}${g.lastFailure ? `; the last call that failed, ${when(g.lastFailure.at)}, bucket ${g.lastFailure.bucket}, ${g.lastFailure.reason}: ${g.lastFailure.error}` : ""}`);
     for (const p of l.projections)
       out.push(`  projection  ${p.projection}: ${p.build === p.target && p.target ? "done" : p.target ? `not done with the build ${p.target}` : "this version names no build of it"}; ${p.due === null ? (p.rows ? "its row is sent" : "no row") : p.attempts ? `failed ${p.attempts} time${p.attempts === 1 ? "" : "s"}${p.failing ? " (counted as failing)" : ""}, next at ${when(p.due)}: ${p.lastError ?? ""}` : `its row is due at ${when(p.due)}`}${p.importUntil ? `; an import holds it until its end, or until ${when(p.importUntil)}` : ""}`);
     out.push(`  bookmarks   ${l.bookmarks}${l.backfilling ? "; backfilling" : ""}`);
