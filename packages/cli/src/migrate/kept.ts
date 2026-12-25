@@ -79,7 +79,7 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
   };
   for (const e of starts) {
     const x = skipOuter(e);
-    if (!ts.isCallExpression(x) || isSettle(x) || a.promiseStatic(x) || a.classify(x).k !== "sync" || !held.always(x)) return `${at(x)} is not one call that always gives a Promise`;
+    if (!ts.isCallExpression(x) || (isSettle(x) && !isThen(x)) || a.promiseStatic(x) || a.classify(x).k !== "sync" || !held.always(x)) return `${at(x)} is not one call that always gives a Promise`;
     if (!started.isNext(e, [...ends, ...held.ends(e)])) return `${at(x)} is not waited for next`;
     const early = held.early(x);
     if (early) return `${at(early)} may fail before there is a Promise to keep`;
@@ -237,6 +237,8 @@ export function waitsForItself(a: Analysis, c: Cache): string | undefined {
   const back = comesBack(a, c, new Set(loads));
   return back && `a failure of what \`${c.name}\` loads is caught at ${held.placesOf(all)}, and ${back}, and the function ends with that, which no \`catch\` can have. Once synchronous the load would call itself until the stack is full, and the \`catch\` would go on with that error. Do not ask for an entry inside its own load: keep a \`Set\` of what is being loaded, and stop at one that is in it before you ask`;
 }
+/** `load(id).then((row) => …)`: one that goes on with what a load gave. (Not what gets its failure: `.catch(f)`, `.then(f, g)`.) */
+const isThen = (x: ts.CallExpression): boolean => (skipOuter(x.expression) as ts.PropertyAccessExpression).name.text === "then" && x.arguments.length === 1;
 /** Whether a function gives a Promise whatever it returns, or all that call it wait for that at once. */
 function isWaitedFor(a: Analysis, f: FnNode): boolean {
   if (isAsync(f)) return true;

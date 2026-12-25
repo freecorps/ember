@@ -158,6 +158,28 @@ describe("ember dev", () => {
     expect(await preflight()).toEqual([405, null]);
   });
 
+  it("the app's type errors come after its new version runs, and also when that version does not (#725)", async () => {
+    await session.idle();
+    const save = async (file: string, text: string | null) => {
+      const from = lines.length;
+      if (text === null) rmSync(join(dir, file));
+      else writeFileSync(join(dir, file), text);
+      await logged(/^(reloaded$|error: )/, from);
+      await session.idle();
+      return lines.slice(from).filter((l) => /^reloaded$|^error: |not assignable/.test(l));
+    };
+    const typeError = expect.stringMatching(/^warning: .*wrong\.ts:1:14 Type 'string' is not assignable to type 'number'\.$/);
+    expect(await save("ember/wrong.ts", `export const wrong: number = "x";\n`)).toEqual(["reloaded", typeError]);
+    const app = `import { defineApp, v } from "@freecorps/ember-server";\nexport default defineApp({ env: { NOT_SET: v.string() }, origins: (env) => [env.NOT_SET] });\n`;
+    expect(await save("ember/ember.config.ts", app)).toEqual([expect.stringMatching(/^error: defineApp\(\{ origins \}\)/), typeError]);
+    // A session that does not start says them too.
+    const said: string[] = [];
+    await expect(dev(loadProject(dir), { port: 0, persist: false, log: (l) => said.push(l) })).rejects.toThrow("NOT_SET");
+    expect(said.filter((l) => l.includes("not assignable"))).toEqual([typeError]);
+    await save("ember/ember.config.ts", null);
+    await save("ember/wrong.ts", null);
+  });
+
   it("idle() waits for a reload that is still in the watcher's debounce (#673)", async () => {
     const file = "saved-just-now.ts";
     const saved = new Promise<void>((r) => {

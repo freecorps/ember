@@ -13,7 +13,7 @@
 // is judged by started.ts alone.
 import ts from "typescript";
 import { forEachDirect, isAsync, isFnNode, isForOver, isSettle, keyOf, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
-import { dbTable } from "./db-call.ts";
+import { dbTable, dbTables } from "./db-call.ts";
 import { repeatable, type Cache } from "./caches.ts";
 import { isOwn, leftOut, notOneLoad, type Actor, type Asked, type Keys, type Other, type Start } from "./one-load.ts";
 
@@ -2558,7 +2558,7 @@ export class Held {
       if (segs?.[0] === "ctx") {
         const [, x, y] = segs;
         if (x === "db" && y !== undefined && segs.length === 3) {
-          if (DB_READS.has(y)) out.reads.add(this.tableOf(y, args));
+          if (DB_READS.has(y)) for (const t of dbTables(this.a.checker, y, args) ?? ["*"]) out.reads.add(t);
           else if (DB_WRITES.has(y)) write(this.tableOf(y, args));
         } else if (x === "db") out.reads.add("_system");
         else if (x === "storage") (y === "getUrl" || y === "getMetadata" ? out.reads : out.writes).add("_storage");

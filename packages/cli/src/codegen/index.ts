@@ -125,6 +125,8 @@ export interface CodegenResult {
   loaded: LoadedProject;
   /** What it was generated from (manifest.json `sources`): the hash and the files outside ember/ that were read. */
   sources?: SourcesStamp;
+  /** With `typeErrorsLater`: finds the type errors of the app's modules, as `warnings` would list them. Before the next codegen. */
+  typeErrors?: () => string[];
 }
 
 export interface CodegenOptions {
@@ -134,6 +136,8 @@ export interface CodegenOptions {
   check?: boolean;
   /** Fail on `any`/`unknown` return types and on errors a function throws without declaring them. */
   strict?: boolean;
+  /** The type errors of the app's modules are not in `warnings`: the caller asks for them (`typeErrors`), and reports them. */
+  typeErrorsLater?: boolean;
 }
 
 /** Writes only when the content changed (keeps editors and tsc watchers quiet). */
@@ -281,11 +285,10 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
     api = nextApi;
     types = nextTypes;
   }
-  // Type errors of the pass that settled (it checked the modules against the final api.d.ts).
-  const diagnostics = oracle.diagnostics();
   if (!converged) warnings.push(`return types did not settle after ${MAX_ITERATIONS} passes (functions returning each other's results?): add \`returns:\` validators`);
   (opts.strict ? errors : warnings).push(...crashes);
-  for (const d of diagnostics) warnings.push(d);
+  // (Their place among the warnings: they are looked for last, once the files are written.)
+  const typeErrorsAt = warnings.length;
 
   // Final errors per function (declared ∪ inferred), with the contract checks.
   for (const f of manifest.functions) {
@@ -361,7 +364,10 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
       if (onDisk(name) !== text) stale.push(name);
     } else writeIfChanged(out, name, text, written);
   }
-  return { manifest, schema, written, warnings, errors, stale, contracts: rendered.contracts, loaded, sources };
+  // 6. Type errors of the pass that settled (it checked the modules against the final api.d.ts). Only warnings: nothing waits.
+  const typeErrors = () => oracle.diagnostics();
+  if (!opts.typeErrorsLater) warnings.splice(typeErrorsAt, 0, ...typeErrors());
+  return { manifest, schema, written, warnings, errors, stale, contracts: rendered.contracts, loaded, sources, ...(opts.typeErrorsLater ? { typeErrors } : {}) };
 }
 
 /** Warnings for the `.e2ee()` tables without the epoch guard in `ember/triggers.ts` (a `user` scope has no epochs to check). */

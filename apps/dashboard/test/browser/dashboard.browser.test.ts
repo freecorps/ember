@@ -1420,6 +1420,42 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     await r.close();
   });
 
+  it("replication in the pull layout (#812): the shards that cannot apply, how many, since when and why; unknown is never shown as fine", async () => {
+    const now = Date.now();
+    const shard = (o: Record<string, unknown>) => ({ error: { code: "ValidationError", message: `refused ${XSS}` }, since: now - 3 * 3_600_000, at: now - 60_000, failures: 14, held: { tl: [1, "a"], seq: 70 }, wants: { tl: [2, "b"], seq: 77 }, nextAt: now + 3_600_000, ...o });
+    const at = async (v: unknown) => {
+      prod.failing(v);
+      const { page, problems, close } = await open("#/p/chat/prod/replication");
+      const panel = page.locator('section[aria-labelledby="source-global:main"]');
+      await panel.getByText("The shards fetch their changes from R2").waitFor();
+      return { page, panel, end: async () => (expect(problems).toEqual([]), close()) };
+    };
+    try {
+      let s = await at({ count: 1000, more: true, shards: [shard({ shard: "org:bad" }), shard({ shard: "org:new", held: null, nextAt: null, since: now - 60_000 })] });
+      await s.panel.getByText("1,000 or more shards cannot apply the replicated changes").waitFor();
+      const table = s.page.getByRole("table", { name: "Shards that cannot apply" });
+      const bad = await table.locator("tr", { hasText: "org:bad" }).textContent();
+      expect(bad).toContain("70 / 77 of a new lineage");
+      expect(bad).toContain(`ValidationError: refused ${XSS}`);
+      expect(bad).toContain("3h");
+      expect(await table.locator("tr", { hasText: "org:new" }).textContent()).toMatch(/no copy \/ 77.*at its next check/);
+      expect(await s.page.locator("main img").count()).toBe(0);
+      await s.panel.getByText("The 2 listed are not all of them.").waitFor();
+      await shot(s.page, "replication-pull");
+      await s.end();
+      s = await at({ count: 0, more: false, shards: [] });
+      await s.panel.getByText("No shard reports that it cannot apply its changes.").waitFor();
+      expect(await s.panel.getByRole("alert").count()).toBe(0);
+      await s.end();
+      s = await at({ error: "replicated tables: R2 did not answer" });
+      await s.panel.getByRole("alert").getByText("Unknown whether every shard can apply its changes").waitFor();
+      expect(await s.panel.getByText("No shard reports").count()).toBe(0);
+      await s.end();
+    } finally {
+      prod.failing(null);
+    }
+  });
+
   it("replication at N Auth shards (#217 c5b2): one panel per Auth shard with its tables, a silent shard reported, a resync sent to `auth`", async () => {
     prod.authShards(true);
     try {

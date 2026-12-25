@@ -37,6 +37,8 @@ export interface MixedBy {
   asksOf(t: ts.Type): ReadonlyArray<readonly string[] | "any">;
   /** The names that what is written at `o` has; `"any"`: it goes by another type. */
   namesOf(o: ts.Node): ReadonlySet<string> | "any";
+  /** It is said to be of another type too (`new Own() as unknown as Client`). */
+  isCast(o: ts.Node): boolean;
   /** Whether a value may be of both types. */
   isOne(a: ts.Type, b: ts.Type): boolean;
   isOpen(t: ts.Type): boolean;
@@ -63,7 +65,7 @@ export class MixedIn {
   private readonly ofMember = new Map<ts.Node, Set<Mix>>();
   private readonly ofMade = new Map<ts.Node, Set<Mix>>();
   /** Of those that say what they are by a type: all, those that ask for nothing, and by one of the names that each asks for. */
-  private readonly typed = new Set<Mix>();
+  private readonly typed = new Map<ts.Type, Set<Mix>>();
   private readonly asksNothing = new Set<Mix>();
   private readonly ofName = new Map<string, Map<string, Asks>>();
   private readonly classes = new Map<ts.Node, Set<ts.ClassLikeDeclaration>>();
@@ -171,8 +173,9 @@ export class MixedIn {
     const addAll = (all: Iterable<Mix>): void => {
       for (const n of all) out.add(n);
     };
-    if (names === "any") addAll(this.typed);
-    else {
+    if (names === "any" || this.by.isCast(o)) {
+      for (const [t, all] of this.typed) if (this.by.mayBe(o, t)) addAll(all);
+    } else {
       addAll(this.asksNothing);
       for (const name of names) for (const x of this.ofName.get(name)?.values() ?? []) if (x.names.every((y) => names.has(y))) for (const { n } of x.by) out.add(n);
     }
@@ -202,7 +205,7 @@ export class MixedIn {
         add(this.ofMade, made, x.n);
         continue;
       }
-      this.typed.add(x.n);
+      add(this.typed, t, x.n);
       for (const names of this.by.asksOf(t)) {
         if (names === "any" || !names.length) this.asksNothing.add(x.n);
         else {

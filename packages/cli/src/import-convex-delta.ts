@@ -24,6 +24,7 @@ import { DatabaseSync } from "node:sqlite";
 import { encodeJson } from "@freecorps/ember-values";
 import { convexTableNumber, type ForeignIds, type ImportDoc, type SchemaManifest } from "@freecorps/ember-server";
 import type { Project } from "./config.ts";
+import { onlyRun } from "./import-files.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { AdminClient, finishImport, isCopy, loadImport, makePipeline, refuseCopies, type ImportTarget, type Routed, type RouteStore } from "./import-convex.ts";
 import { checkCredentialUrl } from "./secure-url.ts";
@@ -333,7 +334,14 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
   const dir = join(o.project.stateDir, "import");
   mkdirSync(dir, { recursive: true });
   const stateFile = join(dir, `convex-stream-${createHash("sha256").update(`${o.deployment}\n${o.target.url}`).digest("hex").slice(0, 16)}.sqlite`);
-  const db = new DatabaseSync(stateFile);
+  const release = onlyRun(stateFile.slice(0, -".sqlite".length), `this import (${o.deployment} into ${o.target.url})`);
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(stateFile);
+  } catch (e) {
+    release();
+    throw e;
+  }
   try {
     // Two transactions for each page, whose ids are all over the file: appended to a log (synced at each commit, as without one) and not
     // written in place, and the pages of a large table kept in memory.
@@ -647,5 +655,6 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
     return report;
   } finally {
     db.close();
+    release();
   }
 }

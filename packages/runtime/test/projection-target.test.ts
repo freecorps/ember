@@ -58,7 +58,10 @@ const restart = async (name = HUB) => {
   await shardStub(name).inspect();
   await evictDurableObject(shardStub(name));
 };
+/** The tenants of this test. */
+const wrote = new Set<string>();
 const run = async (name: string, fn = "put", args: object = { amount: 1 }) => {
+  wrote.add(name);
   const r = await shardStub(name).mutation(name, `t:${fn}`, args, null);
   if (!r.ok) throw new Error(`${r.error.code}: ${r.error.message}`);
 };
@@ -106,8 +109,11 @@ beforeEach(async () => {
   deploy(projection(`hop${names++}`));
   await restart();
 });
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
+  // A tenant that wakes late sends what it has under the projection deployed by then, the next test's: it has nothing any more.
+  for (const name of wrote) await runInDurableObject(shardStub(name), (_i, s) => (s.storage.sql.exec("DELETE FROM orders"), s.storage.deleteAlarm()));
+  wrote.clear();
   dirTest.layout = undefined;
   vars.EMBER_GIDX = undefined;
   setEmberConfig(config);
