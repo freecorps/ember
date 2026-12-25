@@ -1,8 +1,12 @@
 // What goes on beside a hash that becomes synchronous, though the call that started it is over, or does not say so (#722): what an
 // awaited call leaves behind, an object that has another name, a callback that gives a value, a member that came by a spread, a file
 // outside of the app, a constructor, a tag, a `toString`, a handler, a getter by `Object.defineProperty`.
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
+import { migrateConvex } from "../src/migrate/index.ts";
+import { convexGenerated } from "./convex-oracle.ts";
+import { TMP } from "./helpers.ts";
 import { app, compare, HEAD } from "./migrate-app.ts";
 import { migrateFiles } from "./migrate-oracle.ts";
 import { missedNames } from "./references-check.ts";
@@ -189,7 +193,8 @@ interface Desk { db: { rows: object[]; insert(row: object): Promise<number>; siz
 const desk: Desk = { db: { rows: [], insert: async (row: object) => { await null; return desk.db.rows.push(row); }, size: () => desk.db.rows.length }, name: "main" };
 const KINDS = new Map<string, (x: { at: string }) => unknown>([["a", mark]]); const EACH = new Map<string, (f: () => unknown) => unknown>([["a", (f) => f()]]); void KINDS.size; void EACH.size;
 const stamped = ${head}(desk: Desk, by: string): ${type} => {
-  const db = desk.db;
+  const rows: object[] = []; const put = async (row: object) => { await null; return rows.push(row); }; const size = () => rows.length;
+  const db = { rows, insert: put, size };
   const insert = (async (row: object) => { if (!by) return await db.insert(row); ${insert} }) as Desk["db"]["insert"];
   ${body}
   const wrapped = new Proxy(db, { get(target, property, receiver) { ${get} if (property === "insert") return insert; const value = Reflect.get(target, property, receiver); ${last} } });
@@ -209,13 +214,13 @@ const STAMPED: readonly Row[] = [
   ["it is async", STAMP({ head: "async ", type: "Promise<Desk>" })],
   ["a read of what it gives starts one", STAMP({ get: "void mark(shelf);", use: "marked.db.size();" })],
   ["the closure is started after it", STAMP({ insert: "await mark(shelf); return 1;", use: "void marked.db.insert({});" })],
-  ["it is given another's", STAMP().replace(`stamped(desk, "ana")`, `stamped(stamped(desk, "ana"), "bo")`)],
 ];
 const STAMPED_NONE: readonly Row[] = [
   ["it only makes them", STAMP(), TOOLS],
   ["it asks what the value is before", STAMP({ last: `if (typeof value !== "function") return value; return value.bind(target);` })],
   ["it calls one that is over with it", STAMP({ body: `const sized = () => ["a", "b"].map((x) => x.length).length; if (sized() > 5) throw new Error("many");` })],
   ["beside a call that is waited for later", STAMP({ use: "" }).replace(`const marked = stamped(desk, "ana");`, `const card = { at: "x" }; const p = (async () => { await null; return card.at; })(); const marked = stamped(desk, "ana"); await p;`)],
+  ["it is given another's", STAMP().replace(`stamped(desk, "ana")`, `stamped(stamped(desk, "ana"), "bo")`)],
 ];
 /**
  * Two caches by id, whose `rows.get(id)` is of a type that the caller gives: nothing says there that it is no Promise. `labelOf` calls the
@@ -485,7 +490,6 @@ const PLAIN_NONE: readonly Row[] = [
   ...KICK("beside a member of another that has no `this`", `const from = { size_I: () => shelf.at.length }; const kick = () => { const own = { size_I: from.size_I, now: Date.now, ${OVER} }; return own.size_I(); };`),
   ...KICK("beside one that is put there later, and has no `this`", `const kick = () => { const own: { go_I?: () => Promise<void>; size_I?: () => number } = {}; own.go_I = async () => { await null; shelf.at = "never"; }; own.size_I = () => 2; return own; };`),
   ...KICK("beside an object that has methods of its own", `class Dock_I { n = 1; size_I() { return this.n; } } const dock = new Dock_I(); const kick = () => { const own = { dock, ${OVER} }; return own.dock.size_I(); };`),
-  ...KICK("beside what is spread, or nothing", `const kick = () => { const own = { ...(shelf.at ? { n_I: 1 } : {}), ${OVER} }; return own; };`),
   ...KICK("a `Proxy` gives it for one name", `const kick = () => { const later_I = async () => { await null; shelf.at = "never"; }; const base = { n_I: 1, size_I: () => 2 }; const own: any = new Proxy(base, { get(t, k, r) { if (k === "later_I") return later_I; const v = Reflect.get(t, k, r); return typeof v === "function" ? v.bind(t) : v; } }); return { own }; };`),
   ...KICK("a `Proxy` gives it for one name, by an arrow function", `const kick = () => { const later_I = async () => { await null; shelf.at = "never"; }; return { own: new Proxy({ n_I: 1 }, { get: (t, k) => { if (k === "later_I") { return later_I; } return Reflect.get(t, k, t); } }) }; };`),
   ...KICK("under a name by a text", `const kick = () => ({ n: 1, "later"() { return mark(shelf); } }) as { n: number };`),
@@ -561,12 +565,53 @@ const SEEN: readonly Row[] = [
   ...KICK("it is under a name that is not known", `${TOUR} const kick = () => { const k: string = "tour_I"; const own: any = { ..._ctx, [k]: ${LATE} }; (tourOf(own) as any)(); return 1; };`),
   ...KICK("a type under another name that has a function", `const kick = () => { const own: any = { ..._ctx }; own.f_I = ${LATE}; own.tour_I = { go: own.f_I }; const t = (own as { tour_I: { go: () => void } }).tour_I; t.go(); return 1; };`),
 ];
+/** `base` is copied, and `pre` gave it a `then` with a `this`: in ways that no list of what sees it has, so what is not on the list is not seen. */
+const BASED = (what: string, base: string, pre: string): Row[] =>
+  KICK(what, `const raw = { n: 1, "then"(r: any) { (this as any).f_I?.(); r(1); } }; ${pre} const kick = () => ({ ...(${base}), f_I: ${LATE} }) as unknown as { n: number };`);
+const N1 = "{ n: number }";
+/** (The last three start nothing that goes on: an item there is one too many, and the list is short on purpose.) */
+const NOT_SEEN: readonly Row[] = [
+  ...BASED("what is spread hides a member, by a cast", "c2.base", `const hid = { m: 1, base: raw } as { m: number }; const c2 = { base: { n: 1 }, ...hid };`),
+  ...BASED("what is spread hides a member, by its type", "c2.base", `const h0 = { m: 1, base: raw }; const hid: { m: number } = h0; const c2 = { base: { n: 1 }, ...hid };`),
+  ...BASED("what is spread may have a member", "c2.base", `const pick = (): { m: number } | { base: ${N1} } => ({ base: raw }); const c2 = { base: { n: 1 } as ${N1}, ...pick() };`),
+  ...KICK("what is spread is of a type that the caller gives", `const raw = { n: 1, "then"(r: any) { (this as any).f_I?.(); r(1); } }; const wrap = <T extends object>(o: T) => { const c2 = { base: { n: 1 } as ${N1}, ...o }; return { ...c2.base, f_I: ${LATE} }; }; const kick = () => wrap({ base: raw }) as ${N1};`),
+  ...KICK("what is spread has more than its type says", `const raw = { n: 1, "then"(r: any) { (this as any).f_I?.(); r(1); } }; const h0 = { m: 1, base: raw }; const wrap = (o: { m: number }) => { const c2 = { base: { n: 1 } as ${N1}, ...o }; return { ...c2.base, f_I: ${LATE} }; }; const kick = () => wrap(h0) as ${N1};`),
+  ...BASED("a method puts another there", "c2.base", `const c2: { base: ${N1}; fill_I(): void } = { base: { n: 1 }, fill_I() { this.base = raw; } }; c2.fill_I();`),
+  ...BASED("a method gives the object", "c2.base", `const c2 = { base: { n: 1 } as ${N1}, self_I() { return this; } }; (c2.self_I() as any).base.then = ${PUT_THEN};`),
+  ...BASED("a method gives the member", "c2.base", `const c2 = { base: { n: 1 } as ${N1}, its_I() { return this.base; } }; (c2.its_I() as any).then = ${PUT_THEN};`),
+  ...BASED("a copy has the same member", "c2.base", `const c2 = { base: { n: 1 } as ${N1} }; const c3 = { ...c2 }; (c3.base as any).then = ${PUT_THEN};`),
+  ...BASED("a `Proxy` puts it there", "base", `const base: ${N1} = { n: 1 }; const p: any = new Proxy(base, {}); p.then = ${PUT_THEN};`),
+  ...BASED("a method is another later", "o.mk_I()", `const o = { mk_I(): ${N1} { return { n: 1 }; } }; o.mk_I = () => raw;`),
+  ...BASED("a method is another by `Object.assign`", "o.mk_I()", `const o = { mk_I: (): ${N1} => ({ n: 1 }) }; Object.assign(o, { mk_I: () => raw });`),
+  ...BASED("a method is that of another class", "h.mk_I()", `class A1_I { mk_I(): ${N1} { return { n: 1 }; } } class B1_I extends A1_I { override mk_I(): ${N1} { return raw; } } const h: A1_I = new B1_I();`),
+  ...KICK("a member is what a method gives, which is another later", STOPS(`const own = { f_I: ${LATE}, go_I: o.mk_I() }; own.go_I();`, "const o = { mk_I: () => () => {} }; o.mk_I = () => (function (this: any) { c.signal.onabort = this.f_I; });")),
+  ...([
+    ["what it is given is given back", `const same = <X,>(x: X): X => x; (same(_ctx) as any).then = T;`],
+    ["it is put in a variable", `let o: any; o = _ctx; o.then = T;`],
+    ["it is put in a variable that has none", `let o: any = null; o ??= _ctx; o.then = T;`],
+    ["it is one of two", `const o: any = shelf.at ? _ctx : null; o.then = T;`],
+    ["it is there, or another", `const o: any = _ctx ?? {}; o.then = T;`],
+    ["it is awaited", `const o: any = await _ctx; o.then = T;`],
+    ["it is in a list", `const [o] = [_ctx] as any[]; o.then = T;`],
+    ["it is gone over", `for (const o of [_ctx] as any[]) o.then = T;`],
+    ["a function has it", `const c2 = () => _ctx; (c2() as any).then = T;`],
+    ["it is put in an object", `const box: any = {}; box.x = _ctx; box.x.then = T;`],
+    ["it is put in one of a class", `class Bx_I { x: any; } const b = new Bx_I(); b.x = _ctx; b.x.then = T;`],
+    ["it is written in an object", `const box: any = { x: _ctx }; box.x.then = T;`],
+    ["a constructor has it", `class By_I { constructor(readonly x: any) {} } new By_I(_ctx).x.then = T;`],
+    ["a list gets it", `const kept: any[] = []; kept.push(_ctx); kept[0].then = T;`],
+    ["a list of any type gets it", `const kept: any = []; kept.push(_ctx); kept[0].then = T;`],
+    ["a function of the language gives it back", `(Object(_ctx) as any).then = T;`],
+  ] as const).flatMap(([what, pre]) => BASED(`the \`ctx\`: ${what}`, "_ctx", pre.replaceAll("T;", `${PUT_THEN};`))),
+  ...BASED("an object that is put on the `ctx`", "x2.base", `const fit = (x: ActionCtx & { base?: ${N1} }) => { x.base = raw; }; fit(_ctx); const x2 = _ctx as ActionCtx & { base: ${N1} };`),
+  ...KICK("a handler's `ctx` got data", `const mark2 = (ctx: ActionCtx) => { (ctx as any).tour_I = { n: 1 }; (ctx as any).tour_I.n += 1; }; const kick = () => { mark2(_ctx); return { ..._ctx, ${OVER} }.later; };`),
+  ...KICK("a handler's `ctx` comes by a pattern", `const add = ({ ctx, by }: { ctx: ActionCtx; by: string }) => ({ ...ctx, by, ${OVER} }); const kick = () => add({ ctx: _ctx, by: "a" }).later;`),
+  ...KICK("beside what is spread, or nothing", `const kick = () => { const own = { ...(shelf.at ? { n_I: 1 } : {}), ${OVER} }; return own; };`),
+];
 const SEEN_NONE: readonly Row[] = [
   ...KICK("a handler's `ctx` is spread", `const kick = () => ({ ..._ctx, ${OVER} }).later;`),
   ...KICK("a handler's `ctx` is spread by a helper", `const add = <C extends ActionCtx>(ctx: C, by: string) => ({ ...ctx, by, ${OVER} }); const kick = () => add(_ctx, "a").later;`),
   ...KICK("a handler's `ctx` is spread by a helper of a helper", `const add = (ctx: ActionCtx, { by }: { by: string }) => ({ ...ctx, by, ${OVER} }); const to = (ctx: ActionCtx) => { const own = add(ctx, { by: "a" }); return own; }; const kick = () => to(_ctx).later;`),
-  ...KICK("a handler's `ctx` got data", `const mark2 = (ctx: ActionCtx) => { (ctx as any).tour_I = { n: 1 }; (ctx as any).tour_I.n += 1; }; const kick = () => { mark2(_ctx); return { ..._ctx, ${OVER} }.later; };`),
-  ...KICK("a handler's `ctx` comes by a pattern", `const add = ({ ctx, by }: { ctx: ActionCtx; by: string }) => ({ ...ctx, by, ${OVER} }); const kick = () => add({ ctx: _ctx, by: "a" }).later;`),
   ...KICK("a plain object is spread by a helper", `const add = (base: { n: number }) => ({ ...base, ${OVER} }); const kick = () => { const base = { n: 1 }; return add(base).later; };`),
   ...KICK("the key of a `WeakMap`", `const seen = new WeakMap<object, number>(); const kick = () => { const own = { ..._ctx, ${OVER} }; if (!seen.has(own)) seen.set(own, 1); const n = seen.get(own); seen.delete(own); return { n, later: own.later }; };`),
   ...KICK("the key of a `WeakMap`, in a helper", `const seen = new WeakMap<object, Map<string, number>>(); const seenOf = (ctx: object) => { const hit = seen.get(ctx); if (hit) return hit; const made = new Map<string, number>(); seen.set(ctx, made); return made; }; const kick = () => { const own = { ..._ctx, ${OVER} }; seenOf(own).set("a", 1); return { n: seenOf(own).size, later: own.later }; };`),
@@ -592,6 +637,7 @@ describe.each([
   ["plain", all("an object that has it", PLAIN, PLAIN_NONE)],
   ["found", all("a member whose function is not found", FOUND, FOUND_NONE)],
   ["seen", all("where it comes from", SEEN, SEEN_NONE)],
+  ["not seen", all("what is not on the list", NOT_SEEN, [])],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
@@ -612,6 +658,61 @@ describe.each([
     const items = a.r.findings.filter((f) => f.severity === "manual" && f.message.includes(`mutation add${i} `)).map((f) => f.message);
     expect(items).toEqual(isItem ? [expect.stringMatching(/is awaited \(b\.ts:\d+\) before .* is (read|changed), which /)] : []);
   });
+});
+
+/** With Convex's own types. */
+const typed = (files: Record<string, string>) => {
+  mkdirSync(TMP, { recursive: true });
+  const dir = mkdtempSync(join(TMP, "races-left-typed-"));
+  convexGenerated(dir);
+  for (const [f, text] of Object.entries(files)) writeFileSync(join(dir, "convex", f), text);
+  try {
+    return migrateConvex({ src: join(dir, "convex"), dryRun: true });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+/** A `ctx` whose `db` is guarded, and an object that another name of its module writes to. Each in an app of its own, as one write that is not found is one for all of it. */
+const GUARD = ({ insert = "await db.query(\"log\").first(); shelf.at = \"c\"; return await (db.insert as any)(table, { ...value, by });", pre = "", get = "" } = {}): string => `
+const memo = new WeakMap<object, Map<string, number>>();
+const memoOf = (ctx: MutationCtx) => { const hit = memo.get(ctx.db); if (hit) return hit; const made = new Map<string, number>(); memo.set(ctx.db, made); return made; };
+function guarded<C extends MutationCtx>(ctx: C, by: string, shelf: { at: string }): C {
+  const db = ctx.db; ${pre}
+  const insert = (async (table: string, value: object) => { ${insert} }) as MutationCtx["db"]["insert"];
+  const wrapped = new Proxy(db, { get(target, k, r) { ${get} if (k === "insert") return insert; const value = Reflect.get(target, k, r); return typeof value === "function" ? value.bind(target) : value; } });
+  return { ...ctx, db: wrapped };
+}
+async function note(ctx: MutationCtx, by: string) { memoOf(ctx).set(by, 1); await ctx.db.insert("log", { by }); }`;
+const USE_GUARD = `const own = guarded(ctx, "ana", shelf); await note(own, "bo");`;
+const LATER_B = `void (async () => { await null; shelf.at = "b"; })();`;
+const OWN_MODULE = (write: string): string => `export const base: { n: number } = { n: 1 }; const then = function (this: any, r: (n: number) => void) { this.f?.(); r(1); }; ${write}`;
+const USE_BASE = `const kick = () => ({ ...base, f: () => { ${LATER_B} } }) as unknown as { n: number }; kick();`;
+it.each([
+  ["a guarded `ctx`", GUARD(), USE_GUARD, false],
+  ["a guarded `ctx`, whose method leaves something behind", GUARD({ insert: `${LATER_B} return await (db.insert as any)(table, { ...value, by });` }), USE_GUARD.replace("await note", "void note"), true],
+  ["a guarded `ctx`, whose method is called and not waited for", GUARD(), `const own = guarded(ctx, "ana", shelf); void own.db.insert("log", { by: "bo" });`, true],
+  ["a `ctx` with a `runMutation` of the app", "", `const own = { ...ctx, runMutation: async () => { await null; shelf.at = "b"; return null; } } as unknown as MutationCtx; void own.runMutation(null as any, {});`, true],
+  ["a `runMutation` of the app, taken out of a `ctx`", "", `const own = { ...ctx, runMutation: async () => { await null; shelf.at = "b"; return null; } } as unknown as MutationCtx; const { runMutation } = own; void runMutation(null as any, {});`, true],
+  ["a `ctx` whose query is the app's", "", `const own = { ...ctx, db: { ...ctx.db, query: (n: string) => ({ first: async () => { await null; shelf.at = "b"; return n; } }) } } as unknown as MutationCtx; void own.db.query("log").first();`, true],
+  ["a `ctx` with another member of the app", "", `const own = { ...ctx, later: async () => { await null; shelf.at = "b"; } }; void own; void ctx.db.query("log").first();`, false],
+  ["a guarded `ctx`, of which a read starts something", GUARD({ get: LATER_B }), USE_GUARD, true],
+  ["a guarded `ctx`, whose `db` the app writes to", GUARD({ pre: `(db as any).query = () => { ${LATER_B} return { first: () => null }; };` }), USE_GUARD, true],
+  ["a guarded `ctx`, whose `db` the app writes to by the `ctx`", GUARD({ pre: `(ctx.db as any).query = () => { ${LATER_B} return { first: () => null }; };` }), USE_GUARD, true],
+  ["an object that nothing writes to", OWN_MODULE("void then;"), `const kick = () => ({ ...base, later: async () => { ${LATER_B} } }).later; kick();`, false],
+  ["an object that its module's own name writes to", OWN_MODULE("(me as any).base.then = then;"), USE_BASE, true],
+  ["an object that its module's own name writes to, by a key", OWN_MODULE(`for (const k of ["base"]) (me as any)[k].then = then;`), USE_BASE, true],
+  ["an object that all of its module's are gone over with", OWN_MODULE("export const fill = () => { for (const o of Object.values(me)) (o as any).then = then; };"), `fill(); ${USE_BASE}`, true],
+] as const)("where it comes from, in an app of its own: %s", (_, top, use, isItem) => {
+  const { findings } = typed({
+    "schema.ts": `import { defineSchema, defineTable } from "convex/server"; import { v } from "convex/values"; export default defineSchema({ log: defineTable({ by: v.string() }) });\n`,
+    "a.ts": `import { mutation, type MutationCtx } from "./_generated/server"; ${top.includes("me as any") || top.includes("(me)") ? `import * as me from "./a";` : ""}
+const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+${top}
+export const ask = mutation({ args: {}, handler: async (ctx) => { const shelf = { at: "a" }; ${use} const key = await hash("t"); const { at } = shelf; await fetch("https://books.example"); return key + at; } });\n`,
+  });
+  expect(findings.filter((f) => f.message.startsWith("mutation add ")).map((f) => f.message)).toEqual(isItem ? [expect.stringMatching(/is awaited \(a\.ts:\d+\) before .* is read, which /)] : []);
 });
 
 /** What is found to change it changes it; what is not found may. */

@@ -2,6 +2,7 @@
 // result, unless it was given a function, gives a Promise that nothing waits for, or does not say what it gives.
 import { beforeAll, describe, expect, it } from "vitest";
 import { app, compare, HEAD } from "./migrate-app.ts";
+import { migrateFiles } from "./migrate-oracle.ts";
 
 /** One of `node_modules`, with its types: a validator, and what goes on after it gave its result. */
 const DESK = {
@@ -115,8 +116,20 @@ const inputs_I = Object.fromEntries((Object.keys(FIELDS_I) as Name_I[]).map((n) 
 type InputOf_I<N extends Name_I> = Inputs_I[N] extends Type<infer T> ? T : never;
 function read_I<N extends Name_I>(name: N, input: unknown): InputOf_I<N> | null { const r = inputs_I[name].safeParse(input); return r.success ? (r.data as InputOf_I<N>) : null; }\n`;
 const READS = `const out: string[] = []; for (const [name, x] of [["book", { id: "x" }], ["loan", 3]] as Array<[Name_I, unknown]>) { const input = read_I(name, x); out.push(name + (input ? await hash(JSON.stringify(input)) : "")); } return out;`;
+/** Under any name, whatever it is, of objects that are made there. */
+const FILLS_ANY = `export const filled = (k: string, v: any) => { const a: any = {}; a[k] = v; const b: Record<string, unknown> = { ...a }; b[k] = v; const c = Object.fromEntries([["a", v]]); c[k] = v; const l: any[] = []; l[k as unknown as number] = v; return [a, b, c, l, { [k]: v }, ({ [k]: v }) as any]; };
+export const filledIn = (k: string, j: string, v: any) => { const a: Record<string, unknown> = { [k]: v }; for (const n of [j]) a[n] = v[n]; const by: Record<string, Record<string, unknown>> = {}; (by[k] ??= {})[j] = v[j]; return { ...a, by, [j]: v }; };
+export const filledBy = <T>(k: string, v: T) => { const a: Record<string, T> = {}; a[k] = v; return a; };
+export const named = (o: Record<string, string>, k: string, v: string) => { o[k] = v; };\n`;
 const GENERIC: readonly Row[] = [
   ["by a type parameter that extends their names", READS, READER],
+];
+const TABLES: readonly Row[] = [
+  ...GENERIC,
+  ["of an object that is written out", READS, READER.replace(/Object\.fromEntries\(.*\) as unknown as/, "{ book: d.object(FIELDS_I.book), loan: d.object(FIELDS_I.loan) } as unknown as")],
+  ["whose names are asked for", READS, `${READER}export const has_I = (k: string) => k in inputs_I || Object.keys(inputs_I).includes(k);\n`],
+  ["of what a text says", READS.replace('[["book", { id: "x" }], ["loan", 3]]', `JSON.parse('[["book", { "id": "x" }], ["loan", 3]]')`), READER],
+  ["of a list in two ways", READS, READER.replace("(n) => [n, d.object(FIELDS_I[n])]", `(n) => { if (n === "book") return [n, d.object(FIELDS_I.book)]; return [n, d.object(FIELDS_I[n])]; }`)],
 ];
 const RUNS = `const go_I = async (x: { at: string }) => { for (let i = 0; i < 4; i++) await null; x.at = "b"; }; const run_I = (x: { at: string }) => { void go_I(x); return 1; };`;
 const GENERIC_ON: readonly Row[] = [
@@ -158,6 +171,7 @@ describe.each<readonly [what: string, cases: ReadonlyArray<readonly [what: strin
   ["is over, as its arguments wait", ARGS, false, ""],
   ["may go on, though its arguments wait", ARGS_ON, true, ""],
   ["is found under a name", GENERIC, false, FILLS],
+  ["is found under a name, where the app writes under any", TABLES, false, FILLS_ANY],
   ["may be one of the app's under a name", GENERIC_ON, true, FILLS],
 ])("a package's function before a hash %s", (which, cases, isItem, more) => {
   let a: Awaited<ReturnType<typeof app>>;
@@ -173,4 +187,38 @@ describe.each<readonly [what: string, cases: ReadonlyArray<readonly [what: strin
     const items = a.r.findings.filter((f) => f.severity === "manual" && (f.message.includes(`mutation add${i} `) || f.message.includes(`mutation more${i} `))).map((f) => f.message);
     expect(items).toEqual(isItem ? [expect.stringMatching(/is awaited \(b\.ts:\d+\) before .* is read, which /)] : []);
   });
+});
+
+/** Each in an app of its own, as one write under any name is one for all of it. */
+const CARDS = `const FIELDS = { book: { at: d.string() }, loan: { at: d.string() } }; type Name = keyof typeof FIELDS; type Cards = { [K in Name]: Type<{ at: string }> }; const CARD = d.object(FIELDS.book);
+export const CARDS = Object.fromEntries((Object.keys(FIELDS) as Name[]).map((k) => [k, d.object(FIELDS[k])])) as Cards;
+function parsed<K extends Name>(k: K, x: unknown) { const r = CARDS[k].safeParse(x); return r.success ? r.data.at : null; }\n`;
+const ONE = `export const one = () => CARDS.book;`;
+it.each([
+  ["nothing writes under any name", "", false],
+  ["on what a function is given, and no one is given an object of it", `export const put = (o: any, k: string, v: any) => { o[k] = v; };`, false],
+  ["on what a function is given, and one is given to another", `${ONE} export const put = (o: any, k: string, v: any) => { o[k] = v; };`, true],
+  ["on a record that a function is given", `${ONE} export const put = (o: Record<string, unknown>, k: string, v: unknown) => { o[k] = v; };`, true],
+  ["on what a function is given, and one gives itself", `export const it = () => CARDS.book.refine(() => 1); export const put = (o: any, k: string, v: any) => { o[k] = v; };`, true],
+  ["on what a function is given, and all are gone over", `export const n = () => Object.values(CARDS).length; export const put = (o: any, k: string, v: any) => { o[k] = v; };`, true],
+  ["on what a function is given, and one has another name", `export const put = (o: any, k: string, v: any) => { o[k] = v; };`, true, "CARD"],
+  ["on a prototype", `class Cards_ {} export const put = (k: string, v: any) => { (Cards_ as any).prototype[k] = v; };`, true],
+  ["on one of them, by another name", `export const put = (k: string, v: any) => { const o: any = CARDS.book; o[k] = v; };`, true],
+  ["on a variable that may have one", `export const put = (k: string, v: any) => { let o: any = {}; o = CARDS.book; o[k] = v; };`, true],
+  ["on one that a new object has", `export const put = (k: string, v: any) => { const o: any = { a: CARDS.book }; o.a[k] = v; };`, true],
+  ["on the object that has them", `export const put = (k: string, v: any) => { (CARDS as any)[k] = v; };`, true],
+  ["by its name", `export const put = (v: any) => { const o: any = CARDS.book; o.safeParse = v; };`, true],
+  ["by its name, in a loop", `export const put = (v: any) => { for (const [, o] of Object.entries(CARDS)) (o as any).safeParse = v; };`, true],
+  ["nothing does, and the package was given a function to make them", "", true, "d.object(FIELDS[k]).refine((x: any) => { void (async () => { await null; x.at = \"b\"; })(); return true; })"],
+] as Array<[what: string, more: string, isItem: boolean, made?: string]>)("a package's object out of one of the app's, beside a hash: %s", (_, more, isItem, made) => {
+  const { findings } = migrateFiles({
+    ...DESK,
+    "a.ts": `import { d, later, type Type } from "desk"; import { action, mutation } from "./_generated/server";
+const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+${CARDS.replace("d.object(FIELDS[k])", (x) => made ?? x)}${more}
+export const ask = action({ args: {}, handler: async () => { const shelf = { at: "a" }; const n = parsed("book", shelf as unknown); const key = await hash("t"); return [key, shelf.at, n, typeof later]; } });\n`,
+  });
+  expect(findings.filter((f) => f.message.startsWith("mutation add ")).map((f) => f.message)).toEqual(isItem ? [expect.stringMatching(/is read, which `parsed\("book", shelf as unknown\)` .*, beside it, (may change \(not all that runs there is found\)|changes): /)] : []);
 });
