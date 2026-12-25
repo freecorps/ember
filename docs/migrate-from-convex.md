@@ -221,6 +221,8 @@ A function that is given to a package (`matches(rules, (rule) => shelfOf(ctx, ru
 When not all that waits for a load is seen, the item names the call or the function where the analysis stops, and the place where a function that asks for it goes out of sight.
 A load may go on where the analysis does not follow it: in a list that a loop fills, or handed to a package. Then the function that has that place stays async, with an item of its own, and the cache is written for all the others that ask it: Ember refuses to run a query, a mutation or a trigger that waits for something asynchronous, so what the place would do with the load does not count. Not so at module level, in a function that an action may run, or where a function between that place and the query is not `async` (`function warm(ctx) { track(shelfOf(ctx, id)); }`), for who calls that one has nothing to wait for, and Ember runs it: there the whole cache stays as it was.
 
+A cache at module level that only actions fill (an `httpAction` too) keeps no function async that would have to change. It has the item `module-state` at the cache itself, as any other state of a module. So has each cache at module level that no other item names.
+
 What stays as it was, each with one manual item (and one root) for the cache, however many places read it:
 
 | In the app | What to do |
