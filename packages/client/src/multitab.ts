@@ -72,7 +72,7 @@
 
 import type { WebSocketConstructor, WebSocketLike } from "./client.ts";
 import { CHANNEL_KEEPALIVE_MS } from "./channels.ts";
-import { jwtPayload } from "./jwt.ts";
+import { jwtPayload, tokenEnd } from "./jwt.ts";
 import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG } from "./protocol.ts";
 import { FrameQueue } from "./zframe.ts";
 
@@ -171,6 +171,9 @@ const CLOSE_LEADER_GONE = 4100;
 const CLOSE_IDENTITY = 4101;
 const CLOSE_PROTOCOL = 4103;
 
+/** A function that no app has: the shard refuses its `sub`, and does nothing else (client.ts, `marker`). */
+const MARKER = "$auth";
+
 const RENEWAL_CLAIMS = new Set(["exp", "iat", "nbf", "jti"]);
 
 /**
@@ -212,8 +215,8 @@ function jwtExpOf(token: string | null): number | null {
   return typeof exp === "number" ? exp : null;
 }
 
-/** As the shard's `isExpired`: an `exp` (seconds) at or before now. */
-const expiredAt = (exp: number | null): boolean => exp !== null && exp * 1000 <= Date.now();
+/** A token's end (`Leader.endOf`) is here. */
+const ended = (end: number | null): boolean => end !== null && end <= Date.now();
 
 function randomId(len = 10): string {
   const c = typeof crypto !== "undefined" ? (crypto as Crypto) : undefined;
@@ -747,8 +750,11 @@ interface Member {
   url: string;
   /** Its own token: its hello's, then its last unexpired renewal's. */
   token: string | null;
-  /** `exp` of that token (null: none, an opaque token, anonymous). Past it, nothing computed for the identity reaches it. */
-  exp: number | null;
+  /**
+   * When that token ends, on this device's clock (`endOf`; null: no token, or one that does not say). Past it, nothing
+   * computed for the identity reaches it.
+   */
+  end: number | null;
   /** Told `authExpired` for this token (once, as the shard does). */
   expiredTold: boolean;
   group: Group | null;
@@ -858,6 +864,8 @@ interface Group {
   identity: string;
   /** The token the shared socket runs with now (hello or the last renewal). */
   token: string | null;
+  /** When that token ends (`endOf`), or when the shard said that it had. */
+  end: number | null;
   ws: WebSocketLike;
   ready: Record<string, unknown> | null;
   batch: boolean;
@@ -873,6 +881,12 @@ interface Group {
   sharedSeq: number;
   /** Version of the last `patch` (or `ready`): every answered subscription of the socket is current as of it. */
   patchVersion: number;
+  /**
+   * Set by each `auth` sent, until the shard has answered something sent after it. Till then an `authExpired` may be of
+   * the token before (the shard sends one for every frame it refuses, and several were on their way): the shard is asked,
+   * once, under `qid`. `said` is the one that waits for the answer (a revoked one, if any was).
+   */
+  doubt: { qid?: string; said?: Record<string, unknown> } | undefined;
   /** The shard said `authExpired` and no renewal went since. */
   expired: boolean;
   /** Channels its members are in (feature "ephemeral"), by name. */
@@ -903,6 +917,8 @@ class Leader {
   private readonly watching = new Set<string>();
   private readonly abort = new AbortController();
   private stopped = false;
+  /** The token that a tab brought last, for each of the latest users (`endOf`), whatever the shard. */
+  private readonly lasts = new Map<string, { token: string; end: number | null }>();
 
   constructor(
     private readonly hub: MultiTab,
@@ -962,7 +978,35 @@ class Leader {
 
   /** The member's own token has expired (checked when something is about to reach it, as the shard does at patch time). */
   private lapsed(m: Member): boolean {
-    return expiredAt(m.exp);
+    return ended(m.end);
+  }
+
+  /** When a token given now ends, on this device's clock, which may be wrong (`tokenEnd`). */
+  private endOf(g: Group | null, token: string | null): number | null {
+    if (token === null) return null;
+    const id = socketIdentityKey(token);
+    const end = tokenEnd(token, 0, this.lasts.get(id));
+    if (end === null) return null;
+    this.lasts.delete(id);
+    if (this.lasts.size >= 16) this.lasts.delete(this.lasts.keys().next().value!);
+    this.lasts.set(id, { token, end });
+    return g ? this.within(g, token, end) : end;
+  }
+
+  /**
+   * `end`, of `token`, by what is known of the shared socket's token: one with an earlier `exp` ended that much sooner than
+   * it, whatever the clock says, and so did one with a later `exp` when that moment is past too.
+   */
+  private within(g: Group, token: string | null, end: number | null): number | null {
+    if (end === null || g.end === null) return end;
+    const later = (jwtExpOf(token)! - jwtExpOf(g.token)!) * 1000;
+    return later <= 0 || g.end + later <= Date.now() ? Math.min(end, g.end + later) : end;
+  }
+
+  /** The shared socket's token ends at `end`: that says more of the tokens of its members too. */
+  private endsAt(g: Group, end: number | null): void {
+    g.end = end;
+    for (const m of g.members) m.end = this.within(g, m.token, m.end);
   }
 
   /** `authExpired`, once per expired token (the client fetches a fresh one and sends `auth`). */
@@ -986,7 +1030,7 @@ class Leader {
     const member = this.members.get(id);
     if (m.k === "open" && typeof m.url === "string") {
       if (!member) {
-        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, token: null, exp: null, expiredTold: false, group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set() });
+        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, token: null, end: null, expiredTold: false, group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set() });
         this.watchTab(m.from);
       }
       this.toTab(m.from, { e: E, k: "opened", vid: m.vid, lid: this.lid });
@@ -1192,7 +1236,7 @@ class Leader {
     if (!g || g.closed) g = this.open(key, m.url, hello, identity, token);
     if (g.closed) return this.drop(m, { code: 1006, reason: "shared socket closed" }, false);
     m.token = token;
-    m.exp = jwtExpOf(token);
+    m.end = this.endOf(g, token);
     m.expiredTold = false;
     g.members.add(m);
     g.byVid.set(m.vid, m);
@@ -1217,15 +1261,28 @@ class Leader {
     }
   }
 
+  /**
+   * Whether another token of the group's identity, with this `exp`, takes the place of the shared socket's: a later one,
+   * or any once that one expired. While the shard may have said that of it (`doubt`), one with the same `exp` too: an
+   * issuer may end every token with the session, and its tab would not bring it again.
+   */
+  private renews(g: Group, exp: number | null): boolean {
+    if (g.expired) return true;
+    const cur = jwtExpOf(g.token);
+    return exp !== null && cur !== null && (g.doubt?.said ? exp >= cur : exp > cur);
+  }
+
   /** A token of the group's identity with a later `exp` (or any, once expired) renews the shared socket in place. */
   private renew(g: Group, token: string | null): boolean {
     if (!g.ready || g.refused || token === null || token === g.token) return false;
     const exp = jwtExpOf(token);
-    if (expiredAt(exp)) return false;
-    const cur = jwtExpOf(g.token);
-    if (!g.expired && !(exp !== null && cur !== null && exp > cur)) return false;
+    const end = this.endOf(g, token);
+    if (ended(end)) return false;
+    if (!this.renews(g, exp)) return false;
     g.token = token;
+    this.endsAt(g, end);
     g.expired = false;
+    g.doubt = {};
     this.real(g, JSON.stringify({ t: "auth", token }));
     return true;
   }
@@ -1238,6 +1295,7 @@ class Leader {
       hello,
       identity,
       token,
+      end: this.endOf(null, token),
       ws: null as unknown as WebSocketLike,
       ready: null,
       batch: false,
@@ -1249,6 +1307,7 @@ class Leader {
       sharedByQid: new Map(),
       sharedSeq: 0,
       patchVersion: 0,
+      doubt: undefined,
       expired: false,
       chans: new Map(),
       sentAt: Date.now(),
@@ -1391,6 +1450,11 @@ class Leader {
             continue;
           }
           const qid = prefix(m.vid, msg.qid);
+          // A tab's own question: what it asks is what the shard says from here on, never the answer to another's.
+          if (msg.fn === MARKER) {
+            out.push({ ...msg, qid });
+            continue;
+          }
           // Again on a qid it holds (an errored subscription re-run): out of what it held first.
           const left: string[] = [];
           if (this.leave(g, m, qid, left)) for (const q of left) out.push({ t: "unsub", qid: q });
@@ -1451,14 +1515,15 @@ class Leader {
             return this.drop(m, { code: CLOSE_IDENTITY, reason: "identity changed" }, true);
           }
           const exp = jwtExpOf(token);
-          if (expiredAt(exp)) {
+          const end = this.endOf(g, token);
+          if (ended(end)) {
             // As the shard: an expired token is refused, and the member keeps the state it had.
             back.push({ t: "err", code: "unauthenticated", message: "invalid token" });
             continue;
           }
           // Its own token from now on (also when the shared socket keeps a later one).
           m.token = token;
-          m.exp = exp;
+          m.end = end;
           m.expiredTold = false;
           // Member lists it missed while expired: the current one of each (the shard sends none when the shared socket
           // stays valid, and its client sees the channel joined and sends no `join`).
@@ -1468,10 +1533,11 @@ class Leader {
           }
           m.stale.clear();
           if (token !== null && token !== g.token) {
-            const cur = jwtExpOf(g.token);
-            if (g.expired || (exp !== null && cur !== null && exp > cur)) {
+            if (this.renews(g, exp)) {
               g.token = token;
+              this.endsAt(g, end);
               g.expired = false;
+              g.doubt = {};
               out.push({ t: "auth", token });
             }
           }
@@ -1679,12 +1745,22 @@ class Leader {
     const solos: unknown[] = [];
     const to = (m: Member | undefined, msg: unknown) => {
       if (!m || m.group !== g) return;
-      const list = per.get(m);
-      if (list) list.push(msg);
-      else per.set(m, [msg]);
+      let list = per.get(m);
+      if (!list) per.set(m, (list = []));
+      // Refused while it is not known of which token the shard says that it was revoked: the tab hears why, since what
+      // its source gives again may be from before that.
+      const said = g.doubt?.said;
+      if (said?.revoked === true && isObj(msg) && (isObj(msg.error) ? msg.error : msg).code === "auth_expired") list.push(said);
+      list.push(msg);
     };
     const all = (msg: unknown) => {
       for (const m of g.members) if (!m.waiting) to(m, msg);
+    };
+    const expired = (msg: Record<string, unknown>) => {
+      g.expired = true;
+      // (Not for a revoked one: it had not ended.)
+      if (g.end !== null && msg.revoked !== true) this.endsAt(g, Math.min(g.end, Date.now()));
+      all(msg);
     };
     for (const msg of array ? parsed : [parsed]) {
       if (!isObj(msg)) continue;
@@ -1727,6 +1803,13 @@ class Leader {
             continue;
           }
           if (msg.qid !== undefined) {
+            const { doubt } = g;
+            if (doubt?.qid !== undefined && msg.qid === doubt.qid) {
+              // Asked after the `auth`: refused as expired, it is that token's end.
+              g.doubt = undefined;
+              if (msg.code === "auth_expired") expired(doubt.said!);
+              continue;
+            }
             const s = typeof msg.qid === "string" ? g.sharedByQid.get(msg.qid) : undefined;
             if (s) {
               this.errShared(g, s, msg, to);
@@ -1788,8 +1871,11 @@ class Leader {
           this.answered(g, msg, to);
           continue;
         case "authExpired":
-          g.expired = true;
-          all(msg);
+          if (!g.doubt) expired(msg);
+          else {
+            if (g.doubt.said?.revoked !== true) g.doubt.said = msg;
+            if (g.doubt.qid === undefined) solos.push({ t: "sub", qid: (g.doubt.qid = `*${this.lid}.${(++g.sharedSeq).toString(36)}`), fn: MARKER, args: {} });
+          }
           continue;
         case "colo":
           // Discovered after `ready` (feature "rum"): a member that joins later gets it in its `ready`.

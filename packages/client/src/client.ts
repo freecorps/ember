@@ -14,7 +14,7 @@ import {
 } from "./functions.ts";
 import { applyRowDiff, applyValueDiff, claimKey, redirected, reuseUnchanged, unencodable, validate, type ObjectShape, type RowDiff, type ShardSpec, type ValueDiff } from "@freecorps/ember-values";
 import { readOnly } from "./frozen.ts";
-import { jwtPayload } from "./jwt.ts";
+import { jwtPayload, tokenEnd } from "./jwt.ts";
 import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG, PROTOCOL_VERSION, type ClientMessage, type Id, type ServerMessage } from "./protocol.ts";
 import type { RumCollector, RumMetric, RumOptions } from "./rum.ts";
 import {
@@ -135,7 +135,10 @@ export interface EmberClientOptions {
    */
   httpFirst?: boolean;
   httpFirstLimit?: number;
-  /** Refresh a JWT this long before its `exp` and send `{t:"auth"}`. Default 30 s. `false` disables. */
+  /**
+   * Refresh a JWT this long before it ends and send `{t:"auth"}`. Default 30 s. `false` disables. With an `iat` it ends
+   * after its own life (`exp - iat`), whatever this device's clock says.
+   */
   refreshAuthBeforeExpiryMs?: number | false;
   /**
    * For `@freecorps/ember-convex-compat`, not for an app: every refusal of a token is handled as one marked `revoked`.
@@ -444,6 +447,12 @@ interface Conn {
   fence?: string | undefined;
   /** An `auth` with a token went out, and nothing says that the shard answered all of them. */
   unsure?: boolean;
+  /**
+   * Set by each `auth` with a token, until the shard has answered a frame sent after it. Till then an `authExpired` may be
+   * of the token before (one comes for every frame refused, and several were on their way): the shard is asked, once,
+   * with a marker. `said` is the one that waits for its answer (a revoked one, if any was).
+   */
+  doubt?: { mark?: string; said?: Extract<ServerMessage, { t: "authExpired" }> } | undefined;
   /** `retryRefusedAuth`: the marker sent after the last `auth` of the same user, and its token: its answer says it is accepted. */
   proof?: readonly [id: string, token: string] | undefined;
   shard: string;
@@ -936,6 +945,8 @@ export class EmberClient {
   /** Stores of `fromAuth` functions: told when the token changes (its claim picks their shard). */
   private readonly claimListeners = new Set<() => void>();
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the token that came last ends (`tokenEnd`): counted once, from when it first came. */
+  private lasts: { token: string; end: number | null } | undefined;
   /** The last token the server refused with nothing newer to send instead (`watchAuth`). */
   private refused: string | null = null;
   /** `watchAuth`'s listeners (auth.ts): told whenever what it reads of the client may have changed. */
@@ -1417,6 +1428,12 @@ export class EmberClient {
     if (!token || token !== this.token) return;
     if (opaque(token) && token !== this.refused) this.opaqueEra++;
     this.refused = token;
+    // Held past its `exp`, as if it had just been made: the clock was right (`tokenEnd`). The next one is asked for.
+    const exp = jwtExp(token);
+    if (exp !== null && exp * 1000 <= Date.now() && !this.expired()) {
+      this.lasts = { token, end: exp * 1000 };
+      this.armRefresh(token);
+    }
     this.authMoved();
   }
 
@@ -1470,6 +1487,7 @@ export class EmberClient {
           if (changed) this.refreshMisses = 0;
           else if (t && this.refreshDue(t)) this.refreshMisses++;
           this.token = t;
+          if (t) this.lasts = { token: t, end: tokenEnd(t, (this.options.refreshAuthBeforeExpiryMs ?? 30_000) || 0, this.lasts) };
           const emptied = changed ? this.chans.known() : undefined;
           this.tokenKnown = true;
           this.tokenSeen = true;
@@ -1722,14 +1740,19 @@ export class EmberClient {
   /** The token is inside its refresh window (`refreshAuthBeforeExpiryMs` before `exp`, or past it). */
   private refreshDue(token: string): boolean {
     const before = this.options.refreshAuthBeforeExpiryMs ?? 30_000;
-    const exp = before === false ? null : jwtExp(token);
-    return exp !== null && exp * 1000 - (before as number) <= Date.now();
+    const end = before === false ? null : this.endOf(token);
+    return end !== null && end - (before as number) <= Date.now();
   }
 
-  /** `exp` of the current token has passed. */
+  /** When `token`, the current one, ends (`lasts`). */
+  private endOf(token: string | null): number | null {
+    return token && token === this.lasts?.token ? this.lasts.end : null;
+  }
+
+  /** The current token has ended. */
   private expired(): boolean {
-    const exp = this.token && jwtExp(this.token);
-    return typeof exp === "number" && exp * 1000 <= Date.now();
+    const end = this.endOf(this.token);
+    return end !== null && end <= Date.now();
   }
 
   private armRefresh(token: string | null): void {
@@ -1737,11 +1760,11 @@ export class EmberClient {
     this.refreshTimer = null;
     const before = this.options.refreshAuthBeforeExpiryMs ?? 30_000;
     if (before === false || !token || this.closed) return;
-    const exp = jwtExp(token);
-    if (exp === null) return;
+    const end = this.endOf(token);
+    if (end === null) return;
     // Same token again from a due refresh (a fetcher caching it until closer to `exp`): 2 s, 4 s, ... up to 30 s,
     // instead of asking every second; a new token resets it.
-    this.askLater(Math.max(1_000, this.refreshBackoff(), exp * 1000 - Date.now() - before));
+    this.askLater(Math.max(1_000, this.refreshBackoff(), end - Date.now() - before));
   }
 
   private refreshBackoff(): number {
@@ -1875,6 +1898,7 @@ export class EmberClient {
     if (renewal) conn.as = token;
     conn.next = renewal || token === null ? undefined : { token, seq: conn.authSeq };
     conn.unsure ||= token !== null;
+    conn.doubt = token === null ? undefined : {};
     const { gen } = conn;
     if (out) this.send(conn, { t: "auth", token: null });
     this.send(conn, { t: "auth", token });
@@ -3915,7 +3939,7 @@ export class EmberClient {
     conn.authRefused = undefined; // the next socket subscribes everything again
     conn.batchPipelined = undefined;
     conn.lastToken = undefined;
-    conn.as = conn.next = conn.fence = undefined;
+    conn.as = conn.next = conn.fence = conn.doubt = undefined;
     conn.unsure = false;
     conn.tokenRefused = false;
     if (conn.revokedTimer) clearTimeout(conn.revokedTimer);
@@ -4462,6 +4486,13 @@ export class EmberClient {
     // goes on to the switch. While the socket runs as the user before (`foreign`) they are nobody's here: the channels
     // join again as who comes next.
     if ((m.t === "joined" || m.t === "members" || m.t === "msg" || m.t === "left" || m.t === "published" || (m.t === "err" && m.ch !== undefined)) && (this.foreign(conn) || this.chans.onMessage(conn.shard, m))) return;
+    const { doubt } = conn;
+    if (doubt?.mark && m.t === "err" && m.qid === doubt.mark) {
+      conn.doubt = undefined;
+      // Refused as expired: it is the end of the token of the last `auth`.
+      if (m.code === "auth_expired") this.onMessage(conn, doubt.said!);
+      return;
+    }
     if ("qid" in m && m.qid !== undefined && this.answered(conn, String(m.qid), m.t === "snap")) return;
     switch (m.t) {
       case "ready":
@@ -4590,6 +4621,7 @@ export class EmberClient {
           this.rumRecord("ack", conn.shard, conn.colo, sentAt);
         };
         if (!m.ok && m.error.code === "auth_expired" && (!p.authRetried || conn.revokedRetry)) {
+          this.refusedSince(conn, p.sentAuthSeq);
           // Refused before running (not deduped): re-auth, then resend once with the same mid. Refused while a revocation
           // is being retried (§5.1): it waits for that fresh `auth` (`reauth` joins it) and the refusal does not count,
           // so the backoff, not the one resend, bounds it.
@@ -4640,6 +4672,7 @@ export class EmberClient {
           if (m.code === "auth_expired") {
             // The server dropped this `sub`: subscribe again once a fresh token is sent.
             conn.qids.delete(sub.qid);
+            this.refusedSince(conn, sub.sentAuthSeq);
             if (!conn.revokedRetry && sub.sentAuthSeq !== undefined && conn.authSeq > sub.sentAuthSeq) {
               // An `auth` already went after it (a renewal sent before this refusal came back): the frames run in
               // order, so the `sub` sent again now runs under that token (as a refused `mut` is resent).
@@ -4690,6 +4723,11 @@ export class EmberClient {
       case "authExpired":
         // About who was before.
         if (conn.fence !== undefined || conn.lastToken === null) return;
+        if (doubt) {
+          if (!doubt.said?.revoked) doubt.said = m;
+          doubt.mark ??= this.marker(conn);
+          return;
+        }
         // `revoked` (#217 b4): a refresh may hand back a token from before the revocation: a fresh one, with backoff.
         if (m.revoked === true && this.retryRevoked(conn)) return;
         void this.reauth(conn);
@@ -4701,6 +4739,17 @@ export class EmberClient {
       default:
         return;
     }
+  }
+
+  /**
+   * A frame sent after the `auth` numbered `seq` was refused as expired. If that is the last one, its token is the one
+   * that the shard said was revoked (`doubt`).
+   */
+  private refusedSince(conn: Conn, seq: number | undefined): void {
+    const said = conn.doubt?.said;
+    if (!said?.revoked || seq !== conn.authSeq) return;
+    conn.doubt = undefined;
+    this.onMessage(conn, said);
   }
 
   /** RUM: a start mark (undefined when this session does not measure). */

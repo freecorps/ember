@@ -44,6 +44,17 @@ export function makeClient(server: FakeEmberServer, opts: Partial<EmberClientOpt
   });
 }
 
+/** The server's sockets with `ms` of network each way: frames cross, as they do on a real one. */
+export const slowSockets = (server: FakeEmberServer, ms: number): typeof server.WebSocket =>
+  class extends server.WebSocket {
+    override send(data: string): void {
+      setTimeout(() => this.readyState === 1 && super.send(data), ms);
+    }
+    override deliver(frame: string): void {
+      setTimeout(() => super.deliver(frame), ms);
+    }
+  };
+
 export const until = (cond: () => unknown, timeout = 2000) =>
   vi.waitFor(
     () => {

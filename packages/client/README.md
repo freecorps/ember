@@ -56,7 +56,8 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
   `{ status: "loading" | "authenticated" | "unauthenticated" | "refused", refreshing }`. It opens no connection, so
   `"authenticated"` means "there is a token and every request carries it"; one that the server then refuses, with
   nothing newer to send, is `"refused"`. A token past its `exp` that the source did not renew yet is `"authenticated"`
-  with `refreshing: true` (the source is asked again, later each time). When the source starts to answer for someone
+  with `refreshing: true` (the source is asked again, later each time). "Past" is by the token's own life (`exp - iat`)
+  when it has an `iat`: a device whose clock is wrong renews its tokens on time. When the source starts to answer for someone
   else, the open sockets are given the new token before anybody is told, and the status is `"loading"` until each has it.
 - `mutateOverHttp(client, ref, args, { shard }?)`: a mutation as one `POST`, for scripts, servers and a page about to
   go. See "Mutations over HTTP".
@@ -217,7 +218,7 @@ last value: a tab that subscribes later gets it at once). The leader's own tab t
   `exp`/`iat`/`nbf`/`jti`), or the same opaque token, or are both signed out. A tab signed in as someone else gets a
   socket of its own; `setAuth` to another identity moves that tab, alone, to a socket of the new identity (its socket
   closes before anything of the old one could reach it) and never sends an `auth` frame on the shared one.
-- **Expiry per tab.** The leader checks each tab's own token `exp`: a tab whose token has expired gets nothing computed
+- **Expiry per tab.** The leader checks when each tab's own token ends: a tab whose token has expired gets nothing computed
   for the identity and runs nothing through the shared socket (as the shard does for an expired socket) until it
   renews its own token.
 - **Mutations.** Tabs without a stored clientId take the leader's, so the shard's dedup key (identity, clientId, mid)

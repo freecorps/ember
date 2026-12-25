@@ -35,7 +35,9 @@ describe("revoked refusals over the socket", () => {
     await until(() => values.includes("ana"));
     expect(tok.calls).toEqual([undefined]);
     server.expireAuth(SHARD);
-    await until(() => tok.calls.length === 2);
+    // (Revoked once the shard took the second: crossing its `auth`, the frame would be of the first.)
+    await until(() => server.open(SHARD)[0]?.identity?.exp === 4_000_000_002);
+    expect(tok.calls).toEqual([undefined, undefined]);
     server.revokeSockets(SHARD);
     await until(() => tok.calls.length === 3);
     expect(tok.calls).toEqual([undefined, undefined, true]);
