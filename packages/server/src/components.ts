@@ -12,7 +12,7 @@
 // sees its scope's tables (by their logical names), references resolve relative to the caller's scope, and the
 // parent may only call the public functions of its direct children. Clients never reach component functions.
 
-import { toJSONValue, v, validate, type GenericValidator, type Infer, type ObjectShape, type ObjectType, type PropertyValidators, type Shape } from "@freecorps/ember-values";
+import { toJSONValue, v, validate, type GenericValidator, type Infer, type ObjectShape, type ObjectType, type PropertyValidators, type Shape, type Validator, type Visibility } from "@freecorps/ember-values";
 import { EmberError, type FunctionErrorHandler } from "./errors.ts";
 import { checkLimits, type Limits } from "./limits.ts";
 import { idPrefix } from "./ids.ts";
@@ -62,9 +62,31 @@ export interface InstallOptions<Config> {
 export interface Installed {
   readonly name: string;
   readonly component: AnyComponentDefinition;
+  /** (A function reference in it is a handle here, `&<name>`, until `composeApp` knows whose function it names: `references`.) */
   readonly config: unknown;
+  readonly references: readonly ConfigReference[];
   readonly httpPrefix: string;
 }
+
+/** A function reference that an install's config was given: where, and the name it was written with. */
+export interface ConfigReference {
+  readonly at: ReadonlyArray<string | number>;
+  readonly name: string;
+}
+
+/**
+ * A function that a component is given in its config (`hooks: { onInbound: internal.support.onInbound }`):
+ *
+ * - a reference is a function of whoever writes that config: the app, or the component that installs this one
+ *   (`defineComponent({ ... }).use(email, { config })`), or of a direct child of it (`components.<name>`, public ones only).
+ *   Composing the app fails when there is none of that name;
+ * - a string stays what it was: a handle (`createFunctionHandle(...)`, `"&module:function"`) names the app's function.
+ *
+ * The component always gets a string: the handle.
+ */
+export type ConfigFunction<Type extends FunctionType = FunctionType> = string | FunctionReference<Type, Visibility, any, any>;
+/** The validator of a `ConfigFunction`, for a component's `config`. */
+export const configFunction = <Type extends FunctionType = FunctionType>(): Validator<ConfigFunction<Type>, "required"> => v.string() as unknown as Validator<ConfigFunction<Type>, "required">;
 
 /** A Cloudflare binding a component needs (provisioned by `ember deploy`); see contracts.md. */
 export type ComponentBinding =
@@ -287,13 +309,46 @@ function install(c: AnyComponentDefinition, opts: InstallOptions<unknown>, sibli
   const name = opts.name ?? c.name;
   checkName("Component install name", name);
   if (siblings.some((s) => s.name === name)) throw new Error(`Component name ${name} is installed twice (pass { name } to install it again)`);
-  let config: unknown = opts.config;
+  const references: ConfigReference[] = [];
+  const config = withoutReferences(opts.config, [], references, name);
   if (c.config && !(config === undefined && c.config.isOptional === "optional")) {
     const r = validate(c.config.shape, config, {});
     if (!r.ok) throw new Error(`Component ${name}: invalid config: ${r.path}: ${r.message}`);
   } else if (config !== undefined) throw new Error(`Component ${name} takes no config`);
   const httpPrefix = normalizePrefix(opts.httpPrefix ?? `/${name}`);
-  return Object.freeze({ name, component: c, config, httpPrefix });
+  return Object.freeze({ name, component: c, config, references: Object.freeze(references), httpPrefix });
+}
+
+/** The value with a handle in place of each function reference in it, and these in `found`. Itself, when it has none. */
+function withoutReferences(x: unknown, at: ReadonlyArray<string | number>, found: ConfigReference[], install: string): unknown {
+  if (x === null || (typeof x !== "object" && typeof x !== "function")) return x;
+  let name: unknown;
+  try {
+    name = (x as Record<symbol, unknown>)[FUNCTION_NAME_SYMBOL];
+  } catch (e) {
+    // (`internal.support`: a module, not a function of it.)
+    throw new Error(`Component ${install}: ${fieldOf(at)}: ${(e as Error).message}`);
+  }
+  if (typeof name === "string") {
+    found.push({ at, name });
+    return name.startsWith("&") ? name : `&${name}`;
+  }
+  if (Array.isArray(x)) {
+    const out = x.map((y, i) => withoutReferences(y, [...at, i], found, install));
+    return out.some((y, i) => y !== x[i]) ? out : x;
+  }
+  const proto: unknown = Object.getPrototypeOf(x);
+  if (proto !== Object.prototype && proto !== null) return x;
+  const out = Object.entries(x).map(([k, y]) => [k, withoutReferences(y, [...at, k], found, install)] as const);
+  return out.some(([k, y]) => y !== (x as Record<string, unknown>)[k]) ? Object.fromEntries(out) : x;
+}
+const fieldOf = (at: ReadonlyArray<string | number>): string => at.reduce<string>((s, k) => (typeof k === "number" ? `${s}[${k}]` : `${s}.${k}`), "config");
+
+/** `x` with `value` at `at`; what is on the way there is copied, not changed. */
+function withAt(x: unknown, [k, ...rest]: ReadonlyArray<string | number>, value: unknown): unknown {
+  if (k === undefined) return value;
+  if (Array.isArray(x)) return x.map((y, i) => (i === k ? withAt(y, rest, value) : y));
+  return { ...(x as object), [k]: withAt((x as Record<string, unknown>)[k], rest, value) };
 }
 
 function normalizePrefix(p: string): string {
@@ -819,16 +874,30 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
   const components: Record<string, ComponentManifest> = {};
   const kinds = new Map(input.schema.indexKinds);
 
+  /** The references of the installs' configs: whether there is such a function is known once all of them are there. */
+  const named: Array<{ ref: ResolvedRef; written: string; where: string; by: string }> = [];
+  /** An install's config, with the handles of the functions of `path`, which wrote it (`ConfigFunction`). */
+  const configOf = (inst: Installed, path: string[], key: string): unknown =>
+    inst.references.reduce<unknown>((config, { at, name }) => {
+      const where = `Component ${key}: ${fieldOf(at)}`;
+      if (name.startsWith("&")) return config;
+      if (name.startsWith("@") && splitFunctionName(name).path.length !== 1) throw new Error(`${where}: ${name} is not reachable (only a direct child's functions are)`);
+      const ref = resolveReference(path, name);
+      named.push({ ref, written: name, where, by: path.length ? `component ${path.join("/")}` : "the app" });
+      return withAt(config, at, `&${ref.name}`);
+    }, inst.config);
+
   const walk = (list: readonly Installed[], path: string[], mount: string) => {
     for (const inst of list) {
       const p = [...path, inst.name];
       const key = p.join("/");
+      const config = configOf(inst, path, key);
       const ns = p.join(TABLE_SEP) + TABLE_SEP;
       const c = inst.component;
       const own: Record<string, string> = {};
       const m = c.schema?.manifest;
       for (const t of Object.keys(m?.tables ?? {})) own[t] = ns + t;
-      const omit = new Set(c.omitIndexes?.(inst.config, key.replace(/\//g, "_")) ?? []);
+      const omit = new Set(c.omitIndexes?.(config, key.replace(/\//g, "_")) ?? []);
       for (const o of omit) {
         const [t, index] = o.split(".");
         if (!m?.tables[t!]?.indexes.some((i) => i.name === index)) throw new Error(`Component ${key}: omitIndexes names unknown index ${JSON.stringify(o)}`);
@@ -855,7 +924,7 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
         kinds.set(k, kind as IndexKind);
       }
       const prefix = mount === "/" ? inst.httpPrefix : mount + (inst.httpPrefix === "/" ? "" : inst.httpPrefix);
-      const bindings = c.bindings?.(inst.config, key.replace(/\//g, "_")) ?? [];
+      const bindings = c.bindings?.(config, key.replace(/\//g, "_")) ?? [];
       for (const b of bindings) if (RESERVED_QUEUE_BINDING.test(b.name)) throw new Error(`Component ${key}: the binding name ${b.name} is reserved for Ember's queues`);
       const qs: ComponentQueueManifest[] = [];
       for (const [qname, def] of Object.entries(c.queues ?? {})) {
@@ -866,9 +935,9 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
         if (queues.some((q) => q.binding === binding) || bindings.some((b) => b.name === binding)) throw new Error(`Component ${key}: binding ${binding} is declared twice`);
         const m: ComponentQueueManifest = { name: qname, queue: suffix, binding, ...(def.consumer ? { consumer: def.consumer } : {}) };
         qs.push(m);
-        queues.push({ ...m, scope: p, def, config: inst.config });
+        queues.push({ ...m, scope: p, def, config });
       }
-      if (c.email) email.push({ scope: p, def: c.email, config: inst.config });
+      if (c.email) email.push({ scope: p, def: c.email, config });
       components[key] = {
         component: c.name,
         tables: own,
@@ -877,9 +946,9 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
         ...(qs.length ? { queues: qs } : {}),
         ...(c.email ? { email: true as const } : {}),
       };
-      configs.set(key, inst.config);
+      configs.set(key, config);
       if (c.dashboard) {
-        const shard = c.dashboardShard === undefined ? "global:main" : hookShard(c.dashboardShard, inst.config);
+        const shard = c.dashboardShard === undefined ? "global:main" : hookShard(c.dashboardShard, config);
         if (typeof shard !== "string" || !/^[A-Za-z][A-Za-z0-9_]*:.+$/.test(shard)) throw new Error(`Component ${key}: dashboardShard must be "<kind>:<key>" (got ${JSON.stringify(shard)})`);
         dashboards.push({ key, component: c.name, ...mountDashboard(prefixDashboard(c.dashboard, scopePrefix(p)), prefix), ...(shard !== "global:main" ? { shard } : {}) });
       }
@@ -901,7 +970,7 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
         const due = rewriteComponentDue(tm.due, physical, rest.indexes, ownFn, `Component ${key}: table ${t}`);
         tables[physical] = due.length ? { ...rest, due } : rest;
       }
-      for (const cron of c.crons ? cronList(c.crons(inst.config, key.replace(/\//g, "_"))) : []) {
+      for (const cron of c.crons ? cronList(c.crons(config, key.replace(/\//g, "_"))) : []) {
         const fn = resolveReference(p, cronFunctionName(cron));
         if (fn.via !== "own" || !ownFns.has(fn.name.slice(scopePrefix(p).length))) {
           throw new Error(`Component ${key}: cron ${cron.name} runs ${cronFunctionName(cron)}, which is not one of its functions`);
@@ -915,6 +984,11 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
     }
   };
   walk(installed, [], "/");
+  for (const { ref, written, where, by } of named) {
+    const f = Object.hasOwn(functions, ref.name) ? functions[ref.name] : undefined;
+    if (!f || f.type === "httpAction") throw new Error(`${where}: ${written} is ${f ? "an HTTP action" : "not a function"} of ${by}. A reference in a component's config names a function of whoever writes the config`);
+    if (ref.via === "child" && f.visibility !== "public") throw new Error(`${where}: ${written} is internal to the component that ${by} installs`);
+  }
   checkGlobalIndexes(tables);
 
   const body: Omit<SchemaManifest, "hash" | "version"> = {

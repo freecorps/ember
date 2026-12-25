@@ -391,12 +391,14 @@ const lib = {
           if (s >= 200 && s < 300) sent++;
           else console.error(`ember-sentry: webhook ${w.url} answered ${s}`);
         }
-        if (cfg.handler) {
+        // (A string: a reference in the config is a handle by now, `ConfigFunction`.)
+        const handler = cfg.handler as string | undefined;
+        if (handler) {
           try {
-            await ctx.runMutation(unsafeRef<"mutation">(cfg.handler.startsWith("&") ? cfg.handler : `&${cfg.handler}`), { alert });
+            await ctx.runMutation(unsafeRef<"mutation">(handler.startsWith("&") ? handler : `&${handler}`), { alert });
             sent++;
           } catch (e) {
-            console.error(`ember-sentry: alert handler ${cfg.handler} failed: ${(e as Error).message}`);
+            console.error(`ember-sentry: alert handler ${handler} failed: ${(e as Error).message}`);
           }
         }
       }
