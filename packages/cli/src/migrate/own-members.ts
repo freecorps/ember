@@ -224,7 +224,12 @@ export function ownMembers(a: Analysis, wrappers: ReadonlyMap<FnNode, CtxWrapper
     const at = outerOf(o);
     const asked = byType(checker.getContextualType(o)) ?? (ts.isAsExpression(o.parent) || ts.isSatisfiesExpression(o.parent) ? byType(checker.getTypeFromTypeNode(o.parent.type)) : undefined);
     if (asked !== undefined) return asked;
-    const isFn = (...keys: string[]): boolean => o.properties.some((p) => !!p.name && keys.includes(keyOf(p.name) ?? "") && (ts.isMethodDeclaration(p) || (ts.isPropertyAssignment(p) && !!a.functionOf(p.initializer))));
+    /** (By its type, not by whether it is found: `judge` says of one that is not found that it is not known.) */
+    const isFn = (...keys: string[]): boolean => o.properties.some((p) => {
+      if (!p.name || !keys.includes(keyOf(p.name) ?? "")) return false;
+      const t = checker.getTypeAtLocation(ts.isPropertyAssignment(p) ? p.initializer : p);
+      return ts.isMethodDeclaration(p) || isAny(t) || checker.getSignaturesOfType(checker.getNonNullableType(t), ts.SignatureKind.Call).length > 0;
+    });
     const p = at.parent;
     const key = ts.isPropertyAssignment(p) && p.initializer === at ? keyOf(p.name) : undefined;
     if (key === "db" && isFn(...OPS.get("db")!)) return "db";

@@ -255,6 +255,8 @@ const READS = (read: string, hook: string, more = "", tone = "") =>
 /** What is changed is another one, which a function gives. */
 const MADE = (type: string, hook: string) =>
   READS("tone.seen.has(id)", hook, `const madeOf = (): { of: ${type} } => ({ of: ${type.startsWith("Set") ? "new Set()" : "[]"} });`).replace("const tone = toneOf();", "const { of } = madeOf(); const tone = toneOf();");
+/** Goes by the table that its id is of. */
+const MARK = "type Mark<T extends string> = { of: string & { __tableName: T }; end: number };\n";
 describe("the member that is read, and the one that is changed", () => {
   it.each([
     ["another one is changed", READS("tone.end", "tone.last = 1;")],
@@ -263,6 +265,13 @@ describe("the member that is read, and the one that is changed", () => {
     ["a list is sorted, and a `Set` is read", READS("tone.seen.has(id)", "tone.ends.sort();")],
     ["a `Set` of numbers is changed, and one of texts is read", MADE("Set<number>", "of.add(1);")],
     ["a list of texts is sorted, and a `Set` of texts is read", MADE("string[]", "of.sort();")],
+    ["a list in it is longer, and it is only asked which one it is", READS("(tone.ends === toneOf().ends)", "tone.ends.push(3);")],
+    ["a list in it is longer, and it is only asked whether it is there", READS("(!tone.ends)", "tone.ends.push(3);")],
+    ["a list in it is longer, and it is put in another, of which only the length is read", READS("[tone.ends].length", "tone.ends.push(3);")],
+    ["a list in it is longer, and a number is said to be another type of number", READS("((tone.end as unknown as 1 | 2) + (id as string).length)", "tone.ends.push(3);")],
+    ["a list in it is longer, and a number is made a text", READS("`${tone.end}` + [tone.end].join()", "tone.ends.push(3);")],
+    ["one of another table is changed", READS("tone.end", "hook.end = 5;", MARK, 'Mark<"cranes">').replace("const tone = toneOf();", 'const tone = toneOf(); const hook: Mark<"hooks"> = { of: "hooks:a" as Mark<"hooks">["of"], end: 1 };')],
+    ["one of another kind is changed", READS("tone.end", "jib.end = 5;", "", '{ end: number; kind: "boom" }').replace("const tone = toneOf();", 'const tone = toneOf(); const jib: { end: number; kind: "jib" } = { end: 1, kind: "jib" };')],
     ["the same one is changed, of what has another type for it", READS("tone.end", "row.end = id;", "", "").replace("const tone = toneOf();", 'const id = "a"; const row: { end: string } = { end: "" }; const tone = toneOf();')],
   ])("converts where %s", (_, source) => {
     const { out, said } = migrate(source);
@@ -294,6 +303,21 @@ describe("the member that is read, and the one that is changed", () => {
     ["a list in it is sorted, and gone over as if it were of another type", READS("joined(tone.ends as unknown as Iterable<string>)", "tone.ends.sort();", 'function joined(of: Iterable<string>): string { let all = ""; for (const x of of) all += x; return all; }')],
     ["a list in it is longer, and only how long it is is read", READS("sizeOf(tone.ends)", "tone.ends.push(3);", "function sizeOf(of: { length: number }): number { return of.length; }")],
     ["a list in it is another", READS("tone.ends.length", "tone.ends = [];")],
+    // (What has no member written after it reads one all the same, where a text or a number is made of it.)
+    ["a list in it is longer, and it is put in a text", READS("`${tone.ends}`", "tone.ends.push(3);")],
+    ["a list in it is longer, and it is added to a text", READS("tone.ends", "tone.ends.push(3);")],
+    ["a list in it is longer, and it is compared with a text", READS('((tone.ends as unknown) == "2,1")', "tone.ends.push(3);")],
+    ["a list in it is longer, and it is compared with a number", READS("((tone.ends as unknown as number) > 2)", "tone.ends.push(3);")],
+    ["a list in it is longer, and it is made a number", READS("+(tone.ends as unknown as string)", "tone.ends.push(3);")],
+    ["a list in it is longer, and it is the name of a member", READS("Object.keys({ [tone.ends as unknown as string]: 1 })[0]", "tone.ends.push(3);")],
+    ["a list in it is longer, and it is the name of what is read", READS('({ "2,1": "two" } as Record<string, string>)[tone.ends as unknown as string]', "tone.ends.push(3);")],
+    ["a list in it is longer, and it is asked how long it is as if it were a text", READS("(tone.ends as unknown as string).length", "tone.ends.push(3);")],
+    ["a list in it is longer, and it is given to another as if it were a text", READS("said(tone.ends as unknown as string)", "tone.ends.push(3);", "function said(of: string): string { return of + `.`; }")],
+    ["a list in it is longer, and one that has it is made a text", READS("[tone.ends].join()", "tone.ends.push(3);")],
+    ["a list in it is longer, and one that has it is made flat", READS("[tone.ends].flat().length", "tone.ends.push(3);")],
+    ["a list in it is longer, and one that has it is made texts", READS("[tone.ends].map(String)[0]", "tone.ends.push(3);")],
+    ["the change is of a type that may be of any table", READS("tone.end", 'turnOf(tone as unknown as Mark<"cranes">);', `${MARK}function turnOf<T extends string>(of: Mark<T>) { of.end = 5; }`, 'Mark<"cranes">')],
+    ["the change is of a type whose text may be the same one", READS("tone.end", "(tone as unknown as { end: number; kind: `${string}m` }).end = 5;", "", "{ end: number; kind: `b${string}` }")],
   ])("stays async where %s", (_, source) => {
     const { out, said } = migrate(source);
     expect(out, said.join("\n")).toMatch(/handler: async \(ctx/);

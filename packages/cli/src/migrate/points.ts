@@ -6,8 +6,9 @@
 //
 // Two names may be of one object where it is not seen what each was given (`Database.meet` in touches.ts). A read goes by what the
 // name says there, and so does a change: where they are not of one member, or of types that no object is both of, they do not meet.
-// Each member that is read is asked of the expression that it is read of, so a cast counts as what it says. What may read more than
-// is written there (`{ ...tone }`, `JSON.stringify(tone)`, `tone[k]`, an `any`) says nothing, and is undefined.
+// Each member that is read is asked of the expression that it is read of, so a cast counts as what it says, but for one that calls
+// an object a text or a number (`tone.ends as unknown as string`). What may read more than is written there (`{ ...tone }`,
+// `JSON.stringify(tone)`, `tone[k]`, `${tone}`, an `any`) says nothing, and is undefined.
 import ts from "typescript";
 
 /** A member that is read or changed, and the type that it is of. `name` undefined: of what the language has (a list, a `Set`), all. */
@@ -50,7 +51,7 @@ function mayBeOne(t: ts.Type, u: ts.Type, by: Types, depth = 4): boolean {
   const { checker } = by;
   const isOne = (p: ts.Type, q: ts.Type): boolean => {
     if (by.isOpen(p) || by.isOpen(q) || checker.isTypeAssignableTo(p, q) || checker.isTypeAssignableTo(q, p)) return true;
-    if (by.isValue(p) || by.isValue(q)) return false;
+    if (by.isValue(p) || by.isValue(q)) return isOneValue(p, q, by, depth);
     if (!depth) return true;
     if (by.isOfLibrary(p) && by.isOfLibrary(q)) {
       const [of, to] = [kindOf(p, checker), kindOf(q, checker)];
@@ -66,5 +67,17 @@ function mayBeOne(t: ts.Type, u: ts.Type, by: Types, depth = 4): boolean {
   };
   return partsOf(t).some((p) => partsOf(u).some((q) => isOne(p, q)));
 }
+/** The same of two that are a text, a number or the like: not two that are written out, nor two ids of which each says another table. (`Id<T>`, of a `T` that is given, says none.) */
+function isOneValue(p: ts.Type, q: ts.Type, by: Types, depth: number): boolean {
+  if (p.flags & ts.TypeFlags.Unit && q.flags & ts.TypeFlags.Unit) return "value" in p && "value" in q && p.value === q.value;
+  if (!valuesOf(p).some((k) => valuesOf(q).includes(k))) return false;
+  const brands = (t: ts.Type): readonly ts.Type[] => (t.isIntersection() ? t.types.filter((x) => !valuesOf(x).length) : []);
+  return brands(p).every((x) => x.getProperties().every((m) => brands(q).every((y) => {
+    const n = y.getProperty(m.name);
+    return !n || !depth || mayBeOne(by.checker.getTypeOfSymbol(m), by.checker.getTypeOfSymbol(n), by, depth - 1);
+  })));
+}
+const KINDS = [ts.TypeFlags.StringLike, ts.TypeFlags.NumberLike, ts.TypeFlags.BooleanLike, ts.TypeFlags.BigIntLike, ts.TypeFlags.ESSymbolLike];
+const valuesOf = (t: ts.Type): readonly ts.TypeFlags[] => (t.isUnionOrIntersection() ? t.types.flatMap(valuesOf) : KINDS.filter((k) => t.flags & k));
 const kindOf = (t: ts.Type, checker: ts.TypeChecker): string => (checker.isTupleType(t) ? "Array" : t.symbol.name.replace(/^Readonly/, ""));
 const argsOf = (t: ts.Type, checker: ts.TypeChecker): readonly ts.Type[] => ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference) : []);

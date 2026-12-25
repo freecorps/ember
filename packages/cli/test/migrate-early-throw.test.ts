@@ -42,6 +42,7 @@ const SAME: Array<[what: string, list: string, how?: Parameters<typeof run>[1]]>
   ["an `async` function", "Promise.all([hive(ctx, one), sure(ctx, two)])"],
   ["an `async` function, for each of a list", "Promise.all(ids.map((id) => sure(ctx, id)))"],
   ["one that catches it itself", "Promise.all([hive(ctx, one), tried(ctx, two)])"],
+  ["an argument by the language, which does not throw", "Promise.all([hive(ctx, one), hive(ctx, two.trim() as HiveId)])"],
   ["one with nothing before it", "Promise.all([known(ctx, one), hive(ctx, two)])"],
   ["an argument of an `async` callback", "Promise.all(ids.map(async (id) => await hive(ctx, need(id))))"],
   ["an `async` function in a list that is filled by steps", "Promise.all(jobs)", PUSHED("hive(ctx, one)", "sure(ctx, two)")],
@@ -55,6 +56,11 @@ const OTHER: Array<[what: string, list: string, how?: Parameters<typeof run>[1]]
   ["a function that is not `async`, given to `map` by its name", "Promise.all(ids.map(each))", { before: "const each = (id: HiveId) => known(ctx, id); " }],
   ["a function in a list that is filled by steps", "Promise.all(jobs)", PUSHED("hive(ctx, one)", "known(ctx, two)")],
   ["an argument in a list that is filled by steps", "Promise.all(jobs)", PUSHED("hive(ctx, one)", "hive(ctx, need(two))")],
+];
+/** What the call runs is not found: it may throw there, and may do anything else. */
+const NOT_FOUND: Array<[what: string, list: string, before: string, call: string]> = [
+  ["a function out of a map", "Promise.all([hive(ctx, one), hive(ctx, BY.get('need')!(two))])", "const BY = new Map<string, (id: HiveId) => HiveId>([['need', need]]); ", "BY.get('need')!(two)"],
+  ["a member that is given another function", "Promise.all([hive(ctx, one), hive(ctx, kit.see(two))])", "const kit = { see: (id: HiveId): HiveId => id }; kit.see = need; ", "kit.see(two)"],
 ];
 const IS_ASYNC = /f = query\(\{ (args: \{\}, )?handler: async/;
 describe("an element that throws before it is a Promise", () => {
@@ -74,6 +80,12 @@ describe("an element that throws before it is a Promise", () => {
     expect(out).toMatch(IS_ASYNC);
     expect(said.join("\n")).toMatch(/a later element may throw as it is made \(`.*`, a\.ts:\d+\), and a failure is caught \(a\.ts:\d+\)/);
     // (In Convex the first ends the whole function. A `catch` would get it.)
+    expect(await runConvex(load(source, "f"), both, ROWS)).toMatchObject({ error: "no hives:none" });
+  });
+  it.each(NOT_FOUND)("stays async: %s, which is not found", async (_, list, before, call) => {
+    const { source, out, said } = run(list, { before });
+    expect(out).toMatch(IS_ASYNC);
+    expect(said.join("\n")).toContain(`is not known, by \`${call}\``);
     expect(await runConvex(load(source, "f"), both, ROWS)).toMatchObject({ error: "no hives:none" });
   });
 });

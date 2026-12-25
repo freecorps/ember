@@ -54,6 +54,9 @@ const TWO = 'await Promise.all([book(own, "ana"), book(own, "rui")]); return awa
 const NUMBERED = 'const line = await ctx.db.query("bookings").collect(); return await ctx.db.insert(table, { who: value.who + line.length });';
 const INSERT = `insert: async (table: string, value: any) => { ${NUMBERED} }`;
 
+/** A `db` that is made of nothing of the ctx's, for a function that asks for no more. */
+const ALONE = (member: string): string => `const own = { db: { ${member} } }; const put = async (c: { db: { insert(table: string, value: object): Promise<string> } }, who: string) => await c.db.insert("bookings", { who }); await Promise.all([put(own, "ana"), put(own, "rui")]); return await said(ctx);`;
+
 /** `[what, the handler, what is declared beside it, what the item says]` */
 const DOES_MORE: Array<[what: string, body: string, more: string, why: RegExp]> = [
   ["an `insert` that reads first", `const own: MutationCtx = { ...ctx, db: { ...ctx.db, ${INSERT} } as any }; ${TWO}`, "", /`ctx\.db\.insert`/],
@@ -83,6 +86,10 @@ const NOT_KNOWN: Array<[what: string, body: string, more: string, why: RegExp]> 
   ["a `db` that is written there later", `const own = { ...ctx }; own.db = { ...ctx.db, ${INSERT} } as any; ${TWO}`, "", /`ctx\.db\.insert`/],
   ["`Object.assign` of it", `const own = Object.assign({}, ctx, { db: { ...ctx.db, ${INSERT} } }) as MutationCtx; ${TWO}`, "", /`ctx\.db\.insert`/],
   ["`Object.create` of it", `const db = Object.create(ctx.db); db.insert = async (table: string, value: any) => { ${NUMBERED} }; const own = { ...ctx, db } as MutationCtx; ${TWO}`, "", /`ctx\.db\.insert`/],
+  ["a `db` of its own, of a member that is written to", `const kit = { ${INSERT} }; kit.insert = kit.insert; ${ALONE("insert: kit.insert")}`, "", /`ctx\.db\.insert`/],
+  ["a `db` of its own, of a name that is given another", `let insert = async (table: string, value: any) => { ${NUMBERED} }; if (!id) insert = async () => ""; ${ALONE("insert")}`, "", /`ctx\.db\.insert`/],
+  ["a `db` of its own, of one of two", `const kit = { ${INSERT} }; ${ALONE('insert: id ? kit.insert : async () => ""')}`, "", /`ctx\.db\.insert`/],
+  ["a `db` of its own, of what has no type", `const kit: any = { ${INSERT} }; ${ALONE("insert: kit.insert")}`, "", /`ctx\.db\.insert`/],
   ["what is spread after it", `const more: any = {}; const over = { db: { ...ctx.db, ${INSERT} } }; void more; const own = { ...ctx, ...over } as MutationCtx; ${TWO}`, "", /`ctx\.db\.insert`/],
 ];
 
@@ -109,6 +116,7 @@ describe("a member of a ctx that the app puts there", () => {
     ["the ctx's own members, that a helper is given", `const own = joined(ctx, ctx.db); ${TWO}`, 'function joined(ctx: MutationCtx, db: MutationCtx["db"]): MutationCtx { return { ...ctx, db }; }\n'],
     ["more on the ctx, under names of its own", `const own = { ...ctx, user: "ana", rows: { get: async () => 1 } }; ${TWO}`],
     ["an object that is no ctx", `const own = ctx; const box = { storage: "disk", auth: { of: "ana" }, delete: async () => 1 }; void box; ${TWO}`],
+    ["an object with a `db` that has no function", `const own = ctx; const box = { db: { get: "seat", insert: ids.length, patch: null } }; void box; ${TWO}`],
   ])("%s: no item, and the same answer", async (_, body, more) => {
     const r = run(body, more);
     expect(r.items.map((x) => `${x.code} ${x.message}`)).toEqual([]);

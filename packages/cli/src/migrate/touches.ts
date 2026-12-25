@@ -284,6 +284,12 @@ const ofLibrary = (e: ts.Expression): [ts.Identifier | undefined, boolean] => {
   for (; ts.isPropertyAccessExpression(x); x = skipOuter(x.expression)) isProto ||= x.name.text === "prototype";
   return [ts.isIdentifier(x) ? x : undefined, isProto];
 };
+/** Operators that take a value as it is, whatever is in it. (`in` goes by the names of what is on its right.) */
+const AS_IT_IS = new Set<ts.SyntaxKind>([...SAME, ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.InstanceOfKeyword].filter((k) => k !== ts.SyntaxKind.InKeyword));
+/** `[first] = tone.ends`, `({ end } = tone)`. */
+const isPattern = (e: ts.Expression): boolean => ts.isArrayLiteralExpression(skipOuter(e)) || ts.isObjectLiteralExpression(skipOuter(e));
+/** Methods of the language's collections and of a Promise that read nothing of what is in an element. (What a callback reads of one is asked where it is written.) */
+const LEAVES_INSIDE = new Set("map filter find findIndex findLast findLastIndex some every forEach reduce reduceRight push pop shift unshift slice splice reverse toReversed at get set has add delete clear keys values entries includes indexOf lastIndexOf fill with next then catch finally".split(" "));
 const FILLS_ARGUMENT = new Set(["getRandomValues", "randomFillSync", "encodeInto"]);
 /** Functions of the language that go over what they are given, make a text or a number of it, or read all of it. */
 const GOES_OVER = new Set("from fromEntries all allSettled any race concat flat apply union intersection difference symmetricDifference isSubsetOf isSupersetOf isDisjointFrom groupBy".split(" "));
@@ -1524,6 +1530,7 @@ export class Database {
       if (this.targets(x.expression)?.every((f) => a.inProject(f)) || this.memoOf(x)) return true;
       const of = ts.isPropertyAccessExpression(callee) ? callee.expression : undefined;
       const isTheirs = this.isLibrary(checker.getResolvedSignature(x)?.declaration);
+      if (of && isTheirs && this.looksInside(x, of)) return false;
       const isKept = isTheirs && ((!!of && !ts.isNewExpression(x) && this.isOfLibrary(checker.getApparentType(checker.getTypeAtLocation(of))) && !(ts.isIdentifier(of) && this.isLibrary(a.declOf(of)))) || (ts.isCallExpression(x) && !!a.promiseStatic(x)));
       return (x.arguments ?? []).every((e) => {
         const y = ts.isSpreadElement(e) ? e.expression : e;
@@ -1535,15 +1542,35 @@ export class Database {
       if (ts.isTypeNode(x) || ts.isInterfaceDeclaration(x) || ts.isTypeAliasDeclaration(x)) return true;
       const isSaid =
         ts.isPropertyAccessExpression(x) ? add(x.expression, x.name.text)
-        : ts.isElementAccessExpression(x) ? add(x.expression, this.isByNumber(x) ? undefined : memberOf(x))
+        : ts.isElementAccessExpression(x) ? add(x.expression, this.isByNumber(x) ? undefined : memberOf(x)) && add(x.argumentExpression, undefined)
         : ts.isBindingElement(x) ? add(this.patternOf(x), ts.isArrayBindingPattern(x.parent) || x.dotDotDotToken ? undefined : nameOf(x.propertyName ?? (x.name as ts.Identifier)), checker.getTypeAtLocation(x.parent))
         : ts.isSpreadElement(x) || ts.isSpreadAssignment(x) || ts.isForOfStatement(x) || ts.isForInStatement(x) ? add(x.expression, undefined)
-        : ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.InKeyword ? add(x.right, undefined)
+        : ts.isBinaryExpression(x) ? (AS_IT_IS.has(x.operatorToken.kind) ? !isPattern(x.left) : (x.operatorToken.kind === ts.SyntaxKind.InKeyword || add(x.left, undefined)) && add(x.right, undefined))
+        // (Made a text or a number, it is read whole: `${tone.ends}`, `+tone.ends`, `{ [tone.ends]: 1 }`.)
+        : ts.isTemplateSpan(x) || ts.isComputedPropertyName(x) || (ts.isYieldExpression(x) && !!x.asteriskToken) ? add(x.expression, undefined)
+        : ts.isPrefixUnaryExpression(x) ? x.operator === ts.SyntaxKind.ExclamationToken || add(x.operand, undefined)
+        : ts.isAwaitExpression(x) ? !this.written.members.has("then") || add(x.expression, "then")
+        : ts.isAsExpression(x) || ts.isTypeAssertionExpression(x) ? !this.isHidden(x)
         : ts.isCallExpression(x) || ts.isNewExpression(x) ? given(x)
         : !ts.isTaggedTemplateExpression(x);
       return isSaid && !ts.forEachChild(x, (y) => !visit(y));
     };
     return visit(b);
+  }
+  /** Whether a cast says of an object that it is a text or a number: `tone.ends as unknown as string`, of which nothing after it says what it reads. */
+  private isHidden(x: ts.AsExpression | ts.TypeAssertion): boolean {
+    const { checker } = this.a;
+    const [t, u] = [checker.getTypeAtLocation(x), checker.getTypeAtLocation(skipOuter(x))];
+    return isValue(t) && !isValue(u) && !isOpen(u) && !checker.isTypeAssignableTo(t, u);
+  }
+  /** Whether the call `on.name(…)` of the language reads what is in the elements of `on`, which are objects: `[tone.ends].join()`, `lists.flat()`, `lists.map(String)`. */
+  private looksInside(x: Made, on: ts.Expression): boolean {
+    const { checker } = this.a;
+    const inside = partsOf(checker.getApparentType(checker.getTypeAtLocation(on))).flatMap((t) => ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference) : []));
+    if (inside.every((t) => partsOf(t).every(isValue))) return false;
+    const name = memberName(skipOuter(x.expression)) ?? "";
+    const args = x.arguments ?? [];
+    return !(LEAVES_INSIDE.has(name) || (["sort", "toSorted"].includes(name) && args.length > 0)) || args.some((e) => ((y) => ts.isIdentifier(y) && y.text !== "Boolean" && y.text !== "undefined" && this.isLibrary(this.a.declOf(y)))(skipOuter(e)));
   }
   /** What a pattern takes apart, where that is written: `const { end } = tone`. */
   private patternOf(x: ts.BindingElement): ts.Expression | undefined {
@@ -2221,7 +2248,7 @@ export class Database {
     const isAny = this.parts(t).some((p) => this.isAnything(p));
     // (Its type may also be one that has any member: a row of a table that is a type parameter.)
     // (Only of what is asked for: what is followed to it by a name may have been changed by that name, `Object.defineProperty(row, …)`.)
-    if (this.isOfRow(x)) return [];
+    if (!seen.size && this.isOfRow(x)) return [];
     const itself: readonly Source[] = [{ t, isRow: this.isRowItself(x) }];
     const all = (...xs: Array<ts.Expression | null | undefined>): readonly Source[] => {
       const out = xs.flatMap((y) => (y ? this.sourcesOf(y, names, seen) : []));
@@ -2859,7 +2886,7 @@ export class Database {
     // (`Object.keys`: the language's own.)
     if (!(ts.isIdentifier(on) && this.isLibrary(this.a.declOf(on))) && (ts.isExpression(on) && isWhole ? this.isTrap(on, [name]) : this.isTrapped(t, [name]))) return all();
     if ((!accessors.size && !traps && !handlers.length) || this.isKnown(t)) return;
-    if ((traps || handlers.length) && !(ts.isExpression(on) && isWhole && (this.isRow(on) || this.isHere(on)))) {
+    if ((traps || handlers.length) && !(ts.isExpression(on) && isWhole && !this.written.everywhere && (this.isRow(on) || this.isHere(on)))) {
       if (traps) return all();
       if (kind === "get") {
         // (A function of its own, that is called somewhere by the name that the target has for one.)

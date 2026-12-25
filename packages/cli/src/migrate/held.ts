@@ -1576,12 +1576,16 @@ export class Held {
         for (const y of [x.catchClause, x.finallyBlock]) if (y) visit(y, isCaught);
         return;
       }
-      if (ts.isCallExpression(x) && !isCaught)
-        for (const f of this.a.heldAt(x.expression) ?? []) {
+      if (ts.isCallExpression(x) && !isCaught) {
+        const fns = this.callees(x.expression);
+        // (One that is not found may throw.)
+        if (!fns && this.isUnseen(x)) return void (at = x);
+        for (const f of fns ?? []) {
           if (at || seen.has(f) || isAsync(f) || (f as ts.FunctionDeclaration).asteriskToken || !f.body) continue;
           seen.add(f);
           at = this.throwsAtOnce(f.body, seen);
         }
+      }
       ts.forEachChild(x, (y) => visit(y, isCaught));
     };
     visit(n, false);

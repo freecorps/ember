@@ -39,6 +39,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-package-functions.test.ts": 20,
   "test/migrate-rule-records.test.ts": 22,
   "test/migrate-imported-names.test.ts": 25,
+  "test/migrate-accessor-rows.test.ts": 20,
   "test/migrate-rows.test.ts": 15,
   "test/migrate-own-members.test.ts": 30,
   "test/migrate-shared-rows.test.ts": 25,
