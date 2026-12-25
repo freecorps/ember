@@ -981,6 +981,8 @@ class TypePrinter {
         const generic = this.inline ? this.libGeneric(t, indent) : null;
         return generic ?? this.compilerText(t);
       }
+      const builtIn = this.builtInBehindAlias(t, indent);
+      if (builtIn) return builtIn;
       if (this.isBlobRef(t)) return "BlobRef";
       const doc = !this.inline && this.documentOf(t);
       if (doc) return `Doc<${JSON.stringify(doc)}>`;
@@ -988,10 +990,14 @@ class TypePrinter {
       const inner = indent + "  ";
       const lines: string[] = [];
       const props: Array<[string, string]> = [];
+      // A member whose key is a symbol never reaches a client (`toJSONValue` reads string keys), and the only name it has here is
+      // the checker's own, which numbers the symbols as it meets them (`__@toStringTag@596`): any edit changed it (#859).
       for (const info of c.getIndexInfosOfType(t)) {
+        if (info.keyType.flags & ts.TypeFlags.ESSymbolLike) continue;
         lines.push(`${inner}[key: ${this.print(info.keyType, inner)}]: ${this.print(info.type, inner)};`);
       }
       for (const p of c.getPropertiesOfType(t)) {
+        if (String(p.escapedName).startsWith("__@")) continue;
         const optional = (p.flags & ts.SymbolFlags.Optional) !== 0;
         let pt = c.getTypeOfSymbol(p);
         if (optional && pt.isUnion()) {
@@ -1075,8 +1081,21 @@ class TypePrinter {
     return null;
   }
 
+  /** `type Bytes = Uint8Array<ArrayBuffer>`, in a package or not exported: the built-in by its own name, which every client has. */
+  private builtInBehindAlias(t: ts.Type, indent: string): string | null {
+    const symbol = t.getSymbol();
+    if (!t.aliasSymbol || !symbol || !(symbol.flags & ts.SymbolFlags.Interface) || !this.declaredByLib(symbol)) return null;
+    const args = (t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? this.checker.getTypeArguments(t as ts.TypeReference) : [];
+    return `${symbol.getName()}${args.length ? `<${args.map((a) => this.print(a, indent)).join(", ")}>` : ""}`;
+  }
+
   private isLibType(t: ts.Type): boolean {
-    const decls = (t.aliasSymbol ?? t.getSymbol())?.getDeclarations() ?? [];
+    const symbol = t.aliasSymbol ?? t.getSymbol();
+    return !!symbol && this.declaredByLib(symbol);
+  }
+
+  private declaredByLib(symbol: ts.Symbol): boolean {
+    const decls = symbol.getDeclarations() ?? [];
     return decls.length > 0 && decls.every((d) => this.program.isSourceFileDefaultLibrary(d.getSourceFile()));
   }
 }

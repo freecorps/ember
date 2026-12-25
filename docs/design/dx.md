@@ -234,6 +234,7 @@ discover → load (esbuild/eval, as today) → manifest
    - `DocFor<T, V>` → `Doc<"t">` and `WithoutSystemFields<Doc<"t">>` → `DocInput<"t">`; `PaginationResult<X>` → `PaginationResult<…>`; the `Id`/`FileId` brands (as it already does);
    - **user-exported types in `ember/`** (`export type RoomSummary = …`, `export interface …`): emitted once in `_generated/types.d.ts` under the same name and referenced by name. The client does `import type { RoomSummary } from "../ember/_generated/types"`.
    - A large anonymous type (> N lines) becomes a generated alias `Returns_messages_list`, so hover shows the name.
+   - A built-in type behind an alias (`type Bytes = Uint8Array<ArrayBuffer>` in a package) is printed by its own name, and a member whose key is a symbol is left out: the wire carries string keys only, and the checker's name for such a key is a number that any edit changes (#859).
 5. **Propagated JSDoc:** the comment on `export const` is copied to the `api` member and receives the generated `@shard`, `@throws`, `@source`, and `@deprecated` tags (the last one if the author marked it).
 6. **Go to Definition:** `api.d.ts.map` (declaration map) maps each member to the `export const` in the server file. F12 on `api.messages.send` opens `ember/messages.ts`, without the client needing to typecheck the server.
 7. **Diagnostics:** type errors in `ember/` modules are shown with code frames in `ember dev`, and every `unknown`/`any` return type reports why ("`res.json()` is `any` in ember/stripe.ts:31; use `returns:` or a validator").
