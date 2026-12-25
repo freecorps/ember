@@ -1,4 +1,4 @@
-// `@freecorps/ember-testing/convex-test` (PLAN §22 L8): the `convex-test` API over `emberTest`, so a Convex test
+// `@freecorps/ember-testing/convex-test` (PLAN §22 L8): the `convex-test` API (0.0.76) over `emberTest`, so a Convex test
 // suite ports almost mechanically. Same names and the same timer model:
 //
 //   import { convexTest } from "@freecorps/ember-testing/convex-test";
@@ -11,22 +11,28 @@
 //   await t.finishInProgressScheduledFunctions();    // ...and is awaited
 //   await t.finishAllScheduledFunctions(vi.runAllTimers);
 //
-// Differences from convex-test (docs/design/contracts.md "Tests"):
+// Differences from convex-test (README, "Porting a convex-test suite"):
 // - the db API is synchronous (PLAN D6): `await ctx.db.get(id)` still works (awaiting a value), but the app's handlers
 //   must be. `t.run(async (ctx) => ...)` is one mutation across its awaits, as in convex-test (held-run.ts);
 // - one shard per name (`<kind>:<key>`), as in `emberTest`: calls route by the function's shard argument, else
 //   `global:main`;
 // - files are in memory (`ctx.storage` of actions and of `t.run`, as `emberTest`): the same bytes stored twice in a
 //   shard are one file with one id, `sha256` is hex, and a file that a row references cannot be deleted; Convex
-//   components (`registerComponent`) are not emulated: pass Ember components as `app`; `ctx.db.system` does not
-//   exist (`ctx.scheduler.get/list`, `ctx.storage.getMetadata`);
+//   components (`registerComponent`) are not emulated: pass Ember components as `app`;
+// - `ctx.db.system` is there for the test's own code (`t.run`, functions given to `t.query` and `t.mutation`), not for the
+//   app's functions, which have none on Ember (`ctx.scheduler.get/list`, `ctx.storage.getMetadata`);
+// - not supported, each with an error that says what to do: `transactionLimits` other than `false` (`limits`),
+//   `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, no schema or no modules;
 // - identities: `withIdentity({ subject, issuer, tokenIdentifier, name, email, ...claims })` becomes an Ember
 //   identity `{ subject, issuer, claims: { tokenIdentifier, name, email, ...claims } }` (the shape the server sees).
 
-import type { AppDefinition, GenericShards, GenericTables, HttpRouter, Identity, Limits, MutationCtx, ReplicaTableSpec, SchedulerReader, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
+import type { ActionCtx, AnyDataModel, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
-import { type HeldRunCtx, type HeldRunner, RUN_HELD } from "./held-run.ts";
+import { type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, RUN_ACTION, RUN_HELD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
+import { thrown } from "./thrown.ts";
+
+export type { ScheduledFunctionDoc, StorageDoc, SystemQuery, SystemReader } from "./system-tables.ts";
 
 type Ref<T extends "query" | "mutation" | "action"> = FunctionReference<T, Visibility, object, unknown, ErrorSpec, ShardSpec | null>;
 type Options = { shard?: string };
@@ -47,27 +53,49 @@ export type TestIdentity = {
   [claim: string]: unknown;
 };
 
-/** `ctx` of `t.run`: a mutation's (synchronous db, scheduler), and `ctx.storage.store` and `get`, asynchronous as an action's. */
-export type TestRunCtx = HeldRunCtx & { scheduler: SchedulerReader & MutationCtx["scheduler"] };
+type InlineFn = (ctx: never, args: never) => unknown;
+type AnySchema = SchemaDefinition<GenericTables, GenericShards>;
+/** The tables of `S`, and what `options.replicas` brings (`auth:*`), which the schema does not name. */
+type DataModelOf<S> = S extends SchemaDefinition<infer T, infer _> ? (string extends keyof T ? AnyDataModel : DataModelFromSchema<S> & { [table: `auth:${string}`]: AnyDataModel[string] }) : AnyDataModel;
 
-export interface TestConvex {
+/** `ctx` of `t.run`: a mutation's (synchronous db, scheduler), and `ctx.storage.store` and `get`, asynchronous as an action's. */
+export type TestRunCtx<DM extends GenericDataModel = AnyDataModel> = HeldRunCtx<DM>;
+/** `ctx` of a function given to `t.query` and `t.mutation`. */
+export type TestQueryCtx<DM extends GenericDataModel = AnyDataModel> = HeldQueryCtx<DM>;
+export type TestMutationCtx<DM extends GenericDataModel = AnyDataModel> = HeldMutationCtx<DM>;
+/** What follows a function given in the call: its second argument, and the shard. */
+type InlineRest = [args?: Record<string, unknown>, options?: Options];
+
+/** `TestConvex<typeof schema>`, as Convex's: the `t` of a helper that takes one. */
+export interface TestConvex<S extends AnySchema = AnySchema> {
+  /**
+   * A query of the app, or one written here (`t.query(async (ctx) => ...)`): it may be asynchronous, and nothing else of
+   * the harness runs meanwhile.
+   */
+  query<R>(fn: (ctx: TestQueryCtx<DataModelOf<S>>, args: Record<string, unknown>) => R | Promise<R>, ...rest: InlineRest): Promise<R>;
   query<Q extends Ref<"query">>(ref: Q, ...rest: ArgsAndOptions<Q, Options>): Promise<Q["_returnType"]>;
+  /** A mutation of the app, or one written here: one transaction, as `run`, without its `ctx.storage.store` and `get`. */
+  mutation<R>(fn: (ctx: TestMutationCtx<DataModelOf<S>>, args: Record<string, unknown>) => R | Promise<R>, ...rest: InlineRest): Promise<R>;
   mutation<M extends Ref<"mutation">>(ref: M, ...rest: ArgsAndOptions<M, Options>): Promise<M["_returnType"]>;
+  /** An action of the app, or one written here. */
+  action<R>(fn: (ctx: ActionCtx<DataModelOf<S>>, args: Record<string, unknown>) => R | Promise<R>, ...rest: InlineRest): Promise<R>;
   action<A extends Ref<"action">>(ref: A, ...rest: ArgsAndOptions<A, Options>): Promise<A["_returnType"]>;
   /**
    * Runs `fn` as one mutation (set up or inspect data), whatever it awaits: an error undoes all of it, files included,
    * and the harness's other calls wait until it ends. Inside it, use its `ctx` and not `t`.
    */
-  run<R>(fn: (ctx: TestRunCtx) => R | Promise<R>, opts?: Options): Promise<R>;
+  run<R>(fn: (ctx: TestRunCtx<DataModelOf<S>>) => R | Promise<R>, opts?: Options): Promise<R>;
   /** The same backend, calling as this identity. */
-  withIdentity(identity: TestIdentity): TestConvex;
+  withIdentity(identity: TestIdentity): TestConvex<S>;
   /** The app's HTTP routes (`http` module's default export): `t.fetch("/webhook", { method: "POST", body })`. */
   fetch(pathQueryFragment: string, init?: RequestInit): Promise<Response>;
   /** Waits for the scheduled functions that already started (their timers fired), and what they start meanwhile. */
   finishInProgressScheduledFunctions(): Promise<void>;
   /**
    * Runs scheduled functions until none is left: `advanceTimers` (e.g. `vi.runAllTimers`) fires the due timers, then
-   * the started ones are awaited, `maxIterations` times at most (throws past it: a job that always reschedules).
+   * the started ones are awaited, `maxIterations` times at most (throws past it: a job that always reschedules). It is
+   * called again and again while one runs, which may wait for a timer itself. As in convex-test, a function whose timer
+   * `advanceTimers` cannot fire (scheduled for later, before `vi.useFakeTimers()`) is left out, without an error.
    */
   finishAllScheduledFunctions(advanceTimers: () => void, maxIterations?: number): Promise<void>;
   /** The `emberTest` underneath (`scheduled()`, `engine(shard)`, ...), once the modules are loaded. */
@@ -79,6 +107,10 @@ export interface TestConvex {
    * functions already in progress first.
    */
   close(): void;
+  /** Not supported: Ember's functions do not see the request. Throws. */
+  withRequestMetadata(metadata: { ip?: string | null; userAgent?: string | null }): never;
+  /** Not supported: Ember has no `ctx.auth.signJwt`. Throws. */
+  jwks(): never;
   [Symbol.dispose](): void;
   [Symbol.asyncDispose](): Promise<void>;
 }
@@ -141,12 +173,35 @@ function hash(s: string): string {
   return (h >>> 0).toString(36);
 }
 
+const unsupported = (what: string, instead: string): never => {
+  throw new Error(`${what} is not supported by Ember's convexTest: ${instead}`);
+};
+
+/** Not supported: throws. Components come from the app (`convexTest(schema, modules, { app })`). */
+export function defineTestApp(..._: unknown[]): never {
+  return unsupported("defineTestApp", "call convexTest in each test, with the app's components in its options: convexTest(schema, modules, { app }), app being ember.config.ts's default export");
+}
+
+/** As fast as they come, whatever fakes the timers later. */
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+/** convex-test's: turns of the event loop without a function running, before a timer that has not fired is given up. */
+const MAX_IDLE_TURNS = 20;
+
 /**
- * convex-test's `convexTest(schema, modules)` over `emberTest`: the real engine over node:sqlite, the clock is
- * `Date.now()` (vitest fake timers move it) and each scheduled job gets a `setTimeout` at its time, as in
- * convex-test. Failed scheduled functions are marked `failed` (`ctx.scheduler.get`) and do not throw here.
+ * convex-test's `convexTest(schema, modules)` and `convexTest({ schema, modules })` over `emberTest`: the real engine over
+ * node:sqlite, the clock is `Date.now()` (vitest fake timers move it) and each scheduled job gets a `setTimeout` at its
+ * time, as in convex-test. A scheduled function that fails is printed, marked `failed` (`ctx.scheduler.get`), and does not
+ * throw here.
  */
-export function convexTest(schema: SchemaDefinition<GenericTables, GenericShards>, modules: ConvexTestModules = {}, opts: ConvexTestOptions = {}): TestConvex {
+export function convexTest<S extends AnySchema>(schema: S, modules?: ConvexTestModules, opts?: ConvexTestOptions): TestConvex<S>;
+export function convexTest<S extends AnySchema>(options: ConvexTestOptions & { schema: S; modules?: ConvexTestModules; /** Ember's own limits always hold: `limits` changes them. */ transactionLimits?: false }): TestConvex<S>;
+export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: AnySchema; modules?: ConvexTestModules; transactionLimits?: unknown }), second?: ConvexTestModules, third?: ConvexTestOptions): TestConvex {
+  const { schema, modules, transactionLimits, ...opts } = first && !("tables" in first) ? first : { schema: first, modules: second, transactionLimits: undefined, ...third };
+  if (!schema) throw new Error("convexTest: no schema. An Ember app always has one: pass ember/schema.ts's default export");
+  if (transactionLimits !== undefined && transactionLimits !== false) {
+    unsupported("transactionLimits", "Ember's limits always hold, as in production, and are Ember's own (`Limits`). To change some: limits: { rowsRead: 100 }");
+  }
   const inProgress = new Set<Promise<void>>();
   let base: EmberTest | undefined;
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -157,23 +212,42 @@ export function convexTest(schema: SchemaDefinition<GenericTables, GenericShards
     timers.clear();
     base?.close();
   };
-  const start = (id: string) => {
+  const start = ({ id, fn }: Job) => {
     // Started on the next microtask, not inside the timer callback: `vi.runAllTimers()` then fires only the timers
     // that exist now, and the timers the job arms wait for the next round (as in convex-test).
     const p: Promise<void> = Promise.resolve()
       .then(() => base!.runScheduled(id))
       .then(
-        () => undefined,
-        () => undefined, // recorded as `failed` by emberTest
+        () => {
+          // Not run (its shard is not registered yet): it is due again later.
+          const again = closed ? undefined : base!.scheduled().find((j) => j.id === id);
+          if (again) arm(again);
+        },
+        // (Recorded as `failed` by emberTest.)
+        (e: unknown) => {
+          if (!closed) console.error(`Error when running scheduled function ${fn}`, thrown.get(e as object) ?? e);
+        },
       )
       .finally(() => inProgress.delete(p));
     inProgress.add(p);
   };
+  const arm = (job: Job) => {
+    if (closed) return;
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      // A cancelled job is gone from `scheduled()`: its timer starts nothing (runScheduled would be a no-op).
+      if (closed || !base!.scheduled().some((j) => j.id === job.id)) return;
+      start(job);
+    }, Math.max(0, job.runAt - Date.now()));
+    // A real timer of a job far ahead never holds the test process open (fake timers have no unref).
+    (timer as { unref?: () => void }).unref?.();
+    timers.add(timer);
+  };
   const loading = (async () => {
-    const paths = modulePaths(Object.keys(modules));
+    const paths = modulePaths(Object.keys(modules ?? {}));
     const loaded: Record<string, object> = {};
     let http: HttpRouter | undefined;
-    for (const [key, m] of Object.entries(modules)) {
+    for (const [key, m] of Object.entries(modules ?? {})) {
       const name = paths.get(key)!;
       if (SKIP.test(name)) continue;
       const mod = (typeof m === "function" ? await (m as () => Promise<unknown>)() : m) as Record<string, unknown>;
@@ -194,18 +268,7 @@ export function convexTest(schema: SchemaDefinition<GenericTables, GenericShards
       ...(opts.triggers ? { triggers: opts.triggers } : {}),
       ...(opts.replicas ? { replicas: opts.replicas } : {}),
       ...(opts.limits ? { limits: opts.limits } : {}),
-      onSchedule: (job) => {
-        if (closed) return;
-        const timer = setTimeout(() => {
-          timers.delete(timer);
-          // A cancelled job is gone from `scheduled()`: its timer starts nothing (runScheduled would be a no-op).
-          if (closed || !base!.scheduled().some((j) => j.id === job.id)) return;
-          start(job.id);
-        }, Math.max(0, job.runAt - Date.now()));
-        // A real timer of a job far ahead never holds the test process open (fake timers have no unref).
-        (timer as { unref?: () => void }).unref?.();
-        timers.add(timer);
-      },
+      onSchedule: arm,
     });
     if (closed) base.close();
     return base;
@@ -220,11 +283,20 @@ export function convexTest(schema: SchemaDefinition<GenericTables, GenericShards
       const t = await loading;
       return identity ? t.withIdentity(identity) : t;
     };
+    /** `t.query`, `t.mutation`, `t.action`: of a function of the app, or of one written in the call. */
+    const call = (type: "query" | "mutation" | "action") =>
+      (async (ref: Ref<typeof type> | InlineFn, ...rest: [unknown?, Options?]) => {
+        const t = (await as()) as EmberTest & HeldRunner;
+        if (typeof ref === "function") return type === "action" ? t[RUN_ACTION](ref, rest[0], rest[1]) : t[RUN_HELD](type, ref, rest[0], rest[1]);
+        if (!modules) throw new Error(`t.${type}: convexTest was given no modules. Convex's finds the convex/ folder by itself, Ember's does not: convexTest(schema, import.meta.glob("../ember/**/*.ts"))`);
+        return (t[type] as (...a: unknown[]) => Promise<unknown>)(ref, ...rest);
+      }) as never;
+    const held = async (kind: HeldKind, fn: InlineFn, o?: Options) => ((await as()) as EmberTest & HeldRunner)[RUN_HELD](kind, fn, {}, o);
     return {
-      query: (async (ref: Ref<"query">, ...rest: unknown[]) => ((await as()).query as (...a: unknown[]) => Promise<unknown>)(ref, ...rest)) as TestConvex["query"],
-      mutation: (async (ref: Ref<"mutation">, ...rest: unknown[]) => ((await as()).mutation as (...a: unknown[]) => Promise<unknown>)(ref, ...rest)) as TestConvex["mutation"],
-      action: (async (ref: Ref<"action">, ...rest: unknown[]) => ((await as()).action as (...a: unknown[]) => Promise<unknown>)(ref, ...rest)) as TestConvex["action"],
-      run: async (fn, o) => ((await as()) as EmberTest & HeldRunner)[RUN_HELD]((ctx) => fn(ctx as unknown as TestRunCtx), o) as never,
+      query: call("query"),
+      mutation: call("mutation"),
+      action: call("action"),
+      run: ((fn: InlineFn, o?: Options) => held("run", fn, o)) as never,
       withIdentity: (i) => make(toIdentity(i)),
       fetch: async (path, init) => (await as()).fetch(path, init),
       finishInProgressScheduledFunctions: async () => {
@@ -232,16 +304,47 @@ export function convexTest(schema: SchemaDefinition<GenericTables, GenericShards
         await finishInProgress();
       },
       finishAllScheduledFunctions: async (advanceTimers, maxIterations = 100) => {
-        const t = await loading;
-        for (let i = 0; i < maxIterations; i++) {
+        await loading;
+        const faked = globalThis.setTimeout;
+        const advance = () => {
+          if (globalThis.setTimeout !== faked) throw new Error("finishAllScheduledFunctions: timers were restored or replaced while waiting for scheduled functions.");
           advanceTimers();
-          await finishInProgress();
-          if (!t.scheduled().length && !inProgress.size) return;
+        };
+        let idle = 0;
+        for (let i = 0; i < maxIterations; i++) {
+          advance();
+          if (!inProgress.size) {
+            // A timer from before the timers were faked fires by itself, within a few turns when it is due.
+            if (!timers.size || idle++ >= MAX_IDLE_TURNS) return;
+            await new Promise((r) => realSetTimeout(r, 0));
+            continue;
+          }
+          idle = 0;
+          // The one that runs may wait for a timer of its own.
+          let pump: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await new Promise<void>((resolve, reject) => {
+              const turn = () => {
+                try {
+                  advance();
+                  pump = realSetTimeout(turn, 0);
+                } catch (e) {
+                  reject(e as Error);
+                }
+              };
+              void finishInProgress().then(resolve, reject);
+              turn();
+            });
+          } finally {
+            realClearTimeout(pump);
+          }
         }
-        throw new Error(`finishAllScheduledFunctions: scheduled functions still pending after ${maxIterations} rounds (a job that always reschedules itself, or timers not faked: call vi.useFakeTimers())`);
+        throw new Error(`finishAllScheduledFunctions: scheduled functions still pending after ${maxIterations} rounds (a job that always reschedules itself?)`);
       },
       ember: () => loading,
       close,
+      withRequestMetadata: () => unsupported("t.withRequestMetadata", "a function on Ember does not see the request (no ctx.meta.getRequestMetadata). Pass what it needs as an argument, or read the headers in an HTTP action: t.fetch(path, { headers })"),
+      jwks: () => unsupported("t.jwks", "Ember has no ctx.auth.signJwt, whose keys these are"),
       [Symbol.dispose]: close,
       async [Symbol.asyncDispose]() {
         // A harness closed while its modules still load closes once they are.
