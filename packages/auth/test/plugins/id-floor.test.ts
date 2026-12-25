@@ -5,7 +5,7 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import type { AuthCommandIn, AuthCommandOut } from "../../src/commands.ts";
 import { GAP, GAP_MANY, ID_FLOOR_TABLE } from "../../src/id-floor.ts";
-import type { AuthRpc } from "../../src/worker.ts";
+import type { AuthRpc, DeferredAuthClass } from "../../src/worker.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ORIGIN, password, rnd } from "./helpers.ts";
 import { generations, serialInit, tenantOne, tenantSerial } from "./worker.ts";
@@ -108,7 +108,11 @@ it("a signing key's kid is not the next one's, whatever deletes its row", async 
     expect(Number(next)).toBe(Number(id) + 1);
     id = next;
   }
-  await sql(`DELETE FROM "jwks" WHERE "id" = ?`, Number(id));
+  // A recovery moves rows out with no delete, and keeps the highest kid here.
+  await sql(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('jwks_id_floor', ?)`, String(Number(id) + 5));
+  const after = (await add()).id;
+  expect(Number(after)).toBe(Number(id) + 6);
+  await sql(`DELETE FROM "jwks" WHERE "id" IN (?, ?)`, Number(id), Number(after));
 });
 
 it("a delete writes one row more, and only for the newest of the table", async () => {
@@ -186,14 +190,15 @@ describe("what a plugin creates and deletes in its `init`, which runs before the
     return {
       run: <R>(fn: (sql: SqlStorage) => R) => runInDurableObject(s(), (_i, state) => fn(state.storage.sql)),
       /** `del`: how its `init` deletes the user of this id first. */
-      async start(init = true, del?: readonly ["delete" | "deleteMany" | "consumeOne", number]): Promise<number[]> {
+      async start(init = true, del?: readonly ["delete" | "deleteMany" | "consumeOne", number], first: "alone" | "together" = "alone"): Promise<number[]> {
         await evictDurableObject(s()).catch(() => undefined);
         made = [];
         if (init) serialInit.run = async ({ adapter }) => {
           const a = adapter as A;
           if (del) await a[del[0]]({ model: "user", where: [{ field: "id", value: String(del[1]) }] });
-          made.push(Number((await a.create(user())).id));
-          made.push(Number((await a.transaction((tx) => tx.create(user()))).id));
+          const alone = async () => made.push(Number((await a.create(user())).id));
+          const together = async () => made.push(Number((await a.transaction((tx) => tx.create(user()))).id));
+          for (const make of first === "alone" ? [alone, together] : [together, alone]) await make();
         };
         await runInDurableObject(s(), async (i) => void (await (i as unknown as { auth: { $context: Promise<unknown> } }).auth.$context));
         delete serialInit.run;
@@ -202,22 +207,46 @@ describe("what a plugin creates and deletes in its `init`, which runs before the
     };
   };
 
-  it("on a new object, on one from before the floors, and after a restore: above every id given", async () => {
-    const o = object("init-floor");
-    generations.set("init-floor", "00000000");
-    expect(await o.start()).toEqual([1, 2]);
+  it.each(["alone", "together"] as const)("on a new object, on one from before the floors, and after a restore: above every id given (first %s)", async (first) => {
+    const o = object(`init-floor-${first}`);
+    const start = () => o.start(true, undefined, first);
+    generations.set(`init-floor-${first}`, "00000000");
+    expect(await start()).toEqual([1, 2]);
     await o.run((sql) => {
       for (const t of sql.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '${ID_FLOOR_TABLE}%'`).toArray()) sql.exec(`DROP TRIGGER "${t.name}"`);
       sql.exec(`DROP TABLE "${ID_FLOOR_TABLE}"`);
       sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'id_floor'`);
       sql.exec(`INSERT INTO "verification" ("id", "identifier", "value", "expiresAt", "createdAt", "updatedAt") VALUES (1, 'x', '6', '', '', '')`);
     });
-    expect(await o.start()).toEqual([7, 8]);
+    expect(await start()).toEqual([7, 8]);
     await o.run((sql) => sql.exec(`DELETE FROM "user" WHERE "id" = 8`));
-    expect(await o.start()).toEqual([9, 10]);
-    generations.set("init-floor", "00000001");
-    expect(await o.start()).toEqual([11 + GAP, 12 + GAP]);
+    expect(await start()).toEqual([9, 10]);
+    generations.set(`init-floor-${first}`, "00000001");
+    expect(await start()).toEqual([11 + GAP, 12 + GAP]);
     expect(await o.start(false)).toEqual([]);
+  });
+
+  it("a transaction of its own takes nothing of the start back when it fails, and holds none up (an object that starts as `lazy.ts` starts it)", async () => {
+    generations.set("init-lazy", "00000000");
+    const o = object("init-lazy");
+    await o.start(false);
+    generations.set("init-lazy", "00000003");
+    const seen: unknown[] = [];
+    serialInit.run = async ({ adapter }) => {
+      const a = adapter as { create(o: object): Promise<{ id: string }>; transaction(fn: (tx: { create(o: object): Promise<{ id: string }> }) => Promise<never>): Promise<never> };
+      const data = { name: "Synthetic", email: `init-${rnd()}@example.test`, emailVerified: false, createdAt: new Date(), updatedAt: new Date() };
+      await a.transaction(async (tx) => {
+        seen.push(Number((await tx.create({ model: "user", data })).id));
+        throw new Error("test: the plugin's own");
+      }).catch((e: Error) => seen.push(e.message));
+    };
+    const s = env.AUTH_TENANT_SERIAL.get(env.AUTH_TENANT_SERIAL.idFromName("init-lazy"));
+    await runInDurableObject(s, (_i, state) => state.blockConcurrencyWhile(async () => {
+      const inner = new (tenantSerial.Auth as unknown as DeferredAuthClass)(state, env as never, { deferBoot: true });
+      await inner.boot();
+    }));
+    await vi.waitFor(() => expect(seen).toEqual([3 * GAP + 1, "test: the plugin's own"]));
+    expect(await o.run((sql) => sql.exec(`SELECT "id", "at" FROM "${ID_FLOOR_TABLE}" WHERE "model" = 'user'`).toArray())).toEqual([{ id: 3 * GAP, at: 3 }]);
   });
 
   it.each(["delete", "deleteMany", "consumeOne"] as const)("%s of the newest row, at the first start with the floors: its id is not given again", async (how) => {
