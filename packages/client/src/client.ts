@@ -1157,15 +1157,16 @@ export class EmberClient {
     const fresh: Pending[] = [];
     for (const record of restored) {
       if (this.pendingByMid.has(record.mid)) continue;
-      try {
-        this.wireArgs(record.fn, record.args);
-      } catch (e) {
-        // Queued by a version that sent `{}` for a `Date`, which IndexedDB kept as one: it is never sent, and its result
-        // is this. The ones after it go on.
+      const why = unencodable(record.args, "args");
+      if (why) {
+        // Queued by a version that sent `{}` for a `Date`, which IndexedDB kept as one. It is not sent again, and may have
+        // run with the `{}`: the app is told, then it goes. The ones after it go on.
+        const error = new EmberError("bad_args", `Invalid arguments for ${record.fn}: ${why}; it was not sent again, and may have run before`, undefined, { outcome: "unknown" });
         void Promise.resolve()
+          .then(() => void this.options.onRestoredMutationResult?.(record, { ok: false, error }))
+          .catch((e: unknown) => this.report(new EmberError("listener_failed", `onRestoredMutationResult: ${(e as Error)?.message ?? String(e)}`), { shard: record.shard }))
           .then(() => this.storage.remove(record.mid))
-          .catch(() => undefined)
-          .then(() => this.options.onRestoredMutationResult?.(record, { ok: false, error: e as EmberError }));
+          .catch(() => undefined);
         continue;
       }
       // Plugins: the stored args are the wire's; the update runs with what `restoredArgs` makes of them (or not at all).

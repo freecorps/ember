@@ -330,7 +330,7 @@ export function unencodable(x: unknown, root = ""): string | undefined {
   const found = refused(x);
   if (!found) return undefined;
   const at = (root + found.path).replace(/^\./, "");
-  const give = INSTEAD[found.what];
+  const give = Object.prototype.hasOwnProperty.call(INSTEAD, found.what) && INSTEAD[found.what]; // (a tag may be any text)
   return `Cannot convert ${found.what} to JSON${at && ` (at ${at})`}${give ? `: give ${give}` : ""}`;
 }
 

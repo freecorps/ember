@@ -38,6 +38,13 @@ const tried = (f: () => unknown) => {
     return said(e);
   }
 };
+let reading: "nothing" | "caller" | "token" = "nothing";
+const ownRows = (ctx: { db: { query(t: "rows"): { collect(): Array<{ by?: string }> } }; auth: { getUserIdentity(): { subject: string } | null } }) => {
+  const rows = ctx.db.query("rows").collect();
+  if (!rows.length) return { me: "nobody", notes: [] };
+  const me = `${ctx.auth.getUserIdentity()?.subject}`;
+  return { me, notes: rows.flatMap((r) => (r.by === me ? [`secret of ${me}`] : [])) };
+};
 const app = {
   none: query({ handler: () => null }),
   /** Not of a component: the app's own calls have one answer. */
@@ -95,6 +102,14 @@ const app = {
   guarded: query({ authorize: (ctx) => void ctx.db.query("rows").collect(), handler: (ctx) => ctx.db.query("rows").collect().length }),
   /** Each caller's own once there is a row. */
   mine: query({ handler: (ctx) => (ctx.db.query("rows").collect().length ? `${ctx.auth.getUserIdentity()?.subject}` : "nobody's") }),
+  /** The same, with what is the caller's in it; and once more behind a check that reads the caller too. */
+  own: query({ handler: (ctx) => ownRows(ctx) }),
+  ownGuarded: query({ authorize: (ctx) => void ownRows(ctx as never), handler: (ctx) => ownRows(ctx as never) }),
+  /** Reads as much of the caller as `reading` says. */
+  shifts: query({ handler: (ctx) => (ctx.db.query("rows").collect().length, reading === "nothing" ? "everyone's" : reading === "caller" ? ctx.auth.getUserIdentity()?.subject : `${ctx.auth.getUserIdentity()?.exp}`) }),
+  note: mutation({ args: { by: v.string() }, handler: (ctx, { by }) => void ctx.db.insert("rows", { n: 1, by }) }),
+  /** A mutation that schedules warms what is dormant once more, before its writes are saved. */
+  addsAndSchedules: mutation({ handler: (ctx) => (ctx.db.insert("rows", { n: 1 }), void ctx.scheduler.runAfter(60_000, ref<"action">("app:job"), {})) }),
   late: query({ handler: (ctx) => tooLate(ctx.db.query("rows").collect().length) }),
   checked: query({ authorize: (ctx) => void tooLate(ctx.db.query("rows").collect().length), handler: () => "in" }),
   later: mutation({ handler: (ctx) => void ctx.scheduler.runAfter(0, ref<"action">("app:job"), {}) }),
@@ -105,7 +120,7 @@ http.route({ path: "/asked", method: "GET", handler: httpAction(async (ctx) => R
 let worker: ReturnType<typeof createEmberWorker>;
 beforeAll(() => {
   const { crons: _c, triggers: _t, ...base } = config;
-  worker = createEmberWorker({ ...base, app: defineApp({}).use(asker), schema: defineSchema({ tables: { rows: defineTable({ n: v.number() }) } }), functions: { app }, http } as typeof config);
+  worker = createEmberWorker({ ...base, app: defineApp({}).use(asker), schema: defineSchema({ tables: { rows: defineTable({ n: v.number(), by: v.optional(v.string()) }) } }), functions: { app }, http } as typeof config);
 });
 afterAll(() => void setEmberConfig(config));
 
@@ -285,18 +300,27 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
     });
   });
 
-  /** Every `method` of the shard about `fn` throws, after the first `skip` of them, until the returned function is called. */
-  const breaks = (shard: string, method: "run" | "check" | "deliverValue", fn: string, skip: number) =>
+  /** `method` of the shard about `fn` throws, `times` times after the first `skip`, or until the returned function is called. */
+  const breaks = (shard: string, method: "run" | "check" | "deliverValue", fn: string, skip: number, times = Infinity) =>
     runInDurableObject(shardStub(shard), (o) => {
       const inner = o as unknown as Record<string, (...args: unknown[]) => unknown>;
-      const own = inner[method]!;
-      let [left, passed] = [Infinity, 0];
+      const real = inner[method]!;
+      let [left, passed] = [times, 0];
       inner[method] = function (this: unknown, ...args: unknown[]) {
         const about = method === "deliverValue" ? (args[2] as { fn: string; error: unknown }) : { fn: args[0], error: null };
-        if (left > 0 && about.fn === `app:${fn}` && !about.error && passed++ >= skip) throw new Error("a fault");
-        return own.apply(this, args);
+        if (left > 0 && about.fn === `app:${fn}` && !about.error && passed++ >= skip) {
+          left--;
+          throw new Error("a fault");
+        }
+        return real.apply(this, args);
       };
       return () => void (left = 0);
+    });
+  /** What the shard keeps for subscriptions. */
+  const kept = (shard: string) =>
+    runInDurableObject(shardStub(shard), (o) => {
+      const { queries, gates, subs, dormant } = o as unknown as Record<string, Map<string, unknown>>;
+      return [queries!.size, gates!.size, subs!.size, dormant!.size];
     });
 
   it.each([
@@ -307,7 +331,7 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
     ["run", "mine", 1],
     ["deliverValue", "mine", 0],
     ["check", "guarded", 0],
-  ] as const)("%s throws, in %s (after %i): its subscribers are told, and get their value from the next commit that passes", async (method, fn, skip) => {
+  ] as const)("%s throws, in %s (after %i): its subscribers are told, and get their value once it passes", async (method, fn, skip) => {
     const shard = `answers:${method}-${fn}-${skip}`;
     const lines = await quiet(async () => {
       const [a, b] = [await sub(shard, fn), await sub(shard, "other")];
@@ -319,10 +343,175 @@ describe("a commit that makes a subscription fail answers everyone else (#691)",
       expect(await add(shard)).toMatchObject({ ok: true });
       await runInDurableObject(shardStub(shard), () => mend());
       expect(await add(shard)).toMatchObject({ ok: true });
-      await a.waitFor(patched(fn, fn === "mine" ? "undefined" : 3));
+      if (fn === "mine") expect(await a.waitFor(is("snap"))).toMatchObject({ qid: fn, value: "undefined" });
+      else await a.waitFor(patched(fn, 3));
       a.close();
       b.close();
     });
-    expect(lines.filter((x) => x.includes("after a commit failed"))).toEqual([`ember: the ${method === "check" ? "check" : "re-run"} of app:${fn} after a commit failed`, `ember: the ${method === "check" ? "check" : "re-run"} of app:${fn} after a commit failed`]);
+    expect(lines[0]).toBe(`ember: app:${fn} failed after a commit`);
+  });
+
+  const PEOPLE = ["alice", "bob", "carol"];
+  const FAULTS = (["own", "ownGuarded"] as const).flatMap((fn) => (["run", "deliverValue", ...(fn === "own" ? [] : ["check" as const])] as const).flatMap((method) => [0, 1, 2, 3].map((skip) => [method, fn, skip] as const)));
+  it.each(FAULTS)("%s throws once, in %s (after %i), as a shared result becomes each caller's: nobody gets another's", async (method, fn, skip) => {
+    const shard = `answers:own-${method}-${fn}-${skip}`;
+    await quiet(async () => {
+      const socks = [];
+      for (const who of PEOPLE) {
+        const c = await connect(shard);
+        await hello(c, who, `good:${who}`);
+        c.send({ t: "sub", qid: fn, fn: `app:${fn}`, args: {} });
+        await c.waitFor(is("snap"));
+        socks.push(c);
+      }
+      const b = await sub(shard, "other");
+      await breaks(shard, method, fn, skip, 1);
+      const note = (by: string) => fetchJson("/api/mutation", { fn: "app:note", args: { by }, shard });
+      // The fault comes with the first of them. (The last is the watcher's, so that everyone has everything by its patch.)
+      for (const by of [...PEOPLE, "nobody else"]) expect(await note(by)).toMatchObject({ ok: true });
+      await b.waitFor(patched("other", 4));
+      // Only who the fault reached is told: the others were served before it, or are after it.
+      const told = socks.flatMap((c, i) => (c.frames.some((m) => m.t === "err") ? [i] : []));
+      if (fn === "own") expect(told).toEqual(method === "run" ? [0, 1, 2].slice(Math.max(0, skip - 1)) : [skip === 3 ? 1 : skip]); // (3: the second write, which changes only bob's)
+      for (const [i, c] of socks.entries()) {
+        const me = PEOPLE[i]!;
+        const got = () => c.frames.flatMap((m) => (m.t === "snap" && "value" in m ? [m.value] : m.t === "patch" ? m.changes.map((x) => ("value" in x ? x.value : x)) : [])) as Array<{ me: string; notes: string[] }>;
+        await vi.waitFor(() => expect(got().at(-1)).toEqual({ me, notes: [`secret of ${me}`] }));
+        for (const x of got()) expect([["nobody", []], [me, []], [me, [`secret of ${me}`]]]).toContainEqual([x.me, x.notes]);
+        c.close();
+      }
+      b.close();
+      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]));
+    });
+  });
+
+  it("a subscription left in an entry, or behind a check, that is not its own gets nothing from it", async () => {
+    const shard = "answers:own-key";
+    const socks = [];
+    for (const who of ["alice", "bob"]) {
+      const c = await connect(shard);
+      await hello(c, who, `good:${who}`);
+      c.send({ t: "sub", qid: "own", fn: "app:own", args: {} });
+      await c.waitFor(is("snap"));
+      socks.push(c);
+    }
+    const note = (by: string) => fetchJson("/api/mutation", { fn: "app:note", args: { by }, shard });
+    await note("alice");
+    await runInDurableObject(shardStub(shard), (o) => {
+      const { queries } = o as unknown as { queries: Map<string, { subs: Map<string, unknown> }> };
+      const [a, b] = [...queries.values()];
+      for (const [s, held] of [...a!.subs, ...b!.subs]) (a!.subs.set(s, held), b!.subs.set(s, held));
+    });
+    await note("alice");
+    await note("bob");
+    const [a, b] = socks.map((c) => () => JSON.stringify(c.frames));
+    await vi.waitFor(() => expect(b!()).toContain("secret of bob"));
+    expect([b!().includes("alice"), a!().includes("bob"), a!().split("secret of alice").length - 1]).toEqual([false, false, 3]);
+    // Its check gone: nothing at all.
+    await runInDurableObject(shardStub(shard), (o) => {
+      for (const m of (o as unknown as { subs: Map<string, Map<string, { gate?: string }>> }).subs.values()) for (const x of m.values()) x.gate = "gone";
+    });
+    const before = [a!(), b!()];
+    await note("alice");
+    await sleep(20);
+    expect([a!(), b!()]).toEqual(before);
+    for (const c of socks) c.close();
+  });
+
+  it("those who move with a shared result's, and had one of their own, are closed with them", async () => {
+    const shard = "answers:shifts";
+    await quiet(async () => {
+      const open = async (token: string) => {
+        const c = await connect(shard);
+        await hello(c, undefined, token);
+        c.send({ t: "sub", qid: "shifts", fn: "app:shifts", args: {} });
+        await c.waitFor(is("snap"));
+        return c;
+      };
+      // One with a result of its own, then the same user, with another token, among those who share one.
+      reading = "caller";
+      const socks = [await open("soon:alice:600000")];
+      reading = "nothing";
+      for (const t of ["good:bob", "soon:alice:700000"]) socks.push(await open(t));
+      reading = "token";
+      // The shared run, bob's, alice's; then the one made for alice's other token.
+      const skip = 3;
+      await runInDurableObject(shardStub(shard), (o) => {
+        // The shared result runs first.
+        const { queries } = o as unknown as { queries: Map<string, { who: string }> };
+        expect([...queries.values()].map((e) => e.who[0])).toEqual(["i", "*"]);
+        const index = (o as unknown as { index: { match(c: unknown): { exact: Iterable<string> } } }).index;
+        const match = index.match.bind(index);
+        index.match = (c) => {
+          const m = match(c);
+          return { ...m, exact: [...m.exact].sort() };
+        };
+      });
+      await breaks(shard, "run", "shifts", skip, 1);
+      expect(await add(shard)).toMatchObject({ ok: true });
+      expect(await add(shard)).toMatchObject({ ok: true });
+      const last = (c: (typeof socks)[number]) => c.frames.flatMap((m) => (m.t === "snap" && "value" in m ? [m.value] : m.t === "patch" ? m.changes.map((x) => (x as { value?: unknown }).value) : [])).at(-1);
+      await vi.waitFor(() => {
+        const exps = socks.map(last);
+        expect(exps[1]).toBe("undefined");
+        expect(Number(exps[0])).toBeGreaterThan(1e9);
+        expect(Number(exps[2])).toBeGreaterThan(Number(exps[0]) + 50);
+      });
+      expect(socks.filter((c) => c.frames.some((m) => m.t === "err")).length).toBeGreaterThan(0);
+      for (const c of socks) c.close();
+      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]));
+    });
+  });
+
+  it("one that failed gets nothing once its socket's access is over", async () => {
+    const shard = "answers:over";
+    await quiet(async () => {
+      const c = await connect(shard);
+      await hello(c, undefined, "soon:alice:700");
+      c.send({ t: "sub", qid: "own", fn: "app:own", args: {} });
+      await c.waitFor(is("snap"));
+      await breaks(shard, "run", "own", 0, 1);
+      expect(await add(shard)).toMatchObject({ ok: true });
+      await c.waitFor(is("err"));
+      await sleep(750);
+      expect(await add(shard)).toMatchObject({ ok: true });
+      await c.waitFor(is("authExpired"));
+      await sleep(20);
+      expect(JSON.stringify(c.frames)).not.toContain("alice");
+      // It comes back with another token.
+      c.send({ t: "auth", token: "good:alice" });
+      expect(await c.waitFor((m) => m.t === "snap" && "value" in m && (m.value as { me: string }).me === "alice")).toMatchObject({ qid: "own" });
+      c.close();
+    });
+  });
+
+  it("one that failed is asked for again by its client, survives another sign-in, and never sees what is not saved yet", async () => {
+    const shard = "answers:again";
+    await quiet(async () => {
+      const c = await connect(shard);
+      await hello(c, "again", "good:alice");
+      for (const qid of ["count", "own"]) c.send({ t: "sub", qid, fn: `app:${qid}`, args: {} });
+      await c.waitFor((m) => m.t === "snap" && m.qid === "own");
+      // `count` fails in the commit, as the next user signs in and before the mutation; it would pass inside it.
+      const mend = await breaks(shard, "run", "own", 0);
+      await breaks(shard, "run", "count", 0, 3);
+      expect(await add(shard)).toMatchObject({ ok: true });
+      await c.waitFor((m) => m.t === "err" && m.qid === "own");
+      await c.waitFor((m) => m.t === "err" && m.qid === "count");
+      // Still failing as someone else signs in: it waits, and runs as them.
+      c.send({ t: "auth", token: "good:bob" });
+      expect(await fetchJson("/api/mutation", { fn: "app:addsAndSchedules", args: {}, shard })).toMatchObject({ ok: true });
+      await sleep(20);
+      expect(c.frames.filter((m) => m.t === "snap" && m.qid === "count")).toHaveLength(1);
+      expect(await add(shard)).toMatchObject({ ok: true });
+      expect(await c.waitFor((m) => m.t === "snap" && m.qid === "count" && "value" in m && m.value !== 0)).toMatchObject({ value: 2 });
+      await runInDurableObject(shardStub(shard), () => mend());
+      c.send({ t: "sub", qid: "own", fn: "app:own", args: {} });
+      expect(await c.waitFor((m) => (m.t === "snap" && m.qid === "own" && "value" in m && (m.value as { me: string }).me !== "nobody") || (m.t === "err" && m.code === "duplicate_qid"))).toMatchObject({ t: "snap", value: { me: "bob", notes: [] } });
+      await sleep(20);
+      expect(c.frames.filter((m) => m.t === "err" && m.code === "duplicate_qid")).toEqual([]);
+      c.close();
+      await vi.waitFor(async () => expect(await kept(shard)).toEqual([0, 0, 0, 0]));
+    });
   });
 });

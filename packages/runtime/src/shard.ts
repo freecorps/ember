@@ -984,7 +984,7 @@ export type ActionJobClaim = { run: boolean; leaseMs?: number; leaseUntil?: numb
 export type SettleAnswer = { stale: string[]; failed?: Array<{ jobId: string; message: string; final?: true }> };
 
 /** Changes of one delivery pass, per socket; `skip`: subscribers handled at the end of the pass. */
-type Delivery = { perSocket: Map<string, string[]>; skip: Set<string>; diffs?: Map<QueryEntry, { from: EntrySnapshot; json: string | null }> };
+type Delivery = { perSocket: Map<string, string[]>; skip: Set<string>; broke: Map<QueryEntry, { subs: Sub[]; e: unknown }>; diffs?: Map<QueryEntry, { from: EntrySnapshot; json: string | null }> };
 
 interface Sub {
   sid: string;
@@ -997,6 +997,15 @@ interface Sub {
   key: string;
   /** Its gate (queries with `authorize`). */
   gate?: string;
+}
+
+/** A subscription that has not run (`Shard.dormant`): what to run. */
+interface Dormant {
+  sid: string;
+  qid: Id;
+  fn: string;
+  args: string;
+  told?: true;
 }
 
 interface Pending {
@@ -1055,7 +1064,7 @@ const MAX_VOLATILE = 4096;
 const MAX_VOLATILE_UNITS = 256 * 1024;
 /** An effect-free outcome larger than this is not kept in memory: it goes to the dedup generations, as before. */
 const MAX_VOLATILE_ENTRY_UNITS = 16 * 1024;
-/** What the subscribers of a query get when its re-run failed in the runtime itself (the log has the cause). */
+/** What the subscribers of a query get when the runtime itself failed (the log has the cause). */
 const BROKE: WireError = { code: "internal", message: "internal error" };
 /** What the query `fn` answered, encoded; `ResultNotEncodable` when it cannot be. */
 function encodedAnswer(fn: string, value: unknown): EncodedValue {
@@ -2257,20 +2266,37 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * Nothing else runs them: a wake that only reads (`q`, HTTP query, `ack`, a close, a token renewal, an alarm turn
    * that writes nothing) leaves them dormant, and the object can hibernate again without having run them. A renewal of a
    * socket marked `tok` does run its own: one of them may hold a value of the token before.
+   *
+   * `told`: one that the runtime itself failed (`close`). Its client holds an error, so it gets the value once it has run.
    */
-  private readonly dormant = new Map<string, { sid: string; qid: Id; fn: string; args: string }>();
+  private readonly dormant = new Map<string, Dormant>();
 
   /** Runs dormant subscriptions (at most `limit`; only `sid`'s when given), each joining its entry as a new one would. */
   private warmDormant(limit = Infinity, sid?: string): void {
-    let n = 0;
-    for (const [k, d] of this.dormant) {
-      if (n >= limit) break;
-      if (sid !== undefined && d.sid !== sid) continue;
-      this.dormant.delete(k);
-      n++;
-      this.bind(d.sid, d.qid, d.fn, parse(d.args), this.attachments.get(d.sid)?.identity ?? null);
-      this.stats.warmed++;
+    const due: Array<[string, Dormant]> = [];
+    for (const x of this.dormant) {
+      if (due.length >= limit) break;
+      if (sid !== undefined && x[1].sid !== sid) continue;
+      // It sends a value: never one that a transaction may still undo (a mutation that schedules a job warms all too).
+      if (x[1].told && this.driver.depth > 0) continue;
+      due.push(x);
     }
+    const again: Array<{ fn: string; e: unknown }> = [];
+    for (const [k, d] of due) {
+      this.dormant.delete(k);
+      try {
+        const { entry, gate } = this.bind(d.sid, d.qid, d.fn, parse(d.args), this.attachments.get(d.sid)?.identity ?? null);
+        this.stats.warmed++;
+        const ws = d.told && !this.expiredSocket(d.sid) && this.sockets.get(d.sid);
+        if (ws) this.sendSnap(ws, this.attachmentOf(ws), d.qid, entry, gate);
+      } catch (e) {
+        if (!d.told) throw e;
+        again.push({ fn: d.fn, e });
+        this.dormant.set(k, d);
+      }
+    }
+    // (One line per write, however many there are.)
+    if (again[0]) console.error(`ember: ${again[0].fn} failed again (${again.length} subscriptions wait for the next write)`, again[0].e);
     this.markTokenSids();
   }
 
@@ -4899,7 +4925,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const tell = (g: GateEntry, subs: Iterable<[string, Sub]>, before: WireError | null) => {
       if (!g.error) {
         if (before) reopened.push(...subs);
-      } else if (!before || before.code !== g.error.code || before.message !== g.error.message) for (const [, held] of subs) this.deliverError(out, held, g.error);
+      } else if (!before || before.code !== g.error.code || before.message !== g.error.message) for (const [, held] of subs) this.deliverError(held, g.error);
     };
     const base = `\u0002${this.entryBase(gate.fn, gate.args)}`;
     if (!r.tokenRead || byToken(gate.who)) {
@@ -5014,8 +5040,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       for (const [who, t] of tokens) place(who, t.identity, t.held, reads(who, as) ? run : this.run(entry.fn, entry.args, { identity: t.identity }));
     };
-    const subs = new Map(entry.subs);
-    entry.subs.clear();
+    // (`entry.subs` stays as it is, with those added below: when a run here throws, `rerunPass` closes who has no entry.)
+    const { subs } = entry;
     if (entry.who !== "*") {
       byTokens([{ subs: [...subs], before }], entry.ctx.identity, r);
       return changed;
@@ -5031,6 +5057,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const own = this.queries.get(base + who);
       if (own) {
         held.push({ subs: [...own.subs], before: snapshotOf(own) });
+        for (const [s, sub] of own.subs) subs.set(s, sub);
         own.subs.clear();
         this.forget(own.key);
       }
@@ -5183,7 +5210,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         try {
           this.rerunGate(gate, out, reopened, checked);
         } catch (e) {
-          this.gateBroke(gate, out, e);
+          this.forgetGate(gate.key);
+          this.close(gate, gate.subs.values(), e, (s, sub) => sub.gate !== undefined && this.gates.get(sub.gate)?.subs.has(s));
         }
     }
     for (const [s] of reopened) out.skip.add(s);
@@ -5219,7 +5247,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         perf?.lines.push({ entry, perf: r.perf, hit, changed: entry.json !== before.json });
       } catch (e) {
         rx.changed++;
-        this.entryBroke(entry, out, e);
+        this.forget(entry.key);
+        this.close(entry, entry.subs.values(), e, (s, sub) => this.queries.get(sub.key)?.subs.has(s));
       }
     }
     for (const [s, held] of reopened) {
@@ -5234,51 +5263,31 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * The re-run of `entry`, or the delivery of its value, threw outside its query (whose own errors are its result, `run`):
-   * a fault of the runtime. The commit is saved: everyone else gets their patches, and the caller its answer. What was
-   * held is stale, so the entry fails until a re-run of it passes, and all who read it are told, also those a `split` cut
-   * short left with none.
+   * A re-run after a commit, or a delivery, threw outside the app's function (whose own errors are its result, `run`): a
+   * fault of the runtime. The commit is saved, so everyone else gets their patches and the caller its answer, and `subs`,
+   * those it reached, are closed: out of their entry and their gate, told an `err`, and run again before the next write as
+   * if they were new (`dormant`). `placed`: one that a `split` had moved already stays.
    */
-  private entryBroke(entry: QueryEntry, out: Delivery, e: unknown): void {
-    const { key, fn } = entry;
-    console.error(`ember: the re-run of ${fn} after a commit failed`, e);
-    this.queries.set(key, entry);
-    this.store(entry, { value: undefined, json: `\u0000error:${stringify(BROKE)}`, docs: null, fields: null, readSet: null, error: BROKE, touched: new Set(), identityRead: false, tokenRead: false });
-    for (const [s, sub] of this.stray((x) => x.key === key || !this.queries.has(x.key))) {
-      sub.key = key;
-      entry.subs.set(s, sub);
-      this.deliverOne(out, sub, entry, null);
+  private close({ fn, args }: { fn: string; args: unknown }, subs: Iterable<Sub>, e: unknown, placed?: (s: string, sub: Sub) => boolean | undefined): void {
+    console.error(`ember: ${fn} failed after a commit`, e);
+    for (const held of [...subs]) {
+      const sub = this.liveSub(held);
+      const s = `${held.sid}\n${held.qk}`;
+      if (!sub || this.dormant.has(s) || placed?.(s, sub)) continue;
+      const { sid, qid, qk, qidJson } = sub;
+      this.detach(sid, qid);
+      let m = this.subs.get(sid);
+      if (!m) this.subs.set(sid, (m = new Map()));
+      m.set(qk, { sid, qid, qk, qidJson, key: "" });
+      this.dormant.set(s, { sid, qid, fn, args: stringify(args), told: true });
+      this.deliverError(sub, BROKE);
     }
-  }
-
-  /** The same for a check (`authorize`): it refuses everyone until it passes again. */
-  private gateBroke(gate: GateEntry, out: Delivery, e: unknown): void {
-    const { key, fn } = gate;
-    console.error(`ember: the check of ${fn} after a commit failed`, e);
-    this.gates.set(key, gate);
-    this.storeCheck(gate, { error: BROKE, readSet: [], touched: new Set(), identityRead: true, tokenRead: false });
-    for (const [s, sub] of this.stray((x) => x.gate !== undefined && (x.gate === key || !this.gates.has(x.gate)))) {
-      sub.gate = key;
-      gate.subs.set(s, sub);
-      this.deliverError(out, sub, BROKE);
-    }
-  }
-
-  /** The live subscriptions that `are`, by their name in `QueryEntry.subs`. Dormant ones read no entry yet. */
-  private stray(are: (sub: Sub) => boolean): Array<[string, Sub]> {
-    const found: Array<[string, Sub]> = [];
-    for (const [sid, m] of this.subs)
-      for (const [qk, sub] of m) {
-        const s = `${sid}\n${qk}`;
-        if (!this.dormant.has(s) && are(sub)) found.push([s, sub]);
-      }
-    return found;
   }
 
   // Delivery of one pass (a commit, a new subscriber's run): changes per socket, sent as one patch each at the end.
 
   private delivery(): Delivery {
-    return { perSocket: new Map(), skip: new Set() };
+    return { perSocket: new Map(), skip: new Set(), broke: new Map() };
   }
 
   /** Every subscriber of `entry` gets its new value (a row diff from `before` when it can). */
@@ -5299,16 +5308,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     try {
       this.deliverValue(out, sub, entry, before, full);
     } catch (e) {
-      // The others' deliveries go on (`entryBroke`).
-      if (entry.error) console.error(`ember: an error of ${entry.fn} could not be sent`, e);
-      else this.entryBroke(entry, out, e);
+      // The others' go on; it is closed once they are done (`deliverFlush`), as its entry is being walked.
+      const b = out.broke.get(entry);
+      if (b) b.subs.push(sub);
+      else out.broke.set(entry, { subs: [sub], e });
     }
   }
 
   private deliverValue(out: Delivery, sub: Sub, entry: QueryEntry, before: EntrySnapshot | null, full: boolean): void {
     const sid = sub.sid;
     if (this.expiredSocket(sid)) return;
-    if (sub.gate && this.gates.get(sub.gate)?.error) return;
+    // Only ever its own entry's value, and never one whose check is gone.
+    if (sub.key !== entry.key) return;
+    const gate = sub.gate === undefined ? undefined : this.gates.get(sub.gate);
+    if (sub.gate !== undefined && (!gate || gate.error)) return;
     if (entry.error) {
       const ws = this.sockets.get(sid);
       if (ws) this.send(ws, { t: "err", ...entry.error, qid: sub.qid });
@@ -5341,7 +5354,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** A subscriber whose gate now refuses: the error, for its qid. */
-  private deliverError(_out: Delivery, held: Sub, error: WireError): void {
+  private deliverError(held: Sub, error: WireError): void {
     const sub = this.liveSub(held);
     const sid = held.sid;
     if (!sub || this.expiredSocket(sid)) return;
@@ -5350,6 +5363,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   private deliverFlush(out: Delivery, version: number, mids?: Map<string, Id[]>): void {
+    for (const [entry, { subs, e }] of out.broke) this.close(entry, subs, e);
     for (const [sid, list] of out.perSocket) {
       const ws = this.sockets.get(sid);
       if (!ws) continue;
@@ -8383,6 +8397,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         return;
       }
       case "sub":
+        // One that failed (`close`) is asked for again: this `sub` runs it.
+        if (this.dormant.get(`${att.sid}\n${qidKey(msg.qid)}`)?.told) this.detach(att.sid, msg.qid);
         this.warmDormant(Infinity, att.sid);
         if (this.cut.has(ws)) return;
         // Waking them may have marked the attachment (`tok`).
@@ -8487,6 +8503,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // run first, so each has its entry to re-bind from).
     this.warmDormant(Infinity, sid);
     for (const sub of [...(this.subs.get(sid)?.values() ?? [])]) {
+      if (this.dormant.has(`${sid}\n${sub.qk}`)) continue; // (it failed again: it runs as who the socket is by then)
       const old = this.queries.get(sub.key);
       this.detach(sid, sub.qid);
       const { entry, gate } = this.bind(sid, sub.qid, old?.fn ?? "", old?.args ?? {}, identity);

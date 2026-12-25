@@ -131,6 +131,7 @@ describe("stringifyValue (one pass when nothing needs a tag)", () => {
       expect(unencodable({ a: [value] })).toBe(`Cannot convert ${name} to JSON (at a[0])${hint}`);
       for (const encode of [encodeJson, encodeJsonStable, toJSONValue]) expect(() => encode({ a: [value] })).toThrow(new Error(`Cannot convert ${name} to JSON`));
     }
+    expect(unencodable({ x: Object.assign(Object.create({ [Symbol.toStringTag]: "constructor" }), {}) })).toBe("Cannot convert constructor to JSON (at x)");
     // One that has no name either is as before: nothing tells it from an object with nothing in it.
     for (const encode of [encodeJson, encodeJsonStable]) expect(encode([new (class Marker {})(), Object.create({}), {}, []])).toBe("[{},{},{},[]]");
     expect(unencodable([new (class Marker {})(), Object.create({}), {}, [], null])).toBeUndefined();

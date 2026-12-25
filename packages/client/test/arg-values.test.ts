@@ -83,19 +83,34 @@ it("bytes, int64, special numbers and an object of an app's class go as before",
 
 it("a restored mutation that holds a `Date` (an earlier version sent `{}` for it) is dropped, and the ones after it go in order", async () => {
   const storage = new MemoryPendingStorage();
+  const order: string[] = [];
+  const remove = storage.remove.bind(storage);
+  storage.remove = (mid) => (order.push(`removed ${mid}`), remove(mid));
+  const onError = vi.fn();
   const record = (mid: string, body: unknown) => ({ mid, shard: "org:acme", fn: "messages:send", args: { channel: "a", body }, createdAt: 1, identity: null });
   for (const r of [record("s-1", "first"), record("s-2", { at: new Date(7) }), record("s-3", "third")]) storage.put(r as never);
   const server = messagesServer();
   const results: unknown[] = [];
-  const c = makeClient(server, { storage, onRestoredMutationResult: (r, out) => void results.push([r.mid, out.ok ? "ran" : { code: out.error.code, outcome: out.error.outcome, message: out.error.message }]) });
+  const c = makeClient(server, {
+    storage,
+    onError,
+    onRestoredMutationResult: (r, out) => {
+      order.push(`told ${r.mid}`);
+      results.push([r.mid, out.ok ? "ran" : { code: out.error.code, outcome: out.error.outcome, message: out.error.message }]);
+      if (r.mid === "s-2") throw new Error("the app's own");
+    },
+  });
   clients.push(c);
   await c.mutation(send, { channel: "a", body: "new" });
   await until(() => results.length === 3);
   expect(server.rows("org:acme", "messages").map((r) => (r as { body: unknown }).body)).toEqual(["first", "third", "new"]);
-  expect(results).toContainEqual(["s-2", { code: "bad_args", outcome: "rejected", message: "Invalid arguments for messages:send: Cannot convert Date to JSON (at args.body.at): give its getTime() or toISOString()" }]);
+  expect(results).toContainEqual(["s-2", { code: "bad_args", outcome: "unknown", message: "Invalid arguments for messages:send: Cannot convert Date to JSON (at args.body.at): give its getTime() or toISOString(); it was not sent again, and may have run before" }]);
   expect(results).toEqual(expect.arrayContaining([["s-1", "ran"], ["s-3", "ran"]]));
   await until(() => c.connectionState().pendingMutations === 0);
   expect(await storage.load()).toEqual([]);
+  // Told first: whatever becomes of the removal, or of the app's callback.
+  expect(order.filter((x) => x.endsWith("s-2"))).toEqual(["told s-2", "removed s-2"]);
+  expect(onError.mock.calls.map(([e]) => [e.code, e.message])).toEqual([["listener_failed", "onRestoredMutationResult: the app's own"]]);
 });
 
 describe("with a plugin, what is checked is what it gives", () => {
