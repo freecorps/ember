@@ -295,7 +295,7 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     expect(replicasTest.pushRpcs).toBe(0);
     // Push's rows are gone (paged deletion in the alarm); the status shows no target.
     expect((await admin("migration")).body).toMatchObject({ layout: "pull", paused: null, targets: 0 });
-    // Admin resync in the pull layout: `{ all }` snapshots every group in the same lineage; `{ shard }` is not supported.
+    // Admin resync in the pull layout: `{ all }` snapshots every group in a new lineage (#811); `{ shard }` is not supported.
     const all = await (async () => {
       const ctx = createExecutionContext();
       const res = await worker.fetch(new Request("http://ember/api/_ember/replicas/resync", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer admin-secret" }, body: JSON.stringify({ all: true, source: "global:main" }) }), env as never, ctx);
@@ -304,7 +304,7 @@ describe("ember replicas migrate, the runtime's steps (§11.3, D-73)", () => {
     })();
     expect(all.status).toBe(200);
     const h3 = await published();
-    expect(h3.tl).toEqual(h2.tl);
+    expect(h3.tl[0]).toBe(h2.tl[0] + 1);
     expect(Object.values(h3.groups)[0]!.base).toBeGreaterThan(Object.values(h2.groups)[0]!.base);
   });
 

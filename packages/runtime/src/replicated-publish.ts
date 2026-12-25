@@ -195,17 +195,17 @@ function tableRows(db: Db, m: Manifest, t: string) {
 
 /** Rows and bytes (UTF-8 of the wire JSON) of every replicated table: the migration's cap precondition (§11.3 step 1). */
 export function replicatedTableSizes(db: Db, m: Manifest): Record<string, { rows: number; bytes: number }> {
-  const out: Record<string, { rows: number; bytes: number }> = {};
-  for (const t of replicatedTablesOf(m)) {
-    const s = { rows: 0, bytes: 0 };
-    for (const r of tableRows(db, m, t)) {
-      s.rows++;
-      s.bytes += utf8Length(stringify(r.doc));
-    }
-    out[t] = s;
-  }
-  return out;
+  return Object.fromEntries(replicatedTablesOf(m).map((t) => [t, sizeOf(db, m, t)]));
 }
+function sizeOf(db: Db, m: Manifest, t: string): { rows: number; bytes: number } {
+  const s = { rows: 0, bytes: 0 };
+  for (const r of tableRows(db, m, t)) {
+    s.rows++;
+    s.bytes += utf8Length(stringify(r.doc));
+  }
+  return s;
+}
+const countRows = (db: Db, t: string): number => Number(rows(db, `SELECT COUNT(*) AS n FROM "${t.replaceAll('"', '""')}"`)[0]?.n ?? 0);
 
 // ------------------------------------------------------------------------------------------------ codec
 
@@ -338,15 +338,6 @@ export function layoutCommitted(db: Db): boolean {
 
 // ------------------------------------------------------------------------------------------------ the cap
 
-function sizeOf(db: Db, m: Manifest, t: string): { rows: number; bytes: number } {
-  const tot = { rows: 0, bytes: 0 };
-  for (const r of tableRows(db, m, t)) {
-    tot.rows++;
-    tot.bytes += utf8Length(stringify(r.doc));
-  }
-  return tot;
-}
-
 /**
  * Rows and bytes (UTF-8 of the wire JSON) per replicated table, for the cap (D-r11, Q6). Counted once by a scan (the
  * first replicated commit of an incarnation), then moved by each commit's changes. A commit's totals count only once the
@@ -391,10 +382,7 @@ export class CapCounter {
       }
     } else {
       // The scan sees this commit's writes already (it runs inside its transaction).
-      after = new Map();
-      for (const t of replicatedTablesOf(m)) {
-        after.set(t, sizeOf(db, m, t));
-      }
+      after = new Map(Object.entries(replicatedTableSizes(db, m)));
     }
     for (const g of groups) {
       let grows = false;
@@ -613,10 +601,12 @@ export class Publisher {
    */
   resyncAll(): string[][] {
     const m = this.manifest();
-    const sizes = new Map(replicatedTablesOf(m).map((t) => [t, sizeOf(this.db, m, t)]));
-    const sum = (g: GroupDef, k: "rows" | "bytes") => g.tables.reduce((n, t) => n + sizes.get(t)![k], 0);
-    const large = this.groups().filter((g) => sum(g, "rows") > this.cap.maxRows || sum(g, "bytes") > GROUP_MAX_BYTES);
+    const sum = (g: GroupDef, of: (t: string) => number) => g.tables.reduce((n, t) => n + of(t), 0);
+    // (The rows are read only of a group that has no more than it may.)
+    const large = this.groups().filter((g) => sum(g, (t) => countRows(this.db, t)) > this.cap.maxRows || sum(g, (t) => sizeOf(this.db, m, t).bytes) > GROUP_MAX_BYTES);
     if (large.length) return large.map((g) => g.tables);
+    // One that was above it is not any more: it does not wait for its hourly look (the new lineage would be without it).
+    this.oversize.clear();
     this.db.transaction(() => forgetLineage(this.db));
     this.anew = true;
     this.schedule(this.now());
@@ -840,7 +830,7 @@ export class Publisher {
       out.heldBytes = Math.max(out.heldBytes, held);
       return r;
     };
-    const count = (t: string): number => lines.get(t)?.lines.length ?? Number(rows(this.db, `SELECT COUNT(*) AS n FROM "${t.replaceAll('"', '""')}"`)[0]?.n ?? 0);
+    const count = (t: string): number => lines.get(t)?.lines.length ?? countRows(this.db, t);
     type Plan = { def: GroupDef; prev: HeadGroup | undefined; snap: { seq: number; rows: number } | null; delta: { from: number; to: number; text: string } | null; keepOlder: boolean };
     const plans: Plan[] = [];
     for (const def of groups) {

@@ -781,6 +781,53 @@ describe("resync all (#811)", () => {
       });
   });
 
+  it("one at any request of a turn to R2, before it or after: one new lineage, and every group is its source's", async () => {
+    let requests = 0;
+    // (0: none, which counts them.)
+    for (let nth = 0; nth <= requests; nth++)
+      for (const after of [false, true])
+        await inBox(async (w) => {
+          const h1 = await written(w, w.publisher());
+          const p = w.publisher();
+          let n = 0;
+          const b = w.bucket as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+          for (const k of ["get", "head", "put", "delete"]) {
+            const f = b[k]!.bind(w.bucket);
+            b[k] = async (...a) => {
+              const mine = ++n === nth;
+              if (mine && !after) p.resyncAll();
+              const r = await f(...a);
+              if (mine && after) p.resyncAll();
+              return r;
+            };
+          }
+          w.put("plans", { name: "c" });
+          await turn(p);
+          if (!nth) requests = n;
+          for (let i = 0; i < 3; i++) await turn(p);
+          const at = `request ${nth}, ${after ? "after" : "before"}`;
+          expect(w.bucket.head_().tl[0], at).toBe(h1.tl[0] + (nth ? 1 : 0));
+          expect(Object.keys(w.bucket.head_().groups).sort(), at).toEqual(Object.keys(h1.groups).sort());
+          for (const g of Object.keys(h1.groups)) expect((await replay(w, g)).rows, at).toEqual(truth(w, g));
+        });
+    expect(requests).toBeGreaterThan(4);
+  });
+
+  it("a group that was above the cap and is not any more is in the new lineage at once, not at its hourly look", async () => {
+    await inBox(async (w) => {
+      const p = w.publisher({ maxRows: 2 });
+      const ids = ["a", "b", "c"].map((name) => w.put("plans", { name }));
+      await turn(p);
+      expect([p.status().oversize.length > 0, w.bucket.head_().groups[gOf("org")]]).toEqual([true, undefined]);
+      expect(p.resyncAll().length).toBeGreaterThan(0);
+      w.run("w:del", { id: ids[0] });
+      expect(p.resyncAll()).toEqual([]);
+      await turn(p);
+      expect(p.status().oversize).toEqual([]);
+      expect((await replay(w, gOf("org"))).rows).toEqual(truth(w, gOf("org")));
+    });
+  });
+
   it("does nothing while a group is above the cap, and names its tables: its shards would get no news after it", async () => {
     await inBox(async (w) => {
       const h1 = await written(w, w.publisher());
