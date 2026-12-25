@@ -7,6 +7,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { E2EE_PLANNER_VERSION } from "@freecorps/ember-server";
 import { loadProject } from "../src/config.ts";
 import { deploy, e2eeDeployGuard, E2eeCoverageError, E2eeDowngradeError, E2eeMigrationError, type DeployOptions } from "../src/deploy/index.ts";
 import { D1Registry } from "../src/registry.ts";
@@ -28,7 +29,7 @@ const prebuilt = (schemaVersion: string, e2ee = true): NonNullable<DeployOptions
   schema: { version: schemaVersion, tables: e2ee ? { messages: e2eeTable } : { notes: { indexes: [] } } } as never,
 });
 
-type Kind = "downgrade" | "field" | "encrypt" | "remove";
+type Kind = "downgrade" | "field" | "encrypt" | "remove" | "bodies";
 /** `version`: the Worker version the capabilities call reports (default `v0`, the fake account's active one; null: none). */
 /**
  * #203: `planner` (the `e2eePlannerVersion` it reports; null: none, an older runtime), `directory` (global:main's own
@@ -49,7 +50,7 @@ function runtime(kind: Kind | null, caps: Caps = {}) {
     if (url.pathname === "/api/_ember/capabilities")
       return caps.down
         ? new Response("unavailable", { status: 503 })
-        : json({ ok: true, level: 19, features: ["preflight", "shards", "preflight/arm"], ...(caps.e2ee !== undefined ? { e2ee: caps.e2ee } : {}), ...(caps.version === null ? {} : { version: caps.version ?? "v0" }), ...(caps.planner === null ? {} : { e2eePlannerVersion: caps.planner ?? 1 }) });
+        : json({ ok: true, level: 19, features: ["preflight", "shards", "preflight/arm"], ...(caps.e2ee !== undefined ? { e2ee: caps.e2ee } : {}), ...(caps.version === null ? {} : { version: caps.version ?? "v0" }), ...(caps.planner === null ? {} : { e2eePlannerVersion: caps.planner ?? E2EE_PLANNER_VERSION }) });
     if (url.pathname === "/api/_ember/shards") {
       if (caps.directoryDown) return new Response("global:main unavailable", { status: 500 });
       // Two pages: one shard each, to walk the cursor.
@@ -69,7 +70,9 @@ function runtime(kind: Kind | null, caps: Caps = {}) {
           ? "encrypted field body is removed from the schema but 3 encrypted document(s) hold it sealed in _e2ee"
           : kind === "remove"
             ? "the table has no .e2ee() but 3 encrypted document(s) are stored in it"
-            : "field _e2ee becomes required but 5 document(s) do not have it";
+            : kind === "bodies"
+              ? "field body is no longer an encrypted v.blob() field but 3 encrypted document(s) have a sealed body in it"
+              : "field _e2ee becomes required but 5 document(s) do not have it";
     const refused = kind !== null && body.shard === "org:acme" && !relaxed;
     const steps = kind && body.shard === "org:acme" ? [refused ? { op: "refuse", table: "messages", field: "_e2ee", e2ee: kind, reason } : { op: "noop", table: "messages", field: "_e2ee", e2ee: kind, reason: `allowed: ${reason}` }] : [];
     return json({
@@ -249,6 +252,20 @@ describe("ember deploy: the .e2ee() guard", () => {
       expect(err).toBeInstanceOf(E2eeMigrationError);
       expect((err as Error).message).toContain("ember e2ee migrate --direction encrypt until 0 documents are in clear");
       expect((err as Error).message).not.toContain("To deploy it anyway");
+    }
+  });
+
+  it("a field with sealed bodies that leaves .e2ee() is refused whatever the flags, and the message says what to run first", async () => {
+    const t = setup("bodies");
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    for (const extra of [{}, { allowE2eeMigration: true }, { allowE2eeDowngrade: true }, { allowE2eeMigration: true, allowE2eeDowngrade: true }] as Partial<DeployOptions>[]) {
+      const before = t.cf.calls.length;
+      const err = await t.go(S2, { adminToken: "tok", ...extra }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(E2eeMigrationError);
+      expect((err as Error).message).toContain("ember e2ee migrate --direction decrypt");
+      expect((err as Error).message).not.toContain("To deploy it anyway");
+      expect(t.uploads(before)).toEqual([]);
     }
   });
 
@@ -525,7 +542,7 @@ describe("#203: the deploy guard's shard set, the allowance bound to it, and the
   });
 
   it("a runtime whose E2EE planner is not this CLI's: with a flag nothing is trusted (E2eeCoverageError), without one a warning", async () => {
-    for (const planner of [null, 0, 2]) {
+    for (const planner of [null, E2EE_PLANNER_VERSION - 1, E2EE_PLANNER_VERSION + 1]) {
       const t = setup("downgrade", { planner });
       await t.go(S1, { adminToken: "tok" });
       await t.catalog("org:acme");

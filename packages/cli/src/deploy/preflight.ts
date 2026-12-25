@@ -366,6 +366,8 @@ export function e2eeHint(kind: string): string {
       return "no flag: the runners re-seal under the schema's scope only; ember e2ee migrate --direction decrypt first (with mode \"optional\"), or move the documents to a new table";
     case "files":
       return "no flag: the file references in _e2ee.files would never be released; keep the file field until no document references a file (decrypt, or write the documents without it)";
+    case "bodies":
+      return "no flag: the sealed bodies would lose their keys; with the field still encrypted and mode \"optional\", ember e2ee migrate --direction decrypt, then deploy this schema, then --direction encrypt";
     case "blindIndex":
       return `${ALLOW_E2EE_MIGRATION_FLAG}, then recompute the blind indexes (ember e2ee migrate --direction rekey --all-documents, whose re-seal recomputes every _bi_*)`;
     default:
@@ -391,7 +393,7 @@ function e2eeLines(refusals: readonly E2eeRefusalLine[], env: string, nothing: s
   const kinds = new Set(refusals.map((r) => r.e2ee));
   const flags = [kinds.has("downgrade") || kinds.has("wkm") ? ALLOW_E2EE_DOWNGRADE_FLAG : "", [...kinds].some((k) => k === "field" || k === "blindIndex") ? ALLOW_E2EE_MIGRATION_FLAG : ""].filter(Boolean);
   // No flag relaxes these (`E2EE_RELAXED_BY`): the deploy waits for a data migration (or a schema change).
-  const blocked = [...kinds].some((k) => k === "encrypt" || k === "remove" || k === "scope" || k === "files");
+  const blocked = [...kinds].some((k) => k === "encrypt" || k === "remove" || k === "scope" || k === "files" || k === "bodies");
   return [
     `e2ee: the schema would be refused by ${shards} shard(s) over their encrypted (or still clear) documents:`,
     ...refusals.map((r) => `  ${r.shard}  ${r.table}${r.field ? `.${r.field}` : ""}: ${r.reason}  [${e2eeHint(r.e2ee)}]`),
