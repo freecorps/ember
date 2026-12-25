@@ -296,7 +296,7 @@ Commands:
                                           routed into shards by ember/import.config.ts (defineImport). Streams the ZIP,
                                           uploads in batches, resumes from .ember/import/. A run whose route gives a
                                           document another shard than an earlier one stops; --fresh sends all again,
-                                          and then deletes such documents from the shards they left;
+                                          and names the copies that stay in the old shards;
                                           --dry-run reads, routes and validates without uploading. Dev by default.
                                           Every import does all that it can, then exits 1 when the documents of a
                                           shard name files or v.blob() bodies that the shard does not have (a snapshot
@@ -475,9 +475,6 @@ function printImportReport(r: ConvexImportReport): void {
   if (f.entries) console.log(`  _storage                 ${String(f.entries).padStart(9)} entries ${String(f.imported).padStart(6)} imported ${f.skipped} unreferenced, ${f.missingBytes} without bytes${f.shaMismatch ? `, ${f.shaMismatch} sha256 mismatches` : ""}`);
   for (const x of r.invalid.slice(0, 10)) console.log(`  invalid ${x.table} ${x.id ?? "?"}${x.shard ? ` (${x.shard})` : ""}: ${x.message}`);
   if (r.invalidFile && Object.values(r.tables).some((t) => t.invalid)) console.log(`  every invalid document: ${r.invalidFile}`);
-  const moved = Object.values(r.tables).reduce((n, t) => n + (t.moved ?? 0), 0);
-  if (moved) console.log(`  ${moved} document(s) changed shards, and were deleted from the old ones`);
-  if (r.movedFile) console.log(`  every document that has another shard now, or none: ${r.movedFile}`);
   if (r.interrupted) console.log("  interrupted: run the same command again to resume");
 }
 

@@ -76,11 +76,7 @@ class World {
   rows = new Map<string, Map<string, Doc>>();
   unfinished = new Set<string>();
   requests: string[] = [];
-  /** `shard table n` of each delete. */
-  deletes: string[] = [];
   stopAt: { n: number; done: boolean } | null = null;
-  /** The titles and names that no shard takes. */
-  refuses: (shard: string, d: Doc) => boolean = () => false;
   constructor() {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -103,7 +99,8 @@ class World {
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input)).pathname.split("/").at(-1)!;
       const b = JSON.parse(typeof init!.body === "string" ? init!.body : new TextDecoder().decode(init!.body as Uint8Array)) as { shard: string; table: string; docs: Doc[]; deletes?: string[] };
-      this.requests.push(b.deletes ? "delete" : path);
+      if (b.deletes) throw new Error("a delete");
+      this.requests.push(path);
       const stops = this.stopAt?.n === this.requests.length;
       const value = stops && !this.stopAt!.done ? null : this.answer(path, b);
       return stops ? new Response("stopped", { status: 400 }) : Response.json({ ok: true, value });
@@ -115,16 +112,9 @@ class World {
     if (b.table === "plans" && b.shard !== "global:main") throw new Error("a copy");
     let here = this.rows.get(b.shard);
     if (!here) this.rows.set(b.shard, (here = new Map()));
-    const invalid = b.docs.flatMap((d, index) => (this.refuses(b.shard, d) ? [{ index, id: d._id, message: "no" }] : []));
-    for (const d of b.docs) if (!this.refuses(b.shard, d)) here.set(d._id, d);
-    if (b.deletes) {
-      this.deletes.push(`${b.shard} ${b.table} ${b.deletes.length}`);
-      // Never the last one there is.
-      for (const id of b.deletes) if (![...this.rows].some(([s, docs]) => s !== b.shard && docs.has(id))) throw new Error(`the only ${b.table} ${id}`);
-      for (const id of b.deletes) here.delete(id);
-    }
+    for (const d of b.docs) here.set(d._id, d);
     this.unfinished.add(b.shard);
-    return { written: b.docs.length - invalid.length, invalid };
+    return { written: b.docs.length, invalid: [] };
   }
   run(o: Partial<ConvexImportOptions> = {}): Promise<ConvexImportReport> {
     this.requests = [];
@@ -167,6 +157,18 @@ beforeAll(async () => {
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const V2 = { to: "v2-" };
+type Moved = { table: string; id: string; to: string | null; from: string[] };
+const moved = (r: ConvexImportReport) => (r.movedFile ? readFileSync(r.movedFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Moved) : []);
+/** Every document is where `route` has it, and `r` names every other shard that has it. */
+const named = (w: World, r: ConvexImportReport, at?: string) => {
+  const from = new Map(moved(r).map((m) => [m.id, m.from]));
+  for (const [id, [to]] of Object.entries(want())) {
+    const has = w.state()[id] ?? [];
+    expect(has, at).toContain(to);
+    expect(from.get(id) ?? [], at).toEqual(expect.arrayContaining(has.filter((s) => s !== to)));
+    expect(from.get(id) ?? [], at).not.toContain(to);
+  }
+};
 const RUNS: Record<string, { before: (w: World) => Promise<unknown>; route: Route; fresh?: boolean }> = {
   "the first import": { before: async () => undefined, route: {} },
   "--fresh with another route after an import": { before: async (w) => (configure(), await w.run()), route: V2, fresh: true },
@@ -182,10 +184,8 @@ describe.each(Object.keys(RUNS))("stopped at each request: %s", (name) => {
     configure(r.route);
     const whole = prepared.as();
     await whole.run({ fresh: !!r.fresh });
-    expect(whole.state()).toEqual(want());
-    expect([...whole.unfinished]).toEqual([]);
     const kinds = [...whole.requests];
-    expect(new Set(kinds)).toEqual(new Set(["begin", "batch", "finish", ...(r.fresh ? ["delete"] : [])]));
+    expect(new Set(kinds)).toEqual(new Set(["begin", "batch", "finish"]));
     for (let n = 1; n <= kinds.length; n++) {
       for (const done of [false, true]) {
         configure(r.route);
@@ -197,49 +197,42 @@ describe.each(Object.keys(RUNS))("stopped at each request: %s", (name) => {
       }
     }
   }
-  const whole = (w: World, at: string) => {
-    expect(w.state(), at).toEqual(want());
-    expect([...w.unfinished], at).toEqual([]);
-  };
 
-  it("the same route goes on, also after the end of the record was cut off, and every document ends in one shard", async () => {
+  it("the same route goes on, also after the end of the record was cut off, and the copies elsewhere are still named", async () => {
     let n = 0;
     await each(async (w, at) => {
-      if (n++ % 2) appendFileSync(join(dir, readdirSync(dir).find((f) => f.includes(".sent"))!), `{"t":"tasks","l":1,"p":[9`);
-      await w.run();
-      whole(w, at);
+      if (n++ % 2) appendFileSync(join(dir, readdirSync(dir).find((f) => f.includes(".sent"))!), `{"t":"tasks","l":1,"s":[["org:x"`);
+      const report = await w.run();
+      if (r.fresh) named(w, report, at);
+      else expect(w.state(), at).toEqual(want());
+      expect([...w.unfinished], at).toEqual([]);
     });
   }, 60_000);
 
-  it("another route stops before it sends anything, and --fresh then leaves each document in its new shard alone", async () => {
+  it("another route stops before it sends anything, and --fresh then names every copy that stays", async () => {
     let early = 0;
     await each(async (w, at) => {
       configure({ to: "v3-" });
       const before = w.state();
       const e = await w.run().then(() => null, (x: Error) => x);
       // (Stopped among the plans, which have one shard whatever the route says.)
-      if (!e) {
-        early++;
-        return whole(w, at);
-      }
-      expect(e?.message, at).toMatch(/has changed since this import began: \d+ document\(s\) .* have another shard now .*Nothing was sent/);
+      if (!e) return void early++;
+      expect(e.message, at).toMatch(/has changed since this import began: \d+ document\(s\) .* have another shard now .*Nothing was sent/);
       expect(w.requests, at).toEqual([]);
       expect(w.state(), at).toEqual(before);
-      await w.run({ fresh: true });
-      whole(w, at);
+      named(w, await w.run({ fresh: true }), at);
     });
     expect(early).toBe(r.fresh ? 0 : 4);
   }, 60_000);
 
-  it("--fresh with another route, stopped again, and --fresh with a third", async () => {
+  it("--fresh with a third route, after one that was stopped too, names the copies of both", async () => {
     await each(async (w, at) => {
       configure({ to: "v3-" });
       w.stopAt = { n: 9, done: true };
       await expect(w.run({ fresh: true })).rejects.toThrow("stopped");
       w.stopAt = null;
       configure({ half: true });
-      await w.run({ fresh: true });
-      whole(w, at);
+      named(w, await w.run({ fresh: true }), at);
     });
   }, 60_000);
 });
@@ -251,78 +244,95 @@ describe("--fresh with another route", () => {
     await w.run();
     return w;
   };
-  const moves = (r: ConvexImportReport) => readFileSync(r.movedFile!, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { table: string; id: string; to: string | null; from: string[] });
-
-  it("says how many leave which shard before it sends anything, names them in a file, and deletes nothing else", async () => {
-    const w = await imported();
-    configure({ half: true });
+  const run = async (w: World, o: Partial<ConvexImportOptions> = {}) => {
     const log: string[] = [];
     const sent: number[] = [];
-    const r = await w.run({ fresh: true, log: (l) => (log.push(l), sent.push(w.requests.length)) });
-    const said = (t: string, n: number) => `${t}: ${n} document(s) of earlier runs have another shard now: each is deleted from the old one once it is in the new one (org:globex: ${n})`;
-    const lines = log.filter((l) => l.includes("of earlier runs"));
-    expect(lines).toEqual([said("projects", 2), said("tasks", 3), said("teams", 1)]);
-    for (const l of lines) expect(sent[log.indexOf(l)]).toBe(0);
+    const r = await w.run({ fresh: true, ...o, log: (l) => (log.push(l), sent.push(w.requests.length)) });
+    return { r, log, before: (l: string) => sent[log.indexOf(l)] === 0 };
+  };
+
+  it("counts per table and shard before it sends anything, names each in a file, and ends with a warning, as each later run does", async () => {
+    const w = await imported();
+    configure({ half: true });
+    const dry = await run(w, { dryRun: true });
+    const files = readdirSync(dir);
+    const { r, log, before } = await run(w);
+    const lines = log.filter((l) => l.includes("no longer names a shard") || l.includes("--fresh sends"));
+    expect(lines).toEqual([
+      ...[["projects", 2], ["tasks", 3], ["teams", 1]].map(([t, n]) => `${t}: \`route\` no longer names a shard that earlier runs sent documents to (org:globex: ${n})`),
+      "warning: --fresh sends these 6 document(s) to the shards that they have now, and deletes none: the old copies stay. What the app changed or created in the old shards is not in the new ones",
+    ]);
+    expect(lines.every(before)).toBe(true);
+    expect([dry.log.filter((l) => lines.includes(l)), files.some((f) => f.includes("moved"))]).toEqual([lines, false]);
     const globex = [projects[1]!, projects[4]!, tasks[1]!, tasks[4]!, tasks[6]!, teams[1]!];
-    expect(moves(r).map((m) => m.id)).toEqual(globex.map((d) => d._id));
-    expect(moves(r)[0]).toMatchObject({ table: "projects", to: "org:v2-globex", from: ["org:globex"] });
-    expect(w.deletes).toEqual(["org:globex projects 2", "org:globex tasks 3", "org:globex teams 1"]);
-    expect(r.tables.tasks!.moved).toBe(3);
-    expect(w.state()).toEqual(want());
-    // Nothing is left to delete.
-    await w.run();
-    await w.run({ fresh: true });
-    expect(w.deletes.length).toBe(3);
+    expect(moved(r).map((m) => m.id)).toEqual(globex.map((d) => d._id));
+    expect(moved(r)[0]).toEqual({ table: "projects", id: projects[1]!._id, to: "org:v2-globex", from: ["org:globex"] });
+    named(w, r);
+    for (const again of [r, await w.run(), await w.run()]) {
+      expect(again.warnings.at(-1)).toContain("earlier runs sent 6 document(s) to 1 shard(s) that `route` no longer names for them (org:globex)");
+      expect(again.warnings.at(-1)).toContain(r.movedFile);
+    }
   });
 
-  it("a document that has no shard now stays and is named; with a shard again, it goes there alone", async () => {
+  it("the same route has nothing to say", async () => {
     const w = await imported();
-    configure({ ...V2, nowhere: true });
-    const log: string[] = [];
-    const r = await w.run({ fresh: true, log: (l) => log.push(l) });
-    expect(log).toContainEqual("warning: teams: 3 document(s) of earlier runs have no shard now: they stay where they are (org:acme: 1, org:globex: 1, org:initech: 1)");
-    expect(moves(r).filter((m) => m.to === null).map((m) => m.id)).toEqual(teams.map((d) => d._id));
-    expect(teams.map((d) => w.state()[d._id])).toEqual([["org:acme"], ["org:globex"], ["org:initech"]]);
-    configure(V2);
-    await expect(w.run()).rejects.toThrow(/3 document\(s\) .*: no shard, now "org:v2-acme"/);
-    await w.run({ fresh: true });
+    const { r, log } = await run(w);
+    expect([r.movedFile, r.warnings, log.filter((l) => l.includes("warning"))]).toEqual([undefined, [], []]);
     expect(w.state()).toEqual(want());
   });
 
-  it("a document that its new shard refuses stays in the old one, and a later --fresh knows it", async () => {
+  it("a document that has no shard now is named with none", async () => {
     const w = await imported();
-    configure(V2);
-    w.refuses = (shard, d) => shard.startsWith("org:v2-") && d.title === "t3";
-    const r = await w.run({ fresh: true });
-    const t3 = tasks[3]!._id;
-    expect(w.state()).toEqual({ ...want(), [t3]: ["org:acme"] });
-    expect(r.warnings).toContainEqual(expect.stringContaining("tasks: 1 document(s) that should have changed shards were refused by the new one, and stay in the old one"));
-    w.refuses = () => false;
-    await w.run({ fresh: true });
-    expect(w.state()).toEqual(want());
+    configure({ nowhere: true });
+    const { r } = await run(w);
+    expect(moved(r)).toEqual(teams.map((d) => ({ table: "teams", id: d._id, to: null, from: [`org:${d.org}`] })));
   });
 
-  it("--only: what the other tables sent leaves its old shard when they are sent", async () => {
-    const w = await imported();
-    configure(V2);
-    await w.run({ fresh: true, only: ["teams"] });
-    expect(w.state()[teams[0]!._id]).toEqual(["org:v2-acme"]);
-    expect(w.state()[projects[0]!._id]).toEqual(["org:acme"]);
-    await w.run();
-    expect(w.state()).toEqual(want());
-  });
-
-  it("a table that is skipped now stays where it is, and the run says so", async () => {
+  it("a table that is skipped now is said to stay, and is not forgotten", async () => {
     const w = await imported();
     configure({ ...V2, skip: "teams" });
-    const log: string[] = [];
-    await w.run({ fresh: true, log: (l) => log.push(l) });
-    expect(log).toContainEqual("warning: teams: 3 document(s) that an earlier run read stay where they are: the table is not imported now");
-    expect(w.state()[teams[0]!._id]).toEqual(["org:acme"]);
-    // Not forgotten.
+    expect((await run(w)).log).toContainEqual("warning: teams: the table is not imported now, and what earlier runs sent of it (3 line(s) read) stays where it is");
     configure(V2);
-    await w.run({ fresh: true });
-    expect(w.state()).toEqual(want());
+    const { r } = await run(w);
+    named(w, r);
+    expect(moved(r).filter((m) => m.table === "teams").length).toBe(3);
+  });
+});
+
+describe("what a run cannot compare with", () => {
+  const said = async (w: World, o: Partial<ConvexImportOptions> = {}) => {
+    const log: string[] = [];
+    await w.run({ ...o, log: (l) => log.push(l) });
+    return log.filter((l) => l.startsWith("warning"));
+  };
+  const file = (what: string) => join(dir, readdirSync(dir).find((f) => f.endsWith(what))!);
+  const world = async () => {
+    configure();
+    const w = new World();
+    await w.run();
+    return w;
+  };
+
+  it("a record without its state is kept, and said", async () => {
+    const w = await world();
+    const text = readFileSync(file(".sent.jsonl"), "utf8");
+    rmSync(readdirSync(dir).filter((f) => /^convex-\w+\.json$/.test(f)).map((f) => join(dir, f))[0]!);
+    expect(await said(w)).toEqual([expect.stringMatching(/^warning: the state file of an earlier run of this import is gone.*cannot tell/)]);
+    expect(readFileSync(file(".old"), "utf8")).toBe(text);
+  });
+
+  it("the same snapshot in another file, into the same environment", async () => {
+    const w = await world();
+    const other = join(root, "copy.zip");
+    writeFileSync(other, readFileSync(zip));
+    expect(await said(w, { zip: other })).toEqual([expect.stringMatching(/^warning: .*snapshot\.zip was imported into this environment before .*cannot tell/)]);
+  });
+
+  it("a damaged record stops the run, and says what to do", async () => {
+    const w = await world();
+    writeFileSync(file(".sent.jsonl"), `{"t"\n${readFileSync(file(".sent.jsonl"), "utf8")}`);
+    await expect(w.run()).rejects.toThrow(/is damaged: .*Nothing was sent.*move the file away/);
+    expect(w.requests).toEqual([]);
   });
 });
 
@@ -335,7 +345,7 @@ it("a run after one that left no record says that it cannot tell", async () => {
   for (const f of readdirSync(dir)) if (f.includes(".sent")) rmSync(join(dir, f));
   const log: string[] = [];
   await w.run({ log: (l) => log.push(l) });
-  expect(log).toContainEqual(expect.stringMatching(/^warning: an earlier run of this import left no record of the shards/));
+  expect(log).toContainEqual(expect.stringMatching(/^warning: an earlier run of this import left no whole record/));
   expect(w.state()).toEqual(want());
 });
 
@@ -361,15 +371,8 @@ describe("the record", () => {
     for (const i of [1, 6, 7, 4999, 5000, 5001, 11_999, 12_001]) expect(a(i), String(i)).toEqual(i === 12_001 ? ["org:new"] : i % 7 ? [`org:${i % 3}`] : [null]);
     expect(a(12_002)).toBeUndefined();
     expect([r.end("a"), r.end("b"), r.covers("b", 9)]).toEqual([12_001, 9, false]);
-    r.settle("b", [7]);
-    r.close();
-    r = await SentRecord.open(path);
     const b = r.reader("b");
-    expect([4, 5, 7, 9, 10].map((i) => b(i))).toEqual([undefined, ["org:1"], ["org:1", "org:0"], ["org:1"], undefined]);
+    expect([4, 5, 9, 10].map((i) => b(i))).toEqual([undefined, ["org:1", "org:0"], ["org:1", "org:0"], undefined]);
     r.close();
-  });
-  it("one that is damaged elsewhere stops the run", async () => {
-    writeFileSync(path, `{"t":"a","l":1,"n":[["org:1"]],"p":[1]}\n{"t"\n{"t":"a","l":2,"p":[1]}\n`);
-    await expect(SentRecord.open(path)).rejects.toThrow(/where an earlier run of this import sent each document, cannot be read/);
   });
 });
