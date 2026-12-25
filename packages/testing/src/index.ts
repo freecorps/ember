@@ -62,8 +62,7 @@ import {
   syncRun,
   REPLICATED_SOURCE,
   shardKindOf,
-  withProjectionTables,
-  withReplicas,
+  schemaInService,
   type RowChange,
   type ReplicaRow,
   type AnyRegisteredFunction,
@@ -460,7 +459,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const componentRoutes = composed ? composed.routes.filter((r) => r.scope.length > 0) : [];
   const routesNow = () => [...(options.http?.routes ?? []).map((r) => ({ ...r, scope: [] as string[] })), ...componentRoutes];
   // Components first (their tables join the app's), then the replica tables, as the Worker builds it.
-  const schema = withProjectionTables(withReplicas(composed?.schema ?? options.schema, options.replicas), options.app?.projections ?? []);
+  const schema = schemaInService(composed?.schema ?? options.schema, { replicas: options.replicas, projections: options.app?.projections });
   const applier = replicaApplyFunction(() => schema.manifest);
   /** Seeds count as one source each, with their own increasing seq. */
   const seeded = new Map<string, number>();

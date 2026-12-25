@@ -868,3 +868,94 @@ describe("new environments start bucketed (#218 slice 8, §9.1 'New environments
     expect(w.envRow().dir_layout).toBeNull();
   });
 });
+
+// #582: `wrangler secret put <NAME> --name ember-chat-prod` before the first deploy makes a Worker with the secret alone.
+describe("a Worker that Ember was never deployed to", () => {
+  /** That Worker, its one version serving, with `bindings` beside the secret. */
+  const bare = (w: ReturnType<typeof world>, bindings: unknown[] = []) => {
+    w.cf.workers.add(W);
+    w.cf.secretsOf(W).set("STRIPE_KEY", "sk");
+    w.cf.deployNow(W, [{ version_id: w.cf.addVersion(W, [{ type: "secret_text", name: "STRIPE_KEY", text: "sk" }, ...bindings]), percentage: 100 }]);
+  };
+  const said = (w: ReturnType<typeof world>) => w.lines.filter((l) => l.includes(`${W} exists`));
+  /** `answer`, for the paths that match, in place of the account's. */
+  const instead = (w: ReturnType<typeof world>, path: RegExp, answer: (path: string) => Response) =>
+    ((input: string | URL | Request, init?: RequestInit) => (path.test(String(input)) ? Promise.resolve(answer(String(input))) : w.fetchImpl(input, init))) as typeof fetch;
+
+  it("starts as a new environment, bucketed, keeps its secret, and says so; the next deploy goes on from there", async () => {
+    const w = world();
+    const project = repo();
+    bare(w);
+    expect((await w.run(project)).plan.strategy).toBe("create");
+    const layout = `buckets:32:${String(w.envRow().dir_incarnation)}:born`;
+    expect(w.envRow()).toMatchObject({ dir_layout: "buckets", dir_born: 1 });
+    expect(w.lastUpload().find((b) => b.name === "EMBER_DIR_LAYOUT")?.text).toBe(layout);
+    expect(w.cf.secretsOf(W).get("STRIPE_KEY")).toBe("sk");
+    expect(w.cf.calls.findLast((c) => c.metadata)!.metadata.keep_bindings).toContain("secret_text");
+    expect(said(w)).toEqual([`  ${W} exists, without Ember on it: a new environment, which keeps its secret STRIPE_KEY`]);
+    w.lines.length = 0;
+    await w.run(project);
+    expect([w.lastUpload().find((b) => b.name === "EMBER_DIR_LAYOUT")?.text, said(w)]).toEqual([layout, []]);
+  });
+
+  it("whose first upload failed: the next deploy starts it bucketed all the same", async () => {
+    const w = world();
+    const project = repo();
+    bare(w);
+    const failing = instead(w, new RegExp(`/workers/scripts/${W}$`), () => new Response(JSON.stringify({ success: false, errors: [{ code: 10021, message: "no" }], result: null }), { status: 400 }));
+    await expect(w.run(project, { fetch: failing })).rejects.toThrow();
+    await w.run(project);
+    expect(w.envRow()).toMatchObject({ dir_layout: "buckets", dir_born: 1 });
+    expect(w.lastUpload().find((b) => b.name === "EMBER_DIR_LAYOUT")?.text).toBe(`buckets:32:${String(w.envRow().dir_incarnation)}:born`);
+  });
+
+  /** An environment on the global layout, whose Worker serves a version with the secret alone (a rollback to before Ember). */
+  const old = async (forget: Array<"deployments" | "shards" | "namespaces" | "version">) => {
+    const w = world();
+    const project = repo({ directory: { layout: "global" } });
+    await w.run(project, { prebuilt: bundle(null) });
+    if (!forget.includes("shards")) w.sql("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES ('chat', 'prod', 'org:a', 'org', 'a', 1)");
+    if (forget.includes("deployments")) w.sql("DELETE FROM deployments");
+    if (forget.includes("version")) bare(w);
+    // What the deploy itself recorded of the Worker's namespace is gone too: an account registry made again.
+    if (forget.includes("shards")) w.sql("UPDATE environments SET shard_ns_id = NULL, instance_id = NULL");
+    for (const n of ["EMBER_INSTANCE_ID", "EMBER_DIR_LAYOUT"]) w.cf.secretsOf(W).delete(n);
+    w.lines.length = 0;
+    const namespaces = (rows: unknown[]) => instead(w, /durable_objects\/namespaces/, () => Response.json({ success: true, errors: [], result: rows }));
+    return { w, project: repo({ fingerprint: project.config.fingerprint! }, project.root), namespaces, other: (n: number) => Array.from({ length: n }, (_, i) => ({ id: `x${i}`, script: "other", class: "Shard" })) };
+  };
+  const ALL = ["deployments", "shards", "namespaces", "version"] as const;
+  it.each(ALL)("an old global environment stays one when only its %s tell(s)", async (kept) => {
+    const { w, project, namespaces, other } = await old(ALL.filter((x) => x !== kept));
+    await w.run(project, kept === "namespaces" ? {} : { fetch: namespaces(other(1)) });
+    expect(w.envRow().dir_layout).toBeNull();
+    expect(w.lastUpload().some((b) => b.name === "EMBER_DIR_LAYOUT")).toBe(false);
+  });
+
+  it("an old one stays one, with a warning, when nothing tells and something could not be read", async () => {
+    // (With all of it read, it is a Worker without Ember.)
+    const none = await old([...ALL]);
+    await none.w.run(none.project, { fetch: none.namespaces(none.other(1)) });
+    expect(none.w.envRow().dir_layout).toBe("buckets");
+    const cut = await old([...ALL]);
+    await cut.w.run(cut.project, { fetch: cut.namespaces(cut.other(1000)) });
+    const unread = await old([...ALL]);
+    const active = unread.w.cf.deployments.get(W)!.versions[0]!.version_id;
+    const f = unread.namespaces(unread.other(1));
+    await unread.w.run(unread.project, { fetch: ((input: string | URL | Request, init?: RequestInit) => (String(input).endsWith(`/versions/${active}`) ? Promise.resolve(new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: "Authentication error" }], result: null }), { status: 403 })) : f(input, init))) as typeof fetch });
+    for (const [{ w }, why] of [[cut, "longer than one answer"], [unread, "Authentication error"]] as const) {
+      expect(w.envRow().dir_layout).toBeNull();
+      expect(said(w)).toEqual([expect.stringContaining(why)]);
+      expect(said(w)[0]).toContain("ember shards directory migrate --env prod --yes");
+    }
+  });
+
+  it("an unreadable registry or namespace list ends the deploy: nothing is uploaded", async () => {
+    for (const path of [/durable_objects\/namespaces/, /\/d1\/database\/[^/]+\/query/]) {
+      const { w, project } = await old([...ALL]);
+      const uploads = w.cf.calls.filter((c) => c.metadata).length;
+      await expect(w.run(project, { fetch: instead(w, path, () => new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: "no" }], result: null }), { status: 403 })) })).rejects.toThrow();
+      expect(w.cf.calls.filter((c) => c.metadata).length).toBe(uploads);
+    }
+  });
+});
