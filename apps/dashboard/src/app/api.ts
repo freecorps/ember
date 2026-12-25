@@ -30,6 +30,13 @@ export const session = {
 
 type Json = Record<string, unknown>;
 
+/** Every request of the page. It follows no redirect: the token, and what is written, would go to another address. */
+async function send(path: string, init: RequestInit): Promise<Response> {
+  const res = await fetch(path, { ...init, credentials: "same-origin", redirect: "manual" });
+  if (res.type === "opaqueredirect") throw new Error("it answered with a redirect: reload the page to sign in again");
+  return res;
+}
+
 async function call<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
   if (token) headers.authorization = `Bearer ${token}`;
@@ -39,7 +46,7 @@ async function call<T>(method: "GET" | "POST", path: string, body?: unknown): Pr
   }
   let res: Response;
   try {
-    res = await fetch(path, { method, headers, credentials: "same-origin", ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    res = await send(path, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
   } catch (e) {
     throw new ApiError(0, "network", `could not reach the dashboard (${(e as Error).message})`);
   }
@@ -68,13 +75,13 @@ export const api = {
   post: <T>(path: string, body: unknown) => call<T>("POST", path, body),
   /** A long response read as it arrives (live logs: NDJSON). Abort with the signal. */
   async stream(path: string, signal: AbortSignal): Promise<ReadableStreamDefaultReader<Uint8Array>> {
-    const res = await fetch(path, { headers: authHeaders(), credentials: "same-origin", signal });
+    const res = await send(path, { headers: authHeaders(), signal });
     if (!res.ok || !res.body) throw await failure(res);
     return res.body.getReader();
   },
   /** Bytes of a file and the type the project recorded for it (the response itself is always octet-stream). */
   async blob(path: string): Promise<{ blob: Blob; type: string }> {
-    const res = await fetch(path, { headers: authHeaders(), credentials: "same-origin" });
+    const res = await send(path, { headers: authHeaders() });
     if (!res.ok) throw await failure(res);
     return { blob: await res.blob(), type: res.headers.get("x-ember-content-type") ?? "" };
   },
@@ -82,10 +89,9 @@ export const api = {
   async upload<T>(path: string, body: Blob): Promise<T> {
     let res: Response;
     try {
-      res = await fetch(path, {
+      res = await send(path, {
         method: "POST",
         headers: { ...authHeaders(), "content-type": "application/octet-stream", ...(csrf ? { "x-ember-csrf": csrf } : {}) },
-        credentials: "same-origin",
         body,
       });
     } catch (e) {

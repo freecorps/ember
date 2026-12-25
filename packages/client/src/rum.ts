@@ -150,7 +150,7 @@ export class RumCollector {
       // text/plain: a "simple" request (no CORS preflight); the server reads it as JSON.
       if (leaving && typeof nav?.sendBeacon === "function" && typeof Blob !== "undefined" && nav.sendBeacon(this.endpoint, new Blob([body], { type: "text/plain" }))) return;
       if (!this.fetchImpl) return;
-      void this.fetchImpl(this.endpoint, { method: "POST", headers: { "content-type": "text/plain" }, body, keepalive: true }).then(
+      void this.fetchImpl(this.endpoint, { method: "POST", headers: { "content-type": "text/plain" }, body, keepalive: true, redirect: "manual" }).then(
         (r) => {
           if (r.status === 429 || r.status >= 500) this.restore(taken);
         },

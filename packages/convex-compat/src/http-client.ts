@@ -49,8 +49,7 @@ export class ConvexHttpClient {
         // The token is the caller's to renew: it is sent as it is, whatever its `exp`.
         refreshAuthBeforeExpiryMs: false,
         onError: (e) => logger.error(`[EMBER] ${e.code}: ${e.message}`),
-        // A redirect is no answer of Ember's: followed, it would take the arguments (and the token) to another address.
-        fetch: (input, init) => (options.fetch ?? fetch)(input, { ...init, redirect: "manual" }),
+        ...(options.fetch && { fetch: options.fetch }),
         ...(token !== undefined && { auth: () => token }),
       });
     this.client = this.make(options.auth);

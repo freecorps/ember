@@ -22,6 +22,7 @@ function fake(first: Session = PENDING) {
   const listeners = new Set<() => void>();
   const answers: ((query: unknown) => unknown)[] = [];
   const asked: unknown[] = [];
+  const redirects: unknown[] = [];
   const signals = new Set<() => void>();
   const notify = vi.fn((_signal: string) => signals.forEach((l) => l()));
   const client: BetterAuthReactClient = {
@@ -33,11 +34,12 @@ function fake(first: Session = PENDING) {
         () => PENDING,
       ),
     async $fetch(path, options) {
+      redirects.push(options?.redirect);
       asked.push(options?.query ? [path, options.query] : path);
       return (await (answers.shift() ?? (() => ({ data: { token: jwt("s1") } })))(options?.query)) as { data?: unknown };
     },
   };
-  return { client, asked, answers, signals, notify, signal: () => act(() => notify("$sessionSignal")), set: (s: Session) => act(() => ((now = s), listeners.forEach((l) => l()))) };
+  return { client, asked, redirects, answers, signals, notify, signal: () => act(() => notify("$sessionSignal")), set: (s: Session) => act(() => ((now = s), listeners.forEach((l) => l()))) };
 }
 
 let seen: BetterAuthToken[] = [];
@@ -69,6 +71,16 @@ describe("useBetterAuthToken", () => {
     expect(last().fetchToken).toBe(source);
     expect(await source()).toBe(token);
     expect(auth.asked).toEqual([]);
+  });
+
+  it("`/token` follows no redirect, a fresh one neither: another address gets no question and gives no token (#731)", async () => {
+    const auth = fake();
+    render(createElement(Probe, { auth: auth.client }));
+    auth.set(session("s1"));
+    await last().fetchToken();
+    await last().fetchToken({ fresh: true });
+    expect(auth.asked).toHaveLength(2);
+    expect(auth.redirects).toEqual(["manual", "manual"]);
   });
 
   it("the page's token is over with the first answer about the session: a sign-out is not undone by the next question", async () => {
