@@ -162,12 +162,12 @@ export function buildTestTasks(workspaceNames: string[], workspaces: WorkspaceIn
     if (!ws?.hasTest) continue;
     if (name === "@freecorps/ember-runtime") {
       // Two files at a time in each (its vitest.config.ts), so two slots.
-      for (const shard of ["1/4", "2/4", "3/4", "4/4"]) tasks.push({ label: `test (@freecorps/ember-runtime ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", `--shard=${shard}`], weight: 300, slots: 2, workerd: true });
+      for (const shard of ["1/4", "2/4", "3/4", "4/4"]) tasks.push({ label: `test (@freecorps/ember-runtime ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test:workerd", `--shard=${shard}`], weight: 330, slots: 2, workerd: true });
     } else if (name === "@freecorps/ember-cli") {
-      for (const shard of ["1/4", "2/4", "3/4", "4/4"]) tasks.push({ label: `test (@freecorps/ember-cli ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test", `--shard=${shard}`], weight: 390, slots: 2 });
+      for (const shard of ["1/2", "2/2"]) tasks.push({ label: `test (@freecorps/ember-cli ${shard})`, cmd: "bun", args: ["run", "--cwd", ws.dir, "test", `--shard=${shard}`], weight: 630, slots: 2 });
     } else if (name === "@freecorps/ember-auth") {
       tasks.push(
-        { label: "test (@freecorps/ember-auth auth)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:auth"], weight: 350, workerd: true },
+        { label: "test (@freecorps/ember-auth auth)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:auth"], weight: 310, workerd: true },
         { label: "test (@freecorps/ember-auth plugins)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:plugins"], weight: 200, workerd: true },
         { label: "test (@freecorps/ember-auth node)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node"], weight: 80, slots: 2 },
         { label: "test (@freecorps/ember-auth node walk)", cmd: "bun", args: ["run", "--cwd", ws.dir, "test:node:walk"], weight: 160 },
