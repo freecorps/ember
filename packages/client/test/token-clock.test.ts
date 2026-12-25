@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { unsafeRef, watchAuth, type EmberClientOptions } from "../src/index.ts";
 import { FakeBrowser, type FakeEmberServer } from "../src/testing.ts";
-import { makeClient, messagesServer, SHARD } from "./helpers.ts";
+import { makeClient, messagesServer, SHARD, slowSockets } from "./helpers.ts";
 import { hubLoadTracker, settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
 
 const me = unsafeRef<"query">("users:me");
@@ -17,12 +17,12 @@ const serverNow = () => Date.now() - ahead;
 const claims = (t: string) => JSON.parse(atob(t.split(".")[1]!)) as { sub: string; iat?: number; exp: number };
 let minted = 0;
 /** A token of the server's: `age` old, and living `life` in all. */
-const mint = (life: number, { age = 0, iat = true, sub = "ana" } = {}) => {
+const mint = (life: number, { age = 0, iat = true as boolean | number, sub = "ana" } = {}) => {
   const at = Math.floor((serverNow() - age) / S);
-  return `h.${btoa(JSON.stringify({ sub, jti: ++minted, exp: at + life / S, ...(iat ? { iat: at } : {}) })).replace(/=+$/, "")}.sig`;
+  return `h.${btoa(JSON.stringify({ sub, jti: ++minted, exp: at + life / S, ...(iat ? { iat: iat === true ? at : iat } : {}) })).replace(/=+$/, "")}.sig`;
 };
-/** Tokens are checked by the server's clock; its sockets are expired by hand (`expireAuth`). */
-const serverOf = () => messagesServer({ verify: (t) => (claims(t).exp * S > serverNow() ? { subject: claims(t).sub } : null) });
+/** Tokens are checked by the server's clock; its sockets are expired by hand (`expireAuth`), or by that clock too. */
+const serverOf = (byClock = false) => messagesServer({ verify: (t) => (claims(t).exp * S > serverNow() ? { subject: claims(t).sub, ...(byClock ? { exp: claims(t).exp + ahead / S } : {}) } : null) });
 
 /** A source with a cache of its own: the token it has, `age` old at first, until less than 30 s of it are left. */
 const cached = (age: number, life = 10 * MIN) => {
@@ -260,6 +260,16 @@ describe("tabs that share a socket, on a clock that is wrong (#699)", () => {
     return x;
   }
 
+  /** A user's first token goes by the clock: here a tab of theirs came and went, and the leader is another user's. */
+  async function seenBefore(browser: FakeBrowser, server: FakeEmberServer): Promise<void> {
+    const z = tab(browser, server, () => mint(10 * MIN, { sub: "zoe" }));
+    await until(() => z.c.tabRole === "leader" && z.values.at(-1) === "zoe");
+    const gone = tab(browser, server, () => mint(10 * MIN, { age: 9 * MIN }));
+    await until(() => gone.values.at(-1) === "ana");
+    gone.c.close();
+    await until(() => server.open(SHARD).length === 1);
+  }
+
   // (Almost a lifetime ahead: one renewal more, as the first token goes by the clock.)
   it.each([["right", 0, 5], ["an hour ahead", HOUR, 5], ["an hour behind", -HOUR, 5], ["almost a lifetime ahead", 9.9 * MIN, 6]])("clock %s: each tab gets its values and its writes run, over one socket, through the renewals", async (_, off, most) => {
     ahead = off;
@@ -297,9 +307,7 @@ describe("tabs that share a socket, on a clock that is wrong (#699)", () => {
   it("the shard says that the shared token ended: another tab's that ended before it is not sent", async () => {
     const browser = new FakeBrowser();
     const server = serverOf();
-    // (The first token that a leader sees goes by the clock: this one is another user's.)
-    const z = tab(browser, server, () => mint(10 * MIN, { sub: "zoe" }));
-    await until(() => z.c.tabRole === "leader" && z.values.at(-1) === "zoe");
+    await seenBefore(browser, server);
     const [old, older] = [mint(10 * MIN, { age: 9 * MIN }), mint(10 * MIN, { age: 9.5 * MIN })];
     const a = tab(browser, server, () => old, { onError: () => {} });
     await until(() => a.values.at(-1) === "ana");
@@ -346,10 +354,7 @@ describe("tabs that share a socket, on a clock that is wrong (#699)", () => {
   it.each([["the first that the leader sees", false], ["not the first", true]])("clock right, tokens over half used (%s): another tab's fresh one does not make them last longer", async (_, other) => {
     const browser = new FakeBrowser();
     const server = serverOf();
-    if (other) {
-      const z = tab(browser, server, () => mint(10 * MIN, { sub: "zoe" }));
-      await until(() => z.c.tabRole === "leader" && z.values.at(-1) === "zoe");
-    }
+    if (other) await seenBefore(browser, server);
     const [one, two] = [mint(10 * MIN, { age: 5.5 * MIN }), mint(10 * MIN, { age: 6 * MIN })];
     const a = tab(browser, server, then(one));
     await until(() => a.values.at(-1) === "ana");
@@ -389,5 +394,215 @@ describe("tabs that share a socket, on a clock that is wrong (#699)", () => {
     expect(b.values.filter((v) => v === "ana")).toEqual([]);
     expect(authTokens(server)).toEqual([]);
     expect(a.seen.slice(before)).toEqual([]);
+  });
+
+  it("the session's start in `iat`, and another user's tab asks in between: a tab whose token is over gets and writes nothing", async () => {
+    const browser = new FakeBrowser();
+    const server = serverOf();
+    const iat = Math.floor(serverNow() / S) - 3600;
+    const zoe = async () => {
+      const z = tab(browser, server, then(mint(10 * MIN, { sub: "zoe", iat: iat - 7 })), { onError: () => {} });
+      await until(() => z.values.at(-1) === "zoe");
+    };
+    await zoe();
+    const a = tab(browser, server, then(mint(10 * MIN, { age: 9 * MIN, iat })), { onError: () => {} });
+    await until(() => a.values.at(-1) === "ana");
+    await zoe();
+    const old = mint(10 * MIN, { age: 8 * MIN, iat });
+    const b = tab(browser, server, then(old), { onError: () => {} });
+    const seen: unknown[] = [];
+    b.c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, (s) => seen.push(s.value));
+    await until(() => seen.at(-1) === 0);
+    await zoe();
+    const c = tab(browser, server, () => mint(10 * MIN, { iat }));
+    await until(() => c.values.at(-1) === "ana");
+    await pass(claims(old).exp * S - Date.now() + S);
+    seen.length = 0;
+    server.mutateDirect(SHARD, "messages:send", { channel: "g", body: "1" });
+    void b.c.mutation(send, { channel: "g", body: "late" }).catch(() => {});
+    await pass(5 * MIN);
+    expect(seen).toEqual([]);
+    expect(server.rows(SHARD, "messages")).toHaveLength(1);
+  });
+});
+
+describe("several frames were on their way as the token ended: what the shard says of the older one comes after the new one went (#699)", () => {
+  const clocks: Array<[string, number]> = [["right", 0], ["a minute behind", -MIN], ["an hour behind", -HOUR], ["an hour ahead", HOUR]];
+  const cases = [1, 2].flatMap((tabs) => clocks.flatMap(([name, off]) => [5, 15, 50].map((answers) => [tabs, name, off, answers] as const)));
+
+  async function tabsOf(n: number, server: FakeEmberServer, source: () => string, opts: Partial<EmberClientOptions>) {
+    const browser = new FakeBrowser();
+    const WebSocket = slowSockets(server, 60);
+    const all = Array.from({ length: n }, () => {
+      if (n === 1) return start(source, { ...opts, WebSocket }, server);
+      const t = browser.tab();
+      const hub = hubLoadTracker(t.BroadcastChannel);
+      const x = start(source, { ...opts, WebSocket, multiTab: { locks: t.locks, BroadcastChannel: hub.BroadcastChannel, lifecycle: false, openTimeoutMs: 2_000, clientIdTimeoutMs: 100 } }, server);
+      hub.track(x.c);
+      return x;
+    });
+    await until(() => all.every((x) => x.values.at(-1) === "ana"));
+    return all;
+  }
+
+  it.each(cases)("%i tab(s), the clock %s, a source with a cache that answers in %3$i ms: every write runs, every value comes, nobody is refused", async (n, _, off, answers) => {
+    ahead = off;
+    const server = serverOf(true);
+    let token = mint(10 * MIN, { age: 8 * MIN });
+    const over = Date.now() + 2 * MIN;
+    // (With a clock that is right the client renews in time, unless it is told to wait for the very end.)
+    const source = () =>
+      new Promise((r) => setTimeout(r, answers)).then(() => (claims(token).exp * S - serverNow() > (off ? 30 * S : 0) ? token : (token = mint(10 * MIN)))) as unknown as string;
+    const all = await tabsOf(n, server, source, { onError: () => {}, ...(off ? {} : { refreshAuthBeforeExpiryMs: 0 }) });
+    const counts = all.map((x) => {
+      const seen = { last: undefined as unknown };
+      x.c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, (s) => (seen.last = s.value));
+      return seen;
+    });
+    await pass(over - Date.now() + 5);
+    let [asked, ran] = [0, 0];
+    const write = () => void all[asked++ % n]!.c.mutation(send, { channel: "g", body: "1" }).then(() => ran++, () => {});
+    for (let i = 0; i < 6; i++) {
+      write();
+      await pass(40);
+    }
+    await pass(5 * S);
+    for (let i = 0; i < 12; i++) {
+      write();
+      await pass(40 * S);
+      expect([ran, ...counts.map((s) => s.last)]).toEqual([asked, ...all.map(() => asked)]);
+      expect(all.map((x) => x.now().status)).toEqual(all.map(() => "authenticated"));
+    }
+  });
+
+  it.each([1, 2])("%i tab(s): the new token's own end is believed, before anything else is answered and after", async (n) => {
+    const server = serverOf();
+    const all = await tabsOf(n, server, () => mint(10 * MIN), { onError: () => {} });
+    // The first is over: a new one goes. So is that one, before the shard has answered anything after it; and the next
+    // one, idle for a while.
+    for (const written of [false, true, true]) {
+      await pass(5 * S);
+      const before = authsOf(server);
+      server.expireAuth(SHARD);
+      await until(() => authsOf(server) > before && server.open(SHARD)[0]!.identity?.exp === undefined);
+      if (!written) continue;
+      await pass(5 * S);
+      expect(all.map((x) => x.now())).toEqual(all.map(() => ({ status: "authenticated", refreshing: false })));
+      for (const x of all) await expect(settled(x.c.mutation(send, { channel: "g", body: "1" }))).resolves.toBeTypeOf("string");
+    }
+  });
+
+  /** The client asks the shard whose end it spoke of. */
+  const asks = (m: unknown) => m !== "ping" && (m as { t: string }).t === "sub" && (m as { fn: string }).fn === "$auth";
+
+  it("asked, and the socket goes before the answer: the next socket's own token is believed over at once", async () => {
+    const server = serverOf();
+    const [x] = await tabsOf(1, server, () => mint(10 * MIN), { onError: () => {} });
+    await pass(5 * S);
+    server.expireAuth(SHARD);
+    await until(() => authsOf(server) === 1 && server.open(SHARD)[0]!.identity?.exp === undefined);
+    server.expireAuth(SHARD);
+    await until(() => server.open(SHARD)[0]!.sent.some(asks));
+    server.dropAll(SHARD);
+    await until(() => server.open(SHARD)[0]?.identity);
+    await pass(5 * S);
+    server.expireAuth(SHARD);
+    await until(() => server.open(SHARD)[0]!.identity?.exp === undefined);
+    expect(server.open(SHARD)[0]!.sent.filter(asks)).toEqual([]);
+    expect(x!.now().status).toBe("authenticated");
+  });
+
+  it("two tabs, revoked before the shard answered anything after the last `auth`: a fresh token is asked for", async () => {
+    const server = serverOf();
+    const fresh: unknown[] = [];
+    const all = await tabsOf(2, server, () => mint(10 * MIN), { onError: () => {} });
+    for (const x of all) x.c.setAuth((o) => (fresh.push(o?.fresh), mint(10 * MIN)));
+    await pass(5 * S);
+    server.expireAuth(SHARD);
+    await until(() => authsOf(server) > 0 && server.open(SHARD)[0]!.identity?.exp === undefined);
+    await pass(5 * S);
+    expect(fresh).not.toContain(true);
+    server.revokeSockets(SHARD);
+    await until(() => fresh.includes(true));
+    await until(() => server.open(SHARD)[0]!.identity?.exp === undefined);
+  });
+
+  it("two tabs, revoked with writes of both on their way, and sources that keep their token unless a fresh one is asked for: both go on", async () => {
+    let [made, dead] = [0, 0];
+    const numbers = new Map<string, number>();
+    const next = () => {
+      const token = mint(10 * MIN + S * ++made);
+      return numbers.set(token, made), token;
+    };
+    const server = messagesServer({ verify: (t) => (numbers.get(t)! > dead ? { subject: claims(t).sub } : null), revoked: (t) => numbers.get(t)! <= dead });
+    const all = await tabsOf(2, server, next, { onError: () => {} });
+    const kept = all.map(next);
+    all.forEach((x, i) => x.c.setAuth(({ fresh } = {}) => (fresh ? (kept[i] = next()) : kept[i]!)));
+    await pass(5 * S);
+    all.forEach((_, i) => (kept[i] = next()));
+    // The shard has answered nothing after this renewal when it says that all was revoked.
+    server.expireAuth(SHARD);
+    await until(() => authsOf(server) > 0 && server.open(SHARD)[0]!.identity?.exp === undefined);
+    await pass(5 * S);
+    const writes = all.flatMap((x) => [1, 2].map(() => settled(x.c.mutation(send, { channel: "g", body: "1" }))));
+    dead = made;
+    server.revokeSockets(SHARD);
+    for (const w of writes) await expect(w).resolves.toBeTypeOf("string");
+    expect(all.map((x) => x.now())).toEqual(all.map(() => ({ status: "authenticated", refreshing: false })));
+  });
+
+  it.each([1, 2])("%i tab(s), revoked with several writes on their way: each asks for a fresh token once", async (n) => {
+    let [made, dead] = [0, 0];
+    const numbers = new Map<string, number>();
+    const next = () => {
+      const token = mint(10 * MIN + S * ++made);
+      return numbers.set(token, made), token;
+    };
+    const server = messagesServer({ verify: (t) => (numbers.get(t)! > dead ? { subject: claims(t).sub } : null), revoked: (t) => numbers.get(t)! <= dead });
+    const all = await tabsOf(n, server, next, { onError: () => {} });
+    const fresh = all.map(() => 0);
+    all.forEach((x, i) => x.c.setAuth((o) => (o?.fresh && fresh[i]!++, next())));
+    await pass(5 * S);
+    dead = made;
+    server.revokeSockets(SHARD);
+    const writes: Array<Promise<unknown>> = [];
+    for (let i = 0; i < 6; i++) {
+      for (const x of all) writes.push(settled(x.c.mutation(send, { channel: "g", body: "1" })));
+      await pass(20);
+    }
+    for (const w of writes) await expect(w).resolves.toBeTypeOf("string");
+    await pass(5 * S);
+    expect(fresh).toEqual(all.map(() => 1));
+  });
+
+  it("a tab joins with a later token as the older one ends, its refusals still on their way: the later one holds", async () => {
+    ahead = -MIN;
+    const server = serverOf(true);
+    const browser = new FakeBrowser();
+    const WebSocket = slowSockets(server, 60);
+    const join = (source: () => string) => {
+      const t = browser.tab();
+      const hub = hubLoadTracker(t.BroadcastChannel);
+      const x = start(source, { onError: () => {}, WebSocket, multiTab: { locks: t.locks, BroadcastChannel: hub.BroadcastChannel, lifecycle: false, openTimeoutMs: 2_000, clientIdTimeoutMs: 100 } }, server);
+      hub.track(x.c);
+      return x;
+    };
+    const hangs = () => new Promise<string>(() => {}) as unknown as string;
+    const first = mint(10 * MIN, { age: 8 * MIN });
+    let asked = 0;
+    const a = join(() => (asked++ < 2 ? first : hangs()));
+    await until(() => a.values.at(-1) === "ana");
+    await pass(2 * MIN + 5);
+    // Refused as the other tab's `hello` renews the socket.
+    for (let i = 0; i < 4; i++) {
+      void a.c.mutation(send, { channel: "g", body: "1" }).catch(() => {});
+      await pass(20);
+    }
+    const token = mint(10 * MIN);
+    const b = join(() => token);
+    await until(() => b.values.at(-1) === "ana");
+    await pass(S);
+    expect(b.now()).toEqual({ status: "authenticated", refreshing: false });
+    await expect(settled(b.c.mutation(send, { channel: "g", body: "1" }))).resolves.toBeTypeOf("string");
   });
 });

@@ -171,6 +171,9 @@ const CLOSE_LEADER_GONE = 4100;
 const CLOSE_IDENTITY = 4101;
 const CLOSE_PROTOCOL = 4103;
 
+/** A function that no app has: the shard refuses its `sub`, and does nothing else (client.ts, `marker`). */
+const MARKER = "$auth";
+
 const RENEWAL_CLAIMS = new Set(["exp", "iat", "nbf", "jti"]);
 
 /**
@@ -878,6 +881,12 @@ interface Group {
   sharedSeq: number;
   /** Version of the last `patch` (or `ready`): every answered subscription of the socket is current as of it. */
   patchVersion: number;
+  /**
+   * Set by each `auth` sent, until the shard has answered something sent after it. Till then an `authExpired` may be of
+   * the token before (the shard sends one for every frame it refuses, and several were on their way): the shard is asked,
+   * once, under `qid`. `said` is the one that waits for the answer (a revoked one, if any was).
+   */
+  doubt: { qid?: string; said?: Record<string, unknown> } | undefined;
   /** The shard said `authExpired` and no renewal went since. */
   expired: boolean;
   /** Channels its members are in (feature "ephemeral"), by name. */
@@ -908,8 +917,8 @@ class Leader {
   private readonly watching = new Set<string>();
   private readonly abort = new AbortController();
   private stopped = false;
-  /** The token that a tab brought last (`endOf`). */
-  private last: { token: string; end: number | null } | undefined;
+  /** The token that a tab brought last, for each of the latest users (`endOf`), whatever the shard. */
+  private readonly lasts = new Map<string, { token: string; end: number | null }>();
 
   constructor(
     private readonly hub: MultiTab,
@@ -975,8 +984,12 @@ class Leader {
   /** When a token given now ends, on this device's clock, which may be wrong (`tokenEnd`). */
   private endOf(g: Group | null, token: string | null): number | null {
     if (token === null) return null;
-    const end = tokenEnd(token, 0, this.last);
-    this.last = { token, end };
+    const id = socketIdentityKey(token);
+    const end = tokenEnd(token, 0, this.lasts.get(id));
+    if (end === null) return null;
+    this.lasts.delete(id);
+    if (this.lasts.size >= 16) this.lasts.delete(this.lasts.keys().next().value!);
+    this.lasts.set(id, { token, end });
     return g ? this.within(g, token, end) : end;
   }
 
@@ -1259,6 +1272,7 @@ class Leader {
     g.token = token;
     this.endsAt(g, end);
     g.expired = false;
+    g.doubt = {};
     this.real(g, JSON.stringify({ t: "auth", token }));
     return true;
   }
@@ -1283,6 +1297,7 @@ class Leader {
       sharedByQid: new Map(),
       sharedSeq: 0,
       patchVersion: 0,
+      doubt: undefined,
       expired: false,
       chans: new Map(),
       sentAt: Date.now(),
@@ -1425,6 +1440,11 @@ class Leader {
             continue;
           }
           const qid = prefix(m.vid, msg.qid);
+          // A tab's own question: what it asks is what the shard says from here on, never the answer to another's.
+          if (msg.fn === MARKER) {
+            out.push({ ...msg, qid });
+            continue;
+          }
           // Again on a qid it holds (an errored subscription re-run): out of what it held first.
           const left: string[] = [];
           if (this.leave(g, m, qid, left)) for (const q of left) out.push({ t: "unsub", qid: q });
@@ -1508,6 +1528,7 @@ class Leader {
               g.token = token;
               this.endsAt(g, end);
               g.expired = false;
+              g.doubt = {};
               out.push({ t: "auth", token });
             }
           }
@@ -1715,12 +1736,22 @@ class Leader {
     const solos: unknown[] = [];
     const to = (m: Member | undefined, msg: unknown) => {
       if (!m || m.group !== g) return;
-      const list = per.get(m);
-      if (list) list.push(msg);
-      else per.set(m, [msg]);
+      let list = per.get(m);
+      if (!list) per.set(m, (list = []));
+      // Refused while it is not known of which token the shard says that it was revoked: the tab hears why, since what
+      // its source gives again may be from before that.
+      const said = g.doubt?.said;
+      if (said?.revoked === true && isObj(msg) && (isObj(msg.error) ? msg.error : msg).code === "auth_expired") list.push(said);
+      list.push(msg);
     };
     const all = (msg: unknown) => {
       for (const m of g.members) if (!m.waiting) to(m, msg);
+    };
+    const expired = (msg: Record<string, unknown>) => {
+      g.expired = true;
+      // (Not for a revoked one: it had not ended.)
+      if (g.end !== null && msg.revoked !== true) this.endsAt(g, Math.min(g.end, Date.now()));
+      all(msg);
     };
     for (const msg of array ? parsed : [parsed]) {
       if (!isObj(msg)) continue;
@@ -1763,6 +1794,13 @@ class Leader {
             continue;
           }
           if (msg.qid !== undefined) {
+            const { doubt } = g;
+            if (doubt?.qid !== undefined && msg.qid === doubt.qid) {
+              // Asked after the `auth`: refused as expired, it is that token's end.
+              g.doubt = undefined;
+              if (msg.code === "auth_expired") expired(doubt.said!);
+              continue;
+            }
             const s = typeof msg.qid === "string" ? g.sharedByQid.get(msg.qid) : undefined;
             if (s) {
               this.errShared(g, s, msg, to);
@@ -1824,10 +1862,11 @@ class Leader {
           this.answered(g, msg, to);
           continue;
         case "authExpired":
-          g.expired = true;
-          // (Not for a revoked one: it had not ended.)
-          if (g.end !== null && msg.revoked !== true) this.endsAt(g, Math.min(g.end, Date.now()));
-          all(msg);
+          if (!g.doubt) expired(msg);
+          else {
+            if (g.doubt.said?.revoked !== true) g.doubt.said = msg;
+            if (g.doubt.qid === undefined) solos.push({ t: "sub", qid: (g.doubt.qid = `*${this.lid}.${(++g.sharedSeq).toString(36)}`), fn: MARKER, args: {} });
+          }
           continue;
         case "colo":
           // Discovered after `ready` (feature "rum"): a member that joins later gets it in its `ready`.
