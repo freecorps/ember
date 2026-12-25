@@ -61,7 +61,11 @@ export interface BlobHost {
   /** Keeps the object for it. It never rejects. */
   background(p: Promise<void>): void;
   readonly stats: { blobsCopied: number; blobsCollected: number };
+  /** `ember dev`: a commit, a copy or a collection may have changed what the shard has. */
+  news?(): void;
 }
+
+const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** A wait that doubles with each failure, less up to a fifth. */
 class Backoff {
@@ -93,6 +97,13 @@ export class BlobMover {
   private copyAt: number | null = null;
   /** Bodies with a put that has not ended, also after its `timeoutMs`: it may still write the object. */
   private readonly putting = new Set<string>();
+
+  /** Why the last put and the last collection failed, until one goes well. For whoever inspects the shard. */
+  private copyError: string | null = null;
+  private collectError: string | null = null;
+  get lastError(): string | null {
+    return this.copyError ?? this.collectError;
+  }
 
   /** `nextDueAt` as last read; undefined: read it again. */
   private due: number | null | undefined = undefined;
@@ -135,7 +146,7 @@ export class BlobMover {
     try {
       await withTimeout(bucket.put(restores.prefix() + nonce, new Uint8Array(0)), BLOB_MOVER.timeoutMs, "R2 (put of a restore's mark)");
     } catch (e) {
-      const why = e instanceof Error ? e.message : String(e);
+      const why = messageOf(e);
       if (!restores.mayHaveBlobs()) return console.warn(`ember: R2 did not take the mark of a restore (this shard has no v.blob() bodies): ${why}`);
       throw new EmberError("StorageError", `the files bucket did not take the mark of this restore, without which bodies of v.blob() fields could be deleted after it; nothing was scheduled, retry (${why})`);
     }
@@ -210,6 +221,7 @@ export class BlobMover {
     // Also when the copy is done: to move the alarm costs a row, as the turn that finds nothing does.
     if (this.copyAt !== null) at.push(this.copyAt);
     if (backlog.used) {
+      this.host.news?.();
       if (this.due === undefined) this.due = bodies.nextDueAt();
       if (this.due !== null) at.push(Math.max(this.due, this.again.until, this.held()));
     }
@@ -235,6 +247,7 @@ export class BlobMover {
         this.copy()
           .catch((e: unknown) => {
             console.error("ember: the copy of v.blob() bodies to R2 failed (tried again later)", e);
+            this.copyError = `copy to R2: ${messageOf(e)}`;
             this.retry.failed();
             this.pause(this.retry.until);
           })
@@ -288,6 +301,8 @@ export class BlobMover {
         backlog.waits = false;
         backlog.bytes = 0;
         this.failing.clear();
+        this.copyError = null;
+        this.host.news?.();
         return;
       }
       const results = await Promise.allSettled(rows.map((r) => this.put(bucket, r)));
@@ -300,6 +315,7 @@ export class BlobMover {
         b.failed();
       });
       const bad = results.find((r) => r.status === "rejected");
+      if (bad) this.copyError = `copy to R2: ${messageOf(bad.reason)}`;
       if (bad) console.error(`ember: ${rows.length - done.length} v.blob() bodies could not be copied to R2 (they stay in the shard, and are tried again)`, bad.reason);
       if (done.length) this.retry.went();
       else {
@@ -351,6 +367,7 @@ export class BlobMover {
       if (until > 0) return;
     } catch (e) {
       console.error("ember: v.blob() bodies that no document holds are kept: R2 did not say whether this shard was restored (tried again later)", e);
+      this.collectError = `delete of bodies that no document holds: ${messageOf(e)}`;
       this.again.failed();
       return;
     }
@@ -383,8 +400,11 @@ export class BlobMover {
       }
       this.host.stats.blobsCollected += this.host.transaction(() => bodies.collected(mine));
       this.again.went();
+      this.collectError = null;
+      this.host.news?.();
     } catch (e) {
       console.error("ember: v.blob() bodies that no document holds could not be deleted (tried again later)", e);
+      this.collectError = `delete of bodies that no document holds: ${messageOf(e)}`;
       this.again.failed();
     } finally {
       if (!held) release();

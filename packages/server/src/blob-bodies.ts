@@ -3,7 +3,7 @@
 // `emberTest` reads them. The writes are in blobs.ts.
 
 import type { BlobRef } from "@freecorps/ember-values";
-import { BLOB_GRACE_MS, BLOB_KEEP_BYTES, BLOBS_KEPT, BLOBS_NEW, deletedUpTo, setDeletedUpTo, TEXT_TYPE, type BlobBacklog } from "./blobs.ts";
+import { BLOB_GRACE_MS, BLOB_KEEP_BYTES, BLOBS_KEPT, BLOBS_NEW, deletedUpTo, setDeletedUpTo, TEXT_TYPE, type BlobBacklog, BLOB_BACKLOG_BYTES, TABLE_COLUMN } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { contentDisposition, FILES_TABLE, IS_BLOB, parseBlobKey, signedWindow, type FileStoreOptions, type GetUrlOptions } from "./files.ts";
@@ -118,6 +118,24 @@ export type DueBody = { id: string; key: string; zeroSince: number; /** Its obje
 /** A body as it is kept: with its bytes when this shard has them, else R2 does. */
 export type StoredBody = { key: string; text: boolean; size: number; bytes: Uint8Array | null };
 
+/** The bodies of one table's `v.blob()` fields. */
+export type BlobTableUsage = {
+  table: string;
+  bodies: number;
+  bytes: number;
+  /** Of these, the ones whose bytes are in the shard: up to `BLOB_KEEP_BYTES`, or not copied yet. */
+  hereBodies: number;
+  hereBytes: number;
+  /** Deleted or replaced: they stay for the grace, and are in none of the numbers above. */
+  goneBodies: number;
+  goneBytes: number;
+};
+export type BlobUsage = { tables: BlobTableUsage[]; /** Not every row was read: there is at least this much. */ atLeast: boolean };
+/** What waits for its copy to R2. */
+export type BlobWaiting = { bodies: number; bytes: number; /** When the oldest was written. */ oldestAt: number | null; /** Past this many bytes, writes are refused (`BlobBacklogFull`). */ limit: number };
+
+/** Rows of `_files` that `usage` reads: it has no index to go by, and each row read is billed. */
+export const BLOB_USAGE_ROWS = 100_000;
 /** A statement takes 100 values at most. */
 const KEYS_PER_READ = 90;
 
@@ -127,7 +145,7 @@ const asBytes = (x: unknown): Uint8Array => (x instanceof Uint8Array ? x : new U
 export class BlobBodies {
   constructor(
     private readonly exec: (sql: string, ...params: SqlValue[]) => SqlRow[],
-    private readonly options: Pick<FileStoreOptions, "blobGraceMs" | "blobUrls" | "urlTtlSeconds">,
+    private readonly options: Pick<FileStoreOptions, "blobBacklogBytes" | "blobGraceMs" | "blobUrls" | "urlTtlSeconds">,
     private readonly backlog: BlobBacklog = { bytes: undefined },
   ) {}
 
@@ -149,6 +167,47 @@ export class BlobBodies {
   isWaiting(except: readonly string[] = []): boolean | null {
     const r = this.rows(`SELECT EXISTS (SELECT 1 FROM ${WAITING}) AS x`, JSON.stringify(except))[0];
     return r ? Boolean(r.x) : null;
+  }
+
+  /** What waits; null in a shard that never had a body. It reads each of them, not its bytes: up to some 65,000 rows. */
+  backlogNow(): BlobWaiting | null {
+    const [r] = this.rows(`SELECT count(*) AS n, coalesce(sum(length("bytes")), 0) AS bytes FROM ${q(BLOBS_NEW)}`);
+    if (!r) return null;
+    // Ids are in the order of their writes.
+    const [first] = Number(r.n) ? this.rows(`SELECT f."created_at" AS at FROM ${WAITING} ORDER BY n."id" LIMIT 1`, "[]") : [];
+    return { bodies: Number(r.n), bytes: Number(r.bytes), oldestAt: first ? Number(first.at) : null, limit: this.options.blobBacklogBytes ?? BLOB_BACKLOG_BYTES };
+  }
+
+  /** The bodies of each table, from the first `rows` rows of `_files`. */
+  usage(rows = BLOB_USAGE_ROWS): BlobUsage {
+    // (The column comes with the first body.)
+    if (this.isWaiting() === null) return { tables: [], atLeast: false };
+    const groups = this.exec(
+      `SELECT ${IS_BLOB} AS blob, ${q(TABLE_COLUMN)} AS name, "refcount" > 0 AS held, "state" = 'local' AS here, count(*) AS n, coalesce(sum("size"), 0) AS bytes ` +
+        `FROM (SELECT "state", ${q(TABLE_COLUMN)}, "refcount", "size" FROM ${q(FILES_TABLE)} LIMIT ?) GROUP BY 1, 2, 3, 4`,
+      rows,
+    );
+    const tables = new Map<string, BlobTableUsage>();
+    let read = 0;
+    for (const g of groups) {
+      const [n, bytes] = [Number(g.n), Number(g.bytes)];
+      read += n;
+      if (!g.blob) continue;
+      const table = String(g.name ?? "");
+      let t = tables.get(table);
+      if (!t) tables.set(table, (t = { table, bodies: 0, bytes: 0, hereBodies: 0, hereBytes: 0, goneBodies: 0, goneBytes: 0 }));
+      if (!g.held) {
+        t.goneBodies += n;
+        t.goneBytes += bytes;
+        continue;
+      }
+      t.bodies += n;
+      t.bytes += bytes;
+      if (!g.here) continue;
+      t.hereBodies += n;
+      t.hereBytes += bytes;
+    }
+    return { tables: [...tables.values()].sort((a, b) => (a.table < b.table ? -1 : 1)), atLeast: read >= rows };
   }
 
   /** The next bodies to copy, in the order of their ids. */

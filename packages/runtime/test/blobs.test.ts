@@ -655,6 +655,104 @@ describe("an import and an export", () => {
   });
 });
 
+describe("what an operator sees", () => {
+  const get = (path: string) => fetch(`/api/_ember/${path}`, { headers: { authorization: "Bearer admin-secret" } });
+  const usage = async (shard: string) => (await (await get(`blobs?shard=${shard}`)).json()) as object;
+  const pages = { table: "pages", bodies: 0, bytes: 0, hereBodies: 0, hereBytes: 0, goneBodies: 0, goneBytes: 0 };
+
+  it("the bodies of each table: in R2, in the shard, and deleted ones apart", async () => {
+    const shard = fresh();
+    await call("mutation", shard, "drop", { id: "none" }).catch(() => undefined);
+    expect(await usage(shard), "before the first body").toEqual({ ok: true, tables: [], atLeast: false });
+    await save(shard, "small");
+    const big = await save(shard);
+    await until(() => usage(shard)).toEqual({ ok: true, tables: [{ ...pages, bodies: 2, bytes: 40_005, hereBodies: 1, hereBytes: 5 }], atLeast: false });
+    await call("mutation", shard, "drop", { id: big.id });
+    // A file is none of them.
+    await call("action", shard, "store", {});
+    expect(await usage(shard)).toEqual({ ok: true, tables: [{ ...pages, bodies: 1, bytes: 5, hereBodies: 1, hereBytes: 5, goneBodies: 1, goneBytes: 40_000 }], atLeast: false });
+    await inside(shard, (_i, s) => {
+      const of = (rows: number) => new BlobBodies((q, ...p) => s.storage.sql.exec(q, ...p).toArray() as never, {}).usage(rows).atLeast;
+      expect([of(2), of(3), of(4)]).toEqual([true, true, false]);
+    });
+  });
+
+  it("one body, as it was written, as a download that nothing renders", async () => {
+    const shard = fresh();
+    for (const [html, type, bytes] of [["<b>small</b>", "text/plain", "<b>small</b>"], [BIG, "text/plain", BIG], [{ $bytes: btoa("A".repeat(20_000)) }, "application/octet-stream", "A".repeat(20_000)]] as const) {
+      const { blob } = await save(shard, html);
+      for (const _ of [0, 1]) {
+        const r = await get(`blobs/body?shard=${shard}&id=${blob.id}`);
+        expect([r.status, r.headers.get("content-type"), r.headers.get("x-ember-content-type"), r.headers.get("content-disposition"), r.headers.get("cache-control")]).toEqual([200, "application/octet-stream", type, "attachment", "no-store"]);
+        expect(r.headers.get("content-security-policy")).toMatch(/sandbox/);
+        expect(await r.text()).toBe(bytes);
+        await until(() => rows(shard)).toMatchObject({ waiting: 0 });
+      }
+    }
+    const file = (await call("action", shard, "store", {})) as string;
+    for (const id of [file, "none", ""]) expect((await get(`blobs/body?shard=${shard}&id=${id}`)).status).toBe(404);
+    expect((await fetch(`/api/_ember/blobs/body?shard=${shard}&id=${file}`)).status).toBe(401);
+  });
+
+  it("an edit in the Data Browser keeps a body that is left as its reference, and writes a new one from content", async () => {
+    const shard = fresh();
+    const { id, blob } = await save(shard);
+    const replace = async (html: unknown) => (await (await fetch("/api/_ember/data/replace", { method: "POST", headers: { authorization: "Bearer admin-secret", "content-type": "application/json" }, body: JSON.stringify({ shard, table: "pages", id, doc: { html } }) })).json()) as any;
+    expect((await replace(blob)).value.html).toEqual(blob);
+    const next = (await replace("new")).value.html;
+    expect([next.size, next.id === blob.id]).toEqual([3, false]);
+    expect((await replace({ $bytes: btoa("ABCD") })).value.html.size).toBe(4);
+    expect(await usage(shard)).toMatchObject({ tables: [{ bodies: 1, bytes: 4, goneBodies: 2 }] });
+    // The body that the document had before is another document's from now on, or nobody's.
+    expect((await replace(blob)).error.code).toBe("BlobRefUnknown");
+  });
+
+  it("what waits for its copy, since when and why; the shard's status says so over half of the limit", async () => {
+    const shard = await withBucket({ put: () => Promise.reject(new Error("R2 failed (test)")) });
+    expect((await inside(shard, (i) => i.inspect())).blobs).toBeNull();
+    const before = Date.now();
+    await save(shard);
+    await save(shard);
+    await until(async () => (await inside(shard, (i) => i.inspect())).blobs).toMatchObject({ bodies: 2, bytes: 80_000, oldestAt: expect.any(Number), limit: 1024 ** 3, lastError: "copy to R2: R2 failed (test)" });
+    const { oldestAt } = (await inside(shard, (i) => i.inspect())).blobs!;
+    expect([oldestAt! >= before, oldestAt! <= Date.now()]).toEqual([true, true]);
+    const status = async (limit: number) => {
+      await inside(shard, (i) => void ((i as unknown as { storageOpts: { blobBacklogBytes?: number } }).storageOpts.blobBacklogBytes = limit));
+      return (((await (await get(`status?shard=${shard}`)).json()) as any).shards[0].blobBacklog ?? null) as object | null;
+    };
+    expect(await status(160_000)).toBeNull();
+    expect(await status(159_999)).toMatchObject({ bodies: 2, bytes: 80_000, limit: 159_999, lastError: "copy to R2: R2 failed (test)" });
+    // R2 is back: nothing waits, and nothing is wrong.
+    await bucket(shard, {});
+    await inside(shard, (i) => ((i.blobs as unknown as { retry: { went(): void }; failing: Map<string, unknown> }).retry.went(), (i.blobs as unknown as { failing: Map<string, unknown> }).failing.clear(), i.armAlarm()));
+    await until(async () => (await inside(shard, (i) => i.inspect())).blobs).toMatchObject({ bodies: 0, bytes: 0, oldestAt: null, lastError: null });
+    expect(await status(1)).toBeNull();
+  });
+
+  it("`ember dev` prints a line for each table when its bodies change, and nothing outside it", async () => {
+    const lines: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((l: string) => void lines.push(String(l)));
+    const quiet = fresh();
+    await save(quiet);
+    const shard = await withBucket({});
+    const said = () => lines.filter((l) => l.startsWith("ember blobs: ")).map((l) => l.replace(/; the shard has .*/, "").replace(shard, "S"));
+    await inside(shard, (i) => void (i.env = { ...i.env, EMBER_DEV_PERF: "1" }));
+    const { id } = await save(shard);
+    await until(said).toEqual(["ember blobs: S pages: 1 body, 39.1 KB (all in R2)"]);
+    await save(shard, "small");
+    await until(said).toHaveLength(2);
+    expect(said()[1]).toBe("ember blobs: S pages: 2 bodies, 39.1 KB (1 in the shard, 5 B)");
+    await call("mutation", shard, "drop", { id });
+    await until(said).toHaveLength(3);
+    expect(said()[2]).toBe("ember blobs: S pages: 1 body, 5 B (1 in the shard, 5 B); 1 deleted, 39.1 KB, kept for a restore");
+    // A commit that changes none of it.
+    await call("mutation", shard, "drop", { id: "none" }).catch(() => undefined);
+    await sleep(1200);
+    expect(said()).toHaveLength(3);
+    log.mockRestore();
+  });
+});
+
 describe("the statements", () => {
   type Sql = { bodies: BlobBodies; exec: (sql: string, ...p: unknown[]) => Array<Record<string, unknown>>; read: () => number };
   const sql = (f: (s: Sql) => void) =>

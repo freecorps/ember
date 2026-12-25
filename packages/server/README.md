@@ -84,19 +84,81 @@ export const send = mutation({
 ## Context
 
 - Queries and mutations: `ctx.db` (get, query with `withIndex` / `withSearchIndex` / `filter` / `paginate`, and in
-  mutations insert, patch, replace, delete, increment), `ctx.auth`, `ctx.storage`, `ctx.scheduler`; mutations also
-  have `ctx.sql` (private SQL tables) and `ctx.random()`.
+  mutations insert, patch, replace, delete, increment), `ctx.auth`, `ctx.storage`, `ctx.blobs` (below), `ctx.scheduler`;
+  mutations also have `ctx.sql` (private SQL tables) and `ctx.random()`.
 - `ctx.tokens`: `mint` in mutations and actions, `verify` in actions and HTTP actions. For what the app hands out (an
   invitation, a share link, OAuth `state`): the token leads a request with no session back to the shard that minted it.
   The row that holds its `hash` decides access and one-time use
   ([`routing.md`](https://github.com/freecorps/ember/blob/main/docs/design/routing.md)).
 - Actions: `ctx.runQuery` / `runMutation` / `runAction`, `ctx.onShard(shard)`, `ctx.shards` (`list`, `fanOut`),
-  `ctx.env`, `ctx.storage` (bytes, whole or in parts with `open`, and URLs), `ctx.images`, `ctx.browser`, vector and AI search.
+  `ctx.env`, `ctx.storage` (bytes, whole or in parts with `open`, and URLs), `ctx.blobs` (bytes and URLs), `ctx.images`, `ctx.browser`, vector and AI search.
 - `ctx.auth.getUserIdentity()` / `ctx.auth.require()` return an `Identity<Claims>`. With `ember/auth.config.ts`,
   `ember codegen` prints the claims it signs in (`ember/_generated/claims.d.ts`: Better Auth's `sid`, `email`, `name`,
   `emailVerified`, `org?` with the organization plugin, and what `ember.claims` returns, optional) and the builders of
   `./_generated/server` use them: `claims.role` is typed, `claims.nope` and `fromAuth("nope")` are type errors. Without
   one (or the generic builders of this package) the claims are `Record<string, unknown>`.
+
+## Large text and bytes: `v.blob()`
+
+A page's HTML, a mail's source, a transcript: content that belongs to one document and that a mutation has in hand. In
+`v.string()`, every read of the document loads it. `v.blob()` writes it with the same mutation, all or nothing, and the
+document holds a small reference. A body above 16 KB moves to the files bucket (R2) right after the commit.
+
+```ts
+// ember/schema.ts
+pages: defineTable({ url: v.string(), owner: v.string(), html: v.blob() }).index("by_url", ["url"]),
+archive: defineTable({ url: v.string(), html: v.blob() }),
+```
+
+```ts
+export const save = mutation({
+  args: { url: v.string(), html: v.blob() }, // a string or bytes
+  handler: (ctx, args) => ctx.db.insert("pages", { ...args, owner: ctx.auth.require().subject }),
+});
+export const bodyUrl = query({
+  args: { page: v.id("pages") }, // the document's id, never the reference
+  handler: (ctx, { page }) => {
+    const doc = ctx.db.get(page);
+    if (!doc || doc.owner !== ctx.auth.require().subject) return null;
+    return ctx.blobs.url(doc.html, { expiresIn: 600 });
+  },
+});
+export const archive = mutation({
+  args: { page: v.id("pages") },
+  handler: (ctx, { page }) => {
+    const doc = ctx.db.get(page);
+    if (!doc) return;
+    ctx.db.insert("archive", { url: doc.url, html: doc.html }); // the same body: its bytes are not copied
+    ctx.db.delete(page);
+  },
+});
+```
+
+- **Reading.** Queries return the reference, `{ id, size }`. `ctx.blobs.url(ref)` is a signed URL to its content, and in an action
+  `ctx.blobs.get(ref)` gives it back as it was written, a string or a `Uint8Array`. Both answer `null` for one that is gone.
+- **Access is the function's to decide.** `ctx.blobs` takes the reference of any body of the shard. So take the document's id from the
+  caller, read the document, check, and use the reference that it holds.
+- **The URL serves a download**, never a page: `text/plain` or `application/octet-stream`, with `nosniff` and a policy that runs nothing.
+  To show HTML, fetch it and put it in a sandboxed `<iframe srcdoc>`. Before a first deploy with `ctx.blobs.url` do not use `--gradual`:
+  the version before it does not know the route.
+- **Writing.** Content makes a new body. A reference keeps the one it names, when this mutation has read it from a document: so
+  `replace(id, { ...doc, title })` leaves the body alone, and one from a client's arguments is refused (`BlobRefUnknown`). A
+  document that was copied into a `v.any()` field does not keep its body.
+- **Limits.** 2 MiB for a body, 8 MiB for a mutation. No index, search or aggregate on the field, no `.replicated()` table, and not
+  under `.e2ee()`. It needs `resources.files` in `ember.json`.
+- **Deleting.** A body goes 31 days after the last document that held it, and not within 31 days of a restore, so that `ember restore`
+  finds it. A Worker of your own can say otherwise, with `createEmberWorker({ files: { blobGraceMs } })`: with less, a restore can bring
+  back a document without its body. `ember deploy` has no setting for it yet.
+
+| | `v.file()` | `v.blob()` |
+|---|---|---|
+| The bytes come from | a client's upload, or an action | the arguments or the code of a mutation |
+| Size | up to what R2 takes | 2 MiB |
+| Content type | any, with image transforms | text or bytes |
+| Shared by documents | by content, in a shard | by reference, in a shard |
+| Deleted after | 24 h | 31 days |
+
+Rules and reasons: [`blob-fields.md`](https://github.com/freecorps/ember/blob/main/docs/design/blob-fields.md).
 
 ## Limits worth knowing
 
