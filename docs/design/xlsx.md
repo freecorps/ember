@@ -45,7 +45,7 @@ export const apply = internalMutation({ args: { rows: v.array(xlsxRow) }, handle
 |---|---|---|
 | Limit on the shared strings | none: they are JS strings in the heap | counted while they are read |
 | Where it stopped, with a heap of 128 MB | out of memory at about 390,000 rows | not looked for |
-| Added to the Worker's bundle | 1,919 KiB | 22 KB (8.7 KB in gzip) |
+| Added to the Worker's bundle | 1,919 KiB | 23 KB (9.5 KB in gzip) |
 | Dependencies | 9, last release in October 2023 | none |
 
 The main reason is the first line. The cost is that we maintain a reader of zip and XML, about 1,000 lines. The tests hold it
@@ -179,7 +179,7 @@ with any other letter (`Standard`, `Uhr`) is only a word.
 
 ### CPU
 
-An action has 30 s by default. 200,000 rows of 20 columns took 4 to 6 s of it, before what the app does with the rows. Nothing can
+An action has 30 s by default. 200,000 rows of 20 columns took 3 to 4 s of it, before what the app does with the rows. Nothing can
 stop the reader after so many seconds (a Worker's clock does not advance while it computes), so the limits on what it reads hold
 the CPU too: `unpackedBytes`, and `tags`, because a byte of a small tag costs several times one of a long text.
 
@@ -233,9 +233,9 @@ package):
 
 | File | Limits | Shared strings | CPU | The process grew by |
 |---|---|---|---|---|
-| 21.2 MB, 20,000 texts that repeat | the defaults | 0.7 MiB | 4.1 s | 155 MB |
-| 26.1 MB, 2,000,000 texts, none twice | the defaults | refused, `sharedStringsBytes` | 2.2 s | 97 MB |
-| the same | `sharedStringsBytes: 128 MiB` | 69.5 MiB | 5.7 s | 145 MB |
+| 21.2 MB, 20,000 texts that repeat | the defaults | 0.7 MiB | 2.7 s | 125 MB |
+| 26.1 MB, 2,000,000 texts, none twice | the defaults | refused, `sharedStringsBytes` | 1.8 s | 96 MB |
+| the same | `sharedStringsBytes: 128 MiB` | 69.5 MiB | 4.3 s | 148 MB |
 
 - **What this proves:** V8's heap stays under 128 MB. Its limit does not count what is outside of the heap: the strings' blocks
   and zlib's buffers.
@@ -310,10 +310,10 @@ still a container (PLAN L13), which does not exist yet.
 - **Against others:** 60 random workbooks written by ExcelJS give the same values in both (`compare`). 400 random documents give
   the same tags, attributes and text as `saxes` (`xml`): entities, `CDATA`, comments, attributes in any order and quotes.
 - **In pieces of 1 byte, 7 bytes and 4 MB:** the same rows, so a tag or a character that is cut between two reads is whole.
-- **The two ways to read an element agree** (`pieces`): 250 random documents, half of them damaged (tags that cross, that come after
-  the root, too deep), give the same rows or the same error in pieces of 1, 7 and 60 bytes and in one. In pieces of 1 byte nothing is
+- **The two ways to read an element agree** (`pieces`): 150 random documents, half of them damaged (tags that cross, that come after
+  the root, too deep), give the same rows or the same error in pieces of 1 byte, of 60 and in one. In pieces of 1 byte nothing is
   ever read whole.
-- **Hostile forms** (`work`): the CPU of 39 of them grows with their size, and six in which a hundred short texts could each keep a
+- **Hostile forms** (`work`): the CPU of 40 of them grows with their size, and eight in which a hundred short texts could each keep a
   piece of 1 MB are read in a heap of 48 MB. No test holds a number of seconds.
 - **Files of real programs** (`files/`): Excel, LibreOffice and Google Sheets, from the tests of ExcelJS and openpyxl, with their
   source and licence.

@@ -109,7 +109,10 @@ describe("the ones that cannot be changed", () => {
     for (const file of [list(2, "a"), list(1, text(256))]) expect(await refused(file)).toMatchObject({ code: "XlsxInvalid", sheets: 0 });
   });
 
-  it("a tag, and how deep they go", async () => {
+  it("a tag, its name, and how deep they go", async () => {
+    const named = (n: number) => ({ sheets: [`<${text(n)}/>${one}`] });
+    expect(await refused(book(named(255)))).toEqual({ sheets: 1 });
+    expect(await refused(book(named(256)))).toMatchObject({ code: "XlsxInvalid", sheets: 0 });
     const tag = (n: number) => ({ sheets: [`<row a="${text(n)}"/>`] });
     expect(await refused(book(tag(1_000_000)))).toEqual({ sheets: 1 });
     expect(await refused(book(tag(1_200_000)))).toMatchObject({ code: "XlsxInvalid", sheets: 0 });
@@ -166,12 +169,16 @@ describe("a loop that stops in the middle frees the inflater and the strings", (
     let slow = false;
     const source = { size: two.length, read: async (at: number, k: number) => (slow && (await new Promise((r) => setTimeout(r, 5))), two.subarray(at, at + k)) };
     for await (const s of read(source, {}, { held: (h) => (held = h) })) {
-      if (s.index) continue;
+      if (s.index) {
+        // While the loop goes on.
+        await expect(next).rejects.toThrow("until its loop goes on");
+        continue;
+      }
       slow = true;
       next = s.batches(10)[Symbol.asyncIterator]().next();
       next.catch(() => undefined);
     }
-    await expect(next).rejects.toThrow("until its loop goes on");
+    expect.assertions(1);
   });
 
   it.each<[string, () => Promise<unknown>]>([

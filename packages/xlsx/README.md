@@ -102,8 +102,8 @@ has the content of a cell:
 | `XlsxUnsupported` (415) | `format` | another format, or a password |
 | `XlsxInvalid` (422) | `part`, `reason` | not a spreadsheet, or a damaged one |
 
-**How large a file fits.** 200,000 rows of 20 columns were read in workerd with a heap of 128 MB: 4.1 s of CPU with 20,000 texts
-that repeat, and 5.7 s with 2,000,000 texts, none twice. The second needs `sharedStringsBytes` raised, since its table takes
+**How large a file fits.** 200,000 rows of 20 columns were read in workerd with a heap of 128 MB: 2.7 s of CPU with 20,000 texts
+that repeat, and 4.3 s with 2,000,000 texts, none twice. The second needs `sharedStringsBytes` raised, since its table takes
 70 MiB. That table is outside of the JavaScript heap, and whether Cloudflare counts it toward the 128 MB of an isolate is not
 known, so raise the limit with care. An action has 30 s of CPU by default.
 

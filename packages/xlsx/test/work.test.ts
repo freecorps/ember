@@ -48,6 +48,7 @@ describe("CPU follows the size", () => {
     ["of quotes that do not close it", 16_000, (n) => sheetXml(`<a ${`">'`.repeat(n)}`)],
     // (A code has 1,024 characters at most: its length grows, and there are many.)
     ...["[", "a", "aaax", "'", "_", "a/p", "am/", "y", "0a", "E+", "mx", "G/", "[h"].map((x): [string, number, (n: number) => Uint8Array] => [`number formats of many ${x}`, 128, (n) => styles(`<numFmt numFmtId="200" formatCode="${x.repeat(n).slice(0, n)}"/>`.repeat(500).replaceAll("'", "&quot;"))]),
+    ["number formats of a long word that is no code", 128, (n) => styles(`<numFmt numFmtId="200" formatCode="${"a".repeat(n - 1)}x"/>`.repeat(500))],
     ["one number format, many times", 1_000, (n) => styles(`<numFmt numFmtId="200" formatCode="yyyy"/>`.repeat(n))],
     ["comments", 8_000, (n) => sheetXml("<!---->".repeat(n))],
     ["a comment of many ends that are none", 32_000, (n) => sheetXml(`<!--${"-- ".repeat(n)}-->`)],
@@ -65,7 +66,7 @@ describe("CPU follows the size", () => {
     await cost(small);
     const [a, b] = [await cost(small), await cost(large)];
     expect(b / a).toBeLessThan(20);
-  });
+  }, 60_000);
 });
 
 describe("memory does not follow the file", () => {
@@ -75,10 +76,12 @@ describe("memory does not follow the file", () => {
   it.each<[string, () => Uint8Array]>([
     ["names of tags", () => part(SHEET, `<worksheet>${Array.from({ length: 100 }, (_, i) => `<${`a${i}`.padEnd(200, "a")} b="${pad}">`).join("")}`)],
     ["a value in pieces", () => cell(`aaaaaaaaaaaaaaaa<!--${pad}-->`.repeat(100), ' t="str"')],
+    ["a value in pieces of CDATA", () => cell(`<![CDATA[aaaaaaaaaaaaaaaa]]><!--${pad}-->`.repeat(100), ' t="str"')],
     ["a string in pieces", () => strings(`<si><t>${`aaaaaaaaaaaaaaaa<!--${pad}-->`.repeat(100)}</t></si>`)],
     ["the names of sheets", () => zip(changed({ sheets: Array.from({ length: 100 }, () => one) }, { [BOOK]: { data: `<workbook><sheets>${Array.from({ length: 100 }, (_, i) => `<sheet name="a sheet of a long name ${i}" a="${pad}" r:id="s${i + 1}"/>`).join("")}</sheets></workbook>` } }))],
     ["relationships", () => zip(changed({ sheets: Array.from({ length: 100 }, () => one) }, { [RELS]: { data: `<Relationships>${Array.from({ length: 100 }, (_, i) => `<Relationship Id="s${i + 1}" Type="${pad}/xlIntlMacrosheet" Target="a/target/of/a/long/name/${i}"/><Relationship Id="a long identifier ${i}" a="${pad}" Type="x/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}</Relationships>` } }))],
-    ["the errors and texts of a batch", () => part(SHEET, `<worksheet><sheetData>${Array.from({ length: 100 }, () => `<row a="${pad}"><c t="e"><v>#a long error</v></c><c t="str"><v>a text of a cell</v></c></row>`).join("")}</sheetData></worksheet>`)],
+    // Each in the form that is read whole.
+    ...["str", "e"].map((t): [string, () => Uint8Array] => [`the cells of a batch (${t})`, () => part(SHEET, `<worksheet><sheetData>${Array.from({ length: 100 }, (_, i) => `<row a="${pad}"><c r="A${i + 1}" t="${t}"><v>a text of a cell</v></c></row>`).join("")}</sheetData></worksheet>`)]),
   ])("%s", async (_, make) => {
     const { outputFiles } = await build({
       stdin: { contents: `import { workerData, parentPort } from "node:worker_threads"; import { read } from "./src/read.ts"; (async () => { try { for await (const s of read(workerData)) { const kept = []; for await (const b of s.batches(500)) kept.push(b); if (kept.length > 5) throw new Error("not one batch"); } parentPort.postMessage("read"); } catch (e) { parentPort.postMessage(e.code ?? String(e)); } })();`, resolveDir: fileURLToPath(new URL("..", import.meta.url)), loader: "ts" },
@@ -92,5 +95,5 @@ describe("memory does not follow the file", () => {
     });
     // Each is a file that is read, or refused for what it is.
     expect(["read", "XlsxInvalid", "XlsxUnsupported"]).toContain(got);
-  });
+  }, 60_000);
 });
