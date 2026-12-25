@@ -1,8 +1,9 @@
 // The Better Auth component of a `convexTest` (`register` of `@freecorps/ember-auth/test`): an auth database of its own,
 // which that package opens (nothing here knows Better Auth). Here: who may call it, its writes within the harness's one
-// transaction at a time, and their delivery to the organizations' shards, which runs the app's triggers.
-import { type AnyFunctionReference, getFunctionName, type Identity, type ReplicaTableSpec, type TriggersDefinition } from "@freecorps/ember-server";
-import { APPLY_ROWS, type HeldEnd, type HeldRunner } from "./held-run.ts";
+// transaction at a time, their delivery to the organizations' shards, which runs the app's triggers, and `ctx.authAdmin`
+// and the commands of `ctx.authCommands`, which that package applies.
+import { type AnyFunctionReference, type AuthAdminHost, getFunctionName, type Identity, makeId, type ReplicaTableSpec, type SqlDriver, type TriggersDefinition } from "@freecorps/ember-server";
+import { ALONE, APPLY_ROWS, type AuthRun, type HeldEnd, type HeldRunner, SHARD } from "./held-run.ts";
 
 /** What a module of `@freecorps/ember-auth/test` has the opener under. */
 export const TEST_AUTH: unique symbol = Symbol.for("ember.testing.auth") as never;
@@ -15,21 +16,26 @@ export interface AuthDelivery {
 /** What the opener answers (`TestAuth` of `@freecorps/ember-auth`). */
 export interface TestAuth {
   replicas: ReplicaTableSpec[];
+  shards: number;
+  events: boolean;
   begin(): void;
   commit(): AuthDelivery[];
   rollback(): void;
-  userWithoutOrganization(): boolean;
+  written(): { user: boolean; alone: boolean; session: boolean };
+  commandsAt(driver: SqlDriver): number | null;
+  send(o: { shard: string; driver: SqlDriver; onComplete(fn: string, args: unknown): void; deliver(): void }): Promise<void>;
+  admin(source: string, run: AuthRun | undefined): AuthAdminHost;
   call(kind: "query" | "mutation", fn: string, args: unknown): unknown;
   claims(userId: string, sessionId: string): Promise<Record<string, unknown> | null>;
   close(): void;
 }
-export type OpenTestAuth = (o: { config: unknown; env: Record<string, unknown>; now: () => number }) => Promise<TestAuth>;
+export type OpenTestAuth = (o: { config: unknown; env: Record<string, unknown>; now: () => number; shards?: number | undefined }) => Promise<TestAuth>;
 
 const closedError = () => new Error("emberTest: this harness is closed (t.close())");
 type AnyCtx = { runQuery?(ref: unknown, args?: unknown): unknown; runMutation?(ref: unknown, args?: unknown): unknown };
 
 export class AuthOfTest {
-  private told = false;
+  private readonly told = new Set<string>();
   private closed = false;
   /** Whether the run that is open wrote. */
   private writing = false;
@@ -38,8 +44,12 @@ export class AuthOfTest {
     readonly name: string,
     private readonly auth: TestAuth,
     private readonly harness: () => HeldRunner,
-    private readonly triggers: () => TriggersDefinition | undefined,
+    private readonly app: () => { triggers: TriggersDefinition | undefined; /** It has `users:sync`. */ profileSync: boolean },
   ) {}
+
+  get shards(): number {
+    return this.auth.shards;
+  }
 
   /** The component's function that `ref` names (`adapter:create`), or undefined. */
   functionOf(ref: unknown): string | undefined {
@@ -81,23 +91,7 @@ export class AuthOfTest {
     commit: () => {
       if (!this.writing) return;
       this.writing = false;
-      let failed: { error: unknown; shard: string } | undefined;
-      const stuck = new Set<string>();
-      for (const d of this.auth.commit()) {
-        // In order: what comes after one that a shard refused waits with it.
-        if (stuck.has(d.shard)) continue;
-        try {
-          this.harness()[APPLY_ROWS](d.shard, "auth", d.rows);
-          d.done();
-        } catch (error) {
-          stuck.add(d.shard);
-          failed ??= { error, shard: d.shard };
-        }
-      }
-      if (this.auth.userWithoutOrganization() && !this.told && this.triggers()?.tables["auth:user"]?.length) {
-        this.told = true;
-        console.warn('convexTest: a user was written who is in no organization, so the app\'s triggers on "auth:user" did not run. Ember copies a user to the shard of each organization that they are a member of, in production too, and the triggers run there: for this user when they become a member. (Said once.)');
-      }
+      const failed = this.deliver();
       if (failed) {
         const e = failed.error as Error;
         e.message += ` (in a trigger, or the copy, of ${failed.shard}. The auth row was kept, and so was the rest of the transaction that wrote it: on Ember the triggers of an auth table run after that write, in the organization's shard. The next auth write of the test delivers the row again, as it is then: change it or delete it, or that write fails too)`;
@@ -110,6 +104,79 @@ export class AuthOfTest {
       this.auth.rollback();
     },
   };
+
+  /** Ends the auth transaction that is open, and gives the shards what they do not have yet; answers the first that refused it. */
+  private deliver(): { error: unknown; shard: string } | undefined {
+    let failed: { error: unknown; shard: string } | undefined;
+    const stuck = new Set<string>();
+    for (const d of this.auth.commit()) {
+      // In order: what comes after one that a shard refused waits with it.
+      if (stuck.has(d.shard)) continue;
+      try {
+        this.harness()[APPLY_ROWS](d.shard, "auth", d.rows);
+        d.done();
+      } catch (error) {
+        stuck.add(d.shard);
+        failed ??= { error, shard: d.shard };
+      }
+    }
+    const { user, alone, session } = this.auth.written();
+    const { triggers, profileSync } = this.app();
+    if (alone && triggers?.tables["auth:user"]?.length) {
+      this.say("alone", 'a user was written who is in no organization, so the app\'s triggers on "auth:user" did not run. Ember copies a user to the shard of each organization that they are a member of, in production too, and the triggers run there: for this user when they become a member');
+    }
+    if (user && profileSync) this.say("sync", "a user was written, and users:sync does not run in a test, as it does in production after such a write. A test that needs what it writes calls it: t.mutation(internal.users.sync, { ... })");
+    if (session && this.auth.events) this.say("events", "a session was created or deleted, and session events (ember.replicate.events.session) are not sent in a test. A test that needs what their function does calls it: t.mutation(internal.<module>.<fn>, { ... })");
+    return failed;
+  }
+
+  private say(what: string, message: string): void {
+    if (this.told.has(what)) return;
+    this.told.add(what);
+    console.warn(`convexTest: ${message}. (Said once.)`);
+  }
+
+  /** What Better Auth wrote for a command or for `ctx.authAdmin`: nobody waits for the shards, so a refusal is told. */
+  private readonly delivered = (): void => {
+    if (this.closed) return;
+    this.auth.begin();
+    const failed = this.deliver();
+    if (failed) console.error(`convexTest: ${failed.shard} refused the rows of an auth write (in a trigger, or the copy): they wait, and go again with the next auth write`, failed.error);
+  };
+
+  /** When the commands of a shard are due (null: none waits). */
+  commandsAt(shard: string): number | null {
+    return this.auth.commandsAt(this.harness()[SHARD](shard).driver);
+  }
+
+  /** Sends the commands of a shard that are due. Rejects when the app's Better Auth does not start. */
+  send(shard: string): Promise<void> {
+    return this.harness()[ALONE]("the commands of ctx.authCommands", async () => {
+      if (this.closed) return;
+      const { driver, queue } = this.harness()[SHARD](shard);
+      const onComplete = (fn: string, args: unknown) => queue([{ id: makeId("job", Date.now(), Math.random), fn, args, kind: "mutation", runAt: Date.now() }]);
+      await this.auth.send({ shard, driver, onComplete, deliver: this.delivered });
+    });
+  }
+
+  /** `ctx.authAdmin` of an action in `shard`: each call alone, as a transaction of the test is. */
+  admin(shard: string, run: AuthRun | undefined): AuthAdminHost {
+    const host = this.auth.admin(shard, run);
+    const alone = async (fn: () => Promise<unknown>): Promise<unknown> => {
+      try {
+        return await this.harness()[ALONE]("ctx.authAdmin", async () => {
+          if (this.closed) throw closedError();
+          return fn();
+        });
+      } catch (e) {
+        throw this.closed ? closedError() : e;
+      }
+    };
+    return {
+      read: (...a) => alone(() => host.read(...a)),
+      write: (...a) => alone(() => host.write(...a).finally(this.delivered)),
+    };
+  }
 
   /** `withIdentity({ subject, sessionId })` of a session that the test wrote: with the claims of Ember's token, under the given ones. */
   async identity(i: Identity): Promise<Identity> {

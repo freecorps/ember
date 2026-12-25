@@ -265,7 +265,7 @@ export interface RefsHost {
 export const userGone = (): APIError => new APIError("BAD_REQUEST", { code: "USER_NOT_FOUND", message: "User not found" });
 const unknown = new WeakMap<object, string>();
 /** `userGone()` for a user its home has no trace of: never created, or not yet (`unknownUserOf`). */
-const userUnknown = (userId: string): APIError => {
+export const userUnknown = (userId: string): APIError => {
   const e = userGone();
   unknown.set(e, userId);
   return e;

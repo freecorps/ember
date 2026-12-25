@@ -550,7 +550,7 @@ Node, and needs `@freecorps/ember-runtime` installed (`bun add @freecorps/ember-
   and `incrementOne`, with Convex's arguments and documents: `_id` and `_creationTime`, no `id`, dates as numbers. As in
   Convex's adapter, no default, transform or database hook of Better Auth runs, so give every required field.
 - **Secret fields are answered** (`token`, `password`), as on Convex. `ctx.authAdmin`, the `auth:*` tables and the
-  triggers never have them.
+  triggers never have them, in a test either.
 - **Only the test's own code may call it**: `t.query`, `t.mutation`, `t.run`, and a function given to `t.query`,
   `t.mutation` or `t.action`. The app's functions have `ctx.authCommands` and `ctx.authAdmin` instead.
 - **An organization's rows are in its shard when the call ends** (`ember.replicate`), and the app's triggers have run
@@ -558,6 +558,28 @@ Node, and needs `@freecorps/ember-runtime` installed (`bun add @freecorps/ember-
   it runs twice: remove that call.
 - **`t.withIdentity({ subject, sessionId })`** of a session that the test wrote has the claims of Ember's token: `org`
   (the active organization), `sid`, `email` and those of `ember.claims`. A claim you give wins, also `org: undefined`.
+
+**`ctx.authCommands` and `ctx.authAdmin`** work in the app's functions, through Better Auth itself, with your plugins and
+database hooks:
+
+```ts
+await t.mutation(internal.members.join, { userId, organizationId }); // calls ctx.authCommands.member.create
+await t.finishAllScheduledFunctions(vi.runAllTimers); // applies the command, then runs its onComplete
+```
+
+- A command is applied as a function scheduled for now is: by `finishAllScheduledFunctions`, or by
+  `finishInProgressScheduledFunctions` once a timer has fired. The rows are in the organization's shard, and its triggers
+  have run, before `onComplete` runs and before a write of `ctx.authAdmin` answers. In production they come a moment later,
+  in no fixed order: do not count on it.
+- A command that is tried again (a hook of yours threw) says why on the console, once. With fake timers its waits pass at
+  once, and it ends as `HookFailed`, as in production after ten tries and ten minutes. `ctx.authAdmin` answers `Unavailable`
+  at the first.
+- A trigger that throws on such a row is printed, since no call is there to reject: the row waits for the next auth write.
+- **`ember.shards`** of your config counts: with more than one, what production refuses is refused (`CommandNotRoutable`).
+  `convexTest`'s option `authShards` sets another number. The test has one database for all of them, so two shards never
+  race, and none is ever down.
+- **Two things do not run after a write**, and the console says so once: the profile sync (`users.sync`) and session events
+  (`ember.replicate.events`). Call their functions yourself in a test that needs them.
 
 What differs from Convex:
 
@@ -574,6 +596,7 @@ What differs from Convex:
 - **The order of rows.** Without `sortBy` they come in the order they were written; Convex's may come in the order of an
   index. With a `sortBy` that no index of the component serves they come sorted; Convex's come unsorted, with
   `unservedSort` in the answer.
+- **A row whose sorted field changes between two pages** of a `sortBy` may come again in Convex, and does not here.
 - **A page has `numItems` rows while there are as many.** Convex's may have fewer, or none, when a filter that no index
   serves reads more than 200 rows for it: go on until `isDone`, as there.
 - **A field set to `null` is absent** in the document that comes back, and `gte null` and `lte null`, which on Convex tell

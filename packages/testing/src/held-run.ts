@@ -3,7 +3,7 @@
 // rejects. Until then every other call of the harness waits, as in convex-test: one connection has one transaction, so a
 // call that went on would write inside it, and be undone with it.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ActionStorage, AnyDataModel, GenericDataModel, MutationCtx, QueryCtx } from "@freecorps/ember-server";
+import type { ActionStorage, AnyDataModel, AuthAdminHost, GenericDataModel, Job, MutationCtx, QueryCtx, SqlDriver } from "@freecorps/ember-server";
 import type { SystemReader } from "./system-tables.ts";
 
 /** The methods of `emberTest`'s harness that `convexTest` calls: not part of `EmberTest`'s API. */
@@ -11,6 +11,25 @@ export const RUN_HELD: unique symbol = Symbol("ember.testing.runHeld");
 export const RUN_ACTION: unique symbol = Symbol("ember.testing.runAction");
 export const HELD_WAIT: unique symbol = Symbol("ember.testing.heldWait");
 export const APPLY_ROWS: unique symbol = Symbol("ember.testing.applyRows");
+export const ALONE: unique symbol = Symbol("ember.testing.alone");
+export const SHARD: unique symbol = Symbol("ember.testing.shard");
+/** The option of `emberTest` that `convexTest` gives it. */
+export const AUTH_HOST: unique symbol = Symbol("ember.testing.authHost");
+
+/** A job's run of an action, as the runtime's: `ctx.authAdmin` derives the ids of its writes from it. */
+export interface AuthRun {
+  job: string;
+  writes: Map<string, number>;
+}
+/** What `emberTest` asks of the Better Auth of a `convexTest`. */
+export interface AuthHost {
+  /** The app's Auth shards. */
+  shards: number;
+  /** A transaction of this shard committed: it may have written commands (`ctx.authCommands`). */
+  committed(shard: string): void;
+  /** `ctx.authAdmin` of an action in `shard`. */
+  admin(shard: string, run: AuthRun | undefined): AuthAdminHost;
+}
 
 type WithSystem<C extends { db: unknown }> = Omit<C, "db"> & { db: C["db"] & { /** Convex's system tables. (An app's functions have none on Ember: `ctx.scheduler`, `ctx.storage`.) */ system: SystemReader } };
 export type HeldMutationCtx<DM extends GenericDataModel = AnyDataModel> = WithSystem<MutationCtx<DM>>;
@@ -29,6 +48,10 @@ export interface HeldRunner {
   [RUN_ACTION](fn: (ctx: never, args: never) => unknown, args: unknown, opts?: { shard?: string }): Promise<unknown>;
   /** Waits until no run is open (an error inside one: `HeldRuns.wait`). */
   [HELD_WAIT](what: string): Promise<void>;
+  /** Runs `fn` alone, as a run is. */
+  [ALONE]<T>(what: string, fn: () => Promise<T>): Promise<T>;
+  /** A shard's database, and its queue of jobs. */
+  [SHARD](shard: string): { driver: SqlDriver; queue(jobs: Job[]): void };
   /** Rows of a source of replica tables, applied to a shard in one transaction, its triggers included. */
   [APPLY_ROWS](shard: string, source: string, rows: ReadonlyArray<{ table: string; id: string | number; op: "upsert" | "delete"; doc?: Record<string, unknown> }>): void;
 }

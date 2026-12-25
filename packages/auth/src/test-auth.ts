@@ -1,15 +1,20 @@
 /**
  * The Auth DO of a test (`./test.ts`): the app's tables on `node:sqlite`, with the triggers that journal a write in its own
  * transaction (`replicaJournalDDL`) and the runtime's reader, which turns the journal into the rows of each organization's
- * shard. No Better Auth instance, so none of its hooks: a write of the component has none on Convex either.
+ * shard. The component's functions run without Better Auth, so without its hooks, which a write of the component does not
+ * have on Convex either; `ctx.authCommands` and `ctx.authAdmin` run through it (`./test-commands.ts`), as in the Auth DO.
  */
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import type { AuthReplicaSpec as RuntimeSpec } from "@freecorps/ember-runtime/auth-replicas";
+import type { AuthAdminRun, AuthReplicaSpec as RuntimeSpec } from "@freecorps/ember-runtime/auth-replicas";
+import type { AuthAdminHost, SqlDriver } from "@freecorps/ember-server";
 import { authReplicaSpec, authReplicaTables, codegenOptions } from "./codegen.ts";
 import { migrate, replicaJournalDDL, ssoGuardDDL } from "./ddl.ts";
-import { isEmberAuthConfig, resolveAuthConfig, type AuthSession } from "./define.ts";
+import { isEmberAuthConfig, resolveAuthConfig, type AuthSession, type EmberAuthConfig } from "./define.ts";
 import { organizationGuardDDL } from "./one-member.ts";
 import { sessionClaims } from "./options.ts";
+import { sessionSubscriptionOf } from "./session-events.ts";
+import { testCommands } from "./test-commands.ts";
+import { taggedId } from "./test-shards.ts";
 import { AuthTestStore } from "./test-store.ts";
 
 type RuntimeEntry = typeof import("@freecorps/ember-runtime/auth-replicas");
@@ -35,9 +40,20 @@ export interface AuthDelivery {
 /** Rows of a delivery, as the runtime's default. */
 const BATCH = 100;
 
-export async function openTestAuth({ config, env, now }: { config: unknown; env: Record<string, unknown>; now: () => number }) {
+/** What sends a shard's commands: its database, what schedules an `onComplete`, and what the shards do not have yet, delivered. */
+export interface CommandSender {
+  shard: string;
+  driver: SqlDriver;
+  onComplete(fn: string, args: unknown): void;
+  /** After each call to the Auth shard, before its answer is recorded. */
+  deliver(): void;
+}
+
+/** `shards`: how many Auth shards, instead of the config's `ember.shards`. */
+export async function openTestAuth({ config, env, now, shards }: { config: unknown; env: Record<string, unknown>; now: () => number; shards?: number | undefined }) {
   if (!isEmberAuthConfig(config)) throw new Error("@freecorps/ember-auth/test: the default export of ember/auth.config.ts is not a defineAuth(...)");
-  const { authReplicaReader, ensureReplicationTables, REPLICATION_TABLE } = await runtimeEntry();
+  const runtime = await runtimeEntry();
+  const { authReplicaReader, ensureReplicationTables, REPLICATION_TABLE } = runtime;
   const spec = authReplicaSpec(config);
   // As the deploy reads it, without an env: the tables do not depend on one.
   const options = codegenOptions(config);
@@ -58,16 +74,24 @@ export async function openTestAuth({ config, env, now }: { config: unknown; env:
     ensureReplicationTables(storage);
     for (const s of replicaJournalDDL(options, null, spec.tables.some((t) => t.model === "subscription"))) sql.exec(s);
   }
+  const resolved = resolveAuthConfig(config, env) as EmberAuthConfig;
+  const commands = testCommands({ config: resolved, env, db, sql, options, shards, now });
   // Never the same twice, as Convex's: rows of one millisecond have an order.
   let last = 0;
-  const store = new AuthTestStore(sql, options, () => (last = Math.max(now(), last + 0.001)));
-  const claimsOf = sessionClaims(resolveAuthConfig(config, env), true);
-  /** The users written in the transaction that is open. */
-  let users = new Set<string>();
+  db.function("ember_test_now", () => (last = Math.max(now(), last + 0.001)));
+  const store = new AuthTestStore(sql, options, "ember_test_now", commands.shards > 1 ? taggedId : undefined);
+  const claimsOf = sessionClaims(resolved, true);
+  const events = sessionSubscriptionOf(resolved.ember, "ember/auth.config.ts") !== null;
+  /** The commands told to be waiting: once each. */
+  const waiting = new Set<string>();
 
   return {
     /** The tables that the shards have of the auth rows (`authReplicaTables`). */
     replicas: authReplicaTables(config),
+    /** The Auth shards of the test. */
+    shards: commands.shards,
+    /** Whether the app has session events, which a test does not send. */
+    events,
     begin: () => void sql.exec("BEGIN"),
     /** Keeps the transaction's writes, and answers what the shards do not have yet, in order. */
     commit(): AuthDelivery[] {
@@ -96,27 +120,58 @@ export async function openTestAuth({ config, env, now }: { config: unknown; env:
       }
       return out;
     },
-    rollback() {
-      users = new Set();
-      sql.exec("ROLLBACK");
+    rollback: () => void sql.exec("ROLLBACK"),
+    /** What was written since the last call: whether a user, one who is in no organization (no shard has the row), a session. */
+    written: () => store.written(),
+    /** When a shard's commands are due (null: none waits). */
+    commandsAt: (driver: SqlDriver): number | null => (runtime.cmdTablesExist(driver) ? runtime.cmdNextAt(driver) : null),
+    /** Sends the commands of a shard that are due, as its alarm does (`authCommandsTurn`), one Auth shard after the other. */
+    async send({ shard, driver, onComplete, deliver }: CommandSender): Promise<void> {
+      await runtime.cmdResolveKeys(driver, commands.shards, (kind, key) => commands.resolve(env, kind, key));
+      for (const { target, dueAt } of runtime.cmdPairs(driver)) {
+        if (dueAt > now()) continue;
+        let broken: { error: unknown } | undefined;
+        const completed: Array<[string, unknown]> = [];
+        await runtime.cmdSendPair(driver, target, {
+          shards: commands.shards,
+          timeoutMs: Infinity,
+          backoff: (attempts) => runtime.cmdBackoff(attempts),
+          apply: async (at, rows) => {
+            try {
+              const answers = await commands.apply(env, at, shard, rows);
+              const last = answers.at(-1);
+              const row = rows[answers.length - 1];
+              if (last && "retry" in last && row && !waiting.has(row.id)) {
+                waiting.add(row.id);
+                console.warn(`convexTest: authCommands.${row.model}.${row.op} waits, and is tried again: ${last.retry}`);
+              }
+              return answers;
+            } catch (error) {
+              // Not a command's failure, which is an answer: the app's auth does not start, or this is a bug.
+              broken = { error };
+              throw error;
+            } finally {
+              deliver();
+            }
+          },
+          onComplete: (fn, args) => void completed.push([fn, args]),
+          failed: (row, e) => console.warn(runtime.cmdFailedLine(row, e)),
+        });
+        if (broken) throw broken.error;
+        for (const [fn, args] of completed) onComplete(fn, args);
+      }
     },
-    /** Whether the writes since the last call wrote a user who is in no organization: no shard has the row. */
-    userWithoutOrganization(): boolean {
-      const written = users;
-      users = new Set();
-      return [...written].some((id) => store.has("user", id) && !store.isMember(id));
-    },
+    /** `ctx.authAdmin` of an action in `source`. */
+    admin: (source: string, run: AuthAdminRun | undefined): AuthAdminHost => runtime.authAdminHost({ env: env as never, hook: commands as never, source, run, spend: () => {}, untimed: true }),
     /** A function of the component, by its local name (`adapter:create`). One that fails undoes what it wrote, alone. */
     call(kind: "query" | "mutation", fn: string, args: unknown): unknown {
       if (kind === "query") return store.call(kind, fn, args);
       sql.exec("SAVEPOINT ember_call");
       try {
         const out = store.call(kind, fn, args);
-        for (const id of store.usersWritten()) users.add(id);
         sql.exec("RELEASE ember_call");
         return out;
       } catch (e) {
-        store.usersWritten();
         sql.exec("ROLLBACK TO ember_call");
         sql.exec("RELEASE ember_call");
         throw e;

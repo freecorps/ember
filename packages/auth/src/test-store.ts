@@ -20,8 +20,10 @@ type Filter = Array<{ field: string; operator: string; value: Value; test: (doc:
 /** The cursor after the last page (`stream.paginate` of convex-helpers): nothing comes after it. */
 const END = "[]";
 
-/** When each row was written, and in what order: Convex's `_creationTime`. */
+/** When each row was written, and in what order: Convex's `_creationTime`. By a trigger, whoever writes the row. */
 const CREATED = "_ember_test_created";
+/** The users written, and the sessions created and deleted, in the transaction that is open. */
+const NOTES = "_ember_test_notes";
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 
 const OPERATORS: Record<string, (value: unknown, wanted: Value) => boolean> = {
@@ -66,17 +68,23 @@ const ARGS: Record<string, { type: "query" | "mutation"; args: string[]; input?:
 
 export class AuthTestStore {
   private readonly tables: Map<string, TableSpec>;
-  private users: string[] = [];
   /** In what order the documents read were written. */
   private readonly seqs = new WeakMap<AuthDoc, number>();
 
+  /** `now`: the SQL function that answers the time in ms. `tagged`: the id of a row with N > 1 Auth shards (`./test-shards.ts`). */
   constructor(
     private readonly sql: SqlLike,
     private readonly options: BetterAuthOptions,
-    private readonly now: () => number,
+    now: string,
+    private readonly tagged?: (model: string, row: Row) => string,
   ) {
     this.tables = new Map(tableSpecs(options).map((t) => [t.name, t]));
     sql.exec(`CREATE TABLE ${CREATED} (seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, id NOT NULL, at REAL NOT NULL, UNIQUE (tbl, id))`);
+    sql.exec(`CREATE TABLE ${NOTES} (kind TEXT NOT NULL, id NOT NULL, PRIMARY KEY (kind, id))`);
+    for (const t of this.tables.values()) {
+      sql.exec(`CREATE TRIGGER ${q(`${CREATED}_${t.name}`)} AFTER INSERT ON ${q(t.name)} BEGIN INSERT OR REPLACE INTO ${CREATED} (tbl, id, at) VALUES ('${t.name.replaceAll("'", "''")}', NEW."id", ${now}()); END`);
+      for (const op of { user: ["INSERT", "UPDATE", "DELETE"], session: ["INSERT", "DELETE"] }[t.key] ?? []) sql.exec(`CREATE TRIGGER ${q(`${NOTES}_${op}_${t.key}`)} AFTER ${op} ON ${q(t.name)} BEGIN INSERT OR REPLACE INTO ${NOTES} (kind, id) VALUES ('${t.key}', ${op === "DELETE" ? "OLD" : "NEW"}."id"); END`);
+    }
   }
 
   /** `adapter.<fn>(args)`, synchronous: the caller holds the transaction. */
@@ -164,17 +172,15 @@ export class AuthTestStore {
     return user && { session, user };
   }
 
-  /** The users written since the last call. */
-  usersWritten(): string[] {
-    return this.users.splice(0);
+  /** What was written since the last call: whether a user, one who is in no organization, a session. */
+  written(): { user: boolean; alone: boolean; session: boolean } {
+    const notes = this.sql.exec(`SELECT kind, id FROM ${NOTES}`).toArray();
+    if (notes.length) this.sql.exec(`DELETE FROM ${NOTES}`);
+    const users = notes.filter((n) => n.kind === "user");
+    return { user: users.length > 0, alone: users.some((n) => this.byId(this.byKey("user")!, n.id) && !this.isMember(n.id)), session: notes.length > users.length };
   }
 
-  has(key: string, id: string): boolean {
-    const t = this.byKey(key);
-    return !!t && this.docs(t, [{ field: "_id", value: id }]).length > 0;
-  }
-
-  isMember(userId: string): boolean {
+  private isMember(userId: unknown): boolean {
     const t = this.byKey("member");
     const user = t?.columns.find((c) => c.field === "userId")?.name;
     return !!t && !!user && this.docs(t, [{ field: user, value: userId }]).length > 0;
@@ -400,12 +406,11 @@ export class AuthTestStore {
       if (taken([provider, account])) throw new Error(`${t.name} with ${provider} ${JSON.stringify(row[provider])} and ${account} ${JSON.stringify(row[account])} already exists`);
     }
     for (const i of t.indexes) if (i.unique && i.columns.length > 1 && taken(i.columns)) throw new Error(`${t.name} ${i.columns.join(", ")} already exists (unique constraint)`);
-    const id = this.newId(t);
+    const id = this.newId(t, row);
     const names = Object.keys(row);
     const cols = [...(id === undefined ? [] : ["id"]), ...names];
     const values = [...(id === undefined ? [] : [id]), ...names.map((n) => this.encode(t.columns.find((c) => c.name === n)!, row[n]))];
     const made = this.write(at, t, row, `INSERT INTO ${q(t.name)} (${cols.map(q).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...values)[0]!;
-    this.sql.exec(`INSERT OR REPLACE INTO ${CREATED} (tbl, id, at) VALUES (?, ?, ?)`, t.name, made.id, this.now());
     return select(this.byId(t, made.id)!);
   }
 
@@ -441,7 +446,8 @@ export class AuthTestStore {
     }
   }
 
-  private newId(t: TableSpec): string | undefined {
+  private newId(t: TableSpec, row: Row): string | undefined {
+    if (this.tagged) return this.tagged(t.key, Object.fromEntries(t.columns.map((c) => [c.field, row[c.name]])));
     if (usesNumericIds(this.options)) return undefined; // the rowid
     const own = this.options.advanced?.database?.generateId as unknown;
     const id: unknown = typeof own === "function" ? own({ model: t.key }) : own === "uuid" ? crypto.randomUUID() : generateId();
@@ -451,9 +457,7 @@ export class AuthTestStore {
   /** A write that the Auth DO refuses says why: what Convex's component would have taken. */
   private write(at: string, t: TableSpec, row: Row, query: string, ...values: unknown[]): Row[] {
     try {
-      const rows = this.sql.exec(`${query} RETURNING "id"`, ...values).toArray();
-      if (t.key === "user") for (const r of rows) this.users.push(String(r.id));
-      return rows;
+      return this.sql.exec(`${query} RETURNING "id"`, ...values).toArray();
     } catch (e) {
       const why = (e as Error).message;
       if (why.includes("FOREIGN KEY")) {
