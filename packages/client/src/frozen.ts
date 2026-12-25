@@ -23,3 +23,5 @@ function freeze(x: unknown): void {
 
 /** Makes a value read-only, in place and all the way down, outside production builds. */
 export const readOnly: (value: unknown) => void = DEV ? freeze : () => {};
+/** The same for a list only: what is in it may be a plugin's. */
+export const readOnlyList: (list: unknown[]) => void = DEV ? Object.freeze : () => {};

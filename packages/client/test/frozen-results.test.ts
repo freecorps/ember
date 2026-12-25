@@ -212,6 +212,11 @@ it("a production build freezes nothing", async () => {
   const value = await shown(production(server()), api.messages.docs);
   expect(Object.isFrozen(value())).toBe(false);
   expect(Object.isFrozen(value()[0])).toBe(false);
+  // Nor the list a paginated query is shown as.
+  const { readOnlyList } = await import("../src/frozen.ts");
+  const list = [1, 2];
+  readOnlyList(list);
+  expect(list.reverse()).toEqual([2, 1]);
 });
 
 it("without a `process` (a page nothing was built for) nothing is frozen and nothing throws", async () => {

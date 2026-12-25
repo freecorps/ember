@@ -111,7 +111,8 @@ store.updateQuery(api.todos.list, args, (xs) => [...xs, row]);
 ```
 
 `structuredClone(rows)` gives a copy that is yours all the way down. Lists and plain objects are frozen, at every depth;
-bytes (`Uint8Array`, `ArrayBuffer`) cannot be, and are shared all the same. What you give to `setQuery`, what a plugin
+bytes (`Uint8Array`, `ArrayBuffer`) cannot be, and are shared all the same. The `results` of a paginated query are
+frozen too: write `[...results].reverse()`, not `results.reverse()`. What you give to `setQuery`, what a plugin
 returns, and the results of `query()`, `mutation()` and `action()` are not frozen. A state you hand to `hydrate()` is,
 once a subscription shows it: copy it before `hydrate` if your code goes on to change it. A production build freezes
 nothing. A plain `<script type="module">` page with no build has no `NODE_ENV`, and counts as
