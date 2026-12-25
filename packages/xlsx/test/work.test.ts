@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { build } from "esbuild";
 import { describe, expect, it } from "vitest";
+import { DEFAULTS } from "../src/limits.ts";
 import { all, changed, zip, type Entry } from "./make.ts";
 
 const one = `<row><c><v>1</v></c></row>`;
@@ -69,22 +70,27 @@ describe("CPU follows the size", () => {
   }, 60_000);
 });
 
-/** All kinds: `bun run bench:cells`. These are the ones that went through `Date` or an encoder, at 3 to 9 times a number. */
-describe("no kind of cell costs many times a number", () => {
-  const formats = [0, 22];
-  const of = (cell: string) => {
-    const at = (r: number) => `<row r="${r}">${Array.from({ length: 26 }, (_, i) => cell.replace("@", String.fromCharCode(65 + i) + r)).join("")}</row>`;
-    return zip(changed({ sheets: [Array.from({ length: 2_000 }, (_, r) => at(r + 1)).join("")], formats }, {}));
-  };
-  it.each([
-    ["an ISO date", `<c r="@" t="d"><v>2026-12-25</v></c>`],
-    ["an ISO time", `<c r="@" t="d"><v>10:30</v></c>`],
-    ["a date with its time", `<c r="@" s="1"><v>46381.4375</v></c>`],
-    ["an escape", `<c r="@" t="str"><v>_x0041_</v></c>`],
-  ])("%s", async (_, cell) => {
-    const [number, other] = [of(`<c r="@"><v>1</v></c>`), of(cell)];
-    await cost(other);
-    expect((await cost(other)) / (await cost(number))).toBeLessThan(5);
+/**
+ * All kinds: `bun run bench:cells`. These are the dearest, read tag by tag, and the ones that were dearer still before what they
+ * go through was counted. What is compared is the CPU of as many as the limits let through: `tags` of them for each cell, or its bytes.
+ */
+describe("no kind of cell costs many times a number, for what it takes of the limits", () => {
+  const CELLS = 50_000;
+  const of = (xml: string) => zip(changed({ sheets: [`<row>${xml.repeat(1_000)}</row>`.repeat(CELLS / 1_000)], formats: [0, 22] }, {}));
+  const share = (xml: string, tags: number) => Math.max(tags / DEFAULTS.tags, Buffer.byteLength(xml) / DEFAULTS.unpackedBytes);
+  it.each<[string, string, number]>([
+    ["an ISO date", "<c s='1' t='d'><v>2026-12-25</v></c>", 2],
+    ["with text between its tags", "<c s='1' t='d'>a<v>2026-12-25</v>a</c>a", 2],
+    ["an ISO time", "<c t='d'><v>10:30</v></c>", 2],
+    ["a date with its time", "<c s='1'><v>46381.4375</v></c>", 2],
+    ["an escape", "<c t='str'><v>_x0041_</v></c>", 2],
+    ["carriage returns and half of a pair", "<c s='\r1' t='str'>\r<v>\r_xD800_</v>\r</c>\r", 8],
+  ])("%s", async (_, xml, tags) => {
+    const [number, other] = ["<c><v>1</v></c>", xml];
+    await expect(all(of(other), { limits: { tags: CELLS * tags } })).rejects.toMatchObject({ data: { limit: "tags" } });
+    await cost(of(other));
+    const most = [(await cost(of(other))) / share(other, tags), (await cost(of(number))) / share(number, 2)];
+    expect(most[0]! / most[1]!).toBeLessThan(3.5);
   }, 60_000);
 });
 

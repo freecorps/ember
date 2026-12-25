@@ -170,7 +170,7 @@ export class SheetXml implements Handler {
     // As UTF-8, and 8 for what is not a text and for each cell that is empty.
     let size = 8;
     if (type === "inlineStr" || (this.inline && value === undefined)) {
-      cell = unescape(this.inline?.value ?? value ?? "");
+      cell = unescape(this.inline?.value ?? value ?? "", this.check?.tags);
       size += Buffer.byteLength(cell);
     } else if (value === undefined || (value === "" && type !== "str")) {
       if (!this.formula) return;
@@ -186,13 +186,13 @@ export class SheetXml implements Handler {
       // Its size alone counts in the checking pass, which refuses too much of it before any of the texts is made.
       cell = this.make ? strings.get(i) : "";
     } else if (type === "str") {
-      cell = unescape(value);
+      cell = unescape(value, this.check?.tags);
       size += Buffer.byteLength(cell);
     } else if (type === "b") {
       if (!/^(?:0|1|true|false)$/.test(value)) throw this.bad("a cell's true or false is neither");
       cell = value === "1" || value === "true";
     } else if (type === "e") {
-      cell = { error: unescape(value) };
+      cell = { error: unescape(value, this.check?.tags) };
       size += Buffer.byteLength(cell.error);
     } else if (type === "d") {
       const date = parseIso(value);

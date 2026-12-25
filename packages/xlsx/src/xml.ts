@@ -38,7 +38,7 @@ const NAMED: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', a
  */
 export const own = (text: string): string => (text.length < 13 ? text : ` ${text}`.slice(1));
 
-/** What a file has left of a limit on a sum over its parts: `tags` (its tags, comments and entities), `totalRowBytes`. */
+/** What a file has left of a limit on a sum over its parts: `tags` (its tags, comments, entities, and what else takes as long), `totalRowBytes`. */
 export class Budget {
   private left: number;
   constructor(private readonly limit: string, private readonly max: number) {
@@ -49,9 +49,16 @@ export class Budget {
   }
 }
 
+/** XML's one end of a line for the three there are. It takes as long as a tag, so it counts as one. */
+function lines(s: string, tags?: Budget): string {
+  if (!s.includes("\r")) return s;
+  tags?.spend(1);
+  return s.replace(/\r\n?/g, "\n");
+}
+
 /** The five entities and the numbers; what a `&` of anything else means, the file cannot say. */
 export function decode(s: string, part: string, tags?: Budget): string {
-  if (s.includes("\r")) s = s.replace(/\r\n?/g, "\n");
+  s = lines(s, tags);
   if (!s.includes("&")) return s;
   let n = 0;
   const text = s.replace(/&(?:#x([0-9a-f]{1,6})|#([0-9]{1,7})|([a-z]{2,4}));|&/gi, (_, hex?: string, dec?: string, name?: string) => {
@@ -251,7 +258,7 @@ export class Xml {
       if (encoding !== undefined && !/^(?:utf-?8|us-ascii)$/i.test(encoding)) throw unsupported("XML that is not UTF-8");
     } else if (cdata) {
       if (!this.names.length) throw invalid("its XML has text outside of its root", this.part);
-      this.on.text(own(buf.slice(at + 9, end).replace(/\r\n?/g, "\n")));
+      this.on.text(own(lines(buf.slice(at + 9, end), this.tags)));
     }
     return true;
   }

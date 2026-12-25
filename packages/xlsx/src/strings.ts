@@ -23,7 +23,7 @@ function hex(s: string, i: number): number {
   return n;
 }
 /** A text of a cell from what its XML holds: `_x000D_` is a character that XML cannot have, `_x005F_` the `_` of one that is text. */
-export function unescape(raw: string): string {
+export function unescape(raw: string, tags?: Budget): string {
   let text = raw;
   let i = raw.indexOf("_x");
   if (i >= 0) {
@@ -39,8 +39,11 @@ export function unescape(raw: string): string {
       i = raw.indexOf("_x", c >= 0 ? from : i + 1);
     }
     text += raw.slice(from);
-    // (A half of a pair alone, which no text has, is U+FFFD.)
-    if (half) text = decoder.decode(encoder.encode(text));
+    // (A half of a pair alone, which no text has, is U+FFFD. It takes as long as a tag, so it counts as one.)
+    if (half) {
+      tags?.spend(1);
+      text = decoder.decode(encoder.encode(text));
+    }
   }
   if (text.length > MAX_TEXT) throw tooLarge("text", MAX_TEXT);
   return text;
@@ -139,7 +142,7 @@ export function stringsHandler(strings: Strings, part: string, tags?: Budget): H
     },
     close(name) {
       if (name === "si" && si) {
-        strings.add(unescape(si.value));
+        strings.add(unescape(si.value, tags));
         si = undefined;
       } else si?.close(name);
     },
@@ -151,7 +154,7 @@ export function stringsHandler(strings: Strings, part: string, tags?: Budget): H
       // (A longer one may be a token that is refused, or many escapes: that is for the calls above to say.)
       if (!m || m[1]!.length > MAX_RAW) return 0;
       tags?.spend(2);
-      strings.add(unescape(decode(m[1]!, part, tags)));
+      strings.add(unescape(decode(m[1]!, part, tags), tags));
       return WHOLE.lastIndex;
     },
   };

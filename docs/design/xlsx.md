@@ -152,7 +152,7 @@ with any other letter (`Standard`, `Uhr`) is only a word.
 | Limit | Default | Checked |
 |---|---|---|
 | `unpackedBytes`: the XML parts that will be read | 300 MiB | by the declared sizes first, then by counting |
-| `tags`: their tags that open, comments, `CDATA`s and entities (`&amp;`) | 25,000,000 | while they are read, before the first row |
+| `tags`: their tags that open, comments, `CDATA`s and entities (`&amp;`), and what else takes as long as one ("CPU") | 18,000,000 | while they are read, before the first row |
 | `numberFormats`: those that the file declares | 4,096 | while they are read |
 | `parts`: files in the zip; also tabs, and relationships of a part | 5,000 | in the zip's index; while they are read |
 | `rowsPerSheet` | 250,000 | counted in the checking pass |
@@ -194,72 +194,86 @@ the CPU too: `unpackedBytes`, and `tags`, because a byte of a small tag costs se
 | 200,000 rows of 20, 2,000,000 texts | 14.2 M | 18 | 10 |
 | 250,000 rows of 20 empty cells with a format | 5.2 M | 22 | 12 |
 
-A file with 17 bytes for each reaches `unpackedBytes` at 18 M. Only one with less than 12.6 meets `tags` first. For large files this
-rests on the ones made here.
+A file with 17.5 bytes for each meets both limits at once. The largest file made here needs 14.2 M, and what is known of large files
+rests on these. **A file that is larger by its nature sets `tags` itself**, with `unpackedBytes` where it needs that too: the default
+is there to leave an action some of its 30 s.
+
+Two things in a text have a scan of their own, which takes as long as a tag, so each such text counts as one: a carriage return in it
+(an attribute's value too), and an escape of half of a pair (`_xD800_`). Text between tags that is nobody's is not counted: a space
+there costs what a letter does, and files that are written with indents are full of it.
 
 **What a hostile file costs, by kind of cell** (`bun run bench:cells` in the package): a sheet of nothing but one kind, filled up to the
 first limit that it meets, in both passes. A file of 50 to 800 KB is enough. An element is read whole when it has the usual form and
 lies in one piece of the file, and by its tags otherwise; the file chooses which. No number means that the kind is always read by
-its tags. **Node, on a laptop with other work on it:** 1/32 of each file was read, and the time is for all of it.
+its tags. **Node, on a laptop with other work on it:** 1/32 of each file was read, and the time is for all of it, the fastest of three
+runs.
 
 | Cell | Read whole: ns | At the defaults | At 50 MiB | By tags: ns | At the defaults | At 50 MiB |
 |---|---|---|---|---|---|---|
-| an ISO date | 1385 | 10.9 s | 1.8 s | 2148 | 22.5 s | 3.8 s |
-| a number shown as a date and a time | 1021 | 8.0 s | 1.3 s | 2076 | 21.8 s | 3.6 s |
-| an ISO time | 1098 | 9.9 s | 1.6 s | 1639 | 20.5 s | 3.4 s |
-| an ISO date with a format | 1456 | 10.0 s | 1.7 s | 2310 | 20.2 s | 3.4 s |
-| an ISO date with time, zone and format | 2325 | 12.2 s | 2.0 s | 3113 | 19.6 s | 3.3 s |
-| a number shown as a date | 972 | 8.7 s | 1.5 s | 1488 | 18.6 s | 3.1 s |
-| a number shown as either (format 34) | 843 | 7.6 s | 1.3 s | 1479 | 18.5 s | 3.1 s |
-| a number shown as an elapsed time | 740 | 7.0 s | 1.2 s | 1451 | 18.1 s | 3.3 s |
-| a number shown as a time | 872 | 7.6 s | 1.3 s | 1481 | 17.9 s | 3.0 s |
-| an error | 677 | 6.3 s | 1.0 s | 1364 | 17.0 s | 3.0 s |
-| a shared text of two bytes | 634 | 6.4 s | 1.1 s | 1326 | 16.6 s | 3.3 s |
-| a shared text, short | 724 | 7.3 s | 1.2 s | 1244 | 15.5 s | 3.1 s |
-| a shared text of 77 | 622 | 6.3 s | 1.1 s | 1222 | 15.3 s | 3.1 s |
-| a shared text, empty | 491 | 5.0 s | 0.8 s | 1206 | 15.1 s | 3.0 s |
-| a formula's text | 583 | 5.6 s | 0.9 s | 1196 | 15.0 s | 2.7 s |
-| true or false | 539 | 5.5 s | 0.9 s | 1191 | 14.9 s | 3.0 s |
-| a formula's text of two bytes | 563 | 5.2 s | 0.9 s | 1163 | 14.5 s | 2.5 s |
-| a formula with its value | 1709 | 14.2 s | 2.6 s | 935 | 7.8 s | 2.6 s |
-| a formula's text, an escape | 651 | 5.3 s | 0.9 s | 1252 | 13.6 s | 2.3 s |
-| a number, a row for each | | | | 1078 | 13.5 s | 3.8 s |
-| a formula's text, an entity | | | | 1590 | 13.2 s | 3.2 s |
-| an error, an escape | 578 | 4.9 s | 0.8 s | 1124 | 13.1 s | 2.2 s |
-| a number | 565 | 7.1 s | 1.2 s | 1019 | 12.7 s | 3.6 s |
-| a number of 17 digits | 799 | 5.8 s | 1.0 s | 1317 | 12.6 s | 2.1 s |
-| an empty cell | 751 | 11.8 s | 2.0 s | 221 | 5.5 s | 2.9 s |
-| a formula's text of 16 | 809 | 5.3 s | 0.9 s | 1391 | 11.5 s | 1.9 s |
-| an inline text | 1633 | 10.7 s | 1.8 s | 1028 | 8.6 s | 2.2 s |
-| a number, tags with a prefix | | | | 837 | 10.5 s | 1.9 s |
-| an inline text, an escape | | | | 1177 | 9.8 s | 2.1 s |
-| an empty cell of two attributes | | | | 425 | 9.5 s | 1.6 s |
-| a number of 46 digits | 1093 | 4.9 s | 0.8 s | 1738 | 9.1 s | 1.5 s |
-| a formula's text and a comment | | | | 1034 | 8.6 s | 1.8 s |
-| a formula's text in `CDATA` | | | | 987 | 8.2 s | 1.5 s |
-| an inline text with `xml:space` | | | | 1219 | 8.2 s | 1.4 s |
-| an inline text, rich | | | | 2423 | 7.6 s | 2.1 s |
-| a formula's text of 1,000 entities | | | | 284368 | 7.1 s | 3.7 s |
-| a row with nothing | | | | 283 | 7.1 s | 2.5 s |
-| an inline text of nothing | | | | 534 | 6.7 s | 2.3 s |
-| a formula without one | | | | 524 | 6.6 s | 2.5 s |
-| a text of the table, rich | | | | 766 | 6.4 s | 1.7 s |
-| a formula's text of 1,000 escapes | | | | 127118 | 5.7 s | 0.9 s |
-| a text of the table | | | | 454 | 5.7 s | 1.4 s |
-| a text of the table, an escape | | | | 442 | 5.5 s | 1.0 s |
-| a text of the table, an entity | | | | 609 | 5.1 s | 1.6 s |
-| a text of the table, empty | | | | 148 | 2.5 s | 1.5 s |
-| a number in column 1,000, a row for each | | | | 10884 | 1.5 s | 1.5 s |
-| a shared text of 32,767, two bytes each | 22535 | 0.4 s | 0.4 s | 20565 | 0.3 s | 0.3 s |
-| a shared text of 32,767 | 4399 | 0.1 s | 0.1 s | 4948 | 0.2 s | 0.2 s |
+| an ISO date with a format, and text between its tags | | | | 2026 | 16.3 s | 2.7 s |
+| an ISO date with a format | 1096 | 7.5 s | 1.2 s | 1709 | 14.9 s | 2.5 s |
+| an ISO date with time, zone and format | 1509 | 7.9 s | 1.3 s | 2258 | 14.2 s | 2.4 s |
+| a number shown as a date and a time | 993 | 7.8 s | 1.3 s | 1464 | 13.2 s | 2.6 s |
+| an ISO date | 946 | 7.4 s | 1.2 s | 1455 | 13.1 s | 2.5 s |
+| an empty cell | 756 | 11.9 s | 2.0 s | 228 | 4.1 s | 3.0 s |
+| an ISO time | 822 | 7.4 s | 1.2 s | 1245 | 11.2 s | 2.6 s |
+| a formula's text, half of a pair | | | | 1842 | 11.1 s | 3.3 s |
+| a number shown as either (format 34) | 727 | 6.5 s | 1.1 s | 1216 | 10.9 s | 2.5 s |
+| a number of 17 digits | 655 | 4.8 s | 0.8 s | 1202 | 10.8 s | 1.9 s |
+| a number shown as a date | 705 | 6.3 s | 1.1 s | 1148 | 10.3 s | 2.4 s |
+| a number shown as a time | 603 | 5.3 s | 0.9 s | 1128 | 10.2 s | 2.3 s |
+| an inline text | 1664 | 10.0 s | 1.8 s | 969 | 5.8 s | 2.1 s |
+| a formula's text of 1,000 carriage returns | | | | 29854 | 9.2 s | 1.5 s |
+| an error, an escape | 540 | 4.6 s | 0.8 s | 1010 | 9.1 s | 2.0 s |
+| a formula's text of 16 | 691 | 4.5 s | 0.8 s | 1090 | 9.0 s | 1.5 s |
+| a number shown as an elapsed time | 512 | 4.6 s | 0.8 s | 999 | 9.0 s | 2.3 s |
+| a formula's text | 425 | 3.8 s | 0.7 s | 985 | 8.9 s | 2.2 s |
+| a shared text of two bytes | 489 | 4.4 s | 0.8 s | 990 | 8.9 s | 2.5 s |
+| a shared text of 77 | 515 | 4.6 s | 0.9 s | 986 | 8.9 s | 2.5 s |
+| a number, a row for each | | | | 982 | 8.8 s | 3.4 s |
+| a formula's text, an escape | 543 | 4.4 s | 0.7 s | 982 | 8.8 s | 1.8 s |
+| a formula's text of two bytes | 471 | 4.2 s | 0.7 s | 971 | 8.7 s | 2.1 s |
+| a formula with its value | 1361 | 8.2 s | 2.1 s | 890 | 5.3 s | 2.5 s |
+| a shared text, short | 521 | 4.7 s | 0.9 s | 900 | 8.1 s | 2.2 s |
+| an inline text with `xml:space` | | | | 1292 | 7.8 s | 1.4 s |
+| an error | 490 | 4.4 s | 0.8 s | 859 | 7.7 s | 1.9 s |
+| an empty cell of two attributes | | | | 424 | 7.6 s | 1.6 s |
+| a formula's text, an entity | | | | 1264 | 7.6 s | 2.5 s |
+| a shared text, empty | 385 | 3.5 s | 0.7 s | 803 | 7.2 s | 2.0 s |
+| a number of 46 digits | 1071 | 4.8 s | 0.8 s | 1375 | 7.2 s | 1.2 s |
+| true or false | 371 | 3.3 s | 0.6 s | 791 | 7.1 s | 2.0 s |
+| a number, tags with a prefix | | | | 793 | 7.1 s | 1.8 s |
+| carriage returns wherever they go, and half of a pair | | | | 3055 | 6.9 s | 4.0 s |
+| an inline text, an escape | | | | 1075 | 6.5 s | 1.9 s |
+| a formula's text, a carriage return | | | | 1033 | 6.2 s | 2.4 s |
+| a number | 375 | 3.4 s | 0.8 s | 665 | 6.0 s | 2.3 s |
+| a formula's text and a comment | | | | 984 | 5.9 s | 1.7 s |
+| an inline text, rich | | | | 2485 | 5.6 s | 2.1 s |
+| a formula's text in `CDATA` | | | | 929 | 5.6 s | 1.4 s |
+| a formula without one | | | | 561 | 5.0 s | 2.7 s |
+| a formula's text in `CDATA`, a carriage return | | | | 1078 | 4.9 s | 1.6 s |
+| an inline text of nothing | | | | 544 | 4.9 s | 2.4 s |
+| a formula's text of 1,000 halves | | | | 101526 | 4.5 s | 0.8 s |
+| a formula's text of 1,000 entities | | | | 243923 | 4.4 s | 3.2 s |
+| a text of the table, rich | | | | 713 | 4.3 s | 1.6 s |
+| a formula's text of 1,000 escapes | | | | 96691 | 4.3 s | 0.7 s |
+| a text of the table, a carriage return and half of a pair | | | | 909 | 4.1 s | 2.0 s |
+| a row with nothing | | | | 222 | 4.0 s | 1.9 s |
+| a text of the table, an escape | | | | 411 | 3.7 s | 0.9 s |
+| a text of the table, an entity | | | | 580 | 3.5 s | 1.5 s |
+| a text of the table | | | | 373 | 3.4 s | 1.1 s |
+| a text of the table, empty | | | | 121 | 2.0 s | 1.3 s |
+| a number in column 1,000, a row for each | | | | 5971 | 0.8 s | 0.8 s |
+| a shared text of 32,767, two bytes each | 17736 | 0.3 s | 0.3 s | 18553 | 0.3 s | 0.3 s |
+| a shared text of 32,767 | 2471 | 0.1 s | 0.1 s | 2890 | 0.1 s | 0.1 s |
 
-**The worst is an ISO date read by its tags: 22.5 s at the defaults and 3.8 s at 50 MiB.** The same table on that laptop with twice the
-load gave 28 s and 6 s. No kind costs many times what a number does (`test/work.test.ts` holds it to 5 times), since most of it is
-the tags. What an ISO date or a number with a date's format shows is worked out in integers, without a `Date`.
+**The worst at the defaults is an ISO date with text between its tags, 16.3 s; at 50 MiB, carriage returns wherever they go, 4.0 s.** In
+one run alone the worst was 16 to 24 s, and 4.5 s, by what else the laptop did. For what it takes of the limits, no kind costs more than
+3.5 times a number (`test/work.test.ts`). What a date shows is worked out in integers, without a `Date`.
 
-So the defaults are for files that people make, and a hostile one may take 20 to 30 s, which is all that an action has. An app that takes
-files from strangers lowers `unpackedBytes`, not `tags`: 50 MiB are still about 70,000 rows of 20 columns. **Open:** how fast
-production's CPU is next to that laptop. If it is slower, the worst file passes 30 s at the defaults.
+So the defaults are for files that people make, and a hostile one may take 15 to 25 s of an action's 30. An app that takes files from
+strangers lowers `unpackedBytes`, not `tags`: 50 MiB are still about 70,000 rows of 20 columns. **Open:** how fast production's CPU is
+next to that laptop. If it is slower, the worst file may pass 30 s at the defaults.
 
 A limit on the packing ratio would not do: a hostile file of a few MB, at a ratio of 100, costs the same.
 
@@ -324,7 +338,7 @@ follows what it reads. `test/work.test.ts` has a hostile form for each that has 
 | `token`: the tag's name, `trimEnd`, `/\S/`, `trim` | one token | one pass, no second start |
 | `Attrs.look`: names, `=`, quotes | one tag | one index that only goes up, once for each tag, however many are asked for |
 | `Attrs.get` | the list of its attributes | one pass for each name that is asked for, 4 at most |
-| `decode`: `\r\n?`, entities | a text or a value | an entity is 10 characters at most, and one that is none ends it |
+| `lines`: `\r\n?`; `decode`: entities | a text or a value | an entity is 10 characters at most, and one that is none ends it |
 | `/^<\?xml\s/`, the encoding | 6 characters; one value | anchored, with one way to match |
 | `strings.ts`, `WHOLE` | from a `<si>` to the next `<` | `[^<]*` cannot pass that `<`, and gives up one character at a time without another scan |
 | `unescape`: `_x0041_` | a text | one loop from `_x` to `_x`, 7 characters at most from each. Half of a pair that is escaped has the text checked once more, at its end |
@@ -370,8 +384,8 @@ still a container (PLAN L13), which does not exist yet.
   the root, too deep), give the same rows or the same error in pieces of 1 byte, of 60 and in one. In pieces of 1 byte nothing is
   ever read whole.
 - **Hostile forms** (`work`): the CPU of 40 of them grows with their size, and eight in which a hundred short texts could each keep a
-  piece of 1 MB are read in a heap of 48 MB. No kind of cell costs more than 5 times what a number does. No test holds a number of
-  seconds.
+  piece of 1 MB are read in a heap of 48 MB. No kind of cell costs more than 3.5 times a number, for what it takes of the limits. No test
+  holds a number of seconds.
 - **In workerd with a heap of 64 MB** (`heap`): short texts of one and of two bytes a character, each beside 1 MB that is not kept.
 - **Dates against `Date`:** each day from 1896 to 2110, and each seventh of the years 0 to 9999.
 - **Files of real programs** (`files/`): Excel, LibreOffice and Google Sheets, from the tests of ExcelJS and openpyxl, with their

@@ -80,7 +80,7 @@ readXlsx(source, { limits: { rowsPerSheet: 30_000 } });
 | Limit | Default | |
 |---|---|---|
 | `unpackedBytes` | 300 MiB | the parts that are read, unpacked |
-| `tags` | 25,000,000 | tags, comments and entities (`&amp;`) in those parts |
+| `tags` | 18,000,000 | tags, comments and entities (`&amp;`) in those parts; also texts with a carriage return, and with half of an escaped pair |
 | `rowsPerSheet` | 250,000 | rows with a value |
 | `columns` | 1,000 | |
 | `rowBytes` | 2 MiB | a row's texts in UTF-8, and 8 bytes for each cell |
@@ -89,10 +89,13 @@ readXlsx(source, { limits: { rowsPerSheet: 30_000 } });
 | `numberFormats` | 4,096 | those that the file declares (Excel has about 250) |
 | `parts` | 5,000 | files in the zip, and tabs of the workbook |
 
-**Files from strangers.** The defaults are for files that people make. A hostile file of less than 1 MB may take 20 to 30 s of CPU at the
-defaults (the worst that was found, a sheet of ISO dates, measured in Node on a loaded laptop; how fast production is next to it is not known). So read such files in an action or a
+**Files from strangers.** The defaults are for files that people make. A hostile file of less than 1 MB may take 15 to 25 s of CPU at the
+defaults (the worst that was found, ISO dates with text between their tags, measured in Node on a loaded laptop; how fast production is next to it is not known). So read such files in an action or a
 job of a queue, never in the request, and lower `unpackedBytes`, not `tags`: at 50 MiB, which is still about 70,000 rows of 20 columns,
-the same files took 6 s or less.
+such files took 5 s or less.
+
+**Files that are larger by nature.** `tags` leaves an action some of its 30 s: 200,000 rows of 20 columns with 2,000,000 different texts
+need 14 million. If your own files need more, set it yourself.
 
 A sheet that `sheets` leaves out is not read and counts for nothing. The error of a limit names the option that raises it. The errors are application errors (`xlsxErrors`), and none
 has the content of a cell:

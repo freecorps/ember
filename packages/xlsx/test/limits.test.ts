@@ -46,7 +46,7 @@ describe("a limit: at it, and one past it", () => {
     expect(await refused(file, { unpackedBytes: read - 1 })).toEqual(tooLarge("unpackedBytes", read - 1));
   });
 
-  it("tags: with the comments and the entities, over all the parts, however they are read", async () => {
+  it("tags: with the comments, the entities, and the texts that go through a scan of their own, over all the parts, however they are read", async () => {
     // The workbook's own: 2 for the root's relationships; 3 for the workbook, and the declaration; 4 for its relationships; 3 of styles that are asked for by none.
     const own = parts({ sheets: [""], strings: [], formats: [] }).filter((e) => e.name !== "[Content_Types].xml").reduce((n, e) => n + (e.data as string).split(/<(?!\/)/).length - 1, 0);
     const cases: Array<[string, string, number]> = [
@@ -54,6 +54,8 @@ describe("a limit: at it, and one past it", () => {
       [`<row r="1"><c  r="A1" t="s"><v>0</v></c></row>`, "<si ><t>a</t></si>", 3 + 2],
       [`<row r="1"><c r="A1"><v>1</v></c><!-- c --><?p i?></row><![CDATA[x]]>`, "<si><t>a&amp;&#65;</t></si>", 6 + 4],
       [`<row r="&#49;"><c/><c><f>&lt;</f></c></row>`, "<si><r><t>a</t></r><t/></si><si/>", 6 + 5],
+      // One for each text or value with a carriage return, however many it has; one for each text with half of a pair.
+      [`<row r="\r1">\r\r\n<c t="str"><v>\r_xD800__xD800_</v></c><c t="str"><v><![CDATA[\r]]></v></c></row>`, "<si><t>\r</t></si><si><t>_xD800_</t></si><si ><t>\r_xDC00_</t></si>", 11 + 10],
     ];
     for (const [rows, si, n] of cases) {
       const file = zip(changed({ sheets: [rows], stringsXml: `<sst>${si}</sst>`, formats: [] }, {}));

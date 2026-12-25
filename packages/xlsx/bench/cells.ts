@@ -70,6 +70,15 @@ export const KINDS: Kind[] = [
   { name: "an inline text of nothing", tags: "<c><is/></c>" },
   { name: "a formula's text in `CDATA`", tags: "<c t='str'><v><![CDATA[a]]></v></c>" },
   { name: "a formula's text and a comment", tags: "<c t='str'><v>a<!----></v></c>" },
+  // (Text between the tags is nobody's, and a space there costs what a letter does: neither counts toward `tags`.)
+  { name: "an ISO date with a format, and text between its tags", tags: "<c s='1' t='d'>a<v>2026-12-25</v>a</c>a" },
+  { name: "a formula's text, half of a pair", tags: "<c t='str'><v>_xD800_</v></c>" },
+  { name: "a formula's text of 1,000 halves", tags: `<c t='str'><v>${"_xD800_".repeat(1000)}</v></c>`, columns: 10 },
+  { name: "a formula's text, a carriage return", tags: "<c t='str'><v>\r</v></c>" },
+  { name: "a formula's text of 1,000 carriage returns", tags: `<c t='str'><v>${"\r".repeat(1000)}</v></c>`, columns: 10 },
+  { name: "a formula's text in `CDATA`, a carriage return", tags: "<c t='str'><v><![CDATA[\r]]></v></c>" },
+  { name: "carriage returns wherever they go, and half of a pair", tags: "<c s='\r1' t='str'>\r<v>\r_xD800_</v>\r</c>\r" },
+  { name: "a text of the table, a carriage return and half of a pair", text: "<si><t>\r_xD800_</t></si>" },
   { name: "a number, tags with a prefix", tags: "<x:c><x:v>1</x:v></x:c>" },
   { name: "an empty cell", whole: `<c r="@" s="1"/>`, tags: "<c/>" },
   { name: "an empty cell of two attributes", tags: "<c a='' b=''/>" },
@@ -101,7 +110,8 @@ function fill(kind: Kind, xml: string, n: number): { file: Uint8Array; cells: nu
 /** How many the limits let through, with this one of `unpackedBytes`. */
 function most({ row, text, given }: Kind, xml: string, unpacked: number): number {
   xml = xml.replace("@", "AAA10");
-  const tags = (xml.match(/<(?!\/)|&/g) ?? []).length;
+  // As the reader counts them: its tags, comments and entities, each text or value with a carriage return, each text with a half.
+  const tags = [/<(?!\/)|&/g, /['>[][^'<>[\]]*\r/g, /_xD8[^<]*/g].reduce((n, x) => n + (xml.match(x)?.length ?? 0), 0);
   // (Each text of the table is 4 bytes and its own.)
   return Math.min(unpacked / encoder.encode(xml).length, DEFAULTS.tags / tags, given ? DEFAULTS.totalRowBytes / given : Infinity, text ? DEFAULTS.sharedStringsBytes / (text === "<si/>" ? 4 : 5) : Infinity, row ? DEFAULTS.tags : Infinity);
 }
