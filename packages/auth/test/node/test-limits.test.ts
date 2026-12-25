@@ -115,6 +115,50 @@ describe.each([["every timer", undefined], ["setTimeout alone, with the real clo
   });
 });
 
+describe("a timer set in another's callback", () => {
+  const cases: Array<[string, string, (go: () => void) => void]> = [
+    ["a poll that goes on past the limit", "late", (go) => poll(go, 11)],
+    ["one that ends before it", "done", (go) => poll(go, 9)],
+    ["one after the other, past it", "late", (go) => void setTimeout(() => setTimeout(go, 600), 600)],
+    ["a guard cleared in a callback, and a wait after it", "done", (go) => {
+      const guard = setTimeout(() => {}, 30_000);
+      setTimeout(() => (clearTimeout(guard), setTimeout(go, 100)), 100);
+    }],
+  ];
+  const poll = (go: () => void, n: number) => {
+    const turn = () => void (--n < 0 ? go() : setTimeout(turn, 100));
+    turn();
+  };
+  it.each(cases)("%s", async (_, answer, hook) => {
+    vi.useFakeTimers();
+    // In one step past all of them, and by small ones.
+    for (const step of [() => vi.advanceTimersByTime(60_000), () => vi.advanceTimersByTime(50)]) expect(await until(run(() => new Promise<void>((go) => hook(go))), step)).toBe(answer);
+    // Late: the hook goes on, with its own timer and none of ours.
+    if (answer === "late") expect(vi.getTimerCount()).toBeLessThanOrEqual(1);
+    else expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+it("a call that a test leaves open is no matter to the next test's", async () => {
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.useFakeTimers();
+  let end!: () => void;
+  const left = run(() => new Promise<void>((go) => (end = go)));
+  await real(5);
+  vi.useRealTimers();
+  expect(pick()).toEqual(native);
+  vi.useFakeTimers();
+  expect(await until(run(() => wait(1_001)))).toBe("late");
+  expect(await until(run(() => wait(900)))).toBe("done");
+  expect(warned).not.toHaveBeenCalled();
+  end();
+  expect(await left).toBe("done");
+  expect(warned).toHaveBeenCalledTimes(1);
+  expect(await until(run(() => wait(1_001)))).toBe("late");
+  vi.useRealTimers();
+  expect(pick()).toEqual(native);
+});
+
 it("a call within a call: its waits are of both", async () => {
   vi.useFakeTimers();
   const inner = testLimit(3_000, "it fails")();

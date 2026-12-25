@@ -22,13 +22,14 @@ const GRACE_MS = 50;
 
 /** The calls that this code runs in: a hook's, and that of the `ctx.authAdmin` it is for. */
 const calls = new AsyncLocalStorage<readonly Call[]>();
-/** The test's timers, while a call puts ours in their place. */
+/** The test's timers, while a call puts ours in their place, and how many calls follow them: one that never ends stays with its own. */
 let clock = real;
 let following = 0;
 
 class Call {
   /** When each of its timers is due, by what the call had spent as it set it. */
   readonly due = new Map<unknown, number>();
+  open = true;
   private stands: unknown;
   private atLimit: unknown;
   constructor(readonly ms: number, public spent: number, private readonly late: () => void) {
@@ -45,6 +46,7 @@ class Call {
     }
   }
   end(): void {
+    this.open = false;
     this.due.clear();
     this.look();
     real.clearTimeout(this.stands);
@@ -52,7 +54,9 @@ class Call {
 }
 
 const follow = (name: "setTimeout" | "setInterval") => (run: (...a: unknown[]) => unknown, delay: unknown, ...args: unknown[]) => {
-  const mine = calls.getStore() ?? [];
+  const mine = (calls.getStore() ?? []).filter((c) => c.open);
+  // The fake clock runs a callback where the test moves it: a timer set in one is the call's too.
+  const resume = AsyncLocalStorage.snapshot();
   const ms = Math.max(0, Number(delay) || 0);
   const fire = () => {
     for (const c of mine.filter((c) => c.due.has(handle))) {
@@ -61,7 +65,7 @@ const follow = (name: "setTimeout" | "setInterval") => (run: (...a: unknown[]) =
       else c.due.delete(handle);
       c.look();
     }
-    run(...args);
+    resume(run, ...args);
   };
   const handle = clock[name](() => (mine.some((c) => (c.due.get(handle) ?? 0) > c.ms) ? void real.setTimeout(fire, GRACE_MS) : fire()), delay);
   for (const c of mine) c.due.set(handle, c.spent + ms), c.look();
@@ -94,11 +98,13 @@ export function testLimit(ms: number, then: string) {
           if (here.setTimeout !== began) switched();
         });
       }
-      if (!following++) {
-        clock = pick();
+      if (began !== ours.setTimeout) {
+        [clock, following] = [pick(), 0];
         // With what the fake ones carry, by which `vi.useRealTimers()` puts the real ones back.
         for (const k of NAMES) here[k] = Object.assign(ours[k], clock[k]);
       }
+      const mine = clock;
+      following++;
       let call!: Call;
       try {
         return await new Promise<T>((resolve, reject) => {
@@ -108,8 +114,8 @@ export function testLimit(ms: number, then: string) {
       } finally {
         spent = call.spent;
         call.end();
-        if (here.setTimeout !== ours.setTimeout) switched();
-        if (!--following) for (const k of NAMES) if (here[k] === ours[k]) here[k] = clock[k];
+        if (here.setTimeout !== ours.setTimeout || clock !== mine) switched();
+        if (clock === mine && !--following) for (const k of NAMES) if (here[k] === ours[k]) here[k] = clock[k];
       }
     };
   };
