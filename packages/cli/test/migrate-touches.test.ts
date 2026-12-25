@@ -785,15 +785,16 @@ export interface Auth { getUserIdentity(): Promise<{ subject: string } | null> }
 export interface Mailer { send(to: string): void }
 `;
   const ANY_CARD = "type Card = { [x: string]: any; _id: string };";
-  /** Two at a time read a card, of which only the type is known (a `let` is not followed to the read); the app makes a `Proxy` of `mine.of`, which goes by Convex's type of it. */
-  const app = (of: string, { card = ANY_CARD, more = "" } = {}): Files => ({
+  /** Two at a time read a card, of which only the type is known (a `let` is not followed to the read); the app makes a `Proxy` of `mine.of`, which goes by Convex's type of it, and says of each read that it was asked. */
+  const app = (of: string, { card = ANY_CARD, more = "", get = "{ asked.push(k); return Reflect.get(t, k); }" } = {}): Files => ({
     "a.ts": `${HEAD}${card}
 const shelfOf = (card: Card): string => card.shelf;
 export const f = query({ args: {}, handler: async (ctx) => await Promise.all([1, 2].map(async () => { ${WAIT} let cards: Card[] = []; cards = (await ctx.db.query("docs").collect()) as unknown as Card[]; return cards.map((x) => shelfOf(x)); })) });
 `,
     "p.ts": `import type { ${of} } from "./_generated/server";
 declare const mine: { of: ${of} };
-export const watched = new Proxy<${of}>(mine.of, { get: (t, k) => Reflect.get(t, k) });
+const asked: unknown[] = [];
+export const watched = new Proxy<${of}>(mine.of, { get: (t, k) => ${get} });
 ${more}`,
     "_generated/dataModel.d.ts": MODEL,
     "_generated/server.d.ts": APIS,
@@ -831,6 +832,15 @@ ${more}`,
       expect(answer).toMatchObject(gives);
       expect(runEmber(signedIn(load(out, "f"), fails), {}, rows)).toEqual(answer);
     }
+  });
+  it("the card is of a type that may be that `Proxy`, whose handler only gives what is there: a read of it is one", async () => {
+    const of = { card: "type Card = { [x: string]: any; _id?: string };" };
+    const quiet = app(DB, { ...of, get: "Reflect.get(t, k)" });
+    expect([isSync(app(DB, of)), isSync(quiet)]).toEqual([false, true]);
+    const rows = { docs: ["a", "b"].map((name, i) => ({ _id: `docs:${name}`, _creationTime: i, body: name, shelf: `shelf ${name}` })) };
+    const answer = await runConvex(signedIn(load(quiet["a.ts"]!, "f"), false), {}, rows);
+    expect(answer).toMatchObject({ value: [["shelf a", "shelf b"], ["shelf a", "shelf b"]] });
+    expect(runEmber(signedIn(load(migrateFiles(quiet).outputs["a.ts"]!, "f"), false), {}, rows)).toEqual(answer);
   });
   /** A row by its own name, in functions that give it on in an object: whoever has it there may put anything in it. (`p.ts` gives an id to anything, and anything as a database.) */
   const OF_ANY = APIS.replace('get(id: Id<"docs">): Promise<Doc<"docs"> | null>', "get(id: string): Promise<{ [x: string]: any; _id: string } | null>");

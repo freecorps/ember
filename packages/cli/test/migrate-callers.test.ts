@@ -797,7 +797,7 @@ export const f = () => { const desk: Desk = { load: () => "mine" }; const room: 
   });
   it("an app that is too large to follow is said to be, once, at the line where it stopped", () => {
     const files = { "a.ts": `${HEAD}async function check(ctx: QueryCtx) { ${CHECK} }\n${fnOf("query", "q", "await check(ctx);")}` };
-    const said = () => migrateFiles(files).findings.filter((f) => f.code === "follow-limit").map((f) => [f.severity, f.file, /500,000 for the app/.test(f.message)]);
+    const said = () => migrateFiles(files).findings.filter((f) => f.code === "follow-limit").map((f) => [f.severity, f.file, /1,000,000 for the app/.test(f.message)]);
     expect(said()).toEqual([]);
     const { run } = Analysis.prototype;
     vi.spyOn(Analysis.prototype, "run").mockImplementation(function (this: Analysis) {

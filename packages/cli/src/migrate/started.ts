@@ -786,6 +786,10 @@ export class StartedCalls {
   isAtOnce(n: ts.Expression): boolean {
     return this.db.isAtOnce(n);
   }
+  /** Whether what the call `n` runs is not found, or not all of it. */
+  isOpen(n: ts.Node): boolean {
+    return this.db.runsOf(n).open.includes(n);
+  }
   /** What `n` reads, writes and changes as it runs. */
   touches(n: ts.Node): Touches {
     return this.db.of(n);
@@ -827,16 +831,25 @@ export class StartedCalls {
   }
   /** The mutations that may run `n`, and an `undefined` for the callers that are not seen. */
   private writers(n: ts.Node): Array<FnNode | undefined> {
-    const out: Array<FnNode | undefined> = [];
+    // (A query cannot write, whatever it calls.)
+    return this.runsOf(n).flatMap((c) => (c?.kind === "query" ? [] : [c?.node]));
+  }
+  /** Whether nothing but a query or a mutation runs `n`: not an action, nor what the module does as it loads. */
+  isInRun(n: ts.Node): boolean {
+    const all = this.runsOf(n);
+    return all.length > 0 && !all.includes(undefined);
+  }
+  /** The queries and the mutations that may run `n`, and an `undefined` for the callers that are not seen, or are neither. */
+  private runsOf(n: ts.Node): Array<Candidate | undefined> {
+    const out: Array<Candidate | undefined> = [];
     const seen = new Set<ts.Node>();
     const climb = (f: ts.Node): void => {
       if (seen.has(f)) return;
       seen.add(f);
       if (ts.isSourceFile(f)) return void out.push(undefined); // (what the module calls as it loads may keep it)
       const c = isFnNode(f) ? this.a.candidates.get(f) : undefined;
-      // (A query cannot write, whatever it calls.)
       if (c?.role === "handler") {
-        if (c.kind !== "query") out.push(c.node);
+        out.push(c);
         // (`mutation({ handler: go })`: and who calls `go` by its name.)
         const calls = this.a.held.callsTo(c.node);
         if (!calls) out.push(undefined);

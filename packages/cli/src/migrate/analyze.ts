@@ -18,6 +18,8 @@
 import ts from "typescript";
 import { Awaits } from "./awaits.ts";
 import { Callers } from "./callers.ts";
+import { HandedOut } from "./handed-out.ts";
+import { RunBy } from "./run-by.ts";
 import { Caches, MODULE_WHY } from "./caches.ts";
 import { ComponentCalls } from "./component-calls.ts";
 import { Total } from "./total.ts";
@@ -1171,6 +1173,8 @@ export class Analysis {
 
   /** How many values were followed one use further, in the whole app, by all that reads it (records.ts). */
   followed = 0;
+  /** The same, for whose cache one is (one-load.ts). It has a ceiling of its own: who calls what is known without it. */
+  owned = 0;
   /** The first that was not followed because there was too much: what comes after it is not known. */
   tooFar: ts.Node | undefined;
   /** The uses of what the app declares. */
@@ -1699,6 +1703,7 @@ export class Analysis {
     }
     this.at = undefined;
     this.callers = new Callers(this, this.actionMiddlewares);
+    this.handedOut = new HandedOut(this);
     this.addMiddlewares();
     // 2. Helpers: a parameter typed with a ctx type.
     for (const sf of sources) {
@@ -1812,6 +1817,10 @@ export class Analysis {
   readonly sharedWithActions = new Set<FnNode>();
   /** Who may call each function (callers.ts); from the end of step 1. */
   callers!: Callers;
+  handedOut!: HandedOut;
+  /** Who may run each function: in one run, and in one of two that may be compared (run-by.ts). */
+  readonly oneRun = new RunBy(this, true);
+  readonly twoRuns = new RunBy(this, false);
   /**
    * The function of a query or mutation builder becomes synchronous, whatever the type of its ctx: `(ctx: { auth: Auth })`.
    * Not when something else may call it: in an action `ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`,

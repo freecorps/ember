@@ -227,6 +227,12 @@ export class Callers {
     return false;
   }
 
+  /** A reference that makes `fn` the handler of an action (`internalAction({ handler: fn })`), which is no query's and no mutation's. */
+  startsAction(r: ts.Node, fn: FnNode): boolean {
+    for (let p = r.parent; p && !isFnNode(p); p = p.parent) if (ts.isCallExpression(p) && this.kindOf(p.expression) === "action" && this.a.handlerOf(p) === fn) return true;
+    return false;
+  }
+
   /** What runs after the handler of a mutation, in its transaction: each `onSuccess` that an `input` of the app returns; the builder of which it is not seen. */
   readonly afterHandlers = lazy((): FnNode[] | ts.CallExpression => {
     const out: FnNode[] = [];
