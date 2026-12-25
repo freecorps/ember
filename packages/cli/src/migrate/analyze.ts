@@ -3977,7 +3977,7 @@ export class Analysis {
   }
   /** The item of a value that outlives a call (module-state.ts). */
   moduleState(s: State): void {
-    this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. Make it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table`);
+    this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. ${s.copy ? `\`${norm(s.copy, 60)}\` (${this.where(s.copy)}) writes into what a package answered, which it may answer again: copy that first, \`JSON.parse(JSON.stringify(…))\` where it is plain data, and run the codemod again. Or make` : "Make"} it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table`);
   }
   /** The caches that hold values now: their types, and what asks whether an entry is there. */
   private cacheEdits(sf: ts.SourceFile, target: (n: ts.Node) => Edits | null, count: (what: string) => void): void {

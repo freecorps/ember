@@ -26,6 +26,8 @@ export interface State {
   freeze?: string;
   /** With `freeze`: the first call that may write to it and is where what it throws is caught. */
   caught?: ts.Node | undefined;
+  /** What a function that makes it writes into what a package answered: a write that a copy of the answer would take. */
+  copy?: ts.Node | undefined;
 }
 /** `by`: the function that got the value by a parameter, or as its `this`: what it gives back is said, for its call to follow. `load`: one that runs as the module loads. */
 interface Home {
@@ -115,6 +117,11 @@ export class ModuleState {
   private readonly byName = new Map<string, FnNode[]>();
   /** Whether an object of the app has an accessor. */
   private hasGetter = false;
+  /** Whether the app may put another in the place of `structuredClone`, `JSON.parse` or `JSON.stringify` (`replaces`). */
+  private hasReplaced = false;
+  /** What `isSteadyFn` found last that writes into what a package answered, and what it found in each function. */
+  private intoPackages: ts.Node | undefined;
+  private readonly intoPackagesOf = new Map<FnNode, ts.Node | undefined>();
   constructor(a: Analysis) {
     this.a = a;
   }
@@ -133,6 +140,7 @@ export class ModuleState {
       if (isTest(this.a.program, sf) || /(^|\/)test\.setup\.[cm]?[jt]sx?$/.test(sf.fileName)) continue; // (Convex deploys neither)
       const visit = (n: ts.Node): void => {
         if (ts.isTypeNode(n)) return;
+        if (!this.hasReplaced && ts.isIdentifier(n)) this.hasReplaced = this.replaces(n);
         if ((ts.isVariableDeclaration(n) && !ts.isCatchClause(n.parent)) || (ts.isParameter(n) && isFnNode(n.parent))) {
           const f = ts.isParameter(n) ? (n.parent as FnNode) : fnOf(n);
           if (!f || this.isCalledAtLoad(f)) add(n.name, n, f);
@@ -174,6 +182,23 @@ export class ModuleState {
       to.set(name ?? "[…]", [...(to.get(name ?? "[…]") ?? []), p]);
     }
   }
+  /**
+   * Whether `n` may put another function in the place of one that copies: `JSON.parse = …`, `globalThis.structuredClone = …`. Where it
+   * is not one of the ways to read them (`JSON.parse(…)`, `globalThis.cache`), it may: `const g = globalThis`, `Object.assign(JSON, …)`.
+   */
+  private replaces(n: ts.Identifier): boolean {
+    if (!/^(JSON|structuredClone|globalThis|self|global|window)$/.test(n.text)) return false;
+    const d = this.a.declOf(n);
+    const p = n.parent;
+    // (The app's own of that name, and a member of another object: `x.global`, `const { window: w } = options`.)
+    if ((d && this.a.inProject(d)) || (ts.isBindingElement(p) && p.propertyName === n)) return false;
+    if (ts.isPropertyAccessExpression(p) && p.name === n && !/(^|\.)(globalThis|self|global|window)$/.test(skipOuter(p.expression).getText())) return false;
+    const x = outer(ts.isPropertyAccessExpression(p) && p.name === n ? p : n);
+    if (n.text === "structuredClone") return isTarget(x);
+    const m = x.parent;
+    if (ts.isTypeOfExpression(m)) return false;
+    return !isMember(m) || m.expression !== x || nameOf(m) === undefined || isTarget(m);
+  }
   private ofDeclared(d: ts.NamedDeclaration, f: FnNode | undefined): State | undefined {
     const name = d.name!.getText();
     if (ts.isFunctionDeclaration(d) && !d.body) return undefined;
@@ -197,10 +222,12 @@ export class ModuleState {
       if (!init) return undefined;
     }
     if (init && !whole.length && !this.a.references.exposed(d) && this.isMark(d, init, refs)) return undefined;
+    this.intoPackages = undefined;
     if (this.isMemo(d, init, refs)) return undefined;
+    const copy = this.intoPackages;
     const written = refs.filter((r) => isTarget(r) && !this.isAtLoad(r, home));
     const once = written.length ? this.madeOnce(d, refs) : undefined;
-    if (written.length && !once) return at(outer(written[0]!).parent);
+    if (written.length && !once) return at(outer(written[0]!).parent, { copy });
     home.isPackages = !!from && this.isPackages(from);
     if ((from && home.isPackages && this.isConvex(from)) || (ts.getCombinedModifierFlags(v as ts.Declaration) & ts.ModifierFlags.Ambient && !this.isOf(refs[0] ?? (d.name as ts.Expression), "language"))) return at(refs.map((r) => this.keptBy(r, home) ?? this.writtenIn(r, home)).find((x) => x));
     if (this.isPlain(d.name as ts.Expression, "") || (from && this.isVar(from))) return undefined;
@@ -419,6 +446,7 @@ export class ModuleState {
    */
   private isSteadyFn(f: FnNode, by: ts.Node): boolean {
     const hit = this.steadyFns.get(f);
+    if (hit === false) this.intoPackages ??= this.intoPackagesOf.get(f);
     if (hit !== undefined) return hit;
     if (!f.body || isAsync(f) || (f as ts.FunctionDeclaration).asteriskToken || ["toJSON", "toString", "valueOf"].some((k) => this.byName.has(k))) return false;
     this.steadyFns.set(f, true); // (one that calls itself)
@@ -436,7 +464,14 @@ export class ModuleState {
         const x = skipOuter(n);
         const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
         // (`out.kind = "text"`, `delete out[key]`: the name of a member is none of a variable.)
-        return isMember(x) ? isMine(x.expression) && (ts.isElementAccessExpression(x) ? isOk(x.argumentExpression) : x.name.text !== "__proto__") : !!d && isIn(d);
+        if (!isMember(x)) return !!d && isIn(d);
+        const way = isMine(x.expression) ? undefined : wayOf(this.a, x);
+        const of = way && isIn(way.d) && way.d.parent.flags & ts.NodeFlags.Const ? way.d.initializer : undefined;
+        if (way && (!of || !this.isCopy(of) || !this.isAllOwn(way.d, way.names))) {
+          if (of && this.isPackages(of) && this.isAllOwn(way.d, way.names)) this.intoPackages ??= n.parent;
+          return false;
+        }
+        return (!!way || isMine(x.expression)) && (ts.isElementAccessExpression(x) ? isOk(x.argumentExpression) : x.name.text !== "__proto__");
       }
       if (ts.isRegularExpressionLiteral(n)) return true; // (made anew each time)
       if (ts.isPropertyAccessExpression(n)) return this.isGlobal(n) ? SAME_AGAIN.test(n.getText()) && n.getText() !== "Math.random" : !this.a.references.isGetter(n) && isOk(n.expression);
@@ -451,7 +486,7 @@ export class ModuleState {
       const callee = skipOuter(n.expression);
       if (isFnNode(callee)) return true;
       // (`const { lends } = spec; lends()`, a parameter: any function.)
-      if (ts.isIdentifier(callee)) return !!this.a.functionOf(callee) || this.isGlobal(callee) || (!!this.a.importOf(callee) && !this.isApps(callee));
+      if (ts.isIdentifier(callee)) return !!this.a.functionOf(callee) || (this.isGlobal(callee) && (callee.text !== "structuredClone" || (n.arguments.length === 1 && !this.hasReplaced))) || (!!this.a.importOf(callee) && !this.isApps(callee));
       if (!ts.isPropertyAccessExpression(callee)) return false;
       if (this.isGlobal(callee)) return callee.getText() === "Object.assign" ? !!n.arguments[0] && (this.isFresh(n.arguments[0]) || isMine(n.arguments[0])) : !/^(Object\.(define\w+|setPrototypeOf|freeze|seal|preventExtensions)|Reflect\.(?!ownKeys|has|get)\w+)$/.test(callee.getText());
       const m = callee.name.text;
@@ -463,13 +498,53 @@ export class ModuleState {
       if (n.text === "arguments") return false;
       const d = this.a.declOf(n);
       if (d && isIn(d)) return true;
-      return this.isGlobal(n) ? SAME_AGAIN.test(n.text) : this.isSteadyOther(n, d, by);
+      return this.isGlobal(n) ? SAME_AGAIN.test(n.text) || n.text === "structuredClone" : this.isSteadyOther(n, d, by);
     };
     const is = isAll(f);
     // (What was asked meanwhile may have gone by this one.)
     if (!is) for (const g of [...this.steadyFns.keys()].slice([...this.steadyFns.keys()].indexOf(f))) this.steadyFns.delete(g);
     this.steadyFns.set(f, is);
+    if (!is) this.intoPackagesOf.set(f, this.intoPackages);
     return is;
+  }
+  /**
+   * `structuredClone(x)`, `JSON.parse(JSON.stringify(x))`, by the language's own functions: what they answer, and all that is in it, was
+   * made there. Not `{ ...x }`, whose members are those of `x`.
+   */
+  private isCopy(e: ts.Expression): boolean {
+    const of = (y: ts.Expression | undefined, name: string): ts.Expression | undefined => {
+      const x = y && skipOuter(y);
+      if (!x || !ts.isCallExpression(x) || x.questionDotToken || x.arguments.length !== 1 || ts.isSpreadElement(x.arguments[0]!)) return undefined;
+      return this.isGlobal(x.expression) && skipOuter(x.expression).getText() === name ? x.arguments[0] : undefined;
+    };
+    return !this.hasReplaced && !!(of(e, "structuredClone") ?? of(of(e, "JSON.parse"), "JSON.stringify"));
+  }
+  /**
+   * Whether what `names` lead to in the copy `d` is still its own: `full.parts = brief; full.parts.x = 1` writes to `brief`. No name on
+   * the way may be one that something is put under, anywhere in the copy, unless it is written out there: `{ kind: "object", about }`
+   * puts a value from outside under `about` alone. (By the name and not by the place: in a `structuredClone`, two places may be one.)
+   */
+  private isAllOwn(d: ts.VariableDeclaration, names: readonly string[]): boolean {
+    const put = new Set<string | undefined>(); // (`undefined`: any name)
+    const puts = (key: string | undefined, e: ts.Expression | undefined): void => {
+      const x = e && skipOuter(e);
+      const name = key === "__proto__" ? undefined : key; // (what it has is found under any name)
+      if (!x) return void put.add(name);
+      if (ts.isStringLiteralLike(x) || ts.isNumericLiteral(x) || ts.isTemplateExpression(x) || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(x.kind)) return;
+      if (ts.isArrayLiteralExpression(x)) return x.elements.forEach((y) => puts(undefined, ts.isSpreadElement(y) ? undefined : y));
+      if (!ts.isObjectLiteralExpression(x)) return void put.add(name);
+      for (const y of x.properties) puts(y.name && keyOf(y.name), ts.isPropertyAssignment(y) ? y.initializer : undefined);
+    };
+    for (const r of this.refsTo(d)) {
+      let x = outer(r);
+      while (isMember(x.parent) && x.parent.expression === x) x = outer(x.parent);
+      const p = x.parent;
+      if (x === outer(r) || !isTarget(x) || ts.isDeleteExpression(p) || ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) continue;
+      const isSet = ts.isBinaryExpression(p) && p.left === x;
+      if (isSet && p.operatorToken.kind !== ts.SyntaxKind.EqualsToken && !LOGICAL_ASSIGN.has(p.operatorToken.kind)) continue; // (`+=`: a text or a number)
+      puts(nameOf(skipOuter(x) as Member), isSet ? p.right : undefined);
+    }
+    return !names.length || (!put.has(undefined) && !names.some((name) => put.has(name)));
   }
   private readonly steadyFns = new Map<FnNode, boolean>();
   /** A name of what is there before the call: a function that is steady, what a package exports or made, or plain data. */
@@ -1557,6 +1632,18 @@ const hasOwnName = (f: ts.Node): boolean => ts.isFunctionExpression(f) && !!f.na
 /** What it gives is one of its sides: `a ?? b`, `a ??= b`, `a = b`. */
 const isEither = ({ operatorToken: { kind } }: ts.BinaryExpression): boolean => LOGICAL.has(kind) || LOGICAL_ASSIGN.has(kind) || kind === ts.SyntaxKind.EqualsToken;
 const isCalled = (p: Member): boolean => ts.isCallExpression(outer(p).parent) && (outer(p).parent as ts.CallExpression).expression === outer(p);
+/** `full` and `parts`, of `full.parts[k]`. Not by a name that is computed, nor by one that the language's own objects have. */
+function wayOf(a: Analysis, x: Member): { d: ts.VariableDeclaration; names: string[] } | undefined {
+  const names: string[] = [];
+  let e = skipOuter(x.expression);
+  for (; isMember(e); e = skipOuter(e.expression)) {
+    const name = nameOf(e);
+    if (name === undefined || name in Array.prototype) return undefined;
+    names.push(name);
+  }
+  const d = ts.isIdentifier(e) ? a.declOf(e) : undefined;
+  return d && ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) ? { d, names } : undefined;
+}
 /** `x = …`, `x++`, `[x] = …`, `delete x`. */
 const isTarget = (e: ts.Expression): boolean => writeOf(outer(e)) !== undefined || ts.isDeleteExpression(outer(e).parent);
 /** What the class around `n` extends. */

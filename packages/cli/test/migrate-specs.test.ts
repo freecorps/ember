@@ -53,9 +53,18 @@ const JSON_OF = `const LABELS: Record<string, string> = { a: "A" }; const jsonOf
 const DOES = (does: string, more = "") => `${JSON_OF.replace("return {", `${does} return {`)}${more}`;
 /** A size of what a function of the app makes, of what a package made. */
 const PACKED = { json: JSON_OF, first: 'const fields = keep(spec.input); const brief = (spec.input ?? {}) as unknown as Record<string, string>;', size: "() => (size ??= JSON.stringify({ name: spec.name, about: spec.about, fields: jsonOf(fields, brief) }).length)" };
+/** What `keep` answers (`from`), copied by `copy`, and written to further in. */
+const COPIED = (copy: string, from = "of") => `const full = ${copy.replace("$", `keep(${from})`)} as { [key: string]: any; parts?: Record<string, unknown> };`;
+const FURTHER = 'for (const [k, about] of Object.entries(brief)) if (full.parts?.[k]) full.parts[k] = { kind: "object", about };';
+const PARTED = "{ parts: { to: { a: 1 }, by: 2 }, more: { in: { n: 1 } } }";
+const BY_JSON = "JSON.parse(JSON.stringify($))";
 const CONVERTED: Record<string, Partial<Parts>> = {
   "a member that some give, and a size that is made once": {},
   "a member that is called where it is there": { stopped: "(spec.lends ? spec.lends(input, turn.who) : false)" },
+  "a size of a copy of what a package gave, that is written further in": { ...PACKED, json: DOES(`${COPIED(BY_JSON, PARTED)} ${FURTHER} out.full = full;`) },
+  "the same, by `structuredClone`": { ...PACKED, json: DOES(`${COPIED("structuredClone($)", PARTED)} ${FURTHER} out.full = full;`) },
+  "the same, beside a `global` and a `window` of other objects": { ...PACKED, json: DOES(`${COPIED("structuredClone($)", PARTED)} ${FURTHER} out.full = full;`, ' export const isAll = (re: RegExp) => re.global; export const wide = (of: { window: number }) => { const { window: w } = of; return w + of.window + (typeof globalThis.crypto === "object" ? 1 : 0); }; export const read = (x: string) => JSON.parse(x);') },
+  "a size of a copy that is written at any depth": { ...PACKED, json: DOES(`${COPIED(BY_JSON, PARTED)} full.more.in.n += 2; full.more.in["to"] = brief.to; full.more.all = ["a"]; delete full.more.in.n; full.parts ??= {}; full.parts.end = { deep: { k: 1 } }; full.about = brief.to; out.full = full;`) },
   "a member that is a function with a name": { lend: "({ name, ...more, lends: toMe })", more: 'const toMe = (input: Input, who: Who) => input.to === who.id;' },
   "a member that is a method": { lend: "({ name, ...more, lends(input) { return toOthers(name, input); } })" },
   "a method that reads its object by `this`": { lend: "({ name, ...more, lends(input) { return this.about.length > input.to.length; } })" },
@@ -167,6 +176,23 @@ const STAYS: Record<string, Partial<Parts> & { of: string }> = {
   "a size of a function that asks a set of the time": { ...PACKED, of: "size", json: DOES("out.is = SEEN.has(String(brief.to));", " const SEEN = new Set([String(Date.now())]);") },
   "a size of a function that asks a map of objects": { ...PACKED, of: "size", json: DOES('out.is = SEEN.get("to")?.n;', ' const SEEN = new Map([["to", { n: 1 }]]); export const count = () => { SEEN.get("to")!.n++; };') },
   "a size of a function that writes further in, to what a package gave": { ...PACKED, of: "size", json: DOES('const full = keep(of) as { parts?: Record<string, unknown> }; for (const [k, about] of Object.entries(brief)) if (full.parts?.[k]) full.parts[k] = { kind: "object", about };') },
+  "a size of a shallow copy that is written further in": { ...PACKED, of: "size", json: DOES(`${COPIED("{ ...($ as object) }", PARTED)} ${FURTHER}`) },
+  "a size of a shallow copy that is written further in, by `Object.assign`": { ...PACKED, of: "size", json: DOES(`${COPIED("Object.assign({}, $)", PARTED)} ${FURTHER}`) },
+  "a size of a copy by a `structuredClone` of the app": { ...PACKED, of: "size", json: DOES(`const structuredClone = (x: unknown) => x; ${COPIED("structuredClone($)", PARTED)} ${FURTHER}`) },
+  "a size of a copy by a `structuredClone` that the app replaces": { ...PACKED, of: "size", json: DOES(`${COPIED("structuredClone($)", PARTED)} ${FURTHER}`, ' globalThis.structuredClone = ((x: unknown) => x) as any;') },
+  "a size of a copy by a `JSON.parse` that the app replaces": { ...PACKED, of: "size", json: DOES(`${COPIED(BY_JSON, PARTED)} ${FURTHER}`, ' const same = JSON.parse; JSON.parse = (x) => same(x);') },
+  "a size of a copy by a `structuredClone` that the app may replace by another name": { ...PACKED, of: "size", json: DOES(`${COPIED("structuredClone($)", PARTED)} ${FURTHER}`, " const g = globalThis as any; g.structuredClone = (x: unknown) => x;") },
+  "a size of a copy by a `JSON` that the app gives away": { ...PACKED, of: "size", json: DOES(`${COPIED(BY_JSON, PARTED)} ${FURTHER}`, ' Object.assign(JSON, { more: 1 });') },
+  "a size of a copy by a `JSON.parse` with a function": { ...PACKED, of: "size", json: DOES(`${COPIED("JSON.parse(JSON.stringify($), (_k, x) => (x === 2 ? of : x))", PARTED)} ${FURTHER}`) },
+  "a size of a copy that is made after the first write": { ...PACKED, of: "size", json: DOES(`const own = keep(of) as any; own.parts.x = 1; ${COPIED("JSON.parse(JSON.stringify(own))")} ${FURTHER}`) },
+  "a size of what is copied and written after": { ...PACKED, of: "size", json: DOES(`const own = keep(of) as any; ${COPIED("JSON.parse(JSON.stringify(own))")} ${FURTHER} own.parts.x = 1;`) },
+  "a size of a copy that the module keeps": { ...PACKED, of: "size", json: DOES(`KEPT.parts.x = 1; out.kept = KEPT;`, ' const KEPT = JSON.parse(JSON.stringify(keep({ parts: {} })));') },
+  "a size of a copy that is written to by a second name": { ...PACKED, of: "size", json: DOES(`${COPIED(BY_JSON, PARTED)} const parts = full.parts!; parts.x = 1;`) },
+  "a size of a copy that holds what a package gave, which is written to": { ...PACKED, of: "size", json: DOES(`${COPIED(BY_JSON, PARTED)} full.parts = of as any; full.parts!.x = 1;`) },
+  "a size of a copy that holds what a package gave further in, which is written to": { ...PACKED, of: "size", json: DOES(`${COPIED(BY_JSON, PARTED)} full.more = { of }; full.more.of.x = 1;`) },
+  "a size of a copy that holds what a package gave by a key that is computed": { ...PACKED, of: "size", json: DOES(`${COPIED(BY_JSON, PARTED)} for (const k of Object.keys(brief)) full[k] = of; full.to.x = 1;`) },
+  "a size of a copy whose prototype is what a package gave": { ...PACKED, of: "size", json: DOES(`${COPIED(BY_JSON, PARTED)} full.more = { __proto__: of as object }; full.more.to.x = 1;`) },
+  "a size of a copy that is written to by the way of its class": { ...PACKED, of: "size", json: DOES(`${COPIED(BY_JSON, PARTED)} full.constructor.x = 1;`) },
   "a size of a function that calls what it is given": { ...PACKED, of: "size", json: JSON_OF.replace("typeof of", "(of as { go: () => number }).go()") },
   "a size of a function that takes a function out of it": { ...PACKED, of: "size", json: JSON_OF.replace("const out", "const { go } = of as { go: () => number }; const n = go(); void n; const out") },
   "a size of a factory that a call calls too": { ...PACKED, of: "size", use: 'const own = defineTool({ name: "own", about: String(ctx.db), input: { to: "x" }, access: {} }); void own.size();' },
@@ -176,6 +202,21 @@ const STAYS: Record<string, Partial<Parts> & { of: string }> = {
   "two sizes that are made in one": { of: "size", first: "let other: number | undefined;", size: "() => (size ??= other ??= spec.name.length)" },
   "a size by a key that is computed": { of: "size", size: "() => (size ??= String((spec as any)[process.pid ? \"name\" : \"about\"]).length)" },
 };
+describe("what the item of a size says", () => {
+  const said = (json: string) => {
+    const p = { ...PARTS, ...PACKED, json };
+    return manualOf(migrateFiles({ "tools.ts": TOOLS(p), "b.ts": `import { query, type QueryCtx } from "./_generated/server";\nimport { defineTool, type Input, type Spec, type Who } from "./tools";\n${LEND(p)}export const see = query({ args: {}, handler: async (ctx: QueryCtx) => { ${USE(p)} } });\n` })).filter((m) => m.includes("`size` outlives")).join("\n");
+  };
+  const WAY = /`full\.parts\[k\] = \{ kind: "object", about \}` \(\S*tools\.ts:\d+\) writes into what a package answered, which it may answer again: copy that first, `JSON\.parse\(JSON\.stringify\(…\)\)` where it is plain data, and run the codemod again\. Or make it inside/;
+  it("names the way out of a write into what a package answered", () => expect(said(DOES(`${COPIED("$")} ${FURTHER}`))).toMatch(WAY));
+  it("also where a function of the app calls the one that writes", () => expect(said(`${DOES(`${COPIED("$")} ${FURTHER}`).replace("const jsonOf =", "const inner =")} const jsonOf = (of: unknown, brief: Record<string, string>) => [inner(of, brief)];`)).toMatch(WAY));
+  it("not where a copy would not do", () => {
+    const of = said(DOES(`${COPIED("$")} full.parts = brief; full.parts.x = 1;`));
+    expect(of).toContain("Make it inside the function");
+    expect(of).not.toContain("copy that first");
+    expect(said(DOES('brief.more = "x";'))).not.toContain("copy that first");
+  });
+});
 describe("has an item, and the query stays async", () => {
   it.each(Object.entries(STAYS))("%s", (_name, { of, ...c }) => {
     const p = { ...PARTS, ...c };
