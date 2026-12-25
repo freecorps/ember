@@ -49,6 +49,7 @@ const LINT_CONFIG = /(^|\/)\.?(eslint|prettier|stylelint|knip|commitlint|lint-st
 const JS_CONFIG = /(^|\/)[\w.-]+\.config\.[cm]?[jt]sx?$/;
 /** A module or folder of Convex's in a config: `convex/react`, `./convex`, `@convex-dev/agent`. */
 const IN_CONFIG = /(["'`])((?:[^"'`\n]*\/)?@?convex(?:\/[^"'`\n]*)?|@convex-dev\/[^"'`\n]*)\1/;
+const TESTS_DIR = /[/\\](tests?|__tests__|specs?|e2e)$/;
 const OTHER_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*)(["'])((?:convex|@convex-dev\/[^"'/]+|convex-helpers)(?:\/[^"']*)?|[^"']*\bconvex\/[^"']*)\1/;
 
 export function migrateClient(options: ClientOptions = {}): ClientResult {
@@ -82,7 +83,7 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
   for (const [at, dir] of others) findings.push({ file: name(at!), line: 1, severity: "review", code: "other-app", message: `another app, with its own functions in \`${name(dir)}\`: left as it is. Convert it on its own, with \`--convex\`` });
   const otherApp = (path: string) => others.has(resolver.packageJson(path));
 
-  const tests = testsOfFunctions(read);
+  const tests = testsOfFunctions(cwd, read);
   const guarded = guardedIn(read.map(({ path, r }) => ({ at: resolver.packageJson(path) ?? "", guards: r.guards })));
   const native = options.native ? planNative(read.filter(({ path, r }) => r.native && !otherApp(path) && !tests.has(path)), name) : undefined;
   /** What imports go through on their way to the Convex folder, with how many do. */
@@ -122,7 +123,8 @@ export function migrateClient(options: ClientOptions = {}): ClientResult {
     if (tests.has(path)) {
       const t = rewriteTest(ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true), placeOf(path));
       for (const x of r.through) led(path, x);
-      findings.push(...[...t.findings, ...lacking(t)].sort((a, b) => a.line - b.line).map((f) => ({ file: name(path), ...f })));
+      const nowhere = r.findings.filter((f) => f.code === "unresolved" && r.nowhere.has(f.line));
+      findings.push(...[...t.findings, ...lacking(t), ...nowhere].sort((a, b) => a.line - b.line).map((f) => ({ file: name(path), ...f })));
       for (const n of t.needs) packageOf(path).needs.add(n);
       if (t.needs.has("@freecorps/ember-auth")) packageOf(path).needs.add("@freecorps/ember-runtime");
       if (t.components) withComponents = true;
@@ -274,9 +276,10 @@ function guardedIn(files: readonly { at: string; guards: boolean }[]): (at: stri
 
 /**
  * The files that test the functions with `convex-test`, themselves or by a file that does, and their helpers: files
- * next to them, or below, that nothing else imports. They are the backend's, and one half moved runs on neither side.
+ * next to them, or below, or anywhere in a folder for tests that they are in (`tests/helpers` of `tests/functions`), that
+ * nothing else imports. They are the backend's, and one half moved runs on neither side.
  */
-function testsOfFunctions(read: readonly { path: string; r: FileResult }[]): Map<string, "test" | "helper"> {
+function testsOfFunctions(cwd: string, read: readonly { path: string; r: FileResult }[]): Map<string, "test" | "helper"> {
   const files = new Map(read.map((f) => [f.path, f.r]));
   const importers = new Map<string, string[]>();
   for (const { path, r } of read) for (const i of r.imports) if (i !== path) importers.set(i, [...(importers.get(i) ?? []), path]);
@@ -287,11 +290,12 @@ function testsOfFunctions(read: readonly { path: string; r: FileResult }[]): Map
     found.set(t, "test");
     tests.push(...(importers.get(t) ?? []));
   }
-  const dirs = [...new Set([...found.keys()].map((t) => dirname(t)))];
+  const dirs = new Set([...found.keys()].map((t) => dirname(t)));
+  for (const d of dirs) if (d !== cwd && inside(cwd, d)) for (let up = d; up !== cwd; up = dirname(up)) if (TESTS_DIR.test(up)) dirs.add(up);
   const reached = [...found.keys()];
   for (const f of reached) {
     for (const i of files.get(f)!.imports) {
-      if (found.has(i) || !files.has(i) || files.get(i)!.client || !dirs.some((d) => inside(d, i))) continue;
+      if (found.has(i) || !files.has(i) || files.get(i)!.client || ![...dirs].some((d) => inside(d, i))) continue;
       found.set(i, "helper");
       reached.push(i);
     }

@@ -4,7 +4,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
-import { isHarness, packageOf } from "./names.ts";
+import { isConvex, isHarness, packageOf } from "./names.ts";
+import { viteAliases } from "./vite-alias.ts";
 
 export interface ClientOptions {
   /** Default: the current directory. */
@@ -128,9 +129,10 @@ export interface Through {
   package: boolean;
 }
 
-/** Resolves imports as the app's own bundler and `tsc` do, by the nearest `tsconfig.json` of each file. */
+/** Resolves imports as the app's own bundler and `tsc` do: by the nearest `tsconfig.json` of each file, then by the aliases of Vitest and Vite. */
 export class Resolver {
   private readonly configs = new Map<string, { options: ts.CompilerOptions; files: string[] }[]>();
+  private readonly aliases = new Map<string, Record<string, string[]>[]>();
   private readonly resolved = new Map<string, string | undefined>();
   private readonly packages = new Map<string, string | undefined>();
   private readonly host: ts.ModuleResolutionHost;
@@ -149,6 +151,8 @@ export class Resolver {
       readFile: (f) => ts.sys.readFile(actual(f)),
       directoryExists: (d) => d === join(convexDir, "_generated") || d === join(emberDir, "_generated") || ts.sys.directoryExists(actual(d)),
       realpath: (f) => (existsSync(f) ? realpathSync(f) : f),
+      // (`paths` with no config of their own, `viteAliases`: theirs are absolute.)
+      getCurrentDirectory: () => layout.cwd,
     };
   }
 
@@ -183,6 +187,19 @@ export class Resolver {
     return found;
   }
 
+  /** The aliases of the `vitest.config.*` and the `vite.config.*` above a folder, the nearest first. */
+  private viteAliases(dir: string): Record<string, string[]>[] {
+    let found = this.aliases.get(dir);
+    if (found) return found;
+    const own = ["vitest.config", "vite.config"].flatMap((n) => {
+      const file = ["ts", "mts", "cts", "js", "mjs", "cjs"].map((e) => join(dir, `${n}.${e}`)).find((f) => existsSync(f));
+      const paths = file && viteAliases(file);
+      return paths && Object.keys(paths).length ? [paths] : [];
+    });
+    this.aliases.set(dir, (found = [...own, ...(dir === dirname(dir) || !inside(this.layout.cwd, dirname(dir)) ? [] : this.viteAliases(dirname(dir)))]));
+    return found;
+  }
+
   /** The config that `file` is checked with, if it says that packages are looked up without their `exports`. */
   ignoresExports(file: string): string | undefined {
     const set = this.options(dirname(file)).flatMap(({ options: o }) => (o.moduleResolution === undefined ? [] : [o.moduleResolution]));
@@ -198,10 +215,16 @@ export class Resolver {
   }
 
   private find(specifier: string, file: string): string | undefined {
-    for (const { options: o } of this.options(dirname(file))) {
-      const options: ts.CompilerOptions = { ...o, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true, resolveJsonModule: true };
-      const hit = ts.resolveModuleName(specifier, file, options, this.host).resolvedModule;
-      if (hit) return hit.resolvedFileName;
+    const find = (o: ts.CompilerOptions) => ts.resolveModuleName(specifier, file, { ...o, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true, resolveJsonModule: true }, this.host).resolvedModule?.resolvedFileName;
+    for (const { options } of this.options(dirname(file))) {
+      const hit = find(options);
+      if (hit) return hit;
+    }
+    if (/^(\.\.?)?\//.test(specifier)) return undefined;
+    for (const paths of this.viteAliases(dirname(file))) {
+      const hit = find({ paths });
+      // (`convex/react` as the tests' stand-in for the package: an import of it is of Convex still.)
+      if (hit && (!isConvex(specifier) || this.functionsModule(hit) !== undefined || this.ofEmber(hit))) return hit;
     }
     return undefined;
   }
