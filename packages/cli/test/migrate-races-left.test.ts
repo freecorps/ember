@@ -164,6 +164,30 @@ const STAMPED_NONE: readonly Row[] = [
   ["it calls one that is over with it", STAMP({ body: `const sized = () => ["a", "b"].map((x) => x.length).length; if (sized() > 5) throw new Error("many");` })],
   ["beside a call that is waited for later", STAMP({ use: "" }).replace(`const marked = stamped(desk, "ana");`, `const card = { at: "x" }; const p = (async () => { await null; return card.at; })(); const marked = stamped(desk, "ana"); await p;`)],
 ];
+/**
+ * Two caches by id, whose `rows.get(id)` is of a type that the caller gives: nothing says there that it is no Promise. `labelOf` calls the
+ * `peek` of one, gives a text, and is over then. (Its members are asked for by their names, so each row has its own.)
+ */
+const CACHE = ({ value = "T | null", read = "Promise<T | null>", extend = "", load = "if (!rows.has(id)) rows.set(id, await read(id)); return rows.get(id) ?? null;" } = {}): string =>
+  `const shelfOf_I = <K extends string, T${extend}>(read: (id: K) => ${read}) => { const rows = new Map<K, ${value}>(); return { async load_I(id: K) { ${load} }, peek_I(id: K) { return rows.get(id) ?? undefined; } }; };`;
+const FIND = `interface Book { name: string }\nconst find_I = async (id: string): Promise<Book | null> => { await null; return { name: id }; };`;
+const CLASS = `class Shelf_I<K extends string, T> { rows = new Map<K, T | null>(); async load_I(id: K) { if (!this.rows.has(id)) this.rows.set(id, (await find_I(id)) as T | null); return this.rows.get(id) ?? null; } peek_I(id: K) { return this.rows.get(id) ?? undefined; } }`;
+const LABEL = `const labelOf_I = (x: { line: { at: string }; bookOf_I: (id: string) => Book | undefined; desk: Book | null }) => { const b = x.bookOf_I(x.line.at); return (b ? b.name : "none") + (x.desk ? x.desk.name : ""); };`;
+const MADE_OF = (given: string) => `const books_I = shelfOf_I(${given}); const desks_I = shelfOf_I(${given});`;
+const LOOKED = ({ peek = "books_I.peek_I(id) ?? undefined", desk = "await desks_I.load_I(line.at)" } = {}): string =>
+  `const out: string[] = []; for (const line of [shelf]) { await books_I.load_I(line.at); const label = labelOf_I({ line, bookOf_I: (id) => ${peek}, desk: ${desk} }); const key = await hash(label); out.push(key + line.at); } return out;`;
+const PEEKED = { peek: "(void books_I.peek_I(id), undefined)" };
+const LOOKUPS: readonly Row[] = [
+  ["it has Promises", `${SHELF} ${FIND} ${CACHE({ value: "Promise<T | null>", load: "if (!rows.has(id)) rows.set(id, read(id)); return (await rows.get(id)) ?? null;" })} ${LABEL} ${MADE_OF("find_I")} ${LOOKED(PEEKED)}`],
+  ["its caller gives it Promises", `${SHELF} ${FIND} ${CACHE({ read: "T", load: "if (!rows.has(id)) rows.set(id, read(id)); return null;" })} ${LABEL} ${MADE_OF("(_id: string) => mark(shelf)")} ${LOOKED({ ...PEEKED, desk: "null" })}`],
+  ["its values extend a Promise", `${SHELF} ${FIND} ${CACHE({ extend: " extends Promise<unknown>", read: "T", load: "if (!rows.has(id)) rows.set(id, read(id)); return null;" })} ${LABEL} ${MADE_OF("(id: string) => find_I(id)")} ${LOOKED(PEEKED)}`],
+];
+const LOOKUPS_NONE: readonly Row[] = [
+  ["a closure has it", `${SHELF} ${FIND} ${CACHE()} ${LABEL} ${MADE_OF("find_I")} ${LOOKED()}`],
+  ["a class has it", `${SHELF} ${FIND} ${CLASS} ${LABEL} const books_I = new Shelf_I<string, Book>(); const desks_I = new Shelf_I<string, Book>(); ${LOOKED()}`],
+  ["one that is generic too makes it", `${SHELF} ${FIND} ${CACHE()} type Kept_I = ReturnType<typeof shelfOf_I<string, Book>>; const keep_I = <V>(read: (id: string) => Promise<V | null>) => shelfOf_I(read); ${LABEL} const books_I: Kept_I = keep_I(find_I); const desks_I = keep_I(find_I); ${LOOKED()}`],
+  ["it is one for all calls", `${SHELF} ${LOOKED()}`, `${FIND} ${CACHE()} ${LABEL} ${MADE_OF("find_I")}`],
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -173,12 +197,13 @@ describe.each([
   ["made", [...all("a callback that gives a value", CALLBACKS, CALLBACKS_NONE), ...all("a file outside of the app", OUTSIDE, OUTSIDE_NONE), ...all("what is made", MADE, MADE_NONE)]],
   ["members", all("a member that came by another object", MEMBERS, MEMBERS_NONE)],
   ["stamped", all("a function that makes others", STAMPED, STAMPED_NONE)],
+  ["looked up", all("a cache of any type", LOOKUPS, LOOKUPS_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;
   beforeAll(async () => {
     const using = `import { Bell, Count, later, laterWith, line, ring, type Desk } from "bells"; import { kick, sizeOf, wait } from "../lib/print"; ${HEAD}`;
-    a = await app(`races-left-${which}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
+    a = await app(`races-left-${which.replace(" ", "-")}`, `${using}const encoder = new TextEncoder();\n${cases.map(([, [, body, top = ""]], i) => `${PRE(i)}${top}\nexport const ask${i} = action({ args: { id: v.id("docs") }, handler: async (_ctx: ActionCtx): Promise<any> => { ${body} } });\n`.replace(/\bhash\(/g, `hash${i}(`).replaceAll("_I", `${i}`)).join("")}`, FILES);
     out = await compare(a, cases.map((_, i) => ({ fn: `ask${i}`, kind: "action" as const })), ["ana"]);
   });
   it.each(cases.map(([what, , isItem], i) => [what, i, isItem] as const))("%s", (_, i, isItem) => {

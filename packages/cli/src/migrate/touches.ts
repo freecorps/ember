@@ -159,6 +159,8 @@ interface Fills {
 const ANY_NAME = "*";
 /** What calls the function that it is given once all that runs now is done. */
 const LATER = new Set(["queueMicrotask", "setTimeout", "setInterval", "setImmediate", "nextTick", "addEventListener"]);
+/** The collections of the language: what a member of theirs gives was put there. */
+const COLLECTIONS: ReadonlySet<string> = new Set(["Map", "ReadonlyMap", "WeakMap", "Set", "ReadonlySet", "WeakSet", "Array", "ReadonlyArray"]);
 const TO_TEXT = ["toString", "valueOf", "@@toPrimitive"];
 const TO_JSON = ["toJSON"];
 /** Operators that look at no value for what it says of itself. */
@@ -534,7 +536,7 @@ export class Database {
       const { checker } = this.a;
       const isLanguage = this.isLibrary(checker.getResolvedSignature(x)?.declaration);
       const t = checker.getTypeAtLocation(x);
-      if (LATER.has(memberName(callee) ?? (ts.isIdentifier(callee) ? callee.text : "")) || (!(isLanguage && t.flags & ts.TypeFlags.Any) && this.isThenable(x))) return false;
+      if (LATER.has(memberName(callee) ?? (ts.isIdentifier(callee) ? callee.text : "")) || (!(isLanguage && t.flags & ts.TypeFlags.Any) && this.isThenable(x, this.isOfCollection(x)))) return false;
       const { fs, by, isOpen: isLost, isLate, isHanded } = this.runner(x);
       if (isLost || isLate || isHanded) return false;
       for (const e of by) {
@@ -556,7 +558,7 @@ export class Database {
       if (isCalled(x) && !called(x)) return false;
       // (A getter that a spread reads, a `toString`, what a loop goes over: of what has no function in it that is only made.)
       const isWhole = !isAsked && !hasFunction(x);
-      if (isWhole && !this.ownOf(x).runs.every((b) => (isRuns(b.parent) ? runs(b.parent, () => true) : !!this.calledAtOnce(b)))) return false;
+      if (isWhole && !this.runsBut(x, over).every((b) => (isRuns(b.parent) ? runs(b.parent, () => true) : !!this.calledAtOnce(b)))) return false;
       return !ts.forEachChild(x, (y) => !visit(y, isAsked || isWhole) || undefined);
     };
     const is = visit(n, false) ? out : undefined;
@@ -564,6 +566,19 @@ export class Database {
     return is;
   }
   private readonly atOnce = new Map<ts.Node, ReadonlySet<ts.Node> | undefined>();
+  /** The bodies that `x` runs itself (`ownOf`), but those that only an `await` of `over` in it runs. */
+  private runsBut(x: ts.Node, over?: ReadonlySet<ts.Node>): readonly ts.Node[] {
+    if (!over || ![...over].some((y) => x.pos <= y.pos && y.end <= x.end)) return this.ownOf(x).runs;
+    const known = this.own.get(x);
+    const at = this.leftAt;
+    this.own.delete(x);
+    this.leftAt = { n: x, over };
+    const { runs } = this.ownOf(x);
+    this.leftAt = at;
+    if (known) this.own.set(x, known);
+    else this.own.delete(x);
+    return runs;
+  }
   /** `value.bind(box)`, of an `any`: it only makes a function. Where the app has a `bind` too, of what is asked to be one. */
   private isBind(callee: ts.Expression): boolean {
     if (memberName(callee) !== "bind") return false;
@@ -585,13 +600,43 @@ export class Database {
   isPlainValue(n: ts.Node): boolean {
     return this.isFixed(this.a.checker.getTypeAtLocation(n));
   }
-  /** By its type: a Promise, a list that has some, or anything. */
-  isThenable(e: ts.Expression): boolean {
+  /** `rows.get(id)`, `new Map()`: a call of a collection of the language, that is given no function. It starts nothing: what is in it was made elsewhere. */
+  private isOfCollection(x: Called): boolean {
     const { checker } = this.a;
-    const is = (t: ts.Type, depth: number): boolean =>
-      partsOf(t).some((x) => isOpen(x) || !!checker.getPropertyOfType(checker.getApparentType(x), "then") || (depth < 3 && !!((x as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) && checker.getTypeArguments(x as ts.TypeReference).some((y) => y !== x && is(y, depth + 1))));
-    return is(checker.getTypeAtLocation(e), 0);
+    const d = checker.getResolvedSignature(x)?.declaration;
+    const of = d && this.isLibrary(d) && ts.isInterfaceDeclaration(d.parent) ? d.parent.name.text.replace(/Constructor$/, "") : "";
+    return COLLECTIONS.has(of) && !ts.isTaggedTemplateExpression(x) && !x.arguments?.some((e) => ts.isSpreadElement(e) || checker.getTypeAtLocation(e).getCallSignatures().length > 0);
   }
+  /** By its type: a Promise, a list that has some, or anything. `isGeneric`: not for a type that a caller gives, where none gives a Promise. */
+  isThenable(e: ts.Expression, isGeneric = false): boolean {
+    return this.mayWait(this.a.checker.getTypeAtLocation(e), isGeneric);
+  }
+  private mayWait(t: ts.Type, isGeneric: boolean, depth = 0): boolean {
+    const { checker } = this.a;
+    const isPromise = (x: ts.Type): boolean => !!checker.getPropertyOfType(checker.getApparentType(x), "then");
+    return partsOf(t).some((x) => {
+      if (isGeneric && x.flags & ts.TypeFlags.Instantiable ? partsOf(checker.getBaseConstraintOfType(x) ?? x).some(isPromise) || this.isGivenPromise(x) : isOpen(x)) return true;
+      return isPromise(x) || (depth < 3 && !!((x as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) && checker.getTypeArguments(x as ts.TypeReference).some((y) => y !== x && this.mayWait(y, isGeneric, depth + 1)));
+    });
+  }
+  /** Whether a call of the function that `t`, a type parameter, is of may give a Promise for it: `shelfOf((id) => mark(id))`. (Of a class, its `new` says so by its type.) */
+  private isGivenPromise(t: ts.Type): boolean {
+    const d = t.symbol?.declarations?.[0];
+    const f = d && ts.isTypeParameterDeclaration(d) ? d.parent : undefined;
+    if (!f || !isFnNode(f)) return !f || !ts.isClassLike(f);
+    let is = this.givenPromise.get(d!);
+    if (is !== undefined) return is;
+    this.givenPromise.set(d!, false); // (one that calls itself with it)
+    const at = f.typeParameters!.indexOf(d as ts.TypeParameterDeclaration);
+    is = !this.a.callsOf(f)?.every((x) => {
+      const signature = this.a.checker.getResolvedSignature(x);
+      const given = signature && this.a.checker.getTypeArgumentsForResolvedSignature(signature)?.[at];
+      return !!given && !this.mayWait(given, true);
+    });
+    this.givenPromise.set(d!, is);
+    return is;
+  }
+  private readonly givenPromise = new Map<ts.Node, boolean>();
   /** Whether a read of `x` runs code of the app. */
   isAccessor(x: ts.PropertyAccessExpression | ts.ElementAccessExpression | ts.BindingElement): boolean {
     const { accessors } = this.written;
