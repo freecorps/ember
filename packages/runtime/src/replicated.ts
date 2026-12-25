@@ -8,7 +8,8 @@
 //   change to `_ember_bcast_log` in the same transaction (not one per target: a write costs O(1) here, the fan-out is
 //   in the drain). Each target shard has a row in `_ember_bcast_targets`: `scan_seq` (how far the drain read the log
 //   for it), `last_seq` (the last seq it delivered, the `prev` of the next batch: rows of tables the target's kind does
-//   not receive are skipped without a call), backoff and parking as in replication.ts.
+//   not receive are skipped without a call), backoff and parking as in replication.ts. Unlike there, a target parked for an imported id
+//   whose table number it did not know (#803) gets one more try an hour, and stays parked in between.
 // - **Delivery** goes to the same `_ember:replicaApply` as the other sources (source name `global:main`): marks per
 //   source in the target (exactly once in effect), gap → resync, snapshot pages cut at the log's last seq.
 // - **Bootstrap:** a new target arrives with `snapshot = 1` (its registration); a deploy that changes the replicated
@@ -137,7 +138,10 @@ export function syncBroadcastTargets(db: Db, m: Pick<SchemaManifest, "tables">, 
   }
   ensureBroadcastTables(db);
   const version = replicatedVersion(m);
-  if (rows(db, `SELECT v FROM ${BROADCAST_META} WHERE k = 'version'`)[0]?.v === version) return 0;
+  if (rows(db, `SELECT v FROM ${BROADCAST_META} WHERE k = 'version'`)[0]?.v === version) {
+    tryParkedOnce(db, now);
+    return 0;
+  }
   return db.transaction(() => {
     let n = 0;
     for (const t of rows(db, `SELECT target, kind FROM ${BROADCAST_TARGETS}`)) {
@@ -175,7 +179,42 @@ export function resyncTarget(db: Db, m: Pick<SchemaManifest, "tables">, shard: s
   return true;
 }
 
-const DUE = `dead = 0 AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${BROADCAST_LOG} l WHERE l.seq > t.scan_seq))`;
+/** A target parked because it did not know an imported id's table number (#803) gets its resync again this often. */
+const PARKED_RETRY_MS = 60 * 60_000;
+/**
+ * What such a refusal says (parts, in order): the applier's own (server replica.ts), and the validation's, of a target from before unknown
+ * numbers were accepted (a union names no table there). With the target's upgrade, or once the clash is gone, the same resync passes. Any
+ * other refusal stays parked until a resync is asked for.
+ */
+const FOREIGN_REFUSALS = [["replicaApply: ", " is not an id of "], ["got an id of no table"], ["Value matches no member of the union (string)"]];
+/** Between that refusal and a later try's other failure, in `last_error`. */
+const LAST_TRY = " | last try: ";
+/**
+ * After the error of a target that was parked for any other reason when its source first ran this version (`tryParkedOnce`). Part of a
+ * `SELECT`'s text (`PARKED_FOREIGN`), so without a `;`: the driver takes a statement with anything after one for a write, and guards it.
+ */
+const ONCE = " | to be tried once more";
+const like = (parts: readonly string[]) => `t.last_error LIKE '%${parts.join("%")}%'`;
+const foreignRefusal = (err: string): boolean => FOREIGN_REFUSALS.some(([a, b]) => err.includes(a!) && (b === undefined || err.includes(b, err.indexOf(a!) + a!.length)));
+const PARKED_FOREIGN = `(${[...FOREIGN_REFUSALS, [ONCE]].map(like).join(" OR ")})`;
+
+/**
+ * The targets that are parked when a source first runs this version get their resync once more: what an earlier version kept may be the
+ * failure that came after the refusal, a lost connection for one. In the order and at the pace of the hourly tries. `parked_once` in the
+ * meta says that it is done; with nothing parked, nothing is written.
+ */
+function tryParkedOnce(db: Db, now: number): void {
+  if (!rows(db, `SELECT 1 AS x FROM ${BROADCAST_TARGETS} WHERE dead = 1 LIMIT 1`).length) return;
+  if (rows(db, `SELECT 1 AS x FROM ${BROADCAST_META} WHERE k = 'parked_once'`).length) return;
+  db.transaction(() => {
+    db.exec(`UPDATE ${BROADCAST_TARGETS} AS t SET last_error = coalesce(last_error, '') || ?, next_at = ? WHERE dead = 1 AND NOT coalesce(${PARKED_FOREIGN}, 0)`, ONCE, now);
+    db.exec(`INSERT INTO ${BROADCAST_META} (k, v) VALUES ('parked_once', '1')`);
+  });
+}
+/** Whether the target answered (`<code>: <message>`, shard.ts `drainReplicated`), and not that it could not be reached, or not take it now. */
+const answered = (err: string): boolean => /^(?!Unavailable:)\w+: /.test(err);
+
+const DUE = `((dead = 0 AND (snapshot = 1 OR EXISTS (SELECT 1 FROM ${BROADCAST_LOG} l WHERE l.seq > t.scan_seq))) OR (dead = 1 AND ${PARKED_FOREIGN}))`;
 
 /** When the drain should run next (null: nothing to deliver). */
 export function nextBroadcastAt(db: Db): number | null {
@@ -281,7 +320,7 @@ export interface BroadcastDrain {
   next: number | null;
 }
 
-type Target = { target: string; kind: string; last_seq: number; scan_seq: number; snapshot: number; attempts: number };
+type Target = { target: string; kind: string; last_seq: number; scan_seq: number; snapshot: number; attempts: number; dead: number; last_error: string | null };
 
 /** One drain turn (the source's alarm). Not reentrant: the caller runs one at a time. */
 export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, opts: BroadcastOptions): Promise<BroadcastDrain> {
@@ -303,7 +342,7 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
   const snapshots = new Map<string, { cut: number; rows: ReturnType<typeof replicatedSnapshot> }>();
   const pages = new Map<number, { cut: number; log: ReturnType<typeof rows> }>();
   const docs = new Map<number, Record<string, unknown>>();
-  const due = rows(db, `SELECT target, kind, last_seq, scan_seq, snapshot, attempts FROM ${BROADCAST_TARGETS} t WHERE ${DUE} AND next_at <= ? ORDER BY next_at LIMIT ?`, Date.now(), opts.targetsPerTurn ?? 50) as unknown as Target[];
+  const due = rows(db, `SELECT target, kind, last_seq, scan_seq, snapshot, attempts, dead, last_error FROM ${BROADCAST_TARGETS} t WHERE ${DUE} AND next_at <= ? ORDER BY dead, next_at LIMIT ?`, Date.now(), opts.targetsPerTurn ?? 50) as unknown as Target[];
 
   const decodeDoc = (seq: number, json: string): Record<string, unknown> => {
     let doc = docs.get(seq);
@@ -314,13 +353,22 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
   const fail = (t: Target, err: string) => {
     out.failed++;
     const attempts = t.attempts + 1;
+    if (t.dead) {
+      // One try, and it stays parked. Another failure (the target is down) does not replace what it is parked for, or this would be its last try.
+      let why = (t.last_error ?? "").split(LAST_TRY)[0]!;
+      // (Its one try was that of a target that could not be reached: it is still to come.)
+      if (answered(err)) why = why.replace(ONCE, "");
+      const text = foreignRefusal(err) ? err : `${why}${LAST_TRY}${err}`;
+      db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, next_at = ?, last_error = ? WHERE target = ? AND dead = 1`, attempts, Date.now() + PARKED_RETRY_MS, text, t.target);
+      return;
+    }
     if (attempts < maxAttempts) {
       db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, next_at = ?, last_error = ? WHERE target = ?`, attempts, Date.now() + Math.min(cap, base * 2 ** (attempts - 1)), err, t.target);
       return;
     }
     if (t.snapshot) {
       console.error(`ember: replicated tables: resync of ${t.target} failed ${attempts} times, parked: ${err}`);
-      db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, dead = 1, last_error = ? WHERE target = ?`, attempts, err, t.target);
+      db.exec(`UPDATE ${BROADCAST_TARGETS} SET attempts = ?, dead = 1, next_at = ?, last_error = ? WHERE target = ?`, attempts, Date.now() + (foreignRefusal(err) ? PARKED_RETRY_MS : 0), err, t.target);
       return;
     }
     // Deltas the target keeps refusing: rebuild it from the source's current rows instead.
@@ -342,9 +390,9 @@ export async function drainBroadcast(db: Db, m: Pick<SchemaManifest, "tables">, 
       const last = i + pageSize >= all.length;
       await opts.deliver(t.target, { source: REPLICATED_SOURCE, snapshot: { id, ...(i === 0 ? { first: true } : {}), rows: all.slice(i, i + pageSize), ...(last ? { end: { cut } } : {}) } });
     }
-    db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, last_seq = ?, scan_seq = ?, attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`, cut, cut, Date.now(), t.target);
+    db.exec(`UPDATE ${BROADCAST_TARGETS} SET snapshot = 0, dead = 0, last_seq = ?, scan_seq = ?, attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`, cut, cut, Date.now(), t.target);
     out.snapshots++;
-    return { ...t, snapshot: 0, attempts: 0, last_seq: cut, scan_seq: cut };
+    return { ...t, snapshot: 0, dead: 0, attempts: 0, last_seq: cut, scan_seq: cut };
   };
 
   const serve = async (t: Target) => {

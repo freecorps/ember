@@ -15,7 +15,7 @@
 // Columns are the physical layout (contracts.md): top-level scalar fields are columns (booleans 0/1, int64 as
 // TEXT), everything else is in `_json` (use json_extract("_json", '$.path')).
 
-import { validate, type GenericValidator, type Infer, type Shape } from "@freecorps/ember-values";
+import { validate, type GenericValidator, type Infer, type Shape, type ValidateOptions } from "@freecorps/ember-values";
 import { q, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 
@@ -498,7 +498,7 @@ function runTemplate(run: (c: CompiledSql) => Record<string, unknown>[], cache: 
   return run(cache.compile(strings, values));
 }
 
-export function makeSqlReader(run: (c: CompiledSql) => Record<string, unknown>[], schemaTables: Iterable<string> | SqlCache, tableOfId?: (id: string) => string | undefined): SqlReader {
+export function makeSqlReader(run: (c: CompiledSql) => Record<string, unknown>[], schemaTables: Iterable<string> | SqlCache, ids: Pick<ValidateOptions, "tableOfId" | "acceptId"> = {}): SqlReader {
   const cache = schemaTables instanceof SqlCache ? schemaTables : new SqlCache(schemaTables);
   // Built per transaction (every query and mutation has a `ctx.db.sql`): one closure, its `id` set on it directly.
   const tag = (first: unknown, ...rest: unknown[]): any => {
@@ -508,7 +508,7 @@ export function makeSqlReader(run: (c: CompiledSql) => Record<string, unknown>[]
     return (strings: TemplateStringsArray, ...values: unknown[]) =>
       runTemplate(run, cache, strings, values).map((row, i) => {
         const value = coerceRow(validator.shape, row);
-        const r = validate(validator.shape, value, { blobs: "reference", ...(tableOfId && { tableOfId }) });
+        const r = validate(validator.shape, value, { ...ids, blobs: "reference" });
         if (!r.ok) throw new EmberError("ValidationError", `ctx.db.sql: row ${i} does not match the validator: ${r.path}: ${r.message}`, { path: r.path });
         return value;
       });

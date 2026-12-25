@@ -16,6 +16,8 @@
 import { toJSONValue, v, type FieldShape, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import type { SqlDriver } from "./driver.ts";
 import { EmberError } from "./errors.ts";
+import { TABLE_SEP } from "./components.ts";
+import { convexTableNumber, mergeForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { internalMutationGeneric } from "./functions.ts";
 import { decodeRow, keyColumn, tableLayout } from "./layout.ts";
 import { canonicalJson, manifestHash, type GenericShards, type GenericTables, type SchemaDefinition, type SchemaManifest, type TableManifest } from "./schema.ts";
@@ -452,6 +454,8 @@ export const isGroupApplier = (fn: object): boolean => GROUP_APPLIERS.has(fn);
 export const REPLICA_SQL = Symbol("ember.replicaSql");
 /** @internal With it: `(fn) => T`, a part of the applier's transaction that is undone alone when it throws. */
 export const REPLICA_PART = Symbol("ember.replicaPart");
+/** @internal With it: the shard's map of foreign table numbers as this transaction sees it; given one, that is the map from now on. */
+export const REPLICA_FOREIGN = Symbol("ember.replicaForeign");
 /** @internal Flushes what the triggers of the rows written so far put in their transaction states (txn.ts), as the end of the call does. */
 export const REPLICA_FLUSH = Symbol("ember.replicaFlush");
 /** Rows after which the applier does: the size of the resync page that push sends in a call of its own (`pageSize`, runtime replicated.ts). */
@@ -499,13 +503,30 @@ function applyArgs(ctx: Record<string | symbol, unknown>, args: ReplicaApplyArgs
   const insertAs = (ctx.db as Record<symbol, unknown>)[REPLICA_INSERT] as (table: string, id: string, creationTime: number, doc: Record<string, unknown>) => void;
   const find = (table: string, id: string | number) => db.query(table).withIndex(REPLICA_ID_INDEX, (q) => q.eq("id", id)).first();
   /**
+   * A row that came with an import to its source keeps its id there, whose table number says nothing here if no import wrote to this shard
+   * (a new one). The row says it: the number is that of its table, kept in this transaction with it.
+   */
+  let foreign: ForeignIds | undefined | null = null;
+  const learn = (table: string, sid: string, number: number): void => {
+    const map = ctx[REPLICA_FOREIGN] as (next?: ForeignIds) => ForeignIds | undefined;
+    if (foreign === null) foreign = map();
+    const known = foreign?.convex?.[String(number)];
+    if (known === table) return;
+    if (known !== undefined) {
+      throw new EmberError("ValidationError", `replicaApply: ${sid} is not an id of ${table}: table number ${number} is ${known} in this shard and ${table} in ${source} (imports of two deployments?)`, { number, here: known, source: table });
+    }
+    foreign = map(mergeForeignIds(foreign, { convex: { [String(number)]: table } }).merged);
+  };
+  /**
    * A `.replicated()` row's `_id`, checked against the declared table: the applier's scope sees every table (component
    * ones included), and `get`/`replace`/`delete` resolve the table from the id, so a row naming another table's id
    * would reach that table. Refused instead (the whole batch rolls back).
    */
   const ownId = (table: string, id: string | number): string => {
     const sid = String(id);
-    if (db.normalizeId(table, sid) === null) throw new EmberError("ValidationError", `replicaApply: ${sid} is not an id of ${table}`);
+    const number = convexTableNumber(sid);
+    if (number !== undefined && !table.includes(TABLE_SEP)) learn(table, sid, number);
+    else if (db.normalizeId(table, sid) === null) throw new EmberError("ValidationError", `replicaApply: ${sid} is not an id of ${table}`);
     return sid;
   };
   // A transaction state filled over all the rows of a large group would be written out on one budget of the app's limits.

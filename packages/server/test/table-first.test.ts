@@ -222,6 +222,11 @@ describe("where else a function has a database", () => {
     expect(() => tx((db) => db.get("loans", id))).toThrow(/is not an id of loans/);
     tx((db) => db.delete("books", id));
     expect(tx((db) => db.get("books", id))).toBeNull();
-    expect(() => tx((db) => db.get("books", makeConvexId(10_002, () => 0.5)))).toThrow(/is not an id of books/);
+    // A table number this shard does not know: it has no such document, of either table (foreignIds.ts "Unknown numbers").
+    const unknown = makeConvexId(10_002, () => 0.5);
+    expect(tx((db) => [db.get("books", unknown), db.get("loans", unknown)])).toEqual([null, null]);
+    expect(() => tx((db) => db.patch("books", unknown, { title: "x" }))).toThrow(expect.objectContaining({ code: "NotFound" }));
+    engine.importer.begin({ foreignIds: { convex: { 10002: "loans" } }, tables: ["loans"] });
+    expect(() => tx((db) => db.get("books", unknown))).toThrow(/is not an id of books/);
   });
 });
