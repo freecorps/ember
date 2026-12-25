@@ -1,7 +1,7 @@
 // The XML against a parser that others wrote (saxes), whatever the pieces it comes in.
 import { SaxesParser } from "saxes";
 import { expect, it } from "vitest";
-import { attr, Xml } from "../src/xml.ts";
+import { Xml } from "../src/xml.ts";
 import { bytes } from "./make.ts";
 
 type Event = [string, string, string?];
@@ -29,7 +29,7 @@ function theirs(xml: string): Event[] {
 }
 function ours(xml: string, piece: number): Event[] {
   const out: Event[] = [];
-  const p = new Xml("x", { open: (n, a) => out.push(["open", n, listed((k) => attr(a, k))]), close: (n) => out.push(["close", n]), text: (t) => out.push(["text", t]) });
+  const p = new Xml("x", { open: (n, attr) => out.push(["open", n, listed(attr)]), close: (n) => out.push(["close", n]), text: (t) => out.push(["text", t]) });
   const all = bytes(xml);
   for (let i = 0; i < all.length; i += piece) {
     p.write(all.subarray(i, i + piece));

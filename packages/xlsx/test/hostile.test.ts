@@ -121,7 +121,7 @@ describe("XML", () => {
     ["UTF-16", sheet(utf16("<worksheet/>")), "XlsxUnsupported: XML that is not UTF-8"],
     ["UTF-16 without a mark", sheet(utf16("<worksheet/>", false)), "XlsxInvalid: its XML is damaged"],
     ["that says another encoding", sheet(`<?xml version='1.0' encoding='ISO-8859-1'?><worksheet/>`), "XlsxUnsupported: XML that is not UTF-8"],
-    ["bytes that are not UTF-8", sheet(join([bytes(`<worksheet><sheetData>${"<row/>".repeat(50_000)}`), new Uint8Array([0xc3, 0x28]), bytes("</sheetData></worksheet>")])), "XlsxInvalid: its XML is not UTF-8"],
+    ["bytes that are not UTF-8", sheet(join([bytes(`<worksheet><sheetData>${"<row/>".repeat(50_000)}`), new Uint8Array([0xc3, 0x28]), bytes("</sheetData></worksheet>")])), "XlsxUnsupported: XML that is not UTF-8"],
     ["cut", sheet(`<worksheet><sheetData>`), "XlsxInvalid: its XML ends too early"],
     ["nothing", sheet(""), "XlsxInvalid: its XML ends too early"],
     ["tags that cross", sheet(`<worksheet><sheetData></worksheet></sheetData>`), "XlsxInvalid: its XML is damaged"],
@@ -130,6 +130,10 @@ describe("XML", () => {
   ])("%s", async (_, file, is) => {
     expect(await refused(file)).toBe(is);
   });
+});
+
+it("an entity in an attribute is refused in its part's name", async () => {
+  await expect(all(sheet(`<worksheet><sheetData><row r="&no;"/></sheetData></worksheet>`))).rejects.toMatchObject({ data: { part: SHEET, reason: "its XML has an entity that is not XML's own" } });
 });
 
 describe("the source", () => {

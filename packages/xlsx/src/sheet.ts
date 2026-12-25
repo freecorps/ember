@@ -2,8 +2,8 @@
 import { Buffer } from "node:buffer";
 import { dateOf, isoDate, Shows } from "./dates.ts";
 import { invalid, tooLarge } from "./errors.ts";
-import { append, own, Text, unescape, type Strings } from "./strings.ts";
-import { attr, Xml, type Handler } from "./xml.ts";
+import { append, Text, unescape, type Strings } from "./strings.ts";
+import { own, Xml, type Attr, type Handler } from "./xml.ts";
 import type { SheetPart } from "./workbook.ts";
 
 /** `null`: empty. An error is the one the cell shows (`#N/A`), or `NoValue`: a formula whose result the file does not have. */
@@ -24,7 +24,8 @@ export interface Book {
 }
 
 const MAX_ROW = 1_048_576;
-const NUMBER = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+/** One way to match each text: with `\d+\.?\d*` a run of digits has as many as it is long, and each is tried. */
+const NUMBER = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
 
 /** A cell as most programs write it: its attributes in this order, one value and no entity in it. */
 const WHOLE = /<c r="([A-Z]{1,3}[0-9]{1,7})"(?: s="([0-9]{1,6})")?(?: t="([a-z]{1,3})")?><v>([^<&\r]{0,64})<\/v><\/c>/y;
@@ -70,7 +71,7 @@ export class SheetXml implements Handler {
     return this.rows;
   }
 
-  open(name: string, attrs: string): void {
+  open(name: string, attr: Attr): void {
     if (this.inCell) {
       if (this.inline) this.inline.open(name);
       else if (name === "v") {
@@ -80,9 +81,9 @@ export class SheetXml implements Handler {
       } else if (name === "f") this.formula = true;
       else if (name === "is") this.inline = new Text();
     } else if (this.inRow) {
-      if (name === "c") this.cell(attr(attrs, "r"), attr(attrs, "s"), attr(attrs, "t"));
+      if (name === "c") this.cell(attr("r"), attr("s"), attr("t"));
     } else if (this.data) {
-      if (name === "row") this.start(attrs);
+      if (name === "row") this.start(attr);
     } else if (name === "sheetData") {
       if (this.done) throw this.bad("it has two sets of rows");
       this.data = this.done = true;
@@ -108,8 +109,8 @@ export class SheetXml implements Handler {
     return invalid(reason, this.sheet.part.name);
   }
 
-  private start(attrs: string): void {
-    const r = attr(attrs, "r");
+  private start(attr: Attr): void {
+    const r = attr("r");
     const row = r === undefined ? this.row + 1 : Number(r);
     if (!Number.isInteger(row) || row <= this.row || row > MAX_ROW) throw this.bad("its rows are not in order");
     this.row = row;
@@ -133,8 +134,10 @@ export class SheetXml implements Handler {
     const m = WHOLE.exec(buf);
     if (!m) return 0;
     this.cell(m[1], m[2], m[3]);
-    this.value = m[4];
+    // Only these two are kept as they are.
+    this.value = m[3] === "str" || m[3] === "e" ? own(m[4]!) : m[4];
     this.finish();
+    this.value = undefined;
     return WHOLE.lastIndex;
   }
 
@@ -160,7 +163,6 @@ export class SheetXml implements Handler {
     if (type === "inlineStr" || (this.inline && value === undefined)) {
       cell = unescape(this.inline?.value ?? value ?? "");
       size += Buffer.byteLength(cell);
-      if (this.batch) cell = own(cell);
     } else if (value === undefined || (value === "" && type !== "str")) {
       if (!this.formula) return;
       cell = { error: "NoValue" };
@@ -177,12 +179,11 @@ export class SheetXml implements Handler {
     } else if (type === "str") {
       cell = unescape(value);
       size += Buffer.byteLength(cell);
-      if (this.batch) cell = own(cell);
     } else if (type === "b") {
       if (!/^(?:0|1|true|false)$/.test(value)) throw this.bad("a cell's true or false is neither");
       cell = value === "1" || value === "true";
     } else if (type === "e") {
-      cell = { error: own(unescape(value)) };
+      cell = { error: unescape(value) };
       size += Buffer.byteLength(cell.error);
     } else if (type === "d") {
       const date = isoDate(value, this.shows, this.book.from1904, this.book.dates);

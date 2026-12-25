@@ -1,16 +1,25 @@
 // The XML of a spreadsheet's parts, in pieces cut anywhere. Not all of XML: no `DOCTYPE`, so no entities of the file's own,
 // and UTF-8 alone. Names come without their prefix.
+//
+// What outlives its token is decided here, and nowhere else. A piece of a string of 13 characters or more is, to V8, a view of
+// it that keeps all of it alive, and what a token is cut from is up to 5 MiB. So every string that leaves this file is a copy
+// (`own`): a name, a text, an attribute's value. The one exception is `whole`, which gets the piece itself: what it takes out
+// of it is used before it returns, or copied there.
 import { invalid, unsupported } from "./errors.ts";
 
+/** The value of a tag's attribute, whatever its place and quotes; `prefixed`: with a namespace's prefix, whichever (`r:id`). */
+export type Attr = (name: string, prefixed?: boolean) => string | undefined;
+
 export interface Handler {
-  /** `attrs`: the tag after its name (`attr`). A tag that closes itself is followed by its `close`. */
-  open(name: string, attrs: string): void;
+  /** `attr`: of this tag, until `open` returns. A tag that closes itself is followed by its `close`. */
+  open(name: string, attr: Attr): void;
   close(name: string): void;
   /** Text between two tags, whole and decoded. */
   text(text: string): void;
   /**
-   * At a `<`, before anything else: takes an element that is whole in `buf`, in the form that programs write it, and answers
-   * where it ends; 0: not one. What it does is what the calls above would have done, for less than half of the time.
+   * At a `<` inside of the root, before anything else: takes an element that is whole in `buf`, in the form that programs write
+   * it, and answers where it ends; 0: not one. It has one level of tags in it, at most. What it does is what the calls above
+   * would have done, for less than half of the time.
    */
   whole?(buf: string, at: number): number;
 }
@@ -18,7 +27,16 @@ export interface Handler {
 /** A tag, a comment or a text longer than this is refused (a cell's text has 32,767 characters at most). */
 const MAX_TOKEN = 1 << 20;
 const MAX_DEPTH = 256;
+/** Of a tag, with its prefix. */
+const MAX_NAME = 255;
 const NAMED: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
+
+/**
+ * The same text, as a string of its own. A view can only be of a string that is one piece, so V8 makes one of the two that are
+ * joined here, and that copy is all that the result keeps. (Through UTF-8 and back it takes seven times as long. If V8 stops
+ * doing this, "memory does not follow the file" in test/work.test.ts fails.)
+ */
+export const own = (text: string): string => (text.length < 13 ? text : ` ${text}`.slice(1));
 
 /** The five entities and the numbers; what a `&` of anything else means, the file cannot say. */
 export function decode(s: string, part: string): string {
@@ -32,26 +50,60 @@ export function decode(s: string, part: string): string {
   });
 }
 
-/** The attribute `name` of a tag, whatever its place and quotes; `prefixed`: with a namespace's prefix, whichever (`r:id`). */
-export function attr(attrs: string, name: string, prefixed = false): string | undefined {
-  for (let i = 0; i < attrs.length; ) {
-    const eq = attrs.indexOf("=", i);
-    if (eq < 0) return undefined;
-    let q = eq + 1;
-    while (attrs.charCodeAt(q) <= 32) q++;
-    const quote = attrs.charCodeAt(q);
-    const end = quote === 34 ? attrs.indexOf('"', q + 1) : quote === 39 ? attrs.indexOf("'", q + 1) : -1;
-    if (end < 0) return undefined;
-    let [a, b] = [i, eq];
-    while (attrs.charCodeAt(a) <= 32) a++;
-    while (b > a && attrs.charCodeAt(b - 1) <= 32) b--;
-    if (prefixed) {
-      const colon = attrs.lastIndexOf(":", b - 1);
-      if (colon > a && b - colon - 1 === name.length && attrs.startsWith(name, colon + 1)) return decode(attrs.slice(q + 1, end), "");
-    } else if (b - a === name.length && attrs.startsWith(name, a)) return decode(attrs.slice(q + 1, end), "");
-    i = end + 1;
+/** The attributes of one tag at a time: gone over once, when the first is asked for, and never back. */
+class Attrs {
+  private text = "";
+  /** Where the name and the value of each start and end, once they are looked for: one list for all tags. */
+  private readonly found: number[] = [];
+  /** How much of it is this tag's; -1: they were not looked for yet. */
+  private n = -1;
+
+  constructor(private readonly part: string) {}
+
+  /** `text`: the tag after its name. */
+  of(text: string): Attr {
+    this.text = text;
+    this.n = -1;
+    return this.get;
   }
-  return undefined;
+
+  private readonly get: Attr = (name, prefixed = false) => {
+    const { text, found } = this;
+    if (this.n < 0) this.look();
+    for (let i = 0; i < this.n; i += 4) {
+      const [a, at] = [found[i]!, found[i + 1]! - name.length];
+      if ((prefixed ? at - 1 > a && text.charCodeAt(at - 1) === 58 : at === a) && text.startsWith(name, at)) return own(decode(text.slice(found[i + 2], found[i + 3]), this.part));
+    }
+    return undefined;
+  };
+
+  private look(): void {
+    const { text, found } = this;
+    this.n = 0;
+    for (let i = 0; i < text.length; ) {
+      // The name, from the first character to the last that is not a space.
+      let [a, b] = [-1, 0];
+      for (let c: number; (c = text.charCodeAt(i)) !== 61; i++) {
+        if (Number.isNaN(c)) return;
+        if (c <= 32) continue;
+        if (a < 0) a = i;
+        b = i + 1;
+      }
+      do i++; while (text.charCodeAt(i) <= 32);
+      const quote = text.charCodeAt(i);
+      if (quote !== 34 && quote !== 39) return;
+      const from = ++i;
+      while (i < text.length && text.charCodeAt(i) !== quote) i++;
+      if (i === text.length) return;
+      if (a >= 0) {
+        found[this.n++] = a;
+        found[this.n++] = b;
+        found[this.n++] = from;
+        found[this.n++] = i;
+      }
+      i++;
+    }
+  }
 }
 
 const local = (name: string) => name.slice(name.indexOf(":") + 1);
@@ -65,31 +117,32 @@ export class Xml {
   private at = 0;
   private seek = 0;
   private quote = 0;
-  private first = true;
   private readonly names: string[] = [];
   private seen = false;
+  private readonly attrs: Attrs;
 
-  constructor(private readonly part: string, private readonly on: Handler) {}
+  constructor(private readonly part: string, private readonly on: Handler) {
+    this.attrs = new Attrs(part);
+  }
 
   write(bytes: Uint8Array): void {
     let more: string;
     try {
       more = this.utf8.decode(bytes, { stream: true });
     } catch {
-      throw this.first ? unsupported("XML that is not UTF-8") : invalid("its XML is not UTF-8", this.part);
+      throw unsupported("XML that is not UTF-8");
     }
     // What was read before goes: it is never longer than a token.
     this.buf = this.buf.slice(this.at) + more;
     this.seek -= this.at;
     this.at = 0;
-    this.first &&= this.buf.length === 0;
   }
 
   /** Every token that is whole. False: a handler stopped it. */
   run(): boolean {
     this.paused = false;
     while (this.token()) if (this.paused) return false;
-    if (this.buf.length - this.at > MAX_TOKEN) throw invalid("its XML has a tag or a text that is too long", this.part);
+    this.fits(this.buf.length);
     return true;
   }
 
@@ -98,7 +151,7 @@ export class Xml {
     try {
       this.utf8.decode();
     } catch {
-      throw invalid("its XML is not UTF-8", this.part);
+      throw unsupported("XML that is not UTF-8");
     }
     if (this.names.length || !this.seen || this.buf.slice(this.at).trim()) throw invalid("its XML ends too early", this.part);
   }
@@ -113,11 +166,12 @@ export class Xml {
         return false;
       }
       this.next(lt);
-      if (this.names.length) this.on.text(decode(buf.slice(at, lt), this.part));
+      if (this.names.length) this.on.text(own(decode(buf.slice(at, lt), this.part)));
       else if (/\S/.test(buf.slice(at, lt))) throw invalid("its XML has text outside of its root", this.part);
       return true;
     }
-    const whole = this.on.whole?.(buf, at);
+    // (Where it could not be read tag by tag, it is not read whole.)
+    const whole = this.names.length > 0 && this.names.length + 2 <= MAX_DEPTH ? this.on.whole?.(buf, at) : 0;
     if (whole) {
       this.next(whole);
       return true;
@@ -145,11 +199,12 @@ export class Xml {
       const stop = empty ? i - 1 : i;
       let n = at + 1;
       while (n < stop && buf.charCodeAt(n) > 32) n++;
-      const name = buf.slice(at + 1, n);
+      if (n - at - 1 > MAX_NAME) throw invalid("its XML has a tag whose name is too long", this.part);
+      const name = own(buf.slice(at + 1, n));
       if (!name || (!this.names.length && this.seen)) throw invalid("its XML is damaged", this.part);
       this.seen = true;
       if (this.names.push(name) > MAX_DEPTH) throw invalid("its XML is nested too deep", this.part);
-      this.on.open(local(name), buf.slice(n, stop));
+      this.on.open(local(name), this.attrs.of(buf.slice(n, stop)));
       if (empty) this.shut(name);
     }
     return true;
@@ -174,16 +229,22 @@ export class Xml {
     }
     this.next(end + close.length);
     if (instruction) {
-      const encoding = /^<\?xml\s/.test(buf.slice(at, at + 6)) ? attr(buf.slice(at + 5, end), "encoding") : undefined;
+      const encoding = /^<\?xml\s/.test(buf.slice(at, at + 6)) ? this.attrs.of(buf.slice(at + 5, end))("encoding") : undefined;
       if (encoding !== undefined && !/^(?:utf-?8|us-ascii)$/i.test(encoding)) throw unsupported("XML that is not UTF-8");
     } else if (cdata) {
       if (!this.names.length) throw invalid("its XML has text outside of its root", this.part);
-      this.on.text(buf.slice(at + 9, end).replace(/\r\n?/g, "\n"));
+      this.on.text(own(buf.slice(at + 9, end).replace(/\r\n?/g, "\n")));
     }
     return true;
   }
 
+  /** Of a token that is whole, and of one that is not yet: the same files pass, whatever the pieces they come in. */
+  private fits(end: number): void {
+    if (end - this.at > MAX_TOKEN) throw invalid("its XML has a tag or a text that is too long", this.part);
+  }
+
   private next(at: number): void {
+    this.fits(at);
     this.at = at;
     this.seek = at;
     this.quote = 0;

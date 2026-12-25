@@ -10,6 +10,7 @@ const MAX_RAW = MAX_TEXT * 7;
 const BLOCK = 1 << 20;
 const PER_BLOCK = 1 << 16;
 const encoder = new TextEncoder();
+const NOTHING = new Uint8Array(0);
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** A text of a cell from what its XML holds: `_x000D_` is a character that XML cannot have, `_x005F_` the `_` of one that is text. */
@@ -23,8 +24,6 @@ export function append(text: string, more: string): string {
   if (text.length + more.length > MAX_RAW) throw tooLarge("text", MAX_TEXT);
   return text + more;
 }
-/** The same text, and not a piece of the file's XML that keeps all of it alive. */
-export const own = (text: string): string => (text.length < 13 ? text : decoder.decode(encoder.encode(text)));
 
 export class Strings {
   count = 0;
@@ -41,7 +40,7 @@ export class Strings {
   }
 
   add(text: string): void {
-    const b = encoder.encode(text);
+    const b = text ? encoder.encode(text) : NOTHING;
     if (this.bytes + b.length + 4 > this.max) throw tooLarge("sharedStringsBytes", this.max);
     for (let i = 0; i < b.length; ) {
       const at = this.used % BLOCK;
@@ -124,7 +123,8 @@ export function stringsHandler(strings: Strings, part: string): Handler {
       if (!root || si) return 0;
       WHOLE.lastIndex = at;
       const m = WHOLE.exec(buf);
-      if (!m) return 0;
+      // (A longer one may be a token that is refused, or many escapes: that is for the calls above to say.)
+      if (!m || m[1]!.length > MAX_RAW) return 0;
       strings.add(unescape(decode(m[1]!, part)));
       return WHOLE.lastIndex;
     },
