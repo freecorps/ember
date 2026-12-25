@@ -4,6 +4,7 @@
  * README, "TanStack Start".
  */
 import { createElement, Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { tokenEnd } from "@freecorps/ember-values/token-end";
 
 /** What is used of a Better Auth client (`createAuthClient` of `better-auth/react`). */
 export interface BetterAuthReactClient {
@@ -29,7 +30,7 @@ export interface BetterAuthToken {
 /** A token this close to its end is not given any more. */
 const MARGIN_MS = 30_000;
 
-function claimsOf(token: string): { sid?: unknown; exp?: unknown } {
+function claimsOf(token: string): { sid?: unknown; exp?: unknown; iat?: unknown } {
   try {
     return JSON.parse(atob(token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))) as object;
   } catch {
@@ -37,7 +38,19 @@ function claimsOf(token: string): { sid?: unknown; exp?: unknown } {
   }
 }
 const statusOf = (error: unknown) => (error as { status?: unknown } | null | undefined)?.status;
-const lasts = (token: string) => Number(claimsOf(token).exp) * 1000 - MARGIN_MS > Date.now();
+/** A token as it is held: `end` is when it ends on this device's clock, which may be wrong (`tokenEnd`, #819). */
+interface Held {
+  turn: number;
+  call: number;
+  token: string;
+  end: number | null;
+}
+const endOf = (token: string, last?: Held | undefined) => tokenEnd(claimsOf(token), MARGIN_MS, last && { token: claimsOf(last.token), end: last.end });
+/** The page's token may be from a while ago: with a clock that is not what its times say, nobody knows how much of it is left. */
+const ofPage = (token: string): Held | undefined => {
+  const end = endOf(token);
+  return end === Number(claimsOf(token).exp) * 1000 ? { turn: 0, call: 0, token, end } : undefined;
+};
 
 /** What a token is made of, without the times that every use of the session moves. */
 const TIMES = new Set(["createdAt", "updatedAt", "expiresAt", "token"]);
@@ -49,7 +62,7 @@ const started = new WeakSet<object>();
 /** `initialToken`: what `getToken()` gave the page on the server. Read once, by the first component that uses it. */
 export function useBetterAuthToken(authClient: BetterAuthReactClient, initialToken?: string | null): BetterAuthToken {
   const { data, isPending, isRefetching, error } = authClient.useSession();
-  const [first, setFirst] = useState(() => (initialToken && !started.has(authClient) ? { token: initialToken, sid: claimsOf(initialToken).sid } : undefined));
+  const [first, setFirst] = useState(() => (initialToken && !started.has(authClient) ? { held: ofPage(initialToken), sid: claimsOf(initialToken).sid } : undefined));
   useEffect(() => void started.add(authClient), [authClient]);
 
   const session = data?.session as { id?: unknown } | null | undefined;
@@ -85,7 +98,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
     if (session && error && statusOf(error) !== 401) setNow((n) => ({ ...n, turn: n.turn + 1 }));
   }, [data, error, isRefetching]);
 
-  const held = useRef(first && { turn: 0, call: 0, token: first.token });
+  const held = useRef(first?.held);
   const calls = useRef(0);
   const asked = useRef<{ turn: number; fresh: boolean; token: Promise<string | null> } | undefined>(undefined);
   const fetchToken = useCallback(
@@ -95,7 +108,8 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
         const { sid } = claimsOf(token);
         return sid === undefined || now.sid === undefined || sid === now.sid;
       };
-      if (!fresh && held.current?.turn === mine && ours(held.current.token) && lasts(held.current.token)) return held.current.token;
+      const kept = held.current;
+      if (!fresh && kept?.turn === mine && ours(kept.token) && kept.end !== null && kept.end - MARGIN_MS > Date.now()) return kept.token;
       if (asked.current?.turn === mine && (asked.current.fresh || !fresh)) return asked.current.token;
       const call = ++calls.current;
       // (`disableCookieCache`: made now, from the session as it is; Ember's Worker answers no such call by itself.)
@@ -111,7 +125,7 @@ export function useBetterAuthToken(authClient: BetterAuthReactClient, initialTok
             throw new Error("auth: /token answered for another session");
           }
           // (Not over the answer of a later call.)
-          if (!held.current || held.current.call < call) held.current = { turn: mine, call, token: got };
+          if (!held.current || held.current.call < call) held.current = { turn: mine, call, token: got, end: endOf(got, held.current) };
           return got;
         }
         const status = statusOf(error);
