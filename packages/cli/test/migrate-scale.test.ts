@@ -303,4 +303,26 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
   });
+  // (Two ways at each step: a function that is made was put down once for each way that leads to it.)
+  it("grows with the steps by which a function is handed on, not with the ways through them", () => {
+    const steps = (n: number) => `import { action, mutation } from "./_generated/server"; const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+type Shelf = { at: number };
+const m0 = (s: Shelf) => () => { s.at += 1; };
+${Array.from({ length: n }, (_, i) => `const m${i + 1} = (s: Shelf) => (s.at ? m${i}(s) : m${i}(s));`).join("\n")}
+const kick = (shelf: Shelf) => { const own = { go: m${n}(shelf) }; own.go(); };
+export const run = action({ args: {}, handler: async () => {
+  const shelf = { at: 1 };
+  kick(shelf);
+  const key = await hash("t");
+  return key + shelf.at;
+} });
+`;
+    const [small, large] = [20, 80].map((n) => workOf({ "a.ts": steps(n) }, 2_000_000)) as [Work, Work];
+    expect([small, large].map((w) => w.manual.length)).toEqual([1, 1]);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+    expect(large.types / small.types).toBeLessThan(5);
+  });
 });

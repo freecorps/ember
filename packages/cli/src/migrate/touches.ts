@@ -53,6 +53,10 @@ export interface Touches {
 }
 /** A function, a constructor or an accessor. */
 type Runs = FnNode | ts.ConstructorDeclaration | ts.AccessorDeclaration;
+/** The functions that are made and given back, each once, with all that is known of how it is given. */
+type Makes = ReadonlyMap<Runs, Given>;
+const NONE_MADE: Makes = new Map();
+const putMade = (to: Map<Runs, Given>, f: Runs, given: Given): unknown => to.set(f, allGiven([to.get(f), given])!);
 type Made = ts.CallExpression | ts.NewExpression;
 /** What runs a function by a value: a call, `new Desk(...)`, or ``lines`...` ``. */
 type Called = Made | ts.TaggedTemplateExpression;
@@ -650,14 +654,14 @@ export class Database {
     // (`ids.map(async (id) => ...)`: whether what an async one gives is waited for is asked of the call.)
     const add = (f: Runs): unknown => f.body && !(isFnNode(f) && isAsync(f) && called.has(f.body)) && out.add(f.body);
     // (`{ get: () => () => mark(shelf) }`: who runs the one that is not known has what it gives, too. Of one that a call is given: `madeByCall`.)
-    const addMade = (f: Runs): void => (f.body ? this.madeIn(f.body) : []).forEach(({ f: g }) => void (g.body && !out.has(g.body) && (add(g), addMade(g))));
+    const addMade = (f: Runs): void => f.body && this.madeIn(f.body).forEach((_, g) => void (g.body && !out.has(g.body) && (add(g), addMade(g))));
     const visit = (x: ts.Node): void => {
       if (ts.isTypeNode(x) || over.has(x)) return;
       if (isRuns(x)) return void ((this.uses.of(x) && !isCallee(x)) || (add(x), ts.isCallExpression(outerOf(x).parent) || addMade(x)));
       if (ts.isPropertyDeclaration(x) && x.initializer) out.add(x.initializer);
       for (const b of this.unnamedAt(x)) out.add(b);
-      const made = ts.isCallExpression(x) ? this.madeByCall(x) : [];
-      if (made.length && !this.uses.of(x, allGiven(made.map((y) => y.given)))) for (const { f } of made) add(f);
+      const made = ts.isCallExpression(x) ? this.madeByCall(x) : NONE_MADE;
+      if (made.size && !this.uses.of(x, allGiven([...made.values()]))) for (const f of made.keys()) add(f);
       ts.forEachChild(x, visit);
     };
     visit(n);
@@ -666,28 +670,30 @@ export class Database {
   }
   private readonly loose = new Map<ts.Node, readonly ts.Node[]>();
   /** The functions that the call `x` makes and gives, by itself or in an object. */
-  private madeByCall(x: ts.CallExpression): ReadonlyArray<{ f: Runs; given: Given }> {
+  private madeByCall(x: ts.CallExpression): Makes {
     // (`ids.map((id) => () => load(id))`)
     const given = this.targets(x.expression) ? [] : x.arguments.map((e): ts.Node => skipOuter(e)).filter(isFnNode);
-    return [...this.runner(x).fs, ...given].flatMap((f) => (f.body ? this.madeIn(f.body) : []));
+    const out = new Map<Runs, Given>();
+    for (const f of [...this.runner(x).fs, ...given]) if (f.body) this.madeIn(f.body).forEach((by, g) => putMade(out, g, by));
+    return out;
   }
-  private madeIn(body: ts.Node): ReadonlyArray<{ f: Runs; given: Given }> {
+  private madeIn(body: ts.Node): Makes {
     const hit = this.madeThere.get(body);
     if (hit) return hit;
-    const out: Array<{ f: Runs; given: Given }> = [];
+    const out = new Map<Runs, Given>();
     this.madeThere.set(body, out);
     const visit = (x: ts.Node): void => {
       const of = isRuns(x) ? this.uses.of(x)?.gives : undefined;
-      if (isRuns(x)) return void (of && out.push({ f: x, given: of }));
-      const made = ts.isCallExpression(x) ? this.madeByCall(x) : [];
-      const given = made.length ? this.uses.of(x, allGiven(made.map((y) => y.given)))?.gives : undefined;
-      if (given) out.push(...made.map(({ f }) => ({ f, given })));
+      if (isRuns(x)) return void (of && putMade(out, x, of));
+      const made = ts.isCallExpression(x) ? this.madeByCall(x) : NONE_MADE;
+      const given = made.size ? this.uses.of(x, allGiven([...made.values()]))?.gives : undefined;
+      if (given) for (const f of made.keys()) putMade(out, f, given);
       ts.forEachChild(x, visit);
     };
     visit(body);
     return out;
   }
-  private readonly madeThere = new Map<ts.Node, ReadonlyArray<{ f: Runs; given: Given }>>();
+  private readonly madeThere = new Map<ts.Node, Makes>();
   /** `value.bind(box)`, of an `any`: it only makes a function. Where the app has a `bind` too, of what is asked to be one. */
   private isBind(callee: ts.Expression): boolean {
     if (memberName(callee) !== "bind") return false;
