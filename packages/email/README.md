@@ -271,7 +271,7 @@ anything is stored**. `{ sealed: false }` is the app's explicit "this mailbox is
 mail and attachments when enabled, take the ordinary storage path. `null` ("no key") is plaintext too, unless the
 install sets `requireSealed: true`: then it is refused, so a mailbox whose key row is missing (or a lookup that
 wrongly answered `null`) never lands in clear, and a mixed install names its plaintext mailboxes with
-`{ sealed: false }`. A key query that throws, an answer of another shape, and a returned key whose sealing fails (no
+`{ sealed: false }`. A key query that throws, an answer of another shape (`sealed: false` in a row that has a field of a key too), and a returned key whose sealing fails (no
 sealer, no files bucket, a sealer error) all reject the message ("Mailbox unavailable"), never stored in clear. So does
 a `null` that nobody wrote: when the key query, or a query that it calls, ends with no `return`, its `null` is taken for a
 mistake (`const k = ctx.runQuery(internal.keys.find, a); if (!k) return null;` with a `find` that falls off its end). For
