@@ -188,6 +188,7 @@ export { deepFreeze } from "./deep-freeze.ts";
 export { runAll } from "./run-all.ts";
 export { sha256, sha256Hex } from "./sha256.ts";
 export { stableHash, partitionOf } from "./hash.ts";
+export { isRuntimeFunction } from "./runtime-names.ts";
 export {
   bucketOf,
   wellFormed,

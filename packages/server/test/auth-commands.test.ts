@@ -339,6 +339,7 @@ describe("the row (§4.1)", () => {
     expect(call({ model: "organization", op: "update", where: [{ field: "id", value: "o" }], data: { name: "x" }, opts: { onComplete: "c:publicDone" } })).toThrow(/must be an internal mutation/);
     expect(call({ model: "organization", op: "update", where: [{ field: "id", value: "o" }], data: { name: "x" }, opts: { onComplete: "c:aQuery" } })).toThrow(/must be an internal mutation/);
     expect(call({ model: "organization", op: "update", where: [{ field: "id", value: "o" }], data: { name: "x" }, opts: { onComplete: "c:nope" } })).toThrow(/not a function of this app/);
+    expect(call({ model: "organization", op: "update", where: [{ field: "id", value: "o" }], data: { name: "x" }, opts: { onComplete: "_ember:replicaApply" } })).toThrow(/is one of Ember's own functions/);
     expect(call({ model: "organization", op: "update", where: [{ field: "id", value: "o" }], data: { name: "x" }, opts: { key: "k".repeat(129) } })).toThrow(/opts.key/);
     expect(call({ model: "user", op: "create", data: { id: "mine", email: "a@example.test" } })).toThrow(/draws its row's id/);
     expect(call({ model: "user", op: "update", where: [], data: { name: "x" } })).toThrow(/needs a where/);

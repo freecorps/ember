@@ -3,6 +3,7 @@
 // dispatches them to their shard.
 
 import { getFunctionName, type OptionalRestArgs, type SchedulableReference } from "./functions.ts";
+import { isRuntimeFunction, runtimeFunctionError } from "./runtime-names.ts";
 
 export interface CronDef {
   /** Unique, stable name (used for locking and dedup). */
@@ -110,6 +111,24 @@ export function cronList(x: unknown): CronDef[] {
   if (Array.isArray(x)) return [...x];
   if (typeof x === "object" && Array.isArray((x as { jobs?: unknown }).jobs)) return [...(x as { jobs: CronDef[] }).jobs];
   throw new Error("crons.ts must `export default` cronJobs() or an array of { name, schedule, shard, fn }");
+}
+
+/** The app's crons (`cronList`): none names one of the runtime's own functions. (An entry whose function has no name is codegen's to refuse.) */
+export function appCrons(x: unknown): CronDef[] {
+  const list = cronList(x);
+  for (const c of list as Array<CronDef | null | undefined>) {
+    const name = c?.fn ? nameOrNull(c.fn) : null;
+    if (name !== null && isRuntimeFunction(name)) throw new Error(`cron "${c!.name}": ${runtimeFunctionError(name).message}`);
+  }
+  return list;
+}
+
+function nameOrNull(fn: CronDef["fn"]): string | null {
+  try {
+    return getFunctionName(fn as never);
+  } catch {
+    return null;
+  }
 }
 
 /** Function name of a cron's `fn` (reference or string). */

@@ -28,6 +28,7 @@ import {
   directoryReader,
   jobFailedNotice,
   makeId,
+  isRuntimeFunction,
   resolveReference,
   scopesOf,
   splitFunctionName,
@@ -470,7 +471,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   /** A reference as an action in `scope` names it (own scope, a direct child's public function, a handle). */
   const resolve = (scope: readonly string[], ref: unknown): string => {
     const r = resolveReference(scope, ref as AnyFunctionReference | string);
-    if (r.via === "child") checkAccess(fns, r);
+    if (r.via === "child" || isRuntimeFunction(r.name)) checkAccess(fns, r);
     return r.name;
   };
   const drivers = new Map<string, ReturnType<typeof createNodeSqliteDriver>>();

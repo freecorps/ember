@@ -476,7 +476,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
   checkDueHandlers(composed.schema.manifest.tables, functions);
   // Component crons (hooks) are composed with absolute function names; they run like the app's.
   const crons = [...loaded.crons, ...composed.crons].map((c, i) => {
-    const cron = c as Record<string | symbol, unknown>;
+    const cron = (c ?? {}) as Record<string | symbol, unknown>;
     const fnRef = cron.fn as unknown;
     const fn = typeof fnRef === "string" ? fnRef : (fnRef as Record<symbol, unknown> | undefined)?.[Symbol.for("ember.functionName")];
     if (typeof cron.name !== "string" || typeof cron.schedule !== "string" || typeof cron.shard !== "string" || typeof fn !== "string")

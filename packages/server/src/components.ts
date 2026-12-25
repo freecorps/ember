@@ -14,6 +14,7 @@
 
 import { toJSONValue, v, validate, type GenericValidator, type Infer, type ObjectShape, type ObjectType, type PropertyValidators, type Shape, type Validator, type Visibility } from "@freecorps/ember-values";
 import { EmberError, type FunctionErrorHandler } from "./errors.ts";
+import { isRuntimeFunction, runtimeFunctionError } from "./runtime-names.ts";
 import { checkLimits, type Limits } from "./limits.ts";
 import { idPrefix } from "./ids.ts";
 import {
@@ -793,13 +794,14 @@ export function scopesOf(schema: { manifest: SchemaManifest; componentConfigs?: 
 }
 
 /**
- * Checks that `name`, called from scope `from` through `via`, may run: a child's function must be public.
+ * Checks that `name`, called from scope `from` through `via`, may run: a child's function must be public, and none is the runtime's.
  * Returns the registered function.
  */
 export function checkAccess(
   fns: ReadonlyMap<string, AnyRegisteredFunction | RegisteredHttpAction>,
   r: ResolvedRef,
 ): AnyRegisteredFunction | RegisteredHttpAction {
+  if (isRuntimeFunction(r.name)) throw runtimeFunctionError(r.name);
   const f = fns.get(r.name);
   if (!f || (r.via === "child" && f.type !== "httpAction" && f.visibility !== "public")) {
     throw new EmberError("FunctionNotFound", `Function ${r.name} not found`);
@@ -903,6 +905,10 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
   const dashboards: DashboardManifest[] = [];
   const jobFailed = new Map<string, string>();
   if (input.app?.dashboard !== undefined) dashboards.push({ key: "", component: null, ...mountDashboard(resolveDashboard(input.app.dashboard, appFns, "defineApp", "app", input.http?.routes ?? []), "/") });
+  // (A component's `.due()` names a function of its own: `rewriteComponentDue`.)
+  for (const [t, { due }] of Object.entries(input.schema.manifest.tables)) {
+    for (const d of due ?? []) if (isRuntimeFunction(d.fn)) throw new Error(`Table ${t}: index ${d.index}: .due(): ${runtimeFunctionError(d.fn).message}`);
+  }
   const installed = input.app?.components ?? [];
   if (!installed.length) return { schema: input.schema, functions, routes, configs, crons, queues, email, dashboards, jobFailed };
 
