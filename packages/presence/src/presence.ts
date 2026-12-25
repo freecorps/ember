@@ -12,6 +12,7 @@
 
 import type { Channel, ChannelMember, ChannelMessage, ChannelOptions, ChannelStatus } from "@freecorps/ember-client";
 import type { DefaultCursor, PresenceMessage } from "./channel.ts";
+import { sendable } from "./sendable.ts";
 
 /** What `Presence` needs of the client (an `EmberClient`). */
 export interface ChannelSource {
@@ -156,6 +157,7 @@ export class Presence<S = unknown, C = DefaultCursor> {
   /** Move this cursor (null: it left the surface). Throttled: at most one message per `cursorThrottleMs`, the last position always goes. */
   moveCursor(at: C | null): void {
     if (this.closed) return;
+    sendable(at, "cursor");
     this.cursorAt = at;
     if (this.cursorTimer) return;
     const wait = this.cursorSentAt + this.opts.cursorThrottleMs - Date.now();

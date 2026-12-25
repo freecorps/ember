@@ -10,6 +10,7 @@ import { elapse, hubLoadTracker, settled, until, useRealTime, useSimulatedTime }
 import { FakeBrowser, FakeFunctionError, type FakeTab } from "../src/testing.ts";
 import { multiTabSupported, unsafeRef, type EmberClientOptions, type QueryReference, type QuerySnapshot } from "../src/index.ts";
 import { createMultiTab, multiTab, socketIdentityKey, type LockManagerLike, type MultiTabOptions } from "../src/multitab.ts";
+import { encodeJson } from "@freecorps/ember-values";
 import { MemoryPendingStorage } from "../src/storage.ts";
 import { PROTOCOL_VERSION } from "../src/protocol.ts";
 import type { WebSocketConstructor } from "../src/client.ts";
@@ -539,6 +540,34 @@ describe("multiTab: tabs share one subscription per query", () => {
     const fb = watch(b.client, flaky);
     await until(() => fb.seen.at(-1)?.status === "success");
     expect(fb.value()).toBe("up");
+  });
+
+  it("a diff after an error of the shared subscription: every tab asks for the whole value, and a tab that comes later gets the right one", async () => {
+    const browser = new FakeBrowser();
+    const server = messagesServer({ batch: true, ident: true, queries: docQueries });
+    const a = tabClient(browser, server);
+    await until(() => a.client.tabRole === "leader");
+    const [b, c] = [tabClient(browser, server), tabClient(browser, server)];
+    await until(() => b.client.tabRole === "follower" && c.client.tabRole === "follower");
+    const [wa, wb] = [a, b].map((t) => watch(t.client, docs, { channel: "g" })) as [ReturnType<typeof watch>, ReturnType<typeof watch>];
+    await until(() => wa.ok() && wb.ok());
+    server.mutateDirect(SHARD, "messages:send", { channel: "g", body: "1" });
+    await until(() => [wa, wb].every((w) => bodies(w.value()).join() === "1"));
+    const [ws] = shardSockets(server);
+    // The shard failed it on this write, and has forgotten that since (a hibernation): it diffs from the current value.
+    ws!.hold();
+    server.mutateDirect(SHARD, "messages:send", { channel: "g", body: "2" });
+    await until(() => ws!.held!.length > 0);
+    ws!.held!.splice(0, ws!.held!.length, encodeJson({ t: "err", code: "internal", message: "internal error", qid: (sentOf(ws!, "sub")[0] as { qid: string }).qid }));
+    ws!.release();
+    await until(() => [wa, wb].every((w) => w.seen.at(-1)?.status === "error"));
+    server.mutateDirect(SHARD, "messages:send", { channel: "g", body: "3" });
+    const wc = watch(c.client, docs, { channel: "g" });
+    await until(() => [wa, wb, wc].every((w) => w.ok() && bodies(w.value()).join() === "1,2,3"));
+    server.mutateDirect(SHARD, "messages:send", { channel: "g", body: "4" });
+    await until(() => [wa, wb, wc].every((w) => bodies(w.value()).join() === "1,2,3,4"));
+    // Never a list with a hole.
+    for (const w of [wa, wb, wc]) for (const x of w.seen) if (x.value) expect("1,2,3,4").toMatch(new RegExp(`^${bodies(x.value).join()}`));
   });
 
   it("after a leader handover each tab resumes: one sub with resume; the other tab's resume is answered unchanged by the leader", async () => {

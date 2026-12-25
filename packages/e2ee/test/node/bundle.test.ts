@@ -82,6 +82,8 @@ async function bundle(entry: string) {
  *   -> 13.5 KiB (1.1% left, 0.1% with the 1%). An app without such a field does not load /blobs.
  *   Its bodies in the data migrations: /migrations 75 480 B (sealing and opening them, batches cut by what they send, that wait while R2 is behind), past 72 KiB ->
  *   75 KiB (0.7% left with the 1%); it runs on the operator's machine. In `.ember-backup`: /backup 57 780 B, its ceiling stays.
+ * #691 (the encoders refuse what JSON would make `{}` of, by name): /offline 13 766 B, past 13.5 KiB with the 1% -> 13.6 KiB
+ *   (1.2% left, 0.2% with the 1%). /custody 67 396 B and /client 64 317 B stay under theirs.
  */
 const KiB = 1024;
 /** This machine's gzip size as CI would measure it, nearly. */
@@ -104,7 +106,7 @@ const CEILINGS = {
   multitab: 41 * KiB,
   migrations: 75 * KiB,
   blindIndex: 14.5 * KiB,
-  offline: 13.5 * KiB,
+  offline: 13.6 * KiB,
   search: 31 * KiB,
   searchWorker: 22.5 * KiB,
   files: 22.5 * KiB,

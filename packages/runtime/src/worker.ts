@@ -484,7 +484,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       const refused = await (stub(env, shard) as unknown as { checkIdentity(shard: string, identity: Identity): Promise<{ code: string; message: string } | null> }).checkIdentity(shard, identity);
       if (refused) return { ok: false as const, error: refused };
     }
-    return actions(env).run(fn, args, shard, identity, { internal: true });
+    return actions(env).run(fn, args, shard, identity, { internal: true, asJson: true });
   };
   const storageDeps = (env: EmberEnv): StorageDeps => ({ env, checkShard, rpc: (shard) => stub(env, shard) as unknown as FileRpc, ...(basePath ? { basePath } : {}) });
   /** Whether `pathname` is under the mount point (always, without one). */
@@ -1087,7 +1087,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           // An unknown or invalid call fails here, before the shard is asked about the identity: it wakes no DO.
           const ready = runner.prepare(fnName, args);
           if (!ready.ok) {
-            const out = await runner.run(fnName, args, shard, identity ?? null);
+            const out = await runner.run(fnName, args, shard, identity ?? null, { asJson: true });
             return out.ok ? json({ ok: true, value: out.value }) : json(out, 400);
           }
           // The shard may hold this identity as revoked (`revokeSockets`): the action never starts with it.
@@ -1097,7 +1097,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             if (refused) return json({ ok: false, error: { code: refused.code, message: refused.message, ...(refused.revoked === true ? { revoked: true } : {}) } }, 401);
             reached(shard);
           }
-          const out = await runner.run(fnName, ready.args, shard, identity ?? null, { prepared: true });
+          const out = await runner.run(fnName, ready.args, shard, identity ?? null, { prepared: true, asJson: true });
           return out.ok ? json({ ok: true, value: out.value }) : json(out, 400);
         }
 
