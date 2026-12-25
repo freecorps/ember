@@ -207,7 +207,8 @@ async function revalidate(e2ee: E2eeClient, inner: PendingStorage, records: Pend
       else taken.set(doc, callOf(r));
     } catch {
       // Not stored: the record on disk is still the old one, so the old one goes (the server's guard refuses it if it
-      // is still stale, and `e2eeRestoredMutations` seals it again). Never lost, never sent unstored.
+      // is still stale, and `e2eeRestoredMutations` seals it again). Never lost, never sent unstored. The later ones wait for it.
+      left.add(doc);
       out.push(r);
     }
   }

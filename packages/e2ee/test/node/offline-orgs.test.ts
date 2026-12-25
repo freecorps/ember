@@ -540,6 +540,19 @@ for (const now of ["finished", "parked", "sealed again"] as const) {
   });
 }
 
+it("the first of two edits cannot be stored back when it is sealed again at the start: the second one waits for it", async () => {
+  const t = await edits(2);
+  let n = 0;
+  const beforePut = (r: PendingMutationRecord) => {
+    if (r.mid === "m1" && !n++) throw new Error("quota");
+  };
+  const a = await t.boot(t.acme, { beforePut });
+  await until(() => a.told.length >= 1 && t.ran.length === 2);
+  await settle();
+  expect([n > 0, await t.bodies(), t.left()]).toEqual([true, ["edit 1", "edit 2"], []]);
+  a.c.close();
+});
+
 it("the mark cannot be written: sent only once the copy is gone; neither: not sent, and the next start sends it", async () => {
   for (const removes of [true, false]) {
     const t = await edits(1);
