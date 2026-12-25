@@ -82,6 +82,8 @@ export type DOSqliteAdapterConfig = {
    * id is given twice (`idFloor`, and `jwksRowidFloor` for a kid that an emergency rotation deleted, #217).
    */
   rowidFloor?: (table: string) => number | null;
+  /** What a `create` waits for (the Auth DO: until its boot can answer `rowidFloor`); undefined: nothing. */
+  ready?: () => Promise<void> | undefined;
   /**
    * The Auth DO's placement at N > 1 (`shards/placement.ts`, #217 c1); absent: none of it. `generateId` is the
    * factory's `customIdGenerator`, so Better Auth's options keep no `advanced.database.generateId` and its paths gated
@@ -483,6 +485,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
 
         const methods: CustomAdapter = {
           async create({ model, data }) {
+            const ready = config.ready?.();
+            if (ready) await ready;
             const entries = Object.entries(data as Record<string, unknown>).filter(([, v]) => v !== undefined);
             // A `jwks` key with a text id gets the table's lowest rowid (#298): a version before #298 (a rollback) reads
             // the first `defaultFindManyLimit` rows (100 by default) by rowid, so it finds the newest key minted here.

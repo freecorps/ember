@@ -793,6 +793,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** #507: `AUTH_FIELDS`, and the error it rejects with once it did. */
     #fields: Promise<void> | null = null;
     #fieldHidden: Error | null = null;
+    /**
+     * With integer ids, until the boot has them ready (`#idFloors`): `betterAuth()` runs the plugins' `init` from the
+     * constructor on, and what one creates waits for it. The boot waits for Better Auth's context nowhere before that.
+     */
+    #floors: { up: Promise<void>; open(): void; fail(e: unknown): void } | null = null;
 
     // #217 c6d: once the boot refused (`AuthShardsChanged`), every method serves nothing but the status, and the alarm
     // does nothing (no retry).
@@ -829,7 +834,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       this.#placement = placement;
       // While the feed is served, the outermost transaction records its safe point (§3.2) as it opens, and drops it
       // once it has committed or rolled back.
-      const transaction: SqlExecutor["transaction"] = (fn) => {
+      const transaction: SqlExecutor["transaction"] = async (fn) => {
+        // Outside the transaction: the boot has its own (`#floors`).
+        if (this.#floors) await this.#floors.up;
         if (!this.#serving) return ctx.storage.transaction(() => fn(executor));
         let open: { h: number; t: number } | undefined;
         const run = ctx.storage.transaction(() => {
@@ -938,6 +945,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // calls it, through the adapter `betterAuth()` builds below, so it is set by then; were it not, the note is skipped
       // (a skipped note only keeps the front or the mark where they were, which keeps rows, never loses one).
       let jwksTable: JwksNames | null = null;
+      /** With integer ids: the model of each physical table (`idFloor`). */
+      let models: Map<string, string> | null = null;
       this.options = resolveAuthOptions(config, {
         project: settings.project,
         secret: baseSecretOf(settings, env),
@@ -953,9 +962,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           },
           rowidFloor: (table) => {
             const n = jwksTable;
-            const floors = [n && table === n.table ? jwksRowidFloor(this.#db.sql, n) : null, usesNumericIds(this.options) ? idFloor(this.#db.sql, table) : null];
+            const model = models?.get(table);
+            const floors = [n && table === n.table ? jwksRowidFloor(this.#db.sql, n) : null, model === undefined ? null : idFloor(this.#db.sql, model)];
             return floors.reduce((a, b) => (a === null ? b : Math.max(a, b ?? 0)));
           },
+          ready: () => this.#floors?.up,
           ...(placement ? { placement } : {}),
           // Read when a write runs, after the directory exists (it needs the resolved options' tables).
           ...(placement ? { directory: { keyColumns: (t: string) => this.#dir().keyColumns(t), prepareWrite: (t: string, row: Record<string, unknown>, prev?: Record<string, unknown>, o?: { inTransaction?: boolean }) => this.#dir().prepareWrite(t, row, prev, o) } } : {}),
@@ -989,6 +1000,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           : {}),
       });
       jwksTable = jwksNames(this.options);
+      if (usesNumericIds(this.options)) {
+        models = new Map(tableSpecs(this.options).map((t) => [t.name, t.key]));
+        let open!: () => void;
+        let fail!: (e: unknown) => void;
+        const up = new Promise<void>((resolve, reject) => ([open, fail] = [resolve, reject]));
+        up.catch(() => undefined);
+        this.#floors = { up, open, fail };
+      }
       if (sessionSub && this.#shard !== null) this.#sessionSource = sessionSource({ sql: this.#db.sql, options: this.options, sub: sessionSub, self: this.#shard ?? 0 });
       if (layout && typeof self === "number") {
         this.#directory = createDirectory({
@@ -1281,7 +1300,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const b = await checkBootRecord(this.#db.sql, { n: layout?.n ?? 1, k: this.#shard, ...(layout?.locationHint ? { h: layout.locationHint } : {}), placeKey: () => placeKeyIn(layout!, getEnv()), deployed: deployedMismatch(layout, getEnv()), ...zero });
       this.#bootRecord = b.record;
       this.#stop = b.refused === null ? null : { why: b.refused };
-      if (this.#stop) return console.error(`ember: auth ${shardsChanged(this.#stop.why).message}`);
+      if (this.#stop) {
+        this.#floors?.fail(shardsChanged(this.#stop.why));
+        return console.error(`ember: auth ${shardsChanged(this.#stop.why).message}`);
+      }
       this.#refresh = refreshSettingsOf(settings, config, this.options);
       this.#body = this.#refresh?.getSession ? { hidden: new Set(outputSchemaOf(this.options)[2]) } : null;
       // Q12 against Better Auth's resolved options (a plugin's `init`): decided in #358's one read (`#tokenServed`),
@@ -1308,8 +1330,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         }
       }
       // Auth shards (#217 c5a1, §6.2): the N > 1 DDL, without the organization tier's user references.
-      await this.migrate(layout ? { shards: true } : {});
-      if (usesNumericIds(this.options)) await this.#idFloors();
+      try {
+        await this.migrate(layout ? { shards: true } : {});
+        if (usesNumericIds(this.options)) await this.#idFloors();
+        this.#floors?.open();
+        this.#floors = null;
+      } catch (e) {
+        this.#floors?.fail(e);
+        throw e;
+      }
       // A table `migrate()` dropped (its `destructive` rebuild: DROP + CREATE, no copy) took its rows without a feed row
       // and its triggers with it: a real gap too (b2, m2). Trigger bodies it made stale (an added column) are not one.
       if (ddl && !gap) {
@@ -1379,13 +1408,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** An integer id is never given twice (`id-floor.ts`): the floors, before the object numbers a row. */
     async #idFloors(): Promise<void> {
       const { sql, transaction } = this.#db;
-      let generation: string | null = null;
+      let field: string | null = null;
       try {
-        generation = /^([0-9a-f]+)-/i.exec(await this.ctx.storage.getCurrentBookmark())?.[1] ?? null;
+        field = /^([0-9a-f]+)-/i.exec(await this.ctx.storage.getCurrentBookmark())?.[1] ?? null;
       } catch {
-        // As when it changed, unless it could not be read last time either.
+        // `null`: it cannot be read (`stepsOf`).
       }
-      const skipped = transaction(() => bootIdFloors(sql, this.options, triggersCurrent(sql, idFloorDDL(this.options)), generation));
+      const skipped = transaction(() => bootIdFloors(sql, this.options, triggersCurrent(sql, idFloorDDL(this.options)), field));
       if (skipped) console.warn("ember: auth: this object may have been restored to an earlier time, so its integer ids go on after a gap: none that was given since is given again");
     }
 

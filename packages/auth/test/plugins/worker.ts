@@ -217,8 +217,9 @@ export class TenantOneAuth extends tenantOne.Auth {
     return tenantHooks.apply ? tenantHooks.apply({ run, abort: () => this.ctx.abort("test: the Auth DO crashes") }) : run();
   }
 }
-/** The same with integer ids, which Better Auth converts (`Number`) on their way to SQLite. */
-export const tenantSerial = emberAuth({ ...tenantOptions, advanced: { database: { generateId: "serial" } } } as never, { project: "plug-tenant", binding: "AUTH_TENANT_SERIAL" });
+/** The same with integer ids, which Better Auth converts (`Number`) on their way to SQLite; `serialInit.run`: what a plugin does in its `init`. */
+export const serialInit: { run?: (ctx: { adapter: never }) => Promise<void> } = {};
+export const tenantSerial = emberAuth({ ...tenantOptions, plugins: [...tenantOptions.plugins, { id: "serial-init", init: async (ctx: { adapter: never }) => serialInit.run?.(ctx) }], advanced: { database: { generateId: "serial" } } } as never, { project: "plug-tenant", binding: "AUTH_TENANT_SERIAL" });
 /** The first field of the bookmark that a boot of the object of this name reads (`null`: it cannot be read); the platform's own without an entry. */
 export const generations = new Map<string, string | null>();
 export class TenantSerialAuth extends tenantSerial.Auth {

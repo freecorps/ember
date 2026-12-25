@@ -640,9 +640,11 @@ What differs from Convex:
   - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).
 - **An integer id is never given twice** (`advanced.database.generateId: "serial"`), not even the newest one once its row
   is deleted, so ids can have gaps. What Ember does not know: on an `Auth` object from before this version, an id whose
-  row was deleted then and that nothing in the object names any more. After a restore of the object to an earlier time
-  the ids go on after a gap: 16.7 million (2^24), and 4.3 billion (2^32) for sessions and verifications. Cloudflare's
-  mark of a restore changes now and then without one, with the same gap. Text ids, the default, are not affected.
+  row was deleted then and that nothing in the object names any more; and a row that your own SQL replaces (`REPLACE`).
+  After a restore of the object to an earlier time the ids go on after a gap: 16.7 million (2^24), and 4.3 billion (2^32)
+  for sessions and verifications, or a multiple of it. Ember sees a restore by a change of the object's bookmark, which
+  Cloudflare does not document as a mark of one. It was seen to change without one too, with the same gap, and how often
+  is not measured: do not keep these ids in a 32-bit column. Text ids, the default, are not affected.
 - **The organization's shard is woken for the user.** When the Worker hands out a JWT (`/token`, `/get-session`), it
   wakes the shard of the active organization, so the first query after a sign-in or a change of organization finds it
   awake. It costs one request to that shard, at most once per 30 s in each Worker isolate, and never delays the answer.

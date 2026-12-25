@@ -8,7 +8,7 @@ import { GAP, GAP_MANY, ID_FLOOR_TABLE } from "../../src/id-floor.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ORIGIN, password, rnd } from "./helpers.ts";
-import { generations, tenantOne, tenantSerial } from "./worker.ts";
+import { generations, serialInit, tenantOne, tenantSerial } from "./worker.ts";
 
 type Row = Record<string, unknown>;
 const NAME = "auth";
@@ -55,7 +55,10 @@ const command = async (model: string, id: number) => {
 const adapter = (run: (a: { deleteMany(o: object): Promise<number> }) => Promise<unknown>) =>
   runInDurableObject(stub(), async (i) => run((await (i as unknown as { auth: { $context: Promise<{ adapter: never }> } }).auth.$context).adapter));
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  delete serialInit.run;
+});
 
 /** Each deletes the row it is given, the newest of its table. */
 const WAYS: Array<[string, (table: "user" | "organization", id: number, token: string) => Promise<unknown>]> = [
@@ -103,9 +106,10 @@ it("a delete writes one row more, and only for the newest of the table", async (
   const one = await written(`DELETE FROM "session" WHERE "id" = ?`, a);
   expect(await written(`DELETE FROM "session" WHERE "id" = ?`, b)).toBe(one + 1);
   // All of them at once: one row, not one each.
-  await sql(`DELETE FROM "${ID_FLOOR_TABLE}" WHERE "tbl" = 'session'`);
+  const last = await top("session");
+  await sql(`UPDATE "${ID_FLOOR_TABLE}" SET "id" = 0 WHERE "model" = 'session'`);
   await sql(`DELETE FROM "session"`);
-  expect(await sql(`SELECT "id" FROM "${ID_FLOOR_TABLE}" WHERE "tbl" = 'session'`)).toHaveLength(1);
+  expect(await sql(`SELECT "id" FROM "${ID_FLOOR_TABLE}" WHERE "model" = 'session'`)).toEqual([{ id: last }]);
 });
 
 it("an object from before the floors: its first boot takes the highest id that anything still shows", async () => {
@@ -117,7 +121,7 @@ it("an object from before the floors: its first boot takes the highest id that a
     const { sql } = s.storage;
     for (const t of sql.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '${ID_FLOOR_TABLE}%'`).toArray()) sql.exec(`DROP TRIGGER "${t.name}"`);
     sql.exec(`DROP TABLE "${ID_FLOOR_TABLE}"`);
-    sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'id_floor_generation'`);
+    sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'id_floor'`);
   });
   await restart();
   // The session's active organization was deleted with an earlier release; the user deleted last left no trace.
@@ -137,18 +141,64 @@ it("a restore: the ids given since are not given again, and a start without one 
   expect(await top("organization")).toBe(org);
   expect(warned.mock.calls.filter(([m]) => /may have been restored/.test(String(m)))).toHaveLength(1);
   const [next, nextUser] = [await organization(owner.token), await person()];
-  expect([next, nextUser.id]).toEqual([lost + GAP, lostUser + GAP]);
+  expect([next, nextUser.id]).toEqual([lost + 2 * GAP, lostUser + 2 * GAP]); // From 0 to 2.
   expect(await top("session")).toBeGreaterThanOrEqual(session + GAP_MANY - 2);
   await restart();
   await restart();
   expect([await organization(owner.token), (await person()).id]).toEqual([next + 1, nextUser.id + 1]);
-  // It cannot be read, where it could: once. Read again: once more.
-  for (const [g, skipped] of [[null, GAP], [null, 0], ["00000002", GAP], ["00000002", 0]] as const) {
+  // The same time again: not the ids given since the first restore either.
+  await restore(at, "00000003");
+  expect([await organization(owner.token), (await person()).id]).toEqual([next + GAP, nextUser.id + GAP]);
+  // It cannot be read, where it could: once. Read again, and still the same: none.
+  for (const [g, skipped] of [[null, GAP], [null, 0], ["00000003", 0], ["00000004", GAP]] as const) {
     const before = (await person()).id;
     generations.set(NAME, g);
     await restart();
     expect([g, (await person()).id - before - 1]).toEqual([g, skipped]);
   }
+});
+
+describe("what a plugin creates in its `init`, which runs before the boot is over", () => {
+  /** An object of its own; `made`: the ids that the last start's `init` gave, one alone and one in a transaction. */
+  const object = (name: string) => {
+    const s = () => env.AUTH_TENANT_SERIAL.get(env.AUTH_TENANT_SERIAL.idFromName(name));
+    const user = () => ({ model: "user", data: { name: "Synthetic", email: `init-${rnd()}@example.test`, emailVerified: false, createdAt: new Date(), updatedAt: new Date() } });
+    type A = { create(o: object): Promise<{ id: string }>; transaction<R>(fn: (a: A) => Promise<R>): Promise<R> };
+    let made: number[] = [];
+    return {
+      run: <R>(fn: (sql: SqlStorage) => R) => runInDurableObject(s(), (_i, state) => fn(state.storage.sql)),
+      async start(init = true): Promise<number[]> {
+        await evictDurableObject(s()).catch(() => undefined);
+        made = [];
+        if (init) serialInit.run = async ({ adapter }) => {
+          const a = adapter as A;
+          made.push(Number((await a.create(user())).id));
+          made.push(Number((await a.transaction((tx) => tx.create(user()))).id));
+        };
+        await runInDurableObject(s(), async (i) => void (await (i as unknown as { auth: { $context: Promise<unknown> } }).auth.$context));
+        delete serialInit.run;
+        return made;
+      },
+    };
+  };
+
+  it("on a new object, on one from before the floors, and after a restore: above every id given", async () => {
+    const o = object("init-floor");
+    generations.set("init-floor", "00000000");
+    expect(await o.start()).toEqual([1, 2]);
+    await o.run((sql) => {
+      for (const t of sql.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '${ID_FLOOR_TABLE}%'`).toArray()) sql.exec(`DROP TRIGGER "${t.name}"`);
+      sql.exec(`DROP TABLE "${ID_FLOOR_TABLE}"`);
+      sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'id_floor'`);
+      sql.exec(`INSERT INTO "verification" ("id", "identifier", "value", "expiresAt", "createdAt", "updatedAt") VALUES (1, 'x', '6', '', '', '')`);
+    });
+    expect(await o.start()).toEqual([7, 8]);
+    await o.run((sql) => sql.exec(`DELETE FROM "user" WHERE "id" = 8`));
+    expect(await o.start()).toEqual([9, 10]);
+    generations.set("init-floor", "00000001");
+    expect(await o.start()).toEqual([11 + GAP, 12 + GAP]);
+    expect(await o.start(false)).toEqual([]);
+  });
 });
 
 it("text ids: no table, no trigger", async () => {

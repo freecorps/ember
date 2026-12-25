@@ -1,9 +1,12 @@
 // The floors of integer ids (`id-floor.ts`) as a boot sets them: what an object from before them still shows, and what a
 // restore skips, whole or not at all. The ways to delete: test/plugins/id-floor.test.ts.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { BetterAuthOptions } from "better-auth";
 import { organization } from "better-auth/plugins";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { migrate, tableSpecs, type SqlLike } from "../../src/ddl.ts";
 import { bootIdFloors, GAP, GAP_MANY, ID_FLOOR_TABLE, idFloor, idFloorDDL } from "../../src/id-floor.ts";
 import { FEED_TABLE } from "../../src/refresh/feed.ts";
@@ -11,14 +14,20 @@ import { FEED_TABLE } from "../../src/refresh/feed.ts";
 const options = { emailAndPassword: { enabled: true }, advanced: { database: { generateId: "serial" } }, plugins: [organization({ teams: { enabled: true } })] } as BetterAuthOptions;
 const AT = "2026-01-01T00:00:00.000Z";
 
-function object(o: BetterAuthOptions = options) {
-  const db = new DatabaseSync(":memory:");
+const dir = mkdtempSync(join(tmpdir(), "ember-id-floor-"));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+let files = 0;
+
+/** `from`: a file with another object's rows. */
+function object(o: BetterAuthOptions = options, from = ":memory:") {
+  const db = new DatabaseSync(from);
   const sql: SqlLike = { exec: (q, ...p) => { const rows = db.prepare(q).all(...(p as SQLInputValue[])) as Record<string, unknown>[]; return { toArray: () => rows }; } };
-  sql.exec(`CREATE TABLE "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
   migrate(sql, o);
   /** As the Auth object's: one transaction, current when its triggers are there. */
   const boot = (generation: string | null = "00000000") => {
-    const current = sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name LIKE '${ID_FLOOR_TABLE}%'`).toArray().length > 0;
+    const have = new Set(sql.exec(`SELECT sql FROM sqlite_master WHERE type = 'trigger'`).toArray().map((r) => r.sql));
+    const current = idFloorDDL(o).every((stmt) => !stmt.startsWith("CREATE TRIGGER") || have.has(stmt));
     db.exec("BEGIN");
     try {
       const skipped = bootIdFloors(sql, o, current, generation);
@@ -29,9 +38,21 @@ function object(o: BetterAuthOptions = options) {
       throw e;
     }
   };
-  const floors = () => Object.fromEntries(tableSpecs(o).map((t) => [t.name, idFloor(sql, t.name)]));
+  const floors = () => Object.fromEntries(tableSpecs(o).map((t) => [t.key, idFloor(sql, t.key)]));
+  /** The object as it is now, with these options from then on: what a restore to this time brings back. */
+  const saved = () => {
+    const file = join(dir, `${++files}.sqlite`);
+    db.exec(`VACUUM INTO '${file}'`);
+    return (then = o) => {
+      const at = join(dir, `${++files}.sqlite`);
+      const copy = new DatabaseSync(file);
+      copy.exec(`VACUUM INTO '${at}'`);
+      copy.close();
+      return object(then, at);
+    };
+  };
   const user = (id: number) => sql.exec(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, 'Synthetic', ?, 0, ?, ?)`, id, `${id}@example.test`, AT, AT);
-  return { db, sql, boot, floors, user };
+  return { db, sql, boot, floors, user, saved };
 }
 
 describe("an object from before the floors", () => {
@@ -39,18 +60,20 @@ describe("an object from before the floors", () => {
   const shows: Array<[string, string[], Record<string, number>]> = [
     ["the rows", [`INSERT INTO "organization" ("id", "name", "slug", "createdAt") VALUES (12, 'x', 'x', '${AT}')`], { organization: 12 }],
     ["a session's fields that name a row without a reference", [`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (1, 'x', 'x', 0, '${AT}', '${AT}')`, `INSERT INTO "session" ("id", "userId", "token", "expiresAt", "createdAt", "updatedAt", "activeOrganizationId", "activeTeamId") VALUES (2, 1, 't', '${AT}', '${AT}', '${AT}', '31', '32')`], { user: 1, session: 2, organization: 31, team: 32 }],
+    ["what a verification is for, a user's id alone", [`INSERT INTO "verification" ("id", "identifier", "value", "expiresAt", "createdAt", "updatedAt") VALUES (1, 'reset-password:x', '91', '${AT}', '${AT}', '${AT}'), (2, 'x', '{"id":"99"}', '${AT}', '${AT}', '${AT}'), (3, 'y', '98:0', '${AT}', '${AT}', '${AT}')`], { user: 91, verification: 3 }],
+    ["an invitation to several teams", [`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (1, 'x', 'x', 0, '${AT}', '${AT}')`, `INSERT INTO "organization" ("id", "name", "slug", "createdAt") VALUES (1, 'x', 'x', '${AT}')`, ...["'7,18,9'", "'11'", "'x,99'", "NULL", "''"].map((teams, i) => `INSERT INTO "invitation" ("id", "organizationId", "email", "teamId", "status", "expiresAt", "createdAt", "inviterId") VALUES (${i + 1}, 1, 'x', ${teams}, 'pending', '${AT}', '${AT}', 1)`)], { user: 1, organization: 1, invitation: 5, team: 18 }],
     ["the users' journal", [`CREATE TABLE "_ember_user_journal" (seq INTEGER PRIMARY KEY, user_id TEXT)`, `INSERT INTO "_ember_user_journal" (user_id) VALUES ('9'), ('41')`], { user: 41 }],
     ["the sessions' journal", [`CREATE TABLE "_ember_session_journal" (seq INTEGER PRIMARY KEY, user_id TEXT)`, `INSERT INTO "_ember_session_journal" (user_id) VALUES ('42')`], { user: 42 }],
     ["the replication journal", [`CREATE TABLE "_ember_replica_journal" (seq INTEGER PRIMARY KEY, model TEXT, row_id, org, user_id)`, `INSERT INTO "_ember_replica_journal" (model, row_id, org, user_id) VALUES ('member', 51, 52, 53), ('*', '*', NULL, NULL)`], { member: 51, organization: 52, user: 53 }],
     ["the invalidations", [`CREATE TABLE "${FEED_TABLE}" (seq INTEGER PRIMARY KEY, k TEXT)`, `INSERT INTO "${FEED_TABLE}" (k) VALUES ('s:61'), ('u:62')`], { session: 61, user: 62 }],
-    ["the profile sync that waits", [`CREATE TABLE "_ember_outbox" (seq INTEGER PRIMARY KEY, args TEXT)`, `INSERT INTO "_ember_outbox" (args) VALUES ('{"event":"delete","user":{"id":"71"}}')`], { user: 71 }],
+    ["the profile sync that waits", [`CREATE TABLE "_ember_outbox" (seq INTEGER PRIMARY KEY, args TEXT)`, `INSERT INTO "_ember_outbox" (args) VALUES ('{"event":"delete","user":{"id":"71"}}'), ('{"cut'), ('')`], { user: 71 }],
     ["the replication that waits, and the shards that were ever sent one", [`CREATE TABLE "_ember_replication" (seq INTEGER PRIMARY KEY, tbl TEXT, sid TEXT)`, `CREATE TABLE "_ember_replication_targets" (target TEXT PRIMARY KEY)`, `INSERT INTO "_ember_replication" (tbl, sid) VALUES ('auth:team', '81')`, `INSERT INTO "_ember_replication_targets" VALUES ('org:9'), ('org:82'), ('org:x1'), ('org:9007199254740993')`], { team: 81, organization: 82 }],
   ];
   it.each(shows)("%s", (_, statements, raised) => {
     const o = object();
     for (const s of statements) o.sql.exec(s);
     expect(o.boot()).toBe(false);
-    expect(o.floors()).toEqual({ ...Object.fromEntries(tableSpecs(options).map((t) => [t.name, 0])), ...raised });
+    expect(o.floors()).toEqual({ ...Object.fromEntries(tableSpecs(options).map((t) => [t.key, 0])), ...raised });
   });
 
   it("a table that a plugin adds later, and a trigger that is gone: they are looked at again, and no floor goes down", () => {
@@ -65,24 +88,115 @@ describe("an object from before the floors", () => {
 });
 
 describe("the bookmark's first field", () => {
-  const skipped = (from: Record<string, number>) => Object.fromEntries(tableSpecs(options).map((t) => [t.name, (from[t.name] ?? 0) + (["session", "verification"].includes(t.key) ? GAP_MANY : GAP)]));
+  const gap = (model: string) => (["session", "verification"].includes(model) ? GAP_MANY : GAP);
+  /** Every floor after so many steps, above `from`. */
+  const after = (steps: number, from: Record<string, number> = {}) => Object.fromEntries(tableSpecs(options).map((t) => [t.key, (from[t.key] ?? 0) + steps * gap(t.key)]));
 
-  it("another than the last boot's: every table skips its gap, above its rows and its floor; the same: none", () => {
+  it("another than the last boot's: every model skips a gap for each step, above its rows and its floor; the same: none", () => {
     const o = object();
     o.user(3);
     expect(o.boot("00000001")).toBe(true);
-    expect(o.floors()).toEqual(skipped({ user: 3 }));
+    expect(o.floors()).toEqual(after(1, { user: 3 }));
     expect([o.boot("00000001"), o.boot("00000001")]).toEqual([false, false]);
-    expect(o.floors()).toEqual(skipped({ user: 3 }));
-    o.user(2 ** 24 + 9);
-    expect(o.boot("00000002")).toBe(true);
-    expect(o.floors()).toEqual(skipped({ ...skipped({}), user: 2 ** 24 + 9 }));
-    // A 32-bit column has room for more than a hundred of them.
-    expect(GAP * 100).toBeLessThan(2 ** 31);
+    expect(o.floors()).toEqual(after(1, { user: 3 }));
+    o.user(GAP + 9);
+    // Hexadecimal: from 1 to 16.
+    expect(o.boot("00000010")).toBe(true);
+    expect(o.floors()).toEqual(after(16, { user: 9 }));
+    // Lower, which no restore is known to do: one step.
+    expect(o.boot("0000000f")).toBe(true);
+    expect(o.floors()).toEqual(after(17, { user: 9 }));
   });
 
   it("the first boot: none skipped in an object that was never restored, nor where it cannot be read", () => {
-    expect([object().boot("00000000"), object().boot(null)]).toEqual([false, false]);
+    const o = object();
+    expect([o.boot("00000000"), o.boot("00000000")]).toEqual([false, false]);
+    const p = object();
+    expect([p.boot(null), p.boot(null), p.boot("00000000")]).toEqual([false, false, false]);
+    expect(p.boot("00000002")).toBe(true);
+    expect(p.floors()).toEqual(after(2));
+  });
+
+  /** Boots at each field in turn: `restore` brings the rows of the time back, `null` leaves those there are. A user is made at each; none twice. */
+  const given = (o: ReturnType<typeof object>, turns: Array<[field: string | null, restore: (() => ReturnType<typeof object>) | null]>) => {
+    const ids: number[] = [];
+    const make = () => {
+      const [r] = o.sql.exec(`SELECT MAX("id") AS id FROM "user"`).toArray();
+      const id = Math.max(Number(r!.id ?? 0), idFloor(o.sql, "user") ?? 0) + 1;
+      o.user(id);
+      ids.push(id);
+    };
+    for (const [field, restore] of turns) {
+      if (restore) o = restore();
+      o.boot(field);
+      for (let i = 0; i < 3; i++) make();
+    }
+    expect(new Set(ids).size, ids.join()).toBe(ids.length);
+    return ids;
+  };
+
+  it("two restores to one time, and one that is undone: no id twice", () => {
+    const o = object();
+    o.user(1);
+    o.boot("00000004");
+    const time = o.saved();
+    // Given after that time, and lost with the first restore.
+    const lost = [1, 2, 3].map((i) => 1 + 4 * GAP + i);
+    lost.forEach((id) => o.user(id));
+    const latest = o.saved();
+    const ids = given(o, [["00000005", time], ["00000006", time], ["00000007", latest], ["00000009", time]]);
+    expect(ids.filter((id) => lost.includes(id))).toEqual([]);
+    expect(ids.map((id) => Math.floor(id / GAP))).toEqual([5, 5, 5, 6, 6, 6, 7, 7, 7, 9, 9, 9]);
+  });
+
+  it("two restores to a time before the floors", () => {
+    const o = object();
+    o.user(1);
+    const time = o.saved();
+    [2, 3, 4].forEach((id) => o.user(id));
+    const ids = given(o, [["00000001", time], ["00000002", time]]);
+    expect(ids.every((id) => id > 4)).toBe(true);
+  });
+
+  it("a boot that cannot read it: one step, once; the last one it read counts again when it can", () => {
+    const o = object();
+    o.boot("00000003");
+    expect([o.boot(null), o.boot(null), o.boot("00000003"), o.boot("00000003")]).toEqual([true, false, false, false]);
+    expect(o.floors()).toEqual(after(4));
+    expect([o.boot(null), o.boot("00000005")]).toEqual([true, true]);
+    expect(o.floors()).toEqual(after(7));
+  });
+
+  it("whatever the field holds, the floor is an integer that JavaScript holds, with room above it", () => {
+    for (const field of ["ffffffff", "f".repeat(16), "f".repeat(400)]) {
+      const o = object();
+      o.boot("00000000");
+      o.boot(field);
+      const floors = o.floors();
+      for (const id of Object.values(floors)) expect([Number.isSafeInteger(id), id! > GAP, id! < Number.MAX_SAFE_INTEGER / 2 + 1]).toEqual([true, true, true]);
+      o.boot("00000001");
+      for (const [model, id] of Object.entries(o.floors())) expect([model, Number.isSafeInteger(id), id! > floors[model]!]).toEqual([model, true, true]);
+    }
+  });
+
+  it("a plugin that is not there at that boot: its models get their gap when it is back", () => {
+    const without = { ...options, plugins: [] } as BetterAuthOptions;
+    const o = object();
+    o.sql.exec(`INSERT INTO "organization" ("id", "name", "slug", "createdAt") VALUES (5, 'x', 'x', '${AT}')`);
+    o.boot("00000000");
+    o.sql.exec(`INSERT INTO "organization" ("id", "name", "slug", "createdAt") VALUES (6, 'y', 'y', '${AT}')`);
+    const time = o.saved();
+    const first = time(without);
+    expect([first.boot("00000001"), first.floors().user]).toEqual([true, GAP]);
+    const back = first.saved()(options);
+    expect(back.boot("00000001")).toBe(false);
+    expect(back.floors()).toEqual(after(1, { organization: 6 }));
+    // Nor was it ever there: the steps so far are its own too.
+    const never = object(without);
+    never.boot("00000002");
+    const added = never.saved()(options);
+    added.boot("00000002");
+    expect(added.floors()).toEqual(after(2));
   });
 
   it("an object that is killed in the middle keeps neither: the next start skips", () => {
@@ -90,16 +204,34 @@ describe("the bookmark's first field", () => {
     o.boot("00000001");
     const [before, kept] = [o.floors(), () => o.sql.exec(`SELECT "value" FROM "_ember_auth_meta"`).toArray()];
     const was = kept();
-    // At each write of the boot, the last included.
-    for (const [table, when] of [[ID_FLOOR_TABLE, `NEW."tbl" = 'user'`], [ID_FLOOR_TABLE, `NEW."tbl" = 'verification'`], ["_ember_auth_meta", "1"]] as const) {
+    for (const [table, when] of [["_ember_auth_meta", "1"], [ID_FLOOR_TABLE, `NEW."model" = 'user'`], [ID_FLOOR_TABLE, `NEW."model" = 'verification'`]] as const) {
       for (const at of ["INSERT", "UPDATE"]) o.sql.exec(`CREATE TRIGGER "cut_${at}" AFTER ${at} ON "${table}" WHEN ${when} BEGIN SELECT RAISE(ABORT, 'killed'); END`);
       expect(() => o.boot("00000002")).toThrow("killed");
       expect([o.floors(), kept()]).toEqual([before, was]);
       for (const at of ["INSERT", "UPDATE"]) o.sql.exec(`DROP TRIGGER "cut_${at}"`);
     }
     expect(o.boot("00000002")).toBe(true);
-    expect(o.floors().user).toBe(before.user! + GAP);
+    expect(o.floors()).toEqual(after(2));
   });
+});
+
+it("a model whose table gets another name keeps its floor and the ids of its rows", () => {
+  const renamed = { ...options, verification: { modelName: "checks" } } as BetterAuthOptions;
+  const add = (o: ReturnType<typeof object>, table: string, id: number) => o.sql.exec(`INSERT INTO "${table}" ("id", "identifier", "value", "expiresAt", "createdAt", "updatedAt") VALUES (?, 'x', 'x', ?, ?, ?)`, id, AT, AT, AT);
+  const o = object();
+  o.boot();
+  [1, 2, 3].forEach((id) => add(o, "verification", id));
+  // With no row deleted under the old name, and with the newest deleted.
+  for (const [last, before] of [[3, () => undefined], [3, () => o.sql.exec(`DELETE FROM "verification" WHERE "id" = 3`)]] as const) {
+    before();
+    const p = o.saved()(renamed);
+    p.boot();
+    expect(p.floors().verification).toBe(last);
+    // The new table's rows from then on.
+    add(p, "checks", 8);
+    p.sql.exec(`DELETE FROM "checks"`);
+    expect(p.floors().verification).toBe(8);
+  }
 });
 
 it("text ids: nothing to make", () => {
