@@ -196,6 +196,8 @@ describe("ember e2ee", () => {
         [() => Response.json({ ok: false, error: { code: "not_found", message: "unknown admin endpoint" } }, { status: 404 }), "unknown admin endpoint"],
         [() => new Response("<html>", { status: 502 }), "HTTP 502"],
         [() => Promise.reject(new Error("fetch failed")), "fetch failed"],
+        // (The admin token goes to no other address.)
+        [() => new Response(null, { status: 302, headers: { location: "https://other.test/x" } }), "HTTP 302: a redirect to https://other.test, not an answer of the deployment. No redirect is followed with a credential: use the address that answers"],
         [() => Response.json({ ...old, graceMs: undefined }), "the deployed runtime does not say them: deploy again"],
       ] as const) {
         const { lines, outs } = await status([job({ bodiesReplaced: 2 })], answer);

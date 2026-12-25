@@ -281,7 +281,7 @@ async function withOldBodies(o: E2eeCliOptions, outs: E2eeShardOutcome[]): Promi
     try {
       const url = new URL(apiUrl(checkCredentialUrl(o.url), "/api/_ember/blobs"));
       url.searchParams.set("shard", x.shard);
-      const res = await (o.fetch ?? fetch)(url.href, { headers: { authorization: `Bearer ${o.adminToken}` }, signal: AbortSignal.timeout(30_000) });
+      const res = await directFetch(o.fetch)(url.href, { headers: { authorization: `Bearer ${o.adminToken}` }, signal: AbortSignal.timeout(30_000) });
       const b = (await res.json().catch(() => null)) as (BlobDates & { error?: { message?: string } }) | null;
       if (!res.ok || !Array.isArray(b?.tables)) throw new Error(b?.error?.message ?? `HTTP ${res.status}`);
       if (typeof b.graceMs !== "number") throw new Error("the deployed runtime does not say them: deploy again");
