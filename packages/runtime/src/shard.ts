@@ -151,7 +151,7 @@ import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsage, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -2267,7 +2267,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * that writes nothing) leaves them dormant, and the object can hibernate again without having run them. A renewal of a
    * socket marked `tok` does run its own: one of them may hold a value of the token before.
    *
-   * `told`: one that the runtime itself failed (`close`). Its client holds an error, so it gets the value once it has run.
+   * `told`: one that the runtime itself failed (`close`). Its client holds an error, so it gets the value once it has run. A
+   * hibernation forgets it (nothing is stored for so rare a state): that client then waits for a write that changes the
+   * result, or subscribes anew (another qid, another socket).
    */
   private readonly dormant = new Map<string, Dormant>();
 
@@ -10295,8 +10297,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** How many bodies each table has, and how large they are. It reads up to `BLOB_USAGE_ROWS` rows: for whoever asks, not for each look at the shard. */
-  async blobUsage(shard: string): Promise<FileResult<BlobUsage>> {
-    return this.fileOp(shard, () => this.bodies.usage(), true, true);
+  async blobUsage(shard: string): Promise<FileResult<BlobUsageDates>> {
+    return this.fileOp(shard, () => ({ ...this.bodies.usage(), graceMs: this.bodies.graceMs, restoredAt: this.blobRestores.lastAt() }), true, true);
   }
 
   async blobUrl(shard: string, ref: { id: string }, opts: GetUrlOptions): Promise<string | null> {

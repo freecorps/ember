@@ -196,6 +196,9 @@ const schema = defineSchema({
       processed: v.optional(v.number()),
       changed: v.optional(v.number()),
       conflicts: v.optional(v.number()),
+      /** The old bodies of `v.blob()` fields that no document uses any more, and those that another document still refers to. */
+      bodiesReplaced: v.optional(v.number()),
+      bodiesHeld: v.optional(v.number()),
       batches: v.optional(v.number()),
       lastError: v.optional(v.string()),
       finishedAt: v.optional(v.number()),
@@ -989,6 +992,8 @@ const vMigrationStatus = v.object({
   pending: v.optional(v.array(v.string())),
   forced: v.optional(v.boolean()),
   forcedPass: v.optional(v.number()),
+  bodiesReplaced: v.optional(v.number()),
+  bodiesHeld: v.optional(v.number()),
   lastError: v.optional(v.string()),
   createdAt: v.number(),
   updatedAt: v.number(),
@@ -1066,6 +1071,10 @@ const passReset = (r: Row): Record<string, unknown> => {
   return r.state === "failed" && ((r.pass as number | undefined) ?? 1) >= MIGRATION_MAX_PASSES && r.dirty === true ? { cursor: null, pass: 1, dirty: false, head: undefined, forcedPass: undefined } : {};
 };
 
+/** What a running job's `lastError` starts with: what it waits for (until its next batch), or a document whose write was refused. */
+const WAITS = "waiting: ";
+const REFUSED = "refused: ";
+
 const jobOf = (db: LooseDb, name: string): Row | null => db.query("migration_jobs").withIndex("by_name", (q) => q.eq("name", name)).first();
 function jobStatus(r: Row): Record<string, unknown> {
   const out: Record<string, unknown> = {
@@ -1088,6 +1097,8 @@ function jobStatus(r: Row): Record<string, unknown> {
     ...(r.forced === true && typeof r.forcedPass === "number" ? { forcedPass: r.forcedPass } : {}),
     updatedAt: r.updatedAt,
   };
+  if (r.bodiesReplaced !== undefined) out.bodiesReplaced = r.bodiesReplaced;
+  if (r.bodiesHeld !== undefined) out.bodiesHeld = r.bodiesHeld;
   if (r.lastError !== undefined) out.lastError = r.lastError;
   if (r.finishedAt !== undefined) out.finishedAt = r.finishedAt;
   return out;
@@ -1203,6 +1214,9 @@ function rekeyAndMigrationFunctions() {
             batches: fresh ? 0 : ((r!.batches as number | undefined) ?? 0),
             pass: fresh ? 1 : ((r!.pass as number | undefined) ?? 1),
             dirty: fresh ? false : ((r!.dirty as boolean | undefined) ?? false),
+            // (Also from the job before: until its old bodies are gone, `ember e2ee status` says when they go.)
+            ...(r?.bodiesReplaced === undefined ? {} : { bodiesReplaced: r.bodiesReplaced }),
+            ...(fresh || r!.bodiesHeld === undefined ? {} : { bodiesHeld: r!.bodiesHeld }),
             ...(fresh || !Array.isArray(r!.pending) ? {} : { pending: r!.pending }),
             // A resume or a takeover keeps the head the documents behind the cursor were judged under: its first batch
             // is compared with it (a rotation while paused dirties the pass).
@@ -1285,7 +1299,8 @@ function rekeyAndMigrationFunctions() {
        * anything but `by`'s own `legacy_import`s (or no head named) is a move too, so a link landing between a batch's
        * judgment and its `apply` restarts a forced job's full re-seal (CodeRabbit r4734185127). What earlier batches judged current
        * is judged again on the next pass; a forced job starts its full re-seal over from the start at once (the next
-       * pass, `forcedPass`). Both count towards `MIGRATION_MAX_PASSES`.
+       * pass, `forcedPass`). Both count towards `MIGRATION_MAX_PASSES`. `refused`: a document whose write was refused, and why.
+       * `waits`: the batch wrote nothing and comes again (what for): no batch is counted. While the job runs, `lastError` has both.
        */
       checkpoint: mutation({
         args: {
@@ -1295,9 +1310,13 @@ function rekeyAndMigrationFunctions() {
           processed: v.number(),
           changed: v.number(),
           conflicts: v.number(),
+          bodiesReplaced: v.optional(v.number()),
+          bodiesHeld: v.optional(v.number()),
           dirty: v.optional(v.boolean()),
           end: v.optional(v.boolean()),
           error: v.optional(v.string()),
+          refused: v.optional(v.string()),
+          waits: v.optional(v.string()),
           pendingAdd: v.optional(v.array(v.string())),
           pendingRemove: v.optional(v.array(v.string())),
           head: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
@@ -1312,6 +1331,12 @@ function rekeyAndMigrationFunctions() {
           const r = jobOf(db, a.name);
           if (!r) return { ok: false, state: "missing" };
           if (r.state !== "running" || r.run !== a.run) return { ok: false, state: r.state as string };
+          const was = (r.lastError as string | undefined) ?? "";
+          if (a.waits !== undefined) {
+            db.patch(r._id, { lastError: `${WAITS}${a.waits}`, updatedAt: c.now });
+            return { ok: true, state: "running" };
+          }
+          const refused = a.refused !== undefined ? `${REFUSED}${a.refused}` : was.startsWith(REFUSED) ? was : undefined;
           const pass = (r.pass as number | undefined) ?? 1;
           const recorded = r.head as ChainHead | undefined;
           // The batch is judged at `judgedHead`: its own imports (between that and `head`) are not a move.
@@ -1354,7 +1379,7 @@ function rekeyAndMigrationFunctions() {
               state = "failed";
               error = moved
                 ? `E2eeMigrationFailed: the org's chain kept changing during the migration (${pass} passes over the table); resume to try again`
-                : `E2eeMigrationFailed: documents still changed (or were refused) after ${pass} passes over the table; resume to try again`;
+                : `E2eeMigrationFailed: documents still changed (or were refused) after ${pass} passes over the table${refused ? ` (${refused})` : ""}; resume to try again`;
             }
             // A new pass starts with no document behind its cursor: no head yet. A forced job keeps it: the passes
             // after its full re-seal skip what that pass re-sealed (current epoch, current key), so a link appended at
@@ -1367,10 +1392,12 @@ function rekeyAndMigrationFunctions() {
             processed: ((r.processed as number | undefined) ?? 0) + a.processed,
             changed: ((r.changed as number | undefined) ?? 0) + a.changed,
             conflicts: ((r.conflicts as number | undefined) ?? 0) + a.conflicts,
+            ...(a.bodiesReplaced ? { bodiesReplaced: ((r.bodiesReplaced as number | undefined) ?? 0) + a.bodiesReplaced } : {}),
+            ...(a.bodiesHeld ? { bodiesHeld: ((r.bodiesHeld as number | undefined) ?? 0) + a.bodiesHeld } : {}),
             batches: ((r.batches as number | undefined) ?? 0) + 1,
             state,
             updatedAt: c.now,
-            ...(error !== undefined ? { lastError: error.slice(0, 500) } : {}),
+            ...(error !== undefined ? { lastError: error.slice(0, 500) } : a.refused !== undefined ? { lastError: refused } : was.startsWith(WAITS) || (state === "done" && refused) ? { lastError: undefined } : {}),
             ...(state === "done" ? { finishedAt: c.now } : {}),
           });
           return { ok: true, state };
@@ -1691,7 +1718,7 @@ export const functions = {
      */
     scopePublicKey: query({
       args: { orgId: v.string(), scope: v.string(), epoch: v.optional(v.number()) },
-      returns: v.nullable(v.object({ scope: v.string(), epoch: v.number(), kem: v.string(), publicKey: v.bytes() })),
+      returns: v.nullable(v.object({ scope: v.string(), chainGen: v.number(), epoch: v.number(), kem: v.string(), publicKey: v.bytes() })),
       handler: (ctx, a) => {
         const db = dbOf(ctx as unknown as AnyCtx);
         const gen = currentGen(db, a.orgId);
@@ -1701,7 +1728,7 @@ export const functions = {
           .withIndex("by_scope", (q) => (a.epoch === undefined ? q.eq("orgId", a.orgId).eq("chainGen", gen).eq("scope", a.scope) : q.eq("orgId", a.orgId).eq("chainGen", gen).eq("scope", a.scope).eq("epoch", a.epoch)))
           .order("desc")
           .first();
-        return row ? { scope: row.scope as string, epoch: row.epoch as number, kem: row.kem as string, publicKey: row.publicKey as Bytes } : null;
+        return row ? { scope: row.scope as string, chainGen: gen, epoch: row.epoch as number, kem: row.kem as string, publicKey: row.publicKey as Bytes } : null;
       },
     }),
   },

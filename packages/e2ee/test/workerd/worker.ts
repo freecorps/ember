@@ -53,7 +53,6 @@ export const schema = defineSchema({
     /** blobs.test.ts: encrypted bodies. */
     pages: defineTable(page).e2ee({ mode: "required", scope: "org", fields: ["title", "body", "maybe"] }),
   },
-  unfinishedSealedBlobs: true,
 });
 
 type Ctx = Parameters<E2ee["appendOrgLink"]>[0];

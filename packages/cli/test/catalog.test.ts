@@ -3,7 +3,7 @@
 // stream, in both layouts; against a runtime without `shards-kinds-all`, D1 alone. The registry is the fake account's
 // real SQLite (the CLI's D1), the runtime a fake admin API answering as the runtime does.
 import { describe, expect, it } from "vitest";
-import { compareCodePoints } from "@freecorps/ember-server";
+import { compareCodePoints, E2EE_PLANNER_VERSION } from "@freecorps/ember-server";
 import { isShardName, registryShards, runtimeFeatures, wholeCatalog } from "../src/catalog.ts";
 import { e2eeDeployGuard } from "../src/deploy/preflight.ts";
 import { D1Registry } from "../src/registry.ts";
@@ -152,7 +152,7 @@ describe("the #203 guard's single rule (catalog §6.3), in both layouts", () => 
           ok: true,
           level: 23,
           version: "v0",
-          e2eePlannerVersion: 1,
+          e2eePlannerVersion: E2EE_PLANNER_VERSION,
           features: ["preflight", "preflight/arm", "shards", "shards-migration", ...(o.kindsAll === false ? [] : ["shards-kinds-all"]), ...(o.extra ?? [])],
           directory: { layout: o.status === "down" ? "global" : o.status.layout, protocol: o.protocol === undefined ? 1 : o.protocol },
         });

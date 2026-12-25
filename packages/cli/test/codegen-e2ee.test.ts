@@ -22,7 +22,6 @@ export default defineSchema({
     notes: defineTable(message).e2ee({ mode: "optional", scope: "org", exclude: ["mailboxId", "folder"] }).index("by_subject", ["subject"]),
     pages: defineTable({ title: v.string(), text: v.blob(), more: v.optional(v.blob()) }).e2ee({ mode: "optional", scope: "org", fields: ["title", "text", "more"] }),
   },
-  unfinishedSealedBlobs: true,
 });
 `;
 

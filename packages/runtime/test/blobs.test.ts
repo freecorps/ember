@@ -659,19 +659,20 @@ describe("an import and an export", () => {
 describe("what an operator sees", () => {
   const get = (path: string) => fetch(`/api/_ember/${path}`, { headers: { authorization: "Bearer admin-secret" } });
   const usage = async (shard: string) => (await (await get(`blobs?shard=${shard}`)).json()) as object;
-  const pages = { table: "pages", bodies: 0, bytes: 0, hereBodies: 0, hereBytes: 0, goneBodies: 0, goneBytes: 0 };
+  const pages = { table: "pages", bodies: 0, bytes: 0, hereBodies: 0, hereBytes: 0, goneBodies: 0, goneBytes: 0, goneAt: null, goneHere: false };
+  const dates = { graceMs: GRACE, restoredAt: null };
 
   it("the bodies of each table: in R2, in the shard, and deleted ones apart", async () => {
     const shard = fresh();
     await call("mutation", shard, "drop", { id: "none" }).catch(() => undefined);
-    expect(await usage(shard), "before the first body").toEqual({ ok: true, tables: [], atLeast: false });
+    expect(await usage(shard), "before the first body").toEqual({ ok: true, ...dates, tables: [], atLeast: false });
     await save(shard, "small");
     const big = await save(shard);
-    await until(() => usage(shard)).toEqual({ ok: true, tables: [{ ...pages, bodies: 2, bytes: 40_005, hereBodies: 1, hereBytes: 5 }], atLeast: false });
+    await until(() => usage(shard)).toEqual({ ok: true, ...dates, tables: [{ ...pages, bodies: 2, bytes: 40_005, hereBodies: 1, hereBytes: 5 }], atLeast: false });
     await call("mutation", shard, "drop", { id: big.id });
     // A file is none of them.
     await call("action", shard, "store", {});
-    expect(await usage(shard)).toEqual({ ok: true, tables: [{ ...pages, bodies: 1, bytes: 5, hereBodies: 1, hereBytes: 5, goneBodies: 1, goneBytes: 40_000 }], atLeast: false });
+    expect(await usage(shard)).toEqual({ ok: true, ...dates, tables: [{ ...pages, bodies: 1, bytes: 5, hereBodies: 1, hereBytes: 5, goneBodies: 1, goneBytes: 40_000, goneAt: expect.any(Number) }], atLeast: false });
     await inside(shard, (_i, s) => {
       const of = (rows: number) => new BlobBodies((q, ...p) => s.storage.sql.exec(q, ...p).toArray() as never, {}).usage(rows).atLeast;
       expect([of(2), of(3), of(4)]).toEqual([true, true, false]);

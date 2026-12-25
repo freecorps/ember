@@ -579,7 +579,7 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
         add(spec);
       }
 
-      checkTableBlobs(name, { document, ...(variants ? { variants } : {}), indexes, ...(def.shardRef ? { shard: def.shardRef.field } : {}), replicated: def.replicatedRef !== undefined, encrypted: e2ee?.fields ?? [], unfinished: options.unfinishedSealedBlobs === true });
+      checkTableBlobs(name, { document, ...(variants ? { variants } : {}), indexes, ...(def.shardRef ? { shard: def.shardRef.field } : {}), replicated: def.replicatedRef !== undefined, encrypted: e2ee?.fields ?? [] });
 
       let shard: TableManifest["shard"];
       if (def.shardRef) {
@@ -701,8 +701,6 @@ export type SchemaOptions = {
   indexKinds?: IndexKind[];
   schemaValidation?: boolean;
   privateSql?: PrivateSql;
-  /** @internal For Ember's own tests, until the e2ee migrations take a sealed `v.blob()` (#244). An app that sets it cannot rotate or decrypt that table. */
-  unfinishedSealedBlobs?: boolean;
 };
 
 /**

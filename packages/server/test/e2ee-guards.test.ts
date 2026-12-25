@@ -37,6 +37,20 @@ function boot(s: SchemaDefinition<any, any>, table = "m") {
   return { driver, ins, file };
 }
 const plan = (driver: ReturnType<typeof createNodeSqliteDriver>, s: SchemaDefinition<any, any>, e2eeAllow?: E2eeAllow) => planMigration(driver, s.manifest, s.indexKinds, { compact: true, ...(e2eeAllow ? { e2eeAllow } : {}) });
+/** The same table with its body as a `v.blob()`, and a document whose envelope names the sealed body beside it (slice 5 of #244). */
+const bodyDoc = { ...doc, body: v.optional(v.blob()) };
+/** Without the table `m`: its rows stay. */
+const tbl2 = () => defineSchema({ tables: { other: defineTable({ a: v.string() }) } });
+const FID = new Uint8Array(16).fill(7);
+const sealedBody = () => {
+  const bytes = new Uint8Array(68 + 5 + 16);
+  bytes.set(new TextEncoder().encode("EMBERF2\0"));
+  bytes.set(FID, 8);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(24, 1 << 20);
+  view.setUint32(32, 5);
+  return { mailboxId: "mbx_1", _e2ee: env({ bodies: { body: Buffer.from(FID).toString("base64url") } }), body: bytes };
+};
 const refusals = (steps: MigrationStep[]) => steps.filter((x) => x.op === "refuse") as Array<Extract<MigrationStep, { op: "refuse" }>>;
 
 describe("E2eeDowngradeError: required -> optional over encrypted documents (§7.1)", () => {
@@ -95,6 +109,10 @@ describe("the flag matrix (E2EE_RELAXED_BY)", () => {
     ["a mode dropped from wkms", "wkm", tbl(doc, { ...base, wkms: ["scope-aes-gcm", "hpke-x25519"] }), tbl(doc, base), { mailboxId: "mbx_1", _e2ee: env({ wkm: "hpke-x25519", wk: new Uint8Array(80).fill(9) }) }],
     ["required -> optional", "downgrade", tbl(doc, base), tbl(doc, { ...base, mode: "optional" }), sealed],
     ["optional -> required with documents in clear", "encrypt", tbl(doc, { ...base, mode: "optional" }), tbl(doc, base), { mailboxId: "mbx_1", subject: "in clear" }],
+    ["a sealed body's field leaving the encrypted set", "bodies", tbl(bodyDoc, base), tbl(bodyDoc, { ...base, fields: ["subject", "attachments"] }), sealedBody],
+    ["a sealed body's field removed from the schema", "bodies", tbl(bodyDoc, base), tbl({ mailboxId: doc.mailboxId, subject: doc.subject, attachments: doc.attachments }, { ...base, fields: ["subject", "attachments"] }), sealedBody],
+    ["a sealed body's field becoming a string", "bodies", tbl(bodyDoc, base), tbl(doc, base), sealedBody],
+    [".e2ee() removed from a table with a sealed body", "remove", tbl(bodyDoc, { ...base, mode: "optional" }), tbl(bodyDoc, null), sealedBody],
     [".e2ee() removed with encrypted documents", "remove", tbl(doc, { ...base, mode: "optional" }), tbl(doc, null), sealed],
   ];
   const flags: Array<[string, E2eeAllow | undefined]> = [
@@ -128,8 +146,23 @@ describe("the flag matrix (E2EE_RELAXED_BY)", () => {
     }
   });
 
-  test("the relaxing flag of each refusal; encrypt, remove, scope and files are never relaxed", () => {
-    expect(E2EE_RELAXED_BY).toEqual({ field: "migration", scope: null, files: null, blindIndex: "migration", wkm: "downgrade", downgrade: "downgrade", encrypt: null, remove: null });
+  test("`bodies` counts the envelopes that name the field, also of a table that was dropped and added again; without one, the other refusals only", () => {
+    const next = tbl(bodyDoc, { ...base, fields: ["subject", "attachments"] });
+    const b = boot(tbl(bodyDoc, base));
+    b.ins(sealed);
+    const kinds = () => refusals(plan(b.driver, next).steps).map((r) => r.e2ee);
+    expect(kinds()).toEqual(["downgrade"]);
+    b.ins(sealedBody());
+    expect(refusals(plan(b.driver, next).steps)[1]).toMatchObject({ field: "body", e2ee: "bodies", reason: expect.stringContaining("1 encrypted document(s) have a sealed body in it") });
+    // The engine at boot, too, whatever the deploy allowed.
+    const boots = createEngine({ schema: next, driver: b.driver, now: () => T0, e2eeAllow: { migration: true, downgrade: true, version: next.manifest.version } });
+    expect(() => boots.migrate()).toThrow(/sealed body/);
+    createEngine({ schema: tbl2(), driver: b.driver, now: () => T0 }).migrate();
+    expect(kinds()).toEqual(["bodies"]);
+  });
+
+  test("the relaxing flag of each refusal; encrypt, remove, scope, files and bodies are never relaxed", () => {
+    expect(E2EE_RELAXED_BY).toEqual({ field: "migration", scope: null, files: null, blindIndex: "migration", wkm: "downgrade", downgrade: "downgrade", encrypt: null, remove: null, bodies: null });
   });
 
   test("the planner names `.e2ee()` refusals at their source: a plain field refusal next to them is never tagged", () => {

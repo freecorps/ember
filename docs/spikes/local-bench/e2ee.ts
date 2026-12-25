@@ -130,7 +130,7 @@ import { components } from "./_generated/server";
 import { e2ee } from "./e2ee";
 import schema from "./schema";
 const m = new E2eeMigrations(components.e2ee as never, { e2ee, manifest: e2eeClientManifest(schema.manifest.tables as never, []), module: "mig", pool: new Workpool(components.pool as never, { maxParallelism: 1 }) as never });
-export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, userLinks, userKtProof, ktProof, keyboxes, scopeKey, readFile, writeFile, deleteFile } = m.functions();
+export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, userLinks, userKtProof, ktProof, keyboxes, scopeKey, readFile, writeFile, deleteFile, readBody } = m.functions();
 `;
 const CONFIG = `import { defineApp } from "@freecorps/ember-server";
 import { e2eeComponent } from "@freecorps/ember-e2ee/component";

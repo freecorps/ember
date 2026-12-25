@@ -76,12 +76,14 @@ async function bundle(entry: string) {
  * #244 slice 5 (`v.blob()` in an `.e2ee()` table), on macOS: /blobs is new, 20 317 B (sealing and opening a body with
  *   /files' format, the refused calls of the offline store): 22 KiB. /client 64 346 B (the hook points for it: the
  *   reference beside `_e2ee`, `_e2ee.bodies`, the checks that a key is in no clear argument), past 63 KiB -> 63.5 KiB (0.1% left
- *   with the 1%). /offline 12 944 B (its hook points, the order of restored calls, #782, and a
+ *   with the 1%; 64 365 B with what a descriptor may claim). /offline 12 944 B (its hook points, the order of restored calls, #782, and a
  *   refusal that `onResult` gets), past 12.5 KiB -> 13 KiB (1.8% left).
  *   #788 (a restored call waits for its own org, runs once with several tabs, and is never written over a later one): 13 676 B, past 13 KiB
  *   -> 13.5 KiB (1.1% left, 0.1% with the 1%). An app without such a field does not load /blobs.
- * #691 (the encoders refuse what JSON would make `{}` of, by name): /offline 13 764 B, past 13.5 KiB with the 1% -> 13.6 KiB
- *   (1.2% left, 0.2% with the 1%). /custody 67 392 B and /client 64 300 B stay under theirs.
+ *   Its bodies in the data migrations: /migrations 75 480 B (sealing and opening them, batches cut by what they send, that wait while R2 is behind), past 72 KiB ->
+ *   75 KiB (0.7% left with the 1%); it runs on the operator's machine. In `.ember-backup`: /backup 57 780 B, its ceiling stays.
+ * #691 (the encoders refuse what JSON would make `{}` of, by name): /offline 13 766 B, past 13.5 KiB with the 1% -> 13.6 KiB
+ *   (1.2% left, 0.2% with the 1%). /custody 67 396 B and /client 64 317 B stay under theirs.
  */
 const KiB = 1024;
 /** This machine's gzip size as CI would measure it, nearly. */
@@ -102,7 +104,7 @@ const CEILINGS = {
   rn: 48 * KiB,
   client: 63.5 * KiB,
   multitab: 41 * KiB,
-  migrations: 72 * KiB,
+  migrations: 75 * KiB,
   blindIndex: 14.5 * KiB,
   offline: 13.6 * KiB,
   search: 31 * KiB,

@@ -23,6 +23,8 @@ export const schema = defineSchema({
       .e2ee({ mode: "optional", scope: "org", fields: ["title", "body", "attachments"], wkms: ["scope-aes-gcm", "hpke-x25519"] })
       .index("by_n", ["n"]),
     vault: defineTable({ secret: v.string() }).e2ee({ mode: "required", scope: "org", fields: ["secret"] }),
+    /** Encrypted `v.blob()` fields (docs/design/blob-fields.md §10.8). */
+    pages: defineTable({ title: v.string(), body: v.optional(v.blob()) }).e2ee({ mode: "optional", scope: "org", fields: ["title", "body"], wkms: ["scope-aes-gcm", "hpke-x25519"] }),
     /** #203: a field that holds a bare `v.file()` or an `E2eeFileRef`: the runners write `EMBERF2` there. */
     refs: defineTable({ title: v.string(), file: v.optional(v.union(v.file(), e2eeFileRefValidator)) }).e2ee({ mode: "optional", scope: "org", fields: ["title", "file"], wkms: ["scope-aes-gcm", "hpke-x25519"] }),
   },
@@ -47,6 +49,10 @@ export const functions = {
   refs: {
     insert: mutationGeneric({ args: { doc: any }, handler: (ctx, a) => (ctx as unknown as Ctx).db.insert("refs", a.doc) }),
     all: queryGeneric({ args: {}, handler: (ctx) => (ctx as unknown as Ctx).db.query("refs").collect() }),
+  },
+  pages: {
+    insert: mutationGeneric({ args: { doc: any }, handler: (ctx, a) => (ctx as unknown as Ctx).db.insert("pages", a.doc) }),
+    all: queryGeneric({ args: {}, handler: (ctx) => (ctx as unknown as Ctx).db.query("pages").collect() }),
   },
   vault: {
     insert: mutationGeneric({ args: { id: v.string(), _e2ee: any }, handler: (ctx, a) => (ctx as unknown as Ctx).db.insert("vault", { _e2ee: a._e2ee }, { id: a.id }) }),
