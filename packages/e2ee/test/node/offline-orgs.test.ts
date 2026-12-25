@@ -154,10 +154,10 @@ const edits = async (n: number, change: (r: Edit) => PendingMutationRecord = (r)
     secrets.push(secret);
     acme.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch, publicKey: scopePublicKey(secret, "x25519", acme.ref("mailbox:mbx_1", epoch)) });
   };
-  /** `lost`: without the key of the scope's first epoch. */
-  const unlock = (e2ee: E2eeClient, w: W, lost = false) => {
+  /** `lost`: without the keys of the scope's first epochs, that many. */
+  const unlock = (e2ee: E2eeClient, w: W, lost = 0) => {
     if (w !== acme) w.fill(e2ee.keyring);
-    else secrets.forEach((s, i) => void (lost && !i ? 0 : e2ee.keyring.addScope(w.ref("mailbox:mbx_1", i + 1), s, "x25519")));
+    else secrets.forEach((s, i) => void (i < lost ? 0 : e2ee.keyring.addScope(w.ref("mailbox:mbx_1", i + 1), s, "x25519")));
     e2ee.unlock({ userId: w === bob ? "bob" : "ana", org: w.verify() });
   };
   const first = e2eeClient({ manifest });
@@ -188,13 +188,19 @@ const edits = async (n: number, change: (r: Edit) => PendingMutationRecord = (r)
       }) as never,
     },
   });
-  const boot = async (w?: W, o: { onPut?: (r: PendingMutationRecord, e2ee: E2eeClient) => void; waitForUnlockMs?: number; identity?: string; slow?: boolean; unreadable?: () => boolean; onLoad?: () => void; beforePut?: (r: PendingMutationRecord) => void; beforeRemove?: (mid: string) => void; lost?: boolean } = {}) => {
+  const boot = async (w?: W, o: { onPut?: (r: PendingMutationRecord, e2ee: E2eeClient) => void; waitForUnlockMs?: number; identity?: string; slow?: boolean; unreadable?: () => boolean; onLoad?: () => void; beforePut?: (r: PendingMutationRecord) => void; beforeRemove?: (mid: string) => void; lost?: number; sealing?: () => Promise<unknown>; onTold?: (mid: string) => void } = {}) => {
     const e2ee = e2eeClient({ manifest });
+    const reseal = e2ee.reseal.bind(e2ee);
+    e2ee.reseal = async (call, args) => {
+      await o.sealing?.();
+      return reseal(call, args);
+    };
     if (w) unlock(e2ee, w, o.lost);
     const told: unknown[] = [];
     const onRefused = (r: PendingMutationRecord, e: unknown, opened?: { args: Record<string, unknown> }) => {
       const { code, data } = e as { code: string; data?: { reason?: string } };
       told.push(opened ? [r.mid, code, data?.reason, opened.args.body] : [r.mid, code]);
+      o.onTold?.(r.mid);
     };
     const inner = memoryStorage({ schema, backend, queries: {} });
     const load = async () => {
@@ -223,7 +229,7 @@ const edits = async (n: number, change: (r: Edit) => PendingMutationRecord = (r)
     c = client(s, [e2ee.plugin], { storage, onRestoredMutationResult: (r: PendingMutationRecord, x: { ok: true; value: unknown }) => h({ ...r, ...(o.identity && { identity: { subject: o.identity } }) } as PendingMutationRecord, x) });
     const ready = c.ready();
     if (!o.waitForUnlockMs) await ready;
-    const to = (next: W | ((e2ee: E2eeClient) => void), lost = false) => {
+    const to = (next: W | ((e2ee: E2eeClient) => void), lost = 0) => {
       if (!e2ee.locked) e2ee.lock();
       if (typeof next === "function") next(e2ee);
       else unlock(e2ee, next, lost);
@@ -436,9 +442,9 @@ it("an edit that opens only after a later one has gone: given to the app, never 
   for (const start of ["locked", "unlocked"] as const)
     for (const later of [false, true]) {
       const t = await edits(3, legacy, true);
-      let a = await t.boot(start === "unlocked" ? t.acme : undefined, { lost: true });
+      let a = await t.boot(start === "unlocked" ? t.acme : undefined, { lost: 1 });
       await settle();
-      if (start === "locked") a.to(t.acme, true);
+      if (start === "locked") a.to(t.acme, 1);
       await until(() => a.told.length === 2);
       await settle();
       expect([a.told, await t.bodies(), t.left()]).toEqual([[true, true], ["edit 2", "edit 3"], ["m1.e2ee1"]]);
@@ -454,6 +460,85 @@ it("an edit that opens only after a later one has gone: given to the app, never 
       a.c.close();
     }
 });
+
+it("an edit that opens only after a later one has gone, with one between them that was refused: still given to the app, never written over it", async () => {
+  for (const start of ["locked", "unlocked"] as const)
+    for (const later of [false, true]) {
+      // Edit 1 does not name its org; edit 2 does, and cannot be opened: refused.
+      const t = await edits(3, (r) => legacy(r), true);
+      let a = await t.boot(start === "unlocked" ? t.acme : undefined, { lost: 2 });
+      await settle();
+      if (start === "locked") a.to(t.acme, 2);
+      await until(() => a.told.length === 2);
+      await settle();
+      expect([a.told, await t.bodies(), t.left()]).toEqual([[["m2", "E2eePolicyRefused"], true], ["edit 3"], ["m1.e2ee1"]]);
+      a.told.length = 0;
+      if (later) {
+        a.c.close();
+        a = await t.boot(t.acme);
+      } else a.to(t.acme);
+      await until(() => a.told.length === 1);
+      await settle();
+      expect([a.told, await t.bodies(), t.left()]).toEqual([[[later ? "m1.e2ee1" : "m1", "E2eePolicyRefused", "superseded", "edit 1"]], ["edit 3"], []]);
+      a.c.close();
+    }
+});
+
+it("the key of the first edit comes right after the second one was refused: the first goes before the third", async () => {
+  const t = await edits(3, (r) => legacy(r), true);
+  // (Its seal takes longer than the third one's.)
+  let slow = false;
+  const sealing = async () => {
+    const wait = slow;
+    slow = false;
+    if (wait) await tick(40);
+  };
+  const onTold = () => {
+    slow = true;
+    a.to(t.acme);
+  };
+  const a = await t.boot(undefined, { onTold, sealing });
+  await settle();
+  a.to(t.acme, 2);
+  await until(() => a.told.length === 3);
+  await settle();
+  expect([a.told, await t.bodies(), t.left()]).toEqual([[["m2", "E2eePolicyRefused"], true, true], ["edit 1", "edit 3"], []]);
+  a.c.close();
+});
+
+it("two tabs that start at once with acme unlocked, six edits of one message, uneven seals: sent in order, each once", async () => {
+  for (let seed = 1; seed <= 20; seed++) {
+    const t = await edits(6);
+    let x = seed;
+    // (Park-Miller: the same waits for the same seed.)
+    const sealing = () => tick((x = (x * 48271) % 2147483647) % 4);
+    const tabs = await Promise.all([t.boot(t.acme, { sealing }), t.boot(t.acme, { sealing })]);
+    await until(() => t.ran.length >= 6);
+    await settle();
+    expect([seed, await t.bodies(), t.left()]).toEqual([seed, [1, 2, 3, 4, 5, 6].map((i) => `edit ${i}`), []]);
+    for (const b of tabs) b.c.close();
+  }
+}, 30_000);
+
+for (const now of ["finished", "parked", "sealed again"] as const) {
+  it(`the first of two edits is ${now} by another tab while this one seals it: the second ${now === "finished" ? "goes" : "is that tab's too"}`, async () => {
+    const t = await edits(2);
+    const m1 = t.backend.pending.get("m1")!;
+    let n = 0;
+    const sealing = async () => {
+      if (n++) return;
+      t.backend.pending.delete("m1");
+      const args = { ...m1.args, _e2ee: { ...(m1.args._e2ee as object), kc: new Uint8Array(32) } };
+      if (now === "parked") t.backend.pending.set("m1.e2ee1", { ...m1, mid: "m1.e2ee1", e2eeHeld: true } as never);
+      if (now === "sealed again") t.backend.pending.set("m1", { ...m1, args } as never);
+    };
+    const a = await t.boot(t.acme, { sealing });
+    await settle();
+    expect(await t.bodies()).toEqual(now === "finished" ? ["edit 2"] : []);
+    expect(t.left()).toEqual(now === "finished" ? [] : [now === "parked" ? "m1.e2ee1" : "m1", "m2"]);
+    a.c.close();
+  });
+}
 
 it("the mark cannot be written: sent only once the copy is gone; neither: not sent, and the next start sends it", async () => {
   for (const removes of [true, false]) {
