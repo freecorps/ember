@@ -73,11 +73,11 @@ async function bundle(entry: string) {
  * #514: every entry reaches `v`, and /custody had 116 B left on CI. Entries that never read the envelope's validator or
  *   `paginationOptsValidator` now leave them out. The minified bytes are the same on macOS and on CI: only gzip differs,
  *   up to 1.1% larger there, so elsewhere than on Linux a size counts 1% more against its ceiling.
- * #244 slice 5 (`v.blob()` in an `.e2ee()` table), on macOS: /blobs is new, 20 274 B (sealing and opening a body with
- *   /files' format, the refused calls of the offline store): 22 KiB. /client 64 335 B (the hook points for it: the
+ * #244 slice 5 (`v.blob()` in an `.e2ee()` table), on macOS: /blobs is new, 20 317 B (sealing and opening a body with
+ *   /files' format, the refused calls of the offline store): 22 KiB. /client 64 346 B (the hook points for it: the
  *   reference beside `_e2ee`, `_e2ee.bodies`, the checks that a key is in no clear argument), past 63 KiB -> 63.5 KiB (0.1% left
- *   with the 1%). /offline 12 910 B (its hook points, and the order of restored calls, #782), past 12.5 KiB -> 12.75 KiB
- *   (0.3% left). An app without such a field does not load /blobs.
+ *   with the 1%). /offline 12 944 B (its hook points, the order of restored calls, #782, and a
+ *   refusal that `onResult` gets), past 12.5 KiB -> 13 KiB (1.8% left). An app without such a field does not load /blobs.
  */
 const KiB = 1024;
 /** This machine's gzip size as CI would measure it, nearly. */
@@ -100,7 +100,7 @@ const CEILINGS = {
   multitab: 41 * KiB,
   migrations: 72 * KiB,
   blindIndex: 14.5 * KiB,
-  offline: 12.75 * KiB,
+  offline: 13 * KiB,
   search: 31 * KiB,
   searchWorker: 22.5 * KiB,
   files: 22.5 * KiB,

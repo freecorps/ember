@@ -1780,7 +1780,7 @@ class EngineImpl implements Engine {
       // (A body is not copied by `handOver`: only its reference stays in the document.)
       if (plan) Object.assign(fields, ownFields(preparedBlobs(cur.t, bodies, isEncryptedDoc(fields))));
       const size = checkDoc(cur.t, fields);
-      if (sealed) checkBodies(sealed, before._id, before, patch, fields, tx.blobs.read);
+      if (cur.t.e2ee) checkBodies(cur.t.e2ee, before._id, before, patch, fields, tx.blobs.read);
       const doc = normalize(cur.t, before._id, before._creationTime, fields);
       const changed = changedValues(cur.row, patchValues(cur.t, before, doc, keys, storedOf(cur)));
       // Nothing changed: no write, no change (no version, change-log row, fan-out or trigger).
@@ -1829,7 +1829,7 @@ class EngineImpl implements Engine {
       const written = preparedBlobs(cur.t, given, isEncryptedDoc(given));
       const fields = ownFields(kept ? { ...written, ...kept } : written);
       const size = checkDoc(cur.t, fields);
-      if (sealed) checkBodies(sealed, cur.doc._id, cur.doc, all, fields, tx.blobs.read);
+      if (cur.t.e2ee) checkBodies(cur.t.e2ee, cur.doc._id, cur.doc, all, fields, tx.blobs.read);
       const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
       const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));
       if (!changed.length) return;
@@ -1879,7 +1879,7 @@ class EngineImpl implements Engine {
             if (sealed) keptBodies(sealed, given, undefined);
             const f = ownFields(preparedBlobs(t, given, isEncryptedDoc(given)));
             size = checkDoc(t, f);
-            if (sealed) checkBodies(sealed, undefined, undefined, given, f, tx.blobs.read);
+            if (t.e2ee) checkBodies(t.e2ee, undefined, undefined, given, f, tx.blobs.read);
             return f;
           };
           // `{ id }`: an id the caller generated (an `.e2ee()` envelope binds it in its AAD before the insert).

@@ -656,6 +656,10 @@ The fix is one new optional clear key in the envelope: `bodies: { <field>: <fid>
 **When they run:** only when the write changes `_e2ee` or a covered blob field. A patch of the status passes also on a row that an
 import brought in with a wrong name.
 
+**Where they run:** in every `.e2ee()` table, also one without a covered blob field, and in the local engine. There `bodies` may name
+nothing. Otherwise a client could store a name that no import takes, and that would make a clear body look sealed. A name counts only
+for a covered blob field: of any other field the reference is to a clear body, whatever the envelope says.
+
 **The errors.** `E2eeBodyConflict { table, id, fields }` when 1 or 3 fails for a body that is kept, or that the write does not
 name. Everything else is a plain `ValidationError`.
 
@@ -754,7 +758,7 @@ sealed body, and the operator notes say it. Envelopes without bodies keep their 
   their descriptor. (Never the opened fields laid over the arguments: that would put the descriptor in the place of the bytes.)
 - **Order.** Restored calls that were refused as stale are sealed and sent one after another **for each document**, in the order in which
   they were queued (#782). So a title edit does not pass the new body it depends on. Two edits of which only the first was stale are not
-  ordered by this: the second was sent already.
+  ordered by this: the second was sent already, and the first, sealed again, puts its older title over it. The operator notes say so.
 - **Two edits of one's own:** first a new body, then the title. The second must not conflict with the first. The plugin gives the
   optimistic update a **handle**: `{ pending: <random id>, size, text }`, without a key. When the title edit passes it
   back, its seal waits for that of the first and takes the descriptor from it. If the first is refused, the second is too, and
@@ -781,13 +785,20 @@ now: `update({ id, title, body: current.body })`.
   a crash, a handler that fails, or a fetch that does not answer loses nothing. The handler can run more than once for one record,
   so it tells them apart by `record.mid`.
 - **Without `e2eeOfflineStorage`** there is nowhere to put the mark, and nothing is kept. If the mark cannot be written, the app is told of the
-  call and it is removed: it is never sent again.
+  call and it is removed, at the next start at the latest: it is never sent again.
+- **An app without `onRefused`** gets the refusal in `onResult`, once: in the session in which the call was refused. The record stays.
 - **`opened`** is `{ args, keptBodies }`: the app's arguments in clear, without the kept bodies, and the names of the fields whose body
   was kept. So "kept" and "no body" do not look the same.
 - **Who may open it.** Only the user that queued it: the record's identity must match the session's. Until that user unlocks, the record is
-  left alone, and `onRefused` is not called. It also waits while the same user has another org unlocked. A record without an identity is never opened.
-- **What cannot be opened** (the scope was lost, or the org's chain was reset): `onRefused` comes without `opened`, and
-  `error` says why it cannot be opened. The record stays. Only the current generation of the chain is tried.
+  left alone, and `onRefused` is not called. A record without an identity is never opened.
+- **In which org.** The store writes the org's id into the record (`e2eeOrg`) when the call is queued. While the same user has another org
+  unlocked, the record waits, whatever the names of the scopes: two orgs can both have a `user:<id>` or a mailbox of one name.
+- **What cannot be opened** in its own org (the key of its scope is gone, or the chain was reset): `onRefused` comes without `opened`,
+  and `error` says why: `E2eeKeyMissing`, or `E2eeDecryptFailed` where a scope of the same name has another key now. The record stays.
+  Only the current generation of the chain is tried.
+- **A record without an org's id** (queued by a version from before this one, or sealed by the app itself): a failure to open it
+  says nothing, since the org may be the wrong one. Each org that is unlocked is tried once, and `onRefused` is called when one opens
+  it. If none ever does, the record stays on the disk and the app is not told.
 - **No time limit.** If its owner never unlocks again, the ciphertext stays on that disk. What `opened` hands over in clear is the
   app's, and `lock()` does not reach it.
 
@@ -896,7 +907,7 @@ covered text field with what should be found.
 
 - **`/blobs`** is an entry of its own, passed to `e2eeClient({ blobs })`: 19.8 KiB gzip, sealing, opening, the handles of §10.7.2 and the
   refused calls of §10.7.3. An app whose manifest has a covered `v.blob()` and that does not pass it is told so when it makes the client.
-- The hook points for it are in `/client` and `/offline`, whose ceilings went from 63 to 63.5 KiB and from 12.5 to 12.75 KiB.
+- The hook points for it are in `/client` and `/offline`, whose ceilings went from 63 to 63.5 KiB and from 12.5 to 13 KiB.
 - An app without covered blobs pays nothing at run time: the search for descriptors of §10.7.1 runs only with `blobs`.
 
 ### 10.12 Two PRs

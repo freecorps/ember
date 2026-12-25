@@ -26,7 +26,8 @@
  * ## A restored call that was refused with `E2eeBodyConflict`
  * With `e2eeOfflineStorage` and `e2eeRestoredMutations` (offline.ts), it is kept on disk, marked, and never sent again: sent as
  * it is it would put an older title over newer ones once the body it names is back. `onRefused(record, error, opened)` gets what
- * the app passed, once in each session, until `blobs.discardRefused(record.mid)`.
+ * the app passed, once in each session, until `blobs.discardRefused(record.mid)`. Without an `onRefused`, `onResult` gets the refusal, in
+ * the session of the refusal only.
  */
 import { EmberError, type PendingMutationRecord, type PendingStorage } from "@freecorps/ember-client";
 import { sealedBodyId } from "@freecorps/ember-server";
@@ -78,7 +79,8 @@ type Bodies = Readonly<Record<string, "required" | "optional" | "nullable">>;
 type Obj = Record<string, unknown>;
 /** A body to seal in: its descriptor and, not sent yet, its sealed bytes. */
 type Part = { d: E2eeBodyDescriptor; bytes?: Uint8Array };
-type Marked = PendingMutationRecord & { e2eeRefused?: { message: string; data?: unknown } };
+/** `e2eeOrg`: the org whose keys sealed the call (absent: stored by a version without it, or sealed by the app). */
+type Marked = PendingMutationRecord & { e2eeRefused?: { message: string; data?: unknown }; e2eeOrg?: string };
 /** Where a refused call is kept, and who is told of it. */
 export type E2eeKeptCalls = { inner: PendingStorage; onRefused: E2eeOnRefused | undefined };
 
@@ -89,7 +91,7 @@ export type E2eeTakenBodies = {
   /** The arguments for the optimistic update. */
   shown: Obj;
   /** For the envelope's fields, for its `bodies`, and for the wire beside it. */
-  ready: Promise<{ fields: Obj; ids: Record<string, string>; wire: Obj }>;
+  ready: Promise<{ fields: Obj; ids: Record<string, string> | undefined; wire: Obj }>;
 };
 
 const isObj = (x: unknown): x is Obj => typeof x === "object" && x !== null && !(x instanceof Uint8Array);
@@ -131,7 +133,7 @@ const MAX_PENDING = 10_000;
 
 /** `e2eeClient({ blobs })`. What is not documented here is for the plugin and `/offline`. */
 export class E2eeBlobs {
-  private readonly pending = new Map<string, Promise<Part>>();
+  private readonly pending = new Map<string, Promise<{ d: E2eeBodyDescriptor }>>();
   /** The refused calls of this session: where each is stored. */
   private readonly refused = new Map<string, PendingStorage>();
 
@@ -192,7 +194,7 @@ export class E2eeBlobs {
         part = seal(plain, fresh.text, as, provider);
       } else if (known) {
         // Its bytes go with the call that brought them.
-        part = known.then(({ d }) => ({ d }));
+        part = known;
       } else {
         const given = (x as Partial<E2eeBody>).resend ? undefined : descriptor(x);
         if (!given) throw invalidInput("file", "mismatch");
@@ -204,7 +206,10 @@ export class E2eeBlobs {
       }
       if (fresh) {
         const pending = idOf(randomBytes(16));
-        this.pending.set(pending, part);
+        // (Not the sealed bytes: they are the call's, and a handle is remembered until a lock.)
+        const key = part.then(({ d }) => ({ d }));
+        key.catch(() => {});
+        this.pending.set(pending, key);
         if (this.pending.size > MAX_PENDING) this.pending.delete(this.pending.keys().next().value!);
         shown[k] = { pending, size: fresh.size, text: fresh.text } satisfies E2eePendingBody;
       }
@@ -217,7 +222,8 @@ export class E2eeBlobs {
         ids[k] = idOf(d.fid);
         if (bytes) wire[k] = bytes;
       }
-      return { fields, ids, wire };
+      // (No body, no `bodies`: such an envelope is the one that clients from before it take.)
+      return { fields, ids: done.length ? ids : undefined, wire };
     });
     // (Handled: the call that waits for it rejects.)
     ready.catch(() => {});
@@ -239,6 +245,15 @@ export class E2eeBlobs {
       const [x, d] = [args[k], own(fields, k)];
       if (x instanceof Uint8Array && isObj(d)) UNSENT.set(d, x);
     }
+  }
+
+  /** @internal Whether `x` is the reference beside an envelope: exactly `{ id, size }`. */
+  isRef = isBodyRef;
+
+  /** @internal `record` with the org it was sealed for, when that is known. */
+  ofOrg(e2ee: E2eeClient, record: PendingMutationRecord): PendingMutationRecord {
+    const org = e2ee.orgOf(record.args);
+    return org === undefined ? record : ({ ...record, e2eeOrg: org } as Marked);
   }
 
   /** @internal A lock: the handles go. */
@@ -275,16 +290,22 @@ export class E2eeBlobs {
     return new Set(marked.map((r) => r.mid));
   }
 
-  /** Gives a refused call to the app when the user that made it has unlocked. */
+  /**
+   * Gives a refused call to the app when the user that made it has unlocked the org that it was made for: opened, or, when that
+   * org's keys do not open it (its scope is gone, or its chain was reset), without `opened` and with the reason. Of a record that
+   * does not say its org, that reason would be a guess (it may be another org's): each org unlocked is tried, and the app is told
+   * once one opens it.
+   */
   private async report(e2ee: E2eeClient, at: E2eeKeptCalls, record: PendingMutationRecord, refusal: unknown): Promise<void> {
-    const { mid, args, identity } = record;
+    const { mid, identity, e2eeOrg } = record as Marked;
     if (this.refused.has(mid)) return;
     this.refused.set(mid, at.inner);
     let error = refusal;
     let opened: E2eeRefusedCall | undefined;
+    let tried: number | undefined;
     // (Whose it is is not known: never opened.)
     while (identity) {
-      await ready(e2ee, identity.subject, args);
+      await ready(e2ee, identity.subject, e2eeOrg, tried);
       const gen = e2ee.generation;
       let why: unknown;
       try {
@@ -294,6 +315,7 @@ export class E2eeBlobs {
       }
       // Locked before it was open: again, once this user is back.
       if (gen !== e2ee.generation || isOwnErrorCode(why, "E2eeLocked")) opened = undefined;
+      else if (why && e2eeOrg === undefined) tried = gen;
       else {
         error = why ?? error;
         break;
@@ -321,15 +343,14 @@ async function seal(plain: Bytes, text: boolean, as: E2eeBodySealed, provider: C
   }
 }
 
-/** Until `subject` has unlocked an org that has the scope of `args` (another org of the same user leaves the call alone). */
-const ready = (e2ee: E2eeClient, subject: string, args: Obj): Promise<void> =>
+/** Until `subject` has unlocked `org` (undefined: any org, in another unlock than `tried`). */
+const ready = (e2ee: E2eeClient, subject: string, org: string | undefined, tried: number | undefined): Promise<void> =>
   new Promise((resolve) => {
-    const scope = (args._e2ee as E2eeEnvelope | undefined)?.scope;
     const off = e2ee.subscribe(check);
     check();
     function check() {
-      if (e2ee.locked || e2ee.getState().userId !== subject) return;
-      if (scope !== undefined && !scope.startsWith("user:") && e2ee.scopeEpoch(scope) === undefined) return;
+      const s = e2ee.getState();
+      if (s.locked || s.userId !== subject || (org === undefined ? e2ee.generation === tried : s.orgId !== org)) return;
       // (`off` is not set yet in the first check.)
       queueMicrotask(() => off());
       resolve();

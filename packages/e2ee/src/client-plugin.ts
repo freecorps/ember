@@ -364,7 +364,7 @@ const TRIES = new WeakMap<object, number>();
 /** App args a `retry` opened from a SEALED call: sealed again whatever the policy allows now (`seal` with `force`). */
 const RESEAL = new WeakSet<object>();
 /**
- * Wire args sealed under an id this client generated, and app args opened from a sealed call (`unseal`) or built by a
+ * Wire args this client made, and app args opened from a sealed call (`unseal`) or built by a
  * `retry` → the session they were sealed (or opened) under. `seal` refuses such args under another identity (user,
  * org or chain generation: `E2eeLocked { cancelled }`): one org's fields are never sealed under another org's scope.
  * The same identity unlocked again after a `lock()` is not another one (the same org's keys, scope and shard).
@@ -1107,7 +1107,7 @@ export class E2eeClient {
       plain[f.id] = docId = newDocId(t.prefix, this.o.now ?? Date.now);
       tries = TRIES.get(args) ?? 0;
     }
-    const mine = (w: Record<string, unknown>) => (tries === undefined || (TRIES.set(w, tries), ORIGIN.set(w, s)), w);
+    const mine = (w: Record<string, unknown>) => (ORIGIN.set(w, s), tries === undefined || TRIES.set(w, tries), w);
     // (`force`: `reseal`, or a `retry` of a sealed call, never turns a sealed call into one in clear, whatever the
     // policy allows now.)
     if (!force && !RESEAL.has(args) && t.mode === "optional" && plaintextAllowed(s.org, (this.o.moduleOf ?? ((x: string) => x))(f.table))) return { wireArgs: mine(inClear(plain)), optimisticArgs: plain };
@@ -1157,7 +1157,7 @@ export class E2eeClient {
         const extras = sk === first ? firstExtras : extrasFor(sk.epoch);
         const b = await taken?.ready;
         const all = b ? freeze({ ...opened, ...b.fields }) : opened;
-        const env = await sealEnvelope({ doc: ctx, scope, epoch: sk.epoch, key: sk.key, fields: all, files, ...(b && { bodies: b.ids }), ...(this.o.provider ? { provider: this.o.provider } : {}) });
+        const env = await sealEnvelope({ doc: ctx, scope, epoch: sk.epoch, key: sk.key, fields: all, files, ...(b?.ids && { bodies: b.ids }), ...(this.o.provider ? { provider: this.o.provider } : {}) });
         // ---- synchronous section: a lock while sealing drops the call (nothing is sent nor cached); a verification
         // that rotated the scope meanwhile (a member removed) sends nothing under the old epoch: sealed again.
         if (gen !== this.gen || this.session !== s) throw locked("cancelled");
@@ -1269,6 +1269,11 @@ export class E2eeClient {
     if (typeof wireArgs !== "object" || wireArgs === null || !TRIES.has(wireArgs)) return undefined;
     const s = ORIGIN.get(wireArgs);
     return s ? { userId: s.userId, orgId: s.orgId, chainGen: s.chainGen } : undefined;
+  }
+
+  /** The org whose keys `wireArgs` were made under; undefined for args the app sealed, or not of this session. @internal */
+  orgOf(wireArgs: object): string | undefined {
+    return ORIGIN.get(wireArgs)?.orgId;
   }
 
   /**

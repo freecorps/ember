@@ -71,13 +71,14 @@ export function keptBodies(plan: E2eeWritePlan, given: Fields, before: Fields | 
  * The three checks, on a document about to be written: `_e2ee.bodies` names exactly the bodies it refers to; new content is a
  * sealed body with the id named; a body that was there already (this document's, or one copied from another) has the id named,
  * as the documents this transaction read or wrote have it. Only for a write that changes the envelope or a reference: a row
- * whose names are wrong (an import) can still get another status.
+ * whose names are wrong (an import) can still get another status. Every `.e2ee()` table comes here, also one without such a
+ * field: a name there would be of no body, and an import refuses the document (`namedBodies`).
  *
  * `given`: what the write brought for each field, before its content became a reference.
  */
 export function checkBodies(plan: E2eeWritePlan, id: string | undefined, before: Fields | undefined, given: Fields, after: Fields, known: KnownBodies): void {
   const env = after[E2EE_FIELD] as E2eeEnvelope | undefined;
-  if (env === undefined || (before !== undefined && !changes(plan, before, after))) return;
+  if (env === undefined || (!plan.bodies.size && env.bodies === undefined) || (before !== undefined && !changes(plan, before, after))) return;
   const named = bodiesOf(after);
   const invalid = (f: string, message: string) => new EmberError("ValidationError", `e2ee: ${f} of ${plan.table} ${message}`, { path: f });
   const unknown = Object.keys(named).find((f) => !plan.bodies.has(f));
@@ -117,8 +118,8 @@ function changes(plan: E2eeWritePlan, before: Fields, after: Fields): boolean {
   return [...plan.bodies.keys()].some((f) => (before[f] as Ref | undefined)?.id !== (after[f] as Ref | undefined)?.id);
 }
 
-/** What the reference at `path` of `doc` is to: a sealed body by its id, a clear one, or one that the envelope does not name. */
+/** What the reference at `path` of `doc` is to: a clear body, or of a `covered` field a sealed one, by its id ("": the envelope does not name it). */
 export function bodyAt(doc: Fields, path: string, covered: ReadonlyMap<string, boolean> | undefined): string {
-  if (doc[E2EE_FIELD] === undefined) return CLEAR_BODY;
-  return own(bodiesOf(doc), path) ?? (covered?.has(path) ? "" : CLEAR_BODY);
+  if (doc[E2EE_FIELD] === undefined || !covered?.has(path)) return CLEAR_BODY;
+  return own(bodiesOf(doc), path) ?? "";
 }

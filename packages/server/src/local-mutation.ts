@@ -204,6 +204,11 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     return plan?.bodies.size ? plan : undefined;
   };
   const known: KnownBodies = new Map();
+  /** `checkBodies`, for every `.e2ee()` table. */
+  const checkNames = (name: string, id: string | undefined, before: Doc | undefined, given: Record<string, unknown>, after: Record<string, unknown>): void => {
+    const plan = (table(name), plans.get(name));
+    if (plan) checkBodies(plan, id, before, given, after, known);
+  };
   /** `doc`, its sealed bodies noted: a write may keep or copy those of the documents this call has read. */
   const saw = (name: string, doc: Doc): Doc => {
     const plan = sealedBodies(name);
@@ -304,7 +309,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
       else fields[k] = x;
     }
     checkDoc(cur.table, fields);
-    if (sealed) checkBodies(sealed, id, cur.doc, given, fields, known);
+    checkNames(cur.table, id, cur.doc, given, fields);
     layer.put(cur.table, normalize(cur.table, _id as string, _creationTime as number, fields));
   };
   const replace = (id: string, value: unknown): void => {
@@ -314,7 +319,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     const kept = sealed && keptBodies(sealed, given, cur.doc);
     const fields = { ...Object.fromEntries(Object.entries(withPendingBlobs(cur.table, given)).filter(([, x]) => x !== undefined)), ...kept };
     checkDoc(cur.table, fields);
-    if (sealed) checkBodies(sealed, id, cur.doc, given, fields, known);
+    checkNames(cur.table, id, cur.doc, given, fields);
     layer.put(cur.table, normalize(cur.table, cur.doc._id as string, cur.doc._creationTime as number, fields));
   };
   const remove = (id: string): void => layer.remove(current(id).table, id);
@@ -338,7 +343,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
         if (sealed) keptBodies(sealed, given, undefined);
         const f = withPendingBlobs(name, given);
         checkDoc(name, f);
-        if (sealed) checkBodies(sealed, undefined, undefined, given, f, known);
+        checkNames(name, undefined, undefined, given, f);
         return f;
       };
       if (options?.id !== undefined) {

@@ -116,8 +116,8 @@ export function assertNoPlaintext(e2ee: E2eeClient, value: unknown, depth = 0): 
   if (typeof id === "string") {
     const at = id.lastIndexOf("_");
     const t = at > 0 ? requiredByPrefix(e2ee).get(id.slice(0, at)) : undefined;
-    // (Beside an envelope, the reference `{ id, size }` to a sealed body: a string or bytes there would be its content.)
-    const ref = (f: string) => !!t?.bodies && f in t.bodies && isE2eeEnvelope(value._e2ee) && isObj(value[f]);
+    // (Beside an envelope, the reference `{ id, size }` to a sealed body and nothing else: anything more there could be its content.)
+    const ref = (f: string) => !!t?.bodies && f in t.bodies && isE2eeEnvelope(value._e2ee) && e2ee.blobs?.isRef(value[f]);
     if (t?.fields.some((f) => value[f] !== undefined && !ref(f))) throw invalidInput("offline", "mismatch");
   }
   for (const [k, v] of Object.entries(value)) if (k !== "_e2ee") assertNoPlaintext(e2ee, v, depth + 1);
@@ -351,9 +351,10 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
       }
       return revalidate(e2ee, pending, kept, o);
     },
-    put: (r0) => {
+    put: (given) => {
       // Refused synchronously, before the inner storage sees anything.
-      assertSealedRecord(e2ee, r0);
+      assertSealedRecord(e2ee, given);
+      const r0 = e2ee.blobs?.ofOrg(e2ee, given) ?? given;
       // Whose generated id this is (kept with the record: a restart has only the wire args).
       const origin = e2ee.generatedOrigin(r0.args) ?? genIdOf(r0);
       const r = origin ? ({ ...r0, e2eeGenId: { userId: origin.userId, orgId: origin.orgId, chainGen: origin.chainGen } } as LinkedRecord) : r0;
@@ -477,7 +478,12 @@ export function e2eeRestoredMutations(o: {
   const e2ee = o.e2ee;
   if (co) co.onRefused = o.onRefused ?? co.onRefused;
   const stale = (e: unknown) => (e as { code?: unknown } | null)?.code === "E2eeStaleEpoch";
-  const keep = (e: unknown, r: PendingMutationRecord) => co && e2ee.blobs?.keep(e2ee, co, r, e);
+  const keep = (e: unknown, r: PendingMutationRecord) => {
+    const stored = co && e2ee.blobs?.keep(e2ee, co, r, e);
+    // Somebody hears of it.
+    if (stored && !co.onRefused) o.onResult?.(r, { ok: false, error: e });
+    return stored;
+  };
   /** The last call sealed again for each document: the next one waits for it, so two edits arrive in the order they were made. */
   const last = new Map<unknown, Promise<void>>();
   /**

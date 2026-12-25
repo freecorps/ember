@@ -5,9 +5,12 @@ import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { describe, expect, it } from "vitest";
 import { e2eeBlobs, openBody, type E2eeRefusedCall } from "../../src/blobs.ts";
 import { e2eeClient, type E2eeClient } from "../../src/client-plugin.ts";
+import { generateSigningKeyPair } from "../../src/crypto/index.ts";
 import { newScopeSecret, scopePublicKey } from "../../src/keys.ts";
 import { e2eeOfflineStorage, e2eeRestoredMutations } from "../../src/offline.ts";
-import { client, SHARD, tick, until } from "../client-world.ts";
+import { linkRef, signLink, signingKeyId, verifyOrgSigchain, type SignedLink } from "../../src/sigchain.ts";
+import { append, memberKey, pub, signer } from "../chains.ts";
+import { client, SHARD, tick, until, world } from "../client-world.ts";
 import { api, blobWorld, encodeJson, manifest, schema, type Page } from "./blobs-world.ts";
 
 const dump = (b: MemoryBackend) => encodeJson({ pending: [...b.pending], queries: [...b.queries], log: [...b.log], rows: [...b.rows].map(([s, t]) => [s, [...t].map(([n, r]) => [n, [...r]])]) });
@@ -62,7 +65,7 @@ function offlineWorld() {
     return records;
   };
   /** The page opened again. */
-  const boot = async (o: { as?: string | null; signedOut?: true; onRefused?: (r: PendingMutationRecord) => unknown; helper?: false } = {}) => {
+  const boot = async (o: { as?: string | null; signedOut?: true; onRefused?: ((r: PendingMutationRecord) => unknown) | false; helper?: false } = {}) => {
     const blobs = e2eeBlobs();
     const e2ee = e2eeClient({ manifest, blobs });
     if (o.as !== null) unlock(e2ee, o.as);
@@ -72,14 +75,14 @@ function offlineWorld() {
     const onResult = (r: PendingMutationRecord, x: { ok: boolean; error?: unknown }) => void results.push([r.mid, (x.error as { code?: string } | undefined)?.code]);
     const onRefused = (r: PendingMutationRecord, e: unknown, opened?: E2eeRefusedCall) => {
       told.push({ mid: r.mid, code: (e as { code?: string }).code, ...(opened ? { opened } : {}) });
-      return o.onRefused?.(r);
+      return o.onRefused && o.onRefused(r);
     };
     // eslint-disable-next-line prefer-const
     let c: ReturnType<typeof client>;
     c = client(t.s, [e2ee.plugin], {
       storage,
       ...(o.signedOut ? {} : { auth: async () => jwt("ana") }),
-      onRestoredMutationResult: o.helper === false ? onResult : e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onResult, onRefused, verifyOrg: async () => t.w.verify() }),
+      onRestoredMutationResult: o.helper === false ? onResult : e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onResult, ...(o.onRefused === false ? {} : { onRefused }), verifyOrg: async () => t.w.verify() }),
     });
     await c.ready();
     return { c, e2ee, blobs, told, results, storage };
@@ -118,11 +121,15 @@ describe("a call restored after a restart, whose body was replaced", () => {
     // The old body is the document's again (a restore of the shard): the marked call would be taken now.
     t.engine.runMutation("pages:edit", { id: p.id, _e2ee: back._e2ee, body: t.bytes(back.body.id) });
     const sent = t.calls.length;
+    // (The server answers a `mid` that it knows without running it: what was sent is in the frames.)
+    const muts = () => t.frames.filter((f) => f.includes(`"t":"mut"`)).length;
+    const frames = muts();
+    expect(frames).toBeGreaterThan(0);
     const two = await t.boot();
     await until(() => two.told.length === 1);
     expect(two.told[0]).toEqual({ mid: r!.mid, code: "E2eeBodyConflict", opened: { args: { id: p.id, title: "offline" }, keptBodies: ["body"] } });
     await settle();
-    expect(t.calls.length).toBe(sent);
+    expect([t.calls.length, muts()]).toEqual([sent, frames]);
     expect(await p.now()).toEqual(["first", "old"]);
     await two.blobs.discardRefused(r!.mid);
     expect(t.pending()).toEqual([]);
@@ -180,6 +187,36 @@ describe("a call restored after a restart, whose body was replaced", () => {
       b.c.close();
     }
     p.c.close();
+  });
+
+  it("an app without `onRefused` hears of it in `onResult`, in the session of the refusal: also of a call that was sealed again first", async () => {
+    for (const rotated of [false, true]) {
+      const t = offlineWorld();
+      const p = await page(t);
+      const [r] = await t.queue([["pages:edit", { id: p.id, title: "offline", body: p.doc.body }]]);
+      await p.c.mutation(api.pages.edit, { id: p.id, title: "online", body: "new" });
+      if (rotated) (t.rotate(), t.guard());
+      const mid = rotated ? `${r!.mid}.e2ee1` : r!.mid;
+      const b = await t.boot({ onRefused: false, ...(rotated ? { as: null } : {}) });
+      if (rotated) {
+        await until(() => t.calls.at(-1)![2] === "E2eeStaleEpoch");
+        t.unlock(b.e2ee);
+      }
+      await until(() => b.results.length === 1);
+      await settle();
+      expect([b.results, t.pending()]).toEqual([[[mid, "E2eeBodyConflict"]], [mid]]);
+      b.c.close();
+      const next = await t.boot({ onRefused: false });
+      await settle();
+      expect([next.results, t.pending()]).toEqual([[], [mid]]);
+      next.c.close();
+      // An app that has one by then gets it.
+      const later = await t.boot();
+      await until(() => later.told.length === 1);
+      expect(later.told[0]!.opened!.args.title).toBe("offline");
+      later.c.close();
+      p.c.close();
+    }
   });
 
   it("without the helper it is a refused call like any other: `onRestoredMutationResult`, and nothing kept", async () => {
@@ -258,6 +295,122 @@ describe("whose refused call it is", () => {
   });
 });
 
+describe("of which org it is", () => {
+  /** The scope of ana's own documents, in the org `w`. */
+  const ownScope = (w: ReturnType<typeof world>) => {
+    const secret = newScopeSecret();
+    w.secrets.set("user:ana", secret);
+    w.event({ type: "create_scope", scope: "user:ana", epoch: 1, publicKey: scopePublicKey(secret, "x25519", w.ref("user:ana")), corporate: false });
+  };
+  /** A call of the user `ana` in the org acme, refused while nobody has unlocked: of a table under her own scope, or a mailbox's. */
+  const refused = async (table: "mine" | "boxed", legacy = false) => {
+    const t = offlineWorld();
+    ownScope(t.w);
+    const u = t.user();
+    const box = table === "boxed" ? { box: "mbx_1" } : {};
+    const id: string = await u.c.mutation(api[table].add, { title: "first", body: "old", ...box });
+    const doc = (await u.c.query(api[table].list, {}, { shard: SHARD }))[0]!;
+    const [r] = await t.queue([[`${table}:edit`, { id, title: "offline", body: doc.body, ...box }]]);
+    await u.c.mutation(api[table].edit, { id, title: "online", body: "new", ...box });
+    u.c.close();
+    const stored = () => t.backend.pending.get(r!.mid) as unknown as Record<string, unknown>;
+    expect(stored().e2eeOrg).toBe("acme");
+    if (legacy) t.backend.pending.set(r!.mid, (({ e2eeOrg: _, ...rest }) => rest)(stored() as any) as never);
+    const b = await t.boot({ as: null });
+    await until(() => stored().e2eeRefused);
+    expect([b.told, stored().e2eeOrg]).toEqual([[], legacy ? undefined : "acme"]);
+    // Another org of hers, with scopes of the same names.
+    const globex = world({ user: t.w.ana, orgId: "globex" });
+    ownScope(globex);
+    const unlockGlobex = (e2ee: E2eeClient) => {
+      globex.fill(e2ee.keyring);
+      e2ee.unlock({ userId: "ana", org: globex.verify() });
+    };
+    return { t, b, r: r!, args: { id, title: "offline", ...box }, unlockGlobex };
+  };
+  /** The org acme after a reset (generation 2), with the scopes `names` and their new keys. */
+  const reset = (t: ReturnType<typeof offlineWorld>, names: string[]) => {
+    const [ana, root] = [t.w.ana, generateSigningKeyPair("classic")];
+    const chain: SignedLink[] = [
+      signLink({ chain: "org", entity: "acme", chainGen: 2, seq: 1, prevHash: null, time: 1, event: { type: "recovery_reset", orgId: "acme", orgRootKey: pub(root), creatorUserId: "ana", creatorMasterKey: pub(ana.master), replaces: linkRef(t.w.org.chain.at(-1)!, "org"), approvers: [] }, signers: [signer(root), signer(ana.master)] }),
+    ];
+    append(chain, "org", "acme", memberKey(ana), [signer(ana.master)]);
+    const keys = names.map((scope) => {
+      const [secret, ref] = [newScopeSecret(), { orgId: "acme", chainGen: 2, scope, epoch: 1 }];
+      const publicKey = scopePublicKey(secret, "x25519", ref);
+      append(chain, "org", "acme", scope === "org:acme" ? { type: "rotate_org_epoch", epoch: 1, publicKey } : { type: "create_scope", scope, epoch: 1, publicKey, corporate: false }, [signer(ana.master)]);
+      return [ref, secret] as const;
+    });
+    const org = verifyOrgSigchain(chain, { orgId: "acme", pin: t.w.verify().pin, previous: t.w.org.chain, acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(root)), verifiedBy: "user-confirmation" } });
+    return (e2ee: E2eeClient) => {
+      for (const [ref, secret] of keys) e2ee.keyring.addScope(ref, secret, "x25519");
+      e2ee.unlock({ userId: "ana", org });
+    };
+  };
+
+  it("another org of the same user is unlocked first: it waits, in the session of the refusal and in the next; acme gets it opened", async () => {
+    for (const table of ["mine", "boxed"] as const) {
+      const { t, b, r, args, unlockGlobex } = await refused(table);
+      const opened = [{ mid: r.mid, code: "E2eeBodyConflict", opened: { args, keptBodies: ["body"] } }];
+      const next = await t.boot({ as: null });
+      for (const x of [b, next]) {
+        unlockGlobex(x.e2ee);
+        await settle();
+        expect([x.told, t.pending()]).toEqual([[], [r.mid]]);
+        x.e2ee.lock();
+        t.unlock(x.e2ee);
+        await until(() => x.told.length === 1);
+        await settle();
+        expect(x.told).toEqual(opened);
+        x.c.close();
+      }
+    }
+  });
+
+  it("the org was reset, with or without the scope: the app is told once, without `opened` and with the reason, and can discard it", async () => {
+    for (const table of ["mine", "boxed"] as const) {
+      // (A new scope of the same name has the epoch, with another key.)
+      for (const [code, ...scopes] of [["E2eeKeyMissing", "org:acme"], ["E2eeDecryptFailed", "org:acme", "mailbox:mbx_1", "user:ana"]]) {
+        const { t, b, r, unlockGlobex } = await refused(table);
+        const unlock = reset(t, scopes);
+        const next = await t.boot({ as: null });
+        for (const x of [b, next]) {
+          unlockGlobex(x.e2ee);
+          await settle();
+          expect(x.told).toEqual([]);
+          x.e2ee.lock();
+          unlock(x.e2ee);
+          await until(() => x.told.length === 1);
+          x.e2ee.lock();
+          unlock(x.e2ee);
+          await settle();
+          expect([x.told, t.pending()]).toEqual([[{ mid: r.mid, code }], [r.mid]]);
+        }
+        await next.blobs.discardRefused(r.mid);
+        expect(t.pending()).toEqual([]);
+        for (const x of [b, next]) x.c.close();
+      }
+    }
+  });
+
+  it("a record that does not say its org: every org that is unlocked is tried, and the app is told once one opens it", async () => {
+    const { t, b, r, args, unlockGlobex } = await refused("mine", true);
+    const next = await t.boot({ as: null });
+    for (const x of [b, next]) {
+      for (const unlock of [unlockGlobex, reset(t, ["org:acme", "user:ana"])]) {
+        unlock(x.e2ee);
+        await settle();
+        x.e2ee.lock();
+      }
+      expect([x.told, t.pending()]).toEqual([[], [r.mid]]);
+      t.unlock(x.e2ee);
+      await until(() => x.told.length === 1);
+      expect(x.told).toEqual([{ mid: r.mid, code: "E2eeBodyConflict", opened: { args, keptBodies: ["body"] } }]);
+      x.c.close();
+    }
+  });
+});
+
 describe("two edits of one document", () => {
   it("a new body, then a title that keeps it, both restored: both are taken, also after a rotation", async () => {
     for (const rotated of [false, true]) {
@@ -283,7 +436,7 @@ describe("two edits of one document", () => {
   });
 
   it("refused as stale while locked: sealed again and sent in the order they were made (#782)", async () => {
-    for (let i = 0; i < 5; i++) {
+    for (const slow of [0, 1, 2]) {
       const t = offlineWorld();
       const p = await page(t, null);
       const titles = ["one", "two", "three", "four"];
@@ -292,6 +445,13 @@ describe("two edits of one document", () => {
       t.guard();
       const b = await t.boot({ as: null });
       await until(() => t.calls.filter(([, , code]) => code === "E2eeStaleEpoch").length === 4);
+      // One of them takes longer to be sealed than the ones after it.
+      const reseal = b.e2ee.reseal.bind(b.e2ee);
+      let seals = 0;
+      b.e2ee.reseal = async (...a) => {
+        if (seals++ === slow) await tick(80);
+        return reseal(...a);
+      };
       t.unlock(b.e2ee);
       await until(() => b.results.length === 4);
       t.unlock(p.e2ee);
@@ -341,7 +501,7 @@ describe("the boundary of the store", () => {
     const { key, fid } = p.doc.body;
     const sealed = t.bytes(doc.body.id);
     expect(patch([doc])).not.toThrow();
-    for (const bad of [{ ...doc, body: "old" }, { ...doc, body: sealed }, { ...doc, body: p.doc.body }, { ...doc, title: "t" }, { ...doc, _e2ee: undefined }, { key, fid }, { a: [{ key, fid, size: 3 }] }, p.doc]) expect(patch(bad)).toThrow(refusal);
+    for (const bad of [{ ...doc, body: "old" }, { ...doc, body: sealed }, { ...doc, body: p.doc.body }, { ...doc, body: { html: "old" } }, { ...doc, body: { ...doc.body, text: "old" } }, { ...doc, body: { id: doc.body.id } }, { ...doc, title: "t" }, { ...doc, _e2ee: undefined }, { key, fid }, { a: [{ key, fid, size: 3 }] }, p.doc]) expect(patch(bad)).toThrow(refusal);
     const put = (args: object) => () => storage.persistPending.put({ mid: "x", shard: SHARD, fn: "pages:edit", args: { id: p.id, _e2ee: doc._e2ee, ...args }, createdAt: 0 });
     for (const ok of [{}, { body: sealed }, { maybe: null }]) expect(put(ok)).not.toThrow();
     for (const bad of [{ body: "old" }, { body: sealed.slice(1) }, { maybe: sealed }, { body: null }, { body: { key, fid } }, { status: { key, fid } }]) expect(put(bad)).toThrow(refusal);

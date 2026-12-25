@@ -10,11 +10,15 @@ import { e2eeBlobs } from "../../src/blobs.ts";
 import { e2eeClient, type E2eeClient, type E2eeClientOptions } from "../../src/client-plugin.ts";
 import { client, SHARD, world } from "../client-world.ts";
 
+/** Like `pages`, under another scope than the org's: the user's, and a mailbox's (which two orgs can both have). */
+const SCOPED = ["mine", "boxed"] as const;
 const page = { title: v.string(), status: v.optional(v.string()), body: v.optional(v.blob()), maybe: v.optional(v.nullable(v.blob())) };
 export const schema = defineSchema({
   tables: {
     pages: defineTable(page).e2ee({ mode: "required", scope: "org", fields: ["title", "body", "maybe"] }),
     drafts: defineTable(page).e2ee({ mode: "optional", scope: "org", fields: ["title", "body", "maybe"] }),
+    mine: defineTable(page).e2ee({ mode: "required", scope: "user", fields: ["title", "body", "maybe"] }),
+    boxed: defineTable({ ...page, box: v.string() }).e2ee({ mode: "required", scope: { kind: "mailbox", field: "box" }, fields: ["title", "body", "maybe"] }),
   },
   unfinishedSealedBlobs: true,
 });
@@ -22,7 +26,7 @@ export const schema = defineSchema({
 type Row = Record<string, any>;
 const write = (table: string, id: boolean) =>
   mutationGeneric({
-    args: { id: id ? v.id(table) : v.optional(v.id(table)), ...page },
+    args: { id: id ? v.id(table) : v.optional(v.id(table)), ...page, ...(table === "boxed" ? { box: v.string() } : {}) },
     e2ee: { table },
     // (`replace` in the optional table: the fields that were in clear go.)
     handler: ((ctx: any, { id: at, ...rest }: Row) => (id ? ctx.db[table === "drafts" ? "replace" : "patch"](at, rest) : ctx.db.insert(table, rest, { id: at }))) as never,
@@ -36,24 +40,27 @@ const functions = {
     status: mutationGeneric({ args: { id: v.id("pages"), status: v.string(), note: v.unsafeAny() }, handler: ((ctx: any, { id, status }: Row) => ctx.db.patch(id, { status })) as never }),
     list: queryGeneric({ args: {}, handler: ((ctx: any) => ctx.db.query("pages").collect()) as never }),
   },
-  drafts: { add: write("drafts", false), edit: write("drafts", true), list: queryGeneric({ args: {}, handler: ((ctx: any) => ctx.db.query("drafts").collect()) as never }) },
+  ...Object.fromEntries(["drafts", ...SCOPED].map((t) => [t, { add: write(t, false), edit: write(t, true), list: queryGeneric({ args: {}, handler: ((ctx: any) => ctx.db.query(t).collect()) as never }) }])),
 };
 
 export const manifest = e2eeClientManifest(
   schema.manifest.tables,
   [
     ...["pages:add", "pages:edit", "pages:copy"].map((name) => ({ name, e2ee: { table: "pages", fields: ["title", "body", "maybe"], id: "id" } })),
-    ...["drafts:add", "drafts:edit"].map((name) => ({ name, e2ee: { table: "drafts", fields: ["title", "body", "maybe"], id: "id" } })),
+    ...["drafts", ...SCOPED].flatMap((table) => ["add", "edit"].map((f) => ({ name: `${table}:${f}`, e2ee: { table, fields: ["title", "body", "maybe"], id: "id" } }))),
   ],
-  { "pages:list": ["pages"] },
+  { "pages:list": ["pages"], "mine:list": ["mine"], "boxed:list": ["boxed"] },
 );
 
 export type Page = { _id: string; title: string; status?: string; body?: any; maybe?: any };
 type M<A> = FunctionReference<"mutation", "public", A, any>;
 type Fields = { title: string; status?: string; body?: unknown; maybe?: unknown };
+type Table = { add: M<{ id?: string; box?: string } & Fields>; edit: M<{ id: string; box?: string } & Fields>; list: FunctionReference<"query", "public", Record<string, unknown>, Page[]> };
 export const api = anyApi as unknown as {
   pages: { add: M<{ id?: string } & Fields>; edit: M<{ id: string } & Fields>; copy: M<{ from: string } & Fields>; status: M<{ id: string; status: string; note?: unknown }>; list: FunctionReference<"query", "public", Record<string, unknown>, Page[]> };
-  drafts: { add: M<{ id?: string } & Fields>; edit: M<{ id: string } & Fields>; list: FunctionReference<"query", "public", Record<string, unknown>, Page[]> };
+  drafts: Table;
+  mine: Table;
+  boxed: Table;
 };
 
 export function blobWorld() {

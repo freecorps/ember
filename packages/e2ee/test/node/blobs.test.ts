@@ -224,6 +224,22 @@ describe("a new body and a title edit, one after the other", () => {
     u.c.close();
   });
 
+  it("what is remembered of a new body is its key, not its sealed bytes; a call without a body names none", async () => {
+    const t = blobWorld();
+    const u = t.user();
+    const held = async () => Promise.all((u.blobs as unknown as { pending: Map<string, Promise<object>> }).pending.values());
+    const id = await u.c.mutation(api.pages.add, { title: "a", body: "x".repeat(100_000) });
+    await u.c.mutation(api.pages.edit, { id, title: "b", body: new Uint8Array(50_000) });
+    const all = await held();
+    expect(all.map((x) => Object.keys(x))).toEqual([["d"], ["d"]]);
+    const bare = await u.c.mutation(api.pages.add, { title: "no body" });
+    expect(Object.keys(t.raw(bare)._e2ee)).not.toContain("bodies");
+    await u.c.mutation(api.pages.edit, { id: bare, title: "none still", body: null });
+    expect(Object.keys(t.raw(bare)._e2ee)).not.toContain("bodies");
+    expect(t.raw(id)._e2ee.bodies).toEqual({ body: expect.any(String) });
+    u.c.close();
+  });
+
   it("the first refused: the second is too, and the app hears of both", async () => {
     const t = blobWorld();
     const u = t.user();

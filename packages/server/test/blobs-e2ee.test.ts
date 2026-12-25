@@ -92,9 +92,9 @@ const functions = {
 };
 
 type Row = Record<string, any>;
-function setup() {
+function setup(o: { schema: typeof schema; functions: object } = { schema, functions }) {
   const driver = createNodeSqliteDriver();
-  const engine = createEngine({ schema, functions: functions as never, driver, now: () => T0, storage: { shard: () => "org:acme", signer: null } });
+  const engine = createEngine({ schema: o.schema, functions: o.functions as never, driver, now: () => T0, storage: { shard: () => "org:acme", signer: null } });
   engine.migrate();
   const sql = (s: string, ...p: Array<string | number>): Row[] => driver.exec(s, ...p).rows as Row[];
   const run = (name: string, a: object): any => engine.runMutation(`t:${name}`, name.startsWith("edit") ? a : { a }).value;
@@ -567,4 +567,80 @@ test("a table without an encrypted body pays nothing: the statements of its writ
   expect(plain.filter((q) => /_files|_ember_blobs/.test(q))).toEqual([]);
   // One that could have a body, and has none, neither.
   expect(statements("with_it")).toEqual(plain);
+});
+
+describe("a table whose encrypted fields have no body (no flag)", () => {
+  const letters = { title: v.string(), avatar: v.optional(v.blob()), n: v.optional(v.number()) };
+  const plainSchema = defineSchema({
+    tables: {
+      letters: defineTable(letters).e2ee({ mode: "required", scope: "org", fields: ["title"] }),
+      notes: defineTable({ title: v.string(), n: v.optional(v.number()) }).e2ee({ mode: "optional", scope: "org", fields: ["title"] }),
+    },
+  });
+  const { insert, patch, replace, get } = functions.t;
+  const copyAvatar = m((ctx, { from, to }) => ctx.db.patch(to, { avatar: ctx.db.get(from).avatar }));
+  const own = { t: { insert, patch, replace, get, copyAvatar } };
+  const make = () => setup({ schema: plainSchema as never, functions: own });
+  /** Names of bodies that this table does not have: its clear body, an encrypted field that is none, unknown ones, very many. */
+  const names: Record<string, number>[] = [{ avatar: 1 }, { title: 1 }, { nope: 1 }, { __proto__x: 1 }, Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`f${i}`, 1]))];
+
+  test("a write whose envelope names a body is refused, by insert, patch and replace, in both modes", () => {
+    const { run, get } = make();
+    for (const table of ["letters", "notes"]) {
+      const id = run("insert", { table, doc: { _e2ee: env() } });
+      const before = get(id);
+      for (const bodies of names) {
+        expect(codeOf(() => run("insert", { table, doc: { _e2ee: env(bodies) } }))).toBe("ValidationError");
+        for (const name of ["patch", "replace"]) expect(refused(() => run(name, { id, doc: { _e2ee: env(bodies) } })).message).toContain("is not an encrypted v.blob() field");
+      }
+      expect(get(id)).toEqual(before);
+    }
+    expect(codeOf(() => run("insert", { table: "letters", doc: { _e2ee: env({ avatar: 1 }), avatar: body(1) } }))).toBe("ValidationError");
+  });
+
+  test("its clear body is written, kept and copied as in any table", () => {
+    const { run, get } = make();
+    const from = run("insert", { table: "letters", doc: { _e2ee: env(), avatar: new Uint8Array([1, 2]) } });
+    const to = run("insert", { table: "letters", doc: { _e2ee: env() } });
+    run("copyAvatar", { from, to });
+    run("patch", { id: from, doc: { _e2ee: env(), n: 1 } });
+    expect([get(to).avatar, get(from).n]).toEqual([get(from).avatar, 1]);
+    // An envelope without a body may say so.
+    run("patch", { id: from, doc: { _e2ee: env({}) } });
+  });
+
+  test("what an older server stored with such a name: another field can be written, its clear body copied, an import refuses it", () => {
+    const { run, get, sql } = make();
+    const id = run("insert", { table: "letters", doc: { _e2ee: env({}), avatar: new Uint8Array([1, 2]) } });
+    const to = run("insert", { table: "letters", doc: { _e2ee: env() } });
+    const [{ col, value }] = Object.entries(sql(`SELECT * FROM "letters" WHERE "_id" = ?`, id)[0]!).flatMap(([col, value]) => (typeof value === "string" && value.includes(`"bodies":{}`) ? [{ col, value }] : [])) as [{ col: string; value: string }];
+    sql(`UPDATE "letters" SET "${col}" = ? WHERE "_id" = ?`, value.replace(`"bodies":{}`, `"bodies":{"avatar":"${fidOf(1)}"}`), id);
+    expect(get(id)._e2ee.bodies).toEqual({ avatar: fidOf(1) });
+    run("patch", { id, doc: { n: 2 } });
+    run("copyAvatar", { from: id, to });
+    expect([get(id).n, get(to).avatar]).toEqual([2, get(id).avatar]);
+    const { avatar: _, ...doc } = get(id);
+    const opts = { tableOfId: (x: string) => x.slice(0, x.indexOf("_")), documentSize: 1e6 };
+    const table = plainSchema.manifest.tables.letters!;
+    expect(checkImportDoc("letters", table, doc, opts)).toMatch(/^_e2ee.bodies: /);
+    expect(checkImportDoc("letters", table, { ...doc, _e2ee: env() }, opts)).toMatchObject({ n: 2 });
+    for (const bodies of names) expect(checkImportDoc("letters", table, { ...doc, _e2ee: env(bodies) }, opts)).toMatch(/^_e2ee.bodies: /);
+  });
+
+  test("the local engine refuses the same", () => {
+    const id = "letters_01HF7YAT00AAAAAAAAAAAAAAAA";
+    const run = (name: "insert" | "patch" | "replace", a: object): unknown => {
+      const reader = overlayReader({ get: (_t: string, x: string) => (x === id ? { _id: id, _creationTime: T0, _e2ee: env() } : null), scan: () => [] } as never, plainSchema);
+      try {
+        runLocalMutation(own.t[name] as never, { a }, { schema: plainSchema, reader, now: T0 });
+      } catch (e) {
+        return (e as EmberError).code;
+      }
+    };
+    for (const name of ["insert", "patch", "replace"] as const) {
+      const write = (doc: object) => run(name, { id, table: "letters", doc });
+      expect(write({ _e2ee: env(), n: 1 })).toBeUndefined();
+      for (const bodies of names) expect(write({ _e2ee: env(bodies) })).toBe("ValidationError");
+    }
+  });
 });
