@@ -8,7 +8,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import ts from "typescript";
-import { type Analysis, inType, outerOf, skipOuter } from "./analyze.ts";
+import { type Analysis, inType, isFnNode, outerOf, skipOuter } from "./analyze.ts";
 import { packageName } from "./auth-path.ts";
 
 /** A package that is installed: where it is, and which others it may call. */
@@ -21,6 +21,8 @@ interface Package {
 const ONLY_IN_OBJECTS = new Set(["convex-helpers"]);
 /** The list, the Promise and the database call it there and then, or for that one Promise. */
 export const THERE = "";
+/** What Convex has on a ctx. (One that a package gave is told by `mayBeDb`.) */
+const CONVEX = new Set(["db", "auth", "storage", "scheduler", "runQuery", "runMutation", "runAction"]);
 /** Of what is called and not found: it may be any package's. */
 const ANY = "*";
 
@@ -97,13 +99,25 @@ export class HandedOut {
     return hit;
   }
 
-  private mayCall(from: string, to: string, seen = new Set<string>()): boolean {
-    if (from === to) return true;
-    if (seen.has(from)) return false;
-    seen.add(from);
-    const it = this.byName.get(from);
+  private readonly called = new Map<string, ReadonlySet<string>>();
+  private mayCall(from: string, to: string): boolean {
+    const first = this.byName.get(from);
     // (One that is not found may call any. A dependency that is not installed is not there to call one.)
-    return !it || [...it.needs].some((x) => x === to || (!!this.installed(x, it.dir) && this.mayCall(x, to, seen)));
+    if (from === to || !first) return true;
+    let all = this.called.get(from);
+    if (!all) {
+      const found = new Set<string>();
+      const todo = [first];
+      for (let it = todo.pop(); it; it = todo.pop())
+        for (const x of it.needs) {
+          if (found.has(x)) continue;
+          found.add(x);
+          const next = this.installed(x, it.dir);
+          if (next) todo.push(next);
+        }
+      this.called.set(from, (all = found));
+    }
+    return all.has(to);
   }
   private installed(name: string, from: string): Package | undefined {
     for (let dir = from; ; dir = dirname(dir)) {
@@ -130,7 +144,7 @@ export class HandedOut {
       if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n)) {
         const callee = skipOuter(ts.isTaggedTemplateExpression(n) ? n.tag : n.expression);
         // (`box.next()`, of what has no type, or one of the app: it may be a package's.)
-        if (this.packageOf(callee) === undefined && this.a.started.isOpen(n)) add(ANY, n);
+        if (this.packageOf(callee) === undefined && !this.isFound(n, callee) && this.a.started.isOpen(n)) add(ANY, n);
         if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) add(this.packageOfType(callee.expression), n);
         for (const x of ts.isTaggedTemplateExpression(n) ? [] : (n.arguments ?? [])) if (!ts.isFunctionLike(x) && !ts.isLiteralExpression(x) && !ts.isObjectLiteralExpression(x)) add(this.packageOfType(ts.isSpreadElement(x) ? x.expression : x), n);
       } else if (ts.isForOfStatement(n) || ts.isAwaitExpression(n) || ts.isSpreadElement(n) || ts.isYieldExpression(n)) {
@@ -138,7 +152,8 @@ export class HandedOut {
       } else if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) || ts.isTemplateSpan(n) || (ts.isVariableDeclaration(n) && !ts.isIdentifier(n.name))) {
         // (A getter.)
         const of = ts.isVariableDeclaration(n) ? n.initializer : n.expression;
-        if (of && this.hasCode(this.a.checker.getTypeAtLocation(of), of)) add(this.packageOfType(of), n);
+        const name = of && this.packageOfType(of);
+        if (name !== undefined && name !== "convex" && this.hasCode(this.a.checker.getTypeAtLocation(of!), of!)) add(name, n);
       }
       ts.forEachChild(n, visit);
     };
@@ -157,6 +172,13 @@ export class HandedOut {
     while (ts.isPropertyAccessExpression(from) || ts.isCallExpression(from)) from = skipOuter(from.expression);
     return ts.isIdentifier(from) ? this.moduleOf(from) : undefined;
   }
+  /** What is known without a look at all that it runs: a function of the app, whose own calls are looked at; the ctx's; the language's, which is given no function. */
+  private isFound(n: ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression, callee: ts.Expression): boolean {
+    if (ts.isTaggedTemplateExpression(n)) return false;
+    if (this.a.functionOf(callee) || CONVEX.has(this.a.ctxPath(callee)?.[1] ?? "")) return true;
+    const isCode = (x: ts.Expression): boolean => isFnNode(x) || this.a.checker.getTypeAtLocation(ts.isSpreadElement(x) ? x.expression : x).getCallSignatures().length > 0;
+    return this.isLibrary(callee) && !["call", "apply", "bind"].includes(ts.isPropertyAccessExpression(callee) ? callee.name.text : "") && !n.arguments?.some((x) => ts.isSpreadElement(x) || isCode(x));
+  }
   private isLibrary(callee: ts.Expression): boolean {
     const x = skipOuter(callee);
     const id = ts.isPropertyAccessExpression(x) ? x.name : x;
@@ -168,9 +190,13 @@ export class HandedOut {
     const { checker } = this.a;
     return checker.getNonNullableType(t).getProperties().some((p) => !!(p.flags & (ts.SymbolFlags.Method | ts.SymbolFlags.Accessor)) || checker.getTypeOfSymbolAtLocation(p, e).getCallSignatures().length > 0);
   }
+  private readonly ofType = new Map<ts.Type, string | undefined>();
   private packageOfType(e: ts.Expression): string | undefined {
-    const { checker } = this.a;
-    const t = checker.getNonNullableType(checker.getTypeAtLocation(e));
+    const t = this.a.checker.getTypeAtLocation(e);
+    if (!this.ofType.has(t)) this.ofType.set(t, this.packageOfOne(this.a.checker.getNonNullableType(t)));
+    return this.ofType.get(t);
+  }
+  private packageOfOne(t: ts.Type): string | undefined {
     for (const x of t.isUnion() ? t.types : [t]) {
       const name = this.packageOfAll([...(x.symbol?.declarations ?? []), ...(x.aliasSymbol?.declarations ?? [])].slice(0, 4));
       if (name !== undefined) return name;

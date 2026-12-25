@@ -19,7 +19,7 @@
 import ts from "typescript";
 import { inType, isAsync, isFnNode, isGiven, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { fnOf, isIn, type Part } from "./held.ts";
-import { WORK } from "./records.ts";
+import { MOST_HANDED, WORK } from "./records.ts";
 import { fnAt, has } from "./run-by.ts";
 
 /** A name that what is followed goes by, and the member of it: `reach`, `.ids`. */
@@ -494,7 +494,7 @@ class OneLoad {
   }
   private readonly born = new Map<ts.Node, Map<string, boolean>>();
   private isBornAt(x: ts.Expression, path: string, home: FnNode, depth: number): boolean {
-    if (depth > MOST_DEEP) return false;
+    if (depth > MOST_HANDED) return false;
     const to = (y: ts.Expression, at = path): boolean => this.isBorn(y, at, home, depth + 1);
     if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return true;
     if (isFnNode(x)) return !path;

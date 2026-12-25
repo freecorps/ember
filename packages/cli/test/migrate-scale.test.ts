@@ -217,6 +217,43 @@ async function hash(text: string) { return [...new Uint8Array(await crypto.subtl
 export const add = mutation({ args: {}, handler: async () => await hash("a") });
 ${Array.from({ length: calls }, (_, i) => `export const ask${i} = action({ args: {}, handler: async () => { const shelf = { at: "a" }; look(shelf); const key = await hash("t"); return key + shelf.at; } });`).join("\n")}\n`,
 });
+/** How many functions of each helper call the next one. */
+const WAYS = 4;
+/**
+ * Three kits of loads that share a memo, in a `finally` and with their failure caught; `n` labels that make the kits, or are given them,
+ * and hand their functions down through helpers, each of which calls the next one in `WAYS` ways; `n` mutations that write after two
+ * labels, and `n` queries that hand such a function to a package.
+ */
+const kits = (n: number) => {
+  const all = <T>(m: number, one: (i: number) => T) => Array.from({ length: m }, (_, i) => one(i));
+  const is = "is: (id: Id) => Promise<boolean | null>";
+  const down = (k: number, l: number) => `${all(WAYS, (w) => `async function v${l}${w}_${k}(ctx: Any, id: Id, ${is}): Promise<string> { return (await h${l - 1}_${k}(ctx, id, is)) + "${w}"; }\n`).join("")}async function h${l}_${k}(ctx: Any, id: Id, ${is}): Promise<string> { ${all(WAYS - 1, (w) => `if (id.length > ${9 - w}) return await v${l}${w}_${k}(ctx, id, is);`).join(" ")} return await v${l}${WAYS - 1}_${k}(ctx, id, is); }\n`;
+  return `import { mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
+import { pick, tally } from "pick-kit";
+type Any = QueryCtx | MutationCtx;
+type Id = string & { __tableName: "docks" };
+type Dock = { _id: Id; name: string; depth: number; next: Id };
+type Who = { min: number };
+${all(3, (k) => `type Memo${k} = { deep${k}: Map<string, Promise<boolean>> };
+async function sound${k}(ctx: Any, who: Who, id: Id): Promise<boolean> { const d = (await ctx.db.get(id)) as Dock | null; if (!d) throw new Error("no dock"); const next = (await ctx.db.get(d.next)) as Dock | null; return !!next && next.depth > who.min; }
+function deepOf${k}(ctx: Any, who: Who, memo: Memo${k}, id: Id): Promise<boolean> { const hit = memo.deep${k}.get(id); if (hit) return hit; const p = sound${k}(ctx, who, id); memo.deep${k}.set(id, p); return p; }
+async function both${k}(ctx: Any, who: Who, memo: Memo${k}, id: Id): Promise<boolean> {
+  let left = 1;
+  try { const d = (await ctx.db.get(id)) as Dock | null; const at = d ? [id, d.next] : [id]; return (await Promise.all(at.map((x) => deepOf${k}(ctx, who, memo, x)))).every((x) => x); } finally { left--; }
+}
+function kitOf${k}(ctx: Any, who: Who) { const memo: Memo${k} = { deep${k}: new Map() }; return { isDeep: async (id: Id): Promise<boolean | null> => { return await both${k}(ctx, who, memo, id).catch(() => null); } }; }
+type Kit${k} = ReturnType<typeof kitOf${k}>;
+async function h0_${k}(ctx: Any, id: Id, ${is}): Promise<string> { const d = (await ctx.db.get(id)) as Dock | null; return d && (await is(d.next)) ? d.name : "-"; }
+${down(k, 1)}${down(k, 2)}`).join("")}type Opts = { ${all(3, (k) => `k${k}?: Kit${k}`).join("; ")} };
+${all(n, (i) => `async function label${i}(ctx: Any, who: Who, id: Id, opts: Opts = {}): Promise<string> { ${all(3, (k) => `const k${k} = opts.k${k} ?? kitOf${k}(ctx, who);`).join(" ")} return [${all(3, (k) => `await h2_${k}(ctx, id, k${k}.isDeep), await k${k}.isDeep(id)`).join(", ")}].join(); }
+export const save${i} = mutation({ args: {}, handler: async (ctx: MutationCtx, { ids }: { ids: Id[] }) => { const who = { min: ${i} }; const says: string[] = []; for (const id of ids) { says.push(await label${i}(ctx, who, id)); says.push(await label${(i + 1) % n}(ctx, who, id)); await ctx.db.insert("docks", { depth: 7 }); } return says; } });
+export const report${i} = query({ args: {}, handler: async (ctx: QueryCtx) => { const kit = kitOf${i % 3}(ctx, { min: ${i} }); const all = await pick(ctx.db, async (id: Id) => await h2_${i % 3}(ctx, id, kit.isDeep)); return all.length + tally(${i}); } });
+`).join("")}`;
+};
+const PICK = {
+  "../node_modules/pick-kit/package.json": '{ "name": "pick-kit", "version": "0.0.0", "types": "index.d.ts" }',
+  "../node_modules/pick-kit/index.d.ts": "export declare function pick<T>(db: unknown, f: (id: any) => Promise<T>): Promise<T[]>;\nexport declare function tally(n: number): number;\n",
+};
 interface Work {
   nodes: number;
   names: number;
@@ -225,6 +262,8 @@ interface Work {
   looks: number;
   /** The steps by which functions are followed, of which an app has only so many (records.ts). */
   followed: number;
+  /** The same, for whose cache one is (one-load.ts). */
+  owned: number;
   members: number;
   out: string;
   manual: string[];
@@ -244,7 +283,7 @@ function workOf(files: Record<string, string>, most = Infinity): Work {
   try {
     const r = migrateConvex({ src: dir, dryRun: true });
     const of = (severity: string) => r.findings.filter((f) => f.severity === severity).map((f) => `${f.code}: ${f.message}`);
-    return { ...count, followed: r.followed, out: r.outputs["a.ts"] ?? "", manual: of("manual"), review: of("review") };
+    return { ...count, followed: r.followed, owned: r.owned, out: r.outputs["a.ts"] ?? "", manual: of("manual"), review: of("review") };
   } finally {
     count.most = Infinity;
     rmSync(join(dir, ".."), { recursive: true, force: true });
@@ -370,6 +409,16 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
   ])("grows with the %s", (_, source, done) => {
     const [small, large] = [20, 80].map((n) => workOf({ "_generated/server.d.ts": SERVER, "../node_modules/some-limits/index.d.ts": "export declare function allows(ctx: unknown): boolean;\n", "a.ts": source(n) })) as [Work, Work];
     expect([small, large].map((w) => w.out.match(done)?.length)).toEqual([20, 80]);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+    expect(large.types / small.types).toBeLessThan(5);
+    expect(large.looks / small.looks).toBeLessThan(5);
+  });
+  // (Each owner of a cache that was asked about followed all who are given its functions again, on each way through the helpers.)
+  it("grows with those who make a cache and hand its functions on, not with them times the ways through the helpers", () => {
+    const [small, large] = [20, 80].map((n) => workOf({ ...PICK, "_generated/server.d.ts": `${SERVER}export declare const query: (def: { args?: object; handler: (ctx: QueryCtx, args: any) => unknown }) => unknown;\n`, "a.ts": kits(n) }, 40_000_000)) as [Work, Work];
+    expect([small, large].map((w) => w.out.match(/save\d+ = mutation\(\{ args: \{\}, handler: \(ctx/g)?.length)).toEqual([20, 80]);
+    expect(large.owned / small.owned).toBeLessThan(5);
     expect(large.nodes / small.nodes).toBeLessThan(5);
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);

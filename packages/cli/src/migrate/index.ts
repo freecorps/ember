@@ -103,6 +103,8 @@ export interface MigrateResult {
   roots: RootReport;
   /** How much of the ceiling for reading who calls what was used (`WORK` in records.ts; past it, callers are unknown). */
   followed: number;
+  /** The same, for whose cache one is (one-load.ts), which has a ceiling of its own. */
+  owned: number;
 }
 
 const CODE = /\.([cm]?ts|tsx|[cm]?js|jsx)$/;
@@ -558,6 +560,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     crons,
     roots: rootReport(a, findings),
     followed: a.followed,
+    owned: a.owned,
   };
   const report = renderReport(result, options);
 
