@@ -14,7 +14,7 @@ import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
 import { ownMember } from "./records.ts";
 import { OF_CONVEX } from "./touches.ts";
-import { planKeep, type KeepPlan } from "./kept.ts";
+import { planKeep, waitsForItself, type KeepPlan } from "./kept.ts";
 
 type Holder = ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement;
 /** Where the cache is inside what a variable holds: `GET` for a map around it, and the name of each field. */
@@ -1417,13 +1417,15 @@ export class Caches {
       this.a.at = c.at;
       const why = this.held.ofCache(c);
       const plan = why && !this.held.ofCache(c, true) ? planKeep(this.a, c) : undefined;
+      // (Asked by `planKeep` too.)
+      const back = why ? undefined : waitsForItself(this.a, c);
       delete c.keep;
       if (plan && typeof plan !== "string") {
         Object.assign(c, { keep: plan, keeps: why });
         for (const [l, at] of plan.stays) if (this.held.refuse(l, `the loads that ${this.what(c)} keeps, and ${at}. Await each in turn, or catch per element, inside of it`)) changed = true;
       }
-      else if (why) {
-        this.drop(c, plan ? `${why}. \`keep\` (@freecorps/ember-server) holds the error too, but not here: ${plan}` : why);
+      else if (why || back) {
+        this.drop(c, back ?? (plan ? `${why}. \`keep\` (@freecorps/ember-server) holds the error too, but not here: ${plan}` : why!));
         changed = true;
       }
     }

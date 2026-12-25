@@ -240,3 +240,91 @@ describe("a `catch`, and a cache of loads that is made under it", () => {
     for (const ask of ASKS) expect(runEmber(load(out, "f"), ask, ROWS)).toEqual(await runConvex(load(source, "f"), ask, ROWS));
   });
 });
+
+// A load that asks the cache it is for waits for itself in Convex, and the function ends with "Returned promise will never resolve",
+// which no `catch` can have. Once synchronous it calls itself until the stack is full, and that error is one a `catch` has. So a
+// caught failure has an item there, wherever the cache was made (`waitsForItself`, kept.ts). A kiln draws its heat from another.
+const DRAWN: Rows = { kilns: ["a", "b", "c"].map((x, i) => ({ _id: `kilns:${x}`, _creationTime: i, name: x, from: [undefined, "kilns:a", "kilns:c"][i] })), logs: [] };
+const DRAWS = [{ ids: ["kilns:a", "kilns:b"] }, { ids: ["kilns:none"] }, { ids: ["kilns:b", "kilns:c"] }];
+const DRAW = (f: string, o: { heat?: string; more?: string; kind?: string } = {}) => {
+  const Ctx = o.kind === "mutation" ? "MutationCtx" : "QueryCtx";
+  return `import { mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
+type KilnId = string & { __tableName: "kilns" };
+type Kiln = { _id: KilnId; _creationTime: number; name: string; from?: KilnId };
+type Fires = { heats: Map<KilnId, Promise<number>>; names: Map<KilnId, Promise<string>> };
+const newFires = (): Fires => ({ heats: new Map(), names: new Map() });
+async function kilnOf(ctx: ${Ctx}, id: KilnId): Promise<Kiln> { const kiln = (await ctx.db.get(id)) as Kiln | null; if (!kiln) throw new Error("no " + id); return kiln; }
+${o.more ?? "async function nameIn(ctx: " + Ctx + ", id: KilnId, fires: Fires): Promise<string> { return (await kilnOf(ctx, id)).name; }"}
+function nameOf(ctx: ${Ctx}, id: KilnId, fires: Fires): Promise<string> {
+  const hit = fires.names.get(id);
+  if (hit) return hit;
+  const made = nameIn(ctx, id, fires);
+  fires.names.set(id, made);
+  return made;
+}
+async function heatIn(ctx: ${Ctx}, id: KilnId, fires: Fires): Promise<number> { const kiln = await kilnOf(ctx, id); ${o.heat ?? "return kiln.from ? 1 + (await heatOf(ctx, kiln.from, fires)) : 1;"} }
+function heatOf(ctx: ${Ctx}, id: KilnId, fires: Fires): Promise<number> {
+  const hit = fires.heats.get(id);
+  if (hit) return hit;
+  const made = heatIn(ctx, id, fires);
+  fires.heats.set(id, made);
+  return made;
+}
+export const f = ${o.kind ?? "query"}({ handler: async (ctx: ${Ctx}, { ids }: { ids: KilnId[] }) => { const out: unknown[] = []; ${f} return out; } });
+`;
+};
+const EACH = 'for (const id of ids) { try { const fires = newFires(); out.push(await heatOf(ctx, id, fires)); } catch { out.push("cold"); } }';
+const HEATS = `const heats = new Map<KilnId, Promise<number>>();
+  const heat = (id: KilnId): Promise<number> => { const hit = heats.get(id); if (hit) return hit; const made = warm(id); heats.set(id, made); return made; };
+  const warm = async (id: KilnId): Promise<number> => { const kiln = await kilnOf(ctx, id); return kiln.from ? 1 + (await heat(kiln.from)) : 1; };`;
+const ITSELF = /a failure of what `[\w.]+` loads is caught at a\.ts:\d+.*in a load, may ask for an entry of it: in Convex that would wait for itself, and the function ends with that/;
+describe("a load that asks the cache that it is for", () => {
+  const convert = (source: string) => {
+    const dir = join(TMP, `migrate-own-cache-${process.pid}-${seq++}`, "convex");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "a.ts"), source);
+    try {
+      const r = migrateConvex({ src: dir, dryRun: true });
+      return { out: r.outputs["a.ts"] ?? source, said: r.findings.filter((x) => x.severity === "manual").map((x) => x.message) };
+    } finally {
+      rmSync(join(dir, ".."), { recursive: true, force: true });
+    }
+  };
+  it.each<[what: string, source: string]>([
+    ["in an object that is made under the `try`", DRAW(EACH)],
+    ["the same, in a mutation that writes after it", DRAW(`${EACH} await ctx.db.insert("logs", { n: out.length });`, { kind: "mutation" })],
+    ["in a variable of the handler", DRAW(`${HEATS} for (const id of ids) { try { out.push(await heat(id)); } catch { out.push("cold"); } }`)],
+    ["in a variable of a helper, whose caller catches", DRAW('for (const id of ids) out.push(await heatFrom(ctx, id).catch(() => "cold"));', { more: `async function nameIn(ctx: QueryCtx, id: KilnId, fires: Fires): Promise<string> { return (await kilnOf(ctx, id)).name; }\nasync function heatFrom(ctx: QueryCtx, id: KilnId): Promise<number> { ${HEATS} return await heat(id); }` })],
+    ["by a load of another cache, which asks it", DRAW(EACH, { heat: "return (await nameOf(ctx, kiln.from ?? id, fires)).length;", more: 'async function nameIn(ctx: QueryCtx, id: KilnId, fires: Fires): Promise<string> { const kiln = await kilnOf(ctx, id); return kiln.from ? kiln.name + (await heatOf(ctx, kiln.from, fires)) : "a"; }' })],
+  ])("stays async where its failure is caught: %s", async (_, source) => {
+    const { out, said } = convert(source);
+    expect(out, said.join("\n")).toMatch(IS_ASYNC);
+    expect(said.join("\n")).toMatch(ITSELF);
+    // (What the `catch` would hide.)
+    expect(await runConvex(load(source, "f"), DRAWS[2], DRAWN)).toHaveProperty("error", "Returned promise will never resolve");
+  });
+  // (What is not found may write too, for which it had an item before.)
+  it("counts what a load runs and is not found as one that asks", async () => {
+    const alone = `${LOADS}${NEW}export const f = query({ handler: async (ctx: QueryCtx, { ids, id }: { ids: KilnId[]; id: KilnId }) => { void ids; ${TRY("heatOf(ctx, id, bad)")}return out; } });\n`;
+    const { out, said } = convert(alone);
+    expect(said).toEqual([]);
+    for (const ask of ASKS) expect(runEmber(load(out, "f"), ask, ROWS)).toEqual(await runConvex(load(alone, "f"), ask, ROWS));
+    const lost = convert(alone.replace("return kiln.name + what;", "peek(id); return kiln.name + what;").replace("async function read(", "const peek: (id: KilnId) => void = (globalThis as any).peek ?? (() => {});\nasync function read("));
+    expect(lost.out, lost.said.join("\n")).toMatch(IS_ASYNC);
+    expect(lost.said.join("\n")).toMatch(/`peek\(id\)` \(a\.ts:\d+\), in a load, runs what is not known: it may ask for an entry of it/);
+  });
+  it.each<[what: string, source: string]>([
+    ["nobody catches its failure", DRAW("const fires = newFires(); for (const id of ids) out.push(await heatOf(ctx, id, fires));")],
+    ["it asks another cache alone", DRAW(EACH, { heat: "return (await nameOf(ctx, kiln.from ?? id, fires)).length;" })],
+  ])("converts where %s", async (_, source) => {
+    const { out, said } = convert(source);
+    expect(said).toEqual([]);
+    expect(out).toMatch(IS_SYNC);
+    for (const ask of DRAWS) {
+      const [was, is] = [await runConvex(load(source, "f"), ask, DRAWN), runEmber(load(out, "f"), ask, DRAWN)];
+      // (A load that waits for itself is an error in both, each with its own words.)
+      if (was.error === "Returned promise will never resolve") expect(is).toEqual({ ...was, error: expect.stringMatching(/call stack/) });
+      else expect(is).toEqual(was);
+    }
+  });
+});

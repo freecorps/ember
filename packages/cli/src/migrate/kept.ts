@@ -224,6 +224,19 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
   return plan;
 }
 
+/**
+ * Why a load of a cache of plain values may wait for itself, where its failure is caught. Convex ends the function with that, and no
+ * `catch` can have it; once synchronous the load calls itself until the stack is full, and the `catch` goes on with that error.
+ * (Caught nowhere, both end with an error.) What the load runs and is not found counts as one that asks, as for `keep`.
+ */
+export function waitsForItself(a: Analysis, c: Cache): string | undefined {
+  const { held } = a;
+  const loads = c.starts.flatMap((s) => held.begun(s.e)).map(skipOuter).filter(ts.isCallExpression);
+  const all = [...loads, ...c.takes.flatMap((t) => held.ends(t))];
+  if (!all.some((e) => held.swallowed(e))) return undefined;
+  const back = comesBack(a, c, new Set(loads));
+  return back && `a failure of what \`${c.name}\` loads is caught at ${held.placesOf(all)}, and ${back}, and the function ends with that, which no \`catch\` can have. Once synchronous the load would call itself until the stack is full, and the \`catch\` would go on with that error. Do not ask for an entry inside its own load: keep a \`Set\` of what is being loaded, and stop at one that is in it before you ask`;
+}
 /** Whether a function gives a Promise whatever it returns, or all that call it wait for that at once. */
 function isWaitedFor(a: Analysis, f: FnNode): boolean {
   if (isAsync(f)) return true;
