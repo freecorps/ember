@@ -43,7 +43,8 @@
  * under, from `E2eeClient.generatedOrigin`). Restored after a restart and refused with `DocumentExists { slot: true }`
  * (the engine: ANOTHER document of the table holds that microsecond; this id was never written),
  * `e2eeRestoredMutations` seals the same fields again under a FRESH generated id (`E2eeClient.resealFreshId`: only as
- * that identity, `E2eePolicyRefused { identity }` otherwise; a sealed call stays sealed whatever the policy allows now)
+ * that identity: with another of its user's orgs unlocked the call waits, `E2eePolicyRefused { identity }` for another user or
+ * another generation of the org's chain; a sealed call stays sealed whatever the policy allows now)
  * and sends it through the same parked-copy machinery as a stale epoch (up to `MAX_RETRIES`). An exact id that exists
  * (`slot` absent) is NEVER retried: that mutation may have run (at most once, even past the server's dedup window),
  * and an app-given id is never replaced: both reach `onResult` as they are.
@@ -564,10 +565,12 @@ export function e2eeRestoredMutations(o: {
         await drop();
         o.onRefused?.(record, e);
       };
-      const mine = () => !record.identity || record.identity.subject === e2ee.getState().userId;
+      const origin = genIdOf(record);
+      // (A fresh id is generated only as who generated the first one.)
+      const owner = record.identity?.subject ?? (slot ? origin!.userId : undefined);
+      const mine = () => owner === undefined || owner === e2ee.getState().userId;
       let err = err0;
       let n = tries;
-      const origin = genIdOf(record);
       const org = rest.e2eeOrg;
       let sealed = false;
       /** The session in which a call of an org that is not known did not open: another one is waited for. */
@@ -578,8 +581,8 @@ export function e2eeRestoredMutations(o: {
         tried = gen;
         return true;
       };
-      // (Another user's session is not waited out: `mine`. Nor is another org for a fresh id: refused below.)
-      const here = () => !e2ee.locked && (slot || !mine() || (org === undefined ? e2ee.generation !== tried : e2ee.getState().orgId === org));
+      // (Another user's session is not waited out: `mine`.)
+      const here = () => !e2ee.locked && (!mine() || (org === undefined ? e2ee.generation !== tried : e2ee.getState().orgId === org));
       for (;;) {
         // Refused while locked (the boot's usual case) or with another org unlocked: sealed again once its org is. Not in flight meanwhile.
         if (!here()) {
