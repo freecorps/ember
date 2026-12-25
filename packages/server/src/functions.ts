@@ -1370,7 +1370,7 @@ export function flattenFunctions(functions: unknown): Map<string, AnyRegisteredF
       if (isRegisteredFunction(x)) {
         const name = k.includes(":") ? (prefix ? `${prefix}/${k}` : k) : prefix ? `${prefix}:${k}` : k;
         out.set(name, x);
-      } else if (typeof x === "object" && x !== null && !k.includes(":")) walk(x, prefix ? `${prefix}/${k}` : k);
+      } else if (typeof x === "object" && x !== null && !k.includes(":") && !isValidator(x)) walk(x, prefix ? `${prefix}/${k}` : k);
     }
   };
   walk(functions, "");

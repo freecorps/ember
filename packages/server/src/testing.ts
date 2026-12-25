@@ -1,8 +1,10 @@
 // node:sqlite-backed SqlDriver for tests (Node >= 22.5). Not imported by the main entry: values/server stay free
 // of Node-only APIs.
 
+import { createHash } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { SqlDriver, SqlRawResult, SqlResult, SqlRow, SqlValue } from "./driver.ts";
+import { memoManifestHash } from "./schema.ts";
 
 export type NodeSqliteDriver = SqlDriver & {
   db: DatabaseSync;
@@ -111,4 +113,22 @@ export function createNodeSqliteDriver(path = ":memory:"): NodeSqliteDriver {
     },
   });
   return driver;
+}
+
+/**
+ * From here on this process hashes each manifest once. A test harness composes the app and its schema for every test, and the
+ * hash of some hundred tables takes tens of ms in JavaScript. By a native digest of the manifest's text, so that a manifest
+ * that differs in anything is another one.
+ */
+export function rememberManifestHashes(max = 500): void {
+  const known = new Map<string, string>();
+  memoManifestHash((text, hash) => {
+    const key = createHash("sha256").update(text).digest("base64");
+    let h = known.get(key);
+    if (h === undefined) {
+      if (known.size >= max) known.clear();
+      known.set(key, (h = hash()));
+    }
+    return h;
+  });
 }
