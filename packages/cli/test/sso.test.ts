@@ -95,6 +95,17 @@ describe("auth.sessionLookup (remote auth during a migration, L14)", () => {
     expect(() => authModeOf(projectFrom("/tmp/app", { ...base, auth: { issuer: "https://issuer.example" } } as any), { authConfig: null }, "prod")).toThrow(/set auth\.from too/);
   });
 
+  it("refusedChecksPerMinute (#674): a positive integer or false, in the generated remoteAuth when given, refused without auth.from", () => {
+    const files = { ...discover(new URL("../../../examples/chat/ember", import.meta.url).pathname), authConfig: null };
+    const auth = (o: object) => ({ ...base, auth: { from: "https://origin.example", ...o } }) as any;
+    for (const bad of [0, -1, 1.5, "120", true, null, 2_000_000]) expect(() => validateConfig(auth({ refusedChecksPerMinute: bad })), String(bad)).toThrow(/refusedChecksPerMinute must be an integer from 1 to 1000000, or false/);
+    const entry = (o: object) => workerEntrySource(files, authModeOf(projectFrom("/tmp/app", validateConfig(auth(o))), { authConfig: null }, "prod"));
+    expect(entry({ refusedChecksPerMinute: 30 })).toContain(`remoteAuth({ from: "https://origin.example", refusedChecksPerMinute: 30 })`);
+    expect(entry({ refusedChecksPerMinute: false, issuer: "https://i.example" })).toContain(`issuer: "https://i.example", refusedChecksPerMinute: false })`);
+    expect(entry({})).toContain(`remoteAuth({ from: "https://origin.example" })`);
+    expect(() => authModeOf(projectFrom("/tmp/app", { ...base, auth: { refusedChecksPerMinute: false } } as any), { authConfig: null }, "prod")).toThrow(/set auth\.from too/);
+  });
+
   it("sessionsWithoutClaims: a boolean, in the generated remoteAuth only when true, refused without auth.from", () => {
     expect(() => validateConfig({ ...base, auth: { from: "https://origin.example", sessionsWithoutClaims: "yes" } })).toThrow(/sessionsWithoutClaims must be a boolean/);
     const files = { ...discover(new URL("../../../examples/chat/ember", import.meta.url).pathname), authConfig: null };

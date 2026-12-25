@@ -18,9 +18,15 @@ const sessions = new Map<string, Session>();
 let down = false;
 let gate: Promise<unknown> | null = null;
 let looking = 0;
+/** The hook checks no more tokens of this client for so many seconds (#674). */
+let held = 0;
+/** The addresses that it was told. */
+let clients: unknown[] = [];
 /** What the app does right after an answer. */
 let after: (() => void) | null = null;
-const verify = async (token: string, o?: { sensitive?: boolean }): Promise<Identity | null> => {
+const verify = async (token: string, o?: { sensitive?: boolean; client?: string }): Promise<Identity | null> => {
+  clients.push(o?.client);
+  if (held) throw Object.assign(new Error("injected: too many"), { status: 429, retryAfter: held });
   if (down) throw new Error("injected: ember.claims failed");
   const s = sessions.get(token);
   if (!o?.sensitive) return s?.token ?? null;
@@ -65,7 +71,7 @@ afterAll(() => {
   setEmberConfig(config);
 });
 const logged = vi.spyOn(console, "error").mockImplementation(() => {});
-beforeEach(() => void (logged.mockClear(), ([down, gate, looking, after] = [false, null, 0, null])));
+beforeEach(() => void (logged.mockClear(), ([down, gate, looking, after, held, clients] = [false, null, 0, null, 0, []])));
 
 let n = 0;
 const newShard = () => `live:${++n}`;
@@ -154,6 +160,53 @@ for (const frame of ["hello", "auth"] as const) {
     expect((await wrote(shard)).value).toEqual([]);
     expect(logged.mock.calls.flat().join()).toMatch(/auth_unavailable: injected: ember\.claims failed/);
     expect(logged.mock.calls.flat().join()).not.toContain(token);
+  });
+}
+
+it("a hook that holds a client's tokens back: 429 with `Retry-After` over HTTP and at the upgrade, no 401, no log and no `onError`", async () => {
+  const shard = newShard();
+  const token = session(who("gold"));
+  const reports: unknown[] = [];
+  const app = config.app;
+  config.app = { ...app, onError: (r: unknown) => void reports.push(r) } as never;
+  held = 41;
+  const post = (path: string, body: object) =>
+    SELF.fetch(`http://ember${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}`, "cf-connecting-ip": "203.0.113.7" }, body: JSON.stringify({ shard, ...body }) });
+  try {
+    const call = { fn: "app:write", args: {} };
+    const answers = [
+      ...(await Promise.all(["query", "mutation", "action"].map((k) => post(`/api/${k}`, call)))),
+      await post("/api/query/batch", { queries: [call] }),
+      await SELF.fetch(`http://ember/ws?shard=${shard}&token=${token}`, { headers: { Upgrade: "websocket", "cf-connecting-ip": "203.0.113.7" } }),
+    ];
+    for (const r of answers) {
+      expect([r.status, r.headers.get("retry-after"), r.headers.get("cache-control")]).toEqual([429, "41", "no-store"]);
+      expect(await r.json()).toMatchObject({ ok: false, error: { code: "auth_unavailable" } });
+    }
+    expect(clients).toEqual(answers.map(() => "203.0.113.7"));
+    // A route of the app's own: a webhook's bearer may be a secret that no hook knows, so its address is not told.
+    clients = [];
+    await SELF.fetch("http://ember/tally/hit", { method: "POST", headers: { authorization: `Bearer ${token}`, "cf-connecting-ip": "203.0.113.7" } });
+    expect(clients).toEqual([undefined]);
+    expect([reports, logged.mock.calls]).toEqual([[], []]);
+  } finally {
+    if (app) config.app = app;
+    else delete config.app;
+  }
+});
+
+for (const frame of ["hello", "auth"] as const) {
+  it(`a hook that holds a client's tokens back, for one in \`${frame}\`: closed with 1013 as one that cannot be checked, by the address of the upgrade`, async () => {
+    const shard = newShard();
+    const c = await dial(shard, { headers: { "cf-connecting-ip": "2001:db8::7" } });
+    if (frame === "auth") await hello(c, "c1", session(who("gold")));
+    held = 41;
+    const code = new Promise<number>((r) => c.ws.addEventListener("close", (e) => r(e.code)));
+    c.send((frame === "hello" ? { t: "hello", clientId: "c1", protocol: 1, token: "x" } : { t: "auth", token: "x" }) as ClientMessage);
+    expect(await code).toBe(1013);
+    expect(c.frames.at(-1)).toEqual({ t: "err", code: "auth_unavailable", message: "the token could not be checked: retry" });
+    expect(clients).toEqual(Array(frame === "auth" ? 2 : 1).fill("2001:db8::7"));
+    expect(logged.mock.calls).toEqual([]);
   });
 }
 

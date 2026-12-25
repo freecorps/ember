@@ -636,6 +636,10 @@ What differs from Convex:
   - **Rate limits at the origin.** Every check of a session token is a request to its `/token` from a few of Cloudflare's
     addresses, so a limit per address counts all users as one. An Ember origin exempts `/token` and `/get-session`. A
     plain Better Auth one needs `rateLimit: { customRules: { "/token": false, "/get-session": false } }`.
+  - **A limit here**: after 120 session tokens of one client address (IPv6: of one /64) that the origin refused within a
+    minute, no more of that address are asked about until the minute is over: HTTP 429 with `Retry-After`, and nobody is
+    signed out. Tokens that were good within the last 10 minutes are not held back. Each isolate counts for itself, so it is
+    a brake and not a guarantee. `auth.refusedChecksPerMinute` in `ember.json` is another number, or `false` for no limit.
   - **Redirects**: one is followed, to the same scheme, host and port (a slash at the end). To another address none is,
     but for `/jwks`: `auth.from` is the address that answers, not one that leads there.
   - **Time**: a check of a session token has 8 s, whatever it asks of the origin; then it could not be made (503).

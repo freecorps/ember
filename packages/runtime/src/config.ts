@@ -66,6 +66,11 @@ export interface EmberAuthVerifyOptions {
   waitUntil?: (p: Promise<unknown>) => void;
   /** Set when a socket's token is asked about again (`EmberAuthHook.renews`): see {@link TokenRenewal}. */
   renewal?: TokenRenewal;
+  /**
+   * The address that the client connects from (Cloudflare's `cf-connecting-ip`), where it is known. A hook that checks no more tokens of it for now
+   * throws an error with `status: 429` and `retryAfter` in seconds: an HTTP call answers that, a socket closes with 1013, and nobody is signed out.
+   */
+  client?: string;
 }
 
 /**

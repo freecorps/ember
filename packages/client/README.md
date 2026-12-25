@@ -62,7 +62,7 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - `mutateOverHttp(client, ref, args, { shard }?)`: a mutation as one `POST`, for scripts, servers and a page about to
   go. See "Mutations over HTTP".
 - Errors: `EmberError` (`code`, `data`, `kind: "app" | "system"`), `isError(e, ref, code)`, `isAppError`, `errorRef`.
-  The codes `unavailable` and `auth_unavailable` (an HTTP 503 with `Retry-After`) are the platform's, not the caller's:
+  The codes `unavailable` and `auth_unavailable` (an HTTP 503 with `Retry-After`, or a 429 when too many tokens from one address were refused) are the platform's, not the caller's:
   the call may be sent again, and the session is still valid (only a 401 `unauthenticated` renews the token).
 - Storage: `MemoryPendingStorage`, `KeyValuePendingStorage` (over any `KeyValueStore`; writes of one burst coalesced
   into one `setItem`), `memorySnapshotCache`,

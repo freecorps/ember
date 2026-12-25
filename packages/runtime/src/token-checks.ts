@@ -54,6 +54,13 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
   }
 }
 
+/** For how many seconds an auth hook that threw `e` checks no more tokens of that client (`EmberAuthVerifyOptions.client`); null: it could not check this one. */
+export function heldBack(e: unknown): number | null {
+  const x = e as { status?: unknown; retryAfter?: unknown } | null | undefined;
+  if (typeof x !== "object" || x === null || x.status !== 429) return null;
+  return typeof x.retryAfter === "number" && x.retryAfter >= 1 && x.retryAfter < 86_400 ? Math.ceil(x.retryAfter) : 1;
+}
+
 export class TokenChecks {
   /**
    * `concurrent`: calls in flight at once to one Auth object, as `shardOf` tells them apart. `total`: to all of them. It leaves
