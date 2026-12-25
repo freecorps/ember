@@ -108,6 +108,14 @@ describe("the bookmark's first field", () => {
     expect(o.floors()).toEqual(after(17, { user: 9 }));
   });
 
+  it("after a gap, the newest row deleted is below the floor, which stays", () => {
+    const o = object();
+    o.user(3);
+    o.boot("00000001");
+    o.sql.exec(`DELETE FROM "user"`);
+    expect(o.floors()).toEqual(after(1, { user: 3 }));
+  });
+
   it("the first boot: none skipped in an object that was never restored, nor where it cannot be read", () => {
     const o = object();
     expect([o.boot("00000000"), o.boot("00000000")]).toEqual([false, false]);
@@ -231,6 +239,11 @@ it("a model whose table gets another name keeps its floor and the ids of its row
     add(p, "checks", 8);
     p.sql.exec(`DELETE FROM "checks"`);
     expect(p.floors().verification).toBe(8);
+    // Another name again: the rows of the last one count.
+    add(p, "checks", 9);
+    const again = p.saved()({ ...options, verification: { modelName: "proofs" } } as BetterAuthOptions);
+    again.boot();
+    expect(again.floors().verification).toBe(9);
   }
 });
 
