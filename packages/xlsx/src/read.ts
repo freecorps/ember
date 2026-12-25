@@ -1,5 +1,5 @@
 import type { Shows } from "./dates.ts";
-import { tooLarge } from "./errors.ts";
+import { invalid, tooLarge } from "./errors.ts";
 import { SheetXml, type Book, type XlsxRow } from "./sheet.ts";
 import { Strings, stringsHandler } from "./strings.ts";
 import { parse, readStyles, readWorkbook, type SheetPart } from "./workbook.ts";
@@ -85,7 +85,11 @@ export async function* read(source: XlsxSource | Uint8Array | Blob, options: Xls
     };
     const workbook = await readWorkbook(zip, take);
     const info = ({ name, index, hidden }: SheetPart): XlsxSheetInfo => ({ name, index, hidden });
-    const chosen = workbook.sheets.filter((s) => options.sheets?.(info(s)) ?? true);
+    const chosen = workbook.sheets.flatMap((s) => {
+      if (!(options.sheets?.(info(s)) ?? true)) return [];
+      if (!s.part) throw invalid(`its sheet ${JSON.stringify(s.name)} has no part of its own`, workbook.name);
+      return [{ ...s, part: s.part }];
+    });
     if (!chosen.length) return;
     for (const p of [...chosen.map((s) => s.part), workbook.strings, workbook.styles]) if (p) take(p);
     if (workbook.strings) await parse(zip, workbook.strings, stringsHandler(strings, workbook.strings.name));
@@ -126,6 +130,8 @@ export async function* read(source: XlsxSource | Uint8Array | Blob, options: Xls
           if (rest.length) yield rest;
         },
       };
+      // Of one that its reader left in the middle.
+      zip.release();
     }
   } finally {
     turn = -1;

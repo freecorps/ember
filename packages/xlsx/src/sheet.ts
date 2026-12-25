@@ -5,6 +5,7 @@ import { invalid, tooLarge } from "./errors.ts";
 import { append, Text, unescape, type Strings } from "./strings.ts";
 import { own, Xml, type Attr, type Handler } from "./xml.ts";
 import type { SheetPart } from "./workbook.ts";
+import type { Part } from "./zip.ts";
 
 /** `null`: empty. An error is the one the cell shows (`#N/A`), or `NoValue`: a formula whose result the file does not have. */
 export type XlsxCell = string | number | boolean | null | { error: string };
@@ -57,7 +58,7 @@ export class SheetXml implements Handler {
   private inline: Text | undefined;
 
   /** `batch`: absent in the checking pass. */
-  constructor(private readonly sheet: SheetPart, private readonly book: Book, private readonly batch?: { rows: number; bytes: number; after: number }) {
+  constructor(private readonly sheet: SheetPart & { readonly part: Part }, private readonly book: Book, private readonly batch?: { rows: number; bytes: number; after: number }) {
     this.xml = new Xml(sheet.part.name, this);
   }
 

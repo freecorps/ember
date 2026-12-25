@@ -1,7 +1,7 @@
 # Files made by real programs
 
 Taken unchanged from the tests of two MIT-licensed projects, to check that `readXlsx` reads what programs write
-(`test/files.test.ts`). None holds anything about a person.
+(`test/compare.test.ts`). None holds anything about a person.
 
 | File | Made by | From |
 |---|---|---|

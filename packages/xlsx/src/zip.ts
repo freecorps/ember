@@ -4,7 +4,11 @@ import { pipeline, Readable } from "node:stream";
 import { crc32, createInflateRaw } from "node:zlib";
 import { invalid, tooLarge, unsupported } from "./errors.ts";
 
-/** What is read: `ctx.storage.open(id)`, or anything that answers a part of itself. */
+/**
+ * What is read: `ctx.storage.open(id)`, or anything that answers a part of itself. It must not change while it is read: each part
+ * is read twice, once to check it and once for its rows, and the second is held only to the part's length and checksum, at its
+ * end. (What `ctx.storage.open` answers fails if its file is replaced.)
+ */
 export interface XlsxSource {
   readonly size: number;
   /** `length` bytes from `offset`, always inside the file. */
@@ -56,11 +60,15 @@ export class Zip {
     return this.open.size;
   }
 
-  /** Nothing of it is read any more, and what was being read is freed. */
-  close(): void {
-    this.closed = true;
+  /** What is being read is freed, and whoever reads it is told so. */
+  release(): void {
     for (const s of this.open) s.destroy();
     this.open.clear();
+  }
+  /** Nothing of it is read any more. */
+  close(): void {
+    this.closed = true;
+    this.release();
   }
 
   private async bytes(offset: number, length: number): Promise<Uint8Array> {
@@ -172,7 +180,7 @@ export class Zip {
         yield* this.cut(b);
       }
     } catch (e) {
-      if (this.closed) throw ended();
+      if (this.closed || (stream && !this.open.has(stream))) throw ended();
       if (failed) throw failed.error;
       throw (e as { code?: unknown })?.code !== undefined && /^(?:Z_|ERR_(?:STREAM|_)|ERR_BUFFER)/.test(String((e as { code: unknown }).code)) ? invalid("a part is damaged", part.name) : e;
     } finally {

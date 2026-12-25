@@ -8,14 +8,15 @@ import type { Part, Zip } from "./zip.ts";
 const MAX_FORMATS = 65_536;
 /** Of a sheet's name (Excel: 31) and of a relationship's id. */
 const MAX_NAME = 255;
-/** Of a number format (Excel: 255). */
+/** Of a number format's code (Excel: 255). */
 const MAX_CODE = 1_024;
 
 export interface SheetPart {
   readonly name: string;
   readonly index: number;
   readonly hidden: boolean;
-  readonly part: Part;
+  /** Undefined: the file has none for it, or gave it to a sheet before. It is refused if it is asked for. */
+  readonly part: Part | undefined;
 }
 
 /** Reads a whole part. */
@@ -85,6 +86,8 @@ const KINDS = [SHEET, ...OTHER, "sharedStrings", "styles"];
 const yes = (x: string | undefined) => x === "1" || x === "true";
 
 export interface Workbook {
+  /** Its own part's name. */
+  readonly name: string;
   readonly sheets: SheetPart[];
   readonly from1904: boolean;
   readonly strings: Part | undefined;
@@ -112,17 +115,18 @@ export async function readWorkbook(zip: Zip, take: (p: Part) => Part): Promise<W
       if (title.length > MAX_NAME) throw invalid("a sheet's name is too long", part.name);
       const rel = rels.get(attr("id", true) ?? "");
       const at = index++;
+      if (index > zip.parts.size) throw invalid("it has more sheets than parts", part.name);
       if (rel && OTHER.has(rel.kind)) return;
-      const its = rel?.kind === SHEET ? partOf(zip, rel.target) : undefined;
-      if (!its || parts.has(its)) throw invalid("a sheet has no part of its own", part.name);
-      parts.add(its);
+      const there = rel?.kind === SHEET ? partOf(zip, rel.target) : undefined;
+      const its = there && !parts.has(there) ? there : undefined;
+      if (its) parts.add(its);
       sheets.push({ name: title, index: at, hidden: (attr("state") ?? "visible") !== "visible", part: its });
     },
     close() {},
     text() {},
   });
   const only = (kind: string) => partOf(zip, [...rels.values()].find((r) => r.kind === kind)?.target);
-  return { sheets, from1904, strings: only("sharedStrings"), styles: only("styles") };
+  return { name: part.name, sheets, from1904, strings: only("sharedStrings"), styles: only("styles") };
 }
 
 /**

@@ -78,7 +78,7 @@ describe("the ones that cannot be changed", () => {
   it("the list of sheets and their names", async () => {
     const list = (n: number, name: string) => zip(changed({ sheets: [one] }, { "xl/workbook.xml": { data: `<workbook><sheets>${`<sheet name="${name}" r:id="s1"/>`.repeat(n)}</sheets></workbook>` } }));
     expect(await refused(list(1, text(255)))).toEqual({ sheets: 1 });
-    // Each has a part of its own, so there are never more than `parts`.
+    // Two that are read have a part each.
     for (const file of [list(2, "a"), list(1, text(256))]) expect(await refused(file)).toMatchObject({ code: "XlsxInvalid", sheets: 0 });
   });
 
@@ -113,6 +113,38 @@ describe("a loop that stops in the middle frees the inflater and the strings", (
       expect(now()).toMatchObject({ reading: 0, strings: n });
     }
     expect(now()).toEqual(free);
+  });
+
+  it("a sheet that is left in the middle is freed when the loop goes on", async () => {
+    const two = zip(changed({ sheets: [Array.from({ length: n }, () => `<row><c><v>1</v></c></row>`).join(""), one] }, {}));
+    let left!: AsyncIterator<unknown>;
+    for await (const s of read(two, {}, { held: (h) => (held = h) })) {
+      if (s.index === 0) {
+        left = s.batches(10)[Symbol.asyncIterator]();
+        await left.next();
+        expect(now().reading).toBe(1);
+        continue;
+      }
+      expect(now().reading).toBe(0);
+      await expect(left.next()).rejects.toThrow("until its loop goes on");
+      let rows = 0;
+      for await (const b of s.batches()) rows += b.length;
+      expect(rows).toBe(1);
+    }
+  });
+
+  it("and so is one that is waited for", async () => {
+    const two = book({ sheets: [Array.from({ length: n }, () => `<row><c><v>1</v></c></row>`).join(""), one] });
+    let next!: Promise<unknown>;
+    let slow = false;
+    const source = { size: two.length, read: async (at: number, k: number) => (slow && (await new Promise((r) => setTimeout(r, 5))), two.subarray(at, at + k)) };
+    for await (const s of read(source, {}, { held: (h) => (held = h) })) {
+      if (s.index) continue;
+      slow = true;
+      next = s.batches(10)[Symbol.asyncIterator]().next();
+      next.catch(() => undefined);
+    }
+    await expect(next).rejects.toThrow("until its loop goes on");
   });
 
   it.each<[string, () => Promise<unknown>]>([

@@ -145,12 +145,27 @@ describe("the sheets", () => {
     expect((await all(zip(file))).map((s) => s.rows.length)).toEqual([1, 1, 1]);
   });
 
-  it.each([
-    ["leads outside", { "xl/_rels/workbook.xml.rels": { data: `<Relationships><Relationship Id="s1" Type="x/worksheet" Target="file:///etc/passwd" TargetMode="External"/></Relationships>` } }],
-    ["leads nowhere", { "xl/worksheets/sheet1.xml": null }],
-    ["has no relationship", { "xl/_rels/workbook.xml.rels": null }],
-    ["is another's part", { "xl/_rels/workbook.xml.rels": { data: `<Relationships><Relationship Id="s1" Type="x/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="s2" Type="x/worksheet" Target="worksheets/sheet1.xml"/></Relationships>` } }],
-  ])("refused: one that %s", async (_, change) => {
-    await expect(all(zip(changed({ sheets: [A, A] }, change)))).rejects.toMatchObject({ code: "XlsxInvalid", data: { part: "xl/workbook.xml" } });
+  const rels = (...targets: string[]) => ({ "xl/_rels/workbook.xml.rels": { data: `<Relationships>${targets.join("")}</Relationships>` } });
+  const S1 = `<Relationship Id="s1" Type="x/worksheet" Target="worksheets/sheet1.xml"/>`;
+  it.each<[string, Record<string, Partial<Entry> | null>, string[]]>([
+    ["leads outside", rels(S1, `<Relationship Id="s2" Type="x/worksheet" Target="file:///etc/passwd" TargetMode="External"/>`), ["S2"]],
+    ["leads nowhere", { "xl/worksheets/sheet1.xml": null }, ["S1"]],
+    ["has no relationship", { "xl/_rels/workbook.xml.rels": null }, ["S1", "S2"]],
+    ["is another's part", rels(S1, S1.replace("s1", "s2")), ["S2"]],
+    ["names no relationship", { "xl/workbook.xml": { data: `<workbook><sheets><sheet name="S1" r:id=""/><sheet name="S2" r:id="s2"/></sheets></workbook>` } }, ["S1"]],
+  ])("refused, if it is asked for: one that %s", async (_, change, bad) => {
+    const file = zip(changed({ sheets: [A, A] }, change));
+    await expect(all(file)).rejects.toMatchObject({ code: "XlsxInvalid" });
+    for (const name of ["S1", "S2"]) {
+      const got = all(file, { sheets: (s) => s.name === name });
+      if (bad.includes(name)) await expect(got).rejects.toMatchObject({ code: "XlsxInvalid", data: { part: "xl/workbook.xml", reason: `its sheet "${name}" has no part of its own` } });
+      else expect((await got).map((s) => [s.name, s.rows.length])).toEqual([[name, 1]]);
+    }
+  });
+
+  it("refused: more of them than the file has parts", async () => {
+    const list = (n: number) => zip(changed({ sheets: [A] }, { "xl/workbook.xml": { data: `<workbook><sheets>${`<sheet name="a"/>`.repeat(n)}</sheets></workbook>` } }));
+    expect(await all(list(5), { sheets: () => false })).toEqual([]);
+    await expect(all(list(6), { sheets: () => false })).rejects.toMatchObject({ code: "XlsxInvalid", data: { reason: "it has more sheets than parts" } });
   });
 });
