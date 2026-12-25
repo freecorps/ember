@@ -375,7 +375,7 @@ export class ActionRunner {
     } catch (e) {
       if (e instanceof ActionCallError) throw e;
       const { code, message } = errInfo(e);
-      throw new ActionCallError(code, type === "schedulable" ? `Cannot schedule ${name}: function not found` : message);
+      throw new ActionCallError(code, type === "schedulable" && code !== "Forbidden" ? `Cannot schedule ${name}: function not found` : message);
     }
   }
 

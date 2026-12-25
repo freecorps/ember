@@ -151,7 +151,7 @@ import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs
 import { type ProjectionInspection, ProjectionSender } from "./projection-sender.ts";
 import { PROJECTION_PULLER, ProjectionPuller, type ProjectionNoticeAnswer, type ProjectionNoticeArgs, type ProjectionPullArgs } from "./projection-puller.ts";
 import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, isRuntimeFunction, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, BLOB_BACKLOG_BYTES, BlobBodies, type BlobUsageDates, type BlobWaiting, blobFields, parseBlobKey, restoresPrefix, type BlobBacklog, type DirLayoutRecord, type StoredBody, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -6356,7 +6356,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.warmAll();
     const attempts = forGood ? (job.attempts as number) + 1 : Math.min((job.attempts as number) + 1, (job.max_attempts as number) - 1);
     const now = Date.now();
-    const final = attempts >= (job.max_attempts as number);
+    // (One of the runtime's own functions is refused at every try.)
+    const final = attempts >= (job.max_attempts as number) || isRuntimeFunction(job.fn as string);
     const text = `${error.code}: ${error.message}`.slice(0, JOB_ERROR_MAX);
     const values = (lastError: string | null) => [attempts, final ? "failed" : "pending", final ? now : now + this.backoff(attempts), lastError, now, job.id as number] as const;
     const write = (args: ReturnType<typeof values>) =>
@@ -6585,7 +6586,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // Each job's outcome, scheduled and cancelled jobs are written before the next job runs (`afterEach`), so it
         // sees them as on the single-job path (`ctx.scheduler.get`); a savepoint per job keeps a failing one alone.
         const results = this.engine.runMutationBatch(
-          jobs.map((job) => ({ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM })),
+          jobs.map((job) => ({ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM, job: true as const })),
           {
             maxBytes: GROUP_BYTES,
             afterEach: (r, i) => {
@@ -6659,7 +6660,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       committed = this.committing(() => this.driver.transaction(() => {
         const r0 = this.driver.rowsRead;
         const w0 = this.driver.rowsWritten;
-        const [r] = this.engine.runMutationBatch([{ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM }]);
+        const [r] = this.engine.runMutationBatch([{ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM, job: true }]);
         if (!r) throw new Error("engine returned no result");
         jobPoint = { fn: job.fn as string, at, error: r.ok ? null : r.error, rowsRead: this.driver.rowsRead - r0, rowsWritten: this.driver.rowsWritten - w0, usage: r.ok ? r.usage : undefined };
         if (JOB_TEST_FLAG && jobKillTest.kill?.(job.fn as string, job.args as string)) this.ctx.abort("test: the isolate died in a job");

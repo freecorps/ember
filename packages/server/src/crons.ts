@@ -3,6 +3,7 @@
 // dispatches them to their shard.
 
 import { getFunctionName, type OptionalRestArgs, type SchedulableReference } from "./functions.ts";
+import { isRuntimeFunction, runtimeFunctionError } from "./runtime-names.ts";
 
 export interface CronDef {
   /** Unique, stable name (used for locking and dedup). */
@@ -105,6 +106,15 @@ export type CronsExport = CronJobs | readonly CronDef[];
 
 /** Normalizes a `crons.ts` default export to a list (accepts undefined / null as empty). */
 export function cronList(x: unknown): CronDef[] {
+  const list = cronsOf(x);
+  for (const c of list) {
+    const name = cronFunctionName(c);
+    if (isRuntimeFunction(name)) throw new Error(`cron "${c.name}": ${runtimeFunctionError(name).message}`);
+  }
+  return list;
+}
+
+function cronsOf(x: unknown): CronDef[] {
   if (x === undefined || x === null) return [];
   if (x instanceof CronJobs) return [...x.jobs];
   if (Array.isArray(x)) return [...x];

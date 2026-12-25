@@ -437,6 +437,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   // Checked here, not first at a shard's boot: triggers only on the app's own tables (replica tables included: the
   // applier's writes fire them).
   if (input.triggers !== undefined) resolveTriggers(schema.manifest, input.triggers);
+  const crons = cronList(input.crons); // (Which refuses one that names a function of the runtime.)
   // Also checked here, not first at a shard's boot: a bad value, or the config and the app disagreeing.
   compactFormatOf(input);
   indexBuildBudgetOf(input);
@@ -461,7 +462,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     functions: { ...composed.functions, [ADMIN_MODULE]: { ...adminDataFunctions(() => schema.manifest), replicaApply: replicaApplyFunction(() => schema.manifest), projectionApply: projectionApplyFunction(() => input.app?.projections ?? []) } },
     routes: composed.routes,
     // Crons declared by components run next to the app's (System DO, one Cron Trigger).
-    ...(composed.crons.length ? { crons: [...cronList(input.crons), ...composed.crons] } : {}),
+    ...(composed.crons.length ? { crons: [...crons, ...composed.crons] } : {}),
     componentQueues: composed.queues,
     emailHooks: composed.email,
     dashboards: composed.dashboards,

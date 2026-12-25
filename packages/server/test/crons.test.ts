@@ -40,5 +40,6 @@ describe("cronJobs()", () => {
     expect(cronList({ jobs: arr })).toEqual(arr);
     expect(cronList(undefined)).toEqual([]);
     expect(() => cronList(42)).toThrow(/crons.ts/);
+    expect(() => cronList([...arr, { ...arr[0]!, name: "b", fn: "_ember:replicaApply" }])).toThrow(/cron "b": _ember:replicaApply is one of Ember's own functions/);
   });
 });

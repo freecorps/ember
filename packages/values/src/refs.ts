@@ -176,6 +176,7 @@ export function makeFunctionReference<Type extends FunctionType, Args = Record<s
 /**
  * An untyped reference by name: args are `Record<string, unknown>` and the result `unknown`. Typed APIs take only
  * references (`api.x.y`); this is the explicit way out (tests, dynamic dispatch, a function outside the generated api).
+ * Never of a name that a client sent: on the server a reference reaches internal functions too. Map a key to references of your own.
  */
 // The kind defaults to any kind (it is a reference by name: the server checks it).
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
