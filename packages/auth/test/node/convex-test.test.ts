@@ -138,7 +138,9 @@ describe("the calls of the test", () => {
 
   it("integer ids are text, as in the tables of the shards", async () => {
     const { t, adapter, create, find, all } = start({ "../ember/auth.config.ts": { default: defineAuth({ ...authConfig, advanced: { database: { generateId: "serial" } } } as never) } });
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
     await create(user("Ana"));
+    expect(warned.mock.calls).toEqual([[expect.stringContaining("a user was written who is in no organization")]]);
     const [bia, iron] = [await create(user("Bia", { level: 5 })), await create(org("iron"))];
     expect([bia._id, iron._id]).toEqual(["2", "1"]);
     const its = await create(member(iron._id, bia._id));
