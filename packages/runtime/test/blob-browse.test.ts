@@ -7,7 +7,7 @@ import { browse } from "../src/admin.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { shardStub } from "./helpers.ts";
 
-const schema = defineSchema({ unfinishedBlobs: true, tables: { pages: defineTable({ html: v.blob() }) } });
+const schema = defineSchema({ tables: { pages: defineTable({ html: v.blob() }) } });
 
 it("lists and counts the files alone, before the first body and after", async () => {
   await runInDurableObject(shardStub(`blob-browse-${crypto.randomUUID()}`), async (_inst, state) => {

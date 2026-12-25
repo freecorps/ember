@@ -1024,7 +1024,7 @@ export const named = internalQuery({ args: {}, handler: shared });
       },
       true,
     );
-    expect(r.findings).toEqual([]);
+    expect(r.findings.map((f) => f.code)).toEqual(["large-field"]); // (the `body` of the schema)
     const text = readFileSync(join(root, `reach-api-${star.includes("type")}`, "ember", "jobs.ts"), "utf8");
     expect(text).not.toMatch(/\basync\b|\bawait\b|Sync\b/);
     expect(text).toContain("export function check(ctx: QueryCtx)");

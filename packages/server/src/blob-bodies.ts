@@ -3,15 +3,12 @@
 // `emberTest` reads them. The writes are in blobs.ts.
 
 import type { BlobRef } from "@freecorps/ember-values";
-import { BLOB_KEEP_BYTES, BLOBS_KEPT, BLOBS_NEW, TEXT_TYPE, type BlobBacklog } from "./blobs.ts";
+import { BLOB_GRACE_MS, BLOB_KEEP_BYTES, BLOBS_KEPT, BLOBS_NEW, deletedUpTo, setDeletedUpTo, TEXT_TYPE, type BlobBacklog, BLOB_BACKLOG_BYTES, TABLE_COLUMN } from "./blobs.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { contentDisposition, FILES_TABLE, IS_BLOB, parseBlobKey, signedWindow, type FileStoreOptions, type GetUrlOptions } from "./files.ts";
 import { hex, hmacSha256 } from "./sigv4.ts";
-
-const DAY = 24 * 3_600_000;
-/** How long a body stays once no document holds it: one day more than a point-in-time restore can reach back. */
-export const BLOB_GRACE_MS = 31 * DAY;
+import { OLD_BODY } from "./storage-ids.ts";
 
 /** `ctx.blobs` of queries and mutations. */
 export interface BlobReader {
@@ -121,13 +118,34 @@ export type DueBody = { id: string; key: string; zeroSince: number; /** Its obje
 /** A body as it is kept: with its bytes when this shard has them, else R2 does. */
 export type StoredBody = { key: string; text: boolean; size: number; bytes: Uint8Array | null };
 
+/** The bodies of one table's `v.blob()` fields. */
+export type BlobTableUsage = {
+  table: string;
+  bodies: number;
+  bytes: number;
+  /** Of these, the ones whose bytes are in the shard: up to `BLOB_KEEP_BYTES`, or not copied yet. */
+  hereBodies: number;
+  hereBytes: number;
+  /** Deleted or replaced: they stay for the grace, and are in none of the numbers above. */
+  goneBodies: number;
+  goneBytes: number;
+};
+export type BlobUsage = { tables: BlobTableUsage[]; /** Not every row was read: there is at least this much. */ atLeast: boolean };
+/** What waits for its copy to R2. */
+export type BlobWaiting = { bodies: number; bytes: number; /** When the oldest was written. */ oldestAt: number | null; /** Past this many bytes, writes are refused (`BlobBacklogFull`). */ limit: number };
+
+/** Rows of `_files` that `usage` reads: it has no index to go by, and each row read is billed. */
+export const BLOB_USAGE_ROWS = 100_000;
+/** A statement takes 100 values at most. */
+const KEYS_PER_READ = 90;
+
 const asBytes = (x: unknown): Uint8Array => (x instanceof Uint8Array ? x : new Uint8Array(x as ArrayBuffer));
 
 /** The bodies of a shard. Each of `copied` and `collected` belongs in one transaction, the caller's. */
 export class BlobBodies {
   constructor(
     private readonly exec: (sql: string, ...params: SqlValue[]) => SqlRow[],
-    private readonly options: Pick<FileStoreOptions, "blobGraceMs" | "blobUrls" | "urlTtlSeconds">,
+    private readonly options: Pick<FileStoreOptions, "blobBacklogBytes" | "blobGraceMs" | "blobUrls" | "urlTtlSeconds">,
     private readonly backlog: BlobBacklog = { bytes: undefined },
   ) {}
 
@@ -149,6 +167,47 @@ export class BlobBodies {
   isWaiting(except: readonly string[] = []): boolean | null {
     const r = this.rows(`SELECT EXISTS (SELECT 1 FROM ${WAITING}) AS x`, JSON.stringify(except))[0];
     return r ? Boolean(r.x) : null;
+  }
+
+  /** What waits; null in a shard that never had a body. It reads each of them, not its bytes: up to some 65,000 rows. */
+  backlogNow(): BlobWaiting | null {
+    const [r] = this.rows(`SELECT count(*) AS n, coalesce(sum(length("bytes")), 0) AS bytes FROM ${q(BLOBS_NEW)}`);
+    if (!r) return null;
+    // Ids are in the order of their writes.
+    const [first] = Number(r.n) ? this.rows(`SELECT f."created_at" AS at FROM ${WAITING} ORDER BY n."id" LIMIT 1`, "[]") : [];
+    return { bodies: Number(r.n), bytes: Number(r.bytes), oldestAt: first ? Number(first.at) : null, limit: this.options.blobBacklogBytes ?? BLOB_BACKLOG_BYTES };
+  }
+
+  /** The bodies of each table, from the first `rows` rows of `_files`. */
+  usage(rows = BLOB_USAGE_ROWS): BlobUsage {
+    // (The column comes with the first body.)
+    if (this.isWaiting() === null) return { tables: [], atLeast: false };
+    const groups = this.exec(
+      `SELECT ${IS_BLOB} AS blob, ${q(TABLE_COLUMN)} AS name, "refcount" > 0 AS held, "state" = 'local' AS here, count(*) AS n, coalesce(sum("size"), 0) AS bytes ` +
+        `FROM (SELECT "state", ${q(TABLE_COLUMN)}, "refcount", "size" FROM ${q(FILES_TABLE)} LIMIT ?) GROUP BY 1, 2, 3, 4`,
+      rows,
+    );
+    const tables = new Map<string, BlobTableUsage>();
+    let read = 0;
+    for (const g of groups) {
+      const [n, bytes] = [Number(g.n), Number(g.bytes)];
+      read += n;
+      if (!g.blob) continue;
+      const table = String(g.name ?? "");
+      let t = tables.get(table);
+      if (!t) tables.set(table, (t = { table, bodies: 0, bytes: 0, hereBodies: 0, hereBytes: 0, goneBodies: 0, goneBytes: 0 }));
+      if (!g.held) {
+        t.goneBodies += n;
+        t.goneBytes += bytes;
+        continue;
+      }
+      t.bodies += n;
+      t.bytes += bytes;
+      if (!g.here) continue;
+      t.hereBodies += n;
+      t.hereBytes += bytes;
+    }
+    return { tables: [...tables.values()].sort((a, b) => (a.table < b.table ? -1 : 1)), atLeast: read >= rows };
   }
 
   /** The next bodies to copy, in the order of their ids. */
@@ -188,18 +247,27 @@ export class BlobBodies {
     // A seek for each state (`_files_gc_due`), and none for the files': their grace is another one.
     const [r] = this.exec(`SELECT ${STATES.map((s, i) => `(SELECT "zero_since" FROM ${UNREFERENCED(s)} ORDER BY "zero_since" LIMIT 1) AS z${i}`).join(", ")}`);
     const at = STATES.map((_, i) => r?.[`z${i}`]).filter((x) => x !== null && x !== undefined).map(Number);
-    return at.length ? Math.min(...at) + this.graceMs : null;
+    if (!at.length) return null;
+    const first = Math.min(...at);
+    return first <= deletedUpTo(this.exec) ? first : first + this.graceMs;
   }
 
-  /** Up to `limit` bodies that no document has held for the grace. */
+  /** Up to `limit` bodies that no document has held for the grace, or that no document can hold again after a longer one was configured. */
   due(now: number, limit: number): DueBody[] {
     const out: DueBody[] = [];
+    const upTo = Math.max(now - this.graceMs, deletedUpTo(this.exec));
     for (const s of STATES) {
       if (out.length >= limit) break;
-      const rows = this.exec(`SELECT "id", "key", "size", "zero_since" FROM ${UNREFERENCED(s)} AND "zero_since" <= ? ORDER BY "zero_since" LIMIT ?`, now - this.graceMs, limit - out.length);
+      const rows = this.exec(`SELECT "id", "key", "size", "zero_since" FROM ${UNREFERENCED(s)} AND "zero_since" <= ? ORDER BY "zero_since" LIMIT ?`, upTo, limit - out.length);
       for (const r of rows) out.push({ id: String(r.id), key: String(r.key), zeroSince: Number(r.zero_since), object: s === "stored" || Number(r.size) > BLOB_KEEP_BYTES });
     }
     return out;
+  }
+
+  /** The objects of these are about to be deleted. In a transaction of its own, before R2 is asked: from now on nothing refers to them again. */
+  deleting(bodies: readonly DueBody[]): void {
+    const at = Math.max(...bodies.map((b) => b.zeroSince));
+    if (at > deletedUpTo(this.exec)) setDeletedUpTo(this.exec, at);
   }
 
   /** The objects of these are gone: so go their rows, and the bytes this shard has, unless one has changed since `due`. How many did. */
@@ -216,8 +284,23 @@ export class BlobBodies {
     return n;
   }
 
-  /** The body `id`; null for one that is not here any more, and for a file's id. */
+  /**
+   * Which of these objects no row names, whatever its state (the sweep). No row gets such a key later: a body has a new one,
+   * and only the collector takes away a row that had one (docs/design/blob-fields.md §7).
+   */
+  withoutRow(keys: readonly string[]): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < keys.length; i += KEYS_PER_READ) {
+      const some = keys.slice(i, i + KEYS_PER_READ);
+      const has = new Set(this.rows(`SELECT "key" FROM ${q(FILES_TABLE)} WHERE "key" IN (${some.map(() => "?").join(", ")})`, ...some).map((r) => r.key));
+      out.push(...some.filter((k) => !has.has(k)));
+    }
+    return out;
+  }
+
+  /** The body `id`; null for one that is not here any more, for a file's id, and for the row of an old key (`Importer.bodies`). */
   read(id: string): StoredBody | null {
+    if (id.startsWith(OLD_BODY)) return null;
     const r = this.exec(`SELECT "key", "size", "content_type", "state" FROM ${q(FILES_TABLE)} WHERE "id" = ? AND ${IS_BLOB}`, id)[0];
     if (!r) return null;
     // One table after the other: the same data may have only one of them.
@@ -228,6 +311,7 @@ export class BlobBodies {
 
   url(ref: unknown, opts: GetUrlOptions = {}, now: number): string | null {
     const id = blobIdOf(ref, "ctx.blobs.url");
+    if (id.startsWith(OLD_BODY)) return null;
     const r = this.exec(`SELECT "key", "size", "content_type" FROM ${q(FILES_TABLE)} WHERE "id" = ? AND ${IS_BLOB}`, id)[0];
     if (!r) return null;
     if (!this.options.blobUrls) throw new EmberError("StorageError", "storage is not configured (no EMBER_FILES bucket binding)");

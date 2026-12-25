@@ -50,6 +50,25 @@ describe("the parentheses of `(await x).y`", () => {
   });
 });
 
+describe("fields that look like a large body (v.blob(), #244)", () => {
+  it("a string or bytes by such a name and in no index: said as information, and nothing is changed", () => {
+    const schema = `import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+export default defineSchema({
+  mails: defineTable({ html: v.optional(v.string()), rawBody: v.bytes(), subject: v.string(), body: v.id("bodies") }).index("by_subject", ["subject"]),
+  notes: defineTable({
+    body: v.string(),
+    bodyText: v.string(),
+  }).searchIndex("search", { searchField: "body", filterFields: [] }),
+});
+`;
+    const r = snippet({ "schema.ts": schema });
+    expect(r.findings.filter((f) => f.code === "large-field").map((f) => [f.severity, f.line, /`(\w+)`/.exec(f.message)![1]])).toEqual([["info", 4, "html"], ["info", 4, "rawBody"], ["info", 7, "bodyText"]]);
+    expect(manual(r)).toEqual([]);
+    expect(r.outputs["schema.ts"]).toContain("html: v.optional(v.string()), rawBody: v.bytes(), subject: v.string()");
+  });
+});
+
 describe("item 3: indexed-access ctx types", () => {
   it("QueryCtx[\"db\"], Parameters<typeof fn>[0] (typed or a handler's ctx), aliases of either: synchronous", () => {
     const r = snippet({

@@ -123,6 +123,23 @@ export class FileRewriter {
   find(n: ts.Node, severity: Severity, code: string, message: string): void {
     this.a.find(n, severity, code, message);
   }
+  /** Fields of a table that look like the body of a page or a message, and that no index has: `v.blob()` may be for them (docs/design/blob-fields.md). Only said. */
+  private bodies(table: ts.CallExpression): void {
+    const doc = table.arguments[0] && skipOuter(table.arguments[0]);
+    if (!doc || !ts.isObjectLiteralExpression(doc)) return;
+    const indexed = new Set<string>();
+    const strings = (n: ts.Node): void => {
+      if (ts.isStringLiteralLike(n)) indexed.add(n.text);
+      ts.forEachChild(n, strings);
+    };
+    for (let on: ts.Node = table; ts.isPropertyAccessExpression(on.parent) && ts.isCallExpression(on.parent.parent); on = on.parent.parent) on.parent.parent.arguments.forEach(strings);
+    for (const p of doc.properties) {
+      if (!ts.isPropertyAssignment(p) || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) continue;
+      const name = p.name.text;
+      if (!/^(html|body|raw)($|[A-Z_])|(Html|HTML|Body|Raw)$/.test(name) || indexed.has(name) || !/^(v\.optional\(\s*)?v\.(string|bytes)\(\)[\s,)]*$/.test(p.initializer.getText())) continue;
+      this.find(p, "info", "large-field", `\`${name}\` stays in its document, which every read of it loads. Where its content is large, \`v.blob()\` keeps it apart, and queries return a reference to it (docs/design/blob-fields.md)`);
+    }
+  }
   private addImport(module: string, imported: string, type: boolean, local = imported): void {
     const list = this.adds.get(module) ?? [];
     if (!list.some((s) => s.local === local)) list.push({ imported, local, type });
@@ -362,6 +379,7 @@ export class FileRewriter {
       this.count('cronJobs() → cronJobs({ shard: "global:main" })');
       this.find(n, "info", "cron-shard", 'crons run in a shard in Ember: they were pinned to "global:main" (change it per cron with { shard })');
     }
+    if (imp?.name === "defineTable" && imp.module === "convex/server") this.bodies(n);
     if (imp && CUSTOM_BUILDERS.has(imp.name)) this.customBuilder(n, imp.name);
     else if (isFactory(this.a, n.expression)) this.definition(n);
     else if (isMadeFromItself(this.a, n.expression)) this.endless(n);

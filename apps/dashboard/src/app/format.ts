@@ -24,6 +24,10 @@ export const fmtPct = (r: unknown) => {
   return Number.isFinite(v) ? `${(v * 100).toFixed(v > 0 && v < 0.001 ? 2 : 1)}%` : "—";
 };
 
+/** What the health page and a shard's page say of bodies that wait for their copy to R2. */
+export const blobBacklogText = (w: { bodies: number; bytes: number; limit: number; oldestAt: number | null; lastError: string | null }): string =>
+  `${fmtNum(w.bodies)} v.blob() bodies wait for their copy to R2: ${fmtBytes(w.bytes)} of ${fmtBytes(w.limit)}, past which writes of bodies are refused. The oldest was written ${ago(w.oldestAt)}${w.lastError ? `; ${w.lastError}` : ""}`;
+
 export const short = (s: unknown, n = 12) => (typeof s === "string" && s ? s.slice(0, n) : "—");
 
 /** A cell value as text (user data: never HTML). */

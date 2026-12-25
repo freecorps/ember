@@ -43,7 +43,7 @@ Node >= 22. `wrangler` (>= 4.40) is an optional peer: `ember dev --remote` needs
 | `restore --shard kind:key --list\|--mark\|--to …`, `restore --all --to …` | point-in-time restore of shards (30-day window); `--discard-newer` also restores shards a newer runtime upgraded (after rolling the Worker back), discarding what was written since the bookmark |
 | `keys rotate [--jwt] [--files] [--auth-secret [--prune-old-generations]]` | rotate signing keys (`--auth-secret` keeps every older generation: 2FA secrets and encrypted OAuth tokens need them, #299) |
 | `keys rotate --tokens [--prune-old-generations --yes \| --emergency --yes]` | rotate the key of `ctx.tokens`. Links already sent keep working, unless you prune the old keys or, for a leaked key, use `--emergency` |
-| `files orphans [--grace 24h] [--delete [--yes]] [--json]` | objects of the files bucket no file row references: lists them (dry run) or deletes them, page by page |
+| `files orphans [--grace 24h] [--delete [--yes]] [--json]` | objects of the files bucket that no file or `v.blob()` body of a shard has: lists them (dry run) or deletes them, page by page |
 | `import convex <snapshot.zip>`, `import convex --from-deployment …`, `import verify convex`, `export`, `import ember` | move data in from Convex (keeping ids) or between Ember environments |
 | `migrations run\|status\|cancel <name> [--all]` | drive `@freecorps/ember-migrations` data migrations across shards |
 | `sentry sourcemaps upload --project <id> --release <r> <dir>` | source maps of a build to `@freecorps/ember-sentry` (named after their scripts, debug ids, dedup by SHA-256) |

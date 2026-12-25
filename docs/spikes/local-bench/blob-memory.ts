@@ -22,7 +22,7 @@ const worker = `
 import { createEmberWorker, Shard as Base, System } from ${JSON.stringify(join(HERE, "../../../packages/runtime/src/index.ts"))};
 import { defineSchema, defineTable, mutationGeneric, v } from "@freecorps/ember-server";
 export { System };
-const schema = defineSchema({ unfinishedBlobs: true, tables: { pages: defineTable({ body: v.blob() }), plain: defineTable({ n: v.number() }) } });
+const schema = defineSchema({ tables: { pages: defineTable({ body: v.blob() }), plain: defineTable({ n: v.number() }) } });
 /** \`size\` bytes of UTF-8 that JavaScript holds with 2 bytes for each character: one that is not Latin-1 is enough. */
 const text = (size) => { const s = "x".repeat(size - 2) + "\\u0416"; s.charCodeAt(1); return s; };
 const functions = { t: {

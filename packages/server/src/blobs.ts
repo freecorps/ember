@@ -1,9 +1,6 @@
 // Blob fields (`v.blob()`, docs/design/blob-fields.md): bodies too large for their row. A document holds `{ id, size }`; the
 // bytes go into this shard's SQLite in the transaction of the mutation that wrote them. A blob has a row in `_files` (its
 // size, its count of references) in a state of its own, so it is never a file: nothing that works on files names that state.
-//
-// Unfinished (#244): no body leaves the shard yet and none is collected, so `defineSchema` refuses the kind unless it is
-// told `unfinishedBlobs`.
 
 import { shapeAtPath, type BlobRef, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { wellFormed } from "./directory.ts";
@@ -35,10 +32,10 @@ export const BLOBS_KEPT = "_ember_blobs_kept";
 /** The two tables, as each is made. One without the other is what a cut left. */
 export const BLOBS_DDL: readonly string[] = [BLOBS_NEW, BLOBS_KEPT].map((t) => `CREATE TABLE IF NOT EXISTS ${q(t)} ("id" TEXT PRIMARY KEY, "bytes" BLOB NOT NULL) STRICT, WITHOUT ROWID`);
 /** The table a blob was first written in, for the numbers per table of the dashboard. */
-const TABLE_COLUMN = "tbl";
+export const TABLE_COLUMN = "tbl";
 
 export const TEXT_TYPE = "text/plain;charset=utf-8";
-const BYTES_TYPE = "application/octet-stream";
+export const BYTES_TYPE = "application/octet-stream";
 
 // ------------------------------------------------------------------------------------------------ positions
 
@@ -218,12 +215,14 @@ type NewBlob = { bytes: Uint8Array; type: string };
 
 /** What a transaction knows of blobs. */
 export type BlobTx = {
+  /** The blobs whose last reference it took away: until it ends, it may give one another. */
+  let: Set<string>;
   /** The blobs of the documents it has read or written: the only references it may write. */
   read: Set<string>;
   /** The bytes of the bodies it wrote, also those a savepoint undid (as the other counters). */
   bytes: number;
 };
-export const newBlobTx = (): BlobTx => ({ read: new Set(), bytes: 0 });
+export const newBlobTx = (): BlobTx => ({ let: new Set(), read: new Set(), bytes: 0 });
 
 /** The bytes that wait for their copy, as this shard's engine knows them. Undefined: not counted yet. */
 export type BlobBacklog = {
@@ -253,6 +252,40 @@ function contentOf(x: string | Uint8Array | ArrayBuffer, path: string): NewBlob 
 }
 
 type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];
+
+const DAY = 24 * 3_600_000;
+/** How long a body stays once no document holds it: one day more than a point-in-time restore can reach back. */
+export const BLOB_GRACE_MS = 31 * DAY;
+/**
+ * How old the loss of the last document is, by the clock alone, when the body is gone. A delete is sent at 31 days at the earliest, and a
+ * restore that takes the note of it back reaches 30: half a day for the clock of the next start to be behind on either side.
+ */
+const BLOB_GONE_MS = 30.5 * DAY;
+const GONE_META = "blobs_gone";
+
+/** The latest `zero_since` of the bodies whose objects were ever sent for deletion, written before each request; -1: none was. */
+export const deletedUpTo = (exec: Exec): number => Number(exec(`SELECT "value" FROM "_ember_meta" WHERE "key" = '${GONE_META}'`)[0]?.value ?? -1);
+export const setDeletedUpTo = (exec: Exec, at: number): void => void exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES ('${GONE_META}', ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, String(at));
+
+/**
+ * A body that lost its last document at this time or before is **gone**, whether or not its row and its object are still there: a delete of
+ * the object may be under way. No write, recount or import gives it a reference again; only an import that brings the bytes does, under
+ * another key (docs/design/blob-fields.md §7, "When a body is gone").
+ *
+ * Two answers, and the later one counts. What this database wrote down before it asked R2 (`deletedUpTo`): right whatever the grace was then.
+ * And the clock, for a database that a restore took back to before it wrote that. No longer grace makes this one later: it may have been shorter when the delete was sent.
+ */
+export const goneUpTo = (exec: Exec, now: number, graceMs: number = BLOB_GRACE_MS): number => Math.max(deletedUpTo(exec), now - Math.min(graceMs, BLOB_GONE_MS));
+
+/** Makes what a shard without bodies does not have: the two tables, and the column of `_files`. Whether something was not there. */
+export function makeBlobTables(exec: Exec): boolean {
+  const column = exec(`SELECT 1 AS x FROM pragma_table_info('${FILES_TABLE}') WHERE "name" = '${TABLE_COLUMN}'`).length > 0;
+  const tables = exec(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" IN ('${BLOBS_NEW}', '${BLOBS_KEPT}')`).length === 2;
+  if (column && tables) return false;
+  if (!column) exec(`ALTER TABLE ${q(FILES_TABLE)} ADD COLUMN ${q(TABLE_COLUMN)} TEXT`);
+  for (const s of BLOBS_DDL) exec(s);
+  return true;
+}
 
 /** The blobs of a shard, over the exec of a transaction. Synchronous; the caller owns the transaction. */
 export class BlobStore {
@@ -325,16 +358,24 @@ export class BlobStore {
       if (content) this.insert(id, table, content, n, now);
       else if (n > 0) {
         // Asked again: `prepare` and the validator each read the value, and a getter may give them different ones. One answer for all, whether the id exists or not.
-        const r = this.tx.read.has(id) && this.exec(`UPDATE ${q(FILES_TABLE)} SET "refcount" = "refcount" + ?, "zero_since" = NULL, "updated_at" = ? WHERE "id" = ? AND ${IS_BLOB} RETURNING 1 AS x`, n, now, id).length;
-        if (!r) throw new EmberError("BlobRefUnknown", `The body ${id} is not one that this mutation has read from a document of this shard, or it is gone`);
+        if (!this.tx.read.has(id) || !this.refer(id, n, now)) throw new EmberError("BlobRefUnknown", `The body ${id} is not one that this mutation has read from a document of this shard, or it is gone`);
       } else {
-        this.exec(
-          `UPDATE ${q(FILES_TABLE)} SET "refcount" = max(0, "refcount" + ?), "zero_since" = CASE WHEN "refcount" + ? <= 0 THEN ? ELSE "zero_since" END, "updated_at" = ? WHERE "id" = ? AND ${IS_BLOB}`,
+        // One that has none already keeps its time: an import brought the document without its body, and a delete may be under way.
+        const [r] = this.exec(
+          `UPDATE ${q(FILES_TABLE)} SET "refcount" = max(0, "refcount" + ?), "zero_since" = CASE WHEN "refcount" + ? <= 0 THEN ? ELSE "zero_since" END, "updated_at" = ? WHERE "id" = ? AND ${IS_BLOB} AND "zero_since" IS NULL RETURNING "refcount"`,
           n, n, now, now, id,
         );
+        if (r && !Number(r.refcount)) this.tx.let.add(id);
       }
     }
     if (after) this.saw(plan, after);
+  }
+
+  /** `n` more references to a body that is there and not gone (`goneUpTo`). Whether it is. */
+  private refer(id: string, n: number, now: number): boolean {
+    const add = (where: string, ...p: SqlValue[]) => this.exec(`UPDATE ${q(FILES_TABLE)} SET "refcount" = "refcount" + ?, "zero_since" = NULL, "updated_at" = ? WHERE "id" = ? AND ${IS_BLOB}${where} RETURNING 1 AS x`, n, now, id, ...p).length > 0;
+    // (Almost always the first: only an import makes a document that names a body without a reference.)
+    return add(` AND "zero_since" IS NULL`) || (this.tx.let.has(id) ? add("") : add(` AND "zero_since" > ?`, goneUpTo(this.exec, now, this.options.blobGraceMs)));
   }
 
   /** A new body and its row, which is written once, with its count. */
@@ -377,11 +418,7 @@ export class BlobStore {
     try {
       return run();
     } catch (e) {
-      const column = this.exec(`SELECT 1 AS x FROM pragma_table_info('${FILES_TABLE}') WHERE "name" = '${TABLE_COLUMN}'`).length > 0;
-      const tables = this.exec(`SELECT 1 AS x FROM "sqlite_master" WHERE "type" = 'table' AND "name" IN ('${BLOBS_NEW}', '${BLOBS_KEPT}')`).length === 2;
-      if (column && tables) throw e;
-      if (!column) this.exec(`ALTER TABLE ${q(FILES_TABLE)} ADD COLUMN ${q(TABLE_COLUMN)} TEXT`);
-      for (const s of BLOBS_DDL) this.exec(s);
+      if (!makeBlobTables(this.exec)) throw e;
       return run();
     }
   }

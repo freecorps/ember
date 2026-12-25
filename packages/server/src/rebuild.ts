@@ -5,8 +5,8 @@ import { AGGREGATE_KIND } from "./aggregate.ts";
 import { CREATION_INDEX, ownedObjects, SYSTEM_DDL } from "./ddl.ts";
 import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { EmberError } from "./errors.ts";
-import { refsOf, shapeHasRefs } from "./blobs.ts";
-import { FILES_TABLE } from "./files.ts";
+import { deletedUpTo, refsOf, shapeHasRefs } from "./blobs.ts";
+import { FILES_TABLE, IS_BLOB } from "./files.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, projectLayout, tableLayout } from "./layout.ts";
 import { BACKFILL_START, conversionTables, introspect, rowsUpTo, type Introspection } from "./migrate.ts";
@@ -116,7 +116,7 @@ export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, Ind
     const name = `${table}__${CREATION_INDEX.name}`;
     if (have.objects.has(name) && have.columns.has(keyColumn(CREATION_INDEX.name)) && maybeUnfilled(driver, table, CREATION_INDEX)) driver.exec(`DROP INDEX ${q(name)}`);
   }
-  if (files) out.refcounts = recountFiles(driver, m, cur);
+  if (files) out.refcounts = recountFiles(driver, m, { cur });
   driver.exec(`DELETE FROM "_ember_meta" WHERE "key" = 'version'`);
   return out;
 }
@@ -154,7 +154,7 @@ const PAGE_ROWS = 1000;
 const PAGE_UNITS = 4_000_000;
 /** How many ids of files that the shard does not have are named. */
 const MISSING_IDS = 5;
-/** Files that documents name and that have no row in `_files`: how many, and the first few ids. */
+/** Files and bodies that documents name and the shard does not have: how many, and the first few ids. */
 export type MissingFiles = { count: number; ids: string[] };
 
 /** Distinct ids counted in memory before they go to `COUNTS`, and `_files` rows updated by one statement. */
@@ -163,11 +163,18 @@ const COUNTED = 10_000;
 /**
  * Every `_files` refcount (files, and bodies of `v.blob()` fields) from the documents: those of the schema's tables with such fields, and those of the tables it
  * no longer has (`cur`), whose data is kept. Of those the shape is unknown, so every string equal to a file's id counts: a
- * count too high keeps a file, one too low deletes it. In the caller's transaction. `missing` hears of the files that the
- * schema's tables name and the shard does not have, if there are any.
+ * count too high keeps a file, one too low deletes it. In the caller's transaction. A body that no document names starts its grace:
+ * unlike a file, nobody could delete it.
+ *
+ * A body that is gone (`gone`: `goneUpTo`) keeps its count of 0 and its time, whoever names it: a delete of its object may be under way.
+ * Without `gone`, it is what this database wrote down before each delete, and not the clock: after a transaction that was saved halfway a
+ * document may name a body whose row says that nobody does, and a shard that has slept since then has deleted nothing.
+ * `missing` (the end of an import) hears of the files that the schema's tables name and the shard does not have, if there are any: one that is gone is among them.
  */
-export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspection = introspect(driver), missing?: (f: MissingFiles) => void): number {
+export function recountFiles(driver: SqlDriver, m: SchemaManifest, o: { cur?: Introspection; gone?: number; missing?: (f: MissingFiles) => void } = {}): number {
+  const { cur = introspect(driver), missing } = o;
   const rows = (sql: string, ...p: Array<string | number>): SqlRow[] => driver.exec(sql, ...p).rows;
+  const GONE = `${IS_BLOB} AND "refcount" = 0 AND "zero_since" IS NOT NULL AND "zero_since" <= ${Number(o.gone ?? deletedUpTo((sql, ...p) => driver.exec(sql, ...p).rows))}`;
   driver.exec(`DROP TABLE IF EXISTS ${COUNTS}`);
   driver.exec(`CREATE TABLE ${COUNTS} ("id" TEXT PRIMARY KEY, "n" INTEGER NOT NULL) STRICT, WITHOUT ROWID`);
   const counts = new Map<string, number>();
@@ -200,17 +207,17 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspe
   for (let after = ""; ; ) {
     const upTo = rows(`SELECT max("id") AS "id" FROM (SELECT "id" FROM ${q(FILES_TABLE)} WHERE "id" > ? ORDER BY "id" LIMIT ${COUNTED})`, after)[0]!.id;
     if (typeof upTo !== "string") break;
-    // Rows that lose every reference here start the GC grace period; rows never referenced stay kept.
+    // Rows that lose every reference here start the GC grace period; files never referenced stay kept.
     driver.exec(
-      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN ${counted} IS NOT NULL THEN NULL WHEN "refcount" != 0 THEN ? ELSE "zero_since" END, "refcount" = coalesce(${counted}, 0) ` +
-        `WHERE "id" > ? AND "id" <= ? AND ("refcount" != coalesce(${counted}, 0) OR ("refcount" != 0 AND "zero_since" IS NOT NULL))`,
+      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN ${counted} IS NOT NULL THEN NULL WHEN "refcount" != 0 OR ${IS_BLOB} AND "zero_since" IS NULL THEN ? ELSE "zero_since" END, "refcount" = coalesce(${counted}, 0) ` +
+        `WHERE "id" > ? AND "id" <= ? AND ("refcount" != coalesce(${counted}, 0) OR ("refcount" != 0 AND "zero_since" IS NOT NULL) OR (${IS_BLOB} AND "refcount" = 0 AND "zero_since" IS NULL)) AND NOT (${GONE})`,
       now, after, upTo,
     );
     after = upTo;
   }
   const n = Number(rows(`SELECT count(*) AS n FROM ${COUNTS}`)[0]!.n);
   if (missing) {
-    const gone = `FROM ${COUNTS} AS c WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = c."id")`;
+    const gone = `FROM ${COUNTS} AS c WHERE NOT EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = c."id" AND NOT (${GONE}))`;
     const count = Number(rows(`SELECT count(*) AS n ${gone}`)[0]!.n);
     if (count) missing({ count, ids: rows(`SELECT c."id" AS "id" ${gone} ORDER BY c."id" LIMIT ${MISSING_IDS}`).map((r) => String(r.id)) });
   }

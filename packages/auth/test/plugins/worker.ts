@@ -217,9 +217,22 @@ export class TenantOneAuth extends tenantOne.Auth {
     return tenantHooks.apply ? tenantHooks.apply({ run, abort: () => this.ctx.abort("test: the Auth DO crashes") }) : run();
   }
 }
-/** The same with integer ids, which Better Auth converts (`Number`) on their way to SQLite. */
-export const tenantSerial = emberAuth({ ...tenantOptions, advanced: { database: { generateId: "serial" } } } as never, { project: "plug-tenant", binding: "AUTH_TENANT_SERIAL" });
-export const TenantSerialAuth = tenantSerial.Auth;
+/** The same with integer ids, which Better Auth converts (`Number`) on their way to SQLite; `serialInit.run`: what a plugin does in its `init`. */
+export const serialInit: { run?: (ctx: { adapter: never }) => Promise<void> } = {};
+export const tenantSerial = emberAuth({ ...tenantOptions, plugins: [...tenantOptions.plugins, { id: "serial-init", init: async (ctx: { adapter: never }) => serialInit.run?.(ctx) }], advanced: { database: { generateId: "serial" } } } as never, { project: "plug-tenant", binding: "AUTH_TENANT_SERIAL" });
+/** The first field of the bookmark that a boot of the object of this name reads (`null`: it cannot be read); the platform's own without an entry. */
+export const generations = new Map<string, string | null>();
+export class TenantSerialAuth extends tenantSerial.Auth {
+  constructor(ctx: DurableObjectState, env: never) {
+    const real = ctx.storage.getCurrentBookmark.bind(ctx.storage);
+    ctx.storage.getCurrentBookmark = async () => {
+      const g = generations.get(ctx.id.name ?? "auth");
+      if (g === null) throw new Error("test: no bookmark");
+      return g === undefined ? real() : (await real()).replace(/^[0-9a-f]+/i, g);
+    };
+    super(ctx, env);
+  }
+}
 /** Columns with names of their own (`fieldName`), hidden fields' among them (`auth-aliases.test.ts`), at one Auth DO and at N = 4. */
 const renamedOptions = {
   baseURL: ORIGIN,
