@@ -261,13 +261,27 @@ describe("indexes that a migration builds itself (#503)", () => {
     expect([left(54, { by: ["shop"], sum: f }), left(55, { by: ["shop"], sum: f })]).toEqual([0, 1]);
   });
 
-  test("an aggregate's bytes count for each row it writes: any of them may hold most of the document", () => {
+  test("each index is built without a look at the others that are still staged", () => {
+    const names = Array.from({ length: 30 }, (_, i) => `t${i}`);
+    const driver = filled(Object.fromEntries(names.map((n) => [n, defineTable(fields)])), Object.fromEntries(names.map((n) => [n, docs(1)])));
+    let read = 0;
+    const exec = driver.exec;
+    driver.exec = (sql, ...p) => {
+      const r = exec.call(driver, sql, ...p);
+      if (/^SELECT.*FROM "_ember_indexes"/.test(sql)) read += r.rows.length;
+      return r;
+    };
+    expect(open(defineSchema({ tables: Object.fromEntries(names.map((n) => [n, defineTable(fields).index("by_shop", ["shop"])])) }), driver, BUDGET).report.staged).toEqual([]);
+    expect(read).toBe(names.length);
+  });
+
+  test("an aggregate's bytes count for each row it writes, twice for the group's: any of them may hold most of the document", () => {
     const left = (rows: number, config: object) =>
       staged(open(defineSchema({ tables: { t: (defineTable(fields) as any).aggregate("g", config) } }), filled({ t: defineTable(fields) }, { t: docs(rows, 10_000) }), BUDGET).driver).length;
     // 10 KB each: 100 documents are a megabyte.
-    expect([left(60, { by: ["body"] }), left(70, { by: ["body"] })]).toEqual([0, 1]);
-    expect([left(30, { by: ["body"], min: ["amount"] }), left(35, { by: ["body"], min: ["amount"] })]).toEqual([0, 1]);
-    expect([left(30, { by: [], min: ["body"] }), left(35, { by: [], min: ["body"] })]).toEqual([0, 1]);
+    expect([left(32, { by: ["body"] }), left(35, { by: ["body"] })]).toEqual([0, 1]);
+    expect([left(21, { by: ["body"], min: ["amount"] }), left(23, { by: ["body"], min: ["amount"] })]).toEqual([0, 1]);
+    expect([left(21, { by: [], min: ["body"] }), left(23, { by: [], min: ["body"] })]).toEqual([0, 1]);
     // Only a count of them all: they are read, and nothing of them is written.
     expect([left(95, { by: [] }), left(105, { by: [] })]).toEqual([0, 1]);
   });
