@@ -143,6 +143,10 @@ export function notOneLoad(a: Analysis, keys: Keys, starts: readonly Start[], lo
   return why === undefined ? undefined : other(why);
 }
 
+const hasThis = (n: ts.Node): boolean => n.kind === ts.SyntaxKind.ThisKeyword || !!ts.forEachChild(n, hasThis);
+/** `.ripe` of `.palate.ripe`, after `palate`; undefined: it is not there. */
+const after = (path: string, name: string): string | undefined => (path === `.${name}` || path.startsWith(`.${name}.`) ? path.slice(name.length + 1) : undefined);
+const SAME = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
 /** A question that is still open; `isAsked`: something has gone by its answer. */
 interface Open {
   isAsked: boolean;
@@ -376,9 +380,16 @@ class OneLoad {
     return { e: ts.isPropertyAssignment(p) ? p.initializer : p.name, path: rest.map((y) => `.${y}`).join("") };
   }
 
-  /** The literals that a call of a function of the app gives; `undefined` in it: something else. */
-  private givenBy(e: ts.Expression): Array<ts.ObjectLiteralExpression | undefined> {
+  /** The literals that a call of a function of the app gives, or that are written there (`barrel ? { barrel } : {}`); null: nothing, `undefined`: something else. */
+  private givenBy(e: ts.Expression): Array<ts.ObjectLiteralExpression | null | undefined> {
     const x = skipOuter(e);
+    const one = (y: ts.Expression): Array<ts.ObjectLiteralExpression | null | undefined> => {
+      const all = this.givenBy(y);
+      return all.length ? all : [undefined];
+    };
+    if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return [null];
+    if (ts.isObjectLiteralExpression(x)) return [x];
+    if (ts.isConditionalExpression(x)) return [...one(x.whenTrue), ...one(x.whenFalse)];
     const f = ts.isCallExpression(x) ? this.a.functionOf(x.expression) : undefined;
     if (!f || f.asteriskToken || isAsync(f) || this.a.callers.isRegistered(f)) return [];
     return this.a.returnsOf(f).map((r) => {
@@ -395,7 +406,7 @@ class OneLoad {
     if (name && ts.isObjectBindingPattern(name)) return this.keepsIn(name, path);
     const key = `${d.getSourceFile().fileName}:${d.pos}${path}`;
     const home = fnOf(d);
-    return this.once(this.kept, key, () => !!name && ts.isIdentifier(name) && !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || ((this.isHeld(r, home) || (this.isLent(r, home) && (this.isOfApp || this.isOfRun(r, home)))) && this.stays(r, path))));
+    return this.once(this.kept, key, () => !!name && ts.isIdentifier(name) && !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || (this.isBeside(r, path) && this.stays(r, path)) || ((this.isHeld(r, home) || (this.isLent(r, home) && (this.isOfApp || this.isOfRun(r, home)))) && this.stays(r, path))));
   }
   /** `{ memo, at }`: the names that a pattern gives to what is at `path`. */
   private keepsIn(name: ts.BindingName, path: string): boolean {
@@ -435,59 +446,105 @@ class OneLoad {
   }
   private isLentFn(g: FnNode): boolean {
     if (g.asteriskToken || this.a.callers.isRegistered(g)) return false;
-    if (ts.isFunctionDeclaration(g)) return !!g.name && this.isLetName(g, g.name);
+    if (ts.isFunctionDeclaration(g)) return !!g.name && this.isLetName(g, g.name, "");
     // (`{ async isFree(id) { … } }`)
-    if (ts.isMethodDeclaration(g)) return ts.isObjectLiteralExpression(g.parent) && this.isLet(g.parent);
-    return (ts.isArrowFunction(g) || ts.isFunctionExpression(g)) && this.isLet(g);
+    if (ts.isMethodDeclaration(g)) return ts.isObjectLiteralExpression(g.parent) && this.isLetIn(g.parent, keyOf(g.name), "");
+    return (ts.isArrowFunction(g) || ts.isFunctionExpression(g)) && this.isLet(g, "");
   }
-  /** Of each use of a name that has such a function, or the object with it. */
-  private isLetName(d: ts.Declaration, name: ts.BindingName | undefined): boolean {
+  /** Of each use of a name that has such a function at `path`. */
+  private isLetName(d: ts.Declaration, name: ts.BindingName | undefined, path: string): boolean {
     if (!name) return false;
-    if (!ts.isIdentifier(name)) return ts.isObjectBindingPattern(name) && name.elements.every((el) => !el.initializer && this.isLetName(el, el.name));
+    if (!ts.isIdentifier(name))
+      return (
+        !!path &&
+        ts.isObjectBindingPattern(name) &&
+        name.elements.every((el) => {
+          if (el.dotDotDotToken) return this.isLetName(el, el.name, path);
+          const key = keyOf(el.propertyName ?? el.name);
+          const rest = key === undefined ? undefined : after(path, key);
+          return key !== undefined && (rest === undefined || (!el.initializer && this.isLetName(el, el.name, rest)));
+        })
+      );
     const home = fnOf(d);
-    return !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || ((this.isHeld(r, home) || this.isLent(r, home)) && this.isLet(r)));
+    return !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || this.isBeside(r, path) || ((this.isHeld(r, home) || this.isLent(r, home)) && this.isLet(r, path)));
   }
-  private readonly lent: Asks<ts.Node> = new Map();
-  /** Whether what has such a function in it goes no further than the calls that are asked for: a call, a constant, a member, an argument of a function that lets it no further, and what one of these gives back to a caller. */
-  private isLet(e: ts.Node): boolean {
+  private readonly lent = new Map<ts.Node, Asks<string>>();
+  /**
+   * Whether the function that `e` has at `path` goes no further than the calls that are asked for: a call, a constant, a member, an
+   * argument of a function that lets it no further, and what one of these gives back to a caller. What is done with another member
+   * (`given.barrel`, of `{ barrel, palate }`) lets nothing out: whatever has the function was followed there from where it is written.
+   */
+  private isLet(e: ts.Node, path: string): boolean {
     const x = outerOf(e);
-    const t = this.a.checker.getTypeAtLocation(x);
-    // (`sight.mark`: a text, a number or nothing by its type, which has no function in it. Not where a cast says so of what has one.)
-    if (isValue(t)) return e === x && ts.isPropertyAccessExpression(x);
-    return this.once(this.lent, x, () => !(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && this.isLetAt(x));
+    let of = this.lent.get(x);
+    if (!of) this.lent.set(x, (of = new Map()));
+    return this.once(of, path, () => {
+      // (A cast says that it is a text, or anything.)
+      const t = this.a.checker.getTypeAtLocation(x);
+      return !isValue(t) && !(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && this.isLetAt(x, path);
+    });
   }
-  private isLetAt(x: ts.Node): boolean {
+  /** Of the literal `x`, which has it at `name`. */
+  private isLetIn(x: ts.ObjectLiteralExpression, name: string | undefined, path: string): boolean {
+    return name !== undefined && this.isWithoutThis(x) && this.isLet(x, `.${name}${path}`);
+  }
+  /** `given.barrel`, of what has a function or a cache at `.palate`: wherever that is asked, in a closure too, it has nothing of it. */
+  private isBeside(e: ts.Node, path: string): boolean {
+    const x = outerOf(e);
+    const p = x.parent;
+    return !!path && ts.isPropertyAccessExpression(p) && p.expression === x && this.isMember(p) && after(path, p.name.text) === undefined;
+  }
+  /** A field of an object of the app's own, or a method that does not speak of `this`. */
+  private isMember(p: ts.PropertyAccessExpression): boolean {
+    return this.isPlainObject(p.expression) && ts.isIdentifier(p.name) && !this.a.references.isGetter(p) && this.a.inProjectDecl(p.name);
+  }
+  private isLetAt(x: ts.Node, path: string): boolean {
     if (this.isOver(x)) return false;
     const p = x.parent;
     if (ts.isExpressionStatement(p) || ts.isIfStatement(p) || ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p)) return true;
-    if (ts.isAwaitExpression(p)) return this.isLet(p);
-    if (ts.isPropertyAccessExpression(p) && p.expression === x) return this.isPlainObject(x) && ts.isIdentifier(p.name) && !this.a.references.isGetter(p) && this.a.inProjectDecl(p.name) && this.isLet(p);
-    if (ts.isPropertyAssignment(p) && p.initializer === x) return keyOf(p.name) !== undefined && this.isLet(p.parent);
-    if (ts.isShorthandPropertyAssignment(p) || (ts.isSpreadAssignment(p) && this.isPlainObject(x))) return this.isLet(p.parent);
-    if (ts.isConditionalExpression(p)) return p.condition === x || this.isLet(p);
-    if (ts.isBinaryExpression(p)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(p.operatorToken.kind) && this.isLet(p);
-    if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isVariableDeclarationList(p.parent) && !!(p.parent.flags & ts.NodeFlags.Const) && this.isLetName(p, p.name);
+    if (ts.isAwaitExpression(p)) return this.isLet(p, path);
+    if (this.isBeside(x, path)) return true;
+    if (ts.isPropertyAccessExpression(p) && p.expression === x) {
+      const rest = this.isMember(p) ? after(path, p.name.text) : undefined;
+      return rest !== undefined && this.isLet(p, rest);
+    }
+    if (ts.isPropertyAssignment(p) && p.initializer === x) return this.isLetIn(p.parent, keyOf(p.name), path);
+    if (ts.isShorthandPropertyAssignment(p)) return this.isLetIn(p.parent, p.name.text, path);
+    // (`{ ...given, mark }`: under the same name, or that one has another now.)
+    if (ts.isSpreadAssignment(p)) return !!path && this.isPlainObject(x) && this.isWithoutThis(p.parent) && this.isLet(p.parent, path);
+    if (ts.isConditionalExpression(p)) return p.condition === x || this.isLet(p, path);
+    if (ts.isBinaryExpression(p)) return SAME.has(p.operatorToken.kind) || ([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(p.operatorToken.kind) && this.isLet(p, path));
+    if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isVariableDeclarationList(p.parent) && !!(p.parent.flags & ts.NodeFlags.Const) && this.isLetName(p, p.name, path);
     if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) {
       const f = fnOf(x);
       if (!f?.body || (!this.isOfApp && f.body === this.by.at) || f.asteriskToken || this.a.callers.isRegistered(f)) return false;
       return this.a.oneRun.endsOf(f).every(({ at, call }) => {
         if (call && !this.isOfApp && !this.isRun(at)) return true;
         const c = outerOf(at).parent;
-        return call && ts.isCallExpression(c) && c.expression === outerOf(at) && this.isLet(c);
+        return call && ts.isCallExpression(c) && c.expression === outerOf(at) && this.isLet(c, path);
       });
     }
     if (!ts.isCallExpression(p)) return false;
     if (p.expression === x) return true;
     // (`ids.map(isFree)`: a list calls it for each, there and then, and keeps nothing of it.)
-    if (p.arguments[0] === x && this.isMapped(p)) return true;
+    if (!path && p.arguments[0] === x && this.isMapped(p)) return true;
     // (`await stream(…).filterWith(isFree).take(3)`)
-    if (this.a.checker.getTypeAtLocation(x).getCallSignatures().length && this.a.handedOut.to(x)?.isDone) return true;
+    if (!path && this.a.checker.getTypeAtLocation(x).getCallSignatures().length && this.a.handedOut.to(x)?.isDone) return true;
     const i = p.arguments.indexOf(x as ts.Expression);
     const fns = i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : this.a.callers.records.calledAt(p.expression);
     return !!fns?.length && fns.every((f) => {
       const d = paramsOf(f)[i];
       if (usesArguments(f) || paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken)) return false;
-      return !d || this.isLetName(d, d.name);
+      return !d || this.isLetName(d, d.name, path);
+    });
+  }
+  /** Whether no method of a literal speaks of the literal as `this`: `{ ripe, self() { return this; } }` lets it out by another member. */
+  private isWithoutThis(x: ts.ObjectLiteralExpression): boolean {
+    const is = (f: ts.Node | undefined): boolean => !f || ts.isArrowFunction(f) || !hasThis(f);
+    return x.properties.every((q) => {
+      if (ts.isSpreadAssignment(q)) return this.isPlainObject(q.expression);
+      if (ts.isPropertyAssignment(q)) return is(isFnNode(skipOuter(q.initializer)) ? skipOuter(q.initializer) : this.a.functionOf(q.initializer));
+      return is(ts.isShorthandPropertyAssignment(q) ? this.a.functionOf(q.name) : q);
     });
   }
   private readonly here: Asks<string> = new Map();
@@ -546,7 +603,6 @@ class OneLoad {
     if (f.body !== this.by.at && ends.every((y) => isIn(y.at, f) || !this.isRun(y.at))) return false;
     return ends.every((y) => {
       if (!this.isRun(y.at)) return true;
-
       const c = outerOf(y.at).parent;
       if (!y.call || !ts.isCallExpression(c) || c.expression !== outerOf(y.at) || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
       return !c.arguments[i] || to(c.arguments[i]!, at);
@@ -579,7 +635,6 @@ class OneLoad {
   private isPlainObject(e: ts.Node): boolean {
     const t = this.a.checker.getTypeAtLocation(e);
     if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || t.getCallSignatures().length) return false;
-    const hasThis = (n: ts.Node): boolean => n.kind === ts.SyntaxKind.ThisKeyword || !!ts.forEachChild(n, hasThis);
     return t.getProperties().every((s) => (s.declarations ?? []).every((d) => !hasThis(d)));
   }
 
