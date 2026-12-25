@@ -134,7 +134,10 @@ export interface EmberClientOptions {
    */
   httpFirst?: boolean;
   httpFirstLimit?: number;
-  /** Refresh a JWT this long before its `exp` and send `{t:"auth"}`. Default 30 s. `false` disables. */
+  /**
+   * Refresh a JWT this long before it ends and send `{t:"auth"}`. Default 30 s. `false` disables. With an `iat` it ends
+   * after its own life (`exp - iat`), whatever this device's clock says.
+   */
   refreshAuthBeforeExpiryMs?: number | false;
   /**
    * For `@freecorps/ember-convex-compat`, not for an app: every refusal of a token is handled as one marked `revoked`.

@@ -72,7 +72,7 @@
 
 import type { WebSocketConstructor, WebSocketLike } from "./client.ts";
 import { CHANNEL_KEEPALIVE_MS } from "./channels.ts";
-import { jwtPayload } from "./jwt.ts";
+import { jwtPayload, tokenEnd } from "./jwt.ts";
 import { MAX_BATCH_BYTES, MAX_BATCH_MESSAGES, PING, PONG } from "./protocol.ts";
 import { FrameQueue } from "./zframe.ts";
 
@@ -212,8 +212,8 @@ function jwtExpOf(token: string | null): number | null {
   return typeof exp === "number" ? exp : null;
 }
 
-/** As the shard's `isExpired`: an `exp` (seconds) at or before now. */
-const expiredAt = (exp: number | null): boolean => exp !== null && exp * 1000 <= Date.now();
+/** A token's end (`Leader.endOf`) is here. */
+const ended = (end: number | null): boolean => end !== null && end <= Date.now();
 
 function randomId(len = 10): string {
   const c = typeof crypto !== "undefined" ? (crypto as Crypto) : undefined;
@@ -747,8 +747,11 @@ interface Member {
   url: string;
   /** Its own token: its hello's, then its last unexpired renewal's. */
   token: string | null;
-  /** `exp` of that token (null: none, an opaque token, anonymous). Past it, nothing computed for the identity reaches it. */
-  exp: number | null;
+  /**
+   * When that token ends, on this device's clock (`endOf`; null: no token, or one that does not say). Past it, nothing
+   * computed for the identity reaches it.
+   */
+  end: number | null;
   /** Told `authExpired` for this token (once, as the shard does). */
   expiredTold: boolean;
   group: Group | null;
@@ -858,6 +861,8 @@ interface Group {
   identity: string;
   /** The token the shared socket runs with now (hello or the last renewal). */
   token: string | null;
+  /** When that token ends (`endOf`), or when the shard said that it had. */
+  end: number | null;
   ws: WebSocketLike;
   ready: Record<string, unknown> | null;
   batch: boolean;
@@ -962,7 +967,17 @@ class Leader {
 
   /** The member's own token has expired (checked when something is about to reach it, as the shard does at patch time). */
   private lapsed(m: Member): boolean {
-    return expiredAt(m.exp);
+    return ended(m.end);
+  }
+
+  /**
+   * When a token given now ends, on this device's clock, which may be wrong (`tokenEnd`). One that ends before the shared
+   * socket's is over that much sooner than it, whatever the clock says.
+   */
+  private endOf(g: Group, token: string | null): number | null {
+    const end = token === null ? null : tokenEnd(token);
+    const [exp, cur] = [jwtExpOf(token), jwtExpOf(g.token)];
+    return end !== null && g.end !== null && exp! <= cur! ? Math.min(end, g.end - (cur! - exp!) * 1000) : end;
   }
 
   /** `authExpired`, once per expired token (the client fetches a fresh one and sends `auth`). */
@@ -986,7 +1001,7 @@ class Leader {
     const member = this.members.get(id);
     if (m.k === "open" && typeof m.url === "string") {
       if (!member) {
-        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, token: null, exp: null, expiredTold: false, group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set() });
+        this.members.set(id, { tab: m.from, vid: m.vid, url: m.url, token: null, end: null, expiredTold: false, group: null, waiting: null, subs: new Set(), keyed: new Map(), chans: new Set(), stale: new Set() });
         this.watchTab(m.from);
       }
       this.toTab(m.from, { e: E, k: "opened", vid: m.vid, lid: this.lid });
@@ -1190,7 +1205,7 @@ class Leader {
     if (!g || g.closed) g = this.open(key, m.url, hello, identity, token);
     if (g.closed) return this.drop(m, { code: 1006, reason: "shared socket closed" }, false);
     m.token = token;
-    m.exp = jwtExpOf(token);
+    m.end = this.endOf(g, token);
     m.expiredTold = false;
     g.members.add(m);
     g.byVid.set(m.vid, m);
@@ -1219,10 +1234,12 @@ class Leader {
   private renew(g: Group, token: string | null): boolean {
     if (!g.ready || g.refused || token === null || token === g.token) return false;
     const exp = jwtExpOf(token);
-    if (expiredAt(exp)) return false;
+    const end = this.endOf(g, token);
+    if (ended(end)) return false;
     const cur = jwtExpOf(g.token);
     if (!g.expired && !(exp !== null && cur !== null && exp > cur)) return false;
     g.token = token;
+    g.end = end;
     g.expired = false;
     this.real(g, JSON.stringify({ t: "auth", token }));
     return true;
@@ -1236,6 +1253,7 @@ class Leader {
       hello,
       identity,
       token,
+      end: token === null ? null : tokenEnd(token),
       ws: null as unknown as WebSocketLike,
       ready: null,
       batch: false,
@@ -1449,14 +1467,15 @@ class Leader {
             return this.drop(m, { code: CLOSE_IDENTITY, reason: "identity changed" }, true);
           }
           const exp = jwtExpOf(token);
-          if (expiredAt(exp)) {
+          const end = this.endOf(g, token);
+          if (ended(end)) {
             // As the shard: an expired token is refused, and the member keeps the state it had.
             back.push({ t: "err", code: "unauthenticated", message: "invalid token" });
             continue;
           }
           // Its own token from now on (also when the shared socket keeps a later one).
           m.token = token;
-          m.exp = exp;
+          m.end = end;
           m.expiredTold = false;
           // Member lists it missed while expired: the current one of each (the shard sends none when the shared socket
           // stays valid, and its client sees the channel joined and sends no `join`).
@@ -1469,6 +1488,7 @@ class Leader {
             const cur = jwtExpOf(g.token);
             if (g.expired || (exp !== null && cur !== null && exp > cur)) {
               g.token = token;
+              g.end = end;
               g.expired = false;
               out.push({ t: "auth", token });
             }
@@ -1787,6 +1807,8 @@ class Leader {
           continue;
         case "authExpired":
           g.expired = true;
+          // (Not for a revoked one: it had not ended.)
+          if (g.end !== null && msg.revoked !== true) g.end = Math.min(g.end, Date.now());
           all(msg);
           continue;
         case "colo":

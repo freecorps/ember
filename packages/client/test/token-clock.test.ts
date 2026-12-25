@@ -24,6 +24,12 @@ const mint = (life: number, { age = 0, iat = true, sub = "ana" } = {}) => {
 /** Tokens are checked by the server's clock; its sockets are expired by hand (`expireAuth`). */
 const serverOf = () => messagesServer({ verify: (t) => (claims(t).exp * S > serverNow() ? { subject: claims(t).sub } : null) });
 
+/** A source with a cache of its own: the token it has, `age` old at first, until less than 30 s of it are left. */
+const cached = (age: number, life = 10 * MIN) => {
+  let token = mint(life, { age });
+  return () => (claims(token).exp * S - serverNow() > 30 * S ? token : (token = mint(life)));
+};
+
 const open: Array<() => void> = [];
 beforeEach(() => {
   useSimulatedTime();
@@ -72,7 +78,8 @@ describe("a token's renewal and the device's clock (#699)", () => {
     expect(x.asked.length).toBeLessThanOrEqual(14);
     for (let i = 1; i < x.asked.length; i++) expect(x.asked[i]! - x.asked[i - 1]!).toBeLessThanOrEqual(9.5 * MIN + S);
     expect(x.seen.filter((s) => s.endsWith("*") || s === "refused")).toEqual([]);
-    expect(authsOf(x.server)).toBe(x.asked.length - 1);
+    // (The first two: `watchAuth`, and the socket for its `hello`.)
+    expect(authsOf(x.server)).toBe(x.asked.length - 2);
   });
 
   it.each([[60 * S, 29 * S], [60 * S, 40 * S], [60 * S, HOUR]])("short tokens (%i ms) and a clock %i ms ahead", async (life, off) => {
@@ -87,37 +94,35 @@ describe("a token's renewal and the device's clock (#699)", () => {
     ahead = HOUR;
     const x = start(() => mint(10 * MIN));
     await until(() => x.values.at(-1) === "ana");
+    const asked = x.asked.length;
     for (let i = 0; i < 5; i++) expect(await settled(x.c.query(me, {}, { transport: "http" }))).toBe("ana");
-    expect(x.asked).toHaveLength(1);
+    expect(x.asked).toHaveLength(asked);
   });
 
   it("a token from a cache halfway through its life, on a clock that is right: renewed before it ends", async () => {
-    let first = true;
-    const x = start(() => {
-      const age = first ? 4.5 * MIN : 0;
-      first = false;
-      return mint(10 * MIN, { age });
-    });
-    await pass(5 * MIN + S);
-    expect(x.asked.map((t) => t - x.asked[0]!)).toEqual([0, 5 * MIN]);
+    const x = start(cached(4.5 * MIN));
+    await until(() => x.values.at(-1) === "ana");
+    await pass(4.9 * MIN);
+    const asked = x.asked.length;
+    await pass(0.2 * MIN);
+    expect(x.asked).toHaveLength(asked + 1);
+    await pass(9 * MIN);
+    expect(x.asked).toHaveLength(asked + 1);
   });
 
   it.each([["right", 0], ["an hour ahead", HOUR], ["an hour behind", -HOUR]])("a token from a cache near its end (clock %s): the server's refusal renews it", async (_, off) => {
     ahead = off;
-    let first = true;
-    const x = start(() => {
-      const age = first ? 9 * MIN : 0;
-      first = false;
-      return mint(10 * MIN, { age });
-    });
+    const x = start(cached(9 * MIN));
     await until(() => x.values.at(-1) === "ana");
+    const asked = x.asked.length;
     await pass(MIN);
-    if (x.asked.length === 1) x.server.expireAuth(SHARD);
-    await until(() => x.asked.length === 2);
-    await until(() => !x.now().refreshing);
+    // (Held past its `exp`: only the server can tell.)
+    expect(x.asked).toHaveLength(asked);
+    x.server.expireAuth(SHARD);
+    await until(() => x.asked.length === asked + 1 && !x.now().refreshing);
     expect(x.now().status).toBe("authenticated");
     await pass(9 * MIN);
-    expect(x.asked).toHaveLength(2);
+    expect(x.asked).toHaveLength(asked + 1);
     await expect(settled(x.c.mutation(send, { channel: "g", body: "1" }))).resolves.toBeTypeOf("string");
   });
 
@@ -136,7 +141,7 @@ describe("a token's renewal and the device's clock (#699)", () => {
     await pass(31 * S);
     expect(x.now()).toEqual({ status: "authenticated", refreshing: false });
     const then = x.asked.length;
-    await pass(9 * MIN);
+    await pass(8.5 * MIN);
     expect(x.asked).toHaveLength(then);
   });
 
@@ -155,18 +160,22 @@ describe("a token's renewal and the device's clock (#699)", () => {
     expect(x.asked.length).toBeGreaterThan(before);
   });
 
-  it.each([["right", 0, 2], ["behind by less than its life", -MIN, 2]])("without `iat` the clock decides (%s)", async (_, off, times) => {
+  it.each([["right", 0], ["a minute behind", -MIN], ["a minute ahead", MIN]])("without `iat` the clock decides (%s)", async (_, off) => {
     ahead = off;
     const x = start(() => mint(10 * MIN, { iat: false }));
-    await pass(9.5 * MIN + S - off);
-    expect(x.asked).toHaveLength(times);
+    await until(() => x.values.at(-1) === "ana");
+    const asked = x.asked.length;
+    await pass(9.5 * MIN - 10 * S - off);
+    expect(x.asked).toHaveLength(asked);
+    await pass(11 * S);
+    expect(x.asked).toHaveLength(asked + 1);
   });
 
   it("the token ends while its renewal hangs: `watchAuth` says so, by the token's own life", async () => {
     ahead = HOUR;
-    let first = true;
     const token = mint(10 * MIN);
-    const x = start(() => (first ? ((first = false), token) : (new Promise<string>(() => {}) as unknown as string)));
+    const from = Date.now();
+    const x = start(() => (Date.now() - from < MIN ? token : (new Promise<string>(() => {}) as unknown as string)));
     await pass(9.9 * MIN);
     expect(x.now().refreshing).toBe(false);
     await pass(0.2 * MIN);
