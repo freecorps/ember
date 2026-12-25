@@ -1,14 +1,15 @@
 // A call made offline in the org acme and stale by the time it is restored, while the same user has another org (globex)
-// unlocked, or nobody has unlocked (#788): it waits for its own org.
+// unlocked, or nobody has unlocked (#788): it waits for its own org. Then the order of a document's calls, and several tabs.
 import type { PendingMutationRecord } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { e2eeClient, type E2eeClient } from "../../src/client-plugin.ts";
 import { newScopeSecret, scopePublicKey } from "../../src/keys.ts";
 import { e2eeOfflineStorage, e2eeRestoredMutations } from "../../src/offline.ts";
-import { client, manifest, SHARD, tick, until, world } from "../client-world.ts";
+import { makeUser } from "../chains.ts";
+import { client, manifest, resetOrg, SHARD, tick, until, world } from "../client-world.ts";
 
 const schema = defineSchema({ tables: { x: defineTable({ a: v.string() }) } });
 type W = ReturnType<typeof world>;
@@ -135,3 +136,212 @@ for (const table of ["messages", "notes"] as const) {
     }
   });
 }
+
+/** Edits of one message made offline in acme (m1, m2, …), whose scope rotated since; tabs (clients) over the same storage. */
+const edits = async (n: number, change: (r: PendingMutationRecord & { e2eeOrg?: string }) => PendingMutationRecord = (r) => r) => {
+  const acme = world();
+  const globex = world({ user: acme.ana, orgId: "globex" });
+  const bob = world({ user: makeUser("bob"), orgId: "globex" });
+  const secret = newScopeSecret();
+  const unlock = (e2ee: E2eeClient, w: W) => {
+    w.fill(e2ee.keyring);
+    if (w === acme) e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), secret, "x25519");
+    e2ee.unlock({ userId: w === bob ? "bob" : "ana", org: w.verify() });
+  };
+  const first = e2eeClient({ manifest });
+  acme.fill(first.keyring);
+  first.unlock({ userId: "ana", org: acme.verify() });
+  const backend = new MemoryBackend(schema);
+  const id = `msg_01HZY3Q8W5AB${"C".repeat(14)}`;
+  for (let i = 1; i <= n; i++) {
+    const args = await first.seal({ id, mailboxId: "mbx_1", folder: "inbox", subject: "s", body: `edit ${i}` }, { kind: "mutation", fn: "messages:edit", shard: SHARD }).wireArgs;
+    const inner = memoryStorage({ schema, backend, queries: {} });
+    await inner.load();
+    await e2eeOfflineStorage(inner, { e2ee: first }).persistPending.put({ mid: `m${i}`, shard: SHARD, fn: "messages:edit", args, createdAt: i });
+    await inner.flush?.();
+  }
+  const m1 = backend.pending.get("m1") as PendingMutationRecord;
+  backend.pending.set("m1", change(m1) as never);
+  acme.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(secret, "x25519", acme.ref("mailbox:mbx_1", 2)) });
+  const ran: Record<string, any>[] = [];
+  const s = new FakeEmberServer({
+    queries: {},
+    mutations: {
+      "messages:edit": ((_db: unknown, doc: Record<string, any>) => {
+        if (doc._e2ee.epoch < 2) throw new FakeFunctionError("E2eeStaleEpoch", "stale", { scope: doc._e2ee.scope, epoch: doc._e2ee.epoch, current: 2 });
+        ran.push(doc);
+        return null;
+      }) as never,
+    },
+  });
+  const boot = async (w?: W, o: { onPut?: (r: PendingMutationRecord, e2ee: E2eeClient) => void; waitForUnlockMs?: number; identity?: string; slow?: boolean; unreadable?: () => boolean; onLoad?: () => void } = {}) => {
+    const e2ee = e2eeClient({ manifest });
+    if (w) unlock(e2ee, w);
+    const told: unknown[] = [];
+    const onRefused = (r: PendingMutationRecord, e: unknown) => void told.push([r.mid, (e as { code?: string }).code]);
+    const inner = memoryStorage({ schema, backend, queries: {} });
+    const load = async () => {
+      if (o.unreadable?.()) throw new Error("unreadable");
+      const on = await inner.persistPending.load();
+      if (o.slow) await tick(10);
+      o.onLoad?.();
+      return on;
+    };
+    const put = async (r: PendingMutationRecord) => {
+      await inner.persistPending.put(r);
+      o.onPut?.(r, e2ee);
+    };
+    const storage = e2eeOfflineStorage(
+      { load: () => inner.load(), applyPatch: (u) => inner.applyPatch(u), runQueryLocally: (q) => inner.runQueryLocally(q), persistPending: { ...inner.persistPending, load, put } },
+      { e2ee, onRefused, waitForUnlockMs: o.waitForUnlockMs ?? 0 },
+    );
+    // eslint-disable-next-line prefer-const
+    let c: ReturnType<typeof client>;
+    const h = e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onRefused, onResult: (_r, x) => told.push(x.ok) });
+    c = client(s, [e2ee.plugin], { storage, onRestoredMutationResult: (r: PendingMutationRecord, x: { ok: true; value: unknown }) => h({ ...r, ...(o.identity && { identity: { subject: o.identity } }) } as PendingMutationRecord, x) });
+    const ready = c.ready();
+    if (!o.waitForUnlockMs) await ready;
+    const to = (next: W | ((e2ee: E2eeClient) => void)) => {
+      if (!e2ee.locked) e2ee.lock();
+      if (typeof next === "function") next(e2ee);
+      else unlock(e2ee, next);
+    };
+    return { c, e2ee, told, to, ready };
+  };
+  const reader = e2eeClient({ manifest });
+  unlock(reader, acme);
+  /** The edits that ran, in order. */
+  const bodies = async () => {
+    const out: unknown[] = [];
+    for (const { id: _id, ...doc } of ran) out.push(((await reader.decode([{ _id, ...doc }], { kind: "query", fn: "messages:list", shard: SHARD })) as { body: string }[])[0]!.body);
+    return out;
+  };
+  const left = () => [...backend.pending.keys()].map(String).sort();
+  return { acme, globex, bob, boot, bodies, left, ran, backend };
+};
+
+it("two edits of one message, five starts without their org: both arrive, the newer one last", async () => {
+  const t = await edits(2);
+  for (const w of [undefined, t.globex, undefined, t.globex, undefined]) {
+    const b = await t.boot(w);
+    await settle();
+    expect([b.told, t.left()]).toEqual([[], ["m1.e2ee1", "m2.e2ee1"]]);
+    b.c.close();
+  }
+  const b = await t.boot(t.acme);
+  await until(() => b.told.length === 2);
+  await settle();
+  expect([b.told, await t.bodies(), t.left()]).toEqual([[true, true], ["edit 1", "edit 2"], []]);
+  b.c.close();
+});
+
+for (const other of ["globex", "locked", "bob"] as const) {
+  it(`two tabs on one storage, one with acme, one ${other === "locked" ? other : `with ${other === "bob" ? "another user" : other}, then acme`}: the call runs once`, async () => {
+    const t = await edits(1);
+    const b = await t.boot();
+    const a = await t.boot(other === "globex" ? t.globex : undefined, other === "bob" ? { identity: "ana" } : {});
+    await settle();
+    b.to(t.acme);
+    await until(() => b.told.length === 1);
+    await settle();
+    expect([t.ran.length, t.left()]).toEqual([1, []]);
+    a.to(other === "bob" ? t.bob : t.acme);
+    await settle();
+    expect([a.told, b.told, await t.bodies(), t.left()]).toEqual([[], [true], ["edit 1"], []]);
+    a.c.close();
+    b.c.close();
+  });
+}
+
+// (Node has Web Locks from 24.5; before that, a small one: one at a time for each name.)
+if (!(globalThis.navigator as { locks?: unknown } | undefined)?.locks) {
+  const last = new Map<string, Promise<unknown>>();
+  const request = (name: string, f: () => Promise<unknown>) => {
+    const p = (last.get(name) ?? Promise.resolve()).then(f, f);
+    last.set(name, p);
+    return p;
+  };
+  vi.stubGlobal("navigator", { locks: { request } });
+}
+
+it("two tabs unlocked with acme at the same moment: the call runs once, and one of them tells", async () => {
+  for (let i = 0; i < 5; i++) {
+    const t = await edits(1);
+    const tabs = [await t.boot(undefined, { slow: true }), await t.boot(undefined, { slow: true })];
+    await settle();
+    for (const b of tabs) b.to(t.acme);
+    await until(() => tabs.some((b) => b.told.length));
+    await settle();
+    expect([tabs.flatMap((b) => b.told), t.ran.length, t.left()]).toEqual([[true], 1, []]);
+    for (const b of tabs) b.c.close();
+  }
+});
+
+it("the storage cannot be read when the call is parked, or marked: it stays on disk, and the next start sends it", async () => {
+  for (const at of ["park", "mark"]) {
+    const t = await edits(1);
+    let unreadable = false;
+    const a = await t.boot(undefined, { unreadable: () => unreadable, onLoad: () => void (unreadable = at === "park") });
+    await settle();
+    unreadable = true;
+    a.to(t.acme);
+    await settle();
+    expect([a.told, t.ran.length, t.left()]).toEqual([[], 0, [at === "park" ? "m1" : "m1.e2ee1"]]);
+    a.c.close();
+    const b = await t.boot(t.acme);
+    await until(() => b.told.length === 1);
+    await settle();
+    expect([b.told, await t.bodies(), t.left()]).toEqual([[true], ["edit 1"], []]);
+    b.c.close();
+  }
+});
+
+it("a tab that waits for the unlock before it sends anything does not bring back a call another tab finished", async () => {
+  const t = await edits(1);
+  const a = await t.boot(undefined, { waitForUnlockMs: 5000 });
+  const b = await t.boot(t.acme);
+  await until(() => b.told.length === 1);
+  await settle();
+  a.to(t.acme);
+  await a.ready;
+  await settle();
+  expect([a.told, t.ran.length, t.left()]).toEqual([[], 1, []]);
+  a.c.close();
+  b.c.close();
+});
+
+it("a first edit that nothing opens and that names no org waits on disk; the later edit of its message does not", async () => {
+  const t = await edits(2, ({ e2eeOrg: _, ...r }) => {
+    const env = r.args._e2ee as { ct: Uint8Array };
+    const ct = new Uint8Array(env.ct);
+    ct[0]! ^= 1;
+    return { ...r, args: { ...r.args, _e2ee: { ...env, ct } } };
+  });
+  const b = await t.boot();
+  await settle();
+  b.to(t.acme);
+  await until(() => b.told.length === 1);
+  await settle();
+  expect([b.told, await t.bodies(), t.left()]).toEqual([[true], ["edit 2"], ["m1.e2ee1"]]);
+  b.c.close();
+});
+
+it("the org is reset while the copy is being marked as in flight: what was sealed under the old chain is not sent", async () => {
+  const t = await edits(1);
+  const reset = resetOrg(t.acme, ["org:acme", "mailbox:mbx_1"]);
+  let marks = 0;
+  const b = await t.boot(undefined, {
+    onPut: (r, e2ee) => {
+      if (!(r as { e2eeSending?: true }).e2eeSending || marks++) return;
+      e2ee.lock();
+      reset(e2ee);
+    },
+  });
+  await settle();
+  b.to(t.acme);
+  await until(() => b.told.length === 1);
+  await settle();
+  // (Refused as if the reset had come first: the new chain has another epoch of the scope, and not the old keys.)
+  expect([marks, b.told, t.ran.length, t.left()]).toEqual([1, [["m1", "E2eeStaleEpoch"]], 0, []]);
+  b.c.close();
+});

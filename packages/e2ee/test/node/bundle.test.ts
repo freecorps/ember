@@ -78,7 +78,7 @@ async function bundle(entry: string) {
  *   reference beside `_e2ee`, `_e2ee.bodies`, the checks that a key is in no clear argument), past 63 KiB -> 63.5 KiB (0.1% left
  *   with the 1%). /offline 12 944 B (its hook points, the order of restored calls, #782, and a
  *   refusal that `onResult` gets), past 12.5 KiB -> 13 KiB (1.8% left).
- *   #788 (a restored call waits for its own org): 13 191 B, past 13 KiB -> 13.25 KiB (1.8% left). An app without such a field does not load /blobs.
+ *   #788 (a restored call waits for its own org, and runs once with several tabs): 13 414 B, past 13 KiB -> 13.25 KiB (1.1% left, 0.1% with the 1%). An app without such a field does not load /blobs.
  */
 const KiB = 1024;
 /** This machine's gzip size as CI would measure it, nearly. */

@@ -587,7 +587,10 @@ describe("fix round 2 (security re-check N-a, N-b, N-f; CodeRabbit)", () => {
     h({ ...x.record, mid: "sess-9", e2eeRetry: { of: "m1.e2ee1", n: 3 } } as PendingMutationRecord, { ok: false, error: staleErr() });
     expect(refused).toHaveLength(1);
     // Refused once before: parked under the logical base with the next count.
-    h({ ...x.record, mid: "sess-7", e2eeRetry: { of: "m1.e2ee1", n: 1 } } as PendingMutationRecord, { ok: false, error: staleErr() });
+    // (On disk, as whatever a restart sends again.)
+    const seven = { ...x.record, mid: "sess-7", e2eeRetry: { of: "m1.e2ee1", n: 1 } } as PendingMutationRecord;
+    await x.inner.persistPending.put(seven);
+    h(seven, { ok: false, error: staleErr() });
     await until(() => x.backend.pending.has("m1.e2ee2"));
     expect((x.backend.pending.get("m1.e2ee2") as { e2eeRetry?: unknown }).e2eeRetry).toBeUndefined();
     // In this session: always stale.
@@ -880,8 +883,10 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     r.c.close();
   });
 
-  it.each([false, true])("checks the replacement origin after the in-flight mark (org changed: %s)", async (switchOrg) => {
+  it.each([false, true, "reset"] as const)("checks the replacement origin after the in-flight mark (org changed: %s)", async (change) => {
+    const switchOrg = change === true;
     const w = world();
+    const reset = change === "reset" ? resetOrg(w, ["org:acme", "mailbox:mbx_1"]) : undefined;
     const next = switchOrg ? world({ user: w.ana, orgId: "globex" }) : w;
     let switched = false;
     const e2ee = e2eeClient({ manifest });
@@ -905,7 +910,9 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
           await pending.put(r);
           if ((r as { e2eeSending?: boolean }).e2eeSending && !switched) {
             e2ee.lock();
-            unlock(next);
+            if (!reset) return unlock(next);
+            switched = true;
+            reset(e2ee);
           }
         },
       },
@@ -940,6 +947,8 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
       unlock(w);
     }
     await until(() => refused.length + results.length === 1);
+    // The org's chain was reset: a fresh id of the old one is not sent.
+    if (reset) return expect([sent, refused, results, backend.pending.size]).toMatchObject([0, [{ code: "E2eePolicyRefused", data: { reason: "identity" } }], [], 0]);
     expect([...backend.pending.keys()]).toEqual(["replacement"]);
     expect([sent, refused]).toEqual([1, []]);
     expect(results).toMatchObject([{ ok: true }]);
