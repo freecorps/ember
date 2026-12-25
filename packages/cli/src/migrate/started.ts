@@ -121,7 +121,8 @@ export class StartedCalls {
   private readonly alone = new Set<ts.CallExpression>();
   private count = 0;
   private awaits: Awaits;
-  private readonly races: Races;
+  private races: Races;
+  private sync = 0;
   constructor(a: Analysis) {
     this.a = a;
     this.db = new Database(a);
@@ -144,6 +145,9 @@ export class StartedCalls {
     const before = this.count;
     a.at = undefined;
     this.awaits = new Awaits(a, ownCtx(a));
+    // (What it keeps goes by who is synchronous now.)
+    if (a.sync.size !== this.sync) this.races = new Races(a, this.db);
+    this.sync = a.sync.size;
     const gives = new Map<FnNode, Candidate>();
     this.judged.clear();
     for (const c of a.candidates.values()) {
@@ -162,6 +166,7 @@ export class StartedCalls {
         if (ts.isCallExpression(n) && waits) this.call(n, root, gives);
         const left = (ts.isCallExpression(n) || ts.isNewExpression(n)) && !a.typeless ? this.left.why(n) : undefined;
         if (left) this.add(root, n, "calls", left, n);
+        if (ts.isCallExpression(n) && a.subtleMethod(n)) this.sooner(root, n, true); // (what the hash itself started before it)
         if (ts.isExpression(n) && waits && this.holds(n)) this.taken(n, n, root, gives);
       });
       if (!c.parent) this.names(root);
@@ -317,16 +322,19 @@ export class StartedCalls {
     if (each && SETTLES.has(each)) return; // (`x.then(f)`: what that gives is asked there.)
     this.judge(call as ts.CallExpression, each, by && !stays ? rootOf(by) : root, gives);
     // (Actions call the original of one that gets a copy, which waits as it did.)
+    // (In a helper that only hashes, and is synchronous too: what it started before its hash is asked there.)
     if (!by || stays || a.isMixed(by.node)) this.sooner(root, call as ts.CallExpression);
+    else if (rootOf(by).pure) this.sooner(root, call as ts.CallExpression, true);
   }
-  /** `const key = await hash(title); return key + shelf.at`, in a function that stays async, beside a call that changes `shelf` (races.ts). */
-  private sooner(root: Candidate, n: ts.CallExpression): void {
+  /** `const key = await hash(title); return key + shelf.at`, in a function that stays async, beside a call that changes `shelf` (races.ts). `isWithin`: in one that becomes synchronous too. */
+  private sooner(root: Candidate, n: ts.CallExpression, isWithin = false): void {
     const { a } = this;
-    const race = root.pure && !root.mixed && a.total.hashes(root.node) ? this.races.of(n) : undefined;
+    const race = root.pure && !root.mixed && a.total.hashes(root.node) ? (isWithin ? this.races.before(n) : this.races.of(n)) : undefined;
     if (!race) return;
     const at = (x: ts.Node): string => `\`${norm(x, 60)}\` (${a.where(x)})`;
-    const [does, other] = race.isRead ? ["read", "changes"] : ["changed", "reads"];
-    const by = race.before ? `another run of that function ${other} before its own hash, ${at(race.before)}: they come to it one by one, and ` : `${at(race.by)}, beside it, ${other}: `;
+    // (`OPS.get(kind)!(shelf)`: what it does is not found, so it may be that.)
+    const [does, other] = race.isRead ? ["read", race.isUnseen ? "may change" : "changes"] : ["changed", race.isUnseen ? "may read" : "reads"];
+    const by = race.before ? `another run of that function ${other} before its own hash, ${at(race.before)}${race.isUnseen ? " (not all that runs there is found)" : ""}: they come to it one by one, and ` : `${at(race.by)}, beside it, ${other}${race.isUnseen ? " (not all that runs there is found)" : ""}: `;
     this.add(root, n, "is awaited", `(${a.where(n)}) before ${at(race.late)} is ${does}, which ${by}WebCrypto took longer than a call that waits for little, and once synchronous nothing is waited for, so this comes sooner. ${race.isRead ? "Read" : "Change"} it before the \`await\`, or await the ${race.before ? "runs" : "two calls"} in turn`, n);
   }
   /** `asyncMap(ids, f)` of convex-helpers, `Array.from(ids, f)`: the call that `f`, at `at`, is given to, and that calls it for each. */

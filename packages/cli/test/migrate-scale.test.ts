@@ -8,7 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { migrateConvex } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
 
-const count = vi.hoisted(() => ({ nodes: 0, names: 0, types: 0, most: Infinity }));
+const count = vi.hoisted(() => ({ nodes: 0, names: 0, types: 0, members: 0, most: Infinity }));
 // What the codemod asks of TypeScript, counted (what TypeScript does by itself is not).
 vi.mock("typescript", async (original) => {
   const { default: ts } = await original<{ default: typeof tsTypes }>();
@@ -28,6 +28,11 @@ vi.mock("typescript", async (original) => {
     checker.getTypeAtLocation = (node) => {
       count.types++;
       return typeAt(node);
+    };
+    const memberAt = checker.getTypeOfSymbol.bind(checker);
+    checker.getTypeOfSymbol = (symbol) => {
+      count.members++;
+      return memberAt(symbol);
     };
     return program;
   };
@@ -165,10 +170,20 @@ ${Array.from({ length: n }, (_, i) => `  const s${i}: Shelf = { at: "a", all: []
   const note${i} = async () => { const { name } = await sure(ctx, id); pick(s${i}).at = name; await ctx.db.insert("notes", { name }); };
 `).join("")}${Array.from({ length: n }, (_, i) => `  await Promise.all([note${i}(), note${(i + 1) % n}()]);\n`).join("")}} });
 `;
+/** `n` types of a package that all name each other, and actions that call it before a hash. */
+const typed = (calls: number, n: number): Record<string, string> => ({
+  "../node_modules/desk/package.json": '{ "name": "desk", "version": "0.0.0", "type": "module", "main": "index.js", "types": "index.d.ts" }',
+  "../node_modules/desk/index.d.ts": `${Array.from({ length: n }, (_, i) => `export interface T${i} { ${Array.from({ length: n }, (_, j) => `f${j}: T${(i + j + 1) % n};`).join(" ")} }`).join("\n")}\nexport declare function look(x: unknown): T0;\n`,
+  "a.ts": `import { action, mutation } from "./_generated/server"; import { look } from "desk"; const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+${Array.from({ length: calls }, (_, i) => `export const ask${i} = action({ args: {}, handler: async () => { const shelf = { at: "a" }; look(shelf); const key = await hash("t"); return key + shelf.at; } });`).join("\n")}\n`,
+});
 interface Work {
   nodes: number;
   names: number;
   types: number;
+  members: number;
   out: string;
   manual: string[];
   review: string[];
@@ -183,7 +198,7 @@ function workOf(files: Record<string, string>, most = Infinity): Work {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
     writeFileSync(join(dir, name), text);
   }
-  Object.assign(count, { nodes: 0, names: 0, types: 0, most });
+  Object.assign(count, { nodes: 0, names: 0, types: 0, members: 0, most });
   try {
     const r = migrateConvex({ src: dir, dryRun: true });
     const of = (severity: string) => r.findings.filter((f) => f.severity === severity).map((f) => `${f.code}: ${f.message}`);
@@ -271,10 +286,41 @@ const limiter = new RateLimiter(components.rateLimiter, { ask: { kind: "token bu
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
   });
+  // (Types that name each other, as a generator writes them: each was gone into anew for each way that led to it, by each call.)
+  it("grows with the types of a package, however many of its calls stand beside a hash", () => {
+    const [few, many, wide] = ([[1, 15], [10, 15], [10, 60]] as const).map(([calls, n]) => workOf(typed(calls, n))) as [Work, Work, Work];
+    expect([few, many, wide].map((w) => w.manual)).toEqual([[], [], []]);
+    expect(few.members).toBeGreaterThan(15 * 15);
+    expect(many.members / few.members).toBeLessThan(1.5);
+    // (Four times as many types, each with four times as many members.)
+    expect(wide.members / many.members).toBeLessThan(20);
+  });
   it("grows with the loads of one memo that are caught, each before the same chain of helpers", () => {
     const [small, large] = [20, 80].map((n) => workOf({ "_generated/server.d.ts": SERVER, "a.ts": memos(n) })) as [Work, Work];
     const done = (w: Work) => w.out.match(/= mutation\(\{ args: \{\}, handler: \(ctx/g)?.length;
     expect([small, large].map(done)).toEqual([20, 80]);
+    expect(large.nodes / small.nodes).toBeLessThan(5);
+    expect(large.names / small.names).toBeLessThan(5);
+    expect(large.types / small.types).toBeLessThan(5);
+  });
+  // (Two ways at each step: a function that is made was put down once for each way that leads to it.)
+  it("grows with the steps by which a function is handed on, not with the ways through them", () => {
+    const steps = (n: number) => `import { action, mutation } from "./_generated/server"; const encoder = new TextEncoder();
+async function hash(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].join("."); }
+export const add = mutation({ args: {}, handler: async () => await hash("a") });
+type Shelf = { at: number };
+const m0 = (s: Shelf) => () => { s.at += 1; };
+${Array.from({ length: n }, (_, i) => `const m${i + 1} = (s: Shelf) => (s.at ? m${i}(s) : m${i}(s));`).join("\n")}
+const kick = (shelf: Shelf) => { const own = { go: m${n}(shelf) }; own.go(); };
+export const run = action({ args: {}, handler: async () => {
+  const shelf = { at: 1 };
+  kick(shelf);
+  const key = await hash("t");
+  return key + shelf.at;
+} });
+`;
+    const [small, large] = [20, 80].map((n) => workOf({ "a.ts": steps(n) }, 2_000_000)) as [Work, Work];
+    expect([small, large].map((w) => w.manual.length)).toEqual([1, 1]);
     expect(large.nodes / small.nodes).toBeLessThan(5);
     expect(large.names / small.names).toBeLessThan(5);
     expect(large.types / small.types).toBeLessThan(5);
