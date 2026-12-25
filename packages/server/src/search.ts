@@ -230,7 +230,9 @@ export const searchIndexKind = defineIndexKind<SearchIndexConfig, (q: Builder) =
         params.push(sv);
       }
       // The value as `_json` has it, for a field without a column, and for what a column cannot hold (NaN, -0, ±Infinity) or
-      // an old row has there still (pushdown.ts). `->` gives the JSON text: bytes are `{"$bytes":…}`, and "1" is not 1.
+      // an old row has there still. Not only beside a NULL column: a patch by a version before 0.10 set the column of such a row
+      // and left `_json`, which the decoder reads first (pushdown.ts does the same). `->` gives the JSON text: bytes are
+      // `{"$bytes":…}`, and "1" is not 1.
       const held = c ? `instr(t."_json", ${lit(JSON.stringify(f))}) > 0 AND ` : "";
       if (hasObject(value)) {
         jsOnly = true;

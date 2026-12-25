@@ -65,6 +65,10 @@ describe("a search's .eq() gives what .filter() gives", () => {
     driver.exec(`UPDATE "t" SET "s" = NULL, "_json" = '{"s":"there"}' WHERE "_id" = ?`, a!);
     expect(both(e, "s", "there")).toEqual([[a, b], [a, b]]);
     expect(both(e, "s", "here")).toEqual([[], []]);
+    // Patched since by a version before 0.10: the column is set, and the document has what `_json` holds.
+    driver.exec(`UPDATE "t" SET "s" = 'later' WHERE "_id" = ?`, a!);
+    expect(both(e, "s", "there")).toEqual([[a, b], [a, b]]);
+    expect(both(e, "s", "later")).toEqual([[], []]);
   });
 
   test("the value is found among more matches than a search returns", () => {
