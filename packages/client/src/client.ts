@@ -1525,8 +1525,9 @@ export class EmberClient {
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
-          // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff).
-          if (this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || this.chans.has(c.shard))) this.retrySource();
+          // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff). So does a
+          // subscription that is live as the user before, and one that has no shard until the token names it.
+          if (this.claimListeners.size || this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || (c.ready && c.qids.size) || this.chans.has(c.shard))) this.retrySource();
         } else if (gen === this.authGen && this.token) {
           // A renewal that failed is asked for again (with the backoff), not only once a request is refused.
           this.refreshMisses++;

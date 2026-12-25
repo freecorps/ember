@@ -158,8 +158,6 @@ async function walk(seed: number): Promise<string[]> {
         // (Not of one in between, whose source never answered.)
         if (known()) before = who;
         who = u;
-        // (Its source answers: one that fails then is not asked again for a while.)
-        down = 0;
         upset();
         c.setAuth((o) => source(o));
       },
