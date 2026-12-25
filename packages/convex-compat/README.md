@@ -157,9 +157,11 @@ What is not the same as in Convex, and is not refused either:
 - **Consistency.** Queries of one shard change together. Two queries of two shards may not.
 - **`outcome` of an error.** A mutation or an action that fails says whether it may have run: `"rejected"` (nothing was
   written) or `"unknown"`. `ConvexHttpClient` sends a mutation once, as Convex's does.
-- **Redirects.** `ConvexHttpClient` follows none: a 3xx is an error (`bad_response`), and the token and the arguments go to
-  the address that the client was given, and to no other. A `fetch` of your own has to keep the request's `redirect`, or it
-  follows one with the token.
+- **Redirects.** `ConvexReactClient` and `ConvexHttpClient` follow none: a 3xx is an error (`bad_response`), and the token
+  and the arguments go to the address that the client was given ("Redirects" in `@freecorps/ember-client`'s README, with
+  what does not hold in React Native). A `fetch` of your own has to keep the request's `redirect`, or it follows one with
+  the token. `authClient.convex.token()` follows none either. The rest of Better Auth's client does, unless you tell it
+  ("Redirects" in `@freecorps/ember-auth`'s README).
 - **A mutation called while signed in never runs as nobody.** When the session ends first, it waits for the same user
   to sign in again, and is refused (`identity_changed`) when another one does. Mutations queued on a
   `ConvexHttpClient` go as who it was at the call, not as the `setAuth` that came after.

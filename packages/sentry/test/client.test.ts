@@ -40,6 +40,13 @@ describe("client", () => {
     expect(ep.queue.sent).toHaveLength(2);
   });
 
+  it("a redirect is not followed with the event", async () => {
+    const seen: unknown[] = [];
+    const redirects = (async (_: unknown, i?: RequestInit) => (seen.push(i?.redirect), new Response(null, { status: 307, headers: { location: "https://elsewhere.test" } }))) as typeof fetch;
+    init({ dsn: `https://${KEY}@app.test/sentry/web`, fetch: redirects, globalHandlers: false });
+    expect([await captureException(new Error("x")), seen]).toEqual([null, ["manual"]]);
+  });
+
   it("a throwing beforeSend (or a failing fetch) resolves to null: a capture never rejects, so a global handler cannot loop", async () => {
     const ep = endpoint();
     init({ dsn: `https://${KEY}@app.test/sentry/web`, fetch: ep.fetch, globalHandlers: false, beforeSend: () => { throw new Error("beforeSend bug"); } });

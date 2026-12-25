@@ -456,8 +456,10 @@ test("a sign-out before the first answer about the session, which never comes: n
 
 test("`convexClient()`: the token's call is Better Auth's own, to Ember's `/token`", async () => {
   const seen: string[] = [];
+  const redirects: unknown[] = [];
   const customFetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
     const { method, url, headers } = new Request(input, init);
+    if (url.includes("/auth/token")) redirects.push(init?.redirect);
     seen.push(`${method} ${url} ${headers.get("x-a")}`);
     return url.includes("refused") ? Response.json({ code: "UNAUTHORIZED" }, { status: 401 }) : Response.json({ token: "a.b.c" });
   };
@@ -471,4 +473,8 @@ test("`convexClient()`: the token's call is Better Auth's own, to Ember's `/toke
   }
   const calls = (path: string) => [`GET https://app.test/api/auth/${path} null`, `GET https://app.test/api/auth/${path} 1`, `GET https://app.test/api/auth/${path}?refused=1 null`];
   expect(seen).toEqual([...calls("token"), ...calls("convex/token")]);
+  // Ours follows no redirect with the session (#731), unless the call says so.
+  expect(redirects).toEqual(["manual", "manual", "manual"]);
+  await mine.convex.token({ fetchOptions: { redirect: "error" } });
+  expect(redirects.at(-1)).toBe("error");
 });

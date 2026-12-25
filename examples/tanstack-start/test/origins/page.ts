@@ -22,6 +22,17 @@ Object.assign(globalThis, {
     live.close();
     return done;
   },
+  /** Through an address that answers every call with a redirect, and passes sockets on. */
+  async redirected(url: string, token: string) {
+    const live = new EmberClient({ url, auth: () => token, httpFirst: true });
+    const failed = (e: unknown) => ({ ...(e as object), message: (e as Error).message });
+    const done = {
+      action: await live.action(api.notes.shout, { text: "one" }).catch(failed),
+      subscribed: await new Promise((r) => live.subscribe(api.notes.mine, {}, undefined, (s) => s.status === "success" && r(s.value))),
+    };
+    live.close();
+    return done;
+  },
   /** Of each request: the status that the page can read, or that it was refused. */
   read: (requests: [string, RequestInit][]) =>
     Promise.all(requests.map(([url, init]) => fetch(url, init).then((r) => r.status, () => "refused"))),
