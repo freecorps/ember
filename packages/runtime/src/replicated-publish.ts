@@ -195,17 +195,17 @@ function tableRows(db: Db, m: Manifest, t: string) {
 
 /** Rows and bytes (UTF-8 of the wire JSON) of every replicated table: the migration's cap precondition (§11.3 step 1). */
 export function replicatedTableSizes(db: Db, m: Manifest): Record<string, { rows: number; bytes: number }> {
-  const out: Record<string, { rows: number; bytes: number }> = {};
-  for (const t of replicatedTablesOf(m)) {
-    const s = { rows: 0, bytes: 0 };
-    for (const r of tableRows(db, m, t)) {
-      s.rows++;
-      s.bytes += utf8Length(stringify(r.doc));
-    }
-    out[t] = s;
-  }
-  return out;
+  return Object.fromEntries(replicatedTablesOf(m).map((t) => [t, sizeOf(db, m, t)]));
 }
+function sizeOf(db: Db, m: Manifest, t: string): { rows: number; bytes: number } {
+  const s = { rows: 0, bytes: 0 };
+  for (const r of tableRows(db, m, t)) {
+    s.rows++;
+    s.bytes += utf8Length(stringify(r.doc));
+  }
+  return s;
+}
+const countRows = (db: Db, t: string): number => Number(rows(db, `SELECT COUNT(*) AS n FROM "${t.replaceAll('"', '""')}"`)[0]?.n ?? 0);
 
 // ------------------------------------------------------------------------------------------------ codec
 
@@ -382,15 +382,7 @@ export class CapCounter {
       }
     } else {
       // The scan sees this commit's writes already (it runs inside its transaction).
-      after = new Map();
-      for (const t of replicatedTablesOf(m)) {
-        const tot = { rows: 0, bytes: 0 };
-        for (const r of tableRows(db, m, t)) {
-          tot.rows++;
-          tot.bytes += utf8Length(stringify(r.doc));
-        }
-        after.set(t, tot);
-      }
+      after = new Map(Object.entries(replicatedTableSizes(db, m)));
     }
     for (const g of groups) {
       let grows = false;
@@ -495,6 +487,8 @@ export class Publisher {
   private stamps = 0;
   private snaps = 0;
   private booted = false;
+  /** `resyncAll` was called since the last boot check began. */
+  private anew = false;
   /** The head as last read or written, and its etag (the CAS's). */
   private view: { head: Head; etag: string } | null = null;
   /** `intent` at the last successful fence: a later boot check compares the head with it (§5.1). */
@@ -600,10 +594,23 @@ export class Publisher {
     return this.view?.head ?? null;
   }
 
-  /** Admin `{ all: true }` in the pull layout (§8.4): a snapshot of every group at the next turn, in the same lineage. */
-  resyncAll(): void {
-    for (const g of this.groups()) this.repair.add(g.g);
+  /**
+   * Admin `{ all: true }` in the pull layout (§8.4): the next turn starts a new lineage, so every target puts the snapshot in place of its copy,
+   * once, at its next check (#811). On disk when this returns. What it answers: the tables of the groups above the cap. Then nothing
+   * is done: the new lineage would be without those groups, and their targets without news.
+   */
+  resyncAll(): string[][] {
+    const m = this.manifest();
+    const sum = (g: GroupDef, of: (t: string) => number) => g.tables.reduce((n, t) => n + of(t), 0);
+    // (The rows are read only of a group that has no more than it may.)
+    const large = this.groups().filter((g) => sum(g, (t) => countRows(this.db, t)) > this.cap.maxRows || sum(g, (t) => sizeOf(this.db, m, t).bytes) > GROUP_MAX_BYTES);
+    if (large.length) return large.map((g) => g.tables);
+    // One that was above it is not any more: it does not wait for its hourly look (the new lineage would be without it).
+    this.oversize.clear();
+    this.db.transaction(() => forgetLineage(this.db));
+    this.anew = true;
     this.schedule(this.now());
+    return [];
   }
 
   /** The log, the meta and the publisher's tables (at `global:main`'s boot: its first commit logs). */
@@ -630,7 +637,7 @@ export class Publisher {
    */
   async bootCheck(): Promise<void> {
     this.ensureTables();
-    this.booted = false;
+    this.booted = this.anew = false;
     this.boot = crypto.randomUUID().replaceAll("-", "").slice(0, 16);
     this.stamps = 0;
     for (let attempt = 0; attempt < FENCE_ATTEMPTS; attempt++) {
@@ -695,7 +702,7 @@ export class Publisher {
     const out: TurnResult = { puts: 0, snapshots: 0, deltas: 0, merged: 0, collected: 0, published: false, tableReads: 0, heldBytes: 0, deferred: 0 };
     this.dueAt = null;
     try {
-      if (!this.booted) await this.bootCheck();
+      if (!this.booted || this.anew) await this.bootCheck();
       if (this.repairAt <= this.now()) await this.checkObjects();
       await this.publish(out);
       await this.collect(out);
@@ -823,7 +830,7 @@ export class Publisher {
       out.heldBytes = Math.max(out.heldBytes, held);
       return r;
     };
-    const count = (t: string): number => lines.get(t)?.lines.length ?? Number(rows(this.db, `SELECT COUNT(*) AS n FROM "${t.replaceAll('"', '""')}"`)[0]?.n ?? 0);
+    const count = (t: string): number => lines.get(t)?.lines.length ?? countRows(this.db, t);
     type Plan = { def: GroupDef; prev: HeadGroup | undefined; snap: { seq: number; rows: number } | null; delta: { from: number; to: number; text: string } | null; keepOlder: boolean };
     const plans: Plan[] = [];
     for (const def of groups) {

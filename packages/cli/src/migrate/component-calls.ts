@@ -385,7 +385,7 @@ export class ComponentCalls {
     const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
     // (`key: "all"`: a text.)
     if (!value || ts.isStringLiteralLike(skipOuter(value))) return undefined;
-    const fn = this.a.functionOf(value);
+    const fn = this.a.writtenFn(value);
     // (A method of a class stays as it is, and so does what calls it.)
     return { name: member, kind, at: value, fn: fn && ts.isClassLike(fn.parent) ? undefined : fn };
   }

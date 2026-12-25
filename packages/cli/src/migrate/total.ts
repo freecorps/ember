@@ -40,14 +40,57 @@ export class Total {
     if (hit !== undefined) return hit;
     this.known.set(f, false); // (one that calls itself may not end)
     const { body } = f;
-    const outer = this.failed;
+    const [outer, kept] = [this.failed, this.keeping];
     this.failed = undefined;
+    this.keeping = false;
     const own = !!body && !(f as ts.FunctionDeclaration).asteriskToken && f.parameters.every((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && (!p.initializer || this.value(p.initializer)));
     const out = own && (ts.isBlock(body) ? this.steps(body) : this.value(body));
     this.known.set(f, out);
     if (!out) this.reasons.set(f, this.failed ?? f);
     this.failed = outer;
+    this.keeping = kept;
     return out;
+  }
+  /** Whether maps, sets and what is on a ctx are looked at: in the statement that is asked for, and in no function that it calls. */
+  private keeping = false;
+  /**
+   * Whether a statement cannot fail: `if (!all) { all = new Map(); memos.set(ctx.db, all); }`. It says nothing of who else may see
+   * what it puts there (which `is` does not accept).
+   */
+  ends(n: ts.Statement): boolean {
+    const [outer, kept] = [this.failed, this.keeping];
+    this.keeping = true;
+    const out = this.steps(n);
+    this.failed = outer;
+    this.keeping = kept;
+    return out;
+  }
+  /**
+   * `kinds.has("loan")`, `memos.set(ctx.db, all)`, of a `Map`, a `Set` or a `WeakMap` of the library that is there by its type: made
+   * where its `const` is, or in an app where nothing else has a method of that name. A `WeakMap` takes nothing but an object for a key.
+   */
+  isOfSets(x: ts.CallExpression): boolean {
+    const callee = x.expression;
+    if (x.questionDotToken || !ts.isPropertyAccessExpression(callee) || callee.questionDotToken || x.arguments.some(ts.isSpreadElement)) return false;
+    const on = ts.isParenthesizedExpression(callee.expression) ? callee.expression.expression : callee.expression;
+    const method = callee.name.text;
+    if (!/^(has|get|set|add)$/.test(method) || (!ts.isIdentifier(on) && !ts.isPropertyAccessExpression(on))) return false;
+    const { checker, program } = this.a;
+    const t = checker.getTypeAtLocation(on);
+    const names = (t.isUnion() ? t.types : [t]).map((p) => (p.symbol?.declarations?.some((d) => program.isSourceFileDefaultLibrary(d.getSourceFile())) ? p.symbol.name : ""));
+    if (!names.every((name) => /^(Readonly)?(Set|Map)$|^WeakMap$/.test(name)) || !t.getProperty(method)) return false;
+    const init = ts.isIdentifier(on) ? this.a.constInit(on) : undefined;
+    if (!(init && this.isNewSet(skipOuter(init))) && this.a.callers.records.membersOf(method).length) return false;
+    return method !== "set" || !names.includes("WeakMap") || (!!x.arguments[0] && this.isObject(x.arguments[0]));
+  }
+  /** `new Map()`, `new Set()`, `new WeakMap()`: with nothing to go over. */
+  private isNewSet(x: ts.Expression): boolean {
+    return ts.isNewExpression(x) && !x.arguments?.length && ts.isIdentifier(x.expression) && /^(Map|Set|WeakMap)$/.test(x.expression.text) && !this.isMine(x.expression);
+  }
+  private isObject(e: ts.Expression): boolean {
+    if (this.a.ctxPath(e)) return true;
+    const t = this.a.checker.getTypeAtLocation(e);
+    return (t.isUnion() ? t.types : [t]).every((p) => !!(p.flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive)));
   }
   /** What of `f`, or of a function that it calls, may fail. */
   why(f: FnNode): ts.Node | undefined {
@@ -196,6 +239,7 @@ export class Total {
   }
   /** `text.length`, `loan.book` of an object that is there, whose type declares a property and no accessor. */
   private member(x: ts.PropertyAccessExpression): boolean {
+    if (this.keeping && this.a.ctxPath(x)) return true;
     const { checker } = this.a;
     const of = checker.getTypeAtLocation(x.expression);
     if (!this.value(x.expression) || of.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
@@ -206,6 +250,7 @@ export class Total {
   }
   private made(x: ts.NewExpression): boolean {
     const args = x.arguments ?? [];
+    if (this.keeping && this.isNewSet(x)) return true;
     if (!ts.isIdentifier(x.expression) || this.isMine(x.expression)) return false;
     if (x.expression.text === "TextEncoder") return !args.length;
     return x.expression.text === "Uint8Array" && args.length === 1 && (this.isNamed(args[0]!, "ArrayBuffer") || this.isNamed(args[0]!, "Uint8Array")) && this.value(args[0]!);
@@ -225,6 +270,7 @@ export class Total {
     if (ts.isIdentifier(callee)) return !this.isMine(callee) && all && args.length === 1 && ((callee.text === "String" && this.isOf(args[0]!, PLAIN)) || (callee.text === "btoa" && this.isBinary(args[0]!)));
     if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken) return false;
     const on = skipOuter(callee.expression);
+    if (this.keeping && this.isOfSets(x)) return all && this.value(on);
     const method = callee.name.text;
     if (ts.isIdentifier(on) && !this.isMine(on)) {
       if (on.text === "Array" && method === "from") return all && !!args[0] && this.isList(args[0]) && this.runs(args[1]) && args.length <= 2;
@@ -241,7 +287,7 @@ export class Total {
     if (this.isOf(on, TEXT)) return (OF_TEXT.has(method) || (method === "replaceAll" && this.isOf(args[0] ?? on, TEXT))) && args.every((y) => this.isOf(y, TEXT | NUMBER) || this.isNamed(y, "RegExp")) && !(method.startsWith("pad") && !ts.isNumericLiteral(skipOuter(args[0]!)));
     // (A frozen list has no `sort`.)
     if ((method === "sort" || method === "reverse") && !ts.isArrayLiteralExpression(on) && !ts.isCallExpression(on)) return false;
-    return this.isList(on) && OF_LIST.has(method) && (method !== "join" || this.isPlainList(on)) && args.every((y) => (this.a.functionOf(y) || isFnNode(skipOuter(y)) ? this.runs(y) : !ts.isIdentifier(skipOuter(y)) || !this.a.checker.getTypeAtLocation(y).getCallSignatures().length));
+    return this.isList(on) && OF_LIST.has(method) && (method !== "join" || this.isPlainList(on)) && args.every((y) => (this.a.functionOf(y) || isFnNode(skipOuter(y)) ? this.runs(y) : this.isNoFunction(this.a.checker.getTypeAtLocation(y))));
   }
   /**
    * A text that `btoa` takes: each character is a byte. `String.fromCharCode(b)` with `b` of a `Uint8Array`, what is made of that by
@@ -317,6 +363,10 @@ export class Total {
     };
     return digest(of.expression);
   }
+  /** Whether a type says that what a method of a list is given is no function, which that would call: `pads.concat(more)`, and not `names.map(kit.see)`, of which it is not known what it runs. */
+  private isNoFunction(t: ts.Type): boolean {
+    return (t.isUnion() ? t.types : [t]).every((p) => !!(p.flags & PLAIN) || (!!(p.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) && !p.getCallSignatures().length && p.getProperties().length > 0));
+  }
   /** A function that a method of a list calls. */
   private runs(e: ts.Expression | undefined): boolean {
     if (!e) return true;
@@ -326,9 +376,9 @@ export class Total {
 
   // ------------------------------------------------------------------------------------------------ what the types say
 
+  /** Whether a name of the language is one that the app declares, or imports. */
   private isMine(x: ts.Identifier): boolean {
-    const d = this.a.declOf(x);
-    return !!d && this.a.inProject(d);
+    return !this.a.isGlobal(x);
   }
   /** Whether each type that `e` may have is one of `flags`; a branded text is a text. */
   private isOf(e: ts.Expression, flags: ts.TypeFlags): boolean {

@@ -10,7 +10,7 @@ import { type Analysis, isFnNode, outerOf, skipOuter, writeOf, paramsOf } from "
 import { CUSTOM_BUILDERS } from "./apis.ts";
 
 /** The members of a ctx whose calls the codemod makes synchronous. */
-const MEMBERS = new Set(["db", "auth", "storage", "scheduler", "runQuery", "runMutation", "meta"]);
+export const MEMBERS = new Set(["db", "auth", "storage", "scheduler", "runQuery", "runMutation", "meta"]);
 /** `Object.assign(x, ...)` and the like: they write to their first argument. */
 const WRITERS = new Set(["assign", "defineProperty", "defineProperties", "setPrototypeOf", "set"]);
 
@@ -106,7 +106,7 @@ function changesOf(a: Analysis): (d: ts.Declaration) => boolean {
   return changes;
 }
 /** `Object.assign(x, ...)`, `Reflect.set(x, ...)`. */
-function writes(call: ts.CallExpression): boolean {
+export function writes(call: ts.CallExpression): boolean {
   const callee = skipOuter(call.expression);
   return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && (callee.expression.text === "Object" || callee.expression.text === "Reflect") && WRITERS.has(callee.name.text);
 }
@@ -124,7 +124,7 @@ export function replacedMember(a: Analysis): ts.Node | undefined {
   return hit;
 }
 /** A constant that is an object written there, with nothing in it that comes from elsewhere: `const cache: any = {}`. */
-function isNew(a: Analysis, e: ts.Expression): boolean {
+export function isNew(a: Analysis, e: ts.Expression): boolean {
   const x = skipOuter(e);
   const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
   const made = init && skipOuter(init);

@@ -57,6 +57,7 @@ const FAILS: Array<[what: string, helper: string, may: string]> = [
   ["what has any type", `async function hash(text: any) { const part = text.trim(); return part + hex(new Uint8Array(${DIGEST})); }`, "text.trim()"],
   ["JSON of what may not be data", `async function hash(value: unknown) { const text = JSON.stringify(value); return hex(new Uint8Array(${DIGEST})); }`, "JSON.stringify(value)"],
   ["a function that is not followed", `async function hash(text: string) { return decodeURIComponent(text) + hex(new Uint8Array(${DIGEST})); }`, "decodeURIComponent(text)"],
+  ["one of two functions, for each of a list", `const bare = (x: string): string => { if (x === "-") throw new Error("bare"); return x; };\nconst same = (x: string): string => x;\nasync function hash(text: string) { const parts = text.split("").map(text.length > 2 ? bare : same); return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(parts.join(""))))); }`, 'text.split("").map('],
   ...BASE64_OF_MORE.map(([what, code, may]): [string, string, string] => [`base64 of ${what}`, `${code}\nasync function hash(text: string) { return toHex(new Uint8Array(${DIGEST})); }`, may ?? "btoa("]),
 ];
 const USES: Array<[what: string, body: string, use: string]> = [

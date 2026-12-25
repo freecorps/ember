@@ -236,7 +236,7 @@ function follow(a: Analysis, watch: Watch): void {
     if (ts.isIdentifier(x)) {
       const s = symbolOf(x);
       const f = s && names.get(s);
-      const fn = f ? undefined : a.functionOf(x);
+      const fn = f ? undefined : a.writtenFn(x);
       // (One that something may write to is another by then.)
       if (fn && use) return eitherOf((a.callers.records.calledAt(x) ?? [undefined]).map((y) => y && { is: "fn", fn: y }));
       return f || (fn && { is: "fn", fn });
@@ -340,11 +340,11 @@ function follow(a: Analysis, watch: Watch): void {
     if (of === "Object.freeze" || of === "Promise.resolve") return given[0];
     let target = on === undefined || method === undefined ? undefined : member(on, method);
     if (!target && !on) target = held(callee, names);
-    let own = target?.is === "fn" ? target.fn : a.functionOf(callee);
+    let own = target?.is === "fn" ? target.fn : a.writtenFn(callee);
     // `lend.call(null, ctx)`
     if (!own && method === "call" && ts.isPropertyAccessExpression(callee)) {
       const f = held(callee.expression, names);
-      own = f?.is === "fn" ? f.fn : a.functionOf(callee.expression);
+      own = f?.is === "fn" ? f.fn : a.writtenFn(callee.expression);
       if (own) given = given.slice(1);
     }
     reading = n;
@@ -800,7 +800,7 @@ function follow(a: Analysis, watch: Watch): void {
         }
         return;
       }
-      const fn = a.functionOf(x);
+      const fn = a.writtenFn(x);
       if (!componentRuns(a, n, i, path, (y) => a.builderKind(y))) return;
       read.add(x);
       // (A function that is not told may write: also what no declaration of the app says, as `own.one` of an `own: any`.)
@@ -865,7 +865,7 @@ function follow(a: Analysis, watch: Watch): void {
     } else if (ts.isArrayLiteralExpression(x)) x.elements.forEach(to);
     else if (ts.isConditionalExpression(x)) to(x.whenTrue), to(x.whenFalse);
     else {
-      const fn = a.functionOf(x);
+      const fn = a.writtenFn(x);
       const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
       if (fn) run(fn);
       if (d && ((ts.isVariableDeclaration(d) && ts.isIdentifier(d.name)) || ts.isFunctionDeclaration(d)) && a.files.has(d.getSourceFile().fileName)) {
@@ -1025,7 +1025,7 @@ function guardsOf(a: Analysis): ts.Node[] {
 /** Whether a value is given to a function that is not the app's: `limit(f)`, `new Job(f)`, `queue.add(f)`, where a package made `queue`. */
 function isOfPackage(a: Analysis, at: ts.Node): boolean {
   const call = ts.findAncestor(at, (n) => ts.isCallExpression(n) || ts.isNewExpression(n)) as ts.CallExpression | ts.NewExpression | undefined;
-  if (!call || !call.arguments?.some((x) => x.pos <= at.pos && at.end <= x.end) || a.functionOf(call.expression)) return false;
+  if (!call || !call.arguments?.some((x) => x.pos <= at.pos && at.end <= x.end) || a.writtenFn(call.expression)) return false;
   let of = skipOuter(call.expression);
   if (a.importOf(of)) return true;
   for (let depth = 0; depth < 20; depth++) {

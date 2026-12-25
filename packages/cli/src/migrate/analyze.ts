@@ -22,12 +22,17 @@ import { Caches, MODULE_WHY } from "./caches.ts";
 import { ComponentCalls } from "./component-calls.ts";
 import { Total } from "./total.ts";
 import type { State } from "./module-state.ts";
+import { Generators } from "./generators.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isServerModule, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
-import { ownCtx } from "./own-ctx.ts";
+import { ctxParts } from "./ctx-parts.ts";
+import { type CtxWrapper, ctxWrapper, onlyPasses } from "./given-ctx.ts";
+import { ownMembers } from "./own-members.ts";
+import { MEMBERS, ownCtx } from "./own-ctx.ts";
 import { StartedCalls, STAYS } from "./started.ts";
 import { WrittenTypes } from "./written-types.ts";
+import { MemberWrites } from "./member-writes.ts";
 import { References } from "./references.ts";
 import { Wrapped } from "./wrapped.ts";
 
@@ -70,6 +75,8 @@ export interface Candidate {
    * `mixed`); with one, every call must hand it synchronous functions.
    */
   callbacks?: ts.ParameterDeclaration[];
+  /** It gives a function of its own that runs one of `callbacks`: `const once = (load) => { let p; return () => (p ??= load()); }`. */
+  isLoader?: true;
 }
 
 /** The synchronous copy of a mixed-ctx helper (`Candidate.mixed`) and the references that call it instead. */
@@ -154,6 +161,10 @@ export const norm = (n: ts.Node, max = 80): string => {
   const t = n.getText().replace(/\s+/g, " ");
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 };
+/** What to do with a function that is put on a ctx (`ctx-wrapper`). */
+const MORE = "In Convex that takes turns with what else runs: the order may be another one. Do the rest in the functions that call it, by its name";
+const WAITS = "Make it synchronous: its own item says what it waits for";
+const UNKNOWN = "Who calls it on that ctx is judged as if it were Convex's, which it may not be. Call it as a function of its own, not as the ctx's";
 /** The annotation of the error a `.catch` rewrite catches: Convex typed the rejection reason as any. */
 const CAUGHT_TYPE = ": any";
 export const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
@@ -238,7 +249,7 @@ export function queryBase(e: ts.Expression, isBase?: (x: ts.CallExpression) => b
 /** How a reference (`x`, `x[i]`) is written: the value of `x = value`, "other" for any other write, undefined for a read. */
 export function writeOf(ref: ts.Expression): ts.Expression | "other" | undefined {
   let n: ts.Node = ref;
-  while (ts.isParenthesizedExpression(n.parent) || ts.isNonNullExpression(n.parent)) n = n.parent;
+  while (ts.isParenthesizedExpression(n.parent) || ts.isNonNullExpression(n.parent) || ts.isAsExpression(n.parent) || ts.isSatisfiesExpression(n.parent) || ts.isTypeAssertionExpression(n.parent)) n = n.parent;
   const p = n.parent;
   if (ts.isBinaryExpression(p) && p.left === n && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return p.operatorToken.kind === ts.SyntaxKind.EqualsToken ? p.right : "other";
   if ((ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)) return "other";
@@ -603,9 +614,19 @@ export class Analysis {
    * not reach. Never "not the app's", nor "there is nothing to look at": what is decided by it must refuse, or have an item.
    */
   functionOf(e: ts.Expression): FnNode | undefined {
+    return this.found(e, false);
+  }
+  /**
+   * The function that is written for it, also where a member may be given another later (member-writes.ts): for who asks for that
+   * itself (module-state.ts, `isReplaced`), or looks at what is written there and has no item where nothing is found.
+   */
+  writtenFn(e: ts.Expression): FnNode | undefined {
+    return this.found(e, true);
+  }
+  private found(e: ts.Expression, asWritten: boolean): FnNode | undefined {
     e = skipOuter(e);
     if (isFnNode(e)) return e;
-    const f = this.made(e);
+    const f = this.made(e, 0, asWritten);
     return f && this.candidates.get(f)?.mixed && !this.reachesCopy(e) ? undefined : f;
   }
   /**
@@ -665,7 +686,16 @@ export class Analysis {
   private awaits!: Awaits;
   /** The calls that are not awaited where they are made (started.ts). */
   readonly started = new StartedCalls(this);
+  /** Where the value of an `async function*` is read (generators.ts). */
+  readonly generators = new Generators(this);
   readonly written = new WrittenTypes(this);
+  /** The members that are given another function after their declaration (member-writes.ts). */
+  private readonly memberWrites = new MemberWrites(this);
+  /** The function that is written for the member `e`, where only a `Proxy` may give another: for who asks what that gives (touches.ts). */
+  behindProxy(e: ts.PropertyAccessExpression): FnNode | undefined {
+    const d = this.declOf(e.name);
+    return d && this.memberWrites.of(d)?.isProxied ? this.writtenFn(e) : undefined;
+  }
   /** The builders whose handler a function is (`query`, a custom one). */
   private readonly builders = new Map<FnNode, ts.Expression[]>();
   builtOver(f: FnNode): readonly ts.Expression[] {
@@ -677,7 +707,24 @@ export class Analysis {
     const d = ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) ? this.declOf(ts.isPropertyAccessExpression(x) ? x.name : x) : undefined;
     if (!d || !this.inProject(d)) return k;
     if (isFnNode(d) && !this.fnOfDecl(d)) return { k: "promise", why: `\`${this.nameOf(d)}\` (${this.where(d)}), whose declaration has no body: what runs is not seen`, root: { kind: "async-function", at: e, decl: d } };
-    return this.reassigned(d) ? { ...k, why: `\`${norm(e, 60)}\`, whose function is assigned again (${this.where(d)})`, io: false } : k;
+    const again = this.reassigned(d) ? { at: d } : this.memberWrites.of(d);
+    const what = again?.isAnother ? "whose function may be another: an object that goes by the same type has its own" : "whose function is assigned again";
+    if (again) return { ...k, why: `\`${norm(e, 60)}\`, ${what} (${this.where(again.at)})`, io: false };
+    // `for (const one of fleet) one.berth = still;`, and `one.berth.crane.lift(id)` later.
+    const stop = this.callers.records.stopOf(x);
+    return stop ? { ...k, why: `${k.why}, whose function may be another: what it is a member of is changed, or goes out of sight, at \`${norm(stop, 40)}\` (${this.where(stop)})` } : k;
+  }
+  private readonly others = new Map<ts.PropertyAccessExpression, readonly FnNode[]>();
+  /**
+   * What else `x` may be, which its type says is the member `f` of the object that a factory gives: of
+   * `lent(ctx, { may: { lent: far } })`, where the helper says `given: { may?: ReturnType<typeof rules> }`.
+   */
+  private othersAt(x: ts.PropertyAccessExpression, f: FnNode): readonly FnNode[] {
+    const on = skipOuter(x.expression);
+    if (this.typeless || !ts.isObjectLiteralExpression(ts.isPropertyAssignment(f.parent) ? f.parent.parent : f.parent) || !(ts.isIdentifier(on) || ts.isPropertyAccessExpression(on))) return [];
+    let all = this.others.get(x);
+    if (!all) this.others.set(x, (all = this.callers.records.calledAt(x)?.filter((g) => g !== f) ?? []));
+    return all;
   }
   /** The other declarations of a function or a method in the same place: its overloads. */
   private overloads(fn: FnNode): FnNode[] {
@@ -686,7 +733,7 @@ export class Analysis {
     return (all ?? []).filter((x): x is FnNode => x !== fn && x.parent === fn.parent && isFnNode(x));
   }
   /** The function `e` gives: one by name, or one that another returns (`loader(ctx)`, a `const` of it, one of the object it returns). */
-  private made(e: ts.Expression, depth = 0): FnNode | undefined {
+  private made(e: ts.Expression, depth = 0, asWritten = false): FnNode | undefined {
     const x = skipOuter(e);
     if (depth > 6) return undefined;
     if (isFnNode(x)) return x;
@@ -699,55 +746,60 @@ export class Analysis {
         // `const { user } = loaders(ctx)`.
         const v = d.parent.parent;
         const key = keyOf(d.propertyName ?? d.name);
-        return key && ts.isVariableDeclaration(v) && v.initializer ? this.member(v.initializer, key, depth + 1) : undefined;
+        return key && ts.isVariableDeclaration(v) && v.initializer ? this.member(v.initializer, key, depth + 1, asWritten) : undefined;
       }
-      return ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && d.initializer && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && ts.isCallExpression(skipOuter(d.initializer)) ? this.made(d.initializer, depth + 1) : undefined;
+      return ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && d.initializer && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && ts.isCallExpression(skipOuter(d.initializer)) ? this.made(d.initializer, depth + 1, asWritten) : undefined;
     }
-    if (ts.isPropertyAccessExpression(x)) return this.fnOfDecl(this.declOf(x.name)) ?? this.member(x.expression, x.name.text, depth + 1);
-    const r = ts.isCallExpression(x) ? this.returnedBy(x, depth) : undefined;
-    return r && this.made(r, depth + 1);
+    if (ts.isPropertyAccessExpression(x)) {
+      const d = this.declOf(x.name);
+      const f = this.fnOfDecl(d);
+      return f ? (!asWritten && this.memberWrites.of(d!) ? undefined : f) : this.member(x.expression, x.name.text, depth + 1, asWritten);
+    }
+    const r = ts.isCallExpression(x) ? this.returnedBy(x, depth, asWritten) : undefined;
+    return r && this.made(r, depth + 1, asWritten);
   }
   /** The one expression a call of a plain project function returns. */
-  private returnedBy(call: ts.CallExpression, depth: number): ts.Expression | undefined {
-    const f = this.made(call.expression, depth + 1);
+  private returnedBy(call: ts.CallExpression, depth: number, asWritten = false): ts.Expression | undefined {
+    const f = this.made(call.expression, depth + 1, asWritten);
     const rs = f && !isAsync(f) && !this.builderKind(call.expression) ? this.returnsOf(f) : [];
     return rs.length === 1 ? (rs[0] ?? undefined) : undefined;
   }
   /** The function under `key` in the object literal `e` gives. */
-  private member(e: ts.Expression, key: string, depth: number): FnNode | undefined {
+  private member(e: ts.Expression, key: string, depth: number, asWritten = false): FnNode | undefined {
     const x = skipOuter(e);
     if (depth > 6) return undefined;
     if (ts.isObjectLiteralExpression(x)) {
       // (A spread, or a name that is computed, may give it another.)
       const p = x.properties.some((q) => ts.isSpreadAssignment(q) || keyOf(q.name) === undefined) ? undefined : x.properties.filter((q) => keyOf(q.name) === key).pop();
       if (!p) return undefined;
-      return ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.made(p.initializer, depth + 1) : ts.isShorthandPropertyAssignment(p) ? this.made(p.name, depth + 1) : undefined;
+      return ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.made(p.initializer, depth + 1, asWritten) : ts.isShorthandPropertyAssignment(p) ? this.made(p.name, depth + 1, asWritten) : undefined;
     }
     if (ts.isIdentifier(x)) {
       const d = this.constDecl(x);
-      return d && this.isOnlyRead(d) ? this.member(d.initializer!, key, depth + 1) : undefined;
+      return d && this.isOnlyRead(d, asWritten) ? this.member(d.initializer!, key, depth + 1, asWritten) : undefined;
     }
-    const r = ts.isCallExpression(x) ? this.returnedBy(x, depth) : undefined;
-    return r && this.member(r, key, depth + 1);
+    const r = ts.isCallExpression(x) ? this.returnedBy(x, depth, asWritten) : undefined;
+    return r && this.member(r, key, depth + 1, asWritten);
   }
-  private readonly onlyRead = new Map<ts.Node, boolean>();
+  private readonly onlyRead = { found: new Map<ts.Node, boolean>(), written: new Map<ts.Node, boolean>() };
   /**
    * Whether an object keeps the members it was written with: every use of the name that holds it reads one of them, or gives
    * the object to a name, or to a function of the project, that does no more. Anything else may put another function there.
    */
-  private isOnlyRead(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): boolean {
-    const hit = this.onlyRead.get(d);
+  private isOnlyRead(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, asWritten: boolean): boolean {
+    const known = asWritten ? this.onlyRead.written : this.onlyRead.found;
+    const hit = known.get(d);
     if (hit !== undefined) return hit;
-    this.onlyRead.set(d, true); // (given to itself: what its other uses are)
+    known.set(d, true); // (given to itself: what its other uses are)
     const named = (name: ts.BindingName | undefined, to: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): boolean =>
-      !!name && (ts.isIdentifier(name) ? this.isOnlyRead(to) : ts.isObjectBindingPattern(name) && name.elements.every((b) => !b.dotDotDotToken && ts.isIdentifier(b.name)));
+      !!name && (ts.isIdentifier(name) ? this.isOnlyRead(to, asWritten) : ts.isObjectBindingPattern(name) && name.elements.every((b) => !b.dotDotDotToken && ts.isIdentifier(b.name)));
     /** Handed to a function of the project as one of its arguments, or as a field of one. */
     const handed = (arg: ts.Expression, key?: string): boolean => {
       const call = arg.parent;
       if (!ts.isCallExpression(call) || call.expression === arg) return false;
       const callee = skipOuter(call.expression);
       if (key === undefined && ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Object" && this.isGlobal(callee.expression)) return ["keys", "values", "entries", "freeze"].includes(callee.name.text);
-      const f = this.made(callee);
+      const f = this.made(callee, 0, asWritten);
       const p = f && paramsOf(f)[call.arguments.indexOf(arg)];
       if (!p || p.dotDotDotToken || p.initializer || call.arguments.some(ts.isSpreadElement)) return false;
       if (key === undefined) return named(p.name, p);
@@ -776,7 +828,7 @@ export class Analysis {
     const st = ts.isVariableDeclaration(d) ? d.parent.parent : undefined;
     const local = this.refsOf(d);
     const ok = !local.some((n) => ts.isExportAssignment(n.parent)) && (st && ts.isVariableStatement(st) && ts.isSourceFile(st.parent) ? this.everywhere(d) : local).every((n) => read(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n ? n.parent : n));
-    this.onlyRead.set(d, ok);
+    known.set(d, ok);
     return ok;
   }
   private readonly useCache = new Map<FnNode, ts.Expression[] | null>();
@@ -897,6 +949,10 @@ export class Analysis {
     const named = this.functionOf(callee);
     const fns = this.heldAt(callee);
     return fns?.some((f) => f !== named && this.candidates.get(f)?.mixed) ? undefined : fns;
+  }
+  /** Every identifier of that text, whatever it names. */
+  *spelled(name: string): Generator<ts.Identifier> {
+    for (const ids of this.identifiers().ids.get(name)?.values() ?? []) yield* ids;
   }
   private index: { ids: Map<string, Map<ts.SourceFile, ts.Identifier[]>>; as: Map<string, Set<string>> } | undefined;
   /**
@@ -1072,6 +1128,8 @@ export class Analysis {
 
   /** How many values were followed one use further, in the whole app, by all that reads it (records.ts). */
   followed = 0;
+  /** The first that was not followed because there was too much: what comes after it is not known. */
+  tooFar: ts.Node | undefined;
   /** The uses of what the app declares. */
   get references(): References {
     return (this.indexed ??= new References(this));
@@ -1256,13 +1314,12 @@ export class Analysis {
       return out;
     }
     if (ts.isTypeLiteralNode(t)) {
-      for (const m of t.members) {
-        if (ts.isPropertySignature(m) && keyOf(m.name) === "db") {
-          const r = this.ctxType(m.type, depth + 1);
-          if (r && r.path.join(".") === "ctx.db") return { kinds: r.kinds, path: ["ctx"] };
-        }
-      }
-      return undefined;
+      // (`{ db: QueryCtx["db"] }`, `{ runQuery: QueryCtx["runQuery"] }`: a part of a ctx, under its own name.)
+      const parts = t.members.flatMap((m) => this.partOf(m, depth) ?? []);
+      const db = parts.find((p) => p.key === "db");
+      if (db) return { kinds: db.kinds, path: ["ctx"] };
+      if (!parts.length || !parts.every((p) => this.isCtxs(p.key))) return undefined;
+      return { kinds: new Set(parts.flatMap((p) => [...p.kinds])), path: ["ctx"] };
     }
     if (ts.isIndexedAccessTypeNode(t)) return this.indexedCtx(t, depth);
     let name: ts.EntityName | ts.Expression | undefined;
@@ -1303,6 +1360,24 @@ export class Analysis {
    * Indexed access on a ctx type: `QueryCtx["db"]` (the ctx path one segment down) and `Parameters<typeof fn>[i]`
    * (the type of `fn`'s parameter `i`: its annotation, or the ctx of a query/mutation handler for `[0]`).
    */
+  /** `runQuery: QueryCtx["runQuery"]`, of a type literal: a member of the ctx under its own name. */
+  private partOf(m: ts.TypeElement, depth = 0): { key: string; kinds: Set<BuilderKind> } | undefined {
+    const key = ts.isPropertySignature(m) ? keyOf(m.name) : undefined;
+    if (key === undefined || !MEMBERS.has(key)) return undefined;
+    const r = this.ctxType((m as ts.PropertySignature).type, depth + 1);
+    return r?.path.join(".") === `ctx.${key}` ? { key, kinds: r.kinds } : undefined;
+  }
+  /** Whether nothing but a ctx has a member of this name in the app (ctx-parts.ts). */
+  private isCtxs(key: string): boolean {
+    if (!this.hasParts) {
+      this.hasParts = true; // (Asked while it is looked for: no.)
+      this.parts = ctxParts(this, (m) => this.partOf(m)?.key);
+    }
+    return this.parts.has(key);
+  }
+  private parts: ReadonlySet<string> = new Set();
+  private hasParts = false;
+
   private indexedCtx(t: ts.IndexedAccessTypeNode, depth: number): { kinds: Set<BuilderKind>; path: string[] } | undefined {
     const idx = t.indexType;
     if (!ts.isLiteralTypeNode(idx)) return undefined;
@@ -1609,6 +1684,26 @@ export class Analysis {
       this.at = sf;
       visit(sf);
     }
+    // 2d. Functions that give the ctx back with functions of their own on it: these are what a caller of `ctx.db.insert` calls.
+    const wrappers = new Map<FnNode, CtxWrapper>();
+    for (const sf of sources) {
+      if (!sf.text.includes("Proxy")) continue;
+      const visit = (n: ts.Node) => {
+        const w = isFnNode(n) && !this.actionHandlers.has(n) ? ctxWrapper(this, n) : undefined;
+        if (w) {
+          wrappers.set(w.fn, w);
+          this.bind(w.param.name, ["ctx"]);
+          this.bindLocals(w.fn);
+          for (const { fn, passes } of w.own) {
+            this.add(fn, "mutation", "helper", this.nameOf(fn));
+            for (const call of passes) this.passesOn.add(call);
+          }
+        }
+        ts.forEachChild(n, visit);
+      };
+      this.at = sf;
+      visit(sf);
+    }
     // 3. Nested functions, local ctx aliases; then 4. functions awaiting candidates, to a fixed point. A mixed-ctx
     // helper makes no caller a candidate (an untyped caller may be handed an ActionCtx); a pure one makes pure callers.
     for (const c of [...this.candidates.values()]) {
@@ -1649,6 +1744,14 @@ export class Analysis {
     this.at = undefined;
     this.settle();
     this.awaits = new Awaits(this, ownCtx(this));
+    // (What such a function does besides goes on by turns in Convex with what its caller does, and nothing at the caller says it.)
+    for (const { fn, own } of wrappers.values())
+      for (const o of own) {
+        if (this.sync.has(o.fn) && onlyPasses(this, o, (n) => this.started.touches(n))) continue;
+        const does = this.sync.has(o.fn) ? `does more than the \`ctx.db.${o.name}\` that it is asked for. ${MORE}` : `stays async, and who calls \`ctx.db.${o.name}\` on that ctx does not wait for it. ${WAITS}`;
+        this.find(fn, "manual", "ctx-wrapper", `\`${this.nameOf(fn)}\` gives back a ctx with its own \`${o.name}\` (${this.where(o.fn)}), which ${does}`);
+      }
+    ownMembers(this, wrappers, (n) => this.started.touches(n), (at, name, why, how) => this.find(at, "manual", "ctx-wrapper", `The app puts its own \`${name ? `ctx.${name}` : "ctx"}\` here${why}. ${{ more: MORE, waits: WAITS, unknown: UNKNOWN }[how]}`));
     this.planTwins();
   }
 
@@ -1704,21 +1807,44 @@ export class Analysis {
     const [at, top] = [this.callers.unseen(fn) ?? fn, this.callers.topOf(fn) ?? fn];
     return at === top ? say(at) : `${say(at)}; in the end, because of ${isFnNode(top) ? `${this.nameOf(top)}: ` : ""}${say(top)}`;
   }
+  /** The parameters of a function that are one that returns a Promise, and that it gives no other value. */
+  private givenFns(fn: FnNode): ts.ParameterDeclaration[] {
+    return fn.parameters.filter((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && this.isCallback(p.type) && !this.reassigned(p));
+  }
   private addCallbacks(fn: FnNode): void {
-    const params = fn.parameters.filter((p) => ts.isIdentifier(p.name) && !p.dotDotDotToken && !!promiseFn(p.type) && !this.reassigned(p));
+    const params = this.givenFns(fn);
     if (!params.length) return;
     const c = this.candidates.get(fn);
     if (c) {
       if (!c.mixed && c.role === "helper") c.callbacks = params;
       return;
     }
-    if (!(isAsync(fn) || promiseReturn(fn) || (!fn.type && this.givesPromise(fn))) || this.actionHandlers.has(fn) || this.insideAction(fn) || this.takesAction(fn)) return;
+    if (!(isAsync(fn) || promiseReturn(fn) || (!fn.type && this.givesPromise(fn)) || this.isLoader(fn, params)) || this.actionHandlers.has(fn) || this.insideAction(fn) || this.takesAction(fn)) return;
     const shape = this.twinShape(fn);
-    if (typeof shape === "string") return;
+    // (The original and its copy have a type each, where it is written there.)
+    if (typeof shape === "string" || !params.every((p) => promiseFn(p.type))) return;
     const h = this.add(fn, "query", "helper", this.nameOf(fn));
     h.pure = true;
     h.mixed = { ...shape, param: params[0]! };
     h.callbacks = params;
+    if (this.isLoader(fn, params)) h.isLoader = true;
+  }
+  /** Whether a function gives one of its own that runs what it is given: `(load) => { let p; return () => (p ??= load()); }`. */
+  private isLoader(fn: FnNode, params: readonly ts.ParameterDeclaration[]): boolean {
+    const back = this.returnsOf(fn).map((r) => r && skipOuter(r));
+    return !!back.length && back.every((r) => !!r && isFnNode(r) && params.some((p) => this.refsOf(p).some((x) => fnOf(x) === r)));
+  }
+  /**
+   * The type of a callback that returns a Promise: written there (`promiseFn`), or that of a member (`Checks["book"]`), which
+   * goes with the function: of `type Checks = ReturnType<typeof checks>`, or a type that is written for it (written-types.ts).
+   */
+  isCallback(t: ts.TypeNode | undefined): boolean {
+    if (!t || promiseFn(t)) return !!t;
+    const [of, ...more] = (ts.isUnionTypeNode(t) ? [...t.types] : [t]).filter((x) => x.kind !== ts.SyntaxKind.UndefinedKeyword);
+    if (!of || more.length || !ts.isIndexedAccessTypeNode(of)) return false;
+    const [s, ...others] = this.checker.getTypeFromTypeNode(of).getCallSignatures();
+    const d = s && !others.length ? s.declaration : undefined;
+    return !!d && this.inProject(d) && (isFnNode(d) || ts.isMethodSignature(d) || ts.isFunctionTypeNode(d)) && !!this.checker.getPropertyOfType(this.checker.getApparentType(s!.getReturnType()), "then");
   }
   /** Whether a function with no return type written returns a Promise, by its type. */
   private givesPromise(fn: FnNode): boolean {
@@ -1729,7 +1855,7 @@ export class Analysis {
   private callbackParam(e: ts.Expression): { c: Candidate; p: ts.ParameterDeclaration } | undefined {
     const x = skipOuter(e);
     const d = ts.isIdentifier(x) ? this.declOf(x) : undefined;
-    if (!d || !ts.isParameter(d) || !isFnNode(d.parent)) return undefined;
+    if (!d || !ts.isParameter(d) || !isFnNode(d.parent) || this.reassigned(d)) return undefined;
     const c = this.candidates.get(d.parent);
     return c?.callbacks?.includes(d) ? { c, p: d } : undefined;
   }
@@ -1738,8 +1864,15 @@ export class Analysis {
     if (!arg || !isGiven(arg)) return undefined;
     const own = this.callbackParam(arg);
     if (own) return own.c.mixed ? (this.sync.has(own.c.node) ? undefined : { k: "promise", why: this.asyncFnWhat(own.c.node), root: { kind: "async-function", at: arg, decl: own.c.node } }) : this.siteBlock(own.c, own.p, depth + 1);
-    const f = this.callbackOf(arg);
-    if (!f) return { k: "promise", why: `its callback \`${norm(arg, 40)}\` is not a function the analysis can see`, root: { kind: "promise-all", at: arg } };
+    const fns = this.callbacksOf(arg);
+    if (!fns) return { k: "promise", why: `its callback \`${norm(arg, 40)}\` is not a function the analysis can see`, root: { kind: "promise-all", at: arg } };
+    for (const f of fns) {
+      const b = this.fnBlock(f, arg, depth);
+      if (b) return b;
+    }
+    return undefined;
+  }
+  private fnBlock(f: FnNode, arg: ts.Expression, depth: number): Klass | undefined {
     const c = this.candidateOf(f);
     if (c) return this.sync.has(f) ? undefined : { k: "promise", why: `its callback ${this.cascadeWhat(c)}`, io: c.blockers.some((b) => b.io), via: c };
     if (isAsync(f) || promiseReturn(f)) return { k: "promise", why: `its callback ${this.asyncFnWhat(f)}`, root: { kind: "async-function", at: arg, decl: f } };
@@ -1759,8 +1892,7 @@ export class Analysis {
       if (!call) return undefined;
       const arg = isGiven(call.arguments[i]) ? call.arguments[i] : own.p.initializer; // (`fn = load`: of a call that gives none)
       if (!arg) continue;
-      const f = this.callbackOf(arg);
-      const more = f ? [f] : this.handedTo(arg, depth + 1);
+      const more = this.callbacksOf(arg) ?? this.handedTo(arg, depth + 1);
       if (!more) return undefined;
       out.push(...more);
     }
@@ -1768,8 +1900,7 @@ export class Analysis {
   }
   /** What runs for each item of `list.map(e)`: that function, or what every call of the project hands over as `e`, a callback parameter. */
   eachFns(e: ts.Expression): FnNode[] | undefined {
-    const f = this.callbackOf(e);
-    return f ? [f] : this.handedTo(e);
+    return this.callbacksOf(e) ?? this.handedTo(e);
   }
   /** What some call hands to a callback parameter that is not synchronous (undefined: every call hands a synchronous function). */
   private siteBlock(c: Candidate, p: ts.ParameterDeclaration, depth: number): Klass | undefined {
@@ -2016,6 +2147,10 @@ export class Analysis {
     return { stmt, name };
   }
 
+  /** Whether a function is only an action's: what it does with its ctx stays async. */
+  isActions(fn: FnNode): boolean {
+    return !this.candidates.has(fn) && (this.actionHandlers.has(fn) || this.insideAction(fn) || this.takesAction(fn));
+  }
   private insideAction(n: ts.Node): boolean {
     if (this.auth?.owns(n)) return true; // it runs in the Auth Durable Object, as an action's code does
     for (let p: ts.Node | undefined = n; p; p = p.parent) if (isFnNode(p) && this.actionHandlers.has(p)) return true;
@@ -2113,7 +2248,7 @@ export class Analysis {
     return ts.isObjectLiteralExpression(e) ? this.memberFn(e, "input") : undefined;
   }
   /** The function an object literal has as `name`: a method, a value, or a shorthand. */
-  private memberFn(o: ts.ObjectLiteralExpression, name: string): FnNode | undefined {
+  memberFn(o: ts.ObjectLiteralExpression, name: string): FnNode | undefined {
     const p = o.properties.find((x) => keyOf(x.name) === name);
     if (!p || ts.isMethodDeclaration(p)) return p;
     if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
@@ -2154,7 +2289,9 @@ export class Analysis {
   }
   /** Whether a type is that of what a helper runs: it is written again with the helper, or with its copy. */
   isHelpersOwn(d: ts.Node): boolean {
-    return ts.isParameter(d.parent) && !!this.candidates.get(d.parent.parent as FnNode)?.callbacks?.includes(d.parent);
+    const c = ts.isParameter(d.parent) ? this.candidates.get(d.parent.parent as FnNode) : undefined;
+    // (One that makes a function of it, `memoize(load)`, and stays as it is: its type is any other.)
+    return !!c?.callbacks?.includes(d.parent as ts.ParameterDeclaration) && (!c.isLoader || this.becomesSync(c.node) || this.twins.has(c.node));
   }
   /** The files of the app. */
   sources(): ts.SourceFile[] {
@@ -2209,13 +2346,20 @@ export class Analysis {
   private addNested(c: Candidate): void {
     const visit = (n: ts.Node) => {
       if (n !== c.node && isFnNode(n) && n.body) {
-        this.addNested(this.add(n, c.kind, "nested", `${c.name} (nested function)`, c));
+        const own = this.add(n, c.kind, "nested", `${c.name} (nested function)`, c);
+        const params = this.givenFns(n);
+        if (params.every((p) => promiseFn(p.type)) && this.isLoader(n, params)) {
+          own.callbacks = params;
+          own.isLoader = true;
+        }
+        this.addNested(own);
         return;
       }
       ts.forEachChild(n, visit);
     };
     for (const p of c.node.parameters) visit(p);
-    if (c.node.body) ts.forEachChild(c.node.body, visit);
+    // (`(load) => () => load()`: what it gives is one.)
+    if (c.node.body) ts.isBlock(c.node.body) ? ts.forEachChild(c.node.body, visit) : visit(c.node.body);
   }
 
   /** `const db = ctx.db`, `const { db, auth } = ctx` inside candidates. */
@@ -2238,6 +2382,12 @@ export class Analysis {
       if (hit) return;
       const e = ts.isAwaitExpression(n) ? n.expression : ts.isReturnStatement(n) ? n.expression : n === fn.body && !ts.isBlock(n) ? (n as ts.Expression) : undefined;
       if (e) hit = this.candidateIn(e, fn, 0, ok);
+      // (`for await (const row of rows)`, of a generator that a caller hands it.)
+      const loop = (ts.isForOfStatement(n) && n.awaitModifier) || (ts.isYieldExpression(n) && n.asteriskToken) ? n.expression : undefined;
+      for (const c of loop ? this.generators.given(loop).calls : []) {
+        const by = this.candidates.get(this.functionOf(c.expression)!);
+        if (by && ok(by)) hit = by;
+      }
     });
     return hit;
   }
@@ -2284,7 +2434,14 @@ export class Analysis {
       const c = pick(this.callbackOf(x.arguments[0]));
       if (c) return c;
     }
-    return pick(this.functionOf(callee));
+    const named = this.functionOf(callee);
+    if (named) return pick(named);
+    // (`desk.seats()`, of an object that is followed)
+    for (const f of (ts.isPropertyAccessExpression(callee) && this.heldAt(callee)) || []) {
+      const c = pick(f);
+      if (c) return c;
+    }
+    return undefined;
   }
 
   /**
@@ -2300,13 +2457,19 @@ export class Analysis {
     for (let x: Candidate | undefined = c; x; x = x.parent) if (x.pure && !this.sync.has(x.node)) return true;
     return false;
   }
+  /** A function that only a call of the app runs: one that is given a ctx, or a load. Not `memoize(load)`, which may be called as the module loads. */
+  runsInCall(fn: FnNode): boolean {
+    for (let c = this.candidates.get(fn); c; c = c.parent) if (c.isLoader) return false;
+    return this.candidates.has(fn) || this.actionHandlers.has(fn);
+  }
   /** Whether `fn` itself is synchronous in the output: not one that only gets a synchronous copy (`twins`). */
   becomesSync(fn: FnNode): boolean {
     return this.sync.has(fn) && !this.isMixed(fn);
   }
   /** Whether `fn` is one that gets a synchronous copy, or is in one. */
   isMixed(fn: FnNode): boolean {
-    for (let x = this.candidates.get(fn); x; x = x.parent) if (x.mixed) return true;
+    // (By where it is written, as its edits are: one that is given a `ctx` of its own has no `parent`.)
+    for (let f: FnNode | undefined = fn; f; f = homeOf(f)) if (this.candidates.get(f)?.mixed) return true;
     return false;
   }
   /** Whether `n` is in a function that is synchronous in the output, or has a copy that is. */
@@ -2386,13 +2549,17 @@ export class Analysis {
           const other = g === f ? undefined : g ? this.callOf(g, e, depth) : this.unfollowed(e, this.byType(e));
           if (other?.k === "promise") return other;
         }
+        for (const g of ts.isPropertyAccessExpression(callee) ? this.othersAt(callee, f) : []) {
+          const other = this.callOf(g, e, depth) ?? this.inLoader(g) ?? this.neverWaits(g, this.byType(e));
+          if (other.k === "promise" || other.k === "unknown") return other;
+        }
         return is;
       }
       const k = this.byType(e);
       if (k.k !== "promise") return k;
       // `const rule = RULES[kind]; await rule.open(input)`: each function that the records hold there.
       const fns = this.runsAt(callee);
-      if (fns) return fns.map((g) => this.callOf(g, e, depth) ?? this.neverWaits(g, k)).reduce(join);
+      if (fns) return fns.map((g) => this.callOf(g, e, depth) ?? this.inLoader(g) ?? this.neverWaits(g, k)).reduce(join);
       return (this.typeless ? undefined : this.inField(e)) ?? this.unfollowed(e, k);
     }
     if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Promise") return { k: "promise", why: "`new Promise` (only an action can wait on it)", io: true, root: { kind: "new-promise", at: e } };
@@ -2490,8 +2657,53 @@ export class Analysis {
   /** What a call of `f` is by what is known of `f`; undefined for a function that never waited (its type says). */
   private callOf(f: FnNode, e: ts.CallExpression, depth: number): Klass | undefined {
     const c = this.candidateOf(f);
-    if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
+    if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? this.ofLoader(c) ?? this.handsOn(f) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
     return isAsync(f) || promiseReturn(f) || this.candidates.get(f)?.callbacks || this.hashStays(f) ? { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } : undefined;
+  }
+  /**
+   * What keeps from being synchronous what a function gives that runs what it is given: `io()` of `const io = once(() => fetch(url))`.
+   * Which of its calls made this one is not followed, so each of them counts.
+   */
+  private ofLoader(c: Candidate): Klass | undefined {
+    // (By where it is written: one that is given a `ctx` too, `(load) => (ctx) => load(ctx)`, is a helper in its own right.)
+    for (let f = homeOf(c.node); f; f = homeOf(f)) {
+      const by = this.candidates.get(f);
+      const b = by?.isLoader ? this.loadsOf(by) : undefined;
+      if (b) return b;
+    }
+    return undefined;
+  }
+  /** What the loads that a loader is given are, by round of `settle`: asked for at each call of each function that it gave. */
+  private readonly loads = new Map<Candidate, Klass | null>();
+  private readonly loading = new Set<Candidate>();
+  private isLoadCut = false;
+  private loadsOf(by: Candidate): Klass | undefined {
+    const hit = this.loads.get(by);
+    if (hit !== undefined) return hit ?? undefined;
+    // (A load that calls what the same loader gave: any other load that stays a Promise is found where it is given.)
+    if (this.loading.has(by)) return void (this.isLoadCut = true);
+    this.loading.add(by);
+    const what = `what \`${by.name}\` (${this.where(by.node)}) gives`;
+    const calls = this.callsOf(by.node);
+    let out: Klass | undefined = calls ? undefined : { k: "promise", why: `${what}, and not every call of it can be followed`, root: { kind: "async-function", at: by.node, decl: by.node } };
+    for (const call of calls ?? []) {
+      const b = this.callbacksBlock(call, by, 1);
+      if (b) out = { ...b, why: `${what}, made at ${this.where(call)} by ${b.why}` };
+      if (out) break;
+    }
+    this.loading.delete(by);
+    if (!this.loading.size) this.isLoadCut = false;
+    // (What was found while another was still asked for may lack what that one finds.)
+    if (out || !this.isLoadCut) this.loads.set(by, out ?? null);
+    return out;
+  }
+  /** The same of what a function gives that runs what it is given, and that has to stay as it is: `once(() => loadSeats(ctx))`. */
+  private inLoader(f: FnNode): Klass | undefined {
+    for (let c = this.candidates.get(f); c; c = c.parent) {
+      const why = c.callbacks && c.pure && !this.sync.has(c.node) ? firstBlocker(c)?.why : undefined;
+      if (why) return { k: "promise", why: `what \`${c.name}\` (${this.where(c.node)}) gives, which stays async because it ${why}`, root: { kind: "async-function", at: f, decl: c.node } };
+    }
+    return undefined;
   }
   /** What a call of a function that never waited gives, by its type: a Promise that a class or a factory keeps may be a value now. */
   private madeBy(e: ts.CallExpression, f: FnNode): Klass {
@@ -2804,17 +3016,40 @@ export class Analysis {
   /** The function a callback argument is: inline, or a function by (plain) name. */
   callbackOf(e: ts.Expression): FnNode | undefined {
     const x = skipOuter(e);
-    return isFnNode(x) ? x : ts.isIdentifier(x) ? this.functionOf(x) : undefined;
+    if (isFnNode(x)) return x;
+    if (ts.isIdentifier(x)) return this.functionOf(x);
+    // (`checks(ctx).book`, `RULES.book`: when no other can be there.)
+    const f = ts.isPropertyAccessExpression(x) ? this.functionOf(x) : undefined;
+    const all = f && this.callers.records.calledAt(x);
+    return all?.length === 1 && all[0] === f ? f : undefined;
+  }
+  /**
+   * Every function that an argument may be, also one that has a name first, or is given only sometimes: `const may = on ?
+   * checks(ctx).book : undefined;`, `may ?? checks(ctx).book`. (Not one that is a parameter: `handedTo`.)
+   */
+  callbacksOf(e: ts.Expression): FnNode[] | undefined {
+    const f = this.callbackOf(e);
+    if (f) return [f];
+    const x = skipOuter(e);
+    if (this.callbackParam(x) || !(ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isConditionalExpression(x) || ts.isBinaryExpression(x))) return undefined;
+    const all = this.callers.records.calledAt(x);
+    // (Of one that actions call too, what is handed over is the one that stays asynchronous.)
+    return all?.some((y) => this.candidates.get(y)?.mixed) ? undefined : all;
   }
   /** The returned expressions of `fn`'s own body (`null` for a bare `return;`). */
-  returnsOf(fn: FnNode): Array<ts.Expression | null> {
+  returnsOf(fn: FnNode): ReadonlyArray<ts.Expression | null> {
     if (fn.body && !ts.isBlock(fn.body)) return [fn.body];
+    // (Asked again and again of what many call, which may be long.)
+    const hit = this.returned.get(fn);
+    if (hit) return hit;
     const out: Array<ts.Expression | null> = [];
+    this.returned.set(fn, out);
     forEachDirect(fn, (n) => {
       if (ts.isReturnStatement(n)) out.push(n.expression ?? null);
     });
     return out;
   }
+  private readonly returned = new Map<FnNode, Array<ts.Expression | null>>();
   /** The first return of a function that is not a candidate which stays a Promise (undefined: none). */
   private badReturn(fn: FnNode, depth: number): Klass | undefined {
     for (const r of this.returnsOf(fn)) {
@@ -2989,20 +3224,23 @@ export class Analysis {
         const klass = own.c.mixed ? undefined : this.siteBlock(own.c, own.p, depth);
         return klass ? [{ label: over, klass }] : [];
       }
-      const f = this.callbackOf(fn);
-      if (!f) return opaque(`its callback \`${norm(fn, 40)}\` is not a function the analysis can see`);
-      const c = this.candidateOf(f);
-      if (c && !this.sync.has(f)) return [{ label: over, klass: { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c } }];
-      if (!c && (isAsync(f) || promiseReturn(f))) return [{ label: over, klass: { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } }];
-      const bad = c ? this.handsOn(f) : this.badReturn(f, depth);
-      if (bad) return [{ label: `${over}, whose callback returns`, klass: bad }];
-      if (ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "flatMap") {
-        for (const r of this.returnsOf(f)) {
-          const x = r && skipOuter(r);
-          const flat = !!x && (ts.isArrayLiteralExpression(x) || (ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression) && ["map", "flatMap"].includes(x.expression.name.text)));
-          if (!flat) return opaque(`its callback returns \`${r ? norm(r, 40) : "nothing"}\`, not an array literal or \`.map\` (flattened once synchronous)`);
-          const inner = this.allBlocks(x!, depth + 1);
-          if (inner.length) return inner;
+      // (`list.map(input.visible)`: each of those that the callers put there.)
+      const fns = this.callbacksOf(fn);
+      if (!fns) return opaque(`its callback \`${norm(fn, 40)}\` is not a function the analysis can see`);
+      for (const f of fns) {
+        const c = this.candidateOf(f);
+        if (c && !this.sync.has(f)) return [{ label: over, klass: { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c } }];
+        if (!c && (isAsync(f) || promiseReturn(f))) return [{ label: over, klass: { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } }];
+        const bad = c ? this.handsOn(f) : this.badReturn(f, depth);
+        if (bad) return [{ label: `${over}, whose callback returns`, klass: bad }];
+        if (ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "flatMap") {
+          for (const r of this.returnsOf(f)) {
+            const x = r && skipOuter(r);
+            const flat = !!x && (ts.isArrayLiteralExpression(x) || (ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression) && ["map", "flatMap"].includes(x.expression.name.text)));
+            if (!flat) return opaque(`its callback returns \`${r ? norm(r, 40) : "nothing"}\`, not an array literal or \`.map\` (flattened once synchronous)`);
+            const inner = this.allBlocks(x!, depth + 1);
+            if (inner.length) return inner;
+          }
         }
       }
       return [];
@@ -3221,6 +3459,9 @@ export class Analysis {
     return this.ownBlocks(c.node).map(({ node, klass: r, verb }) => ({ node, why: `${verb} ${r.why ?? "a Promise"}`, io: !!r.io || r.k === "unknown", ...(r.via ? { via: r.via } : {}) }));
   }
 
+  /** The calls of the database that a function which stands for them makes with what it was asked for (given-ctx.ts). */
+  readonly passesOn = new Set<ts.Node>();
+
   /**
    * The awaits and returns of `fn`'s own body that stay a Promise (given the current `sync` set), in source order; then
    * what it does with a Promise that it does not await (started.ts). `verb`: what it does, before `klass.why`.
@@ -3278,6 +3519,7 @@ export class Analysis {
     if (ts.isArrayLiteralExpression(list) || (ts.isCallExpression(list) && ts.isPropertyAccessExpression(list.expression) && ["map", "flatMap"].includes(list.expression.name.text))) return this.allBlocks(x)[0]?.klass ?? k;
     const f = ts.isCallExpression(list) ? this.functionOf(list.expression) : undefined;
     if (f && (f as ts.FunctionDeclaration).asteriskToken && (!isAsync(f) || this.sync.has(f))) return k; // (each `yield` is asked there)
+    if (this.givesSync(x)) return k;
     const t = this.checker.getTypeAtLocation(x);
     const of = this.checker.isArrayType(t) || this.checker.isTupleType(t) ? this.checker.getIndexTypeOfType(t, ts.IndexKind.Number) : undefined;
     // (Only of an array: `syncValues` would use up an iterator.)
@@ -3285,10 +3527,17 @@ export class Analysis {
     return promise ? { k: "promise", why: `the elements of \`${norm(e, 60)}\` (${this.checker.typeToString(t).slice(0, 60)})`, root: { kind: "promise-type", at: x } } : k;
   }
 
+  /** Whether what a loop reads is what generators give that are synchronous, and nothing else: `for await (const row of rows)` of a parameter. */
+  givesSync(e: ts.Expression): boolean {
+    const { calls, isAll } = this.generators.given(e);
+    return isAll && calls.every((c) => this.sync.has(this.functionOf(c.expression)!));
+  }
+
   /** Greatest fixed point: start with every candidate sync, drop the blocked ones until nothing changes. */
   private settle(): void {
     for (const n of this.candidates.keys()) this.sync.add(n);
     for (let changed = true; changed; ) {
+      this.loads.clear(); // (the last round changes nothing, so what it finds is so)
       changed = this.caches.settle();
       for (const c of this.candidates.values()) {
         if (!this.sync.has(c.node)) continue;
@@ -3319,6 +3568,7 @@ export class Analysis {
   syncEdits(sf: ts.SourceFile, main: Edits, count: (what: string, n?: number) => void, imp: (module: string, imported: string, local?: string) => string, impType: (from: "ember" | "generated", name: string) => string): void {
     const text = sf.text;
     this.thenEdits(sf, main, count);
+    const thunks: Array<readonly [RunAll, Edits]> = [];
     const own = this.candidatesOf(sf);
     const mixed = own.filter((c) => c.mixed);
     const target = (n: ts.Node): Edits | null => {
@@ -3333,6 +3583,7 @@ export class Analysis {
       }
     }
     this.cacheEdits(sf, target, count);
+    this.keepEdits(sf, target, imp, impType);
     for (const at of new Set(this.started.unmarked(sf))) main.insert(at, `${STAYS}\n${/[ \t]*$/.exec(sf.text.slice(0, at))![0]}`);
     for (const t of this.written.of(sf)) {
       main.rearrange(t.at.getStart(sf), t.at.end, t.parts.map((p) => (typeof p === "string" || !("from" in p) ? p : impType(p.from, p.name))));
@@ -3359,12 +3610,16 @@ export class Analysis {
         promised ||= type === fn.type;
         count("Promise<T> → T");
       }
+      // (`function* open(): Generator<Doc>`, and the parameter that is given one.)
+      const over = [...((fn as ts.FunctionDeclaration).asteriskToken ? [fn, ...this.overloads(fn)] : []), ...paramsOf(fn).filter((p) => this.givesSync(this.generators.useOf(p) ?? (p.name as ts.Expression)))];
+      for (const { type } of over)
+        if (type && ts.isTypeReferenceNode(type) && /^Async(Generator|Iterable|IterableIterator)$/.test(type.typeName.getText(sf))) e.delete(type.getStart(sf), type.getStart(sf) + "Async".length);
       if (!promised && fn.type) {
         const rs = this.returnsOf(fn);
         if (this.givesBack.has(fn)) this.unpromise(fn.type, e);
         else if (rs.length === 1) this.madeType(fn.type, rs[0], e);
       }
-      for (const p of c.callbacks ?? []) this.unpromise(promiseFn(p.type)!.type, e);
+      for (const p of c.callbacks ?? []) if (promiseFn(p.type)) this.unpromise(promiseFn(p.type)!.type, e);
       const checked: ts.Node[] = [];
       /** `syncValue(<the expression>)` in place of `[from, x.end)`, which holds it. */
       const check = (from: ts.Node, x: ts.Expression) => {
@@ -3400,7 +3655,7 @@ export class Analysis {
           }
         } else if (ts.isVariableDeclaration(n)) {
           this.heldEdits(n, e, count);
-        } else if ((ts.isAsExpression(n) || ts.isSatisfiesExpression(n)) && promiseText(n.type) !== undefined) {
+        } else if ((ts.isAsExpression(n) || ts.isSatisfiesExpression(n)) && promiseText(n.type) !== undefined && !this.isKeptAs(n)) {
           // `load(ctx) as Promise<Item>`: what it answers.
           const k = this.classify(n.expression).k;
           if (k === "sync" || (k === "value" && !ts.isAwaitExpression(skipOuter(n.expression)))) this.unpromise(n.type, e);
@@ -3435,7 +3690,7 @@ export class Analysis {
             const plan = this.held.runAllOf(n);
             if (plan) {
               e.replace(n.getStart(sf), n.arguments[0].getStart(sf), `${imp("@freecorps/ember-server", "runAll")}(`);
-              this.runAllEdits(plan, e);
+              thunks.push([plan, e]);
               if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)} and what the other elements write stays. In Convex the elements still running went on beside the code after the \`catch\`, in no order to rely on; \`runAll\` ends every one of them before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done`);
               count("Promise.all with a caught failure → runAll");
             } else {
@@ -3463,7 +3718,7 @@ export class Analysis {
             }
             if (plan) {
               if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)}: every element ends before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done`);
-              this.runAllEdits(plan, e);
+              thunks.push([plan, e]);
               e.insert(n.end, ")");
             }
             this.replaced.add(id);
@@ -3493,6 +3748,8 @@ export class Analysis {
         this.checks.set(top, [...(this.checks.get(top) ?? []), ...checked]);
       }
     }
+    // (Before a `syncValue(` that is put there: it is what the element gives that is checked.)
+    for (const [plan, e] of thunks) this.runAllEdits(plan, e);
     for (const [c, at] of this.checks) {
       if (c.node.getSourceFile() !== sf) continue;
       const lines = [...new Set(at.map((n) => this.line(n)))].sort((x, y) => x - y);
@@ -3513,10 +3770,10 @@ export class Analysis {
 
   /** `runAll([() => a(ctx), ...xs.map((x) => () => b(ctx, x))])`: each element waits for its turn. */
   private runAllEdits(plan: RunAll, e: Edits): void {
-    for (const x of plan.elements) e.insert(x.getStart(), ts.isObjectLiteralExpression(x) ? "() => (" : "() => ");
+    for (const x of plan.elements) e.prepend(x.getStart(), ts.isObjectLiteralExpression(x) ? "() => (" : "() => ");
     for (const x of plan.elements) if (ts.isObjectLiteralExpression(x)) e.insert(x.end, ")");
     for (const { fn, params } of plan.callbacks) {
-      if (ts.isArrowFunction(fn)) e.insert(fn.body.getStart(), "() => ");
+      if (ts.isArrowFunction(fn)) e.prepend(fn.body.getStart(), "() => ");
       else {
         const text = fn.getText();
         const names = ["x", "i"].slice(0, params).map((n) => fresh(n, [text]));
@@ -3538,7 +3795,7 @@ export class Analysis {
 
   /** A const that held Promises and holds values: its declared type, and its tests for whether it was started (`Held.slot`). */
   private heldEdits(d: ts.VariableDeclaration, e: Edits, count: (what: string) => void): void {
-    if (!ts.isIdentifier(d.name)) return;
+    if (!ts.isIdentifier(d.name) || this.isKeptAs(d)) return;
     let array = false;
     if (this.constDecl(d.name)) {
       const init = skipOuter(d.initializer!);
@@ -3547,7 +3804,15 @@ export class Analysis {
     } else if (this.classifyLet(d.name, 0)?.k !== "sync" || !this.held.isPromise(d)) return;
     const plan = array ? null : this.held.slot(d);
     if (plan && typeof plan !== "string" && plan.has) return this.hasEdits(d, plan.has, e, count);
+    const filled = array ? this.held.filledOf(d.name) : undefined;
+    const thunks = filled && this.held.runAllOf(filled.all)?.filled.has(d) && d.type ? (ts.isArrayTypeNode(d.type) ? d.type.elementType : (d.type as ts.TypeReferenceNode).typeArguments![0]!) : undefined;
     if (d.type) this.unpromise(d.type, e, !!plan && typeof plan !== "string" && plan.nulls.length > 0);
+    // (`reads: Promise<Row>[]` → `(() => Row)[]`: each waits for its turn in `runAll`.)
+    if (thunks) {
+      const bare = ts.isArrayTypeNode(d.type!) && !ts.isParenthesizedTypeNode(thunks);
+      e.prepend(thunks.getStart(), `${bare ? "(" : ""}() => `);
+      if (bare) e.insert(thunks.end, ")");
+    }
     if (!plan || typeof plan === "string") return;
     const at = (n: ts.Node) => n.getStart();
     for (const n of plan.nulls) e.replace(at(n), n.end, "undefined");
@@ -3565,6 +3830,35 @@ export class Analysis {
     count("presence test of a held Promise → === undefined");
   }
   /** `const hit = cache.get(key); if (hit) return hit` → `if (cache.has(key)) return hit as Item`. */
+  /** Not `keepEdits`' to write: the types of a cache of `Kept`s, and the names of its entries. */
+  private isKeptAs(n: ts.VariableDeclaration | ts.AsExpression | ts.SatisfiesExpression): boolean {
+    return this.caches.all.some((c) => !c.fail && c.keep && (ts.isVariableDeclaration(n) ? c.keep.names.has(n) : [...c.keep.types].some((t) => t.pos >= n.type.pos && t.end <= n.type.end)));
+  }
+  /** A cache of `Kept`s (kept.ts): `cache.set(id, keep(() => load(ctx, id)))`, `Map<K, Kept<V>>`, and `.read()` where an entry is waited for. */
+  private keepEdits(sf: ts.SourceFile, target: (n: ts.Node) => Edits | null, imp: (module: string, imported: string, local?: string) => string, impType: (from: "ember" | "generated", name: string) => string): void {
+    for (const { fail, keep } of this.caches.all) {
+      if (fail || !keep) continue;
+      const here = <T extends ts.Node>(xs: Iterable<T>): Array<[T, Edits]> => [...xs].flatMap((x) => (x.getSourceFile() === sf && target(x) ? [[x, target(x)!]] : []));
+      for (const [t, e] of here(keep.types)) e.replace(t.typeName.getStart(sf), t.typeName.end, impType("ember", "Kept"));
+      for (const [x, e] of here(keep.loads)) {
+        const name = imp(EMBER_SERVER, "keep");
+        // (`(async () => { … })()`: the function itself.)
+        const fn = skipOuter(x.expression);
+        if (ts.isArrowFunction(fn) && !fn.parameters.length && !x.arguments.length && this.sync.has(fn)) {
+          e.replace(x.getStart(sf), fn.getStart(sf), `${name}(`);
+          e.replace(fn.end, x.end, ")");
+        } else {
+          e.insert(x.getStart(sf), `${name}(() => `);
+          e.insert(x.end, ")");
+        }
+      }
+      for (const [x, e] of here(keep.reads.keys())) {
+        const bare = ts.isLeftHandSideExpression(x) || ts.isParenthesizedExpression(x);
+        if (!bare) e.insert(x.getStart(sf), "(");
+        e.insert(x.end, `${bare ? "" : ")"}${keep.reads.get(x) ? "?" : ""}.read()`);
+      }
+    }
+  }
   private hasEdits(d: ts.VariableDeclaration, plan: NonNullable<SlotPlan["has"]>, e: Edits, count: (what: string) => void): void {
     if (d.type) this.unpromise(d.type, e);
     const name = d.name.getText();
@@ -3634,7 +3928,11 @@ export class Analysis {
     for (const s of states) this.moduleState(s);
     for (const c of caches) {
       if (c.fail) continue;
-      if (c.at.getSourceFile() === sf) count("cache of Promises → cache of values");
+      if (c.at.getSourceFile() === sf) count(c.keep ? "cache of Promises → cache of what `keep` holds" : "cache of Promises → cache of values");
+      if (c.keep) {
+        if (c.at.getSourceFile() === sf) this.find(c.at, "info", "kept-load", `\`${c.name}\` holds what \`keep\` gives (@freecorps/ember-server), the answer of a load or its error: ${c.keeps!.replace(/ (Let the error end the call, or|and once synchronous nothing is kept).*$/, "")}`);
+        continue;
+      }
       for (const t of c.types) {
         const e = t.getSourceFile() === sf ? target(t) : null;
         if (e) this.unpromise(t, e);
@@ -4008,4 +4306,4 @@ export class Analysis {
   }
 }
 /** An argument that is there: not `undefined`, by its name. */
-const isGiven = (e: ts.Expression | undefined): boolean => !!e && !(ts.isIdentifier(skipOuter(e)) && (skipOuter(e) as ts.Identifier).text === "undefined");
+export const isGiven = (e: ts.Expression | undefined): boolean => !!e && !(ts.isIdentifier(skipOuter(e)) && (skipOuter(e) as ts.Identifier).text === "undefined");

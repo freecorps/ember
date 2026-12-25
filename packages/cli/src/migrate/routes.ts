@@ -117,7 +117,7 @@ function reservedRoutes(a: Analysis, isAuthPath: (path: string) => boolean): Res
       const d = handler && ts.isIdentifier(handler) ? a.declOf(handler) : undefined;
       const held = d && ts.isVariableDeclaration(d) && a.constInit(handler as ts.Identifier) ? d : undefined;
       const made = held ? skipOuter(held.initializer!) : handler;
-      const fn = made && ts.isCallExpression(made) && isHttpAction(made.expression) && made.arguments[0] ? a.functionOf(made.arguments[0]) : undefined;
+      const fn = made && ts.isCallExpression(made) && isHttpAction(made.expression) && made.arguments[0] ? a.writtenFn(made.arguments[0]) : undefined;
       const more = arg.properties.find((x) => !/^(path|pathPrefix|method|handler)$/.test(keyOf(x.name) ?? "") && !isHeader(x)) ?? optionsOfRouter(callee.expression);
       out.push({ call: n, path, prefix: exact === undefined, methods: methodsOf(prop("method")), handler: fn, more, held });
     };

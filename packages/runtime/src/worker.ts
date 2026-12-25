@@ -1,4 +1,4 @@
-import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { claimShardOf, outsideIdentity, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, appCrons, isRuntimeFunction, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, projectionApplyFunction, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, schemaInService, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
 import { isEmbedPage, withEmbedPolicy } from "./embed-policy.ts";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
@@ -435,12 +435,14 @@ function settleGroup(report: (items: Settling[]) => Promise<void>, count: number
 export function createEmberWorker(input: EmberConfig): EmberWorker {
   // Components (PLAN §12): one composed schema + function map; the Shard, System and actions only see this.
   const composed = composeApp({ schema: input.schema, functions: input.functions, app: input.app ?? null, http: input.http ?? null });
-  if (Object.prototype.hasOwnProperty.call(composed.functions, ADMIN_MODULE)) throw new Error(`createEmberWorker: the module name ${ADMIN_MODULE} is reserved (dashboard data functions)`);
+  const reserved = Object.keys(composed.functions).find(isRuntimeFunction);
+  if (reserved !== undefined) throw new Error(`createEmberWorker: ${reserved}: the module name ${ADMIN_MODULE} is reserved for Ember's own functions`);
   // Replica tables (`auth:member`, ...): in every shard's schema, written only by `_ember:replicaApply`.
   const schema = schemaInService(composed.schema, { replicas: input.replicas?.tables, projections: input.app?.projections });
   // Checked here, not first at a shard's boot: triggers only on the app's own tables (replica tables included: the
   // applier's writes fire them).
   if (input.triggers !== undefined) resolveTriggers(schema.manifest, input.triggers);
+  const crons = appCrons(input.crons); // (Which refuses one that names a function of the runtime.)
   // Also checked here, not first at a shard's boot: a bad value, or the config and the app disagreeing.
   compactFormatOf(input);
   indexBuildBudgetOf(input);
@@ -465,7 +467,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     functions: { ...composed.functions, [ADMIN_MODULE]: { ...adminDataFunctions(() => schema.manifest), replicaApply: replicaApplyFunction(() => schema.manifest), projectionApply: projectionApplyFunction(() => input.app?.projections ?? []) } },
     routes: composed.routes,
     // Crons declared by components run next to the app's (System DO, one Cron Trigger).
-    ...(composed.crons.length ? { crons: [...cronList(input.crons), ...composed.crons] } : {}),
+    ...(composed.crons.length ? { crons: [...crons, ...composed.crons] } : {}),
     componentQueues: composed.queues,
     emailHooks: composed.email,
     dashboards: composed.dashboards,

@@ -135,7 +135,7 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     else if (ts.isCallExpression(e)) {
       // A value of unknown or Promise type returned by a call: keyed on the callee (its declaration when in the project).
       const callee = skipOuter(e.expression);
-      const f = a.functionOf(callee);
+      const f = a.writtenFn(callee);
       if (f) return fnRoot(kind, f);
       const segs = a.chain(callee);
       label = segs ? segs.join(".") : norm(callee);

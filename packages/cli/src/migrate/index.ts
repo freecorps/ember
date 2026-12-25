@@ -28,6 +28,7 @@ import { type Packaged, packageItems } from "./package-functions.ts";
 import { renderReport } from "./report.ts";
 import { loadedBy, Loads } from "./loads.ts";
 import { reportReservedTables } from "./reserved-tables.ts";
+import { MOST_DEEP, MOST_HANDED, STEPS, WORK } from "./records.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
 import { streamItems } from "./streams.ts";
@@ -535,6 +536,10 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const written: string[] = [];
   const blocked = [...a.candidates.values()].filter((c) => !a.sync.has(c.node) && !a.hidden(c) && c.blockers.some((b) => !b.why.startsWith("inside ")));
   const converted = [...a.candidates.values()].filter((c) => a.converts(c) && c.role !== "nested");
+  if (a.tooFar) {
+    const n = (x: number) => x.toLocaleString("en-US");
+    a.find(a.tooFar, "review", "follow-limit", `the codemod stopped following functions here: it takes ${n(STEPS)} steps for one, ${n(WORK)} for the app, and goes ${n(MOST_DEEP)} deep (${n(MOST_HANDED)} helpers that hand one object on). What comes after them counts as not known, so an item that says that not every call of something is followed may be about this limit and not about your code. Nothing was converted on a guess. Report it, with the size of the app and what this line hands to whom; until then, convert the app in parts, those that others call first`);
+  }
   const findings = a.findings.sort((x, y) => x.file.localeCompare(y.file) || x.line - y.line);
   const result: Omit<MigrateResult, "report"> = {
     src,

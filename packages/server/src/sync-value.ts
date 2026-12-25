@@ -33,6 +33,13 @@ interface SyncState extends Mark {
   /** The action whose `ctx` made a Promise: asked where `scope` does not say which one runs. */
   readonly actions: WeakMap<object, Mark>;
   scope?: ActionScope | undefined;
+  /** The failures that `keep` holds of the function that runs now, read or not (keep.ts); null: none yet. */
+  unread?: Failure[] | null;
+}
+/** A load that failed under `keep`. */
+interface Failure {
+  error: unknown;
+  read: boolean;
 }
 const SLOT = Symbol.for("ember.syncRun");
 const state: SyncState = ((globalThis as Record<symbol, unknown>)[SLOT] as SyncState | undefined) ?? { running: null, fn: "", refused: null, actions: new WeakMap() };
@@ -67,6 +74,33 @@ function silence(x: unknown): void {
     Promise.prototype.then.call(x, undefined, ignore);
   } catch {
     // A subclass whose constructor is no Promise's: it has not started either.
+  }
+}
+
+/** Notes that `keep` holds a failure: the query or the mutation that runs now ends with it, unless something reads it (`read`). */
+export function heldFailure(error: unknown): Failure {
+  const failure: Failure = { error, read: false };
+  if (state.running !== null) (state.unread ??= []).push(failure);
+  return failure;
+}
+/** Throws the first failure that `keep` held and nothing read. */
+function throwUnread(held: Failure[] | null | undefined): void {
+  const left = held?.find((f) => !f.read);
+  if (left) throw left.error;
+}
+/**
+ * Runs a nested `ctx.runMutation`, whose own failures under `keep` are its own: one that nothing read fails that call, as in
+ * Convex, where each call is a function by itself. Host code only.
+ */
+export function keepScope<R>(run: () => R): R {
+  const outer = state.unread;
+  state.unread = null;
+  try {
+    const value = run();
+    throwUnread(state.unread);
+    return value;
+  } finally {
+    state.unread = outer ?? null;
   }
 }
 
@@ -116,13 +150,15 @@ export function syncValues<T extends readonly unknown[] | []>(values: T): { -rea
 /**
  * Runs the synchronous body of a query or a mutation (`kind` and `fn` name it in the error), its nested calls and triggers
  * included. When `syncValue` refused a Promise in it, this throws that error, also when `run` returned or threw another.
- * Host code only.
+ * So it does with a failure that `keep` holds and nothing read, when `run` returned. Host code only.
  */
 export function syncRun<R>(kind: string, fn: string, run: () => R): R {
   const outer = state.running;
   const outerFn = state.fn;
+  const outerUnread = state.unread;
   state.running = kind;
   state.fn = fn;
+  state.unread = null;
   let value: R | undefined;
   let failure: { thrown: unknown } | undefined;
   try {
@@ -130,8 +166,10 @@ export function syncRun<R>(kind: string, fn: string, run: () => R): R {
   } catch (thrown) {
     failure = { thrown };
   }
+  const held = state.unread as Failure[] | null; // (`run` may have set it)
   state.running = outer;
   state.fn = outerFn;
+  state.unread = outerUnread ?? null;
   const { refused } = state;
   if (refused) {
     // The outermost run is over: the next one is another's. (A nested one leaves it for those around it.)
@@ -140,6 +178,8 @@ export function syncRun<R>(kind: string, fn: string, run: () => R): R {
     throw refused;
   }
   if (failure) throw failure.thrown;
+  // (An async handler's: it has not ended, and the host refuses it.)
+  if (held && !isThenable(value)) throwUnread(held);
   return value as R;
 }
 

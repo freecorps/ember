@@ -235,6 +235,56 @@ describe("targets pull under the test flag", () => {
     await published();
   });
 
+  it("`resync { all }` (#811): a copy with a wrong row is replaced, up to date or behind; a right one stays right; each once, also after a restart", async () => {
+    // What an import from before #456 could leave: a row that global:main does not have.
+    await write("t:setRate", { base: "WRONG", rate: 1 });
+    await published();
+    const once = target();
+    await q(once, "t:rates");
+    const [row] = await runInDurableObject(stub(once), (_i, s) => s.storage.sql.exec("SELECT * FROM rates WHERE base = 'WRONG'").toArray());
+    await write("t:delRate", { base: "WRONG" });
+    await published();
+    advance(STALENESS_MS + HEAD_TTL_MS);
+    const plant = (t: string) =>
+      runInDurableObject(stub(t), (_i, s) => void s.storage.sql.exec(`INSERT INTO rates (${Object.keys(row!).map((c) => `"${c}"`).join(", ")}) VALUES (${Object.keys(row!).map(() => "?").join(", ")})`, ...Object.values(row!)));
+    const [current, behind, right] = [target(), target(), target()] as [string, string, string];
+    const before = (await q<string[]>(current, "t:rates")).length;
+    for (const t of [behind, right]) await q(t, "t:rates");
+    for (const t of [current, behind]) await plant(t);
+    const wrong = async (t: string) => (await q<string[]>(t, "t:rates")).filter((r) => r.startsWith("WRONG")).length;
+    await write("t:setRate", { base: "RSN", rate: 1 });
+    await published();
+    advance(STALENESS_MS + HEAD_TTL_MS);
+    // One of them is up to date with that write, and the wrong row stays.
+    expect([await wrong(current), await q<string[]>(right, "t:rates")]).toEqual([1, expect.arrayContaining(["RSN=1"]) as string[]]);
+
+    const reply = await worker.fetch!(
+      new Request("https://x/api/_ember/replicas/resync", { method: "POST", body: JSON.stringify({ all: true, source: "global:main" }), headers: { authorization: `Bearer ${String((env as unknown as { EMBER_ADMIN_TOKEN: string }).EMBER_ADMIN_TOKEN)}`, "content-type": "application/json" } }) as never,
+      env as never,
+      createExecutionContext(),
+    );
+    expect(await reply.json()).toMatchObject({ ok: true, value: { "global:main": { ok: true, targets: null } } });
+    await published();
+    const switches = async (t: string) => (await puller(t))!.stats.switches;
+    const was = await Promise.all([current, right].map(switches));
+    advance(STALENESS_MS + HEAD_TTL_MS);
+    for (const t of [current, behind, right]) {
+      expect(await wrong(t), t).toBe(0);
+      expect(await q<string[]>(t, "t:rates")).toHaveLength(before + 1);
+      expect(await q(t, "t:status")).toMatchObject({ state: "ready" });
+    }
+    expect(await Promise.all([current, right].map(switches))).toEqual(was.map((x) => x + 1));
+    // No more of it: neither at the next check nor in a new instance.
+    advance(STALENESS_MS + HEAD_TTL_MS);
+    await q(current, "t:rates");
+    expect(await switches(current)).toBe(was[0]! + 1);
+    await evictDurableObject(stub(current));
+    await q(current, "t:rates");
+    expect((await puller(current))!.stats).toMatchObject({ checks: 1, current: 1, switches: 0 });
+    await write("t:delRate", { base: "RSN" });
+    await published();
+  });
+
   it("has the flag on", () => {
     expect(REPLICAS_TEST_FLAG).toBe(true);
   });

@@ -320,7 +320,7 @@ export class Races {
   );
   /** Whether `f` is what the call runs, or one of those that it may run, and not something that it is given. */
   private isCalleeOf(c: ts.CallExpression, f: FnNode): boolean {
-    return this.a.functionOf(skipOuter(c.expression)) === f || this.isRunBy(c, f);
+    return this.a.writtenFn(skipOuter(c.expression)) === f || this.isRunBy(c, f);
   }
   private isRunBy(c: ts.CallExpression, f: FnNode): boolean {
     return this.a.callers.records.ends(f).some(({ at }) => outerOf(at) === outerOf(c.expression));
@@ -401,7 +401,7 @@ export class Races {
   /** The function that `x` is a call of: `moves()`, `const q = moves();`. */
   private calledIn(x: ts.Node): FnNode | undefined {
     const y = this.callIn(x);
-    return y && this.a.functionOf(skipOuter(y.expression));
+    return y && this.a.writtenFn(skipOuter(y.expression));
   }
   private mayCall(x: ts.Node, f: FnNode): boolean {
     const y = this.callIn(x);
@@ -481,7 +481,7 @@ export class Races {
   private givenFor(d: ts.Node, f: FnNode, { c, isCallee }: Pick<Around, "c" | "isCallee">): readonly ts.Expression[] {
     const i = this.names(f).get(d);
     const callee = skipOuter(c.expression);
-    return i === undefined ? [] : isCallee ? this.givenAt(c, f, i) : [...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : []), ...c.arguments.filter((x) => this.a.functionOf(x) !== f)];
+    return i === undefined ? [] : isCallee ? this.givenAt(c, f, i) : [...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : []), ...c.arguments.filter((x) => this.a.writtenFn(x) !== f)];
   }
   /** The arguments that the call `c` of `f` has for its parameter at `i`. (After a spread, any may be it.) */
   private givenAt(c: ts.CallExpression, f: FnNode, i: number): readonly ts.Expression[] {
@@ -538,7 +538,10 @@ export class Races {
     seen.add(uses);
     if ("d" in uses) {
       const at = this.useIn(uses.n, uses.d, isRead);
-      return at === null ? undefined : (at ?? uses.n);
+      if (at === null) return undefined;
+      if (at && isIn(at, uses.n)) return at;
+      // (In a function that is given: the call of it says more than what that function does, further up.)
+      return this.callTo(uses.n, uses.d, isRead, !!at) ?? at ?? uses.n;
     }
     for (const x of uses) {
       const at = this.place(x, isRead, seen);
@@ -623,6 +626,12 @@ export class Races {
     const out = new Set<ts.Node>([n]);
     for (const x of out) for (const b of this.callsIn(x)) out.add(b);
     return [...out];
+  }
+  /** The first call in `n` that comes to `d`; `isGiven`: by a function that is not found by its name, as `count` that is taken out of an object. */
+  private callTo(n: ts.Node, d: ts.Node, isRead: boolean, isGiven = false): ts.Node | undefined {
+    const does = (b: ts.Node): boolean => (isRead ? this.db.outline(b).sees.has(d) : this.db.outline(b).changes.has(d));
+    if (ts.isCallExpression(n) && !(isGiven && this.a.writtenFn(skipOuter(n.expression))) && this.db.targets(n.expression)?.some((f) => f.body && does(f.body))) return n;
+    return ts.forEachChild(n, (x) => this.callTo(x, d, isRead, isGiven));
   }
   /** The bodies of the functions that `n` calls itself, but for those of a package that are done when they gave their result. */
   private readonly callsIn = kept((n: ts.Node): readonly ts.Node[] => bodiesOf(this.db.runsOf(n)));

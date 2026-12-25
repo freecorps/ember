@@ -81,7 +81,7 @@ export class WrittenTypes {
           const all = from.get(d);
           if (all) all.add(own);
           else from.set(d, new Set([own]));
-        } else gives(d, !!fn && a.becomesSync(fn));
+        } else gives(d, fn ? a.becomesSync(fn) : ts.isCallExpression(at) && this.areSync(at));
       } else if (this.isOfQuery(d.type)) rows.set(d, rows.get(d) !== false && !!fn && this.givesQueries(fn, d.type!));
     };
     const visit = (n: ts.Node): void => {
@@ -138,6 +138,11 @@ export class WrittenTypes {
     // (A cast is taken when one of the types that the value may have fits.)
     const parts = (y: ts.Type) => (y.isUnion() ? y.types : [y]);
     return parts(now).some((y) => checker.isTypeAssignableTo(y, written)) || parts(written).some((y) => checker.isTypeAssignableTo(y, now));
+  }
+  /** Whether what a call gives is a function of the app that is synchronous now, whichever: `once(() => itemsOf(ctx))`. */
+  private areSync(e: ts.CallExpression): boolean {
+    const fns = this.a.callers.records.calledAt(e);
+    return !!fns?.length && fns.every((f) => this.a.becomesSync(f));
   }
   /** The declaration of the function that a value is, by its type. */
   private signatureOf(e: ts.Expression | ts.ShorthandPropertyAssignment): ts.SignatureDeclaration | ts.JSDocSignature | undefined {
