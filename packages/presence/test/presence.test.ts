@@ -115,4 +115,86 @@ describe("Presence", () => {
     expect(checkChannelValue(def, "state", { name: "Ana" })).toBeNull();
     expect(checkChannelValue(def, "state", { name: 1 })).not.toBeNull();
   });
+
+  describe("cursors, and what was not heard or said while a new token source had not answered (#690)", () => {
+    const at = { x: 1, y: 2 };
+    /** `c` waits for a new source; the returned function gives it `user`'s token. */
+    const wait = (c: EmberClient) => {
+      let answer!: (t: string | null) => void;
+      const token = new Promise<string | null>((r) => (answer = r));
+      c.setAuth(() => token);
+      return (user: string | null) => answer(user && `user:${user}`);
+    };
+
+    it("one that left the surface meanwhile is gone; one that rests is shown again when it moves", async () => {
+      const { client, presence } = setup();
+      const ca = client("ana");
+      const a = presence(ca);
+      const [b, z] = [presence(client("bia")), presence(client("zoe"))];
+      await until(() => a.members().length === 3);
+      a.moveCursor(at);
+      b.moveCursor(at);
+      z.moveCursor(at);
+      await until(() => a.cursors().length === 2 && b.cursors().length === 2);
+      const answer = wait(ca);
+      b.moveCursor(null);
+      await until(() => z.cursors().length === 1);
+      answer("ana");
+      await until(() => a.status() === "joined");
+      expect(a.cursors()).toEqual([]);
+      z.moveCursor({ x: 3, y: 3 });
+      await until(() => a.cursors().length === 1);
+      expect(a.cursors()[0]).toMatchObject({ user: "zoe", at: { x: 3, y: 3 } });
+      // Its own never left the others.
+      expect(z.cursors().map((c) => c.user)).toEqual(["ana"]);
+    });
+
+    it("on another socket, the ones that rest come back by themselves", async () => {
+      const { server, client, presence } = setup();
+      const ca = client("ana");
+      const a = presence(ca);
+      const b = presence(client("bia"));
+      await until(() => a.members().length === 2 && b.members().length === 2);
+      b.moveCursor(at);
+      await until(() => a.cursors().length === 1);
+      server.history[0]!.drop();
+      await until(() => server.history.length === 3 && a.status() === "joined");
+      await until(() => a.cursors().length === 1);
+    });
+
+    it.each(["ana", "eve", null])("an instance closed meanwhile, another one still in the room: the others lose its cursor once the channel is back (as %s)", async (next) => {
+      const { client, presence } = setup();
+      const ca = client("ana");
+      const [a1, a2, a3] = [presence(ca), presence(ca), presence(ca)];
+      const b = presence(client("bia"));
+      await until(() => b.members().length === 2 && a2.members().length === 2);
+      for (const x of [a1, a2, a3]) x.moveCursor(at);
+      await until(() => b.cursors().length === 3);
+      const answer = wait(ca);
+      a1.close();
+      // (It was to say that `a1` is gone, too.)
+      a2.close();
+      answer(next);
+      await until(() => a3.status() === "joined");
+      await until(() => b.cursors().length === 1);
+      expect(b.cursors()[0]).toMatchObject({ key: a3.key });
+    });
+
+    it("the last one closed meanwhile leaves the room, and is not in it again to say so", async () => {
+      const { client, presence, pubs } = setup();
+      const ca = client("ana");
+      const a = presence(ca);
+      const b = presence(client("bia"));
+      await until(() => b.members().length === 2 && a.members().length === 2);
+      a.moveCursor(at);
+      await until(() => b.cursors().length === 1);
+      const answer = wait(ca);
+      const before = pubs().length;
+      a.close();
+      await until(() => b.members().length === 1 && b.cursors().length === 0);
+      answer("ana");
+      await new Promise((r) => setTimeout(r, 30));
+      expect([b.members().length, pubs().length]).toEqual([1, before]);
+    });
+  });
 });

@@ -972,6 +972,17 @@ export class EmberClient {
       const c = this.conns.get(shard);
       return c?.ready && c.ws ? { ephemeral: c.ephemeral === true, foreign: this.foreign(c) } : null;
     },
+    ask: () => {
+      // (Not ahead of a retry that waits: `setState` may come at every move.)
+      const retries = this.refreshMisses > 0 && (this.refreshTimer !== null || this.refreshOwed);
+      if (!retries && this.authFetcher && !this.tokenKnown && !this.tokenInFlight) void this.reauthAll();
+    },
+    as: (shard) => ({ token: this.conns.get(shard)?.lastToken ?? null, gen: this.authGen }),
+    mine: (as) => {
+      const { token, gen } = as as { token: string | null; gen: number };
+      // (An opaque token that the same source renewed is the same user's, as on an open socket.)
+      return accessKey(token) === accessKey(this.token) || (gen === this.authGen && opaque(token) && opaque(this.token));
+    },
     send: (shard, m) => {
       const c = this.conns.get(shard);
       if (c) this.send(c, m);
@@ -1364,6 +1375,7 @@ export class EmberClient {
     // Local values read for the previous identity leave the screen; read again once the new one is known.
     if (replaced) this.rereadLocal();
     tellChannels();
+    if (!fetcher) this.chans.known();
     void this.reauthAll();
     // Nothing waits for the source before: it may never answer, and its answer is nobody's here.
     for (const end of this.sourceReplaced) end();
@@ -1454,6 +1466,7 @@ export class EmberClient {
           // Sockets that run as someone else since (the source answers for another user, or for nobody), or whose
           // token was refused, get it now: before anyone is told, so nothing said of it is ahead of them.
           if (changed) this.giveToken();
+          if (changed) this.chans.known();
           // `fromAuth` stores follow the token's claim (another active org moves them).
           if (changed) this.emitClaims();
         } else if (gen === this.authGen) {
@@ -1466,8 +1479,8 @@ export class EmberClient {
         if (gen === this.authGen && !this.tokenKnown) {
           this.tokenError = e instanceof Error ? e : new Error(String(e));
           queueMicrotask(() => this.emitClaims());
-          // Mutations and subscriptions wait to know who they run as: asked again (with the backoff).
-          if (this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size)) this.retrySource();
+          // Mutations, subscriptions and channels wait to know who they run as: asked again (with the backoff).
+          if (this.pending.some((p) => p.held) || [...this.conns.values()].some((c) => c.authRefused?.size || this.chans.has(c.shard))) this.retrySource();
         } else if (gen === this.authGen && this.token) {
           // A renewal that failed is asked for again (with the backoff), not only once a request is refused.
           this.refreshMisses++;

@@ -1,9 +1,10 @@
 // A seeded random walk over everything that changes who is signed in (sources that answer, take long, fail, never
 // answer or are replaced before they answered, sign-outs, revocations, expired sessions, lost sockets and answers), with
 // subscriptions, one-shot queries and mutations started at any moment of it. After every step: nothing is shown,
-// answered, cached or written as anyone but who is signed in, and nothing is written twice.
+// answered, cached or written as anyone but who is signed in, and nothing is written twice. Channels likewise (#690): what
+// is published goes out as who is signed in, and a member list is of who asked for it.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { memorySnapshotCache, unsafeRef, watchAuth, type EmberError } from "../src/index.ts";
+import { memorySnapshotCache, unsafeRef, watchAuth, type Channel, type EmberError } from "../src/index.ts";
 import { makeClient, messagesServer, SHARD, tick } from "./helpers.ts";
 
 const mine = unsafeRef<"query">("users:mine");
@@ -59,6 +60,7 @@ async function walk(seed: number): Promise<string[]> {
   const s = messagesServer({
     ident: true,
     query: true,
+    ephemeral: true,
     batch: rnd() < 0.5,
     openDelayMs: 1,
     verify: (t) => (revoked.has(t) ? null : { subject: read(t).sub, exp: 4_000_000_000 }),
@@ -149,6 +151,32 @@ async function walk(seed: number): Promise<string[]> {
 
   const calls: Call[] = [];
   let k = 0;
+
+  const rooms = new Map<number, Channel<string, number>>();
+  const listed = new Map<Channel<string, number>, string>();
+  /** Whom the list of `ch` was given to. */
+  const listOf = (ch: Channel<string, number>) => {
+    const me = ch.members().find((m) => m.self);
+    return me && (me.user ?? NOBODY);
+  };
+  const checkRooms = () => {
+    heard();
+    const refused = w.getSnapshot().status === "refused";
+    for (const [i, ch] of rooms) {
+      const of = listOf(ch);
+      if (of === undefined) listed.delete(ch);
+      else if (user === undefined) {
+        if (of !== (listed.get(ch) ?? of) || ch.status() === "joined") bad(`room ${i} is ${ch.status()} with ${of}'s list while the new source is asked`);
+      } else if (of !== user && !(refused && of === NOBODY)) bad(`room ${i} (${ch.status()}) shows ${user} the list of ${of}`);
+      else listed.set(ch, of);
+    }
+  };
+  // Someone else in every room, who hears what is published and as whom.
+  const other = makeClient(s, { auth: () => kinds.jwt({ sub: "watcher", n: 0 }) });
+  for (let i = 0; i < 3; i++)
+    other.channel<string>(`room:${i}`).subscribe((m) => {
+      if ((m.user ?? NOBODY) !== m.data) bad(`published as ${m.user ?? NOBODY} what ${m.data} said`);
+    });
   const steps: Record<string, [weight: number, run: () => void]> = {
     signIn: [
       5,
@@ -245,6 +273,25 @@ async function walk(seed: number): Promise<string[]> {
         );
       },
     ],
+    room: [
+      5,
+      () => {
+        const i = int(3);
+        const ch = rooms.get(i);
+        const what = ch ? pick(["publish", "publish", "publish", "setState", "leave"] as const) : "open";
+        log.push(`room ${i}: ${what} as ${user ?? "?"}`);
+        if (!ch) {
+          const opened = c.channel<string, number>(`room:${i}`);
+          rooms.set(i, opened);
+          opened.onChange(checkRooms);
+          if (listOf(opened) !== undefined && user === undefined) bad(`room ${i}, opened while the new source is asked, has a list`);
+        } else if (what === "leave") {
+          rooms.delete(i);
+          ch.leave();
+        } else if (what === "setState") ch.setState(int(9));
+        else if (ch.publish(w.getSnapshot().status === "refused" ? NOBODY : (user ?? "?")) && user === undefined) bad(`room ${i} took a message while the new source is asked`);
+      },
+    ],
     commit: [2, () => void s.mutateDirect(SHARD, "messages:send", { id: -1 })],
   };
   const bag = Object.values(steps).flatMap(([weight, run]) => Array.from({ length: weight }, () => run));
@@ -253,9 +300,11 @@ async function walk(seed: number): Promise<string[]> {
   for (let i = 0; i < STEPS && !wrong.length; i++) {
     pick(bag)();
     check();
+    checkRooms();
     // (Now and then long enough for the backoffs.)
     if (rnd() < 0.7) await pass(rnd() < 0.05 ? 1_500 : int(5));
     check();
+    checkRooms();
   }
   // Whatever happened: the next sign-in works, and everything settles.
   const last = "zoe";
@@ -271,6 +320,7 @@ async function walk(seed: number): Promise<string[]> {
     if (!calls.every((x) => x.result)) bad(`never settled: ${calls.filter((x) => !x.result).map((x) => x.id).join()}`);
     if (w.getSnapshot().status !== "authenticated" || w.getSnapshot().refreshing) bad(JSON.stringify(w.getSnapshot()));
     if (c.connectionState().pendingMutations) bad("mutations left");
+    for (const [i, ch] of rooms) if (ch.status() !== "joined" || listOf(ch) !== last) bad(`room ${i} is ${ch.status()} with the list of ${listOf(ch)}`);
   }
   const rows = s.rows(SHARD, "messages") as Array<{ id: number; by: string }>;
   for (const { id, as, era: called, result } of calls) {
@@ -284,6 +334,7 @@ async function walk(seed: number): Promise<string[]> {
   }
   for (const off of subs.values()) off();
   c.close();
+  other.close();
   return wrong;
 }
 
