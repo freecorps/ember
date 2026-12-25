@@ -1,6 +1,6 @@
 // What goes on beside a hash that becomes synchronous, though the call that started it is over, or does not say so (#722): what an
 // awaited call leaves behind, an object that has another name, a callback that gives a value, a member that came by a spread, a file
-// outside of the app, a constructor, a tag.
+// outside of the app, a constructor, a tag, a `toString`, a handler, a getter by `Object.defineProperty`.
 import { beforeAll, describe, expect, it } from "vitest";
 import { app, compare, HEAD } from "./migrate-app.ts";
 import { migrateFiles } from "./migrate-oracle.ts";
@@ -283,6 +283,93 @@ const NAMES_OF_NONE: readonly Row[] = [
   ["texts and numbers of plain values", MAKES(`const all: Array<number | null | "x"> = [1, null]; const ask = () => ({ line: all.map(String).join(), n: ["1"].map(Number), ${LATER} }); ${BESIDE("ask()")}`)],
   ["all of it", MAKES(`class Sheet { get code() { void mark(shelf); return "s"; } } const sheet = () => new Sheet().code; void sheet; ${BESIDE(`shelf.at ? titleOf([{ code: "c", key: "a" }], ["n", null], loose) : null`)}`)],
 ];
+/** `tag` reads `shelf` after its hash, and `kick` starts what changes it: beside `tag`, or before the hash. */
+const KICK = (what: string, pre: string): Row[] => [
+  [`${what}, beside`, `${SHELF} const tag = async (key: string) => { const h = await hash(key); return h + shelf.at; }; ${pre} return (await Promise.all([tag("t"), kick()]))[0];`],
+  [`${what}, before`, `${SHELF} ${pre} kick(); ${READ}`],
+];
+const OVER = `later: async () => { await null; shelf.at = "never"; }`;
+/** What runs in an expression where no call names it, also where the expression has a function in it. */
+const UNNAMED: readonly Row[] = [
+  ...KICK("a `toJSON` that is written there", `const kick = () => JSON.stringify({ toJSON() { void mark(shelf); return 1; } });`),
+  ...KICK("a `toJSON` further in", `const kick = () => JSON.stringify([{ of: { toJSON: () => { void mark(shelf); return 1; } } }]);`),
+  ...KICK("a field of a class that is given a function", `class Desk_I { done = mark(shelf); constructor(readonly f_I: () => number) {} } const kick = () => { new Desk_I(() => 1); return 1; };`),
+  ...KICK("a field of the class above it", `class Room_I { done = mark(shelf); } class Hall_I extends Room_I { constructor(readonly f_I: () => number) { super(); } } const kick = () => { new Hall_I(() => 1); return 1; };`),
+  ...KICK("a text of an object beside a function", "class Sign_I { t_I = 1; toString() { void mark(shelf); return \"d\"; } } const sign = new Sign_I(); const kick = () => `${sign}${[1].map((x) => x)}`;"),
+  ...KICK("the values of an object beside a function", `const kick = () => Object.values({ get dues_I() { void mark(shelf); return 1; }, f: () => 1 }).length;`),
+];
+const UNNAMED_NONE: readonly Row[] = [
+  ...KICK("functions that are given", `const list = [3]; const kick = () => ({ n: list.map((x) => x + 1), json: JSON.stringify({ a: list.map((x) => x) }), ${OVER} });`),
+  ...KICK("a class that is given one", "class Shelf_I { at_I = 1; constructor(readonly f_I: () => number) {} toString() { return \"s\"; } } const kick = () => ({ d: `${new Shelf_I(() => 1)}`, " + OVER + " });"),
+];
+/** A function that is put in an object of the language, which calls it. */
+const HANDED: readonly Row[] = [
+  ...KICK("a handler", `const c = new AbortController(); const kick = () => { c.signal.onabort = () => { void mark(shelf); }; c.abort(); return 1; };`),
+  ...KICK("a handler by its name", `const c = new AbortController(); const end = () => { void mark(shelf); }; const kick = () => { c.signal.onabort = end; c.abort(); return 1; };`),
+  ...KICK("a handler that is async", `const c = new AbortController(); const kick = () => { c.signal["onabort"] = async () => { await mark(shelf); }; c.abort(); return 1; };`),
+  ...KICK("a handler where there is none", `const c = new AbortController(); const kick = () => { c.signal.onabort ??= () => { void mark(shelf); }; c.abort(); return 1; };`),
+  ...KICK("a handler that is given", `const c = new AbortController(); const hook = (f: () => void) => { c.signal.onabort = f; c.abort(); }; const kick = () => { hook(() => { void mark(shelf); }); return 1; };`),
+  ...KICK("a handler of an `any`", `const c = new AbortController(); const kick = () => { (c.signal as any).onabort = () => { void mark(shelf); }; c.abort(); return 1; };`),
+  ...KICK("a handler by `assign`", `const c = new AbortController(); const kick = () => { Object.assign(c.signal, { onabort: () => { void mark(shelf); } }); c.abort(); return 1; };`),
+];
+const HANDED_NONE: readonly Row[] = [
+  ...KICK("one that starts nothing", `const c = new AbortController(); let n = 0; const kick = () => { c.signal.onabort = () => { n++; }; c.abort(); return { n, ${OVER} }; };`),
+  ...KICK("one in an object of the app", `const hooks: { on?: () => Promise<void> } = {}; const by: Record<string, () => Promise<void>> = {}; const all: Array<() => Promise<void>> = []; const kick = () => { hooks.on = by.on = all[0] = async () => { await null; shelf.at = "never"; }; return 1; };`),
+  ...KICK("what is no function", `const kick = () => { const e = new Error("x"); e.cause = shelf as unknown; return { e: e.message, ${OVER} }; };`),
+];
+/** `lend` has a list or a map of its own, and `close` changes what a call of it gave. */
+const TAKEN = (of: string, put: string, seen: string, close = `kept[0]!.at = "closed";`): string =>
+  `const timed = async (f: () => Promise<string>) => await f(); const kept: Array<{ at: string }> = []; const names: string[] = []; const lend = async () => { const s = ${of}; ${put} return await timed(async () => { const key = await hash("t"); return key + ${seen}; }); }; const close = async () => { ${TURNS} ${close} return names.length; }; `;
+const TWICE = (what: string, of: string): Row[] => [[`${what}, beside`, `${of} return (await Promise.all([lend(), close()]))[0];`], [`${what}, before`, `${of} const all = [lend(), close()]; return (await Promise.all(all))[0];`]];
+const ROWS = `{ rows: [{ at: "desk" }] }`;
+const CLOSES = `kept.forEach((k) => { k.at = "closed"; });`;
+const GOT: readonly Row[] = [
+  ...TWICE("one of a list", TAKEN(ROWS, "kept.push(s.rows.at(0)!);", "s.rows[0]!.at")),
+  ...TWICE("one of a map", TAKEN(`new Map([["a", { at: "desk" }]])`, `kept.push(s.get("a")!);`, `s.get("a")!.at`)),
+  ...TWICE("one that was looked for", TAKEN(ROWS, "kept.push(s.rows.find((r) => r.at)!);", "s.rows[0]!.at")),
+  ...TWICE("what is in one", TAKEN(`{ rows: [{ of: { at: "desk" } }] }`, "kept.push(s.rows.at(0)!.of);", "s.rows[0]!.of.at")),
+  ...TWICE("one by a name", TAKEN(ROWS, "const r = s.rows.at(0)!; kept.push(r);", "s.rows[0]!.at")),
+  ...TWICE("all of them", TAKEN(ROWS, "kept.push(...s.rows.slice());", "s.rows[0]!.at")),
+];
+const GOT_NONE: readonly Row[] = [
+  ...TWICE("a text of one", TAKEN(ROWS, "names.push(s.rows.at(0)!.at, s.rows.map((r) => r.at).join());", "s.rows[0]!.at", CLOSES)),
+  ...TWICE("one that is changed there", TAKEN(ROWS, `s.rows.push({ at: "x" }); s.rows.forEach((r) => { r.at += "y"; }); s.rows.at(0)!.at = "z";`, "s.rows[0]!.at", CLOSES)),
+];
+/** A member that may have no value, or one of any type, among those that `kick` may call. */
+const DESKS_OF = (go: string, deskOf: string, call = "go_I!"): string =>
+  `interface Desk_I { name: string; ${go} } ${deskOf} const desks = new Map<string, Desk_I>([["a", deskOf(() => { void mark(shelf); })], ["b", { name: "b", go_I: () => {} }]]); const kick = () => { desks.get("a")!.${call}(); return 1; };`;
+const OPTIONAL: readonly Row[] = [
+  ...KICK("one that may be missing", DESKS_OF("go_I?: () => void", `const deskOf = (f?: () => void): Desk_I => ({ name: "a", go_I: f });`)),
+  ...KICK("one of any type", DESKS_OF("go_I?: () => void", `const deskOf = (f: any): Desk_I => ({ name: "a", go_I: f });`)),
+  ...KICK("one that may be `null`", DESKS_OF("go_I: (() => void) | null", `const deskOf = (go_I: (() => void) | null): Desk_I => ({ name: "a", go_I });`)),
+  ...KICK("a `Function`", DESKS_OF("go_I: Function", `const deskOf = (go_I: Function): Desk_I => ({ name: "a", go_I });`, "go_I")),
+  ...KICK("one that is set later", DESKS_OF("go_I?: () => void", `const deskOf = (f?: () => void): Desk_I => { const d: Desk_I = { name: "a" }; d.go_I = f; return d; };`)),
+];
+const OPTIONAL_NONE: readonly Row[] = [
+  ...KICK("a text by that name", `interface Desk_I { name: string; go_I: () => string } const other = { name: "x", go_I: "text" as string | undefined }; const desks = new Map<string, Desk_I>([["a", { name: "a", go_I: () => "a" }], ["b", { name: "b", go_I: () => "b" }]]); const kick = () => ({ n: desks.get("a")!.go_I() + other.go_I, ${OVER} });`),
+];
+const GIVES = `{ enumerable: true, get() { void mark(shelf); return 1; } }`;
+const DEFINED = (how: string, kick = "() => o.go_I"): string => `const o: any = {}; ${how} const kick = ${kick};`;
+const DEFINES: readonly Row[] = [
+  ...KICK("read and dropped", DEFINED(`Object.defineProperty(o, "go_I", { get() { return mark(shelf); } });`, "() => { o.go_I; return 1; }")),
+  ...KICK("read", DEFINED(`Object.defineProperty(o, "go_I", ${GIVES});`)),
+  ...KICK("by a type", `const o = Object.defineProperty({ name: "a" }, "go_I", { get: () => { void mark(shelf); return 1; } }) as { name: string; go_I: number }; const kick = () => o.go_I;`),
+  ...KICK("by a key", DEFINED(`Object.defineProperty(o, "go_I", ${GIVES});`, `() => o["go_I"]`)),
+  ...KICK("by a pattern", DEFINED(`Object.defineProperty(o, "go_I", ${GIVES});`, "() => { const { go_I } = o; return go_I; }")),
+  ...KICK("one of several", DEFINED(`Object.defineProperties(o, { go_I: ${GIVES} });`)),
+  ...KICK("by `Reflect`", DEFINED(`Reflect.defineProperty(o, "go_I", ${GIVES});`)),
+  ...KICK("what it is given has a name", DEFINED(`const by = ${GIVES}; Object.defineProperty(o, "go_I", by);`)),
+  ...KICK("what it is given is not found", DEFINED(`const all = new Map([["a", ${GIVES}]]); Object.defineProperty(o, "go_I", all.get("a")!);`)),
+  ...KICK("in a class", `class Desk_I { constructor() { Object.defineProperty(this, "go_I", { get: () => { void mark(shelf); return 1; } }); } } const o = new Desk_I() as Desk_I & { go_I: number }; const kick = () => o.go_I;`),
+  ...KICK("a write", DEFINED(`Object.defineProperty(o, "go_I", { set(_v: number) { void mark(shelf); } });`, "() => { o.go_I = 1; return 1; }")),
+  ...KICK("by a spread", DEFINED(`Object.defineProperty(o, "go_I", ${GIVES});`, "() => ({ ...o })")),
+  ...KICK("as a text", DEFINED(`Object.defineProperty(o, "go_I", ${GIVES});`, "() => JSON.stringify(o)")),
+];
+const DEFINES_NONE: readonly Row[] = [
+  ...KICK("a value", `const o: { go_I?: number } = {}; Object.defineProperty(o, "go_I", { value: 1 }); const kick = () => ({ n: o.go_I, ${OVER} });`),
+  ...KICK("one that starts nothing", `const o: { go_I?: number } = {}; Object.defineProperty(o, "go_I", { get: () => 1 }); const kick = () => ({ n: o.go_I, ${OVER} });`),
+  ...KICK("another object", `const never = () => { const p = {}; Object.defineProperty(p, "go_I", ${GIVES}); }; void never; const o = { go_I: 1, name: "o" }; const kick = () => ({ n: o.go_I + o.name, ${OVER} });`),
+];
 const PRE = (i: number) => `async function hash${i}(text: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(text)))].slice(0, 2).join("."); }
 export const add${i} = mutation({ args: { id: v.id("docs") }, handler: async (_ctx: MutationCtx) => await hash${i}("a") });\n`;
 
@@ -295,6 +382,9 @@ describe.each([
   ["looked up", all("a cache of any type", LOOKUPS, LOOKUPS_NONE)],
   ["written", all("a function that another gave", WRITES, WRITES_NONE)],
   ["named", all("another name, a member, a function of the language", NAMES_OF, NAMES_OF_NONE)],
+  ["unnamed", [...all("what no call names", UNNAMED, UNNAMED_NONE), ...all("a function that is handed over", HANDED, HANDED_NONE)]],
+  ["got", [...all("what a call gives of an object", GOT, GOT_NONE), ...all("a member that may be a function", OPTIONAL, OPTIONAL_NONE)]],
+  ["defined", all("a getter by `defineProperty`", DEFINES, DEFINES_NONE)],
 ] as const)("what goes on beside a hash (%s)", (which, cases) => {
   let a: Awaited<ReturnType<typeof app>>;
   let out: Awaited<ReturnType<typeof compare>>;

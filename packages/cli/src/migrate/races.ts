@@ -712,6 +712,12 @@ export class Races {
       // (`(row) => mark(row)`: what it gives back is not waited for either.)
       const visit = (x: ts.Node): boolean => (!isFnNode(x) && !ts.isClassLike(x) && (((this.isAlone(x) || (ts.isCallExpression(x) && ts.isReturnStatement(outerOf(x).parent))) && look(x)) || ts.forEachChild(x, visit))) || false;
       if (b === n ? look(n) : visit(b)) return true;
+      // (`${desk}`, whose `toString` starts one; `signal.onabort = () => { ... }`)
+      if (b === n) continue;
+      for (const c of this.db.unnamedIn(b)) {
+        if (isFnNode(c.parent) && isAsync(c.parent)) return true;
+        seen.add(c);
+      }
     }
     return false;
   }
@@ -860,8 +866,8 @@ export class Races {
     return this.a.refsOf(d).some((r) => {
       if (r === d.name) return false;
       let x = outerOf(r) as ts.Expression;
-      while ((ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent)) && x.parent.expression === x) x = outerOf(x.parent) as ts.Expression;
-      if (ts.isCallExpression(x.parent) && x.parent.expression === x) return false;
+      // (`loans.at(0)!`, `loans.get(id)!.of`: what it gives is, or is in, the object.)
+      while ((ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent) || ts.isCallExpression(x.parent)) && x.parent.expression === x) x = outerOf(x.parent) as ts.Expression;
       return writeOf(x) === undefined && !ts.isExpressionStatement(x.parent) && !this.db.isPlainValue(x);
     });
   });
