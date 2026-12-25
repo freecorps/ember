@@ -229,7 +229,7 @@ export function componentCalls(a: Analysis, installs: readonly EmberInstall[]): 
   });
 }
 /** `x` of `on.x` and `on["x"]`; undefined for one that is worked out. */
-const memberName = (n: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | undefined => (ts.isPropertyAccessExpression(n) ? n.name.text : ts.isStringLiteralLike(n.argumentExpression) ? n.argumentExpression.text : undefined);
+export const memberName = (n: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | undefined => (ts.isPropertyAccessExpression(n) ? n.name.text : ts.isStringLiteralLike(n.argumentExpression) ? n.argumentExpression.text : undefined);
 const readmeUrl = (to: string): string => `https://github.com/freecorps/ember/tree/main/packages/${to.replace("@freecorps/ember-", "")}#coming-from-convex`;
 
 /** Those whose calls touch their own tables alone. (A migration runs in the call that starts it: a function of the app.) */
