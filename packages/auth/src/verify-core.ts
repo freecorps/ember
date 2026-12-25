@@ -96,8 +96,8 @@ export interface VerifierConfig {
   cookie?: { secret: string; prefix: string; strategy: "compact" | "jwe" } | null;
   /** Decoder for (b) (`verify.ts` passes Better Auth's); without one a cookie cache is treated as absent. */
   readCookieCache?: CookieCacheReader;
-  /** (c) authoritative lookup. */
-  lookup: (q: SessionQuery, o: { sensitive: boolean }) => Promise<SessionInfo | null>;
+  /** (c) authoritative lookup. `refused`: called when whoever has the sessions says that this one is none (`VerifyOptions.refused`). */
+  lookup: (q: SessionQuery, o: { sensitive: boolean; refused?: (() => void) | undefined }) => Promise<SessionInfo | null>;
   /** Treat every verify as sensitive (always (c)). */
   sensitive?: boolean;
   /**
@@ -132,6 +132,10 @@ export type VerifyOptions = {
    * JWT minted from it is: an API key is not used up by it, and a session is extended only if its client `used` the socket.
    */
   renewal?: { subject: string; sid?: string; used: boolean };
+  /** The address that the client connects from, where it is known: `remoteAuth` counts by it the session tokens that its origin refuses (#674). */
+  client?: string;
+  /** @internal The origin was asked about this token, and refused it. */
+  refused?: () => void;
 };
 export type VerifyResult = { identity: Identity; via: AuthVia };
 
@@ -422,10 +426,10 @@ export function createVerifier(cfg: VerifierConfig) {
   if (cfg.audience) verifyOpts.audience = cfg.audience;
   const verifyJwt = (token: string, waitUntil?: (p: Promise<unknown>) => void) => cacheOf(token).verifyJwt(token, verifyOpts, waitUntil);
 
-  async function fromSession(q: SessionQuery, sensitive: boolean, expectUser?: string): Promise<VerifyResult | null> {
+  async function fromSession(q: SessionQuery, sensitive: boolean, expectUser?: string, refused?: () => void): Promise<VerifyResult | null> {
     // From before the question: what is said may be as old as that, and a slow answer must not outlast a newer one.
     const asked = now();
-    const s = await cfg.lookup(q, { sensitive });
+    const s = await cfg.lookup(q, { sensitive, refused });
     if (!s || s.expiresAt <= now()) return null;
     if (expectUser !== undefined && s.userId !== expectUser) return null;
     const until = cfg.appClaims === undefined ? undefined : Math.floor(asked / 1000) + cfg.appClaims;
@@ -505,7 +509,7 @@ export function createVerifier(cfg: VerifierConfig) {
     }
     const { renewal } = o;
     if (renewal?.sid && cfg.lookupBySessionId !== false) return fromSession({ sessionId: renewal.sid, renewal: renewal.used ? { extend: token } : {} }, sensitive, renewal.subject);
-    return fromSession({ token, ...(renewal && cfg.lookupBySessionId === false ? { renewal } : {}) }, sensitive, renewal?.subject);
+    return fromSession({ token, ...(renewal && cfg.lookupBySessionId === false ? { renewal } : {}) }, sensitive, renewal?.subject, o.refused);
   }
 
   /**

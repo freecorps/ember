@@ -62,7 +62,7 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 - `mutateOverHttp(client, ref, args, { shard }?)`: a mutation as one `POST`, for scripts, servers and a page about to
   go. See "Mutations over HTTP".
 - Errors: `EmberError` (`code`, `data`, `kind: "app" | "system"`), `isError(e, ref, code)`, `isAppError`, `errorRef`.
-  The codes `unavailable` and `auth_unavailable` (an HTTP 503 with `Retry-After`) are the platform's, not the caller's:
+  The codes `unavailable` and `auth_unavailable` (an HTTP 503 with `Retry-After`, or a 429 when too many tokens from one address were refused) are the platform's, not the caller's:
   the call may be sent again, and the session is still valid (only a 401 `unauthenticated` renews the token).
 - Storage: `MemoryPendingStorage`, `KeyValuePendingStorage` (over any `KeyValueStore`; writes of one burst coalesced
   into one `setItem`), `memorySnapshotCache`,
@@ -258,6 +258,8 @@ identity that issued it: signed out it waits, another identity signing in drops 
   `setAuth` comes before that answer, it is rejected.
 - Called signed out and not sent yet, it runs as whoever signs in. Once it went out it is never sent again as someone
   else: `identity_changed` with `outcome: "unknown"` says that it may have run.
+- One that went out and lost its answer is sent again. If the shard then refuses it without looking at what became of the
+  first try (`auth_expired`, a function removed by a deploy), it also says `outcome: "unknown"`.
 - **Session tokens and API keys** do not say whose they are. When the token source gives another one, the client takes it
   for the same user's, and a mutation that waits runs under it. Call `setAuth` when the user changes.
 

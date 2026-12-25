@@ -17,8 +17,17 @@ export interface Asker {
   waits: () => boolean;
 }
 
+/** The checks that one Auth object answers. */
+interface Group {
+  busy: number;
+  line: Array<{ at: number; since: number; waits: () => boolean; turn: (go: boolean) => void }>;
+  answeredAt: number;
+}
+
 interface Check {
   askers: Set<Asker>;
+  /** That of its last check. */
+  group?: Group | undefined;
   /** When the check that runs, or the last one, had its place. */
   began: number;
   /** Since when it is insisted on. */
@@ -45,17 +54,30 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
   }
 }
 
+/**
+ * For how many seconds an auth hook that threw `e` checks no more tokens of that client (`EmberAuthVerifyOptions.client`); null: it could not
+ * check this one. A 429 alone is not that: it may be what the hook's own HTTP client throws.
+ */
+export function heldBack(e: unknown): number | null {
+  const x = e as { status?: unknown; retryAfter?: unknown } | null | undefined;
+  if (typeof x !== "object" || x === null || x.status !== 429 || typeof x.retryAfter !== "number" || Number.isNaN(x.retryAfter)) return null;
+  return Math.ceil(Math.min(86_400, Math.max(1, x.retryAfter)));
+}
+
 export class TokenChecks {
   /**
-   * `concurrent`: calls in flight at once. `attemptMs`: one call. `insistMs`: how long `insist` goes on. `quietMs`: after a
+   * `concurrent`: calls in flight at once to one Auth object, as `shardOf` tells them apart. `total`: to all of them. It leaves
+   * their places to the others while up to three hang, and one shard with many tokens never asks more than that at once.
+   * `attemptMs`: one call. `insistMs`: how long `insist` goes on. `quietMs`: after a
    * failure, or a token found invalid, nobody asks early again (nor for the invalid one at all) before it has passed.
    * `totalMs`: past it since `insist` began, a token whose try failed is given up, its time in line included.
    */
-  readonly limits = { concurrent: 16, attemptMs: 10_000, insistMs: 30_000, totalMs: 60_000, quietMs: 5_000, firstWaitMs: 500, maxWaitMs: 8_000 };
+  readonly limits = { concurrent: 16, total: 64, attemptMs: 10_000, insistMs: 30_000, totalMs: 60_000, quietMs: 5_000, firstWaitMs: 500, maxWaitMs: 8_000 };
   private readonly checks = new Map<string, Check>();
-  private readonly line: Array<{ since: number; waits: () => boolean; turn: (go: boolean) => void }> = [];
+  private readonly groups = new Map<number | undefined, Group>();
   private busy = 0;
-  private answeredAt = 0;
+  /** Counts those who got in line. */
+  private lined = 0;
   /** Per call in flight, the revocations since it began. */
   private readonly revoked = new Set<Array<(identity: Identity) => boolean>>();
   private prunedAt = 0;
@@ -63,10 +85,11 @@ export class TokenChecks {
   private readonly inUse = new Set<string>();
   private sweepAt = 1_000;
 
-  /** `verify` as the auth hook has it: null for an invalid token, a throw when it could not be checked. `open`: the tokens of the open sockets. */
+  /** `verify` as the auth hook has it: null for an invalid token, a throw when it could not be checked. `open`: the tokens of the open sockets. `shardOf`: `EmberAuthHook.shardOf`. */
   constructor(
     private readonly verify: (token: string, renewal: TokenRenewal) => Promise<Identity | null>,
     private readonly open: () => Iterable<string | undefined> = () => [],
+    private readonly shardOf: (token: string, renewal: Omit<TokenRenewal, "used">) => number | undefined = () => undefined,
   ) {}
 
   /** A client that holds `token` sent something. */
@@ -114,6 +137,9 @@ export class TokenChecks {
       for (const [k, c] of this.checks) {
         if (!c.running && !c.insisting && !this.known(c) && now - (c.failedAt ?? 0) > this.limits.quietMs) this.checks.delete(k);
       }
+      // (One between two tries reads what others of its group were answered: not from a group that nobody else is put in any more.)
+      const held = new Set([...this.checks.values()].map((c) => c.group));
+      for (const [k, g] of this.groups) if (!held.has(g) && !g.busy && !g.line.length && this.silent(g, 0)) this.groups.delete(k);
     }
     let c = this.checks.get(token);
     if (!c) this.checks.set(token, (c = { askers: new Set(), began: 0 }));
@@ -128,9 +154,22 @@ export class TokenChecks {
     return [...c.askers].some((a) => a.waits());
   }
 
-  /** Nobody had an answer in the `insistMs` of someone who waits `since` then. */
-  private silent(since = Date.now()): boolean {
-    return Date.now() - Math.max(this.answeredAt, since) >= this.limits.insistMs;
+  /** Nobody of `g` had an answer in the `insistMs` of someone who waits `since` then. */
+  private silent(g: Group | undefined, since = Date.now()): boolean {
+    return Date.now() - Math.max(g?.answeredAt ?? 0, since) >= this.limits.insistMs;
+  }
+
+  private groupOf(token: string, by: Asker): Group {
+    let key: number | undefined;
+    try {
+      const k: unknown = this.shardOf(token, by.renewal());
+      if (typeof k === "number" && Number.isFinite(k)) key = k;
+    } catch {
+      // One that cannot say: with those that nothing is said of.
+    }
+    let g = this.groups.get(key);
+    if (!g) this.groups.set(key, (g = { busy: 0, line: [], answeredAt: 0 }));
+    return g;
   }
 
   /** Undefined: it was not begun (`place`). */
@@ -138,25 +177,35 @@ export class TokenChecks {
     return (c.running ??= this.attempt(token, c, by, ms, exp).finally(() => (c.running = undefined)));
   }
 
-  /** A place among the calls in flight. False: nobody waits for it any more, or nobody had an answer for `insistMs`. */
-  private place(c: Check): Promise<boolean> | true {
-    if (this.busy >= this.limits.concurrent) return new Promise((turn) => this.line.push({ since: c.since ?? Date.now(), waits: () => this.waits(c), turn }));
+  /** A place among the calls in flight. False: nobody waits for it any more, or nobody of its group had an answer for `insistMs`. */
+  private place(c: Check, g: Group): Promise<boolean> | true {
+    if (g.busy >= this.limits.concurrent || this.busy >= this.limits.total) return new Promise((turn) => g.line.push({ at: this.lined++, since: c.since ?? Date.now(), waits: () => this.waits(c), turn }));
+    g.busy++;
     this.busy++;
     return true;
   }
 
-  /** The place goes to the next in line, or is free again. */
-  private leave(): void {
-    for (let next; (next = this.line.shift()); ) {
-      const go = next.waits() && !this.silent(next.since);
-      next.turn(go);
-      if (go) return;
-    }
+  /** The place goes to who is longest in line among those that may have it, or is free again. */
+  private leave(left: Group): void {
+    left.busy--;
     this.busy--;
+    while (this.busy < this.limits.total) {
+      let g: Group | undefined;
+      for (const x of this.groups.values()) if (x.line.length && x.busy < this.limits.concurrent && (!g || x.line[0]!.at < g.line[0]!.at)) g = x;
+      const next = g?.line.shift();
+      if (!g || !next) return;
+      const go = next.waits() && !this.silent(g, next.since);
+      if (go) {
+        g.busy++;
+        this.busy++;
+      }
+      next.turn(go);
+    }
   }
 
   private async attempt(token: string, c: Check, by: Asker, ms: number, exp: number): Promise<Checked | null | undefined> {
-    if (!(await this.place(c))) return undefined;
+    const g = (c.group = this.groupOf(token, by));
+    if (!(await this.place(c, g))) return undefined;
     c.began = Date.now();
     // What is sent from here on counts for the next check.
     const used = this.inUse.delete(token);
@@ -168,7 +217,7 @@ export class TokenChecks {
         const said = await within(this.verify(token, renewal).then((identity) => ({ identity })), c.began + ms - Date.now()).finally(() => this.revoked.delete(revoked));
         if (!said) throw new Error("no answer in time");
         const { identity } = said;
-        const now = (this.answeredAt = Date.now());
+        const now = (g.answeredAt = Date.now());
         if (identity && revoked.some((reaches) => reaches(identity))) continue;
         const live = identity && !(identity.exp !== undefined && identity.exp * 1000 <= now) ? identity : null;
         const until = live?.exp;
@@ -182,7 +231,7 @@ export class TokenChecks {
       if (used) this.inUse.add(token);
       return null;
     } finally {
-      this.leave();
+      this.leave(g);
     }
   }
 
@@ -202,7 +251,7 @@ export class TokenChecks {
       const pause = Math.min(left, end - Date.now(), wait * (0.5 + Math.random() / 2));
       if (pause > 0) await new Promise((r) => setTimeout(r, pause));
       left -= pause;
-      if (left <= 0 || Date.now() >= end || !this.waits(c) || this.silent(c.since)) return null;
+      if (left <= 0 || Date.now() >= end || !this.waits(c) || this.silent(c.group, c.since)) return null;
     }
   }
 }

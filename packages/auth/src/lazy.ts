@@ -90,6 +90,8 @@ export interface EmberAuthLazy {
   verify(token: string, o?: VerifyOptions): Promise<Identity | null>;
   /** See `EmberAuth.renews`; true while the config is not known (its function form, before the first load). */
   renews(): boolean;
+  /** See `EmberAuth.shardOf`. */
+  shardOf(token: string, renewal: { sid?: string }): number | undefined;
   verifySensitive(token: string): Promise<Identity | null>;
   verifyRequest(request: Request, o?: VerifyOptions): Promise<Identity | null>;
   verifyDetailed(token: string, o?: VerifyOptions): Promise<VerifyResult | null>;
@@ -545,6 +547,8 @@ export function emberAuthLazy(
     verify: async (token, o) => (await getVerifier()).verify(token, o),
     // As the verifier in use (`getVerifier`): the build's settings while they hold, then the config's.
     renews: () => (active ? active.appClaims !== false : loaded ? loaded.renews() : true),
+    // (As `verify` asks at a renewal, verify-core.ts.)
+    shardOf: (token, { sid }) => (layout ? queryShard(sid ? { sessionId: sid } : { token }, { n: layout.n, project: settings.project, apiKeyHeader }) : undefined),
     verifySensitive: async (token) => (await getVerifier()).verify(token, { sensitive: true }),
     verifyRequest: async (request, o) => (await getVerifier()).verifyRequest(request, o),
     verifyDetailed: async (token, o) => (await getVerifier()).verifyDetailed(token, o),

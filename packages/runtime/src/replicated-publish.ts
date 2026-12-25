@@ -20,6 +20,7 @@
 //   push and never collects the log, so an abort leaves push every row it still owes.
 
 import { DocSetHash, EmberError, replicatedGroups, replicatedSnapshot, replicatedTablesOf, type ReplicatedGroup as GroupDef, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
+import { replicasLayoutOf } from "./config.ts";
 import { BROADCAST_LOG, currentSeq, ensureBroadcastTables } from "./replicated.ts";
 import { parse, stringify } from "./wire.ts";
 import type { HeadCacheLayer } from "./replicated-pull.ts";
@@ -66,6 +67,10 @@ export const replicasTest: {
   /** `global:main`'s push deliveries (the drain's RPC to a target), counted when set to a number (C1: 0 in the pull layout). */
   pushRpcs?: number | undefined;
 } = {};
+
+/** `EMBER_REPLICAS_LAYOUT` (D-73); the `replicas` test project's build defaults it to `"pull"` (`replicasTest.layout`). */
+export const layoutOf = (env: object): "pull" | "migrating" | null =>
+  replicasLayoutOf(env) ?? (REPLICAS_TEST_FLAG ? (replicasTest.layout === undefined ? "pull" : replicasTest.layout) : null);
 
 export const PUBLISH_PREFIX = "rep/v1/";
 export const HEAD_KEY = `${PUBLISH_PREFIX}head.json`;
@@ -447,6 +452,8 @@ export interface PublisherOptions {
   maxRows?: number | undefined;
   /** In place of `SNAPSHOT_TURN_BYTES` (tests reach it with a few rows). */
   turnBytes?: number | undefined;
+  /** With the hourly check of the objects, after the publish: a failure of it is logged, and is none of the turn's. */
+  hourly?: (() => Promise<void>) | undefined;
   /** Between the objects' PUTs and the head's: tests only. */
   beforeHeadPut?: (() => Promise<void>) | undefined;
   /**
@@ -482,6 +489,7 @@ export class Publisher {
   private readonly debounceMs: number;
   private readonly turnBytes: number;
   private readonly beforeHeadPut: (() => Promise<void>) | undefined;
+  private readonly hourly: (() => Promise<void>) | undefined;
   /** This boot's id (D-r4): in every object key and every head stamp. New at each boot check. */
   private boot = "";
   private stamps = 0;
@@ -524,6 +532,7 @@ export class Publisher {
     this.debounceMs = o.debounceMs ?? PUBLISH_DEBOUNCE_MS;
     this.turnBytes = o.turnBytes ?? SNAPSHOT_TURN_BYTES;
     this.beforeHeadPut = o.beforeHeadPut;
+    this.hourly = o.hourly;
     this.pushRowsLeft = o.pushRowsLeft ?? (() => false);
     this.cap = new CapCounter(o.maxRows);
   }
@@ -703,9 +712,11 @@ export class Publisher {
     this.dueAt = null;
     try {
       if (!this.booted || this.anew) await this.bootCheck();
-      if (this.repairAt <= this.now()) await this.checkObjects();
+      const hourly = this.repairAt <= this.now();
+      if (hourly) await this.checkObjects();
       await this.publish(out);
       await this.collect(out);
+      if (hourly) await this.hourly?.().catch((e: unknown) => console.error("ember: replicated tables: the hourly sweep of the failing shards' objects failed", e));
       this.failures = 0;
       this.lastError = null;
     } catch (e) {

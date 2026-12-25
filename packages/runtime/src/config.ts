@@ -66,6 +66,11 @@ export interface EmberAuthVerifyOptions {
   waitUntil?: (p: Promise<unknown>) => void;
   /** Set when a socket's token is asked about again (`EmberAuthHook.renews`): see {@link TokenRenewal}. */
   renewal?: TokenRenewal;
+  /**
+   * The address that the client connects from (Cloudflare's `cf-connecting-ip`), where it is known. A hook that checks no more tokens of it for now
+   * throws an error with `status: 429` and `retryAfter` in seconds: an HTTP call answers that, a socket closes with 1013, and nobody is signed out.
+   */
+  client?: string;
 }
 
 /**
@@ -105,6 +110,12 @@ export interface EmberAuthHook {
    * Absent or false: the token ends at `exp`, and its client is asked for another. A JWT is never asked about again.
    */
   renews?(): boolean;
+  /**
+   * Which of several Auth objects answers for `token` at such a renewal (#670), by any number: the shard counts the checks in
+   * flight for each, so one that hangs does not hold up the tokens of the others. Asks nothing. Absent, undefined or a
+   * throw: one count for all such tokens.
+   */
+  shardOf?(token: string, renewal: Omit<TokenRenewal, "used">): number | undefined;
   /**
    * Serves the auth routes (`/api/auth/*`); null/undefined for other paths. Tried before the 404. `ctx`: the request's,
    * for work that outlives the answer (`ember.refresh`'s background feed refreshes). `minted` (#243): call it, in
