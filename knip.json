@@ -45,7 +45,6 @@
     "packages/cli": {
       "ignoreDependencies": [
         "@freecorps/ember-client",
-        "@freecorps/ember-runtime",
         "@freecorps/ember-agent",
         "@freecorps/ember-migrations",
         "@freecorps/ember-rate-limit",

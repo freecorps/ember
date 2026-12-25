@@ -160,6 +160,9 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   `defineComponent({ schema })` of that schema. A Convex component does not run, and says so. A nested name
   (`"parent/child"`) is refused: a child comes with its parent. A call into a component that is not installed says how to
   install it.
+- Better Auth: `register(t, name?)` of `@freecorps/ember-auth/test` gives the test an auth database, with the tables of the
+  suite's `ember/auth.config.ts` ([its README](https://github.com/freecorps/ember/tree/main/packages/auth#testing-a-suite-that-comes-from-convex)
+  has the calls and what differs from Convex's).
 - Not supported, each with an error that says what to do: `transactionLimits` other than `false` (Ember's own limits always
   hold: `limits` changes them), `t.withRequestMetadata`, `t.jwks`, `defineTestApp`, and a `convexTest` without a schema, or
   without modules when a function of the app is called (Convex's finds the `convex/` folder by itself).

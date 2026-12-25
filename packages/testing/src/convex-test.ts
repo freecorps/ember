@@ -18,7 +18,8 @@
 //   `global:main`;
 // - files are in memory (`ctx.storage` of actions and of `t.run`, as `emberTest`): the same bytes stored twice in a
 //   shard are one file with one id, `sha256` is hex, and a file that a row references cannot be deleted;
-// - `t.registerComponent` takes Ember components, before the first call (register-component.ts);
+// - `t.registerComponent` takes Ember components, before the first call (register-component.ts), and Better Auth's
+//   (`@freecorps/ember-auth/test`, test-auth.ts), which only the test's own code calls;
 // - `ctx.db.system` is there for the test's own code (`t.run`, functions given to `t.query` and `t.mutation`), not for the
 //   app's functions, which have none on Ember (`ctx.scheduler.get/list`, `ctx.storage.getMetadata`);
 // - not supported, each with an error that says what to do: `transactionLimits` other than `false` (`limits`),
@@ -29,9 +30,10 @@
 import type { ActionCtx, AnyDataModel, AppDefinition, DataModelFromSchema, GenericDataModel, GenericShards, GenericTables, HttpRouter, Identity, Job, Limits, ReplicaTableSpec, SchemaDefinition, TriggersDefinition } from "@freecorps/ember-server";
 import type { ArgsAndOptions, ErrorSpec, FunctionReference, ShardSpec, Visibility } from "@freecorps/ember-values";
 import { anyComponents, isAppDefinition } from "@freecorps/ember-server";
-import { type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, RUN_ACTION, RUN_HELD } from "./held-run.ts";
+import { type HeldKind, type HeldMutationCtx, type HeldQueryCtx, type HeldRunCtx, type HeldRunner, HELD_WAIT, RUN_ACTION, RUN_HELD } from "./held-run.ts";
 import { emberTest, type EmberTest } from "./index.ts";
 import { checkRegistration, type RegisteredComponent, withRegistered } from "./register-component.ts";
+import { AuthOfTest } from "./test-auth.ts";
 import { thrown } from "./thrown.ts";
 
 export type { ScheduledFunctionDoc, StorageDoc, SystemQuery, SystemReader } from "./system-tables.ts";
@@ -224,6 +226,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     for (const t of timers) clearTimeout(t);
     timers.clear();
     base?.close();
+    auth?.close();
   };
   const start = ({ id, fn }: Job) => {
     // Started on the next microtask, not inside the timer callback: `vi.runAllTimers()` then fires only the timers
@@ -258,6 +261,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
   };
   const registered: RegisteredComponent[] = [];
   let installed: string[] = [];
+  let auth: AuthOfTest | undefined;
   let loading: Promise<EmberTest> | undefined;
   /** At the first call, so that `register(t)` comes before it. */
   const load = () => (loading ??= (async () => {
@@ -265,8 +269,10 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
     const loaded: Record<string, object> = {};
     let http: HttpRouter | undefined;
     let app = opts.app;
+    let authConfig: { path: string; load: () => Promise<unknown> } | undefined;
     for (const [key, m] of Object.entries(modules ?? {})) {
       const name = paths.get(key)!;
+      if (name === "auth.config") authConfig = { path: key, load: async () => (typeof m === "function" ? (m as () => Promise<unknown>)() : m) };
       const config = name === "ember.config" && !app;
       if (SKIP.test(name) && !config) continue;
       const mod = (typeof m === "function" ? await (m as () => Promise<unknown>)() : m) as Record<string, unknown>;
@@ -281,8 +287,18 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       }
       loaded[name] = mod;
     }
-    app = await withRegistered(app, registered);
+    const all = await withRegistered(app, registered);
+    app = all.app;
     installed = app?.components.map((c) => c.name) ?? [];
+    const triggers = opts.triggers ?? (loaded.triggers as { default?: TriggersDefinition } | undefined)?.default;
+    let replicas = opts.replicas ?? [];
+    if (all.auth) {
+      if (!authConfig) throw new Error(`t.registerComponent(${JSON.stringify(all.auth.name)}): Better Auth has the tables and the plugins of the app's ember/auth.config.ts, which is not among convexTest's modules`);
+      const { default: config } = (await authConfig.load()) as { default?: unknown };
+      const opened = await all.auth.open({ config, env: opts.env ?? {}, now: () => Date.now() });
+      auth = new AuthOfTest(all.auth.name, opened, () => base as EmberTest & HeldRunner, () => triggers);
+      replicas = [...replicas, ...opened.replicas.filter((r) => !replicas.some((x) => x.name === r.name))];
+    }
     base = emberTest({
       schema,
       modules: loaded,
@@ -292,19 +308,21 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
       ...(opts.env ? { env: opts.env } : {}),
       ...(app ? { app } : {}),
       ...(opts.triggers ? { triggers: opts.triggers } : {}),
-      ...(opts.replicas ? { replicas: opts.replicas } : {}),
+      ...(replicas.length ? { replicas } : {}),
       ...(opts.limits ? { limits: opts.limits } : {}),
       onSchedule: arm,
     });
-    if (closed) base.close();
+    if (closed) close();
     return base;
   })());
 
   /** A call into a component that the test has not installed says how to. */
   const explained = (e: unknown): unknown => {
     const [, name] = (e instanceof Error && (e as { code?: unknown }).code === "FunctionNotFound" && /^Function @([^/]+)\//.exec(e.message)) || [];
-    if (name && !installed.includes(name)) {
-      (e as Error).message += `. The component "${name}" is not installed in this test (${installed.length ? `installed: ${installed.join(", ")}` : "none is"}). A published one has a test entry: import { register } from "@freecorps/ember-<component>/test"; register(t). Another: t.registerComponent("${name}", schema, modules). Or have ember/ember.config.ts among convexTest's modules`;
+    if (name && name === auth?.name) {
+      (e as Error).message += ". In a test only the test's own code calls the Better Auth component (t.run, a function given to t.mutation, t.query or t.action): on Ember it is no component of the app, whose functions have ctx.authCommands to write and ctx.authAdmin to read, and the auth:* tables in an organization's shard";
+    } else if (name && !installed.includes(name)) {
+      (e as Error).message += `. The component "${name}" is not installed in this test (${installed.length ? `installed: ${installed.join(", ")}` : "none is"}). A published one has a test entry: import { register } from "@freecorps/ember-<component>/test"; register(t) (Better Auth's: "@freecorps/ember-auth/test"). Another: t.registerComponent("${name}", schema, modules). Or have ember/ember.config.ts among convexTest's modules`;
     }
     return e;
   };
@@ -318,19 +336,35 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
   };
 
   const make = (identity: Identity | null): TestConvex => {
-    const as = async () => {
+    const as = async (what: string) => {
       const t = await load();
-      return identity ? t.withIdentity(identity) : t;
+      if (!identity) return t;
+      if (auth) await (t as EmberTest & HeldRunner)[HELD_WAIT](what);
+      return t.withIdentity(auth ? await auth.identity(identity) : identity);
     };
     /** `t.query`, `t.mutation`, `t.action`: of a function of the app, or of one written in the call. */
     const call = (type: "query" | "mutation" | "action") =>
       told(async (ref: Ref<typeof type> | InlineFn, ...rest: [unknown?, Options?]) => {
-        const t = (await as()) as EmberTest & HeldRunner;
-        if (typeof ref === "function") return type === "action" ? t[RUN_ACTION](ref, rest[0], rest[1]) : t[RUN_HELD](type, ref, rest[0], rest[1]);
+        if (typeof ref === "function" && type !== "action") return held(type, ref, rest[1], rest[0]);
+        const t = (await as(`t.${type}`)) as EmberTest & HeldRunner;
+        if (typeof ref === "function") {
+          const fn = ref as (ctx: unknown, args: unknown) => unknown;
+          return t[RUN_ACTION]((ctx, args) => fn(auth ? auth.ctx(ctx, authCall) : ctx, args), rest[0], rest[1]);
+        }
+        if (type !== "action" && auth?.functionOf(ref) !== undefined) return authCall(type, ref, rest[0]);
         if (!modules) throw new Error(`t.${type}: convexTest was given no modules. Convex's finds the convex/ folder by itself, Ember's does not: convexTest(schema, import.meta.glob("../ember/**/*.ts"))`);
         return (t[type] as (...a: unknown[]) => Promise<unknown>)(ref, ...rest);
       }) as never;
-    const held = told(async (kind: HeldKind, fn: InlineFn, o?: Options) => ((await as()) as EmberTest & HeldRunner)[RUN_HELD](kind, fn, {}, o));
+    const held = told(async (kind: HeldKind, given: InlineFn, o?: Options, args: unknown = {}) => {
+      const t = (await as(`t.${kind}`)) as EmberTest & HeldRunner;
+      const fn = given as (ctx: unknown, args: unknown) => unknown;
+      return auth ? t[RUN_HELD](kind, (ctx, a) => fn(auth!.ctx(ctx), a), args, { ...o, end: auth.end }) : t[RUN_HELD](kind, given, args, o);
+    });
+    /** A call of the Better Auth component outside a transaction: in one of its own. */
+    const authCall = (kind: "query" | "mutation", ref: unknown, args: unknown) => {
+      type Calls = { runQuery(ref: unknown, args: unknown): unknown; runMutation(ref: unknown, args: unknown): unknown };
+      return held("run", (ctx: Calls) => (kind === "query" ? ctx.runQuery(ref, args) : ctx.runMutation(ref, args)));
+    };
     return {
       query: call("query"),
       mutation: call("mutation"),
@@ -343,7 +377,7 @@ export function convexTest(first: AnySchema | (ConvexTestOptions & { schema: Any
         return anyComponents[name] as Api;
       },
       withIdentity: (i) => make(toIdentity(i)),
-      fetch: async (path, init) => (await as()).fetch(path, init),
+      fetch: async (path, init) => (await as("t.fetch")).fetch(path, init),
       finishInProgressScheduledFunctions: async () => {
         await load();
         await finishInProgress();
