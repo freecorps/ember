@@ -118,6 +118,15 @@ describe("a run of `/convex`", () => {
     expect(said(context())).toEqual(["user: hi", "assistant: call p", "assistant: call r", "tool: result p, result r", "assistant: Done.", "user: and now?"]);
   });
 
+  test("a run of the main entry was stopped at its call, and the app saved the result after the user's next message", () => {
+    const { responseId } = lib("send", { threadId, prompt: { parts: [{ type: "text", text: "hi" }] }, generate: { action: "&api:reply", agentName: "desk" } });
+    const { runId } = lib("start", { messageId: responseId, recentMessages: 10 });
+    lib("finishStep", { messageId: responseId, runId, parts: [{ type: "tool-call", toolCallId: "x", toolName: "find", args: {} }], model: "m", provider: "p", finishReason: "tool-calls" });
+    lib("abort", { threadId });
+    for (const message of [{ role: "user", content: "wait" } as Message, result("x")]) mutation((ctx) => saveMessage(ctx, c, { threadId, message }));
+    expect(said(context())).toEqual(["user: hi", "assistant: call x", "user: wait", "tool: result x", "user: and now?"]);
+  });
+
   test("the browser's result came after a text", async () => {
     const agent = agentOf([PLACE], [{ type: "text", text: "Done." }]);
     await action((ctx) => agent.generateText(ctx, { threadId }, { prompt: "hi" }));

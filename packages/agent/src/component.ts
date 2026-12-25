@@ -682,15 +682,16 @@ const resultsIn = (x: MessageDoc): string[] => x.parts.flatMap((p) => (p.type ==
 /**
  * What a model takes of these, where two replies to one prompt took turns (#637): the results of a step (`answers`) right
  * after it, never without it, and no call of a step (it has an `action`) that has no result, as another reply is still at
- * it, or it was stopped. Providers reject both. All else stays as it is and where it is: which call a result without
- * `answers` is of, that the app saved or that is from before it, nothing says.
+ * it, or it was stopped. Providers reject both. (The app may have saved one since, also after another message of the user:
+ * the call stays then.) All else stays as it is and where it is: which call a result without `answers` is of, that the app
+ * saved or that is from before it, nothing says.
  */
 function paired(xs: readonly MessageDoc[]): MessageDoc[] {
   return xs.flatMap((x) => {
     if (x.answers !== undefined) return []; // with its step
     if (x.role !== "assistant" || x.action === undefined) return [x];
     const results = xs.filter((t) => t.answers === x._id);
-    const has = new Set([x, ...results, ...xs.filter((t) => t.role === "tool" && t.answers === undefined && t.order === x.order)].flatMap(resultsIn));
+    const has = new Set([x, ...results, ...xs.filter((t) => t.role === "tool" && t.answers === undefined && t.order >= x.order)].flatMap(resultsIn));
     const parts = x.parts.filter((p) => p.type !== "tool-call" || has.has(p.toolCallId));
     if (parts.length === x.parts.length) return [x, ...results];
     // (Reasoning alone is no message.)
