@@ -60,3 +60,15 @@ it("not shared: with options that change how a file is parsed, or a file that th
   expect(two.getSourceFile(pkg)).not.toBe(one.getSourceFile(pkg));
   expect(lib(two)).toBe(lib(one));
 });
+
+// (An app in this repository has the packages' sources, and each program would parse those of `@freecorps/ember-server` again.)
+it("the sources of Ember's own packages are shared as their declarations are", () => {
+  const values = join(import.meta.dirname, "../../values/src/index.ts");
+  const program = (own?: (f: string) => boolean) => {
+    const options = { ...OPTIONS, allowImportingTsExtensions: true };
+    return ts.createProgram([values], options, shareDeclarations(ts.createCompilerHost(options, true), options, own)).getSourceFile(values);
+  };
+  expect(program()).toBeDefined();
+  expect(program()).toBe(program());
+  expect(program((f) => f === values)).not.toBe(program());
+});
