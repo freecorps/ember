@@ -82,6 +82,47 @@ export const f = query({
   },
 });
 `;
+/** The load runs a helper that keeps its place in a `let` of its own, which a function in it sets. */
+const PLACED = (source: string) =>
+  change(source, [
+    ["async function measure(", `async function placeOf(ctx: QueryCtx, id: CraneId, tone: Tone): Promise<string> {
+  let cut = false;
+  const step = async (n: number) => { if (n > 1) cut = true; await ctx.db.get(id); };
+  await step(1);
+  await step(2);
+  return String(cut) + tone.end;
+}
+async function measure(`],
+    ["return arm + tone.end", `return arm + (await placeOf(ctx, id, tone)) + tone.end`],
+  ]);
+/** The loads are kept beside a `let` that they read, by a function of the same one. */
+const LAST = (after: string) => `${APP("").slice(0, APP("").indexOf("export const f"))}export const f = query({
+  handler: async (ctx: QueryCtx, { id }: { id: CraneId }) => {
+    let last = "a";
+    const arms = new Map<string, Promise<string>>();
+    const load = async (arm: string): Promise<string> => {
+      if (!(await ctx.db.get(id)) || arm === "left") throw new Error("no " + arm);
+      for (let i = 0; i < 12; i++) await ctx.db.get(id);
+      return arm + last;
+    };
+    const at = (arm: string): Promise<string> => {
+      const hit = arms.get(arm);
+      if (hit) return hit;
+      const made = load(arm);
+      arms.set(arm, made);
+      return made;
+    };
+    let all: string[] | null = null;
+    try {
+      all = await Promise.all(["left", "right"].map((arm) => at(arm)));
+    } catch {
+      all = null;
+    }
+    ${after}
+    return [all, await at("right")];
+  },
+});
+`;
 const OUT = "const out: number[] = []; for (const n of [1, 2]) out.push(n);";
 const GOES_BY = /`runAll` cannot load them, for what is loaded goes by something that is changed after the `catch`/;
 
@@ -89,6 +130,9 @@ describe("what a load reads, and what is changed after the `catch`", () => {
   it.each([
     ["nothing is", APP("")],
     ["a list of its own is", APP(OUT)],
+    ["a `let` is, of a function that runs again there", PLACED(APP('await armOf(ctx, id, "aft", kit, tone);'))],
+    ["a `let` is, that counts, of a function that only runs there", APP("await countOf(ctx, id);", "async function countOf(ctx: QueryCtx, id: CraneId): Promise<number> { let n = 0; const step = async () => { n += 1; await ctx.db.get(id); }; await step(); await step(); return n; }")],
+    ["it is only asked what every object has", APP('if (!tone.hasOwnProperty("end") || tone.valueOf() !== tone) return null;')],
     ["an object of its own is, by a helper", APP("const count = { n: 0 }; bump(count);", "function bump(of: { n: number }) { of.n += 1; }")],
   ])("converts where %s", async (_, source) => {
     const { out, said } = migrate(source);
@@ -107,6 +151,8 @@ describe("what a load reads, and what is changed after the `catch`", () => {
     ["in a `Set` that is taken out of it", APP("const { seen } = tone; seen.add(id);")],
     ["in a `Set` that a helper is given", APP("note(tone.seen, id);", "function note(to: Set<string>, id: string) { to.add(id); }")],
     ["by a second parameter that has it", change(APP("other.end += 1;"), [["kit: Kit, tone: Tone): Promise<unknown>", "kit: Kit, tone: Tone, other: Tone): Promise<unknown>"], ["both(ctx, id, kit, tone)", "both(ctx, id, kit, tone, tone)"]])],
+    ["by a `let` that has it", APP("let row = tone; if (id) row.end = 9; row = toneOf();")],
+    ["by a `let` that the load reads itself", LAST('last = "x";')],
     ["by who calls the function with the `catch`", change(APP(""), [["return [await both(ctx, id, kit, tone), tone.end];", "const got = await both(ctx, id, kit, tone);\n    tone.end += 5;\n    return [got, await armOf(ctx, id, \"right\", kit, tone)];"]])],
   ])("stays async where it is changed %s", (_, source) => {
     const { out, said } = migrate(source);
@@ -130,10 +176,15 @@ export const f = known(`],
     ["handler: async (ctx: QueryCtx,", "handler: async (ctx: Own,"],
     ["const tone: Tone = toneOf();\n    return", "const tone = ctx.tone;\n    return"],
   ]);
+const PLAIN = (source: string) => change(source, [["seen: Set<string> };", "seen: string };"], ["seen: new Set<string>()", 'seen: "no"'], ["tone.seen.has(id)", "tone.seen"]]);
 describe("the same, of an object that a builder has put on the ctx", () => {
   it.each([
     ["nothing is changed but what cannot be it", BUILT(OUT)],
+    ["a `let` is, of a function that runs again there", PLACED(BUILT('await armOf(ctx, id, "aft", kit, tone);'))],
+    ["a list of its own is sorted, which goes by what it is given", change(BUILT("if ((pick ? up.filter((_, i) => i > 0) : up).sort((a, b) => a.turns - b.turns)[0]?.turns === 99) return null;"), [["type Kit = {", "type Kit = { pick?: (crane: Crane) => boolean;"], ["kit: Kit, tone: Tone): Promise<unknown> {", 'kit: Kit, tone: Tone, pick?: Kit["pick"]): Promise<unknown> {\n  const rows = await Promise.all([id].map(async (one) => (await ctx.db.get(one)) as Crane | null));\n  const up = rows.filter((x): x is Crane => !!x);']])],
     ["a `Set` of that function alone is", BUILT("const ids = new Set<string>(); ids.add(id);")],
+    ["a `let` is, that counts, of a function that only runs there", BUILT("await countOf(ctx, id);", "async function countOf(ctx: QueryCtx, id: CraneId): Promise<number> { let n = 0; const step = async () => { n += 1; await ctx.db.get(id); }; await step(); await step(); return n; }")],
+    ["a `let` is, and the load reads it on the ctx", change(BUILT("let n = 0; const step = async () => { n += 1; await ctx.db.get(id); }; await step(); if (n > 5) return null;"), [["return arm + tone.end", "return arm + (ctx as Own).tone.end"]])],
     ["an object with no member of its type is, by a helper", BUILT("const count = { n: 0 }; bump(count);", "function bump(of: { n: number }) { of.n += 1; }")],
   ])("converts where %s", (_, source) => {
     const { out, said } = migrate(source);
@@ -146,14 +197,63 @@ describe("the same, of an object that a builder has put on the ctx", () => {
     ["it is changed by a function that is beside it on the ctx", BUILT("(ctx as Own).turn();"), /may read `cranes`, which is written after that/], // (it is not seen, and may write in a mutation)
     ["it is changed when the handler is done", BUILT("", "", "tone.end += 1;")],
     ["it is changed when the handler is done, by a name that says more of it", change(BUILT("", "", "tone.end += 1;"), [["const tone = toneOf();", "const tone = { ...toneOf(), last: 0 };"]])],
+    ["it is changed by a name that says less of it", change(BUILT("", "", "tone.end += 1;"), [["const tone = toneOf();", "const tone: { end: number } = toneOf();"], ["{ ctx: { tone, turn", "{ ctx: { tone: tone as Tone, turn"]])],
+    ["it is changed by a name that says more of it, and nothing in it is an object", PLAIN(change(BUILT("", "", "tone.end += 1;"), [["const tone = toneOf();", "const tone = { ...toneOf(), last: 0 };"]]))],
+    ["a function that is in it is changed", change(BUILT("", "", "ask.done = true;"), [["seen: Set<string> };", "seen: Set<string>; ask: (() => string) & { done?: boolean } };"], ["seen: new Set<string>() });", 'seen: new Set<string>(), ask: () => "" });'], ["const tone = toneOf();", 'const ask: (() => string) & { done?: boolean } = () => "a"; const tone = { ...toneOf(), ask };'], ["return arm + tone.end", "return arm + tone.ask.done + tone.end"]])],
     ["a `Set` that may be the one in it is, by a helper", BUILT("const ids = new Set<string>(); keep(ids);", 'function keep(of: Set<string>) { of.add("x"); }')],
     ["it is given to one that takes anything", BUILT("bump(ctx);", "function bump(of: any) { of.tone.end += 1; }")],
     ["it is changed by a name that is worked out, in another function", BUILT('put(tone as any, "end");', "function put(of: Record<string, unknown>, k: string) { of[k] = 9; }")],
-    ["the load reads it on the ctx, and a function beside it changes it", change(BUILT("(ctx as Own).turn();"), [["return arm + tone.end", "return arm + (ctx as Own).tone.end"]])],
+    ["the load reads it on the ctx, and a function beside it changes it", change(BUILT("(ctx as Own).turn();"), [["return arm + tone.end", "return arm + (ctx as Own).tone.end"]]), /may read `cranes`, which is written after that/],
   ])("stays async where %s", (_, source, says = GOES_BY) => {
     const { out, said } = migrate(source);
     expect(out, said.join("\n")).toMatch(/handler: async \(ctx/);
     expect(said.join("\n")).toMatch(says);
+  });
+});
+
+// What a load reads of it, and what is changed when the handler is done: neither has a name that the other has.
+const READS = (read: string, hook: string, more = "", tone = "") =>
+  change(BUILT("", more, hook), [
+    ["return arm + tone.end + tone.seen.has(id)", `return arm + ${read}`],
+    ["type Tone = { end: number; seen: Set<string> };", "type Tone = { end: number; last: number; seen: Set<string>; ends: number[]; at?: { end: number } };"],
+    ["({ end: 1, seen: new Set<string>() })", "({ end: 1, last: 2, seen: new Set<string>(), ends: [2, 1] })"],
+    ...(tone ? [["arm: string, tone: Tone): Promise<string> {\n  if", `arm: string, tone: ${tone}): Promise<string> {\n  if`] as const, ["measure(ctx, id, arm, tone)", `measure(ctx, id, arm, tone as unknown as ${tone})`] as const] : []),
+  ]);
+describe("the member that is read, and the one that is changed", () => {
+  it.each([
+    ["another one is changed", READS("tone.end", "tone.last = 1;")],
+    ["another one is changed, of a name that says less", READS("tone.end", "(tone as { last: number }).last = 1;")],
+    ["a list in it is sorted, and only a number is read", READS("tone.end", "tone.ends.sort();")],
+    ["a list is sorted, and a `Set` is read", READS("tone.seen.has(id)", "tone.ends.sort();")],
+    ["the same one is changed, of what has another type for it", READS("tone.end", "row.end = id;", "", "").replace("const tone = toneOf();", 'const id = "a"; const row: { end: string } = { end: "" }; const tone = toneOf();')],
+  ])("converts where %s", (_, source) => {
+    const { out, said } = migrate(source);
+    expect(said).toEqual([]);
+    expect(out).toContain("runAll(");
+  });
+  it.each([
+    ["the same one is changed", READS("tone.end", "tone.end = 1;")],
+    ["neither type is all of the other", READS("tone.end", "(tone as { end: number; last: number }).end = 1;", "", "{ end: number; ends: number[] }")],
+    ["the load says that it is another type", READS("(tone as unknown as Tone).end", "tone.end = 1;", "", "{ name: string }")],
+    ["the load says that it is anything", READS("(tone as any).end", "tone.end = 1;", "", "{ name: string }")],
+    ["the change says that it is another type", READS("tone.end", "(box as Tone).end = 1;").replace("const tone = toneOf();", "const tone = toneOf(); const box: unknown = tone;")],
+    ["a function that takes any with it reads it", READS("endOf(tone)", "tone.end = 1;", "function endOf<T extends { end: number }>(of: T): number { return of.end; }")],
+    ["it is taken out of it", READS("String(((of: Tone) => { const { end } = of; return end; })(tone))", "tone.end = 1;")],
+    ["it is taken out of a parameter", READS("endOf(tone)", "tone.end = 1;", "function endOf({ end }: Tone): number { return end; }")],
+    ["the name of what is read is worked out", READS('(tone as unknown as Record<string, number>)[["end"][0]!]', "tone.end = 1;")],
+    ["the name of what is changed is worked out", READS("tone.end", '(tone as unknown as Record<string, number>)[["end"][0]!] = 1;')],
+    ["all of it is copied", READS("Object.keys({ ...tone }).length", "tone.last = 1;")],
+    ["all of it is written as a text", READS("JSON.stringify(tone)", "tone.end = 1;", "", "{ name: string }")],
+    ["all of it is changed", READS("tone.end", "Object.assign(tone, { end: 5 });")],
+    ["what is in it is changed", READS("tone.at!.end", "at.end = 1;").replace("const tone = toneOf();", "const at = { end: 5 }; const tone = { ...toneOf(), at };")],
+    ["a list in it is sorted, and gone over", READS("[...tone.ends].join()", "tone.ends.sort();")],
+    ["a list in it is sorted, and one of it is read", READS("tone.ends[0]", "tone.ends.sort();")],
+    ["a list in it is sorted, and given to another", READS("new Set(tone.ends).size", "tone.ends.push(3);")],
+    ["a list in it is another", READS("tone.ends.length", "tone.ends = [];")],
+  ])("stays async where %s", (_, source) => {
+    const { out, said } = migrate(source);
+    expect(out, said.join("\n")).toMatch(/handler: async \(ctx/);
+    expect(said.join("\n")).toMatch(GOES_BY);
   });
 });
 

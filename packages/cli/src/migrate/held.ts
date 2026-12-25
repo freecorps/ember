@@ -1288,7 +1288,7 @@ export class Held {
     for (const y of parts) {
       const by = started.unknownIn(y);
       if (by) return `what an element does is not known, by ${by}`;
-      const { writes, changes } = started.touches(isFnNode(y) ? y.body! : y);
+      const { writes, changes } = started.outside(isFnNode(y) ? y.body! : y);
       const [d] = changes.keys();
       if (writes.size) return `an element writes \`${[...writes][0]}\``;
       if (d) return `an element changes ${typeof d === "string" ? "what is outside it" : `\`${norm(d, 40)}\` (${this.a.where(d)})`}`;

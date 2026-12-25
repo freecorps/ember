@@ -771,6 +771,10 @@ export class StartedCalls {
   touches(n: ts.Node): Touches {
     return this.db.of(n);
   }
+  /** The same, without the variables that each run of it has for itself. */
+  outside(n: ts.Node): Touches {
+    return this.db.outside(n);
+  }
   /** Whether `n` only reads, and what it reads besides tables cannot be changed. */
   onlyReads(n: ts.Node): boolean {
     return this.db.isRead(n) && !this.db.of(n).sees.size;
@@ -782,9 +786,9 @@ export class StartedCalls {
   /** Whether what `x` runs may change something that `n` reads, but a table. */
   goesBy(n: ts.Node, x: ts.Node): boolean {
     const none = { reads: new Set<string>(), writes: new Set<string>() };
-    const { sees } = this.db.of(n);
-    const does = this.db.of(isFnNode(x) ? (x.body ?? x) : x);
-    return sees.size > 0 && (isCounting({ sees }, does) || clash({ ...none, changes: new Map(), sees }, { ...none, changes: does.changes, sees: new Set() }) || this.db.meet(sees, does.changes.keys()));
+    const { sees } = this.outside(n);
+    const does = this.outside(isFnNode(x) ? (x.body ?? x) : x);
+    return sees.size > 0 && (isCounting({ sees }, does) || clash({ ...none, changes: new Map(), sees }, { ...none, changes: does.changes, sees: new Set() }) || this.db.meet(n, isFnNode(x) ? (x.body ?? x) : x));
   }
   /** Whether what `x` runs may write a table that `n` reads. */
   isWrittenBy(n: ts.Node, x: ts.Node): boolean {
