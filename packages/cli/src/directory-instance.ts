@@ -79,7 +79,7 @@ export interface InstanceCheckInputs {
  * or D1 shard rows. An instance alone is not: it is this CLI's own reservation (a create that failed after it, or a
  * Worker deleted before it reported anything), which the new Worker can carry as well (`reserve` adopts it).
  */
-async function staleRegistry(exec: RegistryExec, project: string, env: string): Promise<boolean> {
+export async function staleRegistry(exec: RegistryExec, project: string, env: string): Promise<boolean> {
   const rows = await exec(
     "SELECT 1 AS x FROM environments WHERE project = ? AND env = ? AND (dir_layout IS NOT NULL OR dir_buckets IS NOT NULL OR dir_incarnation IS NOT NULL OR dir_migrate IS NOT NULL OR dir_gen_map IS NOT NULL OR dir_born <> 0 OR dir_gen <> 0 OR dir_loss_since <> 0 OR root_do_id IS NOT NULL OR shard_ns_id IS NOT NULL) " +
       "UNION ALL SELECT 1 AS x FROM (SELECT 1 FROM shards WHERE project = ? AND env = ? LIMIT 1)",

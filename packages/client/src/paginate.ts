@@ -99,8 +99,8 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
   /** Bumped on every structural change (pages added, replaced, removed). */
   private shape = 0;
   /**
-   * Keys of the pages whose cursor the server refused, until it answers every page of the list: one refused again
-   * before that is an error, not another start over.
+   * Keys of the pages whose cursor the server refused, each until the server answers it: one refused again before that is
+   * an error, not another start over (a page that is always refused would be loaded again without end).
    */
   private readonly refused = new Set<string>();
 
@@ -238,8 +238,8 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
   }
 
   /**
-   * The server refused a page's cursor (`InvalidCursor`: a deploy moved the query between `paginate` and `mergeStreams`,
-   * or its own code does not know the cursor any more; another index is not noticed): no page after the first can be
+   * The server refused a page's cursor (`InvalidCursor`: a deploy or the query's own data gave it another index, order or
+   * range, or its own code does not know the cursor any more): no page after the first can be
    * read again, so the list starts from its first page, with `initialNumItems`, as `convex/react` does. A
    * page on its way in (a split, a merge, a pin) counts as well. The first page held here has a cursor of the old kind
    * and rows that may not have changed, so the server would call it current: it is asked for as if never seen.
@@ -248,10 +248,12 @@ export class PaginatedQuery<T> implements PaginatedQueryHandle<T> {
     const keys = this.pages.flatMap((p) => [p.key, ...(p.probe ? [p.probe.key] : []), ...(p.swap?.pages.map((q) => q.key) ?? [])]);
     const bad = keys.filter((k) => !this.refused.has(k) && this.host.snapshot(k).error?.code === "InvalidCursor");
     if (!bad.length) {
-      // (The first page alone, not pinned yet, has no cursor: its answer says nothing of them.)
-      if (this.refused.size && this.pages.some((p) => p.cursor !== null || p.end !== undefined) && keys.every((k) => this.host.answered(k))) this.refused.clear();
-      // (An answer that changes nothing is one too: a deploy rolled back.)
-      if (this.refused.size) for (const k of keys) this.host.onSame(k, this.onSame);
+      for (const k of keys) {
+        if (!this.refused.has(k)) continue;
+        if (this.host.answered(k)) this.refused.delete(k);
+        // (An answer that changes nothing is one too: a deploy rolled back.)
+        else this.host.onSame(k, this.onSame);
+      }
       return false;
     }
     for (const k of bad) this.refused.add(k);

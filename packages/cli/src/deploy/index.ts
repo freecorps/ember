@@ -38,6 +38,7 @@ export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
 import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
 import { claimsVersionWarnings, getSessionLines } from "./claims.ts";
 import { checkCredentialUrl } from "../secure-url.ts";
+import { bareWorker } from "./bare-worker.ts";
 import { decideReplicasLayout, ensureReplicasBucket, isReplicasReserved, readMigrationStep, readPreviousReplicated, readReplicasLayout, readReplicasPause, readReplicasStatus, replicasBucketName, ReplicasFloorError, type ReplicasDecision } from "./replicas.ts";
 
 export * from "./plan.ts";
@@ -288,6 +289,8 @@ async function activeVersion(client: CfClient, worker: string): Promise<string |
   return versions.length === 1 ? versions[0]!.version_id : null;
 }
 
+const NAMESPACES_PAGE = 1000;
+
 /**
  * The Worker as it is now. `versionsOnly`: existence and active versions only (one GET; a dry run reads nothing else).
  * Otherwise the deployments, DO namespaces, secrets and workers.dev route are read at once (they do not depend on each
@@ -304,7 +307,7 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
   }
   const [d, ns, secrets, sub, set] = await Promise.all([
     deployments,
-    client.request<Array<{ id?: string; script?: string; class?: string }>>("GET", "/workers/durable_objects/namespaces?per_page=1000"),
+    client.request<Array<{ id?: string; script?: string; class?: string }>>("GET", `/workers/durable_objects/namespaces?per_page=${NAMESPACES_PAGE}`),
     client.request<Array<{ name: string; type: string }>>("GET", `/workers/scripts/${worker}/secrets`),
     // Best effort: unreadable → the deploy sets the route as always.
     client.request<{ enabled?: boolean; previews_enabled?: boolean }>("GET", `/workers/scripts/${worker}/subdomain`).catch(() => null),
@@ -315,6 +318,8 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
   if (!d.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/deployments`, d.status, d.errors);
   if (!ns.success) throw new CloudflareApiError("GET /workers/durable_objects/namespaces?per_page=1000", ns.status, ns.errors);
   if (!secrets.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/secrets`, secrets.status, secrets.errors);
+  // A list that is missing from its answer, or may go on after it, shows what the Worker has, not what it has not.
+  const unlisted = !Array.isArray(ns.result) || !Array.isArray(secrets.result) ? "an answer of the Cloudflare API came without its list" : ns.result.length >= NAMESPACES_PAGE ? "the account's list of Durable Object namespaces is longer than one answer" : null;
   const provisionedClasses = (ns.result ?? []).filter((n) => n.script === worker && n.class).map((n) => n.class!);
   const shardNs = shardNamespaceOf(ns.result ?? [], worker);
   const s = sub?.success ? sub.result : null;
@@ -325,6 +330,7 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
     activeVersions: d.result?.deployments?.[0]?.versions ?? [],
     secrets: (secrets.result ?? []).map((x) => x.name),
     shardNamespace: shardNs,
+    ...(unlisted ? { unlisted } : {}),
     ...(s && typeof s.enabled === "boolean" ? { subdomain: { enabled: s.enabled, previews_enabled: s.previews_enabled === true } } : {}),
     ...(st ? { settings: { cpuMs: typeof st.limits?.cpu_ms === "number" ? st.limits.cpu_ms : null, placement: typeof st.placement?.mode === "string" ? st.placement.mode : null } } : {}),
   };
@@ -382,7 +388,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     for (const w of gen.warnings) log(`warning: ${w}`);
     refuseAuthTodos(gen.loaded.authTodos);
     const build = await buildWorker(project, { outDir: join(project.stateDir, "build", env.name), env: env.name, loaded: gen.loaded, minify: true });
-    prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.manifest.schema.version, schema: gen.manifest.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [], projections: projectionsOf(gen.loaded), origins: originsOf(gen.loaded.app) };
+    prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.schema.version, schema: gen.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [], projections: projectionsOf(gen.loaded), origins: originsOf(gen.loaded.app) };
   }
   const { build, hasCrons, schemaVersion } = prepared;
   // `todo()` left in ember/auth.config.ts (#238), one codegen did not reach too, before anything is written to the account.
@@ -649,7 +655,20 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   }
 
 
-  const current = await fetchCurrentState(client, worker, managesSettings ? { settings: true } : {});
+  let current = await fetchCurrentState(client, worker, managesSettings ? { settings: true } : {});
+  const readVersion = versionReader(client, worker);
+  // One that Ember was never deployed to (bare-worker.ts) is no Worker for every step below: its secrets are all that stays.
+  if (current.exists && !opts.directory && !opts.replicas && "exec" in registry) {
+    const reg = registry as unknown as SsoRegistry;
+    const found = await bareWorker({ current, worker, project: c.project, env: env.name, exec: (sql, ...p) => reg.exec(sql, ...p), readVersion });
+    const secrets = current.secrets ?? [];
+    if (found.bare) {
+      log(`  ${worker} exists, without Ember on it: a new environment${secrets.length ? `, which keeps its secret${secrets.length === 1 ? "" : "s"} ${secrets.join(", ")}` : ""}`);
+      current = { exists: false, provisionedClasses: [], activeVersions: [], secrets };
+    } else if (found.doubt !== undefined) {
+      log(`  warning: ${worker} exists without Ember on it as far as can be told, but it may have been deployed before (${found.doubt}), so it is taken for an old environment, on the global shard layout. If it is a new one, move it with \`ember shards directory migrate --env ${env.name} --yes\` once this deploy is done`);
+    }
+  }
   // `ember env`: a name is a secret (on the Worker) or a var (ember.json), never both.
   const clash = Object.keys(env.config.vars ?? {}).filter((n) => (current.secrets ?? []).includes(n));
   if (clash.length) throw new Error(`${clash.join(", ")}: set both as a secret on ${worker} and as a var in ember.json (environments.${env.name}.vars); remove one (\`ember env rm <name>\` or \`ember env rm <name> --var\`)`);
@@ -812,7 +831,6 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   // live version binds them (or EMBER_QUEUE_DRAINING says removed ones remain). Unreadable there: the step runs anyway,
   // so the scan keeps every removed partition (unknown = still bound) and the new version keeps EMBER_QUEUE_DRAINING;
   // skipping it would drop the marker and orphan them.
-  const readVersion = versionReader(client, worker);
   let liveRead: Promise<LiveBindings | null> | undefined;
   const liveBindings = () => (liveRead ??= current.exists ? activeVersionBindings(readVersion, worker, current.activeVersions.map((v) => v.version_id)) : Promise.resolve(null));
   if (!partPlan.queuePartitions && current.exists) {
