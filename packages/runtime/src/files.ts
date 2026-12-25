@@ -108,6 +108,8 @@ export interface FileRpc {
   blobRead(shard: string, id: string): Promise<StoredBody | null>;
   blobUrl(shard: string, ref: { id: string }, opts: GetUrlOptions): Promise<string | null>;
   fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null; objectType?: string }): Promise<FileResult<string>>;
+  /** The object of the file that `fileRegister` has just made could not be written (`FileStore.unregister`). */
+  fileUnregister(shard: string, id: string): Promise<FileResult<null>>;
   fileGenerateUpload(shard: string, opts: UploadOptions): Promise<FileResult<UploadTicket>>;
   fileDelete(shard: string, id: string): Promise<FileResult<null>>;
   /** Which of `keys` no row references; `claim`: with a tombstone each (`FileStore.orphans`). */
@@ -839,7 +841,16 @@ export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc):
       // Also after writing it here: until the row exists nothing protects a fresh object either, and a deleter that
       // decided before this put (a GC retry of a stale tombstone, a sweep working from an older listing) may remove
       // it and drop its tombstone before `fileRegister` runs.
-      await ensureObject(b, key, put);
+      try {
+        await ensureObject(b, key, put);
+      } catch (e) {
+        // Else the shard would say that it has bytes that are nowhere, for good in an app that keeps its files.
+        await rpc()
+          .fileUnregister(shard, id)
+          .then(unwrap)
+          .catch((why: unknown) => console.error(`ember: files: ${id} has no object, and could not be deleted after a failed store: ${(why as Error).message}`));
+        throw e;
+      }
       return id;
     },
     generateUploadUrl: async (opts) => unwrap(await rpc().fileGenerateUpload(shard, opts ?? {})),

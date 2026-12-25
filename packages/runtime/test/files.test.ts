@@ -200,6 +200,51 @@ describe("files: several files of one object", () => {
     tries = 10;
     await expect(actionStorage(env as never, shard, () => counted).store(other)).rejects.toMatchObject({ code: "StorageError", message: expect.stringMatching(/being garbage collected/) });
     expect(tries).toBe(16);
+    // Any other error is no reason to try again.
+    tries = 0;
+    const refused = new Proxy(real, { get: () => async () => (tries++, { ok: false, code: "StorageError", message: "another one" }) });
+    await expect(actionStorage(env as never, shard, () => refused).store(enc.encode("refused"))).rejects.toMatchObject({ message: "another one" });
+    // (The second is the sweep of the object that it wrote.)
+    expect(tries).toBe(2);
+  });
+
+  it.each(["shared", "unique"] as const)("fileIds %s: a store whose object is gone, and cannot be written again, leaves no file", async (fileIds) => {
+    const shard = `org:lost-${fileIds}`;
+    const stub = shardStub(shard);
+    const real = stub as unknown as FileRpc;
+    const data = enc.encode("gone while it waited");
+    const sha256 = await sha(data);
+    const key = fileKey(shard, sha256);
+    try {
+      setEmberConfig({ ...config, app: defineApp({ storage: { fileIds, unreferenced: "keep" } }) } as never);
+      await env.EMBER_FILES.put(key, data, { sha256 });
+      const claimed = ((await real.fileOrphans(shard, [key], true)) as { value: Array<{ id: string }> }).value.map((o) => o.id);
+      let tries = 0;
+      const rpc = new Proxy(real, {
+        get: (_t, p) => async (...args: never[]) => {
+          if (p === "fileRegister" && ++tries === 2) {
+            await env.EMBER_FILES.delete(key);
+            await real.fileOrphansDone(shard, claimed);
+          }
+          return (real as unknown as Record<PropertyKey, (...a: never[]) => unknown>)[p]!(...args);
+        },
+      });
+      const bucket = new Proxy(env.EMBER_FILES, {
+        get: (t, p) => (p === "put" ? () => Promise.reject(new Error("R2 is down")) : ((t as unknown as Record<PropertyKey, (...a: unknown[]) => unknown>)[p]!).bind(t)),
+      });
+      await expect(actionStorage({ ...env, EMBER_FILES: bucket } as never, shard, () => rpc).store(data)).rejects.toThrow("R2 is down");
+      expect(tries).toBe(2);
+      await runDurableObjectAlarm(stub);
+      await expect.poll(async () => (await stub.inspect()).files).toMatchObject({ total: 0 });
+      // So the shard does not say that it has the bytes, and storing them again works.
+      const ticket = (await mutate(shard, "files:generate", { sha256, size: data.length })) as UploadTicket;
+      expect(ticket.exists).toBeUndefined();
+      const id = await storage(shard).store(data);
+      expect(new Uint8Array(await (await storage(shard).get(id))!.arrayBuffer())).toEqual(data);
+    } finally {
+      setEmberConfig(config);
+      await evictDurableObject(stub);
+    }
   });
 
   it("fileIds unique: each store is a file of its own, and the object goes with the last", async () => {

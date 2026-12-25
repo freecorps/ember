@@ -10385,6 +10385,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.fileOp(shard, () => this.files.register(info, Date.now()).id, false, false, () => true);
   }
 
+  async fileUnregister(shard: string, id: string): Promise<FileResult<null>> {
+    return this.fileOp(shard, () => (this.files.unregister(id, Date.now()), null), false, false, () => true);
+  }
+
   async fileGenerateUpload(shard: string, opts: UploadOptions): Promise<FileResult<UploadTicket>> {
     return this.fileOp(shard, () => this.files.generateUploadUrl(opts, Date.now()), false, false, () => true);
   }
@@ -10575,6 +10579,7 @@ export const SHARD_ENTRY_POINTS = [
   "blobOrphans",
   "fileRegister",
   "fileGenerateUpload",
+  "fileUnregister",
   "fileOrphans",
   "fileStuck",
   "fileStuckCollect",

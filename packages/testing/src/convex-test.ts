@@ -253,13 +253,13 @@ const needsAuth = "this test has no Better Auth: import { register } from \"@fre
 const nativeSetTimeout = globalThis.setTimeout;
 const realSetTimeout = nativeSetTimeout.bind(globalThis);
 const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
-/** Of whatever `Date` is at the call. (Out here: made in a test's scope it would hold the test, `openTestAuth`.) */
 /** What the console says, once per test, when Convex's rule for files made a difference and the app does not say that it has it. */
 const FILE_RULE_WARNINGS: Record<keyof FileRules, string> = {
   fileIds: 'convexTest: the same bytes were stored twice, and each `store` gave an id of its own, as in Convex. In production the second gives the id of the first, until ember.config.ts has defineApp({ storage: { fileIds: "unique" } }).',
   unreferenced: 'convexTest: a file that no v.file() field names is still there a day later, as in Convex. In production it is deleted, until ember.config.ts has defineApp({ storage: { unreferenced: "keep" } }).',
 };
 
+/** Of whatever `Date` is at the call. (Out here: made in a test's scope it would hold the test, `openTestAuth`.) */
 const wallClock = () => Date.now();
 /** How far ahead a job is that no test waits for in real time. */
 const FAR_MS = 60_000;

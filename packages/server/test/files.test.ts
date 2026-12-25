@@ -197,7 +197,8 @@ describe("a stored file that no document names (`unreferenced`)", () => {
     const dropped = s.stored().id;
     const doc = s.engine.runMutation("posts:insert", { doc: { title: "x", cover: dropped } }).value;
     s.engine.runMutation("posts:remove", { id: doc });
-    expect(s.store.nextGcAt()).toBe(s.now.t + 1000);
+    // (One more grace period: nothing waits for this turn, and files stored one after the other share it.)
+    expect(s.store.nextGcAt()).toBe(s.now.t + 2000);
     expect(collect(s)).toEqual([]);
     expect(s.store.nextGcAt()).toBeNull();
     expect([never, uploaded, dropped].map((id) => s.store.getMetadata(id)?.state)).toEqual(["ready", "ready", "ready"]);
@@ -225,6 +226,65 @@ describe("a stored file that no document names (`unreferenced`)", () => {
     expect(collect(s).sort()).toEqual([pending, named].sort());
     s.engine.runMutation("files:del", { id: later });
     expect(collect(s)).toEqual([later]);
+  });
+
+  test("keep: with a day's grace the turn is an hour late at most, and files stored meanwhile share it; what is to go is not late", () => {
+    const DAY = 86_400_000;
+    const driver = createNodeSqliteDriver();
+    FileStore.ensureTable(driver);
+    const store = FileStore.ofDriver(driver, { shard: () => "org:a", unreferenced: "keep", fileIds: "unique" });
+    const at = (n: number) => 1_000_000 + n * 60_000;
+    const add = (now: number) => store.register({ sha256: SHA, size: 1, contentType: null, etag: null }, now).id;
+    const ids = Array.from({ length: 60 }, (_, i) => add(at(i)));
+    const turn = store.nextGcAt()!;
+    expect(turn).toBe(at(0) + DAY + 3_600_000);
+    expect(store.gcBegin(turn)).toEqual([]);
+    expect(store.nextGcAt()).toBeNull();
+    store.delete(ids[0]!, turn);
+    expect(store.nextGcAt()).toBeLessThanOrEqual(turn);
+    add(turn);
+    expect(store.gcBegin(turn).map((x) => x.id)).toEqual([ids[0]]);
+  });
+
+  test("keep: a turn takes a bounded number, deletes none of those that it leaves, and the next one goes on", () => {
+    const s = start("keep");
+    const ids = Array.from({ length: 1100 }, () => s.stored().id);
+    const deleted = ids[1099]!;
+    s.engine.runMutation("files:del", { id: deleted });
+    s.now.t += 5000;
+    const waiting = () => Number(s.driver.exec(`SELECT count(*) AS n FROM "_files" WHERE "zero_since" > 0`).rows[0]!.n);
+    const left: number[] = [];
+    const gone: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      expect(s.store.nextGcAt()).toBeLessThanOrEqual(s.now.t);
+      const due = s.store.gcBegin(s.now.t).map((x) => x.id);
+      s.store.gcFinish(due);
+      gone.push(...due);
+      left.push(waiting());
+    }
+    expect(left).toEqual([599, 99, 0]);
+    expect(gone).toEqual([deleted]);
+    expect(s.store.nextGcAt()).toBeNull();
+  });
+
+  test("a file whose object could not be written is taken back, unless it was there before or somebody else has it", () => {
+    for (const fileIds of ["shared", "unique"] as const) {
+      const driver = createNodeSqliteDriver();
+      FileStore.ensureTable(driver);
+      const store = FileStore.ofDriver(driver, { shard: () => "org:a", unreferenced: "keep", fileIds });
+      const add = (sha: string, now = 1000) => store.register({ sha256: sha.repeat(64), size: 1, contentType: null, etag: null }, now).id;
+      const gone = (id: string) => (store.unregister(id, 1000), store.gcBegin(1000).some((x) => x.id === id));
+      expect(gone(add("a")), fileIds).toBe(true);
+      // Also in the same millisecond.
+      const [first, second] = [add("b"), add("b")];
+      expect(first === second).toBe(fileIds === "shared");
+      expect(gone(second)).toBe(fileIds === "unique");
+      expect(store.getMetadata(first)?.state).toBe("ready");
+      const named = add("c");
+      store.adjust(new Map([[named, 1]]), 1000);
+      expect(gone(named)).toBe(false);
+      expect(store.get(named)?.zeroSince).toBeNull();
+    }
   });
 
   test("collect, also where nothing is said: it goes after the grace period", () => {
