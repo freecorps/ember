@@ -8,7 +8,7 @@ import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NO
 import { isFnNode, keyOf, norm, outerOf, paramsOf, type RegisterLoop, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
 import { errorClassOf, isConvexError, isLostUse } from "./error-classes.ts";
-import { entryOf, nameIn, type ComponentEntry, type EntryModule } from "./component-calls.ts";
+import { entryOf, memberName, nameIn, type ComponentEntry, type EntryModule } from "./component-calls.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
 import { readsOfState, type State } from "./states.ts";
@@ -286,6 +286,7 @@ export class FileRewriter {
     this.freeze();
     this.componentExports();
     this.imports();
+    this.helperModules();
     // (The imports it removes are statements too.)
     this.separate(this.sf);
     if (!this.e.size) return null;
@@ -1264,7 +1265,7 @@ export class FileRewriter {
     const out: ts.Node[] = [];
     const visit = (n: ts.Node): void => {
       if (ts.isImportDeclaration(n)) return;
-      if (ts.isIdentifier(n) && n.text === name.text && this.names(n, s) && !this.e.consumed(n.getStart(this.sf), n.end)) {
+      if (ts.isIdentifier(n) && n !== name && n.text === name.text && this.names(n, s) && !this.e.consumed(n.getStart(this.sf), n.end)) {
         const p = n.parent;
         out.push((ts.isPropertyAccessExpression(p) && p.expression === n) || (ts.isQualifiedName(p) && p.left === n) ? p : n);
       }
@@ -1355,6 +1356,70 @@ export class FileRewriter {
     }
   }
 
+  /** What is used of a whole module by its name, and no edit replaced: `H.getAll`, `H["getAll"]`, `const { getAll } = H`. No `name`: all of it goes on. */
+  private takenOf(name: ts.Identifier, seen = new Set<ts.Node>()): Taken[] {
+    if (seen.has(name)) return [];
+    seen.add(name);
+    return this.usesLeft(name).flatMap((x) => (ts.isPropertyAccessExpression(x) ? [{ at: x, name: x.name.text }] : ts.isQualifiedName(x) ? [{ at: x, name: x.right.text }] : this.takenFrom(x as ts.Expression, seen)));
+  }
+  /** The same of an expression that is the whole module: `H`, `require("…")`, `await import("…")`. */
+  private takenFrom(x: ts.Expression, seen: Set<ts.Node>): Taken[] {
+    const e = outerOf(x);
+    const p = e.parent;
+    if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === e) return [{ at: p, name: memberName(p) }];
+    if (!ts.isVariableDeclaration(p) || p.initializer !== e) return [{ at: x }];
+    if (ts.isObjectBindingPattern(p.name)) return p.name.elements.map((y) => ({ at: y, name: y.dotDotDotToken ? undefined : keyOf(y.propertyName ?? (ts.isIdentifier(y.name) ? y.name : undefined)) }));
+    const isExported = ts.isVariableStatement(p.parent.parent) && !!p.parent.parent.modifiers?.some((y) => y.kind === ts.SyntaxKind.ExportKeyword);
+    return [...(isExported ? [{ at: p.name }] : []), ...(ts.isIdentifier(p.name) ? this.takenOf(p.name, seen) : [])];
+  }
+  /** An item for each member of convex-helpers that is still used. */
+  private sayHelpers(all: readonly Taken[], m: string, how = ""): void {
+    const said = new Set<string>();
+    for (const { at, name } of all) {
+      const text = ts.isImportSpecifier(at) || ts.isExportSpecifier(at) || ts.isBindingElement(at) || ts.isImportTypeNode(at) ? (name ?? this.text(at)) : norm(at, 60);
+      if (said.has(text)) continue;
+      said.add(text);
+      this.find(at, "manual", "convex-helpers", `convex-helpers \`${text}\` (${m}): no automatic port. ${name === undefined ? "It goes on whole from here, and what is read of it there is not known: name each member where it is used." : helperHint(name)}${how}`);
+    }
+  }
+  /** convex-helpers where no `import … from` names it: `import H = require("…")`, `export … from "…"`, `require("…")`, `import("…")`, `import("…").T`. */
+  private helperModules(): void {
+    const isIt = (e: ts.Node | undefined): e is ts.StringLiteralLike => !!e && ts.isStringLiteralLike(e) && /^convex-helpers(\/|$)/.test(e.text);
+    const visit = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n) || this.e.consumed(n.getStart(this.sf), n.end)) return;
+      if (ts.isImportEqualsDeclaration(n)) {
+        const m = ts.isExternalModuleReference(n.moduleReference) ? n.moduleReference.expression : undefined;
+        if (!isIt(m)) return;
+        const isExported = !!n.modifiers?.some((y) => y.kind === ts.SyntaxKind.ExportKeyword);
+        const left = [...(isExported ? [{ at: n.name }] : []), ...this.takenOf(n.name)];
+        if (left.length) this.sayHelpers(left, m.text);
+        else this.deleteLine(n);
+        return;
+      }
+      if (ts.isExportDeclaration(n) && isIt(n.moduleSpecifier)) {
+        const again = " This file exports it again: delete that once no code reads it.";
+        const names = n.exportClause && ts.isNamedExports(n.exportClause) ? n.exportClause.elements.map((y) => ({ at: y, name: (y.propertyName ?? y.name).text })) : [{ at: n }];
+        return this.sayHelpers(names, n.moduleSpecifier.text, again);
+      }
+      if (ts.isImportTypeNode(n) && ts.isLiteralTypeNode(n.argument) && isIt(n.argument.literal)) {
+        let of = n.qualifier;
+        while (of && ts.isQualifiedName(of)) of = of.left;
+        this.sayHelpers([{ at: n, name: of?.text }], n.argument.literal.text);
+      }
+      if (ts.isCallExpression(n) && isIt(n.arguments[0])) {
+        const isImport = n.expression.kind === ts.SyntaxKind.ImportKeyword;
+        const p = outerOf(n).parent;
+        if (isImport || (ts.isIdentifier(n.expression) && n.expression.text === "require")) {
+          const all = !isImport ? this.takenFrom(n, new Set()) : ts.isAwaitExpression(p) ? this.takenFrom(p, new Set()) : [];
+          // (One that is loaded, and of which nothing is seen to be read, is said too.)
+          this.sayHelpers(all.length ? all : [{ at: n }], n.arguments[0].text);
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(this.sf);
+  }
+
   private imports(): void {
     const sf = this.sf;
     const decls = sf.statements.filter(ts.isImportDeclaration);
@@ -1433,14 +1498,15 @@ export class FileRewriter {
       }
       if (m === "convex-helpers" || m.startsWith("convex-helpers/")) {
         // (`import * as helpers`: what it is still used for.)
-        const whole = clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings) ? clause.namedBindings.name : clause?.name;
-        const left = whole ? this.usesLeft(whole) : [];
+        const wholes = [clause?.name, clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings) ? clause.namedBindings.name : undefined].filter((x) => x !== undefined);
+        const left = wholes.flatMap((x) => this.takenOf(x));
+        this.sayHelpers(left, m);
         if (left.length) {
-          for (const x of new Map(left.map((y) => [this.text(y), y])).values()) this.find(x, "manual", "convex-helpers", `convex-helpers \`${this.text(x)}\` (${m}): no automatic port. ${helperHint(ts.isPropertyAccessExpression(x) || ts.isQualifiedName(x) ? (ts.isQualifiedName(x) ? x.right : x.name).text : "")}`);
+          for (const s of specs) if (used(s) && !this.replaced(s.node)) this.sayHelpers([{ at: s.node, name: s.imported }], m);
           continue;
         }
         const rest = specs.filter((s) => used(s) && !this.replaced(s.node));
-        for (const s of rest) this.find(s.node, "manual", "convex-helpers", `convex-helpers \`${s.imported}\` (${m}): no automatic port. ${helperHint(s.imported)}`);
+        this.sayHelpers(rest.map((s) => ({ at: s.node, name: s.imported })), m);
         if (rest.length === specs.length && specs.length) continue;
         if (rest.length) keep.set(d, rest);
         else replaced.push(d);
@@ -1605,6 +1671,11 @@ function streamHint(name: string): string {
   return "";
 }
 
+/** What is used of a module, by its name there. */
+interface Taken {
+  at: ts.Node;
+  name?: string | undefined;
+}
 function helperHint(name: string): string {
   if (name === "Triggers") return "Ember has triggers natively: ember/triggers.ts with defineTriggers (contracts.md \"Triggers\").";
   if (/^custom(Query|Mutation|Action|Ctx)$/.test(name)) return "Use builder.use(...) middlewares (docs/design/dx.md §3.8).";
