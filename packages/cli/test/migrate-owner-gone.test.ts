@@ -3,83 +3,9 @@
 // load, and answers `null` where one fails; its mutations fire triggers, have an `onSuccess`, and write after that run has ended; and
 // another file has a `Proxy` of the database. Each app runs as it was written, under convex and convex-helpers, and converted.
 import { describe, expect, it } from "vitest";
-import { answered, app, holes } from "./migrate-app.ts";
+import { app, holes } from "./migrate-app.ts";
+import { all, BUILDER, FACTORY, FILL, HEAD, run, SCHEMA, SIGNED, twice } from "./owner-gone-app.ts";
 
-const SCHEMA = `import { defineSchema, defineTable } from "convex/server";
-import { v } from "convex/values";
-export default defineSchema({ docs: defineTable({ body: v.string(), depth: v.optional(v.number()), next: v.optional(v.id("docs")) }), audit: defineTable({ by: v.string() }) });
-`;
-/** A database whose `insert` says who wrote: the rest is what the one that it is over has. */
-const SIGNED = `import type { MutationCtx } from "./_generated/server";
-type Db = MutationCtx["db"];
-export function signed(db: Db, by: string): Db {
-  const insert = (async (table: "audit", row: { by: string }) => await db.insert(table, { by: row.by + " of " + by })) as Db["insert"];
-  return new Proxy(db, {
-    get(target, key) {
-      if (key === "insert") return insert;
-      const has: unknown = Reflect.get(target, key, target);
-      return typeof has === "function" ? has.bind(target) : has;
-    },
-  });
-}
-`;
-const HEAD = `import { stream } from "convex-helpers/server/stream";
-import { customMutation } from "convex-helpers/server/customFunctions";
-import { type Change, Triggers } from "convex-helpers/server/triggers";
-import { v } from "convex/values";
-import type { DataModel, Doc, Id, TableNames } from "./_generated/dataModel";
-import { action, mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
-import schema from "./schema";
-import { signed } from "./signed";
-type Any = QueryCtx | MutationCtx;
-`;
-/** Fires a trigger for each barrel, and writes to one once the handler is done. */
-const BUILDER = `const triggers = new Triggers<DataModel, MutationCtx>();
-async function noted<T extends TableNames>(ctx: MutationCtx, change: Change<any, DataModel, T>) {
-  const row = change.newDoc ?? change.oldDoc;
-  await ctx.db.insert("audit", { by: change.operation + " " + String((row as { body?: string } | null)?.body) });
-}
-triggers.register("docs", async (ctx, change) => { await noted(ctx, change); });
-const noting = customMutation(mutation, { args: {}, input: async (ctx) => { const own = triggers.wrapDB(ctx); return { ctx: own, args: {}, onSuccess: async () => { for (const d of await ctx.db.query("docs").collect()) await own.db.patch(d._id, { depth: 9 }); } }; } });
-`;
-const FACTORY = `type Cellar = { min: number };
-type Memo = { ripe: Map<string, Promise<boolean>> };
-const newMemo = (): Memo => ({ ripe: new Map() });
-/** What may be anything, by its type: that Proxy too. */
-const HOUSE = JSON.parse('{"least":0}');
-async function taste(ctx: Any, cellar: Cellar, id: Id<"docs">): Promise<boolean> {
-  const barrel = await ctx.db.get(id);
-  if (!barrel?.next) throw new Error("no barrel after it");
-  const next = await ctx.db.get(barrel.next);
-  if (!next) throw new Error("the next one is gone");
-  return (next.depth ?? 0) > cellar.min + HOUSE.least;
-}
-function tasted(ctx: Any, cellar: Cellar, memo: Memo, id: Id<"docs">): Promise<boolean> {
-  const hit = memo.ripe.get(id);
-  if (hit) return hit;
-  const p = taste(ctx, cellar, id);
-  memo.ripe.set(id, p);
-  return p;
-}
-async function bothRipe(ctx: Any, cellar: Cellar, memo: Memo, id: Id<"docs">): Promise<boolean> {
-  const barrel = await ctx.db.get(id);
-  const two = barrel?.next ? [id, barrel.next] : [id];
-  return (await Promise.all(two.map((x) => tasted(ctx, cellar, memo, x)))).every((x) => x);
-}
-function palateOf(ctx: Any, cellar: Cellar) {
-  const memo = newMemo();
-  return { ripe: async (id: Id<"docs">): Promise<boolean | null> => { return await bothRipe(ctx, cellar, memo, id).catch(() => null); } };
-}
-type Palate = ReturnType<typeof palateOf>;
-async function labelOf(ctx: Any, cellar: Cellar, id: Id<"docs">, given: { palate?: Palate } = {}): Promise<string> {
-  const palate = given.palate ?? palateOf(ctx, cellar);
-  const [one, two] = await eachOf([id, id], palate.ripe);
-  return String(one) + String(two);
-}
-async function eachOf<T, R>(of: readonly T[], f: (x: T) => Promise<R>): Promise<R[]> { return await Promise.all(of.map((x) => f(x))); }
-`;
-/** Three barrels, each before the next; the last is before none. */
-const FILL = `const third = await ctx.db.insert("docs", { body: "c", depth: 3 }); const second = await ctx.db.insert("docs", { body: "b", depth: 2, next: third }); const first = await ctx.db.insert("docs", { body: "a", depth: 1, next: second }); const all = [first, second, third, args.id];`;
 const LABELS = `const says: string[] = []; for (const id of all) { says.push(await labelOf(ctx, { min: 1 }, id)); await ctx.db.patch(id, { depth: 7 }); } return says;`;
 const FUNCTIONS = `export const bottle = noting({ args: { id: v.id("docs") }, handler: async (ctx, args) => { ${FILL} ${LABELS} } });
 export const shown = query({ args: { id: v.id("docs") }, handler: async (ctx, args) => { const palate = palateOf(ctx, { min: 1 }); return [await palate.ripe(args.id), await labelOf(ctx, { min: 2 }, args.id, { palate }), await labelOf(ctx, { min: 0 }, args.id)]; } });
@@ -94,7 +20,6 @@ function roundOf(ctx: Any, cellar: Cellar) { const seen = newMemo(); return { vi
 async function away<T>(ctx: MutationCtx, id: Id<"docs">, work: () => Promise<T>): Promise<T> { const d = await ctx.db.get(id); if (d) await ctx.db.patch(id, { depth: 0 }); try { const out = await work(); if (d) await ctx.db.patch(id, { next: id }); return out; } finally { if (d) await ctx.db.patch(id, { depth: 3 }); } }
 `;
 /** Other ways to have such an object, and to hand it on: each says what it is of all that are given. */
-const all = (says: string) => `handler: async (ctx, args) => { ${FILL} const says: unknown[] = []; for (const id of all) { says.push(${says}); await ctx.db.patch(id, { depth: 7 }); } return says; }`;
 const FORMS: Record<string, string> = {
   "two caches, and the time of the run as a default": `function agedOf(ctx: Any, cellar: Cellar, at = Date.now()) {
   const memo = newMemo();
@@ -187,9 +112,6 @@ export const own = query({ args: { id: v.id("docs") }, handler: async (ctx, args
 const AGAIN = `async function again(ctx: MutationCtx, memo: Memo) { const says: string[] = []; for (const d of await ctx.db.query("docs").collect()) { await ctx.db.patch(d._id, { next: d._id, depth: 9 }); try { says.push(String(await tasted(ctx, { min: 1 }, memo, d._id))); } catch { says.push("none"); } } await ctx.db.insert("audit", { by: says.join() }); }
 const sharing = customMutation(mutation, { args: {}, input: async (ctx) => { const memo = newMemo(); return { ctx: { memo }, args: {}, onSuccess: async () => { await again(ctx, memo); } }; } });
 `;
-/** What a mutation answers that asks, writes what the failed load reads, and asks again. */
-const twice = (first: string, second: string, own = "") => `mutation({ args: { id: v.id("docs") }, handler: async (ctx, args) => { ${own} const says: unknown[] = [${first}]; await ctx.db.patch(args.id, { next: args.id, depth: 9 }); says.push(${second}); return says; } });
-`;
 /** What keeps its item: the object, or its cache, is asked again when what it reads has changed. A hook closes its builder. */
 const HELD: Record<string, string> = {
   "the hook asks the cache itself": `${AGAIN}export const o = sharing({ args: { id: v.id("docs") }, handler: async (ctx, args) => { try { return await bothRipe(ctx, { min: 1 }, ctx.memo, args.id); } catch { return null; } } });
@@ -237,18 +159,9 @@ const PROXIES: Record<string, string> = {
   "it is made by `Object.create`": "return Object.create(db, { least: { get: () => insert } }) as Db;",
 };
 let n = 0;
-const run = async (b: string, files: Record<string, string> = {}, calls: ReadonlyArray<{ fn: string; kind: "query" | "mutation" | "action" }> = CALLS) => {
-  const a = await app(`owner-gone-${++n}`, b, { "schema.ts": SCHEMA, "signed.ts": SIGNED, ...files });
-  const out = await answered(a, calls);
-  // (An id is another one there.)
-  const text = (rows: unknown) => JSON.stringify(rows).replace(/"docs[|_]\w+"/g, '"id"');
-  for (const x of Object.values(out)) if (x.wrote && text(x.wrote.want) === text(x.wrote.have)) delete x.wrote;
-  return { a, out, isAsync: (fn: string) => new RegExp(`${fn} = \\w+\\(\\{[^\\n]*handler: async`).test(a.text) };
-};
-
 describe("a caught failure of a load whose cache is gone by then", () => {
   it("in a whole app: converts, and answers and writes the same", async () => {
-    const { a, out, isAsync } = await run(HEAD + BUILDER + FACTORY + FUNCTIONS);
+    const { a, out, isAsync } = await run(HEAD + BUILDER + FACTORY + FUNCTIONS, {}, CALLS);
     expect(holes(out)).toEqual({});
     expect(["bottle", "shown"].map(isAsync)).toEqual([false, false]);
     expect([out.bottle, out.shown].map((x) => x!.converted)).toEqual([out.bottle, out.shown].map((x) => x!.original));
@@ -288,7 +201,7 @@ export const o = mutation({ args: { id: v.id("docs") }, handler: async (ctx, arg
   }, 60_000);
   // (What may be anything may be that one. Its database is not one that `bottle` has.)
   it.each(Object.entries(PROXIES).map(([name, code]) => ({ name, code })))("not beside a `Proxy` or the like of which more is to be known: $name", async ({ code }) => {
-    const a = await app(`owner-gone-${++n}`, HEAD + BUILDER + FACTORY + FUNCTIONS, { "schema.ts": SCHEMA, "signed.ts": SIGNED.replace(/return new Proxy[^]*?\n {2}\}\);/, () => code) });
+    const a = await app(`owner-gone-proxy-${++n}`, HEAD + BUILDER + FACTORY + FUNCTIONS, { "schema.ts": SCHEMA, "signed.ts": SIGNED.replace(/return new Proxy[^]*?\n {2}\}\);/, () => code) });
     expect(a.text).toMatch(/bottle = \w+\(\{[^\n]*handler: async/);
     expect(a.r.findings.filter((f) => f.message.startsWith("tasted stays async")).map((f) => f.message)).toEqual([expect.stringContaining("HOUSE.least")]);
   }, 60_000);

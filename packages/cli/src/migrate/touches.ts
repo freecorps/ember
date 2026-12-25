@@ -13,7 +13,7 @@
 // no case of its own in `ownOf`, is `ALL`. So is each form that runs code without a call, where that code is not found by
 // the name it has in the app (`Written`): an accessor, a `toJSON`, an iterator, a method that another class or object has too.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, keyOf, LOGICAL, outerOf, skipOuter, usesArguments, writeOf, paramsOf } from "./analyze.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, isGiven as isThere, keyOf, LOGICAL, outerOf, skipOuter, usesArguments, writeOf, paramsOf } from "./analyze.ts";
 import { dbArgs, dbTable, dbTables } from "./db-call.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 import { Knots } from "./knots.ts";
@@ -3201,6 +3201,16 @@ export class Database {
     // (`desk.seats()`, `RULES[kind](row)`, `const run = RUNS[name]; run(row)`, of an object that is followed from where it is written to here, and that nothing changes: no name says it)
     return this.byName(x) ?? this.returnedTo(x) ?? this.namedBy(x) ?? ((ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && this.a.mayBeOwn(x) ? this.a.callers.records.calledAt(x) : undefined);
   }
+  /** The same of what a call is given to run: one of several, or nothing (`isShort ? null : desk.seats`, `opts.seats ?? seatsOf`). */
+  private anyOf(e: ts.Expression): readonly FnNode[] | undefined {
+    const x = skipOuter(e);
+    if (x.kind === ts.SyntaxKind.NullKeyword || !isThere(x)) return [];
+    if (isFnNode(x)) return [x];
+    const isOr = ts.isBinaryExpression(x) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind);
+    if (!isOr && !ts.isConditionalExpression(x)) return this.targets(x);
+    const [one, two] = ts.isConditionalExpression(x) ? [this.anyOf(x.whenTrue), this.anyOf(x.whenFalse)] : [this.anyOf(x.left), this.anyOf(x.right)];
+    return one && two && [...new Set([...one, ...two])];
+  }
   /** `const cell = cellOf`: the function of which that `const` is another name, or a name of one. */
   private namedBy(x: ts.Expression, depth = 0): FnNode[] | undefined {
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
@@ -3465,7 +3475,7 @@ export class Database {
     if (ts.isCallExpression(x) && a.auth?.classify(x)?.k === "sync" && !(ts.isPropertyAccessExpression(callee) && callee.name.text === "setUserId")) return void own.reads.add("_auth");
     for (const e of x.arguments ?? []) {
       const f = isFnNode(skipOuter(e)) ? undefined : this.callbacks(e);
-      const all_ = f && this.targets(e);
+      const all_ = f && this.anyOf(e);
       if (all_) for (const g of all_) run(g, x); // (`ids.map(load)`, `rows.filter(R.isOpen)`)
       else if (f) all();
     }
