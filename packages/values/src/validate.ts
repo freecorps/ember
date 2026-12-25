@@ -11,6 +11,11 @@ export interface ValidateOptions {
    * they were) where the table-number map is not at hand, like the Worker or a client replica. The shard checks them.
    */
   acceptId?: (id: string) => boolean;
+  /**
+   * What a `v.blob()` is here: a reference, `{ id, size }`, in a document or in what a function returns. Without it, the
+   * content, a string or bytes: so a check of arguments refuses a reference also where nobody thought of it.
+   */
+  blobs?: "reference";
 }
 
 export const isPlainObject = (x: unknown): x is Record<string, unknown> => {
@@ -122,6 +127,10 @@ function compile(shape: Shape): Pred {
     }
     case "file":
       return (v) => typeof v === "string";
+    case "blob":
+      // A reference is `{ id, size }` and nothing else. (Every client bundle has this file: test/node/bundle.test.ts of ember-e2ee.)
+      return (v, options) =>
+        options.blobs ? isPlainObject(v) && typeof v.id === "string" && Number.isInteger(v.size) && (v.size as number) >= 0 && Object.keys(v).length === 2 : typeof v === "string" || v instanceof Uint8Array;
     case "number": {
       const c = shape.checks;
       if (!c) return (v) => typeof v === "number";
@@ -274,6 +283,8 @@ function check(shape: Shape, value: unknown, path: string, options: ValidateOpti
       return typeof value === "string" ? (shape.checks ? checkString(shape.checks, value, path) : undefined) : at(path, `Expected string, got ${describe(value)}`);
     case "file":
       return typeof value === "string" ? undefined : at(path, `Expected file id, got ${describe(value)}`);
+    case "blob":
+      return compiled(shape)(value, options) ? undefined : at(path, `Expected ${options.blobs ?? "blob"}, got ${describe(value)}`);
     case "number":
       return typeof value === "number" ? (shape.checks ? checkNumber(shape.checks, value, path) : undefined) : at(path, `Expected number, got ${describe(value)}`);
     case "int64":

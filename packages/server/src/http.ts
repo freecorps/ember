@@ -271,7 +271,7 @@ function typedRoute(r: AnyTypedRoute): HttpRoute {
       if (out instanceof Response) return out;
       const value = answerOf(out);
       if (returns) {
-        const rr = validate(returns, value);
+        const rr = validate(returns, value, { blobs: "reference" });
         if (!rr.ok) throw new HttpError(500, { code: "ValidationError", message: `Invalid return value of ${r.method} ${r.path}: ${rr.path}: ${rr.message}` });
       }
       return json(200, value);

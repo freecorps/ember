@@ -2,7 +2,7 @@
 // Pages by `_rowid` (every Ember table has it); schema tables are decoded to documents, internal tables (`_jobs`,
 // `_files`, ...) come back as raw rows. Index key BLOB columns are never returned.
 
-import { decodeRow, tableLayout } from "@freecorps/ember-server";
+import { BLOBS_NEW, decodeRow, IS_BLOB, tableLayout } from "@freecorps/ember-server";
 import type { SchemaManifest, SqlDriver, SqlValue } from "./engine-types.ts";
 
 export const BROWSE_MAX_LIMIT = 200;
@@ -37,6 +37,8 @@ function existing(driver: SqlDriver): Set<string> {
  */
 export function browse(driver: SqlDriver, manifest: SchemaManifest, table: string | null, cursor: string | null, limit = BROWSE_DEFAULT_LIMIT, opts: { jobs?: "open" | "done"; elsewhere?: (table: string) => boolean } = {}): BrowseResult {
   const have = existing(driver);
+  // The body of a `v.blob()` field has a row in `_files` and is no file (docs/design/blob-fields.md). Only a shard with bodies pays for the filter.
+  const files = have.has(BLOBS_NEW) ? ` AND NOT (${IS_BLOB})` : "";
   if (table === null) {
     const tables: TableInfo[] = [];
     for (const name of Object.keys(manifest.tables).sort()) {
@@ -44,7 +46,7 @@ export function browse(driver: SqlDriver, manifest: SchemaManifest, table: strin
       tables.push({ name, kind: "schema", rows: Number(driver.exec(`SELECT COUNT(*) AS n FROM ${q(name)}`).rows[0]?.n ?? 0) });
     }
     for (const name of BROWSABLE_INTERNAL) {
-      if (have.has(name)) tables.push({ name, kind: "internal", rows: Number(driver.exec(`SELECT COUNT(*) AS n FROM ${q(name)}`).rows[0]?.n ?? 0) });
+      if (have.has(name)) tables.push({ name, kind: "internal", rows: Number(driver.exec(`SELECT COUNT(*) AS n FROM ${q(name)} WHERE 1${name === "_files" ? files : ""}`).rows[0]?.n ?? 0) });
     }
     return { ok: true, tables };
   }
@@ -56,7 +58,7 @@ export function browse(driver: SqlDriver, manifest: SchemaManifest, table: strin
   if (!Number.isSafeInteger(after) || after < 0) return { ok: false, error: { code: "bad_cursor", message: "invalid cursor" } };
   // `_rowid` on schema tables; SQLite's implicit rowid on the internal ones.
   const key = t ? "_rowid" : "rowid";
-  const filter = table === "_jobs" && opts.jobs ? ` AND state ${opts.jobs === "open" ? "NOT IN ('success', 'canceled')" : "IN ('success', 'failed', 'canceled')"}` : "";
+  const filter = table === "_jobs" && opts.jobs ? ` AND state ${opts.jobs === "open" ? "NOT IN ('success', 'canceled')" : "IN ('success', 'failed', 'canceled')"}` : table === "_files" ? files : "";
   // The first page has no lower bound: a compact row can sit at `_rowid` 0 (an `insert(t, doc, { id })` id at µs 0).
   const first = cursor === null || cursor === "";
   const res = first

@@ -60,9 +60,9 @@ export function storedDocValidator(table: string, document: ObjectShape): Generi
   return withSystemFields(table, validatorFromShape(document));
 }
 
-/** Convex's JSON form of a validator (`documentType` of `export()`). `file` is Ember's `v.file()`. */
+/** Convex's JSON form of a validator (`documentType` of `export()`). `file` and `blob` are Ember's `v.file()` and `v.blob()`. */
 export type ValidatorJSON =
-  | { type: "null" | "number" | "bigint" | "boolean" | "string" | "bytes" | "any" | "file" }
+  | { type: "null" | "number" | "bigint" | "boolean" | "string" | "bytes" | "any" | "file" | "blob" }
   | { type: "literal"; value: string | number | boolean | { $integer: string } }
   | { type: "id"; tableName: string }
   | { type: "array"; value: ValidatorJSON }
