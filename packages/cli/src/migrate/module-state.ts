@@ -11,7 +11,7 @@
 // refused for a use that cannot be followed: its objects and lists are frozen as its module has loaded (`deepFreeze` of
 // @freecorps/ember-server), so a write that was not seen throws (`caught`: where a `try` has what it throws, which has an item of its own).
 import ts from "typescript";
-import { inType, isAsync, isFnNode, keyOf, LOGICAL, LOGICAL_ASSIGN, paramsOf, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { inType, isAsync, isFnNode, keyOf, LOGICAL, LOGICAL_ASSIGN, norm, paramsOf, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { isNull, outer, SAME } from "./held.ts";
 import { isTest } from "./references.ts";
 
@@ -28,6 +28,9 @@ export interface State {
   caught?: ts.Node | undefined;
   /** What a function that makes it writes into what a package answered: a write that a copy of the answer would take. */
   copy?: ts.Node | undefined;
+  /** What it keeps is a Promise that this starts in a call (`startsPromise`); and how to keep what it gives, where that may be kept. */
+  promise?: ts.Node | undefined;
+  awaited?: string | undefined;
 }
 /** `by`: the function that got the value by a parameter, or as its `this`: what it gives back is said, for its call to follow. `load`: one that runs as the module loads. */
 interface Home {
@@ -202,10 +205,16 @@ export class ModuleState {
     return !isMember(m) || m.expression !== x || nameOf(m) === undefined || isTarget(m);
   }
   private ofDeclared(d: ts.NamedDeclaration, f: FnNode | undefined): State | undefined {
-    const name = d.name!.getText();
     if (ts.isFunctionDeclaration(d) && !d.body) return undefined;
     const named = this.refsTo(d);
-    const refs = named.filter((r) => !this.isForTests(r));
+    const all = this.stateOf(d, f, named, false);
+    // (What tests alone do is left out only where it is in the way: a table that they read is frozen as any other.)
+    const refs = all && !all.freeze ? named.filter((r) => !this.isForTests(r)) : named;
+    return refs.length === named.length ? all : this.stateOf(d, f, refs, true);
+  }
+  /** `isLess`: `refs` are not all: those that tests alone reach may write to it. */
+  private stateOf(d: ts.NamedDeclaration, f: FnNode | undefined, refs: readonly ts.Expression[], isLess: boolean): State | undefined {
+    const name = d.name!.getText();
     const home: Home = { load: f };
     // (A local variable: it outlives the call that made it only in a function that is made there.)
     if (f && refs.every((r) => this.homeOf(r) === this.homeOf(d))) return undefined;
@@ -228,17 +237,20 @@ export class ModuleState {
     this.intoPackages = undefined;
     if (this.isMemo(d, init, refs)) return undefined;
     const copy = this.intoPackages;
-    if (this.isKeyOfEnv(d, init, refs)) return undefined;
+    const key = this.keyOfEnv(d, init, refs);
+    if (key) return key === "value" ? undefined : at(outer(refs.find((r) => isTarget(r))!).parent, { promise: key, awaited: `${ts.isPropertyAssignment(key.parent) ? `${key.parent.name.getText()}: ` : ""}await ${norm(key, 40)}` });
     const written = refs.filter((r) => isTarget(r) && !this.isAtLoad(r, home));
     const once = written.length ? this.madeOnce(d, refs) : undefined;
     if (written.length && !once) return at(outer(written[0]!).parent, { copy });
+    const promise = once && this.startsPromise(this.filledIn(fnOf(refs[0]!)!, refs)!);
+    if (promise) return at(outer(written[0]!).parent, { promise });
     home.isPackages = !!from && this.isPackages(from);
     if ((from && home.isPackages && this.isConvex(from)) || (ts.getCombinedModifierFlags(v as ts.Declaration) & ts.ModifierFlags.Ambient && !this.isOf(refs[0] ?? (d.name as ts.Expression), "language"))) return at(refs.map((r) => this.keptBy(r, home) ?? this.writtenIn(r, home)).find((x) => x));
     if (this.isPlain(d.name as ts.Expression, "") || (from && this.isVar(from))) return undefined;
     const q = this.firstOf(once ?? refs, home, d);
     const use = q.write ?? q.use ?? (whole.length ? whole[0]!.parent : undefined);
     // (Frozen, it would throw where the tests change it.)
-    if (!use || q.write || f || once || named.length > refs.length || !isConstant(d) || ![...q.loads].every((n) => this.isBeforeEnd(n, d.getSourceFile()) && this.isPutData(n))) return at(use);
+    if (!use || q.write || f || once || isLess || !isConstant(d) || ![...q.loads].every((n) => this.isBeforeEnd(n, d.getSourceFile()) && this.isPutData(n))) return at(use);
     // (What is in a map can be frozen, and the map cannot: nothing else may have it.)
     const isMap = init && ts.isNewExpression(init) && /^(Map|Set)$/.test(init.expression.getText()) && this.isGlobal(init.expression);
     const freeze = isMap ? !whole.length && !this.a.references.exposed(d) && refs.every((r) => this.isReadThere(r, q.loads)) && (init.arguments ?? []).every((y) => this.isData(y)) && `${name}: [...${name}]` : this.isDataOf(d as Declared) && name;
@@ -451,11 +463,12 @@ export class ModuleState {
     return KEYING.test(x.getText()) && (isSubtle || this.isGlobal(x));
   }
   /**
-   * `if (kept?.secret !== secret) kept = { secret, key: derive() };`, and then `kept.key`: a key of the platform that is made of a variable
+   * `if (kept?.secret !== secret) kept = { secret, key: await derive() };`, and then `kept.key`: a key of the platform that is made of a variable
    * of the environment alone, and kept with that. Who asks finds the one of the environment as it is, whoever asked first; and nothing
-   * can be written to a `CryptoKey`.
+   * can be written to a `CryptoKey`. "value" where it is waited for before it is kept (`key: await derive()`), or the Promise that is kept
+   * (`startsPromise`).
    */
-  private isKeyOfEnv(d: ts.NamedDeclaration, init: ts.Expression | undefined, refs: readonly ts.Expression[]): boolean {
+  private keyOfEnv(d: ts.NamedDeclaration, init: ts.Expression | undefined, refs: readonly ts.Expression[]): "value" | ts.Expression | false {
     if (!ts.isVariableDeclaration(d) || !ts.isIdentifier(d.name) || fnOf(d) || this.a.references.exposed(d) || (init && init.kind !== ts.SyntaxKind.NullKeyword && init.getText() !== "undefined")) return false;
     const [write, ...more] = refs.filter((x) => isTarget(x));
     const set = write && outer(write).parent;
@@ -478,6 +491,7 @@ export class ModuleState {
     const of = this.declared(asked.right);
     if (name === undefined || !of || !ts.isVariableDeclaration(of) || !ts.isIdentifier(of.name) || !(of.parent.flags & ts.NodeFlags.Const) || !of.initializer || fnOf(of) !== f || !this.isVar(of.initializer)) return false;
     const keys = new Set<string>();
+    let promise: ts.Expression | undefined;
     for (const p of made.properties) {
       const key = p.name && keyOf(p.name);
       const value = ts.isShorthandPropertyAssignment(p) ? p.name : ts.isPropertyAssignment(p) ? p.initializer : undefined;
@@ -486,8 +500,52 @@ export class ModuleState {
       // (`{ secret }`: the name there is that of the member too.)
       const d = ts.isShorthandPropertyAssignment(p) ? this.a.checker.getShorthandAssignmentValueSymbol(p)?.valueDeclaration : this.declared(value);
       if (key === name ? d !== of : !this.givesKey(value) || !this.isSteadyIn(value, set, of)) return false;
+      if (key !== name && !ts.isAwaitExpression(skipOuter(value))) promise ??= value;
     }
-    return keys.has(name) && refs.every((x) => x === write || (fnOf(x) === f && ((x.pos >= test.expression.pos && x.end <= test.expression.end) || (x.pos >= test.end && isMember(outer(x).parent) && read(outer(x).parent as Member) !== undefined && !isTarget(outer(x).parent as Member)))));
+    const isAll = keys.has(name) && refs.every((x) => x === write || (fnOf(x) === f && ((x.pos >= test.expression.pos && x.end <= test.expression.end) || (x.pos >= test.end && isMember(outer(x).parent) && read(outer(x).parent as Member) !== undefined && !isTarget(outer(x).parent as Member)))));
+    return isAll && (promise ?? "value");
+  }
+  /**
+   * The first call that may give a Promise as `e` is made, there or in the functions of the app that it calls. On Workers a Promise goes on
+   * only with the request that started it. Where that one answers before a `fetch` is done, or its context is aborted between two steps
+   * of WebCrypto, the Promise never settles, and nothing says so: each later request of the isolate that asks for it waits for good. The
+   * value does not have that (test/kept-promise.test.ts).
+   */
+  private startsPromise(e: ts.Node, seen = new Set<ts.Node>()): ts.Node | undefined {
+    const visit = (n: ts.Node): ts.Node | undefined => {
+      if (ts.isTypeNode(n)) return undefined;
+      // (A function that is made there runs then only where the language calls it, `all.map((x) => load(x))`, or it is called on the spot.)
+      if (n !== e && (isFnNode(n) || ts.isClassLike(n))) {
+        const c = outer(n as ts.Expression).parent;
+        const isRun = ts.isCallExpression(c) && (skipOuter(c.expression) === n || this.isGlobal(c.expression) || (ts.isPropertyAccessExpression(c.expression) && this.isOf(c.expression.expression, "language")));
+        if (!isRun) return undefined;
+      }
+      if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n)) {
+        const callee = ts.isTaggedTemplateExpression(n) ? n.tag : n.expression;
+        const of = ts.isNewExpression(n) ? undefined : this.a.functionOf(callee);
+        const t = this.a.checker.getTypeAtLocation(n);
+        // (Of a package that is not installed no type says what it gives, nor of a parameter: `f()`, with `f: () => T`. `new` gives no
+        // Promise but `new Promise`.)
+        const isUnknown = !of && !ts.isNewExpression(n) && !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable)) && !this.isGlobal(callee);
+        if (isUnknown || this.a.hasPromise(t)) return n;
+        for (const x of of ? [of] : ts.isNewExpression(n) ? this.madeWith(callee) : []) {
+          if (seen.has(x)) continue;
+          seen.add(x);
+          if (this.startsPromise(x, seen)) return n;
+        }
+      }
+      return ts.forEachChild(n, visit);
+    };
+    return visit(e);
+  }
+  /** What runs as an object of a class of the app is made: the constructors and the fields of it, and of those that it extends. */
+  private madeWith(callee: ts.Expression, seen: readonly ts.Node[] = []): ts.Node[] {
+    let d: ts.Node | undefined = this.a.declOf(callee);
+    if (d && ts.isVariableDeclaration(d) && d.initializer) d = skipOuter(d.initializer);
+    if (!d || !ts.isClassLike(d) || seen.includes(d) || !this.a.inProject(d as ts.Declaration)) return [];
+    const base = d.heritageClauses?.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+    const own = d.members.flatMap((m): ts.Node[] => (ts.isConstructorDeclaration(m) && m.body ? [m] : ts.isPropertyDeclaration(m) && !isStatic(m) && m.initializer ? [m.initializer] : []));
+    return [...own, ...(base ? this.madeWith(base, [...seen, d]) : [])];
   }
   /** Whether `e` is what `crypto.subtle.importKey(…)` or `deriveKey(…)` gives, by itself or by a function of the app. */
   private givesKey(e: ts.Expression, seen: readonly ts.Node[] = []): boolean {

@@ -88,9 +88,9 @@ describe("a key of the environment, kept with what it is made of", () => {
   interface Parts { type: string; derive: string; test: string; put: string; back: string; secret: string; args: string; given: string; more: string; use: string }
   const app = (p: Partial<Parts> = {}): Files => {
     const { type, derive, test, put, back, secret, args, given, more, use } = {
-      type: "{ secret: string; key: Promise<CryptoKey> } | null = null",
+      type: "{ secret: string; key: CryptoKey } | null = null",
       derive: 'const derive = async () => { const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret)); return await crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt"]); };',
-      test: "kept?.secret !== secret", put: "{ secret, key: derive() }", back: "return await kept.key;", secret: "env.BOOK_SECRET", args: "", given: "", more: "", use: "const key = await keyOf(GIVEN);", ...p };
+      test: "kept?.secret !== secret", put: "{ secret, key: await derive() }", back: "return kept.key;", secret: "env.BOOK_SECRET", args: "", given: "", more: "", use: "const key = await keyOf(GIVEN);", ...p };
     return { "b.ts": `import { env } from "./_generated/server";\n${Q}${more}
 let kept: ${type};
 async function keyOf(${args}): Promise<any> {
@@ -119,18 +119,85 @@ ${see("1")}` };
     "compared with something else": app({ args: "shelf: string", given: "text", test: "kept?.secret !== shelf" }),
     "asked only whether there is one": app({ args: "shelf: string", given: "text", secret: "shelf", test: "!kept" }),
     "kept with an argument": app({ args: "shelf: string", given: "text", secret: "shelf" }),
-    "what it is compared with is another variable": app({ put: "{ secret: env.OTHER_SECRET!, key: derive() }" }),
-    "one more thing of the call beside it": app({ type: "{ secret: string; by: string; key: Promise<CryptoKey> } | null = null", args: "shelf: string", given: "text", put: "{ secret, by: shelf, key: derive() }" }),
-    "bytes, which who gets them may write to": app({ type: "{ secret: string; key: Promise<any> } | null = null", derive: "const derive = async () => new Uint8Array(await crypto.subtle.digest(\"SHA-256\", new TextEncoder().encode(secret)));" }),
+    "what it is compared with is another variable": app({ put: "{ secret: env.OTHER_SECRET!, key: await derive() }" }),
+    "one more thing of the call beside it": app({ type: "{ secret: string; by: string; key: CryptoKey } | null = null", args: "shelf: string", given: "text", put: "{ secret, by: shelf, key: await derive() }" }),
+    "bytes, which who gets them may write to": app({ type: "{ secret: string; key: any } | null = null", derive: "const derive = async () => new Uint8Array(await crypto.subtle.digest(\"SHA-256\", new TextEncoder().encode(secret)));" }),
     "a key that is drawn": app({ derive: 'const derive = async () => await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt"]) as CryptoKey;' }),
     "a salt that is drawn": app({ derive: importOf("salt", "const salt = crypto.getRandomValues(new Uint8Array(32));") }),
     "a time in it": app({ derive: importOf("new TextEncoder().encode(secret + Date.now())") }),
     "a package's function in it": app({ more: 'import { stretch } from "guards";', derive: importOf("stretch(secret)") }),
     "it is given out whole": app({ back: "return kept;" }),
     "it is given out by a second function": app({ more: "export const peek = action({ args: {}, handler: async () => kept?.secret });" }),
-    "a second write": app({ more: "export const forget = action({ args: {}, handler: async (_ctx, { to }: { to: string }) => { kept = { secret: to, key: Promise.reject(new Error(to)) }; } });" }),
-    "a member that is written": app({ args: "shelf: string", given: "text", back: "const was = kept.key; kept.key = Promise.resolve(shelf as any); return await was;" }),
+    "a second write": app({ more: "export const forget = action({ args: {}, handler: async (_ctx, { to }: { to: string }) => { kept = { secret: to, key: to as any }; } });" }),
+    "a member that is written": app({ args: "shelf: string", given: "text", back: "const was = kept.key; kept.key = shelf as any; return was;" }),
     "a member that is written in a query": app({ more: "export const swap = query({ args: {}, handler: async (_ctx: QueryCtx, { to }: { to: string }) => { if (kept) kept.secret = to; return 1; } });" }),
+  });
+});
+
+describe("a constant table, of which a call gets a copy of an entry", () => {
+  const COPIES = { rest: "const { source: _source, ...rates } = entry; return rates;", spread: "return { ...entry };", assign: "return Object.assign({}, entry);", clone: "return structuredClone(entry);" };
+  const app = (copy: string, use = "rates", more = ""): Files => ({ "a.ts": `${Q}interface Band { min: number }
+type Rates = { day: number; week: number; bands?: readonly Band[] };
+type Listed = Rates & { source: string };
+function boat(day: number, bands?: readonly Band[]): Listed { return { day, week: day * 5, source: "https://boats.test", ...(bands ? { bands } : {}) }; }
+const RATES: Record<string, Listed> = { "boat:small": boat(1), "boat:large": boat(3, [{ min: 4 }, { min: 2 }]) };
+export function ratesOf(kind: string, size: string): Rates | null { const entry = RATES[\`\${kind}:\${size}\`]; if (!entry) return null; ${copy} }
+const seen = (rates: Rates): unknown => { ${use === "rates" ? "" : use} return [rates.day, (rates.bands ?? []).map((b) => b.min)]; };
+${more}
+${see('seen(ratesOf("boat", "large")!), seen(ratesOf("boat", "large")!), ratesOf("boat", "none")')}` });
+  const each = (use: string, of: readonly (keyof typeof COPIES)[] = ["rest", "spread", "assign", "clone"]): Rows => Object.fromEntries(of.map((k) => [`by ${k}`, app(COPIES[k], use)]));
+  const good: Rows = {};
+  for (const [name, use] of Object.entries({ "that is read": "rates", "a field of which is written": "rates.day += 1; delete rates.bands;" })) for (const [k, files] of Object.entries(each(use))) good[`${name}, ${k}`] = files;
+  for (const [name, use] of Object.entries({ "written through": "(rates.bands as Band[])[0]!.min += 1;", "a list of which is sorted": "(rates.bands as Band[]).sort((a, b) => a.min - b.min);" })) for (const [k, files] of Object.entries(each(use, ["clone"]))) good[`${name}, ${k}`] = files;
+  converts(good);
+  it.each(Object.entries(good))("answers the same: %s", async (_name, files) => expect(await onEmber({ ...files, ...migrateFiles(files).outputs })).toEqual(await onConvex(files)));
+  describe("written through", () => stays(each("(rates.bands as Band[])[0]!.min += 1;", ["rest", "spread", "assign"])));
+  describe("a list of which is sorted", () => stays(each("(rates.bands as Band[]).sort((a, b) => a.min - b.min);", ["rest", "spread", "assign"])));
+  stays({ "the entry itself, written": app("entry.day += 1; return entry;") });
+
+  // A use that cannot be followed: the table is frozen, whatever tests do but write to it.
+  const HAND = 'import { hand } from "guards";\nexport const act = action({ args: {}, handler: async () => hand(ratesOf("boat", "small")) });\n';
+  it.each(Object.entries({ "no test reads it": "", "a test lists it": "export const namesForTests = () => Object.keys(RATES);", "a test gets it whole": "export const allForTests = () => RATES;" }))("is frozen when not every use is known, and %s", (_name, more) => {
+    const all = migrateFiles(app(COPIES.rest, "rates", HAND + more)).findings;
+    expect(all.filter((f) => f.severity === "manual")).toEqual([]);
+    expect(all.map((f) => f.code)).toContain("frozen-constant");
+  });
+  stays({ "it is not known, and a test writes to it: frozen, it would throw there": app(COPIES.rest, "rates", HAND + "export function setRateForTests(k: string, day: number) { RATES[k]!.day = day; }") });
+});
+
+describe("a Promise that a call starts, and a later one would wait for (kept-promise.test.ts)", () => {
+  const LOAD = 'const load = async (at: string): Promise<number> => (await fetch(at)).status;\n';
+  const app = (kept: string, use = "await get()"): Files => ({ "b.ts": `import { env } from "./_generated/server";\n${Q}${LOAD}${kept}\nexport const ask = action({ args: {}, handler: async () => { const x: any = ${use}; return !!x; } });\n${see("1")}` });
+  const once = (value: string, before = "") => app(`${before}\nlet kept: any;\nconst get = () => (kept ??= ${value});`);
+  const KEY = "async function get() { const secret = env.BOOK_SECRET; if (!secret) throw new Error(\"no secret\"); if (kept?.secret !== secret) { const derive = async () => await crypto.subtle.importKey(\"raw\", new TextEncoder().encode(secret), \"AES-GCM\", false, [\"encrypt\"]); kept = { secret, key: PUT }; } return await kept.key; }";
+  const starts = (rows: Rows) => it.each(Object.entries(rows))("%s", (_name, files) => expect(kept(files)).toEqual([expect.stringMatching(/^manual: `(Shop\.)?kept` keeps the Promise of `.* after the call that starts it: a request that ends early leaves every later one that awaits it waiting for ever/)]));
+  starts({
+    "a load, made once": once('load("https://books.test")'),
+    "the same, by an `if`": app('let kept: Promise<number> | undefined;\nfunction get() { if (!kept) kept = load("https://books.test"); return kept; }'),
+    "a key, made once": once('crypto.subtle.importKey("raw", new Uint8Array(32), "AES-GCM", false, ["encrypt"])'),
+    "a module that is imported": once('import("guards")'),
+    "in an object": once('{ shelf: load("https://books.test") }'),
+    "in a list": once('["https://a.test"].map((at) => load(at))'),
+    "a static field": app('class Shop { static kept: Promise<number> | undefined; static get() { return (Shop.kept ??= load("https://books.test")); } }', "await Shop.get()"),
+    "which a function of the app keeps in what it gives": once("open()", 'function open() { const ready = load("https://books.test"); return { status: async () => await ready }; }'),
+    "in the constructor of a class of the app": once("new Shop()", 'class Shop { ready: Promise<number>; constructor() { this.ready = load("https://books.test"); } }'),
+    "in a field of the class that it extends": once("new Shop()", 'class Base { ready = load("https://books.test"); }\nclass Shop extends Base { n = 1; }'),
+    "by a function that is given": once("hold(() => load(\"https://books.test\") as unknown)", "const hold = <T>(f: () => T) => ({ value: f() });"),
+    "of a package that no type speaks of": once("connect(env.BOOKS_URL)", 'import { connect } from "guards";'),
+    "a key of the environment": app(`let kept: { secret: string; key: Promise<CryptoKey> } | null = null;\n${KEY.replace("PUT", "derive()")}`),
+  });
+  // (Who awaits it is async for that alone, and is not told of the constant.)
+  it("has its item once, at the declaration, with the form that works", () => {
+    const all = migrateFiles(app('let kept: Promise<number> | undefined;\nexport const get = () => (kept ??= load("https://books.test"));\nexport const two = query({ args: {}, handler: async () => await get() });')).findings.map((f) => f.message);
+    expect(all.filter((m) => m.includes("`kept`"))).toEqual([expect.stringMatching(/Start it in each call that needs it: `await load\("https:\/\/books\.test"\)`$/)]);
+    expect(kept(app(`let kept: { secret: string; key: Promise<CryptoKey> } | null = null;\n${KEY.replace("PUT", "derive()")}`))[0]).toMatch(/Keep what it gives, in an `async` function: `key: await derive\(\)`, with a type that has no Promise$/);
+  });
+  converts({
+    "a key of the environment, once it is there": app(`let kept: { secret: string; key: CryptoKey } | null = null;\n${KEY.replace("PUT", "await derive()")}`),
+    "a client whose methods load": once("new Shop()", 'class Shop { n = 1; ask() { return load("https://books.test"); } }'),
+    "an object with a function that loads": once("open()", 'const open = () => ({ names: ["a"].map((x) => x.length), status: async () => await load("https://books.test") });'),
+    "an instance of a package": once("new Shelf(env.BOOKS_URL)", 'import { Shelf } from "guards";'),
+    "plain data": once('JSON.parse("{}")'),
   });
 });
 

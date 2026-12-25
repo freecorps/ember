@@ -2099,7 +2099,7 @@ export class Analysis {
   private mayWait(call: ts.Expression): boolean {
     return this.hasPromise(this.checker.getTypeAtLocation(call));
   }
-  private hasPromise(t: ts.Type): boolean {
+  hasPromise(t: ts.Type): boolean {
     return (t.isUnion() ? t.types : [t]).some((x) => !!this.checker.getPropertyOfType(this.checker.getApparentType(x), "then"));
   }
   /** Those that give back the Promise of `fn`, say so in the type they are written with, and stay as they are. */
@@ -3995,6 +3995,7 @@ export class Analysis {
   }
   /** The item of a value that outlives a call (module-state.ts). */
   moduleState(s: State): void {
+    if (s.promise) return this.find(s.at, "manual", "module-state", `\`${s.name}\` keeps the Promise of \`${norm(s.promise, 60)}\` (${this.where(s.promise)}) after the call that starts it: a request that ends early leaves every later one that awaits it waiting for ever, with no error. ${s.awaited ? `Keep what it gives, in an \`async\` function: \`${s.awaited}\`, with a type that has no Promise` : `Start it in each call that needs it: \`await ${norm(s.promise, 40)}\``}`);
     this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. ${s.copy ? `\`${norm(s.copy, 60)}\` (${this.where(s.copy)}) writes into what a package answered, which it may answer again: copy that first, \`JSON.parse(JSON.stringify(…))\` where it is plain data, and run the codemod again. Or make` : "Make"} it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table`);
   }
   /** The caches of Promises that outlive a call and that no item names: what stays async is then an action, which has no item for it. */
