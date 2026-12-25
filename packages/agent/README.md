@@ -383,6 +383,9 @@ export const answer = internalAction({
 });
 ```
 
+In a test, `import agent from "@freecorps/ember-agent/test"` is `@convex-dev/agent/test`: `agent.register(t, name?)`,
+for the `convexTest` of [`@freecorps/ember-testing/convex-test`](https://github.com/freecorps/ember/tree/main/packages/testing#readme).
+
 **The data**: `createThread`, `getThreadMetadata`, `updateThreadMetadata`, `saveMessage`, `saveMessages`, `listMessages`,
 `listUIMessages`, `toUIMessages`, `toModelMessage`, `docsToModelMessages`, `serializeDataOrUrl`, `extractText`, `isTool`, `sorted`, the validators
 (`vMessage`, `vMessageDoc`, `vThreadDoc`, ...) and their types. The component answers under Convex's own names too:

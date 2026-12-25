@@ -1,19 +1,25 @@
 // The public example of @convex-dev/workpool 0.5.1 over `/convex` (#239): its functions (./convex-example, unchanged but
 // for the imports and async/await) and its tests, `example.test.ts` and `errorData.test.ts` of the same folder and commit
-// (Convex, Inc., Apache License 2.0, ./convex-example/LICENSE), over `convexTest`. What changed in the tests: the pools
-// are installed by the app instead of `workpool.register(t, name)`, and `t.run` instead of an inline `t.mutation`/`t.query`.
+// (Convex, Inc., Apache License 2.0, ./convex-example/LICENSE), over `convexTest`. What changed in the tests: `t.run`
+// instead of an inline `t.mutation`/`t.query`.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { convexTest } from "@freecorps/ember-testing/convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { Workpool } from "../src/convex.ts";
+import workpool from "../src/test.ts";
 import { api, components, internal } from "./convex-example/_generated/api.ts";
-import app from "./convex-example/ember.config.ts";
 import * as errorData from "./convex-example/errorData.ts";
 import * as example from "./convex-example/example.ts";
 import schema from "./convex-example/schema.ts";
 
-const initConvexTest = () => convexTest(schema, { example, errorData }, { app });
+const initConvexTest = () => {
+  const t = convexTest(schema, { example, errorData });
+  workpool.register(t, "smallPool");
+  workpool.register(t, "bigPool");
+  workpool.register(t, "serializedPool");
+  return t;
+};
 
 /** Kept from before the fake timers: runs those timers while a function that waits for one is in progress. */
 const realInterval = setInterval;

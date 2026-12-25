@@ -12,11 +12,11 @@ import * as streamAbort from "./convex-example/chat/streamAbort.ts";
 import * as streaming from "./convex-example/chat/streaming.ts";
 import * as withoutAgent from "./convex-example/chat/withoutAgent.ts";
 import { agent } from "./convex-example/agents/simple.ts";
-import app from "./convex-example/ember.config.ts";
 import { ending, script } from "./convex-example/modelsForDemo.ts";
 import * as objects from "./convex-example/objects/generateObject.ts";
 import schema from "./convex-example/schema.ts";
 import * as threads from "./convex-example/threads.ts";
+import component from "../src/test.ts";
 import { updateThreadTitle } from "./convex-example/tools/updateThreadTitle.ts";
 import * as usageHandler from "./convex-example/usage_tracking/usageHandler.ts";
 
@@ -49,7 +49,8 @@ http.route({ path: "/streamText", method: "POST", handler: streaming.streamOverH
 let t: ReturnType<typeof convexTest>;
 beforeEach(() => {
   script.length = 0;
-  t = convexTest(schema, { threads, files, "chat/basic": basic, "chat/streamAbort": streamAbort, "chat/streaming": streaming, "chat/withoutAgent": withoutAgent, "objects/generateObject": objects, "usage_tracking/usageHandler": usageHandler, http: { default: http } }, { app });
+  t = convexTest(schema, { threads, files, "chat/basic": basic, "chat/streamAbort": streamAbort, "chat/streaming": streaming, "chat/withoutAgent": withoutAgent, "objects/generateObject": objects, "usage_tracking/usageHandler": usageHandler, http: { default: http } });
+  component.register(t);
 });
 afterEach(() => {
   vi.useRealTimers();
