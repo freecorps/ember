@@ -3,8 +3,10 @@ import { redirected } from "@freecorps/ember-values";
 /** The address answered with a redirect: another one has the deployment. Not "unreachable", which some reads are fine with. */
 export class Redirected extends Error {
   override readonly name = "Redirected";
-  constructor(message: string, readonly status: number) {
+  readonly status: number;
+  constructor(message: string, status: number) {
     super(message);
+    this.status = status;
   }
 }
 
