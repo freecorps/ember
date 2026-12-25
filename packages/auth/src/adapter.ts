@@ -78,10 +78,12 @@ export type DOSqliteAdapterConfig = {
   onCreate?: (table: string, row: Record<string, unknown>) => void;
   /**
    * A row `create` inserts without an id (`generateId: "serial"`) into this physical table gets a rowid above the
-   * number answered (`null`: SQLite's own, the highest plus one). The Auth DO: `jwksRowidFloor`, so a key minted after
-   * an emergency rotation emptied `jwks` never takes a deleted kid (#217).
+   * number answered (`null`: SQLite's own, the highest plus one). The Auth DO: the highest id that was deleted, so no
+   * id is given twice (`idFloor`, and `jwksRowidFloor` for a kid that an emergency rotation deleted, #217).
    */
   rowidFloor?: (table: string) => number | null;
+  /** What a `create` and a delete wait for (the Auth DO: until its boot can answer `rowidFloor` and sees each delete); undefined: nothing. */
+  ready?: () => Promise<void> | undefined;
   /**
    * The Auth DO's placement at N > 1 (`shards/placement.ts`, #217 c1); absent: none of it. `generateId` is the
    * factory's `customIdGenerator`, so Better Auth's options keep no `advanced.database.generateId` and its paths gated
@@ -481,13 +483,19 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
           return `rowid = (SELECT rowid FROM ${q(model)}${w.sql} LIMIT 1)`;
         };
 
+        const ready = async () => {
+          const wait = config.ready?.();
+          if (wait) await wait;
+        };
+
         const methods: CustomAdapter = {
           async create({ model, data }) {
+            await ready();
             const entries = Object.entries(data as Record<string, unknown>).filter(([, v]) => v !== undefined);
             // A `jwks` key with a text id gets the table's lowest rowid (#298): a version before #298 (a rollback) reads
             // the first `defaultFindManyLimit` rows (100 by default) by rowid, so it finds the newest key minted here.
             const first = entries.length > 0 && frontTables().has(model);
-            // A row the database numbers (no `id` given) above `rowidFloor` when the table has one (serial `jwks` ids, #217).
+            // A row the database numbers (no `id` given) above `rowidFloor` when the table has one (integer ids).
             const floor = !first && entries.length > 0 && !entries.some(([k]) => k === "id") ? (config.rowidFloor?.(model) ?? null) : null;
             const sql = first
               ? `INSERT INTO ${q(model)} (rowid, ${entries.map(([k]) => q(k)).join(", ")}) VALUES ((SELECT COALESCE(MIN(rowid), 1) - 1 FROM ${q(model)}), ${entries.map(() => "?").join(", ")}) RETURNING *`
@@ -585,10 +593,12 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
           },
           async delete({ model, modelKey = model, where }) {
             if (!where.length) return;
+            await ready();
             const w = whereSql(modelKey, where);
             await stamped(model, async (x) => x.exec(`DELETE FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)}`, w.params));
           },
           async deleteMany({ model, modelKey = model, where }) {
+            await ready();
             const w = whereSql(modelKey, where);
             // Rows this statement deleted, without FK cascades or triggers (`rowsWritten` counts those, and index
             // writes, too): `changes()`, or RETURNING with an executor that cannot report it. One DELETE either way:
@@ -605,6 +615,7 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             });
           },
           async consumeOne({ model, modelKey = model, where }) {
+            await ready();
             const w = whereSql(modelKey, where);
             const { rows } = await run(`DELETE FROM ${q(model)} WHERE ${oneRow(model, modelKey, where, w)} RETURNING *`, w.params);
             return (rows[0] ?? null) as any;
