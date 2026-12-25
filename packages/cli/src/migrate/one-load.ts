@@ -225,8 +225,8 @@ class OneLoad {
     if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && to(x.left) && to(x.right);
     if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.name) && !this.a.references.isGetter(x) && this.isMade(x.expression, `.${x.name.text}${path}`, slot);
     if (ts.isObjectLiteralExpression(x) && path) {
-      const at = this.select(x, path);
-      return !!at && at !== x && this.isMade(at, "", slot);
+      const at = this.memberAt(x, path);
+      return at === null || (!!at && this.isMade(at.e, at.path, slot));
     }
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     const top = d && this.topOf({ d, path });
@@ -258,14 +258,15 @@ class OneLoad {
   /** Whether `e` makes one with nothing in it: `new Map()`, `{}`, or a function that returns one written there. (Not `{ ...memo }`, `new Map(memo)`.) */
   private isEmpty(e: ts.Expression, path: string, slot: string | undefined, depth = 0): boolean {
     const x = skipOuter(e);
+    if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return true;
     if (ts.isCallExpression(x)) {
       const f = depth < 4 ? this.a.functionOf(x.expression) : undefined;
       const all = f && !f.asteriskToken && !isAsync(f) ? this.a.returnsOf(f) : [];
       return all.length > 0 && all.every((r) => !!r && this.isEmpty(r, path, slot, depth + 1));
     }
     if (path) {
-      const at = ts.isObjectLiteralExpression(x) ? this.select(x, path) : undefined;
-      return !!at && at !== x && this.isEmpty(at, "", slot, depth);
+      const at = ts.isObjectLiteralExpression(x) ? this.memberAt(x, path) : undefined;
+      return at === null || (!!at && this.isEmpty(at.e, at.path, slot, depth));
     }
     if (ts.isNewExpression(x)) return !x.arguments?.length && ts.isIdentifier(x.expression) && /^(Weak)?Map$/.test(x.expression.text) && !this.a.inProjectDecl(x.expression);
     if (!ts.isObjectLiteralExpression(x)) return false;
@@ -274,6 +275,15 @@ class OneLoad {
       if (slot === undefined || name === undefined || name === "__proto__") return false;
       return name !== slot || (ts.isPropertyAssignment(p) && (p.initializer.kind === ts.SyntaxKind.NullKeyword || !isGiven(p.initializer)));
     });
+  }
+
+  /** What the first name of `path` has in a literal, and the rest of the path; null: it has none of that name. Undefined: not told. */
+  private memberAt(x: ts.ObjectLiteralExpression, path: string): { e: ts.Expression; path: string } | null | undefined {
+    const [name, ...rest] = path.split(".").slice(1);
+    const p = x.properties.findLast((q) => ts.isSpreadAssignment(q) || !q.name || ts.isComputedPropertyName(q.name) || [name, "__proto__"].includes(keyOf(q.name)));
+    if (!p) return null;
+    if (!(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) || ts.isComputedPropertyName(p.name) || keyOf(p.name) !== name) return undefined;
+    return { e: ts.isPropertyAssignment(p) ? p.initializer : p.name, path: rest.map((y) => `.${y}`).join("") };
   }
 
   private readonly kept = new Map<string, boolean>();
@@ -301,12 +311,18 @@ class OneLoad {
       return ts.isIdentifier(el.name) ? this.keeps(el, rest) : this.keepsIn(el.name, rest);
     });
   }
-  /** Whether each function around `n`, in `home`, is only called in `home`: what it has from there goes nowhere with it. */
+  /**
+   * Whether each function around `n`, in `home`, is only called in `home`, or by a function of the app that is given it there and
+   * only calls it itself (`once(memo.names, id, async () => …)`): what it has from `home` goes nowhere with it.
+   */
   private isHeld(n: ts.Node, home: FnNode, seen = new Set<FnNode>()): boolean {
     for (let g = fnOf(n); g && g !== home; g = fnOf(g)) {
       if (seen.has(g)) continue;
       seen.add(g);
-      if (!isIn(g, home) || !this.a.callers.records.ends(g).every((e) => e.call && isIn(e.at, home) && this.isHeld(e.at, home, seen))) return false;
+      if (!isIn(g, home) || !this.a.callers.records.ends(g).every((e) => {
+        const at = isIn(e.at, home) ? e.at : e.by;
+        return e.call && !!at && isIn(at, home) && this.isHeld(at, home, seen);
+      })) return false;
     }
     return true;
   }

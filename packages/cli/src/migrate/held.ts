@@ -94,6 +94,8 @@ interface Catcher {
   unseen: boolean;
   /** It is handed the Promise, or the function that makes it: once synchronous the error may be thrown before its `try`. */
   handed: boolean;
+  /** The function that it is handed, of which it runs nothing else: `matches(rule, (x) => known(ctx, x))` of a package. */
+  runs?: FnNode;
   /** The `catch` clauses and the handlers that have had the error by then, this one last; `undefined`: one that is not seen. */
   had: ReadonlyArray<ts.CatchClause | FnNode | undefined>;
   /** What the mutation may run from there on; an `undefined` in it: something that is not seen. */
@@ -481,14 +483,15 @@ export class Held {
       const first = ends.find((e) => !started.isNext(start, [e])) ?? ends[0];
       if (!isNext && loud && !started.isAtOnce(start)) return `${it} starts what \`${name}\` holds, and it is waited for later${first ? ` (${this.a.where(first)})` : ""}: ${loud}, and in Convex it goes on beside what comes after it. Once synchronous it ends at the call: await it where it is started`;
       const by = this.swallowed(start) ?? ends.map((e) => this.swallowed(e)).find((x) => x);
-      const saysCaught = (by: ts.Node | undefined) => by && `whose failure ${ts.isTryStatement(by) || ts.isCallExpression(by) ? "is" : "may be"} caught at ${this.a.where(by)}`;
+      const all = [start, ...ends];
+      const saysCaught = (by: ts.Node | undefined, c?: Cache) => by && `whose failure ${ts.isTryStatement(by) || ts.isCallExpression(by) ? "is" : "may be"} caught at ${this.placesOf(all, c)}`;
       const early = saysCaught(by);
       const keep = "Let the error end the call, or keep the failure yourself";
       if (early && !isNext) return `${it}, ${early}, starts what \`${name}\` holds, and is waited for elsewhere${first ? ` (${this.a.where(first)})` : ""}. Once synchronous the error is thrown where it starts: start it and await it in the same \`try\``;
       if (keeps) continue;
       // (A `catch` that never meets this cache again: it was made under it, and is gone.)
-      const again = by && kept?.of ? [start, ...ends].map((e) => this.meets(e, kept.of!)).find((x) => x) : by;
-      const caught = saysCaught(again);
+      const again = by && kept?.of ? all.map((e) => this.meets(e, kept.of!)).find((x) => x) : by;
+      const caught = saysCaught(again, kept?.of);
       const differs = (why: string): string => `${it}, ${caught}: in Convex \`${name}\` keeps the failed load and answers the next one that asks with the same error, and once synchronous it is loaded again, which may answer something else (${why}). ${keep}`;
       const written = caught && loud ? this.writtenAfter(start, ends, kept, loud) : undefined;
       if (written) return differs(written);
@@ -507,15 +510,24 @@ export class Held {
    * nothing: what the loads past the failure write in Convex would be seen after it.
    */
   meets(n: ts.Expression, c: Cache): ts.Node | undefined {
-    if (!this.swallowed(n)) return undefined;
-    if (c.fail || c.problem || c.resets || c.puts.length || c.top) return this.swallowed(n);
-    if (this.a.started.touches(n).writes.size) return this.swallowed(n);
+    return this.swallowed(n) && this.met(n, c).next().value;
+  }
+  private *met(n: ts.Expression, c: Cache): Generator<ts.Node, undefined> {
+    const isAll = !!c.fail || !!c.problem || !!c.resets || c.puts.length > 0 || c.top || this.a.started.touches(n).writes.size > 0;
     for (const x of this.catchers(n)) {
       const { node } = x;
-      const on = ts.isTryStatement(node) ? node.tryBlock : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined;
-      if (x.unseen || x.handed || !on || !this.isOwnIn(on, c)) return node;
+      // (Of what another function is given to run, that is all that it may run of the app's: it finds nothing that is gone with it.)
+      const on = x.runs ?? (x.unseen || x.handed ? undefined : ts.isTryStatement(node) ? node.tryBlock : ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined);
+      if (isAll || !on || !this.isOwnIn(on, c)) yield node;
     }
     return undefined;
+  }
+  /** Where the failure of one of `loads` may be caught, for an item: the first place, and how many more there are. With `c`: those that come to that cache again. */
+  placesOf(loads: readonly ts.Expression[], c?: Cache): string {
+    const all = new Set<ts.Node>();
+    for (const n of loads) for (const x of c ? this.met(n, c) : this.catchers(n)) all.add(c ? (x as ts.Node) : (x as Catcher).node);
+    const [first] = all;
+    return `${this.a.where(first!)}${all.size > 1 ? `, and in ${all.size - 1} more place${all.size > 2 ? "s" : ""}` : ""}`;
   }
   private isOwnIn(at: ts.Node, c: Cache): boolean {
     let of = this.askedOf.get(c);
@@ -1376,6 +1388,46 @@ export class Held {
     const callee = call && ts.isCallExpression(call) && call.arguments[0] === x ? call.expression : undefined;
     return callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "push" ? this.filledOf(callee.expression) : undefined;
   }
+  private readonly gathered = new Map<ts.VariableDeclaration, ts.CallExpression | null>();
+  /**
+   * The `Promise.all` that gets the failure of `x`, given to `list.push(x)` of any list that only that waits for: whatever comes
+   * between the two, the failure goes to who waits, or to nobody. (What `x` does beside that is asked of `filledOf` alone, and
+   * a function with another list stays async: `StartedCalls.judge`.) The list is a `const` of the function, which is empty at
+   * first, and has no other use than a `push` of one value each, in no function or `try` of its own, and one
+   * `await Promise.all(list)` or `return Promise.all(list)` after them, in the block of the `const` and with nothing that
+   * leaves it on the way.
+   */
+  private gatheredBy(x: ts.Node): ts.CallExpression | undefined {
+    const pushOf = (n: ts.Node): ts.CallExpression | undefined => {
+      const p = n.parent;
+      const call = p && ts.isPropertyAccessExpression(p) && p.expression === n && p.name.text === "push" ? p.parent : undefined;
+      return call && ts.isCallExpression(call) && call.expression === p && call.arguments.length === 1 && !ts.isSpreadElement(call.arguments[0]!) && ts.isExpressionStatement(call.parent) ? call : undefined;
+    };
+    const on = ts.isCallExpression(x.parent) && x.parent.arguments[0] === x && ts.isPropertyAccessExpression(x.parent.expression) ? x.parent.expression.expression : undefined;
+    const d = on && ts.isIdentifier(on) && pushOf(on) ? this.a.constDecl(on) : undefined;
+    if (!d) return undefined;
+    let hit = this.gathered.get(d);
+    if (hit === undefined) {
+      const own = d.parent.parent;
+      const block = own.parent;
+      const init = skipOuter(d.initializer!);
+      const refs = this.a.refsOf(d);
+      const wait = refs.find((r) => !pushOf(r));
+      const all = wait && ts.isCallExpression(wait.parent) && this.a.promiseStatic(wait.parent) === "all" && wait.parent.arguments.length === 1 ? wait.parent : undefined;
+      const to = all && outer(all).parent;
+      let last: ts.Node | undefined = to && (ts.isAwaitExpression(to) || ts.isReturnStatement(to)) ? to : undefined;
+      while (last && last.parent !== block) last = isFnNode(last) || ts.isBlock(last) ? undefined : last.parent;
+      const isStep = (r: ts.Node): boolean => {
+        if (r.end > last!.pos) return false;
+        for (let p = r.parent; p !== block; p = p.parent) if (!p.parent || isFnNode(p) || ts.isTryStatement(p)) return false;
+        return true;
+      };
+      const isOne = !!fnOf(d) && ts.isVariableStatement(own) && ts.isBlock(block) && ts.isArrayLiteralExpression(init) && !init.elements.length && !!last;
+      const is = isOne && refs.every((r) => r === wait || (pushOf(r) && isStep(r))) && block.statements.every((s) => s.end <= own.end || s.pos >= last!.pos || !hasLeave(s));
+      this.gathered.set(d, (hit = is ? all! : null));
+    }
+    return hit ?? undefined;
+  }
   private readFilled(d: ts.VariableDeclaration): Filled | undefined {
     const init = d.initializer!;
     const own = d.parent.parent;
@@ -1768,7 +1820,7 @@ export class Held {
       const body = by && ts.isCatchClause(by) ? by.block : undefined;
       return { node, looks, unseen: false, handed: false, had: [...had, ...(by || !isKnown ? [by] : [])], after: () => [...runs, ...this.afterwards(from, body && this.endsHere(body) ? body : undefined)] };
     };
-    const unseen = (node: ts.Node, handed = true): Catcher => ({ node, looks: true, unseen: true, handed, had: [undefined], after: () => [undefined] });
+    const unseen = (node: ts.Node, handed = true, runs?: FnNode): Catcher => ({ node, looks: true, unseen: true, handed, had: [undefined], after: () => [undefined], ...(runs ? { runs } : {}) });
     for (; p.parent && !isFnNode(p); p = p.parent) {
       const q = p.parent;
       if (ts.isAwaitExpression(q)) promise = false;
@@ -1795,6 +1847,8 @@ export class Held {
         const { all, items } = this.filledBy(p)!;
         if (items.length > 1) lists?.add(all.arguments[0]!);
         return yield* this.catchers(all, seen, ran, lists, by);
+      } else if (!lists && ts.isCallExpression(q) && this.gatheredBy(p)) {
+        return yield* this.catchers(this.gatheredBy(p)!, seen, ran, lists, by);
       } else if (ts.isCallExpression(q) && q.expression !== p && !this.passes(q) && !this.a.caches.storedBy(q, p)) return yield unseen(p);
       else if (ts.isCallExpression(q) && q.expression !== p && this.passes(q) && !this.a.promiseStatic(q)) lists?.add(q); // (`list.concat(known(ctx, id))`)
     }
@@ -1812,7 +1866,7 @@ export class Held {
         return yield* this.catchers(holder, seen, ran, lists);
       }
       const runs = this.runsOf(holder, outer(fn as ts.Expression)) ?? this.callsTo(fn);
-      if (!runs) return yield unseen(holder.expression);
+      if (!runs) return yield unseen(holder.expression, true, fn);
       for (const r of runs) {
         if (this.passes(r) && !this.a.promiseStatic(r)) lists?.add(r);
         yield* this.catchers(r, seen, ran, lists);
@@ -1848,7 +1902,7 @@ export class Held {
         if (q.expression !== x && (this.a.builderKind(q.expression) || seen.has(q) || (lists && this.a.callers.triggers.includes(q)))) continue;
         const runs = q.expression !== x && !this.passes(q) ? this.runsOf(q, x) : [q];
         if (q.expression !== x && this.passes(q)) lists?.add(q);
-        if (!runs) yield unseen(q.expression);
+        if (!runs) yield unseen(q.expression, true, fn);
         else for (const r of runs) yield* this.catchers(r, seen, ran, lists);
       } else if (!(ts.isPropertyAssignment(q) && ts.isCallExpression(q.parent.parent) && this.a.builderKind(q.parent.parent.expression))) yield unseen(x);
     }

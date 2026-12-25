@@ -47,7 +47,7 @@ function run(body: string, more = NEW, kind = "query") {
   } finally {
     rmSync(join(dir, ".."), { recursive: true, force: true });
   }
-  return { source, out: r.outputs["a.ts"]!, said: r.findings.filter((x) => x.severity === "manual").map((x) => x.message) };
+  return { source, out: r.outputs["a.ts"] ?? source, said: r.findings.filter((x) => x.severity === "manual").map((x) => x.message) };
 }
 
 /** Each kind of failure in turn, under one `try`: none, of the first load, of the second. */
@@ -55,6 +55,27 @@ const TRY = (call: string, or = '"failed: " + (e as Error).message') => `const o
 /** Another way to the loads, with one object for several calls: nothing catches there. */
 const SHARED = 'const firing = newFiring(); const all = ids.length > 1 && id === ids[0] ? [await batch(ctx, id, "raw", firing), await batch(ctx, id, "", firing)] : []; ';
 
+/** What a helper may be given: `how`, which may have the object or not. */
+const HOW = (get = "how.firing ?? newFiring()", before = "") => `${NEW}type How = { firing?: Firing; at?: number };
+async function open(ctx: QueryCtx, id: KilnId, bad: string, how: How = {}) { ${before}const firing = ${get}; return await fire(ctx, id, bad, firing); }
+`;
+const IN_HOW = "const firing = newFiring(); const all = [await open(ctx, id, \"raw\", { firing, at: 2 }), ids.length > 1 && id === ids[0] ? await open(ctx, id, \"\", { firing }) : \"\"]; ";
+/** A record of rules, each of which is given an object with the kit in it, by a shorthand. */
+const RULES = (low = "async ({ ctx, kit, id, bad }) => await fire(ctx, id, bad, kit.firing)", has = "firing: newFiring()") => `${NEW}type Kit = { at: number; firing: Firing; seen: Record<string, number>; names: Map<string, string> };
+const newKit = (how: { at?: number; firing?: Firing } = {}): Kit => ({ at: how.at ?? 1, ${has}, seen: {}, names: new Map() });
+type Ask = { ctx: QueryCtx; kit: Kit; id: KilnId; bad: string; box?: { kit?: Kit } };
+const RULES: Record<"low" | "high", { open(x: Ask): Promise<string> }> = { low: { open: ${low} }, high: { open: async (x) => "high " + (await fire(x.ctx, x.id, x.bad, x.kit.firing)) } };
+async function open(ctx: QueryCtx, kit: Kit, id: KilnId, bad: string, box: { kit?: Kit } = {}) { return await RULES[id === "kilns:a" ? "low" : "high"].open({ ctx, kit, id, bad, box }); }
+`;
+/** A cache that is given its load, which asks another cache of the same kit. */
+const ONCE = (does = "const made = load();", after = "") => `${NEW}type Kit = { marks: Map<string, Promise<string>>; firing: Firing };
+const newKit = (): Kit => ({ marks: new Map(), firing: newFiring() });
+type Later = Array<() => Promise<string>>;
+const run = (go: () => Promise<string>): Promise<string> => go();
+function once(kept: Map<string, Promise<string>>, key: string, later: Later, load: () => Promise<string>): Promise<string> { const hit = kept.get(key); if (hit) return hit; ${does} kept.set(key, made); ${after}return made; }
+const mark = (ctx: QueryCtx, id: KilnId, bad: string, kit: Kit, later: Later = []) => once(kit.marks, id, later, async () => "mark " + (await fire(ctx, id, bad, kit.firing)));
+async function both(ctx: QueryCtx, id: KilnId, bad: string, kit: Kit = newKit()) { return (await mark(ctx, id, bad, kit)) + (await mark(ctx, id, bad, kit)); }
+`;
 /** `[what, the handler, what is declared beside it]` */
 const OWN: Array<[what: string, body: string, more?: string]> = [
   ["a parameter that is left out, whose default makes it", `${TRY("batch(ctx, id, bad)")}${SHARED}return [out, all];`],
@@ -65,6 +86,13 @@ const OWN: Array<[what: string, body: string, more?: string]> = [
   ["a member of an object that is made there", `${TRY("inBox(ctx, id, bad, { firing: newFiring(), at: 1 })")}return out;`, `${NEW}async function inBox(ctx: QueryCtx, id: KilnId, bad: string, box: { firing: Firing; at: number }) { return await fire(ctx, id, bad, box.firing); }\n`],
   ["a `.catch` in place of the `try`", `const out: unknown[] = []; for (const bad of ["raw", "heat", "glaze", ""]) out.push(await batch(ctx, id, bad).catch(() => "failed")); return out;`],
   ["helpers that call each other", `${TRY("up(ctx, id, bad, 3)")}${SHARED}return [out, all];`, `${NEW}async function up(ctx: QueryCtx, id: KilnId, bad: string, left: number, firing?: Firing): Promise<string> { return left ? await down(ctx, id, bad, left - 1, firing) : await batch(ctx, id, bad, firing); }\nasync function down(ctx: QueryCtx, id: KilnId, bad: string, left: number, firing?: Firing): Promise<string> { return left ? await up(ctx, id, bad, left - 1, firing) : await batch(ctx, id, bad, firing); }\n`],
+  // What the object is a member of, and may not be there.
+  ["a member that the default has not", `${TRY("open(ctx, id, bad)")}${IN_HOW}return [out, all];`, HOW()],
+  ["a member that is not in what is given", `${TRY("open(ctx, id, bad, { at: 1 })")}${IN_HOW}return [out, all];`, HOW()],
+  ["a member of what is given by a shorthand, to one of a record", `${TRY("open(ctx, newKit(), id, bad)")}const kit = newKit({ at: 2 }); return [out, await open(ctx, kit, id, "raw"), ids.length > 1 && id === ids[0] ? await open(ctx, kit, id, "") : ""];`, RULES()],
+  // What a function there has from around it.
+  ["a load that is given to a function which only calls it", `${TRY("both(ctx, id, bad)")}return out;`, ONCE()],
+  ["a load that is given on to one more", `${TRY("both(ctx, id, bad)")}return out;`, ONCE("const made = run(load);")],
   ["each item of a list, of which one waits first", `return await Promise.all(ids.map(async (one, i) => { if (!i) await ctx.db.get(one); return await batch(ctx, one, i ? "" : "raw").catch(() => "failed"); }));`],
 ];
 const KEEPS = (line: string, args = "") => `${NEW}async function own(ctx: QueryCtx, id: KilnId, bad: string${args}) { const firing = newFiring(); ${line} return await fire(ctx, id, bad, firing); }\n`;
@@ -76,7 +104,7 @@ const MET: Array<[what: string, body: string, says: RegExp, more?: string]> = [
   ["handed in, in a field", `const box = { firing: newFiring() }; ${TRY("inBox(ctx, id, bad, box)")}return out;`, COUNTS, `${NEW}async function inBox(ctx: QueryCtx, id: KilnId, bad: string, box: { firing: Firing }) { return await fire(ctx, id, bad, box.firing); }\n`],
   ["handed in, by a closure", `const firing = newFiring(); const go = async (bad: string) => await fire(ctx, id, bad, firing); ${TRY("go(bad)")}return out;`, COUNTS],
   ["handed in, in a list", `const all = [newFiring()]; ${TRY("fire(ctx, id, bad, all[0])")}return out;`, COUNTS],
-  ["handed in through helpers that call each other", `const firing = newFiring(); ${TRY("up(ctx, id, bad, 3, firing)")}return [out, await down(ctx, id, "", 1)];`, COUNTS, OWN[7]![2]!],
+  ["handed in through helpers that call each other", `const firing = newFiring(); ${TRY("up(ctx, id, bad, 3, firing)")}return [out, await down(ctx, id, "", 1)];`, COUNTS, OWN.find(([what]) => what === "helpers that call each other")![2]!],
   ["handed in, and put in a member of what is made there", `const firing = newFiring(); ${TRY("inBox(ctx, id, bad, firing)")}return out;`, COUNTS, `${NEW}async function inBox(ctx: QueryCtx, id: KilnId, bad: string, firing: Firing) { const box = { firing: newFiring() }; box.firing = firing; return await fire(ctx, id, bad, box.firing); }\n`],
   ["handed in, and put there by a helper", `const firing = newFiring(); ${TRY("inBox(ctx, id, bad, firing)")}return out;`, COUNTS, `${NEW}function put(box: { firing: Firing }, firing: Firing) { box.firing = firing; }\nasync function inBox(ctx: QueryCtx, id: KilnId, bad: string, firing: Firing) { const box = { firing: newFiring() }; put(box, firing); return await fire(ctx, id, bad, box.firing); }\n`],
   ["handed in, and put in what a function made", `const firing = newFiring(); ${TRY("inBox(ctx, id, bad, firing)")}return out;`, COUNTS, `${NEW}const makeBox = () => ({ firing: newFiring() });\nasync function inBox(ctx: QueryCtx, id: KilnId, bad: string, firing: Firing) { const box = makeBox(); box.firing = firing; return await fire(ctx, id, bad, box.firing); }\n`],
@@ -97,6 +125,18 @@ const MET: Array<[what: string, body: string, says: RegExp, more?: string]> = [
   // The `try` runs again, and the object is from before.
   ["the function has a `try` and is run again with it", 'return [await again(ctx, id, "heat", 1), await again(ctx, id, "glaze", 1)];', COUNTS, `${NEW}async function again(ctx: QueryCtx, id: KilnId, bad: string, left: number, firing: Firing = newFiring()): Promise<string> { try { return await fire(ctx, id, bad, firing); } catch { return left ? await again(ctx, id, "", left - 1, firing) : "none"; } }\n`],
   ["the `catch` asks it", `${TRY("twice(ctx, id, bad)")}return out;`, COUNTS, `${NEW}async function twice(ctx: QueryCtx, id: KilnId, bad: string, firing: Firing = newFiring()) { try { return await fire(ctx, id, bad, firing); } catch { return await fire(ctx, id, "", firing); } }\n`],
+  // A member that is not there, and what may put it there.
+  ["a member that a spread may have", `const more: How = ids.length ? { firing: newFiring() } : {}; ${TRY("open(ctx, id, bad, { at: 1, ...more })")}return out;`, COUNTS, HOW()],
+  ["a member under a name that is worked out", `const name: string = ["fir", "ing"].join(""); const firing = newFiring(); ${TRY("open(ctx, id, bad, { [name]: firing })")}return out;`, /`\[name\]: firing` \(a\.ts:\d+\) uses it where the analysis does not look/, HOW()],
+  ["a member that is put there after", `const firing = newFiring(); ${TRY("open(ctx, id, bad, {}, firing)")}return out;`, COUNTS, HOW("how.firing ?? newFiring()", "how.firing = own; ").replace("how: How = {})", "how: How = {}, own: Firing = newFiring())")],
+  ["what comes in place of a member that is not there, from outside", `const firing = newFiring(); ${TRY("open(ctx, id, bad, {}, firing)")}return out;`, COUNTS, HOW("how.firing ?? own").replace("how: How = {})", "how: How = {}, own: Firing = newFiring())")],
+  // A member that a shorthand gives.
+  ["handed in, by a shorthand", `const kit = newKit(); ${TRY("open(ctx, kit, id, bad)")}return out;`, COUNTS, RULES()],
+  ["what makes it takes the one that it is given", `const firing = newFiring(); ${TRY("open(ctx, newKit({ firing }), id, bad)")}return out;`, COUNTS, RULES(undefined, "firing: how.firing ?? newFiring()")],
+  ["one of the record keeps it", `const box: { kit?: Kit } = {}; ${TRY("open(ctx, newKit(), id, bad, box)")}return [out, box.kit ? await fire(ctx, id, "", box.kit.firing) : ""];`, COUNTS, RULES("async ({ ctx, kit, id, bad, box }) => { if (box) box.kit = kit; return await fire(ctx, id, bad, kit.firing); }")],
+  // A load that asks another cache, and is given to who does more than to call it.
+  ["a load that is kept by who is given it", `const later: Later = []; ${TRY("mark(ctx, id, bad, newKit(), later)")}return [out, later.length ? await later[0]!() : ""];`, COUNTS, ONCE("const made = load(); later.push(load);")],
+  ["a load that who is given it calls in a function that leaves", `const later: Later = []; ${TRY("mark(ctx, id, bad, newKit(), later)")}return [out, later.length ? await later[0]!() : ""];`, /because of once: what calls it cannot be seen/, ONCE("const made = load(); later.push(() => load());")],
 ];
 /** A load that writes, in a cache of its own: `body` waits for it. */
 const LOGS = (body: string) => `${NEW}type Notes = { log?: Promise<string> };
@@ -105,6 +145,30 @@ const logOf = (ctx: MutationCtx, id: KilnId, bad: string, notes: Notes) => (note
 async function note(ctx: MutationCtx, id: KilnId, bad: string, notes: Notes = {}) { ${body} }
 `;
 const NOTES = `${TRY("note(ctx, id, bad)")}return [out, (await ctx.db.query("logs").collect()).length];`;
+
+/** A second query, `g`, which has the place that is not followed: that one stays async, and `f` asks the same loads. */
+const G = (body: string) => `export const g = query({ handler: async (ctx: QueryCtx, { ids, id }: { ids: KilnId[]; id: KilnId }) => { ${body} } });\n`;
+const PLAIN = 'const firing = newFiring(); return [await batch(ctx, id, "raw", firing), await batch(ctx, id, "", firing), await batch(ctx, id, "raw", firing)];';
+const LIST = (steps: string, end = "await Promise.all(work); return out;", get = "all(ctx, ids, id, newFiring())") => `${NEW}async function all(ctx: QueryCtx, ids: KilnId[], id: KilnId, firing: Firing) { const out: string[] = []; const work: Promise<void>[] = []; ${steps} ${end} }\n${G(`return await ${get};`)}`;
+const PUSH = "for (const x of ids) work.push((async () => { out.push(await fire(ctx, x, \"\", firing)); })());";
+const ASIDE: Array<[what: string, more: string]> = [
+  ["a list that is filled in a loop, and waited for", LIST(PUSH)],
+  ["a list that is filled after something else was waited for, and returned", LIST(`if (ids.length) work.push((async () => { out.push(await fire(ctx, id, "", firing)); })()); const row = await ctx.db.get(id); if (row) work.push((async () => { out.push(await fire(ctx, id, "", firing)); })());`, "return Promise.all(work);")],
+  ["a function that a package is given, which makes the object", `import { matches } from "elsewhere";\n${NEW}${G('return await matches(ids, async (x: KilnId) => await batch(ctx, x, ""));')}`],
+  ["a function that a package is given, which hands its own on to another", `import { matches } from "elsewhere";\n${NEW}${G('return await matches(ids, async (x: KilnId) => { const firing = newFiring(); const next = () => batch(ctx, x, "", firing); return (await next()) + (await next()); });')}`],
+];
+const IN_G = /, and a failure is caught \(a\.ts:\d+/;
+const MET_ASIDE: Array<[what: string, more: string, says?: RegExp]> = [
+  ["a list that is filled in a loop, and waited for in a `try` that others come after", LIST(PUSH, undefined, 'all(ctx, ids, id, firing).catch(() => []); return await batch(ctx, id, "", firing)').replace("return await all(", "const firing = newFiring(); await all(")],
+  ["a list that is filled in a `try`", LIST(`try { ${PUSH} } catch { out.push("none"); }`)],
+  ["a list that a `return` may leave", LIST(`${PUSH} if (!id) return out;`)],
+  ["a list that is waited for by `allSettled`", LIST(PUSH, "await Promise.allSettled(work); return out;")],
+  ["a list that has another use before", LIST(`${PUSH} const more = [...work]; void more;`)],
+  ["a list that has another use after", LIST(PUSH, "await Promise.all(work); return [...out, work.length];")],
+  ["a list that is waited for on one side of an `if`", LIST(PUSH, "if (ids.length) { await Promise.all(work); } return out;")],
+  ["a function that a package is given, with an object from outside", `import { matches } from "elsewhere";\n${NEW}${G('const firing = newFiring(); return await matches(ids, async (x: KilnId) => await batch(ctx, x, "", firing));')}`],
+  ["a function that a package is given, and gives the object to", `import { matches } from "elsewhere";\n${NEW}${G('return await matches(ids, async (x: KilnId, firing: Firing) => await batch(ctx, x, "", firing));')}`, /it is handed to `<anonymous>` \(a\.ts:\d+\), not every call of which can be followed/],
+];
 
 const IS_SYNC = /f = query\(\{ (args: \{\}, )?handler: \(/;
 const IS_ASYNC = /f = (query|mutation)\(\{ (args: \{\}, )?handler: async/;
@@ -120,6 +184,24 @@ describe("a `catch`, and a cache of loads that is made under it", () => {
     const { out, said } = run(body, more);
     expect(out, said.join("\n")).toMatch(IS_ASYNC);
     expect(said.join("\n")).toMatch(says);
+  });
+  // Of a place that is not followed, the function that has it stays async. The others that ask the same loads do not.
+  it.each(ASIDE)("does not count for the others: %s", async (_, more) => {
+    const { source, out, said } = run(PLAIN, more);
+    expect(out, said.join("\n")).toMatch(IS_SYNC);
+    expect(out).toMatch(/g = query\(\{ (args: \{\}, )?handler: async/);
+    expect(out).not.toContain("keep(");
+    expect(said.join("\n")).not.toMatch(IN_G);
+    for (const ask of ASKS) expect(runEmber(load(out, "f"), ask, ROWS)).toEqual(await runConvex(load(source, "f"), ask, ROWS));
+  });
+  it.each(MET_ASIDE.map(([what, more, says = IN_G]) => [what, more, says] as const))("counts for the others: %s", (_, more, says) => {
+    const { out, said } = run(PLAIN, more);
+    expect(out, said.join("\n")).toMatch(IS_ASYNC);
+    expect(said.join("\n")).toMatch(says);
+  });
+  it("says how many places there are", () => {
+    const { said } = run(`const firing = newFiring(); ${TRY("batch(ctx, id, bad, firing)")} const more = await batch(ctx, id, "", firing).catch(() => ""); const last = await fire(ctx, id, "", firing).catch(() => ""); return [out, more, last];`);
+    expect(said.join("\n")).toMatch(/a failure is caught \(a\.ts:\d+, and in 2 more places\)/);
   });
   // What a load writes is seen outside of the cache, wherever that was made.
   it("counts where a load writes: beside another, it stays", () => {
