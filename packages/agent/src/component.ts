@@ -143,6 +143,8 @@ export const schema = defineSchema({
        * run goes after the last message of the `order`, which only such a run has to read (`nextStep`).
        */
       crowded: v.optional(v.boolean()),
+      /** On a tool message: the step (`_id`) whose calls it answers. Absent on one that the app saved, or from before it (#637). */
+      answers: v.optional(v.string()),
     })
       .index("by_thread", ["thread", "order", "stepOrder"])
       .index("by_thread_status", ["thread", "status"])
@@ -675,23 +677,58 @@ function recordUsage(ctx: Ctx, m: MessageDoc, usage: Usage | undefined, model: s
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+const resultsIn = (x: MessageDoc): string[] => x.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : []));
 /**
- * What a model takes of these: each tool message right after the step whose calls it answers (two replies to one prompt
- * take turns), and of a step whose calls have no result (another reply is still at it, or it was stopped) only what it
- * said. Providers reject a call that its results do not follow.
+ * The step that called what tool message `xs[i]` answers, when it is one of `xs`. Never by the call ids alone: a provider
+ * may number them per conversation, so that two replies have the same ones.
+ */
+function stepOf(xs: readonly MessageDoc[], i: number): MessageDoc | undefined {
+  const t = xs[i]!;
+  if (t.answers !== undefined) return xs.find((x) => x._id === t.answers);
+  const ids = new Set(resultsIn(t));
+  const called = (x: MessageDoc | undefined): boolean => x?.role === "assistant" && x.parts.some((p) => p.type === "tool-call" && ids.has(p.toolCallId));
+  // A step's results from before `answers` had the `stepOrder` after its own (two such steps: nothing says whose).
+  let steps = t.stepOrder > 0 ? xs.filter((x) => x.order === t.order && x.stepOrder === t.stepOrder - 1 && called(x)) : [];
+  if (t.stepOrder === 0) {
+    // Saved by the app: right after the step, or after other results of it.
+    let j = i - 1;
+    while (xs[j]?.role === "tool") j--;
+    steps = called(xs[j]) ? [xs[j]!] : xs.slice(0, i).filter(called);
+  }
+  return steps.length === 1 ? steps[0] : undefined;
+}
+
+/**
+ * What a model takes of these: the results of a step right after it (two replies to one prompt take turns), and no call
+ * without its result (another reply is still at it, or it was stopped) or result without its call (older than the
+ * window). Providers reject both.
  */
 function paired(xs: readonly MessageDoc[]): MessageDoc[] {
-  const calls = (x: MessageDoc) => x.role === "assistant" && x.parts.some((p) => p.type === "tool-call");
-  const out: MessageDoc[] = [];
-  for (const x of xs) {
-    const ids = new Set(x.role === "tool" ? x.parts.flatMap((p) => (p.type === "tool-result" ? [p.toolCallId] : [])) : []);
-    const at = ids.size ? out.findLastIndex((y, i) => calls(y) && out[i + 1]?.role !== "tool" && y.parts.some((p) => p.type === "tool-call" && ids.has(p.toolCallId))) : -1;
-    out.splice(at < 0 ? out.length : at + 1, 0, x);
-  }
-  return out.flatMap((x, i) => {
-    if (!calls(x) || out[i + 1]?.role === "tool") return [x];
-    const parts = x.parts.filter((p) => p.type !== "tool-call");
-    return parts.some((p) => p.type === "text" || p.type === "file") ? [{ ...x, parts }] : [];
+  const answers = new Map<MessageDoc, MessageDoc[]>();
+  const isResults = (x: MessageDoc) => x.role === "tool" && resultsIn(x).length > 0;
+  xs.forEach((x, i) => {
+    const step = isResults(x) ? stepOf(xs, i) : undefined;
+    if (step) answers.set(step, [...(answers.get(step) ?? []), x]);
+  });
+  return xs.flatMap((x) => {
+    if (isResults(x)) return []; // with its step
+    if (x.role !== "assistant") return [x];
+    /** The calls that have no result yet: each result takes one (a saved message may hold its own). */
+    const open = x.parts.flatMap((p) => (p.type === "tool-call" ? [p.toolCallId] : []));
+    const take = (id: string): boolean => {
+      const at = open.indexOf(id);
+      if (at >= 0) open.splice(at, 1);
+      return at >= 0;
+    };
+    resultsIn(x).forEach(take);
+    const results = (answers.get(x) ?? []).flatMap((t) => {
+      const parts = t.parts.filter((p) => p.type !== "tool-result" || take(p.toolCallId));
+      return parts.some((p) => p.type === "tool-result") ? [{ ...t, parts }] : [];
+    });
+    if (!open.length) return [x, ...results];
+    const parts = x.parts.filter((p) => p.type !== "tool-call" || !take(p.toolCallId));
+    // (Reasoning alone is no message.)
+    return parts.some((p) => p.type !== "reasoning") ? [{ ...x, parts }, ...results] : [];
   });
 }
 
@@ -716,7 +753,7 @@ function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text:
     }
     earlier.reverse();
   }
-  let window = paired([...earlier, ...sameTurn]).slice(-Math.max(recent, sameTurn.length));
+  let window = paired([...earlier, ...sameTurn]);
   // A window never starts in the middle of a tool exchange (providers reject a tool result without its call).
   while (window.length && (window[0]!.role === "tool" || (window[0]!.role === "assistant" && window[0]!.parts.some((p) => p.type === "tool-call") && window[0]!.order !== m.order))) window = window.slice(1);
   const out: ContextMessage[] = [];
@@ -1358,7 +1395,7 @@ export const functions = {
         recordUsage(ctx, m, a.usage, a.model, a.provider, { updatedAt: ctx.now });
         if (refused) return { ok: false, failed: true };
         if (!a.parts.some((p) => p.type === "tool-call")) return { ok: true };
-        const tool: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: nextStep(ctx, m), role: "tool", parts: [], text: "", status: "streaming", runId: a.runId };
+        const tool: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: nextStep(ctx, m), role: "tool", parts: [], text: "", status: "streaming", runId: a.runId, answers: m._id };
         if (m.userId !== undefined) tool.userId = m.userId;
         if (m.agentName !== undefined) tool.agentName = m.agentName;
         // Carried for the next assistant step (`toolResults`), so it does not read this step back.

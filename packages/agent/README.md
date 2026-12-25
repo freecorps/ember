@@ -114,7 +114,8 @@ All tables live in the shard of whoever calls, next to the app's tables:
 
 Two replies to one prompt (`sendMessage` without a new one, while the first still runs) have the same `order`, and take
 turns in it: each step gets the next free `stepOrder`, so the steps of one may stand between those of the other. The model
-is always given a tool's results right after the step that called it, and never a call that has no result.
+is always given a tool's results right after the step that called it, and never a call without its result or a result
+without its call (one that is still running, or older than the window).
 
 **Parts:**
 - `text` and `reasoning`
