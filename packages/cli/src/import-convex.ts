@@ -10,7 +10,7 @@
 // order-independent hash per table and shard with what each shard holds.
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { base64ToBytes, decodeJson, encodeJson, validate, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import {
@@ -35,6 +35,7 @@ import {
 import { loadProjectCode } from "./build.ts";
 import type { Project } from "./config.ts";
 import { SentRecord, type Place } from "./import-record.ts";
+import { onlyRun, replaceFile, syncFolder } from "./import-files.ts";
 import { sendBodies, takeBodies, type OutBody } from "./import-bodies.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { ZipReader, type ZipEntry } from "./zip.ts";
@@ -580,7 +581,7 @@ function stateFiles(project: Project, zip: string, url: string) {
   const key = createHash("sha256").update(`${resolve(zip)}\n${st.size}\n${st.mtimeMs}\n${url}`).digest("hex").slice(0, 16);
   const dir = join(project.stateDir, "import");
   const at = (what: string) => join(dir, `convex-${key}.${what}`);
-  return { dir, state: at("json"), invalid: at("invalid.jsonl"), sent: at("sent.jsonl"), moved: (n: number) => at(`moved-${n}.jsonl`), zip: { path: resolve(zip), size: st.size, mtimeMs: st.mtimeMs } };
+  return { dir, lock: join(dir, `convex-${key}`), state: at("json"), invalid: at("invalid.jsonl"), sent: at("sent.jsonl"), moved: (n: number) => at(`moved-${n}.jsonl`), zip: { path: resolve(zip), size: st.size, mtimeMs: st.mtimeMs } };
 }
 
 // ------------------------------------------------------------------------------------------------ import
@@ -593,6 +594,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
   const { manifest, config, documentSize } = await loadImport(o.project);
   const snap = await openConvexSnapshot(o.zip);
   let record: SentRecord | null = null;
+  let release = () => {};
   try {
     const p = plan(snap, manifest, config);
     const prefixes = new Map(Object.entries(manifest.tables).map(([n, t]) => [t.idPrefix, n]));
@@ -622,14 +624,14 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     const admin = o.target ? new AdminClient(o.target) : null;
     const files = o.target ? stateFiles(o.project, o.zip, o.target.url) : null;
     let state: ImportState | null = null;
-    /** Whole or not at all: a stop never leaves half of it. */
+    /** Whole or not at all: neither a stop nor a power cut leaves half of it. */
     const save = () => {
       if (!state || !files) return;
-      writeFileSync(`${files.state}.tmp`, JSON.stringify(state, null, 2));
-      renameSync(`${files.state}.tmp`, files.state);
+      replaceFile(files.state, JSON.stringify(state, null, 2));
     };
     if (files && !o.dryRun) {
       mkdirSync(files.dir, { recursive: true });
+      release = onlyRun(files.lock, `this import (${resolve(o.zip)} into ${o.target!.url})`);
       warnOfOthers(files, o.target!.url, log);
       const old = existsSync(files.state) ? (JSON.parse(readFileSync(files.state, "utf8")) as ImportState) : null;
       if (!old && existsSync(files.sent)) {
@@ -663,6 +665,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         save();
         if (known) renameSync(`${files.sent}.tmp`, files.sent);
       }
+      syncFolder(files.dir);
       report.stateFile = files.state;
       report.invalidFile = files.invalid;
       if (state.left) report.movedFile = state.left.file;
@@ -863,6 +866,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     return report;
   } finally {
     (record as SentRecord | null)?.close();
+    release();
     await snap.zip.close();
   }
 }
@@ -933,7 +937,8 @@ async function planMoves(snap: ConvexSnapshot, pipe: Pipeline, old: SentRecord, 
   let documents = 0;
   let out = "";
   const write = () => {
-    if (path && out) appendFileSync(path, out);
+    // (On disk before the state that says it is there.)
+    if (path && out) appendFileSync(path, out, { flush: true });
     out = "";
   };
   for await (const { table, line, id, to, was } of recorded(snap, pipe, old)) {

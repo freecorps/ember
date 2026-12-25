@@ -2,6 +2,7 @@
 // renewed before it goes out, and a `401 unauthenticated` renews it and sends the call again, exactly once.
 import { describe, expect, it } from "vitest";
 import { EmberClient, EmberError, mutateOverHttp, unsafeRef } from "../src/index.ts";
+import { makeClient, messagesServer, SHARD, until } from "./helpers.ts";
 
 const jwt = (sub: string, expInS: number) => `x.${Buffer.from(JSON.stringify({ sub, exp: Math.floor(Date.now() / 1000) + expInS })).toString("base64url")}.y`;
 
@@ -40,6 +41,9 @@ function client(fetch: typeof globalThis.fetch, tokens: string[]) {
   });
   return { c, fetched };
 }
+
+/** A query whose token turns out to be somebody else's once renewed: it is not theirs to answer (#821). */
+const switched = (p: Promise<unknown>) => expect(p).rejects.toMatchObject({ code: "identity_changed" });
 
 const calls = {
   query: (c: EmberClient) => c.query(q, {}),
@@ -217,7 +221,7 @@ describe("hydrate and whose read it is", () => {
     const { c } = client(w.fetch, [ana, jwt("bob", 3600)]);
     const h = await c.fetchForHydration(q, {});
     expect(h.value).toBe(`Bearer ${ana}`);
-    await c.query(q, { other: 1 }); // renewed: now bob's
+    await switched(c.query(q, { other: 1 })); // renewed: now bob's
     c.hydrate(h);
     expect(c.dehydrate()).toEqual([]);
     expect(c.watchQuery(q, {}).getSnapshot().status).toBe("loading");
@@ -262,7 +266,7 @@ describe("hydrate and whose read it is", () => {
     const ana = jwt("ana", 10);
     const { c } = client(fetch, [ana, jwt("bob", 3600)]);
     const h = await c.fetchForHydration(q, {});
-    await c.query(q, { other: 1 }); // renewed: now bob's (same source, same authGen)
+    await switched(c.query(q, { other: 1 })); // renewed: now bob's (same source, same authGen)
     hang = true; // bob's own read of the query stays on its way: the subscription is loading
     const watched = c.watchQuery(q, {});
     let notified = 0;
@@ -299,7 +303,7 @@ describe("hydrate and whose read it is", () => {
     expect(c.dehydrate()).toEqual([server]);
     await c.query(q, { other: 2 }); // ana renewed (still inside the window)
     expect(c.dehydrate()).toEqual([server]);
-    await c.query(q, { other: 3 }); // bob
+    await switched(c.query(q, { other: 3 })); // bob
     expect(c.dehydrate()).toEqual([]);
     expect(c.watchQuery(q, {}).getSnapshot().status).toBe("loading");
     c.close();
@@ -333,7 +337,7 @@ describe("hydrate and whose read it is", () => {
     await c3.query(q, { other: 1 }); // ana
     c3.hydrate(other);
     expect(c3.dehydrate()).toEqual([other]);
-    await c3.query(q, { other: 2 }); // renewed: bob
+    await switched(c3.query(q, { other: 2 })); // renewed: bob
     c3.hydrate(server);
     expect(c3.dehydrate()).toEqual([]);
     c3.close();
@@ -415,5 +419,112 @@ describe("hydrate and whose read it is", () => {
     await c.query(q, { a: 1 });
     expect(k).toBe(0);
     c.close();
+  });
+});
+
+describe("a query asked as somebody, and the source answers for another user as the token is renewed (#821)", () => {
+  const code = (p: Promise<unknown>) => p.catch((e: unknown) => (e as EmberError).code);
+  const [bob, bobAgain, eve] = [jwt("bob", 10), jwt("bob", 3600), jwt("eve", 3600)];
+
+  for (const [name, call] of Object.entries({ query: calls.query, fetchForHydration: calls.fetchForHydration }))
+    it(`${name}: refused, and nothing goes out; the next one is the other user's`, async () => {
+      const w = worker();
+      const { c } = client(w.fetch, [bob, eve]);
+      expect(await call(c)).toBe(`Bearer ${bob}`);
+      expect(await code(call(c))).toBe("identity_changed");
+      expect(w.calls).toHaveLength(1);
+      expect(await call(c)).toBe(`Bearer ${eve}`);
+      c.close();
+    });
+
+  it("two of them, in one request: both refused", async () => {
+    const w = worker();
+    const { c } = client(w.fetch, [bob, eve]);
+    await calls.query(c);
+    const other = unsafeRef<"query">("notes:other");
+    expect(await Promise.all([code(calls.query(c)), code(c.query(other, {}))])).toEqual(["identity_changed", "identity_changed"]);
+    expect(w.calls).toHaveLength(1);
+    c.close();
+  });
+
+  it("the same user's renewal, and a query asked before the source ever answered: both are answered", async () => {
+    const w = worker();
+    const { c } = client(w.fetch, [bob, bobAgain]);
+    expect([await calls.query(c), await calls.query(c)]).toEqual([`Bearer ${bob}`, `Bearer ${bobAgain}`]);
+    c.close();
+  });
+
+  it("asked again as `onIdentityChange` tells: the other user's, not refused with the first", async () => {
+    const w = worker();
+    const { c } = client(w.fetch, [bob, eve]);
+    await calls.query(c);
+    const again: Promise<unknown>[] = [];
+    c.onIdentityChange(() => again.push(calls.query(c)));
+    expect(await code(calls.query(c))).toBe("identity_changed");
+    expect(await Promise.all(again)).toEqual([`Bearer ${eve}`]);
+    c.close();
+  });
+
+  it("on its way on a socket that drops, and asked again over HTTP: not as the other user", async () => {
+    let who = "bob";
+    const me = unsafeRef<"query">("users:me");
+    const server = messagesServer({ query: true, verify: (t) => ({ subject: (JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string }).sub }) });
+    const c = makeClient(server, { auth: () => jwt(who, who === "bob" ? 20 : 3600), onError: () => {} });
+    c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+    await until(() => c.localQueryResult(unsafeRef<"query">("messages:count"), {}).status === "success");
+    expect(await c.query(me, {})).toBe("bob");
+    server.open(SHARD)[0]!.hold();
+    const lost = code(c.query(me, {}));
+    await until(() => server.open(SHARD)[0]!.sent.filter((m) => m !== "ping" && m.t === "q").length === 2);
+    who = "eve";
+    server.dropAll(SHARD);
+    expect(await lost).toBe("identity_changed");
+    expect(server.httpRequests).toEqual([]);
+    expect(await c.query(me, {})).toBe("eve");
+    c.close();
+  });
+});
+
+describe("a query that the shard refuses because the token has ended (#834)", () => {
+  const me = unsafeRef<"query">("users:me");
+  /** A client with an open socket under ana's token; the shard takes it for ended, and the source answers `next` from now on. */
+  async function ended(next: (first: string) => string | null, revoked = false) {
+    let token: string | null = jwt("ana", 3600);
+    let asked = 0;
+    const ended = new Set<string>();
+    const server = messagesServer({
+      query: true,
+      verify: (t) => (ended.has(t) ? null : { subject: (JSON.parse(Buffer.from(t.split(".")[1]!, "base64url").toString()) as { sub: string }).sub }),
+    });
+    const c = makeClient(server, { auth: () => (asked++, token), onError: () => {} });
+    c.subscribe(unsafeRef<"query">("messages:count"), {}, {}, () => {});
+    await until(() => c.localQueryResult(unsafeRef<"query">("messages:count"), {}).status === "success");
+    expect(await c.query(me, {})).toBe("ana");
+    ended.add(token!);
+    token = next(token!);
+    if (revoked) server.revokeSockets(SHARD);
+    else server.expireAuth(SHARD, false);
+    const before = asked;
+    const seen = await c.query(me, {}).catch((e: EmberError) => e.code);
+    const sent = server.open(SHARD).flatMap((ws) => ws.sent).filter((m) => m !== "ping" && m.t === "q").length;
+    c.close();
+    return { seen, sent, http: server.httpRequests.length, asked: asked - before };
+  }
+
+  it("the source has a newer one of the same user: answered", async () => {
+    expect(await ended(() => jwt("ana", 7200))).toMatchObject({ seen: "ana", sent: 2 });
+    // Revoked, and signed in again since.
+    expect((await ended(() => jwt("ana", 7200), true)).seen).toBe("ana");
+  });
+
+  it("it has nothing newer: `auth_expired`, after one more try", async () => {
+    const r = await ended((t) => t);
+    expect(r).toMatchObject({ seen: "auth_expired", sent: 2, http: 1 });
+    expect(r.asked).toBeLessThanOrEqual(3);
+  });
+
+  it("it answers for another user, or for nobody: `identity_changed`, never their data", async () => {
+    expect((await ended(() => jwt("eve", 7200))).seen).toBe("identity_changed");
+    expect((await ended(() => null)).seen).toBe("identity_changed");
   });
 });
