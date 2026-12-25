@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { makeConvexId, seededRandom } from "@freecorps/ember-server";
 import { loadProject, type Project } from "../src/config.ts";
+import { onlyRun } from "../src/import-files.ts";
 import { deltaKept, importConvexDeltas, type ConvexDeltaReport } from "../src/import-convex-delta.ts";
 import type { ImportTarget } from "../src/import-convex.ts";
 import { TMP } from "./helpers.ts";
@@ -290,6 +291,18 @@ it("a page with several revisions of a document, there and back: it is where the
     w.convex.log.push(page.at(-1)!);
     expect(w.state()[projects[0]!._id], orgs.join()).toEqual(w.want()[projects[0]!._id]);
   }
+});
+
+it("a second run into the same environment at the same time stops before it asks or sends anything (#837)", async () => {
+  configure();
+  const w = new World();
+  const { stateFile } = await w.run();
+  const release = onlyRun(stateFile.slice(0, -".sqlite".length), "it");
+  await expect(w.run()).rejects.toThrow(`another run of this import (http://127.0.0.1:1 into http://127.0.0.1:2/) is going on (process ${process.pid}, since `);
+  expect(w.requests).toEqual([]);
+  release();
+  await w.run();
+  expect(w.state()).toEqual(w.want());
 });
 
 describe("--fresh", () => {
