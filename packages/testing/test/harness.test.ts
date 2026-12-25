@@ -465,6 +465,69 @@ describe("advance syncs .replicated() tables between jobs", () => {
   });
 });
 
+describe("what an async t.run writes after its first await reaches the other shards (#656)", () => {
+  const schema = defineSchema({
+    shards: { gym: defineShard({ key: v.string() }) },
+    tables: { prices: defineTable({ plan: v.string(), cents: v.number() }).replicated(), orders: defineTable({ plan: v.string() }) },
+  });
+  const fx = { set: mutation({ args: { cents: v.number() }, handler: (ctx, { cents }) => { for (const p of ctx.db.query("prices").collect()) ctx.db.patch(p._id, { cents }); } }) };
+  const triggers = defineTriggers({ orders: (ctx, c) => void ctx.db.insert("prices", { plan: `of ${String(c.newDoc?.plan)}`, cents: 0 }) });
+  const at = (t: ReturnType<typeof emberTest>, shard?: string) => t.run((ctx) => ctx.db.query("prices").collect().map((p) => `${String(p.plan)} ${String(p.cents)}`), shard ? { shard } : undefined);
+
+  it("a row before and after an await, and one of a trigger", async () => {
+    using t = emberTest({ schema, modules: { fx }, triggers });
+    expect(await at(t, "gym:north")).toEqual([]);
+    await t.syncReplicas(); // (its first copy)
+    await t.run(async (ctx) => {
+      ctx.db.insert("prices", { plan: "monthly", cents: 1 });
+      await Promise.resolve();
+      ctx.db.insert("prices", { plan: "yearly", cents: 2 });
+      await Promise.resolve();
+      ctx.db.insert("orders", { plan: "yearly" });
+      const gone = ctx.db.insert("prices", { plan: "gone", cents: 3 });
+      ctx.db.delete(gone);
+    });
+    expect(await t.syncReplicas()).toBeGreaterThan(0);
+    expect(await at(t, "gym:north")).toEqual(["monthly 1", "yearly 2", "of yearly 0"]);
+    expect(await t.syncReplicas()).toBe(0);
+  });
+
+  it("one that a mutation wrote too, and one that was written while the callback still runs", async () => {
+    using t = emberTest({ schema, modules: { fx } });
+    await at(t, "gym:north");
+    await t.syncReplicas();
+    await t.run(async (ctx) => {
+      await Promise.resolve();
+      const id = ctx.db.insert("prices", { plan: "monthly", cents: 1 });
+      await t.mutation(unsafeRef<"mutation">("fx:set"), { cents: 2 });
+      await t.syncReplicas();
+      expect(await at(t, "gym:north")).toEqual(["monthly 2"]);
+      ctx.db.patch(id, { cents: 3 });
+      await t.syncReplicas();
+      expect(await at(t, "gym:north")).toEqual(["monthly 3"]);
+      await t.mutation(unsafeRef<"mutation">("fx:set"), { cents: 4 });
+    });
+    await t.syncReplicas();
+    expect([await at(t), await at(t, "gym:north")]).toEqual([["monthly 4"], ["monthly 4"]]);
+  });
+
+  it("a callback that fails: what it had written stays, and is sent", async () => {
+    using t = emberTest({ schema, modules: { fx } });
+    await at(t, "gym:north");
+    await t.syncReplicas();
+    await expect(
+      t.run(async (ctx) => {
+        await Promise.resolve();
+        ctx.db.insert("prices", { plan: "monthly", cents: 1 });
+        expect(() => ctx.db.insert("prices", { plan: 1 } as never)).toThrow();
+        throw new Error("closed");
+      }),
+    ).rejects.toThrow("closed");
+    await t.syncReplicas();
+    expect([await at(t), await at(t, "gym:north")]).toEqual([["monthly 1"], ["monthly 1"]]);
+  });
+});
+
 describe("convexTest forwards app / triggers / replicas / limits", () => {
   const schema = defineSchema({ tables: { notes: defineTable({ text: v.string() }), log: defineTable({ what: v.string() }) } });
   const counterSchema = defineSchema({ tables: { counters: defineTable({ n: v.number() }) } });

@@ -515,7 +515,17 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const replicated = new Set(replicatedTablesOf(schema.manifest));
   const bcast: ReplicaRow[] = [];
   const bcastAt = new Map<string, { scanned: number; delivered: number }>();
+  /** What each `t.run` that goes on has written after its commit and is not logged yet. */
+  const lateRuns = new Set<() => void>();
+  /** Before anything else is logged, or reads the log: a row that both wrote ends as the last of them left it. */
+  const logLate = () => {
+    for (const log of lateRuns) log();
+  };
   const logChanges = (shard: string, changes: readonly RowChange[]) => {
+    logLate();
+    logNow(shard, changes);
+  };
+  const logNow = (shard: string, changes: readonly RowChange[]) => {
     due.onChanges(shard, changes);
     globalIndexes.onChanges(shard, changes);
     logReplicated(shard, changes);
@@ -527,7 +537,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       bcast.push({ seq: bcast.length + 1, table: c.table, id: c.id, op: c.after ? "upsert" : "delete", ...(c.after ? { doc: structuredClone(c.after) as Record<string, unknown> } : {}) });
     }
   };
-  const globalIndexes = new HarnessDirectory(schema.manifest, now, options.app?.projections);
+  const globalIndexes = new HarnessDirectory(schema.manifest, now, options.app?.projections, logLate);
   const jobs: Array<Job & { shard: string }> = [];
   /** Every job scheduled so far and its state, for `ctx.scheduler.get/list` (kept for the whole test). */
   const history = new Map<string, ScheduledFunction & { shard: string }>();
@@ -677,6 +687,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       }
     },
     committed: (shard, r) => {
+      logLate();
       globalIndexes.onChanges(shard, r.changes);
       logReplicated(shard, r.changes);
       queue(shard, r.scheduled, r.cancelled);
@@ -692,6 +703,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   /** The due turns at the current clock, until no row is due (at most `max` batches). */
   const runDue = async (max: number): Promise<number> => {
     let n = 0;
+    logLate();
     for (let d = due.next(); d && d.at <= now(); d = due.next()) {
       if (n >= max) throw new Error(`more than ${max} due batches at one time (a due handler that always leaves new rows due?)`);
       n += await dueTurn(d.shard);
@@ -727,6 +739,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
 
   /** Delivers global:main's `.replicated()` changes to the other shards (a full copy first). Rows applied. */
   const syncReplicated = (): number => {
+    logLate();
     if (!replicated.size) return 0;
     let applied = 0;
     if (pullLayout) {
@@ -995,7 +1008,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       for (let w; (w = runs.wait("t.run")); ) await w;
       // A callback that returns a Promise (`async (ctx) => { await ctx.db.insert(...) }`, as Convex tests write it):
       // what runs before its first real await is the mutation; the rest runs after the commit, each statement on
-      // its own (fine for setup and inspection, not atomic). Jobs it schedules are queued once it settles.
+      // its own (fine for setup and inspection, not atomic). Jobs it schedules are queued once it settles; what it writes
+      // reaches the other shards, the due indexes and the global ones as the rest does.
       let pending: PromiseLike<unknown> | undefined;
       const inline = {
         [Symbol.for("ember.function")]: true,
@@ -1030,9 +1044,16 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         queue(shard, r.scheduled, r.cancelled);
         return r.value as never;
       }
+      const log = () => {
+        const late = r.lateChanges?.() ?? [];
+        if (late.length) logNow(shard, late);
+      };
+      lateRuns.add(log);
       try {
         return (await pending) as never;
       } finally {
+        lateRuns.delete(log);
+        log();
         // The engine hands back its own lists: what the callback scheduled after the commit is in them too.
         queue(shard, r.scheduled, r.cancelled);
         if (r.usage && before) {
@@ -1249,7 +1270,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         for (let w; (w = runs.wait("t.syncReplicas")); ) await w;
         return syncReplicated();
       },
-      due: { run: () => runDue(10_000), rows: (shard) => due.rows(shard) },
+      due: { run: () => runDue(10_000), rows: (shard) => (logLate(), due.rows(shard)) },
       async runScheduled(id) {
         for (let w; (w = runs.wait("t.runScheduled")); ) await w;
         // An outside clock (convexTest) moves time without `advance`: a period it carried past releases here.
