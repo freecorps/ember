@@ -209,7 +209,7 @@ export function planKeep(a: Analysis, c: Cache): KeepPlan | string {
     }
   for (const [l, loads] of among) {
     if (isOff(l)) continue;
-    const all = held.keptAll(l, loads);
+    const all = held.keptAll(l, loads, c);
     const by = `${at(l)} has several, and a failure is caught (${held.placesOf([l], c)}): the ones past it would not be loaded`;
     if (typeof all === "string") {
       const why = `${by}, and \`runAll\` cannot load them, for ${all}`;

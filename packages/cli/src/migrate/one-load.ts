@@ -84,6 +84,8 @@ export interface Actor {
   runs: ReadonlySet<ts.Node>;
   /** That it is one run, with all in it that may ask by turns; not two calls, each with what it makes. */
   isWhole?: boolean;
+  /** The call that runs them, where they are the body of a function: what it does not give is nothing there. */
+  by?: ts.CallExpression;
 }
 /** Why what two calls get from one cache goes by who asks first, and what may be done about it. */
 export interface Other {
@@ -241,7 +243,9 @@ class OneLoad {
     if (!top) return false;
     // (A name of a function that has the calls in it is from before them, but one that is declared in them.)
     const f = fnOf(top.d);
-    if (!f || this.isSetAgain(top.d) || !(isIn(top.d, this.by.at) || (this.isActive(f) && !isIn(this.by.at, f)))) return false;
+    // (Or of the one function that they are the body of, of which the call that runs it gives nothing there.)
+    const isLeftOut = f?.body === this.by.at && !!this.by.by && ts.isParameter(top.d) && this.isLeftOut(top.d, f, this.by.by, top.path);
+    if (!f || this.isSetAgain(top.d) || !(isIn(top.d, this.by.at) || isLeftOut || (this.isActive(f) && !isIn(this.by.at, f)))) return false;
     const key = `${top.d.getSourceFile().fileName}:${top.d.pos}${top.path}`;
     const hit = this.making.get(key);
     if (hit !== undefined) return hit;
@@ -250,6 +254,23 @@ class OneLoad {
     const is = this.keeps(top.d, top.path) && (ts.isParameter(top.d) ? this.isGivenNew(top.d, f, top.path, slot) : ts.isVariableDeclaration(top.d) && !!top.d.initializer && this.isMade(top.d.initializer, top.path, slot));
     this.making.set(key, is);
     return is;
+  }
+  /**
+   * Whether the call `c` of `f` is seen to give nothing at `path` of the parameter `d`: no argument, `undefined`, or a literal without
+   * that name, and no default that has it. That its type may be `undefined` says nothing.
+   */
+  private isLeftOut(d: ts.ParameterDeclaration, f: FnNode, c: ts.CallExpression, path: string): boolean {
+    const i = paramsOf(f).indexOf(d);
+    if (i < 0 || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
+    const e = c.arguments[i];
+    // (The default, and the calls that it makes of itself: `isGivenNew`.)
+    return !e || this.isWithout(e, path);
+  }
+  /** `{ limit }`, of which `.badges` is asked. */
+  private isWithout(e: ts.Expression, path: string): boolean {
+    const x = skipOuter(e);
+    if (!isGiven(x)) return true;
+    return !!path && ts.isObjectLiteralExpression(x) && x.properties.every((p) => !ts.isSpreadAssignment(p) && !!p.name && !ts.isComputedPropertyName(p.name) && ![path.split(".")[1], "__proto__"].includes(keyOf(p.name)));
   }
   /** Whether each of the calls that they make of `f` gives its parameter `d` a new one, or nothing, for which its default is one. */
   private isGivenNew(d: ts.ParameterDeclaration, f: FnNode, path: string, slot: string | undefined): boolean {
@@ -292,10 +313,32 @@ class OneLoad {
   /** What the first name of `path` has in a literal, and the rest of the path; null: it has none of that name. Undefined: not told. */
   private memberAt(x: ts.ObjectLiteralExpression, path: string): { e: ts.Expression; path: string } | null | undefined {
     const [name, ...rest] = path.split(".").slice(1);
-    const p = x.properties.findLast((q) => ts.isSpreadAssignment(q) || !q.name || ts.isComputedPropertyName(q.name) || [name, "__proto__"].includes(keyOf(q.name)));
+    let p: ts.ObjectLiteralElementLike | undefined;
+    for (const q of x.properties.toReversed()) {
+      if (!(ts.isSpreadAssignment(q) || !q.name || ts.isComputedPropertyName(q.name) || [name, "__proto__"].includes(keyOf(q.name)))) continue;
+      p = q;
+      if (!ts.isSpreadAssignment(q)) break;
+      // (`{ ...baseOf(), links: new Map() }`, of a function that gives a literal: that one has the name, or what is before it may.)
+      const of = this.givenBy(q.expression).map((r) => r && this.memberAt(r, path));
+      if (!of.length || of.includes(undefined)) return undefined;
+      if (of.every((r) => r !== null)) return { e: q.expression, path };
+      if (of.some((r) => r !== null)) return undefined;
+      p = undefined;
+    }
     if (!p) return null;
     if (!(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) || ts.isComputedPropertyName(p.name) || keyOf(p.name) !== name) return undefined;
     return { e: ts.isPropertyAssignment(p) ? p.initializer : p.name, path: rest.map((y) => `.${y}`).join("") };
+  }
+
+  /** The literals that a call of a function of the app gives; `undefined` in it: something else. */
+  private givenBy(e: ts.Expression): Array<ts.ObjectLiteralExpression | undefined> {
+    const x = skipOuter(e);
+    const f = ts.isCallExpression(x) ? this.a.functionOf(x.expression) : undefined;
+    if (!f || f.asteriskToken || isAsync(f) || this.a.callers.isRegistered(f)) return [];
+    return this.a.returnsOf(f).map((r) => {
+      const y = r && skipOuter(r);
+      return y && ts.isObjectLiteralExpression(y) ? y : undefined;
+    });
   }
 
   private readonly kept = new Map<string, boolean>();
@@ -308,7 +351,7 @@ class OneLoad {
     if (hit !== undefined) return hit;
     this.kept.set(key, true);
     const home = fnOf(d);
-    const is = !!name && ts.isIdentifier(name) && !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || (this.isHeld(r, home) && this.stays(r, path)));
+    const is = !!name && ts.isIdentifier(name) && !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || ((this.isHeld(r, home) || (this.isLent(r, home) && this.isOfRun(r, home))) && this.stays(r, path)));
     this.kept.set(key, is);
     return is;
   }
@@ -338,6 +381,159 @@ class OneLoad {
     }
     return true;
   }
+  /**
+   * Whether each function around `n`, in `home`, is only called while the calls run, though `home` gives it back: a factory's
+   * `return { isFree: async (id) => …, nameOf }`, whose object each caller keeps to itself, up to the function that is asked for. What
+   * is listed in `isLet` leaves the object where it is, or hands it to one that does; anything else may keep it.
+   */
+  private isLent(n: ts.Node, home: FnNode): boolean {
+    if (!this.isOneRun) return false;
+    for (let g = fnOf(n); g && g !== home; g = fnOf(g)) if (!isIn(g, home) || !this.isLentFn(g)) return false;
+    return true;
+  }
+  private isLentFn(g: FnNode): boolean {
+    if (g.asteriskToken || this.a.callers.isRegistered(g)) return false;
+    if (ts.isFunctionDeclaration(g)) return !!g.name && this.isLetName(g, g.name);
+    // (`{ async isFree(id) { … } }`)
+    if (ts.isMethodDeclaration(g)) return ts.isObjectLiteralExpression(g.parent) && this.isLet(g.parent);
+    return (ts.isArrowFunction(g) || ts.isFunctionExpression(g)) && this.isLet(g);
+  }
+  /** Of each use of a name that has such a function, or the object with it. */
+  private isLetName(d: ts.Declaration, name: ts.BindingName | undefined): boolean {
+    if (!name) return false;
+    if (!ts.isIdentifier(name)) return ts.isObjectBindingPattern(name) && name.elements.every((el) => !el.initializer && this.isLetName(el, el.name));
+    const home = fnOf(d);
+    return !!home && !this.a.references.exposed(d) && this.a.references.of(d).every((r) => inType(r) || ((this.isHeld(r, home) || this.isLent(r, home)) && this.isLet(r)));
+  }
+  private readonly lent = new Map<ts.Node, boolean>();
+  /** Whether what has such a function in it goes no further than the calls that are asked for: a call, a constant, a member, an argument of a function that lets it no further, and what one of these gives back to a caller. */
+  private isLet(e: ts.Node): boolean {
+    const x = outerOf(e);
+    const hit = this.lent.get(x);
+    if (hit !== undefined) return hit;
+    this.lent.set(x, true);
+    const is = this.isLetAt(x);
+    this.lent.set(x, is);
+    return is;
+  }
+  private isLetAt(x: ts.Node): boolean {
+    const p = x.parent;
+    if (ts.isExpressionStatement(p) || ts.isIfStatement(p) || ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p)) return true;
+    if (ts.isAwaitExpression(p)) return this.isLet(p);
+    if (ts.isPropertyAccessExpression(p) && p.expression === x) return this.isPlainObject(x) && ts.isIdentifier(p.name) && !this.a.references.isGetter(p) && this.a.inProjectDecl(p.name) && this.isLet(p);
+    if (ts.isPropertyAssignment(p) && p.initializer === x) return keyOf(p.name) !== undefined && this.isLet(p.parent);
+    if (ts.isShorthandPropertyAssignment(p) || (ts.isSpreadAssignment(p) && this.isPlainObject(x))) return this.isLet(p.parent);
+    if (ts.isConditionalExpression(p)) return p.condition === x || this.isLet(p);
+    if (ts.isBinaryExpression(p)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(p.operatorToken.kind) && this.isLet(p);
+    if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isVariableDeclarationList(p.parent) && !!(p.parent.flags & ts.NodeFlags.Const) && this.isLetName(p, p.name);
+    if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) {
+      const f = fnOf(x);
+      if (!f?.body || f.body === this.by.at || f.asteriskToken || this.a.callers.isRegistered(f)) return false;
+      return this.a.callers.records.ends(f).every(({ at, call }) => {
+        if (call && !this.isRun(at)) return true;
+        const c = outerOf(at).parent;
+        return call && ts.isCallExpression(c) && c.expression === outerOf(at) && this.isLet(c);
+      });
+    }
+    if (!ts.isCallExpression(p)) return false;
+    if (p.expression === x) return true;
+    // (`ids.map(isFree)`: a list calls it for each, there and then, and keeps nothing of it.)
+    if (p.arguments[0] === x && this.isMapped(p)) return true;
+    const i = p.arguments.indexOf(x as ts.Expression);
+    const fns = i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) ? undefined : this.a.callers.records.calledAt(p.expression);
+    return !!fns?.length && fns.every((f) => {
+      const d = paramsOf(f)[i];
+      if (usesArguments(f) || paramsOf(f).slice(0, i + 1).some((q) => q.dotDotDotToken)) return false;
+      return !d || (!d.initializer && this.isLetName(d, d.name));
+    });
+  }
+  private readonly here = new Map<FnNode, boolean>();
+  /**
+   * Whether what `n` finds in `home` is of a run of `home` that the calls make: that they run `home` too says nothing of a closure that
+   * they are given (`opts.shed ?? shedOf(ctx)`). Each function around `n` is asked for as a member of what they have made themselves.
+   */
+  private isOfRun(n: ts.Node, home: FnNode): boolean {
+    for (let g = fnOf(n); g && g !== home; g = fnOf(g)) if (!isIn(g, home) || !this.isHere(g, home)) return false;
+    return true;
+  }
+  private isHere(g: FnNode, home: FnNode): boolean {
+    const hit = this.here.get(g);
+    if (hit !== undefined) return hit;
+    this.here.set(g, true);
+    const is = this.a.callers.records.ends(g).every(({ at }) => !this.isRun(at) || (isIn(at, home) ? this.isOfRun(at, home) : ts.isExpression(at) && this.isBorn(at, "", home)));
+    this.here.set(g, is);
+    return is;
+  }
+  /** Whether what `e` has at `path` is made in the calls by `home`, or by a function written there, or is nothing. (Nobody puts another one there: `isLet`.) */
+  private isBorn(e: ts.Expression, path: string, home: FnNode, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (depth > MOST_DEEP) return false;
+    const to = (y: ts.Expression, at = path): boolean => this.isBorn(y, at, home, depth + 1);
+    if (x.kind === ts.SyntaxKind.NullKeyword || !isGiven(x)) return true;
+    if (isFnNode(x)) return !path;
+    if (ts.isAwaitExpression(x)) return to(x.expression);
+    if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
+    if (ts.isBinaryExpression(x)) return [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind) && to(x.left) && to(x.right);
+    if (ts.isPropertyAccessExpression(x)) return ts.isIdentifier(x.name) && !this.a.references.isGetter(x) && to(x.expression, `.${x.name.text}${path}`);
+    if (ts.isObjectLiteralExpression(x)) {
+      const at = path ? this.memberAt(x, path) : undefined;
+      return at === null || (!!at && to(at.e, at.path));
+    }
+    if (ts.isCallExpression(x)) {
+      const f = this.a.functionOf(x.expression);
+      const all = f && !f.asteriskToken && !this.a.callers.isRegistered(f) ? this.a.returnsOf(f) : [];
+      return all.length > 0 && all.every((y) => !!y && (f === home ? this.isOf(y, path, home) : to(y)));
+    }
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    const top = d && this.topOf({ d, path });
+    const f = top && fnOf(top.d);
+    if (!f || !(isIn(x, f) && this.isOfRun(x, f))) return false;
+    if (ts.isFunctionDeclaration(top.d)) return !top.path && this.isRun(top.d);
+    if (this.isSetAgain(top.d)) return false;
+    if (!ts.isParameter(top.d)) return this.isRun(top.d) && ts.isVariableDeclaration(top.d) && !!top.d.initializer && to(top.d.initializer, top.path);
+    const { d: of, path: at } = top as { d: ts.ParameterDeclaration; path: string };
+    if (of.dotDotDotToken || this.a.callers.isRegistered(f) || usesArguments(f) || f.asteriskToken || (of.initializer && !to(of.initializer, at))) return false;
+    // (Who runs `f` as what these calls are the body of; else each of the calls that they make of it.)
+    if (f.body === this.by.at ? !this.by.by || !this.isLeftOut(of, f, this.by.by, at) : !this.isActive(f)) return false;
+    const i = paramsOf(f).indexOf(of);
+    return this.a.callers.records.ends(f).every((y) => {
+      if (!this.isRun(y.at)) return true;
+      const c = outerOf(y.at).parent;
+      if (!y.call || !ts.isCallExpression(c) || c.expression !== outerOf(y.at) || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
+      return !c.arguments[i] || to(c.arguments[i]!, at);
+    });
+  }
+  /** Whether what `home` gives back as `e` has at `path` a function that is written in `home`. */
+  private isOf(e: ts.Expression, path: string, home: FnNode, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (depth > MOST_DEEP) return false;
+    if (isFnNode(x)) return !path && isIn(x, home);
+    if (ts.isObjectLiteralExpression(x) && path) {
+      const own = x.properties.findLast((q) => ts.isMethodDeclaration(q) && `.${keyOf(q.name)}` === path);
+      if (own && x.properties.every((q) => q === own || (!ts.isSpreadAssignment(q) && !!q.name && !ts.isComputedPropertyName(q.name) && `.${keyOf(q.name)}` !== path))) return true;
+      const at = this.memberAt(x, path);
+      return !!at && this.isOf(at.e, at.path, home, depth + 1);
+    }
+    const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    if (!d || !isIn(d, home)) return false;
+    if (ts.isFunctionDeclaration(d)) return !path;
+    return ts.isVariableDeclaration(d) && !this.isSetAgain(d) && !!d.initializer && this.isOf(d.initializer, path, home, depth + 1);
+  }
+  private isMapped(c: ts.CallExpression): boolean {
+    const to = skipOuter(c.expression);
+    if (!ts.isPropertyAccessExpression(to) || to.name.text !== "map" || c.arguments.length !== 1 || this.a.inProjectDecl(to.name as ts.Identifier)) return false;
+    const { checker } = this.a;
+    const t = checker.getTypeAtLocation(to.expression);
+    return (t.isUnion() ? t.types : [t]).every((y) => checker.isArrayType(y) || checker.isTupleType(y));
+  }
+  /** An object of the app's own that is no function (`isFree.bind(null)` gives another one), and whose methods do not speak of it as `this`. */
+  private isPlainObject(e: ts.Node): boolean {
+    const t = this.a.checker.getTypeAtLocation(e);
+    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || t.getCallSignatures().length) return false;
+    const hasThis = (n: ts.Node): boolean => n.kind === ts.SyntaxKind.ThisKeyword || !!ts.forEachChild(n, hasThis);
+    return t.getProperties().every((s) => (s.declarations ?? []).every((d) => !hasThis(d)));
+  }
+
   /** Whether the value of `e`, which has the cache at `path`, stays there too. */
   private stays(e: ts.Node, path: string): boolean {
     const x = outerOf(e);
@@ -443,6 +639,8 @@ class OneLoad {
     const all = f ? this.a.returnsOf(f) : [];
     if (f) return all.length > 0 && all.every((r) => !!r && this.isFresh(r, path, depth + 1));
     const at = this.select(x, path);
+    const member = !at && ts.isObjectLiteralExpression(x) ? this.memberAt(x, path) : undefined;
+    if (member) return depth < 4 && this.isFresh(member.e, member.path, depth + 1);
     return !!at && (path && at !== x ? this.isFresh(at, "", depth) : ts.isNewExpression(at) || ts.isObjectLiteralExpression(at));
   }
   /** Whether it is the same for all who ask: from outside of the calls, or of the function that makes the cache, or of the run itself. */
