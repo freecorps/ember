@@ -3,7 +3,7 @@
 // an erase leave there. What the two sides decide is packages/server/test/projection-target.test.ts and the hop's model.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { defineApp, defineProjection, defineSchema, defineTable, DIR_PROTOCOL, HOP_NOTICE_MS, internalMutation, mutation, partitionOf, query, v, withProjectionTables, type ProjectionDefinition } from "@freecorps/ember-server";
+import { defineApp, defineProjection, defineSchema, defineTable, DIR_PROTOCOL, HOP_NOTICE_MS, internalMutation, mutation, partitionOf, ProjectionTarget, query, v, withProjectionTables, type ProjectionDefinition } from "@freecorps/ember-server";
 import { schemaSummary } from "../src/admin-data.ts";
 import { setEmberConfig } from "../src/config.ts";
 import { dirTest } from "../src/directory.ts";
@@ -12,6 +12,7 @@ import { createEmberWorker, type EmberConfig } from "../src/index.ts";
 import { IndexBucket } from "../src/index-bucket.ts";
 import { Shard } from "../src/shard.ts";
 import { gidxStub } from "../src/stubs.ts";
+import { accept, stop } from "./cut-turns.ts";
 import { connect, hello, shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -355,6 +356,40 @@ describe("what goes wrong", () => {
     // It is over: the next start keeps the table.
     await restart();
     expect(await top()).toEqual([[a, 1]]);
+  });
+
+  it("the accepted data of a transaction that left only one of the tables of what is known of the buckets: all are there again, and the rows", async () => {
+    const a = fresh();
+    await run(a);
+    await shows([[a, 1]]);
+    await stop(HUB);
+    for (const q of ["DROP TABLE _ember_proj_lanes", "DROP TABLE _ember_proj_invalid", "DELETE FROM _ember_proj_targets"]) await sql(shardStub(HUB), q);
+    let made: unknown;
+    expect(await accept(HUB, HUB, (s) => void (made = s.storage.sql.exec("SELECT name FROM sqlite_master WHERE name GLOB '_ember_proj_*' AND type = 'table' ORDER BY name").toArray().map((r) => r.name)))).toMatchObject({ ok: true });
+    expect(made).toEqual(expect.arrayContaining(["_ember_proj_invalid", "_ember_proj_lanes", "_ember_proj_targets"]));
+    await until(async () => expect(await status()).toMatchObject([{ rows: 1, complete: true }]));
+    await run(a);
+    await shows([[a, 2]]);
+  });
+
+  it("a table that cannot be opened does not end the alarm of global:main: it is armed again, a little later each time, and goes on when it can", async () => {
+    const a = fresh();
+    await run(a);
+    await shows([[a, 1]]);
+    const error = quiet("error");
+    await restart();
+    const broken = vi.spyOn(ProjectionTarget.prototype, "open").mockImplementation(() => { throw new Error("no such table"); });
+    const told = () => error.mock.calls.filter(([m]) => /tables of the projections could not be brought/.test(String(m))).length;
+    const started = Date.now();
+    expect(await top()).toEqual([[a, 1]]);
+    await until(() => expect(told()).toBe(2));
+    // Not at once, over and over.
+    expect(Date.now() - started).toBeGreaterThan(700);
+    await until(async () => expect(await runInDurableObject(shardStub(HUB), (_i, s) => s.storage.getAlarm())).toBeGreaterThan(Date.now()));
+    broken.mockRestore();
+    await until(async () => expect(await status()).toMatchObject([{ rows: 1, complete: true }]));
+    await run(a);
+    await shows([[a, 2]]);
   });
 
   it("a restore that never applied empties the table once and no more", async () => {

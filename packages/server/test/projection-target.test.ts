@@ -944,7 +944,7 @@ describe("what a start asks without a notice (#711)", () => {
   it("a bucket that cannot be reached holds back no turn: every start asks it, until it answers", () => {
     const w = ready(8);
     const down = (b: number) => (b === 1 ? "error" : "well") as "error" | "well";
-    expect([w.late("v1", down), w.late("v1", down)]).toEqual([[0, 1], [1, 2, 3]]);
+    expect([w.late("v1", down), w.late("v1", down)]).toEqual([[0, 1], [2, 3, 1]]);
     // Also one that is not late, and a check of all.
     expect(w.start("v1", down)).toEqual([1]);
     expect(w.target.status()[0]).toMatchObject({ failing: [{ b: 1, error: "the network" }], complete: false });
@@ -953,6 +953,29 @@ describe("what a start asks without a notice (#711)", () => {
     expect([w.start("v2"), w.start("v2"), w.late("v2")]).toEqual([[1], [], [4, 5]]);
     w.close();
   });
+
+  it("the check's own buckets come before those that failed, and of its own those that failed last", () => {
+    const w = ready(16);
+    const down = (b: number) => (b % 2 ? "error" : "well") as "error" | "well";
+    expect(w.late("v2", down)).toEqual(range(16));
+    expect(w.late("v2", down)).toEqual([0, 1, 3, 5, 7, 9, 11, 13, 15]);
+    // All of them again: the healthy ones first.
+    expect(w.late("v3", down)).toEqual([2, 4, 6, 8, 10, 12, 14, 0, 3, 5, 7, 9, 11, 13, 15, 1]);
+    w.close();
+  });
+
+  for (const gone of [["_ember_proj_lanes"], ["_ember_proj_invalid"], ["_ember_proj_targets"], ["_ember_proj_lanes", "_ember_proj_invalid"]])
+    it(`without ${gone.join(" and ")}, a start makes them all again and reads every bucket anew`, () => {
+      const w = ready(4);
+      const [a] = w.names(2, 1) as [string];
+      w.say(a, { n: 1 });
+      w.pull(2);
+      for (const t of gone) w.driver.exec(`DROP TABLE ${t}`);
+      expect(w.start()).toEqual(range(4));
+      expect(w.table()).toEqual([`${a}=1`]);
+      expect(w.target.status()[0]).toMatchObject({ rows: 1, complete: true });
+      w.close();
+    });
 
   it("a table from before has the new columns at its next start, which asks all; the version before can go on with it", () => {
     const w = ready(4);

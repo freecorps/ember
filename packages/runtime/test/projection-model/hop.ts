@@ -32,6 +32,7 @@ export const HOP_BUGS = {
   "forgotten-by-any-answer": "a shard is reported as forgotten at the next answer, also one from before",
   "nobody-asks-again": "a `global:main` that starts does not ask for what a bucket cannot know that it owes",
   "turn-never-moves-on": "a start asks the same bucket as the one before",
+  "failed-lane-ignored": "a start does not ask a bucket whose last question came to nothing",
   "overflow-in-silence": "a feed that grew too long is emptied under the same token",
   "bad-row-fails-the-answer": "an answer with a row that the table cannot take is not applied",
   "bad-row-in-silence": "nothing is kept of a row that the table cannot take",
@@ -60,8 +61,8 @@ type Row = { c: number; v: number; dead: number; bad: number };
 type Rows = Array<Row | null>;
 /** `entry`: 1: to be answered; 2: out with the last answer. */
 type Bucket = { feed: HopFeed | null; entry: number[]; rows: Rows };
-/** `code`: the version that the table was made by. `bad`: shards noted because the table cannot take their row; 2: from before the shard was forgotten. */
-type Main = { code: number; rows: Rows; lanes: HopLane[]; bad: number[] };
+/** `code`: the version that the table was made by. `bad`: shards noted because the table cannot take their row; 2: from before the shard was forgotten. `failed`: lanes whose last question came to nothing. */
+type Main = { code: number; rows: Rows; lanes: HopLane[]; bad: number[]; failed: number[] };
 /** `erase`: the shard whose row an operator had deleted (-1: none). `kept`: of a wait that ended, or whose `global:main` is gone. */
 type Msg = { b: number; ask: HopAsk; v: number; erase: number; waited: number; answer: HopAnswer<Named> | null };
 type Named = Row & { s: number };
@@ -86,7 +87,7 @@ export type HopState = {
   restoring: number;
   /**
    * A bucket lost what it owed: only a start of `global:main` finds it, and one that comes after a while asks a single bucket here (two in the
-   * code), whose `turn` it is. `round`: it asks this bucket for that, in memory; once the bucket has answered, the turn moves on.
+   * code), whose `turn` it is. `round`: it asks this bucket for that, in memory; once the bucket has answered, or its lane says that it did not, the turn moves on.
    * 2: the bucket lost it meanwhile, and the answer can be from before.
    */
   behind: number[];
@@ -124,8 +125,8 @@ export class HopModel implements Model<HopState> {
     const n: HopState = {
       bucket: of(() => ({ feed: rest ? { token: this.has("token-is-a-counter") ? `${COUNTER}` : `${fresh++}`, before: null, seen: true } : null, entry: shards.map(() => 0), rows: shards.map(() => null) })),
       bucketMark: [],
-      main: { code: 1, rows: rest ? rows.map((r) => r && { ...r }) : shards.map(() => null), lanes: of(() => ({ ...hop.NO_LANE })), bad: shards.map(() => 0) },
-      mainMark: { code: 1, rows: [], lanes: [], bad: [] },
+      main: { code: 1, rows: rest ? rows.map((r) => r && { ...r }) : shards.map(() => null), lanes: of(() => ({ ...hop.NO_LANE })), bad: shards.map(() => 0), failed: of(() => 0) },
+      mainMark: { code: 1, rows: [], lanes: [], bad: [], failed: [] },
       code: 1,
       target: 1,
       msgs: [],
@@ -230,15 +231,30 @@ export class HopModel implements Model<HopState> {
     if (erase >= 0 && !("over" in a!) && n.forgotten[erase]) n.forgotten[erase] = 2;
     if (n.round[b]) {
       if (n.round[b] === 1) n.behind[b] = 0;
-      n.round[b] = 0;
-      if (!this.has("turn-never-moves-on")) n.turn = (b + 1) % this.buckets;
+      this.next(n, b);
     }
     const lane = hop.laneAfter(main.lanes[b]!, ask, a!, { rows: this.own(n, b).length, refused: refused > 0 && !this.has("refused-is-forgotten"), full: main.rows.filter(Boolean).length >= this.j.maxRows, page: 1, aside: erase >= 0 });
     if ("over" in a! && lane.step === "check" && this.has("over-without-check")) lane.step = "fill";
     if (refused && this.has("refused-holds-the-page")) lane.token = main.lanes[b]!.token;
     main.lanes[b] = lane;
+    main.failed[b] = 0;
     if (this.has("forgotten-by-any-answer")) n.forgotten = n.forgotten.map((f, s) => (f === 1 && this.j.shards[s] === b ? 2 : f));
     if (n.poke[b] || hop.goesOn(lane, ask, a!)) this.go(n, b);
+  }
+  /**
+   * A question came to nothing. Its lane says so on disk, and asks again: a little later, and at every start until there is an answer. So that finds what the bucket
+   * has lost until now, and the turn need not wait for it, nor come to it again.
+   */
+  private failed(n: HopState, b: number) {
+    n.main.failed[b] = 1;
+    n.behind[b] = 0;
+    if (n.round[b]) this.next(n, b);
+    n.poke[b] = 1;
+  }
+  /** The start's question to this bucket is over. */
+  private next(n: HopState, b: number) {
+    n.round[b] = 0;
+    if (!this.has("turn-never-moves-on")) n.turn = (b + 1) % this.buckets;
   }
   /** The isolate is gone, or a transaction began a new life: nobody waits any more. */
   private restart(n: HopState) {
@@ -249,6 +265,7 @@ export class HopModel implements Model<HopState> {
   }
   private blank(n: HopState, o: { rows?: boolean; lanes?: boolean } = {}) {
     n.main.bad.fill(0);
+    n.main.failed.fill(0);
     if (!o.rows) n.main.rows.fill(null);
     if (!o.lanes) n.main.lanes = n.main.lanes.map((_, b) => ({ ...hop.NO_LANE, rows: this.own(n, b).length }));
     else n.main.lanes.forEach((l, b) => (l.rows = this.own(n, b).length));
@@ -305,7 +322,7 @@ export class HopModel implements Model<HopState> {
       else fault("earlier", `bucket ${b} runs the version before the feed`, (n) => ((n.earlier[b] = 1), (n.no[b] = 0)));
       const lane = st.main.lanes[b]!;
       if (st.code && !st.restoring && !waits(b)) {
-        if (st.poke[b] || lane.step !== "follow") step("progress", `main asks bucket ${b}`, (n) => this.ask(n, b));
+        if (st.poke[b] || lane.step !== "follow" || (st.main.failed[b] && !this.has("failed-lane-ignored"))) step("progress", `main asks bucket ${b}`, (n) => this.ask(n, b));
         else if (lane.short && !full) step("progress", `main has room again for bucket ${b}`, (n) => (n.main.lanes[b] = hop.refill(n.main.lanes[b]!)));
         // A wait that ends in an error is asked again by the same means.
         st.forgotten.forEach((f, s) => {
@@ -355,12 +372,11 @@ export class HopModel implements Model<HopState> {
       if (!m.waited) return;
       fault("fail", `${who} is lost`, (n) => {
         n.msgs.splice(i, 1);
-        // What a start asks for has no notice behind it: the lane keeps the error, and asks again.
-        if (n.round[m.b]) this.go(n, m.b);
+        this.failed(n, m.b);
       });
       if (!m.answer) fault("late", `main gives up on ${who}, which is still on its way`, (n) => {
         n.msgs[i]!.waited = 0;
-        if (n.round[m.b]) this.go(n, m.b);
+        this.failed(n, m.b);
       });
     });
     fault("crash", "main stops", (n) => {
@@ -459,7 +475,7 @@ export class HopModel implements Model<HopState> {
       x.rows.forEach(row);
     };
     const main = (x: Main) => {
-      out.push(x.code, ...x.bad);
+      out.push(x.code, ...x.bad, ...x.failed);
       x.rows.forEach(row);
       for (const l of x.lanes) token(l.token), out.push(STEPS.indexOf(l.step), place(l.at), l.rows, Number(l.short));
     };
@@ -517,7 +533,7 @@ export class HopModel implements Model<HopState> {
       const f = get();
       return { feed: f ? { token: token()!, before: token(), seen: f === 2 } : null, entry: list(k, get), rows: list(k, row) };
     };
-    const main = (): Main => ({ code: get(), bad: list(k, get), rows: list(k, row), lanes: list(this.buckets, () => ({ token: token(), step: STEPS[get()]!, at: place(), rows: get(), short: get() === 1 })) });
+    const main = (): Main => ({ code: get(), bad: list(k, get), failed: list(this.buckets, get), rows: list(k, row), lanes: list(this.buckets, () => ({ token: token(), step: STEPS[get()]!, at: place(), rows: get(), short: get() === 1 })) });
     const each = <T>(of: () => T) => list(this.buckets, of);
     const n = {
       bucket: each(bucket), bucketMark: each(bucket), main: main(), mainMark: main(), code: get(), target: get(), poke: each(get), told: each(get), no: each(get), earlier: each(get), restoring: get(), behind: each(get), round: each(get), turn: get(),
@@ -545,7 +561,7 @@ const STEPS = ["start", "check", "fill", "follow"] as const;
 const place = (s: string) => (s === "" ? 0 : Number(s) + 1);
 const ended = (gone: string, next: string) => ({ gone: gone ? [gone] : [], next: next || null });
 const bucketOf = (x: Bucket): Bucket => ({ feed: x.feed && { ...x.feed }, entry: [...x.entry], rows: x.rows.map((r) => r && { ...r }) });
-const mainOf = (x: Main): Main => ({ code: x.code, bad: [...x.bad], rows: x.rows.map((r) => r && { ...r }), lanes: x.lanes.map((l) => ({ ...l })) });
+const mainOf = (x: Main): Main => ({ code: x.code, bad: [...x.bad], failed: [...x.failed], rows: x.rows.map((r) => r && { ...r }), lanes: x.lanes.map((l) => ({ ...l })) });
 const clone = (n: HopState): HopState => ({
   ...n,
   bucket: n.bucket.map(bucketOf), bucketMark: n.bucketMark.map(bucketOf), main: mainOf(n.main), mainMark: mainOf(n.mainMark),

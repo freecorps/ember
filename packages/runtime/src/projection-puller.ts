@@ -55,6 +55,9 @@ export class ProjectionPuller {
   /** Per projection: the check that this start makes, and its buckets that are still to answer. */
   private readonly checks = new Map<string, { check: HopCheck; left: Set<number> }>();
   private fallback = 0;
+  /** Turns in a row that threw, and when the next one is due. */
+  private threw = 0;
+  private again = 0;
 
   constructor(private readonly host: ProjectionPullerHost) {
     this.targets = targetsOf(host.projections);
@@ -132,16 +135,26 @@ export class ProjectionPuller {
   nextAt(now: number): number | null {
     if (!this.active || !this.host.free()) return null;
     // Not opened yet: the turn does it.
-    if (this.open?.epoch !== this.host.epoch()) return this.host.layout() ? now : null;
+    if (this.open?.epoch !== this.host.epoch()) return this.host.layout() ? Math.max(now, this.again) : null;
     if (this.running) return this.fallback > now ? this.fallback : (this.fallback = now + PROJECTION_PULLER.fallbackMs);
     const at = [...this.pending].map((l) => l.retryAt);
     const refill = this.open.target.refillAt();
     if (refill !== null) at.push(refill);
-    return at.length ? Math.max(now, Math.min(...at)) : null;
+    return at.length ? Math.max(now, this.again, Math.min(...at)) : null;
   }
 
-  /** In an alarm turn, before it arms. The questions go on after it. */
+  /** In an alarm turn, before it arms: it does not throw, or nothing of the shard would be armed. The questions go on after it. */
   turn(): void {
+    try {
+      this.begin();
+      this.threw = this.again = 0;
+    } catch (e) {
+      this.again = Date.now() + backoffMs(++this.threw);
+      console.error("ember: the tables of the projections could not be brought up to date", e);
+    }
+  }
+
+  private begin(): void {
     const o = this.ready();
     if (!o) return;
     const now = Date.now();
